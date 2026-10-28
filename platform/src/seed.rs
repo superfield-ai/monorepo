@@ -97,7 +97,8 @@ const IDENTITY_DDL: &[&str] = &[
         tenant_id uuid primary key,
         created_at timestamptz not null default now()
     )",
-    // Null only for an agent enrolled before tenants existed. Its next session gives it one, with no recovery key.
+    // Nullable for history only. Every route that makes an agent gives it a tenant, and an agent with none gets no
+    // session (`claims.rs`, owner decisions of 28 October 2026).
     "alter table agents add column if not exists tenant_id uuid references tenants (tenant_id)",
     // Null for the development space, which only bootstrap-minted tokens reach.
     "alter table repos add column if not exists tenant_id uuid references tenants (tenant_id)",

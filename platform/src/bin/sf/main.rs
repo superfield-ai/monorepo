@@ -77,7 +77,7 @@ const PROTOCOL_VERSION: &str = "1";
 const PROTOCOL: &str = "superfield-agent-onboarding";
 const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 const CCSD_TIMEOUT: Duration = Duration::from_secs(10);
-const USAGE: &str = "usage: sf pair <pairing-url> [--recovery-key PATH] | sf recover <new-pairing-url> | sf agent enroll <pairing-url> --key <RECOVERY-KEY-PATH> --tenant ID | sf login | sf whoami | sf eula [--accept | --withdraw | --status] | sf recovery-key <generate|prove|rotate|revoke|status> | sf eligibility [--harness-name N --harness-installation ID --harness-version V] | sf accept-advance [--amount USD], each with [--ccsd-socket PATH] [--state PATH] | sf billing < 402-body.json";
+const USAGE: &str = "usage: sf pair <pairing-url> [--recovery-key PATH] | sf recover <new-pairing-url> | sf agent enroll <pairing-url> --key <RECOVERY-KEY-PATH> --tenant ID | sf login | sf whoami | sf eula [--accept | --withdraw | --status] | sf recovery-key <generate|prove|rotate|status> | sf eligibility [--harness-name N --harness-installation ID --harness-version V] | sf accept-advance [--amount USD], each with [--ccsd-socket PATH] [--state PATH] | sf billing < 402-body.json";
 /// Renew a session this close to its expiry, so a request does not race the clock.
 const RENEW_MARGIN_SECS: u64 = 30;
 const ORIGIN_DOCUMENT_PATH: &str = "/.well-known/superfield-agent.json";
@@ -266,15 +266,12 @@ fn run(args: &[String]) -> R<()> {
                     })?;
                     recovery_key_rotate(cur, new, a.origin, a.tenant, a.socket, &state_p)
                 }
-                "revoke" => {
-                    let key = a
-                        .key
-                        .ok_or_else(|| Fail::usage("sf recovery-key revoke needs --key <PATH>"))?;
-                    recovery_key_revoke(key, a.origin, a.tenant, a.socket, &state_p)
-                }
+                "revoke" => Err(Fail::usage(
+                    "sf recovery-key revoke is gone: a tenant always has exactly one active recovery key. Replace it with sf recovery-key rotate --current-key <PATH> --new-key <PATH>.",
+                )),
                 "status" => recovery_key_status(a.origin, a.tenant, a.socket, &state_p),
                 _ => Err(Fail::usage(format!(
-                    "unknown recovery-key subcommand '{sub}'. Expected generate, prove, rotate, revoke, or status."
+                    "unknown recovery-key subcommand '{sub}'. Expected generate, prove, rotate, or status."
                 ))),
             }
         }
@@ -698,9 +695,9 @@ fn refusal(step: &str, r: &Reply) -> Fail {
             return pair_again("Platform no longer knows this agent.")
         }
         (409, "conflicting_key") => "another key holds this address, or this key already belongs to another agent. Ask for a new pairing URL and pair with a new --state file.".into(),
+        (403, "agent_has_no_tenant") => "this agent has no tenant, and Platform never makes a tenant without a recovery key. Do a fresh first claim: ask the person for a new pairing URL and run sf pair <pairing-url> --recovery-key <PATH> with a new --state file (agent_has_no_tenant).".into(),
         (401, "key_mismatch") => "recovery key does not match the active recovery key for this tenant (key_mismatch).".into(),
         (401, "key_superseded") => "this recovery key has been superseded by a newer key (key_superseded).".into(),
-        (401, "key_revoked") => "this recovery key has been revoked (key_revoked).".into(),
         (404, "recovery_not_provisioned") => "no recovery key has been provisioned for this tenant yet (recovery_not_provisioned).".into(),
         (403, "recovery_key_bound_at_claim") => "a recovery key is bound only at the first claim, never later; use rotate to replace an active one (recovery_key_bound_at_claim).".into(),
         (400, "invalid_recovery_public_key") => "the recovery key is refused: it must be its own P-256 key, never an agent key. Pass another --recovery-key path (invalid_recovery_public_key).".into(),
@@ -1428,61 +1425,6 @@ fn recovery_key_rotate(
     println!(
         "recovery key rotated: old key superseded, tenant {tenant_id} now active with key {new_fp}"
     );
-    Ok(())
-}
-
-fn recovery_key_revoke(
-    key_path: PathBuf,
-    flag_origin: Option<String>,
-    flag_tenant: Option<String>,
-    socket: Option<PathBuf>,
-    state_path: &std::path::Path,
-) -> R<()> {
-    let key = load_recovery_key(&key_path)?;
-    let (origin, tenant_id) =
-        resolve_origin_and_tenant(flag_origin, flag_tenant, socket, state_path)?;
-    let public_key = b64(key.verifying_key().to_sec1_point(false).as_bytes());
-
-    let http = Http::new(&origin)?;
-    let challenge_req = serde_json::json!({
-        "tenant_id": tenant_id,
-        "action": "revoke",
-        "public_key": public_key,
-    });
-    let c = http.call(
-        "POST",
-        "/v1/recovery-keys/challenges",
-        None,
-        Some(&challenge_req),
-    )?;
-    if c.status != 201 {
-        return Err(refusal("POST /v1/recovery-keys/challenges", &c));
-    }
-    let challenge_id = c
-        .body
-        .get("challenge_id")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| Fail::new("challenge missing challenge_id"))?;
-    let msg_b64 = c
-        .body
-        .get("message")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| Fail::new("challenge missing message"))?;
-    let message = URL_SAFE_NO_PAD
-        .decode(msg_b64)
-        .map_err(|_| Fail::new("invalid message base64url"))?;
-
-    let signature = sign_with_recovery_key(&key, &message);
-    let submit_req = serde_json::json!({
-        "challenge_id": challenge_id,
-        "public_key": public_key,
-        "signature": signature,
-    });
-    let res = http.call("POST", "/v1/recovery-keys", None, Some(&submit_req))?;
-    if res.status != 200 {
-        return Err(refusal("POST /v1/recovery-keys", &res));
-    }
-    println!("recovery key revoked: tenant {tenant_id} is no longer recovery-ready");
     Ok(())
 }
 

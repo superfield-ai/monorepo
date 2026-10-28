@@ -969,6 +969,7 @@ async fn session_challenge(api: Arc<Api>, req: Request) -> Response {
     match worker_call(&api, "session.challenge", &body, &trace).await {
         Some((201, reply)) => challenge_reply("challenge_id", &reply),
         Some((404, _)) => error(StatusCode::NOT_FOUND, "unknown_agent"),
+        Some((403, _)) => error(StatusCode::FORBIDDEN, "agent_has_no_tenant"),
         Some((400, _)) => error(StatusCode::BAD_REQUEST, "invalid_public_key"),
         Some((503, _)) => error(StatusCode::SERVICE_UNAVAILABLE, "claims_unavailable"),
         _ => worker_down(),
@@ -987,6 +988,7 @@ async fn session_submit(api: Arc<Api>, req: Request) -> Response {
             Some(r) => issue_session(&api, &r.agent_id, StatusCode::CREATED),
             None => worker_down(),
         },
+        Some((403, _)) => error(StatusCode::FORBIDDEN, "agent_has_no_tenant"),
         Some((401, _)) => error(StatusCode::UNAUTHORIZED, "proof_of_possession_failed"),
         Some((410, _)) => error(StatusCode::GONE, "expired"),
         Some((400, _)) => error(StatusCode::BAD_REQUEST, "invalid_public_key_or_signature"),

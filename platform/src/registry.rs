@@ -355,7 +355,7 @@ impl Registry {
     }
 
     /// `(pairing_address, public_key, created_at, tenant_id)` for an agent. The tenant is empty for an agent
-    /// enrolled before tenants existed.
+    /// with none, which no route makes.
     pub fn agent(&self, agent_id: &str) -> Result<Option<AgentRecord>, PgError> {
         if uuid_shape(agent_id).is_none() {
             return Ok(None);
@@ -605,8 +605,8 @@ impl Registry {
         })
     }
 
-    /// The tenant an agent belongs to, read fresh on every request. `None` for an unknown agent, or one
-    /// enrolled before tenants existed that has not renewed its session since.
+    /// The tenant an agent belongs to, read fresh on every request. `None` for an unknown agent, or one with no
+    /// tenant, which no route makes and which gets no session.
     pub fn agent_tenant(&self, agent_id: &str) -> Result<Option<String>, PgError> {
         if uuid_shape(agent_id).is_none() {
             return Ok(None);
@@ -618,29 +618,6 @@ impl Registry {
             )?;
             Ok(r.rows.first().and_then(|row| row[0].clone()))
         })
-    }
-
-    /// Give an agent enrolled before tenants existed its own new tenant, `tenant_id`. An agent that has a
-    /// tenant keeps it. The agent row is locked, so two renewals never make two tenants. Returns the
-    /// agent's tenant afterwards, or `None` for an unknown agent.
-    pub fn adopt_tenant(&self, agent_id: &str, tenant_id: &str) -> Result<Option<String>, PgError> {
-        if uuid_shape(agent_id).is_none() {
-            return Ok(None);
-        }
-        self.with(|c| {
-            c.query(
-                "with a as (
-                    select agent_id from agents where agent_id = $1::uuid and tenant_id is null for update
-                ), t as (
-                    insert into tenants (tenant_id) select $2::uuid from a returning tenant_id
-                )
-                update agents set tenant_id = (select tenant_id from t)
-                where agent_id in (select agent_id from a) and exists (select 1 from t)",
-                &[Some(agent_id), Some(tenant_id)],
-            )
-            .map(|_| ())
-        })?;
-        self.agent_tenant(agent_id)
     }
 
     /// Whether a tenant exists.
@@ -885,32 +862,6 @@ impl Registry {
                 &[Some(tenant_id), Some(new_key)],
             )?;
             Ok(true)
-        })
-    }
-
-    /// Revoke recovery key authority.
-    pub fn complete_recovery_key_revoke(
-        &self,
-        tenant_id: &str,
-        current_key: &str,
-    ) -> Result<bool, PgError> {
-        if uuid_shape(tenant_id).is_none() {
-            return Ok(false);
-        }
-        self.with(|c| {
-            let locked = c.query(
-                "select tenant_id from tenants where tenant_id = $1::uuid for update",
-                &[Some(tenant_id)],
-            )?;
-            if locked.rows.is_empty() {
-                return Ok(false);
-            }
-            let res = c.query(
-                "update tenant_recovery_keys set status = 'revoked', revoked_at = now()
-                 where tenant_id = $1::uuid and status = 'active' and public_key = $2",
-                &[Some(tenant_id), Some(current_key)],
-            )?;
-            Ok(res.affected() == Some(1))
         })
     }
 

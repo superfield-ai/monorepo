@@ -614,7 +614,7 @@ pub fn record(c: &mut Connection, ev: &UsageEvent) -> Result<Recorded, BillingEr
     }
 }
 
-/// The tenant an agent belongs to, or `None` for an agent enrolled before tenants that has not renewed.
+/// The tenant an agent belongs to, or `None` for an agent with no tenant, which no route makes.
 pub fn tenant_of_agent(c: &mut Connection, agent_id: &str) -> Result<Option<String>, BillingError> {
     let r = c.query(
         "select tenant_id::text from agents where agent_id::text = $1",
