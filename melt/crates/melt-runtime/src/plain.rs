@@ -599,6 +599,8 @@ pub(crate) struct RunDir(pub PathBuf);
 impl RunDir {
     pub fn new() -> std::result::Result<RunDir, String> {
         let sh = shared()?;
+        // A service of a test process that is killed dies with it, and its run directory goes.
+        crate::testreap::guard(&sh.base.join("run"));
         let p = sh.base.join("run").join(format!(
             "{}-{}",
             std::process::id(),

@@ -12,6 +12,7 @@ pub mod acceptance;
 pub mod browser;
 pub mod ccsd;
 pub mod chromium;
+pub mod defeat;
 pub mod recovery;
 pub mod release;
 
