@@ -4,15 +4,14 @@ Planner snapshot: 28 October 2026, after merging main `e61f9a0c`. Read from the 
 
 Each breadcrumb location is a `Plan:` comment line, found by searching the files this branch changes against main. "Own" means at least one breadcrumb names only that feature. "Shared" means every breadcrumb naming it also names another feature. Acceptance, defeat-run and decision features get a record seam: a contract that names the required cases and only ever returns reasons to refuse, or a decision record whose only state is `Unrecorded`. None of these records a pass or a decision. Every proposal type holds unverified data. Matching fields are never authority. No type here executes, authorizes, bills, issues credentials or reports success.
 
-Application synthesis: `melt_runtime::runtime_review` (FastEnv-level checks, runtime acceptance contracts, nesting standing, org VM design and launcher blockers) feeds `platform/examples/customer_work_review.rs` (product and CCSD checks, product acceptance contracts; compile-only, exits 2). Platform reaches FastEnv only through Melt, as `scripts/product-deps.toml` requires. Tooling synthesis: `forge_ci::selection::CiReviewPlan`. The two share no code, and Platform never links ctl. Blueprint's `tooling/port.ts` is separate.
+Application synthesis: `melt_runtime::runtime_review` (FastEnv-level checks, runtime acceptance contracts, nesting standing, org VM design and launcher blockers) feeds `platform/examples/customer_work_review.rs` (product and CCSD checks, product acceptance contracts; compile-only, exits 2). Platform reaches FastEnv only through Melt, as `scripts/product-deps.toml` requires. Tooling synthesis: `forge_ci::selection::CiReviewPlan`. The two share no code, and Platform never links ctl. Blueprint's `tooling/port.ts` seam was replaced by its implementation.
 
 ## blueprint-tooling-to-bun-typescript
 
-- Plan: chore, group repo, status specced, ready true; depends on blueprint-import-retire-old-repo.
+- Plan: chore, group repo; depends on blueprint-import-retire-old-repo.
 - Touchpoints: blueprint/*.py, blueprint/web/serve.py, blueprint/ci/report.py, blueprint/ci/gates.sh, blueprint/tests/, ci/Dockerfile.
-- Coverage: own. Seam: Port, Invocation, ObservedOutput, ParityObligation, `unported`.
-- Breadcrumbs: `blueprint/tooling/port.ts:2`.
-- Connection and limits: The only exported adapter throws unsupported and nothing imports it. Byte, refusal and exit parity against the legacy CLIs is the future migration contract. Checked with `bun build` only (no tsc). Not connected to the Rust synthesis.
+- Coverage: implemented, no longer a seam. The proposal `blueprint/tooling/port.ts` is deleted. `blueprint/tooling/` now holds the shared library of the bun tools.
+- Connection and limits: Every Python tool and test under blueprint/ is a TypeScript file run with bun. `blueprint/tests/parity.test.ts` checks byte, refusal and exit parity against output the Python tools wrote. Not connected to the Rust synthesis.
 
 ## ccsd-bind-session-to-container
 

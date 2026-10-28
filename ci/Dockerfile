@@ -9,13 +9,10 @@ RUN apt-get update \
         python3 python3-yaml git curl unzip ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
-# `blueprint-import-ci-lane`: Blueprint's gate (blueprint/ci/gates.sh) needs python3, PyYAML and git.
-# Blueprint's own python:3.12-slim image with PyYAML 6.0.2 is retired. The Debian python3,
-# python3-yaml and git above serve it: the gate checks rule files and runs unittest, and pins no
-# interpreter. The build fails if the base drifts below that image's floor or off its PyYAML pin.
-RUN python3 -c 'import sys, yaml; \
-assert sys.version_info >= (3, 12), sys.version; \
-assert yaml.__version__ == "6.0.2", yaml.__version__' \
+# python3 and PyYAML serve the gate scripts under scripts/ and ci/, such as scripts/check-ci-config.py,
+# which parses .forgectl.yaml. Blueprint no longer needs either: its tools run with bun
+# (`blueprint-tooling-to-bun-typescript`), so the PyYAML 6.0.2 pin its retired image carried is gone.
+RUN python3 -c 'import yaml' \
     && git --version
 
 # The step runs as the host user's uid, but the source tree it mounts may be
@@ -89,7 +86,16 @@ RUN cd /opt/sharp-ts-bridge \
     && bun install --frozen-lockfile \
     && chmod -R a+rX /opt/sharp-ts-bridge \
     && test -f node_modules/typescript/package.json
-ENV NODE_PATH=/opt/sharp-ts-bridge/node_modules
+
+# Blueprint's tools (blueprint/*.ts, `blueprint-tooling-to-bun-typescript`) import the `yaml` package, at the
+# version blueprint/bun.lock pins. The same reason applies: no egress in the job, no node_modules in the bind
+# mount. blueprint/ci/gates.sh runs bun with --no-install and fails by name if the package does not resolve.
+COPY blueprint/package.json blueprint/bun.lock /opt/blueprint-tooling/
+RUN cd /opt/blueprint-tooling \
+    && bun install --frozen-lockfile \
+    && chmod -R a+rX /opt/blueprint-tooling \
+    && test -f node_modules/yaml/package.json
+ENV NODE_PATH=/opt/sharp-ts-bridge/node_modules:/opt/blueprint-tooling/node_modules
 
 # Prettier is installed here, at the version ci/prettier.version pins. The CI
 # job has no egress, so scripts/check-doc-prettier.sh runs this binary and never

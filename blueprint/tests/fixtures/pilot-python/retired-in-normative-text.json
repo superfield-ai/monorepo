@@ -1,0 +1,71 @@
+{
+  "checks": [
+    {
+      "findings": 4,
+      "id": "retired-terms",
+      "status": "evaluated"
+    }
+  ],
+  "findings": [
+    {
+      "deterministic": true,
+      "evidence": "Leptos",
+      "file": "rules/implementations/rs/web-rs.yaml",
+      "line": 8,
+      "rule_id": "retired-terms",
+      "rule_ref": "retired_terms.yaml#scopes/all-rules",
+      "source": "deterministic",
+      "subject": "WEB-RS-001.description"
+    },
+    {
+      "deterministic": true,
+      "evidence": "sqlx",
+      "file": "rules/implementations/rs/web-rs.yaml",
+      "line": 11,
+      "rule_id": "retired-terms",
+      "rule_ref": "retired_terms.yaml#scopes/all-rules",
+      "source": "deterministic",
+      "subject": "WEB-RS-002.name"
+    },
+    {
+      "deterministic": true,
+      "evidence": "testcontainers",
+      "file": "rules/implementations/rs/web-rs.yaml",
+      "line": 13,
+      "rule_id": "retired-terms",
+      "rule_ref": "retired_terms.yaml#scopes/all-rules",
+      "source": "deterministic",
+      "subject": "WEB-RS-002.tradeoffs"
+    },
+    {
+      "deterministic": true,
+      "evidence": "Axum",
+      "file": "rules/implementations/rs/web-rs.yaml",
+      "line": 17,
+      "rule_id": "retired-terms",
+      "rule_ref": "retired_terms.yaml#scopes/all-rules",
+      "source": "deterministic",
+      "subject": "WEB-RS-003.description"
+    }
+  ],
+  "not_evaluated": [
+    {
+      "file": "rules/implementations/rs/web-rs.yaml",
+      "reason": "no machine-checkable predicate",
+      "rule": "WEB-RS-001",
+      "status": "not evaluated"
+    },
+    {
+      "file": "rules/implementations/rs/web-rs.yaml",
+      "reason": "no machine-checkable predicate",
+      "rule": "WEB-RS-002",
+      "status": "not evaluated"
+    },
+    {
+      "file": "rules/implementations/rs/web-rs.yaml",
+      "reason": "no machine-checkable predicate",
+      "rule": "WEB-RS-003",
+      "status": "not evaluated"
+    }
+  ]
+}

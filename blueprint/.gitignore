@@ -1,4 +1,2 @@
-__pycache__/
-*.py[cod]
-*$py.class
+node_modules/
 .DS_Store

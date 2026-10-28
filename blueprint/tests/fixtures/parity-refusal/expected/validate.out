@@ -1,0 +1,48 @@
+=== 1. YAML Parsing ===
+  PASS: All 2 YAML files parse correctly
+
+=== 2. Duplicate Hashes ===
+  FAIL: 1 duplicate hashes found
+    aaaa00000001: [('WORK/rules/blueprints/ci.yaml', 'CI-T-001'), ('WORK/rules/blueprints/ci.yaml', 'CI-T-001')]
+
+=== 3. Duplicate Numbers per Domain-Category ===
+  FAIL: 1 duplicate numbers found
+    CI-T-001 in ['ci.yaml', 'ci.yaml']
+
+=== 4. Edge Target Validation ===
+  FAIL: 2 broken edge references
+    CI-T-003 -> ffff00000000 (hash ref, in ci.yaml)
+    CI-T-003 -> CI-X-404 (number ref, in ci.yaml)
+
+=== 5. Graph Node Count ===
+  FAIL: rule_count is 1 but actual rules = 3
+  FAIL: graph has 1 nodes but source files have 3 rules
+
+=== 6. Graph <-> Source Consistency ===
+  PASS: All graph nodes exist in source files
+  PASS: All source nodes exist in graph.yaml
+
+=== 7. Rule Record Format ===
+  FAIL: 3 rule record format errors
+    blueprints/ci.yaml: CI-T-003 missing hash, type, description, deprecated
+    implementations/rs/empty.yaml: missing meta.domain
+    implementations/rs/empty.yaml: missing or empty rules list
+
+=== 8. Retired Terms ===
+  PASS: No retired term appears in normative rule text (see retired_terms.yaml)
+
+=== 9. Rule Path Consistency ===
+  PASS: No implementation rule contradicts the directory paths of an architecture rule it implements
+
+============================================================
+PASSED: 5
+FAILED: 6
+
+Failures:
+  - 1 duplicate hashes found
+  - 1 duplicate numbers found
+  - 2 broken edge references
+  - rule_count is 1 but actual rules = 3
+  - graph has 1 nodes but source files have 3 rules
+  - 3 rule record format errors
+1

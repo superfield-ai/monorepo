@@ -374,7 +374,7 @@ async fn run_api() -> BoxResult<()> {
         // The pinned Blueprint release the dispatcher runs audits from (`blueprint.rs`).
         "PLATFORM_BLUEPRINT_RELEASE_DIR",
         "PLATFORM_BLUEPRINT_RELEASE_DIGEST",
-        "PLATFORM_BLUEPRINT_PYTHON",
+        "PLATFORM_BLUEPRINT_BUN",
         "PLATFORM_BLUEPRINT_TIMEOUT_SECS",
     ]
     .into_iter()

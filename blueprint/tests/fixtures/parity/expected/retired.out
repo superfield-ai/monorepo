@@ -1,0 +1,8 @@
+rules/blueprints/arch.yaml: ARCH-T-001 description names retired term trunk
+rules/blueprints/arch.yaml: ARCH-T-001 name names retired term trunk
+rules/blueprints/arch.yaml: ARCH-T-001 problem names retired term Leptos
+rules/blueprints/arch.yaml: ARCH-T-001 solution names retired term sqlx
+rules/implementations/rs/arch-rs.yaml: IMPL-ARCH-RS-001 description names retired term Tailwind
+rules/implementations/rs/arch-rs.yaml: IMPL-ARCH-RS-002 description names retired term testcontainers
+rules/implementations/ts/arch-ts.yaml: IMPL-ARCH-023 description names retired term ruleset
+1

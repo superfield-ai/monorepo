@@ -1,6 +1,6 @@
 # Rule source export format
 
-`export_rule_records.py OUTPUT_DIR` writes `rules.jsonl` and `manifest.json`. This is a deterministic export of **source records**, not a labeled training or evaluation dataset. Run it only for internal preparation until the source-rights decision in [Source inventory](source-inventory.md#provenance-and-use-policy) is resolved.
+`bun export_rule_records.ts OUTPUT_DIR` writes `rules.jsonl` and `manifest.json`. This is a deterministic export of **source records**, not a labeled training or evaluation dataset. Run it only for internal preparation until the source-rights decision in [Source inventory](source-inventory.md#provenance-and-use-policy) is resolved.
 
 Each JSONL record has `schema_version: 1`, `rule_id`, `rule_hash`, `domain`, `name`, `type`, `description`, `links`, `deprecated`, `details`, and `source`. The `source` object contains the repository-relative YAML path and its SHA-256 digest. `details` preserves optional rule fields such as problem, solution, tradeoffs, or diagrams without turning them into separate examples.
 

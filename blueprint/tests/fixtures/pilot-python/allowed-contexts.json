@@ -1,0 +1,24 @@
+{
+  "checks": [
+    {
+      "findings": 0,
+      "id": "retired-terms",
+      "status": "evaluated"
+    }
+  ],
+  "findings": [],
+  "not_evaluated": [
+    {
+      "file": "rules/implementations/rs/web-rs.yaml",
+      "reason": "no machine-checkable predicate",
+      "rule": "WEB-RS-010",
+      "status": "not evaluated"
+    },
+    {
+      "file": "rules/implementations/rs/web-rs.yaml",
+      "reason": "no machine-checkable predicate",
+      "rule": "WEB-RS-011",
+      "status": "not evaluated"
+    }
+  ]
+}

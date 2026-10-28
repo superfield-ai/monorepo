@@ -1,0 +1,3 @@
+ARCH-A-001 against IMPL-ARCH-RS-001: /apps/web, /crates/core (rules/implementations/rs/arch-rs.yaml)
+ARCH-A-001 against IMPL-ARCH-023: /apps/web, /crates/core (rules/implementations/ts/arch-ts.yaml)
+1

@@ -2,8 +2,9 @@
 //! release on the request's retained source snapshot (`platform/docs/architecture.md`, "Blueprint audits").
 //!
 //! **Rules this module keeps.**
-//! - A release is a directory that `superfield-platform blueprint-release` cuts from one Blueprint commit. Its
-//!   identity is the SHA-256 of its manifest, and the operator pins that digest. A directory whose manifest, file
+//! - A release is a directory that `superfield-platform blueprint-release` cuts from one Blueprint commit: the
+//!   evaluator bundled into one file by `bun build`, and the terms file. Its identity is the SHA-256 of its
+//!   manifest, and the operator pins that digest. A directory whose manifest, file
 //!   digests, or file set differ from the pin is refused at startup and again before every evaluation.
 //! - Admission pins the release as the request's `tool_version` and the profile version as its `policy_version`.
 //!   The executor runs only the release the request pinned. It never runs a newer one.
@@ -39,15 +40,16 @@ use crate::requests::{Kind, SnapshotFile, SnapshotManifest};
 
 /// The release manifest's file name and format.
 pub const MANIFEST: &str = "blueprint-release.json";
-pub const FORMAT: &str = "blueprint-release/1";
-/// The Blueprint files a release carries. The evaluator imports `retired_terms.py` from its own directory.
-pub const RELEASE_FILES: [&str; 3] = [
-    "evaluate_rules.py",
-    "retired_terms.py",
-    "retired_terms.yaml",
-];
-const EVALUATOR: &str = "evaluate_rules.py";
+/// Format 2: the evaluator is Blueprint's bun evaluator, bundled (`blueprint-tooling-to-bun-typescript`). Format 1
+/// carried the retired Python evaluator, which this source cannot run, so a format 1 release is refused.
+pub const FORMAT: &str = "blueprint-release/2";
+/// The Blueprint files a release carries. `evaluate_rules.js` is `blueprint/evaluate_rules.ts` and everything it
+/// imports, the `yaml` package included, bundled by `bun build --target=bun`, so it imports nothing at run time.
+pub const RELEASE_FILES: [&str; 2] = ["evaluate_rules.js", "retired_terms.yaml"];
+const EVALUATOR: &str = "evaluate_rules.js";
 const TERMS: &str = "retired_terms.yaml";
+/// The bundle's entry point in `blueprint/` at the release's commit.
+const EVALUATOR_SOURCE: &str = "evaluate_rules.ts";
 /// A request's `tool_version` for a Blueprint audit: this prefix and the release digest.
 pub const TOOL_PREFIX: &str = "blueprint-release/sha256:";
 /// Every Blueprint profile name starts with this. One this source does not know is refused, never guessed.
@@ -132,14 +134,25 @@ pub struct ReleaseManifest {
     pub catalog_version: u64,
     pub evaluator: String,
     pub terms: String,
+    /// What built the bundle. The same commit built by the same bun with the same `yaml` gives the same bytes.
+    pub build: Build,
     pub files: Vec<ReleaseFile>,
 }
 
-/// The interpreter the evaluator runs on, as it reports itself.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+/// The bun that bundled the evaluator and the `yaml` version bundled into it, the one `blueprint/bun.lock` pins.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Build {
+    pub bun: String,
+    pub yaml: String,
+}
+
+/// The runtime the evaluator runs on, as the bundle reports it (`evaluate_rules.js --runtime`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Runtime {
-    pub python: String,
-    pub pyyaml: String,
+    pub bun: String,
+    pub yaml: String,
 }
 
 /// A loaded, verified release.
@@ -147,14 +160,14 @@ pub struct Release {
     dir: PathBuf,
     pub manifest: ReleaseManifest,
     pub digest: String,
-    python: PathBuf,
+    bun: PathBuf,
     pub runtime: Runtime,
     pub timeout: Duration,
 }
 
 impl Release {
     /// The release from `PLATFORM_BLUEPRINT_RELEASE_DIR` and its pin `PLATFORM_BLUEPRINT_RELEASE_DIGEST`, or `None`
-    /// when no release is configured. `PLATFORM_BLUEPRINT_PYTHON` (default `python3`) runs the evaluator and
+    /// when no release is configured. `PLATFORM_BLUEPRINT_BUN` (default `bun`) runs the evaluator and
     /// `PLATFORM_BLUEPRINT_TIMEOUT_SECS` (default 30) bounds it. A bad setting is an error, so the worker refuses
     /// to start.
     pub fn from_env() -> Result<Option<Arc<Release>>, String> {
@@ -167,8 +180,7 @@ impl Release {
                 return Err("PLATFORM_BLUEPRINT_RELEASE_DIR and PLATFORM_BLUEPRINT_RELEASE_DIGEST are set together".into())
             }
         };
-        let python =
-            std::env::var("PLATFORM_BLUEPRINT_PYTHON").unwrap_or_else(|_| "python3".into());
+        let bun = std::env::var("PLATFORM_BLUEPRINT_BUN").unwrap_or_else(|_| "bun".into());
         let timeout = match std::env::var("PLATFORM_BLUEPRINT_TIMEOUT_SECS") {
             Err(_) => 30,
             Ok(v) => match v.parse::<u64>() {
@@ -185,20 +197,15 @@ impl Release {
         Release::load(
             &dir,
             pin.trim(),
-            PathBuf::from(python),
+            PathBuf::from(bun),
             Duration::from_secs(timeout),
         )
         .map(|r| Some(Arc::new(r)))
     }
 
     /// Load the release in `dir`, refuse it unless its manifest digest is `pin`, check every file, and ask the
-    /// interpreter who it is.
-    pub fn load(
-        dir: &Path,
-        pin: &str,
-        python: PathBuf,
-        timeout: Duration,
-    ) -> Result<Release, String> {
+    /// bundle what it runs on.
+    pub fn load(dir: &Path, pin: &str, bun: PathBuf, timeout: Duration) -> Result<Release, String> {
         if !is_lower_hex(pin, 64) {
             return Err("PLATFORM_BLUEPRINT_RELEASE_DIGEST must be 64 lowercase hex digits".into());
         }
@@ -218,10 +225,10 @@ impl Release {
             manifest,
             digest,
             runtime: Runtime {
-                python: String::new(),
-                pyyaml: String::new(),
+                bun: String::new(),
+                yaml: String::new(),
             },
-            python,
+            bun,
             timeout,
         };
         release.verify()?;
@@ -280,21 +287,19 @@ impl Release {
             .unwrap_or_default()
     }
 
-    /// A command for the interpreter: isolated mode, no bytecode, a clean environment, the release as its
+    /// A command for bun: no package install, no transpiler cache, a clean environment, the release as its
     /// directory, and limits on memory, file writes, and core dumps.
-    fn python(&self) -> Command {
-        let mut cmd = Command::new(&self.python);
-        cmd.arg("-I")
-            .arg("-B")
+    fn bun(&self) -> Command {
+        let mut cmd = Command::new(&self.bun);
+        cmd.arg("--no-install")
             .env_clear()
             .env(
                 "PATH",
                 std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into()),
             )
             .env("LC_ALL", "C.UTF-8")
-            .env("PYTHONHASHSEED", "0")
-            .env("PYTHONDONTWRITEBYTECODE", "1")
-            .env("PYTHONIOENCODING", "utf-8")
+            // The transpiler cache is a file write, which the limit below forbids. The bundle needs no transpiling.
+            .env("BUN_RUNTIME_TRANSPILER_CACHE_PATH", "0")
             .current_dir(&self.dir)
             .stdin(Stdio::null());
         // SAFETY: setrlimit is async-signal-safe and touches only the child between fork and exec.
@@ -319,33 +324,32 @@ impl Release {
         cmd
     }
 
+    /// Ask the release's own bundle what it runs on. The `yaml` it reports must be the one the manifest says was
+    /// bundled.
     fn probe(&self) -> Result<Runtime, String> {
         let out = self
-            .python()
-            .args([
-                "-c",
-                "import sys, yaml; print(sys.version.split()[0]); print(yaml.__version__)",
-            ])
+            .bun()
+            .arg(self.dir.join(EVALUATOR))
+            .arg("--runtime")
             .output()
-            .map_err(|e| {
-                format!(
-                    "blueprint release: cannot run {}: {e}",
-                    self.python.display()
-                )
-            })?;
-        let text = String::from_utf8_lossy(&out.stdout);
-        let mut lines = text.lines();
-        match (out.status.success(), lines.next(), lines.next()) {
-            (true, Some(py), Some(yaml)) => Ok(Runtime {
-                python: py.trim().to_string(),
-                pyyaml: yaml.trim().to_string(),
-            }),
-            _ => Err(format!(
-                "blueprint release: {} with PyYAML is required: {}",
-                self.python.display(),
-                String::from_utf8_lossy(&out.stderr).trim()
-            )),
+            .map_err(|e| format!("blueprint release: cannot run {}: {e}", self.bun.display()))?;
+        let runtime = match serde_json::from_slice::<Runtime>(&out.stdout) {
+            Ok(r) if out.status.success() && !r.bun.is_empty() && !r.yaml.is_empty() => r,
+            _ => {
+                return Err(format!(
+                    "blueprint release: {} cannot run {EVALUATOR}: {}",
+                    self.bun.display(),
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ))
+            }
+        };
+        if runtime.yaml != self.manifest.build.yaml {
+            return Err(format!(
+                "blueprint release: {EVALUATOR} reports yaml {}, but the manifest bundled {}",
+                runtime.yaml, self.manifest.build.yaml
+            ));
         }
+        Ok(runtime)
     }
 }
 
@@ -819,7 +823,7 @@ fn run_evaluator(
     logs: &mut Vec<String>,
 ) -> Result<Vec<u8>, Failure> {
     let mut child = release
-        .python()
+        .bun()
         .arg(release.dir.join(EVALUATOR))
         .arg(files_dir)
         .arg("--json")
@@ -1177,8 +1181,12 @@ const USAGE: &str =
     "usage: superfield-platform blueprint-release --rev <rev> --out <dir> [--repo <dir>]";
 
 /// `superfield-platform blueprint-release`: cut a release from one commit of a repository that holds Blueprint at
-/// `blueprint/`. The files come from Git's objects at that commit, never the working tree. `--out` must be absent
+/// `blueprint/`. The sources come from Git's objects at that commit, never the working tree. `--out` must be absent
 /// or empty. Prints the release digest an operator pins.
+///
+/// The evaluator is bundled with `bun build`, so the cut needs bun (`PLATFORM_BLUEPRINT_BUN`, default `bun`) and
+/// the `yaml` package at the version the commit's `blueprint/bun.lock` pins. It looks for that package in the
+/// repository's `blueprint/node_modules` (after `bun install --frozen-lockfile`), then in each `NODE_PATH` entry.
 pub fn run_release_cli(args: &[String]) -> Result<(), String> {
     let (mut rev, mut out, mut repo) = (None, None, PathBuf::from("."));
     let mut it = args.iter();
@@ -1221,11 +1229,87 @@ fn git(repo: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
     Ok(out.stdout)
 }
 
+/// The `yaml` version a `bun.lock` pins: its `"yaml": ["yaml@<version>", ...]` package entry.
+fn locked_yaml(lock: &str) -> Option<String> {
+    let rest = &lock[lock.find("\"yaml\": [\"yaml@")? + "\"yaml\": [\"yaml@".len()..];
+    let version = &rest[..rest.find('"')?];
+    (!version.is_empty()).then(|| version.to_string())
+}
+
+/// The version a package directory's `package.json` names.
+fn package_version(dir: &Path) -> Option<String> {
+    let bytes = fs::read(dir.join("package.json")).ok()?;
+    let doc: Value = serde_json::from_slice(&bytes).ok()?;
+    doc.get("version")?.as_str().map(str::to_string)
+}
+
+/// The `yaml` package directory at `version`: in `<repo>/blueprint/node_modules`, else in a `NODE_PATH` entry.
+fn find_yaml(repo: &Path, version: &str) -> Result<PathBuf, String> {
+    let mut places = vec![repo.join("blueprint/node_modules")];
+    if let Some(paths) = std::env::var_os("NODE_PATH") {
+        places.extend(std::env::split_paths(&paths));
+    }
+    places
+        .iter()
+        .map(|p| p.join("yaml"))
+        .find(|p| package_version(p).as_deref() == Some(version))
+        .ok_or_else(|| {
+            format!(
+                "blueprint release: the yaml package {version} that blueprint/bun.lock pins is not in \
+                 blueprint/node_modules or on NODE_PATH; run `bun install --frozen-lockfile` in blueprint/"
+            )
+        })
+}
+
+/// Copy a directory tree of regular files.
+fn copy_tree(from: &Path, to: &Path) -> Result<(), String> {
+    fs::create_dir_all(to).map_err(|e| e.to_string())?;
+    for entry in fs::read_dir(from).map_err(|e| format!("{}: {e}", from.display()))? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let (src, dst) = (entry.path(), to.join(entry.file_name()));
+        let meta = fs::metadata(&src).map_err(|e| format!("{}: {e}", src.display()))?;
+        if meta.is_dir() {
+            copy_tree(&src, &dst)?;
+        } else {
+            fs::copy(&src, &dst).map_err(|e| format!("{}: {e}", src.display()))?;
+        }
+    }
+    Ok(())
+}
+
+/// A scratch directory removed when dropped.
+struct Scratch(PathBuf);
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A command for bun with a clean environment, so the bundle reads nothing from the caller's.
+fn bun_command(bun: &Path, dir: &Path) -> Command {
+    let mut cmd = Command::new(bun);
+    cmd.env_clear()
+        .env(
+            "PATH",
+            std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into()),
+        )
+        .env("LC_ALL", "C.UTF-8")
+        .current_dir(dir)
+        .stdin(Stdio::null());
+    if let Some(home) = std::env::var_os("HOME") {
+        cmd.env("HOME", home);
+    }
+    cmd
+}
+
 /// Write the release for `rev` of `repo` into `out`. Answers its digest.
 pub fn cut_release(repo: &Path, rev: &str, out: &Path) -> Result<String, String> {
     if rev.starts_with('-') {
         return Err("--rev must name a revision".into());
     }
+    let bun =
+        PathBuf::from(std::env::var("PLATFORM_BLUEPRINT_BUN").unwrap_or_else(|_| "bun".into()));
     let commit = String::from_utf8_lossy(&git(
         repo,
         &["rev-parse", "--verify", &format!("{rev}^{{commit}}")],
@@ -1238,20 +1322,23 @@ pub fn cut_release(repo: &Path, rev: &str, out: &Path) -> Result<String, String>
     )?)
     .trim()
     .to_string();
-    let changelog = git(
-        repo,
-        &[
-            "cat-file",
-            "blob",
-            &format!("{commit}:blueprint/rules/changelog.yaml"),
-        ],
-    )?;
+    let blob = |name: &str| {
+        git(
+            repo,
+            &["cat-file", "blob", &format!("{commit}:blueprint/{name}")],
+        )
+    };
+    let changelog = blob("rules/changelog.yaml")?;
     let catalog_version = String::from_utf8_lossy(&changelog)
         .lines()
         .filter_map(|l| l.strip_prefix("- version:"))
         .filter_map(|v| v.trim().parse::<u64>().ok())
         .max()
         .ok_or("rules/changelog.yaml names no version")?;
+    let lock = blob("bun.lock")?;
+    let yaml_version = locked_yaml(&String::from_utf8_lossy(&lock))
+        .ok_or("blueprint/bun.lock pins no yaml package")?;
+    let yaml_dir = find_yaml(repo, &yaml_version)?;
     if out.exists()
         && fs::read_dir(out)
             .map_err(|e| e.to_string())?
@@ -1261,13 +1348,82 @@ pub fn cut_release(repo: &Path, rev: &str, out: &Path) -> Result<String, String>
         return Err(format!("{} is not empty", out.display()));
     }
     fs::create_dir_all(out).map_err(|e| e.to_string())?;
+    let out = fs::canonicalize(out).map_err(|e| e.to_string())?;
+
+    // The bundle's sources at the commit: the top-level .ts files and tooling/, in a fixed layout with the pinned
+    // yaml copied to node_modules/yaml. The bundle's path comments are relative to it, so the bytes do not depend
+    // on where the cut runs.
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let scratch = Scratch(
+        std::env::temp_dir().join(format!("blueprint-release-{}-{nanos}", std::process::id())),
+    );
+    let src = scratch.0.join("blueprint");
+    let listing = git(
+        repo,
+        &[
+            "ls-tree",
+            "-r",
+            "-z",
+            "--name-only",
+            &commit,
+            "--",
+            "blueprint",
+        ],
+    )?;
+    for path in listing.split(|b| *b == 0).filter(|p| !p.is_empty()) {
+        let path = String::from_utf8_lossy(path);
+        let Some(rel) = path.strip_prefix("blueprint/") else {
+            continue;
+        };
+        if !((rel.ends_with(".ts") && !rel.contains('/')) || rel.starts_with("tooling/")) {
+            continue;
+        }
+        let dest = src.join(rel);
+        fs::create_dir_all(dest.parent().unwrap_or(&src)).map_err(|e| e.to_string())?;
+        fs::write(&dest, blob(rel)?).map_err(|e| e.to_string())?;
+    }
+    if !src.join(EVALUATOR_SOURCE).is_file() {
+        return Err(format!("blueprint/{EVALUATOR_SOURCE} is not in {commit}"));
+    }
+    copy_tree(&yaml_dir, &src.join("node_modules/yaml"))?;
+
+    let version = bun_command(&bun, &src)
+        .arg("--version")
+        .output()
+        .map_err(|e| format!("blueprint release: cannot run {}: {e}", bun.display()))?;
+    let bun_version = String::from_utf8_lossy(&version.stdout).trim().to_string();
+    if !version.status.success() || bun_version.is_empty() {
+        return Err(format!(
+            "blueprint release: {} --version failed",
+            bun.display()
+        ));
+    }
+    let built = bun_command(&bun, &src)
+        .args([
+            "build",
+            "--no-install",
+            EVALUATOR_SOURCE,
+            "--target=bun",
+            "--outfile",
+        ])
+        .arg(out.join(EVALUATOR))
+        .output()
+        .map_err(|e| format!("blueprint release: cannot run {}: {e}", bun.display()))?;
+    if !built.status.success() {
+        return Err(format!(
+            "blueprint release: bun build failed: {}",
+            String::from_utf8_lossy(&built.stderr).trim()
+        ));
+    }
+    drop(scratch);
+    fs::write(out.join(TERMS), blob(TERMS)?).map_err(|e| e.to_string())?;
+
     let mut files = Vec::new();
     for name in RELEASE_FILES {
-        let bytes = git(
-            repo,
-            &["cat-file", "blob", &format!("{commit}:blueprint/{name}")],
-        )?;
-        fs::write(out.join(name), &bytes).map_err(|e| e.to_string())?;
+        let bytes = fs::read(out.join(name)).map_err(|e| format!("{name}: {e}"))?;
         files.push(ReleaseFile {
             path: name.to_string(),
             sha256: sha256_hex(&bytes),
@@ -1282,6 +1438,10 @@ pub fn cut_release(repo: &Path, rev: &str, out: &Path) -> Result<String, String>
         catalog_version,
         evaluator: EVALUATOR.into(),
         terms: TERMS.into(),
+        build: Build {
+            bun: bun_version,
+            yaml: yaml_version,
+        },
         files,
     };
     let bytes = serde_json::to_vec_pretty(&manifest).map_err(|e| e.to_string())?;
@@ -1303,6 +1463,13 @@ mod tests {
         assert_eq!(excerpt(content, 1, "a"), Some(("a".into(), 1)));
         assert_eq!(excerpt(content, 9, "a"), None);
         assert_eq!(excerpt(content, 0, "a"), None);
+    }
+
+    #[test]
+    fn the_locked_yaml_version_is_read_from_bun_lock() {
+        let lock = r#"{ "packages": { "yaml": ["yaml@2.8.3", "", { "bin": { "yaml": "bin.mjs" } }, "sha512-x"], } }"#;
+        assert_eq!(locked_yaml(lock).as_deref(), Some("2.8.3"));
+        assert_eq!(locked_yaml(r#"{ "packages": {} }"#), None);
     }
 
     #[test]
@@ -1339,6 +1506,10 @@ mod tests {
             catalog_version: 1,
             evaluator: EVALUATOR.into(),
             terms: TERMS.into(),
+            build: Build {
+                bun: "1".into(),
+                yaml: "2".into(),
+            },
             files: RELEASE_FILES
                 .iter()
                 .map(|n| ReleaseFile {
@@ -1349,8 +1520,12 @@ mod tests {
                 .collect(),
         };
         assert!(check_manifest(&m).is_ok());
+        // A format 1 release carried the Python evaluator, which this source no longer runs.
+        let mut old = m.clone();
+        old.format = "blueprint-release/1".into();
+        assert!(check_manifest(&old).is_err());
         m.files.push(ReleaseFile {
-            path: "yaml.py".into(),
+            path: "yaml.js".into(),
             sha256: "c".repeat(64),
             size_bytes: 1,
         });
@@ -1368,13 +1543,17 @@ mod tests {
                 catalog_version: 1,
                 evaluator: EVALUATOR.into(),
                 terms: TERMS.into(),
+                build: Build {
+                    bun: "1".into(),
+                    yaml: "2".into(),
+                },
                 files: vec![],
             },
             digest: "d".repeat(64),
-            python: PathBuf::from("python3"),
+            bun: PathBuf::from("bun"),
             runtime: Runtime {
-                python: "3".into(),
-                pyyaml: "6".into(),
+                bun: "1".into(),
+                yaml: "2".into(),
             },
             timeout: Duration::from_secs(1),
         };

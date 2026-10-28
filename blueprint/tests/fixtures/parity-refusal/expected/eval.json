@@ -1,0 +1,31 @@
+{
+  "checks": [
+    {
+      "findings": 0,
+      "id": "retired-terms",
+      "status": "evaluated"
+    }
+  ],
+  "findings": [],
+  "not_evaluated": [
+    {
+      "file": "rules/blueprints/ci.yaml",
+      "reason": "no machine-checkable predicate",
+      "rule": "CI-T-001",
+      "status": "not evaluated"
+    },
+    {
+      "file": "rules/blueprints/ci.yaml",
+      "reason": "no machine-checkable predicate",
+      "rule": "CI-T-001",
+      "status": "not evaluated"
+    },
+    {
+      "file": "rules/blueprints/ci.yaml",
+      "reason": "no machine-checkable predicate",
+      "rule": "CI-T-003",
+      "status": "not evaluated"
+    }
+  ]
+}
+0
