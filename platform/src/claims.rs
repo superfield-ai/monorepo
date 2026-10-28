@@ -30,6 +30,16 @@
 //! - `browser.submit`: [`Proof`] -> 200 [`BrowserRole`]; 403 `no_role`; 401 bad proof, a high-S signature
 //!   included; 410 expired.
 //!
+//! - `agent_enrollment.challenge`: [`wire::AgentEnrollmentChallengeRequest`] -> 201 [`Challenge`]; 404
+//!   `unknown_tenant`, `recovery_not_provisioned`, or `unknown_pairing_address`; 409 `already_enrolled` or
+//!   `claimed`; 410 expired; 400 bad input.
+//! - `agent_enrollment.submit`: [`wire::AgentEnrollmentSubmitRequest`] -> 201 [`AgentRef`]; 401 a missing,
+//!   foreign, mismatched, or substituted approval, or a bad proof; 409 `replay`, `already_enrolled`, or
+//!   `conflict`; 410 expired.
+//!
+//! Additional-agent enrollment is the policy in `platform/docs/onboarding.md`, "Organization recovery and
+//! ownership": only the recovery-key holder approves a new agent, and the agent proves its own key.
+//!
 //! Recovery is the policy in `platform/docs/onboarding.md`, section 2: an enrolled agent proves possession
 //! against a fresh challenge that binds the new address, and the agent's old address is revoked.
 //!
@@ -171,6 +181,12 @@ pub fn handle(
         }),
         "recovery_key.status" => with(body, |r: RecoveryKeyStatusQuery| {
             recovery_key_status(reg, &r.tenant_id)
+        }),
+        "agent_enrollment.challenge" => with(body, |r: wire::AgentEnrollmentChallengeRequest| {
+            agent_enrollment_challenge(reg, challenges, r)
+        }),
+        "agent_enrollment.submit" => with(body, |r: wire::AgentEnrollmentSubmitRequest| {
+            agent_enrollment_submit(reg, challenges, audit, r)
         }),
         _ => Ok(refuse(400, "")),
     };
@@ -472,6 +488,7 @@ fn agent_get(reg: &Registry, id: &str) -> Result<Answer> {
             } else {
                 (false, None)
             };
+            let (role, grants) = reg.agent_membership(id)?;
             answer(
                 200,
                 &Agent {
@@ -482,6 +499,8 @@ fn agent_get(reg: &Registry, id: &str) -> Result<Answer> {
                     tenant_id: (!tenant.is_empty()).then_some(tenant),
                     recovery_ready,
                     recovery_key_fingerprint,
+                    role: Some(role),
+                    grants,
                 },
             )
         }
@@ -556,6 +575,25 @@ fn recovery_key_challenge(
                 req.origin, req.tenant_id
             )
         }
+        "enroll" => {
+            let Some(active) = reg.active_recovery_key(&req.tenant_id)? else {
+                return Ok(refuse(404, "recovery_not_provisioned"));
+            };
+            if active != req.public_key {
+                return Ok(refuse(401, "key_mismatch"));
+            }
+            let Some(target) = &req.target_public_key else {
+                return Ok(refuse(400, "target_public_key_required"));
+            };
+            // The recovery key never doubles as an agent key: an agent holding it would hold ownership.
+            if pairing::parse_public_key(target).is_none() || target == &req.public_key {
+                return Ok(refuse(400, "invalid_target_public_key"));
+            }
+            format!(
+                "superfield-recovery-key-enroll\norigin={}\nprotocol={PROTOCOL_VERSION}\ntenant={}\nnew_key={}",
+                req.origin, req.tenant_id, target
+            )
+        }
         _ => return Ok(refuse(400, "unknown_action")),
     };
 
@@ -590,6 +628,10 @@ fn recovery_key_submit(
     };
     if target.public_key != req.public_key {
         return Ok(refuse(401, "key_mismatch"));
+    }
+    // An enrollment approval is spent only with the new agent's own proof (`agent_enrollment.submit`).
+    if target.action == "enroll" {
+        return Ok(refuse(400, "enroll_needs_agent_proof"));
     }
     let fingerprint = pairing::address_of(&raw);
 
@@ -788,6 +830,188 @@ fn recovery_key_status(reg: &Registry, tenant_id: &str) -> Result<Answer> {
             ))
         }
         None => Ok(refuse(404, "unknown_tenant")),
+    }
+}
+
+/// A new agent asks to join a tenant and bind a live pairing address. The challenge binds the origin, the
+/// protocol, the tenant, the address, and the key. It authorizes nothing alone: the submission also needs the
+/// owner's approval of this key (`agent_enrollment_submit`).
+fn agent_enrollment_challenge(
+    reg: &Registry,
+    challenges: &ChallengeStore,
+    req: wire::AgentEnrollmentChallengeRequest,
+) -> Result<Answer> {
+    let Some(raw) = pairing::parse_public_key(&req.public_key) else {
+        return Ok(refuse(400, "invalid_public_key"));
+    };
+    if uuid_shape(&req.tenant_id).is_none()
+        || !pairing::is_address(&req.pairing_address)
+        || !origin_ok(&req.origin)
+    {
+        return Ok(refuse(400, "invalid_request"));
+    }
+    if !reg.tenant_exists(&req.tenant_id)? {
+        return Ok(refuse(404, "unknown_tenant"));
+    }
+    if reg.active_recovery_key(&req.tenant_id)?.is_none() {
+        return Ok(refuse(404, "recovery_not_provisioned"));
+    }
+    if reg.agent_by_key(&req.public_key)?.is_some() {
+        return Ok(refuse(409, "already_enrolled"));
+    }
+    match reg.claimable(&req.pairing_address, pairing::now())? {
+        Claimable::Yes => {}
+        Claimable::Claimed => return Ok(refuse(409, "claimed")),
+        Claimable::Expired => return Ok(refuse(410, "expired")),
+        Claimable::Unknown => return Ok(refuse(404, "unknown_pairing_address")),
+    }
+    let context = format!(
+        "superfield-agent-enroll\norigin={}\nprotocol={PROTOCOL_VERSION}\ntenant={}\naddress={}",
+        req.origin, req.tenant_id, req.pairing_address
+    );
+    let issued = match challenges.issue(&raw, context.as_bytes(), CHALLENGE_TTL_SECS) {
+        Ok(c) => c,
+        Err(e) => return Ok(proof_failure(e)),
+    };
+    reg.record_agent_enrollment_challenge(
+        &issued.id,
+        &req.tenant_id,
+        &req.pairing_address,
+        &req.public_key,
+    )?;
+    Ok(challenge(&issued))
+}
+
+fn enrollment_audit(
+    audit: Option<&AuditLog>,
+    actor: &str,
+    tenant_id: &str,
+    result: AuditResult,
+    detail: Option<&serde_json::Value>,
+) {
+    if let Some(log) = audit {
+        let entry = AuditEntry {
+            action: "agent.enroll".into(),
+            actor_id: actor.into(),
+            actor_kind: ActorKind::User,
+            resource_type: "tenant".into(),
+            resource_id: tenant_id.into(),
+            result,
+            justification: None,
+            on_behalf_of: None,
+        };
+        let _ = log.record_with_detail(&entry, detail);
+    }
+}
+
+/// Enroll an additional agent. Two proofs, both over fresh single-use challenges:
+/// - the owner's, signed by the tenant's active recovery key over an `enroll` challenge that names this tenant
+///   and the new agent's key;
+/// - the new agent's, signed by its own key over an enrollment challenge that names this tenant and the
+///   pairing address it takes.
+///
+/// Every binding is checked before either signature, so a mismatched submission spends neither challenge. An
+/// agent session counts for nothing here. The new agent is a member with the member grants recorded, and the
+/// recovery key stays the tenant's only owner authority.
+fn agent_enrollment_submit(
+    reg: &Registry,
+    challenges: &ChallengeStore,
+    audit: Option<&AuditLog>,
+    req: wire::AgentEnrollmentSubmitRequest,
+) -> Result<Answer> {
+    let owner = &req.owner_proof;
+    let agent = &req.agent_proof;
+    let (Some((owner_raw, owner_sig)), Some((agent_raw, agent_sig))) = (
+        decode_parts(&owner.public_key, &owner.signature),
+        decode_parts(&agent.public_key, &agent.signature),
+    ) else {
+        return Ok(refuse(400, "invalid_proof"));
+    };
+    if uuid_shape(&req.tenant_id).is_none() {
+        return Ok(refuse(400, "invalid_tenant_id"));
+    }
+    if uuid_shape(&owner.challenge_id).is_none() || uuid_shape(&agent.id).is_none() {
+        return Ok(refuse(401, "unknown_challenge"));
+    }
+    let Some(approval) = reg.recovery_key_challenge_target(&owner.challenge_id)? else {
+        return Ok(refuse(401, "unknown_challenge"));
+    };
+    let Some((agent_tenant, address, agent_key)) =
+        reg.agent_enrollment_challenge_target(&agent.id)?
+    else {
+        return Ok(refuse(401, "unknown_challenge"));
+    };
+    if approval.action != "enroll" {
+        return Ok(refuse(401, "not_an_enroll_approval"));
+    }
+    if approval.tenant_id != req.tenant_id || agent_tenant != req.tenant_id {
+        return Ok(refuse(401, "tenant_mismatch"));
+    }
+    // The approval must come from the tenant's active recovery key, not a foreign or superseded one.
+    if approval.public_key != owner.public_key
+        || reg.active_recovery_key(&req.tenant_id)?.as_deref() != Some(owner.public_key.as_str())
+    {
+        return Ok(refuse(401, "key_mismatch"));
+    }
+    // The owner approved one exact key. A proof for any other key is a substitution.
+    if agent_key != agent.public_key
+        || approval.target_public_key.as_deref() != Some(agent.public_key.as_str())
+    {
+        return Ok(refuse(401, "substituted_key"));
+    }
+
+    let owner_fingerprint = pairing::address_of(&owner_raw);
+    if let Err(e) = challenges.verify(&owner.challenge_id, &owner_raw, SIGN_DOMAIN, &owner_sig) {
+        enrollment_audit(
+            audit,
+            &owner_fingerprint,
+            &req.tenant_id,
+            AuditResult::Denied,
+            None,
+        );
+        return Ok(proof_failure(e));
+    }
+    if let Err(e) = challenges.verify(&agent.id, &agent_raw, SIGN_DOMAIN, &agent_sig) {
+        enrollment_audit(
+            audit,
+            &owner_fingerprint,
+            &req.tenant_id,
+            AuditResult::Denied,
+            None,
+        );
+        return Ok(proof_failure(e));
+    }
+
+    let agent_id = uuid::Uuid::new_v4().to_string();
+    match reg.complete_enrollment(
+        &agent_id,
+        &req.tenant_id,
+        &address,
+        &agent.public_key,
+        pairing::now(),
+    )? {
+        ClaimOutcome::Claimed(agent_id) => {
+            let detail = serde_json::json!({
+                "action": "enroll",
+                "tenant_id": req.tenant_id,
+                "agent_id": agent_id,
+                "agent_fingerprint": pairing::address_of(&agent_raw),
+                "owner_fingerprint": owner_fingerprint,
+                "role": wire::MEMBER_ROLE,
+                "grants": wire::MEMBER_GRANTS,
+            });
+            enrollment_audit(
+                audit,
+                &owner_fingerprint,
+                &req.tenant_id,
+                AuditResult::Allowed,
+                Some(&detail),
+            );
+            Ok(answer(201, &AgentRef { agent_id }))
+        }
+        ClaimOutcome::AlreadyYours(_) => Ok(refuse(409, "already_enrolled")),
+        ClaimOutcome::Conflict => Ok(refuse(409, "conflict")),
+        ClaimOutcome::Expired => Ok(refuse(410, "expired")),
     }
 }
 

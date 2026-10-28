@@ -1,4 +1,4 @@
-//! Git quotas: a size cap on each repository and on each tenant, and a push rate cap on each principal.
+//! Git quotas: a size cap on each repository and on each tenant, and a push rate cap on each tenant.
 //!
 //! The policy and its defaults are in `platform/docs/architecture.md`, "Git quotas". The edge enforces the
 //! push rate before it calls the worker. The worker enforces the size caps. It tells `git-receive-pack` how
@@ -17,7 +17,7 @@ use melt_auth::ratelimit::{BucketConfig, RateLimiter};
 pub const DEFAULT_REPO_MAX_BYTES: u64 = 1 << 30;
 /// The default size cap of all of one tenant's repositories together: 4 GiB.
 pub const DEFAULT_TENANT_MAX_BYTES: u64 = 4 << 30;
-/// The default burst: pushes a principal may make at once.
+/// The default burst: pushes a tenant may make at once.
 pub const DEFAULT_PUSH_BURST: u32 = 20;
 /// The default sustained push rate, per minute.
 pub const DEFAULT_PUSHES_PER_MINUTE: u32 = 10;
@@ -40,7 +40,7 @@ pub const WORKER_ENV: [&str; 6] = [
     "PLATFORM_TENANT_MAX_CONCURRENT_REQUESTS",
 ];
 
-/// Most principals the push limiter tracks. More share one overflow bucket.
+/// Most keys (tenants, or principals without one) the push limiter tracks. More share one overflow bucket.
 const MAX_TRACKED_PRINCIPALS: usize = 100_000;
 
 fn env_number(name: &str, default: u64, min: u64, max: u64) -> Result<u64, String> {
@@ -113,7 +113,8 @@ impl PushRate {
     }
 }
 
-/// The edge's push limiter, keyed by the verified principal.
+/// The edge's push limiter, keyed by the pushing agent's tenant, or by the verified principal when it has none
+/// (`edge::push_rate_key`).
 pub struct PushLimiter {
     rate: PushRate,
     limiter: RateLimiter,
@@ -132,9 +133,9 @@ impl PushLimiter {
     }
 
     /// `None` when the push may go ahead. Otherwise the whole seconds to wait, at least one, and the message.
-    pub fn check(&self, principal: &str) -> Option<(u64, String)> {
+    pub fn check(&self, key: &str) -> Option<(u64, String)> {
         use melt_auth::ratelimit::Decision;
-        match self.limiter.check(principal, std::time::Instant::now()) {
+        match self.limiter.check(key, std::time::Instant::now()) {
             Decision::Allowed => None,
             Decision::Denied { retry_after } => {
                 let secs = whole_seconds(retry_after);
