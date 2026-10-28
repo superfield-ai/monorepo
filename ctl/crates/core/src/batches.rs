@@ -7,16 +7,25 @@ use crate::evidence::CandidateBinding;
 // Approach: explicit interference provenance and global barriers before pending-batch composition.
 // Status: contract only; the existing speculative singleton queue remains authoritative.
 #[derive(Debug, Clone)]
-pub struct InterferenceEdge { pub left: String, pub right: String, pub reason: Interference }
+pub struct InterferenceEdge {
+    pub left: String,
+    pub right: String,
+    pub reason: Interference,
+}
 #[derive(Debug, Clone)]
 pub enum Interference {
-    SharedInterface { path: String }, Dependency, SharedResource { resource: String },
-    UnknownFootprint, GlobalBarrier { path: String },
+    SharedInterface { path: String },
+    Dependency,
+    SharedResource { resource: String },
+    UnknownFootprint,
+    GlobalBarrier { path: String },
 }
 #[derive(Debug, Clone)]
 pub struct PendingBatchIntent {
-    pub expected_trunk: String, pub candidates: Vec<CandidateBinding>,
-    pub graph_revision: String, pub edges: Vec<InterferenceEdge>,
+    pub expected_trunk: String,
+    pub candidates: Vec<CandidateBinding>,
+    pub graph_revision: String,
+    pub edges: Vec<InterferenceEdge>,
 }
 pub trait PendingBatchComposer {
     type UnadmittedTree;

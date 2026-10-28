@@ -25,5 +25,9 @@ pub struct NativeFoundation<L, I, S, R, N, W> {
 pub trait FoundationService {
     type Error;
     /// Publish only what `report` executed under `contract`; anything else is absent, never assumed.
-    fn publish(&self, contract: &FoundationContract, report: &Report) -> Result<Capabilities, Self::Error>;
+    fn publish(
+        &self,
+        contract: &FoundationContract,
+        report: &Report,
+    ) -> Result<Capabilities, Self::Error>;
 }

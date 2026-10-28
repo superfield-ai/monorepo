@@ -22,9 +22,18 @@ pub struct RightsProvenanceRef {
 //           so withdrawal after collection is rechecked at each admission.
 // Status: proposed scaffold; no manifest is built and nothing implements the trait.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Split { Train, Evaluation, HeldOut }
+pub enum Split {
+    Train,
+    Evaluation,
+    HeldOut,
+}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CaseClass { Positive, Negative, Conflicting, InsufficientContext }
+pub enum CaseClass {
+    Positive,
+    Negative,
+    Conflicting,
+    InsufficientContext,
+}
 #[derive(Debug, Clone)]
 pub struct ReviewedItem {
     pub request_id: Uuid,
@@ -38,12 +47,18 @@ pub struct ReviewedItem {
     pub rights: RightsProvenanceRef,
 }
 #[derive(Debug, Clone)]
-pub struct ReviewedDatasetIntent { pub version: String, pub items: Vec<ReviewedItem> }
+pub struct ReviewedDatasetIntent {
+    pub version: String,
+    pub items: Vec<ReviewedItem>,
+}
 pub trait ReviewedDatasetBuilder {
     type AdmittedManifest;
     type Error;
     /// A family appears in one split only; admission goes through `eula::admit_dataset_op`.
-    fn admit_future_run(&self, dataset: &ReviewedDatasetIntent) -> Result<Self::AdmittedManifest, Self::Error>;
+    fn admit_future_run(
+        &self,
+        dataset: &ReviewedDatasetIntent,
+    ) -> Result<Self::AdmittedManifest, Self::Error>;
 }
 
 // Plan: platform-dataset-admit-tenant-scope
@@ -62,13 +77,21 @@ pub enum CrossTenantReport {
 }
 #[derive(Debug, Clone)]
 pub enum DatasetCaller {
-    OwnTenant { tenant: Uuid },
+    OwnTenant {
+        tenant: Uuid,
+    },
     /// An operator role that platform/docs/architecture.md would have to name. None is named today.
-    AuthorizedOperator { role: String },
+    AuthorizedOperator {
+        role: String,
+    },
 }
 pub trait DatasetScope {
     type Authorized;
     type Error;
     /// Refuses unless the caller may see every result tenant the admission or read would touch.
-    fn authorize(&self, caller: &DatasetCaller, result_tenants: &[Uuid]) -> Result<Self::Authorized, Self::Error>;
+    fn authorize(
+        &self,
+        caller: &DatasetCaller,
+        result_tenants: &[Uuid],
+    ) -> Result<Self::Authorized, Self::Error>;
 }

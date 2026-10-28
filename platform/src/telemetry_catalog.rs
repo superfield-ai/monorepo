@@ -31,9 +31,19 @@ pub trait ScopedTelemetryQuery {
 //           capabilities or version drift fail closed, and each action rechecks policy on execution.
 // Status: proposed scaffold; no catalog route exists.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Audience { Owner, Member, Browser }
+pub enum Audience {
+    Owner,
+    Member,
+    Browser,
+}
 #[derive(Debug, Clone)]
-pub struct CatalogIntent { pub tenant: Uuid, pub principal: Uuid, pub audience: Audience, pub policy_digest: [u8; 32], pub chord_version: String }
+pub struct CatalogIntent {
+    pub tenant: Uuid,
+    pub principal: Uuid,
+    pub audience: Audience,
+    pub policy_digest: [u8; 32],
+    pub chord_version: String,
+}
 pub trait CatalogAuthority {
     type Catalog;
     type Error;
