@@ -89,6 +89,9 @@ impl Engine for CountingEngine {
     fn remove(&self, id: &str, force: bool) -> Result<(), EngineError> {
         self.inner.remove(id, force)
     }
+    fn logs(&self, id: &str, tail: Option<usize>) -> Result<Vec<String>, EngineError> {
+        self.inner.logs(id, tail)
+    }
 }
 
 #[derive(Default)]
@@ -175,6 +178,10 @@ impl DockerHarness {
         let mut cfg = DockerConfig::new(self.dir.path().join("adapter"));
         cfg.max_events = *self.max_events.lock().unwrap();
         cfg.defeat = self.defeat;
+        cfg.authorizer = Some(Arc::new(crate::docker::ApprovedImages::new([self
+            .workload
+            .image
+            .clone()])));
         let plan = self.plan.clone();
         let hook: FaultHook = Arc::new(move |kind, point, _attempt| {
             let mut p = plan.lock().unwrap();
@@ -232,6 +239,8 @@ fn probe_exec(e: &CountingEngine, w: &Workload) -> Result<Option<String>, String
         pids: None,
         bridge: false,
         name: None,
+        mounts: vec![],
+        ports: vec![],
     };
     let id = e
         .create(&spec)
@@ -423,6 +432,8 @@ impl ProviderSignals for DockerHarness {
                 pids: None,
                 bridge: false,
                 name: Some(name),
+                mounts: vec![],
+                ports: vec![],
             })
             .map_err(|e| e.to_string())?;
         self.planted.lock().unwrap().push(id.clone());
