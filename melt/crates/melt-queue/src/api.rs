@@ -75,6 +75,18 @@ struct ListenerEntry {
 
 type ListenConnectFn = dyn Fn() -> Result<Connection, PgError> + Send + Sync;
 
+/// The latest claim request one registered worker incarnation sent, by its `claim_request` number, and the reply.
+/// The worker resends a claim whose reply it lost with the same number, and gets this reply: the task that claim
+/// took, with its token. A late copy of an older request claims nothing, so a lost reply never orphans a task.
+#[derive(Default)]
+struct ClaimMemo {
+    request: u64,
+    reply: Option<(u16, Vec<u8>)>,
+}
+
+/// One [`ClaimMemo`] per `(worker_id, incarnation)`.
+type ClaimMemos = HashMap<(String, String), Arc<Mutex<ClaimMemo>>>;
+
 /// Stateful request handler for the internal authenticated worker API.
 pub struct WorkerApiHandler {
     queue: Arc<Queue>,
@@ -84,6 +96,7 @@ pub struct WorkerApiHandler {
     workers_by_id: RwLock<HashMap<String, WorkerBinding>>,
     controllers_by_peer: RwLock<HashMap<String, ControllerBinding>>,
     listeners: Mutex<HashMap<String, ListenerEntry>>,
+    claim_memos: Mutex<ClaimMemos>,
     audits: Mutex<Vec<RecordedWorkerAudit>>,
     enforce_caller_binding: AtomicBool,
     wake_reconnect_query: AtomicBool,
@@ -103,6 +116,7 @@ impl WorkerApiHandler {
             workers_by_id: RwLock::new(HashMap::new()),
             controllers_by_peer: RwLock::new(HashMap::new()),
             listeners: Mutex::new(HashMap::new()),
+            claim_memos: Mutex::new(HashMap::new()),
             audits: Mutex::new(Vec::new()),
             enforce_caller_binding: AtomicBool::new(true),
             wake_reconnect_query: AtomicBool::new(true),
@@ -129,6 +143,7 @@ impl WorkerApiHandler {
             workers_by_id: RwLock::new(HashMap::new()),
             controllers_by_peer: RwLock::new(HashMap::new()),
             listeners: Mutex::new(HashMap::new()),
+            claim_memos: Mutex::new(HashMap::new()),
             audits: Mutex::new(Vec::new()),
             enforce_caller_binding: AtomicBool::new(true),
             wake_reconnect_query: AtomicBool::new(true),
@@ -161,6 +176,10 @@ impl WorkerApiHandler {
             .remove(peer_fingerprint);
         if let Some(binding) = removed {
             self.drop_listener(&binding.worker_id);
+            self.claim_memos
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(&(binding.worker_id, binding.incarnation));
         }
     }
 
@@ -217,6 +236,8 @@ impl WorkerApiHandler {
             .clone()
     }
 
+    /// Whether `worker_id` has an open wake listener. It is true only once `LISTEN` is active on that session, so
+    /// a notification sent after it turns true reaches the worker's wake stream.
     pub fn has_listener(&self, worker_id: &str) -> bool {
         self.listeners
             .lock()
@@ -531,6 +552,47 @@ impl WorkerApiHandler {
         } else {
             Some(bound.incarnation.as_str())
         };
+        // A numbered claim from a registered incarnation is answered at most once. Requests of one incarnation
+        // run one at a time, so a resend waits for the copy in flight and gets its reply.
+        let request = req.get("claim_request").and_then(Value::as_u64);
+        let memo = match (request, inc) {
+            (Some(_), Some(inc)) => Some(self.claim_memo(&bound.worker_id, inc)),
+            _ => None,
+        };
+        let mut memo = memo
+            .as_ref()
+            .map(|m| m.lock().unwrap_or_else(|p| p.into_inner()));
+        if let (Some(request), Some(memo)) = (request, memo.as_deref()) {
+            if request == memo.request {
+                if let Some(reply) = &memo.reply {
+                    return reply.clone();
+                }
+            }
+            if request < memo.request {
+                return json_response(
+                    409,
+                    json!({ "error": "stale_claim", "message": "a newer claim request was already answered" }),
+                );
+            }
+        }
+        let reply = self.claim(&bound, inc, claim_secs);
+        if let (Some(request), Some(memo)) = (request, memo.as_deref_mut()) {
+            memo.request = request;
+            memo.reply = Some(reply.clone());
+        }
+        reply
+    }
+
+    fn claim_memo(&self, worker_id: &str, incarnation: &str) -> Arc<Mutex<ClaimMemo>> {
+        let mut memos = self.claim_memos.lock().unwrap_or_else(|p| p.into_inner());
+        Arc::clone(
+            memos
+                .entry((worker_id.to_string(), incarnation.to_string()))
+                .or_default(),
+        )
+    }
+
+    fn claim(&self, bound: &WorkerBinding, inc: Option<&str>, claim_secs: u32) -> (u16, Vec<u8>) {
         match self
             .queue
             .claim_as(&bound.agent_type, &bound.worker_id, inc, claim_secs)
