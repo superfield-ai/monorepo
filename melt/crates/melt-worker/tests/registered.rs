@@ -41,6 +41,9 @@ struct Fake {
     reports: Mutex<Vec<ActivityReport>>,
     claims_after_drain: AtomicUsize,
     submitted: AtomicUsize,
+    /// Every `submitting`, `complete` and `fail`: each one reports a handler's outcome to the queue.
+    outcomes: AtomicUsize,
+    audits: Mutex<Vec<AuditRecord>>,
     wake: WakeScript,
     wake_calls: AtomicUsize,
     claim_attempts: AtomicUsize,
@@ -56,6 +59,8 @@ impl Fake {
             reports: Mutex::default(),
             claims_after_drain: AtomicUsize::new(0),
             submitted: AtomicUsize::new(0),
+            outcomes: AtomicUsize::new(0),
+            audits: Mutex::default(),
             wake,
             wake_calls: AtomicUsize::new(0),
             claim_attempts: AtomicUsize::new(0),
@@ -83,15 +88,19 @@ impl Api for Fake {
     }
     fn submitting(&self, _: &str, _: &str) -> Result<(), ApiError> {
         self.submitted.fetch_add(1, Ordering::SeqCst);
+        self.outcomes.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
     fn complete(&self, _: &str, _: &str) -> Result<(), ApiError> {
+        self.outcomes.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
     fn fail(&self, _: &str, _: &str, _: &str, _: bool) -> Result<FailureDisposition, ApiError> {
+        self.outcomes.fetch_add(1, Ordering::SeqCst);
         Ok(FailureDisposition::RetryScheduled)
     }
-    fn audit(&self, _: &AuditRecord) -> Result<(), ApiError> {
+    fn audit(&self, r: &AuditRecord) -> Result<(), ApiError> {
+        self.audits.lock().unwrap().push(r.clone());
         Ok(())
     }
     fn register(&self, _: &str, _: &WorkerIdentity, _: u32) -> Result<(), ApiError> {
@@ -370,6 +379,46 @@ fn a_forced_drain_cancels_handlers_and_names_the_abandoned_claims() {
         ["t1"],
         "the final report still names the live claim"
     );
+}
+
+#[test]
+fn an_abandoned_task_reports_no_outcome_even_when_its_cancelled_handler_returns_a_result() {
+    // A handler that answers the drain's cancellation with a finished result. The drain already named the task as
+    // abandoned, and its claim must stay live for `finish_drain(forced)`, so that late result is never reported.
+    struct DoneOnCancel(AtomicBool);
+    impl Handler for DoneOnCancel {
+        fn handle(&self, task: &Task) -> Outcome {
+            self.handle_cancellable(task, &Cancel::default())
+        }
+        fn handle_cancellable(&self, _: &Task, cancel: &Cancel) -> Outcome {
+            self.0.store(true, Ordering::SeqCst);
+            while !cancel.is_requested() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Outcome::Done(b"late".to_vec())
+        }
+    }
+    let api = Fake::new(WakeScript::HintWhenReady);
+    api.push("t1");
+    let handler = Arc::new(DoneOnCancel(AtomicBool::new(false)));
+    let stop = Shutdown::new();
+    let mut c = cfg(1, 50);
+    c.drain_secs = 0;
+    let h = run_in_background(c, api.clone(), handler.clone(), &stop);
+    until("t1 to run", || handler.0.load(Ordering::SeqCst));
+    stop.trigger();
+    let report = h.join().unwrap();
+    assert_eq!(report.abandoned_claims, ["t1"]);
+    // The task thread audits last, after it reported or dropped the outcome.
+    until("the audit of t1", || !api.audits.lock().unwrap().is_empty());
+    assert_eq!(
+        api.outcomes.load(Ordering::SeqCst),
+        0,
+        "an abandoned task's late result is dropped"
+    );
+    let audits = api.audits.lock().unwrap();
+    assert_eq!(audits.len(), 1);
+    assert_eq!(audits[0].status, "abandoned");
 }
 
 #[test]
