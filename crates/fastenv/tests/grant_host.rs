@@ -24,8 +24,8 @@ use std::time::{Duration, Instant};
 use fastenv::grant::GRANT_PATH;
 use fastenv::ns::{self, Bind, RunSpec, Step};
 
-const REASON: &str = "needs the fastenv host grant (fastenv-ns at the grant path with its \
-                      AppArmor userns profile); set FASTENV_HOST_GRANT=1 on a grant host";
+const REASON: &str = "needs named prerequisites: fastenv-ns at the grant path with its \
+                      AppArmor userns profile; owned by the protected profile, set FASTENV_HOST_GRANT=1 on a grant host";
 
 /// True when the grant-host runs should run. Prints "not run" otherwise.
 fn grant_host(test: &str) -> bool {
