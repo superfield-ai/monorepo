@@ -89,5 +89,5 @@ Fixture: `crates/melt-worker/tests/effects.rs`, on Postgres. It commits an effec
 
 ## Open decisions
 
-- Sibling placement of worker containers versus native nested scopes is an open owner decision (`docs/decisions.md`, 2026-10-23). This contract does not depend on either answer. The registry sees a worker ID and an incarnation, not a container.
+- Native recursive containment is confirmed (`docs/decisions.md` 2026-10-23; `crates/fastenv/docs/prd.md`); sibling services are explicitly distinct and do not count as native nesting acceptance. The scheduler contract sees a worker ID and an incarnation, not a container placement topology.
 - The registered worker configuration is `MELT_INCARNATION_ID` (absent means the polling worker, with no registration) and `MELT_REPORT_MS`. How the scheduler injects them is part of the unbuilt controller and belongs to `deploy.md` when it exists.

@@ -9,7 +9,7 @@ Instructions for an autonomous agent working through `docs/engineering-plan.md`.
 3. Write the design note first if the crate has none: `docs/design/<crate>.md`, one page, enough for another agent to rewrite the crate.
 4. Write tests before or with the code. Use real dependencies. Postgres tests use the throwaway container helper. No mocks.
 5. Implement. Apply the buy-versus-build procedure in `docs/engineering-strategy.md` section 3 before you add a dependency or write code a library could cover. The first step that answers decides. Every external crate gets a line in `docs/deps.md` that names the deciding step. Record each build a library could have covered in `docs/decisions.md`, with the step that decided it.
-6. Run `scripts/verify.sh`. It runs format check, clippy with `-D warnings`, the ledger check, and every test, and stops with a non-zero exit on the first failure. Commit only after it prints `verify: OK`. Do not hand-assemble this chain and do not pipe it through `grep` or `tail`: that hid a clippy failure twice, and each time a fix-up commit followed. Postgres tests need Docker and fail loudly without it. There is no skip switch. If Docker is unavailable, that is a blocker: write it to `docs/blockers.md` and work on slices that need no database.
+6. Run `scripts/verify.sh`. It runs format check, clippy with `-D warnings`, the ledger check, and every test, and stops with a non-zero exit on the first failure. Commit only after it prints `verify: OK`. Do not hand-assemble this chain and do not pipe it through `grep` or `tail`: that hid a clippy failure twice, and each time a fix-up commit followed. Postgres tests start a throwaway container through `melt_runtime::testpg` on melt-runtime's own launcher, with no Docker CLI (`docs/decisions.md`, 2026-10-12), and fail loudly when the launcher is not usable on the host (`docs/design/runtime.md`, "Host requirements"). There is no skip switch. If the launcher is unusable, that is a blocker: write it to `docs/blockers.md` and work on slices that need no database.
 7. Update `docs/blueprint/conformance.yaml` for every rule the slice satisfies. Set `framework`, `scaffold`, `lint`, `app`, `deviation`, or `n/a`. A `deviation` or `n/a` entry needs a note. Run `cargo run -p melt-cli -- check`.
 8. Append one line to section 10 of the plan. Update the README status line.
 9. Commit with a message that says what and why. End it with the attribution line from the session. Do not push.
@@ -38,7 +38,7 @@ A blocker is something the loop cannot finish alone: a missing credential, an ex
 - Never rewrite cryptography, TLS, or the kernel. Use the exception crates.
 - Never put a secret in a file, a log, argv, or a commit.
 - Clean up every container the tests start.
-- Docker use is limited to throwaway test containers with a random port on 127.0.0.1.
+- Test containers are throwaway containers on melt-runtime's launcher with a random port on 127.0.0.1. No test uses the Docker CLI (`docs/decisions.md`, 2026-10-12).
 - Stop the loop when all milestones M0 to M11 have met their exit criteria and `melt check --strict` passes.
 
 ## Order of work

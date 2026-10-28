@@ -3,8 +3,8 @@
 > This plan replaces the old containerd-era rewrite plan. It assumes the
 > product and architecture are now anchored on:
 >
-> - [docs/prd.md](docs/prd.md)
-> - [docs/architecture.md](docs/architecture.md)
+> - [prd.md](prd.md)
+> - [architecture.md](architecture.md)
 
 > **Status:** This document is the original phased plan, not a live progress
 > tracker. For the current shipped state — what has actually landed in the Rust

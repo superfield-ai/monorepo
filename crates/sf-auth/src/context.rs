@@ -6,7 +6,7 @@
 //! data-modifying statement runs.  RLS policies on every schema reference
 //! `current_setting('app.current_principal_id')` to filter rows.
 //!
-//! See `docs/architecture.md` §RLS policies are scoped per schema.
+//! See `docs/architecture.md` §Cross-component joins and RLS scoping.
 
 use uuid::Uuid;
 

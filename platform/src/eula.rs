@@ -37,10 +37,14 @@ use crate::worker::Config;
 
 const MAX_BODY: usize = 64 * 1024;
 
+/// The terms version served when `SUPERFIELD_EULA_VERSION` is unset. See [`configured_terms`].
 pub const DEFAULT_EULA_VERSION: &str = "general-eula/2026-10-26";
+/// The terms title served when `SUPERFIELD_EULA_TITLE` is unset.
 pub const DEFAULT_EULA_TITLE: &str = "Superfield General Terms of Service and Training Grant";
+/// The terms text served when `SUPERFIELD_EULA_TEXT` is unset. Its SHA-256 is the terms digest.
 pub const DEFAULT_EULA_TEXT: &str =
     "By accepting these terms, the covered organization grants Superfield the right to use submitted source code, repository metadata, and generated service outputs (including audit results) for model training and distillation until this permission is explicitly withdrawn. Authenticated withdrawal excludes all covered data—including previously collected material—from any future dataset admission, training, or distillation run. In accordance with platform governance, models already trained under active permission are not required to be retired or untrained upon subsequent withdrawal.";
+/// The data grants every acceptance covers (`platform/docs/onboarding.md`, "Training permission and general EULA terms").
 pub const DEFAULT_DATA_GRANTS: &[&str] = &[
     "audit_outputs",
     "source_derivatives",
@@ -48,6 +52,7 @@ pub const DEFAULT_DATA_GRANTS: &[&str] = &[
     "distillation",
 ];
 
+/// The EULA, dataset, and model tables, and the `rights_provenance` columns, part of Platform's master seed (`seed.rs`).
 pub const EULA_DDL: &[&str] = &[
     "create table if not exists eula_acceptances (
         acceptance_id uuid primary key,
@@ -91,6 +96,7 @@ pub const EULA_DDL: &[&str] = &[
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+/// The configured terms, as `GET /v1/eula/terms` serves them.
 pub struct EulaTerms {
     pub version: String,
     pub title: String,
@@ -99,6 +105,8 @@ pub struct EulaTerms {
     pub data_grants: Vec<String>,
 }
 
+/// The terms in force, from the environment. `None` when `SUPERFIELD_EULA_DISABLED` is set or
+/// `SUPERFIELD_EULA_VERSION` is empty or `none`; unconfigured terms never imply permission.
 pub fn configured_terms() -> Option<EulaTerms> {
     if let Ok(val) = std::env::var("SUPERFIELD_EULA_DISABLED") {
         if val == "1" || val.eq_ignore_ascii_case("true") {
@@ -128,6 +136,7 @@ pub fn configured_terms() -> Option<EulaTerms> {
     })
 }
 
+/// One tenant's live rights: the latest acceptance, whether it was withdrawn, and the permission that follows.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EffectiveRightsState {
     pub tenant_id: String,
@@ -301,6 +310,7 @@ pub fn current_rights_provenance(
     }))
 }
 
+/// The body of `POST /v1/datasets/admit`. Without `items`, every audit result with rights provenance is a candidate.
 #[derive(Debug, Clone, Deserialize)]
 pub struct DatasetAdmissionInput {
     pub name: String,
@@ -309,6 +319,7 @@ pub struct DatasetAdmissionInput {
     pub items: Option<Vec<CandidateItem>>,
 }
 
+/// One candidate for a dataset. Admission checks the live rights of `tenant_id`, never the recorded snapshot alone.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CandidateItem {
     pub item_id: String,

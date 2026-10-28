@@ -21,6 +21,7 @@ const EVERY: &[&str] = &[
     "native-worker",
     "native-agent-proxy",
     "native-service",
+    "native-nested",
     "local-app",
     "ci-isolated",
 ];
@@ -29,12 +30,14 @@ const NOT_LOCAL: &[&str] = &[
     "native-worker",
     "native-agent-proxy",
     "native-service",
+    "native-nested",
     "ci-isolated",
 ];
 const NATIVE_AND_CI: &[&str] = &[
     "native-worker",
     "native-agent-proxy",
     "native-service",
+    "native-nested",
     "ci-isolated",
 ];
 
@@ -121,6 +124,8 @@ pub static CATALOG: &[CaseSpec] = &[
         "the line client has no streaming transport for logs and no raw-log monitor exists"),
     gap!("scheduling-fencing-reservations-and-drain", "Scheduling", &["native-worker"], "melt-scheduler",
         "controller fencing, capacity reservations and atomic worker drain are not implemented"),
+    gap!("recursive-containment-and-non-escalation", "Identity", &["native-nested"], "ctl-nested-containers-via-fastenv",
+        "native recursive containment hierarchy and independent non-escalation enforcement are not yet proven; sibling services with parent labels do not satisfy native nesting"),
     run!("readiness-health-and-ingress", "Lifecycle", CaseKind::Positive, &["native-service", "local-app"], true, readiness_and_ingress),
     run!("docker-provider-specific-signals", "Provider mapping", CaseKind::Positive, &["local-app"], true, docker_signals),
     gap!("ci-untrusted-job-confinement", "Networking", &["ci-isolated"], "ctl-ci-fastenv-backend",

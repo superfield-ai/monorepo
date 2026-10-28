@@ -7,7 +7,9 @@
 > Node-server startup contract, `config.ts`/`deploy.ts`/`agent.ts` consumer map,
 > the `CONTROL_WEB_SERVICE_NAME` "Option A" decision (never implemented), and
 > the 12-test `node:http` + MSW plan below are retained only for context and no
-> longer describe the shipped system.
+> longer describe the shipped system. The `packages/` tree, including the
+> `superfield control` command and the browser UI build it describes, was deleted
+> later ("Cargo workspace" in `engineering-strategy.md` section 3).
 
 # `superfield control` ↔ `./template` Integration
 

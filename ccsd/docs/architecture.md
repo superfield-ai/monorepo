@@ -1,6 +1,6 @@
 # CCSD architecture
 
-**Status:** proposed implementation baseline, 28 September 2026, revised 2 October 2026 for the adversarial review's High findings. Existing Rust crates are stubs. This document specifies responsibilities and invariants; [ADRs](adr/README.md) detail protocols and [the plan](plan.md) defines delivery gates.
+**Status:** proposed implementation baseline, 28 September 2026, revised 2 October 2026 for the adversarial review's High findings. `ccsd-protocol`, `ccsd-peercred` and `ccsd-core` have code (see "Implemented runtime subset and its refusal matrix" below); `ccsd-audit`, `ccsd-policy` and `ccsd-scanner` are stubs. This document specifies responsibilities and invariants; [ADRs](adr/README.md) detail protocols and [the plan](plan.md) defines delivery gates.
 
 ## 1. Boundaries and processes
 
@@ -84,7 +84,7 @@ An attacker controlling core memory can forge later records and steal the audit 
 
 ### Implemented runtime subset and its refusal matrix
 
-Library only, 25 October 2026: `ccsd-core` has no wire message for any of this yet. Code is in `ccsd/crates/core/src/` (`policy.rs`, `journal.rs`, `latch.rs`, `audit.rs`, `runtime.rs`, for custody `seal.rs`, `vault.rs`, `custody.rs`, for the provider contract `provider.rs`, `provider_ops.rs`, and for the execution proxy `proxy_ops.rs`, `broker.rs`, with the request parser in `ccsd/crates/protocol/src/request.rs`). It is development-host evidence only. Nothing here is a P7/P9 hardened claim, and the ADR 0010 validation list is only partly covered (see the ADR's implementation status).
+Library only on 25 October 2026: `ccsd-core` had no wire message for any of this. On 27 October 2026 a prototype control wire (message types 32 to 57) and a proxy transport were added, served only when a `Runtime` is attached to the daemon; the shipped `ccsd` binary attaches none. See the 27 October note in [plan.md](plan.md). Code is in `ccsd/crates/core/src/` (`policy.rs`, `journal.rs`, `latch.rs`, `audit.rs`, `runtime.rs`, for custody `seal.rs`, `vault.rs`, `custody.rs`, for the provider contract `provider.rs`, `provider_ops.rs`, and for the execution proxy `proxy_ops.rs`, `broker.rs`, with the request parser in `ccsd/crates/protocol/src/request.rs`). It is development-host evidence only. Nothing here is a P7/P9 hardened claim, and the ADR 0010 validation list is only partly covered (see the ADR's implementation status).
 
 | Capability | State | Refusal or limit |
 |---|---|---|

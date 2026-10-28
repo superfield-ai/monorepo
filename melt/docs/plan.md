@@ -106,7 +106,7 @@ melt owns the server side of the UI. `melt-ui` serves web pages and server-drive
 - Page serving on `melt-http`: routes, static assets, the wham host page and wasm file.
 - Client spans from both renderers to `melt-telemetry`, so the client tier is real.
 
-wham ([superfield-ai/wham](https://github.com/superfield-ai/wham), cloned at `../wham`) is a GPU-rendered forms library: Rust plus wasm, everything drawn on a `<canvas>` through WebGL2, no DOM form elements, immediate mode, with a hidden DOM mirror for accessibility. It is imported, not rewritten, because the demo exists to show wham as the exemplar renderer. The demo depends on `ui-core` (host side) and, for the `wasm32` build only, `ui-wasm` (WebGL2 renderer, wasm-bindgen glue).
+wham (a Superfield library in this monorepo at `wham/`; its standalone repository is archived) is a GPU-rendered forms library: Rust plus wasm, everything drawn on a `<canvas>` through WebGL2, no DOM form elements, immediate mode, with a hidden DOM mirror for accessibility. It is imported, not rewritten, because the demo exists to show wham as the exemplar renderer. The demo depends on `ui-core` (host side) and, for the `wasm32` build only, `ui-wasm` (WebGL2 renderer, wasm-bindgen glue).
 
 Work:
 

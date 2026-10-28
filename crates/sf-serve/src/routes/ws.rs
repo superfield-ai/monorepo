@@ -3,7 +3,7 @@
 //! # Real agent stream (issue #687, phase `studio-ws-agent-stream`)
 //!
 //! This module backs the Product-tab chat. The frontend `WsChatController`
-//! (`packages/control/apps/src/controllers/ChatController.ts`) connects to
+//! (part of the retired `packages/control` browser UI) connected to
 //! `WS /studio/ws` and round-trips messages with the product agent so Dana can
 //! converse about her authored knowledge from the browser. Scout #695 wired the
 //! **route-registration + frame-protocol seam**; this feature drops the real
@@ -67,7 +67,7 @@
 //!
 //! # Canonical docs
 //!
-//! - `docs/architecture.md` §Control Webapp.
+//! - `docs/architecture.md` §HTTP Routes.
 //! - Issue #687 (this feature), #695 (the scout seam).
 
 use axum::{

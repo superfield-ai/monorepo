@@ -1,7 +1,7 @@
 //! Cursor persistence — read and write the gardening loop's resumable position.
 //!
 //! The `orchestrator.gardening_cursor` table (created by
-//! `orchestrator/migrations/0001_gardening_cursor.sql`) holds one row per
+//! the orchestrator section of the master seed, `crates/sf-db/seed/schema.sql`) holds one row per
 //! workspace with the name of the last successfully committed gardening step.
 //!
 //! # Acceptance criteria

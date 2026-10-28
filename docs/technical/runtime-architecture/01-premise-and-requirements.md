@@ -33,7 +33,7 @@ The premise is recorded in `melt/docs/plan.md`.
 9. The VM is an optional tier, keyed per org.
 10. A melt container can run inside the VM. That container may run `melt-runtime`.
 11. `melt-runtime` can rapidly start sub-containers, with hooks.
-12. Sub-containers start through fastenv. Chapter 3 proposes siblings because fastenv's isolation forbids payload namespace creation; the existing owner confirmation remains pending.
+12. Sub-containers start through fastenv. Native nesting requires recursive containment and parent-owned lifetime per the confirmed owner requirement (23 October 2026; reconciled 27 October 2026), with independent non-escalation enforcement. Sibling services (peer containers started by the domain service) are explicitly distinct and never count as native nesting acceptance. Engineering mechanism feasibility is left to the bounded prototype without weakening RL-1 through RL-9 or payload I-5.
 
 ### Features
 

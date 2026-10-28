@@ -27,6 +27,32 @@
 //! | 20   | `Signature` | daemon → client | 64-byte ECDSA P-256 `r || s`, low S |
 //! | 127  | `Error` | daemon → client  | unsigned integer [`ErrorCode`]         |
 //!
+//! Control messages, added 27 October 2026 as a prototype wire for the runtime
+//! library (`ccsd-core`). The daemon answers them `Unavailable` unless a
+//! runtime is attached. Type numbers are the constants in [`message_type`];
+//! bodies are the fields of each [`Message`] variant, encoded as a
+//! deterministic CBOR array in field order (see `encode_body`).
+//!
+//! | Type    | Name | Direction |
+//! |---------|------|-----------|
+//! | 32, 33  | `PolicyApply`, `PolicyApplied` | client → daemon, daemon → client |
+//! | 34, 35  | `VaultInit`, `ControlOk` | client → daemon, daemon → client |
+//! | 36, 37  | `VaultImport`, `VaultVersion` | client → daemon, daemon → client |
+//! | 38      | `VaultRetire` (answered by `ControlOk`) | client → daemon |
+//! | 39, 40  | `SessionPrepare`, `SessionPrepared` | client → daemon, daemon → client |
+//! | 41      | `SessionBind` (answered by `ControlOk`) | client → daemon |
+//! | 42, 43  | `SessionAuthorizeUse`, `SessionUses` | client → daemon, daemon → client |
+//! | 44, 45  | `SessionRenew`, `SessionRenewed` | client → daemon, daemon → client |
+//! | 46, 47  | `SessionDeny`, `EmergencyStop` (answered by `ControlOk`) | client → daemon |
+//! | 48      | `ConfirmReconcile` (answered by `ControlOk`) | client → daemon |
+//! | 49      | `ReportSourceHealth` (answered by `ControlOk`) | client → daemon |
+//! | 50, 51  | `CheckSourcesHealthy`, `SourcesHealthStatus` | client → daemon, daemon → client |
+//! | 52, 53  | `AuthorizeProxyRequest`, `ProxyRequestAuthorized` | client → daemon, daemon → client |
+//! | 54      | `ReauthorizeProxyStream` (answered by `ProxyRequestAuthorized`) | client → daemon |
+//! | 55      | `EndProxyRequest` (answered by `ControlOk`) | client → daemon |
+//! | 56, 57  | `ReleaseToBroker`, `BrokerRelease` | client → daemon, daemon → client |
+//! | 126     | `RuntimeRefused` (a runtime refusal with its code and reason) | daemon → client |
+//!
 //! The key messages serve proof of possession. `KeyCreate` makes an ECDSA
 //! P-256 key owned by the creating peer's UID and answers `KeyInfo`. `KeyInspect`
 //! answers `KeyInfo` for a key the peer owns. `KeySign` signs
@@ -179,7 +205,9 @@ impl ErrorCode {
 /// A decoded message body.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Message {
+    /// A liveness probe; the body is echoed back in `Pong`.
     Ping(Vec<u8>),
+    /// The reply to `Ping`, carrying the same body.
     Pong(Vec<u8>),
     /// Asks the daemon to create a key owned by the sending peer.
     KeyCreate,
@@ -188,22 +216,24 @@ pub enum Message {
         key_id: KeyId,
         public_key: [u8; PUBLIC_KEY_LEN],
     },
+    /// Asks for the public key of a key the sending peer owns; answered by `KeyInfo`.
     KeyInspect(KeyId),
-    KeySign {
-        key_id: KeyId,
-        message: Vec<u8>,
-    },
+    /// Asks the daemon to sign `SIGN_DOMAIN || message` with the named key; answered by `Signature`.
+    KeySign { key_id: KeyId, message: Vec<u8> },
+    /// A 64-byte ECDSA P-256 `r || s` signature, low S.
     Signature([u8; SIGNATURE_LEN]),
     /// Apply a canonical policy, optionally carrying an Ed25519 signature over `POLICY_SIGN_DOMAIN || policy`.
     PolicyApply {
         policy: Vec<u8>,
         signature: Option<[u8; SIGNATURE_LEN]>,
     },
-    PolicyApplied {
-        policy_epoch: u64,
-    },
+    /// Confirms a `PolicyApply` and names the new policy epoch.
+    PolicyApplied { policy_epoch: u64 },
+    /// Creates the software-sealed development vault; answered by `ControlOk`.
     VaultInit,
+    /// The empty success reply to a control request that returns nothing.
     ControlOk,
+    /// Imports one secret version into the vault under an owner, path, tier and provider; answered by `VaultVersion`.
     VaultImport {
         owner_uid: u32,
         path: String,
@@ -211,13 +241,11 @@ pub enum Message {
         provider: String,
         material: Vec<u8>,
     },
-    VaultVersion {
-        version: u64,
-    },
-    VaultRetire {
-        path: String,
-        version: u64,
-    },
+    /// The version number an imported secret received.
+    VaultVersion { version: u64 },
+    /// Retires one secret version; answered by `ControlOk`.
+    VaultRetire { path: String, version: u64 },
+    /// Reserves a session for a workload incarnation under typed policy; answered by `SessionPrepared`.
     SessionPrepare {
         service_id: [u8; 16],
         incarnation_id: [u8; 16],
@@ -233,9 +261,9 @@ pub enum Message {
         destination: Option<String>,
         delivery_mode: u8,
     },
-    SessionPrepared {
-        session_id: [u8; 16],
-    },
+    /// The id of a prepared session.
+    SessionPrepared { session_id: [u8; 16] },
+    /// Binds a prepared session to the observed workload identity and digest; answered by `ControlOk`.
     SessionBind {
         session_id: [u8; 16],
         service_id: [u8; 16],
@@ -244,16 +272,19 @@ pub enum Message {
         digest: [u8; 32],
         observed_at: u64,
     },
+    /// Asks whether a bound session may be used now; answered by `SessionUses`.
     SessionAuthorizeUse {
         session_id: [u8; 16],
         incarnation_id: [u8; 16],
         observed_at: u64,
     },
+    /// Confirms a use, with the session's expiry and the policy epoch that allowed it.
     SessionUses {
         session_id: [u8; 16],
         expires_at: u64,
         policy_epoch: u64,
     },
+    /// Extends a bound session within its policy-approved window; answered by `SessionRenewed`.
     SessionRenew {
         session_id: [u8; 16],
         incarnation_id: [u8; 16],
@@ -261,28 +292,27 @@ pub enum Message {
         digest: [u8; 32],
         observed_at: u64,
     },
+    /// The new expiry of a renewed session.
     SessionRenewed {
         session_id: [u8; 16],
         expires_at: u64,
     },
-    SessionDeny {
-        scope_kind: u8,
-        scope_id: Vec<u8>,
-    },
-    EmergencyStop {
-        scope_kind: u8,
-        scope_id: Vec<u8>,
-    },
+    /// Denies a session, principal or service scope durably (ADR 0010); answered by `ControlOk`.
+    SessionDeny { scope_kind: u8, scope_id: Vec<u8> },
+    /// An in-memory denial that takes effect at once and is then made durable; answered by `ControlOk`.
+    EmergencyStop { scope_kind: u8, scope_id: Vec<u8> },
+    /// A preauthorized responder confirms a `ReconcileRequired` restart; answered by `ControlOk`.
     ConfirmReconcile,
-    ReportSourceHealth {
-        source: String,
-        healthy: bool,
-    },
+    /// A monitored source reports healthy or unhealthy (ADR 0006); answered by `ControlOk`.
+    ReportSourceHealth { source: String, healthy: bool },
+    /// Asks whether every mandatory monitored source is healthy; answered by `SourcesHealthStatus`.
     CheckSourcesHealthy,
+    /// Whether proxy authorizations may proceed, and which optional sources are degraded.
     SourcesHealthStatus {
         healthy: bool,
         degraded_optional: Vec<String>,
     },
+    /// Asks core to authorize one validated proxy request (ADR 0009); answered by `ProxyRequestAuthorized`.
     AuthorizeProxyRequest {
         session_id: [u8; 16],
         path: String,
@@ -291,6 +321,7 @@ pub enum Message {
         incarnation_id: [u8; 16],
         observed_at: u64,
     },
+    /// An authorization for one request hash, valid until `expires_at`.
     ProxyRequestAuthorized {
         session_id: [u8; 16],
         request_hash: [u8; 32],
@@ -298,16 +329,19 @@ pub enum Message {
         expires_at: u64,
         policy_epoch: u64,
     },
+    /// Reauthorizes an active response stream before its window ends; answered by `ProxyRequestAuthorized`.
     ReauthorizeProxyStream {
         session_id: [u8; 16],
         request_hash: [u8; 32],
         incarnation_id: [u8; 16],
         observed_at: u64,
     },
+    /// Tells core a proxied request ended; answered by `ControlOk`.
     EndProxyRequest {
         session_id: [u8; 16],
         request_hash: [u8; 32],
     },
+    /// A configured broker asks for a secret under a bound session (ADR 0008); answered by `BrokerRelease`.
     ReleaseToBroker {
         session_id: [u8; 16],
         path: String,
@@ -316,6 +350,7 @@ pub enum Message {
         incarnation_id: [u8; 16],
         observed_at: u64,
     },
+    /// The released secret, its version and the expiry of the release.
     BrokerRelease {
         session_id: [u8; 16],
         path: String,
@@ -323,10 +358,9 @@ pub enum Message {
         expires_at: u64,
         secret: Vec<u8>,
     },
-    RuntimeRefused {
-        code: u16,
-        reason: String,
-    },
+    /// The runtime refused a control request; carries its refusal code and reason.
+    RuntimeRefused { code: u16, reason: String },
+    /// A protocol-level error.
     Error(ErrorCode),
 }
 

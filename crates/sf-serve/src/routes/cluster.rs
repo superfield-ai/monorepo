@@ -1,8 +1,8 @@
 //! Cluster-status SSE route (`/studio/cluster/events`) — requires auth.
 //!
 //! This module backs the control-panel **live preview**: the
-//! `ClusterStatusController` (`packages/control/apps/src/controllers/
-//! ClusterStatusController.ts`) opens an `EventSource` on
+//! `ClusterStatusController` of the retired `packages/control` browser UI
+//! opened an `EventSource` on
 //! `GET /studio/cluster/events` and the `IframePanel` keys its reload off the
 //! cluster-status transitions streamed here. On a `restarting → healthy`
 //! transition the panel clears its "Reloading — cluster is restarting…" overlay
@@ -44,7 +44,7 @@
 //! # Canonical docs
 //!
 //! - `code-reviews/product-progress-2026-06-17T180613.md` §0.1 Surfaces.
-//! - `docs/architecture.md` §Control Webapp.
+//! - `docs/architecture.md` §HTTP Routes.
 //! - Issue #675 (this route), #674 (the shared `OrchestratorState`).
 
 use std::convert::Infallible;
