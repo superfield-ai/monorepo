@@ -10,5 +10,4 @@ pub mod customer_work;
 pub mod data_rights;
 pub mod engine_evaluation;
 pub mod executors;
-pub mod owner_recovery;
 pub mod telemetry_catalog;
