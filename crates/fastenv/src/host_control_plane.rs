@@ -5,6 +5,10 @@
 //   - crates/fastenv/docs/architecture.md
 //   - docs/implementation-plan.md
 //
+// Plan: fastenv-ext-vm-design
+// Status: this is the per-project Firecracker smoke path. The org-keyed VM design is open; its
+//         questions are `placement::OrgVmDesignQuestion`, all unrecorded. No code here changed.
+//
 // This module manages the host-control-plane VM lifecycle. It provisions
 // per-project VM records on disk, spawns real Firecracker processes via the
 // Firecracker API socket, and tracks state transitions from Provisioned →

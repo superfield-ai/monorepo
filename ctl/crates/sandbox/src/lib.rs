@@ -1431,7 +1431,12 @@ pub mod backend;
 pub mod egress;
 pub mod egress_proxy;
 pub mod identity;
+// Hero Pass synthesis proposals (inert; see docs/prototypes/hero-pass/coverage.md).
+pub mod native_execution;
+pub mod protected_runner;
 pub mod images;
+// Hero Pass proposal (inert; see docs/prototypes/hero-pass/coverage.md).
+pub mod image_holds;
 pub mod volumes;
 pub use volumes::{
     container_rm_args, declared_volumes, owned_volume_create_args, owned_volume_ls_args,
