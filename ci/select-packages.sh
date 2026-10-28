@@ -42,6 +42,8 @@ for p in meta["packages"]:
         print(p["name"])
     elif p["name"] == "nexum" and os.path.dirname(rel) == os.path.join("crates", "nexum"):
         print(p["name"])
+    elif p["name"] == "fastenv" and os.path.dirname(rel) == os.path.join("crates", "fastenv"):
+        print(p["name"])
 ' "$@"
 }
 

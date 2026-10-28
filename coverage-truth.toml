@@ -50,9 +50,10 @@
 #   crates/sf-db/seed/schema.sql, to every database a test gets from melt
 #   testpg. Every other unit is false.
 # tests_executed_in_ci — a crate is >0 iff `scripts/ci-gates.sh ci` runs its
-#   tests: crates/sharp, crates/sf-db, and crates/nexum through the `ci` package
-#   selector. Every other crate is 0. The older Forge crates stay out of `ci` on
-#   purpose (docs/engineering-strategy.md, "What CI does not cover").
+#   tests: crates/sharp, crates/sf-db, crates/nexum, and crates/fastenv through
+#   the `ci` package selector. Every other crate is 0. The older Forge crates
+#   stay out of `ci` on purpose (docs/engineering-strategy.md, "What CI does
+#   not cover").
 
 [meta]
 schema_version = 1
@@ -65,8 +66,9 @@ path = "crates/fastenv"
 kind = "crate"
 compiled_in_ci = true
 migrated_in_ci = false
-tests_executed_in_ci = 0
-note = "scripts/ci-gates.sh runs no fastenv test: the older Forge crates stay out of `ci` until their silent skips are removed (docs/engineering-strategy.md, \"What CI does not cover\"). The fast gate does run the fastenv binary: `fastenv lint-manifest` on crates/fastenv/docs/examples/monorepo-ci.manifest.json. That is a check, not a test. The retired rust.yml ran fastenv's hermetic tests through `cargo nextest run --workspace`; `scripts/ci-gates.sh full` still runs them on a developer host."
+tests_executed_in_ci = 42
+executed_by = "scripts/ci-gates.sh ci (the package selector in ci/select-packages.sh)"
+note = "fastenv-ci-regression-coverage: runnable unit and contract/integration tests run under `cargo test -p fastenv` in CI. Tests needing an unshared namespace or grant-host launcher are declared by name in ci/not-run-in-ci.tsv and ci/skips.tsv, and an empty test report is refused."
 
 [[unit]]
 path = "crates/nexum"
