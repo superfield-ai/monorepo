@@ -26,6 +26,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use crate::dave::{self, Answer};
+use crate::defeat::{self, Hook};
 use crate::edge::Api;
 use crate::registry::uuid_shape;
 use crate::worker::Config;
@@ -296,10 +297,6 @@ pub struct DatasetAdmissionInput {
     pub name: String,
     pub run_type: String,
     #[serde(default)]
-    pub defeat_stale_consent: bool,
-    #[serde(default)]
-    pub defeat_use_permanent_boolean: bool,
-    #[serde(default)]
     pub items: Option<Vec<CandidateItem>>,
 }
 
@@ -328,7 +325,9 @@ pub fn admit_dataset_op(
         "training"
     };
 
-    let defeat_mode = input.defeat_stale_consent || input.defeat_use_permanent_boolean;
+    // Every item is checked against the tenant's live rights. Only an armed defeat hook trusts the recorded
+    // boolean or the stale snapshot instead (`defeat.rs`), and the shipped build has none. No body field arms one.
+    let defeat_mode = defeat::on(Hook::StaleConsent) || defeat::on(Hook::UsePermanentBoolean);
 
     let mut candidate_items = Vec::new();
     if let Some(items) = input.items {
@@ -786,24 +785,25 @@ pub async fn edge_get_rights(api: Arc<Api>, req: Request) -> Response {
     dave::worker(&api, "eula.rights", &payload, &trace).await
 }
 
+// Plan: platform-dataset-admit-tenant-scope
+// Status: reported (unconfirmed) to admit audit results from every tenant for any authenticated caller.
+//         Proposed scope seam: `data_rights::DatasetScope` in the library. No code here changed.
 pub async fn edge_admit_dataset(api: Arc<Api>, req: Request) -> Response {
     let (agent, _) = match dave::caller(&req) {
         Ok(c) => c,
         Err((status, code)) => return dave::refuse(status, code),
     };
-    let defeat_header = req.header("x-defeat-stale-consent") == Some("true")
-        || req.header("x-defeat-use-permanent-boolean") == Some("true");
     let trace = dave::trace_of(&req);
     let Some(mut doc) = dave::body_json(req, MAX_BODY).await else {
         return dave::refuse(StatusCode::BAD_REQUEST, "body_must_be_json");
     };
     doc["agent"] = agent.into();
-    if defeat_header {
-        doc["defeat_stale_consent"] = true.into();
-    }
     dave::worker(&api, "dataset.admit", &doc, &trace).await
 }
 
+// Plan: platform-dataset-admit-tenant-scope
+// Status: reported (unconfirmed) to read results across tenants, like `edge_admit_dataset`. Proposed scope
+//         seam: `data_rights::DatasetScope` in the library. No code here changed.
 pub async fn edge_get_dataset(api: Arc<Api>, req: Request) -> Response {
     let (agent, _) = match dave::caller(&req) {
         Ok(c) => c,

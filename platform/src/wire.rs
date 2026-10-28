@@ -93,13 +93,44 @@ pub struct PairingState {
     pub revoked: bool,
 }
 
-/// `claim.challenge` and `recovery.challenge`.
+/// `recovery.challenge`.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AddressChallenge {
     pub origin: String,
     pub pairing_address: String,
     pub public_key: String,
+}
+
+/// `claim.challenge`: the agent's key, and the fresh recovery key the first claim binds to the new tenant
+/// (`platform/docs/onboarding.md`, "Recovery-key protocol and provisioning").
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClaimChallengeRequest {
+    pub origin: String,
+    pub pairing_address: String,
+    pub public_key: String,
+    pub recovery_public_key: String,
+}
+
+/// What `claim.challenge` answers: the agent's challenge, and the recovery key's challenge for the same claim.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClaimChallenge {
+    pub id: String,
+    pub expires_at: u64,
+    pub message: String,
+    pub recovery_challenge: Challenge,
+}
+
+/// `claim.submit`: the agent's proof, and the recovery key's proof over its challenge for this claim.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClaimProof {
+    pub id: String,
+    pub public_key: String,
+    pub signature: String,
+    pub recovery_proof: RecoveryKeySubmitRequest,
 }
 
 /// `session.challenge` and `browser.challenge`.
@@ -119,7 +150,7 @@ pub struct Challenge {
     pub message: String,
 }
 
-/// `claim.submit`, `session.submit`, `recovery.submit`, and `browser.submit`.
+/// `session.submit`, `recovery.submit`, and `browser.submit`.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Proof {
@@ -148,6 +179,10 @@ pub struct Agent {
     pub recovery_ready: bool,
     #[serde(default)]
     pub recovery_key_fingerprint: Option<String>,
+    #[serde(default)]
+    pub role: Option<String>,
+    #[serde(default)]
+    pub grants: Vec<String>,
 }
 
 /// A request for a tenant recovery-key challenge.
@@ -160,6 +195,34 @@ pub struct RecoveryKeyChallengeRequest {
     pub public_key: String,
     #[serde(default)]
     pub target_public_key: Option<String>,
+}
+
+/// The grants every agent holds: the scopes of its session. A claim and an enrollment record them. None of them
+/// is recovery authority, which only the tenant's recovery key carries (`platform/docs/onboarding.md`,
+/// "Organization recovery and ownership").
+pub const MEMBER_GRANTS: [&str; 4] = ["agent:self", "repo:create", "git:read", "git:write"];
+
+/// The role every agent holds. The owner is the recovery-key holder, never an agent.
+pub const MEMBER_ROLE: &str = "member";
+
+/// `agent_enrollment.challenge`: a new agent asks to join `tenant_id` and bind `pairing_address`.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentEnrollmentChallengeRequest {
+    pub origin: String,
+    pub tenant_id: String,
+    pub pairing_address: String,
+    pub public_key: String,
+}
+
+/// `agent_enrollment.submit`: the owner's proof over an `enroll` recovery-key challenge that names the new key,
+/// and the new agent's proof over its enrollment challenge.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentEnrollmentSubmitRequest {
+    pub tenant_id: String,
+    pub owner_proof: RecoveryKeySubmitRequest,
+    pub agent_proof: Proof,
 }
 
 /// A proof submission for a tenant recovery-key challenge.

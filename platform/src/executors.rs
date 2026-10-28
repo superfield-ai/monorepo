@@ -1,0 +1,91 @@
+//! Per-kind executor intents for dispatched service requests. Proposal only: no executor is registered,
+//! no customer code runs in the API process, and no receipt or provenance is accepted.
+//!
+//! The executor transport is implemented on main: the binary-only `executor.rs` defines the `Executor` trait
+//! (`submit`, `query`, `cancel` by one `op-<uuid>` operation id) with an HTTP adapter, and `dispatch.rs`
+//! owns all policy. The earlier `ExecutorAdapter`/`ExecutorObservation` proposal duplicated that and was
+//! removed. Each intent below is what one kind's `Executor` implementation would carry. The `audit` kind has no
+//! intent here: its executor is implemented in the binary-only `blueprint.rs` (feature `platform-blueprint-audit`).
+use std::num::NonZeroU64;
+
+use crate::customer_work::DispatchRef;
+
+// Plan: platform-task-request-executor
+// Intent: an admitted pinned-source task through the native provider with a supported image/profile,
+//         bounded resources and endpoints, and the declared CCSD mode; observed exit/deadline outcome.
+// Approach: an implementation of main's `executor::Executor` for the `task` kind over the Melt provider
+//           seam; its terminal `Report` goes back through `dispatch.rs` verification and publication.
+// Status: proposed scaffold; no adapter exists and no task runs.
+#[derive(Debug, Clone)]
+pub struct TaskExecutionIntent {
+    pub image_digest: [u8; 32],
+    pub profile: String,
+    pub credential_mode: String,
+    pub approved_endpoint_names: Vec<String>,
+    pub deadline_unix_ms: NonZeroU64,
+}
+
+// Plan: platform-ci-request-executor
+// Intent: customer CI requests on installed protected flowd, bound to source SHA, workflow and policy,
+//         with verified signed receipts; stale, replayed, wrong-project and developer-profile receipts fail.
+// Approach: the receipt is verified at the product boundary by `ProtectedReceiptVerifier`; a caller
+//           success string is never a result. Platform never links ctl implementation crates.
+// Status: proposed scaffold; no flowd transport or verifier exists.
+#[derive(Debug, Clone)]
+pub struct ProtectedCiIntent {
+    pub commit_sha: String,
+    pub workflow_digest: [u8; 32],
+    pub policy_digest: [u8; 32],
+    pub required_receipt_issuer: String,
+}
+pub trait ProtectedReceiptVerifier {
+    type VerifiedReceipt;
+    type Error;
+    fn verify(
+        &self,
+        intent: &ProtectedCiIntent,
+        dispatch: &DispatchRef,
+        receipt: &[u8],
+    ) -> Result<Self::VerifiedReceipt, Self::Error>;
+}
+
+// Plan: platform-customer-deploy-executor
+// Intent: customer deployment from a retained source and source-bound immutable artifact with explicit
+//         provider/profile, endpoints, database attachment and rollback target; promotion only after
+//         readiness and the runbook approval chain.
+// Approach: build provenance binding artifact digest to the retained commit is verified, not asserted;
+//           an unverified pair refuses before any route change.
+// Status: proposed scaffold; no verifier, approval check, route or rollback exists.
+#[derive(Debug, Clone)]
+pub struct DeploymentExecutionIntent {
+    pub artifact_digest: [u8; 32],
+    pub build_provenance: [u8; 32],
+    pub promotion_approval: Option<[u8; 32]>,
+    pub rollback_generation: Option<NonZeroU64>,
+}
+pub trait DeploymentProvenance {
+    type VerifiedArtifact;
+    type Error;
+    fn verify_provenance(
+        &self,
+        commit_sha: &str,
+        intent: &DeploymentExecutionIntent,
+    ) -> Result<Self::VerifiedArtifact, Self::Error>;
+}
+
+/// Throwaway union used by the isolated example. `request_kind` mirrors `requests::Kind::as_str`.
+#[derive(Debug, Clone)]
+pub enum ExecutorIntent {
+    Task(TaskExecutionIntent),
+    Ci(ProtectedCiIntent),
+    Deployment(DeploymentExecutionIntent),
+}
+impl ExecutorIntent {
+    pub fn request_kind(&self) -> &'static str {
+        match self {
+            ExecutorIntent::Task(_) => "task",
+            ExecutorIntent::Ci(_) => "ci",
+            ExecutorIntent::Deployment(_) => "deployment",
+        }
+    }
+}

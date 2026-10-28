@@ -1,6 +1,6 @@
 # Agent-generated company interfaces
 
-**Status:** integration contract. Platform does not yet host Chord or Vamp. The catalog below distinguishes existing Studio protocol vocabulary from proposed Platform API operations.
+**Status:** integration contract, with the catalog live. Platform serves the versioned, principal-scoped catalog described in [The implemented catalog](#the-implemented-catalog) (`src/api_catalog.rs`). It does not yet host Chord or Vamp, store surface specs, or publish surfaces. The tables below distinguish existing Studio protocol vocabulary from proposed Platform API operations.
 
 ## Ownership and publication
 
@@ -18,7 +18,7 @@ The [Vamp harness](https://github.com/superfield-ai/studio/tree/main/vamp) check
 
 ## Proposed Platform API catalog
 
-These operation names describe the intended agent-visible catalog; they are **not implemented** in the current Git development server. Every operation requires a scoped principal, schema validation, idempotency for writes, tenant binding, and an auditable result.
+These operation names describe the intended agent-visible catalog. The catalog route and the operations that [the implemented catalog](#the-implemented-catalog) lists are served. The others are **not implemented** in the current Git development server. Every operation requires a scoped principal, schema validation, idempotency for writes, tenant binding, and an auditable result.
 
 | Domain | Read operations | Mutating operations |
 |---|---|---|
@@ -35,3 +35,30 @@ These operation names describe the intended agent-visible catalog; they are **no
 | UI surfaces | `GET /v1/catalog`, `/v1/surfaces`, preview evidence | create spec version, preview, publish, revoke |
 
 The generated page receives only the subset of operations and data that its audience may use. Billing actions, secret grants, deployment promotion, and agent revocation require authority beyond merely rendering a button. The catalog carries schema and capability versions so an agent can generate a surface against a stable contract and revalidate it before publication.
+
+## The implemented catalog
+
+`platform-authorized-api-catalog`. The catalog is a description. It grants nothing. Every action route keeps its own authorization (scope, tenant, service enablement, role or proof), and no route reads the catalog to decide.
+
+**Routes.** All three are open at the auth layer, because a browser holds a cookie and no bearer. The handler identifies the caller itself and refuses anything it cannot identify.
+
+| Route | Credential | Audience |
+|---|---|---|
+| `GET /v1/catalog` | A claimed agent's session bearer | `member` |
+| `GET /v1/catalog` | A browser session cookie with the `billing` role | `browser` |
+| `POST /v1/catalog` with `{"challenge_id", "public_key", "signature"}` | The owner's proof of possession, over a `prove` challenge from `POST /v1/recovery-keys/challenges` | `owner` |
+| `POST /v1/catalog/check` | As `GET /v1/catalog` | `member` or `browser` |
+
+A bearer that is present decides: one that is not a claimed agent's session is refused and never retried as a cookie. A bootstrap-minted development token is never a member. The owner route ignores any bearer. Its challenge is single use, the key must still be the tenant's active recovery key, and a challenge for another action (`rotate`, `enroll`) is refused there and spent only by its own route. Each allowed or refused owner read writes a `catalog.read` audit row naming the key's fingerprint. A prove challenge's context names the tenant and the action `prove`, and the catalog it unlocks is read-only, so spending a prove challenge on it is safe.
+
+**One catalog is for one tenant and one audience.** The tenant comes from the credential and the database, never from a query, header or body. A request that names another tenant gets the caller's own catalog. A member's catalog lists the tenant's projects with their repositories and enabled services. It lists an operation only when the real route would reach its own work. The gate for each operation is recorded in its entry (`requires_scope`, `requires_service`, `authority`). A service operation (`audits.submit`, `ci.submit`, `tasks.submit`, `deployments.submit`) appears only when a project of the tenant has that service enabled on at least one attached repository, which is what request admission checks. Dave's operations appear only when a model provider is configured. A browser's catalog holds the billing page and checkout. The owner's holds the recovery-key status, rotation, revocation and agent enrollment. An operation another audience alone could use is absent, not marked denied.
+
+**Pinned Chord vocabulary.** The `chord` section comes from `melt-ui`'s embedded `runtimeVersion` 1 contract after its digest pin verifies. It carries the runtime and registry versions, the schema and capability digests, the component names, the surface classes, and every capability token with `privileged` and `offered`. Only `view.navigate` is offered, because Platform has no entity store or studio tooling behind `entity.save`, `surface.promote`, `studio.steer` or `studio.publish` yet. If the pin does not verify, the route answers `500 chord_pin_unverified`.
+
+**Versioned, and fail closed.** `catalog_version` is the shape of the document. `policy_digest` is the SHA-256 of the rest of it, so any change of project, service, scope, role, contract or operation set changes it. `POST /v1/catalog/check` takes `{"catalog_version", "policy_digest", "chord": {"runtime_version", "registry_version"}, "capabilities": [..], "operations": [..]}` and answers `200` only when every version matches and every reference is held. A different catalog version (`catalog_version_drift`), Chord version (`chord_version_drift`) or policy digest (`policy_drift`) answers `409`. A capability the pinned registry does not name (`unknown_capability`), one it names and Platform does not offer (`capability_not_offered`), or an operation absent from this caller's catalog (`operation_not_in_catalog`) answers `422` with the first offender in `detail`. A body with an unknown field or a missing version answers `400`. `platform-surface-publication` binds a spec to a catalog through this check. It still verifies the spec itself.
+
+**Never listed.** The first claim comes before any credential, so no catalog lists it. The discovery document describes it under `claim.recovery_key`: the claim proves the agent key and a fresh recovery key together, and creates the tenant with that key active ([Recovery-key protocol and provisioning](onboarding.md#organization-recovery-and-ownership)). No catalog lists a way to provision or revoke a recovery key, or a session renewal that makes a tenant, because none exists. The owner's catalog offers rotation as the only key change.
+
+**Not listed yet.** Dataset and model operations (until `platform-dataset-admit-tenant-scope`), EULA acceptance and withdrawal, request artifact and snapshot transfer, usage posting, and anything only the executor calls. Absence is safe. A later feature adds an operation by adding a row to the table in `src/api_catalog.rs`.
+
+**Evidence.** `tests/authorized_api_catalog.rs` reads the catalog as a member, a browser, an unrelated browser and the owner, compares each listed and omitted operation with the route, and sends forged capabilities, an edited catalog, a foreign tenant and stale digests. Its evidence is advisory: it runs against a real Platform binary and Postgres under the developer's uid, not under a protected runner.

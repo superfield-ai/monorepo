@@ -8,6 +8,7 @@
 //! `testpg` and `testmail` are test helpers that start Postgres and Greenmail through this launcher, with a
 //! published loopback port and a named user. No Docker CLI is involved (`docs/decisions.md`, 2026-10-12).
 //! `testchild` runs one test again in a child process with its own environment, so no test changes its own.
+//! `testreap` ties the processes a test starts, which are not its children, to the test process's life.
 
 mod cgroup;
 mod error;
@@ -35,9 +36,19 @@ mod unpriv;
 mod usage;
 mod users;
 
+// Hero Pass synthesis proposals (see docs/prototypes/hero-pass/coverage.md). Inert, review-only
+// types: none is registered with Runtime, LocalProvider or melt deploy.
+pub mod compose_plan;
+pub mod credential_start;
+pub mod launcher_retirement;
+pub mod provider_migration;
+pub mod runtime_review;
+pub mod scheduler;
+
 pub mod testchild;
 pub mod testmail;
 pub mod testpg;
+pub mod testreap;
 
 pub use error::Error;
 pub use health::{Health, HealthCheck, Probe};

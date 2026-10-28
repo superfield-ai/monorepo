@@ -1,0 +1,412 @@
+//! Product acceptance evidence contracts. A record shape and a refusal check only: no case runs, no
+//! journey is driven and no pass is recorded. No route, worker, test or CI step reads this module.
+//!
+//! FastEnv's `conformance::acceptance` holds the same idea for runtime contracts. Platform may link only
+//! Melt and Wham (`scripts/product-deps.toml`), and the library links melt-runtime only as a
+//! dev-dependency, so this is a smaller product-level copy with Platform's own evidence terms (public
+//! API, tenant canary, protected versus advisory). Converging them is a buy-versus-build step 7 decision.
+
+// Plan: platform-hosting-ui-product-acceptance, platform-org-vm-acceptance,
+//       platform-runtime-vision-acceptance, platform-tasks-ci-acceptance
+// Intent: name, before any run, the cases each product acceptance must record through public APIs and
+//         real processes, and the substitutes that must fail it: direct library or queue calls,
+//         self-hosting fixtures, caller success strings, stale receipts and developer-profile evidence.
+// Approach: one static contract per feature; `AcceptanceContract::refusals` returns only reasons to
+//           refuse a recorded run. There is no accepted state, and a contract at `PROPOSED_VERSION`
+//           always refuses. Acceptance is the feature's protected run, recorded in the plan.
+// Status: proposed scaffold. Case ids are proposals; nothing here is evidence.
+pub const PROPOSED_VERSION: u32 = 0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EvidenceClass {
+    /// A developer host or component run. Never product acceptance.
+    Advisory,
+    /// A protected runner on the admitted profile.
+    Protected,
+}
+
+/// A shortcut that must make a product acceptance fail if a run used it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Substitute {
+    DirectLibraryCall,
+    DirectQueueOrRuntimeCall,
+    SelfHostingFixture,
+    CallerSuccessString,
+    StaleOrReplayedReceipt,
+    DeveloperProfileEvidence,
+    CrossWiredTenantBinding,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaseRole {
+    Positive,
+    Refusal,
+    DefeatRun,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct RequiredCase {
+    pub id: &'static str,
+    pub role: CaseRole,
+    pub claim: &'static str,
+    /// The case must enter through public Platform APIs, not a library or queue call.
+    pub public_api: bool,
+    pub real_processes: &'static [&'static str],
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct AcceptanceContract {
+    pub feature: &'static str,
+    pub version: u32,
+    pub cases: &'static [RequiredCase],
+}
+
+/// What a run recorded, copied as unverified data.
+#[derive(Debug, Clone)]
+pub struct RecordedRun {
+    pub feature: String,
+    pub head: String,
+    pub base: String,
+    pub provider: String,
+    pub profile: String,
+    pub host: String,
+    pub class: EvidenceClass,
+    pub cases: Vec<RecordedCase>,
+}
+#[derive(Debug, Clone)]
+pub struct RecordedCase {
+    pub id: String,
+    pub executed_assertions: u32,
+    /// Why the case did not run, if it did not. A skip is never a pass.
+    pub skipped: Option<String>,
+    pub failed: Option<String>,
+    pub via_public_api: bool,
+    pub observed_processes: Vec<String>,
+    pub substitutes_used: Vec<Substitute>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AcceptanceRefusal {
+    ContractIsProposal {
+        feature: &'static str,
+    },
+    NoRecordedRun {
+        feature: &'static str,
+    },
+    WrongFeature {
+        recorded: String,
+    },
+    MissingField {
+        field: &'static str,
+    },
+    AdvisoryEvidence,
+    MissingCase {
+        case: &'static str,
+    },
+    Skipped {
+        case: &'static str,
+        reason: String,
+    },
+    Failed {
+        case: &'static str,
+        reason: String,
+    },
+    NoAssertions {
+        case: &'static str,
+    },
+    NotThroughPublicApi {
+        case: &'static str,
+    },
+    MissingRealProcess {
+        case: &'static str,
+        process: &'static str,
+    },
+    SubstituteUsed {
+        case: &'static str,
+        substitute: Substitute,
+    },
+}
+
+impl AcceptanceContract {
+    pub fn review(&self, runs: &[RecordedRun]) -> Vec<AcceptanceRefusal> {
+        match runs.iter().find(|r| r.feature == self.feature) {
+            Some(run) => self.refusals(run),
+            None => {
+                let mut out = vec![AcceptanceRefusal::NoRecordedRun {
+                    feature: self.feature,
+                }];
+                if self.version == PROPOSED_VERSION {
+                    out.push(AcceptanceRefusal::ContractIsProposal {
+                        feature: self.feature,
+                    });
+                }
+                out
+            }
+        }
+    }
+
+    /// Every reason this run cannot count as acceptance. It never returns an accepted state.
+    pub fn refusals(&self, run: &RecordedRun) -> Vec<AcceptanceRefusal> {
+        use AcceptanceRefusal as R;
+        let mut out = Vec::new();
+        if self.version == PROPOSED_VERSION {
+            out.push(R::ContractIsProposal {
+                feature: self.feature,
+            });
+        }
+        if run.feature != self.feature {
+            out.push(R::WrongFeature {
+                recorded: run.feature.clone(),
+            });
+        }
+        for (field, value) in [
+            ("head", &run.head),
+            ("base", &run.base),
+            ("provider", &run.provider),
+            ("profile", &run.profile),
+            ("host", &run.host),
+        ] {
+            if value.trim().is_empty() {
+                out.push(R::MissingField { field });
+            }
+        }
+        if run.class != EvidenceClass::Protected {
+            out.push(R::AdvisoryEvidence);
+        }
+        for case in self.cases {
+            let Some(recorded) = run.cases.iter().find(|c| c.id == case.id) else {
+                out.push(R::MissingCase { case: case.id });
+                continue;
+            };
+            if let Some(reason) = &recorded.skipped {
+                out.push(R::Skipped {
+                    case: case.id,
+                    reason: reason.clone(),
+                });
+            }
+            if let Some(reason) = &recorded.failed {
+                out.push(R::Failed {
+                    case: case.id,
+                    reason: reason.clone(),
+                });
+            }
+            if recorded.executed_assertions == 0 {
+                out.push(R::NoAssertions { case: case.id });
+            }
+            if case.public_api && !recorded.via_public_api {
+                out.push(R::NotThroughPublicApi { case: case.id });
+            }
+            for process in case.real_processes {
+                if !recorded.observed_processes.iter().any(|p| p == process) {
+                    out.push(R::MissingRealProcess {
+                        case: case.id,
+                        process,
+                    });
+                }
+            }
+            for substitute in &recorded.substitutes_used {
+                out.push(R::SubstituteUsed {
+                    case: case.id,
+                    substitute: *substitute,
+                });
+            }
+        }
+        out
+    }
+}
+
+const EDGE_WORKER_DB: &[&str] = &["platform-edge", "platform-worker", "postgres"];
+const HOSTED: &[&str] = &[
+    "platform-edge",
+    "platform-worker",
+    "postgres",
+    "melt-runtime",
+    "fastenv",
+];
+
+// Plan: platform-hosting-ui-product-acceptance
+// Intent: the deployed Stage 5 customer journey (deploy, restart, rollback with retained data,
+//         tenant-scoped telemetry, generated surface publication and actions) through public APIs and
+//         a browser, with authorization, billing, quotas, retention and recovery verified.
+// Approach: checked against this contract; single-org evidence is kept apart from the optional
+//           multi-org VM gate (platform-org-vm-acceptance).
+// Status: proposed scaffold. No journey ran; platform/tests/stage5_hosting.rs is unchanged.
+pub const HOSTING_UI_PRODUCT_ACCEPTANCE: AcceptanceContract = AcceptanceContract {
+    feature: "platform-hosting-ui-product-acceptance",
+    version: PROPOSED_VERSION,
+    cases: &[
+        RequiredCase { id: "hosting-deploy-restart-rollback-retained-data", role: CaseRole::Positive, public_api: true,
+            claim: "deploy, restart and roll back a customer app with its database and retained data", real_processes: HOSTED },
+        RequiredCase { id: "hosting-tenant-scoped-telemetry", role: CaseRole::Positive, public_api: true,
+            claim: "telemetry reads return only the caller tenant's data", real_processes: &["platform-edge", "platform-worker", "postgres", "collector"] },
+        RequiredCase { id: "hosting-surface-publication-journey", role: CaseRole::Positive, public_api: true,
+            claim: "a generated surface publishes and its actions complete in a browser", real_processes: &["platform-edge", "platform-worker", "browser"] },
+        RequiredCase { id: "hosting-billing-quota-retention-recovery", role: CaseRole::Positive, public_api: true,
+            claim: "billing, quotas, retention and owner recovery hold on the deployed product", real_processes: EDGE_WORKER_DB },
+        RequiredCase { id: "hosting-defeat-fixture-or-cross-tenant", role: CaseRole::DefeatRun, public_api: true,
+            claim: "a self-hosting or direct-library fixture, or a cross-wired tenant binding, fails acceptance", real_processes: EDGE_WORKER_DB },
+    ],
+};
+
+// Plan: platform-org-vm-acceptance
+// Intent: two real org workloads with separate VM authority, ingress, queues, volumes and credential
+//         sessions, with no cross-org socket, endpoint, layer, volume or secret access through normal
+//         operation and host/guest recovery; unsupported hosts stay refused.
+// Approach: checked against this contract. It depends on the org VM design, which is unrecorded
+//           (`fastenv::placement::OrgVmDesignQuestion`, reached here only by name).
+// Status: proposed scaffold. No VM, org or drill exists.
+const TWO_ORG_VMS: &[&str] = &[
+    "platform-edge",
+    "platform-worker",
+    "org-vm-a",
+    "org-vm-b",
+    "fastenv",
+];
+pub const ORG_VM_ACCEPTANCE: AcceptanceContract = AcceptanceContract {
+    feature: "platform-org-vm-acceptance",
+    version: PROPOSED_VERSION,
+    cases: &[
+        RequiredCase {
+            id: "orgvm-two-orgs-deploy-task-git",
+            role: CaseRole::Positive,
+            public_api: true,
+            claim: "two orgs deploy, run a queued task and push Git at the same time",
+            real_processes: TWO_ORG_VMS,
+        },
+        RequiredCase {
+            id: "orgvm-no-cross-org-access",
+            role: CaseRole::Refusal,
+            public_api: true,
+            claim: "no control socket, endpoint, layer, volume or secret crosses orgs",
+            real_processes: TWO_ORG_VMS,
+        },
+        RequiredCase {
+            id: "orgvm-stop-reboot-adopt-restore",
+            role: CaseRole::Positive,
+            public_api: true,
+            claim: "VM stop, reboot, adoption and data restore keep isolation",
+            real_processes: TWO_ORG_VMS,
+        },
+        RequiredCase {
+            id: "orgvm-unsupported-host-refused",
+            role: CaseRole::Refusal,
+            public_api: true,
+            claim: "a host without the approved prerequisites refuses the org VM profile",
+            real_processes: &["platform-edge", "fastenv"],
+        },
+        RequiredCase {
+            id: "orgvm-defeat-cross-wired-binding",
+            role: CaseRole::DefeatRun,
+            public_api: false,
+            claim: "a cross-wired org endpoint, volume or session binding trips the tenant canary",
+            real_processes: TWO_ORG_VMS,
+        },
+    ],
+};
+
+// Plan: platform-runtime-vision-acceptance
+// Intent: real Platform edge, worker and database on native profiles; the existing Git round trip
+//         preserved; an authenticated queued task from scale zero with one deduplicated effect through
+//         the public request, status, cancel and artifact APIs; rollback, exact-incarnation adoption,
+//         credential denial and monitoring, cancellation, with no hidden provider fallback.
+// Approach: checked against this contract; direct queue or runtime calls alone refuse.
+// Status: proposed scaffold. platform/tests/git_roundtrip.sh is unchanged and was not run.
+const NATIVE_ONE_ORG: &[&str] = &[
+    "platform-edge",
+    "platform-worker",
+    "postgres",
+    "melt-runtime",
+    "fastenv",
+    "ccsd",
+];
+pub const RUNTIME_VISION_ACCEPTANCE: AcceptanceContract = AcceptanceContract {
+    feature: "platform-runtime-vision-acceptance",
+    version: PROPOSED_VERSION,
+    cases: &[
+        RequiredCase {
+            id: "vision-git-roundtrip",
+            role: CaseRole::Positive,
+            public_api: true,
+            claim: "platform/tests/git_roundtrip.sh passes on the native deployment",
+            real_processes: NATIVE_ONE_ORG,
+        },
+        RequiredCase {
+            id: "vision-queued-task-from-zero",
+            role: CaseRole::Positive,
+            public_api: true,
+            claim:
+                "an authenticated task starts a worker from zero over QUIC and completes one effect",
+            real_processes: NATIVE_ONE_ORG,
+        },
+        RequiredCase {
+            id: "vision-rollback-and-adoption",
+            role: CaseRole::Positive,
+            public_api: true,
+            claim: "a bad release rolls back and adoption targets the exact incarnation",
+            real_processes: NATIVE_ONE_ORG,
+        },
+        RequiredCase {
+            id: "vision-credential-denial-and-monitoring",
+            role: CaseRole::Refusal,
+            public_api: true,
+            claim: "another principal's endpoint or secret is denied and monitored",
+            real_processes: NATIVE_ONE_ORG,
+        },
+        RequiredCase {
+            id: "vision-cancellation-no-fallback",
+            role: CaseRole::Positive,
+            public_api: true,
+            claim: "cancellation completes with no hidden provider fallback",
+            real_processes: NATIVE_ONE_ORG,
+        },
+        RequiredCase {
+            id: "vision-defeat-lost-completion",
+            role: CaseRole::DefeatRun,
+            public_api: true,
+            claim: "losing task completion after the effect still yields one business effect",
+            real_processes: NATIVE_ONE_ORG,
+        },
+    ],
+};
+
+// Plan: platform-tasks-ci-acceptance
+// Intent: the deployed Stage 4 public CI and task journey: a CI request whose signed protected flowd
+//         receipt binds source SHA, workflow, policy and tenant; a real isolated task with retrievable
+//         artifacts and logs; quotas, 402 admission and idempotent usage under dispatcher failure.
+// Approach: checked against this contract. Receipt verification is `executors::ProtectedReceiptVerifier`
+//           (platform-ci-request-executor), which nothing implements.
+// Status: proposed scaffold. No flowd, receipt or task exists.
+const PROTECTED_CI: &[&str] = &["platform-edge", "platform-worker", "postgres", "flowd"];
+const NATIVE_TASK: &[&str] = &[
+    "platform-edge",
+    "platform-worker",
+    "postgres",
+    "melt-runtime",
+    "fastenv",
+];
+pub const TASKS_CI_ACCEPTANCE: AcceptanceContract = AcceptanceContract {
+    feature: "platform-tasks-ci-acceptance",
+    version: PROPOSED_VERSION,
+    cases: &[
+        RequiredCase { id: "tasksci-ci-signed-receipt-binding", role: CaseRole::Positive, public_api: true,
+            claim: "submit, retry and cancel CI; the protected receipt binds SHA, workflow, policy and tenant", real_processes: PROTECTED_CI },
+        RequiredCase { id: "tasksci-stale-replayed-developer-receipt", role: CaseRole::Refusal, public_api: true,
+            claim: "stale, replayed and developer-profile receipts fail", real_processes: PROTECTED_CI },
+        RequiredCase { id: "tasksci-isolated-task-artifacts", role: CaseRole::Positive, public_api: true,
+            claim: "a real isolated task returns its artifacts and logs; expiry and cancellation hold", real_processes: NATIVE_TASK },
+        RequiredCase { id: "tasksci-cross-project-secret-denied", role: CaseRole::Refusal, public_api: true,
+            claim: "cross-project and secret access is denied on the admitted profile", real_processes: NATIVE_TASK },
+        RequiredCase { id: "tasksci-quota-402-idempotent-usage", role: CaseRole::Positive, public_api: true,
+            claim: "pre-work quotas and 402 admission hold and usage stays idempotent across failures", real_processes: EDGE_WORKER_DB },
+        RequiredCase { id: "tasksci-defeat-substitutes", role: CaseRole::DefeatRun, public_api: true,
+            claim: "direct-library execution, a caller success string, a stale receipt or an orphan task fails", real_processes: PROTECTED_CI },
+    ],
+};
+
+/// Throwaway list for the synthesis example.
+pub const PRODUCT_ACCEPTANCE: [AcceptanceContract; 4] = [
+    HOSTING_UI_PRODUCT_ACCEPTANCE,
+    ORG_VM_ACCEPTANCE,
+    RUNTIME_VISION_ACCEPTANCE,
+    TASKS_CI_ACCEPTANCE,
+];

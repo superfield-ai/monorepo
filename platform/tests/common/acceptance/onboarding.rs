@@ -243,13 +243,16 @@ pub fn m1_onboarding(t: &Target) {
     let claim = |address: &str,
                  key: &melt_cred::ccsd::KeyInfo,
                  keys: &mut melt_cred::ccsd::CcsdClient| {
+        let rk = crate::common::recovery::RecoveryKey::new();
         let c = t.call(
             "POST",
             "/v1/claims/challenges",
             None,
-            Some(
-                &serde_json::json!({ "pairing_address": address, "public_key": b64(&key.public_key) }),
-            ),
+            Some(&serde_json::json!({
+                "pairing_address": address,
+                "public_key": b64(&key.public_key),
+                "recovery_public_key": rk.public(),
+            })),
         );
         assert_eq!(c.status, 201, "{}", c.text());
         let c = c.json();
@@ -259,6 +262,7 @@ pub fn m1_onboarding(t: &Target) {
         let sig = keys.sign(&key.key_id, &message).unwrap();
         serde_json::json!({
             "claim_id": c["claim_id"], "public_key": b64(&key.public_key), "signature": b64(&sig),
+            "recovery_proof": rk.proof(&c),
         })
     };
     let submit = |body: &Value| t.call("POST", "/v1/claims", None, Some(body));

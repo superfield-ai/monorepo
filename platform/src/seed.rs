@@ -26,7 +26,7 @@ use melt_data::seed::{Seed, SeedError, Stmt};
 use melt_pg::{Connection, PgError};
 
 /// Bump on every schema change.
-pub const SCHEMA_VERSION: i32 = 20;
+pub const SCHEMA_VERSION: i32 = 23;
 
 /// Repositories, pairings, agents, claims, and recoveries.
 const PLATFORM_DDL: &[&str] = &[
@@ -71,6 +71,11 @@ const IDENTITY_DDL: &[&str] = &[
         public_key text not null,
         created_at timestamptz not null default now()
     )",
+    // The recovery key a first claim binds, and its challenge (`platform/docs/onboarding.md`, "Recovery-key
+    // protocol and provisioning"). Null only for a claim challenge issued before the key was bound at the claim:
+    // such a claim never completes.
+    "alter table claims add column if not exists recovery_public_key text",
+    "alter table claims add column if not exists recovery_challenge_id uuid",
     "alter table pairings add column if not exists revoked_at timestamptz",
     "create table if not exists recoveries (
         challenge_id uuid primary key,
@@ -92,7 +97,8 @@ const IDENTITY_DDL: &[&str] = &[
         tenant_id uuid primary key,
         created_at timestamptz not null default now()
     )",
-    // Null only for an agent enrolled before tenants existed. Its next session gives it one.
+    // Nullable for history only. Every route that makes an agent gives it a tenant, and an agent with none gets no
+    // session (`claims.rs`, owner decisions of 28 October 2026).
     "alter table agents add column if not exists tenant_id uuid references tenants (tenant_id)",
     // Null for the development space, which only bootstrap-minted tokens reach.
     "alter table repos add column if not exists tenant_id uuid references tenants (tenant_id)",
@@ -128,9 +134,45 @@ const RECOVERY_KEYS_DDL: &[&str] = &[
         challenge_id uuid primary key,
         tenant_id uuid not null references tenants (tenant_id),
         public_key text not null,
-        action text not null check (action in ('provision', 'prove', 'rotate', 'revoke')),
+        action text not null check (action in ('provision', 'prove', 'rotate', 'revoke', 'enroll')),
         target_public_key text,
         created_at timestamptz not null default now()
+    )",
+    // A database seeded before `enroll` existed keeps the old check. Replace it only when it lacks `enroll`.
+    "do $$
+    begin
+        if exists (select 1 from pg_constraint where conname = 'recovery_key_challenges_action_check'
+                and pg_get_constraintdef(oid) not like '%enroll%') then
+            alter table recovery_key_challenges drop constraint recovery_key_challenges_action_check;
+        end if;
+        if not exists (select 1 from pg_constraint where conname = 'recovery_key_challenges_action_check') then
+            alter table recovery_key_challenges add constraint recovery_key_challenges_action_check
+                check (action in ('provision', 'prove', 'rotate', 'revoke', 'enroll'));
+        end if;
+    end $$",
+    // Additional-agent enrollment (`platform/docs/onboarding.md`, "Organization recovery and ownership"): the
+    // challenge a new agent signs, which binds the tenant it joins and the pairing address it takes.
+    "create table if not exists agent_enrollment_challenges (
+        challenge_id uuid primary key,
+        tenant_id uuid not null references tenants (tenant_id),
+        pairing_address text not null,
+        public_key text not null,
+        created_at timestamptz not null default now()
+    )",
+    // Every agent is a member. The owner is the recovery-key holder, never an agent.
+    "alter table agents add column if not exists role text not null default 'member'",
+    "do $$
+    begin
+        if not exists (select 1 from pg_constraint where conname = 'agents_role_member') then
+            alter table agents add constraint agents_role_member check (role = 'member');
+        end if;
+    end $$",
+    // The grants recorded for each agent at its claim or enrollment: its session scopes. They go with the agent.
+    "create table if not exists agent_grants (
+        agent_id uuid not null references agents (agent_id) on delete cascade,
+        grant_name text not null check (grant_name in ('agent:self', 'repo:create', 'git:read', 'git:write')),
+        created_at timestamptz not null default now(),
+        primary key (agent_id, grant_name)
     )",
 ];
 

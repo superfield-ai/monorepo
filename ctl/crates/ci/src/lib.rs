@@ -8,11 +8,14 @@ use std::path::{Path, PathBuf};
 use forge_core::{CacheMount, GateVerdict, SandboxConfig};
 
 pub mod capacity;
+// Hero Pass synthesis proposals (inert; see docs/prototypes/hero-pass/coverage.md).
+pub mod check_evidence;
 pub(crate) mod ci_sandbox;
 pub mod cpu_cap;
 pub mod daemon_version;
 pub(crate) mod disk_size;
 pub mod exec;
+pub mod flake_audit;
 pub mod gates;
 pub mod job_driver;
 pub mod job_evidence_producer;
@@ -24,6 +27,7 @@ pub mod prefetch;
 pub mod receipt_producer;
 pub mod run_measures;
 pub mod rustc_cache;
+pub mod selection;
 pub mod slots;
 #[cfg(test)]
 pub(crate) mod test_flowd;
