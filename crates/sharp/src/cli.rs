@@ -21,7 +21,7 @@ use crate::error::SharpError;
 use crate::gitlib::Repo;
 use crate::{
     admit, blameverb, changeset, diffverb, dilemma, land, logverb, mono, ops, projection_git,
-    readverbs, show, task, transport, watch,
+    readverbs, show, symbol_graph, task, transport, watch,
 };
 
 type RunFn = fn(&ArgMatches, &Repo) -> Result<Value, SharpError>;
@@ -128,6 +128,11 @@ const VERBS: &[Verb] = &[
         name: "watch",
         command: watch::command,
         run: watch::run,
+    },
+    Verb {
+        name: "symbol-selection",
+        command: symbol_graph::command,
+        run: symbol_graph::run,
     },
 ];
 

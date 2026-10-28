@@ -201,12 +201,15 @@ def selection_summary():
     with open(path, encoding="utf-8") as fh:
         record = json.load(fh)
     pick = lambda want: {p["name"]: p["reason"] for p in record["packages"] if p["selected"] is want}
-    return {
+    summary = {
         "mode": record["mode"],
         "reason": record.get("all_reason", ""),
         "selected": pick(True),
         "skipped": pick(False),
     }
+    if "symbol_selection" in record:
+        summary["symbol_selection"] = record["symbol_selection"]
+    return summary
 
 
 def report_doc(c, not_started, skipped_at_run, checks=()):
