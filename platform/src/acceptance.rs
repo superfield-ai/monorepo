@@ -191,8 +191,8 @@ pub const HOSTING_UI_PRODUCT_ACCEPTANCE: AcceptanceContract = AcceptanceContract
 // Intent: two real org workloads with separate VM authority, ingress, queues, volumes and credential
 //         sessions, with no cross-org socket, endpoint, layer, volume or secret access through normal
 //         operation and host/guest recovery; unsupported hosts stay refused.
-// Approach: checked against this contract. It depends on the org VM design, which is unrecorded
-//           (`fastenv::placement::OrgVmDesignQuestion`, reached here only by name).
+// Approach: checked against this contract. It depends on the org VM design, which is written down with two owner decisions
+//           still open (`fastenv::placement::OrgVmDesignQuestion`, reached here only by name).
 // Status: proposed scaffold. No VM, org or drill exists.
 const TWO_ORG_VMS: &[&str] = &["platform-edge", "platform-worker", "org-vm-a", "org-vm-b", "fastenv"];
 pub const ORG_VM_ACCEPTANCE: AcceptanceContract = AcceptanceContract {

@@ -27,7 +27,7 @@ Third-pass seams:
 
 - Acceptance and defeat runs. `fastenv::conformance::acceptance` holds `AcceptanceContract`, `RecordedRun` and `AcceptanceRefusal`. It reuses the conformance `Subject`, `EvidenceTier`, `CaseResult` and `Outcome`. It defines `I5_DEFEAT_RUN` (fastenv-defeat-run-i5) and `NATIVE_CONTAINMENT_PROTOTYPE` (fastenv-native-containment-prototype). Melt reuses it for `scheduler::RECOVERY_ACCEPTANCE` (melt-scheduler-recovery-acceptance). Platform may not link FastEnv, so `superfield_platform::acceptance` is a smaller copy with the four product contracts: hosting UI, org VM, runtime vision, and tasks and CI. Every contract is version 0, and a version 0 contract always refuses. A run claiming a tier above its provider's ceiling is refused as relabelled. Skips, missing cases, missing real processes, advisory evidence and substitutes are refused too.
 - CI coverage. `forge_ci::selection::FASTENV_COVERAGE` reads the existing `PackageSelection` record (fastenv-ci-regression-coverage). It counts no `all` run, because fastenv is in no CI lane today. CI selection is unchanged.
-- Decisions. `placement::OrgVmDesignQuestion` (fastenv-ext-vm-design) and `placement::SiblingPlacementDecision` (runtime-sibling-placement-decision) have one state, `Unrecorded`, and refuse use. `native_nesting_standing` restates the confirmed PRD rule: a sibling is never native nesting. No canonical document was edited.
+- Decisions. `placement::OrgVmDesignQuestion` (fastenv-ext-vm-design, since delivered: seven questions `Designed`, two `OwnerDecisionOpen`) and `placement::SiblingPlacementDecision` (runtime-sibling-placement-decision) refuse use; the sibling decision has one state, `Unrecorded`. `native_nesting_standing` restates the confirmed PRD rule: a sibling is never native nesting. No canonical document was edited.
 - Inventories. `melt_runtime::launcher_retirement` (melt-runtime-delete-launcher) lists launcher modules and always reports a removal blocker. `superfield_platform::defeat_hooks` (platform-defeat-hooks-test-only) lists the nine `x-defeat-*` hooks. All nine are live and ungated in the shipped binary today. Comments mark every header read in `requests.rs`, `projects.rs` and `eula.rs`. No read was changed.
 - `cases.rs`: breadcrumbs at the two gap rows whose owners are no longer open say the reassignment belongs to fastenv-native-foundation-conformance. The owner strings are unchanged.
 
@@ -47,7 +47,7 @@ Phase 3 is `melt_runtime::runtime_review::review` feeding `platform/examples/cus
 - Every trait added here has no implementation. ctl's `backend_available(CiBackend::Fastenv)` still answers false.
 - `blueprint/tooling/port.ts` exports `unported`, which throws.
 - Every `AcceptanceContract::refusals` and `review` returns at least `ContractIsProposal` while the version is 0. Neither type has an accepted state.
-- `require_org_vm_design` and `SiblingPlacementDecision::require_recorded` always refuse, and `removal_blockers` always includes `NativeDefaultNotRecorded`.
+- `require_org_vm_design` refuses while an owner decision is open, `SiblingPlacementDecision::require_recorded` always refuses, and `removal_blockers` always includes `NativeDefaultNotRecorded`.
 - The nine `x-defeat-*` hooks remain live in the shipped Platform binary. That is a known security defect owned by platform-defeat-hooks-test-only, and this pass does not fix it.
 
 ## Retained versus throwaway
