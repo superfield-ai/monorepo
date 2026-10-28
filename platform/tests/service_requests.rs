@@ -10,14 +10,10 @@ use std::process::{Child, Command, Output, Stdio};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
 use melt_core::Redacted;
-use melt_cred::ccsd::SIGN_DOMAIN;
 use melt_pg::{ConnectOptions, Connection};
 use melt_runtime::testpg::{TestPg, DATABASE, USER};
-use p256::ecdsa::signature::Signer;
-use p256::ecdsa::Signature;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
@@ -217,37 +213,7 @@ struct Agent {
 fn claim(origin: &str) -> Agent {
     let browser = common::browser::Browser::new();
     let (address, _) = browser.pair(origin);
-    let key = melt_auth::token::generate_signing_key().unwrap();
-    let public = URL_SAFE_NO_PAD.encode(key.verifying_key().to_sec1_point(false).as_bytes());
-    let c = call(
-        &format!("{origin}/v1/claims/challenges"),
-        "POST",
-        None,
-        None,
-        Some(&json!({ "pairing_address": address, "public_key": public })),
-    );
-    assert_eq!(c.status, 201, "{}", c.body);
-    let c = c.json();
-    let mut signed = SIGN_DOMAIN.to_vec();
-    signed.extend(
-        URL_SAFE_NO_PAD
-            .decode(c["message"].as_str().unwrap())
-            .unwrap(),
-    );
-    let sig: Signature = key.sign(&signed);
-    let sig = URL_SAFE_NO_PAD.encode(sig.normalize_s().to_bytes());
-    let claimed = call(
-        &format!("{origin}/v1/claims"),
-        "POST",
-        None,
-        None,
-        Some(&json!({ "claim_id": c["claim_id"], "public_key": public, "signature": sig })),
-    );
-    assert_eq!(claimed.status, 201, "{}", claimed.body);
-    let token = claimed.json()["session"]["token"]
-        .as_str()
-        .unwrap()
-        .to_string();
+    let token = common::recovery::claim(origin, &address).token;
     let me = call(&format!("{origin}/v1/me"), "GET", Some(&token), None, None).json();
     Agent {
         agent_id: me["agent_id"].as_str().unwrap().to_string(),
