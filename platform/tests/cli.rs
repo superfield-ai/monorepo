@@ -591,6 +591,7 @@ fn sf_recovers_an_agent_to_a_new_browser_and_revokes_the_old_one() {
     let stranger = other_ccsd.unwrap().create_key().unwrap();
     let body = serde_json::json!({
         "pairing_address": addr_b, "public_key": URL_SAFE_NO_PAD.encode(stranger.public_key),
+        "recovery_public_key": common::recovery::RecoveryKey::new().public(),
     })
     .to_string();
     assert_eq!(

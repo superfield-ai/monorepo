@@ -201,19 +201,41 @@ fn claim_bodies_are_typed_and_refuse_unknown_fields() {
     };
 
     // A well-shaped body with escapes reaches the worker. Without a database the worker refuses claims.
-    let ok = r#"{"pairing_address":"a\u0062c","public_key":"x\"y\nz"}"#;
+    let ok = r#"{"pairing_address":"a\u0062c","public_key":"x\"y\nz","recovery_public_key":"r"}"#;
     assert_eq!(code(challenge(ok)), (503, "claims_unavailable".to_string()));
+    // A claim challenge names the owner's recovery key: without it the body is refused before the worker.
     for body in [
-        r#"{"pairing_address":"abc","public_key":"x","origin":"https://evil.test"}"#,
+        r#"{"pairing_address":"abc","public_key":"x","recovery_public_key":"r","origin":"https://evil.test"}"#,
+        r#"{"pairing_address":"abc","public_key":"x"}"#,
         r#"{"pairing_address":"abc"}"#,
-        r#"{"pairing_address":"abc","public_key":7}"#,
+        r#"{"pairing_address":"abc","public_key":7,"recovery_public_key":"r"}"#,
     ] {
         assert_eq!(
             code(challenge(body)),
-            (400, "pairing_address_and_public_key_required".to_string()),
+            (
+                400,
+                "pairing_address_public_key_and_recovery_public_key_required".to_string()
+            ),
             "{body}"
         );
     }
+    // A claim submission carries the recovery key's proof: without it the body is refused before the worker.
+    let submit = |body: &str| post(api.port, "/v1/claims", None, body);
+    for body in [
+        r#"{"claim_id":"a","public_key":"b","signature":"c"}"#,
+        r#"{"claim_id":"a","public_key":"b","signature":"c","recovery_proof":{"challenge_id":"d"}}"#,
+    ] {
+        assert_eq!(
+            code(submit(body)),
+            (
+                400,
+                "claim_id_public_key_signature_and_recovery_proof_required".to_string()
+            ),
+            "{body}"
+        );
+    }
+    let whole = r#"{"claim_id":"a","public_key":"b","signature":"c","recovery_proof":{"challenge_id":"d","public_key":"e","signature":"f"}}"#;
+    assert_eq!(code(submit(whole)), (503, "claims_unavailable".to_string()));
     assert_eq!(
         code(challenge("not json")),
         (400, "body_must_be_json".to_string())

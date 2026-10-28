@@ -78,10 +78,19 @@ fn the_deployed_edge_serves_tls_and_refuses_a_client_that_does_not_trust_it() {
         "a client that trusts another authority reached the edge: {refused:?}"
     );
 
-    // Plain HTTP to the TLS listener gets no HTTP answer at all.
-    let plain = format!("http://127.0.0.1:{}", h.edge_port);
-    let (status, body) = exchange(&plain, None, "GET", "/health", "", "").unwrap();
-    assert_ne!(status, 200, "plain HTTP reached the TLS edge: {body}");
+    // Plain HTTP to the TLS listener gets no HTTP answer at all. The edge drops a client that does not speak
+    // TLS as soon as it reads the first bytes, so the client may see the connection closed or reset. Both are
+    // that refusal, as long as the listener is still up. A reply with an HTTP status line is not.
+    match try_request(h.edge_port, "GET", "/health", "", "") {
+        Ok((status, body)) => assert_eq!(
+            status, 0,
+            "plain HTTP got an HTTP answer from the TLS edge: {status} {body}"
+        ),
+        Err(e) => assert!(
+            e.closed_by_the_edge() && e.listening.is_ok(),
+            "plain HTTP to the TLS edge was not refused by a live listener: {e}"
+        ),
+    }
 
     // 5. Git over TLS: create, push, and clone back through the deployed edge.
     let agent = push_and_clone(&base, Some(&tls.ca), &work, "ingress", "over tls\n");
