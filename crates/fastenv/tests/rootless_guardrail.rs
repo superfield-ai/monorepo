@@ -91,6 +91,12 @@ const PENDING: &[(&str, &str, &str)] = &[
 /// Names that read a capability set.
 const CAP_READS: &[&str] = &["CapEff", "CapPrm", "CapAmb", "CapInh", "CapBnd", "capget"];
 
+/// Generated seccomp allow-list data, moved from melt-runtime by fastenv-launcher-from-melt. Each string
+/// literal there is a syscall name the filter lets a job make, such as "capget": data, never a call fastenv
+/// makes. The capability scan skips the string literals of these files only. An identifier in them, such as a
+/// planted `capget(..)` call, is still caught (`a_capget_call_in_filter_data_is_still_caught`).
+const SECCOMP_FILTER_DATA: &[&str] = &["src/launcher/seccomp_profile.rs"];
+
 // ── Lexer ────────────────────────────────────────────────────────────────
 
 /// A source file with comments blanked and string contents lifted out.
@@ -349,6 +355,11 @@ fn test_ranges(code: &str) -> Vec<(usize, usize)> {
 /// Rule 3: capability reads in non-test code, as (line, name). Names are
 /// matched in code and in string literals (`"CapEff:"`).
 fn cap_hits(src: &str) -> Vec<(usize, String)> {
+    cap_hits_with(src, true)
+}
+
+/// The capability reads of `src`. With `strings` false, string literals are not read (filter data).
+fn cap_hits_with(src: &str, strings: bool) -> Vec<(usize, String)> {
     let lx = lex(src);
     let tests = test_ranges(&lx.code);
     let in_test = |at: usize| tests.iter().any(|&(s, e)| s <= at && at < e);
@@ -360,7 +371,7 @@ fn cap_hits(src: &str) -> Vec<(usize, String)> {
             }
         }
         for (at, lit) in &lx.strings {
-            if lit.contains(name) && !in_test(*at) {
+            if strings && lit.contains(name) && !in_test(*at) {
                 hits.push((line_of(&lx.code, *at), (*name).to_owned()));
             }
         }
@@ -484,13 +495,29 @@ fn scan_finds_no_privileged_tool_outside_the_pending_list() {
 #[test]
 fn scan_finds_no_capability_read_in_non_test_code() {
     let mut bad = Vec::new();
+    let mut data_needs_exemption = vec![false; SECCOMP_FILTER_DATA.len()];
     for (path, src) in sources() {
+        let filter_data = SECCOMP_FILTER_DATA.iter().position(|f| *f == path);
+        if let Some(k) = filter_data {
+            data_needs_exemption[k] = !cap_hits(&src).is_empty();
+        }
         bad.extend(
-            cap_hits(&src)
+            cap_hits_with(&src, filter_data.is_none())
                 .into_iter()
                 .map(|(l, n)| format!("{path}:{l}: reads {n}")),
         );
     }
+    let stale: Vec<&str> = SECCOMP_FILTER_DATA
+        .iter()
+        .zip(&data_needs_exemption)
+        .filter(|(_, needed)| !**needed)
+        .map(|(f, _)| *f)
+        .collect();
+    assert!(
+        stale.is_empty(),
+        "SECCOMP_FILTER_DATA entries that are gone or name no capability call; remove them:\n{}",
+        stale.join("\n")
+    );
     assert!(
         bad.is_empty(),
         "fastenv never reads its capability sets to gate behavior (prd.md RL-2):\n{}",
@@ -562,6 +589,22 @@ fn f() {
     // "ip address" starts with the tool, so it counts: a command line.
     let tools: Vec<&str> = tool_hits(src).into_iter().map(|(_, t)| t).collect();
     assert_eq!(tools, vec!["ip"]);
+}
+
+#[test]
+fn a_capget_call_in_filter_data_is_still_caught() {
+    let src = r#"
+pub(crate) const ALLOW: &[(&str, i64)] = &[("capget", 125), ("capset", 126)];
+fn gate() -> bool {
+    unsafe { capget(&mut h, &mut d) } == 0
+}
+"#;
+    assert_eq!(cap_hits_with(src, false), vec![(4, "capget".to_owned())]);
+    assert_eq!(
+        cap_hits(src).len(),
+        2,
+        "without the exemption the data is a hit too"
+    );
 }
 
 #[test]
