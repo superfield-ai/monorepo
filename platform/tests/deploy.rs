@@ -16,8 +16,20 @@
 //! The test runs as an ordinary user. `melt` is capped to the unprivileged tier (`MELT_RUNTIME_TIER`), so it runs
 //! the same way as root on a host that opts into root. A host that cannot give the tier (Landlock ABI 4 and a seccomp filter)
 //! fails the test by name. It never skips. Each test process keeps its runtime root, layer cache, and scratch files
-//! in its own directory under `target/melt-deploy-test/<pid>-<n>`, removed at the end; a crashed run's directory is
-//! swept by the next run. The `melt` binary is built by this test unless `MELT_BIN` names one.
+//! in its own directory under `target/melt-deploy-test/<pid>-<n>`, removed at the end. The `melt` binary is built by
+//! this test unless `MELT_BIN` names one.
+//!
+//! A test process that is killed never unwinds, so its `Host` never stops what it deployed. Two tests kill one with
+//! `SIGKILL` after a real deploy, in a child test process with a runs directory of its own:
+//!
+//! - `a_killed_deploy_test_leaves_no_melt_or_platform_process_behind`: melt-runtime's `testreap` watchdog kills
+//!   every `melt` and `superfield-platform` process of the dead process's runs, and removes the runs, within
+//!   `REAP_BOUND`. Defeat run: `MELT_TEST_NO_REAPER=<target>/melt-deploy-test-reap-killed` keeps the watchdog from
+//!   starting, and the test fails naming the processes that outlived the child.
+//! - `a_new_run_removes_the_runs_and_processes_a_killed_run_left`: the child runs without a watchdog, its processes
+//!   outlive it, and the next process's `prepare_runs`, which `Host` calls before it starts, stops and removes them.
+//!
+//! Every process is found by its run directory on its command line, so nothing else on the host is touched.
 
 mod common;
 #[path = "common/deployed.rs"]
@@ -25,8 +37,12 @@ mod deployed;
 #[path = "../../melt/crates/melt-runtime/tests/support/mod.rs"]
 mod support;
 
-use melt_runtime::Digest;
+use melt_runtime::{testreap, Digest};
 use std::fs;
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
 
 use deployed::*;
 use melt_pg::Connection;
@@ -181,4 +197,197 @@ fn platform_deploys_serves_git_rolls_back_a_bad_release_and_upgrades_on_melt_run
     push_and_clone(&h.base(), None, &work, "second", "second\n");
 
     h.stop(&good);
+}
+
+/// Names the test a child process deploys for.
+const REAP_CHILD: &str = "PLATFORM_DEPLOY_REAP_CHILD";
+/// How long the watchdog gets after the test process is gone: it looks once a second, then kills.
+const REAP_BOUND: Duration = Duration::from_secs(30);
+/// How long a child gets to deploy.
+const DEPLOY_LIMIT: Duration = Duration::from_secs(600);
+
+/// In a child started by [`start_deployed_child`] for `name`: deploy one Platform release, the seed job and the
+/// edge, print `DEPLOYED <run dir>`, and wait to be killed. Returns `false` in any other process.
+fn deployed_child_role(name: &str) -> bool {
+    if std::env::var_os(REAP_CHILD).is_none_or(|v| v != name) {
+        return false;
+    }
+    let h = Host::new();
+    let Secrets {
+        admin,
+        token,
+        app_password,
+    } = init_host(&h);
+    let image = write_image(&h.layout, &platform_image("1")).digest;
+    let spec = h.spec(
+        "platform-1",
+        &h.seed_job(&image, &admin),
+        &[h.edge(&image, &app_password, &token, "")],
+    );
+    let run = h.deploy(&spec);
+    assert_eq!(run.code, 0, "{}", run.text);
+    assert_eq!(h.service(&spec, "platform").0, "healthy");
+    println!("DEPLOYED {}", h.dir.display());
+    loop {
+        std::thread::sleep(Duration::from_secs(60));
+    }
+}
+
+/// Start the test `name` again in a child test process whose runs are under `runs`, with `env`, and wait until it
+/// has deployed. Returns the child and its run directory.
+fn start_deployed_child(name: &str, runs: &Path, env: &[(&str, &str)]) -> (Child, PathBuf) {
+    let mut cmd = Command::new(std::env::current_exe().unwrap());
+    cmd.args([name, "--exact", "--nocapture", "--test-threads=1"])
+        .env(REAP_CHILD, name)
+        .env(RUNS_ENV, runs)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit());
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    let mut child = cmd.spawn().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut seen = Vec::new();
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            // libtest prints `test <name> ... ` before the test's own output, on the same line.
+            if let Some((_, dir)) = line.split_once("DEPLOYED ") {
+                let _ = tx.send(Ok(PathBuf::from(dir.trim())));
+                return;
+            }
+            seen.push(line);
+        }
+        let _ = tx.send(Err(seen.join("\n")));
+    });
+    match rx.recv_timeout(DEPLOY_LIMIT) {
+        Ok(Ok(dir)) => (child, dir),
+        Ok(Err(out)) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("the child test process for {name} never deployed:\n{out}");
+        }
+        Err(_) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("the child test process for {name} did not deploy within {DEPLOY_LIMIT:?}");
+        }
+    }
+}
+
+/// The run directories of process `pid` under `runs`.
+fn runs_of(runs: &Path, pid: u32) -> Vec<PathBuf> {
+    fs::read_dir(runs)
+        .map(|d| {
+            d.flatten()
+                .map(|e| e.path())
+                .filter(|p| testreap::owner(p) == Some(pid as i32))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Whatever a reaper test left under its runs directory goes, also when the test fails.
+struct ReapCleanup {
+    melt: PathBuf,
+    runs: PathBuf,
+}
+
+impl Drop for ReapCleanup {
+    fn drop(&mut self) {
+        testreap::sweep(&self.runs, |run| stop_run(&self.melt, run));
+        let _ = testreap::reap(&format!("{}/", self.runs.display()));
+        testreap::remove_tree(&self.runs);
+    }
+}
+
+#[test]
+fn a_killed_deploy_test_leaves_no_melt_or_platform_process_behind() {
+    let name = "a_killed_deploy_test_leaves_no_melt_or_platform_process_behind";
+    if deployed_child_role(name) {
+        return;
+    }
+    let runs = target_dir().join("melt-deploy-test-reap-killed");
+    let _cleanup = ReapCleanup {
+        melt: melt_binary(),
+        runs: runs.clone(),
+    };
+    let (mut child, dir) = start_deployed_child(name, &runs, &[]);
+    let pattern = format!("{}/{}-", runs.display(), child.id());
+    let before = testreap::processes(&pattern);
+    assert!(
+        before
+            .iter()
+            .any(|(_, c)| c.contains("superfield-platform")),
+        "no Platform process names {pattern}: {before:?}"
+    );
+    // The service's path supervisor is a fork of `melt deploy`, and it names the run's spec.
+    assert!(
+        before.iter().any(|(_, c)| c.contains("melt deploy")),
+        "no melt process names {pattern}: {before:?}"
+    );
+    assert!(dir.is_dir());
+
+    child.kill().unwrap();
+    child.wait().unwrap();
+    let deadline = Instant::now() + REAP_BOUND;
+    loop {
+        let left = testreap::processes(&pattern);
+        let dirs = runs_of(&runs, child.id());
+        if left.is_empty() && dirs.is_empty() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{REAP_BOUND:?} after the test process was killed, these processes of its runs still run: {left:?}, \
+             and these runs are still there: {dirs:?}. Before the kill they were: {before:?}"
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+#[test]
+fn a_new_run_removes_the_runs_and_processes_a_killed_run_left() {
+    let name = "a_new_run_removes_the_runs_and_processes_a_killed_run_left";
+    if deployed_child_role(name) {
+        return;
+    }
+    let runs = target_dir().join("melt-deploy-test-reap-sweep");
+    let melt = melt_binary();
+    let _cleanup = ReapCleanup {
+        melt: melt.clone(),
+        runs: runs.clone(),
+    };
+    // The child starts no watchdog for its runs, as a run killed together with its watchdog would.
+    let (mut child, dir) = start_deployed_child(
+        name,
+        &runs,
+        &[(testreap::NO_REAPER, runs.to_str().unwrap())],
+    );
+    let pattern = format!("{}/{}-", runs.display(), child.id());
+    child.kill().unwrap();
+    child.wait().unwrap();
+    // Longer than a watchdog would take: there is none, so the deployed processes outlive the child.
+    std::thread::sleep(Duration::from_secs(3));
+    let orphans = testreap::processes(&pattern);
+    assert!(
+        orphans
+            .iter()
+            .any(|(_, c)| c.contains("superfield-platform")),
+        "the killed run left no Platform process to sweep: {orphans:?}"
+    );
+    assert!(dir.is_dir());
+
+    // What a test process does before it starts a run.
+    prepare_runs(&melt, &runs);
+    let left = testreap::processes(&pattern);
+    assert!(
+        left.is_empty(),
+        "these processes of the killed run outlived the sweep: {left:?}"
+    );
+    assert!(
+        runs_of(&runs, child.id()).is_empty(),
+        "{} is still there",
+        dir.display()
+    );
 }
