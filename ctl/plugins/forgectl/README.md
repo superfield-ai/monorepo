@@ -21,7 +21,7 @@ This plugin isn't listed anywhere — it's discovered through a private local ma
 
 **Persistent (recommended)** — one-time setup, survives across sessions on this machine:
 ```
-/plugin marketplace add /path/to/superfield/ctl
+/plugin marketplace add /path/to/superfield/monorepo/ctl
 /plugin install forgectl@superfield-forgectl
 ```
 Note: this **copies** the plugin into `~/.claude/plugins/cache/` at install time — it does not run in place. Editing the source has no effect on an already-installed copy, and picking the edits up takes more than one step. Read *Version-keyed cache* below before you change anything under `plugins/forgectl/`.
@@ -40,7 +40,7 @@ The same package is available from the repository's Codex marketplace at
 plugin root:
 
 ```
-codex plugin marketplace add /path/to/superfield/ctl
+codex plugin marketplace add /path/to/superfield/monorepo/ctl
 codex plugin add forgectl@superfield-forgectl
 ```
 
@@ -82,7 +82,7 @@ Bumping is necessary but not sufficient. The bump only decides what a refresh *w
 The command that does the work is the update:
 
 ```
-claude plugin marketplace add /path/to/superfield/ctl        # only if the registered path is stale
+claude plugin marketplace add /path/to/superfield/monorepo/ctl        # only if the registered path is stale
 claude plugin update forgectl@superfield-forgectl --scope local
 ```
 

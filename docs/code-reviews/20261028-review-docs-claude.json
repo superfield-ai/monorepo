@@ -1,0 +1,1886 @@
+{
+  "schema_version": 1,
+  "review": "review-docs",
+  "repository": "git@github.com:superfield-ai/monorepo.git",
+  "branch": "review-docs-prd",
+  "commit": "70bca6111903241c828f9bbd55a2700d90eb16f6",
+  "reviewed_at": "2026-10-28",
+  "scope": [
+    "platform/docs/prd.md requirements P1 to P21, user journey, Service catalog (lines 36-52), three personas, against platform/src and platform/tests",
+    "docs/prd.md, docs/technical-requirements.md, docs/architecture.md, docs/testing.md, docs/eval-design.md, README.md against crates/sf-*, crates/nexum, crates/superfield, studio/, evals/",
+    "The relationship between docs/prd.md and platform/docs/prd.md and whether docs/engineering-strategy.md reconciles them",
+    "Open products against their catalog row and the expert builder persona: melt/, ctl/, crates/fastenv, crates/sharp, wham/, blueprint/, ccsd/, anomaly/",
+    "Exclusions: platform/docs/prd.md and docs/engineering-strategy.md were read-only; no edit to canonical owner decisions"
+  ],
+  "verdict": "The repository does not yet deliver on either PRD: the hosted Platform stops at request intake with no executor behind any of the nine catalog services, the root PRD's on-prem appliance has no plan entry, the two PRDs share the names Forge and Studio for different things.",
+  "findings": [
+    {
+      "id": "review-docs-001",
+      "review": "review-docs",
+      "classification": "STALE",
+      "severity": "low",
+      "confidence": "high",
+      "requirement": "docs/prd.md:196",
+      "evidence": ["README.md:52", "README.md:64", "README.md:67"],
+      "impact": "The root README pointed Sharp at an archived GitHub repository, called Studio a web control panel that no longer ships, and named a deleted `orchestrator/` directory.",
+      "recommendation": "Fixed in this branch: Sharp points at `crates/sharp`, the Studio entry says only the HTTP API ships, the glossary drops the deleted directory. Worker ids: B-022, B-023. Status in this branch: fixed.",
+      "owner": "architecture",
+      "related_findings": []
+    },
+    {
+      "id": "review-docs-002",
+      "review": "review-docs",
+      "classification": "GAP_DOC",
+      "severity": "high",
+      "confidence": "high",
+      "requirement": "platform/docs/prd.md:45 (Telemetry row)",
+      "evidence": [
+        "anomaly/ (no README.md, AGENTS.md, or docs/ directory)",
+        "anomaly/crates/anomaly/src/lib.rs:1-20"
+      ],
+      "impact": "The catalog sells Telemetry built on `anomaly`. The product has no page a buyer or an expert builder can read. Its decisions live in a Melt runtime document.",
+      "recommendation": "Owner decides whether anomaly is a product (then it needs README, AGENTS.md, prd, architecture under `anomaly/docs/`) or a Melt library (then the catalog row names `melt-collector`). Worker ids: C-ANOMALY-01. Status in this branch: open.",
+      "owner": "decision",
+      "related_findings": []
+    },
+    {
+      "id": "review-docs-003",
+      "review": "review-docs",
+      "classification": "STALE_HEADER",
+      "severity": "low",
+      "confidence": "high",
+      "requirement": "platform/docs/prd.md:45",
+      "evidence": ["anomaly/crates/anomaly/src/lib.rs:10-20"],
+      "impact": "The crate header listed every module except `agent` and `proto`. It did not say the crate ships no binary and no retention job.",
+      "recommendation": "Fixed in this branch: the header names both modules and states the library-only shape. Worker ids: C-ANOMALY-05. Status in this branch: fixed.",
+      "owner": "code",
+      "related_findings": []
+    },
+    {
+      "id": "review-docs-004",
+      "review": "review-docs",
+      "classification": "GAP_IMPL",
+      "severity": "medium",
+      "confidence": "high",
+      "requirement": "platform/docs/prd.md:45 (\"with retention\")",
+      "evidence": [
+        "anomaly/crates/anomaly/src/query.rs:351",
+        "anomaly/crates/anomaly/src/store.rs:187",
+        "melt/crates/melt-telemetry/src/collector.rs:2-6,29"
+      ],
+      "impact": "Retention in anomaly is one 30-day constant on a query window. The prune lives in Melt's collector. A builder using anomaly without Melt gets no retention.",
+      "recommendation": "Either the catalog names `melt-collector` beside `anomaly`, or the retention prune moves into `anomaly::store` as a library call. Worker ids: C-ANOMALY-03. Status in this branch: open.",
+      "owner": "decision",
+      "related_findings": []
+    },
+    {
+      "id": "review-docs-005",
+      "review": "review-docs",
+      "classification": "MISSING_COMMENT",
+      "severity": "medium",
+      "confidence": "high",
+      "requirement": "anomaly crate rustdoc",
+      "evidence": [
+        "anomaly/crates/anomaly/src/conventions.rs (58 undocumented pub items)",
+        "anomaly/crates/anomaly/src/model.rs (43)",
+        "anomaly/crates/anomaly/src/analysis.rs (43)",
+        "anomaly/crates/anomaly/src/query.rs (36)"
+      ],
+      "impact": "`RUSTFLAGS=\"-W missing_docs\" cargo check` reports 378 undocumented public items, 52 of them in generated `proto/`. The expert builder has an undocumented API.",
+      "recommendation": "File an anomaly feature to document the public surface outside `proto/`. Worker ids: C-ANOMALY-06. Status in this branch: open.",
+      "owner": "code",
+      "related_findings": []
+    },
+    {
+      "id": "review-docs-006",
+      "review": "review-docs",
+      "classification": "GAP_IMPL",
+      "severity": "medium",
+      "confidence": "high",
+      "requirement": "platform/docs/prd.md:48 (Superfield inference row)",
+      "evidence": [
+        "blueprint/README.md:11",
+        "blueprint/docs/deterministic-evaluator.md:21-25"
+      ],
+      "impact": "The only Blueprint-grounded check today is one lexical check (`retired-terms`) over Blueprint's own rule YAML. No check evaluates customer source. No Blueprint doc mentions Dave.",
+      "recommendation": "Owner confirms the catalog row means the deterministic track only. The Blueprint group files checks that evaluate source snapshots. Worker ids: C-BLUEPRINT-05. Status in this branch: open.",
+      "owner": "product",
+      "related_findings": []
+    },
+    {
+      "id": "review-docs-007",
+      "review": "review-docs",
+      "classification": "INCONSISTENT",
+      "severity": "low",
+      "confidence": "high",
+      "requirement": "blueprint/AGENTS.md:32",
+      "evidence": ["blueprint/README.md:37", "blueprint/ci/gates.sh:24"],
+      "impact": "README said the gate runs \"the retired terms tests\". The gate runs 22 unit tests across three files.",
+      "recommendation": "Fixed in this branch in README.md:37 and the gates.sh header comment. Worker ids: C-BLUEPRINT-03. Status in this branch: fixed.",
+      "owner": "architecture",
+      "related_findings": []
+    },
+    {
+      "id": "review-docs-008",
+      "review": "review-docs",
+      "classification": "GAP_IMPL",
+      "severity": "high",
+      "confidence": "high",
+      "requirement": "blueprint/docs/deterministic-evaluator.md:3; platform/docs/prd.md P3",
+      "evidence": [
+        "blueprint/docs/deterministic-evaluator.md:3",
+        "git tag (no Blueprint tag in the worktree)",
+        "forgectl show-feature platform-blueprint-audit (in progress, criteria ticked 28 Oct 2026)"
+      ],
+      "impact": "The Platform audit must pin an immutable Blueprint release. None exists. The evaluator feature's own done-condition is half met.",
+      "recommendation": "Cut the release tag the handoff names, or the owner records that the audit pins a commit sha. Then `deterministic-evaluator.md:3` says which. Worker ids: C-BLUEPRINT-02. Status in this branch: open.",
+      "owner": "decision",
+      "related_findings": []
+    },
+    {
+      "id": "review-docs-009",
+      "review": "review-docs",
+      "classification": "UNRESOLVED_DECISION",
+      "severity": "low",
+      "confidence": "medium",
+      "requirement": "docs/engineering-strategy.md section 3 (the plan is the only tracker)",
+      "evidence": ["blueprint/docs/plan.md:1-40"],
+      "impact": "A seven-phase roadmap with no feature ids or status reads as a second tracker. Its phases 1 to 3 overlap merged work without saying so.",
+      "recommendation": "Owner decides whether `plan.md` stays as a direction document that names the forgectl plan as the tracker, or folds into `docs/scope.md`. Worker ids: C-BLUEPRINT-04. Status in this branch: open.",
+      "owner": "decision",
+      "related_findings": []
+    },
+    {
+      "id": "review-docs-010",
+      "review": "review-docs",
+      "classification": "STALE",
+      "severity": "high",
+      "confidence": "high",
+      "requirement": "platform/docs/prd.md:44 (Credential management row)",
+      "evidence": [
+        "ccsd/README.md:5",
+        "ccsd/docs/plan.md:5,7",
+        "ccsd/docs/architecture.md:3,87",
+        "ccsd/crates/core/src/lib.rs:14-15",
+        "ccsd/crates/core/src/daemon.rs (module header)",
+        "ccsd/crates/protocol/src/lib.rs:20-28"
+      ],
+      "impact": "Six files described CCSD as it was before 27 October 2026. None mentioned the Hero Pass control wire (message types 32 to 57) or that the shipped binary answers it `Unavailable`.",
+      "recommendation": "Fixed in this branch with dated notes in all six files. The architecture matrix rows (`ccsd/docs/architecture.md:91-110`) still need a per-row pass by the ccsd group. Worker ids: C-CCSD-01, C-CCSD-04. Status in this branch: partly fixed.",
+      "owner": "architecture",
+      "related_findings": []
+    },
+    {
+      "id": "review-docs-011",
+      "review": "review-docs",
+      "classification": "STALE",
+      "severity": "medium",
+      "confidence": "high",
+      "requirement": "docs/engineering-strategy.md section 3 (Licensing)",
+      "evidence": [
+        "ccsd/README.md:41",
+        "ccsd/docs/CI.md:42",
+        "Cargo.toml:75",
+        "LICENSE.md"
+      ],
+      "impact": "CCSD docs said the workspace declares Apache-2.0 with no root license file. The root declares `MIT OR Apache-2.0` with both texts present.",
+      "recommendation": "Fixed in this branch. Worker ids: C-CCSD-02. Status in this branch: fixed.",
+      "owner": "architecture",
+      "related_findings": []
+    },
+    {
+      "id": "review-docs-012",
+      "review": "review-docs",
+      "classification": "STALE_HEADER",
+      "severity": "low",
+      "confidence": "high",
+      "requirement": "ccsd/docs/plan.md (public symbols document preconditions)",
+      "evidence": [
+        "ccsd/crates/audit/src/lib.rs",
+        "ccsd/crates/policy/src/lib.rs",
+        "ccsd/crates/scanner/src/lib.rs",
+        "ccsd/crates/core/src/audit.rs"
+      ],
+      "impact": "Three stub crates promise Ed25519 chains, tier classification, and leak detection. The real code sits in `ccsd-core` with ES256.",
+      "recommendation": "Owner decides whether to delete the three stub crates or move the core modules into them. Worker ids: C-CCSD-10. Status in this branch: open.",
+      "owner": "decision",
+      "related_findings": []
+    },
+    {
+      "id": "review-docs-013",
+      "review": "review-docs",
+      "classification": "MISSING_COMMENT",
+      "severity": "medium",
+      "confidence": "high",
+      "requirement": "ccsd/docs/plan.md (cross-cutting requirements)",
+      "evidence": [
+        "ccsd/crates/protocol/src/lib.rs (161 undocumented pub items before edits)",
+        "ccsd/crates/core/src/journal.rs (110)",
+        "ccsd/crates/core/src/policy.rs (71)",
+        "ccsd/crates/core/src/runtime.rs (70)"
+      ],
+      "impact": "725 undocumented public items under `ccsd/`, most of them fields and variants.",
+      "recommendation": "Partly fixed in this branch: the 32 `Message` variants of the wire contract now carry `///`. The rest is a ccsd feature. Worker ids: C-CCSD-11. Status in this branch: partly fixed.",
+      "owner": "code",
+      "related_findings": []
+    },
+    {
+      "id": "review-docs-014",
+      "review": "review-docs",
+      "classification": "STALE",
+      "severity": "high",
+      "confidence": "high",
+      "requirement": "docs/engineering-strategy.md section 4 (What CI evidence covers)",
+      "evidence": [
+        "ccsd/docs/CI.md:3",
+        "ccsd/crates/core/tests/ (2,331 lines)",
+        "scripts/ci-gates.sh"
+      ],
+      "impact": "CI.md said no executable tests exist. 227 CCSD tests ran green in this review through the gate of record.",
+      "recommendation": "Fixed in this branch: the status line names the tests and the forgectl CI lane. Worker ids: C-CCSD-03. Status in this branch: fixed.",
+      "owner": "tests",
+      "related_findings": []
+    },
+    {
+      "id": "review-docs-015",
+      "review": "review-docs",
+      "classification": "GAP_IMPL",
+      "severity": "high",
+      "confidence": "high",
+      "requirement": "platform/docs/prd.md:44 (\"audit receipts\", \"scoped credentials issued under policy\")",
+      "evidence": [
+        "ccsd/docs/adr/0011-audit-receipts.md:3",
+        "ccsd/docs/architecture.md:97-108",
+        "ccsd/crates/core/src/bin/ccsd.rs:60"
+      ],
+      "impact": "Receipts are a proposed ADR. Policy-scoped release exists as a library no binary serves. The catalog sells both to a caller who cannot reach them.",
+      "recommendation": "The catalog row says \"built on CCSD keys today; issuance and receipts planned\", or the ccsd group ranks control-wire exposure, a CLI, and ADR 0011 above M2. Worker ids: C-CCSD-07. Status in this branch: open.",
+      "owner": "product",
+      "related_findings": []
+    },
+    {
+      "id": "review-docs-016",
+      "review": "review-docs",
+      "classification": "UNRESOLVED_DECISION",
+      "severity": "medium",
+      "confidence": "high",
+      "requirement": "docs/engineering-strategy.md section 3 (\"One hard part built twice\")",
+      "evidence": [
+        "ccsd/ (grep melt-cred: zero hits)",
+        "melt/crates/melt-cred/Cargo.toml:12"
+      ],
+      "impact": "CCSD's docs do not know Melt keeps its own key store. The boundary is undocumented on the CCSD side.",
+      "recommendation": "Owner records in `ccsd/docs/architecture.md` or `melt/docs/decisions.md` which keys live where. Worker ids: C-CCSD-08. Status in this branch: open.",
+      "owner": "decision",
+      "related_findings": []
+    },
+    {
+      "id": "review-docs-017",
+      "review": "review-docs",
+      "classification": "INCONSISTENT",
+      "severity": "high",
+      "confidence": "high",
+      "requirement": "docs/engineering-strategy.md section 2 and section 5 item 1",
+      "evidence": ["ccsd/docs/plan.md:9", "docs/engineering-strategy.md:22"],
+      "impact": "The strategy says CCSD shipped M0 and M1. CCSD's plan defines M0 as test harnesses and M1 as local foundations with a CLI, both absent. Only the IPC and key-operation bullet shipped.",
+      "recommendation": "Owner redefines M0 and M1 in `plan.md` to what shipped, or corrects the strategy to \"socket protocol and key operations shipped\". Worker ids: C-CCSD-05. Status in this branch: open.",
+      "owner": "decision",
+      "related_findings": []
+    },
+    {
+      "id": "review-docs-018",
+      "review": "review-docs",
+      "classification": "STALE",
+      "severity": "medium",
+      "confidence": "high",
+      "requirement": "platform/docs/prd.md:44",
+      "evidence": [
+        "ccsd/docs/prd.md:3",
+        "ccsd/docs/DESIGN.md:3",
+        "ccsd/docs/architecture.md:87-110"
+      ],
+      "impact": "PRD and DESIGN said no capability or control is implemented. The architecture matrix and the code show a tested library subset.",
+      "recommendation": "Fixed in this branch with a pointer to the matrix. \"Nothing is supported\" stays. Worker ids: C-CCSD-09. Status in this branch: fixed.",
+      "owner": "prd",
+      "related_findings": []
+    },
+    {
+      "id": "review-docs-019",
+      "review": "review-docs",
+      "classification": "STALE",
+      "severity": "low",
+      "confidence": "medium",
+      "requirement": "crates/fastenv/docs/prd.md:80-84 (general container runtime, 23 Oct 2026)",
+      "evidence": [
+        "crates/fastenv/Cargo.toml:6",
+        "crates/fastenv/src/main.rs:20"
+      ],
+      "impact": "Crate description and CLI about-line still say \"copy-on-write workspace forking for AI agent orchestration\".",
+      "recommendation": "Update both strings when the `fastenv-design` group next touches the crate. Worker ids: C-FASTENV-07. Status in this branch: open.",
+      "owner": "code",
+      "related_findings": []
+    },
+    {
+      "id": "review-docs-020",
+      "review": "review-docs",
+      "classification": "STALE",
+      "severity": "high",
+      "confidence": "high",
+      "requirement": "crates/fastenv/docs/prd.md section 0 (always rootless, one launcher)",
+      "evidence": [
+        "crates/fastenv/README.md:1-15 (last touched 13 June 2026, b39f33f0)",
+        "crates/fastenv/docs/architecture.md:3-16"
+      ],
+      "impact": "The first file a reader opens described Firecracker microVMs, `crun`, and host eBPF with no banner. The decision of record says rootless namespaces under one host grant.",
+      "recommendation": "Banner added in this branch. A rewrite of the README body is an owner or `fastenv-design` task. Worker ids: C-FASTENV-01. Status in this branch: partly fixed.",
+      "owner": "architecture",
+      "related_findings": []
+    },
+    {
+      "id": "review-docs-021",
+      "review": "review-docs",
+      "classification": "TEST_SILENT_SKIP",
+      "severity": "medium",
+      "confidence": "high",
+      "requirement": "docs/engineering-strategy.md section 4 (no silent skips)",
+      "evidence": [
+        "crates/fastenv/tests/probe_refusal.rs:29-31,65",
+        "crates/fastenv/tests/grant_host.rs (11 tests, 0.00s)",
+        "crates/fastenv/tests/service_seam.rs:12-29",
+        "ci/not-run-in-ci.tsv:36-45"
+      ],
+      "impact": "Tests decide whether the host is granted from `FASTENV_HOST_GRANT=1`, not from the grant. On a granted host without the variable one probe test fails. Without it `grant_host.rs` returns green having proved nothing. The variable is documented nowhere.",
+      "recommendation": "Document `FASTENV_HOST_GRANT=1` in README and `docs/redesign-architecture.md` section 7, or derive it from `grant::probe()`. Worker ids: C-FASTENV-11. Status in this branch: open.",
+      "owner": "tests",
+      "related_findings": []
+    },
+    {
+      "id": "review-docs-022",
+      "review": "review-docs",
+      "classification": "STALE",
+      "severity": "medium",
+      "confidence": "high",
+      "requirement": "crates/fastenv/docs/prd.md section 0",
+      "evidence": [
+        "crates/fastenv/docs/alternative-isolation-for-agents.md:3-6",
+        "crates/fastenv/docs/ocap-access-control-design.md:3-15"
+      ],
+      "impact": "Two design papers presented the Firecracker wall as a given with no banner.",
+      "recommendation": "Fixed in this branch: pre-redesign banners added. Worker ids: C-FASTENV-03. Status in this branch: fixed.",
+      "owner": "architecture",
+      "related_findings": []
+    },
+    {
+      "id": "review-docs-023",
+      "review": "review-docs",
+      "classification": "STALE",
+      "severity": "low",
+      "confidence": "high",
+      "requirement": "link integrity",
+      "evidence": [
+        "crates/fastenv/docs/implementation-plan.md:6-7",
+        "crates/fastenv/docs/scout/issue-72-findings.md:5",
+        "crates/fastenv/README.md (Related list)"
+      ],
+      "impact": "Five relative links resolved to `docs/docs/...`, a deleted standalone worktree, or archived GitHub repositories.",
+      "recommendation": "Fixed in this branch. Zero broken relative links remain under `crates/fastenv/`. Worker ids: C-FASTENV-02. Status in this branch: fixed.",
+      "owner": "architecture",
+      "related_findings": []
+    },
+    {
+      "id": "review-docs-024",
+      "review": "review-docs",
+      "classification": "INCONSISTENT",
+      "severity": "high",
+      "confidence": "high",
+      "requirement": "platform/docs/prd.md:42 (MicroVMs row)",
+      "evidence": [
+        "crates/fastenv/src/exec.rs:397",
+        "crates/fastenv/src/ns/mod.rs:398,444",
+        "crates/fastenv/docs/prd.md:80-110",
+        "crates/fastenv/docs/redesign-architecture.md:43",
+        "ctl/crates/sandbox/src/backend.rs:54-59",
+        "ctl/README.md:13"
+      ],
+      "impact": "The catalog sells microVMs. FastEnv runs jobs in user namespaces with Landlock and seccomp under a root-owned grant. `flowd` runs CI in Docker. Its fastenv probe is hard-wired to `false`. No Firecracker or KVM is in any exec path.",
+      "recommendation": "Owner renames the row (\"Isolated runs\" or \"Sandboxes\") and records that microVMs means the optional `fastenv-ext-vm` tier, not shipped. A plan feature wires `CiBackend::Fastenv` to the host grant. Worker ids: C-CTL-01, C-FASTENV-08. Status in this branch: open.",
+      "owner": "decision",
+      "related_findings": []
+    },
+    {
+      "id": "review-docs-025",
+      "review": "review-docs",
+      "classification": "INCONSISTENT",
+      "severity": "medium",
+      "confidence": "high",
+      "requirement": "crates/fastenv/docs/prd.md:204 (N-4), :225",
+      "evidence": [
+        "crates/fastenv/src/host_ebpf.rs:9-10",
+        "crates/fastenv/src/host_control_plane.rs:443-452",
+        "crates/fastenv/tests/rootless_guardrail.rs:82-89"
+      ],
+      "impact": "N-4 says core never loads a BPF program. The core crate contains real `bpf(2)` loading reachable through `HostControlPlane`. The guardrail scanner would not catch a new caller.",
+      "recommendation": "Move `host_ebpf` and `guest_ebpf` into `fastenv-ext-ebpf` or delete them. Add `SYS_BPF` to the scanner. Owner picks which (`fastenv-ebpf-program` waits on owner). Worker ids: C-FASTENV-04. Status in this branch: open.",
+      "owner": "decision",
+      "related_findings": []
+    },
+    {
+      "id": "review-docs-026",
+      "review": "review-docs",
+      "classification": "GAP_IMPL",
+      "severity": "medium",
+      "confidence": "high",
+      "requirement": "crates/fastenv/docs/prd.md:189 (RL-8), :211 (N-9)",
+      "evidence": [
+        "crates/fastenv/src/main.rs:24-25",
+        "crates/fastenv/src/registry.rs:7",
+        "crates/fastenv/src/fork.rs:127"
+      ],
+      "impact": "The PRD says state lives only under the user's XDG directories, never `/var`. The CLI defaults `--root` to `/var/lib/fastenv`. Six doc comments cite that path.",
+      "recommendation": "Default to `$XDG_STATE_HOME/fastenv` and fix the six doc comments with it. Behaviour change, so not edited here. Worker ids: C-FASTENV-05. Status in this branch: open.",
+      "owner": "code",
+      "related_findings": []
+    },
+    {
+      "id": "review-docs-027",
+      "review": "review-docs",
+      "classification": "STALE_COMMENT",
+      "severity": "low",
+      "confidence": "high",
+      "requirement": "crates/fastenv/docs/prd.md N-2",
+      "evidence": [
+        "crates/fastenv/src/main.rs:174",
+        "crates/fastenv/src/main.rs:196-197"
+      ],
+      "impact": "`Doctor` help said \"prerequisites for running fastenv microVMs\". `Up` help cited a deleted TypeScript file.",
+      "recommendation": "Fixed in this branch. Worker ids: C-FASTENV-06. Status in this branch: fixed.",
+      "owner": "code",
+      "related_findings": []
+    },
+    {
+      "id": "review-docs-028",
+      "review": "review-docs",
+      "classification": "TEST_DESIGN",
+      "severity": "medium",
+      "confidence": "medium",
+      "requirement": "docs/engineering-strategy.md section 4 (honest tests)",
+      "evidence": [
+        "crates/fastenv/src/rootless_guardrail.rs:233-241",
+        "crates/fastenv/src/ns/mod.rs:398,444",
+        "scratchpad fastenv-test.log (13 unshare calls caught)"
+      ],
+      "impact": "The guardrail rerun counts the launcher's own legitimate `unshare` on a granted host. `cargo test -p fastenv` is red on exactly the hosts the product targets. Fail-fast then hides every integration test.",
+      "recommendation": "Exclude children that exec the grant path, or skip-by-name the exec tests under the filtered rerun. Worker ids: C-FASTENV-09. Status in this branch: open.",
+      "owner": "tests",
+      "related_findings": []
+    },
+    {
+      "id": "review-docs-029",
+      "review": "review-docs",
+      "classification": "GAP_IMPL",
+      "severity": "medium",
+      "confidence": "high",
+      "requirement": "docs/prd.md:53-61 (nine roles)",
+      "evidence": [
+        "crates/sf-auth/src/context.rs:40-69",
+        "crates/sf-db/seed/schema.sql:426,525",
+        "docs/architecture.md:685"
+      ],
+      "impact": "Seven of nine roles exist. Administrator and Partner operator cannot be issued a session.",
+      "recommendation": "Tracked gap. Depends on the two-PRD decision (partner channel). Worker ids: B-008. Status in this branch: open.",
+      "owner": "code",
+      "related_findings": []
+    },
+    {
+      "id": "review-docs-030",
+      "review": "review-docs",
+      "classification": "GAP_IMPL",
+      "severity": "medium",
+      "confidence": "high",
+      "requirement": "docs/prd.md:130,158",
+      "evidence": [
+        "crates/sf-auth/src/federation.rs:95,137",
+        "docs/architecture.md:672"
+      ],
+      "impact": "`IdentityProvider` has only a test stub. Sessions come only from `superfield session issue`.",
+      "recommendation": "Track as a feature. The architecture doc is already honest. Worker ids: B-009. Status in this branch: open.",
+      "owner": "code",
+      "related_findings": []
+    },
+    {
+      "id": "review-docs-031",
+      "review": "review-docs",
+      "classification": "GAP_IMPL",
+      "severity": "medium",
+      "confidence": "high",
+      "requirement": "docs/prd.md:129 (read from systems of record)",
+      "evidence": [
+        "crates/sf-connector/src/lib.rs:210,369",
+        "docs/engineering-strategy.md:81"
+      ],
+      "impact": "Only `InMemoryConnector` exists. The strategy says the seam stays until the owner drops it.",
+      "recommendation": "Owner confirms keep or drop. Worker ids: B-011. Status in this branch: open.",
+      "owner": "decision",
+      "related_findings": []
+    },
+    {
+      "id": "review-docs-032",
+      "review": "review-docs",
+      "classification": "GAP_IMPL",
+      "severity": "medium",
+      "confidence": "high",
+      "requirement": "docs/prd.md:160 (Reliability)",
+      "evidence": [
+        "crates/sf-db/src/backup.rs:34-36,84,157",
+        "docs/architecture.md:391"
+      ],
+      "impact": "`PgBackup::record` writes a metadata row only. Restore is prose. The RPO and RTO in the architecture doc are targets, not behaviour.",
+      "recommendation": "Architecture section Substrate Reliability says unwired. File a feature for a real backup job. Worker ids: B-012. Status in this branch: open.",
+      "owner": "code",
+      "related_findings": []
+    },
+    {
+      "id": "review-docs-033",
+      "review": "review-docs",
+      "classification": "GAP_IMPL",
+      "severity": "high",
+      "confidence": "high",
+      "requirement": "docs/prd.md:96-98,151,155 (validation gate, policy)",
+      "evidence": [
+        "crates/sf-db/src/change.rs:212,565",
+        "crates/sf-db/src/policy.rs:244,445",
+        "crates/sf-loop/src/acceptance.rs:429",
+        "crates/sf-loop/src/lib.rs:304-308"
+      ],
+      "impact": "`transition_change` and `evaluate_change_against_active_policy` have no production caller. Only `insert_change` runs. No change reaches `merged` through the gate. Blueprint fails open in sf-loop.",
+      "recommendation": "File a feature: wire `CodeChangeProposal` through validation and policy, or state in architecture.md that the gate is unwired. Worker ids: B-006. Status in this branch: open.",
+      "owner": "code",
+      "related_findings": []
+    },
+    {
+      "id": "review-docs-034",
+      "review": "review-docs",
+      "classification": "GAP_IMPL",
+      "severity": "medium",
+      "confidence": "high",
+      "requirement": "docs/prd.md:159 (Auditability)",
+      "evidence": [
+        "crates/sf-db/seed/schema.sql:146,304-312,327",
+        "crates/sf-serve/src/routes/auditor.rs:115",
+        "docs/eval-design.md:139-142"
+      ],
+      "impact": "No audit table records agent actions or reasoning. `sharp.episodes` moved to git. eval-design still counts from it.",
+      "recommendation": "Define the audit record in the brain schema. Update eval-design's self-fix source once decided. Worker ids: B-013. Status in this branch: open.",
+      "owner": "data",
+      "related_findings": []
+    },
+    {
+      "id": "review-docs-035",
+      "review": "review-docs",
+      "classification": "MISSING_COMMENT",
+      "severity": "low",
+      "confidence": "high",
+      "requirement": "rustdoc on public symbols",
+      "evidence": [
+        "crates/sf-db/src/testdb.rs:138",
+        "studio/chord-server-rs/src/server.rs:80",
+        "studio/chord-server-rs/src/vamp.rs:134,138",
+        "studio/chord-server-rs/src/session.rs:53,301,431,441"
+      ],
+      "impact": "Eight public items with no `///`.",
+      "recommendation": "Left unwritten on purpose. Document each with its contract in hand. Worker ids: B-026. Status in this branch: open.",
+      "owner": "code",
+      "related_findings": []
+    },
+    {
+      "id": "review-docs-036",
+      "review": "review-docs",
+      "classification": "GAP_IMPL",
+      "severity": "high",
+      "confidence": "high",
+      "requirement": "docs/prd.md:100,106 (Deploying)",
+      "evidence": [
+        "crates/sf-deploy/src/transport.rs:116",
+        "crates/superfield/src/main.rs:355-363",
+        "crates/sf-serve/src/routes/deploy.rs:164-173,180"
+      ],
+      "impact": "`StubTransport` is the only transport. The CLI simulates a ship. Rollback returns a uuid. CI runs return an empty list.",
+      "recommendation": "Architecture section Deploy says stub-only. Feature to back `DeployTransport` with the fastenv deployment tier. Worker ids: B-007. Status in this branch: open.",
+      "owner": "code",
+      "related_findings": []
+    },
+    {
+      "id": "review-docs-037",
+      "review": "review-docs",
+      "classification": "GAP_IMPL",
+      "severity": "medium",
+      "confidence": "high",
+      "requirement": "docs/eval-design.md:139; docs/prd.md:17",
+      "evidence": ["crates/sf-eval/src", "evals/results (empty)"],
+      "impact": "The Forge self-fix metric, the PRD's scoreboard for its thesis, does not exist.",
+      "recommendation": "Keep as a tracked target. eval-design says sequencing step 4. Worker ids: B-014. Status in this branch: open.",
+      "owner": "tests",
+      "related_findings": []
+    },
+    {
+      "id": "review-docs-038",
+      "review": "review-docs",
+      "classification": "TEST_NOT_EXECUTED",
+      "severity": "low",
+      "confidence": "high",
+      "requirement": "docs/engineering-strategy.md:249 (no `#[ignore]` without a plan feature)",
+      "evidence": [
+        "crates/sf-loop (14 ignored)",
+        "crates/sf-serve (18 ignored)",
+        "crates/sf-auth (4 ignored)",
+        "crates/sf-cli (4 ignored)",
+        "crates/superfield (4 ignored)",
+        "ci/skips.tsv"
+      ],
+      "impact": "44 ignored tests across five crates. Whether each is tracked in `ci/skips.tsv` was not verified.",
+      "recommendation": "Check `ci/skips.tsv` ownership for these crates. Worker ids: B-029. Status in this branch: open.",
+      "owner": "tests",
+      "related_findings": []
+    },
+    {
+      "id": "review-docs-039",
+      "review": "review-docs",
+      "classification": "GAP_IMPL",
+      "severity": "medium",
+      "confidence": "high",
+      "requirement": "docs/prd.md:133 (Notification)",
+      "evidence": [
+        "crates/sf-notify/src/notifier.rs:20",
+        "crates/sf-notify/src/channel.rs:113"
+      ],
+      "impact": "A real `WebhookChannel` exists. No crate outside sf-notify calls it. No human is ever alerted.",
+      "recommendation": "Wire `Notifier::notify_awaiting_approval` from the change transition once the gate is wired. Worker ids: B-010. Status in this branch: open.",
+      "owner": "code",
+      "related_findings": []
+    },
+    {
+      "id": "review-docs-040",
+      "review": "review-docs",
+      "classification": "STALE_COMMENT",
+      "severity": "low",
+      "confidence": "high",
+      "requirement": "docs/architecture.md headings",
+      "evidence": [
+        "crates/sf-serve/src/lib.rs",
+        "crates/sf-serve/src/routes/ws.rs",
+        "crates/sf-serve/src/routes/cluster.rs",
+        "crates/sf-serve/src/routes/orchestrator.rs",
+        "crates/sf-cli/src/deploy_ops.rs",
+        "crates/sf-db/tests/rls_workspace_isolation_integration.rs",
+        "crates/sf-loop/src/cursor.rs",
+        "crates/sf-loop/src/lib.rs"
+      ],
+      "impact": "Eleven source back-links cited headings that do not exist. Seven comments cited deleted `packages/`, `orchestrator/migrations/`, or `sharp.runtime_signals`.",
+      "recommendation": "Fixed in this branch: `§HTTP Routes` and `§Cross-component joins and RLS scoping`, dead paths removed. Worker ids: B-019, B-020. Status in this branch: fixed.",
+      "owner": "code",
+      "related_findings": []
+    },
+    {
+      "id": "review-docs-041",
+      "review": "review-docs",
+      "classification": "GAP_IMPL",
+      "severity": "high",
+      "confidence": "high",
+      "requirement": "docs/prd.md:22,102; docs/technical-requirements.md section 2.10",
+      "evidence": [
+        "crates/sf-serve/src/lib.rs:33-36,205-225",
+        "crates/sf-serve/src/routes/mod.rs:7-16",
+        "git show 73137b4f (packages/control deleted)"
+      ],
+      "impact": "No control-panel UI ships. `sf-serve` serves a placeholder page. No batch review, approval, or cost UI exists.",
+      "recommendation": "Fixed the stale \"shipped surface\" wording in `docs/prd.md`. Owner decides where the control panel is built (Chord rendered by Wham per strategy, with Wham wontfix). Worker ids: B-005. Status in this branch: partly fixed.",
+      "owner": "decision",
+      "related_findings": []
+    },
+    {
+      "id": "review-docs-042",
+      "review": "review-docs",
+      "classification": "GAP_DOC",
+      "severity": "low",
+      "confidence": "high",
+      "requirement": "crates/sharp/README.md:246",
+      "evidence": [
+        "crates/sharp/README.md:246",
+        "scratchpad sharp-test.log (lib 100 passed, 2 failed on missing `typescript`)"
+      ],
+      "impact": "The README names the fix for the TypeScript failure. It does not say `cargo test -p sharp` stops at the lib target on it, so integration tests never run on a host without `typescript`.",
+      "recommendation": "Add `--no-fail-fast` to the README's local test instructions. Worker ids: C-SHARP-03. Status in this branch: open.",
+      "owner": "tests",
+      "related_findings": ["review-docs-013"]
+    },
+    {
+      "id": "review-docs-043",
+      "review": "review-docs",
+      "classification": "UNRESOLVED_DECISION",
+      "severity": "low",
+      "confidence": "high",
+      "requirement": "docs/engineering-strategy.md:111",
+      "evidence": [
+        "crates/sharp/README.md (never mentions Platform or forgectl)",
+        "platform/docs/ (never mentions Sharp)",
+        "docs/engineering-strategy.md:367-373"
+      ],
+      "impact": "Sharp is in no catalog row. Only the CI selection decision uses it as a future test selector.",
+      "recommendation": "Owner adds one line to the strategy saying whether Sharp is a Source control component or stays standalone. Worker ids: C-SHARP-01. Status in this branch: open.",
+      "owner": "decision",
+      "related_findings": []
+    },
+    {
+      "id": "review-docs-044",
+      "review": "review-docs",
+      "classification": "TEST_FAILING",
+      "severity": "medium",
+      "confidence": "medium",
+      "requirement": "docs/engineering-strategy.md section 4",
+      "evidence": [
+        "ctl/crates/workflow/src/tests/scope.rs",
+        "ctl/crates/workflow/src/tests/docs_trunk_merge.rs",
+        "ctl/crates/workflow/src/tests/rustc_cache.rs",
+        "ctl/crates/workflow/src/tests/ci_command_worktree.rs",
+        "ctl/crates/sandbox/src/images_tests.rs:141"
+      ],
+      "impact": "Nine `run_ci` tests in forge-workflow failed on this host (confined CI step did not run). One forge-sandbox Docker image test failed twice. All drive a live flowd and the shared Docker daemon. Cause not pinned.",
+      "recommendation": "Rerun in the CI lane. If red there, file a `consumer-findings` feature with the defeat run. Worker ids: C-CTL-tests. Status in this branch: open.",
+      "owner": "tests",
+      "related_findings": []
+    },
+    {
+      "id": "review-docs-045",
+      "review": "review-docs",
+      "classification": "GAP_IMPL",
+      "severity": "high",
+      "confidence": "high",
+      "requirement": "platform/docs/prd.md:43 (Source control row)",
+      "evidence": [
+        "ctl/README.md:20",
+        "ctl/docs/prd.md:197-211",
+        "ctl/crates/flowd/src/execution.rs:40"
+      ],
+      "impact": "forgectl is a single-operator, one-node planning and merge tool. No tenant, organisation, or multi-user concept exists in ctl. Tenancy is Platform's Git ingress.",
+      "recommendation": "Catalog row attributes tenant repos to the Platform Git ingress, and plans, claims, merges to forgectl. Owner wording. Worker ids: C-CTL-02. Status in this branch: open.",
+      "owner": "prd",
+      "related_findings": []
+    },
+    {
+      "id": "review-docs-046",
+      "review": "review-docs",
+      "classification": "STALE",
+      "severity": "medium",
+      "confidence": "high",
+      "requirement": "docs/engineering-strategy.md section 3 (ctl import)",
+      "evidence": ["ctl/docs/README.md:105"],
+      "impact": "\"Start at `README.md` in the repository root\" pointed at the monorepo README after the import.",
+      "recommendation": "Fixed in this branch: points at `ctl/README.md`. Worker ids: C-CTL-03. Status in this branch: fixed.",
+      "owner": "architecture",
+      "related_findings": []
+    },
+    {
+      "id": "review-docs-047",
+      "review": "review-docs",
+      "classification": "STALE",
+      "severity": "medium",
+      "confidence": "high",
+      "requirement": "ctl/docs/README.md:40 (listed as canonical)",
+      "evidence": [
+        "ctl/docs/architecture-status.md:3",
+        "ctl/crates/flowd/src/main.rs:1001,1049",
+        "ctl/workctl/src/governance.rs:1815-1823,1909-1917"
+      ],
+      "impact": "A page dated 17 September 2026 lists \"proven gaps\" the code has since closed (v2 daemon served, process-group SIGTERM).",
+      "recommendation": "Header sentence added in this branch. A ctl feature re-audits each gap, or `docs/README.md` downgrades the row to a review record. Worker ids: C-CTL-05. Status in this branch: partly fixed.",
+      "owner": "architecture",
+      "related_findings": []
+    },
+    {
+      "id": "review-docs-048",
+      "review": "review-docs",
+      "classification": "STALE",
+      "severity": "low",
+      "confidence": "high",
+      "requirement": "ctl/AGENTS.md:224-229",
+      "evidence": ["ctl/docs/architecture.md:479"],
+      "impact": "Example sibling store was `ctl.plan`, which is archived.",
+      "recommendation": "Fixed in this branch: `monorepo.plan`. Worker ids: C-CTL-06. Status in this branch: fixed.",
+      "owner": "architecture",
+      "related_findings": []
+    },
+    {
+      "id": "review-docs-049",
+      "review": "review-docs",
+      "classification": "GAP_DOC",
+      "severity": "low",
+      "confidence": "medium",
+      "requirement": "docs/engineering-strategy.md section 3 (all workflows deleted)",
+      "evidence": [
+        "ctl/docs/architecture.md:1044",
+        "ctl/docs/technical/statemachine-dsl-unification.md:29,288"
+      ],
+      "impact": "`forgectl ci lint|import` reads `.github/workflows/*.yml`. The repository has none left. The importer has no in-repo input.",
+      "recommendation": "Owner may mark the importer as legacy in `ci-sandbox-backends.md`. Worker ids: C-CTL-09. Status in this branch: open.",
+      "owner": "architecture",
+      "related_findings": []
+    },
+    {
+      "id": "review-docs-050",
+      "review": "review-docs",
+      "classification": "INCONSISTENT",
+      "severity": "medium",
+      "confidence": "high",
+      "requirement": "ctl/docs/prd.md:294-295",
+      "evidence": [
+        "ctl/docs/prd.md:294-295",
+        "forgectl show-feature ctl-flowd-legacy-uid-no-push (not found)"
+      ],
+      "impact": "The PRD names a plan feature that does not exist. A reader cannot tell whether the release-tag question is closed.",
+      "recommendation": "Owner files the feature or deletes the bullet. Worker ids: C-CTL-07. Status in this branch: open.",
+      "owner": "decision",
+      "related_findings": []
+    },
+    {
+      "id": "review-docs-051",
+      "review": "review-docs",
+      "classification": "STALE",
+      "severity": "medium",
+      "confidence": "high",
+      "requirement": "docs/engineering-strategy.md section 3 (standalone ctl archived)",
+      "evidence": ["ctl/plugins/forgectl/README.md:24,43,85"],
+      "impact": "Marketplace path pointed at the archived standalone checkout.",
+      "recommendation": "Fixed in this branch. Worker ids: C-CTL-04. Status in this branch: fixed.",
+      "owner": "architecture",
+      "related_findings": []
+    },
+    {
+      "id": "review-docs-052",
+      "review": "review-docs",
+      "classification": "STALE",
+      "severity": "low",
+      "confidence": "medium",
+      "requirement": "ADR record",
+      "evidence": ["docs/adr-ci-execution-manifest.md:6"],
+      "impact": "\"Related: `.github/workflows/`\" names a directory that no longer exists.",
+      "recommendation": "Leave. ADRs are records. Optional dated amendment. Worker ids: B-025. Status in this branch: open.",
+      "owner": "architecture",
+      "related_findings": []
+    },
+    {
+      "id": "review-docs-053",
+      "review": "review-docs",
+      "classification": "STALE",
+      "severity": "medium",
+      "confidence": "high",
+      "requirement": "platform/docs/prd.md:45",
+      "evidence": [
+        "docs/anomaly-design.md (last commit 18 Aug 2026, 80322716)",
+        "anomaly/crates/anomaly/Cargo.toml (no [[bin]])"
+      ],
+      "impact": "The only file named after anomaly describes a standalone observer binary writing to Sharp's schema through `sf-notify`. The crate is a telemetry library with its own schema and no binary.",
+      "recommendation": "Retire or move this file under `anomaly/docs/` once the anomaly product decision lands. Worker ids: C-ANOMALY-02. Status in this branch: open.",
+      "owner": "architecture",
+      "related_findings": []
+    },
+    {
+      "id": "review-docs-054",
+      "review": "review-docs",
+      "classification": "STALE",
+      "severity": "low",
+      "confidence": "high",
+      "requirement": "link and symbol integrity",
+      "evidence": [
+        "docs/architecture.md:31",
+        "docs/architecture.md:219-222",
+        "crates/nexum/src/query.rs:314"
+      ],
+      "impact": "Link resolved to `docs/crates/nexum`. `traverseGraph()` and `isGraphReady()` do not exist.",
+      "recommendation": "Fixed in this branch: `../crates/nexum`, `graph_search`. Worker ids: B-021. Status in this branch: fixed.",
+      "owner": "architecture",
+      "related_findings": []
+    },
+    {
+      "id": "review-docs-055",
+      "review": "review-docs",
+      "classification": "STALE",
+      "severity": "low",
+      "confidence": "high",
+      "requirement": "docs/engineering-strategy.md:81 (TypeScript layer deleted)",
+      "evidence": ["docs/control-template-integration.md:17-30"],
+      "impact": "A superseded doc still described `packages/cli` and a Vite build as current behaviour.",
+      "recommendation": "Fixed in this branch: one banner sentence. Worker ids: B-024. Status in this branch: fixed.",
+      "owner": "architecture",
+      "related_findings": []
+    },
+    {
+      "id": "review-docs-056",
+      "review": "review-docs",
+      "classification": "STALE",
+      "severity": "medium",
+      "confidence": "high",
+      "requirement": "docs/engineering-strategy.md section 2 baseline table",
+      "evidence": [
+        "docs/engineering-strategy.md:34",
+        "docs/engineering-strategy.md:39",
+        "docs/engineering-strategy.md:270,305",
+        "git log --since=2026-07-11 -- crates/sf-* (31 commits)"
+      ],
+      "impact": "The baseline table says ccsd has no code (about 21k lines exist), monorepo's last commit was 10 July (31 since), Sharp is Postgres-native with a `postgres` feature (no features, plugin retired 14 Oct), and two melt-pg tests fail (45 pass).",
+      "recommendation": "Owner re-dates the baseline table or marks it as the 30 September snapshot in every row. Read-only for every worker. Worker ids: B-017, C-MELT-20, C-SHARP-02, C-CCSD-06. Status in this branch: open.",
+      "owner": "prd",
+      "related_findings": []
+    },
+    {
+      "id": "review-docs-057",
+      "review": "review-docs",
+      "classification": "STALE",
+      "severity": "high",
+      "confidence": "high",
+      "requirement": "docs/engineering-strategy.md:57",
+      "evidence": [
+        "docs/engineering-strategy.md:57",
+        "forgectl show-feature blueprint-deterministic-evaluator (merged 2026-10-24, d71ea487)",
+        "blueprint/evaluate_rules.py"
+      ],
+      "impact": "The plan of record says Blueprint has no evaluator. The evaluator merged four days before this review with CI green.",
+      "recommendation": "Owner updates line 57 (\"Only four stay open\" is now three) and the Stage 5 note. Worker ids: C-BLUEPRINT-01. Status in this branch: open.",
+      "owner": "prd",
+      "related_findings": []
+    },
+    {
+      "id": "review-docs-058",
+      "review": "review-docs",
+      "classification": "STALE",
+      "severity": "medium",
+      "confidence": "high",
+      "requirement": "docs/engineering-strategy.md:98,272 (What CI evidence covers)",
+      "evidence": [
+        "docs/engineering-strategy.md:98",
+        "docs/engineering-strategy.md:272",
+        "cargo test -p ui-wasm (35 passed, 0 failed, 28 Oct 2026)",
+        "git show e76b08c7"
+      ],
+      "impact": "The strategy excludes `ui-wasm` from CI because three atlas tests fail natively. All 17 atlas tests pass. The renderer is untested in CI for a reason that no longer holds.",
+      "recommendation": "Owner updates both lines. File a feature adding `cargo test -p ui-wasm` to the `ci` mode of `scripts/ci-gates.sh`. Worker ids: C-WHAM-02. Status in this branch: open.",
+      "owner": "tests",
+      "related_findings": []
+    },
+    {
+      "id": "review-docs-059",
+      "review": "review-docs",
+      "classification": "INCONSISTENT",
+      "severity": "medium",
+      "confidence": "medium",
+      "requirement": "platform/docs/prd.md:49 (Cluster management, \"generated UI\")",
+      "evidence": [
+        "docs/engineering-strategy.md:115",
+        "melt/examples/wham-demo/src/lib.rs:1-15",
+        "platform/docs/prd.md:49"
+      ],
+      "impact": "The strategy says Wham renders Chord. The only adapter renders melt-ui's wire message. The catalog's \"Built on\" cell names neither.",
+      "recommendation": "Owner names Wham plus melt-ui's wire format in the Cluster management cell, or drops \"Chord rendered by Wham\" from the strategy table. Worker ids: C-WHAM-08. Status in this branch: open.",
+      "owner": "decision",
+      "related_findings": []
+    },
+    {
+      "id": "review-docs-060",
+      "review": "review-docs",
+      "classification": "STALE",
+      "severity": "low",
+      "confidence": "high",
+      "requirement": "docs/engineering-strategy.md:538 (no nightly evals, 25 Oct 2026)",
+      "evidence": ["docs/eval-design.md:190"],
+      "impact": "Promised a nightly workflow the owner marked wontfix.",
+      "recommendation": "Fixed in this branch. Worker ids: B-018. Status in this branch: fixed.",
+      "owner": "tests",
+      "related_findings": []
+    },
+    {
+      "id": "review-docs-061",
+      "review": "review-docs",
+      "classification": "UNRESOLVED_DECISION",
+      "severity": "high",
+      "confidence": "high",
+      "requirement": "docs/prd.md:3,13,58,151; platform/docs/prd.md:17,27",
+      "evidence": [
+        "docs/prd.md:3",
+        "docs/prd.md:13",
+        "docs/prd.md:58",
+        "docs/prd.md:151",
+        "platform/docs/prd.md:17",
+        "docs/engineering-strategy.md:39,49,515-523",
+        "docs/technical-requirements.md:5"
+      ],
+      "impact": "The root PRD sells an on-prem appliance through partners. The Platform PRD gives the same customer hosted Melt. The strategy sequences only the hosted product. Root docs never mention Platform. The root PRD rejects the toolchain (forgectl, flowd, Docker CI, GitHub mirror) the company develops on. Agents cannot tell which PRD governs `crates/sf-*`.",
+      "recommendation": "Owner decides whether the appliance is a product, a later delivery mode, or a vision document. Record it in both PRDs and strategy section 1. Add a status banner to `docs/prd.md` pointing at `platform/docs/prd.md`. Worker ids: B-001, B-004, B-027. Status in this branch: open.",
+      "owner": "decision",
+      "related_findings": []
+    },
+    {
+      "id": "review-docs-062",
+      "review": "review-docs",
+      "classification": "INCONSISTENT",
+      "severity": "high",
+      "confidence": "high",
+      "requirement": "docs/prd.md:190,193; platform/docs/prd.md:27,43",
+      "evidence": [
+        "docs/prd.md:193",
+        "platform/docs/prd.md:27",
+        "docs/engineering-strategy.md:49"
+      ],
+      "impact": "\"Forge\" is the whole appliance in one PRD. It is the Git remote run by `forgectl` in the other. The root glossary claims to govern where documents differ.",
+      "recommendation": "After the two-PRD decision, add the second meaning to the root glossary or rename one. Worker ids: B-002. Status in this branch: open.",
+      "owner": "decision",
+      "related_findings": []
+    },
+    {
+      "id": "review-docs-063",
+      "review": "review-docs",
+      "classification": "INCONSISTENT",
+      "severity": "high",
+      "confidence": "high",
+      "requirement": "docs/prd.md:196; studio/docs/prd.md:3",
+      "evidence": [
+        "docs/prd.md:196",
+        "studio/docs/prd.md:3,23",
+        "docs/engineering-strategy.md:81"
+      ],
+      "impact": "\"Studio\" is the Forge control panel in the root PRD. It is the Chord and Vamp Operator Console in `studio/`. `studio/` never cites the root PRD.",
+      "recommendation": "Owner names the Forge control panel or confirms it is a Chord surface. `studio/docs/prd.md` states its relation to `docs/prd.md`. Worker ids: B-003. Status in this branch: open.",
+      "owner": "decision",
+      "related_findings": []
+    },
+    {
+      "id": "review-docs-064",
+      "review": "review-docs",
+      "classification": "STALE",
+      "severity": "medium",
+      "confidence": "high",
+      "requirement": "docs/technical-requirements.md section 3",
+      "evidence": [
+        "docs/technical-requirements.md:122",
+        "docs/technical-requirements.md:134"
+      ],
+      "impact": "\"Not yet existing in any form\" ignored the sf-notify, sf-connector, policy, and IdP seams.",
+      "recommendation": "Fixed line 134 in this branch. Line 122 left as history. Worker ids: B-016. Status in this branch: partly fixed.",
+      "owner": "prd",
+      "related_findings": []
+    },
+    {
+      "id": "review-docs-065",
+      "review": "review-docs",
+      "classification": "STALE",
+      "severity": "medium",
+      "confidence": "high",
+      "requirement": "docs/engineering-strategy.md:81",
+      "evidence": ["docs/testing.md:1-20", "docs/testing.md:252-308"],
+      "impact": "Describes TypeScript layers, bun, vitest, MSW, and `packages/`, all deleted. Misleads a reader on how tests run.",
+      "recommendation": "Command block fixed in this branch. The three-layer narrative and \"What we do NOT test\" still need a rewrite against the `AgentExecutor` seam. Worker ids: B-015. Status in this branch: partly fixed.",
+      "owner": "tests",
+      "related_findings": []
+    },
+    {
+      "id": "review-docs-066",
+      "review": "review-docs",
+      "classification": "STALE",
+      "severity": "medium",
+      "confidence": "high",
+      "requirement": "melt/README.md status line",
+      "evidence": ["melt/README.md:5", "melt/docs/blueprint/conformance.yaml"],
+      "impact": "Status dated 30 September 2026 had wrong ledger counts, omitted `melt-runtime`, and called `melt-ui` a stub.",
+      "recommendation": "Fixed in this branch: date, counts from the ledger, crate list. Worker ids: C-MELT-07. Status in this branch: fixed.",
+      "owner": "architecture",
+      "related_findings": []
+    },
+    {
+      "id": "review-docs-067",
+      "review": "review-docs",
+      "classification": "STALE",
+      "severity": "medium",
+      "confidence": "high",
+      "requirement": "docs/engineering-strategy.md section 3 (repository geography)",
+      "evidence": [
+        "melt/README.md:9",
+        "melt/docs/plan.md:109",
+        "melt/docs/architecture.md:27,68",
+        "melt/docs/engineering-plan.md:7"
+      ],
+      "impact": "Broken link to `../fastenv`. Wham called a sibling repository. Blueprint path wrong from `melt/docs/`.",
+      "recommendation": "Fixed in this branch. Worker ids: C-MELT-06. Status in this branch: fixed.",
+      "owner": "architecture",
+      "related_findings": []
+    },
+    {
+      "id": "review-docs-068",
+      "review": "review-docs",
+      "classification": "UNRESOLVED_DECISION",
+      "severity": "high",
+      "confidence": "high",
+      "requirement": "platform/docs/prd.md:50 (Agentic enterprise framework row)",
+      "evidence": [
+        "melt/docs/plan.md:11",
+        "melt/README.md:3",
+        "melt/crates/melt-flow/src/lib.rs:1-8",
+        "melt/examples/agent-graph/src/main.rs",
+        "melt/docs/engineering-plan.md:5"
+      ],
+      "impact": "The catalog calls Melt an open Rust framework, a Next.js analogue. Melt's plan says \"a reference implementation, not a framework\". The agent graph runtime is a 46-line scaffold.",
+      "recommendation": "Owner amends `melt/docs/plan.md` through a decisions entry, or softens the catalog row. See Proposal. Worker ids: C-MELT-03. Status in this branch: open.",
+      "owner": "decision",
+      "related_findings": []
+    },
+    {
+      "id": "review-docs-069",
+      "review": "review-docs",
+      "classification": "GAP_IMPL",
+      "severity": "high",
+      "confidence": "high",
+      "requirement": "platform/docs/prd.md:46 (Managed databases, \"backup, restore\")",
+      "evidence": [
+        "melt/crates/melt-pg/src/lib.rs:1-19",
+        "melt/crates (grep backup|pg_dump|basebackup: runbook step names only)",
+        "melt/crates/melt-cli/src/runbook_run.rs:609,753"
+      ],
+      "impact": "No backup or restore code exists in any open product. The expert builder has no path to them.",
+      "recommendation": "File `melt-pg-backup-restore` (or a `melt-data` feature), or drop \"backup, restore\" from the row until it exists. Worker ids: C-MELT-01. Status in this branch: open.",
+      "owner": "product",
+      "related_findings": []
+    },
+    {
+      "id": "review-docs-070",
+      "review": "review-docs",
+      "classification": "INCONSISTENT",
+      "severity": "medium",
+      "confidence": "high",
+      "requirement": "platform/docs/prd.md:46 (\"`melt-pg`, Melt runtime provisioning\")",
+      "evidence": [
+        "melt/crates/melt-data/src/provision.rs:1-21",
+        "melt/crates/melt-runtime/src/testpg.rs:1-15"
+      ],
+      "impact": "Provisioning lives in `melt-data::provision`. `melt_runtime::testpg` provisions throwaway test databases only. The row names the wrong crate.",
+      "recommendation": "Catalog row names `melt-data::provision` and `melt deploy` for attachment. Worker ids: C-MELT-02. Status in this branch: open.",
+      "owner": "prd",
+      "related_findings": []
+    },
+    {
+      "id": "review-docs-071",
+      "review": "review-docs",
+      "classification": "STALE_HEADER",
+      "severity": "medium",
+      "confidence": "high",
+      "requirement": "melt/docs/decisions.md 2026-10-23 (one container runtime)",
+      "evidence": [
+        "melt/crates/melt-runtime/src/lib.rs:1",
+        "melt/crates/melt-runtime/Cargo.toml (description)"
+      ],
+      "impact": "The crate front door said \"Replaces Docker\" with no pointer to the provider decision.",
+      "recommendation": "Fixed in `lib.rs` in this branch. `Cargo.toml` description left (not a doc comment). Worker ids: C-MELT-05. Status in this branch: partly fixed.",
+      "owner": "code",
+      "related_findings": []
+    },
+    {
+      "id": "review-docs-072",
+      "review": "review-docs",
+      "classification": "GAP_IMPL",
+      "severity": "high",
+      "confidence": "high",
+      "requirement": "platform/docs/prd.md:49 (Cluster management)",
+      "evidence": [
+        "melt/crates/melt-runtime/src/scheduler.rs:7-12",
+        "melt/crates/melt-runtime/src/provider.rs:1-12",
+        "melt/docs/design/runtime.md:356-370",
+        "melt/docs/design/deploy.md:5"
+      ],
+      "impact": "Scheduler is contract only. `LocalProvider` refuses `create` and `replace`. No placement, no scaling, no API, no generated UI. The control surface is a CLI reading YAML, which the row says is never the way.",
+      "recommendation": "Catalog row says \"planned\" or scopes to health and rollback until `melt-scheduler` and `melt-runtime-fastenv-provider` merge (both specced, 0 criteria complete). Worker ids: C-MELT-04. Status in this branch: open.",
+      "owner": "product",
+      "related_findings": []
+    },
+    {
+      "id": "review-docs-073",
+      "review": "review-docs",
+      "classification": "STALE",
+      "severity": "medium",
+      "confidence": "medium",
+      "requirement": "melt/docs/decisions.md 2026-10-23",
+      "evidence": ["melt/docs/architecture.md:17"],
+      "impact": "\"Pattern sources\" says melt-runtime drops Firecracker microVMs from fastenv. Since 23 October the Firecracker tier is an optional fastenv tier Melt may sit in.",
+      "recommendation": "Reword the row when `melt-runtime-fastenv-provider` lands. Owner wording, not edited. Worker ids: C-MELT-14. Status in this branch: open.",
+      "owner": "architecture",
+      "related_findings": []
+    },
+    {
+      "id": "review-docs-074",
+      "review": "review-docs",
+      "classification": "STALE",
+      "severity": "medium",
+      "confidence": "high",
+      "requirement": "scripts/product-deps.toml; melt/docs/decisions.md 2026-10-23",
+      "evidence": [
+        "melt/docs/architecture.md (crate table, melt-runtime row)",
+        "melt/docs/architecture.md:15"
+      ],
+      "impact": "Crate table ended \"the only runtime Melt targets\". Allowed links listed two of four.",
+      "recommendation": "Fixed in this branch. Worker ids: C-MELT-13. Status in this branch: fixed.",
+      "owner": "architecture",
+      "related_findings": []
+    },
+    {
+      "id": "review-docs-075",
+      "review": "review-docs",
+      "classification": "STALE",
+      "severity": "low",
+      "confidence": "high",
+      "requirement": "melt/docs/plan.md (anomaly::probe, no melt-probe crate)",
+      "evidence": [
+        "melt/docs/architecture.md:70",
+        "melt/docs/architecture.md:72",
+        "melt/docs/engineering-plan.md (section 3 crate table)",
+        "melt/examples/wham-demo/src/lib.rs:120"
+      ],
+      "impact": "Docs named a `melt-probe` crate that does not exist and called a built adapter unimplemented.",
+      "recommendation": "Fixed in this branch. Worker ids: C-MELT-11, C-MELT-12. Status in this branch: fixed.",
+      "owner": "architecture",
+      "related_findings": []
+    },
+    {
+      "id": "review-docs-076",
+      "review": "review-docs",
+      "classification": "STALE",
+      "severity": "low",
+      "confidence": "high",
+      "requirement": "plan status",
+      "evidence": ["melt/docs/blockers.md"],
+      "impact": "Said `melt-http-hyper` and `melt-quic` are open features. Both are merged.",
+      "recommendation": "Fixed in this branch. Worker ids: C-MELT-09. Status in this branch: fixed.",
+      "owner": "architecture",
+      "related_findings": []
+    },
+    {
+      "id": "review-docs-077",
+      "review": "review-docs",
+      "classification": "GAP_DOC",
+      "severity": "medium",
+      "confidence": "high",
+      "requirement": "melt/docs/plan.md rule 3",
+      "evidence": ["melt/docs/deps.md", "melt/crates/melt-runtime/Cargo.toml"],
+      "impact": "`melt-runtime` depends on `fastenv`. `deps.md` had no row for it.",
+      "recommendation": "Fixed in this branch: `fastenv` row added. Worker ids: C-MELT-10. Status in this branch: fixed.",
+      "owner": "architecture",
+      "related_findings": []
+    },
+    {
+      "id": "review-docs-078",
+      "review": "review-docs",
+      "classification": "STALE",
+      "severity": "medium",
+      "confidence": "high",
+      "requirement": "melt/docs/decisions.md 2026-10-12",
+      "evidence": [
+        "melt/docs/dev-loop.md (step 6, Limits)",
+        "melt/crates/melt-runtime/src/testpg.rs:6"
+      ],
+      "impact": "Said Postgres tests need Docker. testpg runs on melt-runtime's launcher with no Docker CLI.",
+      "recommendation": "Fixed in this branch. Worker ids: C-MELT-08. Status in this branch: fixed.",
+      "owner": "architecture",
+      "related_findings": []
+    },
+    {
+      "id": "review-docs-079",
+      "review": "review-docs",
+      "classification": "STALE",
+      "severity": "low",
+      "confidence": "medium",
+      "requirement": "blueprint subtree import 23 Oct 2026",
+      "evidence": ["melt/docs/engineering-plan.md:7"],
+      "impact": "Rule source path and provenance predate the subtree import. Ledger hashes may drift from live rules.",
+      "recommendation": "Path fixed in this branch. The ledger-versus-rules check belongs to `blueprint-rule-path-consistency-check`. Worker ids: C-MELT-15. Status in this branch: fixed.",
+      "owner": "architecture",
+      "related_findings": []
+    },
+    {
+      "id": "review-docs-080",
+      "review": "review-docs",
+      "classification": "GAP_DOC",
+      "severity": "low",
+      "confidence": "high",
+      "requirement": "per-product canonical documents",
+      "evidence": ["melt/docs/ (no prd.md)", "melt/docs/plan.md"],
+      "impact": "Melt has no `prd.md`. `plan.md` plays that role.",
+      "recommendation": "Owner renames or adds a one-line pointer. Worker ids: C-MELT-19. Status in this branch: open.",
+      "owner": "decision",
+      "related_findings": []
+    },
+    {
+      "id": "review-docs-081",
+      "review": "review-docs",
+      "classification": "STALE",
+      "severity": "low",
+      "confidence": "high",
+      "requirement": "platform/docs/prd.md P12",
+      "evidence": [
+        "platform/README.md:11",
+        "platform/README.md:19",
+        "platform/docs/onboarding.md:3",
+        "platform/src/release.rs"
+      ],
+      "impact": "README said no signed release tool exists and all services are unimplemented. The release tool exists. Intake, pinning, billing, and storage are live.",
+      "recommendation": "Fixed in this branch. Worker ids: A-008. Status in this branch: fixed.",
+      "owner": "architecture",
+      "related_findings": []
+    },
+    {
+      "id": "review-docs-082",
+      "review": "review-docs",
+      "classification": "STALE",
+      "severity": "low",
+      "confidence": "high",
+      "requirement": "platform/docs/prd.md P13",
+      "evidence": [
+        "platform/contracts/agent-discovery.v1.json:72",
+        "platform/docs/onboarding.md:27",
+        "platform/src/edge.rs:333-503 (no /v1/catalog route)"
+      ],
+      "impact": "The discovery document promises `GET /v1/catalog`. An agent following it gets 404.",
+      "recommendation": "Keep until `platform-authorized-api-catalog` lands, or set `catalog_available: false`. Contract change, not edited. Worker ids: A-013. Status in this branch: open.",
+      "owner": "code",
+      "related_findings": []
+    },
+    {
+      "id": "review-docs-083",
+      "review": "review-docs",
+      "classification": "STALE",
+      "severity": "low",
+      "confidence": "high",
+      "requirement": "link integrity",
+      "evidence": ["platform/docs/architecture.md:7"],
+      "impact": "Back-link resolved to an absent `platform/docs/engineering-strategy.md`.",
+      "recommendation": "Fixed in this branch. Worker ids: A-019. Status in this branch: fixed.",
+      "owner": "architecture",
+      "related_findings": []
+    },
+    {
+      "id": "review-docs-084",
+      "review": "review-docs",
+      "classification": "INCONSISTENT",
+      "severity": "low",
+      "confidence": "high",
+      "requirement": "platform/docs/prd.md P1",
+      "evidence": [
+        "platform/docs/architecture.md:39",
+        "platform/docs/architecture.md:74",
+        "platform/docs/architecture.md:25"
+      ],
+      "impact": "Two `### Protected refs` headings. The link at line 25 reaches the lifting policy, not the enforcement policy.",
+      "recommendation": "Rename the first heading when the owner widens the policy. Worker ids: A-018. Status in this branch: open.",
+      "owner": "architecture",
+      "related_findings": []
+    },
+    {
+      "id": "review-docs-085",
+      "review": "review-docs",
+      "classification": "STALE",
+      "severity": "low",
+      "confidence": "medium",
+      "requirement": "platform/docs/prd.md P20",
+      "evidence": [
+        "platform/docs/onboarding.md:62",
+        "platform/docs/onboarding.md:81-89",
+        "platform/src/owner_recovery.rs:8-15"
+      ],
+      "impact": "Says no flow implements recovery after all agent keys are lost. Enrollment with the recovery key does that since 26 October. Old agents are not retired.",
+      "recommendation": "Owner: is enrollment the P20 path, or must a key-loss flow retire old agents? Then update the sentence. Worker ids: A-014. Status in this branch: open.",
+      "owner": "decision",
+      "related_findings": []
+    },
+    {
+      "id": "review-docs-086",
+      "review": "review-docs",
+      "classification": "GAP_DOC",
+      "severity": "info",
+      "confidence": "high",
+      "requirement": "platform/docs/prd.md P18, journey step 4",
+      "evidence": [
+        "platform/docs/onboarding.md:118",
+        "platform/src/dave.rs:510-514"
+      ],
+      "impact": "Dave marks every service `available: false` while `POST /v1/audits` and peers accept a request. Admission bills on completion only, so nothing is charged today.",
+      "recommendation": "Keep `available: false`. Add one sentence in onboarding section 4 that filing is live and execution is not. Worker ids: A-021. Status in this branch: open.",
+      "owner": "prd",
+      "related_findings": []
+    },
+    {
+      "id": "review-docs-087",
+      "review": "review-docs",
+      "classification": "STALE",
+      "severity": "low",
+      "confidence": "high",
+      "requirement": "platform/docs/prd.md P6",
+      "evidence": [
+        "platform/docs/onboarding.md:161",
+        "platform/src/requests.rs:1632"
+      ],
+      "impact": "Status list omitted `canceled`.",
+      "recommendation": "Fixed in this branch. Worker ids: A-009. Status in this branch: fixed.",
+      "owner": "architecture",
+      "related_findings": []
+    },
+    {
+      "id": "review-docs-088",
+      "review": "review-docs",
+      "classification": "UNRESOLVED_DECISION",
+      "severity": "medium",
+      "confidence": "high",
+      "requirement": "platform/docs/prd.md:36-52 (Service catalog), :17 (Personas)",
+      "evidence": [
+        "platform/docs/prd.md:36-52",
+        "platform/src/executors.rs:18,33,58"
+      ],
+      "impact": "Nine rows. Code exists for one and a half. A reader of the PRD alone cannot tell target from shipped.",
+      "recommendation": "Owner adds a status column, or one sentence per row naming the stage that ships it. See Proposal. Worker ids: A-023. Status in this branch: open.",
+      "owner": "decision",
+      "related_findings": []
+    },
+    {
+      "id": "review-docs-089",
+      "review": "review-docs",
+      "classification": "INCONSISTENT",
+      "severity": "medium",
+      "confidence": "high",
+      "requirement": "platform/docs/prd.md:134; platform/docs/architecture.md:71",
+      "evidence": [
+        "platform/docs/prd.md:134",
+        "platform/docs/architecture.md:71",
+        "platform/src/projects.rs:187-190"
+      ],
+      "impact": "PRD says owner-authorized verification enables a service. Code lets any `member` agent enable one.",
+      "recommendation": "Owner: does enabling a billable service need recovery-key proof, or any member? Then align both docs. Worker ids: A-006. Status in this branch: open.",
+      "owner": "decision",
+      "related_findings": []
+    },
+    {
+      "id": "review-docs-090",
+      "review": "review-docs",
+      "classification": "STALE",
+      "severity": "medium",
+      "confidence": "high",
+      "requirement": "platform/docs/prd.md P14",
+      "evidence": [
+        "platform/docs/ui-scheme.md:21",
+        "platform/src/edge.rs:333-503"
+      ],
+      "impact": "Said the whole API table is not implemented. Most routes exist.",
+      "recommendation": "Fixed in this branch. States that `GET /v1/catalog` does not exist. Worker ids: A-007. Status in this branch: fixed.",
+      "owner": "architecture",
+      "related_findings": []
+    },
+    {
+      "id": "review-docs-091",
+      "review": "review-docs",
+      "classification": "GAP_IMPL",
+      "severity": "high",
+      "confidence": "high",
+      "requirement": "platform/docs/prd.md P2, P5, P10, P19",
+      "evidence": [
+        "platform/src/defeat_hooks.rs:35-99",
+        "platform/src/requests.rs:506-512,615,767,820,1005",
+        "platform/src/projects.rs:87,159,202,246",
+        "platform/src/eula.rs:799-800"
+      ],
+      "impact": "Nine `x-defeat-*` request headers are read from any request in the shipped binary. One header skips the 402 gate, names the body's tenant, downloads an artifact across tenants, or uses stale consent. No customer traffic exists yet, so this is a defect, not an incident.",
+      "recommendation": "Already filed: the defeat hooks feature (`platform-defeat-hooks-test-only`, in progress). Merge it before any customer traffic. Worker scored critical; rescored high per the rubric (not yet an incident). Worker ids: A-001. Status in this branch: open.",
+      "owner": "security",
+      "related_findings": []
+    },
+    {
+      "id": "review-docs-092",
+      "review": "review-docs",
+      "classification": "GAP_DOC",
+      "severity": "low",
+      "confidence": "high",
+      "requirement": "platform/docs/prd.md P6",
+      "evidence": [
+        "platform/src/dispatch.rs:704",
+        "platform/src/requests.rs:1190",
+        "platform/src/requests.rs:3259-3266",
+        "platform/src/requests.rs:55"
+      ],
+      "impact": "Two retention defaults (hardcoded 30 and `default_retention_days`) can drift. Snapshot and edge body caps are undocumented.",
+      "recommendation": "Document, or make dispatch read `default_retention_days`. Worker ids: A-012. Status in this branch: open.",
+      "owner": "code",
+      "related_findings": []
+    },
+    {
+      "id": "review-docs-093",
+      "review": "review-docs",
+      "classification": "GAP_DOC",
+      "severity": "medium",
+      "confidence": "high",
+      "requirement": "platform/docs/prd.md P6, P10",
+      "evidence": [
+        "platform/src/edge.rs:386-427",
+        "platform/src/requests.rs:1659-1729",
+        "platform/src/requests.rs:2917-2923"
+      ],
+      "impact": "Six routes (`/execute`, `/snapshot`, `/snapshot/files/*path`, `/usage`, two artifact routes) appear in no platform doc. `/usage` lets a caller post any quantity. `/execute` moves a request to `running` with nothing running.",
+      "recommendation": "Document each route and its authority in architecture \"Service request dispatch\", or remove `execute` and `by-digest` once the dispatcher owns execution. Platform decides whether `/usage` is executor-only. Worker ids: A-005. Status in this branch: open.",
+      "owner": "architecture",
+      "related_findings": []
+    },
+    {
+      "id": "review-docs-094",
+      "review": "review-docs",
+      "classification": "GAP_IMPL",
+      "severity": "high",
+      "confidence": "high",
+      "requirement": "platform/docs/prd.md P4",
+      "evidence": [
+        "platform/src/eula.rs:339-343",
+        "platform/src/eula.rs:295-318",
+        "platform/src/eula.rs:792-815"
+      ],
+      "impact": "Dataset admission selects audit results from every tenant. `items` lets a caller name any `tenant_id`. One tenant admits and reads another tenant's audit output. Confirmed from the SQL text, not by a live request.",
+      "recommendation": "Already filed: the dataset admit tenant scope feature (`platform-dataset-admit-tenant-scope`, specced). Record in its handoff that the report is confirmed by the query text. Rescored high per the rubric. Worker ids: A-002. Status in this branch: open.",
+      "owner": "security",
+      "related_findings": []
+    },
+    {
+      "id": "review-docs-095",
+      "review": "review-docs",
+      "classification": "GAP_DOC",
+      "severity": "low",
+      "confidence": "high",
+      "requirement": "platform/docs/prd.md P4",
+      "evidence": [
+        "platform/src/eula.rs:92-115",
+        "platform/docs/onboarding.md (Training permission)"
+      ],
+      "impact": "`SUPERFIELD_EULA_DISABLED`, `_VERSION`, `_TITLE`, `_TEXT` were documented nowhere.",
+      "recommendation": "Fixed in this branch. Worker ids: A-011. Status in this branch: fixed.",
+      "owner": "operations",
+      "related_findings": []
+    },
+    {
+      "id": "review-docs-096",
+      "review": "review-docs",
+      "classification": "MISSING_COMMENT",
+      "severity": "low",
+      "confidence": "high",
+      "requirement": "rustdoc on public symbols",
+      "evidence": [
+        "platform/src/eula.rs (18 of 18 before edits)",
+        "platform/src/data_rights.rs (9 of 9)",
+        "platform/src/acceptance.rs (11 of 14)",
+        "platform/src/pki.rs (3 of 3)",
+        "platform/src/lib.rs (10 pub mod)"
+      ],
+      "impact": "Rustdoc gaps on the scaffold library and the EULA module.",
+      "recommendation": "Partly fixed in this branch: type-level items in eula, telemetry_catalog, blueprint_audit, engine_evaluation, executors. The rest remain. Worker ids: A-017. Status in this branch: partly fixed.",
+      "owner": "code",
+      "related_findings": []
+    },
+    {
+      "id": "review-docs-097",
+      "review": "review-docs",
+      "classification": "GAP_IMPL",
+      "severity": "high",
+      "confidence": "high",
+      "requirement": "platform/docs/prd.md P3, P5, P6, P7, P8, P14; catalog rows MicroVMs, Telemetry, Managed databases, Cluster management, Melt hosting",
+      "evidence": [
+        "platform/src/executors.rs:1-2,18,33,58",
+        "platform/src/blueprint_audit.rs:10",
+        "platform/src/main.rs:233-250",
+        "platform/tests/service_requests.rs:1989-2125"
+      ],
+      "impact": "No executor adapter exists. The binary registers only `HttpExecutor` from `PLATFORM_EXECUTOR_URL`. The only `/operations` server is a test fake. Journeys 5 to 7 and six catalog rows have no implementation.",
+      "recommendation": "Expected per architecture line 238 and Stages 4 and 5. Mark the catalog as target scope (see the status-column decision). Worker ids: A-004. Status in this branch: open.",
+      "owner": "product",
+      "related_findings": []
+    },
+    {
+      "id": "review-docs-098",
+      "review": "review-docs",
+      "classification": "GAP_DOC",
+      "severity": "low",
+      "confidence": "high",
+      "requirement": "platform/docs/prd.md P6, P10",
+      "evidence": [
+        "platform/src/quota.rs:31",
+        "platform/src/quota.rs:56-91",
+        "platform/src/requests.rs:1382-1403"
+      ],
+      "impact": "Concurrent request cap existed with no documented value. Residual: the count is a plain `SELECT count(*)` outside the insert transaction. A bad `PLATFORM_*` quota value falls back silently.",
+      "recommendation": "Documented in this branch (architecture quotas item 4). Residuals are a platform feature. Worker ids: A-010. Status in this branch: partly fixed.",
+      "owner": "operations",
+      "related_findings": []
+    },
+    {
+      "id": "review-docs-099",
+      "review": "review-docs",
+      "classification": "STALE_COMMENT",
+      "severity": "low",
+      "confidence": "high",
+      "requirement": "platform/docs/prd.md P10",
+      "evidence": [
+        "platform/src/requests.rs:20",
+        "platform/src/requests.rs:2739-2747",
+        "platform/src/projects.rs:11,14",
+        "platform/src/executors.rs:1"
+      ],
+      "impact": "Comments say host paths are never returned (snapshot bytes are unscrubbed) and callers are authorized (defeat headers bypass). `executors.rs:1` said no executor is registered.",
+      "recommendation": "`executors.rs:76` and `acceptance.rs:2` fixed in this branch. The others become true once the defeat hooks feature merges. Worker ids: A-016. Status in this branch: partly fixed.",
+      "owner": "code",
+      "related_findings": []
+    },
+    {
+      "id": "review-docs-100",
+      "review": "review-docs",
+      "classification": "GAP_IMPL",
+      "severity": "high",
+      "confidence": "high",
+      "requirement": "platform/docs/prd.md P5; platform/docs/architecture.md:235,255",
+      "evidence": [
+        "platform/src/requests.rs:1930-2017",
+        "platform/src/requests.rs:2105-2116",
+        "platform/src/dispatch.rs:673-677",
+        "platform/tests/service_requests.rs:800-819"
+      ],
+      "impact": "Any agent of the tenant publishes `status: \"succeeded\"` on its own request. No tool, policy, commit, or manifest echo is checked on this path. `finish_once` keeps the first outcome. A customer asserts a green CI or audit result.",
+      "recommendation": "Restrict publish to the executor identity and require the version echo on this path. File a feature. Platform decision. Worker ids: A-003. Status in this branch: open.",
+      "owner": "security",
+      "related_findings": []
+    },
+    {
+      "id": "review-docs-101",
+      "review": "review-docs",
+      "classification": "GAP_IMPL",
+      "severity": "medium",
+      "confidence": "high",
+      "requirement": "platform/docs/architecture.md:225 (auditable cleanup)",
+      "evidence": [
+        "platform/src/requests.rs:2570",
+        "platform/src/requests.rs:2479,2483,2501",
+        "platform/src/git_audit.rs:135"
+      ],
+      "impact": "Retention cleanup discards the audit write error and every file or row error. A cleanup that cannot be audited still runs. The Git audit rule refuses in the same case.",
+      "recommendation": "Fail the sweep when the audit row fails, matching the Git audit rule. Worker ids: A-020. Status in this branch: open.",
+      "owner": "code",
+      "related_findings": []
+    },
+    {
+      "id": "review-docs-102",
+      "review": "review-docs",
+      "classification": "STALE_COMMENT",
+      "severity": "info",
+      "confidence": "high",
+      "requirement": "platform/docs/prd.md P2",
+      "evidence": ["platform/src/requests.rs:2752-2754"],
+      "impact": "`dispatch_op` carried `verify_retained_source`'s doc comment.",
+      "recommendation": "Fixed in this branch. Worker ids: A-015. Status in this branch: fixed.",
+      "owner": "code",
+      "related_findings": []
+    },
+    {
+      "id": "review-docs-103",
+      "review": "review-docs",
+      "classification": "STALE_COMMENT",
+      "severity": "info",
+      "confidence": "medium",
+      "requirement": "platform/docs/prd.md P14, P7",
+      "evidence": [
+        "platform/tests/stage5_surface.rs:2,19,44,95-101",
+        "platform/tests/stage5_hosting.rs:11,15-18"
+      ],
+      "impact": "Test headers read as product evidence. The spec and table rows live in the test.",
+      "recommendation": "Reword to \"the test declares\". Not edited. Worker ids: A-022. Status in this branch: open.",
+      "owner": "tests",
+      "related_findings": []
+    },
+    {
+      "id": "review-docs-104",
+      "review": "review-docs",
+      "classification": "GAP_DOC",
+      "severity": "low",
+      "confidence": "high",
+      "requirement": "docs/engineering-strategy.md:37",
+      "evidence": [
+        "studio/docs/architecture.md:95,130",
+        "studio/docs/architecture.md:25,73"
+      ],
+      "impact": "Studio architecture resolves Lit as the UI runtime in two places while two others say Alpine.js replaced it.",
+      "recommendation": "Dated amendment to the decisions list. Worker ids: B-028. Status in this branch: open.",
+      "owner": "architecture",
+      "related_findings": []
+    },
+    {
+      "id": "review-docs-105",
+      "review": "review-docs",
+      "classification": "STALE",
+      "severity": "info",
+      "confidence": "high",
+      "requirement": "product name",
+      "evidence": ["wham/ARCHITECTURE.md:5", "wham/critique.md:1"],
+      "impact": "Both called the product `wasm-ui`.",
+      "recommendation": "ARCHITECTURE.md fixed in this branch. `critique.md` is a dated review, left. Worker ids: C-WHAM-09. Status in this branch: fixed.",
+      "owner": "architecture",
+      "related_findings": []
+    },
+    {
+      "id": "review-docs-106",
+      "review": "review-docs",
+      "classification": "STALE",
+      "severity": "medium",
+      "confidence": "high",
+      "requirement": "AGENTS.md \"Read first\" item 2",
+      "evidence": [
+        "wham/CLAUDE.md:28",
+        "wham/CLAUDE.md:77",
+        "wham/ENGINEERING.md:257,263",
+        "git log --all -- wham/plan.md (empty)"
+      ],
+      "impact": "Referenced a `plan.md` that never existed. No pointer to the forgectl loop or the root `AGENTS.md`. Wham is the only product with `CLAUDE.md` and no `AGENTS.md`.",
+      "recommendation": "Text fixed in this branch. Renaming `CLAUDE.md` to `AGENTS.md` is an owner conventions call. Worker ids: C-WHAM-04. Status in this branch: partly fixed.",
+      "owner": "architecture",
+      "related_findings": []
+    },
+    {
+      "id": "review-docs-107",
+      "review": "review-docs",
+      "classification": "STALE",
+      "severity": "medium",
+      "confidence": "high",
+      "requirement": "docs/engineering-strategy.md section 3 (no GitHub Actions)",
+      "evidence": [
+        "wham/ENGINEERING.md:276,278",
+        "wham/docs/testing.md:55",
+        "scripts/ci-gates.sh:495-573",
+        "ci/not-run-in-ci.tsv"
+      ],
+      "impact": "Claimed CI screenshot artifacts on every push and a skip-list entry. Neither exists. The `ci` mode runs the browser tests as a step.",
+      "recommendation": "Fixed in this branch. Worker ids: C-WHAM-03. Status in this branch: fixed.",
+      "owner": "tests",
+      "related_findings": []
+    },
+    {
+      "id": "review-docs-108",
+      "review": "review-docs",
+      "classification": "STALE",
+      "severity": "high",
+      "confidence": "high",
+      "requirement": "docs/engineering-strategy.md section 5 item 9 (Wham wontfix, rank 1000000)",
+      "evidence": ["wham/README.md:88-105"],
+      "impact": "Status section said \"Architecture & API Design\" with a GitHub tracker and in-progress issue numbers. The strategy says no GitHub tracker exists and the owner set Wham to wontfix.",
+      "recommendation": "Fixed in this branch: wontfix status, what CI proves, what works, what is not done. Worker ids: C-WHAM-01. Status in this branch: fixed.",
+      "owner": "architecture",
+      "related_findings": []
+    },
+    {
+      "id": "review-docs-109",
+      "review": "review-docs",
+      "classification": "MISSING_HEADER",
+      "severity": "low",
+      "confidence": "high",
+      "requirement": "crate header convention",
+      "evidence": ["wham/crates/ui-wasm/src/lib.rs:1"],
+      "impact": "The renderer crate had no `//!` header. Every other wham crate has one.",
+      "recommendation": "Fixed in this branch. Worker ids: C-WHAM-06. Status in this branch: fixed.",
+      "owner": "code",
+      "related_findings": []
+    },
+    {
+      "id": "review-docs-110",
+      "review": "review-docs",
+      "classification": "MISSING_COMMENT",
+      "severity": "low",
+      "confidence": "medium",
+      "requirement": "rustdoc on public symbols",
+      "evidence": [
+        "wham/crates/wham-core (71 of 157 pub items undocumented)",
+        "wham/crates/ui-core (48 of 300)",
+        "wham/crates/wham-font (12 of 59)",
+        "wham/crates/wham-elements (4 of 127)"
+      ],
+      "impact": "Undocumented API surface in the two kernel crates. Mechanical count.",
+      "recommendation": "A wham feature adds doc comments. Wham is wontfix, so rank accordingly. Worker ids: C-WHAM-07. Status in this branch: open.",
+      "owner": "code",
+      "related_findings": []
+    },
+    {
+      "id": "review-docs-111",
+      "review": "review-docs",
+      "classification": "STALE",
+      "severity": "low",
+      "confidence": "high",
+      "requirement": "link integrity",
+      "evidence": ["wham/docs/techincal/ (typo folder)", "wham/README.md:124"],
+      "impact": "README display text said `docs/technical/` while the folder was misspelt.",
+      "recommendation": "Fixed in this branch: folder renamed to `wham/docs/technical/`. Worker ids: C-WHAM-05. Status in this branch: fixed.",
+      "owner": "architecture",
+      "related_findings": []
+    }
+  ],
+  "clean_areas": [
+    "Platform identity, pairing, discovery, recovery keys, enrollment (P1, P11, P13, P20, P21): routes, tests, and docs agree (`platform/src/pairing.rs`, `platform/src/claims.rs`, `platform/tests/pairing.rs`, `platform/tests/agent_enrollment.rs`; 174 platform tests passed, 0 failed).",
+    "Platform billing, credit, and admission (P16, P17, P19): period units refused at the DB (`platform/src/billing.rs:57`), `sybil-v1` one advance ever (`platform/src/credit.rs`), 402 body with `amount_owed` (`platform/src/payments.rs`); tests green.",
+    "Platform Git remote as a development forge: tenant repos, protected refs, quotas, audit, TLS edge; `platform/tests/git_roundtrip.sh` passed (greenfield, existing repo, large fetch, protocol v2).",
+    "Platform request intake (P2): full lowercase SHA, `holds_commit` 422, foreign `remote` or `url` refused as `unknown_field` (`platform/src/requests.rs:292-309,526-533,1377`).",
+    "Root substrate: one Postgres with enforced RLS (`crates/sf-db/seed/schema.sql:1160-1193`, `crates/sf-db/tests/rls_workspace_isolation_integration.rs`), daemon lifecycle, gardening loop with cursor resume, pure change and policy state machines; sf-db 85 tests passed on real Postgres.",
+    "ctl's own docs after the import: `ctl/AGENTS.md` names the monorepo, root `.forgectl.yaml`, `ci/skips.tsv`, `ci/not-run-in-ci.tsv`, `ci/workctl-flows/develop-feature.yaml`, `ci/Dockerfile`; all exist. README and PRD both say no GitHub API, no PRs. 54 markdown files, 0 broken links. Installed `0.14.5 (0b66e763)` matches `ctl/Cargo.toml:6` and tag `v0.14.5`.",
+    "Sharp: README matches code at every claim checked (hooks on landing path, `watch` and `mono land` exit 64, ts-bridge via bun or node, no database, no features, gix only). Every plan doc opens with a dated owner banner. All three Sharp doc gates pass. 163 tests passed with `NODE_PATH` set.",
+    "FastEnv design docs: prd section 0, architecture banner, redesign-architecture, rootless-design, migration-note (OD-1 to OD-4), service-seam, cloud-kvm-nesting, quota-prerequisites agree on rootless, no setuid, BPF only in an optional tier, one launcher. `docs/ci-job-manifest-schema.md` matches `src/manifest.rs` field for field. `tests/fastenv-design-selftest.sh` passes.",
+    "Melt: no Blueprint rule text copied into `melt/docs/**` (8-word prefix scan of 781 rule descriptions, zero hits). Contribution rule sentence present in README, plan.md rule 1, dev-loop.md. Eight crates tested: melt-pg 45, melt-http 49, melt-cred 63, melt-telemetry 81, melt-data 127, melt-queue 39, melt-auth 157 passed, 0 failed, 0 ignored.",
+    "Blueprint: AGENTS.md and README describe the monorepo, forgectl plan, no GitHub, proprietary licence. `blueprint/LICENSE` carries the notice. No `.github`. All relative links resolve. `blueprint/ci/gates.sh` exit 0: 11 checks, 22 unit tests, graph up to date (1410 nodes, 2615 edges).",
+    "Wham code: 646 unit and integration tests passed, 0 failed, including 22 cdp-runner browser tests on local Chromium. `ui-wasm` 35 passed natively.",
+    "CCSD and anomaly links: 22 CCSD markdown files, 0 broken relative links. CCSD 227 tests passed, anomaly 195 passed, 0 failed, 0 ignored. Strategy facts hold: `tiny_http` receiver, no sibling path dependency in anomaly, W3C trace context in `trace.rs`, tenant stamped at the receiver by bearer token.",
+    "No test in `platform/tests` has `#[ignore]` or a silent skip; each missing dependency fails by name."
+  ],
+  "unresolved_decisions": [
+    "Is the on-prem Forge appliance of `docs/prd.md` still a product? Yes: it needs a persona in `platform/docs/prd.md`, a plan group, and a partner-channel owner. No: `docs/prd.md` gets a vision banner, `crates/sf-*` are pattern donors, and the installer, partner fleet, and on-prem residency requirements are struck. (review-docs-061)",
+    "Does \"Forge\" mean the Superfield Git remote run by `forgectl` from now on? Yes: the root glossary adds that meaning, Platform docs may say Forge. No: Platform docs write \"the Superfield Git remote\" everywhere. (review-docs-062)",
+    "Does \"Studio\" mean the Chord and Vamp Operator Console in `studio/`? Yes: the root PRD renames its control panel. No: `studio/` is renamed before more docs cite it. (review-docs-063)",
+    "Should the Service catalog carry a status column (shipped, intake only, planned)? Yes: a reader of the PRD alone sees that seven rows are intake only. No: the catalog stays a target statement, with one sentence saying so above the table. (review-docs-088)",
+    "Does the MicroVMs row stay named MicroVMs? Yes: the row records that it means the optional `fastenv-ext-vm` tier, not shipped. No: the row becomes \"Isolated runs\" naming user namespaces under a host grant today. (review-docs-024)",
+    "Is Melt an open Rust framework (Next.js analogue)? Yes: `melt/docs/plan.md:11` is amended through a decisions entry, `melt-flow` and a `melt new` scaffold rank above hosting. No: the catalog row says \"Melt libraries and a reference application with managed hosting\". (review-docs-068)",
+    "Does the expert builder persona wait for an open release? Yes: the persona row says \"after the first tagged release of each open product\". No: a release tag is cut per open product in Stage order, starting with the ones already green. (review-docs-088)",
+    "Does enabling a billable service need the recovery key, or any member agent? Recovery key: `platform/src/projects.rs:187-190` changes. Any member: `platform/docs/prd.md:134` and `architecture.md:71` are softened. (review-docs-089)",
+    "Is agent enrollment with the recovery key the P20 key-loss path? Yes: `platform/docs/onboarding.md:62` is updated. No: a key-loss flow that retires old agents is filed (`platform/src/owner_recovery.rs:8-15`). (review-docs-085)",
+    "Does the Platform Blueprint audit pin a release tag or a commit sha? Tag: the coordinator cuts it now. Sha: `blueprint/docs/deterministic-evaluator.md:3` is reworded and the handoff's done-condition is relaxed. (review-docs-008)",
+    "Does CCSD's plan redefine M0 and M1 to what shipped? Yes: `ccsd/docs/plan.md:9` changes. No: strategy section 5 item 1 says \"socket protocol and key operations shipped\". (review-docs-017)",
+    "Is anomaly a product or a Melt library? Product: it needs README, AGENTS.md, prd, architecture. Library: the Telemetry row names `melt-collector` and `docs/anomaly-design.md` is retired. (review-docs-002)",
+    "Do `host_ebpf` and `guest_ebpf` leave the core fastenv crate? Yes: they move to `fastenv-ext-ebpf` or are deleted, and `SYS_BPF` joins the scanner. No: N-4 is reworded to \"never loads at runtime\". (review-docs-025)",
+    "Is Sharp a Source control component or a standalone product? Component: the Source control row names it. Standalone: one strategy line says so. (review-docs-043)",
+    "Does `sf-connector` stay? Yes: a feature backs it with one real connector. No: the crate is removed with the PRD section 7 requirement. (review-docs-031)",
+    "Which keys live in `melt-cred` and which in CCSD? Recorded in `ccsd/docs/architecture.md` or `melt/docs/decisions.md`; until then the catalog's Credential management row cannot name an owner. (review-docs-016)",
+    "Does the Cluster management \"generated UI\" render Chord or the melt-ui wire message? Chord: the Melt demo adapter is rewritten. melt-ui: the strategy section 3 table drops \"Chord rendered by Wham\". (review-docs-059)"
+  ],
+  "limitations": [
+    "Every test ran on the host as uid 1003 outside the CI image and the workctl sandbox. All results are advisory evidence in the strategy's terms, never protected.",
+    "The defeat-header and tenant-scope defects were confirmed from code and SQL text, not by sending a request to a running server.",
+    "Line numbers are from the pinned commit. Worker edits shift `platform/src/eula.rs`, `platform/src/requests.rs`, `ccsd/crates/protocol/src/lib.rs`, and the scaffold files by a few lines.",
+    "The 71 findings of the prior Sharp review (20261013) were not re-verified one by one. The Sharp sub-review checked README claims, gates, and links. Sharp's plan docs now carry the 14 October owner banners that many prior STALE findings asked for. Only the README finding (review-docs-013) is carried in `related_findings`.",
+    "Worker A's severities for the defeat headers and the tenant scope defect were critical. The rubric reserves critical for an incident in progress. No customer traffic exists, so both are high here. Worker B's critical for the two-PRD decision is high for the same reason. The ui-wasm CI exclusion is medium (operational cost), not the worker's high.",
+    "melt-runtime's root-tier (launcher, restart), rootless-tier, and bridge tests fail on this host for want of root and a delegated cgroup. They panic by design instead of skipping. Launcher replace, rollback, and seccomp behaviour were not exercised. Eight of seventeen melt crates were tested.",
+    "forge-workflow's nine `run_ci` failures and the forge-sandbox image test failure were not pinned to code or host. They drive a live flowd and the shared Docker daemon.",
+    "fastenv was not rerun with `FASTENV_HOST_GRANT=1`. The two remaining failures would likely flip, the guardrail failure would not.",
+    "nexum needs `NEXUM_MODEL_DIR`. Without it nine tests fail loudly. With it 80 passed.",
+    "Doc comment counts (anomaly 378, CCSD 725, wham 135) are `-W missing_docs` or regex counts, not per-symbol reviews.",
+    "Code mapping for the root PRD rows came from a read-only subagent sweep that worker B spot-checked, not a line-by-line re-read.",
+    "The architecture matrix rows in `ccsd/docs/architecture.md:91-110` and the gap sections in `ctl/docs/architecture-status.md` were not re-verified row by row.",
+    "The two canonical owner documents, `platform/docs/prd.md` and `docs/engineering-strategy.md`, were read-only for every worker. Twelve findings against them are reported, not fixed."
+  ],
+  "unreviewed_surfaces": [
+    "platform/tests not run: git_interrupted, git_quotas, git_backup, git_tls, deploy, stage3_acceptance, hosted_ingress_acceptance, browser_scripts (Chromium), cli, seed, worker_link, usage_redelivery, prices, ci_flowd_binding.sh",
+    "melt crates not run: melt-cli, melt-worker, melt-quic, melt-etl, melt-runbook, melt-ui, melt-test, melt-flow, melt-core, examples; `melt check` not run",
+    "ctl: forgectl root package `binary` and `library` test targets (need a live flowd behind a scratch config); `ctl/docs/code-reviews/*` and `ctl/docs/plan/*` internal claims",
+    "fastenv: `youki` and `docker` cargo features, benches, confound corpus, anything needing KVM, Firecracker, CAP_BPF, or root; AppArmor profile contents",
+    "sharp: `tests/confound/run.sh`; Sharp's 27 design papers beyond README, plan banners, and gates",
+    "wham: `wasm-pack build`, `cargo bench`, wasm32 size check; browser tests ran on host Chromium, not the CI image",
+    "blueprint: rule text under `blueprint/rules/` (closed source, not reviewed for content)",
+    "ccsd: eleven ADRs, two code reviews, `testing-design.md` beyond status lines",
+    "studio/ TypeScript (Vamp, chord-client-js) was not run; nothing runs it in CI",
+    "evals/ holds no executable tests",
+    "Melt platform-side Git ingress claim was checked by grep in `platform/src` only",
+    "`docs/vision/unified-memory-layer.md` and ADRs under `docs/` beyond the two cited"
+  ]
+}

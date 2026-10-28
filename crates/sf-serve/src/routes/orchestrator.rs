@@ -122,7 +122,7 @@ pub struct CheckRunsQuery {
 ///
 /// Returns the check-run results for `sha` as a JSON envelope matching the
 /// control-panel `CheckRunsResponse` interface
-/// (`packages/control/apps/src/lib/check-runs.ts`):
+/// (from the retired `packages/control` browser UI):
 ///
 /// ```json
 /// { "checkRuns": [ { "name": "...", "status": "...", "conclusion": "..." } ] }

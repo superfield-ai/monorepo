@@ -32,7 +32,7 @@
 //! # Canonical docs
 //!
 //! - `code-reviews/product-progress-2026-06-17T180613.md` §First-run journey.
-//! - `docs/architecture.md` §Control Webapp.
+//! - `docs/architecture.md` §HTTP Routes.
 //! - Issue #675 (this acceptance gate), #678 (the scaffold), #674 (`OrchestratorState`).
 
 use std::fmt;

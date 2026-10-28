@@ -3,7 +3,8 @@
 # mode, and its `blueprint` mode is the command of the `blueprint` CI profile (`blueprint-import-ci-lane`).
 #
 #   rule files parse, rule records have the required fields (validate_rules.py)
-#   no retired term in normative rule text (validate_rules.py check 8, tests/)
+#   no retired term in normative rule text (validate_rules.py check 8)
+#   the unit tests under tests/: retired terms, rule paths, the deterministic evaluator
 #   graph.yaml is up to date (regenerated in a scratch copy and compared)
 #
 # The test counts reach forgectl through FORGECTL_CI_REPORT (ci/report.py).

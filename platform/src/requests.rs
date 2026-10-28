@@ -2771,8 +2771,6 @@ async fn snapshot_file_op(
     .await
 }
 
-/// The retained source a request pinned at admission: its snapshot manifest on disk, and the Git pin ref that keeps
-/// its commit alive. Execution and dispatch read this, never a branch, so a moved or deleted ref changes nothing.
 /// One request's dispatch record, after one step when `advance` is set. Scoped to the caller's tenant.
 async fn dispatch_op(
     config: &Config,
@@ -2812,6 +2810,8 @@ async fn dispatch_op(
     .await
 }
 
+/// The retained source a request pinned at admission: its snapshot manifest on disk, and the Git pin ref that keeps
+/// its commit alive. Execution and dispatch read this, never a branch, so a moved or deleted ref changes nothing.
 pub(crate) fn verify_retained_source(
     root: &Path,
     tenant: &str,

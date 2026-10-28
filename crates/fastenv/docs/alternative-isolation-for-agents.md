@@ -1,5 +1,14 @@
 # Alternative Isolation Designs for AI Agents
 
+> **Pre-redesign survey.** fastenv is ALWAYS rootless (owner decision 14
+> October 2026, [prd.md](prd.md) section 0), and core fastenv never requires
+> `/dev/kvm` (N-2) or a BPF program (N-4). The "Firecracker microVM per
+> project, with `crun` containers per agent" choice this survey defends is
+> redesign-pending (prd.md section 0.2); the Firecracker VM is at most the
+> optional tier `fastenv-ext-vm`. The isolation fastenv claims today is the
+> namespace tier under the fastenv host grant (OD-5), described in
+> [redesign-architecture.md](redesign-architecture.md) section 3.
+
 This document surveys the isolation designs that compete with fastenv's
 architecture, explains what each one optimizes for, and states plainly where
 fastenv's choice — a **Firecracker microVM per project, with `crun` containers

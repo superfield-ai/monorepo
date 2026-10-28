@@ -87,9 +87,9 @@ cd examples/web && python3 -m http.server 8080
 
 ## Status
 
-**Phase: Architecture & API Design** — see [tracking issue #39](https://github.com/dot-matrix-labs/wasm-ui/issues/39) for the full roadmap.
+**Wontfix under further notice.** Owner decision, 25 October 2026: every unfinished Wham feature is set to wontfix, and the `wham` group sits at rank 1000000 in the monorepo's forgectl plan. Wham lives at `wham/` in the Superfield monorepo. Its work is a feature in that plan, not a GitHub issue. The roadmap and the open defects are in [`ENGINEERING.md`](ENGINEERING.md). Melt renders its UI messages through Wham in `melt/examples/wham-demo` (`melt-wham-demo-adapter`).
 
-Phase 0 (critical foundation fixes) is complete. The prototype validates the rendering pipeline, text editing, and form model. Current work focuses on extracting a clean public API, building test infrastructure, and resolving remaining architectural defects before feature work begins.
+What CI proves today: `cargo test` for the host-side crates `ui-core`, `wham-core`, `wham-elements`, `wham-font`, and `wham-ui`, `cargo test -p cdp-runner --lib`, and the cdp-runner browser tests on the CI image's Chromium. `ui-wasm` is not a CI test target. `docs/engineering-strategy.md` records three atlas unit tests that failed natively; on 28 October 2026 `cargo test -p ui-wasm` passed all 35 of its unit tests on the host, so that record is stale and the crate can be brought into CI with a feature. `wham-test`, the wasm32 size check, and the benchmarks do not run in CI.
 
 ### What works today
 
@@ -101,12 +101,11 @@ Phase 0 (critical foundation fixes) is complete. The prototype validates the ren
 - Hidden textarea proxy for mobile keyboard activation
 - Accessibility tree generation (roles, labels, states, bounds)
 
-### What's in progress
+### What is not done
 
-- Clean public API and framework extraction (#63)
-- WebGL context loss handling (#65)
-- Test infrastructure (#72)
-- Accessibility mirror rebuild (#5)
+- SDF text (`wham-sdf-text`) and the mono icon set (`wham-mono-icon-set`): wontfix
+- Real-device validation of the iOS Safari textarea proxy (ENGINEERING.md defect D5)
+- The remaining open defects in [`ENGINEERING.md`](ENGINEERING.md) and [`critique.md`](critique.md)
 
 ## Documentation
 
@@ -121,4 +120,4 @@ Phase 0 (critical foundation fixes) is complete. The prototype validates the ren
 | [`docs/testing.md`](docs/testing.md) | Chromium-driven browser testing via CDP |
 | [`docs/performance.md`](docs/performance.md) | Frame budgets, batching strategy, memory targets |
 | [`docs/theming.md`](docs/theming.md) | Theme tokens, dark mode, high contrast |
-| [`docs/technical/`](docs/techincal/) | Wasm memory constraints paper and review |
+| [`docs/technical/`](docs/technical/) | Wasm memory constraints paper and review |

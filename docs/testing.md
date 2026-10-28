@@ -251,14 +251,11 @@ Never edit fixture files by hand. They are ground truth from the real model.
 
 ## Running the suites
 
+The TypeScript harness (`packages/`, bun, vitest) is deleted ("Cargo workspace"
+in `engineering-strategy.md` section 3), so its `bun run test:*` commands no
+longer exist. The layer descriptions above are kept as the strategy's origin.
+
 ```bash
-# TypeScript, Layer 1 + 2 — what runs in CI
-bun run test:unit
-bun run test:integration
-
-# TypeScript, Layer 3 — manual, pre-release only
-SUPERFIELD_LIVE_AGENTS=1 bun --bun vitest run packages/*/tests/live
-
 # Rust crates (crates/*): a developer host runs every test; forgectl CI runs the set in docs/engineering-strategy.md
 bash scripts/ci-gates.sh full
 ```

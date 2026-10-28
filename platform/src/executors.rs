@@ -16,6 +16,7 @@ use crate::customer_work::DispatchRef;
 // Approach: an implementation of main's `executor::Executor` for the `task` kind over the Melt provider
 //           seam; its terminal `Report` goes back through `dispatch.rs` verification and publication.
 // Status: proposed scaffold; no adapter exists and no task runs.
+/// What a `task` executor would carry: the image, the profile, the credential mode, the allowed endpoints, and the deadline (PRD P6).
 #[derive(Debug, Clone)]
 pub struct TaskExecutionIntent {
     pub image_digest: [u8; 32],
@@ -31,6 +32,7 @@ pub struct TaskExecutionIntent {
 // Approach: the receipt is verified at the product boundary by `ProtectedReceiptVerifier`; a caller
 //           success string is never a result. Platform never links ctl implementation crates.
 // Status: proposed scaffold; no flowd transport or verifier exists.
+/// What a `ci` executor would bind a result to: the commit, the workflow and policy digests, and the receipt issuer (PRD P5).
 #[derive(Debug, Clone)]
 pub struct ProtectedCiIntent {
     pub commit_sha: String,
@@ -38,6 +40,7 @@ pub struct ProtectedCiIntent {
     pub policy_digest: [u8; 32],
     pub required_receipt_issuer: String,
 }
+/// Verifies a signed flowd receipt against a [`ProtectedCiIntent`]. Nothing implements it yet.
 pub trait ProtectedReceiptVerifier {
     type VerifiedReceipt;
     type Error;
@@ -56,6 +59,7 @@ pub trait ProtectedReceiptVerifier {
 // Approach: build provenance binding artifact digest to the retained commit is verified, not asserted;
 //           an unverified pair refuses before any route change.
 // Status: proposed scaffold; no verifier, approval check, route or rollback exists.
+/// What a `deployment` executor would carry: the artifact digest, its build provenance, an approval, and a rollback target (PRD P7).
 #[derive(Debug, Clone)]
 pub struct DeploymentExecutionIntent {
     pub artifact_digest: [u8; 32],
@@ -63,6 +67,7 @@ pub struct DeploymentExecutionIntent {
     pub promotion_approval: Option<[u8; 32]>,
     pub rollback_generation: Option<NonZeroU64>,
 }
+/// Verifies that an artifact digest was built from the retained commit. Nothing implements it yet.
 pub trait DeploymentProvenance {
     type VerifiedArtifact;
     type Error;
@@ -73,7 +78,8 @@ pub trait DeploymentProvenance {
     ) -> Result<Self::VerifiedArtifact, Self::Error>;
 }
 
-/// Throwaway union used by the isolated example. `request_kind` mirrors `requests::Kind::as_str`.
+/// One intent of any kind, for `customer_work::DispatchRef` and the isolated example. `request_kind` mirrors
+/// `requests::Kind::as_str`.
 #[derive(Debug, Clone)]
 pub enum ExecutorIntent {
     Task(TaskExecutionIntent),

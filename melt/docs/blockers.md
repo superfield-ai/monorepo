@@ -11,7 +11,7 @@ The owner decided that melt does not rewrite HTTP, QUIC, or TLS. The record is i
 - The async runtime is `tokio`. Blocking crates keep their thread pools behind a bridge until each is moved.
 - TLS for `melt-pg` is built with `rustls`. TLS for `melt-http` uses it too.
 
-The work is tracked as the `melt-http-hyper` and `melt-quic` features in the monorepo plan.
+The work was tracked as the `melt-http-hyper` and `melt-quic` features in the monorepo plan. Both are merged (October 2026); `melt-http` and `melt-quic` are built, see the crate table in `docs/architecture.md`.
 
 Already built, kept, and open to review:
 
