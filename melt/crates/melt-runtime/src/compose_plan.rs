@@ -7,6 +7,12 @@ use crate::provider_migration::DeploymentIntent;
 // Approach: each unsupported field remains a field-specific refusal; normal admission follows.
 // Status: mapping contract only; no Compose parser/exporter or runnable result is supplied.
 #[derive(Debug, Clone)]
-pub struct ConversionIssue { pub field: String, pub reason: String }
+pub struct ConversionIssue {
+    pub field: String,
+    pub reason: String,
+}
 #[derive(Debug, Clone)]
-pub struct ComposeReview { pub proposed: Vec<DeploymentIntent>, pub refusals: Vec<ConversionIssue> }
+pub struct ComposeReview {
+    pub proposed: Vec<DeploymentIntent>,
+    pub refusals: Vec<ConversionIssue>,
+}

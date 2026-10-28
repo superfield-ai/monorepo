@@ -11,9 +11,18 @@ use crate::backend::IncarnationId;
 //         open (see `SiblingPlacementDecision` below, runtime-sibling-placement-decision).
 #[derive(Debug, Clone)]
 pub enum PlacementIntent {
-    DockerLocal { image_digest: [u8; 32] },
-    DockerLocalApp { app_id: String, image_digest: [u8; 32] },
-    OrgVm { org: String, image_digest: [u8; 32], approved_endpoint_names: Vec<String> },
+    DockerLocal {
+        image_digest: [u8; 32],
+    },
+    DockerLocalApp {
+        app_id: String,
+        image_digest: [u8; 32],
+    },
+    OrgVm {
+        org: String,
+        image_digest: [u8; 32],
+        approved_endpoint_names: Vec<String>,
+    },
     Unspecified,
 }
 #[derive(Debug, Clone)]
@@ -33,9 +42,14 @@ pub enum Obligation {
 }
 /// Throwaway review list for the synthesis example; not consulted by any admission path.
 pub fn lifecycle_obligations() -> Vec<Obligation> {
-    vec![Obligation::PreparedIdentityRequired, Obligation::SenderBindingRequired,
-        Obligation::HardStorageBound, Obligation::DeadlineAndCancellation,
-        Obligation::ApprovedImageMapping, Obligation::GrantedNetwork]
+    vec![
+        Obligation::PreparedIdentityRequired,
+        Obligation::SenderBindingRequired,
+        Obligation::HardStorageBound,
+        Obligation::DeadlineAndCancellation,
+        Obligation::ApprovedImageMapping,
+        Obligation::GrantedNetwork,
+    ]
 }
 
 // Plan: fastenv-docker-app-profile-completion
@@ -45,8 +59,14 @@ pub fn lifecycle_obligations() -> Vec<Obligation> {
 // Status: vocabulary only; the feature's code is in `crates/fastenv/src/docker` (feature `docker`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LocalAppRequirement {
-    RetainedSingleWriterVolume, ReadOnlyFile, LocalNetworking, DeclaredIngress, Readiness,
-    BoundedLogs, ImageAuthorization, PersistentAdapterRecovery,
+    RetainedSingleWriterVolume,
+    ReadOnlyFile,
+    LocalNetworking,
+    DeclaredIngress,
+    Readiness,
+    BoundedLogs,
+    ImageAuthorization,
+    PersistentAdapterRecovery,
 }
 
 // Plan: fastenv-ext-vm-per-org
@@ -56,13 +76,23 @@ pub enum LocalAppRequirement {
 //           The design is `crates/fastenv/docs/ext-vm-design.md` (fastenv-ext-vm-design); its record is `OrgVmDesignQuestion`.
 // Status: proposed scaffold; nothing implements the trait and no VM is provisioned.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum OrgVmPrerequisite { Kvm, ApprovedKernel, ApprovedGuestImage, HostGuestTransport, OperatorConfiguration }
+pub enum OrgVmPrerequisite {
+    Kvm,
+    ApprovedKernel,
+    ApprovedGuestImage,
+    HostGuestTransport,
+    OperatorConfiguration,
+}
 pub trait OrgVmLifecycle {
     type VmHandle;
     type Error;
     /// Refuses, naming each missing prerequisite, before any side effect.
     fn preflight(&self, intent: &PlacementIntent) -> Result<(), Vec<OrgVmPrerequisite>>;
-    fn boot(&self, intent: &PlacementIntent, generation: NonZeroU64) -> Result<Self::VmHandle, Self::Error>;
+    fn boot(
+        &self,
+        intent: &PlacementIntent,
+        generation: NonZeroU64,
+    ) -> Result<Self::VmHandle, Self::Error>;
     fn adopt(&self, org: &str) -> Result<Option<Self::VmHandle>, Self::Error>;
     fn stop_and_clean(&self, vm: Self::VmHandle) -> Result<(), Self::Error>;
 }
@@ -215,9 +245,13 @@ pub enum NestingRelation {
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NestingStanding {
-    NeverNativeNesting { reason: &'static str },
+    NeverNativeNesting {
+        reason: &'static str,
+    },
     /// Not accepted: acceptance is the named contract's protected run, recorded in the plan.
-    RequiresProtectedEvidence { contract_feature: &'static str },
+    RequiresProtectedEvidence {
+        contract_feature: &'static str,
+    },
 }
 pub fn native_nesting_standing(relation: &NestingRelation) -> NestingStanding {
     match relation {
