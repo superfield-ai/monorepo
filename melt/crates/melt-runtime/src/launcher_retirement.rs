@@ -11,7 +11,8 @@ use crate::provider_migration::{ConsumerCutoverEvidence, Observed};
 // Approach: an inventory of the launcher surface with what each item becomes, and a blocker check
 //           that only ever names reasons removal cannot start. The removal itself, the dependency and
 //           ownership doc updates and the guard belong to the feature.
-// Status: proposed scaffold. The inventory was read from `lib.rs` on this branch and is unverified and
+// Status: proposed scaffold. fastenv-launcher-from-melt moved the rows marked MovedToFastenv and checked
+//         those rows against the code; the rest is still a proposal. The inventory was read from `lib.rs` and is unverified and
 //         not exhaustive (plain.rs, translate.rs, users.rs and the rest are unclassified); it lists modules,
 //         not call sites, and each disposition is a proposal the feature confirms. Consumers outside the
 //         crate include melt-cli (`deploy.rs`, `image.rs`), sf-db's `testdb.rs` and Platform's tests.
@@ -24,6 +25,9 @@ pub enum Disposition {
     RetainAsProviderClient,
     /// Kept: deploy, health, rollback and service records stay in Melt (melt/docs/decisions.md).
     RetainInMelt,
+    /// Moved into `fastenv::launcher` by `fastenv-launcher-from-melt`. What is left here is a re-export or a thin
+    /// call into fastenv for the legacy launcher, removed with it.
+    MovedToFastenv,
 }
 #[derive(Debug, Clone, Copy)]
 pub struct LauncherItem {
@@ -48,16 +52,12 @@ pub const LAUNCHER_INVENTORY: &[LauncherItem] = &[
         disposition: Disposition::RemoveAfterCutover,
     },
     LauncherItem {
-        path: "melt/crates/melt-runtime/src/seccomp.rs",
-        disposition: Disposition::RemoveAfterCutover,
+        path: "melt/crates/melt-runtime/src/seccomp.rs (now crates/fastenv/src/launcher/seccomp.rs and seccomp_profile.rs)",
+        disposition: Disposition::MovedToFastenv,
     },
     LauncherItem {
-        path: "melt/crates/melt-runtime/src/seccomp_profile.rs",
-        disposition: Disposition::RemoveAfterCutover,
-    },
-    LauncherItem {
-        path: "melt/crates/melt-runtime/src/landlock.rs",
-        disposition: Disposition::RemoveAfterCutover,
+        path: "melt/crates/melt-runtime/src/landlock.rs (now crates/fastenv/src/launcher/landlock.rs)",
+        disposition: Disposition::MovedToFastenv,
     },
     LauncherItem {
         path: "melt/crates/melt-runtime/src/cgroup.rs",
@@ -72,15 +72,23 @@ pub const LAUNCHER_INVENTORY: &[LauncherItem] = &[
         disposition: Disposition::RemoveAfterCutover,
     },
     LauncherItem {
-        path: "melt/crates/melt-runtime/src/usage.rs and telemetry.rs (sampler)",
+        path: "melt/crates/melt-runtime/src/usage.rs and the sink seam of telemetry.rs (now crates/fastenv/src/launcher/sampler.rs)",
+        disposition: Disposition::MovedToFastenv,
+    },
+    LauncherItem {
+        path: "melt/crates/melt-runtime/src/telemetry.rs (lifecycle spans)",
         disposition: Disposition::RemoveAfterCutover,
+    },
+    LauncherItem {
+        path: "melt/crates/melt-runtime/src/health.rs probe contract and dispatch (now crates/fastenv/src/launcher/health.rs)",
+        disposition: Disposition::MovedToFastenv,
     },
     LauncherItem {
         path: "melt/crates/melt-runtime/src/testpg.rs, testmail.rs and testrt.rs",
         disposition: Disposition::RetainAsProviderClient,
     },
     LauncherItem {
-        path: "melt/crates/melt-runtime/src/service.rs and health.rs (deploy, health, rollback)",
+        path: "melt/crates/melt-runtime/src/service.rs (deploy, health policy, rollback)",
         disposition: Disposition::RetainInMelt,
     },
 ];
