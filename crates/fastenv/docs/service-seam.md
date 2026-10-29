@@ -10,8 +10,13 @@ durable journal and restart recovery are implemented as libraries by
 tokens) is implemented as a library and as a gated connection by
 `fastenv-socket-grant`. The authorized layer cache (authorize, pin, bounded safe
 expansion, verified immutable trees, crash-safe GC) is implemented as a library
-by `fastenv-registry-authorized-cache`, against a local trait and a test
-fixture, with no transport to the real registry. The profile-level conformance
+by `fastenv-registry-authorized-cache`, against a local trait. Its live source
+over the authorized registry descriptor transport, and the mapping from a
+verified job or controller enrollment to a registry grant, are implemented as a
+library by `fastenv-registry-live-source`
+(`crates/fastenv/src/registry_source.rs`); the installed transport host was not
+on `PATH` where that evidence ran, so its live half is declared as a run-time
+skip. The profile-level conformance
 suite and its self-validation are implemented by
 `fastenv-runtime-conformance`. Atomic admission reservations, durable volume
 ownership with fenced writer attachment, and the cgroup limit semantics are
@@ -146,8 +151,10 @@ from upstream, does not resolve a tag, and does not ask docker.
 
 ## Not in this seam
 
-- Pulling an image from the node registry at `127.0.0.1:5005`. No pull code
-  exists, so only a stored digest runs. This is the gap named in section 5.
+- Pulling an image from the node registry at `127.0.0.1:5005`. Nothing on the
+  version 0 `fork` path pulls, so only a stored digest runs. This is the gap
+  named in section 5. The authorized pull that `layer_cache` and
+  `registry_source` implement is a library and is not wired to `fork`.
 - Streaming the task's stdout and stderr. A task's artifacts are its
   workspace. Read them with `diff` and the workspace directory.
 - Egress. A task has loopback only (I-3).
@@ -281,7 +288,8 @@ no container ran for them.
 | Conformance suite (`conformance/`)                                 | Implemented as a library: a shared case catalog, a journal-backed fixture, a report with a verdict, and self-validation. See "Conformance suite, as implemented". It proves no profile and no isolation                                                                                                                                                                                                                                                      |
 | `Native` provider                                                  | Not implemented                                                                                                                                                                                                                                                                                                                                                                                                                                              |
 | `Docker` provider (`docker.rs`, feature `docker`)                  | Implemented as an optional backend, off by default. A `local-app` subset that it refuses to widen. See "Docker backend, as implemented". It is not grant-tier and not a fallback                                                                                                                                                                                                                                                                             |
-| Layer cache (`layer_cache.rs`)                                     | Implemented as a library: per-call authorization, pin before use, bounded safe unpack, immutable verified trees, crash-safe GC. Fixture source only, no registry transport, no `pull` operation. See "Layer cache, as implemented"                                                                                                                                                                                                                           |
+| Layer cache (`layer_cache.rs`)                                     | Implemented as a library: per-call authorization, pin before use, bounded safe unpack, immutable verified trees, crash-safe GC. See "Layer cache, as implemented"                                                                                                                                                                                                                                                                                            |
+| Live registry source (`registry_source.rs`)                        | Implemented as a library: the `ctl-registry-descriptor-transport` wire protocol with `SCM_RIGHTS` descriptor passing, and the verified enrollment-to-registry grant mapping. No `pull`/`prepare` server operation calls it. The installed transport host is a declared run-time skip. See "Live registry source, as implemented"                                                                                                                             |
 | Admission ledger (`quota/admission.rs`)                            | Implemented as a library: ancestor-charged atomic reservations, control-plane reserve, cleanup headroom, durable state, crash reconcile, audit. No server calls it. See "Admission and volumes, as implemented"                                                                                                                                                                                                                                              |
 | Volumes (`quota/volume.rs`)                                        | Implemented as a library: owner, byte and inode budget, retain policy, compare-and-swap fenced exclusive writer. Fenced against conflicting writers.                                                                                                                                                                                                                                                                                                         |
 | Cgroup limit semantics (`run_cgroup.rs`)                           | Implemented: read-only controller check, group OOM policy, throttle, OOM and refused-fork events. Ran on a real cgroup v2 subtree                                                                                                                                                                                                                                                                                                                            |
@@ -636,17 +644,18 @@ compressed layer into an expanded, pinned, immutable tree. Evidence is the unit
 tests in `crates/fastenv/src/layer_cache/tests.rs`. They are developer-host
 (advisory) evidence. No container, namespace launcher or `fastenv serve` ran.
 
-What is a fixture. fastenv links no ctl crate. The cache asks a local trait,
+What the source is. fastenv links no ctl crate. The cache asks a local trait,
 `DescriptorSource::describe(grant, (repository, digest, policy revision), now)`.
 It has the shape of the authorized descriptor API merged in ctl
-(`ctl/crates/oci/src/descriptor.rs`, ctl 0.14.5): the source returns an open,
-content-verified file and never a blob path. The tests implement that trait with
-`FixtureSource`, which copies the decision order of ctl's `Registry::describe`.
-No implementation of the trait over the real registry exists, and the descriptor
-API itself has no wire transport yet. So "the same policy evaluator for HTTP and
-local reads" is ctl's property and is not proven here. The mapping from a
-verified socket-grant token to the source's grant is not written. The cache
-trusts the grant it is handed.
+(`ctl/crates/oci/src/descriptor.rs`): the source returns an open,
+content-verified file and never a blob path. These unit tests implement that
+trait with `FixtureSource`, which copies the decision order of ctl's
+`Registry::describe`. The live implementation over the registry transport, and
+the mapping from a verified enrollment to the source's grant, are
+`registry_source.rs` (see "Live registry source, as implemented"). The cache
+itself still trusts the grant it is handed; deriving that grant is the source's
+job. "The same policy evaluator for HTTP and local reads" is ctl's property and
+is not proven here.
 
 Rules as implemented:
 
@@ -717,8 +726,9 @@ Not implemented by this feature, and not claimed:
   `build_base.rs` and `gc.rs` are unchanged and still unpack without these
   checks. `melt-runtime` `unpack.rs` and `store.rs` are unchanged. Their layer
   unpack has no byte, file or time bound and no manifest.
-- A source over the real registry, the socket-grant to source-grant mapping, and
-  a shared policy revision with HTTP.
+- A shared policy revision with HTTP. The source over the registry transport and
+  the enrollment-to-grant mapping are implemented by `fastenv-registry-live-source`
+  and are not part of this feature's evidence.
 - Charging expanded bytes to a grant or its ancestry. The bounds apply per
   extraction. There is no aggregate budget and no pull concurrency limit.
 - Linking pins to journal incarnations. Holders are caller strings. Nothing
@@ -730,6 +740,155 @@ Not implemented by this feature, and not claimed:
   uid is inside the trust boundary (chapter 9).
 - Native recursive containment is confirmed (23 October 2026; reconciled 27 October 2026);
   sibling services are explicitly distinct and do not count as native nesting acceptance.
+
+### Live registry source, as implemented
+
+`crates/fastenv/src/registry_source.rs` implements the cache's
+`DescriptorSource` over the authorized registry descriptor transport, and the
+mapping from a verified job or controller enrollment to a registry grant
+(feature `fastenv-registry-live-source`). Evidence is
+`crates/fastenv/tests/registry_live_source.rs`. It is developer-host
+(advisory) evidence. No container, namespace launcher or `fastenv serve` ran.
+
+The transport. fastenv links no ctl crate (`docs/engineering-strategy.md`
+section 3: the development harness is not a runtime dependency), so the wire
+types are fastenv's own and are kept field-compatible with
+`forge-flowd-protocol`'s `registry_describe` request and response
+(`ctl-registry-descriptor-transport`, in ctl 0.15.0). A request is one
+length-prefixed JSON frame on a unix socket, 4-byte big-endian length first, at
+most 16 MiB. An allowed answer carries one open descriptor by `SCM_RIGHTS` with
+`MSG_CMSG_CLOEXEC`. The socket path is configuration; this module never guesses
+it, and there is no HTTP path and no fallback.
+
+Authority. `RegistryAuthority::grant_for` takes a
+`socket_grant::AdmittedAuthority` — the signed claims of a token the gate
+verified and bound to the sender the kernel named — and returns a
+`RegistryGrant`:
+
+- repositories come from the operator's `RegistryEnrollment` for that
+  principal. A request names a repository; it never adds one.
+- the digest set is the verified token's image grant, so a pull of a digest the
+  token does not name is refused even where the registry would serve it. This
+  is the digest grant chapter 4 asks for, narrowed by repository plus
+  reachability and nothing finer.
+- the principal is `uid:<the uid the kernel reported for the verified sender>`,
+  which the transport host compares with `SO_PEERCRED`. A caller cannot name
+  its own principal.
+- `expires_at` is the verified token's expiry in seconds, so the registry grant
+  never outlives the token. An enrollment for another incarnation than the
+  token's, or none at all, is a refusal before any socket is touched.
+
+Checks on every call, a warm cache hit included, in this order: the grant's own
+expiry; the digest text (`sha256:` and 64 lowercase hex, so a malformed or
+path-shaped digest is refused by name and never reaches the socket); the
+repository against the grant; the digest against the grant; a policy revision
+older than one already observed (revisions only rise). Then the transport is
+asked, and the registry's own evaluation is the authoritative one. The source
+caches no decision. It keeps only the highest policy revision a reply reported.
+
+Refusals, all of them fail-closed:
+
+| Reason                   | Refused when                                                                                                                           |
+| ------------------------ | -------------------------------------------------------------------------------------------------------------------------------------- |
+| `authority-unavailable`  | The transport cannot be reached, or the host says the authority is unreachable and the grant has no unexpired offline authorization    |
+| `stale-policy-revision`  | The caller's revision is older than one already observed, the host says it is not current, or the answer came under another revision   |
+| `repository-not-granted` | The enrollment does not grant the repository, or the host refuses it                                                                   |
+| `not-found`              | The digest is outside the verified token's grant, or the registry cannot reach it under the repository                                 |
+| `grant-revoked`          | The host revoked the grant, or no registry enrollment matches the verified principal and incarnation                                   |
+| `grant-expired`          | The verified token is dead                                                                                                             |
+| `malformed-digest`       | The digest is not `sha256:<64 lowercase hex>`                                                                                          |
+| `source-error`           | An answer with no descriptor, for another digest, repository or kind, one naming a warm root nobody asked for, or an unreadable answer |
+
+`Preparation` is the pull and launch-preparation seam: derive the grant, then
+`LayerCache::launch`, which pins before it extracts or reuses anything.
+`Preparation::recheck` asks the registry again and re-checks the pin and the
+tree against its manifest immediately before exec: authorization that was true
+at preparation is not authorization now. The unpack, pin and GC paths are the
+cache's, unchanged.
+
+**Host and base.** Kernel `6.8.0-146-generic`, `x86_64`, host `9944b3d73aca`,
+uid 1003, rustc 1.99.1. Provider: none — this is a library, not a backend
+profile, so there is no provider and no profile verdict. Tier: developer-host,
+advisory. `host_grant false`. The host is the unprivileged agent sandbox: an
+outer seccomp filter is already installed on the process (`Seccomp_filters: 1`)
+and the LSM profile is `docker-default (enforce)`. Base `84579bac`. The exact
+commit of the run is the commit that adds this section; a commit cannot name its
+own hash. Reproduce with
+`cargo test -p fastenv --test registry_live_source -- --nocapture`.
+
+**What executed, with its assertions.** 25 tests, all passing, 1 recording a
+skip by name:
+
+| Test                                                                            | What it asserted                                                                                                                                                                                                                                                                             |
+| ------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `a_pull_and_a_launch_preparation_run_over_the_registry_transport`               | The derived grant's repositories, digests, principal, token id, job and expiry; one transport call; the tree's content and `0555`/`0444` modes; one pin, one manifest, no staging; the request carried no path and no `blobs/sha256` text; `promote` then `recheck` asked the registry again |
+| `a_warm_reuse_asks_the_transport_again_and_does_not_re_extract`                 | A second launch asks the source again (2 calls) and reuses the same inode, with two pins and one tree                                                                                                                                                                                        |
+| `withdrawing_the_repositorys_reach_refuses_a_warm_reuse`                        | After `set_access`, the warm reuse is `stale-policy-revision` under the old revision and `not-found` under the current one; the tree is still on disk and still refused                                                                                                                      |
+| `revoking_the_repository_from_the_enrollment_refuses_before_the_socket`         | `repository-not-granted` with the transport call count unchanged, then `registry-not-enrolled` after `unenroll`                                                                                                                                                                              |
+| `revoking_the_grant_at_the_registry_refuses_a_warm_reuse`                       | `revoke_grant` makes the warm reuse `grant-revoked`                                                                                                                                                                                                                                          |
+| `a_request_for_a_repository_the_enrollment_never_granted_is_refused`            | The same digest under another repository is `repository-not-granted`, and nothing is published                                                                                                                                                                                               |
+| `a_digest_outside_the_verified_tokens_grant_is_refused`                         | A stored, reachable digest the token does not name is `not-found`                                                                                                                                                                                                                            |
+| `an_unreachable_transport_is_authority_unavailable_and_not_permission`          | With a warm tree and a socket nothing listens on, the launch is `authority-unavailable` and the source did ask                                                                                                                                                                               |
+| `an_unavailable_authority_refuses_unless_the_grant_is_authorized_offline`       | Authority down is `authority-unavailable`; an unexpired `offline_until` is honored; an expired one is refused                                                                                                                                                                                |
+| `the_registry_grant_dies_with_the_verified_token`                               | At the token's expiry no grant derives (`grant-expired`) and the transport is asked nothing                                                                                                                                                                                                  |
+| `a_token_for_another_incarnation_than_the_enrolled_one_is_refused`              | A token for another incarnation, and a workload token against a controller enrollment, are `registry-incarnation-mismatch` before any socket call                                                                                                                                            |
+| `gc_racing_a_preparation_keeps_the_pinned_layer_and_collects_it_after_release`  | A GC thread sweeping continuously removed no pinned layer while 25 prepare/recheck/release cycles ran and every tree held its content; after release GC removed exactly that layer, and the next prepare pulled it again                                                                     |
+| `tampering_with_the_expanded_content_refuses_the_next_reuse`                    | A changed file in a published tree is `tree-integrity` on the next launch and on `recheck`                                                                                                                                                                                                   |
+| `an_extra_file_in_a_published_tree_refuses_the_next_reuse`                      | An entry the manifest does not list is `tree-integrity`                                                                                                                                                                                                                                      |
+| `a_malformed_digest_never_reaches_the_transport`                                | Four malformed or path-shaped digests are `malformed-digest` with zero transport calls                                                                                                                                                                                                       |
+| `a_descriptor_for_another_digest_is_refused_and_nothing_is_published`           | `descriptor-digest-mismatch`, with no tree, pin or staging directory                                                                                                                                                                                                                         |
+| `content_that_does_not_hash_to_the_digest_is_refused`                           | A host that substitutes bytes and skips its own check is caught by the cache as `blob-digest-mismatch`                                                                                                                                                                                       |
+| `a_described_answer_without_a_passed_descriptor_is_refused`                     | `no-descriptor-passed`; an answer with no `SCM_RIGHTS` handle is not permission                                                                                                                                                                                                              |
+| `an_answer_naming_a_path_fastenv_did_not_ask_for_is_refused`                    | `unsolicited-warm-root`; fastenv refuses an answer naming a path it did not request                                                                                                                                                                                                          |
+| `a_caller_principal_the_kernel_does_not_confirm_is_refused_by_the_host`         | A hand-built frame claiming another uid is refused by the host's `SO_PEERCRED` binding, with no descriptor passed                                                                                                                                                                            |
+| `a_layer_over_a_bound_is_refused_and_nothing_is_published`                      | Each of the byte, file and time bounds refuses with `expansion-exceeded` and leaves no tree, staging directory or pin                                                                                                                                                                        |
+| `defeat_run_a_fixture_source_serves_a_warm_layer_the_live_source_refuses`       | See the defeat table below                                                                                                                                                                                                                                                                   |
+| `defeat_run_bypassing_current_authorization_admits_a_withdrawn_repository`      | See the defeat table below                                                                                                                                                                                                                                                                   |
+| `the_installed_registry_transport_serves_a_pull_and_a_launch_or_names_its_skip` | Recorded a skip by name: the installed transport was not named on this host                                                                                                                                                                                                                  |
+| `every_test_that_can_skip_is_declared`                                          | The one test that can skip is declared in `ci/skips.tsv` with a reason and is a test of this file                                                                                                                                                                                            |
+
+What ran, and what did not. Every test but one runs fastenv's real client,
+framing, descriptor passing and grant mapping against a stand-in transport host
+in the test file, over a real unix socket and a real on-disk blob store. The
+stand-in implements the decision order ctl documents
+(`ctl/docs/technical/ci-node-oci-registry.md`, "Authorized local descriptors")
+and reads `SO_PEERCRED` for the caller principal. It is **not** ctl's code, and
+its agreement with ctl's evaluator is not proven here.
+
+Prerequisite omission. The installed transport host is `flowd` with an
+`oci_registry:` section. No ctl build was on `PATH` on the host this evidence
+ran on, so flowd was never asked.
+`the_installed_registry_transport_serves_a_pull_and_a_launch_or_names_its_skip`
+is the test that asks it, named by `FASTENV_REGISTRY_SOCKET`,
+`FASTENV_REGISTRY_REPOSITORY` and `FASTENV_REGISTRY_DIGEST`. Without them it
+records a skip by name, which `ci/skips.tsv` declares with its reason. A skip is
+not a pass: until that test executes, "pull and launch preparation from a real
+registry transport" is proven for fastenv's half of the protocol only.
+
+Defeat runs:
+
+| Run                                                                        | What it shows                                                                                                                                                                                                           |
+| -------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `defeat_run_a_fixture_source_serves_a_warm_layer_the_live_source_refuses`  | With the pre-feature fixture source, a layer whose repository reach the registry has withdrawn is launched again from the warm cache. The live source asks the registry on the same warm hit and refuses it `not-found` |
+| `defeat_run_bypassing_current_authorization_admits_a_withdrawn_repository` | With the source's per-call repository, digest and revision checks off and the host's reachability check bypassed, the same withdrawn layer is served from the warm cache. Undefeated, it is refused                     |
+
+Not implemented by this feature, and not claimed:
+
+- No server operation calls it. `Mutation::Pull` and `Mutation::Prepare` are not
+  wired to `Preparation`, and `build_base.rs`, `gc.rs` and `fork.rs` still
+  unpack without these checks.
+- The registry enrollment is in memory. Nothing persists it across a restart,
+  and no operator command writes one.
+- The policy revision a caller is authorized under is an input. The transport
+  has no operation that reads the current revision, so a stale refusal carries
+  only the newest revision this process has already observed, and refreshing it
+  needs a successful call.
+- No aggregate byte budget, no pull concurrency limit, and no charge of
+  expanded bytes to a grant or its ancestry. The cache's per-extraction bounds
+  are all that apply.
+- A manifest descriptor is never asked for: the cache pulls layer blobs only.
+- A same-uid process can edit the cache, the manifest and the pins together.
+  That uid is inside the trust boundary (chapter 9).
 
 ### Admission and volumes, as implemented
 
@@ -911,7 +1070,7 @@ fails `root-image-is-refused` and `root-group-is-refused` by name.
 
 Not done here, each owned by a dependent feature: server wiring of `prepare` and `activate` to the barrier and
 the preparation timeout (`fastenv-seam-services`), the CCSD activation receipt (`ccsd-bind-session-to-container`),
-registry transport (`fastenv-registry-authorized-cache`), log and event streams, recursive containment
+registry transport (`fastenv-registry-live-source`), log and event streams, recursive containment
 (`ctl-nested-containers-via-fastenv`), named-user resolution from an image's own files, and any consumer
 cutover. No owner decision is changed or needed by this feature.
 

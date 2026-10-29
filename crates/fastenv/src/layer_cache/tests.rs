@@ -3,9 +3,12 @@
 //! The authorization source here is a FIXTURE (`FixtureSource`). It copies the
 //! decision order of `forge-oci` `Registry::describe` (revoked, expired,
 //! authority, policy revision, repository, digest, reachability, verified
-//! open). It is not ctl's code, because fastenv links no ctl crate, and no wire
-//! transport to the real registry exists yet. Evidence is developer-host
-//! (advisory). No container, namespace launcher or `fastenv serve` runs.
+//! open). It is not ctl's code, because fastenv links no ctl crate. The live
+//! source over the registry transport is `registry_source.rs`, tested by
+//! `crates/fastenv/tests/registry_live_source.rs`; these tests keep the fixture
+//! so the cache's own rules are tested without a socket. Evidence is
+//! developer-host (advisory). No container, namespace launcher or
+//! `fastenv serve` runs.
 
 use super::*;
 use std::collections::{BTreeMap, BTreeSet};

@@ -217,9 +217,9 @@ Application synthesis: `melt_runtime::runtime_review` (FastEnv-level checks, run
 
 - Plan: feature, group fastenv, status specced, ready false; depends on ctl-registry-descriptor-transport, fastenv-registry-authorized-cache, fastenv-socket-sender-binding.
 - Touchpoints: crates/fastenv/src/layer_cache.rs, crates/fastenv/src/backend.rs, crates/fastenv/tests.
-- Coverage: own. Seam: LiveRegistrySource implementing the existing `layer_cache::DescriptorSource`, JobRegistryGrant.
-- Breadcrumbs: `crates/fastenv/src/registry_source.rs:5`.
-- Connection and limits: Phase 2 moved image authorization here from the sender seam. `describe` always refuses `AuthorityUnavailable` and nothing constructs it. FixtureSource remains the only working source.
+- Coverage: own. Seam: LiveRegistrySource implementing the existing `layer_cache::DescriptorSource`, RegistryGrant.
+- Breadcrumbs: `crates/fastenv/src/registry_source.rs:1`.
+- Connection and limits: implemented. `registry_source.rs` speaks the `ctl-registry-descriptor-transport` wire protocol with `SCM_RIGHTS` descriptor passing, and `RegistryAuthority` derives the grant from a verified `socket_grant::AdmittedAuthority`. Evidence is `crates/fastenv/tests/registry_live_source.rs` against an in-test stand-in host; the installed flowd was not on `PATH`, so its live half is a declared run-time skip. No server operation calls `Preparation` yet. See service-seam.md, "Live registry source, as implemented".
 
 ## fastenv-runtime-log-pipeline
 

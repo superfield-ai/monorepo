@@ -749,8 +749,9 @@ impl Authority {
     // ---- verifying -------------------------------------------------------------
 
     /// Check a token against the peer and the current policy. Every check runs
-    /// on every request: nothing is cached from an earlier one.
-    fn verify(&self, wire: &str, peer: &dyn PeerProof) -> Result<Claims, Refusal> {
+    /// on every request: nothing is cached from an earlier one. Returns the
+    /// claims and the host uid the kernel reported for the verified peer.
+    fn verify(&self, wire: &str, peer: &dyn PeerProof) -> Result<(Claims, u32), Refusal> {
         self.check_ready()?;
         if wire.len() > MAX_TOKEN_BYTES {
             return Err(refuse("token", TOKEN_INVALID));
@@ -831,7 +832,7 @@ impl Authority {
                 return Err(refuse("token", TOKEN_INVALID));
             }
         }
-        Ok(claims)
+        Ok((claims, seen.uid))
     }
 
     /// Charge one mutation to the token and every ancestor, or to none.
@@ -1183,15 +1184,78 @@ struct PendingClaim {
     principal: String,
 }
 
+/// What the gate verified about an admitted request: the token's signed
+/// claims and the kernel-reported uid of the sender the gate bound them to.
+/// Nothing here comes from the request body. A consumer that needs authority
+/// for another service (`registry_source::RegistryAuthority`) maps this, never
+/// the request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdmittedAuthority {
+    pub token_id: String,
+    pub principal: String,
+    /// The immutable incarnation of a sandbox caller. `None` is a host
+    /// controller enrolled by an operator-owned record.
+    pub incarnation: Option<String>,
+    pub job: String,
+    /// The service generation the token was issued for.
+    pub svc_gen: String,
+    /// The uid the kernel reported for the request sender the token is bound
+    /// to. It equals the enrolled `host_uid`, because enrollment matched it.
+    pub host_uid: u32,
+    /// Everything the token's grant names as an image: digests
+    /// (`sha256:<hex>`) and operator-catalogued CLI names.
+    pub images: BTreeSet<String>,
+    /// When the token dies, in the clock's epoch milliseconds.
+    pub expires_ms: u64,
+}
+
+impl AdmittedAuthority {
+    fn of(claims: &Claims, host_uid: u32) -> AdmittedAuthority {
+        AdmittedAuthority {
+            token_id: claims.tid.clone(),
+            principal: claims.aud_principal.clone(),
+            incarnation: (!claims.incarnation.is_empty()).then(|| claims.incarnation.clone()),
+            job: claims.job.clone(),
+            svc_gen: claims.svc_gen.clone(),
+            host_uid,
+            images: claims.grant.images.clone(),
+            expires_ms: claims.exp_ms,
+        }
+    }
+
+    /// The digests the grant names. A catalogued CLI name is not a digest and
+    /// is not returned.
+    pub fn granted_digests(&self) -> BTreeSet<String> {
+        self.images
+            .iter()
+            .filter(|i| {
+                i.strip_prefix("sha256:").is_some_and(|h| {
+                    h.len() == 64
+                        && h.bytes()
+                            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                })
+            })
+            .cloned()
+            .collect()
+    }
+}
+
 /// A request the daemon admitted. Run it, then call `commit` if it succeeded.
 pub struct Admission {
     /// The request without its token.
     pub request: Value,
+    /// Boxed so an admitted request does not make `Admit` large.
+    authority: Box<AdmittedAuthority>,
     auth: Arc<Authority>,
     claim: Option<PendingClaim>,
 }
 
 impl Admission {
+    /// What the gate verified. Not the request's word for any of it.
+    pub fn authority(&self) -> &AdmittedAuthority {
+        &self.authority
+    }
+
     /// The operation succeeded: a fork it created now belongs to the caller.
     pub fn commit(self) {
         if let Some(c) = self.claim {
@@ -1298,17 +1362,23 @@ impl Conn {
             None if self.creator_only => return Err(refuse("peer", PEER_UNVERIFIABLE)),
             None => self.peer.as_ref(),
         };
-        let claims = self.auth.verify(&wire, peer)?;
+        let (claims, host_uid) = self.auth.verify(&wire, peer)?;
         self.auth.note_seen(self.id, &claims);
         let view = view_of(&req)?;
         match view.op.as_str() {
             "delegate_token" => self.delegate(&claims, &req),
             "revoke_token" => self.revoke(&claims, &req),
-            _ => self.authorize(claims, view, req),
+            _ => self.authorize(claims, host_uid, view, req),
         }
     }
 
-    fn authorize(&self, claims: Claims, v: View, req: Value) -> Result<Admit, Refusal> {
+    fn authorize(
+        &self,
+        claims: Claims,
+        host_uid: u32,
+        v: View,
+        req: Value,
+    ) -> Result<Admit, Refusal> {
         let grant = &claims.grant;
         let is_mutation = MUTATIONS.contains(&v.op.as_str());
         if !is_mutation && !READS.contains(&v.op.as_str()) {
@@ -1388,6 +1458,7 @@ impl Conn {
         }
         Ok(Admit::Admitted(Admission {
             request: req,
+            authority: Box::new(AdmittedAuthority::of(&claims, host_uid)),
             auth: Arc::clone(&self.auth),
             claim,
         }))
