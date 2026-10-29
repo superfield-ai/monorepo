@@ -505,6 +505,35 @@ pub fn refuse_if_traced() -> Result<(), Failure> {
     }
 }
 
+/// Become non-dumpable, then write the id maps through the fds a caller
+/// opened while it still was dumpable.
+///
+/// The second tracer refusal sits here, between PR_SET_DUMPABLE 0 and the
+/// uid_map write: the launcher is about to hold the new namespace's
+/// capabilities, and a tracer that attached during the unshare or the opens
+/// was not there for the first check. Removing the refusal from here is
+/// caught by name by `the_tracer_refusal_guards_the_uid_map_write`.
+///
+/// The uid_map write comes first; an earlier failure to open setgroups or
+/// gid_map is reported only after it, so a host without the grant is named by
+/// its uid_map write (H-2).
+fn write_id_maps_undumpable(
+    maps: &IdMaps,
+    uid_fd: i32,
+    setgroups_fd: Result<i32, Failure>,
+    gid_fd: Result<i32, Failure>,
+) -> Result<(), Failure> {
+    // SAFETY: prctl with integer arguments.
+    check(
+        unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) } as libc::c_long,
+        Step::Dumpable,
+    )
+    .and_then(|()| refuse_if_traced())
+    .and_then(|()| write_all(uid_fd, &maps.uid_line, Step::UidMapWrite))
+    .and_then(|()| write_all(setgroups_fd?, b"deny", Step::SetgroupsWrite))
+    .and_then(|()| write_all(gid_fd?, &maps.gid_line, Step::GidMapWrite))
+}
+
 /// Enter a new user namespace and map the invoking uid and gid one to one.
 ///
 /// The map files are opened before PR_SET_DUMPABLE 0, because a
@@ -515,9 +544,8 @@ pub fn refuse_if_traced() -> Result<(), Failure> {
 /// unconfined tracer). G-6 claims only that no job payload and no process
 /// that is not an ancestor can attach. As hygiene, setup refuses by name
 /// (step `Traced`) if a tracer is attached before the unshare, or after
-/// PR_SET_DUMPABLE 0 and before the uid_map write. The uid_map write comes
-/// first; an earlier failure to open setgroups or gid_map is reported only
-/// after it, so a host without the grant is named by its uid_map write (H-2).
+/// PR_SET_DUMPABLE 0 and before the uid_map write
+/// (`write_id_maps_undumpable`).
 fn enter_user_namespace(maps: &IdMaps) -> Result<(), Failure> {
     refuse_if_traced()?;
     // SAFETY: unshare takes a flag word.
@@ -528,15 +556,7 @@ fn enter_user_namespace(maps: &IdMaps) -> Result<(), Failure> {
     let uid_fd = open_wo(c"/proc/self/uid_map", Step::UidMapWrite)?;
     let setgroups_fd = open_wo(c"/proc/self/setgroups", Step::SetgroupsWrite);
     let gid_fd = open_wo(c"/proc/self/gid_map", Step::GidMapWrite);
-    // SAFETY: prctl with integer arguments.
-    let result = check(
-        unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) } as libc::c_long,
-        Step::Dumpable,
-    )
-    .and_then(|()| refuse_if_traced())
-    .and_then(|()| write_all(uid_fd, &maps.uid_line, Step::UidMapWrite))
-    .and_then(|()| write_all(setgroups_fd?, b"deny", Step::SetgroupsWrite))
-    .and_then(|()| write_all(gid_fd?, &maps.gid_line, Step::GidMapWrite));
+    let result = write_id_maps_undumpable(maps, uid_fd, setgroups_fd, gid_fd);
     for fd in [Ok(uid_fd), setgroups_fd, gid_fd].into_iter().flatten() {
         // SAFETY: fd was opened above.
         unsafe { libc::close(fd) };
@@ -1732,44 +1752,30 @@ mod tests {
     }
 
     /// Run `f` in a forked child that first makes this process its ptrace
-    /// tracer (PTRACE_TRACEME), and return what `f` returned. The child only
-    /// makes syscalls on memory prepared before the fork.
+    /// tracer (PTRACE_TRACEME), and return what `f` returned. The tracee asks
+    /// for the trace itself, so no Yama scope refuses it, and the child
+    /// neither execs nor takes a signal, so it reaches no ptrace-stop and
+    /// `in_child`'s wait still reaps it.
     fn in_traced_child(f: impl FnOnce() -> Result<(), Failure>) -> Result<(), Failure> {
-        let mut fds = [0i32; 2];
-        // SAFETY: fds is a valid two-int buffer.
-        assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
-        // SAFETY: the child makes syscalls only, writes its result, and _exits.
-        let pid = unsafe { libc::fork() };
-        assert!(pid >= 0, "fork: {}", errno());
-        if pid == 0 {
+        in_child(move || {
             // SAFETY: PTRACE_TRACEME takes no other argument.
-            let traced = unsafe { libc::ptrace(libc::PTRACE_TRACEME, 0, 0, 0) } == 0;
-            let out: [u8; 2] = match (traced, f()) {
-                (false, _) => [0xff, 0],
-                (true, Ok(())) => [0, 0],
-                (true, Err((step, e))) => [step as u8, e.clamp(0, 255) as u8],
-            };
-            // SAFETY: a write of a stack buffer, then _exit.
-            unsafe {
-                libc::write(fds[1], out.as_ptr().cast(), 2);
-                libc::_exit(0);
+            if unsafe { libc::ptrace(libc::PTRACE_TRACEME, 0, 0, 0) } != 0 {
+                // Named apart from any step `f` can fail at.
+                return Err((Step::ProbeChild, errno()));
             }
-        }
-        unsafe { libc::close(fds[1]) };
-        let mut out = [0u8; 2];
-        // SAFETY: out is a valid two-byte buffer.
-        let n = unsafe { libc::read(fds[0], out.as_mut_ptr().cast(), 2) };
-        let mut status = 0;
-        unsafe {
-            libc::close(fds[0]);
-            libc::waitpid(pid, &mut status, 0);
-        }
-        assert_eq!(n, 2, "the traced child wrote no result");
-        assert_ne!(out[0], 0xff, "PTRACE_TRACEME failed in the child");
-        match out {
-            [0, _] => Ok(()),
-            [id, e] => Err((Step::from_id(id).expect("a known step id"), i32::from(e))),
-        }
+            f()
+        })
+    }
+
+    /// Setup's second half, as `enter_user_namespace` runs it: open the map
+    /// files while still dumpable, then `write_id_maps_undumpable`. Run in a
+    /// forked child, so the fds are that child's own /proc files and its
+    /// _exit closes them.
+    fn open_then_write_id_maps(maps: &IdMaps) -> Result<(), Failure> {
+        let uid_fd = open_wo(c"/proc/self/uid_map", Step::UidMapWrite)?;
+        let setgroups_fd = open_wo(c"/proc/self/setgroups", Step::SetgroupsWrite);
+        let gid_fd = open_wo(c"/proc/self/gid_map", Step::GidMapWrite);
+        write_id_maps_undumpable(maps, uid_fd, setgroups_fd, gid_fd)
     }
 
     #[test]
@@ -1796,6 +1802,32 @@ mod tests {
         );
         assert_eq!(
             in_traced_child(move || undumpable().and_then(|()| refuse_if_traced())),
+            Err((Step::Traced, libc::EPERM))
+        );
+    }
+
+    /// The second refusal, the one immediately before the uid_map write, is
+    /// what catches a tracer that attached after the first check: during the
+    /// unshare or the map opens. The first check cannot stand in for it, so
+    /// this drives `write_id_maps_undumpable` on its own.
+    ///
+    /// Neither child is in a new user namespace, so the uid_map it opens
+    /// already has an extent and the kernel refuses the write with EPERM
+    /// (`map_write` in kernel/user_namespace.c). That is the point: the
+    /// untraced child reaches its uid_map write, the traced one is stopped by
+    /// name at `no ptrace tracer` before it. Removing the refusal from
+    /// `write_id_maps_undumpable` makes the traced child reach the write too,
+    /// and this test then fails with (UidMapWrite, EPERM).
+    #[test]
+    fn the_tracer_refusal_guards_the_uid_map_write() {
+        let maps = IdMaps::current();
+        assert_eq!(
+            in_child(move || open_then_write_id_maps(&maps)),
+            Err((Step::UidMapWrite, libc::EPERM))
+        );
+        let maps = IdMaps::current();
+        assert_eq!(
+            in_traced_child(move || open_then_write_id_maps(&maps)),
             Err((Step::Traced, libc::EPERM))
         );
     }

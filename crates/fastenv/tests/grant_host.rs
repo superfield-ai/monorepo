@@ -2,19 +2,24 @@
 // need the fastenv host grant.
 //
 // Canonical docs:
-//   - crates/fastenv/docs/redesign-architecture.md sections 3 and 7
-//   - ci/not-run-in-ci.tsv (each test here, with the reason)
+//   - crates/fastenv/docs/redesign-architecture.md sections 3 and 7, and
+//     "What the first run of these defeat runs on a grant host found"
+//   - ci/not-run-in-ci.tsv (each `grant_host_*` test here, with the reason)
 //
-// Each test runs only when FASTENV_HOST_GRANT=1, on a host where the operator
-// installed a static fastenv-ns (scripts/build-fastenv-ns.sh) at
-// grant::GRANT_PATH with its AppArmor profile. Otherwise it prints that it was
-// not run and why, and returns. With FASTENV_HOST_GRANT=1 and no working
-// grant, every test fails: `fastenv probe` must pass first.
+// Each `grant_host_*` test runs only when FASTENV_HOST_GRANT=1, on a host
+// where the operator installed a static fastenv-ns
+// (scripts/build-fastenv-ns.sh) at grant::GRANT_PATH with its AppArmor
+// profile. Otherwise it prints that it was not run and why, and returns. With
+// FASTENV_HOST_GRANT=1 and no working grant, every one of them fails:
+// `fastenv probe` must pass first.
 //
 // The jobs run directly through the launcher at the grant path, in a root
 // built from the host's /usr bound read-only. Syscall probes inside a job run
 // this test binary again as `grant_host_syscall_helper`, which makes the call
-// FASTENV_DEFEAT_CALL names and prints the result.
+// FASTENV_DEFEAT_CALL names and prints the result. `after_marker` reads that
+// result, and `a_helper_result_is_read_from_the_middle_of_libtests_status_line`
+// holds it against real libtest output; that one needs no grant, so CI runs
+// it and is not in ci/not-run-in-ci.tsv.
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -153,26 +158,62 @@ impl Job {
             &[("FASTENV_DEFEAT_CALL", call)],
         );
         let stdout = String::from_utf8_lossy(&out.stdout);
-        // `--nocapture` prints the helper's "CALL ..." on the same line as
-        // libtest's "test grant_host_syscall_helper ... " status (which ends
-        // with no newline), so the marker is mid-line, not a line prefix.
-        // Find it anywhere on a line and take the "<rc> <errno>" after it.
-        let marker = format!("CALL {call} ");
-        let line = stdout
-            .lines()
-            .find_map(|l| l.rfind(&marker).map(|i| &l[i + marker.len()..]))
-            .unwrap_or_else(|| {
-                panic!(
-                    "helper printed no result for {call}:\n{stdout}\n{}",
-                    String::from_utf8_lossy(&out.stderr)
-                )
-            });
+        let line = after_marker(&stdout, &format!("CALL {call} ")).unwrap_or_else(|| {
+            panic!(
+                "helper printed no result for {call}:\n{stdout}\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            )
+        });
         let mut it = line.split(' ');
         (
             it.next().unwrap().parse().unwrap(),
             it.next().unwrap().parse().unwrap(),
         )
     }
+}
+
+/// What a helper printed after `marker`, from anywhere on a line of `stdout`.
+///
+/// Both helpers print through libtest's `--nocapture`, which writes their
+/// line on the same line as the "test <name> ... " status it has already
+/// printed without a newline, so the marker sits mid-line, not at a line
+/// start. `rfind` takes the last match on the line, so the marker cannot be
+/// shadowed by an earlier echo of it on the same line.
+fn after_marker<'a>(stdout: &'a str, marker: &str) -> Option<&'a str> {
+    stdout
+        .lines()
+        .find_map(|l| l.rfind(marker).map(|i| &l[i + marker.len()..]))
+}
+
+/// `after_marker` reads a helper's result from the middle of libtest's status
+/// line. This is the defect that made `grant_host_a_job_cannot_nest_a_user_namespace`
+/// and `grant_host_the_seccomp_denylist_holds_in_a_job` fail on trunk
+/// 47414418: the parser at `crates/fastenv/tests/grant_host.rs:156` there
+/// matched a line *prefix* (`l.strip_prefix(&format!("CALL {call} "))`), found
+/// nothing, and panicked with "helper printed no result". The fixture below is
+/// the literal stdout of
+/// `FASTENV_DEFEAT_CALL=keyctl grant_host-<hash> --exact grant_host_syscall_helper --nocapture --test-threads=1`.
+/// It needs no grant, so CI runs it.
+#[test]
+fn a_helper_result_is_read_from_the_middle_of_libtests_status_line() {
+    let real = "\nrunning 1 test\ntest grant_host_syscall_helper ... CALL keyctl -1 1\nok\n\n\
+                test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 13 filtered out; \
+                finished in 0.00s\n\n";
+    assert_eq!(after_marker(real, "CALL keyctl "), Some("-1 1"));
+    // The trunk parser's line-prefix match is what found nothing here.
+    assert!(real.lines().all(|l| !l.starts_with("CALL keyctl ")));
+    // The sibling helper prints the same way.
+    let sibling = "\nrunning 1 test\ntest grant_host_ptrace_sibling_helper ... \
+                   ATTACH 580 0 1\nok\n\n";
+    assert_eq!(after_marker(sibling, "ATTACH "), Some("580 0 1"));
+    // A helper that printed nothing is reported, not parsed as empty.
+    assert_eq!(after_marker("test x ... ok\n", "CALL mount "), None);
+    // The last match on a line wins, so an echo of the marker in the command
+    // libtest printed cannot shadow the result.
+    assert_eq!(
+        after_marker("test x ... CALL mount CALL mount -1 1\n", "CALL mount "),
+        Some("-1 1")
+    );
 }
 
 /// Run inside a job by `Job::syscall`. A no-op anywhere else.
@@ -476,10 +517,7 @@ fn grant_host_ptrace_attach_during_setup_fails() {
         .output()
         .unwrap();
     let stdout = String::from_utf8_lossy(&sibling.stdout);
-    let marker = "ATTACH ";
-    let line = stdout
-        .lines()
-        .find_map(|l| l.rfind(marker).map(|i| &l[i + marker.len()..]))
+    let line = after_marker(&stdout, "ATTACH ")
         .unwrap_or_else(|| panic!("sibling printed no result:\n{stdout}"));
     let mut it = line.split(' ');
     let attempts: u32 = it.next().unwrap().parse().unwrap();
