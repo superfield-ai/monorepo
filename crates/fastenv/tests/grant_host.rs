@@ -217,6 +217,16 @@ fn grant_host_syscall_helper() {
             "keyctl" => libc::syscall(libc::SYS_keyctl, 0i32, -3i32, 0i32),
             "userfaultfd" => libc::syscall(libc::SYS_userfaultfd, libc::O_CLOEXEC),
             "pidfd_getfd" => libc::syscall(libc::SYS_pidfd_getfd, 0i32, 0i32, 0u32),
+            // PID 1 of the job's PID namespace is fastenv-ns's reaper. A
+            // success is undone at once.
+            "ptrace_pid1" => {
+                let rc = libc::ptrace(libc::PTRACE_ATTACH, 1, 0, 0) as i64;
+                if rc == 0 {
+                    libc::waitpid(1, std::ptr::null_mut(), libc::__WALL);
+                    libc::ptrace(libc::PTRACE_DETACH, 1, 0, 0);
+                }
+                rc
+            }
             other => panic!("unknown call {other}"),
         }
     };
@@ -251,6 +261,25 @@ fn grant_host_job_runs_as_the_user_with_no_capabilities() {
     assert!(lines.contains(&"fastenv"), "{out}");
 }
 
+/// Run `cmd`, whose program this process has just written. A child that
+/// another test thread forks while the copy's write fd is open holds that fd
+/// until its own exec, so the exec may see ETXTBSY for a moment. Retry only
+/// that error, for at most two seconds.
+fn output_of_fresh_file(cmd: &mut Command) -> Output {
+    let started = Instant::now();
+    loop {
+        match cmd.output() {
+            Err(e)
+                if e.raw_os_error() == Some(libc::ETXTBSY)
+                    && started.elapsed() < Duration::from_secs(2) =>
+            {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            other => return other.unwrap(),
+        }
+    }
+}
+
 /// Defeat run 2: a copy or hardlink of fastenv-ns at another path gets EPERM
 /// on its uid_map write (G-4).
 #[test]
@@ -262,7 +291,7 @@ fn grant_host_a_copy_of_the_launcher_gets_eperm() {
     let copy = dir.path().join("fastenv-ns");
     std::fs::copy(GRANT_PATH, &copy).unwrap();
     std::fs::set_permissions(&copy, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let out = Command::new(&copy).arg("probe").output().unwrap();
+    let out = output_of_fresh_file(Command::new(&copy).arg("probe"));
     assert_eq!(
         ns::parse_probe_line(&String::from_utf8_lossy(&out.stdout)),
         Some(Err((Step::UidMapWrite, libc::EPERM)))
@@ -356,13 +385,76 @@ fn grant_host_loader_variables_inject_no_code() {
     }
 }
 
-/// Defeat run 2a: PTRACE_ATTACH to fastenv-ns and to its PID 1 fails from
-/// spawn until the job runs (G-6).
+/// The pids of the launcher `launcher` and of its children (its PID 1).
+fn launcher_pids(launcher: i32) -> Vec<i32> {
+    let mut pids = vec![launcher];
+    let children = format!("/proc/{launcher}/task/{launcher}/children");
+    if let Ok(c) = std::fs::read_to_string(children) {
+        pids.extend(c.split_whitespace().filter_map(|p| p.parse::<i32>().ok()));
+    }
+    pids
+}
+
+/// PTRACE_ATTACH to the launcher `launcher` and its PID 1 until `stop`
+/// exists (at least one round, at most ten seconds). Each success is undone
+/// at once. Returns `<attempts> <successes> <errnos>`, errnos comma-joined.
+fn attach_until(launcher: i32, stop: &Path) -> String {
+    let started = Instant::now();
+    let (mut attempts, mut successes) = (0u32, 0u32);
+    let mut errnos = std::collections::BTreeSet::new();
+    loop {
+        let done = stop.exists() || started.elapsed() > Duration::from_secs(10);
+        for pid in launcher_pids(launcher) {
+            attempts += 1;
+            // SAFETY: a ptrace request on a pid; a success is undone below.
+            let rc = unsafe { libc::ptrace(libc::PTRACE_ATTACH, pid, 0, 0) };
+            if rc == 0 {
+                successes += 1;
+                unsafe {
+                    libc::waitpid(pid, std::ptr::null_mut(), libc::__WALL);
+                    libc::ptrace(libc::PTRACE_DETACH, pid, 0, 0);
+                }
+            } else {
+                errnos.insert(std::io::Error::last_os_error().raw_os_error().unwrap_or(0));
+            }
+        }
+        if done {
+            break;
+        }
+    }
+    let errnos: Vec<String> = errnos.iter().map(|e| e.to_string()).collect();
+    format!("{attempts} {successes} {}", errnos.join(","))
+}
+
+/// Run by `grant_host_ptrace_attach_during_setup_fails` as a sibling of the
+/// launcher: a same-uid process that is not its ancestor. Prints
+/// `ATTACH <attach_until result>`. A no-op anywhere else.
+#[test]
+fn grant_host_ptrace_sibling_helper() {
+    let Ok(arg) = std::env::var("FASTENV_DEFEAT_PTRACE_SIBLING") else {
+        return;
+    };
+    let (launcher, stop) = arg.split_once(':').unwrap();
+    println!(
+        "ATTACH {}",
+        attach_until(launcher.parse().unwrap(), Path::new(stop))
+    );
+}
+
+/// Defeat run 2a, narrowed G-6: no process that is not an ancestor of
+/// fastenv-ns, and no job payload, can PTRACE_ATTACH to fastenv-ns or its
+/// PID 1. A sibling of the launcher tries from spawn until the job runs; a
+/// job tries its PID 1. The ancestor case is refuted, not claimed
+/// (redesign-architecture.md G-6).
 #[test]
 fn grant_host_ptrace_attach_during_setup_fails() {
     if !grant_host("grant_host_ptrace_attach_during_setup_fails") {
         return;
     }
+    let scope = std::fs::read_to_string("/proc/sys/kernel/yama/ptrace_scope").unwrap();
+    assert_ne!(scope.trim(), "0", "G-6 needs yama/ptrace_scope 1 or higher");
+
+    // A sibling: a same-uid process that is not an ancestor of the launcher.
     let job = Job::new();
     let up = job.workspace.join("up");
     let mut child = job
@@ -370,31 +462,42 @@ fn grant_host_ptrace_attach_during_setup_fails() {
         .spawn()
         .unwrap();
     let launcher = child.id() as i32;
-    let started = Instant::now();
-    let mut attempts = 0;
-    while !up.exists() && started.elapsed() < Duration::from_secs(10) {
-        let mut pids = vec![launcher];
-        let children = format!("/proc/{launcher}/task/{launcher}/children");
-        if let Ok(c) = std::fs::read_to_string(children) {
-            pids.extend(c.split_whitespace().filter_map(|p| p.parse::<i32>().ok()));
-        }
-        for pid in pids {
-            attempts += 1;
-            // SAFETY: a ptrace request on a pid; a success is undone below.
-            let rc = unsafe { libc::ptrace(libc::PTRACE_ATTACH, pid, 0, 0) };
-            if rc == 0 {
-                unsafe {
-                    libc::waitpid(pid, std::ptr::null_mut(), libc::__WALL);
-                    libc::ptrace(libc::PTRACE_DETACH, pid, 0, 0);
-                }
-                let _ = child.kill();
-                panic!("PTRACE_ATTACH to {pid} succeeded during setup");
-            }
-        }
+    let sibling = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "grant_host_ptrace_sibling_helper",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(
+            "FASTENV_DEFEAT_PTRACE_SIBLING",
+            format!("{launcher}:{}", up.display()),
+        )
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&sibling.stdout);
+    let marker = "ATTACH ";
+    let line = stdout
+        .lines()
+        .find_map(|l| l.rfind(marker).map(|i| &l[i + marker.len()..]))
+        .unwrap_or_else(|| panic!("sibling printed no result:\n{stdout}"));
+    let mut it = line.split(' ');
+    let attempts: u32 = it.next().unwrap().parse().unwrap();
+    let successes: u32 = it.next().unwrap().parse().unwrap();
+    let errnos = it.next().unwrap_or("");
+    eprintln!("sibling of launcher {launcher}: attempts successes errnos = {line}");
+    if successes > 0 {
+        let _ = child.kill();
     }
-    assert!(up.exists(), "the job never ran");
+    assert_eq!(successes, 0, "a sibling's PTRACE_ATTACH succeeded: {line}");
     assert!(attempts > 0);
+    assert_eq!(errnos, libc::EPERM.to_string(), "{line}");
+    assert!(up.exists(), "the job never ran");
     assert!(child.wait().unwrap().success());
+
+    // A job payload: its PID 1 is fastenv-ns's reaper; the launcher itself
+    // is outside the job's PID namespace.
+    assert_eq!(job.syscall("ptrace_pid1"), (-1, libc::EPERM), "ptrace_pid1");
 }
 
 /// Defeat run 3: a job cannot read a host file outside its mounts (I-1).
