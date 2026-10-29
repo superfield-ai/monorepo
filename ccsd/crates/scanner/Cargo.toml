@@ -5,3 +5,14 @@ version.workspace = true
 license.workspace = true
 
 [dependencies]
+# The keyed digest a fingerprint is (ADR 0006). HMAC-SHA256 over the `sha2`
+# ccsd-core already pins; a cryptographic primitive is imported, never
+# hand-written ("Buy versus build", step 5, docs/engineering-strategy.md
+# section 3).
+sha2 = "0.11.0"
+hmac = "0.13"
+# The base64 and base64url normalization of ADR 0006. A spec-bound codec is
+# imported, never written here. The same version the rest of the tree pins.
+base64 = "0.23.1"
+# A secret handed to `register` is consumed and wiped; the digest is what stays.
+zeroize = "1.9.0"

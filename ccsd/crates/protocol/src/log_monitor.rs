@@ -6,7 +6,15 @@ use std::num::NonZeroU64;
 // Intent: durable incident storage precedes acknowledgment of raw log input.
 // Approach: monitor source registration, cursor durability and local denial stay separate
 // from public redaction and upstream provider revocation.
-// Status: proposed API; no raw log access, scanning, denial or acknowledgment is implemented.
+// Status: still a proposed *wire* shape. Since 29 October 2026 the behaviour exists as a
+// library in `ccsd-core` (`log_source.rs`, `monitor.rs`, `monitor_ops.rs`) and `ccsd-scanner`:
+// raw-spool access, scanning, durable incident and cursor records, attributable local denial
+// and the source freeze are implemented and tested there. Nothing here reaches them. No
+// message type in `message_type` carries a monitor source, batch, receipt or incident, the
+// shipped `ccsd` binary starts no monitor process, and source registration is operator
+// configuration rather than the signed policy ADR 0006 asks for. The types below are the
+// shapes a later wire feature would encode, kept so the protocol crate records the intent;
+// they are not the library's own API, which is in `ccsd_core::log_source`.
 #[derive(Debug, Clone)]
 pub struct MonitorSource {
     pub incarnation: String,

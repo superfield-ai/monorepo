@@ -16,8 +16,13 @@
 //! (Hero Pass, a non-deployable prototype) the daemon also dispatches the
 //! `ccsd-protocol` control messages (types 32 to 57) to a [`runtime::Runtime`]
 //! when one is attached with [`daemon::Daemon::with_runtime`]; the `ccsd`
-//! binary attaches none and answers them `Unavailable`. Hardened sealing,
-//! Tier 2 custody, approval, and any real provider adapter are not implemented.
+//! binary attaches none and answers them `Unavailable`. Since 29 October 2026
+//! it also holds the leak monitor of ADR 0006: the source contract and the
+//! privileged raw-spool adapter in [`log_source`], the worker loop in
+//! [`monitor`], and the durable incident store, cursor and reports on the
+//! runtime. That is a library too: no wire message reaches it and the `ccsd`
+//! binary starts no monitor process. Hardened sealing, Tier 2 custody,
+//! approval, and any real provider adapter are not implemented.
 
 pub mod audit;
 pub mod broker;
@@ -26,6 +31,8 @@ pub mod daemon;
 pub mod journal;
 pub mod keys;
 pub mod latch;
+pub mod log_source;
+pub mod monitor;
 pub mod policy;
 pub mod provider;
 pub mod proxy;
