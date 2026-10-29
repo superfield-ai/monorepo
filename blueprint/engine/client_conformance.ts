@@ -186,7 +186,7 @@ async function main() {
       const statuses = traces().map((t) => t.status);
       record(
         "errors",
-        failed(badKey, /401|authenticat|api key/i) && failed(badModel, /404|not served|not found/i) && statuses.includes(401) && statuses.includes(404),
+        failed(badKey, /401|authenticat|api key/i) && failed(badModel, /404|not served|not found|may not exist/i) && statuses.includes(401) && statuses.includes(404),
         `wrong key: exit ${badKey.code}; unknown model: exit ${badModel.code}`,
       );
 
