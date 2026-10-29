@@ -1,6 +1,6 @@
 # Agent client compatibility contract
 
-Status: **design target, not verified support**. The runtime and model backend do not exist in Blueprint yet. This contract records the first two clients and the tests required before claiming compatibility. It is based on the [OpenCode custom provider documentation](https://opencode.ai/docs/providers/), [Claude Code gateway protocol](https://code.claude.com/docs/en/llm-gateway-protocol), [Claude Code gateway setup](https://code.claude.com/docs/en/llm-gateway-connect), and [Claude Code model configuration](https://code.claude.com/docs/en/model-config). Recheck those contracts when testing newer CLI versions.
+Status: **served, with protocol evidence on a scripted upstream**, 29 October 2026 (`platform-blueprint-engine-baseline`). The engine is `engine/serve.ts`, with one adapter per protocol (`engine/openai.ts`, `engine/anthropic.ts`) over one core (`engine/core.ts`). Unmodified OpenCode and Claude Code CLIs completed every conformance workflow below against it ([Current evidence](#current-evidence)). The upstream in that run is a scripted fake, not a language model, so this proves protocol compatibility, not agent usefulness. This contract is based on the [OpenCode custom provider documentation](https://opencode.ai/docs/providers/), [Claude Code gateway protocol](https://code.claude.com/docs/en/llm-gateway-protocol), [Claude Code gateway setup](https://code.claude.com/docs/en/llm-gateway-connect), and [Claude Code model configuration](https://code.claude.com/docs/en/model-config). Recheck those contracts when testing newer CLI versions.
 
 ## Target protocols
 
@@ -19,9 +19,38 @@ The OpenAI adapter maps `messages`, `tools`, `tool_choice`, and `tool` role resu
 
 Authentication should accept a configured bearer token for OpenCode. Claude Code supports `ANTHROPIC_AUTH_TOKEN` as `Authorization: Bearer` or `ANTHROPIC_API_KEY` as `x-api-key`; choose and test at least one, and document the accepted form. Handle `anthropic-version` and `anthropic-beta` explicitly. Unknown beta features need a clear supported response or protocol-correct error. Preserve `?beta=true` routing. Do not advertise extended thinking, image input, prompt caching, or JSON schema controls until the backend and adapters have implemented and tested them.
 
-## Proposed local configuration
+## Running the engine
 
-The model ID and port below are placeholders for a future pinned deployment. The examples are configuration targets, not runnable instructions today.
+```sh
+bun engine/serve.ts   # BLUEPRINT_ENGINE_API_KEY_FILE, _UPSTREAM_URL, _UPSTREAM_MODEL; see the file's header
+```
+
+The engine refuses to start without a client key file (mode 0600), an upstream URL and model, and a valid manifest (`engine/engine.json`). A remote upstream needs https and a key file. `BLUEPRINT_ENGINE_INDEX_SHA256` pins the rule index. Every answer names the index digest and the upstream model in `blueprint-*` response headers, and OpenAI answers carry it in `system_fingerprint`.
+
+**Open item: the upstream sees rule text.** Grounding puts the retrieved rules' text in the upstream prompt. Blueprint's rule text is never disclosed ([LICENSE](../LICENSE)), so a deployment needs an upstream Superfield runs, or one whose terms keep prompts private and untrained. Which upstream that is belongs to the open provider question in "Not yet settled" (section 3 of the root's `docs/engineering-strategy.md`). No deployment exists yet.
+
+## Capability matrix
+
+What each adapter accepts, ignores, and refuses, as served on 29 October 2026. A refusal is a 400 in the protocol's own error shape and names the field. Nothing that changes a request's meaning is dropped.
+
+| | OpenAI Chat (`/v1/chat/completions`) | Anthropic Messages (`/v1/messages`) |
+| --- | --- | --- |
+| Turns | `system`/`developer` (first ones become system, later ones stay in place), `user`, `assistant` with `tool_calls`, `tool` | `system` (string or text blocks), `user`, `assistant`, and `system` turns inside `messages` (Claude Code sends them) |
+| Content | text parts | `text`, `tool_use`, `tool_result` (string or text blocks, `is_error`) |
+| Tools | `function` tools, `tool_choice` `auto`/`none`/`required`/named, `parallel_tool_calls` | client tools with `input_schema`, `tool_choice` `auto`/`any`/`none`/`tool`, `disable_parallel_tool_use` |
+| Streaming | `stream`, `stream_options.include_usage`; chunks then `[DONE]` | `stream`; `message_start`, block start/delta/stop, `message_delta`, `message_stop` |
+| Passed to the upstream | `max_tokens`/`max_completion_tokens`, `temperature`, `top_p`, `stop`, `seed` | `max_tokens`, `temperature`, `top_p`, `stop_sequences` |
+| Accepted, not forwarded (no change of meaning) | `user` | `metadata`, `top_k`, `cache_control` (no prompt caching is offered), `thinking` `disabled`/`adaptive` (the model never thinks), `context_management` edits of type `clear_thinking_*` (there is no thinking to clear), `output_config.effort` |
+| Refused | any other top-level field (`response_format`, `n`, `logprobs`, `functions`, ...), image or audio parts, `strict` tools, non-function tools | any other top-level field, `image`/`document`/`thinking` blocks, `thinking` `enabled`, server tools (`web_search_...`), tool fields such as `defer_loading`, other `context_management` edits, `output_config.format`, an assistant prefill as the last turn |
+| Headers | `Authorization: Bearer` | `x-api-key` or `Authorization: Bearer`; `anthropic-version` absent or `2023-06-01`; `anthropic-beta` from the list in `engine/anthropic.ts`, any other refused by name; `?beta=true` |
+
+Both adapters refuse, before any upstream call, a tool result that answers no tool call in the turn before it and a tool call left without a result in the next turn. That is the check that catches an adapter that drops a tool turn. Status codes: 401 for a missing or wrong key, 404 for an unknown model or path, 400 for a malformed or refused request or one over `BLUEPRINT_ENGINE_CONTEXT_TOKENS` (`context_length_exceeded`), 413 for a body over `BLUEPRINT_ENGINE_MAX_BODY_BYTES`, 502 for an upstream failure (including an answer without token usage or with tool arguments that are not a JSON object), 504 for an upstream slower than `BLUEPRINT_ENGINE_TIMEOUT_SECS`. A client that disconnects aborts the upstream call. `/v1/messages/count_tokens` answers 404, so Claude Code estimates context itself.
+
+Claude Code 2.1.312 first sends the `advanced-tool-use-2025-11-20` beta, which the engine refuses because it serves no tool search. Claude Code then retries without it and succeeds. Its other betas are accepted because they change nothing the engine serves or gate a field the engine refuses on its own.
+
+## Local configuration
+
+The examples below match the conformance run. The port is a placeholder.
 
 OpenCode `opencode.json`:
 
@@ -51,8 +80,11 @@ Claude Code shell configuration:
 export ANTHROPIC_BASE_URL=http://127.0.0.1:8000
 export ANTHROPIC_AUTH_TOKEN="$BLUEPRINT_API_KEY"
 export ANTHROPIC_CUSTOM_MODEL_OPTION=blueprint-agent-v0
+export ANTHROPIC_DEFAULT_HAIKU_MODEL=blueprint-agent-v0
 claude --model blueprint-agent-v0
 ```
+
+`ANTHROPIC_DEFAULT_HAIKU_MODEL` sends Claude Code's background calls to the engine too. Claude Code 2.1.312 warns that it does not recognize the model and assumes a 200k context window. OpenCode needs `OPENCODE_DISABLE_MODELS_FETCH=1` on a host without egress, or it waits for its model catalogue and never sends a request.
 
 The Anthropic base URL has no `/v1` suffix because Claude Code appends `/v1/messages`. The custom model option avoids relying on built-in Anthropic model IDs. A deployment may instead implement Claude Code's optional gateway model discovery; verify that behavior with the tested CLI version.
 
@@ -71,4 +103,17 @@ Run these flows with unmodified installed CLIs and a pinned server build. Record
 
 ## Current evidence
 
-As of 2026-09-30, local binaries are available: OpenCode `1.18.33` and Claude Code `2.1.285`. Their documented protocol targets have been reviewed; no Blueprint runtime is running, so no conformance row has passed. The next implementation milestone is a callable LLM baseline behind the shared core, followed by adapters and these client runs.
+`bun engine/client_conformance.ts --out FILE` runs the conformance gate with the installed CLIs, a real engine process, and the scripted fake upstream, and writes evidence the harness reads with `--agent-evidence` ([research program](research-program.md), "Engine baseline"). Each workflow is judged from the CLI's own output and exit status and from the engine's redacted request trace (`BLUEPRINT_ENGINE_TRACE_FILE`: headers without credentials, field shapes, never text). The run on 29 October 2026 is recorded in `evaluation/client-conformance.json`, with the commit it ran on.
+
+| Workflow | OpenCode 1.19.4 | Claude Code 2.1.312 |
+| --- | --- | --- |
+| Startup and model selection | pass | pass, after one refused beta it drops |
+| Single-turn text with a rule citation | pass | pass |
+| Multi-turn (`--continue`) | pass | pass |
+| Streaming | pass | pass |
+| Cancellation (SIGINT while the upstream holds) | pass: the upstream call is aborted | pass: the upstream call is aborted |
+| Tool round trip (the client's own read tool) | pass | pass |
+| Errors: wrong key, unknown model | pass: 401 and 404 reported, client exits | pass: 401 and 404 reported, client exits |
+| Recovery: engine down, then restarted | pass: refused connection reported, then success | pass: refused connection reported, then success |
+
+What this does not show: any model's answer quality, latency under a real model, or context-limit behaviour with a real model's window. The evidence names the scripted upstream as its model, so the harness's agent gate stays `unsupported` for every model it judges. Claude Code ran with `CLAUDE_CODE_MAX_RETRIES=2`: with its default it retries a 401 or a refused connection for minutes before it reports. Both CLIs ran in scratch homes, never the user's configuration. The Platform side is `platform/tests/dave.rs`, which runs Dave through the engine ([onboarding](../../platform/docs/onboarding.md), section 3).

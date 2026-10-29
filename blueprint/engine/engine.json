@@ -1,0 +1,7 @@
+{
+  "format": "blueprint-engine/1",
+  "engine": "blueprint-agent-v0",
+  "architecture": "retrieval-grounded LLM (research program rank 4): lexical retrieval over the release's rule and check records, one pinned upstream model through an OpenAI-compatible API",
+  "retrieval": { "method": "lexical", "k": 2 },
+  "tuning": null
+}

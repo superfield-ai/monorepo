@@ -73,9 +73,14 @@ impl Drop for Api {
 }
 
 fn start_api(pg: &TestPg, db: &str, fake: &FakeProvider) -> Api {
+    let provider_key = format!("fake-provider-key-{}", uuid::Uuid::new_v4().simple());
+    start_api_on(pg, db, &fake.base_url, DAVE_MODEL, provider_key)
+}
+
+/// As [`start_api`], with Dave's provider at `base_url` serving `model`, reached with `provider_key`.
+fn start_api_on(pg: &TestPg, db: &str, base_url: &str, model: &str, provider_key: String) -> Api {
     use std::os::unix::fs::PermissionsExt as _;
     let dir = Dir::new("api");
-    let provider_key = format!("fake-provider-key-{}", uuid::Uuid::new_v4().simple());
     let key_file = dir.0.join("provider.key");
     std::fs::write(&key_file, &provider_key).unwrap();
     std::fs::set_permissions(&key_file, std::fs::Permissions::from_mode(0o600)).unwrap();
@@ -94,8 +99,8 @@ fn start_api(pg: &TestPg, db: &str, fake: &FakeProvider) -> Api {
                 melt_runtime::testpg::CLIENT_TIMEOUT.as_secs().to_string(),
             )
             .env("PLATFORM_DAVE_PROVIDER", DAVE_PROVIDER)
-            .env("PLATFORM_DAVE_BASE_URL", &fake.base_url)
-            .env("PLATFORM_DAVE_MODEL", DAVE_MODEL)
+            .env("PLATFORM_DAVE_BASE_URL", base_url)
+            .env("PLATFORM_DAVE_MODEL", model)
             .env("PLATFORM_DAVE_API_KEY_FILE", &key_file)
             .stderr(Stdio::null());
         cmd
@@ -674,4 +679,180 @@ fn dave_refuses_strangers_other_tenants_grants_he_lacks_and_prompts_with_code_or
         .to_string();
     assert!(system.contains("support.account") && system.contains("\"balance_minor\":800"));
     assert!(!system.contains(&a.tenant) && !system.contains(secret_line));
+}
+
+// ---- Dave through the Blueprint engine (platform-blueprint-engine-baseline) ----
+//
+// The engine (`blueprint/engine/serve.ts`) speaks the OpenAI-compatible API Dave already uses, so it can stand in
+// as Dave's provider by configuration alone. This test runs the real engine process between Platform and the fake
+// provider, and checks that Dave's public API, billing, and grants are unchanged. Dave's default engine stays the
+// configured external provider: nothing in Platform selects this engine. Promotion is `platform-expert-model`.
+
+const ENGINE_MODEL: &str = "blueprint-agent-v0";
+
+/// The Blueprint engine as a real `bun` process on `port` (0 for any), its upstream the fake provider.
+struct Engine {
+    child: Child,
+    port: u16,
+    index_sha256: String,
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn start_engine(fake: &FakeProvider, key_file: &Path, port: u16) -> Engine {
+    use std::io::BufRead as _;
+    let blueprint = Path::new(env!("CARGO_MANIFEST_DIR")).join("../blueprint");
+    let mut child = Command::new("bun")
+        .arg("--no-install")
+        .arg(blueprint.join("engine/serve.ts"))
+        .env("BLUEPRINT_ENGINE_API_KEY_FILE", key_file)
+        .env("BLUEPRINT_ENGINE_UPSTREAM_URL", &fake.base_url)
+        .env("BLUEPRINT_ENGINE_UPSTREAM_MODEL", DAVE_MODEL)
+        .env("BLUEPRINT_ENGINE_PORT", port.to_string())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("bun runs the Blueprint engine; it is on PATH in the CI image");
+    let mut line = String::new();
+    std::io::BufReader::new(child.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    // `blueprint-engine listening on http://127.0.0.1:PORT index sha256:HEX`
+    let port = line
+        .split("127.0.0.1:")
+        .nth(1)
+        .and_then(|r| r.split_whitespace().next())
+        .and_then(|p| p.parse().ok())
+        .unwrap_or_else(|| panic!("the engine sent no ready line: {line:?}"));
+    let index_sha256 = line.split("sha256:").nth(1).unwrap().trim().to_string();
+    Engine {
+        child,
+        port,
+        index_sha256,
+    }
+}
+
+#[test]
+fn dave_keeps_its_api_billing_and_grants_with_the_blueprint_engine_as_provider() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let fake = FakeProvider::start();
+    let pg = melt_runtime::testpg::start();
+    let keys = Dir::new("engine-key");
+    let engine_key = format!("engine-key-{}", uuid::Uuid::new_v4().simple());
+    let key_file = keys.0.join("engine.key");
+    std::fs::write(&key_file, &engine_key).unwrap();
+    std::fs::set_permissions(&key_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let engine = start_engine(&fake, &key_file, 0);
+    let port = engine.port;
+    let mut api = start_api_on(
+        &pg,
+        "dave_engine",
+        &format!("http://127.0.0.1:{port}/v1"),
+        ENGINE_MODEL,
+        engine_key,
+    );
+    let a = claim(&api.origin);
+
+    // The conversation API is unchanged: the engine is named as the model, the provider stays configuration.
+    let conv = open(&api, &a, "onboarding");
+    let id = conv["conversation_id"].as_str().unwrap().to_string();
+    assert_eq!(
+        (&conv["provider"], &conv["model_id"]),
+        (&json!(DAVE_PROVIDER), &json!(ENGINE_MODEL))
+    );
+    let hello = "Hello Dave. How should my worker retry failed tasks?";
+    let r = say(&api, &a, &id, Some("k1"), hello);
+    assert_eq!(r.status, 402, "{}", r.body);
+    pay(
+        r.json()["billing_url"].as_str().unwrap(),
+        &a,
+        &api.origin,
+        500,
+    );
+
+    // A tool turn through the engine: the model's create_repository call reaches Dave, who files it under the
+    // customer's own grants. The usage Dave bills is the upstream's measured count, passed through unchanged.
+    fake.push(
+        200,
+        completion(
+            "I created a repository named app.",
+            json!([tool_call("create_repository", json!({ "name": "app" }))]),
+            120,
+            30,
+        ),
+    );
+    let r = say(&api, &a, &id, Some("k1"), hello);
+    assert_eq!(r.status, 201, "{}", r.body);
+    let first = r.json();
+    assert_eq!(first["actions"][0]["tool"], "create_repository");
+    assert_eq!(first["actions"][0]["status"], 201);
+    assert_eq!(
+        first["usage"],
+        json!({ "provider": DAVE_PROVIDER, "model_id": ENGINE_MODEL, "input_tokens": 120, "output_tokens": 30 })
+    );
+    assert_eq!(first["billed"]["amount_minor"], 100);
+    assert_eq!(repo_count(&mut api, &a.tenant), 1);
+
+    // What the upstream received: the engine's Blueprint grounding first, then Dave's own prompt and tool, intact.
+    let sent = fake.requests();
+    assert_eq!(sent.len(), 1);
+    let messages = sent[0].1["messages"].as_array().unwrap();
+    let grounding = messages[0]["content"].as_str().unwrap();
+    assert!(
+        grounding.contains(&format!("Release index sha256:{}", engine.index_sha256)),
+        "{grounding}"
+    );
+    assert!(messages[1]["content"]
+        .as_str()
+        .unwrap()
+        .contains("You grant nothing"));
+    assert_eq!(messages.last().unwrap()["content"], hello);
+    assert_eq!(
+        sent[0].1["tools"][0]["function"]["name"],
+        "create_repository"
+    );
+    assert_eq!(sent[0].1["model"], DAVE_MODEL);
+    // The engine key stays between Platform and the engine. The loopback upstream gets no key.
+    assert_eq!(sent[0].0, None);
+
+    // Multi-turn: the earlier turn rides along through the engine.
+    fake.push(
+        200,
+        completion("Use bounded retries.", Value::Null, 200, 40),
+    );
+    let r = say(&api, &a, &id, Some("k2"), "And how many retries?");
+    assert_eq!(r.status, 201, "{}", r.body);
+    let messages = fake.requests()[1].1["messages"].as_array().unwrap().clone();
+    assert_eq!(messages.len(), 5, "{messages:?}");
+    assert_eq!(messages[2]["content"], hello);
+    assert_eq!(messages[3]["content"], first["reply"]);
+
+    // Restart: with the engine down a reply fails with 502 and bills nothing. Restarted, the same request key
+    // succeeds, because the failed attempt stored nothing.
+    drop(engine);
+    let r = say(&api, &a, &id, Some("k3"), "Are you there?");
+    assert_eq!(r.status, 502, "{}", r.body);
+    assert_eq!(ledger(&mut api, &a.tenant).len(), 2);
+    let _engine = start_engine(&fake, &key_file, port);
+    let r = say(&api, &a, &id, Some("k3"), "Are you there?");
+    assert_eq!(r.status, 201, "{}", r.body);
+    let rows = ledger(&mut api, &a.tenant);
+    assert_eq!(rows.len(), 3, "{rows:?}");
+    for (row, key) in rows.iter().zip(["k1", "k2", "k3"]) {
+        assert_eq!(row[0].as_deref(), Some(format!("dave:{id}:{key}").as_str()));
+        assert_eq!(row[2].as_deref(), Some(ENGINE_MODEL));
+    }
+
+    // An upstream answer without token counts is a failure at the engine, so Dave bills nothing for it.
+    let mut no_usage = completion("no usage", Value::Null, 1, 1);
+    no_usage.as_object_mut().unwrap().remove("usage");
+    fake.push(200, no_usage);
+    let r = say(&api, &a, &id, Some("k4"), "One more?");
+    assert_eq!(r.status, 502, "{}", r.body);
+    assert_eq!(ledger(&mut api, &a.tenant).len(), 3);
 }
