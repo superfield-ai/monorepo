@@ -93,10 +93,14 @@ pub static CATALOG: &[CaseSpec] = &[
     run!("events-replay-across-restart", "Events/logs", CaseKind::Positive, EVERY, true, events_replay),
     // Required behavior with no code to test. Never a pass.
     // Plan: fastenv-defeat-run-i5
-    // Status: this row is the feature's run; its proposed evidence contract is
-    //         `conformance::acceptance::I5_DEFEAT_RUN`. The row is unchanged and still not covered.
+    // Status: this row is the feature's run; its evidence contract is
+    //         `conformance::acceptance::I5_DEFEAT_RUN`. The I-5 payload denials, the architecture
+    //         branch, the ordinary-syscall case and the dropped-restriction defeat run are executed
+    //         at fixture tier by `ns::i5_run`, and the grant-tier run is `tests/grant_host.rs`. No
+    //         Native provider and no protected grant run exists, so the row stays not covered: a
+    //         fixture run proves the filter's behavior, never the grant tier.
     gap!("grant-isolation", "Identity", NATIVE_AND_CI, "fastenv-defeat-run-i5",
-        "no Native provider serves version 1, and grant isolation is proven only by the grant-host defeat runs on a protected grant host (crates/fastenv/tests/grant_host.rs); a fixture, Docker or local launcher run is never grant proof"),
+        "no Native provider serves version 1, and grant isolation is proven only by the grant-host defeat runs on a protected grant host (crates/fastenv/tests/grant_host.rs); the fixture-tier I-5 run (ns::i5_run) executes the same cases and is advisory component evidence, and a fixture, Docker or local launcher run is never grant proof"),
     gap!("authorization-enrolled-principals", "Authorization", NATIVE_AND_CI, "fastenv-seam-services",
         "the socket grant gate (socket_grant.rs) is a library and no provider serves it, so enrolled, unknown, wider-child, expired and foreign-incarnation callers are tested only against the library"),
     run!("image-admission-at-the-backend", "Image admission", CaseKind::Positive, &["local-app"], true, image_admission),
@@ -393,10 +397,8 @@ fn wire_refusals(ctx: &Ctx) -> R {
 /// The capability set with only the field under test left open.
 fn open_caps(ctx: &Ctx) -> Capabilities {
     let mut c = ctx.caps.clone();
-    for op in ["create"] {
-        if !c.operations.iter().any(|o| o == op) {
-            c.operations.push(op.into());
-        }
+    if !c.operations.iter().any(|o| o == "create") {
+        c.operations.push("create".into());
     }
     if c.tiers.is_empty() {
         c.tiers.push("grant".into());

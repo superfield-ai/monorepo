@@ -237,15 +237,15 @@ dropped and `no_new_privs` set ([prd.md](prd.md) RL-1, RL-2). Setup holds
 capabilities only inside its own user namespace, and only until the job's
 `execve`.
 
-| ID  | Layer                                                                                                                                                                                                                                                                                                                                                                 | Tag                                                                                                                                                                                                                                                                                                                                                                                      |
-| --- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| I-1 | Mount namespace with `pivot_root` into the fork. The job sees no host path except the workspace and declared cache mounts.                                                                                                                                                                                                                                            | inferred: needs the grant. Defeat run: read a host file outside the mounts                                                                                                                                                                                                                                                                                                               |
-| I-2 | PID namespace. The job sees and signals only its own processes.                                                                                                                                                                                                                                                                                                       | inferred: creation verified (H-6). Isolation not tested                                                                                                                                                                                                                                                                                                                                  |
-| I-3 | Network namespace with loopback only, unless the backend grants egress. No route to the host or the node registry.                                                                                                                                                                                                                                                    | inferred: needs the grant (H-4). Defeat run: connect to `127.0.0.1:5005` fails                                                                                                                                                                                                                                                                                                           |
-| I-4 | IPC and UTS namespaces.                                                                                                                                                                                                                                                                                                                                               | inferred                                                                                                                                                                                                                                                                                                                                                                                 |
-| I-5 | seccomp filter denies `mount`, `unshare`, `setns`, `bpf`, and any `CLONE_NEW*` in the job, so the job cannot nest a user namespace. The filter is a denylist, so it also denies `io_uring_setup`/`io_uring_enter`/`io_uring_register` (host has `io_uring_disabled` 0, verified), `keyctl`, `userfaultfd`, `pidfd_getfd`, and `process_vm_readv`/`process_vm_writev`. | verified only for `clone`/`unshare` with `CLONE_NEWUSER`: [rootless-design.md](rootless-design.md) evidence 3 proves the filter there because the host allows those two unconfined. The `mount`/`unshare(CLONE_NEWNS)`/`pivot_root` blocks are NOT yet proven, because the host denied them even unconfined; on a grant host they must be re-run (section 7). Inferred inside namespaces |
-| I-6 | Landlock limits files to the fork root, workspace, caches, and `/tmp`, as a second layer.                                                                                                                                                                                                                                                                             | verified for the ruleset: [rootless-design.md](rootless-design.md) evidence 3                                                                                                                                                                                                                                                                                                            |
-| I-7 | cgroup limits on memory (with `memory.swap.max` 0), pids, and cpu, under the delegated subtree.                                                                                                                                                                                                                                                                       | verified: [rootless-design.md](rootless-design.md) evidence 4                                                                                                                                                                                                                                                                                                                            |
+| ID  | Layer                                                                                                                                                                                                                                                                                                                                                                 | Tag                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| --- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| I-1 | Mount namespace with `pivot_root` into the fork. The job sees no host path except the workspace and declared cache mounts.                                                                                                                                                                                                                                            | inferred: needs the grant. Defeat run: read a host file outside the mounts                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| I-2 | PID namespace. The job sees and signals only its own processes.                                                                                                                                                                                                                                                                                                       | inferred: creation verified (H-6). Isolation not tested                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| I-3 | Network namespace with loopback only, unless the backend grants egress. No route to the host or the node registry.                                                                                                                                                                                                                                                    | inferred: needs the grant (H-4). Defeat run: connect to `127.0.0.1:5005` fails                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| I-4 | IPC and UTS namespaces.                                                                                                                                                                                                                                                                                                                                               | inferred                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| I-5 | seccomp filter denies `mount`, `unshare`, `setns`, `bpf`, and any `CLONE_NEW*` in the job, so the job cannot nest a user namespace. The filter is a denylist, so it also denies `io_uring_setup`/`io_uring_enter`/`io_uring_register` (host has `io_uring_disabled` 0, verified), `keyctl`, `userfaultfd`, `pidfd_getfd`, and `process_vm_readv`/`process_vm_writev`. | verified for the filter, at fixture tier only: `ns::i5_run` installs this program in a real payload and every call named here is denied with EPERM, an x32 syscall number kills the payload, and ordinary work still runs ("What the I-5 defeat run recorded" below). The dropped-restriction defeat run attributes the denial to this filter for `process_vm_readv` and `process_vm_writev`; on the hosts run so far every other call is denied by an independent layer too, so this filter is not shown to be what denies it. Inferred inside namespaces: no protected grant run exists, so the grant-tier half of runs 5 and 5a is outstanding (section 7) |
+| I-6 | Landlock limits files to the fork root, workspace, caches, and `/tmp`, as a second layer.                                                                                                                                                                                                                                                                             | verified for the ruleset: [rootless-design.md](rootless-design.md) evidence 3                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| I-7 | cgroup limits on memory (with `memory.swap.max` 0), pids, and cpu, under the delegated subtree.                                                                                                                                                                                                                                                                       | verified: [rootless-design.md](rootless-design.md) evidence 4                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
 
 What fastenv does not claim, with or without the grant:
 
@@ -254,7 +254,10 @@ What fastenv does not claim, with or without the grant:
 - The grant widens kernel surface for `fastenv-ns` during setup: user
   namespace code paths that hold capabilities, and overlayfs-in-user-namespace
   (G-3), which is historically CVE-heavy. The job itself cannot reach them if
-  I-5 holds, which is pending defeat runs 5 and 5a (section 7), not settled.
+  I-5 holds. The filter's own behaviour is now executed (runs 5 and 5a at
+  fixture tier, "What the I-5 defeat run recorded" below), but the grant-tier
+  half of those runs is outstanding on a protected grant runner, so this is
+  still not settled.
 - Landlock, seccomp, and the cgroup are hygiene inside the namespaces. They
   are never an isolation tier on their own. This matches ctl's rule in
   `ctl/docs/technical/ci-sandbox-backends.md` ("The rule").
@@ -461,7 +464,7 @@ aid, not a security boundary".
 | --- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------- |
 | M-1 | fastenv links no melt crate. `scripts/product-deps.toml` gives fastenv no allowed link.                                                                                                                                                                                                                                                                                                                      | verified: the `[allow]` table of `scripts/product-deps.toml` has no `fastenv` entry                  |
 | M-2 | The two share protocol: OCI by digest from the same node registry through `$FORGE_OCI_REGISTRY`. Code sharing changed on 23 October 2026: `melt-runtime` links fastenv's library (M-4).                                                                                                                                                                                                                      | verified for melt: ctl registry doc, "Settled with the monorepo". Inferred for fastenv               |
-| M-3 | melt run inside a fastenv job (for example Postgres for DB tests) gets melt's unprivileged tier, if I-5 denies a nested user namespace on a grant host. melt records that tier.                                                                                                                                                                                                                              | inferred: I-5 is pending defeat run 5 (section 7), not settled                                       |
+| M-3 | melt run inside a fastenv job (for example Postgres for DB tests) gets melt's unprivileged tier, if I-5 denies a nested user namespace on a grant host. melt records that tier.                                                                                                                                                                                                                              | inferred: I-5's grant-tier run is outstanding (section 7), not settled                               |
 | M-4 | The strategy lists "melt-runtime and fastenv both launch containers" as one hard part built twice (`docs/engineering-strategy.md`). The owner decision of 23 October 2026 supersedes the original non-merge: `melt-runtime`'s launcher moves into fastenv and `melt-runtime` links fastenv's library. The move is designed, not built ("Runtime contract, version 1" in [service-seam.md](service-seam.md)). | verified: `prd.md` section 0 and `melt/docs/decisions.md` record the decision. The move is not built |
 
 ### flowd's sandbox: not a shared primitive
@@ -502,7 +505,25 @@ defeat runs:
    `pivot_root`, and the filter denies `io_uring_setup`, `keyctl`,
    `userfaultfd`, and `pidfd_getfd` (I-5 denylist, SEC-3). These were not
    proven by the spike, because the host denied the mount family even
-   unconfined.
+   unconfined. Both runs have two halves, which share one call list, one
+   syscall dispatch and one set of case ids:
+   - The fixture half, `fastenv::ns::i5_run`, installs
+     `ns::seccomp::job_filter()` in a forked payload and probes every call of
+     the denylist, the clone and clone3 rules, the x32 ABI, and the ordinary
+     syscalls and programs a job must keep. It runs everywhere, including in
+     the unprivileged CI lane, and it carries the positive control and the
+     dropped-restriction defeat run. It is component evidence at fixture tier.
+   - The grant half, `crates/fastenv/tests/grant_host.rs`, runs the same cases
+     through the launcher at the grant path in a real job:
+     `grant_host_a_job_cannot_nest_a_user_namespace`,
+     `grant_host_the_seccomp_denylist_holds_in_a_job`,
+     `grant_host_the_control_outside_the_filter_shows_what_the_host_allows`,
+     `grant_host_an_x32_syscall_kills_the_job`,
+     `grant_host_ordinary_syscalls_and_programs_work_in_a_job`, and
+     `grant_host_the_i5_defeat_run_is_recorded_and_checked_against_its_contract`.
+     Each needs `FASTENV_HOST_GRANT=1` on a grant host and reports itself not
+     run otherwise (`ci/not-run-in-ci.tsv`). None has run, so the grant-tier
+     proof of I-5 is outstanding.
 6. A job request with backend `docker` is refused (section 4).
 7. With the registry off, an unstored digest is refused (section 5).
 8. A same-uid overwrite of a stored digest between pull and fork cannot
@@ -581,3 +602,115 @@ installed launcher predates the `TracerPid` refusal and the barrier and
 `map-user` protocol. Every grant-host run, not only these three, waits on the
 operator step `bash scripts/fastenv-host-grant.sh`, which needs `sudo` to
 replace the root-owned path (G-6 row above).
+
+### What the I-5 defeat run recorded
+
+`fastenv-defeat-run-i5` made runs 5 and 5a executable. This subsection is the
+record of what ran, with the classification, the host and the commit. Read it
+before citing I-5: the filter's behaviour is executed, the grant tier is not.
+
+**Classification.** Component evidence at fixture tier, advisory. A fixture
+payload is a forked process of the test binary with the real
+`ns::seccomp::job_filter()` installed; it has no user, mount, PID, network, IPC
+or UTS namespace and no `fastenv-ns` process. `ns::i5_run::recorded_run` labels
+it `ProviderKind::Fixture` / `EvidenceTier::Fixture`, and
+`conformance::acceptance::I5_DEFEAT_RUN` refuses it on five counts, which
+`the_fixture_run_is_refused_as_acceptance_and_says_why` asserts and prints:
+`ContractIsProposal`, `TierBelowContract { recorded: Fixture, required: Grant }`,
+`NotProtected`, `GrantHostAbsent`, and `MissingRealProcess` for `fastenv-ns` on
+every payload case. A run that relabels the same fixture as grant evidence is
+refused as `TierAboveProviderCeiling`
+(`a_fixture_run_relabelled_as_grant_evidence_is_refused`). No grant-tier I-5
+proof is claimed here, and this run earns no profile and no tier.
+
+**Host and commit.** Kernel `6.8.0-146-generic`, `x86_64`, host `9bc78060c511`,
+uid 1003, profile `contract-v1-core`, `host_grant false`. The host is the
+unprivileged agent sandbox: an outer seccomp filter is installed on the process
+before fastenv's (one filter, read from `Seccomp_filters`) and the LSM profile
+is `docker-default (enforce)`. Those two are the independent blocking layers the
+run observed and names; `ns::i5_run::independent_layers` reads them rather than
+assuming them. Base `a87d6484`. The exact commit of the run is in "The commit
+the fixture run ran at" below.
+
+**What executed, with its assertions.** Seven cases, by the contract's ids:
+
+| Case                             | Outcome                         | What it asserted                                                                                                                                                   |
+| -------------------------------- | ------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `i5-host-grant-positive-control` | skipped, by name                | nothing: a fixture payload runs no `fastenv-ns` and needs no host grant, so there is no host-grant control to run. The grant-tier control is `tests/grant_host.rs` |
+| `i5-no-user-namespace`           | refusal verified, 2 assertions  | `unshare(CLONE_NEWUSER)` and `clone(CLONE_NEWUSER)` are EPERM in the payload                                                                                       |
+| `i5a-no-mount-family`            | refusal verified, 13 assertions | `mount`, `umount2`, `unshare(CLONE_NEWNS)`, `pivot_root`, `chroot`, `setns`, `open_tree`, `move_mount`, `fsopen`, `fsconfig`, `fsmount`, `fspick`, `mount_setattr` |
+| `i5a-denylist`                   | refusal verified, 11 assertions | `bpf`, the three `io_uring` calls, `keyctl`, `add_key`, `request_key`, `userfaultfd`, `pidfd_getfd`, `process_vm_readv`, `process_vm_writev`; `clone3` is ENOSYS   |
+| `i5-foreign-arch-and-x32`        | refusal verified, 2 assertions  | an x32 syscall number kills the payload by SIGSYS, and the same number unconfined does not, so the kill is the filter's                                            |
+| `i5-ordinary-syscalls-work`      | asserted, 12 assertions         | the eight-step syscall battery (file IO, anonymous memory, a plain `fork` and `wait`, `uname`, `clock_gettime`) and `/bin/sh`, `git`, `cc`, `ld` under the filter  |
+| `i5-defeat-dropped-restriction`  | refusal verified, 28 assertions | 26 per-call verdicts plus the method's own two-assertion control                                                                                                   |
+
+**Explicit prerequisite omissions.** The run names each one rather than
+counting it:
+
+- `i5-host-grant-positive-control` is skipped: there is no grant on this host.
+  Every grant-host test is listed in `ci/not-run-in-ci.tsv` and prints
+  `not run: <test>: <reason>`.
+- `rustc` and `cargo` were not counted in `i5-ordinary-syscalls-work`. The paths
+  exist, but the rustup shims fail unconfined here too (`failed to determine
+cargo home`), so they say nothing about the filter either way. The case prints
+  both paths with that reason.
+- On an architecture other than x86_64 there is no x32 ABI, so
+  `i5-foreign-arch-and-x32` records a skip with that reason, and the filter's
+  foreign-architecture branch rests on `ns::seccomp`'s static check alone.
+
+**The defeat run, and what it actually attributes.** The defeat run drops one
+restriction from the job filter in a controlled fixture process and makes the
+call again. For a call the filter matches by syscall number that is
+`ns::seccomp::job_filter_without`, which takes out that one rule and leaves
+every other rule, including the clone rules, in place. For `clone(CLONE_NEWUSER)`
+the restriction is a flag test on `args[0]` rather than a number, so the run
+drops the clone and clone3 rules instead and leaves the whole denylist standing. `fastenv-ns` never builds that
+program: a job always gets `job_filter()`, seccomp is one-way, and a job cannot
+install a second filter to be measured under, so no production path can run with
+a restriction dropped. That is also why the contract's defeat case requires the
+`payload` process only; every other payload case still requires `fastenv-ns`.
+
+Each call gets one of two honest verdicts, and a denial is never read as the
+other:
+
+- `process_vm_readv` and `process_vm_writev` succeed unconfined on this host,
+  are EPERM under the filter, and succeed again with their rule dropped. For
+  these two the filter is shown to be the layer that denies them.
+- The other 24 calls are EPERM with the rule dropped too, so this run does not
+  show the filter is what denies them. The verdict is `IndependentLayer` and
+  names the outer seccomp filter and `docker-default (enforce)` as the layers
+  observed. A call denied with the rule dropped and no observed layer is a
+  failure, not a pass: then the run can say nothing about what denies it.
+
+The method has its own control, so a host that blocks everything cannot pass by
+being unable to see anything: a filter that denies `getppid` must deny it, and
+the same filter without that rule must let it through
+(`the_defeat_method_can_see_a_forbidden_success`). Both assertions held.
+
+**What is still outstanding.** The grant-tier half. The six `grant_host_*` tests
+listed under run 5a in section 7 need `fastenv-ns` installed by root at the
+grant path with its AppArmor profile, on the protected runner grant profile. No
+grant host has run them. Until one does:
+
+- I-5's mount-family and denylist blocks are not proven for a real job in real
+  namespaces, only for a payload under the same filter.
+- The positive host-grant control, which is the only case that can say whether a
+  grant host would allow the mount family at all, has not run. The spike's
+  finding stands: a host that denies the mount family even unconfined cannot
+  prove the filter.
+- `conformance::acceptance::I5_DEFEAT_RUN` stays at `PROPOSED_VERSION`, so it
+  refuses every record. Promoting it is the owner's act on a protected grant
+  run, not a run's, and no amendment to the host grant is asked for or
+  authorized by this work.
+- The conformance catalog's `grant-isolation` row stays a gap, owned by this
+  feature, and every profile that requires it stays `incomplete` at best.
+
+### The commit the fixture run ran at
+
+The commit is recorded by the commit that follows the one adding this section,
+because a commit cannot name its own hash. It is reproduced by
+`cargo test -p fastenv --lib ns::i5_run -- --nocapture`, and by
+`cargo test -p fastenv --lib security_regression` for the list regressions. A
+different host will record different verdicts for the 24 calls above, because
+the verdict depends on what that host allows unconfined; the per-call refusals
+and the method's own control do not depend on the host.

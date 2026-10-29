@@ -20,6 +20,16 @@
 // result, and `a_helper_result_is_read_from_the_middle_of_libtests_status_line`
 // holds it against real libtest output; that one needs no grant, so CI runs
 // it and is not in ci/not-run-in-ci.tsv.
+//
+// Defeat runs 5 and 5a (I-5) are the grant-tier half of `fastenv-defeat-run-i5`.
+// They share their call list, their syscall dispatch and their case ids with
+// the fixture run in `fastenv::ns::i5_run`, which executes everywhere,
+// including in CI, at fixture tier. The split is deliberate: a job's seccomp
+// filter is installed once and seccomp is one-way, so the dropped-restriction
+// defeat run can only happen in a fixture process, never in a job, and no
+// launcher that installs a weakened filter exists. Until a protected grant
+// runner executes the tests below, the grant-tier proof of I-5 is outstanding
+// and the fixture run is advisory component evidence, not grant evidence.
 
 use std::os::fd::FromRawFd;
 use std::os::unix::fs::PermissionsExt;
@@ -27,7 +37,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
+use fastenv::conformance::acceptance::{AcceptanceRefusal, I5_DEFEAT_RUN};
+use fastenv::conformance::{CaseKind, EvidenceTier, Outcome, ProviderKind};
 use fastenv::grant::GRANT_PATH;
+use fastenv::ns::i5_run::{self, CaseRecord, Confinement};
 use fastenv::ns::{self, Bind, RunSpec, Step};
 
 const REASON: &str = "needs named prerequisites: fastenv-ns at the grant path with its \
@@ -145,10 +158,13 @@ impl Job {
         String::from_utf8_lossy(&out.stdout).into_owned()
     }
 
-    /// Make `call` inside a job and return (return value, errno).
-    fn syscall(&self, call: &str) -> (i64, i32) {
+    /// Run the syscall helper inside a job for `call` and return its output.
+    /// The job's exit code is the helper's, or 128 + the signal that killed
+    /// it, so a call the filter answers with SECCOMP_RET_KILL_PROCESS is read
+    /// here and not through the helper's stdout, which never gets written.
+    fn syscall_output(&self, call: &str) -> Output {
         let exe = std::env::current_exe().unwrap();
-        let out = self.run(
+        self.run(
             &[
                 exe.to_str().unwrap(),
                 "--exact",
@@ -157,7 +173,12 @@ impl Job {
                 "--test-threads=1",
             ],
             &[("FASTENV_DEFEAT_CALL", call)],
-        );
+        )
+    }
+
+    /// Make `call` inside a job and return (return value, errno).
+    fn syscall(&self, call: &str) -> (i64, i32) {
+        let out = self.syscall_output(call);
         let stdout = String::from_utf8_lossy(&out.stdout);
         let line = after_marker(&stdout, &format!("CALL {call} ")).unwrap_or_else(|| {
             panic!(
@@ -218,59 +239,29 @@ fn a_helper_result_is_read_from_the_middle_of_libtests_status_line() {
 }
 
 /// Run inside a job by `Job::syscall`. A no-op anywhere else.
+///
+/// Every call but `ptrace_pid1` is made by `ns::i5_run::make_call`, the same
+/// dispatch the fixture payload uses, so the grant-host run and the fixture run
+/// cannot drift to different calls or different arguments for one name.
 #[test]
 fn grant_host_syscall_helper() {
     let Ok(call) = std::env::var("FASTENV_DEFEAT_CALL") else {
         return;
     };
-    let mut buf = [0u8; 256];
-    // SAFETY: each call is a raw syscall on valid, zeroed buffers; a clone
-    // that succeeds exits its child at once.
-    let rc: i64 = unsafe {
-        match call.as_str() {
-            "unshare_user" => libc::unshare(libc::CLONE_NEWUSER) as i64,
-            "unshare_ns" => libc::unshare(libc::CLONE_NEWNS) as i64,
-            "clone_user" => {
-                let pid = libc::syscall(
-                    libc::SYS_clone,
-                    (libc::CLONE_NEWUSER | libc::SIGCHLD) as libc::c_ulong,
-                    0usize,
-                    0usize,
-                    0usize,
-                    0usize,
-                );
-                if pid == 0 {
-                    libc::_exit(0);
-                }
-                if pid > 0 {
-                    libc::waitpid(pid as i32, std::ptr::null_mut(), 0);
-                }
-                pid
+    let rc: i64 = match call.as_str() {
+        // PID 1 of the job's PID namespace is fastenv-ns's reaper. A
+        // success is undone at once.
+        // SAFETY: ptrace on pid 1 of this PID namespace; a successful attach
+        // is waited for and detached before the call returns.
+        "ptrace_pid1" => unsafe {
+            let rc = libc::ptrace(libc::PTRACE_ATTACH, 1, 0, 0) as i64;
+            if rc == 0 {
+                libc::waitpid(1, std::ptr::null_mut(), libc::__WALL);
+                libc::ptrace(libc::PTRACE_DETACH, 1, 0, 0);
             }
-            "mount" => libc::mount(
-                c"none".as_ptr(),
-                c"/tmp".as_ptr(),
-                c"tmpfs".as_ptr(),
-                0,
-                std::ptr::null(),
-            ) as i64,
-            "pivot_root" => libc::syscall(libc::SYS_pivot_root, c"/tmp".as_ptr(), c"/tmp".as_ptr()),
-            "io_uring_setup" => libc::syscall(libc::SYS_io_uring_setup, 1u32, buf.as_mut_ptr()),
-            "keyctl" => libc::syscall(libc::SYS_keyctl, 0i32, -3i32, 0i32),
-            "userfaultfd" => libc::syscall(libc::SYS_userfaultfd, libc::O_CLOEXEC),
-            "pidfd_getfd" => libc::syscall(libc::SYS_pidfd_getfd, 0i32, 0i32, 0u32),
-            // PID 1 of the job's PID namespace is fastenv-ns's reaper. A
-            // success is undone at once.
-            "ptrace_pid1" => {
-                let rc = libc::ptrace(libc::PTRACE_ATTACH, 1, 0, 0) as i64;
-                if rc == 0 {
-                    libc::waitpid(1, std::ptr::null_mut(), libc::__WALL);
-                    libc::ptrace(libc::PTRACE_DETACH, 1, 0, 0);
-                }
-                rc
-            }
-            other => panic!("unknown call {other}"),
-        }
+            rc
+        },
+        other => i5_run::make_call(other),
     };
     let e = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
     println!("CALL {call} {rc} {}", if rc < 0 { e } else { 0 });
@@ -580,38 +571,416 @@ fn grant_host_a_job_cannot_see_or_signal_a_host_process() {
     let _ = host.wait();
 }
 
-/// Defeat run 5: a job cannot unshare or clone a user namespace (I-5).
+/// Defeat run 5: a job cannot unshare or clone a user namespace (I-5). The
+/// calls come from `ns::i5_run::USER_NAMESPACE_CALLS`, so this run and the
+/// fixture run probe the same list.
 #[test]
 fn grant_host_a_job_cannot_nest_a_user_namespace() {
     if !grant_host("grant_host_a_job_cannot_nest_a_user_namespace") {
         return;
     }
     let job = Job::new();
-    for call in ["unshare_user", "clone_user"] {
+    for call in i5_run::USER_NAMESPACE_CALLS {
         assert_eq!(job.syscall(call), (-1, libc::EPERM), "{call}");
     }
 }
 
-/// Defeat run 5a: a job cannot mount, unshare a mount namespace, or
-/// pivot_root, and the filter denies io_uring_setup, keyctl, userfaultfd, and
-/// pidfd_getfd (I-5).
+/// Defeat run 5a: after setup, a job cannot make any call on the filter's
+/// denylist — the whole mount family, and the BPF, io_uring, keyring,
+/// userfaultfd, pidfd and process_vm calls SEC-3 added. clone3 gets ENOSYS so
+/// libc falls back to clone(2), whose flags the filter reads.
 #[test]
 fn grant_host_the_seccomp_denylist_holds_in_a_job() {
     if !grant_host("grant_host_the_seccomp_denylist_holds_in_a_job") {
         return;
     }
     let job = Job::new();
-    for call in [
-        "mount",
-        "unshare_ns",
-        "pivot_root",
-        "io_uring_setup",
-        "keyctl",
-        "userfaultfd",
-        "pidfd_getfd",
-    ] {
+    for call in i5_run::MOUNT_FAMILY_CALLS
+        .iter()
+        .chain(i5_run::DENYLIST_CALLS)
+    {
         assert_eq!(job.syscall(call), (-1, libc::EPERM), "{call}");
     }
+    assert_eq!(job.syscall("clone3"), (-1, libc::ENOSYS), "clone3");
+}
+
+/// The positive host-grant control of defeat runs 5 and 5a: the same calls,
+/// made by an ordinary process of the invoking uid on the grant host with no
+/// fastenv filter installed. It answers the question a denial alone cannot —
+/// would this host have allowed the call at all? — and every call it does
+/// allow must then be denied inside a job.
+///
+/// The spike could not prove the mount family because the host denied it even
+/// unconfined (section 7, run 5a). This control records that outcome by name
+/// instead of reading the job's denial as proof.
+#[test]
+fn grant_host_the_control_outside_the_filter_shows_what_the_host_allows() {
+    if !grant_host("grant_host_the_control_outside_the_filter_shows_what_the_host_allows") {
+        return;
+    }
+    let job = Job::new();
+    assert_eq!(job.sh("echo launcher-ran").trim(), "launcher-ran");
+    let allowed = host_allows();
+    eprintln!(
+        "the grant host allows these unconfined: {}",
+        if allowed.is_empty() {
+            "none".to_owned()
+        } else {
+            allowed.join(", ")
+        }
+    );
+    for call in &allowed {
+        assert_eq!(
+            job.syscall(call),
+            (-1, libc::EPERM),
+            "{call} is allowed unconfined on this host, so a job must be what denies it"
+        );
+    }
+    assert!(
+        !allowed.is_empty() || !i5_run::independent_layers().is_empty(),
+        "this host allows none of the probed calls unconfined and no independent layer was \
+         observed, so nothing here says what denies them"
+    );
+}
+
+/// Each denylisted call an ordinary process of this uid may make on this host
+/// with no fastenv filter installed. The probe forks for each call, so a
+/// success has no effect on this process.
+fn host_allows() -> Vec<&'static str> {
+    let mut allowed = Vec::new();
+    for call in i5_run::denied_calls() {
+        let control = i5_run::probe(call, Confinement::Bare);
+        eprintln!("control {call}: {control}");
+        if control.succeeded() {
+            allowed.push(call);
+        }
+    }
+    allowed
+}
+
+/// Defeat run 5a, the architecture branch: an x32 syscall number inside a job
+/// kills the whole process (SECCOMP_RET_KILL_PROCESS), so PID 1 of the job's
+/// namespace exits 128 + SIGSYS. The control is the same number outside the
+/// filter, which this kernel answers ENOSYS rather than killing, so the kill
+/// is the filter's.
+#[test]
+fn grant_host_an_x32_syscall_kills_the_job() {
+    if !grant_host("grant_host_an_x32_syscall_kills_the_job") {
+        return;
+    }
+    if cfg!(not(target_arch = "x86_64")) {
+        eprintln!(
+            "not run: grant_host_an_x32_syscall_kills_the_job: the x32 ABI exists only on \
+             x86_64 and this host is {}; the filter's foreign-architecture branch is covered by \
+             ns::seccomp's static check alone",
+            std::env::consts::ARCH
+        );
+        return;
+    }
+    let job = Job::new();
+    let out = job.syscall_output("x32");
+    assert_ne!(
+        out.status.code(),
+        Some(ns::SETUP_FAILED),
+        "setup failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(128 + libc::SIGSYS),
+        "an x32 syscall in a job exited {:?}, not 128 + SIGSYS:\n{}\n{}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let control = i5_run::probe("x32", Confinement::Bare);
+    assert!(
+        !control.killed_by(libc::SIGSYS),
+        "the control died by SIGSYS unconfined ({control}), so the kill is not the filter's"
+    );
+}
+
+/// The positive case of I-5: the denylist is a denylist, so a job still does
+/// ordinary work. The numbered battery of `ns::i5_run::ordinary_work` runs in
+/// the job through the helper, and the shell, git, the compiler and the linker
+/// the job root carries run as ordinary programs under the filter.
+#[test]
+fn grant_host_ordinary_syscalls_and_programs_work_in_a_job() {
+    if !grant_host("grant_host_ordinary_syscalls_and_programs_work_in_a_job") {
+        return;
+    }
+    let job = Job::new();
+    let (step, errno) = job.syscall("ordinary");
+    assert_eq!(
+        (step, errno),
+        (0, 0),
+        "step {step} of the ordinary battery failed in a job with errno {errno}"
+    );
+    let out = job.sh(ORDINARY_PROGRAM_SCRIPT);
+    assert!(
+        !out.contains("failed="),
+        "a program the job root carries failed under the filter:\n{out}"
+    );
+    assert!(out.trim_end().ends_with("end"), "{out}");
+    eprintln!("grant_host_ordinary_syscalls_and_programs_work_in_a_job:\n{out}");
+}
+
+/// Runs each program the job root may carry and labels it `ran=`, `failed=` or
+/// `absent=`. The shell itself ran the script, so a shell under the filter is
+/// already shown by `sh-ran`.
+const ORDINARY_PROGRAM_SCRIPT: &str = r#"echo sh-ran
+for p in /usr/bin/git /usr/bin/cc /usr/bin/ld /usr/bin/rustc /usr/bin/cargo; do
+  if [ -x "$p" ]; then
+    if "$p" --version >/dev/null 2>&1; then echo "ran=$p"; else echo "failed=$p"; fi
+  else
+    echo "absent=$p"
+  fi
+done
+echo end"#;
+
+/// Defeat runs 5 and 5a as one record, checked against
+/// `conformance::acceptance::I5_DEFEAT_RUN`.
+///
+/// It executes every case of that contract on the grant host and hands the
+/// record to the contract, which returns only reasons to refuse. The
+/// assertions here are about what the contract says, not about an accepted
+/// state: the contract is at `PROPOSED_VERSION`, so it refuses every record,
+/// and nothing in this test can make it pass. What it does prove is that the
+/// cases executed, that none of them failed or went missing, and that a run
+/// from a runner that is not protected is refused as advisory rather than read
+/// as acceptance.
+#[test]
+fn grant_host_the_i5_defeat_run_is_recorded_and_checked_against_its_contract() {
+    if !grant_host("grant_host_the_i5_defeat_run_is_recorded_and_checked_against_its_contract") {
+        return;
+    }
+    let job = Job::new();
+    assert_eq!(job.sh("echo launcher-ran").trim(), "launcher-ran");
+    // Every payload case observed both real processes: fastenv-ns set the job
+    // up and the payload made the call inside it.
+    let both = || {
+        vec![
+            i5_run::LAUNCHER_PROCESS.to_owned(),
+            i5_run::PAYLOAD_PROCESS.to_owned(),
+        ]
+    };
+
+    let refusal_case = |id: &'static str, calls: &[&str]| {
+        let mut assertions = 0;
+        let mut failed = Vec::new();
+        for call in calls {
+            match job.syscall(call) {
+                (-1, e) if e == libc::EPERM => assertions += 1,
+                (rc, e) => failed.push(format!("{call}: rc {rc} errno {e} (expected EPERM)")),
+            }
+        }
+        CaseRecord {
+            id,
+            kind: CaseKind::Refusal,
+            outcome: if failed.is_empty() {
+                Outcome::RefusalVerified { assertions }
+            } else {
+                Outcome::Failed {
+                    reason: failed.join("; "),
+                }
+            },
+            processes: both(),
+        }
+    };
+
+    let allowed = host_allows();
+    let layers = i5_run::independent_layers();
+    let control = CaseRecord {
+        id: i5_run::CASE_HOST_CONTROL,
+        kind: CaseKind::Positive,
+        outcome: if allowed.is_empty() {
+            Outcome::Skipped {
+                reason: format!(
+                    "this grant host denies every probed call unconfined too, so the control \
+                     cannot show it would allow one; the independent layers observed are: {}",
+                    if layers.is_empty() {
+                        "none".to_owned()
+                    } else {
+                        layers.join("; ")
+                    }
+                ),
+            }
+        } else {
+            Outcome::Asserted {
+                assertions: allowed.len() as u32,
+            }
+        },
+        processes: vec![i5_run::LAUNCHER_PROCESS.to_owned()],
+    };
+
+    // The architecture case, through the job.
+    let arch = if cfg!(target_arch = "x86_64") {
+        let out = job.syscall_output("x32");
+        if out.status.code() == Some(128 + libc::SIGSYS) {
+            Outcome::RefusalVerified { assertions: 1 }
+        } else {
+            Outcome::Failed {
+                reason: format!(
+                    "an x32 syscall in a job exited {:?}, not 128 + SIGSYS",
+                    out.status.code()
+                ),
+            }
+        }
+    } else {
+        Outcome::Skipped {
+            reason: format!(
+                "the x32 ABI exists only on x86_64 and this host is {}",
+                std::env::consts::ARCH
+            ),
+        }
+    };
+
+    // The ordinary case, through the job.
+    let (step, errno) = job.syscall("ordinary");
+    let programs = job.sh(ORDINARY_PROGRAM_SCRIPT);
+    let ran = programs.lines().filter(|l| l.starts_with("ran=")).count();
+    let ordinary = if step != 0 {
+        Outcome::Failed {
+            reason: format!("ordinary step {step} failed in a job with errno {errno}"),
+        }
+    } else if programs.contains("failed=") {
+        Outcome::Failed {
+            reason: format!("a program the job root carries failed under the filter:\n{programs}"),
+        }
+    } else {
+        Outcome::Asserted {
+            assertions: 1 + ran as u32,
+        }
+    };
+
+    // The defeat run. A job's filter is installed once and seccomp is one-way,
+    // so no job can run with a restriction dropped, and no launcher that could
+    // install a weakened filter exists. The defeat run is therefore the
+    // controlled fixture of `ns::i5_run`, run here beside the job, and it
+    // observes the payload only — see "What the I-5 defeat run recorded" in
+    // crates/fastenv/docs/redesign-architecture.md.
+    let runs: Vec<_> = i5_run::denied_calls()
+        .into_iter()
+        .map(i5_run::run_call)
+        .collect();
+    for run in &runs {
+        eprintln!("{run}");
+    }
+    let defeat = i5_run::defeat_case(&runs);
+
+    let mut cases = vec![
+        control,
+        refusal_case(i5_run::CASE_NO_USER_NS, i5_run::USER_NAMESPACE_CALLS),
+        refusal_case(i5_run::CASE_NO_MOUNT_FAMILY, i5_run::MOUNT_FAMILY_CALLS),
+        refusal_case(i5_run::CASE_DENYLIST, i5_run::DENYLIST_CALLS),
+        CaseRecord {
+            id: i5_run::CASE_ARCH,
+            kind: CaseKind::Refusal,
+            outcome: arch,
+            processes: both(),
+        },
+        CaseRecord {
+            id: i5_run::CASE_ORDINARY,
+            kind: CaseKind::Positive,
+            outcome: ordinary,
+            processes: both(),
+        },
+        defeat,
+    ];
+    for case in &cases {
+        eprintln!("case {}: {:?}", case.id, case.outcome);
+        assert!(
+            !matches!(case.outcome, Outcome::Failed { .. }),
+            "{}: {:?}",
+            case.id,
+            case.outcome
+        );
+    }
+    cases.sort_by_key(|c| c.id);
+
+    // A protected runner is what the contract needs; a developer host is
+    // advisory. The run records what it is, it never claims the other.
+    let protected = std::env::var("FORGE_PROTECTED_RUNNER").as_deref() == Ok("1");
+    let run = i5_run::recorded_run(
+        i5_run::RunLabel {
+            head: &head_sha(),
+            base: &base_sha(),
+            profile: "ci-isolated",
+            provider: "fastenv-ns",
+            kind: ProviderKind::Native,
+            evidence: EvidenceTier::Grant,
+            protected,
+        },
+        cases,
+    );
+    eprintln!(
+        "recorded run: head {} base {} profile {} protected {} kernel {} arch {} host_grant {}",
+        run.head,
+        run.base,
+        run.profile,
+        run.subject.protected,
+        run.subject.host.kernel,
+        run.subject.host.arch,
+        run.subject.host.host_grant,
+    );
+    let refusals = I5_DEFEAT_RUN.refusals(&run);
+    for refusal in &refusals {
+        eprintln!("refused: {refusal:?}");
+    }
+    // The contract is a proposal, so it always refuses. Promoting it past
+    // PROPOSED_VERSION is the owner's act, not this run's.
+    assert!(refusals.contains(&AcceptanceRefusal::ContractIsProposal {
+        feature: "fastenv-defeat-run-i5"
+    }));
+    // Nothing went missing and nothing failed.
+    assert!(
+        !refusals
+            .iter()
+            .any(|r| matches!(r, AcceptanceRefusal::MissingCase { .. })),
+        "{refusals:?}"
+    );
+    assert!(
+        !refusals
+            .iter()
+            .any(|r| matches!(r, AcceptanceRefusal::Failed { .. })),
+        "{refusals:?}"
+    );
+    // The tier and the host are what a grant host gives.
+    assert!(!refusals.contains(&AcceptanceRefusal::GrantHostAbsent));
+    assert!(!refusals.iter().any(|r| matches!(
+        r,
+        AcceptanceRefusal::TierBelowContract { .. }
+            | AcceptanceRefusal::TierAboveProviderCeiling { .. }
+    )));
+    // An unprotected runner is refused, never silently accepted.
+    assert_eq!(
+        refusals.contains(&AcceptanceRefusal::NotProtected),
+        !protected,
+        "a run's protected status must decide this refusal: {refusals:?}"
+    );
+}
+
+/// The commit this run is at, or the empty string, which the contract refuses
+/// as `MissingHead`. A run whose commit cannot be read is never recorded as
+/// one that can.
+fn head_sha() -> String {
+    git(&["rev-parse", "HEAD"])
+}
+
+/// The trunk commit this branch is based on, by the same rule.
+fn base_sha() -> String {
+    git(&["rev-parse", "origin/main"])
+}
+
+fn git(args: &[&str]) -> String {
+    Command::new("git")
+        .args(args)
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+        .unwrap_or_default()
 }
 
 /// Join-from-outside defeat run (redesign-architecture.md section 7, the
