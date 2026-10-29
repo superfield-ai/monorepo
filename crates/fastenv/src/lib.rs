@@ -86,6 +86,12 @@ pub mod socket_grant;
 pub mod service;
 // telemetry — one OTLP span per job step (job contract, "Trace context").
 pub mod telemetry;
+// watchdog — the independent domain watchdog: one rootless, locked,
+// epoch-fenced supervisor process per trust domain that holds every timed job's
+// wall-clock deadline in durable enrollment records pinned to the journal's
+// process identity, so a crash of the request-serving daemon cannot disable a
+// deadline (service-seam.md, "The independent domain watchdog, as implemented").
+pub mod watchdog;
 // wire_server — the version 1 lifecycle server: capabilities, create, prepare,
 // activate, status, operation, stop and remove over the real unix socket, behind
 // the socket grant, on the journal, the admission ledger and the launcher
@@ -106,4 +112,3 @@ pub mod log_pipeline;
 pub mod network;
 pub mod placement;
 pub mod sender_binding;
-pub mod watchdog;

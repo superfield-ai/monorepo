@@ -243,7 +243,7 @@ Application synthesis: `melt_runtime::runtime_review` (FastEnv-level checks, run
 - Touchpoints: crates/fastenv/src/service.rs, crates/fastenv/src/run_cgroup.rs, crates/fastenv/src/deployment.rs.
 - Coverage: own. Seam: IndependentWatchdog, DeadlineIntent, WatchdogObservation (`watchdog.rs`).
 - Breadcrumbs: `crates/fastenv/src/watchdog.rs:6`.
-- Connection and limits: Phase 2 moved DeadlineIntent out of containment and pinned it to `journal::ProcessIdentity`. `melt_runtime::runtime_review` checks the deadline's process. No watchdog exists, so no deadline guarantee is implied.
+- Connection and limits: Phase 2 moved DeadlineIntent out of containment and pinned it to `journal::ProcessIdentity`. `melt_runtime::runtime_review` checks the deadline's process. The watchdog now exists: one locked, epoch-fenced process per domain holds fsynced deadline enrollments and enforces them without the serving daemon (`crates/fastenv/docs/service-seam.md`, "The independent domain watchdog, as implemented"). The guarantee is bounded to that document's claims: no renewal, `limits.wall_clock_secs` only, and the evidence is developer-host advisory, so the conformance row `deadline-survives-daemon-death` stays open.
 
 ## fastenv-seam-services
 

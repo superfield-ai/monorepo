@@ -28,6 +28,12 @@
 //     fenced epochs and the atomic worker-type and ancestry-budget replica
 //     reservations. Opening expires every lease the previous daemon held and
 //     preserves every replica reservation.
+//   - `watchdog` holds every timed job's wall-clock deadline in a separate
+//     process. This daemon runs no deadline timer of its own: it admits a timed
+//     job only while a live domain watchdog exists, enrolls the deadline
+//     durably with the pinned process identity, releases the job's barrier only
+//     against an acknowledgment at the live watchdog's epoch, and at restart
+//     re-checks every deadline it previously admitted.
 //
 // Rules this file keeps:
 //   - Only implemented operations are advertised. `capabilities` reports the
@@ -40,6 +46,12 @@
 //     the request named. A PID that fails any part is never signalled.
 //   - There is no host root, no host-account change, and no fallback to a
 //     weaker provider. A refusal is the answer, never a retry somewhere else.
+//
+// A wall-clock deadline is not a static capability of this provider: it holds
+// only while a live domain watchdog has acknowledged it. A `prepare` of a timed
+// job on a domain with no live watchdog, or one the watchdog does not
+// acknowledge, is refused by field (`limits.wall_clock_secs`) naming the
+// `deadline` capability, and the job is left behind its barrier for cleanup.
 //
 // Not implemented here, and not advertised: `pull`, `replace`, `signal`,
 // `exec`, `list`, `adopt`, `events`, `logs`, `gc`, `bind_resource` and
@@ -80,6 +92,7 @@ use crate::reservations::{
 };
 use crate::run_cgroup;
 use crate::socket_grant::{self, Admit, Authority, FramedStreamReader, PeerProof, SenderPeer};
+use crate::watchdog::{self, DeadlineIntent, WatchdogError, WatchdogObservation};
 
 /// The mutations this server implements. Nothing else is advertised, and
 /// `Capabilities::admit` refuses anything absent from this list by name.
@@ -145,6 +158,12 @@ pub enum Defeat {
     /// reservation mutation is admitted whatever epoch it presents, so a stale
     /// controller keeps acting on a deployment a successor owns.
     NoEpochFence,
+    /// Drop independent deadline enrollment: a timed job's wall clock is held
+    /// by a thread of this daemon instead of by the domain watchdog, the way a
+    /// controller that owns its own timer holds it. Nothing is enrolled and no
+    /// acknowledgment is required, so a daemon that dies takes the deadline
+    /// with it and the job outlives it.
+    NoIndependentDeadline,
 }
 
 /// What a daemon instance is: where its state lives, what it contains work in,
@@ -169,6 +188,16 @@ pub struct Config {
     pub grant_limits: crate::quota::admission::Resources,
     /// How long a deployment controller lease lasts, in milliseconds.
     pub lease_ms: u64,
+    /// How old the domain watchdog's heartbeat may be and still count as live.
+    /// Past it, timed-job admission closes. The watchdog reads the same bound.
+    pub watchdog_stale_after_ms: u64,
+    /// How long `prepare` waits for the watchdog to acknowledge a deadline
+    /// before it abandons the held job. A job is never activated on a deadline
+    /// nobody has acknowledged.
+    pub deadline_ack_wait_ms: u64,
+    /// How long the watchdog gives a timed job between `SIGTERM` and `SIGKILL`
+    /// when its deadline passes.
+    pub deadline_grace_ms: u64,
     /// The operator's replica ceiling per worker type (`scope.service_id`). A
     /// worker type absent from this map has no reservation authority and is
     /// refused by name: a ceiling is never inferred from a request.
@@ -237,6 +266,9 @@ impl Config {
             grant_node: "grant-root".to_owned(),
             grant_limits,
             lease_ms: crate::reservations::DEFAULT_LEASE_MS,
+            watchdog_stale_after_ms: 5_000,
+            deadline_ack_wait_ms: 5_000,
+            deadline_grace_ms: 2_000,
             worker_max: BTreeMap::new(),
             profiles: vec!["native-worker".to_owned()],
             egress_endpoints: vec![],
@@ -271,6 +303,9 @@ pub struct Server {
     /// The capacity authority: the controller lease, its fenced epochs and the
     /// replica reservations.
     reservations: Arc<Reservations>,
+    /// This daemon's handle on the domain watchdog. It enrolls and reads; it
+    /// never enforces, because the enforcer must not be the process that dies.
+    deadlines: Arc<watchdog::Enroller>,
     launcher: Arc<dyn HoldLauncher>,
     probe: Box<dyn ProcessProbe + Send + Sync>,
     caps: Capabilities,
@@ -309,6 +344,18 @@ pub struct RecoveryView {
     /// Replica reservations released because the journal reports their bound
     /// incarnation gone.
     pub released_replicas: Vec<String>,
+    /// Timed jobs whose enrolled deadline the live domain watchdog acknowledged
+    /// again at this restart. Enforcement was never interrupted.
+    pub deadlines_supervised: Vec<IncarnationId>,
+    /// Timed jobs terminated because no live watchdog would acknowledge their
+    /// deadline. A job is never left running past a deadline nobody holds.
+    pub deadlines_terminated_unsupervised: Vec<IncarnationId>,
+    /// Deadlines released because the journal no longer holds their incarnation
+    /// live. Nothing is supervised for a job that is already over.
+    pub deadlines_released: Vec<IncarnationId>,
+    /// Enrollment records this restart could not read, with the reason. Each is
+    /// an unknown deadline, never a met one.
+    pub deadlines_unknown: Vec<String>,
 }
 
 impl RecoveryView {
@@ -322,10 +369,7 @@ impl RecoveryView {
             foreign_pids_untouched: r.foreign_pids_untouched.clone(),
             killed_cgroups: r.killed_cgroups.clone(),
             unrecognized: r.unrecognized.clone(),
-            released_reservations: vec![],
-            expired_controllers: vec![],
-            preserved_replicas: vec![],
-            released_replicas: vec![],
+            ..RecoveryView::default()
         }
     }
 
@@ -342,6 +386,7 @@ pub enum OpenError {
     Recovery(recovery::RecoveryError),
     Admission(crate::quota::admission::AdmissionError),
     Reservations(ReservationError),
+    Watchdog(WatchdogError),
     Io(io::Error),
 }
 
@@ -352,6 +397,7 @@ impl std::fmt::Display for OpenError {
             OpenError::Recovery(e) => write!(f, "recovery: {e}"),
             OpenError::Admission(e) => write!(f, "admission: {e}"),
             OpenError::Reservations(e) => write!(f, "reservations: {e}"),
+            OpenError::Watchdog(e) => write!(f, "watchdog: {e}"),
             OpenError::Io(e) => write!(f, "io: {e}"),
         }
     }
@@ -379,6 +425,11 @@ impl From<ReservationError> for OpenError {
         OpenError::Reservations(e)
     }
 }
+impl From<WatchdogError> for OpenError {
+    fn from(e: WatchdogError) -> OpenError {
+        OpenError::Watchdog(e)
+    }
+}
 impl From<io::Error> for OpenError {
     fn from(e: io::Error) -> OpenError {
         OpenError::Io(e)
@@ -403,9 +454,10 @@ impl Server {
                 Defeat::NoIncarnationVerification => {
                     crate::journal::Defeat::DisableIncarnationChecks
                 }
-                Defeat::None | Defeat::CountRunningReplicasOnly | Defeat::NoEpochFence => {
-                    crate::journal::Defeat::None
-                }
+                Defeat::None
+                | Defeat::CountRunningReplicasOnly
+                | Defeat::NoEpochFence
+                | Defeat::NoIndependentDeadline => crate::journal::Defeat::None,
             };
         }
         let (journal, _replay) = Journal::open(&cfg.dir.join("journal"), opts)?;
@@ -482,6 +534,35 @@ impl Server {
             }
         }
 
+        // Every deadline this domain previously admitted is re-checked before
+        // the first reply. One the live watchdog acknowledges again was never
+        // unenforced; one nobody will acknowledge is terminated, because a timed
+        // job must not keep running on a deadline no process holds.
+        let deadlines = Arc::new(watchdog::Enroller::open(
+            &cfg.dir.join(watchdog::DIR),
+            &cfg.boot_id,
+            Arc::new(crate::journal::SystemClock),
+            Duration::from_millis(cfg.watchdog_stale_after_ms),
+        )?);
+        let enrolled = deadlines.enrolled();
+        // An enrollment record that cannot be read is an unknown deadline,
+        // never a met one, and it never hides the records beside it.
+        for (record, why) in enrolled.unreadable {
+            view.deadlines_unknown.push(format!("{record}: {why}"));
+        }
+        for e in &enrolled.deadlines {
+            reconcile_deadline(
+                &journal,
+                probe.as_ref(),
+                &ledger,
+                &deadlines,
+                &cfg,
+                &live,
+                e,
+                &mut view,
+            );
+        }
+
         std::fs::create_dir_all(cfg.dir.join("specs"))?;
         // SAFETY: getuid cannot fail.
         let uid = unsafe { libc::getuid() };
@@ -518,6 +599,7 @@ impl Server {
             auth,
             ledger,
             reservations,
+            deadlines,
             launcher,
             probe,
             caps,
@@ -558,6 +640,12 @@ impl Server {
     /// The capacity authority: controller leases, epochs and replicas.
     pub fn reservations(&self) -> &Arc<Reservations> {
         &self.reservations
+    }
+
+    /// This daemon's handle on the domain watchdog. Enrollment and observation
+    /// only: enforcement belongs to the watchdog process.
+    pub fn deadlines(&self) -> &Arc<watchdog::Enroller> {
+        &self.deadlines
     }
 
     fn crash_if(&self, at: CrashPoint, op: &str) {
@@ -822,6 +910,11 @@ impl Server {
         let (outcome, lifecycle, refusal) = match done {
             Ok(step) => (Outcome::Succeeded(step.result), step.lifecycle, None),
             Err(StepError::Refused(r)) => (Outcome::Failed(r.reason.clone()), None, Some(r)),
+            Err(StepError::RefusedWithLifecycle { refusal, lifecycle }) => (
+                Outcome::Failed(refusal.reason.clone()),
+                Some(lifecycle),
+                Some(refusal),
+            ),
             Err(StepError::Failed { reason, lifecycle }) => {
                 (Outcome::Failed(reason), lifecycle, None)
             }
@@ -882,6 +975,10 @@ impl Server {
     }
 
     fn do_prepare(&self, ticket: &Ticket, env: &Envelope) -> Result<Step, StepError> {
+        // Losing the watchdog closes timed-job admission. This runs before an
+        // incarnation is allocated, anything is charged and anything is
+        // launched, so a refusal costs the caller nothing.
+        self.admit_deadline(ticket, env)?;
         let incarnation = self
             .journal
             .allocate_incarnation(ticket)
@@ -941,6 +1038,11 @@ impl Server {
             StepError::Failed { reason, .. } => fail(reason),
             other => other,
         })?;
+        // The deadline is enrolled with the watchdog, and acknowledged by it,
+        // before the incarnation is `Prepared` and so before it can activate.
+        // The job is held at its barrier throughout, so losing either half of
+        // the acknowledgment leaves it there for cleanup and runs no image code.
+        self.enroll_deadline(&incarnation, &spec)?;
         self.journal
             .transition(&incarnation, Lifecycle::Prepared, None, None)
             .map_err(journal_step_error)?;
@@ -958,6 +1060,190 @@ impl Server {
             }),
             lifecycle: None,
         })
+    }
+
+    // ---- the independent deadline -------------------------------------------
+
+    /// Refuse a timed job while this domain has no live watchdog. It reads the
+    /// current generation's immutable spec, because the spec is what says
+    /// whether the job is timed; a spec it cannot resolve is left to the
+    /// ordinary path, which refuses an absent service by name.
+    fn admit_deadline(&self, ticket: &Ticket, env: &Envelope) -> Result<(), StepError> {
+        #[cfg(debug_assertions)]
+        if self.cfg.defeat == Defeat::NoIndependentDeadline {
+            return Ok(());
+        }
+        let Some(g) = env.expected_generation.or_else(|| {
+            self.journal
+                .current_generation(&ticket.principal, &env.scope)
+        }) else {
+            return Ok(());
+        };
+        let Ok(spec) = self.read_spec(&ticket.principal, env, g) else {
+            return Ok(());
+        };
+        if deadline_secs(&spec).is_none() {
+            return Ok(());
+        }
+        let supervision = self.deadlines.supervision();
+        if supervision.live_epoch().is_some() {
+            return Ok(());
+        }
+        Err(StepError::Refused(Refusal::new(
+            "limits.wall_clock_secs",
+            &format!("watchdog-unavailable: {}", supervision.reason()),
+            Some("deadline"),
+        )))
+    }
+
+    /// Enroll the held job's deadline with the domain watchdog and wait for its
+    /// acknowledgment. The pinned identity is the journal's own durable record,
+    /// never a second observation. A deadline that is not acknowledged abandons
+    /// the held job: the barrier closes, the cgroup goes and the reservation is
+    /// released, so no image code ever runs on an unsupervised deadline.
+    fn enroll_deadline(&self, inc: &IncarnationId, spec: &ServiceSpec) -> Result<(), StepError> {
+        let Some(secs) = deadline_secs(spec) else {
+            return Ok(());
+        };
+        #[cfg(debug_assertions)]
+        if self.cfg.defeat == Defeat::NoIndependentDeadline {
+            self.defeated_deadline_in_this_daemon(inc, secs);
+            return Ok(());
+        }
+        // Every refusal from here gives the held job and its deadline back
+        // before it answers: the barrier closes so no image code runs, the
+        // cgroup and the reservation go, and the enrollment is released. The
+        // incarnation fails with the refusal, so nothing stays live.
+        let refuse = |reason: String| -> StepError {
+            let _ = self.deadlines.release(inc);
+            self.abandon_prepared(inc);
+            StepError::RefusedWithLifecycle {
+                refusal: Refusal::new("limits.wall_clock_secs", &reason, Some("deadline")),
+                lifecycle: (inc.clone(), Lifecycle::Failed, None),
+            }
+        };
+        let Some(process) = self.journal.incarnation(inc).and_then(|v| v.identity) else {
+            return Err(refuse(
+                "identity-not-durable: a deadline is pinned to the exact process, and none is \
+                 durable"
+                    .to_owned(),
+            ));
+        };
+        let supervision = self.deadlines.supervision();
+        let Some(epoch) = supervision.live_epoch() else {
+            return Err(refuse(format!(
+                "watchdog-unavailable: {}",
+                supervision.reason()
+            )));
+        };
+        let now = crate::journal::Clock::now_ms(&crate::journal::SystemClock);
+        // The deadline is measured from preparation, not from the release of the
+        // barrier. The job runs no code until it activates, so a deadline from
+        // here can only fire earlier than one from activation, never later: the
+        // bound stays a bound.
+        let Some(deadline) =
+            std::num::NonZeroU64::new(now.saturating_add(secs.saturating_mul(1000)))
+        else {
+            return Err(refuse(
+                "no-clock: the host clock cannot time a deadline".to_owned(),
+            ));
+        };
+        let grace = std::num::NonZeroU64::new(self.cfg.deadline_grace_ms.max(1))
+            .unwrap_or(std::num::NonZeroU64::MIN);
+        let intent = DeadlineIntent {
+            incarnation: inc.clone(),
+            process,
+            deadline_unix_ms: deadline,
+            kill_grace_ms: grace,
+        };
+        if let Err(e) = self.deadlines.enroll_durably(&intent) {
+            return Err(refuse(format!("deadline-not-durable: {e}")));
+        }
+        if let Err(e) = self.deadlines.await_acknowledgment(
+            inc,
+            epoch,
+            Duration::from_millis(self.cfg.deadline_ack_wait_ms),
+        ) {
+            return Err(refuse(format!("deadline-not-acknowledged: {e}")));
+        }
+        Ok(())
+    }
+
+    /// A timed job activates only against an acknowledgment from the watchdog
+    /// that is live now. An acknowledgment a dead generation wrote is not one.
+    fn require_deadline_ack(
+        &self,
+        ticket: &Ticket,
+        env: &Envelope,
+        inc: &IncarnationId,
+    ) -> Result<(), StepError> {
+        #[cfg(debug_assertions)]
+        if self.cfg.defeat == Defeat::NoIndependentDeadline {
+            return Ok(());
+        }
+        let Some(view) = self.journal.incarnation(inc) else {
+            return Ok(());
+        };
+        let Ok(spec) = self.read_spec(&ticket.principal, env, view.generation) else {
+            return Ok(());
+        };
+        if deadline_secs(&spec).is_none() {
+            return Ok(());
+        }
+        let refuse = |reason: String| {
+            StepError::Refused(Refusal::new(
+                "limits.wall_clock_secs",
+                &reason,
+                Some("deadline"),
+            ))
+        };
+        match self.deadlines.observation(inc) {
+            WatchdogObservation::Acknowledged { .. } => Ok(()),
+            WatchdogObservation::Unavailable { reason } => {
+                Err(refuse(format!("watchdog-unavailable: {reason}")))
+            }
+            WatchdogObservation::Unknown(why) => {
+                Err(refuse(format!("deadline-unknown: {why}")))
+            }
+            other => Err(refuse(format!(
+                "deadline-not-acknowledged: the live watchdog has not acknowledged this deadline ({other:?})"
+            ))),
+        }
+    }
+
+    /// End a job that is still held at its barrier, and give back everything
+    /// `prepare` took for it. No image code has run, so nothing of the
+    /// workload is lost by it.
+    fn abandon_prepared(&self, inc: &IncarnationId) {
+        let name = cgroup_name(inc);
+        self.close_barrier(inc);
+        self.reap(inc);
+        let _ = recovery::kill_and_remove(self.probe.as_ref(), &name);
+        let _ = self.ledger.release(inc.as_str());
+        self.jobs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(inc.as_str());
+    }
+
+    /// The defeated deadline: a timer inside the request-serving daemon, which
+    /// is the design this feature exists to replace. Nothing is enrolled, so
+    /// the deadline lives only as long as this process does.
+    #[cfg(debug_assertions)]
+    fn defeated_deadline_in_this_daemon(&self, inc: &IncarnationId, secs: u64) {
+        let Some(pin) = self
+            .journal
+            .incarnation(inc)
+            .and_then(|v| v.identity)
+            .and_then(|id| self.probe.pin(id.pid).ok().flatten())
+        else {
+            return;
+        };
+        let wait = Duration::from_secs(secs);
+        std::thread::spawn(move || {
+            std::thread::sleep(wait);
+            let _ = pin.kill();
+        });
     }
 
     /// Make the cgroup, start the job held at the barrier, place it in the
@@ -1068,11 +1354,15 @@ impl Server {
         Ok(())
     }
 
-    fn do_activate(&self, ticket: &Ticket, _env: &Envelope) -> Result<Step, StepError> {
+    fn do_activate(&self, ticket: &Ticket, env: &Envelope) -> Result<Step, StepError> {
         let inc = ticket
             .incarnation
             .clone()
             .ok_or_else(|| StepError::Refused(Refusal::new("incarnation", "none named", None)))?;
+        // A timed job activates only after its deadline is acknowledged. This
+        // runs before any lifecycle move, so a refused activation leaves the
+        // job prepared and held, exactly where cleanup can reach it.
+        self.require_deadline_ack(ticket, env, &inc)?;
         // `Activating` needs the durable identity, so the journal refuses the
         // move before any release can be authorized.
         self.journal
@@ -1184,6 +1474,9 @@ impl Server {
         self.reap(&target);
         let _ = self.probe.remove_cgroup(&name);
         let _ = self.ledger.release(target.as_str());
+        // The job is over, so its deadline is given back. Any terminal record
+        // the watchdog already wrote for it stays readable.
+        let _ = self.deadlines.release(&target);
         Ok(Step {
             result: json!({"incarnation": target.to_string(), "exit": exit}),
             lifecycle: Some((target, Lifecycle::Exited, Some(exit))),
@@ -1285,6 +1578,7 @@ impl Server {
         self.reap(&inc);
         let _ = self.probe.remove_cgroup(&name);
         let _ = self.ledger.release(inc.as_str());
+        let _ = self.deadlines.release(&inc);
         self.jobs
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -1385,6 +1679,13 @@ struct Step {
 enum StepError {
     /// Refused by field. The operation is recorded as failed.
     Refused(Refusal),
+    /// Refused by field after an incarnation was allocated. The operation is
+    /// recorded as failed with the refusal, and the incarnation moves with it,
+    /// so a refusal never leaves a live incarnation nothing can use.
+    RefusedWithLifecycle {
+        refusal: Refusal,
+        lifecycle: (IncarnationId, Lifecycle, Option<ExitView>),
+    },
     Failed {
         reason: String,
         lifecycle: Option<(IncarnationId, Lifecycle, Option<ExitView>)>,
@@ -1400,6 +1701,76 @@ fn rerequested(env: &Envelope) -> Option<Envelope> {
     let mut next = env.clone();
     next.request = crate::backend::RequestId::parse(&crate::journal::fresh_uuid().ok()?).ok()?;
     Some(next)
+}
+
+/// The wall clock a spec asks for, in seconds, or `None` when it is not a timed
+/// job. Zero is a service, not an unbounded deadline (`backend::Limits`).
+fn deadline_secs(spec: &ServiceSpec) -> Option<u64> {
+    spec.limits.wall_clock_secs.filter(|s| *s > 0)
+}
+
+/// Decide one previously admitted deadline at restart, before the first reply.
+///
+/// A deadline whose incarnation the journal no longer holds live is released. A
+/// deadline the watchdog that is live now acknowledges again stays enforced. A
+/// deadline nobody will acknowledge terminates its job: the alternative is a
+/// timed job running on a bound no process holds, which is the silence this
+/// feature exists to prevent.
+#[allow(clippy::too_many_arguments)]
+fn reconcile_deadline(
+    journal: &Arc<Journal>,
+    probe: &(dyn ProcessProbe + Send + Sync),
+    ledger: &Arc<Ledger>,
+    deadlines: &Arc<watchdog::Enroller>,
+    cfg: &Config,
+    live: &std::collections::BTreeSet<String>,
+    enrollment: &watchdog::Enrollment,
+    view: &mut RecoveryView,
+) {
+    let inc = enrollment.incarnation.clone();
+    if !live.contains(inc.as_str()) {
+        let _ = deadlines.release(&inc);
+        view.deadlines_released.push(inc);
+        return;
+    }
+    let supervised = match deadlines.supervision().live_epoch() {
+        Some(epoch) => deadlines
+            .await_acknowledgment(&inc, epoch, Duration::from_millis(cfg.deadline_ack_wait_ms))
+            .is_ok(),
+        None => false,
+    };
+    if supervised {
+        view.deadlines_supervised.push(inc);
+        return;
+    }
+    // Job policy: terminate. Members go by cgroup, by name, never by a PID read
+    // from a file, so nothing outside this incarnation's own cgroup is touched.
+    let name = cgroup_name(&inc);
+    let _ = recovery::kill_and_remove(probe, &name);
+    let _ = ledger.release(inc.as_str());
+    let note = "the timed job's deadline had no live watchdog at restart; terminated by job policy";
+    let current = journal.incarnation(&inc).map(|v| v.lifecycle);
+    let moved = match current {
+        Some(l) if crate::journal::can_transition(l, Lifecycle::Exited) => journal.transition(
+            &inc,
+            Lifecycle::Exited,
+            Some(ExitView::Signal(libc::SIGKILL)),
+            Some(note.to_owned()),
+        ),
+        // `Created` and `Preparing` have no exit the daemon can speak for.
+        _ => journal.transition(&inc, Lifecycle::Failed, None, Some(note.to_owned())),
+    };
+    match moved {
+        Ok(()) => {
+            let _ = deadlines.release(&inc);
+            view.deadlines_terminated_unsupervised.push(inc);
+        }
+        // The termination happened and the journal would not record it. That is
+        // an unknown deadline, never a met one.
+        Err(e) => view
+            .deadlines_unknown
+            .push(format!("{inc}: the termination is not durable: {e}")),
+    }
 }
 
 fn journal_step_error(e: JournalError) -> StepError {
