@@ -45,6 +45,7 @@
             stall_timeout: Duration::from_secs(300),
             cooldown: Duration::from_secs(60),
             park_probe: Duration::from_secs(3_600),
+            workers: 1,
         }
     }
 
@@ -1458,56 +1459,28 @@ steps:
         }
     }
 
-    /// Expiring the outer timeout must stop the vendor the worker started,
-    /// and the confirmed stop must be reached before the caller moves on:
-    /// the marker may not grow once the stop is confirmed.
+    /// Asking a unit to stop must stop the vendor the worker started, and the
+    /// confirmed stop must be reached before the caller moves on: the marker
+    /// may not grow once the stop is confirmed.
     #[test]
-    fn an_expired_worker_has_its_vendor_stopped_and_confirmed() {
+    fn a_stopped_worker_has_its_vendor_stopped_and_confirmed() {
         let dir = std::env::temp_dir().join(format!("workctl-timeout-stop-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let marker = dir.join("marker");
         let vendor = writing_vendor(&marker);
-        let shutdown = AtomicBool::new(false);
-        let outcome = run_with_timeout(std::time::Duration::from_millis(300), &shutdown, move || {
-            forge_agent::invoke(&vendor, "", &forge_agent::InvokeOptions::with_timeout(std::time::Duration::ZERO))
-                .map(|_| ())
-        });
-        let TimeoutOutcome::TimedOut(call) = outcome else {
-            panic!("the worker should have outlived its timeout");
-        };
+        let call = spawn_cancellable(
+            move || {
+                forge_agent::invoke(&vendor, "", &forge_agent::InvokeOptions::with_timeout(std::time::Duration::ZERO))
+                    .map(|_| ())
+            },
+            |_| {},
+        );
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(!call.finished(), "the worker should have outlived its timeout");
         assert!(call.await_stop(std::time::Duration::from_secs(20)).is_ok());
         let settled = std::fs::read(&marker).unwrap().len();
         std::thread::sleep(std::time::Duration::from_millis(300));
         assert_eq!(std::fs::read(&marker).unwrap().len(), settled, "vendor kept writing after confirmation");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// Shutdown during a dispatch takes the same path: a stop is requested,
-    /// and the run does not count the attempt as stopped until it is.
-    #[test]
-    fn a_shutdown_mid_dispatch_requests_the_stop_before_returning() {
-        let dir = std::env::temp_dir().join(format!("workctl-shutdown-stop-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let marker = dir.join("marker");
-        let vendor = writing_vendor(&marker);
-        let shutdown = AtomicBool::new(false);
-        std::thread::scope(|scope| {
-            scope.spawn(|| {
-                std::thread::sleep(std::time::Duration::from_millis(300));
-                shutdown.store(true, Ordering::SeqCst);
-            });
-            let outcome = run_with_timeout(std::time::Duration::from_secs(60), &shutdown, move || {
-                forge_agent::invoke(&vendor, "", &forge_agent::InvokeOptions::with_timeout(std::time::Duration::ZERO))
-                    .map(|_| ())
-            });
-            let TimeoutOutcome::Interrupted(call) = outcome else {
-                panic!("shutdown should interrupt the wait");
-            };
-            assert!(call.await_stop(std::time::Duration::from_secs(20)).is_ok());
-        });
-        let settled = std::fs::read(&marker).unwrap().len();
-        std::thread::sleep(std::time::Duration::from_millis(300));
-        assert_eq!(std::fs::read(&marker).unwrap().len(), settled);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -19,6 +19,8 @@ include!("review_sandbox.rs");
 include!("forge_binary.rs");
 include!("governance.rs");
 include!("continuous.rs");
+include!("continuous_parking.rs");
+include!("continuous_abandon.rs");
 include!("claim_holder.rs");
 include!("continuous_events.rs");
 include!("work_stop.rs");
@@ -116,6 +118,7 @@ mod tests {
     include!("tests/forge_binary.rs");
     include!("tests/continuous.rs");
     include!("tests/continuous_breaker.rs");
+    include!("tests/continuous_parallel.rs");
     include!("tests/resumable_workers.rs");
     include!("tests/claim_execution_map.rs");
     include!("tests/status.rs");
