@@ -106,8 +106,8 @@ Application synthesis: `melt_runtime::runtime_review` (FastEnv-level checks, run
 - Plan: feature, group fastenv, status specced, ready false; depends on fastenv-wire-lifecycle-server.
 - Touchpoints: crates/fastenv/src/service.rs, crates/fastenv/src/journal.rs, crates/fastenv/src, crates/fastenv/tests.
 - Coverage: own. Seam: ReservationIntent, CapacityState, ControllerReservations.
-- Breadcrumbs: `crates/fastenv/src/reservations.rs:5`.
-- Connection and limits: `melt_runtime::runtime_review` compares the scheduler's reservation scope and generation with the execution. `CapacityState::Unknown` is never free capacity. No store, epoch or recovery exists.
+- Breadcrumbs: `crates/fastenv/src/reservations.rs`, `crates/fastenv/tests/controller_reservations.rs`.
+- Connection and limits: implemented. `reservations.rs` is the durable capacity authority and the version 1 server serves its five operations: leases per `(principal, deployment)`, monotonically fenced epochs from a durable high-water mark, atomic worker-type and ancestry-budget reservations through `quota::admission`, a restart that expires leases and preserves reservations, and release only after cleanup is reconciled against the journal. `CapacityState::Unknown` is never free capacity. `melt_runtime::runtime_review` compares the scheduler's reservation scope and generation with the execution. The scheduler loop, the queue drain gate and handing a replica reservation over to `prepare`'s workload reservation are `melt-scheduler`'s. See `crates/fastenv/docs/service-seam.md`, "The controller and replica reservations, as implemented".
 
 ## fastenv-credential-activation
 

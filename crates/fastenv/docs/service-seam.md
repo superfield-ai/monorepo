@@ -224,10 +224,14 @@ service is ready. A missing process is not a successful exit. A missed exit is
 ### Operations
 
 `capabilities`, `pull`, `create`, `bind_resource`, `acquire_controller`,
-`renew_controller`, `reserve_replica`, `attest`, `prepare`, `activate`,
-`operation`, `replace`, `stop`, `signal`, `exec`, `status`, `list`, `adopt`,
-`events`, `logs`, `remove`, `gc`, and the version 0 `fork`, `diff`, `du`. The
-semantics are in chapter 4. There is no caller-supplied host command. The
+`renew_controller`, `reserve_replica`, `replica_state`, `release_replica`,
+`attest`, `prepare`, `activate`, `operation`, `replace`, `stop`, `signal`,
+`exec`, `status`, `list`, `adopt`, `events`, `logs`, `remove`, `gc`, and the
+version 0 `fork`, `diff`, `du`. The semantics are in chapter 4, and
+`replica_state` and `release_replica` are the two the controller family needs
+to report a replica's lifecycle state and to acknowledge its cleanup
+(chapter 6, "Capacity, idle, and drain"): without them a reservation could
+neither hold a draining replica's capacity nor ever be released. There is no caller-supplied host command. The
 legacy `post_exit` hook is refused. Cleanup is a service-owned state machine
 with fixed actions.
 
@@ -300,6 +304,7 @@ no container ran for them.
 | Layer cache (`layer_cache.rs`)                                     | Implemented as a library: per-call authorization, pin before use, bounded safe unpack, immutable verified trees, crash-safe GC. See "Layer cache, as implemented"                                                                                                                                                                                                                                                                                            |
 | Live registry source (`registry_source.rs`)                        | Implemented as a library: the `ctl-registry-descriptor-transport` wire protocol with `SCM_RIGHTS` descriptor passing, and the verified enrollment-to-registry grant mapping. No `pull`/`prepare` server operation calls it. The installed transport host is a declared run-time skip. See "Live registry source, as implemented"                                                                                                                             |
 | Admission ledger (`quota/admission.rs`)                            | Implemented as a library: ancestor-charged atomic reservations, control-plane reserve, cleanup headroom, durable state, crash reconcile, audit. No server calls it. See "Admission and volumes, as implemented"                                                                                                                                                                                                                                              |
+| Controller and replica reservations (`reservations.rs`)            | Implemented as a library and served by the version 1 server: durable controller leases, monotonically fenced epochs, atomic worker-type and ancestry-budget replica reservations, restart expiry with preserved reservations, and release only after reconciled cleanup. See "The controller and replica reservations, as implemented"                                                                                                                       |
 | Volumes (`quota/volume.rs`)                                        | Implemented as a library: owner, byte and inode budget, retain policy, compare-and-swap fenced exclusive writer. Fenced against conflicting writers.                                                                                                                                                                                                                                                                                                         |
 | Cgroup limit semantics (`run_cgroup.rs`)                           | Implemented: read-only controller check, group OOM policy, throttle, OOM and refused-fork events. Ran on a real cgroup v2 subtree                                                                                                                                                                                                                                                                                                                            |
 | Storage quota & bounds (`quota/`, `fastenv-runtime-storage-quota`) | Implemented: synchronous ENOSPC byte/inode bounds via rootless user-namespace tmpfs, static prjquota assignment, three-domain storage accounting (writable layers, persistent volumes, capture spools), admission capability reporting, and hostile-writer profile refusal. See `scout/storage-bound-feasibility.md` and `tests/runtime_storage_quota.rs`.                                                                                                   |
@@ -1253,8 +1258,10 @@ Defeat runs, both in `tests/wire_lifecycle.rs`:
 Not implemented by this feature, and not claimed:
 
 - `pull`, `replace`, `signal`, `exec`, `list`, `adopt`, `events`, `logs`, `gc`,
-  `bind_resource` and the controller, replica and attestation operations have no
-  server. `Capabilities` does not list them, and each is refused by field.
+  `bind_resource` and `attest` have no server. `Capabilities` does not list
+  them, and each is refused by field. The controller and replica operations
+  had no server either when this feature landed; they have one now, in
+  "The controller and replica reservations, as implemented".
 - Image admission. `prepare` runs the spec's command through the launcher's own
   root; it does not resolve the spec's image digest to a tree. The digest is
   admitted by form, must be named in the grant, and is hashed into the
@@ -1278,6 +1285,134 @@ Not implemented by this feature, and not claimed:
   v2 subtree. It is listed by name in `ci/not-run-in-ci.tsv` and prints
   `not run: <test>: <reason>` otherwise. No profile is supported because of this
   feature.
+
+### The controller and replica reservations, as implemented
+
+Feature `fastenv-controller-reservations`. Code: `crates/fastenv/src/reservations.rs`,
+served by `wire_server::Server::answer` on the same version 1 connection, with
+the two extra operation names in the gate's own table (`socket_grant`).
+Evidence is `crates/fastenv/src/reservations.rs`'s unit suite (15 tests) and
+`crates/fastenv/tests/controller_reservations.rs` (8 tests: a two-process
+race, a two-session lease race, the restart, and both defeat runs).
+
+What is served. Five operations, as their own request family. They carry the
+same identity fields as a lifecycle envelope — `protocol`, `session`,
+`request`, `scope`, and `expected_generation` where it applies — and their body
+is `reservations::ControllerOp`:
+
+| Operation            | Body                                                | What it does                                                                                                     |
+| -------------------- | --------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------- |
+| `acquire_controller` | none                                                | Allocates the next epoch for `(principal, deployment)` and returns the lease and the scoped snapshot of replicas |
+| `renew_controller`   | `epoch`                                             | Extends the lease the presented epoch names                                                                      |
+| `reserve_replica`    | `epoch`, `max_replicas`, `limits`                   | Validates epoch, generation, worker-type ceiling and ancestry budget in one step, then allocates a replica ID    |
+| `replica_state`      | `epoch`, `replica`, `state`, optional `incarnation` | Moves the replica forward and binds it, once, to the exact incarnation it became                                 |
+| `release_replica`    | `epoch`, `replica`                                  | Releases the capacity, and only once cleanup is reconciled against the journal                                   |
+
+These are not `Mutation`s, so `Capabilities::operations` — which the shared
+adapter contract requires to hold mutation names only (`run_adapter_contract`) —
+does not list them, and `Capabilities::admit` is not what gates them. The
+socket grant's op table is: a token whose grant does not name the operation and
+the scope is refused as `operation-not-granted` or `scope-denied`, and
+`body.limits` is checked against the token's per-request ceilings before the
+daemon sees the line.
+
+One fenced controller. The lease is per `(principal, deployment)`, as chapter 6
+says, because a deployment label is not authority and two principals may name
+the same one. `acquire_controller` allocates `high_water + 1` from a durable
+high-water mark, so an epoch is never reissued. A live lease held by another
+session is refused as `controller-held` and never stolen; the session that
+holds it gets its own lease back, so a lost reply does not burn an epoch. Every
+reservation mutation presents an epoch, and one the record does not hold is
+refused as `epoch-stale` even when the process that held it is alive and its
+token is still valid. The defaults are chapter 6's: a 15-second lease, renewal
+every 5 seconds, both configurable.
+
+Atomic reservations. `reserve_replica` checks, in one step under one lock,
+before anything is charged:
+
+1. the epoch, against the durable lease record;
+2. the deployment's current generation, read from the journal and never from
+   the request;
+3. the worker-type ceiling, which is the operator's configured
+   `Config::worker_max[service_id]` — a worker type with no configured ceiling
+   has no reservation authority at all and is refused as
+   `worker-type-unconfigured`. The caller's own `max_replicas` binds only when
+   it is smaller, so a controller cannot raise the operator's ceiling;
+4. the ancestry budget, through `quota::admission`: the charge is made to the
+   grant node and every ancestor up to the domain in one step, so a child grant
+   cannot create capacity by delegation.
+
+Then it allocates a replica ID. The admission charge is made before the record
+is written and taken back if the record cannot be stored, so a refused or
+undurable reservation charges nothing; a release that cannot be written leaves
+the capacity charged, which is the conservative direction. A repeated request
+ID with the same body returns the stored reservation; with another body it is
+`request-changed`; and after that reservation was released the ID is
+`request-spent`, so a controller that lost its reply never gets a second
+replica.
+
+Capacity is held, not inferred. Prepared, starting, running, draining and
+uncertain replicas all count against the ceiling. A replica that leaves
+`prepared` must name the exact incarnation it became, and the binding is
+immutable: a name the journal holds no incarnation for under that principal and
+scope is `unknown-incarnation`, a second different one is `replica-bound`, and
+none at all is `incarnation-required`. `release_replica` reconciles
+cleanup against the journal rather than taking the caller's word: a bound
+incarnation the journal still reports live is `cleanup-not-reconciled`, one it
+cannot speak for — unknown to it, or `uncertain` — is `cleanup-unknown`, and a
+replica that left `prepared` with no incarnation ever bound is `cleanup-unknown`
+too. Absent evidence is never free capacity, which is what
+`CapacityState::Unknown` means.
+
+Restart. `Reservations::open` expires every controller lease the previous
+daemon handed out, durably, before the daemon serves anything: a lease that
+could still be renewed after a restart would let two controllers scale one
+deployment. The high-water mark keeps every expired epoch, so the successor's
+epoch is strictly greater than any a resumed controller could still hold, and
+the resumed one gets `lease-expired` for a renewal and for a reservation. Every
+replica reservation is preserved, and `acquire_controller` hands the successor
+the whole scoped snapshot, so it accounts for each one before allocating
+another. A replica whose bound incarnation the journal reports gone is released
+at open; the live inventory the admission ledger is reconciled against includes
+every surviving replica ID, because each is a holder of its own charge —
+reconciling the ledger against the journal's incarnations alone would free
+every replica's capacity at every restart.
+
+| Case                                                                         | What it asserts                                                                                                                                                                                                                                                                                                                           |
+| ---------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `two_real_clients_race_the_controller_lease_and_the_ancestry_budget`         | Two real client processes, each its own principal, get their own epoch 1 on the same deployment label and cannot touch each other's replicas; their reserves race for the one grant they share, and exactly what it holds is admitted                                                                                                     |
+| `one_controller_at_a_time_and_a_successor_fences_the_predecessor`            | Two concurrent sessions, one lease: one wins, the loser is `controller-held` and reserves nothing; after expiry the loser takes epoch 2 and the predecessor is `epoch-stale` for renew, reserve and release                                                                                                                               |
+| `a_restarted_service_fences_a_resumed_controller_and_keeps_its_reservations` | Two slow starts — one a real activated process, one a reservation still in flight — fill a ceiling of two; after SIGKILL the lease is expired, both reservations are preserved, the resumed controller is `lease-expired`, and the successor's epoch 2 still cannot exceed the ceiling                                                    |
+| `a_restart_keeps_the_ancestry_charge_of_every_preserved_replica`             | The grant that holds two replicas refuses the third by the exhausted dimension, before the restart and after it                                                                                                                                                                                                                           |
+| Unit suite (`reservations.rs`)                                               | Lease uniqueness and expiry, renewal, every held state counting, cleanup reconciliation, restart expiry and epoch monotonicity, request dedup and spend, stale generation, unconfigured worker type, undurable reservation charging nothing, the ancestry budget, the operator's ceiling binding over the caller's, and the state diagram |
+
+Defeat runs, in both suites:
+
+| Mechanism removed                                          | Fixture and result                                                                                                                                                                                                                                                                                        |
+| ---------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| The held states (`reservations::Defeat::CountRunningOnly`) | Only running replicas count, the way a scheduler reading "healthy replicas" from a status API counts. The same two slow starts then look like free capacity and four replicas are reserved for a ceiling of two; undefeated, the third and fourth are `worker-type-max`                                   |
+| Epoch fencing (`reservations::Defeat::NoEpochFence`)       | A reservation mutation is admitted whatever epoch it presents. The resumed predecessor frees the slot the successor already owns, the slot is handed out again, and three replicas of a worker type whose ceiling is two are in flight; undefeated, the release is `epoch-stale` and no third slot exists |
+
+Not implemented by this feature, and not claimed:
+
+- The scheduler itself. Observe, drain, stop, the restart budget and the
+  backoff are `melt-scheduler`; this is the capacity authority it calls, and
+  nothing here starts a timer or a reconciliation loop.
+- The per-worker drain gate. Chapter 6 puts it in the queue API, so a
+  `draining` replica is one a controller reported under its epoch. This file
+  counts it; it does not refuse claims.
+- Handing a replica reservation over to the workload reservation that `prepare`
+  takes. They are two charges today, so a replica that is also prepared is
+  charged twice — the conservative direction, and the integration under
+  `melt-scheduler` owns closing it.
+- CPU and disk in the replica reservation. `ReservationIntent` carries bytes
+  and pids, which is what the seam declares; `prepare`'s own workload
+  admission charges the spec's four limits.
+- Grant-tier proof. `tests/controller_reservations.rs` uses the same cgroup
+  fixture as `tests/wire_lifecycle.rs`, so it is developer-host (advisory)
+  evidence: it proves the lease, the fence, the atomic reservation, the
+  durability and the refusals, and it proves no containment and no profile. No
+  profile is supported because of this feature.
 
 ### Capability and refusal matrix
 

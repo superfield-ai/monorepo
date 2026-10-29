@@ -24,6 +24,10 @@
 //     write end, so a daemon that dies releases nothing.
 //   - `recovery::reconcile` runs once at open, before the first accept, and
 //     adopts, kills or refuses by proven process identity.
+//   - `reservations` owns the deployment controller lease, its monotonically
+//     fenced epochs and the atomic worker-type and ancestry-budget replica
+//     reservations. Opening expires every lease the previous daemon held and
+//     preserves every replica reservation.
 //
 // Rules this file keeps:
 //   - Only implemented operations are advertised. `capabilities` reports the
@@ -38,12 +42,19 @@
 //     weaker provider. A refusal is the answer, never a retry somewhere else.
 //
 // Not implemented here, and not advertised: `pull`, `replace`, `signal`,
-// `exec`, `list`, `adopt`, `events`, `logs`, `gc`, `bind_resource` and the
-// controller and replica operations. Image admission (`layer_cache`,
+// `exec`, `list`, `adopt`, `events`, `logs`, `gc`, `bind_resource` and
+// `attest`. Image admission (`layer_cache`,
 // `registry_source`) is not wired: `prepare` runs the spec's command through
 // the launcher's own root and does not resolve the spec's image digest to a
 // tree. The spec's digest is still admitted by form, named in the grant, and
 // hashed into the generation's immutable spec digest.
+//
+// The five controller and replica operations ARE served, as their own request
+// family on the same version 1 connection (`reservations::ControllerOp`). They
+// are not `Mutation`s, so `Capabilities::operations` -- which the shared
+// adapter contract requires to hold mutation names only -- does not list them,
+// and `Capabilities::admit` is not what gates them: the socket grant's own op
+// table is.
 
 use std::collections::BTreeMap;
 use std::io::{self, Write};
@@ -64,6 +75,9 @@ use crate::journal::{
 use crate::launcher::barrier::{ActivationGrant, Barrier, Held, HoldLauncher};
 use crate::quota::admission::{DiskGuarantee, DomainConfig, Ledger, Phase, StorageCapability};
 use crate::recovery::{self, Adopted, ProcessProbe, Report};
+use crate::reservations::{
+    ControllerEnvelope, JournalRecord, ReservationError, Reservations, Restart,
+};
 use crate::run_cgroup;
 use crate::socket_grant::{self, Admit, Authority, FramedStreamReader, PeerProof, SenderPeer};
 
@@ -75,6 +89,11 @@ pub const SERVED_MUTATIONS: [&str; 5] = ["create", "prepare", "activate", "stop"
 /// secret this feature does not place, and `ccsd-proxy` is refused until CCSD
 /// activation binding exists (`service-seam.md`, "CCSD baseline").
 pub const SERVED_CREDENTIAL_MODES: [&str; 1] = ["none"];
+
+/// The controller and replica operations this server serves. They are a
+/// separate request family, so they are not in [`SERVED_MUTATIONS`] and not in
+/// `Capabilities::operations`: see this file's header.
+pub const SERVED_CONTROLLER_OPERATIONS: [&str; 5] = crate::reservations::SERVED_OPERATIONS;
 
 /// The only tier of the contract.
 pub const TIER: &str = "grant";
@@ -116,6 +135,16 @@ pub enum Defeat {
     /// to the incarnation the request named. A stale stop then reaches the
     /// replacement.
     NoIncarnationVerification,
+    /// Drop the replica states from the capacity count
+    /// (`reservations::Defeat::CountRunningOnly`): only a running replica
+    /// counts against the worker type's ceiling, the way a scheduler that
+    /// reads "healthy replicas" from a status API counts. Prepared, starting,
+    /// draining and uncertain starts then look like free capacity.
+    CountRunningReplicasOnly,
+    /// Drop epoch fencing (`reservations::Defeat::NoEpochFence`): a
+    /// reservation mutation is admitted whatever epoch it presents, so a stale
+    /// controller keeps acting on a deployment a successor owns.
+    NoEpochFence,
 }
 
 /// What a daemon instance is: where its state lives, what it contains work in,
@@ -138,6 +167,12 @@ pub struct Config {
     pub grant_node: String,
     /// The grant node's own limits. They may not exceed the work budget.
     pub grant_limits: crate::quota::admission::Resources,
+    /// How long a deployment controller lease lasts, in milliseconds.
+    pub lease_ms: u64,
+    /// The operator's replica ceiling per worker type (`scope.service_id`). A
+    /// worker type absent from this map has no reservation authority and is
+    /// refused by name: a ceiling is never inferred from a request.
+    pub worker_max: BTreeMap<String, u64>,
     /// The profiles this daemon has passed. An empty list is a valid report.
     pub profiles: Vec<String>,
     /// The egress endpoint names an operator declared. Empty by default: the
@@ -201,6 +236,8 @@ impl Config {
             domain,
             grant_node: "grant-root".to_owned(),
             grant_limits,
+            lease_ms: crate::reservations::DEFAULT_LEASE_MS,
+            worker_max: BTreeMap::new(),
             profiles: vec!["native-worker".to_owned()],
             egress_endpoints: vec![],
             storage: StorageCapability::PROVEN_TODAY,
@@ -230,7 +267,10 @@ struct Job {
 pub struct Server {
     journal: Arc<Journal>,
     auth: Arc<Authority>,
-    ledger: Ledger,
+    ledger: Arc<Ledger>,
+    /// The capacity authority: the controller lease, its fenced epochs and the
+    /// replica reservations.
+    reservations: Arc<Reservations>,
     launcher: Arc<dyn HoldLauncher>,
     probe: Box<dyn ProcessProbe + Send + Sync>,
     caps: Capabilities,
@@ -260,6 +300,15 @@ pub struct RecoveryView {
     pub unrecognized: Vec<String>,
     /// Admission reservations freed because their holder is no longer live.
     pub released_reservations: Vec<String>,
+    /// `(deployment, epoch)` of every controller lease this restart expired.
+    /// None of those epochs can act again.
+    pub expired_controllers: Vec<(String, u64)>,
+    /// Replica reservations the restart preserved. A new controller accounts
+    /// for each of them before it allocates another.
+    pub preserved_replicas: Vec<String>,
+    /// Replica reservations released because the journal reports their bound
+    /// incarnation gone.
+    pub released_replicas: Vec<String>,
 }
 
 impl RecoveryView {
@@ -274,7 +323,15 @@ impl RecoveryView {
             killed_cgroups: r.killed_cgroups.clone(),
             unrecognized: r.unrecognized.clone(),
             released_reservations: vec![],
+            expired_controllers: vec![],
+            preserved_replicas: vec![],
+            released_replicas: vec![],
         }
+    }
+
+    fn note_restart(&mut self, r: &Restart) {
+        self.expired_controllers = r.expired_controllers.clone();
+        self.preserved_replicas = r.preserved_replicas.clone();
     }
 }
 
@@ -284,6 +341,7 @@ pub enum OpenError {
     Journal(JournalError),
     Recovery(recovery::RecoveryError),
     Admission(crate::quota::admission::AdmissionError),
+    Reservations(ReservationError),
     Io(io::Error),
 }
 
@@ -293,6 +351,7 @@ impl std::fmt::Display for OpenError {
             OpenError::Journal(e) => write!(f, "journal: {e}"),
             OpenError::Recovery(e) => write!(f, "recovery: {e}"),
             OpenError::Admission(e) => write!(f, "admission: {e}"),
+            OpenError::Reservations(e) => write!(f, "reservations: {e}"),
             OpenError::Io(e) => write!(f, "io: {e}"),
         }
     }
@@ -313,6 +372,11 @@ impl From<recovery::RecoveryError> for OpenError {
 impl From<crate::quota::admission::AdmissionError> for OpenError {
     fn from(e: crate::quota::admission::AdmissionError) -> OpenError {
         OpenError::Admission(e)
+    }
+}
+impl From<ReservationError> for OpenError {
+    fn from(e: ReservationError) -> OpenError {
+        OpenError::Reservations(e)
     }
 }
 impl From<io::Error> for OpenError {
@@ -339,7 +403,9 @@ impl Server {
                 Defeat::NoIncarnationVerification => {
                     crate::journal::Defeat::DisableIncarnationChecks
                 }
-                Defeat::None => crate::journal::Defeat::None,
+                Defeat::None | Defeat::CountRunningReplicasOnly | Defeat::NoEpochFence => {
+                    crate::journal::Defeat::None
+                }
             };
         }
         let (journal, _replay) = Journal::open(&cfg.dir.join("journal"), opts)?;
@@ -351,7 +417,7 @@ impl Server {
         let report = recovery::reconcile(&journal, probe.as_ref())?;
         let mut view = RecoveryView::of(&report);
 
-        let ledger = Ledger::open(&cfg.dir.join("admission"), cfg.domain)?;
+        let ledger = Arc::new(Ledger::open(&cfg.dir.join("admission"), cfg.domain)?);
         if ledger.usage(&cfg.grant_node).is_none() {
             ledger.add_grant(
                 crate::quota::admission::DOMAIN,
@@ -359,14 +425,48 @@ impl Server {
                 cfg.grant_limits,
             )?;
         }
-        // The live inventory is complete: it is every incarnation the journal
-        // still holds in a charged phase, after reconcile moved the rest.
+        // Every incarnation the journal still holds in a charged phase, after
+        // reconcile moved the rest.
         let live: std::collections::BTreeSet<String> = journal
             .live_incarnations()
             .iter()
             .map(|i| i.id.to_string())
             .collect();
-        view.released_reservations = ledger.reconcile(&live, true)?;
+
+        // The capacity authority. Opening it expires every controller lease
+        // the previous daemon handed out and preserves every replica
+        // reservation, so a resumed controller is fenced and a successor
+        // inherits the capacity it must account for.
+        let mut settings = crate::reservations::Settings::new(&cfg.grant_node, cfg.grant_limits);
+        settings.lease_ms = cfg.lease_ms;
+        settings.worker_max = cfg.worker_max.clone();
+        let (reservations, restart) = Reservations::open(
+            &cfg.dir.join("controllers"),
+            Arc::clone(&ledger),
+            Arc::new(JournalRecord(Arc::clone(&journal))),
+            Arc::new(crate::journal::SystemClock),
+            settings,
+        )?;
+        #[cfg(debug_assertions)]
+        reservations.set_defeat(match cfg.defeat {
+            Defeat::CountRunningReplicasOnly => crate::reservations::Defeat::CountRunningOnly,
+            Defeat::NoEpochFence => crate::reservations::Defeat::NoEpochFence,
+            _ => crate::reservations::Defeat::None,
+        });
+        view.note_restart(&restart);
+        // A replica whose bound incarnation the journal reports gone is
+        // cleaned up; one it cannot speak for keeps its capacity.
+        view.released_replicas = reservations.reconcile(&live, true)?;
+
+        // The ledger's live inventory is only complete once the replica
+        // reservations are in it: each one is a holder of its own charge, and
+        // a replica the restart preserved must keep it. Reconciling against
+        // the incarnations alone would free every replica's capacity at every
+        // restart, which is exactly the over-capacity this feature prevents.
+        let mut inventory = live.clone();
+        inventory.extend(reservations.holders());
+        view.released_reservations = ledger.reconcile(&inventory, true)?;
+        let reservations = Arc::new(reservations);
 
         // A reserved cgroup of an incarnation that is no longer live has had
         // its members killed by reconcile. Remove the empty directory.
@@ -417,6 +517,7 @@ impl Server {
             journal,
             auth,
             ledger,
+            reservations,
             launcher,
             probe,
             caps,
@@ -452,6 +553,11 @@ impl Server {
 
     pub fn ledger(&self) -> &Ledger {
         &self.ledger
+    }
+
+    /// The capacity authority: controller leases, epochs and replicas.
+    pub fn reservations(&self) -> &Arc<Reservations> {
+        &self.reservations
     }
 
     fn crash_if(&self, at: CrashPoint, op: &str) {
@@ -545,6 +651,18 @@ impl Server {
             }
             None => {}
         }
+        // The controller and replica family is its own request shape on the
+        // same connection: it carries no `Mutation`, so it is dispatched
+        // before the envelope is decoded.
+        if let Some(op) = req
+            .get("body")
+            .and_then(|b| b.get("op"))
+            .and_then(Value::as_str)
+        {
+            if crate::reservations::is_controller_op(op) {
+                return self.controller(principal, req);
+            }
+        }
         let line = req.to_string();
         let env = match decode_envelope(&line, &self.caps.protocol_versions) {
             Ok(e) => e,
@@ -609,6 +727,45 @@ impl Server {
                 .collect(),
         };
         json!({"ok": true, "result": snap})
+    }
+
+    // ---- the controller and replica family ----------------------------------
+
+    /// Answer one controller or replica line. The epoch, the generation, the
+    /// worker-type ceiling and the ancestry budget are all checked by
+    /// `reservations`; this only parses the line and names the session.
+    fn controller(&self, principal: &str, req: &Value) -> Value {
+        let env: ControllerEnvelope = match serde_json::from_value(req.clone()) {
+            Ok(e) => e,
+            Err(e) => return refusal_reply(&Refusal::new("request", &e.to_string(), None)),
+        };
+        if !self.caps.protocol_versions.contains(&env.protocol) {
+            return refusal_reply(&Refusal::new(
+                "protocol",
+                &format!(
+                    "version {} is not supported (supported {:?})",
+                    env.protocol, self.caps.protocol_versions
+                ),
+                Some("protocol-version"),
+            ));
+        }
+        // The session is durable before anything is reserved, the same as for
+        // a lifecycle mutation: a controller that lost its reply reconnects
+        // into the same session and its request IDs still mean one thing.
+        if let Err(e) = self.journal.open_session(principal, &env.session) {
+            return journal_error_reply(&e);
+        }
+        match self.reservations.serve(principal, &env) {
+            Ok(result) => json!({"ok": true, "result": result}),
+            Err(e) => {
+                let r = e.refusal();
+                json!({"ok": false, "error": {
+                    "kind": "refused",
+                    "message": r.to_string(),
+                    "refusal": r,
+                }})
+            }
+        }
     }
 
     // ---- mutations ----------------------------------------------------------

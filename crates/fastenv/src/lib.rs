@@ -70,6 +70,11 @@ pub mod registry;
 // enrollment-to-registry grant mapping (service-seam.md, "Layer cache, as
 // implemented"). Links no ctl crate.
 pub mod registry_source;
+// reservations — the deployment controller lease, its monotonically fenced
+// epochs, and atomic worker-type and ancestry-budget replica reservations
+// (06-scheduler.md, "One fenced controller"). The version 1 server serves its
+// five operations; it keeps no second store of generations or processes.
+pub mod reservations;
 // rootless_guardrail — the unit suite under the namespace kill filter (RL-3).
 mod rootless_guardrail;
 // run_cgroup — the per-run cgroup under the delegated subtree (I-7).
@@ -100,6 +105,5 @@ pub mod lifecycle;
 pub mod log_pipeline;
 pub mod network;
 pub mod placement;
-pub mod reservations;
 pub mod sender_binding;
 pub mod watchdog;

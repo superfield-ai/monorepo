@@ -603,8 +603,9 @@ fn serve_gated_connection_impl(
 
 /// Bind `socket` and serve version 1 on it, behind the socket grant. The
 /// server reconciled the host before this returns its first reply: `Server::open`
-/// runs restart recovery, and the token authority refuses every request until
-/// it completes.
+/// runs restart recovery, expires every controller lease the previous daemon
+/// held while preserving its replica reservations, and the token authority
+/// refuses every request until it completes.
 pub fn serve_v1(socket: &Path, server: &Arc<crate::wire_server::Server>) -> Result<()> {
     let listener = bind(socket)?;
     server.serve(listener).context("serve version 1")

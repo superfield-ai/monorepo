@@ -908,6 +908,12 @@ const MUTATIONS: &[&str] = &[
     "acquire_controller",
     "renew_controller",
     "reserve_replica",
+    // The two the controller family needs to report a replica's state and to
+    // acknowledge its cleanup (`reservations`, 06-scheduler.md "Capacity,
+    // idle, and drain"). A grant that names neither cannot move or release a
+    // replica it reserved.
+    "replica_state",
+    "release_replica",
     "attest",
     "prepare",
     "activate",
