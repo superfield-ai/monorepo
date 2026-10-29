@@ -120,6 +120,12 @@ export interface Manifest {
   engine: string;
   architecture: string;
   retrieval: { method: "lexical"; k: number };
+  /**
+   * Remote upstreams an owner decision approved under a no-disclosure agreement. Grounding sends rule text to the
+   * upstream, and Blueprint rule text is never disclosed (blueprint/LICENSE, LICENSE.md, docs/scope.md, and
+   * "Licensing" in the root's docs/engineering-strategy.md). Empty until such a decision is recorded.
+   */
+  approved_upstreams: string[];
   tuning: null | {
     platform_model: { model_id: string; dataset_id: string; run_type: string; status: string; rights_verification: string };
     measured_gap: { evaluation_digest: string; gate: string };
@@ -131,6 +137,8 @@ export function manifestRefusals(m: Manifest): string[] {
   if (m.format !== "blueprint-engine/1") out.push(`invalid_manifest: format ${m.format}`);
   if (typeof m.engine !== "string" || !/^[A-Za-z0-9._-]{1,64}$/.test(m.engine)) out.push("invalid_manifest: engine id");
   if (m.retrieval?.method !== "lexical" || !Number.isInteger(m.retrieval?.k) || m.retrieval.k < 1) out.push("invalid_manifest: retrieval");
+  if (!Array.isArray(m.approved_upstreams) || !m.approved_upstreams.every((u) => typeof u === "string" && u.startsWith("https://")))
+    out.push("invalid_manifest: approved_upstreams must be a list of https URLs");
   if (m.tuning !== null) {
     const pm = m.tuning?.platform_model;
     if (!pm || typeof pm.model_id !== "string" || typeof pm.dataset_id !== "string") out.push("tuning_without_admitted_dataset: no Platform model record");
@@ -141,6 +149,30 @@ export function manifestRefusals(m: Manifest): string[] {
       out.push("tuning_without_measured_gap: no evaluation report names the gate tuning closes");
   }
   return out;
+}
+
+/** Plain http on 127.0.0.1, localhost, or [::1]: an upstream on this host, so no rule text leaves it. */
+export function isLoopback(url: string): boolean {
+  try {
+    const u = new URL(url);
+    return u.protocol === "http:" && (u.hostname === "127.0.0.1" || u.hostname === "localhost" || u.hostname === "[::1]");
+  } catch {
+    return false;
+  }
+}
+
+const normalizeUrl = (u: string) => u.trim().replace(/\/+$/, "");
+
+/**
+ * Grounding puts Blueprint rule text in the upstream prompt, and rule text is never disclosed. So the upstream must
+ * be on loopback, or listed in the manifest's `approved_upstreams`. Anything else refuses by name.
+ */
+export function checkUpstreamApproved(baseUrl: string, m: Manifest): void {
+  if (isLoopback(baseUrl)) return;
+  if (m.approved_upstreams.map(normalizeUrl).includes(normalizeUrl(baseUrl))) return;
+  throw new Error(
+    `upstream_not_approved: ${baseUrl} is not on loopback and not in the manifest's approved_upstreams. Grounding sends Blueprint rule text to the upstream, and rule text is never disclosed; a remote upstream needs an owner decision approving it under a no-disclosure agreement`,
+  );
 }
 
 export function loadManifest(file: string): Manifest {

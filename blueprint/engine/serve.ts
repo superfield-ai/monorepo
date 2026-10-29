@@ -13,7 +13,10 @@
 //
 // Configuration, all from the environment. A missing required value refuses to start:
 //   BLUEPRINT_ENGINE_API_KEY_FILE      the token clients present; the file must not be readable by group or others
-//   BLUEPRINT_ENGINE_UPSTREAM_URL      the pinned model's OpenAI-compatible base URL, ending in /v1
+//   BLUEPRINT_ENGINE_UPSTREAM_URL      the pinned model's OpenAI-compatible base URL, ending in /v1. It must be on
+//                                      loopback or in the manifest's approved_upstreams, or the server refuses to
+//                                      start with upstream_not_approved: grounding sends rule text, which is never
+//                                      disclosed
 //   BLUEPRINT_ENGINE_UPSTREAM_MODEL    the pinned upstream model ID
 //   BLUEPRINT_ENGINE_UPSTREAM_KEY_FILE the upstream key file; required unless the upstream is plain http on loopback
 //   BLUEPRINT_ENGINE_MODEL_ID          the model ID clients select (default: the manifest's engine)
@@ -30,7 +33,7 @@ import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { checkHeaders, messageError, messageJSON, messageSSE, parseMessages } from "./anthropic.ts";
-import { BLUEPRINT, Engine, EngineError, type EngineConfig, loadManifest, releaseIndex } from "./core.ts";
+import { BLUEPRINT, checkUpstreamApproved, Engine, EngineError, type EngineConfig, isLoopback, loadManifest, releaseIndex } from "./core.ts";
 import { chatError, chatJSON, chatSSE, parseChat } from "./openai.ts";
 import { OpenAIUpstream } from "./upstream.ts";
 
@@ -53,15 +56,6 @@ export function readSecret(file: string, name: string): string {
   return v;
 }
 
-const loopback = (url: string) => {
-  try {
-    const u = new URL(url);
-    return u.protocol === "http:" && (u.hostname === "127.0.0.1" || u.hostname === "localhost" || u.hostname === "[::1]");
-  } catch {
-    return false;
-  }
-};
-
 export function configFromEnv(env: Record<string, string | undefined> = process.env): {
   config: EngineConfig;
   token: string;
@@ -78,11 +72,12 @@ export function configFromEnv(env: Record<string, string | undefined> = process.
   const token = readSecret(need("BLUEPRINT_ENGINE_API_KEY_FILE"), "BLUEPRINT_ENGINE_API_KEY_FILE");
   const baseUrl = need("BLUEPRINT_ENGINE_UPSTREAM_URL");
   if (!/^https?:\/\//.test(baseUrl)) throw new Error("BLUEPRINT_ENGINE_UPSTREAM_URL must be an http(s) URL");
-  if (baseUrl.startsWith("http:") && !loopback(baseUrl)) throw new Error("BLUEPRINT_ENGINE_UPSTREAM_URL must use https unless it is on loopback");
-  const keyFile = env.BLUEPRINT_ENGINE_UPSTREAM_KEY_FILE;
-  if (!keyFile && !loopback(baseUrl)) throw new Error("BLUEPRINT_ENGINE_UPSTREAM_KEY_FILE is required for a remote upstream");
-  const upstreamModel = need("BLUEPRINT_ENGINE_UPSTREAM_MODEL");
   const manifest = loadManifest(env.BLUEPRINT_ENGINE_MANIFEST ?? path.join(BLUEPRINT, "engine", "engine.json"));
+  checkUpstreamApproved(baseUrl, manifest);
+  if (baseUrl.startsWith("http:") && !isLoopback(baseUrl)) throw new Error("BLUEPRINT_ENGINE_UPSTREAM_URL must use https unless it is on loopback");
+  const keyFile = env.BLUEPRINT_ENGINE_UPSTREAM_KEY_FILE;
+  if (!keyFile && !isLoopback(baseUrl)) throw new Error("BLUEPRINT_ENGINE_UPSTREAM_KEY_FILE is required for a remote upstream");
+  const upstreamModel = need("BLUEPRINT_ENGINE_UPSTREAM_MODEL");
   const index = releaseIndex(env.BLUEPRINT_ENGINE_RULES ?? BLUEPRINT);
   const pin = env.BLUEPRINT_ENGINE_INDEX_SHA256;
   if (pin && pin !== index.sha256) throw new Error(`index_not_pinned: the release index is sha256:${index.sha256}, not the pinned sha256:${pin}`);

@@ -13,7 +13,7 @@
 // harness can tell whether client evidence ran on the model it is judging. Each answer is one upstream call, which
 // is reported as a provider call: the frozen cost gate leaves a paid call `unsupported` until a price is set.
 import * as path from "node:path";
-import { BLUEPRINT, EngineError, loadManifest, releaseIndex } from "./core.ts";
+import { BLUEPRINT, checkUpstreamApproved, EngineError, loadManifest, releaseIndex } from "./core.ts";
 import { readSecret } from "./serve.ts";
 import { OpenAIUpstream } from "./upstream.ts";
 
@@ -48,6 +48,8 @@ export async function decide(req: GeneratorRequest, env: Record<string, string |
   const manifest = loadManifest(env.BLUEPRINT_ENGINE_MANIFEST ?? path.join(BLUEPRINT, "engine", "engine.json"));
   const index = releaseIndex(env.BLUEPRINT_ENGINE_RULES ?? BLUEPRINT);
   const keyFile = env.BLUEPRINT_ENGINE_UPSTREAM_KEY_FILE;
+  // The decision prompt carries rule text too, so the same approval rule applies.
+  checkUpstreamApproved(need("BLUEPRINT_ENGINE_UPSTREAM_URL"), manifest);
   const backend = new OpenAIUpstream({ baseUrl: need("BLUEPRINT_ENGINE_UPSTREAM_URL"), model: need("BLUEPRINT_ENGINE_UPSTREAM_MODEL"), key: keyFile ? readSecret(keyFile, "BLUEPRINT_ENGINE_UPSTREAM_KEY_FILE") : null });
   const version = modelVersion(manifest.engine, backend.model, index.sha256);
   // The harness already retrieved the context, so the call goes straight to the upstream with it. No tool is

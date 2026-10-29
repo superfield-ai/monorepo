@@ -25,9 +25,9 @@ Authentication should accept a configured bearer token for OpenCode. Claude Code
 bun engine/serve.ts   # BLUEPRINT_ENGINE_API_KEY_FILE, _UPSTREAM_URL, _UPSTREAM_MODEL; see the file's header
 ```
 
-The engine refuses to start without a client key file (mode 0600), an upstream URL and model, and a valid manifest (`engine/engine.json`). A remote upstream needs https and a key file. `BLUEPRINT_ENGINE_INDEX_SHA256` pins the rule index. Every answer names the index digest and the upstream model in `blueprint-*` response headers, and OpenAI answers carry it in `system_fingerprint`.
+The engine refuses to start without a client key file (mode 0600), an upstream URL and model, and a valid manifest (`engine/engine.json`). A remote upstream must be approved (below), and then needs https and a key file. `BLUEPRINT_ENGINE_INDEX_SHA256` pins the rule index. Every answer names the index digest and the upstream model in `blueprint-*` response headers, and OpenAI answers carry it in `system_fingerprint`.
 
-**Open item: the upstream sees rule text.** Grounding puts the retrieved rules' text in the upstream prompt. Blueprint's rule text is never disclosed ([LICENSE](../LICENSE)), so a deployment needs an upstream Superfield runs, or one whose terms keep prompts private and untrained. Which upstream that is belongs to the open provider question in "Not yet settled" (section 3 of the root's `docs/engineering-strategy.md`). No deployment exists yet.
+**Rule: rule text stays on approved upstreams.** Grounding puts the retrieved rules' text in the upstream prompt, and Blueprint rule text is never disclosed: `blueprint/LICENSE` line 6, the root's `LICENSE.md` line 18, "Licensing" in the root's `docs/engineering-strategy.md` (line 87), and [scope](scope.md) line 5. So the engine calls an upstream only on loopback (plain http on `127.0.0.1`, `localhost`, or `[::1]`) or one listed in `approved_upstreams` in `engine/engine.json`. Any other upstream refuses to start, by name: `engine/serve.ts` exits 2 with `upstream_not_approved`, and `engine/decide.ts` refuses the same upstream. The list ships empty and stays empty until an owner decision approves a provider under a no-disclosure agreement and is recorded here and in [decisions](decisions.md). `tests/engine.test.ts` ("rule text stays on approved upstreams") proves both sides.
 
 ## Capability matrix
 

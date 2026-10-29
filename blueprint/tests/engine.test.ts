@@ -448,13 +448,87 @@ describe("tenant boundary and pinning", () => {
       const env = { BLUEPRINT_ENGINE_API_KEY_FILE: keyFile, BLUEPRINT_ENGINE_UPSTREAM_URL: up.url, BLUEPRINT_ENGINE_UPSTREAM_MODEL: "m" };
       expect(configFromEnv({ ...env, BLUEPRINT_ENGINE_INDEX_SHA256: index.sha256 }).config.index.sha256).toBe(index.sha256);
       expect(() => configFromEnv({ ...env, BLUEPRINT_ENGINE_INDEX_SHA256: "0".repeat(64) })).toThrow("index_not_pinned");
-      expect(() => configFromEnv({ ...env, BLUEPRINT_ENGINE_UPSTREAM_URL: "http://example.com/v1" })).toThrow("https");
-      expect(() => configFromEnv({ ...env, BLUEPRINT_ENGINE_UPSTREAM_URL: "https://example.com/v1" })).toThrow("UPSTREAM_KEY_FILE");
+      // An approved remote upstream still needs https and a key file.
+      const approved = path.join(dir, "approved.json");
+      fs.writeFileSync(approved, JSON.stringify({ ...manifest, approved_upstreams: ["https://example.com/v1"] }));
+      expect(() => configFromEnv({ ...env, BLUEPRINT_ENGINE_MANIFEST: approved, BLUEPRINT_ENGINE_UPSTREAM_URL: "https://example.com/v1" })).toThrow("UPSTREAM_KEY_FILE");
       fs.chmodSync(keyFile, 0o644);
       expect(() => configFromEnv(env)).toThrow("readable by group or others");
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("rule text stays on approved upstreams", () => {
+  // Grounding sends Blueprint rule text to the upstream, and rule text is never disclosed (blueprint/LICENSE line 6,
+  // LICENSE.md line 18, docs/engineering-strategy.md line 87, blueprint/docs/scope.md line 5).
+  const withKey = (fn: (env: Record<string, string>, dir: string) => void) => {
+    const dir = tempDir();
+    try {
+      const keyFile = path.join(dir, "key");
+      fs.writeFileSync(keyFile, TOKEN, { mode: 0o600 });
+      const upKey = path.join(dir, "upstream.key");
+      fs.writeFileSync(upKey, "upstream-key", { mode: 0o600 });
+      fn({ BLUEPRINT_ENGINE_API_KEY_FILE: keyFile, BLUEPRINT_ENGINE_UPSTREAM_KEY_FILE: upKey, BLUEPRINT_ENGINE_UPSTREAM_MODEL: "m" }, dir);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  };
+
+  test("the shipped manifest approves no remote upstream", () => {
+    expect(manifest.approved_upstreams).toEqual([]);
+  });
+
+  test("a loopback upstream starts", () => {
+    withKey((env) => {
+      expect(configFromEnv({ ...env, BLUEPRINT_ENGINE_UPSTREAM_URL: up.url }).config.backend.model).toBe("m");
+    });
+  });
+
+  test("a remote upstream not in approved_upstreams refuses with upstream_not_approved, even with https and a key", () => {
+    withKey((env) => {
+      for (const url of ["https://api.example-provider.com/v1", "http://example.com/v1", "http://10.0.0.5:8000/v1"])
+        expect(() => configFromEnv({ ...env, BLUEPRINT_ENGINE_UPSTREAM_URL: url })).toThrow("upstream_not_approved");
+    });
+  });
+
+  test("an upstream listed in approved_upstreams passes the check", () => {
+    withKey((env, dir) => {
+      const approved = path.join(dir, "approved.json");
+      fs.writeFileSync(approved, JSON.stringify({ ...manifest, approved_upstreams: ["https://api.example-provider.com/v1"] }));
+      expect(configFromEnv({ ...env, BLUEPRINT_ENGINE_MANIFEST: approved, BLUEPRINT_ENGINE_UPSTREAM_URL: "https://api.example-provider.com/v1/" }).config.backend.model).toBe("m");
+    });
+  });
+
+  test("the real server process exits 2 naming upstream_not_approved", () => {
+    withKey((env) => {
+      const r = Bun.spawnSync([process.execPath, "--no-install", path.join(REPO, "engine", "serve.ts")], {
+        env: toolEnv({ ...env, BLUEPRINT_ENGINE_UPSTREAM_URL: "https://api.example-provider.com/v1", BLUEPRINT_ENGINE_PORT: "0" }),
+        timeout: 10_000,
+      });
+      expect(r.exitCode).toBe(2);
+      expect(r.stderr.toString()).toContain("upstream_not_approved");
+    });
+  });
+
+  test("the decision generator refuses the same upstream", () => {
+    withKey((env) => {
+      const req = { format: "eval-generator-request/1", task: "t", question_rule_ids: [], allowed_options: ["review"], context: [] };
+      const r = Bun.spawnSync([process.execPath, "--no-install", path.join(REPO, "engine", "decide.ts")], {
+        env: toolEnv({ ...env, BLUEPRINT_ENGINE_UPSTREAM_URL: "https://api.example-provider.com/v1" }),
+        stdin: new TextEncoder().encode(JSON.stringify(req)),
+        timeout: 10_000,
+      });
+      expect(r.exitCode).not.toBe(0);
+      expect(r.stderr.toString()).toContain("upstream_not_approved");
+    });
+  });
+
+  test("a manifest whose approved_upstreams is missing or not https is refused", () => {
+    const { approved_upstreams: _, ...without } = manifest;
+    expect(manifestRefusals(without as unknown as Manifest).join()).toContain("approved_upstreams");
+    expect(manifestRefusals({ ...manifest, approved_upstreams: ["http://example.com/v1"] }).join()).toContain("approved_upstreams");
   });
 });
 
