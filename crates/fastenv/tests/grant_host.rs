@@ -1426,6 +1426,9 @@ impl fastenv::launcher::barrier::conformance::HoldLauncher for GrantHold {
             pid: job,
             status,
             wait: Box::new(move || child.wait().map(|s| s.code().unwrap_or(-1)).unwrap_or(-1)),
+            // The installed launcher leaves the job the descriptors it
+            // inherited, so there is no capture pipe to hand over.
+            output: None,
         })
     }
 }

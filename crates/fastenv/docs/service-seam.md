@@ -8,8 +8,13 @@ end of this document, is served for a bounded set of operations:
 `activate`, `status`, `operation`, `stop` and `remove` as a server
 (`crates/fastenv/src/wire_server.rs`, `service::serve_v1`), behind the socket
 grant, on the durable journal, the admission ledger, a real cgroup and the
-prepare barrier. Everything else in the contract is still designed and not
-served. See "The version 1 lifecycle server, as implemented". Its
+prepare barrier. `fastenv-wire-event-log-streams` adds its two reads,
+`events` and `logs`, as bounded cancellable streams on a connection of their
+own (`crates/fastenv/src/wire_streams.rs`), scoped by the authenticated
+principal and the journal's record of what it owns. Everything else in the
+contract is still designed and not
+served. See "The version 1 lifecycle server, as implemented" and "The wire
+event and log streams, as implemented". Its
 `Backend` interface and client are implemented by `fastenv-backend-trait`. Its
 durable journal and restart recovery are implemented as libraries by
 `fastenv-runtime-journal-recovery`. The socket grant (job-scoped signed
@@ -164,7 +169,10 @@ from upstream, does not resolve a tag, and does not ask docker.
   named in section 5. The authorized pull that `layer_cache` and
   `registry_source` implement is a library and is not wired to `fork`.
 - Streaming the task's stdout and stderr. A task's artifacts are its
-  workspace. Read them with `diff` and the workspace directory.
+  workspace. Read them with `diff` and the workspace directory. Version 1's
+  `logs` stream is a deployed service's redacted output, not a version 0
+  task's: `exec` has no stream either way
+  (`fastenv-wire-event-log-streams`).
 - Egress. A task has loopback only (I-3).
 - Task policy and pricing. Those are Platform's.
 
@@ -283,35 +291,36 @@ Evidence is the unit and integration tests of `fastenv-backend-trait`
 They run against a test double and the migration provider. No fastenv server and
 no container ran for them.
 
-| Part                                                               | State                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
-| ------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Version negotiation, unknown version and field refusal             | Implemented in `backend.rs`. A request naming `principal_id` or any other unknown field is refused by name                                                                                                                                                                                                                                                                                                                                                                                                      |
-| Frame bound (1 MiB)                                                | Implemented for the decoder and the line client. The 64 connection and 16 stream per principal bounds belong to the server                                                                                                                                                                                                                                                                                                                                                                                      |
-| Request digest, changed-body refusal, session retry window         | Client side and the `LocalProvider` record. The durable server side is `fastenv::journal`, in the next rows                                                                                                                                                                                                                                                                                                                                                                                                     |
-| Durable journal (`journal.rs`)                                     | Implemented as a library: intent and result fsynced, request dedup, sessions, `unknown`, token revocations. No server calls it                                                                                                                                                                                                                                                                                                                                                                                  |
-| Generations and incarnations (`journal.rs`)                        | Implemented: immutable generations with compare-and-swap, fresh incarnation IDs, exact-incarnation targeting, stale requests refused                                                                                                                                                                                                                                                                                                                                                                            |
-| Events (`journal.rs`)                                              | Implemented: journal-derived, cursors, replay after restart, explicit `gap`. Retention is a count budget, not 24 hours                                                                                                                                                                                                                                                                                                                                                                                          |
-| Restart recovery (`recovery.rs`)                                   | Implemented against a probe trait and the Linux `/proc` and pidfd probe. It adopts, kills or refuses by proven identity                                                                                                                                                                                                                                                                                                                                                                                         |
-| Corruption and competing roots                                     | Implemented: a corrupt history, a second daemon on one root, and a journal for another cgroup root are refused                                                                                                                                                                                                                                                                                                                                                                                                  |
-| Domain watchdog (`watchdog.rs`)                                    | Implemented as a library and as a separate process: one locked, epoch-fenced watchdog per domain, fsynced deadline/cgroup enrollment pinned to the journal's process identity, acknowledgment before activation, enforcement through a re-checked pidfd, admission closed and jobs terminated when it is lost, and `unavailable`/`unknown` where a deadline cannot be established. No operator command starts it. See "The independent domain watchdog, as implemented"                                         |
-| Socket grant (`socket_grant.rs`)                                   | Implemented as a library and as `service::serve_gated`: signed job tokens, peer binding, expiry, durable revocation, delegation. Not wired to `fastenv serve`. See "Socket grant, as implemented"                                                                                                                                                                                                                                                                                                               |
-| `unknown` for a lost reply, a mismatched reply, no resend          | Implemented in `WireBackend`. A request never written is `NotSent`, the only safe retry                                                                                                                                                                                                                                                                                                                                                                                                                         |
-| Bounded, cancellable streams with an explicit gap                  | Implemented as `Stream` and `StreamSender`. `WireBackend` has no streaming transport, so its `events` and `logs` are refused                                                                                                                                                                                                                                                                                                                                                                                    |
-| Capability and refusal matrix                                      | `Capabilities::admit` refuses by field, reason and missing capability. See the table below                                                                                                                                                                                                                                                                                                                                                                                                                      |
-| Conformance suite (`conformance/`)                                 | Implemented as a library: a shared case catalog, a journal-backed fixture, a report with a verdict, and self-validation. See "Conformance suite, as implemented". It proves no profile and no isolation                                                                                                                                                                                                                                                                                                         |
-| `Native` provider                                                  | Not implemented                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
-| `Docker` provider (`docker.rs`, feature `docker`)                  | Implemented as an optional backend, off by default. A `local-app` subset that it refuses to widen. See "Docker backend, as implemented". It is not grant-tier and not a fallback                                                                                                                                                                                                                                                                                                                                |
-| Layer cache (`layer_cache.rs`)                                     | Implemented as a library: per-call authorization, pin before use, bounded safe unpack, immutable verified trees, crash-safe GC. See "Layer cache, as implemented"                                                                                                                                                                                                                                                                                                                                               |
-| Live registry source (`registry_source.rs`)                        | Implemented as a library: the `ctl-registry-descriptor-transport` wire protocol with `SCM_RIGHTS` descriptor passing, and the verified enrollment-to-registry grant mapping. No `pull`/`prepare` server operation calls it. The installed transport host is a declared run-time skip. See "Live registry source, as implemented"                                                                                                                                                                                |
-| Admission ledger (`quota/admission.rs`)                            | Implemented as a library: ancestor-charged atomic reservations, control-plane reserve, cleanup headroom, durable state, crash reconcile, audit. No server calls it. See "Admission and volumes, as implemented"                                                                                                                                                                                                                                                                                                 |
-| Controller and replica reservations (`reservations.rs`)            | Implemented as a library and served by the version 1 server: durable controller leases, monotonically fenced epochs, atomic worker-type and ancestry-budget replica reservations, restart expiry with preserved reservations, and release only after reconciled cleanup. See "The controller and replica reservations, as implemented"                                                                                                                                                                          |
-| Volumes (`quota/volume.rs`)                                        | Implemented as a library: owner, byte and inode budget, retain policy, compare-and-swap fenced exclusive writer. Fenced against conflicting writers.                                                                                                                                                                                                                                                                                                                                                            |
-| Cgroup limit semantics (`run_cgroup.rs`)                           | Implemented: read-only controller check, group OOM policy, throttle, OOM and refused-fork events. Ran on a real cgroup v2 subtree                                                                                                                                                                                                                                                                                                                                                                               |
-| Storage quota & bounds (`quota/`, `fastenv-runtime-storage-quota`) | Implemented: synchronous ENOSPC byte/inode bounds via rootless user-namespace tmpfs, static prjquota assignment, three-domain storage accounting (writable layers, persistent volumes, capture spools), admission capability reporting, and hostile-writer profile refusal. See `scout/storage-bound-feasibility.md` and `tests/runtime_storage_quota.rs`.                                                                                                                                                      |
-| `LocalProvider` (`melt-runtime`)                                   | Implemented for `stop`, `snapshot` and a log tail. No tier, no profile, no generations, no events, no durable operations                                                                                                                                                                                                                                                                                                                                                                                        |
-| Launcher moved from Melt (`launcher/`)                             | Implemented as a library and in fastenv-ns: the seccomp allow list, Landlock policy builder, health contract and cgroup sampler moved from `melt-runtime`, the image-to-host mapping (`launcher::mapping`) and the prepare barrier (`launcher::barrier`, `fastenv-ns run --barrier`). No server calls them. See "Launcher moved from Melt, as implemented"                                                                                                                                                      |
-| I-5 payload denial run (`ns/i5_run.rs`)                            | Implemented and executed at fixture tier: the job seccomp filter installed in a real payload, every denylisted call refused, the x32 ABI killed, ordinary syscalls and programs still working, a positive control outside the filter, and a dropped-restriction defeat run. It is advisory component evidence and proves no profile and no tier; the grant-tier run (`tests/grant_host.rs`) is outstanding. See "The I-5 payload denial run, as implemented"                                                    |
-| Log pipeline (`log_pipeline.rs`, `log_pipeline/detect.rs`)         | Implemented as a library: bounded raw capture on `0600` files under a `0700` spool, a privileged monitor subscription whose acknowledgment is earned by the digest of the raw bytes it was served, a separately addressed redacted public stream, explicit gap records, required-monitor fail-closed and cleanup headroom. No server calls it, so the version 1 wire server still reports `events` and `logs` as `false`. See "The log pipeline, as implemented". Developer-host evidence; it proves no profile |
+| Part                                                               | State                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| ------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Version negotiation, unknown version and field refusal             | Implemented in `backend.rs`. A request naming `principal_id` or any other unknown field is refused by name                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
+| Frame bound (1 MiB)                                                | Implemented for the decoder and the line client. The 64 connection and 16 stream per principal bounds belong to the server                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
+| Request digest, changed-body refusal, session retry window         | Client side and the `LocalProvider` record. The durable server side is `fastenv::journal`, in the next rows                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| Durable journal (`journal.rs`)                                     | Implemented as a library: intent and result fsynced, request dedup, sessions, `unknown`, token revocations. No server calls it                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| Generations and incarnations (`journal.rs`)                        | Implemented: immutable generations with compare-and-swap, fresh incarnation IDs, exact-incarnation targeting, stale requests refused                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| Events (`journal.rs`)                                              | Implemented: journal-derived, cursors, replay after restart, explicit `gap`, and the scope each event belongs to (`events_scoped`). Retention is a count budget, not 24 hours                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
+| Restart recovery (`recovery.rs`)                                   | Implemented against a probe trait and the Linux `/proc` and pidfd probe. It adopts, kills or refuses by proven identity                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| Corruption and competing roots                                     | Implemented: a corrupt history, a second daemon on one root, and a journal for another cgroup root are refused                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| Domain watchdog (`watchdog.rs`)                                    | Implemented as a library and as a separate process: one locked, epoch-fenced watchdog per domain, fsynced deadline/cgroup enrollment pinned to the journal's process identity, acknowledgment before activation, enforcement through a re-checked pidfd, admission closed and jobs terminated when it is lost, and `unavailable`/`unknown` where a deadline cannot be established. No operator command starts it. See "The independent domain watchdog, as implemented"                                                                                                                                                                                |
+| Socket grant (`socket_grant.rs`)                                   | Implemented as a library and as `service::serve_gated`: signed job tokens, peer binding, expiry, durable revocation, delegation. Not wired to `fastenv serve`. See "Socket grant, as implemented"                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| `unknown` for a lost reply, a mismatched reply, no resend          | Implemented in `WireBackend`. A request never written is `NotSent`, the only safe retry                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| Bounded, cancellable streams with an explicit gap                  | Implemented as `Stream` and `StreamSender`, and served over the socket by `fastenv-wire-event-log-streams`: one connection per stream, durable cursors, explicit retention gaps, authority rechecked for the stream's life, and a slow reader bounded and charged. See "The wire event and log streams, as implemented"                                                                                                                                                                                                                                                                                                                                |
+| `events` and `logs` as a server (`wire_streams.rs`)                | Implemented and served: scoped by the authenticated principal and by the journal's record of which service an incarnation belongs to, 16 streams per principal, a ledger charge per stream, cancellation by closing the write half, and the redacted public stream as the only source of a log byte. `events` is advertised by every daemon; `logs` only where a capture spool is configured                                                                                                                                                                                                                                                           |
+| Capability and refusal matrix                                      | `Capabilities::admit` refuses by field, reason and missing capability. See the table below                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
+| Conformance suite (`conformance/`)                                 | Implemented as a library: a shared case catalog, a journal-backed fixture, a report with a verdict, and self-validation. See "Conformance suite, as implemented". It proves no profile and no isolation                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| `Native` provider                                                  | Not implemented                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
+| `Docker` provider (`docker.rs`, feature `docker`)                  | Implemented as an optional backend, off by default. A `local-app` subset that it refuses to widen. See "Docker backend, as implemented". It is not grant-tier and not a fallback                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| Layer cache (`layer_cache.rs`)                                     | Implemented as a library: per-call authorization, pin before use, bounded safe unpack, immutable verified trees, crash-safe GC. See "Layer cache, as implemented"                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| Live registry source (`registry_source.rs`)                        | Implemented as a library: the `ctl-registry-descriptor-transport` wire protocol with `SCM_RIGHTS` descriptor passing, and the verified enrollment-to-registry grant mapping. No `pull`/`prepare` server operation calls it. The installed transport host is a declared run-time skip. See "Live registry source, as implemented"                                                                                                                                                                                                                                                                                                                       |
+| Admission ledger (`quota/admission.rs`)                            | Implemented as a library: ancestor-charged atomic reservations, control-plane reserve, cleanup headroom, durable state, crash reconcile, audit. No server calls it. See "Admission and volumes, as implemented"                                                                                                                                                                                                                                                                                                                                                                                                                                        |
+| Controller and replica reservations (`reservations.rs`)            | Implemented as a library and served by the version 1 server: durable controller leases, monotonically fenced epochs, atomic worker-type and ancestry-budget replica reservations, restart expiry with preserved reservations, and release only after reconciled cleanup. See "The controller and replica reservations, as implemented"                                                                                                                                                                                                                                                                                                                 |
+| Volumes (`quota/volume.rs`)                                        | Implemented as a library: owner, byte and inode budget, retain policy, compare-and-swap fenced exclusive writer. Fenced against conflicting writers.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| Cgroup limit semantics (`run_cgroup.rs`)                           | Implemented: read-only controller check, group OOM policy, throttle, OOM and refused-fork events. Ran on a real cgroup v2 subtree                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| Storage quota & bounds (`quota/`, `fastenv-runtime-storage-quota`) | Implemented: synchronous ENOSPC byte/inode bounds via rootless user-namespace tmpfs, static prjquota assignment, three-domain storage accounting (writable layers, persistent volumes, capture spools), admission capability reporting, and hostile-writer profile refusal. See `scout/storage-bound-feasibility.md` and `tests/runtime_storage_quota.rs`.                                                                                                                                                                                                                                                                                             |
+| `LocalProvider` (`melt-runtime`)                                   | Implemented for `stop`, `snapshot` and a log tail. No tier, no profile, no generations, no events, no durable operations                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| Launcher moved from Melt (`launcher/`)                             | Implemented as a library and in fastenv-ns: the seccomp allow list, Landlock policy builder, health contract and cgroup sampler moved from `melt-runtime`, the image-to-host mapping (`launcher::mapping`) and the prepare barrier (`launcher::barrier`, `fastenv-ns run --barrier`). No server calls them. See "Launcher moved from Melt, as implemented"                                                                                                                                                                                                                                                                                             |
+| I-5 payload denial run (`ns/i5_run.rs`)                            | Implemented and executed at fixture tier: the job seccomp filter installed in a real payload, every denylisted call refused, the x32 ABI killed, ordinary syscalls and programs still working, a positive control outside the filter, and a dropped-restriction defeat run. It is advisory component evidence and proves no profile and no tier; the grant-tier run (`tests/grant_host.rs`) is outstanding. See "The I-5 payload denial run, as implemented"                                                                                                                                                                                           |
+| Log pipeline (`log_pipeline.rs`, `log_pipeline/detect.rs`)         | Implemented as a library: bounded raw capture on `0600` files under a `0700` spool, a privileged monitor subscription whose acknowledgment is earned by the digest of the raw bytes it was served, a separately addressed redacted public stream, explicit gap records, required-monitor fail-closed and cleanup headroom. `fastenv-wire-event-log-streams` wires it into the version 1 server: a configured daemon captures its jobs' output and serves the redacted stream as `logs`, while the raw spool stays reachable only through the monitor enrollment. See "The log pipeline, as implemented". Developer-host evidence; it proves no profile |
 
 ### Journal and recovery, as implemented
 
@@ -1102,7 +1111,8 @@ fails `root-image-is-refused` and `root-group-is-refused` by name.
 Not done here, each owned by a dependent feature: the server wiring of `prepare` and `activate` to the barrier,
 since landed by `fastenv-wire-lifecycle-server` ("The version 1 lifecycle server, as implemented"); the
 preparation timeout, still unimplemented; the CCSD activation receipt (`ccsd-bind-session-to-container`),
-registry transport (`fastenv-registry-live-source`), log and event streams, recursive containment
+registry transport (`fastenv-registry-live-source`), log and event streams, since landed by
+`fastenv-wire-event-log-streams`, recursive containment
 (`ctl-nested-containers-via-fastenv`), named-user resolution from an image's own files, and any consumer
 cutover. No owner decision is changed or needed by this feature.
 
@@ -1162,8 +1172,11 @@ What is served. A connection negotiates a major version before any operation
 and the server then answers `capabilities`, `create`, `prepare`, `activate`,
 `status` (the `snapshot` query), `operation`, `stop` and `remove`.
 `Capabilities` reports exactly those five mutations, the one tier `grant`, the
-one credential mode `none`, `durable_operations: true`, `generations: true`,
-`events: false`, `logs: false` and the 1 MiB frame bound. Nothing else is
+one credential mode `none`, `durable_operations: true`, `generations: true` and
+the 1 MiB frame bound. It reported `events: false` and `logs: false` when this
+feature landed; `fastenv-wire-event-log-streams` serves both, so `events` is
+now `true` and `logs` is `true` on a daemon with a capture spool configured
+("The wire event and log streams, as implemented"). Nothing else is
 advertised, and `Capabilities::admit` refuses every other operation by field
 with the capability it lacks, before any side effect.
 
@@ -1246,18 +1259,18 @@ proves the wiring, the durability and the refusals; it proves no containment and
 no profile, and it is developer-host (advisory) evidence, never grant-tier
 proof.
 
-| Case                                                                            | What it asserts                                                                                                                                                             |
-| ------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `the_server_advertises_only_what_it_implements`                                 | The five mutations, one tier, one mode, no events, no logs, no egress; the shared adapter vectors over the socket; `pull` refused by name though the grant allows it        |
-| `only_credentials_mode_none_is_served_and_the_trusted_tier_is_refused`          | `file` and `ccsd-proxy` refused with `credentials:<mode>`; `trusted` refused as `unsupported-tier`; nothing created                                                         |
-| `the_gate_refuses_host_paths_host_accounts_and_reserved_attributes`             | `host-path-refused`, `host-account-unauthorized`, `reserved-attribute` (also inside `spec.env`), `not-granted` for an undeclared endpoint, `scope-denied`, `token-missing`  |
-| `one_real_service_runs_through_the_whole_version_one_lifecycle`                 | create, prepare, activate, status, operation, stop, remove on one real process; the barrier holds until activate; one durable identity; the cgroup made and removed with it |
-| `a_daemon_that_dies_at_the_intent_boundary_leaves_unknown_and_launches_nothing` | Intent durable, nothing launched; the operation is `unknown`; the same request ID is never driven again; a new request ID works                                             |
-| `a_daemon_that_dies_at_the_launch_boundary_runs_no_code_and_reconciles`         | The held job dies with its daemon and runs no image code; the incarnation has no durable identity, is failed at restart, its cgroup swept and its reservation freed         |
-| `a_daemon_that_dies_at_the_result_boundary_leaves_a_running_service_uncertain`  | The release happened; the operation is `unknown`, the incarnation `Uncertain`, adopted and left running; a stop of it ends the process the journal named                    |
-| `a_caller_that_dies_before_its_reply_does_not_duplicate_the_launch`             | A caller killed before it reads its reply; the re-enrolled caller's retry is answered from the record; one request ID, one incarnation                                      |
-| `a_stale_stop_is_refused_and_the_replacement_keeps_running`                     | A stop naming an exited incarnation is `incarnation-state`; the replacement's process is untouched and `status` names the replacement                                       |
-| `a_journalled_pid_that_now_names_another_process_is_never_signalled`            | The journalled PID reports another start time and cgroup: the stop is `identity-mismatch` and the process stays alive                                                       |
+| Case                                                                            | What it asserts                                                                                                                                                                                                                                                                                                       |
+| ------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `the_server_advertises_only_what_it_implements`                                 | The five mutations, one tier, one mode, no egress; the shared adapter vectors over the socket; `pull` refused by name though the grant allows it. It asserted no events and no logs when this feature landed; it now asserts the served event stream and that a daemon with no capture spool advertises no log stream |
+| `only_credentials_mode_none_is_served_and_the_trusted_tier_is_refused`          | `file` and `ccsd-proxy` refused with `credentials:<mode>`; `trusted` refused as `unsupported-tier`; nothing created                                                                                                                                                                                                   |
+| `the_gate_refuses_host_paths_host_accounts_and_reserved_attributes`             | `host-path-refused`, `host-account-unauthorized`, `reserved-attribute` (also inside `spec.env`), `not-granted` for an undeclared endpoint, `scope-denied`, `token-missing`                                                                                                                                            |
+| `one_real_service_runs_through_the_whole_version_one_lifecycle`                 | create, prepare, activate, status, operation, stop, remove on one real process; the barrier holds until activate; one durable identity; the cgroup made and removed with it                                                                                                                                           |
+| `a_daemon_that_dies_at_the_intent_boundary_leaves_unknown_and_launches_nothing` | Intent durable, nothing launched; the operation is `unknown`; the same request ID is never driven again; a new request ID works                                                                                                                                                                                       |
+| `a_daemon_that_dies_at_the_launch_boundary_runs_no_code_and_reconciles`         | The held job dies with its daemon and runs no image code; the incarnation has no durable identity, is failed at restart, its cgroup swept and its reservation freed                                                                                                                                                   |
+| `a_daemon_that_dies_at_the_result_boundary_leaves_a_running_service_uncertain`  | The release happened; the operation is `unknown`, the incarnation `Uncertain`, adopted and left running; a stop of it ends the process the journal named                                                                                                                                                              |
+| `a_caller_that_dies_before_its_reply_does_not_duplicate_the_launch`             | A caller killed before it reads its reply; the re-enrolled caller's retry is answered from the record; one request ID, one incarnation                                                                                                                                                                                |
+| `a_stale_stop_is_refused_and_the_replacement_keeps_running`                     | A stop naming an exited incarnation is `incarnation-state`; the replacement's process is untouched and `status` names the replacement                                                                                                                                                                                 |
+| `a_journalled_pid_that_now_names_another_process_is_never_signalled`            | The journalled PID reports another start time and cgroup: the stop is `identity-mismatch` and the process stays alive                                                                                                                                                                                                 |
 
 Defeat runs, both in `tests/wire_lifecycle.rs`:
 
@@ -1272,7 +1285,8 @@ Not implemented by this feature, and not claimed:
   `bind_resource` and `attest` have no server. `Capabilities` does not list
   them, and each is refused by field. The controller and replica operations
   had no server either when this feature landed; they have one now, in
-  "The controller and replica reservations, as implemented".
+  "The controller and replica reservations, as implemented", and so do `events`
+  and `logs`, in "The wire event and log streams, as implemented".
 - Image admission. `prepare` runs the spec's command through the launcher's own
   root; it does not resolve the spec's image digest to a tree. The digest is
   admitted by form, must be named in the grant, and is hashed into the
@@ -1285,8 +1299,10 @@ Not implemented by this feature, and not claimed:
   the server's either: `fastenv-runtime-watchdog` put it in the independent
   domain watchdog, and this server only admits, enrolls and reconciles it
   ("The independent domain watchdog, as implemented").
-- Event and log streams. No streaming transport is served, so `events` and
-  `logs` are `false` in `Capabilities` and the client refuses them.
+- Event and log streams. No streaming transport was served by this feature, so
+  `events` and `logs` were `false` in its `Capabilities` and its client refused
+  them. `fastenv-wire-event-log-streams` serves both; everything else in this
+  list is unchanged.
 - Volumes, the per-grant caps on log retention, connections and network
   buffers, and limit-event delivery. `prepare` takes the workload reservation
   and nothing else.
@@ -1582,12 +1598,15 @@ restart that lost its capture, and both defeat runs).
 What it is. A library: the bounded raw capture spool, the privileged monitor
 subscription with its durable segment and cursor acknowledgment, and the
 separately addressed redacted public stream, on real files under the runtime's
-own uid and charged through `quota::admission`. No server calls it. The version
-1 wire server still reports `events` and `logs` as `false`, because no
-streaming transport exists; `fastenv-wire-event-log-streams` owns that, and
-`ScopedStreams` in `log_pipeline.rs` is still its unimplemented scaffold. The redacted bytes such a
-stream would carry are `Pipeline::read_public`, which is implemented, and
-nothing serves them.
+own uid and charged through `quota::admission`. No server called it when this
+feature landed, and the version 1 wire server reported `events` and `logs` as
+`false` because no streaming transport existed.
+`fastenv-wire-event-log-streams` built that transport and wired this library
+into the server: a configured daemon captures its jobs' output here, and
+`Pipeline::read_public` is what its `logs` stream carries. `ScopedStreams` is
+implemented by `wire_streams::LogSource`, against the journal's record of which
+principal owns an incarnation. Everything below is unchanged by that wiring:
+the monitor subscription is still in-process only, and still CCSD's.
 
 Chapter 8's byte identity, kept. A log byte has `(incarnation, segment,
 raw_offset)` identity, and a raw offset is a byte offset in that segment's own
@@ -1717,10 +1736,11 @@ Not implemented by this feature, and not claimed:
   reads and the acknowledgment it must earn; the monitor loop in the integration
   test is the test's own, and the fingerprint set CCSD owns is a fixture there.
 - The wire transport for either stream. No opcode, no streaming server and no
-  backpressure path exists, so the version 1 wire server still reports `events`
-  and `logs` as `false` and `WireBackend` refuses both
-  (`fastenv-wire-event-log-streams`). The optional Docker adapter's own `logs`
-  is the engine's log tail, not this spool.
+  backpressure path existed in this feature, so it left `events` and `logs` as
+  `false` and `WireBackend` refusing both. `fastenv-wire-event-log-streams`
+  implements all three ("The wire event and log streams, as implemented"); the
+  raw subscription still has no opcode and is not reachable over the wire. The
+  optional Docker adapter's own `logs` is the engine's log tail, not this spool.
 - Denying credential use that is already running. `admit_activation` is the
   fastenv half: it stops activation of new credentialed work. Denying a live
   credential is CCSD's monitored-source policy.
@@ -1735,6 +1755,187 @@ Not implemented by this feature, and not claimed:
   proves the capture, the subscription, the acknowledgment, the redaction, the
   bounds, the durability and the refusals. It proves no containment, no profile
   and no CCSD incident handling. It is developer-host (advisory) evidence. No
+  profile is supported because of this feature.
+
+### The wire event and log streams, as implemented
+
+Feature `fastenv-wire-event-log-streams`. Code:
+`crates/fastenv/src/wire_streams.rs` (the server half: the open, the two
+sources, the registry, the bounds and the loop), `backend.rs` (the frame codec,
+the stream transport and the client half), `wire_server.rs` (the dispatch, the
+capture wiring and the capability report), `socket_grant.rs` (the two stream
+reads, and the scope of a `logs` request resolved from the journal) and
+`journal.rs` (the scope an event belongs to, and `events_scoped`). Evidence is
+`crates/fastenv/tests/wire_streams.rs` (11 fixtures and two helper processes: a
+daemon and a second enrolled principal) and the unit suite in
+`wire_streams.rs` (3 tests: the open parsed by field, the bounded slot and its
+charge, and the in-process authorized seam).
+
+What is served. `Capabilities` reports `events: true` on every daemon, because
+the event stream is the durable journal, and `logs: true` only on a daemon that
+has a capture spool configured: a capability is never advertised for a source
+that does not exist. `WireBackend::events` and `WireBackend::logs` are
+implemented and no longer refuse.
+
+The transport. A request and its reply are one line each, so a stream gets a
+connection of its own. The open is the first line on it and presents the job
+token exactly as any request does; the reply says what was opened (the stream
+id, the clamped buffer and deadline, and the position it resumes from); every
+line after it is a frame — an item, a `gap`, a `log_gap`, or the `end` with its
+reason. An item of a byte stream carries `through`, the position just past it,
+because a chunk's own `at` says where it starts and not where the next one
+does, and `through` is the cursor a reader persists. The reader cancels by
+closing its write half, which is also what a reader that dies does, so there is
+no cancel opcode and a vanished reader frees its stream; any byte a reader
+sends on an open stream is a cancel too, because a stream connection carries no
+further requests. The client's reader waits in bounded steps, so a dropped
+`Stream` reaches the server within one step rather than when the next frame
+happens to arrive.
+
+Scope, and what it is not. An event stream names the scope it replays; the
+principal is the gate's and is never a request field, and the journal now
+records the scope each event belongs to, so `events_scoped` serves one
+principal's one service. Its cursor advances past every event of that principal
+it examined, not only past the ones the narrowing delivered, so a reader of one
+scope makes progress through another scope's events instead of asking for the
+same page forever. An event the journal attributes to no scope — a revocation,
+or a denial of a request that was refused before its scope was authorized —
+reaches no scoped stream at all, which is the safe direction and is why a
+denial is not readable through a scope-limited stream. A log stream names an
+incarnation and no scope: which principal and service an incarnation belongs to
+is the journal's record, so the gate resolves it there (`INCARNATION_SCOPED` in
+`socket_grant.rs`), refuses another principal's incarnation and an incarnation
+it does not know with the same `scope-denied`, and refuses a `scope` field that
+disagrees with the resolved one. The server checks the same thing again before
+it opens the stream, so whose output is served does not rest on one check in
+one place.
+
+Authority for the life of the stream, not only at the open. Before every batch,
+`Authority::recheck_read` runs every check the gate makes per request line: the
+signature, the claims, the sender pinned through the pidfd taken when the open
+was admitted, the enrollment, revocation of the token and of every ancestor,
+the live state of the incarnation, expiry, and the operation and scope against
+the grant. Nothing is cached. A stream whose authority has gone ends as
+`revoked` with the refusal's own name (`grant-revoked`), and carries no further
+byte. The recheck interval is the operator's (`Bounds::recheck_every`,
+250 ms by default). This is on top of, not instead of, the gate's existing
+teardown: `Authority::revoke` also shuts down every connection that presented
+the token.
+
+Bounds, and a slow reader. The number of streams one principal may hold open at
+once is bounded (16 by default), and the seventeenth is refused as
+`stream-limit`. Each open stream reserves a slot and its buffer from the
+admission ledger (`Kind::Stream`: one stream and its network buffer bytes)
+before it writes a frame, and the reservation is released when the stream ends
+any way at all — cancelled, revoked, deadline, or a daemon that died, whose
+reservations the next daemon's ledger reconcile frees. Nothing the server
+writes ever blocks: the connection is non-blocking, the frames queue in a
+bounded outbox, and the socket's own send buffer is bounded with it rather than
+left at the host default. A reader that is not draining is never served by
+discarding: the server stops reading its source, keeps the cursor where it is,
+and resumes if the reader drains; past the stream's deadline the stream ends and
+the reader opens another at its own durable cursor. One reader stalling never
+blocks another, because each stream is its own connection and its own thread.
+Processor time is bounded with memory: a stream that has stopped reading its
+source waits for the reader to drain rather than turning again at once, so a
+reader that never drains cannot spend a core for the whole deadline of its
+stream. The wait costs no latency, because the poll arms `POLLOUT` whenever the
+outbox has bytes and so returns the moment the reader drains.
+When a stream ends, what the reader has not taken is dropped in favour of the
+end frame — it was never delivered, and the reader resumes it from its own
+cursor — and the attempt to deliver that frame is itself bounded (`END_GRACE`).
+A reader that never drains at all cannot be told anything: it sees the
+connection close, which is why a durable cursor and not an end frame is what a
+reader resumes from.
+
+Gaps, retention and recovery. An event cursor older than the journal's
+retention budget is `gap { snapshot_revision, earliest_cursor }`: the reader
+reconciles a snapshot at that revision and opens another stream at that cursor.
+A cursor past the head of the sequence is refused at the open as
+`cursor-ahead`, never answered with an empty stream that would read as "nothing
+has happened". A public log position behind retention is a `log_gap` naming the
+kind, the position asked for, and the earliest position still retained; it also
+names what the capture itself recorded as lost, by kind and position, with no
+byte of it and never an excerpt. A reader behind retention is served no bytes at
+all, least of all other ones. A reader that named no position asked for the
+start of what is retained, and that is resolved after publishing, so it is never
+handed a position the same turn's pruning has already taken.
+
+Where the bytes come from. The log stream is `Pipeline::read_public` and
+nothing else, so no raw byte can leave through it: the two offset spaces are
+disjoint by construction, and a raw position presented to a log stream is
+refused by name as `unknown-public-segment` at the open. The reader's own turn
+is what publishes and prunes, so the public stream's bound is enforced by the
+same call that serves it. The protected raw spool stays what it was: `0600`
+files under a `0700` directory, reachable only through
+`Pipeline::enroll_monitor`, which is CCSD's and which no wire operation here
+calls. There is no `raw_logs` query and no `raw` field: both are refused by
+name.
+
+The capture, now wired. `wire_server::Config::capture` configures the spool,
+and `Server::open` opens it before anything reconciles the ledger, so a
+restart's segment reconciliation and its monitoring-loss records happen before
+the first reply and the spools this daemon holds are in the inventory the
+ledger reconcile counts. `prepare` opens the capture last, once nothing else in
+the launch can fail, and takes over the job's output: the launcher hands the
+daemon the read end of the job's stdout and stderr (`Held::output`), and the
+daemon is its only reader, so the job's output goes to the bounded spool and
+nowhere else. With no capture configured the pipe is drained and discarded,
+because a job whose output nobody reads blocks on a full pipe. `remove`
+releases the spool. No monitor is enrolled by this feature, so the only honest
+setting is the profile that declares the unmonitored-output gap: it publishes
+to the capture frontier and never reports complete coverage. The publication
+cut still holds back the last record boundary and the last `overlap_bytes`, so
+the tail of a live workload's output is not published while its capture is
+open, and nothing pretends it is.
+
+| Case                                                                            | What it asserts                                                                                                                                                                                                                                                                                                                                                                                                |
+| ------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `one_real_service_streams_its_events_and_its_redacted_logs_to_a_socket_client`  | `events` and `logs` are advertised and served; the scope's whole history replays and every event belongs to it; the durable cursor is the last event applied; the run's output arrives redacted in every planted shape; the protected spool still holds every shape in the clear under `0600` files in a `0700` directory; a raw segment number, a `raw_logs` query and a `raw` field are each refused by name |
+| `a_reader_resumes_its_durable_cursors_on_the_daemon_that_replaces_a_killed_one` | The daemon is SIGKILLed while the job runs on; the next daemon serves both streams from the cursors the reader persisted; every event is past the persisted cursor; no line is served twice or skipped across the restart; the capture that did not survive is an explicit marker in the public stream                                                                                                         |
+| `retention_and_rotation_are_explicit_gaps_and_never_other_bytes`                | A position retention has overtaken opens, and then gets a `public-pruned` gap naming the earliest retained position and the rotation the capture recorded, with no bytes and no excerpt beside it; resuming where the gap said starts exactly there                                                                                                                                                            |
+| `an_event_cursor_behind_retention_is_a_gap_with_a_snapshot_to_reconcile`        | A cursor older than the retention budget is a gap with a revision and an earliest cursor, nothing is served before it, the snapshot at that revision is this scope's, resuming there has no gap; a cursor from the future is refused by name; a daemon with no spool advertises no log stream                                                                                                                  |
+| `a_revocation_ends_an_open_stream_and_closes_the_gate_behind_it`                | A durable revocation written while the stream is open, with no connection torn down, ends it as `revoked` with `grant-revoked`, and the next open on that token is refused                                                                                                                                                                                                                                     |
+| `one_stalled_reader_is_bounded_while_another_completes`                         | A reader that never drains holds a bounded fraction of what the run printed and is not served the end of it; another reader completes the whole stream meanwhile and the daemon keeps answering requests; the stalled stream ends at its deadline; the per-principal bound refuses one stream too many; a cancelled stream's slot is reusable at once                                                          |
+| `a_stalled_reader_costs_no_processor_time_while_it_holds_its_stream`            | A reader that never drains its stream spends under a quarter of the stall window in processor time, measured from the daemon's own `utime`+`stime`, while its frames stay queued for it: the server waits for it to drain instead of spinning. Reverting that wait spends the whole window on a core                                                                                                           |
+| `a_stream_is_refused_outside_the_principal_and_scope_its_grant_holds`           | A scope the grant does not hold is `scope-denied`; another principal's incarnation and an incarnation that does not exist are denied identically; each principal's own event stream carries only its own incarnation                                                                                                                                                                                           |
+| Unit suite (`wire_streams.rs`)                                                  | The open parsed by field with both bounds clamped to the server's; the per-principal slot bound, the ledger charge for each open stream and the release of both on drop; the in-process authorized seam serving the redacted stream to its owner and denying another principal and an unknown incarnation alike                                                                                                |
+
+Defeat runs, in `tests/wire_streams.rs`:
+
+| Mechanism removed                                                                                               | Fixture and result                                                                                                                                                                                                                                                                                                                       |
+| --------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| The mid-flight authority check (`wire_streams::Defeat::NoRecheck`)                                              | The open is admitted once and the stream then answers from its source, the way a subscription that authorizes at subscribe time behaves. A token revoked while the stream is open goes on being served output the workload printed after the revocation; undefeated the stream ends as `grant-revoked` and none of it reaches the holder |
+| The scope narrowing (`Defeat::NoScope`)                                                                         | The event feed stops narrowing by principal and scope and tails the whole domain sequence, the way a shared tail of one journal does. Another principal's incarnation events then reach this caller; undefeated the stream carries only its own scope                                                                                    |
+| The disjoint offset spaces (`wire_server::Defeat::SharedLogOffsets`, `log_pipeline::Defeat::SharedOffsetSpace`) | One cursor may address either stream. A raw position presented to the public log stream then opens and is answered with the public bytes at that number, which are not the bytes the holder of that cursor asked for; undefeated the open is refused by name as `unknown-public-segment`                                                 |
+
+Not implemented by this feature, and not claimed:
+
+- Streams of any other operation. `exec`'s stdout and stderr, and the `list`
+  and `adopt` reads, have no server. `Capabilities::operations` is unchanged:
+  the five mutations and nothing else.
+- The monitor subscription over the wire. There is no opcode for it and there
+  will not be one here: the raw stream is reached only through
+  `Pipeline::enroll_monitor`, in process, by CCSD's adapter
+  (`ccsd-container-log-adapter`).
+- The 64 connections per principal bound. This feature implements the 16
+  streams per principal bound and the per-stream buffer charge; the connection
+  count is still unbounded above the gate's three-refusals-and-close.
+- Telemetry. The streams count their frames and their backpressured turns on
+  `Served` and log them; nothing exports them (`fastenv-runtime-telemetry`).
+- The collector, the 24 hour event floor, and `events` for an operation this
+  server does not serve. Retention is a count budget
+  (`Config::max_events`), exactly as `journal.rs` reports it.
+- A monitored capture. No monitor is enrolled, so the configured profile is
+  the one that declares the unmonitored-output gap. A required-monitor profile
+  is `ccsd-container-log-adapter`'s to drive, and `admit_activation` is not
+  called by this server.
+- Grant-tier proof. `tests/wire_streams.rs` runs real processes, real sockets,
+  real pipes and real fsynced files as an ordinary uid, and it proves the
+  streams, their scoping, their authority, their bounds, their durability and
+  their refusals. It proves no containment and no profile: the cgroup tree and
+  the launcher are the same fixtures wire_lifecycle.rs uses, and the detector's
+  fingerprint set is the test's. It is developer-host (advisory) evidence. No
   profile is supported because of this feature.
 
 ### Capability and refusal matrix
@@ -1786,8 +1987,12 @@ capability, and none of them is a static `Capabilities` field: a wall-clock
 deadline holds only while a live domain watchdog has acknowledged it.
 
 The log pipeline adds these refusals (`log_pipeline::PipelineError::refusal`).
-They are a library's refusals: no server serves them yet, and each is a
-`Refusal` with a field, a reason and, where one applies, the missing capability.
+Each is a `Refusal` with a field, a reason and, where one applies, the missing
+capability. The ones a public read can reach — the unknown segment of either
+space, the offset out of range, `public-pruned`, `redaction-version-mismatch`
+and the incarnation states — are served by the `logs` stream
+(`fastenv-wire-event-log-streams`); the monitor's own refusals are reachable
+only in process, because no wire operation subscribes to the raw stream.
 
 | Field                      | Reason                                                                           | Refused when                                                                                                                             | Missing capability  |
 | -------------------------- | -------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- | ------------------- |

@@ -486,6 +486,12 @@ struct IncRec {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct StoredEvent {
     principal: String,
+    /// The service the event is about, where the record names one. A scoped
+    /// reader is served only its own scope's events, so an event nothing
+    /// attributes to a scope (a revocation, a denial of an unauthorized
+    /// request) reaches no scoped stream at all: the safe direction.
+    #[serde(default)]
+    scope: Option<Scope>,
     event: Event,
 }
 
@@ -561,6 +567,7 @@ impl State {
         &mut self,
         max: usize,
         principal: &str,
+        scope: Option<&Scope>,
         inc: Option<&str>,
         kind: &str,
         data: Value,
@@ -569,6 +576,7 @@ impl State {
         let incarnation = inc.and_then(|i| IncarnationId::parse(i).ok());
         self.events.push_back(StoredEvent {
             principal: principal.to_owned(),
+            scope: scope.cloned(),
             event: Event {
                 cursor: Cursor(self.next_cursor),
                 incarnation,
@@ -589,7 +597,7 @@ impl State {
     }
 
     fn apply_move(&mut self, max: usize, mv: &LifecycleMove) -> Result<(), String> {
-        let (principal, key) = {
+        let (principal, scope, key) = {
             let inc = self
                 .incarnations
                 .get_mut(&mv.incarnation)
@@ -605,11 +613,16 @@ impl State {
                 inc.exit = mv.exit;
             }
             inc.note = mv.note.clone();
-            (inc.principal.clone(), mv.incarnation.clone())
+            (
+                inc.principal.clone(),
+                inc.scope.clone(),
+                mv.incarnation.clone(),
+            )
         };
         self.push_event(
             max,
             &principal,
+            Some(&scope),
             Some(&key),
             "lifecycle",
             json!({ "to": mv.to, "exit": mv.exit, "note": mv.note }),
@@ -689,6 +702,7 @@ impl State {
                 self.push_event(
                     max,
                     principal,
+                    Some(scope),
                     incarnation.as_deref(),
                     "operation.accepted",
                     json!({ "request": request, "op": op }),
@@ -700,14 +714,18 @@ impl State {
                 lifecycle,
                 at_ms,
             } => {
-                let (principal, inc) = {
+                let (principal, scope, inc) = {
                     let op = self.ops.get_mut(request).ok_or("result without intent")?;
                     if op.state != OperationState::Pending {
                         return Err(format!("result for {request} does not match its intent"));
                     }
                     op.state = state.clone();
                     op.finished_ms = Some(*at_ms);
-                    (op.principal.clone(), op.incarnation.clone())
+                    (
+                        op.principal.clone(),
+                        Some(op.scope.clone()),
+                        op.incarnation.clone(),
+                    )
                 };
                 if let Some(mv) = lifecycle {
                     self.apply_move(max, mv)?;
@@ -721,6 +739,7 @@ impl State {
                 self.push_event(
                     max,
                     &principal,
+                    scope.as_ref(),
                     inc.as_deref(),
                     "operation.result",
                     json!({ "request": request, "state": tag }),
@@ -740,7 +759,7 @@ impl State {
                 let scope = self.ops[request].scope.clone();
                 let svc = self.services.entry(key.clone()).or_insert(ServiceRec {
                     principal: principal.clone(),
-                    scope,
+                    scope: scope.clone(),
                     current: 0,
                     specs: BTreeMap::new(),
                 });
@@ -755,6 +774,7 @@ impl State {
                 self.push_event(
                     max,
                     &principal,
+                    Some(&scope),
                     None,
                     "generation",
                     json!({ "generation": generation }),
@@ -782,7 +802,7 @@ impl State {
                     id.clone(),
                     IncRec {
                         principal: principal.clone(),
-                        scope,
+                        scope: scope.clone(),
                         scope_key: key.clone(),
                         generation: *generation,
                         seq,
@@ -795,6 +815,7 @@ impl State {
                 self.push_event(
                     max,
                     &principal,
+                    Some(&scope),
                     Some(id),
                     "incarnation",
                     json!({ "generation": generation }),
@@ -838,10 +859,11 @@ impl State {
                 };
                 op.finished_ms = Some(*at_ms);
                 op.resolution = Some((actor.clone(), note.clone()));
-                let principal = op.principal.clone();
+                let (principal, scope) = (op.principal.clone(), op.scope.clone());
                 self.push_event(
                     max,
                     &principal,
+                    Some(&scope),
                     None,
                     "operation.resolved",
                     json!({ "request": request }),
@@ -855,7 +877,7 @@ impl State {
                 self.revoked
                     .entry(token.clone())
                     .or_insert((reason.clone(), *at_ms));
-                self.push_event(max, "", None, "revocation", json!({ "token": token }));
+                self.push_event(max, "", None, None, "revocation", json!({ "token": token }));
             }
             Record::Denial {
                 principal,
@@ -868,6 +890,7 @@ impl State {
                 self.push_event(
                     max,
                     principal,
+                    None,
                     None,
                     "denial",
                     json!({ "request": request, "op": op, "reason": reason }),
@@ -1963,6 +1986,27 @@ impl Journal {
         after: Cursor,
         limit: usize,
     ) -> Result<EventPage, JournalError> {
+        self.events_scoped(principal, None, None, after, limit)
+    }
+
+    /// As [`Journal::events`], narrowed to one service and, optionally, to one
+    /// incarnation of it. The principal is the authenticated one and is never
+    /// a request field; `scope` narrows what that principal already owns.
+    ///
+    /// `next` advances past every event of the principal that was examined,
+    /// not only past the ones the narrowing delivered, so a reader of one
+    /// scope makes progress through another scope's events instead of asking
+    /// for the same page forever. An event the journal attributes to no scope
+    /// (a revocation, a denial of a request that was refused before its scope
+    /// was authorized) is delivered only to an unnarrowed reader.
+    pub fn events_scoped(
+        &self,
+        principal: &str,
+        scope: Option<&Scope>,
+        incarnation: Option<&IncarnationId>,
+        after: Cursor,
+        limit: usize,
+    ) -> Result<EventPage, JournalError> {
         let g = self.lock();
         if after.0 > g.state.next_cursor {
             return Err(JournalError::CursorAhead);
@@ -1974,11 +2018,46 @@ impl Journal {
                 earliest_cursor: Cursor(earliest),
             });
         }
-        let events: Vec<Event> = g
+        let examined: Vec<&StoredEvent> = g
             .state
             .events
             .iter()
             .filter(|e| e.event.cursor.0 > after.0 && e.principal == principal)
+            .take(limit.max(1))
+            .collect();
+        let next = examined.last().map_or(after, |e| e.event.cursor);
+        let events: Vec<Event> = examined
+            .into_iter()
+            .filter(|e| match scope {
+                None => true,
+                Some(want) => e.scope.as_ref() == Some(want),
+            })
+            .filter(|e| match incarnation {
+                None => true,
+                Some(want) => e.event.incarnation.as_ref() == Some(want),
+            })
+            .map(|e| e.event.clone())
+            .collect();
+        Ok(EventPage::Events { events, next })
+    }
+
+    /// Every event after `after`, whoever it belongs to and whatever scope it
+    /// is about. Nothing serves this: it exists so a defeat run can show that
+    /// the narrowing in [`Journal::events_scoped`] is what keeps one
+    /// principal's events out of another principal's stream
+    /// (`wire_streams::Defeat::NoScope`). It is compiled out of a release
+    /// build.
+    #[cfg(debug_assertions)]
+    pub fn any_events(&self, after: Cursor, limit: usize) -> Result<EventPage, JournalError> {
+        let g = self.lock();
+        if after.0 > g.state.next_cursor {
+            return Err(JournalError::CursorAhead);
+        }
+        let events: Vec<Event> = g
+            .state
+            .events
+            .iter()
+            .filter(|e| e.event.cursor.0 > after.0)
             .take(limit.max(1))
             .map(|e| e.event.clone())
             .collect();

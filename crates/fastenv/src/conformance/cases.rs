@@ -324,6 +324,9 @@ fn drain(s: EventStream) -> (Vec<Event>, Option<(u64, Cursor)>) {
                 snapshot_revision,
                 earliest_cursor,
             }) => gap = Some((snapshot_revision, earliest_cursor)),
+            // A byte-stream gap belongs to a log stream; an event stream
+            // never carries one, so seeing it here is the end of this drain.
+            Next::Item(StreamItem::LogGap { .. }) => break,
             Next::Idle | Next::End(_) => break,
         }
     }

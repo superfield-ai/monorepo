@@ -609,8 +609,14 @@ fn the_server_advertises_only_what_it_implements() {
     );
     assert!(caps.durable_operations, "the journal is durable");
     assert!(caps.generations, "generations are allocated and compared");
-    assert!(!caps.events, "no streaming transport is served");
-    assert!(!caps.logs, "no streaming transport is served");
+    assert!(
+        caps.events,
+        "the event stream is served from the durable journal (fastenv-wire-event-log-streams)"
+    );
+    assert!(
+        !caps.logs,
+        "this daemon configures no capture spool, so it advertises no log stream"
+    );
     assert!(
         caps.egress_endpoints.is_empty(),
         "egress is never automatic"

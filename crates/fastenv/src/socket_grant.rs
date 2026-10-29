@@ -862,6 +862,34 @@ impl Authority {
         Ok(())
     }
 
+    /// Check one already-admitted read again, mid-flight. An open stream is
+    /// one admitted request that keeps answering, so every check the gate
+    /// makes per request line is made again for it: the signature, the claims,
+    /// the sender pinned through its pidfd, the enrollment, revocation of the
+    /// token and of every ancestor, the live state of the incarnation, expiry,
+    /// and the operation and scope against the grant. Nothing is cached, and a
+    /// stream whose authority has gone ends instead of carrying one more byte.
+    ///
+    /// It charges no budget: a read is not a mutation, and the open was
+    /// already admitted.
+    pub fn recheck_read(
+        &self,
+        token: &str,
+        peer: &dyn PeerProof,
+        request: &Value,
+    ) -> Result<String, Refusal> {
+        let (claims, _) = self.verify(token, peer)?;
+        let v = view_of(request)?;
+        if !READS.contains(&v.op.as_str()) {
+            return Err(refuse("op", OPERATION_NOT_GRANTED));
+        }
+        if !claims.grant.ops.contains(&v.op) {
+            return Err(refuse("op", OPERATION_NOT_GRANTED));
+        }
+        check_scope(self, &claims, &v)?;
+        Ok(claims.aud_principal)
+    }
+
     fn note_seen(&self, conn: u64, claims: &Claims) {
         let mut g = self.lock();
         if let Some(rec) = g.conns.get_mut(&conn) {
@@ -939,6 +967,11 @@ const READS: &[&str] = &[
 
 /// Version 0 operations that name a fork and carry no scope.
 const FORK_OPS: &[&str] = &["fork", "exec", "diff", "du"];
+
+/// Operations whose scope is not a request field at all: they name an
+/// incarnation, and which service an incarnation belongs to is the journal's
+/// record. A caller that also sends a `scope` must send the matching one.
+const INCARNATION_SCOPED: &[&str] = &["logs"];
 
 /// Operations that need no scope: they name nothing a caller could hold.
 /// `operation` names a request ID inside a durable client session, and the
@@ -1083,6 +1116,9 @@ fn mount_ids(v: Option<&Value>) -> Result<Vec<String>, Refusal> {
 struct View {
     op: String,
     scope: Option<(String, String)>,
+    /// The incarnation a `logs` request names. Its scope is the journal's
+    /// record, never this field's neighbour `scope`.
+    incarnation: Option<String>,
     fork: Option<String>,
     images: Vec<String>,
     endpoints: Vec<String>,
@@ -1124,6 +1160,10 @@ fn v1_view(top: &serde_json::Map<String, Value>) -> Result<View, Refusal> {
         // A query is a read. `snapshot` is the `status` read of the contract.
         (None, Some("snapshot")) => "status".to_owned(),
         (None, Some("operation")) => "operation".to_owned(),
+        // The two stream opens (`fastenv-wire-event-log-streams`). They are
+        // reads and are checked exactly as every other read is.
+        (None, Some("events")) => "events".to_owned(),
+        (None, Some("logs")) => "logs".to_owned(),
         (None, _) => return Err(refuse("op", TOKEN_INVALID)),
     };
     scan_reserved(top)?;
@@ -1194,6 +1234,10 @@ fn v1_view(top: &serde_json::Map<String, Value>) -> Result<View, Refusal> {
     Ok(View {
         op,
         scope: scope_of(top)?,
+        incarnation: top
+            .get("incarnation")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
         fork: None,
         images,
         endpoints,
@@ -1205,6 +1249,62 @@ fn v1_view(top: &serde_json::Map<String, Value>) -> Result<View, Refusal> {
             .map(str::to_owned),
         resources,
     })
+}
+
+/// Every scope check of one request line. A request that names a scope must
+/// name one the grant holds. A request whose scope is the journal's
+/// ([`INCARNATION_SCOPED`]) must name an incarnation of the presenting
+/// principal, and the scope that incarnation belongs to must be in the grant.
+fn check_scope(auth: &Authority, claims: &Claims, v: &View) -> Result<(), Refusal> {
+    let grant = &claims.grant;
+    if let Some((d, s)) = &v.scope {
+        if !grant.deployments.contains(d) || !grant.services.contains(s) {
+            return Err(refuse("scope", SCOPE_DENIED));
+        }
+    }
+    // An operation of [`INCARNATION_SCOPED`] may name its incarnation instead
+    // of its scope, because which service an incarnation belongs to is the
+    // journal's record and not the caller's to assert.
+    let resolved = match (
+        INCARNATION_SCOPED.contains(&v.op.as_str()),
+        v.incarnation.as_deref(),
+    ) {
+        (true, Some(id)) => {
+            let inc = IncarnationId::parse(id).map_err(|_| refuse("incarnation", TOKEN_INVALID))?;
+            // Unknown is denied, not "not found": a caller learns nothing
+            // about an incarnation of another principal from its refusal.
+            let view = auth
+                .journal
+                .incarnation(&inc)
+                .ok_or_else(|| refuse("incarnation", SCOPE_DENIED))?;
+            if view.principal != claims.aud_principal {
+                return Err(refuse("incarnation", SCOPE_DENIED));
+            }
+            let (d, s) = (
+                view.scope.deployment_id.to_string(),
+                view.scope.service_id.to_string(),
+            );
+            if !grant.deployments.contains(&d) || !grant.services.contains(&s) {
+                return Err(refuse("scope", SCOPE_DENIED));
+            }
+            Some((d, s))
+        }
+        _ => None,
+    };
+    // A request that names both must name the same thing twice.
+    if let (Some((rd, rs)), Some((d, s))) = (&v.scope, &resolved) {
+        if rd != d || rs != s {
+            return Err(refuse("scope", SCOPE_DENIED));
+        }
+    }
+    if v.scope.is_none()
+        && resolved.is_none()
+        && !FORK_OPS.contains(&v.op.as_str())
+        && !SCOPELESS.contains(&v.op.as_str())
+    {
+        return Err(refuse("scope", SCOPE_REQUIRED));
+    }
+    Ok(())
 }
 
 fn view_of(v: &Value) -> Result<View, Refusal> {
@@ -1279,6 +1379,10 @@ fn view_of(v: &Value) -> Result<View, Refusal> {
     Ok(View {
         op,
         scope,
+        incarnation: top
+            .get("incarnation")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
         fork,
         images,
         endpoints,
@@ -1505,13 +1609,7 @@ impl Conn {
             return Err(refuse("op", OPERATION_NOT_GRANTED));
         }
         // Scope: every operation, read or write, names a scope the grant holds.
-        if let Some((d, s)) = &v.scope {
-            if !grant.deployments.contains(d) || !grant.services.contains(s) {
-                return Err(refuse("scope", SCOPE_DENIED));
-            }
-        } else if !FORK_OPS.contains(&v.op.as_str()) && !SCOPELESS.contains(&v.op.as_str()) {
-            return Err(refuse("scope", SCOPE_REQUIRED));
-        }
+        check_scope(&self.auth, &claims, &v)?;
         // A version 0 fork operation: a name is not authority. The caller must
         // own the fork, and a fork nobody here created belongs to nobody.
         let mut claim = None;

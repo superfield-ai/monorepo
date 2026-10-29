@@ -288,13 +288,11 @@ pub trait ProtectedCapture {
     ) -> Result<(), Self::Error>;
 }
 
-// Plan: fastenv-wire-event-log-streams
-// Intent: cancellable bounded wire event and redacted-log streams scoped by principal and incarnation,
-//         with durable cursors, explicit retention gaps and snapshot recovery.
-// Approach: the server half of `Backend::events`/`Backend::logs` (today `WireBackend` refuses both);
-//           token policy and revocation are rechecked for the life of the stream.
-// Status: proposed scaffold; no opcode, stream transport or backpressure exists. The redacted bytes a
-//         stream would carry are `Pipeline::read_public`, which is implemented; nothing serves them.
+/// The seam a wire log stream is served through. `wire_streams::LogSource`
+/// implements it over `Pipeline::read_public` and the journal's record of which
+/// principal and scope an incarnation belongs to (feature
+/// `fastenv-wire-event-log-streams`); `Pipeline` itself knows incarnations and
+/// not principals, so the verified caller is the server's, never this file's.
 pub trait ScopedStreams {
     type VerifiedCaller;
     type LogStream;
@@ -1819,6 +1817,32 @@ impl Pipeline {
             .release(&cleanup_holder(&id))
             .map_err(PipelineError::CleanupHeadroom)?;
         Ok(())
+    }
+
+    /// Every admission holder this pipeline still charges, so a daemon that
+    /// reconciles the ledger at restart counts the spools it is holding
+    /// instead of freeing their capacity under itself.
+    pub fn holders(&self) -> BTreeSet<String> {
+        let g = self.lock();
+        let mut out = BTreeSet::new();
+        for (id, st) in &g.incarnations {
+            if st.released {
+                continue;
+            }
+            out.insert(work_holder(id));
+            out.insert(cleanup_holder(id));
+        }
+        out
+    }
+
+    /// Every incarnation with a capture that has not been released.
+    pub fn captures(&self) -> Vec<IncarnationId> {
+        let g = self.lock();
+        g.incarnations
+            .iter()
+            .filter(|(_, st)| !st.released)
+            .filter_map(|(id, _)| IncarnationId::parse(id).ok())
+            .collect()
     }
 
     /// Where capture has reached, in raw space.
