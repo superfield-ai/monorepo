@@ -1,7 +1,7 @@
 {
   "format": "agent-evidence/1",
-  "recorded_at": "2026-10-29T01:06:01.131Z",
-  "commit": "a51d5acb82404dbffb25ad9c1e8ead428256e3dd",
+  "recorded_at": "2026-10-29T01:41:21.365Z",
+  "commit": "65d2a6e6272811cda0209fc5b34f60dafa2822a6",
   "engine": {
     "engine": "blueprint-agent-v0",
     "model": "blueprint-agent-v0",
