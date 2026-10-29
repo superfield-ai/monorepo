@@ -939,7 +939,7 @@ pub fn check(catalog: &Value, req: &CheckRequest) -> Result<(), CheckFailure> {
 // ---- Edge handlers ----
 
 /// Who is asking, from the credential alone.
-enum Caller {
+pub(crate) enum Caller {
     Member {
         agent: String,
         scopes: Vec<String>,
@@ -955,11 +955,11 @@ fn refuse(status: StatusCode, code: &str) -> Response {
 }
 
 /// A refusal answer, boxed so a `Result` that carries one stays small.
-type Denied = Box<Response>;
+pub(crate) type Denied = Box<Response>;
 
 /// Identify the caller, or answer the refusal. A bearer that is present decides: it must be a claimed agent's
 /// session, and a failure never falls back to the cookie.
-async fn identify(api: &Api, req: &Request) -> Result<Caller, Denied> {
+pub(crate) async fn identify(api: &Api, req: &Request) -> Result<Caller, Denied> {
     if let Some(value) = req.header("authorization") {
         let denied = |status: StatusCode, code: &'static str| async move {
             crate::edge::record_refusal(api.audit.as_ref(), req, status, code).await;
@@ -1164,7 +1164,10 @@ fn derived(policy: &Policy) -> Result<Answer, Answer> {
 }
 
 /// The tenant's projects, repositories and service switches.
-fn tenant_projects(c: &mut melt_pg::Connection, tenant: &str) -> Result<Vec<ProjectView>, Answer> {
+pub(crate) fn tenant_projects(
+    c: &mut melt_pg::Connection,
+    tenant: &str,
+) -> Result<Vec<ProjectView>, Answer> {
     let mut projects: Vec<ProjectView> = c
         .query(
             "select project_id::text, name from projects where tenant_id = $1::uuid order by created_at, name",
@@ -1259,6 +1262,33 @@ async fn member_op(config: &Config, input: Value) -> Result<Answer, Answer> {
     .await
 }
 
+/// The tenant a paired browser holds the billing role in. The role is checked against the database on every
+/// request, as the billing page does: the address must still be the current, unrevoked pairing address of an
+/// agent, and the session must name that tenant.
+pub(crate) fn browser_tenant(
+    c: &mut melt_pg::Connection,
+    address: &str,
+    scopes: &[String],
+) -> Result<String, Answer> {
+    if !pairing::is_address(address) {
+        return Err(dave::fail(400, "bad_request"));
+    }
+    let held = c
+        .query(
+            "select a.tenant_id::text from agents a join pairings p on p.address = a.pairing_address
+             where a.pairing_address = $1 and p.revoked_at is null and a.tenant_id is not null",
+            &[Some(address)],
+        )
+        .map_err(dave::pg)?;
+    let Some(tenant) = held.rows.first().and_then(|r| r[0].clone()) else {
+        return Err(dave::fail(403, "no_role"));
+    };
+    if !scopes.contains(&format!("billing:{tenant}")) {
+        return Err(dave::fail(403, "no_role"));
+    }
+    Ok(tenant)
+}
+
 async fn browser_op(config: &Config, input: Value) -> Result<Answer, Answer> {
     let Some(ledger) = config.billing.clone() else {
         return Err(dave::fail(503, "catalog_unavailable"));
@@ -1266,29 +1296,16 @@ async fn browser_op(config: &Config, input: Value) -> Result<Answer, Answer> {
     let pool = ledger.pool.clone();
     dave::blocking(move || {
         let address = input["address"].as_str().unwrap_or("");
-        if !pairing::is_address(address) {
-            return Err(dave::fail(400, "bad_request"));
-        }
         let scopes: Vec<String> = input["scopes"]
             .as_array()
-            .map(|a| a.iter().filter_map(|s| s.as_str().map(String::from)).collect())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|s| s.as_str().map(String::from))
+                    .collect()
+            })
             .unwrap_or_default();
         let mut c = pool.get(Duration::from_secs(5)).map_err(dave::pg)?;
-        // The role is checked against the database on every request, as the billing page does: the address must
-        // still be the current, unrevoked pairing address of an agent, and the session must name that tenant.
-        let held = c
-            .query(
-                "select a.tenant_id::text from agents a join pairings p on p.address = a.pairing_address
-                 where a.pairing_address = $1 and p.revoked_at is null and a.tenant_id is not null",
-                &[Some(address)],
-            )
-            .map_err(dave::pg)?;
-        let Some(tenant) = held.rows.first().and_then(|r| r[0].clone()) else {
-            return Err(dave::fail(403, "no_role"));
-        };
-        if !scopes.contains(&format!("billing:{tenant}")) {
-            return Err(dave::fail(403, "no_role"));
-        }
+        let tenant = browser_tenant(&mut c, address, &scopes)?;
         derived(&Policy {
             audience: Audience::Browser,
             tenant,
@@ -1300,85 +1317,107 @@ async fn browser_op(config: &Config, input: Value) -> Result<Answer, Answer> {
     .await
 }
 
+/// A verified owner: the tenant whose active recovery key signed, and that key's fingerprint.
+pub(crate) struct Owner {
+    pub tenant: String,
+    pub fingerprint: String,
+}
+
+/// Verify the owner's proof of possession: `{"challenge_id", "public_key", "signature"}` answering a `prove`
+/// challenge for the tenant's active recovery key. The challenge is single use. A refusal writes a `denied` audit
+/// row under `denied_action` when the proof named a tenant. Only a `prove` challenge counts: a rotate or enroll
+/// challenge is spent by its own route and never here, and a provision or revoke challenge left from before those
+/// were removed is refused like any other.
+pub(crate) fn prove_owner(
+    reg: &crate::registry::Registry,
+    challenges: &melt_auth::challenge::ChallengeStore,
+    audit: Option<&Arc<melt_data::audit::AuditLog>>,
+    denied_action: &str,
+    input: &Value,
+) -> Result<Owner, Answer> {
+    let text = |k: &str| input[k].as_str().unwrap_or("").to_string();
+    let (id, key, sig) = (text("challenge_id"), text("public_key"), text("signature"));
+    let denied = |tenant: &str, fingerprint: &str| {
+        if let Some(log) = audit {
+            let entry = AuditEntry {
+                action: denied_action.into(),
+                actor_id: fingerprint.to_string(),
+                actor_kind: ActorKind::User,
+                resource_type: "tenant".into(),
+                resource_id: tenant.to_string(),
+                result: AuditResult::Denied,
+                justification: None,
+                on_behalf_of: None,
+            };
+            let _ = log.record(&entry);
+        }
+    };
+    let (Some(raw), Ok(signature)) = (
+        pairing::parse_public_key(&key),
+        URL_SAFE_NO_PAD.decode(sig.trim()),
+    ) else {
+        return Err(dave::fail(400, "invalid_proof"));
+    };
+    let fingerprint = pairing::address_of(&raw);
+    if uuid_shape(&id).is_none() {
+        return Err(dave::fail(401, "proof_of_possession_failed"));
+    }
+    let Some(target) = reg.recovery_key_challenge_target(&id).map_err(dave::pg)? else {
+        return Err(dave::fail(401, "proof_of_possession_failed"));
+    };
+    if target.public_key != key || target.action != "prove" {
+        denied(&target.tenant_id, &fingerprint);
+        return Err(dave::fail(401, "proof_of_possession_failed"));
+    }
+    if let Err(e) = challenges.verify(&id, &raw, SIGN_DOMAIN, &signature) {
+        denied(&target.tenant_id, &fingerprint);
+        return Err(match e {
+            ChallengeError::Expired => dave::fail(410, "expired"),
+            ChallengeError::Replayed => dave::fail(409, "challenge_already_used"),
+            ChallengeError::StoreUnavailable(_) | ChallengeError::Unavailable => {
+                dave::fail(500, "store_unavailable")
+            }
+            _ => dave::fail(401, "proof_of_possession_failed"),
+        });
+    }
+    // The key must be the tenant's active recovery key now, so a superseded key proves nothing.
+    if !reg
+        .verify_active_recovery_key(&target.tenant_id, &target.public_key)
+        .map_err(dave::pg)?
+    {
+        denied(&target.tenant_id, &fingerprint);
+        return Err(dave::fail(401, "recovery_key_superseded"));
+    }
+    Ok(Owner {
+        tenant: target.tenant_id,
+        fingerprint,
+    })
+}
+
 async fn owner_op(config: &Config, input: Value) -> Result<Answer, Answer> {
     let (Some(reg), Some(challenges)) = (config.registry.clone(), config.challenges.clone()) else {
         return Err(dave::fail(503, "catalog_unavailable"));
     };
     let audit = config.audit.clone();
     dave::blocking(move || {
-        let text = |k: &str| input[k].as_str().unwrap_or("").to_string();
-        let (id, key, sig) = (text("challenge_id"), text("public_key"), text("signature"));
-        let denied = |tenant: &str, fingerprint: &str| {
-            if let Some(log) = audit.as_ref() {
-                let entry = AuditEntry {
-                    action: "catalog.read".into(),
-                    actor_id: fingerprint.to_string(),
-                    actor_kind: ActorKind::User,
-                    resource_type: "tenant".into(),
-                    resource_id: tenant.to_string(),
-                    result: AuditResult::Denied,
-                    justification: None,
-                    on_behalf_of: None,
-                };
-                let _ = log.record(&entry);
-            }
-        };
-        let (Some(raw), Ok(signature)) = (
-            pairing::parse_public_key(&key),
-            URL_SAFE_NO_PAD.decode(sig.trim()),
-        ) else {
-            return Err(dave::fail(400, "invalid_proof"));
-        };
-        let fingerprint = pairing::address_of(&raw);
-        if uuid_shape(&id).is_none() {
-            return Err(dave::fail(401, "proof_of_possession_failed"));
-        }
-        let Some(target) = reg.recovery_key_challenge_target(&id).map_err(dave::pg)? else {
-            return Err(dave::fail(401, "proof_of_possession_failed"));
-        };
-        // Only a `prove` challenge for this key proves ownership for a read. A rotate or enroll challenge is spent by
-        // its own route and never here, and a provision or revoke challenge left from before those were removed is
-        // refused like any other.
-        if target.public_key != key || target.action != "prove" {
-            denied(&target.tenant_id, &fingerprint);
-            return Err(dave::fail(401, "proof_of_possession_failed"));
-        }
-        if let Err(e) = challenges.verify(&id, &raw, SIGN_DOMAIN, &signature) {
-            denied(&target.tenant_id, &fingerprint);
-            return Err(match e {
-                ChallengeError::Expired => dave::fail(410, "expired"),
-                ChallengeError::Replayed => dave::fail(409, "challenge_already_used"),
-                ChallengeError::StoreUnavailable(_) | ChallengeError::Unavailable => {
-                    dave::fail(500, "store_unavailable")
-                }
-                _ => dave::fail(401, "proof_of_possession_failed"),
-            });
-        }
-        // The key must be the tenant's active recovery key now, so a superseded key reads nothing.
-        if !reg
-            .verify_active_recovery_key(&target.tenant_id, &target.public_key)
-            .map_err(dave::pg)?
-        {
-            denied(&target.tenant_id, &fingerprint);
-            return Err(dave::fail(401, "recovery_key_superseded"));
-        }
+        let owner = prove_owner(&reg, &challenges, audit.as_ref(), "catalog.read", &input)?;
         if let Some(log) = audit.as_ref() {
             let entry = AuditEntry {
                 action: "catalog.read".into(),
-                actor_id: fingerprint.clone(),
+                actor_id: owner.fingerprint.clone(),
                 actor_kind: ActorKind::User,
                 resource_type: "tenant".into(),
-                resource_id: target.tenant_id.clone(),
+                resource_id: owner.tenant.clone(),
                 result: AuditResult::Allowed,
                 justification: None,
                 on_behalf_of: None,
             };
-            let detail = json!({ "audience": "owner", "key_fingerprint": fingerprint });
+            let detail = json!({ "audience": "owner", "key_fingerprint": owner.fingerprint });
             let _ = log.record_with_detail(&entry, Some(&detail));
         }
         derived(&Policy {
             audience: Audience::Owner,
-            tenant: target.tenant_id,
+            tenant: owner.tenant,
             scopes: BTreeSet::new(),
             dave: false,
             projects: Vec::new(),

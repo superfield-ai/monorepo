@@ -34,6 +34,7 @@ mod release;
 mod requests;
 mod reviewed_dataset;
 mod seed;
+mod surfaces;
 mod wire;
 mod worker;
 
