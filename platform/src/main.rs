@@ -10,6 +10,7 @@ mod backup;
 mod billing;
 mod blueprint;
 mod cancellation;
+mod ci_runs;
 mod claims;
 mod credit;
 mod dave;
@@ -219,6 +220,9 @@ async fn run_worker() -> BoxResult<()> {
         executor::from_env()?,
     );
     let dispatch_every = dispatch::interval_from_env()?;
+    let ci_keys = Arc::new(
+        ci_runs::TrustedKeys::from_env().map_err(|e| format!("worker refuses to start: {e}"))?,
+    );
     let (registry, challenges, ledger, payments, audit, dispatcher) =
         match registry::options_from_env() {
             Some(opts) => {
@@ -258,7 +262,8 @@ async fn run_worker() -> BoxResult<()> {
                         let d = Arc::new(
                             dispatch::Dispatcher::from_env(data_root().await?, executor, timeout)
                                 .map_err(|e| format!("worker refuses to start: {e}"))?
-                                .with_audit(audit.clone()),
+                                .with_audit(audit.clone())
+                                .with_ci_keys(ci_keys),
                         );
                         dispatch::spawn_loop(
                             d.clone(),
@@ -383,6 +388,8 @@ async fn run_api() -> BoxResult<()> {
     ]
     .into_iter()
     .chain(quota::WORKER_ENV)
+    // The flowd receipt keys a green CI result must be signed by (`ci_runs.rs`).
+    .chain(ci_runs::WORKER_ENV.iter().copied())
     // The armed defeat hooks. Empty in the shipped build (`defeat.rs`).
     .chain(defeat::WORKER_ENV.iter().copied())
     {

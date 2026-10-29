@@ -614,7 +614,12 @@ fn request_schema(name: &str) -> Value {
             json!({ "repository": text(name_pattern.clone()), "commit_sha": text(json!({})), "profile": text(json!({})) }),
             &["repository", "commit_sha", "profile"],
         ),
-        "request.ci" | "request.task" => object(
+        "request.ci" => object(
+            json!({ "repository": text(name_pattern.clone()), "commit_sha": text(json!({})), "operation": text(json!({})),
+                    "workflow_digest": text(json!({ "pattern": "^sha256:[0-9a-f]{64}$" })) }),
+            &["repository", "commit_sha", "operation", "workflow_digest"],
+        ),
+        "request.task" => object(
             json!({ "repository": text(name_pattern.clone()), "commit_sha": text(json!({})), "operation": text(json!({})) }),
             &["repository", "commit_sha", "operation"],
         ),

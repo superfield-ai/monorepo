@@ -26,7 +26,7 @@ use melt_data::seed::{Seed, SeedError, Stmt};
 use melt_pg::{Connection, PgError};
 
 /// Bump on every schema change.
-pub const SCHEMA_VERSION: i32 = 29;
+pub const SCHEMA_VERSION: i32 = 30;
 
 /// Repositories, pairings, agents, claims, and recoveries.
 const PLATFORM_DDL: &[&str] = &[
@@ -319,6 +319,8 @@ pub fn seed() -> &'static Seed {
             .chain(crate::dispatch::DDL)
             // Each request's cancel and its reconciled outcome (`cancellation.rs`).
             .chain(crate::cancellation::DDL)
+            // The verified flowd receipt of each green CI request (`ci_runs.rs`).
+            .chain(crate::ci_runs::DDL)
             .chain(crate::credit::CREDIT_DDL)
             .chain(crate::eula::EULA_DDL)
             // Stored company surfaces, their evidence, publications and browser proofs (`surfaces.rs`).

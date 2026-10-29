@@ -167,7 +167,7 @@ Every choice reads source from the Superfield remote, because Platform cannot in
 | Choice | First request | Source requirement | Result |
 |---|---|---|---|
 | Code review | `POST /v1/audits` | Pinned SHA on the Superfield remote | Blueprint-versioned findings and optional `forgectl` proposal |
-| CI | `POST /v1/ci/runs` | Pinned SHA on the Superfield remote | Commit-bound result under `flowd` |
+| CI | `POST /v1/ci/runs` | Pinned SHA on the Superfield remote, plus the expected workflow digest | Green only with a protected `flowd` receipt bound to the commit, workflow, policy, and project |
 | FastEnv microVM | `POST /v1/tasks` | Pinned SHA on the Superfield remote | Time-bounded VM/session, installed supported agent CLIs, logs and artifacts |
 | New Melt app | `POST /v1/projects` with `template: melt` | None yet; Platform creates an empty Superfield remote | Project, remote URL, Melt starter contract |
 | Managed deployment | `POST /v1/deployments` | Pinned SHA on the Superfield remote, plus an artifact digest built from it | Validated runtime plan, deployment, health and rollback record |
@@ -176,7 +176,7 @@ Dave recommends; the agent decides. Selecting any choice is a request, not a gra
 
 ### Filing a request
 
-`POST /v1/audits`, `POST /v1/ci/runs`, `POST /v1/tasks`, and `POST /v1/deployments` each file one request from a claimed agent's session. The body names a `repository` in the caller's tenant, a full lowercase `commit_sha`, and one kind field: `profile` for an audit, `operation` for CI or a task, and `artifact_digest` for a deployment. Any other field, such as a remote, host, or URL, is refused as `unknown_field`. The `Idempotency-Key` header is required.
+`POST /v1/audits`, `POST /v1/ci/runs`, `POST /v1/tasks`, and `POST /v1/deployments` each file one request from a claimed agent's session. The body names a `repository` in the caller's tenant, a full lowercase `commit_sha`, and one kind field: `profile` for an audit, `operation` for CI or a task, and `artifact_digest` for a deployment. A CI request also names `workflow_digest`, the `sha256:` digest of the flowd execution manifest it expects ([CI runs and flowd receipts](architecture.md#ci-runs-and-flowd-receipts)). Any other field, such as a remote, host, or URL, is refused as `unknown_field`. The `Idempotency-Key` header is required.
 
 - **Source.** The commit must be reached by a ref of the tenant's Superfield repository. Platform never fetches. An unreached SHA answers `422 commit_not_on_superfield_remote` and records nothing.
 - **Idempotency.** The first request with a key answers `201` with its record. The same key with the same body answers the stored record with `200` and `replayed: true`, and nothing is recorded twice. The same key with another body answers `409 idempotency_key_reused`. A key is unique within its tenant.

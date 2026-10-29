@@ -29,6 +29,7 @@ use sha2::{Digest, Sha256};
 use melt_data::audit::AuditLog;
 
 use crate::cancellation;
+use crate::ci_runs;
 use crate::dave::{self, Answer};
 use crate::defeat::{self, Hook};
 use crate::executor::{Executor, Lookup, Operation, Report, Submit};
@@ -208,6 +209,8 @@ pub struct Dispatcher {
     claim_ttl: u64,
     /// Where each cancel's final outcome is recorded (`cancellation.rs`).
     audit: Option<Arc<AuditLog>>,
+    /// The flowd receipt keys a green CI result must be signed by (`ci_runs.rs`).
+    ci_keys: Arc<ci_runs::TrustedKeys>,
 }
 
 /// One record joined with its request, as a step reads it.
@@ -237,6 +240,8 @@ struct Outcome {
     logs: String,
     /// Verified artifacts: name, MIME type, bytes, SHA-256.
     artifacts: Vec<(String, String, Vec<u8>, String)>,
+    /// A succeeded CI outcome's verified receipt, recorded with the result (`ci_runs.rs`).
+    ci_receipt: Option<ci_runs::Verified>,
 }
 
 impl Outcome {
@@ -246,6 +251,7 @@ impl Outcome {
             summary: Some(error.to_string()),
             logs,
             artifacts: Vec::new(),
+            ci_receipt: None,
         }
     }
 }
@@ -284,7 +290,14 @@ impl Dispatcher {
             root,
             claim_ttl,
             audit: None,
+            ci_keys: Arc::default(),
         })
+    }
+
+    /// The same dispatcher, trusting `keys` for CI receipts.
+    pub fn with_ci_keys(mut self, keys: Arc<ci_runs::TrustedKeys>) -> Dispatcher {
+        self.ci_keys = keys;
+        self
     }
 
     /// The same dispatcher, recording each cancel's final outcome in `audit`.
@@ -628,10 +641,38 @@ impl Dispatcher {
                 Ok(())
             }
             "succeeded" | "failed" => {
-                let outcome = verify(d, report);
+                let receipt = report.receipt.clone();
+                let mut outcome = verify(d, report);
+                if d.kind == "ci" && outcome.status == "succeeded" {
+                    outcome = self.check_ci_receipt(d, receipt.as_ref(), outcome);
+                }
                 self.finish(c, d, outcome)
             }
             _ => self.poll_error(c, d, "executor_status_unknown"),
+        }
+    }
+
+    /// A succeeded CI report stays succeeded only with a receipt that binds this request. Otherwise the request
+    /// fails with the refusal, and nothing the executor sent is published (`ci_runs.rs`).
+    fn check_ci_receipt(&self, d: &Row, receipt: Option<&Value>, outcome: Outcome) -> Outcome {
+        if defeat::on(Hook::TrustCiSuccessClaim) {
+            // DEFEAT HOOK (test build only, `defeat.rs`): take the executor's success without its receipt.
+            return outcome;
+        }
+        let Some(binding) = ci_runs::binding(
+            d.project_id.as_deref(),
+            &d.commit_sha,
+            &d.params,
+            &d.policy_version,
+        ) else {
+            return Outcome::failed("ci_receipt_refused: request_unbound", String::new());
+        };
+        match ci_runs::verify(receipt, &binding, &self.ci_keys, ci_runs::now_secs()) {
+            Ok(v) => Outcome {
+                ci_receipt: Some(v),
+                ..outcome
+            },
+            Err(reason) => Outcome::failed(&format!("ci_receipt_refused: {reason}"), String::new()),
         }
     }
 
@@ -689,6 +730,17 @@ impl Dispatcher {
             {
                 return Ok(());
             }
+            // A CI receipt makes one request green. One already used by another request fails this one, and
+            // nothing the executor sent is published.
+            let replayed;
+            let outcome = match &outcome.ci_receipt {
+                Some(v) if !ci_runs::record(c, &d.tenant, &d.request_id, v)? => {
+                    replayed =
+                        Outcome::failed("ci_receipt_refused: receipt_replayed", String::new());
+                    &replayed
+                }
+                _ => outcome,
+            };
             let mut names = Vec::new();
             for (name, mime, bytes, sha) in &outcome.artifacts {
                 requests::store_artifact(
@@ -818,6 +870,7 @@ fn verify(d: &Row, report: Report) -> Outcome {
             summary: report.summary,
             logs: report.logs,
             artifacts,
+            ci_receipt: None,
         }
     } else {
         Outcome {
@@ -825,6 +878,7 @@ fn verify(d: &Row, report: Report) -> Outcome {
             summary: report.error.or(report.summary),
             logs: report.logs,
             artifacts,
+            ci_receipt: None,
         }
     }
 }
