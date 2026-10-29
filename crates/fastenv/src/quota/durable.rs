@@ -52,6 +52,8 @@ impl From<io::Error> for StoreError {
 }
 
 /// A directory with one locked, atomically replaced state file.
+const LOCK_GRACE: std::time::Duration = std::time::Duration::from_millis(1500);
+
 #[derive(Debug)]
 pub struct Store {
     dir: PathBuf,
@@ -75,8 +77,15 @@ impl Store {
             .write(true)
             .mode(0o600)
             .open(dir.join(format!("{name}.lock")))?;
-        flock(&lock, FlockOperation::NonBlockingLockExclusive)
-            .map_err(|_| StoreError::Locked(dir.to_path_buf()))?;
+        // A child forked by this process holds a copy of the lock until it execs. A
+        // short grace rides out that window; a live competing holder is still refused.
+        let started = std::time::Instant::now();
+        while flock(&lock, FlockOperation::NonBlockingLockExclusive).is_err() {
+            if started.elapsed() > LOCK_GRACE {
+                return Err(StoreError::Locked(dir.to_path_buf()));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         let file = dir.join(format!("{name}.json"));
         let state = match fs::read(&file) {
             Ok(bytes) => Some(
