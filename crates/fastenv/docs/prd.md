@@ -52,6 +52,61 @@ chosen, so there is no degraded mode.
 detail, the refusal text, and what isolation is claimed. The decision amends
 RL-6, RL-7, and N-6 below.
 
+**The setns joiner route and OD-5, 29 October 2026.** Found 29 October 2026 by
+`fastenv-grant-host-tests-fail-on-trunk` and re-tested by this feature
+(`fastenv-setns-joiner-recheck`). Evidence:
+[redesign-architecture.md](redesign-architecture.md) H-2a, H-3a, section 7
+item 11, and `crates/fastenv/tests/setns_joiner.rs`.
+
+The finding. [redesign-architecture.md](redesign-architecture.md) H-2 and H-3
+were verified only for the process that CREATES a user namespace in one step
+(`unshare -U -r`). They do not hold for a JOINER. On the unconfined host
+(`apparmor_restrict_unprivileged_unconfined` 0), an ordinary user can create a
+bare user namespace in one process, write its single-line `uid_map`/`gid_map`
+from the unconfined parent (no capability needed), `setns` into it from a
+single-threaded child, hold a full capability set there (CapEff includes
+CAP_SYS_ADMIN), and `mount`. The AppArmor restriction (H-1) mediates userns
+creation, not a joiner. So the premise "an ordinary user cannot hold
+capabilities in a user namespace here" is **refuted**, and the
+[redesign-architecture.md](redesign-architecture.md) section 2 "Consequence"
+and H-2/H-3/H-10 are narrowed there.
+
+Does it change OD-5? No. OD-5 is the owner's choice of option (c), the host
+grant. Its evidence base is narrowed (the "ordinary users get no namespace
+isolation here" motivation is refuted for the joiner path), but the decision
+stands: the grant still buys fastenv a controlled, hardened, auditable launcher
+(`fastenv-ns`, static, AppArmor-pinned, ptrace- and dumpable-hardened) instead
+of this ad-hoc route, and OD-5 was never recorded as resting on that premise
+alone. N-6 (no weaker tier) and the 25 October 2026 trusted-tier rejection are
+unaffected: the joiner route is a HOST property available to any same-uid
+process, not a fastenv tier, so fastenv still refuses by name without the grant
+and never offers it.
+
+Does it change any RL claim? No. The RL invariants are about what a fastenv
+PROCESS does, and the joiner is an arbitrary same-uid process, not fastenv.
+RL-1 and RL-2 (fastenv processes run non-root with empty capability sets;
+`fastenv-ns` the only exception, holding caps in its own userns until the job's
+`execve`) are unchanged. RL-3 (fastenv never calls `mount`/`unshare`/`setns`/
+`pivot_root` against a HOST namespace) is unchanged: the joiner acts against a
+namespace it owns, and it is not a fastenv process. RL-4..RL-10 are untouched.
+
+Does it change any N claim? No, and it reinforces N-7. N-7 ("never claim a
+security boundary that a test has not shown") is exactly what caught the H-2/H-3
+overclaim; the narrowing is N-7 working as intended. N-1..N-6, N-8, N-9 stand.
+
+Does it breach a fastenv isolation (I) claim? Not for the job itself. I-5
+seccomp denies the JOB `mount`, `unshare`, and `setns`, so a job payload cannot
+run this route from inside; the finding is a separate same-uid host process. One
+open question for the launcher design, not a current claim: whether a RUNNING
+job's user namespace can be joined from outside by a same-uid process. The
+owner's 23 October 2026 non-escalation requirement already demands that nesting
+and delegation not widen authority; the launcher should own a job's user
+namespace with an id the invoking user cannot match so H-2a cannot be turned on
+a live job. The defeat run is
+`crates/fastenv/tests/grant_host.rs::grant_host_a_same_uid_process_joining_a_job_namespace`,
+outstanding on the protected grant runner
+([redesign-architecture.md](redesign-architecture.md) section 7 item 11a).
+
 **Decided: no trusted local-only tier without the host grant, 25 October 2026.**
 Owner decision of 25 October 2026, delegated to the coordinator, most
 conservative option. Recorded through the feature

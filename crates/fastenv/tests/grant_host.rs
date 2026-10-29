@@ -16,6 +16,7 @@
 // this test binary again as `grant_host_syscall_helper`, which makes the call
 // FASTENV_DEFEAT_CALL names and prints the result.
 
+use std::os::fd::FromRawFd;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
@@ -464,6 +465,147 @@ fn grant_host_the_seccomp_denylist_holds_in_a_job() {
         "pidfd_getfd",
     ] {
         assert_eq!(job.syscall(call), (-1, libc::EPERM), "{call}");
+    }
+}
+
+/// Join-from-outside defeat run (redesign-architecture.md section 7, the
+/// setns joiner recheck): a running fastenv job holds a user namespace owned by
+/// the invoking uid. This records whether a SEPARATE same-uid host process can
+/// setns() into that live job namespace and hold capabilities there, the way an
+/// ordinary process can join an unprotected user namespace it did not create
+/// (setns_joiner.rs). The job runs under I-5 seccomp, so the JOB cannot setns;
+/// this probes a non-job process instead. The job sets PR_SET_DUMPABLE 0 during
+/// setup (G-6); whether that protection survives the job's execve and keeps the
+/// namespace unreachable to a same-uid process is exactly what this measures.
+#[test]
+fn grant_host_a_same_uid_process_joining_a_job_namespace() {
+    if !grant_host("grant_host_a_same_uid_process_joining_a_job_namespace") {
+        return;
+    }
+    let job = Job::new();
+    let marker = format!("{}.26", 1000 + std::process::id() % 1000);
+    let script = format!("echo > /workspace/up; exec sleep {marker}");
+    let mut child = job
+        .launcher(&["/bin/sh", "-c", &script], &[])
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let up = job.workspace.join("up");
+    assert!(
+        wait_until(Duration::from_secs(10), || up.exists()),
+        "the job never ran"
+    );
+    assert!(
+        wait_until(Duration::from_secs(5), || !pids_with(&marker).is_empty()),
+        "the job's sleep is not visible from the host"
+    );
+    let jobpid = pids_with(&marker)[0];
+
+    // Attempt the join from a single-threaded fork: setns(CLONE_NEWUSER) is
+    // refused in a multi-threaded process regardless of privilege.
+    let verdict = join_user_namespace(jobpid);
+
+    let _ = child.kill();
+    let _ = child.wait();
+
+    eprintln!("grant_host_a_same_uid_process_joining_a_job_namespace: {verdict}");
+    match verdict {
+        JoinOutcome::OpenDenied(e) => {
+            // The job namespace is unreachable to a same-uid process: the
+            // PR_SET_DUMPABLE 0 hardening (G-6) kept /proc/<pid>/ns root-owned.
+            // The boundary holds; record it.
+            assert!(
+                e == libc::EACCES || e == libc::EPERM,
+                "open /proc/{jobpid}/ns/user failed with an unexpected errno {e}"
+            );
+        }
+        JoinOutcome::SetnsDenied(e) => {
+            assert!(
+                e == libc::EACCES || e == libc::EPERM,
+                "setns into the job namespace failed with an unexpected errno {e}"
+            );
+        }
+        JoinOutcome::Joined { cap_eff } => {
+            // A same-uid process joined the live job namespace and holds
+            // capabilities there. The setns route reaches a job-held namespace;
+            // the fastenv-ns launcher must own the job user namespace with an id
+            // the invoking user cannot match, or this is an isolation gap.
+            panic!(
+                "a same-uid host process joined the running job's user namespace and holds \
+                 CapEff {cap_eff:#x}; the setns route reaches a job-held namespace"
+            );
+        }
+    }
+}
+
+/// The outcome of a same-uid attempt to join another process's user namespace.
+enum JoinOutcome {
+    OpenDenied(i32),
+    SetnsDenied(i32),
+    Joined { cap_eff: u64 },
+}
+
+impl std::fmt::Display for JoinOutcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            JoinOutcome::OpenDenied(e) => write!(f, "open ns/user denied (errno {e})"),
+            JoinOutcome::SetnsDenied(e) => write!(f, "setns denied (errno {e})"),
+            JoinOutcome::Joined { cap_eff } => write!(f, "joined, CapEff {cap_eff:#x}"),
+        }
+    }
+}
+
+/// Fork a single-threaded child that opens `/proc/<pid>/ns/user` and setns()
+/// into it, then reports the outcome through a pipe.
+fn join_user_namespace(pid: u32) -> JoinOutcome {
+    // SAFETY: the child makes raw syscalls and _exit()s; the parent reads one
+    // line from the pipe and reaps it.
+    unsafe {
+        let mut fds = [0i32; 2];
+        assert_eq!(libc::pipe(fds.as_mut_ptr()), 0);
+        let kid = libc::fork();
+        assert!(kid >= 0);
+        if kid == 0 {
+            libc::close(fds[0]);
+            let path = std::ffi::CString::new(format!("/proc/{pid}/ns/user")).unwrap();
+            let say = |s: &str| {
+                libc::write(fds[1], s.as_ptr().cast(), s.len());
+            };
+            let fd = libc::open(path.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC);
+            if fd < 0 {
+                say(&format!("open {}", ns::errno()));
+                libc::_exit(0);
+            }
+            if libc::setns(fd, libc::CLONE_NEWUSER) != 0 {
+                say(&format!("setns {}", ns::errno()));
+                libc::_exit(0);
+            }
+            let cap = std::fs::read_to_string("/proc/self/status")
+                .unwrap_or_default()
+                .lines()
+                .find_map(|l| l.strip_prefix("CapEff:"))
+                .and_then(|h| u64::from_str_radix(h.trim(), 16).ok())
+                .unwrap_or(0);
+            say(&format!("joined {cap:x}"));
+            libc::_exit(0);
+        }
+        libc::close(fds[1]);
+        let mut raw = String::new();
+        {
+            use std::io::Read;
+            let mut file = std::fs::File::from(std::os::fd::OwnedFd::from_raw_fd(fds[0]));
+            file.read_to_string(&mut raw).ok();
+        }
+        libc::waitpid(kid, std::ptr::null_mut(), 0);
+        let mut it = raw.split(' ');
+        match (it.next(), it.next()) {
+            (Some("open"), Some(e)) => JoinOutcome::OpenDenied(e.trim().parse().unwrap_or(-1)),
+            (Some("setns"), Some(e)) => JoinOutcome::SetnsDenied(e.trim().parse().unwrap_or(-1)),
+            (Some("joined"), Some(c)) => JoinOutcome::Joined {
+                cap_eff: u64::from_str_radix(c.trim(), 16).unwrap_or(0),
+            },
+            _ => panic!("join helper printed no verdict: {raw:?}"),
+        }
     }
 }
 
