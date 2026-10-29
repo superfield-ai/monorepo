@@ -30,8 +30,11 @@
 //     `signal` or an `exec` is never resolved and never retried: it stays `unknown`.
 //   - What it cannot enforce it refuses by name before any side effect: pre-exec
 //     CCSD binding, delegated socket identity, warm forks, a disk bound, a
-//     wall-clock deadline, ingress, and any egress endpoint (collector-only egress
-//     in particular). A container has no network (`--network none`).
+//     wall-clock deadline, and any egress endpoint (collector-only egress in
+//     particular). A container has no network (`--network none`) unless the spec
+//     declares ingress, which this backend admits itself, only as a
+//     `127.0.0.1:host:container` publish, and nothing else
+//     (`network_admission: provider`, `parse_ingress_entry`).
 
 pub mod engine;
 pub mod fake;
@@ -1338,9 +1341,13 @@ impl DockerBackend {
             } else {
                 vec![]
             },
-            // The Docker backend has no relay: it exposes no declared ingress
-            // and declares no readiness endpoint, so a spec that asks for
-            // either is refused by field (`fastenv-network-relay`).
+            // The Docker backend has no relay. It publishes a loopback host
+            // port per `network.ingress` entry and runs its own three probes,
+            // in a vocabulary of its own, and `parse_ingress_entry` and
+            // `check_readiness` name its refusals. So it declares neither
+            // relay list and keeps admitting both fields itself, unchanged
+            // (`fastenv-network-relay` adds no switch here).
+            network_admission: NetworkAdmission::Provider,
             ingress_endpoints: vec![],
             health_endpoints: vec![],
             disk: None,

@@ -86,7 +86,8 @@ use serde_json::{json, Value};
 
 use crate::backend::{
     decode_envelope, negotiate, Bounds, Capabilities, DiskBound, Envelope, ExitView, Generation,
-    IncarnationId, Lifecycle, Mutation, Refusal, ServiceSpec, Snapshot, PROTOCOL_VERSION,
+    IncarnationId, Lifecycle, Mutation, NetworkAdmission, Refusal, ServiceSpec, Snapshot,
+    PROTOCOL_VERSION,
 };
 use crate::journal::{
     cgroup_name, Begin, Completed, Journal, JournalError, Options, Outcome, ProcessIdentity, Ticket,
@@ -745,6 +746,11 @@ impl Server {
                 Some(t) => t.egress_names(),
                 None => cfg.egress_endpoints.clone(),
             },
+            // The relay is the only thing this daemon can expose a job
+            // through, so it is the only vocabulary admitted. With no table
+            // configured both lists are empty and every ingress entry and
+            // every readiness probe is refused by name.
+            network_admission: NetworkAdmission::Relay,
             ingress_endpoints: cfg
                 .relay
                 .as_ref()

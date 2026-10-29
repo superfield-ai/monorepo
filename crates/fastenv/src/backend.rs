@@ -608,6 +608,34 @@ pub struct LogChunk {
 
 // ---- capabilities ----------------------------------------------------------
 
+/// Who admits `network.ingress` and `readiness`, and in whose vocabulary.
+///
+/// The two fields travel together because one mechanism carries both: a
+/// provider that exposes a job also probes it, and a provider that exposes
+/// nothing has nothing to probe. Naming the model keeps the shared `admit`
+/// from reading an empty `ingress_endpoints` as either "refuse everything" or
+/// "allow everything" on a provider that speaks a different vocabulary; an
+/// absent declaration is never a silent fallback either way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum NetworkAdmission {
+    /// The provider exposes no ingress and serves no readiness probe, so the
+    /// shared `admit` refuses either by field. The default: a provider says
+    /// what it carries, and silence carries nothing.
+    #[default]
+    None,
+    /// The bounded relay (`relay.rs`). An ingress entry names one endpoint of
+    /// `ingress_endpoints`; a readiness probe is admitted against
+    /// `health_endpoints` and the paths each one scopes, and nothing else.
+    Relay,
+    /// The provider validates and serves both itself, in a vocabulary of its
+    /// own, and names its own refusals before any side effect. The shared
+    /// `admit` leaves both fields to it. The Docker backend's loopback port
+    /// publish (`127.0.0.1:host:container`) and its own three probes are this
+    /// model, and stay so until an accepted switch moves them.
+    Provider,
+}
+
 /// How a provider bounds disk. `Observed` never claims a hard bound.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -648,14 +676,18 @@ pub struct Capabilities {
     /// operator declaration with a destination of its own; a name absent from
     /// this list is refused, and egress is never automatic.
     pub egress_endpoints: Vec<String>,
+    /// Which model admits `network.ingress` and `readiness`. The two lists
+    /// below are read only under `NetworkAdmission::Relay`.
+    #[serde(default)]
+    pub network_admission: NetworkAdmission,
     /// Endpoint names a spec may name in `network.ingress`. Each one is a host
     /// loopback listener the provider forwards into the job over a setup-time
     /// pair (`relay.rs`). Empty on a provider that exposes no ingress.
     #[serde(default)]
     pub ingress_endpoints: Vec<String>,
     /// The readiness endpoints the provider declares, and for each the only
-    /// paths a probe may ask for. A `readiness` a spec asks for is admitted
-    /// against this and nothing else.
+    /// paths a probe may ask for. Under `NetworkAdmission::Relay` a
+    /// `readiness` a spec asks for is admitted against this and nothing else.
     #[serde(default)]
     pub health_endpoints: Vec<crate::relay::HealthEndpoint>,
     pub disk: Option<DiskBound>,
@@ -770,20 +802,7 @@ impl Capabilities {
                 ));
             }
         }
-        // Ingress is declared the same way and refused the same way. A name
-        // the provider has not declared is never opened on the host, because
-        // exposing a job is the operator's decision and not a request field
-        // (`fastenv-network-relay`).
-        for name in &spec.network.ingress {
-            if !self.ingress_endpoints.contains(name) {
-                return Err(Refusal::new(
-                    "network.ingress",
-                    &format!("endpoint {name:?} is not declared; ingress is never automatic"),
-                    Some(&format!("ingress:{name}")),
-                ));
-            }
-        }
-        self.admit_readiness(spec)?;
+        self.admit_exposure(spec)?;
         if spec.limits.disk_bytes.is_some() && self.disk.is_none() {
             return Err(Refusal::new(
                 "limits.disk_bytes",
@@ -794,10 +813,62 @@ impl Capabilities {
         Ok(())
     }
 
-    /// A readiness probe is served through a declared health endpoint and its
-    /// scoped paths, so it is admitted against `health_endpoints` and nothing
-    /// else. `Exec` has no server at all and is refused by name, never run.
-    fn admit_readiness(&self, spec: &ServiceSpec) -> Result<(), Refusal> {
+    /// `network.ingress` and `readiness` together, in the vocabulary this
+    /// provider declared (`network_admission`).
+    fn admit_exposure(&self, spec: &ServiceSpec) -> Result<(), Refusal> {
+        match self.network_admission {
+            // The provider owns both fields and names its own refusals
+            // before any side effect, so reading them here would only rename
+            // the refusal it already gives.
+            NetworkAdmission::Provider => Ok(()),
+            // Nothing is carried, so nothing is exposed and nothing is
+            // probed. Refused by field, with no list to consult.
+            NetworkAdmission::None => {
+                if let Some(name) = spec.network.ingress.first() {
+                    return Err(Refusal::new(
+                        "network.ingress",
+                        &format!(
+                            "{} exposes no ingress, so {name:?} cannot be opened",
+                            self.provider
+                        ),
+                        Some("ingress"),
+                    ));
+                }
+                if spec.readiness.is_some() {
+                    return Err(Refusal::new(
+                        "readiness",
+                        &format!("{} serves no readiness probe", self.provider),
+                        Some("readiness"),
+                    ));
+                }
+                Ok(())
+            }
+            // Ingress is declared the same way egress is, and refused the
+            // same way. A name the provider has not declared is never opened
+            // on the host, because exposing a job is the operator's decision
+            // and not a request field (`fastenv-network-relay`).
+            NetworkAdmission::Relay => {
+                for name in &spec.network.ingress {
+                    if !self.ingress_endpoints.contains(name) {
+                        return Err(Refusal::new(
+                            "network.ingress",
+                            &format!(
+                                "endpoint {name:?} is not declared; ingress is never automatic"
+                            ),
+                            Some(&format!("ingress:{name}")),
+                        ));
+                    }
+                }
+                self.admit_relay_readiness(spec)
+            }
+        }
+    }
+
+    /// Under the relay a readiness probe is served through a declared health
+    /// endpoint and its scoped paths, so it is admitted against
+    /// `health_endpoints` and nothing else. `Exec` has no server at all and is
+    /// refused by name, never run.
+    fn admit_relay_readiness(&self, spec: &ServiceSpec) -> Result<(), Refusal> {
         let Some(probe) = &spec.readiness else {
             return Ok(());
         };

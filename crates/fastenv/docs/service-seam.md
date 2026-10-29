@@ -1947,14 +1947,15 @@ charge, the bounded pump, the readiness probe and the in-job agent),
 `ns/mod.rs` (`--relay`, the agent fork inside the job's namespaces and the
 descriptor close), `wire_server.rs` (the setup in `prepare`, the start, the
 readiness in `activate`, the revoke-and-close in `stop` and `remove`, and the
-capability report), `backend.rs` (`Capabilities::ingress_endpoints`,
-`health_endpoints`, and the `network.ingress` and `readiness` refusals),
-`socket_grant.rs` (`network.ingress` scoped by the grant, exactly as
-`network.egress` is), `quota/admission.rs` (`Kind::Relay`) and `network.rs`
-(the shared vocabulary, with `relay::Class` re-exported and `RelayAuthority`
-implemented). Evidence is `crates/fastenv/tests/network_relay.rs` (13 fixtures
-including four defeat runs, plus three helper processes: a peer, a worker and a
-daemon) and the unit suite in `relay.rs` (11 tests).
+capability report), `backend.rs` (`Capabilities::network_admission`,
+`ingress_endpoints`, `health_endpoints`, and the `network.ingress` and
+`readiness` refusals), `socket_grant.rs` (`network.ingress` scoped by the
+grant, exactly as `network.egress` is), `quota/admission.rs` (`Kind::Relay`)
+and `network.rs` (the shared vocabulary, with `relay::Class` re-exported and
+`RelayAuthority` implemented). Evidence is
+`crates/fastenv/tests/network_relay.rs` (13 fixtures including four defeat
+runs, plus three helper processes: a peer, a worker and a daemon) and the unit
+suite in `relay.rs` (11 tests).
 
 **What the problem was.** The grant namespace is loopback-only.
 `ns::setup_and_fork` unshares `CLONE_NEWNET` and `ns::loopback_up` brings up
@@ -2031,10 +2032,33 @@ egress listener and be carried out to that endpoint's host destination, so a
 declared ingress would expose the egress path instead of the job. Both are
 `host-unsupported` at load.
 
-**Readiness.** `Capabilities::health_endpoints` reports each readiness endpoint
-and the exact paths it scopes, and `Capabilities::admit` admits a spec's
-`readiness` against that and nothing else: a port with no declared endpoint is
-refused naming `health:<port>`, an unscoped path is refused naming
+**Whose vocabulary admits ingress and readiness.** `network.ingress` and
+`readiness` are the two request fields a relay carries, and they are not the
+only way a provider could carry them, so `Capabilities::network_admission`
+names which model a provider declared and the shared `Capabilities::admit`
+reads nothing else:
+
+| `network_admission` | Who admits `network.ingress` and `readiness`                                                                                                                    | Declared by                                                                        |
+| ------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------- |
+| `relay`             | The shared `admit`, against `ingress_endpoints` and `health_endpoints` and the paths each one scopes. The rows of the matrix below                              | The version 1 daemon (`wire_server.rs`)                                            |
+| `none`              | The shared `admit`, by refusing both outright: `network.ingress` naming `ingress`, `readiness` naming `readiness`. There is no list to consult and none is read | The conformance fixture, melt's `LocalProvider`                                    |
+| `provider`          | The provider itself, in a vocabulary of its own, before any side effect. The shared `admit` reads neither field and renames no refusal                          | The Docker backend (a `127.0.0.1:host:container` publish and its own three probes) |
+
+The field exists so an absent declaration is never a silent fallback either
+way. Without it an empty `ingress_endpoints` would have to mean both "refuse
+everything" and "this provider speaks another vocabulary", and the second
+reading would have renamed the Docker backend's own refusals and refused the
+loopback ingress and exec readiness it already serves. `none` is the serde
+default, so a version 1 capabilities line written before the field existed
+decodes as the model that carries nothing, and an old peer is never read as
+exposing a job
+(`capabilities_without_a_network_model_decode_as_carrying_nothing`).
+
+**Readiness.** Under `relay`, `Capabilities::health_endpoints` reports each
+readiness endpoint and the exact paths it scopes, and `Capabilities::admit`
+admits a spec's `readiness` against that and nothing else: a port with no
+declared endpoint is refused naming `health:<port>`, an unscoped path is
+refused naming
 `health:health-path-not-scoped`, and `readiness.kind: exec` is refused outright
 naming `readiness:exec`, because running a command inside the job has no server
 here. `activate` probes the scoped path through the relay and reports `ready`
@@ -2150,22 +2174,30 @@ Not implemented by this feature, and not claimed:
 
 `Capabilities::admit` runs first in every adapter, before any side effect.
 
-| Request field         | Refused when                                                            | Field named           | Missing capability named        |
-| --------------------- | ----------------------------------------------------------------------- | --------------------- | ------------------------------- |
-| `protocol`            | The version is not in `protocol_versions`                               | `protocol`            | `protocol-version`              |
-| `op`                  | The provider does not list the mutation                                 | `op`                  | `op:<name>`                     |
-| `incarnation`         | `activate`, `stop`, `signal`, `exec` or `remove` names none             | `incarnation`         | none                            |
-| `expected_generation` | The provider keeps no generations                                       | `expected_generation` | `generations`                   |
-| `tier`                | `trusted` (always), or any tier the provider does not list              | `tier`                | `tier:<name>`                   |
-| `profile`             | The provider does not list it                                           | `profile`             | `profile:<name>`                |
-| `credentials.mode`    | The provider does not list it, including `ccsd-proxy` today             | `credentials.mode`    | `credentials:<mode>`            |
-| `network.egress`      | A name the provider has not declared. The collector is never added      | `network.egress`      | `egress:<name>`                 |
-| `network.ingress`     | A name the provider has not declared. Exposing a job is never automatic | `network.ingress`     | `ingress:<name>`                |
-| `readiness`           | `kind: exec` always: running a command inside the job has no server     | `readiness`           | `readiness:exec`                |
-| `readiness`           | No readiness endpoint is declared for the port                          | `readiness`           | `health:<port>`                 |
-| `readiness`           | The path is not one the declared endpoint scopes                        | `readiness`           | `health:health-path-not-scoped` |
-| `limits.disk_bytes`   | The provider declares neither `hard` nor `observed`                     | `limits.disk_bytes`   | `disk`                          |
-| `image.digest`        | Not `sha256:` and 64 hex characters                                     | `image.digest`        | none                            |
+| Request field         | Refused when                                                                     | Field named           | Missing capability named        |
+| --------------------- | -------------------------------------------------------------------------------- | --------------------- | ------------------------------- |
+| `protocol`            | The version is not in `protocol_versions`                                        | `protocol`            | `protocol-version`              |
+| `op`                  | The provider does not list the mutation                                          | `op`                  | `op:<name>`                     |
+| `incarnation`         | `activate`, `stop`, `signal`, `exec` or `remove` names none                      | `incarnation`         | none                            |
+| `expected_generation` | The provider keeps no generations                                                | `expected_generation` | `generations`                   |
+| `tier`                | `trusted` (always), or any tier the provider does not list                       | `tier`                | `tier:<name>`                   |
+| `profile`             | The provider does not list it                                                    | `profile`             | `profile:<name>`                |
+| `credentials.mode`    | The provider does not list it, including `ccsd-proxy` today                      | `credentials.mode`    | `credentials:<mode>`            |
+| `network.egress`      | A name the provider has not declared. The collector is never added               | `network.egress`      | `egress:<name>`                 |
+| `network.ingress`     | `network_admission: none`: the provider exposes nothing at all                   | `network.ingress`     | `ingress`                       |
+| `readiness`           | `network_admission: none`: the provider probes nothing at all                    | `readiness`           | `readiness`                     |
+| `network.ingress`     | `relay`: a name the provider has not declared. Exposing a job is never automatic | `network.ingress`     | `ingress:<name>`                |
+| `readiness`           | `relay`: `kind: exec` always: running a command inside the job has no server     | `readiness`           | `readiness:exec`                |
+| `readiness`           | `relay`: no readiness endpoint is declared for the port                          | `readiness`           | `health:<port>`                 |
+| `readiness`           | `relay`: the path is not one the declared endpoint scopes                        | `readiness`           | `health:health-path-not-scoped` |
+| `limits.disk_bytes`   | The provider declares neither `hard` nor `observed`                              | `limits.disk_bytes`   | `disk`                          |
+| `image.digest`        | Not `sha256:` and 64 hex characters                                              | `image.digest`        | none                            |
+
+`network.ingress` and `readiness` are the only two fields whose rule depends on
+`Capabilities::network_admission`. Under `provider` the shared `admit` reads
+neither and the provider's own matrix is the whole rule, so neither field
+appears here for it
+(`ingress_and_readiness_are_admitted_only_in_the_model_the_provider_declares`).
 
 The optional org VM profile (`profile: org-vm`) is refused by the first rule for every provider
 today. Its own refusals, which the per-org feature must enforce, are in
@@ -2303,34 +2335,34 @@ kept visible:
 
 How it keeps the contract.
 
-| Rule                 | Docker mapping                                                                                                                                                                                                                                                                           |
-| -------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Intent before effect | `fastenv::journal` records intent, then the adapter calls the engine, then the result is journaled. A restart turns an unfinished operation into `unknown`                                                                                                                               |
-| Immutable identity   | `prepare` runs `docker create` and journals the 64 hex container ID in its result. The container carries the labels `fastenv.owner` (a per-root secret-free ID), `fastenv.request`, `fastenv.incarnation`, `fastenv.deployment`, `fastenv.service`, `fastenv.generation`, `fastenv.spec` |
-| Prepare and activate | `prepare` creates a stopped container, so no application code runs. `activate` starts it. There is no trusted entry barrier: pre-exec workload binding is unsupported                                                                                                                    |
-| Adoption             | After a restart the adapter lists containers by `fastenv.owner`. It binds one only when its labels match the journal's incarnation, scope and generation, and its ID is the one the journal recorded. A copied label, a matching name or a different ID is left alone and never touched  |
-| Lost reply, death    | A `prepare`, `activate`, `stop`, `remove`, `create` or `replace` whose effect the engine can prove is resolved from the container's label and state, with an audit record (`docker-adapter`). A `signal` or an `exec` is never resolved and never run again: it stays `unknown`          |
-| Engine truth         | A snapshot first reconciles. A container that exited is `exited` with the engine's exit code. A container that vanished is `uncertain`, never `removed`. Health is the image health check's state, or `unobserved` when it has none                                                      |
-| Truthful limits      | Memory, cpus and pids go to the engine. After `create` the adapter inspects the container and fails the `prepare` if the engine applied something else, or a network, privilege, bind or added capability nobody requested                                                               |
-| Fixed hardening      | `--pull never`, `--network none`, `--security-opt no-new-privileges`. Never a privileged flag, a host namespace, a device, a bind or a published port (`create_args` is a pure function with a test). These are not an isolation claim                                                   |
-| Environment          | Delivered through a private 0600 file. A value is visible to anyone with daemon authority, so credentials mode stays `none`                                                                                                                                                              |
+| Rule                 | Docker mapping                                                                                                                                                                                                                                                                                                                                     |
+| -------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Intent before effect | `fastenv::journal` records intent, then the adapter calls the engine, then the result is journaled. A restart turns an unfinished operation into `unknown`                                                                                                                                                                                         |
+| Immutable identity   | `prepare` runs `docker create` and journals the 64 hex container ID in its result. The container carries the labels `fastenv.owner` (a per-root secret-free ID), `fastenv.request`, `fastenv.incarnation`, `fastenv.deployment`, `fastenv.service`, `fastenv.generation`, `fastenv.spec`                                                           |
+| Prepare and activate | `prepare` creates a stopped container, so no application code runs. `activate` starts it. There is no trusted entry barrier: pre-exec workload binding is unsupported                                                                                                                                                                              |
+| Adoption             | After a restart the adapter lists containers by `fastenv.owner`. It binds one only when its labels match the journal's incarnation, scope and generation, and its ID is the one the journal recorded. A copied label, a matching name or a different ID is left alone and never touched                                                            |
+| Lost reply, death    | A `prepare`, `activate`, `stop`, `remove`, `create` or `replace` whose effect the engine can prove is resolved from the container's label and state, with an audit record (`docker-adapter`). A `signal` or an `exec` is never resolved and never run again: it stays `unknown`                                                                    |
+| Engine truth         | A snapshot first reconciles. A container that exited is `exited` with the engine's exit code. A container that vanished is `uncertain`, never `removed`. Health is the image health check's state, or `unobserved` when it has none                                                                                                                |
+| Truthful limits      | Memory, cpus and pids go to the engine. After `create` the adapter inspects the container and fails the `prepare` if the engine applied something else, or a network, privilege, bind or added capability nobody requested                                                                                                                         |
+| Fixed hardening      | `--pull never`, `--security-opt no-new-privileges`, and `--network none` unless the spec declares ingress, in which case `--network bridge` and one `--publish 127.0.0.1:host:container` per entry. Never a privileged flag, a host namespace, a device or a bind (`create_args` is a pure function with a test). These are not an isolation claim |
+| Environment          | Delivered through a private 0600 file. A value is visible to anyone with daemon authority, so credentials mode stays `none`                                                                                                                                                                                                                        |
 
 Refusals specific to Docker. Each is by field, before any side effect, with the
 missing capability named. They add to the shared matrix above.
 
-| Request                                     | Field                    | Missing capability       | Why                                                                                          |
-| ------------------------------------------- | ------------------------ | ------------------------ | -------------------------------------------------------------------------------------------- |
-| `credentials.mode: ccsd-proxy`              | `credentials.mode`       | `credentials:ccsd-proxy` | A host uid does not establish activation and liveness binding, and there is no entry barrier |
-| `credentials.mode: file`                    | `credentials.mode`       | `credentials:file`       | The version 1 spec has no file or mount object to carry the files                            |
-| Any `network.egress`, including `collector` | `network.egress`         | `egress:<name>`          | Bridge membership restricts traffic to no endpoint. A container has `--network none`         |
-| Any `network.ingress`                       | `network.ingress`        | `ingress`                | No port is published and no address reserved                                                 |
-| `limits.disk_bytes`                         | `limits.disk_bytes`      | `disk`                   | No hard or observed disk bound is implemented                                                |
-| `limits.wall_clock_secs`                    | `limits.wall_clock_secs` | `deadline`               | A deadline held by this controller dies with it, and this adapter enrolls with no watchdog   |
-| `exec` with limits                          | `limits`                 | `exec-limits`            | They are not enforced                                                                        |
-| `pull`                                      | `op`                     | `op:pull`                | No image admission is wired                                                                  |
-| Warm fork (`fork`)                          | not a version 1 mutation | none                     | Refused by name as an unknown operation                                                      |
-| Delegated socket identity (a token)         | not a request field      | none                     | The adapter is a trusted controller client. The wire refuses the field by name               |
-| Log stream                                  | `logs`                   | `logs`                   | Not implemented                                                                              |
+| Request                                                                                                       | Field                    | Missing capability       | Why                                                                                                                                                                                                                                                       |
+| ------------------------------------------------------------------------------------------------------------- | ------------------------ | ------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `credentials.mode: ccsd-proxy`                                                                                | `credentials.mode`       | `credentials:ccsd-proxy` | A host uid does not establish activation and liveness binding, and there is no entry barrier                                                                                                                                                              |
+| `credentials.mode: file`                                                                                      | `credentials.mode`       | `credentials:file`       | The version 1 spec has no file or mount object to carry the files                                                                                                                                                                                         |
+| Any `network.egress`, including `collector`                                                                   | `network.egress`         | `egress:<name>`          | Bridge membership restricts traffic to no endpoint. A container has `--network none`                                                                                                                                                                      |
+| `network.ingress` that is not `127.0.0.1:host:container`, including a bare endpoint name or any other address | `network.ingress`        | `ingress`                | The backend declares `network_admission: provider` and admits only a loopback publish it can make itself. A name needs a relay the Docker backend has none of, and a non-loopback address would expose the container off the host (`parse_ingress_entry`) |
+| `limits.disk_bytes`                                                                                           | `limits.disk_bytes`      | `disk`                   | No hard or observed disk bound is implemented                                                                                                                                                                                                             |
+| `limits.wall_clock_secs`                                                                                      | `limits.wall_clock_secs` | `deadline`               | A deadline held by this controller dies with it, and this adapter enrolls with no watchdog                                                                                                                                                                |
+| `exec` with limits                                                                                            | `limits`                 | `exec-limits`            | They are not enforced                                                                                                                                                                                                                                     |
+| `pull`                                                                                                        | `op`                     | `op:pull`                | No image admission is wired                                                                                                                                                                                                                               |
+| Warm fork (`fork`)                                                                                            | not a version 1 mutation | none                     | Refused by name as an unknown operation                                                                                                                                                                                                                   |
+| Delegated socket identity (a token)                                                                           | not a request field      | none                     | The adapter is a trusted controller client. The wire refuses the field by name                                                                                                                                                                            |
+| Log stream                                                                                                    | `logs`                   | `logs`                   | Not implemented                                                                                                                                                                                                                                           |
 
 Evidence, and what it does not cover.
 

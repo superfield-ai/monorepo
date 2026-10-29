@@ -40,7 +40,9 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::backend::{Backend, BackendError, Capabilities, ImageRef, IncarnationId, Refusal};
+use crate::backend::{
+    Backend, BackendError, Capabilities, ImageRef, IncarnationId, NetworkAdmission, Refusal,
+};
 use crate::journal::{Fault, Point};
 
 pub use cases::CATALOG;
@@ -954,6 +956,7 @@ fn empty_caps() -> Capabilities {
         credential_modes: vec![],
         operations: vec![],
         egress_endpoints: vec![],
+        network_admission: NetworkAdmission::None,
         ingress_endpoints: vec![],
         health_endpoints: vec![],
         disk: None,
