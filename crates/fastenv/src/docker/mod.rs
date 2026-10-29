@@ -1338,6 +1338,11 @@ impl DockerBackend {
             } else {
                 vec![]
             },
+            // The Docker backend has no relay: it exposes no declared ingress
+            // and declares no readiness endpoint, so a spec that asks for
+            // either is refused by field (`fastenv-network-relay`).
+            ingress_endpoints: vec![],
+            health_endpoints: vec![],
             disk: None,
             durable_operations: true,
             generations: true,

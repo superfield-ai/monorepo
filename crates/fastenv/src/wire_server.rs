@@ -28,6 +28,13 @@
 //     fenced epochs and the atomic worker-type and ancestry-budget replica
 //     reservations. Opening expires every lease the previous daemon held and
 //     preserves every replica reservation.
+//   - `relay` is the only way across the grant namespace's loopback-only line.
+//     `prepare` makes every TCP pair the job will ever have as a setup-time
+//     socketpair, before the launcher starts it, charges them to the ledger,
+//     and installs the job's ends in the launcher. The daemon keeps the peer
+//     ends and sends no descriptor afterwards. A destination is the operator's
+//     declaration for the endpoint id a slot is bound to, resolved on connect;
+//     `stop` and `remove` revoke the grant, which closes pairs in flight.
 //   - `watchdog` holds every timed job's wall-clock deadline in a separate
 //     process. This daemon runs no deadline timer of its own: it admits a timed
 //     job only while a live domain watchdog exists, enrolls the deadline
@@ -88,6 +95,7 @@ use crate::launcher::barrier::{ActivationGrant, Barrier, Held, HoldLauncher};
 use crate::log_pipeline::{self, Monitoring, Pipeline, PipelineError};
 use crate::quota::admission::{DiskGuarantee, DomainConfig, Ledger, Phase, StorageCapability};
 use crate::recovery::{self, Adopted, ProcessProbe, Report};
+use crate::relay::{self, Readiness};
 use crate::reservations::{
     ControllerEnvelope, JournalRecord, ReservationError, Reservations, Restart,
 };
@@ -177,6 +185,24 @@ pub enum Defeat {
     /// sequence instead of the caller's own scope, the way a shared tail of
     /// one journal does. Another principal's events then reach this caller.
     NoStreamScope,
+    /// Honour a destination the job named in its relay open frame instead of
+    /// the immutable endpoint id's declared one
+    /// (`relay::Defeat::CallerDestination`), the way a SOCKS or an HTTP
+    /// CONNECT proxy does. The job then reaches any host address it can name.
+    RelayCallerDestination,
+    /// Leak a relay control descriptor: the daemon installs in the job a
+    /// daemon-side slot end of another incarnation's grant
+    /// (`relay::Defeat::LeakControlDescriptor`). The job then drives a pair
+    /// whose destination its own grant does not name.
+    RelayLeakControlDescriptor,
+    /// Stop binding a relay slot to one endpoint id
+    /// (`relay::Defeat::NoEndpointBinding`): one granted slot reaches every
+    /// endpoint the daemon declares.
+    RelayNoEndpointBinding,
+    /// Stop checking relay expiry and revocation on open
+    /// (`relay::Defeat::NoExpiryCheck`), the way a relay that authorizes once
+    /// at setup behaves.
+    RelayNoExpiryCheck,
     /// Drop the disjoint offset spaces of the log pipeline
     /// (`log_pipeline::Defeat::SharedOffsetSpace`): one cursor may address
     /// either stream, so a raw position presented to the public log stream is
@@ -235,9 +261,25 @@ pub struct Config {
     pub capture: Option<LogCapture>,
     /// The profiles this daemon has passed. An empty list is a valid report.
     pub profiles: Vec<String>,
-    /// The egress endpoint names an operator declared. Empty by default: the
-    /// collector is never added for a caller.
+    /// The egress endpoint names an operator declared on a daemon with no
+    /// relay table. Empty by default: the collector is never added for a
+    /// caller. A name here is admitted by `Capabilities` and carries nothing,
+    /// which is what this daemon did before the relay existed; with a relay
+    /// table configured below, that table replaces this list, so a name the
+    /// daemon cannot carry is not advertised.
     pub egress_endpoints: Vec<String>,
+    /// The operator's bounded TCP relay table: every endpoint a spec may name
+    /// in `network.egress` or `network.ingress`, and every readiness endpoint
+    /// with its scoped paths. `None` is a daemon whose jobs have loopback and
+    /// nothing else, which advertises no ingress and no readiness.
+    pub relay: Option<Arc<relay::Declarations>>,
+    /// How long one incarnation's relay grant lasts, in milliseconds. Past it
+    /// no pair opens: a relay is not an open-ended capability.
+    pub relay_ttl_ms: u64,
+    /// How a relay resolves a DNS destination. `None` is the host's resolver.
+    pub relay_resolver: Option<Arc<dyn relay::Resolve>>,
+    /// How long `activate` waits for a declared readiness path to answer.
+    pub readiness_wait_ms: u64,
     /// How the storage bound of this host was proven. `Observed` never claims
     /// a hard bound, and refuses a hostile-writer profile.
     pub storage: StorageCapability,
@@ -320,6 +362,10 @@ impl Config {
             capture: None,
             profiles: vec!["native-worker".to_owned()],
             egress_endpoints: vec![],
+            relay: None,
+            relay_ttl_ms: 24 * 60 * 60 * 1_000,
+            relay_resolver: None,
+            readiness_wait_ms: 10_000,
             storage: StorageCapability::PROVEN_TODAY,
             crash_at: None,
             crash_op: None,
@@ -342,6 +388,13 @@ struct Job {
     /// job writes to stays open.
     _status: std::fs::File,
     reap: Option<Box<dyn FnOnce() -> i32 + Send>>,
+    /// The daemon's half of this job's bounded TCP relay. Dropping it closes
+    /// every pair, so a daemon that dies takes the job's network with it.
+    relay: Option<relay::Relay>,
+    /// The relay agent's pid, when the launcher started one outside the job's
+    /// own PID namespace. `None` on the fastenv-ns path, where the kernel
+    /// reaps it with the job's PID namespace.
+    relay_agent: Option<u32>,
 }
 
 pub struct Server {
@@ -364,6 +417,9 @@ pub struct Server {
     log_source: Option<Arc<LogSource>>,
     /// Every stream this daemon holds open, and the capacity each is charged.
     streams: Arc<Streams>,
+    /// The resolver every relay of this daemon validates a DNS destination
+    /// with, on connect.
+    resolver: Arc<dyn relay::Resolve>,
     caps: Capabilities,
     cfg: Config,
     jobs: Mutex<BTreeMap<String, Job>>,
@@ -519,6 +575,10 @@ impl Server {
                 | Defeat::NoIndependentDeadline
                 | Defeat::NoStreamRecheck
                 | Defeat::NoStreamScope
+                | Defeat::RelayCallerDestination
+                | Defeat::RelayLeakControlDescriptor
+                | Defeat::RelayNoEndpointBinding
+                | Defeat::RelayNoExpiryCheck
                 | Defeat::SharedLogOffsets => crate::journal::Defeat::None,
             };
         }
@@ -675,7 +735,22 @@ impl Server {
             profiles: cfg.profiles.clone(),
             credential_modes: SERVED_CREDENTIAL_MODES.map(String::from).to_vec(),
             operations: SERVED_MUTATIONS.map(String::from).to_vec(),
-            egress_endpoints: cfg.egress_endpoints.clone(),
+            // Only what something can carry is advertised. With no relay
+            // table configured the ingress and readiness lists are empty, and
+            // a spec that names one is refused by field.
+            // A relay table is the authority on what can be carried, so it
+            // replaces the bare name list rather than adding to it: a name
+            // this daemon could not carry is not advertised.
+            egress_endpoints: match &cfg.relay {
+                Some(t) => t.egress_names(),
+                None => cfg.egress_endpoints.clone(),
+            },
+            ingress_endpoints: cfg
+                .relay
+                .as_ref()
+                .map(|t| t.ingress_names())
+                .unwrap_or_default(),
+            health_endpoints: cfg.relay.as_ref().map(|t| t.health()).unwrap_or_default(),
             disk: Some(match cfg.storage {
                 StorageCapability::Hard => DiskBound::Hard,
                 _ => DiskBound::Observed,
@@ -693,6 +768,7 @@ impl Server {
         };
 
         let streams = Streams::new(Arc::clone(&ledger), &cfg.grant_node, cfg.streams);
+        let resolver = cfg.relay_resolver.clone();
         let log_source = logs
             .as_ref()
             .map(|p| Arc::new(LogSource::new(Arc::clone(&journal), Arc::clone(p))));
@@ -707,6 +783,7 @@ impl Server {
             logs,
             log_source,
             streams,
+            resolver: resolver.unwrap_or_else(|| Arc::new(relay::SystemResolver)),
             caps,
             cfg,
             jobs: Mutex::new(BTreeMap::new()),
@@ -1587,6 +1664,7 @@ impl Server {
     fn abandon_prepared(&self, inc: &IncarnationId) {
         let name = cgroup_name(inc);
         self.close_barrier(inc);
+        self.close_relay(inc);
         self.reap(inc);
         let _ = recovery::kill_and_remove(self.probe.as_ref(), &name);
         let _ = self.ledger.release(inc.as_str());
@@ -1614,6 +1692,142 @@ impl Server {
             std::thread::sleep(wait);
             let _ = pin.kill();
         });
+    }
+
+    // ---- the bounded TCP relay ---------------------------------------------
+
+    /// Make every pair this incarnation's spec is granted, charged to the
+    /// ledger, before the launcher starts the job. `Ok(None)` is a daemon with
+    /// no relay table, or a spec that named no endpoint: the job gets loopback
+    /// and nothing else, which is what the grant namespace is without this.
+    fn open_relay(
+        &self,
+        inc: &IncarnationId,
+        spec: &ServiceSpec,
+    ) -> Result<Option<relay::Pairs>, Refusal> {
+        let Some(table) = self.cfg.relay.clone() else {
+            // A spec that asked for an endpoint on a daemon that can carry
+            // none is refused by field, not launched without it.
+            if !spec.network.egress.is_empty() || !spec.network.ingress.is_empty() {
+                return Err(Refusal::new(
+                    "network.egress",
+                    &format!(
+                        "{}: this daemon declares no relay table, so it carries no endpoint",
+                        relay::ENDPOINT_NOT_DECLARED
+                    ),
+                    Some("relay"),
+                ));
+            }
+            return Ok(None);
+        };
+        let mut granted: Vec<String> = spec.network.egress.clone();
+        granted.extend(spec.network.ingress.iter().cloned());
+        // Readiness is the daemon's own, so the health endpoints are granted
+        // to the daemon and never to the spec.
+        let health = spec.readiness.is_some();
+        if granted.is_empty() && !health {
+            return Ok(None);
+        }
+        let clock: Arc<dyn crate::journal::Clock> = Arc::new(crate::journal::SystemClock);
+        let now = clock.now_ms();
+        #[cfg(debug_assertions)]
+        let defeat = match self.cfg.defeat {
+            Defeat::RelayCallerDestination => relay::Defeat::CallerDestination,
+            Defeat::RelayLeakControlDescriptor => relay::Defeat::LeakControlDescriptor,
+            Defeat::RelayNoEndpointBinding => relay::Defeat::NoEndpointBinding,
+            Defeat::RelayNoExpiryCheck => relay::Defeat::NoExpiryCheck,
+            _ => relay::Defeat::None,
+        };
+        #[cfg(not(debug_assertions))]
+        let defeat = relay::Defeat::None;
+        relay::Setup {
+            incarnation: inc.to_string(),
+            declarations: table,
+            granted,
+            health,
+            expires_unix_ms: now.saturating_add(self.cfg.relay_ttl_ms.max(1)),
+            clock,
+            resolver: Arc::clone(&self.resolver),
+            ledger: Some((Arc::clone(&self.ledger), self.cfg.grant_node.clone())),
+            defeat,
+        }
+        .open()
+        .map(Some)
+    }
+
+    /// The daemon's half of one incarnation's relay, while it holds one.
+    pub fn relay_of(&self, inc: &IncarnationId) -> Option<relay::Relay> {
+        self.jobs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(inc.as_str())
+            .and_then(|j| j.relay.clone())
+    }
+
+    /// Revoke one incarnation's relay grant. No pair opens afterwards and
+    /// every pair carrying bytes is closed, so revocation reaches work in
+    /// flight. `stop` and `remove` do this; an operator may do it alone.
+    pub fn revoke_relay(&self, inc: &IncarnationId) -> bool {
+        match self.relay_of(inc) {
+            Some(r) => {
+                r.revoke();
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Close one incarnation's relay and kill its agent, if the launcher
+    /// started one outside the job's own PID namespace.
+    fn close_relay(&self, inc: &IncarnationId) {
+        let (relay, agent) = {
+            let mut jobs = self.jobs.lock().unwrap_or_else(|p| p.into_inner());
+            match jobs.get_mut(inc.as_str()) {
+                Some(j) => (j.relay.take(), j.relay_agent.take()),
+                None => (None, None),
+            }
+        };
+        if let Some(r) = relay {
+            r.revoke();
+            r.close();
+        }
+        kill_relay_agent(agent);
+    }
+
+    /// Probe the job's readiness through the declared health endpoint its spec
+    /// named. A spec with no readiness probe, or one on a daemon with no
+    /// relay, reports nothing: a readiness that was not measured is never
+    /// reported as ready.
+    fn readiness(&self, inc: &IncarnationId, spec: &ServiceSpec) -> Option<Readiness> {
+        let probe = spec.readiness.as_ref()?;
+        let (port, path) = match probe {
+            crate::backend::ReadinessProbe::Tcp { port } => (*port, None),
+            crate::backend::ReadinessProbe::Http { port, path } => (*port, Some(path.clone())),
+            // Refused by `Capabilities::admit`, so it cannot reach here.
+            crate::backend::ReadinessProbe::Exec { .. } => return None,
+        };
+        let relay = self.relay_of(inc)?;
+        let h = self
+            .caps
+            .health_endpoints
+            .iter()
+            .find(|h| h.port == port)?
+            .clone();
+        let want = path.or_else(|| h.paths.first().cloned())?;
+        match relay.wait_ready(
+            &h.name,
+            &want,
+            Duration::from_millis(self.cfg.readiness_wait_ms),
+        ) {
+            Ok(r) => Some(r),
+            Err(refusal) => Some(Readiness {
+                endpoint: h.name,
+                path: want,
+                status: 0,
+                ready: false,
+                status_line: refusal.to_string(),
+            }),
+        }
     }
 
     /// Make the cgroup, start the job held at the barrier, place it in the
@@ -1644,23 +1858,54 @@ impl Server {
         };
         let (mut barrier, read) =
             Barrier::new(inc.clone()).map_err(|e| no_job(format!("the barrier pipe: {e}")))?;
+        // Every TCP pair the job will ever have is made here, before the
+        // launcher starts it: the daemon keeps the peer ends and installs the
+        // job's. A relay that cannot be made or charged is a refusal, and the
+        // job does not run with a weaker network instead.
+        let pairs = match self.open_relay(inc, spec) {
+            Ok(p) => p,
+            Err(r) => {
+                let _ = self.probe.remove_cgroup(&name);
+                return Err(StepError::RefusedWithLifecycle {
+                    refusal: r,
+                    lifecycle: (inc.clone(), Lifecycle::Failed, None),
+                });
+            }
+        };
+        let (job_ends, agent_spec, mut relay) = match pairs {
+            Some(p) => (p.job_ends, p.agent, Some(p.relay)),
+            None => (Vec::new(), relay::AgentSpec::default(), None),
+        };
         let held: Held = self
             .launcher
-            .prepare(&spec.command, read)
-            .map_err(|e| no_job(format!("the launcher did not hold the job: {e}")))?;
+            .prepare_relayed(&spec.command, read, job_ends, &agent_spec)
+            .map_err(|e| {
+                if let Some(r) = relay.take() {
+                    r.close();
+                }
+                no_job(format!("the launcher did not hold the job: {e}"))
+            })?;
         let Held {
             pid,
             status,
             wait: reap,
             output,
+            relay_agent,
         } = held;
 
         // A failure once the job is held closes its barrier, so it exits
         // without running any image code, waits for it, then removes the
         // cgroup. Nothing is left running, unreaped or reserved.
         let mut reap = Some(reap);
+        let mut relay_for_abandon = relay.clone();
         let mut abandon = |barrier: &mut Barrier, reason: String| -> StepError {
             barrier.close();
+            // The relay goes with the job: every pair closes and the charge is
+            // given back, so a job that never ran leaves no network behind.
+            if let Some(r) = relay_for_abandon.take() {
+                r.close();
+            }
+            kill_relay_agent(relay_agent);
             if let Some(f) = reap.take() {
                 f();
             }
@@ -1714,12 +1959,27 @@ impl Server {
         if let Err(r) = barrier.bind_identity(identity) {
             return Err(abandon(&mut barrier, format!("the barrier identity: {r}")));
         }
+        // The relay starts serving only now, with the job held at its barrier
+        // and no image code run: a pair that is open before the job exists
+        // could carry nothing, and an ingress listener that is bound before
+        // the job is prepared would accept into nothing.
+        if let Some(r) = &relay {
+            if let Err(refusal) = r.start() {
+                let mut barrier = barrier;
+                return Err(abandon(
+                    &mut barrier,
+                    format!("the relay cannot serve: {refusal}"),
+                ));
+            }
+        }
         self.jobs.lock().unwrap_or_else(|p| p.into_inner()).insert(
             inc.to_string(),
             Job {
                 barrier: Some(barrier),
                 _status: status,
                 reap,
+                relay,
+                relay_agent,
             },
         );
         // Last, once nothing else here can fail: the job is held at the
@@ -1828,8 +2088,22 @@ impl Server {
         barrier.release(&grant).map_err(StepError::Refused)?;
         drop(jobs);
         let _ = self.ledger.set_phase(inc.as_str(), Phase::Running);
+        // Readiness, through the declared health endpoint and its scoped
+        // paths, once the entrypoint is running. A spec with no readiness
+        // probe reports none: a readiness that was not measured is never
+        // reported as ready, and a probe that did not answer is reported as
+        // not ready with the reason it gave.
+        let ready = self
+            .read_spec(&ticket.principal, env, view.generation)
+            .ok()
+            .and_then(|spec| self.readiness(&inc, &spec));
+        let mut result = json!({"incarnation": inc.to_string(), "pid": want.pid});
+        if let Some(r) = ready {
+            result["ready"] = json!(r.ready);
+            result["readiness"] = serde_json::to_value(&r).unwrap_or(Value::Null);
+        }
         Ok(Step {
-            result: json!({"incarnation": inc.to_string(), "pid": want.pid}),
+            result,
             lifecycle: Some((inc, Lifecycle::Running, None)),
         })
     }
@@ -1888,6 +2162,11 @@ impl Server {
         let _ = self.probe.kill_cgroup(&name);
         self.reap(&target);
         let _ = self.probe.remove_cgroup(&name);
+        // The relay grant is revoked and closed with the job: every pair ends,
+        // including one carrying bytes, and the relay's own charge is given
+        // back. This is before the ledger release so that nothing of the
+        // reservation outlives the pairs it paid for.
+        self.close_relay(&target);
         let _ = self.ledger.release(target.as_str());
         // The job is over, so its deadline is given back. Any terminal record
         // the watchdog already wrote for it stays readable.
@@ -1992,6 +2271,7 @@ impl Server {
         let _ = self.probe.kill_cgroup(&name);
         self.reap(&inc);
         let _ = self.probe.remove_cgroup(&name);
+        self.close_relay(&inc);
         let _ = self.ledger.release(inc.as_str());
         let _ = self.deadlines.release(&inc);
         // The spool goes with the incarnation: its files are removed and both
@@ -2112,6 +2392,23 @@ enum StepError {
     },
     /// The effect may or may not have happened. Never retried, never success.
     Unknown(String),
+}
+
+/// Kill a relay agent the launcher started outside the job's own PID
+/// namespace. On the fastenv-ns path there is none to kill: the agent is a
+/// child of the job's PID 1 and the kernel reaps it with the namespace.
+fn kill_relay_agent(pid: Option<u32>) {
+    let Some(pid) = pid.filter(|p| *p > 1) else {
+        return;
+    };
+    // SAFETY: a signal to the pid the launcher reported for the agent it
+    // forked for this incarnation. The agent sets PDEATHSIG, so this is a
+    // cleanup and not the only thing that ends it.
+    unsafe {
+        libc::kill(pid as i32, libc::SIGKILL);
+        let mut status = 0;
+        libc::waitpid(pid as i32, &mut status, libc::WNOHANG);
+    }
 }
 
 /// The same mutation under a request ID nobody has seen. Only the defeat run

@@ -644,8 +644,20 @@ pub struct Capabilities {
     pub credential_modes: Vec<String>,
     /// Mutation names the provider implements.
     pub operations: Vec<String>,
-    /// Endpoint names a spec may name in `network.egress`.
+    /// Endpoint names a spec may name in `network.egress`. Each one is an
+    /// operator declaration with a destination of its own; a name absent from
+    /// this list is refused, and egress is never automatic.
     pub egress_endpoints: Vec<String>,
+    /// Endpoint names a spec may name in `network.ingress`. Each one is a host
+    /// loopback listener the provider forwards into the job over a setup-time
+    /// pair (`relay.rs`). Empty on a provider that exposes no ingress.
+    #[serde(default)]
+    pub ingress_endpoints: Vec<String>,
+    /// The readiness endpoints the provider declares, and for each the only
+    /// paths a probe may ask for. A `readiness` a spec asks for is admitted
+    /// against this and nothing else.
+    #[serde(default)]
+    pub health_endpoints: Vec<crate::relay::HealthEndpoint>,
     pub disk: Option<DiskBound>,
     /// Operation records survive a restart of the provider.
     pub durable_operations: bool,
@@ -758,11 +770,68 @@ impl Capabilities {
                 ));
             }
         }
+        // Ingress is declared the same way and refused the same way. A name
+        // the provider has not declared is never opened on the host, because
+        // exposing a job is the operator's decision and not a request field
+        // (`fastenv-network-relay`).
+        for name in &spec.network.ingress {
+            if !self.ingress_endpoints.contains(name) {
+                return Err(Refusal::new(
+                    "network.ingress",
+                    &format!("endpoint {name:?} is not declared; ingress is never automatic"),
+                    Some(&format!("ingress:{name}")),
+                ));
+            }
+        }
+        self.admit_readiness(spec)?;
         if spec.limits.disk_bytes.is_some() && self.disk.is_none() {
             return Err(Refusal::new(
                 "limits.disk_bytes",
                 "the provider declares neither a hard nor an observed disk bound",
                 Some("disk"),
+            ));
+        }
+        Ok(())
+    }
+
+    /// A readiness probe is served through a declared health endpoint and its
+    /// scoped paths, so it is admitted against `health_endpoints` and nothing
+    /// else. `Exec` has no server at all and is refused by name, never run.
+    fn admit_readiness(&self, spec: &ServiceSpec) -> Result<(), Refusal> {
+        let Some(probe) = &spec.readiness else {
+            return Ok(());
+        };
+        let (port, path) =
+            match probe {
+                ReadinessProbe::Exec { .. } => return Err(Refusal::new(
+                    "readiness",
+                    "an exec readiness probe runs a command inside the job and has no server here",
+                    Some("readiness:exec"),
+                )),
+                ReadinessProbe::Tcp { port } => (*port, None),
+                ReadinessProbe::Http { port, path } => (*port, Some(path.as_str())),
+            };
+        let Some(h) = self.health_endpoints.iter().find(|h| h.port == port) else {
+            return Err(Refusal::new(
+                "readiness",
+                &format!(
+                    "no readiness endpoint is declared for port {port}; a probe reaches a \
+                     job only through a declared one"
+                ),
+                Some(&format!("health:{port}")),
+            ));
+        };
+        // A TCP probe is served as the first scoped path of the endpoint, so
+        // there is no readiness that is not a scoped request.
+        let want = path.unwrap_or_else(|| h.paths.first().map(String::as_str).unwrap_or(""));
+        if !h.paths.iter().any(|p| p == want) {
+            return Err(Refusal::new(
+                "readiness",
+                &format!(
+                    "{want:?} is not one of the paths endpoint {:?} scopes ({:?})",
+                    h.name, h.paths
+                ),
+                Some(&format!("health:{}", crate::relay::HEALTH_PATH_NOT_SCOPED)),
             ));
         }
         Ok(())

@@ -1938,22 +1938,234 @@ Not implemented by this feature, and not claimed:
   fingerprint set is the test's. It is developer-host (advisory) evidence. No
   profile is supported because of this feature.
 
+### The bounded TCP relay, as implemented
+
+Feature `fastenv-network-relay`. Code: `crates/fastenv/src/relay.rs` (the
+operator declaration, the endpoint ids, the setup-time socketpairs, the
+on-connect destination and DNS validation, expiry and revocation, the ledger
+charge, the bounded pump, the readiness probe and the in-job agent),
+`ns/mod.rs` (`--relay`, the agent fork inside the job's namespaces and the
+descriptor close), `wire_server.rs` (the setup in `prepare`, the start, the
+readiness in `activate`, the revoke-and-close in `stop` and `remove`, and the
+capability report), `backend.rs` (`Capabilities::ingress_endpoints`,
+`health_endpoints`, and the `network.ingress` and `readiness` refusals),
+`socket_grant.rs` (`network.ingress` scoped by the grant, exactly as
+`network.egress` is), `quota/admission.rs` (`Kind::Relay`) and `network.rs`
+(the shared vocabulary, with `relay::Class` re-exported and `RelayAuthority`
+implemented). Evidence is `crates/fastenv/tests/network_relay.rs` (13 fixtures
+including four defeat runs, plus three helper processes: a peer, a worker and a
+daemon) and the unit suite in `relay.rs` (11 tests).
+
+**What the problem was.** The grant namespace is loopback-only.
+`ns::setup_and_fork` unshares `CLONE_NEWNET` and `ns::loopback_up` brings up
+`lo` and nothing else, so a job has no route out and the host has no route in
+(I-3 in [redesign-architecture.md](redesign-architecture.md) section 3). A
+worker therefore could not reach its queue API, its database or its collector,
+and a declared ingress could not reach it. The alternative on the table was the
+one `melt-runtime`'s bridge tier takes — a veth pair, a Linux bridge and an
+nftables policy, which need `CAP_NET_ADMIN` and `CAP_SYS_ADMIN` — and that is
+exactly the host privilege this design refuses. This feature adds no host
+privilege at all: it adds no interface, no address, no route, no bridge and no
+firewall rule, and the only host object it creates is a `127.0.0.1` TCP
+listener for each declared ingress, in the daemon process, as the daemon's own
+unprivileged uid.
+
+**Setup-time socketpairs, and no descriptor afterwards.** Every TCP connection
+a job will ever make or receive is one `AF_UNIX` `SOCK_STREAM` socketpair, made
+by `relay::Setup::open` before the launcher starts the job. The job's ends are
+installed by the launcher at `relay::RELAY_FD_BASE..` and the daemon keeps the
+peer ends for the life of the relay. After setup nothing is created for the job
+and nothing is sent to it: `relay.rs` never calls `sendmsg` with `SCM_RIGHTS`,
+so there is no payload relay descriptor and no control descriptor to leak. The
+number of connections is therefore bounded by construction — a slot is spent
+when its pair closes, and no counter a job could race decides it. The bound is
+64 pairs across one incarnation's whole grant and 16 endpoints, and the
+operator sets each endpoint's own count.
+
+**The workload holds no relay descriptor.** Only the agent does. On the
+fastenv-ns path, PID 1 forks the agent, then closes every relay descriptor
+itself, and the job's own `close_range(STATUS_FD + 1, ..)` before `execve`
+(`ns::exec_job`) closes them again in the job. `network_relay.rs` measures it
+rather than asserting it: the worker lists `/proc/self/fd` and probes every
+number in the relay range, and the run requires `relay-descriptors 0`.
+
+**Immutable endpoint IDs.** A slot is bound at setup to exactly one declared
+endpoint, and that endpoint's id is `sha256` over a domain tag, the
+incarnation, and the whole declaration as it stood when the pairs were made
+(`relay::EndpointId::derive`). The open frame the job writes names the id of
+the slot it was given and nothing else that could pick a destination; `host`,
+`port` and `addr` are parsed only so that a frame carrying one is refused by
+name (`caller-destination-refused`) instead of silently ignored, because
+ignoring a field reads as support for it. A frame that names another endpoint
+is `endpoint-mismatch`. Editing a declaration cannot move a live endpoint: the
+edit is a different digest, so it is a different endpoint, and the next
+incarnation gets it.
+
+**Destinations and DNS are validated on connect, not at setup.** A literal
+address is the declared one. A DNS name is resolved at connect time and the
+_whole_ answer must be inside the set of addresses the operator pinned: a name
+that has come to mean one pinned and one other address is refused whole
+(`dns-not-declared`), because answering with the pinned half is not a safe
+reading of a changed name. An empty pinned set is refused at load
+(`dns-not-pinned`), since it would make the resolver the authority. A name that
+resolves to nothing is `dns-unresolved`. Nothing is retried anywhere else.
+
+**Classes, and what each one is for.** `queue`, `database` and `collector` are
+egress: the agent listens on the declared loopback port _inside the job_ and
+the daemon connects out to the declared host service. `ingress` is inbound: the
+daemon listens on `127.0.0.1:<declared port>` on the host and the agent
+connects to the declared port inside the job. `health` is the daemon's alone:
+nothing listens for a caller, a spec cannot name one (`health-not-declared`),
+and `Relay::probe` speaks one `GET` for a path the declaration scopes. A path
+outside that set is `health-path-not-scoped`, so a health endpoint is not a way
+into the job. The class fixes the direction, so a declaration cannot name
+`database` and point inward (`class-flow-mismatch`).
+
+A job-side port is one service. An ingress and the readiness of the same
+server name one job port, which is the ordinary case, but two health endpoints
+may not, because readiness is admitted by port and the port would otherwise
+name two scoped path sets. And a port that is both an egress endpoint's
+listener inside the job and another endpoint's job port is refused whichever
+order it was declared in: an inbound connection would land in the agent's own
+egress listener and be carried out to that endpoint's host destination, so a
+declared ingress would expose the egress path instead of the job. Both are
+`host-unsupported` at load.
+
+**Readiness.** `Capabilities::health_endpoints` reports each readiness endpoint
+and the exact paths it scopes, and `Capabilities::admit` admits a spec's
+`readiness` against that and nothing else: a port with no declared endpoint is
+refused naming `health:<port>`, an unscoped path is refused naming
+`health:health-path-not-scoped`, and `readiness.kind: exec` is refused outright
+naming `readiness:exec`, because running a command inside the job has no server
+here. `activate` probes the scoped path through the relay and reports `ready`
+and the `readiness` record it measured. A spec with no readiness probe reports
+neither: a readiness that was not measured is never reported as ready, and a
+probe that did not answer is reported as not ready with the reason it gave.
+
+**Expiry and revocation close pairs, not only the next open.** Every open
+checks the grant's expiry and its revocation first. `Relay::revoke` shuts down
+every daemon-side end of a pair that is carrying bytes, so revocation reaches
+work in flight, and leaves an unspent pair readable just far enough to answer
+its next open with `relay-revoked` — a job learns why it was cut off instead of
+being handed a dead descriptor with no reason. `stop` and `remove` revoke and
+then close, which shuts down every pair, spent or not. The daemon holds the
+only daemon-side ends and the only ingress listener, and the agent it forks
+carries `PDEATHSIG`, so a daemon that dies takes the job's whole network with
+it. A daemon-side end is held as an `OwnedFd` for the relay's whole life and is
+never handed to anything that could close it, so a freed descriptor number can
+never come to mean another socket that a later `shutdown` would reach.
+
+**The relay is charged.** Before any pair exists, `Setup::open` reserves
+`Kind::Relay` from the admission ledger up the grant chain: one `connections`
+per setup-time pair, `network_buffer_bytes` for one buffer in each direction of
+each pair, and one `pid` for the agent process. A grant chain that cannot hold
+it is refused as `relay-budget` and nothing is created and nothing charged. The
+reservation is released when the relay closes, however it closes.
+
+**Bounded, and nothing queued past the bound.** The pump holds one buffer per
+direction and reads a direction only once its buffer is drained, so a slow
+destination backpressures the job instead of growing a queue, and nothing is
+discarded to keep up. Each frame is length-prefixed and bounded
+(`MAX_FRAME_BYTES`), so a length past the bound is refused rather than
+allocated.
+
+**Unsupported is refused, never worked around.** TCP only: a declaration naming
+`udp`, `quic`, `unix` or anything else is `protocol-unsupported` at load, with
+no fallback — the datagram capability is `fastenv-network-datagrams`, and the
+protocol inventory is `fastenv-network-protocol-compat`. A host form that is not
+a literal address or a plain DNS name — a URL, a wildcard, a path, a
+`host:port` string, an empty or a hyphen-edged label — is `host-unsupported`.
+A loopback port a declaration cannot bind is `listen-not-loopback`, and the
+relay binds `127.0.0.1` and nothing else, in two places.
+
+| Case                                                                                | What it asserts                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
+| ----------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `a_worker_reaches_its_queue_api_database_and_collector_and_serves_declared_ingress` | Four separate peer processes and a worker job driven through `create`, `prepare` and `activate` over the real socket: the capability report names the three egress endpoints, the one ingress and the one readiness endpoint with its scoped path; the worker completes an exchange with each service and each service's own fsynced record proves it; `activate` reports `ready` with status 200 from `/healthz`; a host loopback connection to the declared ingress is answered by the job; the worker holds `relay-descriptors 0`; the ledger holds one `relay` reservation of 24 connections and both buffers of each pair while it is live and none after `stop`; the host's interfaces and routing table are byte-identical before and after; a granted-but-undeclared endpoint is refused by field and capability in both directions; an endpoint the grant does not name is denied by the gate first, in both directions; an unscoped readiness path and an exec probe are each refused by name; the canary records nothing |
+| `a_daemon_that_dies_takes_the_jobs_network_with_it`                                 | The declared ingress carries while the daemon lives; the daemon is SIGKILLed with no shutdown; the ingress listener and the relay agent are both gone, so neither the host's ingress port nor the job's own loopback port carries another byte                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| `a_destination_change_never_moves_a_live_endpoint_and_a_moved_name_is_refused`      | A pinned name carries work; the operator's edit of the same name is a different endpoint id, and the live endpoint's remaining pair still goes where its own declaration said; a name that comes to mean one pinned and one other address is refused whole as `dns-not-declared` with nothing connected and no substitution of the pinned half; a name resolving to nothing is `dns-unresolved`; the canary records nothing                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| `revocation_closes_a_pair_in_flight_and_refuses_the_next_open`                      | A revocation while a pair is carrying bytes closes it both ways, the job's end reaches EOF, and no byte written after it reaches the destination; the next open on an unspent pair is refused as `relay-revoked`; a grant whose window has passed refuses an open as `relay-expired` with nobody acting                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
+| `a_dead_agent_leaves_the_job_with_no_network_and_a_closed_relay_ends_every_pair`    | A real agent process carries work over its in-job loopback listener; killed, its listener is gone, the job's own connect fails and the daemon counts the slots as `agent-gone` rather than inventing a pair; closing the daemon's half ends the live pair and the unspent one alike                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| `an_unsupported_host_or_protocol_is_refused_with_no_fallback`                       | `udp`, `quic`, `unix`, `http` and `dns` are each `protocol-unsupported` at load, with the `relay:protocol-unsupported` capability named; six host forms that are not a literal address or a plain DNS name are `host-unsupported`; an ingress port that cannot be bound is `listen-not-loopback`; a declared destination nothing accepts is `destination-unreachable` on the pair; a scoped health path answers 200 and an unscoped one and an undeclared endpoint are refused by name                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
+| `a_relay_is_charged_to_the_budget_and_a_grant_too_small_gets_none`                  | The ledger's own usage shows one connection per pair, both buffers of each, and one pid for the agent; closing gives all of it back; a grant node too narrow refuses as `relay-budget` and charges nothing; a table past the whole-grant pair bound is `too-many-slots`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
+| `the_pairs_are_the_bound_and_no_descriptor_is_ever_sent`                            | Both of an endpoint's pairs carry work and are then spent, there is no third, and a `MSG_PEEK` with a control buffer on every slot finds zero `SCM_RIGHTS` messages                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| `grant_host_relay_carries_a_job_in_its_own_network_namespace`                       | The grant-tier run: a job in its own loopback-only namespace, with the agent forked by its PID 1, writes a row to a host database through a setup-time pair and gets the reply, and a connect to an undeclared host service from inside the namespace is refused. Named prerequisites; reports itself not run without them (`ci/not-run-in-ci.tsv`)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| Unit suite (`relay.rs`)                                                             | Every protocol but TCP and every class-direction mismatch refused by name; the endpoint id as the incarnation and the whole declaration, so a changed destination is a different endpoint; a table refusing a duplicate name and a reused loopback port while allowing one number on each side; setup making one pair per slot with no host destination in the agent's table, and refusing an undeclared name, a health name from a spec and a past expiry; an open frame's destination fields parsed only to be refused; a DNS answer refused whole when it moves; revocation and expiry closing the gate; a slot spent once; a frame bounded; the pump carrying both ways within its bound; loopback-only addresses                                                                                                                                                                                                                                                                                                               |
+
+Defeat runs, in `tests/network_relay.rs`. All four use one unauthorized
+endpoint canary: a declared-to-nobody loopback service, as its own process,
+that records every byte it is sent. Undefeated its record is empty in every
+one of them.
+
+| Mechanism removed                                                                                                    | Fixture and result                                                                                                                                                                                                                                                                                                                                                                                                             |
+| -------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| The immutable destination (`relay::Defeat::CallerDestination`, `wire_server::Defeat::RelayCallerDestination`)        | The daemon honours the `host` and `port` the job put in its open frame, the way a SOCKS or HTTP CONNECT proxy does. The job then names the canary's address and the planted secret reaches it; undefeated the frame is refused as `caller-destination-refused` and the canary records nothing                                                                                                                                  |
+| The descriptor invariant (`relay::Defeat::LeakControlDescriptor`, `wire_server::Defeat::RelayLeakControlDescriptor`) | Setup installs in the job a control descriptor for every endpoint the daemon declares, not only the granted ones — one leaked descriptor is the whole capability of that endpoint. The job drives the ungranted endpoint's pair straight to the canary; undefeated the job holds exactly the granted pairs, the ungranted endpoint has no id in this relay at all, and its guessed id on a granted slot is `endpoint-mismatch` |
+| The slot-to-endpoint binding (`relay::Defeat::NoEndpointBinding`, `wire_server::Defeat::RelayNoEndpointBinding`)     | A slot no longer carries one endpoint, so one granted pair addresses every endpoint the daemon declares, which is the state a daemon serving many incarnations is always in. The canary is reached through the database endpoint's own slot; undefeated the same frame is `endpoint-mismatch`                                                                                                                                  |
+| The per-open authority check (`relay::Defeat::NoExpiryCheck`, `wire_server::Defeat::RelayNoExpiryCheck`)             | The relay authorizes once at setup: revocation becomes a flag nothing consults and closes nothing. A pair opens on a revoked grant and carries a row to the database; undefeated the open is refused as `relay-revoked`                                                                                                                                                                                                        |
+
+Not implemented by this feature, and not claimed:
+
+- Any protocol but TCP. UDP, QUIC and a unix destination are refused by name at
+  declaration load. The datagram capability is `fastenv-network-datagrams` and
+  the per-workload protocol inventory is
+  `fastenv-network-protocol-compat`; neither has a probe or a row here, and a
+  TCP reachability result is never recorded as one.
+- Name resolution inside the job. A job resolves nothing: it connects to a
+  loopback port the operator declared, and the daemon resolves the destination.
+  There is no DNS relay and no resolver endpoint class.
+- A general outbound socket, a host route, a bridge, a veth pair, an address,
+  an nftables or iptables rule, and any change to `melt-runtime`'s bridge tier
+  (`melt/crates/melt-runtime/src/net.rs`), which stays the legacy root-tier
+  consumer it was. Nothing here is a switch away from it.
+- Egress names an operator lists in `Config::egress_endpoints` without a relay
+  declaration. On a daemon with no relay table those are admitted and carry
+  nothing, which is what this daemon did before this feature; a daemon with a
+  relay table advertises that table's names instead, so a name it cannot carry
+  is not advertised, and a spec naming an undeclared endpoint is refused by
+  field.
+- Relay telemetry. `Relay::stats` counts opens, refusals by reason, bytes each
+  way and the destinations actually connected to, and nothing exports them
+  (`fastenv-runtime-telemetry`).
+- A relay that survives a restart. Pairs are the daemon's descriptors, so the
+  next daemon has none: a prepared incarnation adopted at restart has no relay,
+  and `relay_of` reports none for it rather than pretending one exists. The
+  reservation of a relay whose holder is gone is freed by the ledger reconcile
+  `Server::open` already runs.
+- CCSD-brokered credentials over a relay. `credentials.mode` is still `none`
+  only, and nothing here delivers a secret.
+- Grant-tier proof of the relay as a whole.
+  `crates/fastenv/tests/network_relay.rs` runs real processes, real sockets,
+  real `AF_UNIX` socketpairs and a real admission ledger as an ordinary uid,
+  and it proves the protocol, the immutable ids, the destination and DNS
+  validation, the bounds, the charge, expiry, revocation, the death of either
+  half, and every refusal. It proves **no network containment**: the fixture
+  launcher (`RelayHold`) unshares nothing, so the agent and the job share the
+  host's network namespace. The containment claim belongs to
+  `grant_host_relay_carries_a_job_in_its_own_network_namespace`, which needs the
+  named host-grant prerequisites and reports itself not run without them. Until
+  a protected grant runner executes it, the rest of the file is developer-host
+  (advisory) evidence and no profile is supported because of this feature.
+
 ### Capability and refusal matrix
 
 `Capabilities::admit` runs first in every adapter, before any side effect.
 
-| Request field         | Refused when                                                       | Field named           | Missing capability named |
-| --------------------- | ------------------------------------------------------------------ | --------------------- | ------------------------ |
-| `protocol`            | The version is not in `protocol_versions`                          | `protocol`            | `protocol-version`       |
-| `op`                  | The provider does not list the mutation                            | `op`                  | `op:<name>`              |
-| `incarnation`         | `activate`, `stop`, `signal`, `exec` or `remove` names none        | `incarnation`         | none                     |
-| `expected_generation` | The provider keeps no generations                                  | `expected_generation` | `generations`            |
-| `tier`                | `trusted` (always), or any tier the provider does not list         | `tier`                | `tier:<name>`            |
-| `profile`             | The provider does not list it                                      | `profile`             | `profile:<name>`         |
-| `credentials.mode`    | The provider does not list it, including `ccsd-proxy` today        | `credentials.mode`    | `credentials:<mode>`     |
-| `network.egress`      | A name the provider has not declared. The collector is never added | `network.egress`      | `egress:<name>`          |
-| `limits.disk_bytes`   | The provider declares neither `hard` nor `observed`                | `limits.disk_bytes`   | `disk`                   |
-| `image.digest`        | Not `sha256:` and 64 hex characters                                | `image.digest`        | none                     |
+| Request field         | Refused when                                                            | Field named           | Missing capability named        |
+| --------------------- | ----------------------------------------------------------------------- | --------------------- | ------------------------------- |
+| `protocol`            | The version is not in `protocol_versions`                               | `protocol`            | `protocol-version`              |
+| `op`                  | The provider does not list the mutation                                 | `op`                  | `op:<name>`                     |
+| `incarnation`         | `activate`, `stop`, `signal`, `exec` or `remove` names none             | `incarnation`         | none                            |
+| `expected_generation` | The provider keeps no generations                                       | `expected_generation` | `generations`                   |
+| `tier`                | `trusted` (always), or any tier the provider does not list              | `tier`                | `tier:<name>`                   |
+| `profile`             | The provider does not list it                                           | `profile`             | `profile:<name>`                |
+| `credentials.mode`    | The provider does not list it, including `ccsd-proxy` today             | `credentials.mode`    | `credentials:<mode>`            |
+| `network.egress`      | A name the provider has not declared. The collector is never added      | `network.egress`      | `egress:<name>`                 |
+| `network.ingress`     | A name the provider has not declared. Exposing a job is never automatic | `network.ingress`     | `ingress:<name>`                |
+| `readiness`           | `kind: exec` always: running a command inside the job has no server     | `readiness`           | `readiness:exec`                |
+| `readiness`           | No readiness endpoint is declared for the port                          | `readiness`           | `health:<port>`                 |
+| `readiness`           | The path is not one the declared endpoint scopes                        | `readiness`           | `health:health-path-not-scoped` |
+| `limits.disk_bytes`   | The provider declares neither `hard` nor `observed`                     | `limits.disk_bytes`   | `disk`                          |
+| `image.digest`        | Not `sha256:` and 64 hex characters                                     | `image.digest`        | none                            |
 
 The optional org VM profile (`profile: org-vm`) is refused by the first rule for every provider
 today. Its own refusals, which the per-org feature must enforce, are in
@@ -2023,6 +2235,39 @@ refusal and not a loss: `append` returns `Backpressure`, nothing is written and
 nothing is discarded, and the writer blocks on its own pipe. In a profile that
 declares the gap it is a `spool-full` gap record and coverage stops being
 complete.
+
+The bounded TCP relay adds these refusals ("The bounded TCP relay, as
+implemented"). Each is a `Refusal` on the field `network.relay` whose reason
+starts with the name below, and each names the capability `relay:<name>`. A
+refusal is the whole answer: there is no second path to try and no weaker
+destination substituted.
+
+| Reason                       | Refused when                                                                                                                                                                                                                                                                                                                     |
+| ---------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `protocol-unsupported`       | A declaration names any protocol but `tcp`. UDP and QUIC are `fastenv-network-datagrams`; a unix destination has no relay                                                                                                                                                                                                        |
+| `host-unsupported`           | A destination is neither a literal address nor a plain DNS name, or its port is 0, or an egress or ingress endpoint names no loopback port, or two endpoints of one side share a port, or two health endpoints name one job port, or one job-side port is both an egress listener inside the job and another endpoint's job port |
+| `class-flow-mismatch`        | The class's direction does not take the declared target, a health endpoint declares a listener, a non-health endpoint scopes paths, or an open frame carries a path on a non-health slot                                                                                                                                         |
+| `name-invalid`               | An endpoint name is not 1 to 64 of `[A-Za-z0-9_-]`, is declared twice, or the table is unreadable                                                                                                                                                                                                                                |
+| `too-many-endpoints`         | A table or a grant names more than 16 endpoints                                                                                                                                                                                                                                                                                  |
+| `too-many-slots`             | An endpoint, or a grant's whole set, names more than 64 setup-time pairs                                                                                                                                                                                                                                                         |
+| `buffer-out-of-range`        | `max_buffer_bytes` is outside 4 KiB to 1 MiB                                                                                                                                                                                                                                                                                     |
+| `dns-not-pinned`             | A DNS destination names no allowed address, which would make the resolver the authority                                                                                                                                                                                                                                          |
+| `endpoint-not-declared`      | A spec names an endpoint the operator's table does not hold, or the daemon has no table at all                                                                                                                                                                                                                                   |
+| `health-not-declared`        | A spec names a health endpoint, which only the daemon reaches, or a probe names an endpoint this incarnation has none of                                                                                                                                                                                                         |
+| `relay-expired`              | The grant is opened with an expiry in the past, or an open arrives past it                                                                                                                                                                                                                                                       |
+| `relay-revoked`              | An open arrives after the grant was revoked. Pairs already carrying bytes were closed by the revocation itself                                                                                                                                                                                                                   |
+| `relay-closed`               | An open arrives after the relay was closed by `stop` or `remove`                                                                                                                                                                                                                                                                 |
+| `caller-destination-refused` | An open frame names a `host`, `port` or `addr`. The destination is the operator's declaration for the endpoint the slot is bound to                                                                                                                                                                                              |
+| `endpoint-mismatch`          | An open frame names an endpoint id that is not the one this slot was bound to at setup, on either half                                                                                                                                                                                                                           |
+| `endpoint-not-granted`       | An in-process `RelayAuthority` call names another relay grant, or an endpoint id no endpoint of this grant holds                                                                                                                                                                                                                 |
+| `slots-exhausted`            | Every setup-time pair of the endpoint is spent. The bound is the pairs made at setup and nothing grows it                                                                                                                                                                                                                        |
+| `dns-not-declared`           | A declared name resolves to any address the operator did not pin. The answer is refused whole                                                                                                                                                                                                                                    |
+| `dns-unresolved`             | A declared name does not resolve, or resolves to nothing                                                                                                                                                                                                                                                                         |
+| `destination-unreachable`    | The declared destination did not accept, or nothing in the job accepts on the declared job port, or a readiness path answered nothing                                                                                                                                                                                            |
+| `health-path-not-scoped`     | A health endpoint scopes no path, scopes one that is not an absolute path without a query, or a probe asks for a path outside the scoped set                                                                                                                                                                                     |
+| `listen-not-loopback`        | A declared ingress port cannot be bound on `127.0.0.1`. The relay binds no other address                                                                                                                                                                                                                                         |
+| `relay-budget`               | The grant chain cannot hold the pairs, their buffers and the agent process, or a setup-time socketpair or relay thread cannot be made. Nothing is created and nothing charged                                                                                                                                                    |
+| `agent-gone`                 | The relay agent in the job answered nothing. The job has no network, and no weaker path stands in                                                                                                                                                                                                                                |
 
 ### Docker backend, as implemented
 

@@ -954,6 +954,8 @@ fn empty_caps() -> Capabilities {
         credential_modes: vec![],
         operations: vec![],
         egress_endpoints: vec![],
+        ingress_endpoints: vec![],
+        health_endpoints: vec![],
         disk: None,
         durable_operations: false,
         generations: false,

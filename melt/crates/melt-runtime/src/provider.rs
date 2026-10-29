@@ -152,6 +152,10 @@ impl Backend for LocalProvider {
             credential_modes: vec![],
             operations: vec!["stop".into()],
             egress_endpoints: vec![],
+            // This provider carries no relay, so it declares no ingress and
+            // no readiness endpoint. An empty list is a valid, honest report.
+            ingress_endpoints: vec![],
+            health_endpoints: vec![],
             disk: None,
             durable_operations: false,
             generations: false,

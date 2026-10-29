@@ -1122,6 +1122,10 @@ struct View {
     fork: Option<String>,
     images: Vec<String>,
     endpoints: Vec<String>,
+    /// The declared ingress a spec asks to expose. Scoped by the same grant
+    /// field as egress: which of the operator's declared endpoints a caller
+    /// may use is the grant's, not the request's (`fastenv-network-relay`).
+    ingress: Vec<String>,
     mounts: Vec<String>,
     tier: Option<String>,
     profile: Option<String>,
@@ -1197,6 +1201,12 @@ fn v1_view(top: &serde_json::Map<String, Value>) -> Result<View, Refusal> {
             .and_then(|n| n.get("egress")),
         "network.egress",
     )?;
+    let ingress = str_list(
+        spec.get("network")
+            .and_then(Value::as_object)
+            .and_then(|n| n.get("ingress")),
+        "network.ingress",
+    )?;
     // A version 1 volume mount names an operator-registered volume by `name`.
     let mut mounts = vec![];
     for m in spec
@@ -1241,6 +1251,7 @@ fn v1_view(top: &serde_json::Map<String, Value>) -> Result<View, Refusal> {
         fork: None,
         images,
         endpoints,
+        ingress,
         mounts,
         tier: spec.get("tier").and_then(Value::as_str).map(str::to_owned),
         profile: spec
@@ -1343,6 +1354,7 @@ fn view_of(v: &Value) -> Result<View, Refusal> {
     }
     let net = top.get("network").and_then(Value::as_object);
     let endpoints = str_list(net.and_then(|n| n.get("egress")), "network.egress")?;
+    let ingress = str_list(net.and_then(|n| n.get("ingress")), "network.ingress")?;
     let mut resources = BTreeMap::new();
     let mut take = |m: &serde_json::Map<String, Value>| -> Result<(), Refusal> {
         for (k, val) in m {
@@ -1386,6 +1398,7 @@ fn view_of(v: &Value) -> Result<View, Refusal> {
         fork,
         images,
         endpoints,
+        ingress,
         mounts: mount_ids(top.get("mounts"))?
             .into_iter()
             .chain(mount_ids(top.get("volumes"))?)
@@ -1640,6 +1653,13 @@ impl Conn {
         for e in &v.endpoints {
             if !grant.endpoints.contains(e) {
                 return Err(refuse("network.egress", NOT_GRANTED));
+            }
+        }
+        // A declared ingress is an endpoint too: exposing the job on host
+        // loopback needs the grant to name it, exactly as reaching out does.
+        for e in &v.ingress {
+            if !grant.endpoints.contains(e) {
+                return Err(refuse("network.ingress", NOT_GRANTED));
             }
         }
         for m in &v.mounts {

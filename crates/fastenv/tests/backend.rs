@@ -19,6 +19,12 @@ fn caps() -> Capabilities {
         credential_modes: vec!["none".into(), "file".into()],
         operations: ["create", "exec", "stop"].map(String::from).to_vec(),
         egress_endpoints: vec!["queue-api".into()],
+        ingress_endpoints: vec!["web".into()],
+        health_endpoints: vec![fastenv::relay::HealthEndpoint {
+            name: "web-health".into(),
+            port: 8080,
+            paths: vec!["/healthz".into()],
+        }],
         disk: None,
         durable_operations: false,
         generations: true,
