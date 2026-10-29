@@ -471,6 +471,9 @@ pub fn serve_gated(
     root: PathBuf,
     auth: Arc<crate::socket_grant::Authority>,
 ) -> Result<()> {
+    // Before the first accept, so that no request byte arrives without the
+    // credentials of the process that sent it.
+    crate::socket_grant::enable_passcred(&listener).context("enable SO_PASSCRED")?;
     let root = Arc::new(root);
     let tel = Arc::new(Telemetry::from_env());
     for stream in listener.incoming() {
@@ -529,9 +532,7 @@ fn serve_gated_connection_impl(
     stream: UnixStream,
     #[cfg(debug_assertions)] defeat: crate::socket_grant::Defeat,
 ) -> Result<()> {
-    use crate::socket_grant::{
-        Admit, FramedStreamReader, PeerProof, SenderPeer, UnverifiablePeer, TOKEN_INVALID,
-    };
+    use crate::socket_grant::{Admit, FramedStreamReader, PeerProof, SenderPeer, TOKEN_INVALID};
     let mut conn = auth
         .connect_stream(&stream)
         .context("cannot pin the peer")?;
@@ -541,8 +542,6 @@ fn serve_gated_connection_impl(
     }
     let mut writer = stream.try_clone().context("clone the socket")?;
     let mut reader = FramedStreamReader::new(stream).context("enable framed stream reading")?;
-
-    let mut cached_sender: Option<(libc::pid_t, libc::uid_t, SenderPeer)> = None;
 
     loop {
         let (line, cred) = match reader.next_request() {
@@ -561,32 +560,14 @@ fn serve_gated_connection_impl(
                 break;
             }
         };
-
-        if line.trim().is_empty() {
-            continue;
-        }
-
-        let is_cached = match &cached_sender {
-            Some((pid, uid, _)) => *pid == cred.pid && *uid == cred.uid,
-            None => false,
-        };
-
-        if !is_cached {
-            cached_sender = if cred.pid > 0 {
-                SenderPeer::of(cred.pid as u32, cred.uid)
-                    .ok()
-                    .map(|sp| (cred.pid, cred.uid, sp))
-            } else {
-                None
-            };
-        }
-
-        let sender_ref: &dyn PeerProof = match &cached_sender {
-            Some((_, _, ref sp)) => sp,
-            None => &UnverifiablePeer,
-        };
-
-        let reply = match conn.admit_sender(&line, Some(sender_ref)) {
+        // The sender is pinned for this line alone. A PID of 0 is a sender
+        // the daemon cannot see, and one that is gone cannot be pinned: with
+        // no sender, the stream connection refuses as `peer-unverifiable`.
+        let sender = u32::try_from(cred.pid)
+            .ok()
+            .filter(|&pid| pid > 0)
+            .and_then(|pid| SenderPeer::of(pid, cred.uid).ok());
+        let reply = match conn.admit_sender(&line, sender.as_ref().map(|p| p as &dyn PeerProof)) {
             Admit::Reply(v) => v,
             Admit::Admitted(adm) => {
                 let reply = match serde_json::from_value::<Request>(adm.request.clone()) {
@@ -601,10 +582,6 @@ fn serve_gated_connection_impl(
                 v
             }
         };
-
-        if sender_ref.now().map_or(true, |p| p.is_none()) {
-            cached_sender = None;
-        }
 
         let mut out = serde_json::to_string(&reply).context("serialize a reply")?;
         out.push('\n');
