@@ -3,7 +3,13 @@
 Status: version 0 (the `fork`, `exec`, `diff` and `du` operations below) is
 implemented in `crates/fastenv/src/service.rs`, feature `fastenv-service-seam`.
 Version 1, the general runtime contract in "Runtime contract, version 1" at the
-end of this document, is designed and **not implemented** as a service. Its
+end of this document, is served for a bounded set of operations:
+`fastenv-wire-lifecycle-server` implements `capabilities`, `create`, `prepare`,
+`activate`, `status`, `operation`, `stop` and `remove` as a server
+(`crates/fastenv/src/wire_server.rs`, `service::serve_v1`), behind the socket
+grant, on the durable journal, the admission ledger, a real cgroup and the
+prepare barrier. Everything else in the contract is still designed and not
+served. See "The version 1 lifecycle server, as implemented". Its
 `Backend` interface and client are implemented by `fastenv-backend-trait`. Its
 durable journal and restart recovery are implemented as libraries by
 `fastenv-runtime-journal-recovery`. The socket grant (job-scoped signed
@@ -20,8 +26,10 @@ skip. The profile-level conformance
 suite and its self-validation are implemented by
 `fastenv-runtime-conformance`. Atomic admission reservations, durable volume
 ownership with fenced writer attachment, and the cgroup limit semantics are
-implemented as libraries by `fastenv-runtime-admission-storage`. No version 1
-server calls any of them yet. Only the
+implemented as libraries by `fastenv-runtime-admission-storage`. The version 1 server calls the journal,
+recovery, the socket grant, the admission ledger, the cgroup limits and the
+launcher barrier; it does not call the layer cache or the live registry source,
+because it serves no `pull` and resolves no image digest to a tree. Only the
 "Implementation state of the interface" table in that section is a statement
 about code.
 
@@ -165,9 +173,10 @@ from upstream, does not resolve a tag, and does not ask docker.
 Designed 25 October 2026 by feature `fastenv-general-runtime-design`. This
 section is the canonical, normative summary. The chapters of
 [docs/technical/runtime-architecture/](../../../docs/technical/runtime-architecture/README.md)
-explain the reasoning. The service is not implemented. Each row names the feature
-that implements it, and a row is not a capability claim until that feature
-merges with executed evidence.
+explain the reasoning. The service is implemented for the bounded set of
+operations named in the status paragraph at the top of this document, and for
+nothing else. Each row names the feature that implements it, and a row is not a
+capability claim until that feature merges with executed evidence.
 
 Version 1 is a new negotiated interface. Feature `fastenv-backend-trait` implements
 the interface, not the service: `fastenv::backend` (`crates/fastenv/src/backend.rs`)
@@ -495,12 +504,18 @@ refusals in the safe direction, and the owner has not ruled on the spelling:
 Not implemented by this feature, and not claimed:
 
 - `fastenv serve` does not use the gate, and no operator command issues tokens.
-  Only the library (`Authority::issue_root`) and `service::serve_gated` do.
+  Only the library (`Authority::issue_root`), `service::serve_gated` and the
+  version 1 server (`wire_server`) do.
 - Revocation does not terminate a running `exec` or a running descendant. It
   closes the connection and refuses what follows. The "recorded policy for
-  running descendants" has no code, because no version 1 server exists.
-- No version 1 operation is served. A gated line that passes the gate and is
-  not a version 0 request is `bad_request`.
+  running descendants" has no code: the version 1 server serves no `exec`, so
+  there is no running descendant of a request for it to end.
+- `service::serve_gated` serves no version 1 operation: a gated line that passes
+  its gate and is not a version 0 request is `bad_request`. The version 1
+  operations are served by `wire_server`, which carries the same gate; the
+  version 1 request view of the gate was added by
+  `fastenv-wire-lifecycle-server` ("The version 1 lifecycle server, as
+  implemented").
 - Mount traversal pinning and symlink replacement have no code and no test.
   A request cannot name a host path at all, so there is no host path to
   traverse. Health probe and collector exporter records are not implemented.
@@ -1068,8 +1083,9 @@ conformance fails `code-is-held-until-activation` and `closing-the-barrier-runs-
 `mapping::conformance::Defeat::RootFallback` maps a root image to uid 0 instead of refusing it. The conformance
 fails `root-image-is-refused` and `root-group-is-refused` by name.
 
-Not done here, each owned by a dependent feature: server wiring of `prepare` and `activate` to the barrier and
-the preparation timeout (`fastenv-seam-services`), the CCSD activation receipt (`ccsd-bind-session-to-container`),
+Not done here, each owned by a dependent feature: the server wiring of `prepare` and `activate` to the barrier,
+since landed by `fastenv-wire-lifecycle-server` ("The version 1 lifecycle server, as implemented"); the
+preparation timeout, still unimplemented; the CCSD activation receipt (`ccsd-bind-session-to-container`),
 registry transport (`fastenv-registry-live-source`), log and event streams, recursive containment
 (`ctl-nested-containers-via-fastenv`), named-user resolution from an image's own files, and any consumer
 cutover. No owner decision is changed or needed by this feature.
@@ -1116,6 +1132,152 @@ grant-tier proof, the `grant-isolation` conformance row stays a gap, and this
 run is advisory. The full record, with the kernel, host, profile, commit and
 per-case assertions, is "What the I-5 defeat run recorded" in
 [redesign-architecture.md](redesign-architecture.md).
+
+### The version 1 lifecycle server, as implemented
+
+Feature `fastenv-wire-lifecycle-server`. Code: `crates/fastenv/src/wire_server.rs`
+and `service::serve_v1`, with `backend::WireBackend::connect_with_token` as the
+client half and the version 1 request view in `socket_grant` as the gate's.
+Evidence is `crates/fastenv/tests/wire_lifecycle.rs` (14 tests, every lane) and
+`grant_host_the_v1_lifecycle_server_runs_a_real_service` in
+`crates/fastenv/tests/grant_host.rs`, which has not run.
+
+What is served. A connection negotiates a major version before any operation
+and the server then answers `capabilities`, `create`, `prepare`, `activate`,
+`status` (the `snapshot` query), `operation`, `stop` and `remove`.
+`Capabilities` reports exactly those five mutations, the one tier `grant`, the
+one credential mode `none`, `durable_operations: true`, `generations: true`,
+`events: false`, `logs: false` and the 1 MiB frame bound. Nothing else is
+advertised, and `Capabilities::admit` refuses every other operation by field
+with the capability it lacks, before any side effect.
+
+What each operation does:
+
+- `create` admits the profile against the host's proven storage bound,
+  allocates the next immutable generation by compare-and-swap, and writes the
+  spec once under that generation's key, fsynced. A second `create` of the same
+  service is `already-exists`.
+- `prepare` allocates a fresh incarnation, reserves memory, CPU, pids, disk and
+  one container slot atomically up the grant chain, makes the cgroup
+  `inc-<incarnation>` under the daemon's reserved root with those limits, starts
+  the job held at the prepare barrier, places the held process in the cgroup,
+  then journals the process identity the host reports for it (boot ID, PID,
+  start time, cgroup). No image code has run when it returns. A second
+  `prepare` while one incarnation of the generation is live is
+  `incarnation-live`. Nothing is charged by a refusal, and a failure after the
+  launch closes the barrier, releases the reservation and fails the incarnation.
+- `activate` moves the incarnation to `activating`, which the journal refuses
+  without a durable identity, reads the identity from the host again, and
+  releases the barrier only under an `ActivationGrant` that matches both. The
+  release is the one external effect; a crash after it leaves the operation
+  `unknown`. A barrier no instance of this daemon holds is `barrier-closed`:
+  nothing pretends a release happened.
+- `stop` resolves only the incarnation the request named. A job still held at
+  the barrier is ended by closing it, with no signal. Otherwise the daemon opens
+  a pidfd for the journalled PID, checks the pinned process's start time and
+  cgroup against the journalled ones, and signals through that pidfd alone:
+  `SIGTERM` within the grace, then `SIGKILL`. A PID that fails any part is
+  `identity-mismatch` and is never signalled. Whatever the entrypoint left is
+  killed by cgroup, then the cgroup is removed and the reservation released.
+- `remove` is terminal: the journal takes it only from `exited` or `failed`, so
+  it can never end a running process.
+- `status` names the incarnation the service is running: the live incarnation of
+  the newest generation, or the newest allocated when none is live.
+  `Journal::snapshot` orders by allocation (`IncRec::seq`), because an
+  incarnation ID is a fresh UUID and does not order.
+- `operation` returns the stored operation of a request ID under the presenting
+  principal. A request the principal never made is `not_found`, never success.
+
+Authority. Every request line presents a `fgt1` job token and is bound to the
+kernel's `SCM_CREDENTIALS` for the process that wrote that line, pinned through
+a pidfd (`socket_grant`). The principal, the scope, the image, the tier, the
+profile and every per-request ceiling come from the token's grant, never from
+the request. On a version 1 line the gate reads the operation from `body.op` or
+from `query`, and the tier, profile, image digest, egress, volumes and limits
+from `body.spec`, so a host hook, a host path, a host account, a reserved
+attribute (including inside the spec's own `env`, `labels` or `annotations`
+maps), an undeclared endpoint and the `trusted` tier are each refused by name.
+`operation` is scopeless: it names a request ID inside a durable session, and
+the journal only ever returns a request of the presenting principal. The server
+asserts its own uid is not 0 and never changes uid, chowns for a caller, or
+falls back to a weaker provider.
+
+`credentials.mode` is `none` only, so nothing in this path waits on CCSD. `file`
+is refused because no secret is materialised, and `ccsd-proxy` because
+activation binding does not exist. Both name the capability they need.
+
+Restart. `Server::open` replays the journal, runs `recovery::reconcile` before
+the first accept, then reconciles the admission ledger against the journal's
+live inventory and removes the reserved cgroup of every incarnation that is no
+longer live. Only then is the token authority marked recovered; until it is,
+every request is `recovery-incomplete`. The daemon holds the only write end of
+each barrier, so a daemon that dies releases nothing: a held job reads EOF and
+exits 125 with `prepare barrier: ECANCELED`, having run no image code. A pidfd
+is kept for every adopted process, so a PID the journal names cannot come to
+mean another process while the daemon runs.
+
+What ran, and what is a fixture. `crates/fastenv/tests/wire_lifecycle.rs` runs
+the daemon as a separate operating-system process over a real unix socket with
+`SO_PASSCRED`, a real client (`WireBackend` over `UnixTransport`), a real
+fsynced journal, a real on-disk admission ledger, a real barrier pipe and a real
+`/bin/sh` that execs `sleep`. The daemon is ended with SIGKILL or stops dead at
+a named durable boundary, and the next daemon reconciles. cgroup v2 delegation
+is the one fixture: an ordinary uid on a host with a read-only `/sys/fs/cgroup`
+cannot make a cgroup, so `wire_server::fixture` lays the cgroup tree out as
+ordinary files and reports its membership in place of `/proc/<pid>/cgroup`.
+Start times, pidfds, signals and kills stay the kernel's. The run therefore
+proves the wiring, the durability and the refusals; it proves no containment and
+no profile, and it is developer-host (advisory) evidence, never grant-tier
+proof.
+
+| Case                                                                            | What it asserts                                                                                                                                                             |
+| ------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `the_server_advertises_only_what_it_implements`                                 | The five mutations, one tier, one mode, no events, no logs, no egress; the shared adapter vectors over the socket; `pull` refused by name though the grant allows it        |
+| `only_credentials_mode_none_is_served_and_the_trusted_tier_is_refused`          | `file` and `ccsd-proxy` refused with `credentials:<mode>`; `trusted` refused as `unsupported-tier`; nothing created                                                         |
+| `the_gate_refuses_host_paths_host_accounts_and_reserved_attributes`             | `host-path-refused`, `host-account-unauthorized`, `reserved-attribute` (also inside `spec.env`), `not-granted` for an undeclared endpoint, `scope-denied`, `token-missing`  |
+| `one_real_service_runs_through_the_whole_version_one_lifecycle`                 | create, prepare, activate, status, operation, stop, remove on one real process; the barrier holds until activate; one durable identity; the cgroup made and removed with it |
+| `a_daemon_that_dies_at_the_intent_boundary_leaves_unknown_and_launches_nothing` | Intent durable, nothing launched; the operation is `unknown`; the same request ID is never driven again; a new request ID works                                             |
+| `a_daemon_that_dies_at_the_launch_boundary_runs_no_code_and_reconciles`         | The held job dies with its daemon and runs no image code; the incarnation has no durable identity, is failed at restart, its cgroup swept and its reservation freed         |
+| `a_daemon_that_dies_at_the_result_boundary_leaves_a_running_service_uncertain`  | The release happened; the operation is `unknown`, the incarnation `Uncertain`, adopted and left running; a stop of it ends the process the journal named                    |
+| `a_caller_that_dies_before_its_reply_does_not_duplicate_the_launch`             | A caller killed before it reads its reply; the re-enrolled caller's retry is answered from the record; one request ID, one incarnation                                      |
+| `a_stale_stop_is_refused_and_the_replacement_keeps_running`                     | A stop naming an exited incarnation is `incarnation-state`; the replacement's process is untouched and `status` names the replacement                                       |
+| `a_journalled_pid_that_now_names_another_process_is_never_signalled`            | The journalled PID reports another start time and cgroup: the stop is `identity-mismatch` and the process stays alive                                                       |
+
+Defeat runs, both in `tests/wire_lifecycle.rs`:
+
+| Mechanism removed                                                      | Fixture and result                                                                                                                                                                                                                                                                         |
+| ---------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Durable request verification (`wire_server::Defeat::NoDurableRequest`) | The server stops presenting the caller's request ID to the journal, so nothing dedups. A daemon dies at the launch boundary and the caller retries the same request ID: the defeated server launches a second job (two incarnations), the undefeated one answers from the record (one)     |
+| Incarnation verification (`Defeat::NoIncarnationVerification`)         | The journal stops checking a mutation's target (`journal::Defeat::DisableIncarnationChecks`) and the server resolves a `stop` to the service's live process instead of the named one. The stale stop then ends the replacement; undefeated it is refused and the replacement keeps running |
+
+Not implemented by this feature, and not claimed:
+
+- `pull`, `replace`, `signal`, `exec`, `list`, `adopt`, `events`, `logs`, `gc`,
+  `bind_resource` and the controller, replica and attestation operations have no
+  server. `Capabilities` does not list them, and each is refused by field.
+- Image admission. `prepare` runs the spec's command through the launcher's own
+  root; it does not resolve the spec's image digest to a tree. The digest is
+  admitted by form, must be named in the grant, and is hashed into the
+  generation's immutable spec digest, and nothing else uses it. The layer cache
+  and the live registry source are still called by no server.
+- The domain watchdog, the preparation timeout and the health contract. The
+  launcher owns its own wait for `prepared`; a job that never reaches the
+  barrier fails `prepare` through the launcher's error, with no deadline of the
+  server's own. `status` reports `health: unobserved`.
+- Event and log streams. No streaming transport is served, so `events` and
+  `logs` are `false` in `Capabilities` and the client refuses them.
+- Volumes, the per-grant caps on log retention, connections and network
+  buffers, and limit-event delivery. `prepare` takes the workload reservation
+  and nothing else.
+- No operator command issues a token, and `fastenv serve` still serves version 0
+  only. `service::serve_v1` takes a `Server` a caller built, and the only
+  callers are the tests above.
+- Grant-tier proof. `grant_host_the_v1_lifecycle_server_runs_a_real_service`
+  has not run: it needs `FASTENV_HOST_GRANT=1` on a grant host, a `fastenv-ns`
+  at the grant path that speaks the `barrier` protocol, and a delegated cgroup
+  v2 subtree. It is listed by name in `ci/not-run-in-ci.tsv` and prints
+  `not run: <test>: <reason>` otherwise. No profile is supported because of this
+  feature.
 
 ### Capability and refusal matrix
 

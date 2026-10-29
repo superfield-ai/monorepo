@@ -1485,3 +1485,274 @@ fn grant_host_a_mapped_job_runs_as_the_image_user() {
     let refused = Command::new(GRANT_PATH).args(root).output().unwrap();
     assert_eq!(refused.status.code(), Some(2), "a root image identity ran");
 }
+
+// ---- the version 1 lifecycle server (fastenv-wire-lifecycle-server) ------------------------------------
+
+/// The grant-tier half of `crates/fastenv/tests/wire_lifecycle.rs`: the same version 1 server, the same
+/// client and the same assertions, with nothing fixtured. The launcher is the `fastenv-ns` installed at the
+/// grant path, so the job runs in its full sandbox; the cgroup is a real cgroup v2 cgroup under this uid's
+/// delegated subtree, so the journalled process identity and `recovery::reconcile` prove membership from the
+/// kernel instead of from a file.
+///
+/// Prerequisites, each named: FASTENV_HOST_GRANT=1 on a grant host, a `fastenv-ns` at the grant path that
+/// speaks the `barrier` protocol, and a delegated `user@UID.service` cgroup v2 subtree with the cpu, memory
+/// and pids controllers. Without them this prints "not run" and why, and the grant-tier proof of the version
+/// 1 server stays outstanding. It is listed in ci/not-run-in-ci.tsv.
+#[test]
+fn grant_host_the_v1_lifecycle_server_runs_a_real_service() {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::Arc;
+
+    use fastenv::backend::{
+        Backend, Credentials, DeploymentId, Envelope, Generation, ImageRef, IncarnationId,
+        Lifecycle, Limits, Mutation, NetworkSpec, OperationState, RequestId, Scope, ServiceId,
+        ServiceSpec, SessionId, UnixTransport, WireBackend,
+    };
+    use fastenv::launcher::barrier::host_boot_id;
+    use fastenv::run_cgroup::delegation_root;
+    use fastenv::socket_grant::{Enrollment, Grant, Peer};
+    use fastenv::wire_server;
+
+    let name = "grant_host_the_v1_lifecycle_server_runs_a_real_service";
+    if !grant_host(name) || !installed_launcher_speaks(name, "barrier") {
+        return;
+    }
+    let my_cgroup = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
+    let Some(delegated) = delegation_root(&my_cgroup, Path::new("/sys/fs/cgroup")) else {
+        eprintln!(
+            "not run: {name}: needs named prerequisites: a cgroup v2 subtree delegated to this uid \
+             (user@UID.service) with the cpu, memory and pids controllers"
+        );
+        return;
+    };
+    let lim = fastenv::run_cgroup::Limits {
+        memory: Some(1 << 28),
+        pids: Some(64),
+        cpus: Some(1.0),
+        cpu_weight: None,
+    };
+    if let Err(e) = fastenv::run_cgroup::check_controllers(&delegated, &lim) {
+        eprintln!("not run: {name}: needs named prerequisites: {e}");
+        return;
+    }
+    // The reserved root this daemon owns, under the delegated subtree, and the
+    // same path as a member of it reports in /proc/<pid>/cgroup.
+    let reported_delegated = delegated
+        .strip_prefix("/sys/fs/cgroup")
+        .map(|p| format!("/{}", p.display()))
+        .unwrap_or_else(|_| "/".to_owned());
+    let reserved_name = format!("fastenv-v1-{}", std::process::id());
+    let reserved = delegated.join(&reserved_name);
+    let _ = std::fs::create_dir(&reserved);
+    assert!(reserved.is_dir(), "cannot make {}", reserved.display());
+    let reported_reserved = format!(
+        "{}/{reserved_name}",
+        reported_delegated.trim_end_matches('/')
+    );
+    for c in ["cpu", "memory", "pids"] {
+        let _ = std::fs::write(reserved.join("cgroup.subtree_control"), format!("+{c}"));
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let job = Job::new();
+    let boot = host_boot_id().unwrap();
+    let cfg = wire_server::Config::new(
+        dir.path().join("state"),
+        &boot,
+        reserved.clone(),
+        &reported_reserved,
+    );
+    // The real launcher at the grant path. The job root, its binds and its
+    // overlay are the launcher's; this feature wires no image admission.
+    let launcher = Arc::new(GrantHold { job });
+    let server = wire_server::Server::open(
+        cfg,
+        launcher,
+        Box::new(fastenv::recovery::LinuxProbe::new(
+            Path::new("/sys/fs/cgroup"),
+            &reported_reserved,
+        )),
+    )
+    .expect("open the version 1 server on the grant host");
+
+    // SAFETY: getuid cannot fail.
+    let uid = unsafe { libc::getuid() };
+    assert_ne!(uid, 0, "the version 1 server never runs as host root");
+    let pid = std::process::id();
+    let seen = fastenv::recovery::observe_proc(Path::new("/proc"), pid)
+        .unwrap()
+        .unwrap();
+    let peer = Peer {
+        uid,
+        pid,
+        start_time: seen.start_time,
+        cgroup: seen.cgroup,
+    };
+    server
+        .authority()
+        .enroll(Enrollment::controller("caller", &peer, &boot))
+        .expect("enroll the caller");
+    let digest = format!("sha256:{}", "d".repeat(64));
+    let set = |v: &[&str]| -> BTreeSet<String> { v.iter().map(|s| s.to_string()).collect() };
+    let grant = Grant {
+        ops: set(&[
+            "capabilities",
+            "create",
+            "prepare",
+            "activate",
+            "status",
+            "operation",
+            "stop",
+            "remove",
+        ]),
+        deployments: set(&["shop"]),
+        services: set(&["render"]),
+        images: set(&[&digest]),
+        endpoints: BTreeSet::new(),
+        mounts: BTreeSet::new(),
+        tiers: set(&["grant"]),
+        profiles: set(&["native-worker"]),
+        ceilings: [
+            ("memory_bytes", 1u64 << 40),
+            ("cpus", 8_000),
+            ("pids", 4_096),
+            ("disk_bytes", 1 << 40),
+            ("wall_clock_secs", 86_400),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v))
+        .collect(),
+        mutation_budget: None,
+        delegate: false,
+    };
+    let issued = server
+        .authority()
+        .issue_root("caller", "job-grant-v1", grant, None, None)
+        .expect("issue the caller's token");
+    let sock = dir.path().join("s");
+    let listener = fastenv::service::bind(&sock).expect("bind the socket");
+    let serving = Arc::clone(&server);
+    std::thread::spawn(move || {
+        let _ = serving.serve(listener);
+    });
+
+    let t = UnixTransport::connect(&sock).expect("connect");
+    let c = WireBackend::connect_with_token(t, &[1], issued.token.expose()).expect("negotiate");
+    let caps = c.capabilities().unwrap();
+    assert_eq!(
+        caps.operations,
+        vec!["create", "prepare", "activate", "stop", "remove"]
+    );
+    assert_eq!(caps.credential_modes, vec!["none"]);
+
+    let scope = Scope {
+        deployment_id: DeploymentId::parse("shop").unwrap(),
+        service_id: ServiceId::parse("render").unwrap(),
+    };
+    let uuid = |n: u64| format!("00000000-0000-4000-8000-{n:012x}");
+    let session = SessionId::parse(&uuid(1)).unwrap();
+    let env =
+        |request: u64, gen: Option<u64>, inc: Option<&IncarnationId>, body: Mutation| Envelope {
+            protocol: 1,
+            session: session.clone(),
+            request: RequestId::parse(&uuid(request)).unwrap(),
+            scope: scope.clone(),
+            expected_generation: gen.and_then(Generation::new),
+            incarnation: inc.cloned(),
+            body,
+        };
+    let spec = ServiceSpec {
+        image: ImageRef {
+            repository: "acme/render".into(),
+            digest: digest.clone(),
+        },
+        command: vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            "echo ran > /workspace/ran; exec sleep 300".into(),
+        ],
+        env: BTreeMap::new(),
+        network: NetworkSpec::default(),
+        limits: Limits {
+            memory_bytes: Some(1 << 28),
+            cpus: Some(1.0),
+            pids: Some(64),
+            disk_bytes: Some(64 << 20),
+            wall_clock_secs: Some(0),
+        },
+        tier: "grant".into(),
+        profile: "native-worker".into(),
+        credentials: Credentials {
+            mode: "none".into(),
+        },
+        volumes: vec![],
+        files: vec![],
+        readiness: None,
+    };
+    let result = |op: &fastenv::backend::Operation| match &op.state {
+        OperationState::Succeeded { result } => result.clone(),
+        other => panic!("expected success, got {other:?}"),
+    };
+
+    let created = c
+        .submit(&env(10, None, None, Mutation::Create { spec }))
+        .expect("create");
+    assert_eq!(result(&created)["generation"], serde_json::json!(1));
+    let prepared = c
+        .submit(&env(11, Some(1), None, Mutation::Prepare))
+        .expect("prepare");
+    let inc = IncarnationId::parse(result(&prepared)["incarnation"].as_str().unwrap()).unwrap();
+    // The cgroup is a real one, under the reserved root, named for the incarnation.
+    let cg = reserved.join(format!("inc-{inc}"));
+    assert!(cg.is_dir(), "{} is not a cgroup", cg.display());
+    assert_eq!(
+        std::fs::read_to_string(cg.join("pids.max")).unwrap().trim(),
+        "64",
+        "the admitted pids limit is not on the cgroup"
+    );
+    let members = std::fs::read_to_string(cg.join("cgroup.procs")).unwrap();
+    assert!(
+        !members.trim().is_empty(),
+        "the held job is not in its cgroup"
+    );
+    // The barrier holds: no image code has run.
+    std::thread::sleep(Duration::from_millis(500));
+    let snap = c.snapshot(&scope).unwrap();
+    assert_eq!(snap.services[0].lifecycle, Lifecycle::Prepared);
+
+    let activated = c
+        .submit(&env(12, Some(1), Some(&inc), Mutation::Activate))
+        .expect("activate");
+    let job_pid = result(&activated)["pid"].as_u64().unwrap() as u32;
+    let snap = c.snapshot(&scope).unwrap();
+    assert_eq!(snap.services[0].lifecycle, Lifecycle::Running);
+    // The journalled identity is the kernel's: the cgroup it names holds the pid.
+    let members = std::fs::read_to_string(cg.join("cgroup.procs")).unwrap();
+    assert!(
+        members.split_whitespace().any(|p| p == job_pid.to_string()),
+        "the running job {job_pid} is not in {}: {members}",
+        cg.display()
+    );
+
+    let stopped = c
+        .submit(&env(
+            13,
+            Some(1),
+            Some(&inc),
+            Mutation::Stop { grace_secs: 5 },
+        ))
+        .expect("stop");
+    assert!(matches!(stopped.state, OperationState::Succeeded { .. }));
+    let removed = c
+        .submit(&env(14, Some(1), Some(&inc), Mutation::Remove))
+        .expect("remove");
+    assert!(matches!(removed.state, OperationState::Succeeded { .. }));
+    assert!(
+        !cg.exists(),
+        "the incarnation's cgroup outlived it: {}",
+        cg.display()
+    );
+    let snap = c.snapshot(&scope).unwrap();
+    assert_eq!(snap.services[0].lifecycle, Lifecycle::Removed);
+    let _ = std::fs::remove_dir(&reserved);
+}

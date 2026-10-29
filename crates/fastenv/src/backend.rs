@@ -6,11 +6,12 @@
 //   - docs/technical/runtime-architecture/04-fastenv-service.md
 //   - docs/technical/runtime-architecture/05-providers.md ("One backend contract")
 //
-// This module is the interface and its client half. It is not a service. No
-// fastenv server speaks version 1 yet, so nothing here claims that a native
-// provider exists. An adapter implements `Backend`, reports its own
-// `Capabilities`, and refuses what it has not proven, by field, before any
-// side effect. `run_adapter_contract` holds the vectors every adapter passes.
+// This module is the interface and its client half. It is not a service: the
+// server half of the operations fastenv serves today is `wire_server`
+// (`service::serve_v1`), and nothing here claims that a `Native` adapter
+// exists. An adapter implements `Backend`, reports its own `Capabilities`, and
+// refuses what it has not proven, by field, before any side effect.
+// `run_adapter_contract` holds the vectors every adapter passes.
 //
 // Rules this file keeps:
 //   - An operation is `pending`, `succeeded`, `failed` or `unknown`. An
@@ -1095,13 +1096,41 @@ pub struct WireBackend<T: Transport> {
     caps: Capabilities,
     started: Instant,
     window: Duration,
+    /// The job-scoped signed token (`socket_grant`) this client presents on
+    /// every line. `None` for a peer that serves version 1 without the gate.
+    token: Option<String>,
 }
 
 impl<T: Transport> WireBackend<T> {
     /// Negotiate a version and read the peer's capabilities. Fails if no
     /// common version exists.
-    pub fn connect(mut t: T, supported: &[u32]) -> Result<WireBackend<T>, BackendError> {
-        let hello = json!({ "hello": { "versions": supported } }).to_string();
+    pub fn connect(t: T, supported: &[u32]) -> Result<WireBackend<T>, BackendError> {
+        Self::connect_inner(t, supported, None)
+    }
+
+    /// As `connect`, presenting `token` on the negotiation line and on every
+    /// request after it. A gated server (`service::serve_v1`) refuses a line
+    /// with no token as `token-missing`, so a client of one connects this way.
+    /// The token is a secret: it is never logged and never put in a reply.
+    pub fn connect_with_token(
+        t: T,
+        supported: &[u32],
+        token: &str,
+    ) -> Result<WireBackend<T>, BackendError> {
+        Self::connect_inner(t, supported, Some(token.to_owned()))
+    }
+
+    fn connect_inner(
+        mut t: T,
+        supported: &[u32],
+        token: Option<String>,
+    ) -> Result<WireBackend<T>, BackendError> {
+        // `op` names the read the gate authorizes; `hello` carries the versions.
+        let mut hello = json!({ "op": "capabilities", "hello": { "versions": supported } });
+        if let Some(tok) = &token {
+            hello["token"] = Value::String(tok.clone());
+        }
+        let hello = hello.to_string();
         let reply = t
             .exchange(&hello)
             .map_err(|e| BackendError::NotSent(e.message))?;
@@ -1129,6 +1158,7 @@ impl<T: Transport> WireBackend<T> {
             caps,
             started: Instant::now(),
             window: SESSION_RETRY_WINDOW,
+            token,
         })
     }
 
@@ -1139,7 +1169,14 @@ impl<T: Transport> WireBackend<T> {
     }
 
     fn call(&self, v: &Value) -> Result<Result<Value, BackendError>, TransportError> {
-        let line = v.to_string();
+        let line = match (&self.token, v.as_object()) {
+            (Some(tok), Some(o)) => {
+                let mut o = o.clone();
+                o.insert("token".into(), Value::String(tok.clone()));
+                Value::Object(o).to_string()
+            }
+            _ => v.to_string(),
+        };
         if line.len() > self.caps.bounds.max_frame_bytes {
             return Ok(Err(BackendError::Frame(format!(
                 "{} bytes exceeds the frame bound",
