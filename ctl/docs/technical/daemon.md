@@ -685,7 +685,14 @@ via `RunExecutor::run_full_env_with_grants`):
    `sandbox`; `network` granted → `network = <egress_network>` plus literal
    `HTTP_PROXY=`/`HTTPS_PROXY=` pushed into `docker_args` (the idiom
    `forge_sandbox::docker_argv` already uses for the private login `HOME`); `image`
-   granted → replace `image`; `docker_arg` granted → append. Cache mounts
+   granted → replace `image`; `docker_arg` granted → append. Whenever that
+   proxy env is pushed, `NO_PROXY` and `no_proxy` are pushed with it, holding
+   `127.0.0.1,localhost,::1` merged into whatever value the step or the grant
+   already set, after the `docker_arg` args so the merged value is the one
+   docker keeps (`flowd-lane-proxy-sets-no-no-proxy`). Without them a client
+   that honors the proxy for every destination — bun's `fetch`, 1.3.14 and
+   1.4.4 — sends a step's request to a server the step itself started on
+   `127.0.0.1` to the egress proxy, which refuses it with a bare 403. Cache mounts
    from `step.cache` are rooted under `cache_root` exactly as
    `universal-isolation.md` §"Per-step build caches" specifies.
 4. **Secrets directory.** `mkdir -m 0700 <run_root>/<run-id>`; for each
