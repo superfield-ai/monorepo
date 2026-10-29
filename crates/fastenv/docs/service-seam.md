@@ -367,10 +367,11 @@ Recovery rules, in `recovery::reconcile`:
 `crates/fastenv/src/socket_grant.rs` implements the owner decision of 25
 October 2026 (chapter 9, "Socket access and principal assignment") and
 `service::serve_gated` puts it in front of the version 0 operations. Evidence is
-`crates/fastenv/tests/socket_grant.rs`. It ran fake peers, plus a real unix
-socket pair whose peer is the test process, pinned by `SO_PEERCRED` and a
-pidfd. It ran no container, no namespace launcher and no `fastenv serve`. It is
-developer-host (advisory) evidence.
+`crates/fastenv/tests/socket_grant.rs`. It tests fake peers and real OS processes
+over real unix socket pairs, including descriptor passing via `SCM_RIGHTS` between
+independent processes while the connection creator remains alive. It ran no
+container, no namespace launcher and no `fastenv serve`. It is developer-host
+(advisory) evidence.
 
 Rules as implemented:
 
@@ -380,12 +381,57 @@ Rules as implemented:
   principal), service generation, incarnation, job, ancestor token IDs, the
   grant, issue time and expiry. A missing or unknown claim fails to parse and is
   refused.
-- A connection carries no authority. `Conn::admit` checks every request line:
-  recovery is complete, the journal takes records, the signature, the claims,
-  the peer (uid, pid, start time and cgroup read again for this request through
-  the held pidfd) against the enrollment of the token's principal, revocation of
-  the token and of every ancestor, the live state of the incarnation, expiry,
-  then the request against the grant. Nothing is cached between requests.
+- A connection carries no authority, and neither does its creator. A
+  connected descriptor can be passed to another process, so `SO_PEERCRED`
+  names only the process that connected. `service::serve_gated` turns on
+  `SO_PASSCRED` for the listener before the first accept, so every request byte
+  carries the kernel's `SCM_CREDENTIALS` for the process that wrote it.
+  `FramedStreamReader` reads them with each line, and the gate pins that sender
+  through a pidfd for that line alone (`SenderPeer`). `Conn::admit_sender`
+  checks every request line: recovery is complete, the journal takes records,
+  the signature, the claims, the sender (uid, pid, start time and cgroup read
+  through the pidfd) against the enrollment of the token's principal, the
+  enrollment's boot ID against this boot, revocation of the token and of every
+  ancestor, the live state of the incarnation, expiry, then the request against
+  the grant. Nothing is cached between requests.
+- A stream connection never falls back to its creator. `Conn::admit` on a
+  connection from `Authority::connect_stream` refuses as `peer-unverifiable`.
+  `Authority::connect` is for a caller that supplies the proof of the sender
+  itself.
+- Descriptor transfer: a live creator that passes its connected descriptor and
+  its token to another enrolled process does not authorize that process. The
+  gate names the process that sent the line, and refuses it as
+  `token-audience-mismatch`. The holder's own requests, expiry, restart and
+  descendant revocation behave as before. An authorized process that proxies
+  for another at the application level acts under its own identity, and that
+  is outside this guarantee.
+- Bounded framing: a line is at most `MAX_LINE_BYTES` (1 MiB). A longer line, a
+  line whose sender changes before its newline, invalid UTF-8, or a message
+  that carries descriptors is refused as `token-invalid`, and the connection
+  closes. The gate closes every descriptor it was sent. A read that ends a line
+  within the bound and starts the next is not an oversized line.
+- A sender the gate cannot pin is refused as `peer-unverifiable`: one that
+  exited before the gate read its line, one in a PID namespace the daemon
+  cannot see, and bytes written before `SO_PASSCRED` was on.
+- Trust in the kernel: a process can claim another PID in `SCM_CREDENTIALS`
+  only with `CAP_SYS_ADMIN` over that PID's namespace, and another uid only with
+  `CAP_SETUID`. A fastenv job holds no capability
+  (`ns::drop_all_capabilities`). A PID reused after its sender exited names a
+  process whose start time no enrollment holds.
+- Defeat run: in a build with debug assertions,
+  `service::serve_gated_connection_with_defeat` with
+  `Defeat::SubstituteConnectionPeer` checks the connection creator in place of
+  the sender. The transferred-descriptor request is then admitted and reaches
+  the service, which shows the sender check is what refuses it.
+- Evidence is `crates/fastenv/tests/socket_grant.rs`:
+  `real_processes_direct_token_and_transferred_descriptor_with_defeat`,
+  `stale_peer_and_revoked_old_connection_cases`,
+  `a_request_from_a_sender_that_exited_before_the_gate_read_it_is_refused`,
+  `a_line_whose_sender_changes_midway_is_refused_and_closes_the_connection`,
+  `expiry_and_descendant_revocation_hold_for_a_real_holder_on_the_sender_path`,
+  `bounded_framing_refuses_oversized_lines`,
+  `a_line_of_the_full_bound_pipelined_behind_another_is_admitted` and
+  `a_request_that_carries_descriptors_is_refused_and_the_gate_keeps_none`.
 - Enrollment is `Authority::enroll`. A sandbox caller is enrolled from the
   durable identity the journal holds for its incarnation. A host controller is
   enrolled from an operator-owned record naming one pinned process. A host uid
