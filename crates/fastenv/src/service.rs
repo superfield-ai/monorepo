@@ -592,3 +592,20 @@ fn serve_gated_connection_impl(
     }
     Ok(())
 }
+
+// ---- the version 1 lifecycle server (feature `fastenv-wire-lifecycle-server`) ---
+//
+// Kept apart from the version 0 code above, as the contract is: a connection
+// negotiates a major version before any operation, and version 0's
+// unversioned `fork`, `exec`, `diff` and `du` keep their meaning. A version 1
+// connection speaks `wire_server`, which carries its own gate, journal,
+// admission ledger and launcher.
+
+/// Bind `socket` and serve version 1 on it, behind the socket grant. The
+/// server reconciled the host before this returns its first reply: `Server::open`
+/// runs restart recovery, and the token authority refuses every request until
+/// it completes.
+pub fn serve_v1(socket: &Path, server: &Arc<crate::wire_server::Server>) -> Result<()> {
+    let listener = bind(socket)?;
+    server.serve(listener).context("serve version 1")
+}

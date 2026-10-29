@@ -1,0 +1,1519 @@
+// wire_server.rs — the version 1 lifecycle server: the fastenv side of the
+// runtime contract, over the real unix socket.
+//
+// Canonical docs:
+//   - crates/fastenv/docs/service-seam.md ("Runtime contract, version 1", and
+//     "The version 1 lifecycle server, as implemented")
+//   - docs/technical/runtime-architecture/04-fastenv-service.md
+//
+// This is the server half of `backend.rs`. It serves a negotiated, bounded
+// version 1 connection and wires together the libraries the dependency
+// features built, each one at the boundary that owns it:
+//
+//   - `socket_grant` gates every request line. Authority is the token and the
+//     kernel's view of the process that wrote the line, never a request field.
+//   - `journal` makes intent durable before any effect and the result durable
+//     before the reply. A repeated request ID returns the stored operation.
+//     A mutation names the exact incarnation it targets.
+//   - `quota::admission` reserves memory, CPU, pids, disk and a container slot
+//     atomically, up the grant chain, before anything is launched.
+//   - `run_cgroup` makes the incarnation's cgroup, named `inc-<incarnation>`,
+//     so the journalled identity and `recovery` can prove membership.
+//   - `launcher::barrier` holds the job after every containment layer is
+//     installed and before any image code runs. The daemon holds the only
+//     write end, so a daemon that dies releases nothing.
+//   - `recovery::reconcile` runs once at open, before the first accept, and
+//     adopts, kills or refuses by proven process identity.
+//
+// Rules this file keeps:
+//   - Only implemented operations are advertised. `capabilities` reports the
+//     five mutations below and nothing else, and `Capabilities::admit` refuses
+//     every other operation by name before any side effect.
+//   - `credentials.mode` is `none` only. `file` and `ccsd-proxy` are refused
+//     by name, so nothing here depends on CCSD.
+//   - A process is only ever signalled through a pidfd whose observed start
+//     time and cgroup equal the ones the journal recorded for the incarnation
+//     the request named. A PID that fails any part is never signalled.
+//   - There is no host root, no host-account change, and no fallback to a
+//     weaker provider. A refusal is the answer, never a retry somewhere else.
+//
+// Not implemented here, and not advertised: `pull`, `replace`, `signal`,
+// `exec`, `list`, `adopt`, `events`, `logs`, `gc`, `bind_resource` and the
+// controller and replica operations. Image admission (`layer_cache`,
+// `registry_source`) is not wired: `prepare` runs the spec's command through
+// the launcher's own root and does not resolve the spec's image digest to a
+// tree. The spec's digest is still admitted by form, named in the grant, and
+// hashed into the generation's immutable spec digest.
+
+use std::collections::BTreeMap;
+use std::io::{self, Write};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use serde_json::{json, Value};
+
+use crate::backend::{
+    decode_envelope, negotiate, Bounds, Capabilities, DiskBound, Envelope, ExitView, Generation,
+    IncarnationId, Lifecycle, Mutation, Refusal, ServiceSpec, Snapshot, PROTOCOL_VERSION,
+};
+use crate::journal::{
+    cgroup_name, Begin, Completed, Journal, JournalError, Options, Outcome, ProcessIdentity, Ticket,
+};
+use crate::launcher::barrier::{ActivationGrant, Barrier, Held, HoldLauncher};
+use crate::quota::admission::{DiskGuarantee, DomainConfig, Ledger, Phase, StorageCapability};
+use crate::recovery::{self, Adopted, ProcessProbe, Report};
+use crate::run_cgroup;
+use crate::socket_grant::{self, Admit, Authority, FramedStreamReader, PeerProof, SenderPeer};
+
+/// The mutations this server implements. Nothing else is advertised, and
+/// `Capabilities::admit` refuses anything absent from this list by name.
+pub const SERVED_MUTATIONS: [&str; 5] = ["create", "prepare", "activate", "stop", "remove"];
+
+/// The only credential mode this server serves. `file` needs a materialised
+/// secret this feature does not place, and `ccsd-proxy` is refused until CCSD
+/// activation binding exists (`service-seam.md`, "CCSD baseline").
+pub const SERVED_CREDENTIAL_MODES: [&str; 1] = ["none"];
+
+/// The only tier of the contract.
+pub const TIER: &str = "grant";
+
+/// The exit status a daemon that stopped at a [`CrashPoint`] leaves.
+pub const CRASH_EXIT: i32 = 70;
+
+// ---- configuration ----------------------------------------------------------
+
+/// A deterministic point at which the daemon stops dead, for a crash test.
+/// `serve` never sets one: only a test that constructs a [`Server`] does, and
+/// it names the boundary it is proving.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CrashPoint {
+    /// Intent is durable and nothing has been done yet.
+    AfterIntent,
+    /// The job is launched and held, and no identity is journalled.
+    AfterLaunch,
+    /// The effect is complete and its result is not journalled.
+    BeforeResult,
+}
+
+/// A switch that turns one protection off so a test can show it is
+/// load-bearing. It exists only when debug assertions are on, so a release
+/// build has no such field.
+#[cfg(debug_assertions)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Defeat {
+    #[default]
+    None,
+    /// Drop durable request verification: the journal forgets a repeated
+    /// request ID (`journal::Defeat::DisableDedup`) and the server stops
+    /// returning the stored operation for one. A caller that lost a reply and
+    /// retried then gets its effect a second time.
+    NoDurableRequest,
+    /// Drop incarnation verification: the journal stops checking the target of
+    /// a mutation (`journal::Defeat::DisableIncarnationChecks`) and the server
+    /// resolves a `stop` to whatever process the service runs now instead of
+    /// to the incarnation the request named. A stale stop then reaches the
+    /// replacement.
+    NoIncarnationVerification,
+}
+
+/// What a daemon instance is: where its state lives, what it contains work in,
+/// and what it is willing to say it proves.
+pub struct Config {
+    /// The daemon's state root. The journal is `<dir>/journal`, the admission
+    /// ledger `<dir>/admission`, and the immutable generation specs
+    /// `<dir>/specs`.
+    pub dir: PathBuf,
+    pub boot_id: String,
+    /// The cgroup directory the daemon owns and makes `inc-<id>` under.
+    pub cgroup_root: PathBuf,
+    /// The same root as a member of it reports in `/proc/<pid>/cgroup`. On a
+    /// host with cgroup v2 delegation this is `cgroup_root` without the
+    /// `/sys/fs/cgroup` prefix.
+    pub reported_cgroup_root: String,
+    /// The trust domain's capacity and its two reserves.
+    pub domain: DomainConfig,
+    /// The grant node every reservation is charged to, under the domain.
+    pub grant_node: String,
+    /// The grant node's own limits. They may not exceed the work budget.
+    pub grant_limits: crate::quota::admission::Resources,
+    /// The profiles this daemon has passed. An empty list is a valid report.
+    pub profiles: Vec<String>,
+    /// The egress endpoint names an operator declared. Empty by default: the
+    /// collector is never added for a caller.
+    pub egress_endpoints: Vec<String>,
+    /// How the storage bound of this host was proven. `Observed` never claims
+    /// a hard bound, and refuses a hostile-writer profile.
+    pub storage: StorageCapability,
+    /// A test hook. `None` in every served configuration.
+    pub crash_at: Option<CrashPoint>,
+    /// Which operation `crash_at` fires for. `None` is every operation.
+    pub crash_op: Option<String>,
+    #[cfg(debug_assertions)]
+    pub defeat: Defeat,
+}
+
+impl Config {
+    /// A configuration with the contract's defaults: one grant node, the
+    /// `native-worker` profile, no egress, and an observed disk bound.
+    pub fn new(dir: PathBuf, boot_id: &str, cgroup_root: PathBuf, reported: &str) -> Config {
+        use crate::quota::admission::Resources;
+        let capacity = Resources {
+            memory_bytes: 64 << 30,
+            cpu_millis: 64_000,
+            pids: 65_536,
+            containers: 256,
+            pulls: 16,
+            expanded_bytes: 1 << 40,
+            writable_bytes: 1 << 40,
+            log_bytes: 1 << 30,
+            records: 1 << 20,
+            streams: 256,
+            connections: 1024,
+            network_buffer_bytes: 1 << 30,
+        };
+        let reserve = Resources {
+            memory_bytes: 1 << 30,
+            cpu_millis: 1_000,
+            pids: 1_024,
+            containers: 1,
+            pulls: 1,
+            expanded_bytes: 1 << 30,
+            writable_bytes: 1 << 30,
+            log_bytes: 1 << 20,
+            records: 4_096,
+            streams: 4,
+            connections: 16,
+            network_buffer_bytes: 1 << 20,
+        };
+        let domain = DomainConfig {
+            capacity,
+            control_plane: reserve,
+            headroom: reserve,
+        };
+        let grant_limits = domain.work_budget().unwrap_or_default();
+        Config {
+            dir,
+            boot_id: boot_id.to_owned(),
+            cgroup_root,
+            reported_cgroup_root: reported.trim_end_matches('/').to_owned(),
+            domain,
+            grant_node: "grant-root".to_owned(),
+            grant_limits,
+            profiles: vec!["native-worker".to_owned()],
+            egress_endpoints: vec![],
+            storage: StorageCapability::PROVEN_TODAY,
+            crash_at: None,
+            crash_op: None,
+            #[cfg(debug_assertions)]
+            defeat: Defeat::None,
+        }
+    }
+}
+
+// ---- the server -------------------------------------------------------------
+
+/// One prepared or running incarnation, as this daemon instance holds it. None
+/// of it survives a restart: `recovery::reconcile` decides from the journal and
+/// the host, never from memory.
+struct Job {
+    /// The only write end of the job's barrier pipe. Dropping it closes the
+    /// barrier, and the held job exits without running any image code.
+    barrier: Option<Barrier>,
+    /// The rest of the launcher's status stream, kept so the descriptor the
+    /// job writes to stays open.
+    _status: std::fs::File,
+    reap: Option<Box<dyn FnOnce() -> i32 + Send>>,
+}
+
+pub struct Server {
+    journal: Arc<Journal>,
+    auth: Arc<Authority>,
+    ledger: Ledger,
+    launcher: Arc<dyn HoldLauncher>,
+    probe: Box<dyn ProcessProbe + Send + Sync>,
+    caps: Capabilities,
+    cfg: Config,
+    jobs: Mutex<BTreeMap<String, Job>>,
+    /// What `recovery::reconcile` decided when this daemon opened.
+    recovery: RecoveryView,
+    /// The pidfd of every incarnation this daemon adopted at restart. Holding
+    /// them open means a PID the journal names cannot be reused under the
+    /// daemon's feet, so nothing it later signals is another process.
+    adopted: Mutex<Vec<Adopted>>,
+}
+
+/// What a restart decided, by incarnation. The pidfds themselves stay inside
+/// the server; this is the part a caller or a test can read.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RecoveryView {
+    pub adopted: Vec<IncarnationId>,
+    pub killed_unactivated: Vec<IncarnationId>,
+    pub exited_unobserved: Vec<IncarnationId>,
+    pub failed: Vec<IncarnationId>,
+    pub uncertain: Vec<(IncarnationId, String)>,
+    /// A PID that exists and is not the recorded process. Never signalled.
+    pub foreign_pids_untouched: Vec<(IncarnationId, u32)>,
+    pub killed_cgroups: Vec<String>,
+    /// Names under the reserved root that are not `inc-<uuid>`. Left alone.
+    pub unrecognized: Vec<String>,
+    /// Admission reservations freed because their holder is no longer live.
+    pub released_reservations: Vec<String>,
+}
+
+impl RecoveryView {
+    fn of(r: &Report) -> RecoveryView {
+        RecoveryView {
+            adopted: r.adopted.iter().map(|a| a.incarnation.clone()).collect(),
+            killed_unactivated: r.killed_unactivated.clone(),
+            exited_unobserved: r.exited_unobserved.clone(),
+            failed: r.failed.clone(),
+            uncertain: r.uncertain.clone(),
+            foreign_pids_untouched: r.foreign_pids_untouched.clone(),
+            killed_cgroups: r.killed_cgroups.clone(),
+            unrecognized: r.unrecognized.clone(),
+            released_reservations: vec![],
+        }
+    }
+}
+
+/// An error that stops a daemon from opening at all.
+#[derive(Debug)]
+pub enum OpenError {
+    Journal(JournalError),
+    Recovery(recovery::RecoveryError),
+    Admission(crate::quota::admission::AdmissionError),
+    Io(io::Error),
+}
+
+impl std::fmt::Display for OpenError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            OpenError::Journal(e) => write!(f, "journal: {e}"),
+            OpenError::Recovery(e) => write!(f, "recovery: {e}"),
+            OpenError::Admission(e) => write!(f, "admission: {e}"),
+            OpenError::Io(e) => write!(f, "io: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for OpenError {}
+
+impl From<JournalError> for OpenError {
+    fn from(e: JournalError) -> OpenError {
+        OpenError::Journal(e)
+    }
+}
+impl From<recovery::RecoveryError> for OpenError {
+    fn from(e: recovery::RecoveryError) -> OpenError {
+        OpenError::Recovery(e)
+    }
+}
+impl From<crate::quota::admission::AdmissionError> for OpenError {
+    fn from(e: crate::quota::admission::AdmissionError) -> OpenError {
+        OpenError::Admission(e)
+    }
+}
+impl From<io::Error> for OpenError {
+    fn from(e: io::Error) -> OpenError {
+        OpenError::Io(e)
+    }
+}
+
+impl Server {
+    /// Open the daemon: replay the journal, reconcile the host, free the
+    /// reservations of holders that are gone, then mark the token authority
+    /// recovered. Every request before this returns is refused as
+    /// `recovery-incomplete`, because the authority is not ready yet.
+    pub fn open(
+        cfg: Config,
+        launcher: Arc<dyn HoldLauncher>,
+        probe: Box<dyn ProcessProbe + Send + Sync>,
+    ) -> Result<Arc<Server>, OpenError> {
+        let mut opts = Options::new(&cfg.boot_id, &cfg.reported_cgroup_root);
+        #[cfg(debug_assertions)]
+        {
+            opts.defeat = match cfg.defeat {
+                Defeat::NoDurableRequest => crate::journal::Defeat::DisableDedup,
+                Defeat::NoIncarnationVerification => {
+                    crate::journal::Defeat::DisableIncarnationChecks
+                }
+                Defeat::None => crate::journal::Defeat::None,
+            };
+        }
+        let (journal, _replay) = Journal::open(&cfg.dir.join("journal"), opts)?;
+        let journal = Arc::new(journal);
+
+        // Reconcile the host before anything is served. A restart turns every
+        // operation with intent and no result into `unknown`; this decides what
+        // each process the journal names is now.
+        let report = recovery::reconcile(&journal, probe.as_ref())?;
+        let mut view = RecoveryView::of(&report);
+
+        let ledger = Ledger::open(&cfg.dir.join("admission"), cfg.domain)?;
+        if ledger.usage(&cfg.grant_node).is_none() {
+            ledger.add_grant(
+                crate::quota::admission::DOMAIN,
+                &cfg.grant_node,
+                cfg.grant_limits,
+            )?;
+        }
+        // The live inventory is complete: it is every incarnation the journal
+        // still holds in a charged phase, after reconcile moved the rest.
+        let live: std::collections::BTreeSet<String> = journal
+            .live_incarnations()
+            .iter()
+            .map(|i| i.id.to_string())
+            .collect();
+        view.released_reservations = ledger.reconcile(&live, true)?;
+
+        // A reserved cgroup of an incarnation that is no longer live has had
+        // its members killed by reconcile. Remove the empty directory.
+        for name in probe.list_reserved()? {
+            let Some(uuid) = name.strip_prefix("inc-") else {
+                continue;
+            };
+            let Ok(id) = IncarnationId::parse(uuid) else {
+                continue;
+            };
+            if !live.contains(id.as_str()) {
+                let _ = probe.remove_cgroup(&name);
+            }
+        }
+
+        std::fs::create_dir_all(cfg.dir.join("specs"))?;
+        // SAFETY: getuid cannot fail.
+        let uid = unsafe { libc::getuid() };
+        let auth = Authority::new(
+            Arc::clone(&journal),
+            Arc::new(crate::journal::SystemClock),
+            uid,
+        )?;
+        auth.mark_recovered();
+
+        let caps = Capabilities {
+            provider: "fastenv-native".to_owned(),
+            backend_version: 1,
+            protocol_versions: vec![PROTOCOL_VERSION],
+            tiers: vec![TIER.to_owned()],
+            profiles: cfg.profiles.clone(),
+            credential_modes: SERVED_CREDENTIAL_MODES.map(String::from).to_vec(),
+            operations: SERVED_MUTATIONS.map(String::from).to_vec(),
+            egress_endpoints: cfg.egress_endpoints.clone(),
+            disk: Some(match cfg.storage {
+                StorageCapability::Hard => DiskBound::Hard,
+                _ => DiskBound::Observed,
+            }),
+            durable_operations: true,
+            generations: true,
+            // No streaming transport is served, so neither is claimed.
+            events: false,
+            logs: false,
+            bounds: Bounds::default(),
+        };
+
+        Ok(Arc::new(Server {
+            journal,
+            auth,
+            ledger,
+            launcher,
+            probe,
+            caps,
+            cfg,
+            jobs: Mutex::new(BTreeMap::new()),
+            recovery: view,
+            adopted: Mutex::new(report.adopted),
+        }))
+    }
+
+    pub fn journal(&self) -> &Arc<Journal> {
+        &self.journal
+    }
+
+    pub fn authority(&self) -> &Arc<Authority> {
+        &self.auth
+    }
+
+    pub fn capabilities(&self) -> &Capabilities {
+        &self.caps
+    }
+
+    /// What `recovery::reconcile` decided when this daemon opened.
+    pub fn recovery(&self) -> &RecoveryView {
+        &self.recovery
+    }
+
+    /// How many adopted processes this daemon still holds a pidfd for. While a
+    /// pidfd is open the PID it names cannot come to mean another process.
+    pub fn adopted_pins(&self) -> usize {
+        self.adopted.lock().unwrap_or_else(|p| p.into_inner()).len()
+    }
+
+    pub fn ledger(&self) -> &Ledger {
+        &self.ledger
+    }
+
+    fn crash_if(&self, at: CrashPoint, op: &str) {
+        let this_op = self.cfg.crash_op.as_deref().is_none_or(|want| want == op);
+        if self.cfg.crash_at == Some(at) && this_op {
+            // The whole process stops here, with nothing flushed and no
+            // destructor run: exactly what a SIGKILL leaves behind. The
+            // barrier's write end closes with it, so every job this daemon
+            // holds reads EOF and runs no image code.
+            // SAFETY: `_exit` makes no allocation and runs no destructor.
+            unsafe { libc::_exit(CRASH_EXIT) };
+        }
+    }
+
+    // ---- the connection loop ------------------------------------------------
+
+    /// Serve connections behind the socket grant until the listener fails. One
+    /// thread per connection.
+    pub fn serve(self: &Arc<Self>, listener: UnixListener) -> io::Result<()> {
+        socket_grant::enable_passcred(&listener)?;
+        for stream in listener.incoming() {
+            let stream = stream?;
+            let me = Arc::clone(self);
+            std::thread::spawn(move || {
+                if let Err(e) = me.serve_connection(stream) {
+                    tracing::warn!(error = %e, "version 1 connection ended");
+                }
+            });
+        }
+        Ok(())
+    }
+
+    /// Serve one connection. Every request line presents a token and is bound
+    /// to the process that wrote it; a sender the daemon cannot pin is refused
+    /// as `peer-unverifiable` and no operation runs.
+    pub fn serve_connection(self: &Arc<Self>, stream: UnixStream) -> io::Result<()> {
+        let mut conn = self.auth.connect_stream(&stream)?;
+        let mut writer = stream.try_clone()?;
+        let mut reader = FramedStreamReader::new(stream)?;
+        loop {
+            let (line, cred) = match reader.next_request() {
+                Ok(Some(item)) => item,
+                Ok(None) => break,
+                Err(e) => {
+                    tracing::warn!(error = %e, "framing error on a version 1 connection");
+                    write_line(
+                        &mut writer,
+                        &refusal_reply(&Refusal::new("request", socket_grant::TOKEN_INVALID, None)),
+                    )?;
+                    break;
+                }
+            };
+            let sender = u32::try_from(cred.pid)
+                .ok()
+                .filter(|&pid| pid > 0)
+                .and_then(|pid| SenderPeer::of(pid, cred.uid).ok());
+            let reply = match conn.admit_sender(&line, sender.as_ref().map(|p| p as &dyn PeerProof))
+            {
+                Admit::Reply(v) => v,
+                Admit::Admitted(adm) => {
+                    let principal = adm.authority().principal.clone();
+                    let reply = self.answer(&principal, &adm.request);
+                    // A grant commit only ever claims a version 0 fork name.
+                    adm.commit();
+                    reply
+                }
+            };
+            write_line(&mut writer, &reply)?;
+            if conn.should_close() {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// Answer one admitted line. `principal` comes from the gate, never from
+    /// the line.
+    pub fn answer(&self, principal: &str, req: &Value) -> Value {
+        if req.get("hello").is_some() {
+            return self.hello(req);
+        }
+        match req.get("query").and_then(Value::as_str) {
+            Some("operation") => return self.query_operation(principal, req),
+            Some("snapshot") => return self.query_snapshot(principal, req),
+            Some(other) => {
+                return refusal_reply(&Refusal::new(
+                    "query",
+                    &format!("{other:?} is not a query this server serves"),
+                    Some(&format!("query:{other}")),
+                ))
+            }
+            None => {}
+        }
+        let line = req.to_string();
+        let env = match decode_envelope(&line, &self.caps.protocol_versions) {
+            Ok(e) => e,
+            Err(e) => return error_reply(&e),
+        };
+        self.mutate(principal, &env)
+    }
+
+    fn hello(&self, req: &Value) -> Value {
+        let offered: Vec<u32> = req
+            .get("hello")
+            .and_then(|h| h.get("versions"))
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_u64)
+                    .map(|v| v as u32)
+                    .collect()
+            })
+            .unwrap_or_default();
+        match negotiate(&offered, &self.caps.protocol_versions) {
+            Ok(version) => {
+                json!({"ok": true, "result": {"version": version, "capabilities": self.caps}})
+            }
+            Err(e) => error_reply(&e),
+        }
+    }
+
+    fn query_operation(&self, principal: &str, req: &Value) -> Value {
+        let Some(request) = req
+            .get("request")
+            .and_then(Value::as_str)
+            .and_then(|s| crate::backend::RequestId::parse(s).ok())
+        else {
+            return refusal_reply(&Refusal::new("request", "not a request id", None));
+        };
+        match self.journal.operation(principal, &request) {
+            Some(op) => json!({"ok": true, "result": op}),
+            // Never seen is never success. The caller may act under a new
+            // request ID; it may not read this as done.
+            None => json!({"ok": false, "error": {
+                "kind": "not_found",
+                "message": "no such request in this session's principal",
+            }}),
+        }
+    }
+
+    fn query_snapshot(&self, principal: &str, req: &Value) -> Value {
+        let scope = req.get("scope").cloned().unwrap_or(Value::Null);
+        let scope = match serde_json::from_value::<crate::backend::Scope>(scope) {
+            Ok(s) => s,
+            Err(e) => return refusal_reply(&Refusal::new("scope", &e.to_string(), None)),
+        };
+        let all = self.journal.snapshot(principal);
+        let snap = Snapshot {
+            revision: all.revision,
+            cursor: all.cursor,
+            services: all
+                .services
+                .into_iter()
+                .filter(|v| v.scope == scope)
+                .collect(),
+        };
+        json!({"ok": true, "result": snap})
+    }
+
+    // ---- mutations ----------------------------------------------------------
+
+    fn mutate(&self, principal: &str, env: &Envelope) -> Value {
+        // The shared admission rule runs first, in the server as in the client,
+        // so an unadvertised operation, tier, profile, mode or endpoint is
+        // refused by field before any side effect.
+        if let Err(r) = self.caps.admit(env) {
+            return refusal_reply(&r);
+        }
+        // A session is durable, and `begin` refuses an unopened one. Opening is
+        // idempotent for the principal that owns it, so a caller that lost its
+        // reply and reconnected keeps its retry window.
+        if let Err(e) = self.journal.open_session(principal, &env.session) {
+            return journal_error_reply(&e);
+        }
+        // The defeated server does not verify the caller's request against the
+        // durable record: it treats every line as a new request. A caller that
+        // lost its reply and retried then gets its effect a second time.
+        #[cfg(debug_assertions)]
+        let defeated = (self.cfg.defeat == Defeat::NoDurableRequest)
+            .then(|| rerequested(env))
+            .flatten();
+        #[cfg(debug_assertions)]
+        let env = defeated.as_ref().unwrap_or(env);
+        let ticket = match self.journal.begin(principal, env) {
+            Ok(Begin::Fresh(t)) => t,
+            Ok(Begin::Replay(op)) => return json!({"ok": true, "result": op}),
+            Err(e) => return journal_error_reply(&e),
+        };
+        self.crash_if(CrashPoint::AfterIntent, env.body.op());
+        let done = match &env.body {
+            Mutation::Create { spec } => self.do_create(&ticket, env, spec),
+            Mutation::Prepare => self.do_prepare(&ticket, env),
+            Mutation::Activate => self.do_activate(&ticket, env),
+            Mutation::Stop { grace_secs } => self.do_stop(&ticket, env, *grace_secs),
+            Mutation::Remove => self.do_remove(&ticket, env),
+            // `Capabilities::admit` refused every other operation above.
+            other => Err(StepError::Refused(Refusal::new(
+                "op",
+                &format!("{} does not implement {}", self.caps.provider, other.op()),
+                Some(&format!("op:{}", other.op())),
+            ))),
+        };
+        self.finish(&ticket, done)
+    }
+
+    /// Journal the outcome, then reply. A refusal that reached here already had
+    /// durable intent, so it is a failed operation and not a bare refusal: the
+    /// request ID is spent either way.
+    fn finish(&self, ticket: &Ticket, done: Result<Step, StepError>) -> Value {
+        self.crash_if(CrashPoint::BeforeResult, &ticket.op);
+        let (outcome, lifecycle, refusal) = match done {
+            Ok(step) => (Outcome::Succeeded(step.result), step.lifecycle, None),
+            Err(StepError::Refused(r)) => (Outcome::Failed(r.reason.clone()), None, Some(r)),
+            Err(StepError::Failed { reason, lifecycle }) => {
+                (Outcome::Failed(reason), lifecycle, None)
+            }
+            Err(StepError::Unknown(reason)) => {
+                return match self.journal.mark_unknown(ticket, &reason) {
+                    Ok(op) => json!({"ok": true, "result": op}),
+                    Err(e) => journal_error_reply(&e),
+                }
+            }
+        };
+        match self.journal.complete(ticket, outcome, lifecycle) {
+            Ok(Completed { operation, durable }) => {
+                if let Some(r) = refusal {
+                    return json!({"ok": false, "error": {
+                        "kind": "refused",
+                        "message": r.to_string(),
+                        "refusal": r,
+                        "operation": operation,
+                    }});
+                }
+                let mut v = json!({"ok": true, "result": operation});
+                if !durable {
+                    v["result"]["durable"] = json!(false);
+                }
+                v
+            }
+            Err(e) => journal_error_reply(&e),
+        }
+    }
+
+    fn do_create(
+        &self,
+        ticket: &Ticket,
+        env: &Envelope,
+        spec: &ServiceSpec,
+    ) -> Result<Step, StepError> {
+        // The profile is admitted against the storage bound this host proved.
+        // An observed bound refuses a hostile-writer profile rather than
+        // substituting polling for a bound it does not have.
+        self.ledger
+            .admit_profile(&spec.profile, self.cfg.storage)
+            .map_err(|e| StepError::Refused(e.refusal()))?;
+        let generation = self
+            .journal
+            .allocate_generation(ticket, spec)
+            .map_err(journal_step_error)?;
+        // The spec is immutable once its generation is allocated: it is written
+        // once, under the generation's key, and never rewritten.
+        self.write_spec(&ticket.principal, env, generation, spec)
+            .map_err(|e| StepError::Failed {
+                reason: format!("the generation spec cannot be stored: {e}"),
+                lifecycle: None,
+            })?;
+        Ok(Step {
+            result: json!({"generation": generation.get()}),
+            lifecycle: None,
+        })
+    }
+
+    fn do_prepare(&self, ticket: &Ticket, env: &Envelope) -> Result<Step, StepError> {
+        let incarnation = self
+            .journal
+            .allocate_incarnation(ticket)
+            .map_err(journal_step_error)?;
+        let generation = self
+            .journal
+            .incarnation(&incarnation)
+            .map(|v| v.generation)
+            .ok_or_else(|| StepError::Failed {
+                reason: "the incarnation just allocated is not in the journal".to_owned(),
+                lifecycle: None,
+            })?;
+        let spec = self
+            .read_spec(&ticket.principal, env, generation)
+            .map_err(|e| StepError::Failed {
+                reason: format!("the generation spec cannot be read: {e}"),
+                lifecycle: Some((incarnation.clone(), Lifecycle::Failed, None)),
+            })?;
+        let fail = |reason: String| StepError::Failed {
+            reason,
+            lifecycle: Some((incarnation.clone(), Lifecycle::Failed, None)),
+        };
+        self.journal
+            .transition(&incarnation, Lifecycle::Preparing, None, None)
+            .map_err(journal_step_error)?;
+
+        // Admission before any launch: memory, CPU, pids, disk and one
+        // container slot, charged to the grant and every ancestor in one step.
+        // Nothing is charged by a refusal.
+        let guarantee = if self.cfg.storage == StorageCapability::Hard {
+            DiskGuarantee::Hard
+        } else {
+            DiskGuarantee::Observed
+        };
+        self.ledger
+            .admit_workload(
+                incarnation.as_str(),
+                &self.cfg.grant_node,
+                &spec.limits,
+                &self.cfg.cgroup_root,
+                guarantee,
+                self.cfg.storage,
+            )
+            .map_err(|e| {
+                let r = e.refusal();
+                StepError::Failed {
+                    reason: format!("{}: {}", r.field, r.reason),
+                    lifecycle: Some((incarnation.clone(), Lifecycle::Failed, None)),
+                }
+            })?;
+
+        let step = self.launch(&incarnation, &spec);
+        if step.is_err() {
+            let _ = self.ledger.release(incarnation.as_str());
+        }
+        step.map_err(|e| match e {
+            StepError::Failed { reason, .. } => fail(reason),
+            other => other,
+        })?;
+        self.journal
+            .transition(&incarnation, Lifecycle::Prepared, None, None)
+            .map_err(journal_step_error)?;
+        let _ = self.ledger.set_phase(incarnation.as_str(), Phase::Prepared);
+        let pid = self
+            .journal
+            .incarnation(&incarnation)
+            .and_then(|v| v.identity.map(|i| i.pid))
+            .unwrap_or_default();
+        Ok(Step {
+            result: json!({
+                "incarnation": incarnation.to_string(),
+                "generation": generation.get(),
+                "pid": pid,
+            }),
+            lifecycle: None,
+        })
+    }
+
+    /// Make the cgroup, start the job held at the barrier, place it in the
+    /// cgroup, then journal the identity the host reports for it. No image code
+    /// has run when this returns.
+    fn launch(&self, inc: &IncarnationId, spec: &ServiceSpec) -> Result<(), StepError> {
+        let name = cgroup_name(inc);
+        let limits = run_cgroup::Limits {
+            memory: spec.limits.memory_bytes,
+            pids: spec.limits.pids,
+            cpus: spec.limits.cpus,
+            cpu_weight: None,
+        };
+        let cgroup =
+            run_cgroup::create_cgroup(&self.cfg.cgroup_root, &name, &limits).map_err(|r| {
+                StepError::Failed {
+                    reason: format!("the run cgroup cannot be made: {r}"),
+                    lifecycle: None,
+                }
+            })?;
+        // A failure before the job is held leaves only the cgroup to remove.
+        let no_job = |reason: String| {
+            let _ = self.probe.remove_cgroup(&name);
+            StepError::Failed {
+                reason,
+                lifecycle: None,
+            }
+        };
+        let (mut barrier, read) =
+            Barrier::new(inc.clone()).map_err(|e| no_job(format!("the barrier pipe: {e}")))?;
+        let held: Held = self
+            .launcher
+            .prepare(&spec.command, read)
+            .map_err(|e| no_job(format!("the launcher did not hold the job: {e}")))?;
+        let Held {
+            pid,
+            status,
+            wait: reap,
+        } = held;
+
+        // A failure once the job is held closes its barrier, so it exits
+        // without running any image code, waits for it, then removes the
+        // cgroup. Nothing is left running, unreaped or reserved.
+        let mut reap = Some(reap);
+        let mut abandon = |barrier: &mut Barrier, reason: String| -> StepError {
+            barrier.close();
+            if let Some(f) = reap.take() {
+                f();
+            }
+            let _ = self.probe.kill_cgroup(&name);
+            let _ = self.probe.remove_cgroup(&name);
+            StepError::Failed {
+                reason,
+                lifecycle: None,
+            }
+        };
+
+        // The job is held with every containment layer installed. Placing it in
+        // its cgroup now means the limits bind before the entrypoint execs, and
+        // the identity journalled below is an observation, not an intention.
+        let placed = std::fs::write(cgroup.join("cgroup.procs"), pid.to_string());
+        let observed = self.probe.observe(pid);
+        let identity = match (placed, observed) {
+            (Ok(()), Ok(Some(o))) if o.cgroup.ends_with(&name) => ProcessIdentity {
+                boot_id: self.cfg.boot_id.clone(),
+                pid,
+                start_time: o.start_time,
+                cgroup: o.cgroup,
+            },
+            (Err(e), _) => {
+                return Err(abandon(
+                    &mut barrier,
+                    format!("the job cannot be placed in {name}: {e}"),
+                ))
+            }
+            (_, Ok(Some(o))) => {
+                return Err(abandon(
+                    &mut barrier,
+                    format!("the held job reports cgroup {:?}, not {name}", o.cgroup),
+                ))
+            }
+            (_, Ok(None)) => return Err(abandon(&mut barrier, "the held job is gone".to_owned())),
+            (_, Err(e)) => {
+                return Err(abandon(
+                    &mut barrier,
+                    format!("the held job cannot be observed: {e}"),
+                ))
+            }
+        };
+        self.crash_if(CrashPoint::AfterLaunch, "prepare");
+        if let Err(e) = self.journal.record_identity(inc, identity.clone()) {
+            return Err(abandon(
+                &mut barrier,
+                format!("the identity is not durable: {e}"),
+            ));
+        }
+        if let Err(r) = barrier.bind_identity(identity) {
+            return Err(abandon(&mut barrier, format!("the barrier identity: {r}")));
+        }
+        self.jobs.lock().unwrap_or_else(|p| p.into_inner()).insert(
+            inc.to_string(),
+            Job {
+                barrier: Some(barrier),
+                _status: status,
+                reap,
+            },
+        );
+        Ok(())
+    }
+
+    fn do_activate(&self, ticket: &Ticket, _env: &Envelope) -> Result<Step, StepError> {
+        let inc = ticket
+            .incarnation
+            .clone()
+            .ok_or_else(|| StepError::Refused(Refusal::new("incarnation", "none named", None)))?;
+        // `Activating` needs the durable identity, so the journal refuses the
+        // move before any release can be authorized.
+        self.journal
+            .transition(&inc, Lifecycle::Activating, None, None)
+            .map_err(journal_step_error)?;
+        let view = self.journal.incarnation(&inc).ok_or_else(|| {
+            StepError::Refused(Refusal::new("incarnation", "unknown-incarnation", None))
+        })?;
+        let want = view.identity.clone().ok_or_else(|| {
+            StepError::Refused(Refusal::new("incarnation", "identity-not-durable", None))
+        })?;
+        // The identity is read from the host again now. A release is authorized
+        // only against what the journal holds and what the daemon sees.
+        let observed = match self.probe.observe(want.pid) {
+            Ok(Some(o)) => ProcessIdentity {
+                boot_id: self.cfg.boot_id.clone(),
+                pid: want.pid,
+                start_time: o.start_time,
+                cgroup: o.cgroup,
+            },
+            Ok(None) => {
+                return Err(StepError::Failed {
+                    reason: "the prepared job is gone".to_owned(),
+                    lifecycle: Some((inc, Lifecycle::Exited, Some(ExitView::Unobserved))),
+                })
+            }
+            Err(e) => {
+                return Err(StepError::Unknown(format!(
+                    "the prepared job cannot be observed: {e}"
+                )))
+            }
+        };
+        let grant = ActivationGrant::authorize(&self.journal, &inc, &observed)
+            .map_err(StepError::Refused)?;
+        let mut jobs = self.jobs.lock().unwrap_or_else(|p| p.into_inner());
+        let job = jobs.get_mut(inc.as_str()).ok_or_else(|| {
+            // Nothing in this daemon holds the barrier. Whatever is prepared was
+            // prepared by another instance, and its barrier closed when that
+            // instance died. The job cannot be released, and nothing pretends it was.
+            StepError::Refused(Refusal::new("incarnation", "barrier-closed", None))
+        })?;
+        let barrier = job.barrier.as_mut().ok_or_else(|| {
+            StepError::Refused(Refusal::new("incarnation", "barrier-closed", None))
+        })?;
+        // The release is the only external effect of `activate`. A crash after
+        // it and before the result leaves the operation `unknown`, which is
+        // what the contract says for an effect that cannot be re-run.
+        barrier.release(&grant).map_err(StepError::Refused)?;
+        drop(jobs);
+        let _ = self.ledger.set_phase(inc.as_str(), Phase::Running);
+        Ok(Step {
+            result: json!({"incarnation": inc.to_string(), "pid": want.pid}),
+            lifecycle: Some((inc, Lifecycle::Running, None)),
+        })
+    }
+
+    fn do_stop(
+        &self,
+        _ticket: &Ticket,
+        env: &Envelope,
+        grace_secs: u64,
+    ) -> Result<Step, StepError> {
+        let named = env
+            .incarnation
+            .clone()
+            .ok_or_else(|| StepError::Refused(Refusal::new("incarnation", "none named", None)))?;
+        let target = self.stop_target(env, &named)?;
+        let view = self.journal.incarnation(&target).ok_or_else(|| {
+            StepError::Refused(Refusal::new("incarnation", "unknown-incarnation", None))
+        })?;
+        let identity = view.identity.clone().ok_or_else(|| {
+            StepError::Refused(Refusal::new("incarnation", "identity-not-durable", None))
+        })?;
+
+        // A job this daemon still holds at the barrier has never run image
+        // code. Closing the barrier ends it without a signal.
+        let held = self
+            .jobs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get_mut(target.as_str())
+            .and_then(|j| j.barrier.as_mut().map(|b| b.is_held()))
+            .unwrap_or(false);
+
+        // `Stopping` is only on the lifecycle diagram from `Running`,
+        // `Prepared` through `Uncertain`, or `Uncertain`. A prepared job that
+        // never activated goes straight to `Exited`, which the diagram allows,
+        // and no state is invented for it.
+        if crate::journal::can_transition(view.lifecycle, Lifecycle::Stopping) {
+            self.journal
+                .transition(&target, Lifecycle::Stopping, None, None)
+                .map_err(journal_step_error)?;
+            let _ = self.ledger.set_phase(target.as_str(), Phase::Stopping);
+        }
+
+        let exit = if held {
+            // The barrier closes, the job reads EOF and exits 125 with
+            // `prepare barrier: ECANCELED`. No image code ever ran, and
+            // nothing was signalled.
+            self.close_barrier(&target);
+            ExitView::Code(crate::ns::SETUP_FAILED)
+        } else {
+            self.signal_proven(&target, &identity, grace_secs)?
+        };
+        // The cgroup takes whatever the entrypoint left behind. A member is
+        // killed by cgroup, never by a PID the daemon read from a file.
+        let name = cgroup_name(&target);
+        let _ = self.probe.kill_cgroup(&name);
+        self.reap(&target);
+        let _ = self.probe.remove_cgroup(&name);
+        let _ = self.ledger.release(target.as_str());
+        Ok(Step {
+            result: json!({"incarnation": target.to_string(), "exit": exit}),
+            lifecycle: Some((target, Lifecycle::Exited, Some(exit))),
+        })
+    }
+
+    /// Which incarnation a `stop` acts on. Only the one the request named, and
+    /// only when the journal holds it under this principal and scope: `begin`
+    /// already refused anything else. The defeated server resolves the
+    /// service's live process instead, which is what makes a stale stop land
+    /// on the replacement.
+    fn stop_target(
+        &self,
+        env: &Envelope,
+        named: &IncarnationId,
+    ) -> Result<IncarnationId, StepError> {
+        #[cfg(debug_assertions)]
+        if self.cfg.defeat == Defeat::NoIncarnationVerification {
+            let live = self
+                .journal
+                .live_incarnations()
+                .into_iter()
+                .find(|v| v.scope == env.scope);
+            if let Some(v) = live {
+                return Ok(v.id);
+            }
+        }
+        let _ = env;
+        Ok(named.clone())
+    }
+
+    /// Signal the pinned process of `identity`, and nothing else. The pidfd is
+    /// opened for the journalled PID and then checked again: a start time or a
+    /// cgroup that is not the journalled one is a foreign process and is never
+    /// signalled.
+    fn signal_proven(
+        &self,
+        inc: &IncarnationId,
+        identity: &ProcessIdentity,
+        grace_secs: u64,
+    ) -> Result<ExitView, StepError> {
+        let pin = match self.probe.pin(identity.pid) {
+            Ok(Some(p)) => p,
+            Ok(None) => return Ok(ExitView::Unobserved),
+            Err(e) => {
+                return Err(StepError::Unknown(format!(
+                    "the target cannot be pinned: {e}"
+                )))
+            }
+        };
+        match pin.observed() {
+            Ok(Some(o)) if o.start_time == identity.start_time && o.cgroup == identity.cgroup => {}
+            Ok(None) => return Ok(ExitView::Unobserved),
+            Ok(Some(o)) => {
+                tracing::warn!(
+                    incarnation = %inc,
+                    pid = identity.pid,
+                    "the journalled PID is another process now; nothing is signalled"
+                );
+                let _ = o;
+                return Err(StepError::Refused(Refusal::new(
+                    "incarnation",
+                    "identity-mismatch",
+                    None,
+                )));
+            }
+            Err(e) => {
+                return Err(StepError::Unknown(format!(
+                    "the target cannot be re-observed: {e}"
+                )))
+            }
+        }
+        if grace_secs > 0 && pin.signal(libc::SIGTERM).is_ok() {
+            let deadline = std::time::Instant::now() + Duration::from_secs(grace_secs.min(600));
+            while std::time::Instant::now() < deadline {
+                match pin.observed() {
+                    Ok(None) => return Ok(ExitView::Signal(libc::SIGTERM)),
+                    _ => std::thread::sleep(Duration::from_millis(20)),
+                }
+            }
+        }
+        match pin.kill() {
+            Ok(()) => Ok(ExitView::Signal(libc::SIGKILL)),
+            Err(e) => Err(StepError::Unknown(format!(
+                "the target cannot be ended: {e}"
+            ))),
+        }
+    }
+
+    fn do_remove(&self, ticket: &Ticket, _env: &Envelope) -> Result<Step, StepError> {
+        let inc = ticket
+            .incarnation
+            .clone()
+            .ok_or_else(|| StepError::Refused(Refusal::new("incarnation", "none named", None)))?;
+        // `begin` refused anything but an exited or failed incarnation, so
+        // nothing here can end a running process.
+        let name = cgroup_name(&inc);
+        let _ = self.probe.kill_cgroup(&name);
+        self.reap(&inc);
+        let _ = self.probe.remove_cgroup(&name);
+        let _ = self.ledger.release(inc.as_str());
+        self.jobs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(inc.as_str());
+        Ok(Step {
+            result: json!({"incarnation": inc.to_string()}),
+            lifecycle: Some((inc, Lifecycle::Removed, None)),
+        })
+    }
+
+    fn close_barrier(&self, inc: &IncarnationId) {
+        if let Some(job) = self
+            .jobs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get_mut(inc.as_str())
+        {
+            if let Some(b) = job.barrier.take() {
+                b.abort();
+            }
+        }
+    }
+
+    fn reap(&self, inc: &IncarnationId) {
+        let reap = self
+            .jobs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get_mut(inc.as_str())
+            .and_then(|j| j.reap.take());
+        if let Some(f) = reap {
+            f();
+        }
+    }
+
+    // ---- the immutable generation spec --------------------------------------
+
+    fn spec_path(&self, principal: &str, env: &Envelope, g: Generation) -> PathBuf {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        h.update(principal.as_bytes());
+        h.update([0]);
+        h.update(env.scope.deployment_id.as_str().as_bytes());
+        h.update([0]);
+        h.update(env.scope.service_id.as_str().as_bytes());
+        h.update([0]);
+        h.update(g.get().to_le_bytes());
+        self.cfg
+            .dir
+            .join("specs")
+            .join(format!("{}.json", hex::encode(h.finalize())))
+    }
+
+    fn write_spec(
+        &self,
+        principal: &str,
+        env: &Envelope,
+        g: Generation,
+        spec: &ServiceSpec,
+    ) -> io::Result<()> {
+        let path = self.spec_path(principal, env, g);
+        let tmp = path.with_extension("tmp");
+        let bytes = serde_json::to_vec(spec).map_err(io::Error::other)?;
+        {
+            let mut f = std::fs::File::create(&tmp)?;
+            f.write_all(&bytes)?;
+            f.sync_all()?;
+        }
+        std::fs::rename(&tmp, &path)?;
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::File::open(dir).and_then(|d| d.sync_all());
+        }
+        Ok(())
+    }
+
+    fn read_spec(&self, principal: &str, env: &Envelope, g: Generation) -> io::Result<ServiceSpec> {
+        let bytes = std::fs::read(self.spec_path(principal, env, g))?;
+        let spec: ServiceSpec = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+        // The spec that comes back must be the one the generation was
+        // allocated for, or the journal and the store disagree and nothing runs.
+        match self.journal.spec_digest_of(principal, &env.scope, g) {
+            Some(d) if d == crate::journal::spec_digest(&spec) => Ok(spec),
+            other => Err(io::Error::other(format!(
+                "the stored spec digests to {}, and the journal holds {other:?}",
+                crate::journal::spec_digest(&spec)
+            ))),
+        }
+    }
+}
+
+/// What one operation's effect produced.
+struct Step {
+    result: Value,
+    lifecycle: Option<(IncarnationId, Lifecycle, Option<ExitView>)>,
+}
+
+/// Why one operation's effect did not produce a result.
+enum StepError {
+    /// Refused by field. The operation is recorded as failed.
+    Refused(Refusal),
+    Failed {
+        reason: String,
+        lifecycle: Option<(IncarnationId, Lifecycle, Option<ExitView>)>,
+    },
+    /// The effect may or may not have happened. Never retried, never success.
+    Unknown(String),
+}
+
+/// The same mutation under a request ID nobody has seen. Only the defeat run
+/// in `mutate` calls it: it is what "no durable request verification" means.
+#[cfg(debug_assertions)]
+fn rerequested(env: &Envelope) -> Option<Envelope> {
+    let mut next = env.clone();
+    next.request = crate::backend::RequestId::parse(&crate::journal::fresh_uuid().ok()?).ok()?;
+    Some(next)
+}
+
+fn journal_step_error(e: JournalError) -> StepError {
+    match e.refusal() {
+        Some(r) => StepError::Refused(r),
+        None => StepError::Failed {
+            reason: e.to_string(),
+            lifecycle: None,
+        },
+    }
+}
+
+fn write_line(w: &mut impl Write, v: &Value) -> io::Result<()> {
+    let mut out = serde_json::to_string(v).map_err(io::Error::other)?;
+    out.push('\n');
+    w.write_all(out.as_bytes())
+}
+
+fn refusal_reply(r: &Refusal) -> Value {
+    json!({"ok": false, "error": {"kind": "refused", "message": r.to_string(), "refusal": r}})
+}
+
+fn error_reply(e: &crate::backend::BackendError) -> Value {
+    use crate::backend::BackendError;
+    match e {
+        BackendError::Refused(r) => refusal_reply(r),
+        other => json!({"ok": false, "error": {
+            "kind": "bad_request",
+            "message": other.to_string(),
+        }}),
+    }
+}
+
+fn journal_error_reply(e: &JournalError) -> Value {
+    match e.refusal() {
+        Some(r) => refusal_reply(&r),
+        None => json!({"ok": false, "error": {"kind": "failed", "message": e.to_string()}}),
+    }
+}
+
+// ---- the fixture host -------------------------------------------------------
+
+/// A fixture of the parts of a host the server needs and an ordinary uid
+/// cannot have: cgroup v2 delegation.
+///
+/// It is not a launch path and makes no containment claim. The journal, the
+/// admission ledger, the grant, the socket, the barrier, the launcher and every
+/// process are real; only cgroup *membership* is simulated. The fixture keeps a
+/// file per placed PID under its own directory, and reports that path in place
+/// of what `/proc/<pid>/cgroup` says, so the identity the journal records and
+/// the identity recovery proves are the fixture's, not the kernel's. Start
+/// times, pidfds, signals and kills are the kernel's throughout.
+///
+/// Grant-tier proof is the same server against [`recovery::LinuxProbe`] and a
+/// delegated cgroup subtree (`crates/fastenv/tests/grant_host.rs`).
+pub mod fixture {
+    use super::*;
+    use crate::recovery::{Observed, Pin};
+
+    /// The fixture's record of the host: which PID it placed in which
+    /// `inc-<id>`, and which PID it was told to report as another process.
+    #[derive(Clone)]
+    struct Lens {
+        root: PathBuf,
+        placed: PathBuf,
+        foreign: PathBuf,
+        reported: String,
+    }
+
+    impl Lens {
+        /// The `inc-<id>` the fixture placed `pid` in, if any. The daemon writes
+        /// the PID into `<cgroup>/inc-<id>/cgroup.procs`, which on this host is
+        /// an ordinary file, so the fixture reads those files back. A placement
+        /// is also kept beside the tree, so a restarted daemon sees the same
+        /// host it left.
+        fn placement(&self, pid: u32) -> Option<String> {
+            if let Ok(dir) = std::fs::read_dir(&self.root) {
+                for e in dir.filter_map(Result::ok) {
+                    let name = e.file_name().to_string_lossy().into_owned();
+                    if !name.starts_with("inc-") {
+                        continue;
+                    }
+                    let procs =
+                        std::fs::read_to_string(e.path().join("cgroup.procs")).unwrap_or_default();
+                    if procs.split_whitespace().any(|p| p == pid.to_string()) {
+                        let _ = std::fs::write(self.placed.join(pid.to_string()), &name);
+                        return Some(name);
+                    }
+                }
+            }
+            let kept = std::fs::read_to_string(self.placed.join(pid.to_string())).ok()?;
+            Some(kept.trim().to_owned())
+        }
+
+        fn is_foreign(&self, pid: u32) -> bool {
+            self.foreign.join(pid.to_string()).exists()
+        }
+
+        /// What the fixture says the host reports for `pid`.
+        fn skew(&self, pid: u32, o: Option<Observed>) -> Option<Observed> {
+            let mut o = o?;
+            if self.is_foreign(pid) {
+                // A reused PID: the process is live, and it is not the one any
+                // identity names. Both the start time and the cgroup differ.
+                o.start_time = o.start_time.wrapping_add(1);
+                o.cgroup = format!("{}/not-this-daemons", self.reported);
+                return Some(o);
+            }
+            if let Some(name) = self.placement(pid) {
+                o.cgroup = format!("{}/{name}", self.reported);
+            }
+            Some(o)
+        }
+    }
+
+    /// Tell the fixture host laid out under `dir` to report `pid` as another
+    /// process from now on: a different start time, and no membership of any
+    /// `inc-<id>`. That is what a reused PID looks like to the daemon. The real
+    /// process is untouched, so a test can show the daemon never signals it.
+    /// A test calls this while the daemon runs, so the daemon's next
+    /// observation is the changed one.
+    pub fn report_as_reused(dir: &Path, pid: u32) -> io::Result<()> {
+        let foreign = dir.join("foreign");
+        std::fs::create_dir_all(&foreign)?;
+        std::fs::write(foreign.join(pid.to_string()), b"1")
+    }
+
+    /// A fixture cgroup tree: a directory that answers `cgroup.controllers`,
+    /// plus a record of which PID was placed in which `inc-<id>`.
+    pub struct Host {
+        lens: Lens,
+    }
+
+    impl Host {
+        /// Lay out a fixture cgroup root under `dir` with `cpu`, `memory` and
+        /// `pids` "delegated", and an empty placement record.
+        pub fn new(dir: &Path) -> io::Result<Host> {
+            let root = dir.join("cgroup");
+            let placed = dir.join("placed");
+            let foreign = dir.join("foreign");
+            std::fs::create_dir_all(&root)?;
+            std::fs::create_dir_all(&placed)?;
+            std::fs::create_dir_all(&foreign)?;
+            std::fs::write(root.join("cgroup.controllers"), "cpu memory pids\n")?;
+            std::fs::write(root.join("cgroup.subtree_control"), "cpu memory pids\n")?;
+            Ok(Host {
+                lens: Lens {
+                    root,
+                    placed,
+                    foreign,
+                    reported: "/fastenv-fixture".to_owned(),
+                },
+            })
+        }
+
+        pub fn cgroup_root(&self) -> &Path {
+            &self.lens.root
+        }
+
+        /// The root as a member reports it. A fixture name, chosen so it cannot
+        /// be mistaken for a real delegated path.
+        pub fn reported_root(&self) -> String {
+            self.lens.reported.clone()
+        }
+
+        /// Report `pid` as another process from now on. See the free function
+        /// [`report_as_reused`], which a test calls while the daemon runs.
+        pub fn report_as_reused(&self, pid: u32) -> io::Result<()> {
+            std::fs::write(self.lens.foreign.join(pid.to_string()), b"1")
+        }
+
+        /// A probe that reads real `/proc` for start times and real pidfds for
+        /// pins, and substitutes the fixture's cgroup for a placed PID.
+        pub fn probe(&self) -> Probe {
+            Probe {
+                inner: recovery::LinuxProbe::new(&self.lens.root, ""),
+                lens: self.lens.clone(),
+            }
+        }
+    }
+
+    /// The fixture's view of the host. Every PID, start time, pidfd and signal
+    /// is the kernel's; the cgroup of a placed PID is the fixture's.
+    pub struct Probe {
+        inner: recovery::LinuxProbe,
+        lens: Lens,
+    }
+
+    impl ProcessProbe for Probe {
+        fn boot_id(&self) -> io::Result<String> {
+            self.inner.boot_id()
+        }
+
+        fn observe(&self, pid: u32) -> io::Result<Option<Observed>> {
+            Ok(self.lens.skew(pid, self.inner.observe(pid)?))
+        }
+
+        fn pin(&self, pid: u32) -> io::Result<Option<Box<dyn Pin>>> {
+            let Some(inner) = self.inner.pin(pid)? else {
+                return Ok(None);
+            };
+            Ok(Some(Box::new(FixturePin {
+                inner,
+                pid,
+                lens: self.lens.clone(),
+            })))
+        }
+
+        fn cgroup_pids(&self, name: &str) -> io::Result<Vec<u32>> {
+            let procs =
+                match std::fs::read_to_string(self.lens.root.join(name).join("cgroup.procs")) {
+                    Ok(s) => s,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(vec![]),
+                    Err(e) => return Err(e),
+                };
+            // Only a PID that is still alive, and that the fixture has not
+            // been told is another process now, is a member.
+            Ok(procs
+                .split_whitespace()
+                .filter_map(|p| p.parse::<u32>().ok())
+                .filter(|p| !self.lens.is_foreign(*p))
+                .filter(|p| matches!(recovery::observe_proc(Path::new("/proc"), *p), Ok(Some(_))))
+                .collect())
+        }
+
+        fn kill_cgroup(&self, name: &str) -> io::Result<()> {
+            // The fixture has no `cgroup.kill`, so it ends each member through
+            // its own pidfd. A PID that is gone is not signalled.
+            for pid in self.cgroup_pids(name)? {
+                if let Some(p) = self.inner.pin(pid)? {
+                    let _ = p.kill();
+                }
+            }
+            Ok(())
+        }
+
+        fn remove_cgroup(&self, name: &str) -> io::Result<()> {
+            // The fixture's controller files are ordinary files, which `rmdir`
+            // would refuse, so the whole directory goes. A live member is never
+            // forced out: the caller killed the cgroup first, and a member that
+            // is still alive keeps its own placement record.
+            if !self.cgroup_pids(name)?.is_empty() {
+                return Err(io::Error::other("the fixture cgroup still has members"));
+            }
+            match std::fs::remove_dir_all(self.lens.root.join(name)) {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(e),
+            }
+        }
+
+        fn list_reserved(&self) -> io::Result<Vec<String>> {
+            self.inner.list_reserved()
+        }
+    }
+
+    struct FixturePin {
+        inner: Box<dyn Pin>,
+        pid: u32,
+        lens: Lens,
+    }
+
+    impl Pin for FixturePin {
+        fn observed(&self) -> io::Result<Option<Observed>> {
+            Ok(self.lens.skew(self.pid, self.inner.observed()?))
+        }
+        fn kill(&self) -> io::Result<()> {
+            self.inner.kill()
+        }
+        fn signal(&self, sig: i32) -> io::Result<()> {
+            self.inner.signal(sig)
+        }
+    }
+}

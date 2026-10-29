@@ -5,11 +5,10 @@
 //   - docs/technical/runtime-architecture/04-fastenv-service.md ("State and recovery")
 //   - docs/technical/runtime-architecture/09-security.md (token revocation is journaled)
 //
-// This is the storage and state half of crash safety. It is a library. No
-// fastenv server speaks version 1 yet, so nothing here claims a service
-// exists. The server that does will call `begin` before it acts and `complete`
-// before it replies. `recovery.rs` adopts or kills the processes the journal
-// names.
+// This is the storage and state half of crash safety. It is a library. The
+// version 1 lifecycle server (`wire_server`) calls `begin` before it acts and
+// `complete` before it replies, for the operations it serves. `recovery.rs`
+// adopts or kills the processes the journal names.
 //
 // Rules this file keeps:
 //   - Intent is fsynced before a side effect. The result is fsynced before the
@@ -473,6 +472,11 @@ struct IncRec {
     scope: Scope,
     scope_key: String,
     generation: u64,
+    /// The order the incarnation was allocated in. Incarnation IDs are fresh
+    /// UUIDs, so they do not order, and a generation may have several over
+    /// time. `snapshot` names the newest with this, never the greatest ID.
+    #[serde(default)]
+    seq: u64,
     lifecycle: Lifecycle,
     identity: Option<ProcessIdentity>,
     exit: Option<ExitView>,
@@ -511,6 +515,9 @@ struct State {
     next_cursor: u64,
     /// Denial records per principal, kept across compaction.
     denials: BTreeMap<String, u64>,
+    /// The allocation order of the next incarnation. See `IncRec::seq`.
+    #[serde(default)]
+    next_incarnation_seq: u64,
 }
 
 fn scope_key(principal: &str, scope: &Scope) -> String {
@@ -769,6 +776,8 @@ impl State {
                     .ok_or("incarnation without intent")?;
                 op.incarnations.push(id.clone());
                 let (principal, scope) = (op.principal.clone(), op.scope.clone());
+                self.next_incarnation_seq += 1;
+                let seq = self.next_incarnation_seq;
                 self.incarnations.insert(
                     id.clone(),
                     IncRec {
@@ -776,6 +785,7 @@ impl State {
                         scope,
                         scope_key: key.clone(),
                         generation: *generation,
+                        seq,
                         lifecycle: Lifecycle::Created,
                         identity: None,
                         exit: None,
@@ -1918,12 +1928,16 @@ impl Journal {
             .iter()
             .filter(|(_, s)| s.principal == principal)
         {
+            // The service's incarnation is the one it is running: the live
+            // incarnation of the newest generation. With none live it is the
+            // newest one allocated. An incarnation ID is a fresh UUID, so the
+            // order is `seq`, never the ID.
             let latest = g
                 .state
                 .incarnations
                 .iter()
                 .filter(|(_, i)| &i.scope_key == key)
-                .max_by_key(|(_, i)| i.generation);
+                .max_by_key(|(_, i)| (is_live(i.lifecycle), i.generation, i.seq));
             services.push(ServiceView {
                 scope: svc.scope.clone(),
                 generation: Generation::new(svc.current),

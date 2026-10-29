@@ -3,7 +3,9 @@
 # publish one reconciled runtime contract (feature fastenv-general-runtime-design).
 #
 #   1. The contract section exists in the FastEnv seam document, with its
-#      service identities, operation states, profile schema and boundaries.
+#      service identities, operation states, profile schema and boundaries, and
+#      the seam says exactly which version 1 operations are served, which are
+#      not, and that the served ones have no grant-tier proof yet.
 #   2. No canonical document claims a native root core or a root fallback, and
 #      the rootless claims RL-1 to RL-9 stay in the PRD.
 #   3. No canonical document keeps the withdrawn no-link wording for Melt.
@@ -39,6 +41,14 @@ assert_match() {
 assert_absent() {
   if grep -qE "$2" "$3"; then note_fail "$1 (did not expect /$2/ in $3)"; else pass "$1"; fi
 }
+# A phrase the prose must carry, whatever line prettier wrapped it onto.
+assert_phrase() {
+  if tr '\n' ' ' <"$3" | tr -s ' ' | grep -qF "$2"; then
+    pass "$1"
+  else
+    note_fail "$1 (expected the phrase \"$2\" in $3)"
+  fi
+}
 
 for f in "$SEAM" "$PRD" "$DECISIONS" "$MELT_RT" "$MELT_DEPLOY" "$CCSD_PLAN" "$CCSD_LIB"; do
   if [ ! -f "$f" ]; then
@@ -49,7 +59,16 @@ done
 
 # 1. The published contract.
 assert_match "seam publishes the version 1 contract" '^## Runtime contract, version 1' "$SEAM"
-assert_match "seam says the contract is not implemented" 'designed and \*\*not implemented\*\*' "$SEAM"
+# A bounded subset of version 1 is served since `fastenv-wire-lifecycle-server`
+# (service-seam.md, "The version 1 lifecycle server, as implemented"). The seam
+# must name that subset, say the rest is still unserved, keep its own
+# not-claimed list, and keep saying the grant-tier proof is outstanding.
+assert_phrase "seam names the version 1 operations it serves" 'implements `capabilities`, `create`, `prepare`, `activate`, `status`, `operation`, `stop` and `remove` as a server' "$SEAM"
+assert_phrase "seam says the rest of the contract is still unserved" 'Everything else in the contract is still designed and not served.' "$SEAM"
+assert_match "seam has the section: The version 1 lifecycle server, as implemented" '^### The version 1 lifecycle server, as implemented' "$SEAM"
+assert_phrase "seam keeps the server's not-claimed list" 'Not implemented by this feature, and not claimed:' "$SEAM"
+assert_phrase "seam serves only credentials.mode none" 'is `none` only' "$SEAM"
+assert_phrase "seam says the server has no grant-tier proof" 'grant_host_the_v1_lifecycle_server_runs_a_real_service` has not run' "$SEAM"
 for h in "Service identities" "Operation states" "Profile schema" "Responsibility boundaries" "Owner decision state" "CCSD baseline"; do
   assert_match "seam has the section: $h" "^### $h" "$SEAM"
 done

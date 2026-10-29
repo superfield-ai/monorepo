@@ -935,7 +935,10 @@ const READS: &[&str] = &[
 const FORK_OPS: &[&str] = &["fork", "exec", "diff", "du"];
 
 /// Operations that need no scope: they name nothing a caller could hold.
-const SCOPELESS: &[&str] = &["capabilities"];
+/// `operation` names a request ID inside a durable client session, and the
+/// journal only ever returns a request of the presenting principal
+/// (`Journal::operation`), so a scope would add nothing to check.
+const SCOPELESS: &[&str] = &["capabilities", "operation"];
 
 /// Keys that would run a host command or name a host path or URL.
 const HOST_HOOK_KEYS: &[&str] = &[
@@ -1083,11 +1086,131 @@ struct View {
     resources: BTreeMap<String, u64>,
 }
 
+fn scope_of(top: &serde_json::Map<String, Value>) -> Result<Option<(String, String)>, Refusal> {
+    match top.get("scope") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Object(s)) => {
+            let get = |k: &str| {
+                s.get(k)
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .ok_or_else(|| refuse("scope", TOKEN_INVALID))
+            };
+            Ok(Some((get("deployment_id")?, get("service_id")?)))
+        }
+        Some(_) => Err(refuse("scope", TOKEN_INVALID)),
+    }
+}
+
+/// The grant view of a version 1 line: an `Envelope` whose operation is in
+/// `body.op`, or a read query (`query`). Its tier, profile, image, egress,
+/// volumes and per-request ceilings live inside `body.spec`, so they are read
+/// from there and checked exactly as a version 0 request's own fields are.
+/// Nothing here is authority: the token is.
+fn v1_view(top: &serde_json::Map<String, Value>) -> Result<View, Refusal> {
+    let body = top.get("body").and_then(Value::as_object);
+    let op = match (body, top.get("query").and_then(Value::as_str)) {
+        (Some(b), _) => b
+            .get("op")
+            .and_then(Value::as_str)
+            .ok_or_else(|| refuse("op", TOKEN_INVALID))?
+            .to_owned(),
+        // A query is a read. `snapshot` is the `status` read of the contract.
+        (None, Some("snapshot")) => "status".to_owned(),
+        (None, Some("operation")) => "operation".to_owned(),
+        (None, _) => return Err(refuse("op", TOKEN_INVALID)),
+    };
+    scan_reserved(top)?;
+    let spec = body
+        .and_then(|b| b.get("spec"))
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    scan_reserved(&spec)?;
+    let mut images = vec![];
+    if let Some(d) = spec
+        .get("image")
+        .and_then(Value::as_object)
+        .and_then(|i| i.get("digest"))
+        .and_then(Value::as_str)
+    {
+        images.push(d.to_owned());
+    }
+    // `pull` names the image directly, not through a spec.
+    if let Some(d) = body
+        .and_then(|b| b.get("image"))
+        .and_then(Value::as_object)
+        .and_then(|i| i.get("digest"))
+        .and_then(Value::as_str)
+    {
+        images.push(d.to_owned());
+    }
+    let endpoints = str_list(
+        spec.get("network")
+            .and_then(Value::as_object)
+            .and_then(|n| n.get("egress")),
+        "network.egress",
+    )?;
+    // A version 1 volume mount names an operator-registered volume by `name`.
+    let mut mounts = vec![];
+    for m in spec
+        .get("volumes")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+    {
+        let name = m
+            .as_object()
+            .and_then(|o| o.get("name"))
+            .and_then(Value::as_str)
+            .ok_or_else(|| refuse("volumes", HOST_PATH_REFUSED))?;
+        mounts.push(name.to_owned());
+    }
+    let mut resources = BTreeMap::new();
+    for src in [spec.get("limits"), body.and_then(|b| b.get("limits"))] {
+        let Some(Value::Object(l)) = src else {
+            continue;
+        };
+        for (k, val) in l {
+            match val {
+                Value::Null => {}
+                Value::Number(n) => {
+                    let n = n
+                        .as_u64()
+                        .or_else(|| n.as_f64().map(|f| (f.max(0.0) * 1000.0).ceil() as u64))
+                        .ok_or_else(|| refuse(k, TOKEN_INVALID))?;
+                    resources.insert(k.clone(), n);
+                }
+                _ => return Err(refuse(k, TOKEN_INVALID)),
+            }
+        }
+    }
+    Ok(View {
+        op,
+        scope: scope_of(top)?,
+        fork: None,
+        images,
+        endpoints,
+        mounts,
+        tier: spec.get("tier").and_then(Value::as_str).map(str::to_owned),
+        profile: spec
+            .get("profile")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        resources,
+    })
+}
+
 fn view_of(v: &Value) -> Result<View, Refusal> {
     let top = v
         .as_object()
         .ok_or_else(|| refuse("request", TOKEN_INVALID))?;
     scan(v, 0)?;
+    // A version 1 line carries its operation in `body.op` or in `query`, never
+    // at the top level. The version 0 requests below are unchanged.
+    if !top.contains_key("op") {
+        return v1_view(top);
+    }
     let op = top
         .get("op")
         .and_then(Value::as_str)
@@ -1098,19 +1221,7 @@ fn view_of(v: &Value) -> Result<View, Refusal> {
     if !matches!(op.as_str(), "delegate_token" | "revoke_token") {
         scan_reserved(top)?;
     }
-    let scope = match top.get("scope") {
-        None | Some(Value::Null) => None,
-        Some(Value::Object(s)) => {
-            let get = |k: &str| {
-                s.get(k)
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
-                    .ok_or_else(|| refuse("scope", TOKEN_INVALID))
-            };
-            Some((get("deployment_id")?, get("service_id")?))
-        }
-        Some(_) => return Err(refuse("scope", TOKEN_INVALID)),
-    };
+    let scope = scope_of(top)?;
     let mut images = vec![];
     if let Some(cli) = top.get("cli").and_then(Value::as_str) {
         images.push(cli.to_owned());
