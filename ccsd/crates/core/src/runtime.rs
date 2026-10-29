@@ -58,6 +58,8 @@ use crate::vault::{Vault, VaultFault};
 
 #[path = "custody.rs"]
 mod custody;
+#[path = "monitor_ops.rs"]
+mod monitor_ops;
 #[path = "provider_ops.rs"]
 mod provider_ops;
 #[path = "proxy_ops.rs"]
@@ -65,6 +67,10 @@ mod proxy_ops;
 pub use custody::{
     BackupInfo, BrokerRequest, BrokerSecret, FencingEvidence, Freshness, PriorLatch, RestoreReport,
     RestoreRequest,
+};
+pub use monitor_ops::{
+    CursorRecord, GapRecord, Incident, IncidentOutcome, IncidentView, MonitorFault, RotationItem,
+    MAX_INCIDENTS,
 };
 pub use provider_ops::{
     issue_with_adapter, IssueError, LeaseState, LeaseStatus, MintRequest, MintVerdict,
@@ -235,7 +241,13 @@ pub enum Refusal {
     /// A proxy call was refused. See [`ProxyFault`].
     Proxy(ProxyFault),
     /// A mandatory monitored source is unhealthy, stale or never reported.
+    /// Resumable: the next healthy report lifts it.
     SourcePaused,
+    /// A mandatory monitored source is frozen by an unattributed leak
+    /// incident. This never lifts by itself (ADR 0006).
+    SourceFrozen,
+    /// A monitor call was refused. See [`MonitorFault`].
+    Monitor(MonitorFault),
     /// A provider call was refused. See [`ProviderFault`].
     Provider(ProviderFault),
     /// Journal, latch or randomness failed. Nothing changed.
@@ -267,6 +279,8 @@ impl Refusal {
             Self::Vault(_) => 20,
             Self::Proxy(f) => 30 + (*f as u16),
             Self::SourcePaused => 55,
+            Self::SourceFrozen => 56,
+            Self::Monitor(f) => 57 + (*f as u16),
             Self::Provider(_) => 60,
             Self::Unavailable => 99,
         }
@@ -437,6 +451,14 @@ struct Inner {
     source_health: HashMap<String, u64>,
     /// Requests core authorized in this process, for reauthorization.
     proxy_uses: HashMap<([u8; 16], [u8; 32]), proxy_ops::ProxyUse>,
+    /// Durable leak incidents, keyed by what ADR 0006 deduplicates them by.
+    incidents: BTreeMap<monitor_ops::IncidentKey, monitor_ops::StoredIncident>,
+    /// The authoritative monitor cursor per source. A worker owns none.
+    cursors: BTreeMap<String, CursorRecord>,
+    /// Recorded losses in raw sources, in journal order.
+    gaps: Vec<GapRecord>,
+    /// Sources an unattributed incident froze. Never lifted here.
+    frozen_sources: BTreeSet<String>,
 }
 
 pub struct Runtime {
@@ -474,6 +496,10 @@ struct Replay {
     /// Newest journaled vault commit: counter and manifest hash.
     vault: Option<(u64, [u8; 32])>,
     leases: HashMap<[u8; 16], provider_ops::Lease>,
+    incidents: BTreeMap<monitor_ops::IncidentKey, monitor_ops::StoredIncident>,
+    cursors: BTreeMap<String, CursorRecord>,
+    gaps: Vec<GapRecord>,
+    frozen_sources: BTreeSet<String>,
 }
 
 fn corrupt(why: &'static str) -> JournalError {
@@ -498,6 +524,10 @@ impl Replay {
             seen_any: false,
             vault: None,
             leases: HashMap::new(),
+            incidents: BTreeMap::new(),
+            cursors: BTreeMap::new(),
+            gaps: Vec::new(),
+            frozen_sources: BTreeSet::new(),
         }
     }
 
@@ -533,6 +563,9 @@ impl Replay {
             Event::ProviderMintIntent { .. }
             | Event::ProviderMintOutcome { .. }
             | Event::ProviderRevoke { .. } => self.apply_provider(event)?,
+            Event::LeakIncident { .. } | Event::MonitorCursor { .. } | Event::MonitorGap { .. } => {
+                self.apply_monitor(event)?
+            }
             Event::CleanShutdown { .. }
             | Event::AuditOnly { .. }
             | Event::SecretReleased { .. }
@@ -713,6 +746,10 @@ impl Runtime {
                 vault_poisoned: false,
                 source_health: HashMap::new(),
                 proxy_uses: HashMap::new(),
+                incidents: BTreeMap::new(),
+                cursors: BTreeMap::new(),
+                gaps: Vec::new(),
+                frozen_sources: BTreeSet::new(),
             }),
         })
     }
@@ -812,6 +849,10 @@ impl Runtime {
             vault_poisoned: false,
             source_health: HashMap::new(),
             proxy_uses: HashMap::new(),
+            incidents: replay.incidents,
+            cursors: replay.cursors,
+            gaps: replay.gaps,
+            frozen_sources: replay.frozen_sources,
         };
         let mut invalidated = Vec::new();
         if reconcile {
@@ -986,7 +1027,11 @@ impl Runtime {
         } else if !fresh(now, ev.observed_at) {
             Some(Refusal::StaleLiveness)
         } else {
-            None
+            // Activation is what a required monitored source gates: a session
+            // that is not bound grants nothing, and one that is bound is the
+            // credentialed work ADR 0006 refuses to start while monitoring is
+            // lost.
+            g.source_gate(now).err()
         };
         if let Some(r) = fail {
             return g.refuse(uid, AuditAction::SessionBind, id, r);
@@ -1016,7 +1061,8 @@ impl Runtime {
         } else if !fresh(now, live.observed_at) {
             Some(Refusal::StaleLiveness)
         } else {
-            None
+            // Ongoing credential authorization stops with monitoring, too.
+            g.source_gate(now).err()
         };
         if let Some(r) = fail {
             return g.refuse(uid, AuditAction::SessionUse, id, r);
@@ -1178,52 +1224,17 @@ impl Runtime {
     }
 
     /// A denial: in memory first, then latched, then journaled. See [`DenialAck`].
+    ///
+    /// Authority is a listed responder, and only a listed responder (owner
+    /// decision of 25 October 2026). The monitor-triggered denial of ADR 0006
+    /// does not come through here: it is bound to the lease an attributable
+    /// incident names, in [`Runtime::record_incidents`].
     pub fn deny(&self, uid: u32, scope: Scope) -> Result<DenialAck, Refusal> {
         let mut g = self.guard()?;
         if !g.cfg.responders.contains(&uid) {
             return Err(Refusal::Unauthorized);
         }
-        g.denied.insert(scope);
-        // Denial must not depend on a sane clock.
-        let now = (g.cfg.clock)().max(g.high_water);
-        let latched = g.latch_scope(uid, scope, now);
-        let Some(latch_seq) = latched else {
-            g.state = State::Stopped;
-            return Ok(DenialAck::NotDurable);
-        };
-        let epoch = g.policy.as_ref().map_or(0, |p| p.policy_epoch);
-        let meta = Meta::new(
-            uid,
-            AuditAction::Denial,
-            scope.id_bytes(),
-            epoch,
-            OUTCOME_ALLOWED,
-        );
-        let journaled = g
-            .commit(
-                Event::Denial {
-                    latch_seq,
-                    scope,
-                    time: now,
-                    uid,
-                },
-                Some(meta),
-            )
-            .is_ok();
-        let affected: Vec<[u8; 16]> = g
-            .sessions
-            .iter()
-            .filter(|(id, s)| {
-                !matches!(s.status, Status::Closed(_)) && scope_covers(&scope, id, s.rec.uid)
-            })
-            .map(|(id, _)| *id)
-            .collect();
-        for id in affected {
-            g.close_session(&id, CloseReason::Denied, uid);
-        }
-        Ok(DenialAck::Durable {
-            journal_recorded: journaled,
-        })
+        Ok(g.deny_scope(uid, scope))
     }
 
     /// Leaves `ReconcileRequired`. It confirms the denials found. It revives
@@ -1374,6 +1385,8 @@ fn refusal_code(r: &Refusal) -> u16 {
             Refusal::Unauthorized => 41,
             Refusal::Provider(f) => 50 + *f as u16,
             Refusal::SourcePaused => 69,
+            Refusal::SourceFrozen => 80,
+            Refusal::Monitor(f) => 81 + *f as u16,
             Refusal::Proxy(f) => 70 + *f as u16,
             _ => 0,
         }
@@ -1470,6 +1483,54 @@ impl Inner {
         match why {
             Some(r) => self.refuse(actor, action, *id, r),
             None => Ok(now),
+        }
+    }
+
+    /// The denial path both the responder entry point and the monitor's
+    /// attributable incident take: stop in memory, latch, journal, then close
+    /// every session the scope covers. An unwritable latch leaves the runtime
+    /// `Stopped` with the in-memory denial in force and acknowledges
+    /// `NotDurable`.
+    fn deny_scope(&mut self, uid: u32, scope: Scope) -> DenialAck {
+        self.denied.insert(scope);
+        // Denial must not depend on a sane clock.
+        let now = (self.cfg.clock)().max(self.high_water);
+        let Some(latch_seq) = self.latch_scope(uid, scope, now) else {
+            self.state = State::Stopped;
+            return DenialAck::NotDurable;
+        };
+        let epoch = self.policy.as_ref().map_or(0, |p| p.policy_epoch);
+        let meta = Meta::new(
+            uid,
+            AuditAction::Denial,
+            scope.id_bytes(),
+            epoch,
+            OUTCOME_ALLOWED,
+        );
+        let journaled = self
+            .commit(
+                Event::Denial {
+                    latch_seq,
+                    scope,
+                    time: now,
+                    uid,
+                },
+                Some(meta),
+            )
+            .is_ok();
+        let affected: Vec<[u8; 16]> = self
+            .sessions
+            .iter()
+            .filter(|(id, s)| {
+                !matches!(s.status, Status::Closed(_)) && scope_covers(&scope, id, s.rec.uid)
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        for id in affected {
+            self.close_session(&id, CloseReason::Denied, uid);
+        }
+        DenialAck::Durable {
+            journal_recorded: journaled,
         }
     }
 
