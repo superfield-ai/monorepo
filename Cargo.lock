@@ -1843,11 +1843,13 @@ version = "0.1.0"
 dependencies = [
  "anomaly",
  "anyhow",
+ "base64 0.23.1",
  "chrono",
  "clap",
  "criterion",
  "flate2",
  "hex",
+ "hmac 0.12.1",
  "libc",
  "libcontainer",
  "linux-raw-sys 0.12.1",

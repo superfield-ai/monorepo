@@ -42,6 +42,16 @@ If the monitor is unavailable, the required-monitor profile stops activation of 
 
 This changes a real trust boundary: runtime log capture sees secrets an application prints. CCSD's monitor adapter and protected spool are prerequisites for a monitored-container claim; anomaly scrubbing alone does not implement leak response. Restored cursors are checked against segment generation so a rotated or reused file cannot be mistaken for old content.
 
+### What is implemented, as of `fastenv-runtime-log-pipeline`
+
+The fastenv half of the section above is implemented as a library in `crates/fastenv/src/log_pipeline.rs` and `crates/fastenv/src/log_pipeline/detect.rs`: the bounded protected spool on `0600` files under a `0700` directory, the privileged monitor subscription, the durable segment and cursor acknowledgment, the separately addressed redacted public stream with its own segment space, explicit gap records, the required-monitor fail-closed path, and the reserved cleanup headroom. The implemented state, the refusals it adds and the evidence are in `crates/fastenv/docs/service-seam.md`, "The log pipeline, as implemented". Three things that section records and this one should not be read as claiming:
+
+- **No transport serves either stream.** The version 1 wire server reports `events` and `logs` as `false`, and `WireBackend` refuses both. (The optional Docker adapter reports its own `logs`; that is the engine's log tail, not this spool, and it is not a monitored-container claim.) The wire streams are `fastenv-wire-event-log-streams`; the redacted bytes they would carry already exist as `Pipeline::read_public`, and nothing serves them. "No raw-log access is granted through the ordinary `logs` API" therefore holds because no `logs` API is served at all, as well as by construction.
+- **Source registration is not signed.** The enrollment value an adapter presents is an operator-configured string compared for equality. ADR 0006's signed source registration, CCSD's incident store, provider revocation, the denial latch and the freeze are `ccsd-container-log-adapter`. fastenv implements the protected source that adapter reads and the acknowledgment it must earn, and the monitor loop in fastenv's own tests is a fixture.
+- **Denying credential use that is already running is CCSD's.** fastenv's `admit_activation` stops activation of new credentialed work on a required-monitor source that is paused or lost. Denying a live credential is CCSD's monitored-source policy.
+
+The evidence is developer-host (advisory): real workload processes, real pipes, real fsynced files and real crash boundaries as an ordinary uid. It proves no containment, no profile and no CCSD incident handling, so no conformance profile is supported because of it.
+
 ## Efficiency evidence
 
 Seven cgroup file reads describe one sample pass, not its total cost. Record sampler interval, threads/processes, relay and monitor costs, serialization, exporter queue memory, dropped samples, collector CPU/storage, and worker API traffic. Report per-workload and shared overhead separately. Benchmarks use an independent local clock as well as exported measurements so lost telemetry cannot make a slow or failed start disappear from the latency distribution.
