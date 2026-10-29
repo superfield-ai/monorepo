@@ -106,8 +106,8 @@ Application synthesis: `melt_runtime::runtime_review` (FastEnv-level checks, run
 - Plan: feature, group fastenv, status specced, ready false; depends on fastenv-wire-lifecycle-server.
 - Touchpoints: crates/fastenv/src/service.rs, crates/fastenv/src/journal.rs, crates/fastenv/src, crates/fastenv/tests.
 - Coverage: own. Seam: ReservationIntent, CapacityState, ControllerReservations.
-- Breadcrumbs: `crates/fastenv/src/reservations.rs:5`.
-- Connection and limits: `melt_runtime::runtime_review` compares the scheduler's reservation scope and generation with the execution. `CapacityState::Unknown` is never free capacity. No store, epoch or recovery exists.
+- Breadcrumbs: `crates/fastenv/src/reservations.rs`, `crates/fastenv/tests/controller_reservations.rs`.
+- Connection and limits: implemented. `reservations.rs` is the durable capacity authority and the version 1 server serves its five operations: leases per `(principal, deployment)`, monotonically fenced epochs from a durable high-water mark, atomic worker-type and ancestry-budget reservations through `quota::admission`, a restart that expires leases and preserves reservations, and release only after cleanup is reconciled against the journal. `CapacityState::Unknown` is never free capacity. `melt_runtime::runtime_review` compares the scheduler's reservation scope and generation with the execution. The scheduler loop, the queue drain gate and handing a replica reservation over to `prepare`'s workload reservation are `melt-scheduler`'s. See `crates/fastenv/docs/service-seam.md`, "The controller and replica reservations, as implemented".
 
 ## fastenv-credential-activation
 
@@ -217,9 +217,9 @@ Application synthesis: `melt_runtime::runtime_review` (FastEnv-level checks, run
 
 - Plan: feature, group fastenv, status specced, ready false; depends on ctl-registry-descriptor-transport, fastenv-registry-authorized-cache, fastenv-socket-sender-binding.
 - Touchpoints: crates/fastenv/src/layer_cache.rs, crates/fastenv/src/backend.rs, crates/fastenv/tests.
-- Coverage: own. Seam: LiveRegistrySource implementing the existing `layer_cache::DescriptorSource`, JobRegistryGrant.
-- Breadcrumbs: `crates/fastenv/src/registry_source.rs:5`.
-- Connection and limits: Phase 2 moved image authorization here from the sender seam. `describe` always refuses `AuthorityUnavailable` and nothing constructs it. FixtureSource remains the only working source.
+- Coverage: own. Seam: LiveRegistrySource implementing the existing `layer_cache::DescriptorSource`, RegistryGrant.
+- Breadcrumbs: `crates/fastenv/src/registry_source.rs:1`.
+- Connection and limits: implemented. `registry_source.rs` speaks the `ctl-registry-descriptor-transport` wire protocol with `SCM_RIGHTS` descriptor passing, and `RegistryAuthority` derives the grant from a verified `socket_grant::AdmittedAuthority`. Evidence is `crates/fastenv/tests/registry_live_source.rs` against an in-test stand-in host; the installed flowd was not on `PATH`, so its live half is a declared run-time skip. No server operation calls `Preparation` yet. See service-seam.md, "Live registry source, as implemented".
 
 ## fastenv-runtime-log-pipeline
 
@@ -243,7 +243,7 @@ Application synthesis: `melt_runtime::runtime_review` (FastEnv-level checks, run
 - Touchpoints: crates/fastenv/src/service.rs, crates/fastenv/src/run_cgroup.rs, crates/fastenv/src/deployment.rs.
 - Coverage: own. Seam: IndependentWatchdog, DeadlineIntent, WatchdogObservation (`watchdog.rs`).
 - Breadcrumbs: `crates/fastenv/src/watchdog.rs:6`.
-- Connection and limits: Phase 2 moved DeadlineIntent out of containment and pinned it to `journal::ProcessIdentity`. `melt_runtime::runtime_review` checks the deadline's process. No watchdog exists, so no deadline guarantee is implied.
+- Connection and limits: Phase 2 moved DeadlineIntent out of containment and pinned it to `journal::ProcessIdentity`. `melt_runtime::runtime_review` checks the deadline's process. The watchdog now exists: one locked, epoch-fenced process per domain holds fsynced deadline enrollments and enforces them without the serving daemon (`crates/fastenv/docs/service-seam.md`, "The independent domain watchdog, as implemented"). The guarantee is bounded to that document's claims: no renewal, `limits.wall_clock_secs` only, and the evidence is developer-host advisory, so the conformance row `deadline-survives-daemon-death` stays open.
 
 ## fastenv-seam-services
 

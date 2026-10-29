@@ -93,10 +93,14 @@ pub static CATALOG: &[CaseSpec] = &[
     run!("events-replay-across-restart", "Events/logs", CaseKind::Positive, EVERY, true, events_replay),
     // Required behavior with no code to test. Never a pass.
     // Plan: fastenv-defeat-run-i5
-    // Status: this row is the feature's run; its proposed evidence contract is
-    //         `conformance::acceptance::I5_DEFEAT_RUN`. The row is unchanged and still not covered.
+    // Status: this row is the feature's run; its evidence contract is
+    //         `conformance::acceptance::I5_DEFEAT_RUN`. The I-5 payload denials, the architecture
+    //         branch, the ordinary-syscall case and the dropped-restriction defeat run are executed
+    //         at fixture tier by `ns::i5_run`, and the grant-tier run is `tests/grant_host.rs`. No
+    //         Native provider and no protected grant run exists, so the row stays not covered: a
+    //         fixture run proves the filter's behavior, never the grant tier.
     gap!("grant-isolation", "Identity", NATIVE_AND_CI, "fastenv-defeat-run-i5",
-        "no Native provider serves version 1, and grant isolation is proven only by the grant-host defeat runs on a protected grant host (crates/fastenv/tests/grant_host.rs); a fixture, Docker or local launcher run is never grant proof"),
+        "no Native provider serves version 1, and grant isolation is proven only by the grant-host defeat runs on a protected grant host (crates/fastenv/tests/grant_host.rs); the fixture-tier I-5 run (ns::i5_run) executes the same cases and is advisory component evidence, and a fixture, Docker or local launcher run is never grant proof"),
     gap!("authorization-enrolled-principals", "Authorization", NATIVE_AND_CI, "fastenv-seam-services",
         "the socket grant gate (socket_grant.rs) is a library and no provider serves it, so enrolled, unknown, wider-child, expired and foreign-incarnation callers are tested only against the library"),
     run!("image-admission-at-the-backend", "Image admission", CaseKind::Positive, &["local-app"], true, image_admission),
@@ -116,8 +120,14 @@ pub static CATALOG: &[CaseSpec] = &[
         "the version 1 spec has no volume object and no hard quota exists, so exclusive-writer fencing, unproven-quota refusal and full-disk inspection cannot be exercised"),
     gap!("limits-oom-cpu-pids-and-observed-disk", "Limits", NATIVE_AND_CI, "fastenv-seam-services",
         "no version 1 server creates cgroups, so group OOM, CPU throttling, pid refusal and observed-disk overshoot are not observable"),
+    // Plan: fastenv-runtime-watchdog
+    // Status: the independent domain watchdog is implemented (`watchdog.rs`) and the behaviour this row
+    //         describes is executed against real processes by `tests/runtime_watchdog.rs`. That run drives
+    //         the version 1 server under the cgroup fixture, not a conformance provider, so the row stays
+    //         open: no Native provider serves version 1 through this harness, and the Docker backend
+    //         refuses `limits.wall_clock_secs` outright.
     gap!("deadline-survives-daemon-death", "Limits", &["native-worker", "ci-isolated"], "fastenv-runtime-watchdog",
-        "no domain watchdog exists, so a deadline cannot be shown to survive death of the serving process"),
+        "the domain watchdog exists and is proven against real processes by crates/fastenv/tests/runtime_watchdog.rs, but no conformance provider enrolls a deadline with it: no Native provider serves version 1, and the Docker backend refuses limits.wall_clock_secs"),
     gap!("credentials-ccsd-activation-and-proxy-only", "Credentials", &["native-agent-proxy"], "fastenv-credential-activation",
         "credentials.mode ccsd-proxy is refused today and CCSD offers no workload lease, so activation binding and stale-liveness invalidation cannot be exercised"),
     gap!("logs-monitoring-and-redaction-order", "Events/logs", &["native-agent-proxy"], "fastenv-runtime-log-pipeline",
@@ -314,6 +324,9 @@ fn drain(s: EventStream) -> (Vec<Event>, Option<(u64, Cursor)>) {
                 snapshot_revision,
                 earliest_cursor,
             }) => gap = Some((snapshot_revision, earliest_cursor)),
+            // A byte-stream gap belongs to a log stream; an event stream
+            // never carries one, so seeing it here is the end of this drain.
+            Next::Item(StreamItem::LogGap { .. }) => break,
             Next::Idle | Next::End(_) => break,
         }
     }
@@ -393,10 +406,8 @@ fn wire_refusals(ctx: &Ctx) -> R {
 /// The capability set with only the field under test left open.
 fn open_caps(ctx: &Ctx) -> Capabilities {
     let mut c = ctx.caps.clone();
-    for op in ["create"] {
-        if !c.operations.iter().any(|o| o == op) {
-            c.operations.push(op.into());
-        }
+    if !c.operations.iter().any(|o| o == "create") {
+        c.operations.push("create".into());
     }
     if c.tiers.is_empty() {
         c.tiers.push("grant".into());

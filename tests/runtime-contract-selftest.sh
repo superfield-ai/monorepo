@@ -5,8 +5,9 @@
 # Copies the checked documents into a temp tree for each case, then proves the
 # live documents pass and each defeat fails: a restored root-core claim, a
 # restored no-link sentence, a closed open decision, a reopened decided one, a
-# removed rootless claim, an invented CCSD operation, and a dropped contract
-# section.
+# removed rootless claim, an invented CCSD operation, a dropped contract
+# section, a dropped version 1 server section, a seam that stops saying the rest
+# of the contract is unserved, and a seam that claims the grant-tier proof ran.
 #
 # No git: the temp tree is a plain copy. Wired into scripts/ci-gates.sh.
 
@@ -83,6 +84,19 @@ run_case invented-ccsd-op fail ccsd/crates/protocol/src/lib.rs \
     KeyRevoke(KeyId),' 'protocol defines operations the documents do not list: KeyRevoke'
 run_case contract-section-dropped fail $SEAM \
   '^## Runtime contract, version 1' '## Something else' 'seam publishes the version 1 contract'
+run_case v1-server-section-dropped fail $SEAM \
+  '^### The version 1 lifecycle server, as implemented' '### Something else' \
+  'seam has the section: The version 1 lifecycle server'
+run_case v1-rest-claimed-served fail $SEAM \
+  'still designed and not' 'now also' \
+  'seam says the rest of the contract is still unserved'
+run_case v1-grant-proof-overclaimed fail $SEAM \
+  '^- Grant-tier proof\. `grant_host_the_v1_lifecycle_server_runs_a_real_service`$' \
+  '- Grant-tier proof. `grant_host_the_v1_lifecycle_server_runs_a_real_service` has run and' \
+  'seam says the server has no grant-tier proof'
+run_case v1-served-ops-unnamed fail $SEAM \
+  'implements `capabilities`, `create`, `prepare`,' 'implements everything,' \
+  'seam names the version 1 operations it serves'
 
 if [ "$failures" -ne 0 ]; then
   echo "runtime-contract-selftest: $failures case(s) failed" >&2

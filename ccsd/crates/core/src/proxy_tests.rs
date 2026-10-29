@@ -914,7 +914,13 @@ fn a_mandatory_source_that_is_missing_stale_or_unhealthy_pauses_proxy_use() {
     let mut e = env();
     e.mandatory = true;
     let rt = stocked(&e);
+    // Activation needs the source healthy too (ADR 0006). The gate under test
+    // here is the proxy one, so bind under a healthy report and then take the
+    // report away: core forgets it, which is the never-reported state again.
+    rt.report_source_health(MONITOR, "agent-log", true).unwrap();
     let id = bound(&e, &rt, APP, 1);
+    rt.report_source_health(MONITOR, "agent-log", false)
+        .unwrap();
     let v = parse(&get("/v1")).unwrap();
     let auth = |rt: &Runtime| {
         rt.authorize_proxy_request(
@@ -928,7 +934,7 @@ fn a_mandatory_source_that_is_missing_stale_or_unhealthy_pauses_proxy_use() {
             live(&e, 1),
         )
     };
-    // Never reported.
+    // No healthy report in force.
     assert_eq!(auth(&rt), Err(Refusal::SourcePaused));
     assert_eq!(rt.sources_healthy(), Ok(false));
     // Only a configured monitor can report, and only a configured source.

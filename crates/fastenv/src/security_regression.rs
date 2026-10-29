@@ -17,6 +17,21 @@
 //   4. Network-mode annotation — the guest network mode field is carried as an
 //      annotation on the OCI config and is covered by exec.rs unit tests;
 //      this module records the regression contract at the policy level.
+//   5. I-5 payload denylist — every namespace, mount and dangerous syscall the
+//      I-5 and 5a claims name stays on `ns::seccomp::DENIED`, stays answered
+//      with EPERM, and stays probed by the defeat run. The calls themselves
+//      are made by `ns::i5_run`, under `src/ns/` because only fastenv-ns may
+//      make them (tests/rootless_guardrail.rs rule 1); the checks here are on
+//      the lists, so a call quietly dropped from the filter or from the run
+//      fails here even on a host where the call is denied by another layer.
+//
+// Plan: fastenv-defeat-run-i5 (section 5 only)
+// Status: section 5 is implemented and executed. The executed payload denials,
+//         the positive controls, the architecture branch and the
+//         dropped-restriction defeat run are in `ns::i5_run` at fixture tier,
+//         and the grant-tier run is `crates/fastenv/tests/grant_host.rs`,
+//         outstanding on a protected grant runner. Nothing here claims grant
+//         evidence.
 //
 // All tests run in a tempdir and never touch the real /var/lib/fastenv.
 
@@ -225,6 +240,105 @@ mod tests {
     // =========================================================================
     // 4. Policy-plane labelling — VM boundary annotation in the registry
     // =========================================================================
+
+    // =========================================================================
+    // 5. I-5 payload denylist — the claim's call list, the filter and the run
+    //    cannot drift apart
+    // =========================================================================
+
+    /// Regression: every call the I-5 and 5a claims name is on the filter's
+    /// denylist, answered with EPERM, and probed by the defeat run. A call
+    /// dropped from any of the three would leave the claim partly untested
+    /// while the run still looked complete.
+    #[test]
+    fn the_i5_denylist_covers_every_claimed_call_and_the_run_probes_each_one() {
+        use crate::ns::{i5_run, seccomp};
+
+        // The claims of redesign-architecture.md I-5 and the denylist SEC-3
+        // added, by name. This list is the claim, not a copy of the code.
+        let claimed = [
+            "mount",
+            "umount2",
+            "pivot_root",
+            "chroot",
+            "unshare",
+            "setns",
+            "open_tree",
+            "move_mount",
+            "fsopen",
+            "fsconfig",
+            "fsmount",
+            "fspick",
+            "mount_setattr",
+            "bpf",
+            "io_uring_setup",
+            "io_uring_enter",
+            "io_uring_register",
+            "keyctl",
+            "add_key",
+            "request_key",
+            "userfaultfd",
+            "pidfd_getfd",
+            "process_vm_readv",
+            "process_vm_writev",
+        ];
+        let denied: Vec<&str> = seccomp::DENIED.iter().map(|(n, _)| *n).collect();
+        for name in claimed {
+            assert!(denied.contains(&name), "{name} is claimed but not denied");
+        }
+        assert_eq!(
+            denied.len(),
+            claimed.len(),
+            "the filter denies a call the claim does not name, or the other way round: {denied:?}"
+        );
+
+        // Each denied call is reached by at least one probe of the run, and
+        // each probe matches a rule of the filter.
+        let probed = i5_run::denied_calls();
+        for name in &denied {
+            let covered = probed.contains(name)
+                || (*name == "unshare"
+                    && probed.contains(&"unshare_user")
+                    && probed.contains(&"unshare_ns"));
+            assert!(covered, "{name} is denied by the filter but never probed");
+        }
+        for call in &probed {
+            assert!(
+                i5_run::number_of(call).is_some() || *call == "clone_user",
+                "{call} is probed but matches no rule of the filter"
+            );
+        }
+    }
+
+    /// Regression: the dropped-restriction filter of the defeat run differs
+    /// from the job filter by one rule only, so the run changes one thing at a
+    /// time, and `fastenv-ns` is never given the weakened program.
+    #[test]
+    fn the_defeat_run_filter_drops_one_rule_and_nothing_else() {
+        use crate::ns::seccomp;
+
+        let (_, one) = seccomp::DENIED[0];
+        let full = seccomp::job_filter();
+        let without = seccomp::job_filter_without(one);
+        assert_eq!(full.len(), without.len() + 2, "exactly one rule is dropped");
+        let jeq = (libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K) as u16;
+        let matches_nr = |f: &[seccomp::Insn], nr: libc::c_long| {
+            f.iter().any(|i| i.code == jeq && i.k == nr as u32)
+        };
+        assert!(matches_nr(&full, one));
+        assert!(!matches_nr(&without, one));
+        for (name, nr) in seccomp::DENIED.iter().skip(1) {
+            assert!(
+                matches_nr(&without, *nr),
+                "{name} must still be denied when another rule is dropped"
+            );
+        }
+        // A number that is not on the denylist drops nothing.
+        assert_eq!(
+            seccomp::job_filter_without(libc::SYS_getppid).len(),
+            full.len()
+        );
+    }
 
     /// Regression: fork metadata stored in the registry must include the
     /// base_key field so the host control plane can resolve the lower layer
