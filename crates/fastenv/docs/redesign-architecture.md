@@ -715,3 +715,53 @@ name its own hash, so this line is the commit after it. It is reproduced by
 different host will record different verdicts for the 24 calls above, because
 the verdict depends on what that host allows unconfined; the per-call refusals
 and the method's own control do not depend on the host.
+
+### The re-run at the tip commit
+
+The same fixture run was executed again on 29 October 2026, at commit
+`953f12da`, on kernel `6.8.0-146-generic`, `x86_64`, host `2205ab3eff3e`, uid
+1003, profile `contract-v1-core`, `host_grant false`, base `a87d6484`. The
+classification does not change: fixture tier, advisory, and refused by
+`conformance::acceptance::I5_DEFEAT_RUN` on the same five counts. A commit
+cannot name its own hash, so this record is the commit after the one it names.
+
+What executed:
+
+- `cargo test -p fastenv --lib ns::i5_run`: 13 tests, all passed. The per-case
+  assertion counts are the ones in the table above (2, 13, 11, 2, 12 and 28),
+  and the defeat run again attributes the denial to this filter for
+  `process_vm_readv` and `process_vm_writev`, and to an independent layer — an
+  outer seccomp filter installed before fastenv's, and the LSM profile
+  `docker-default (enforce)` — for the other 24 calls.
+- `cargo test -p fastenv --lib security_regression`: 7 tests, all passed.
+- `cargo test -p fastenv --test grant_host`: 20 tests. 17 of them printed
+  `not run: <test>: <reason>`, including the four I-5 grant-tier tests, because
+  this host has no `fastenv-ns` at the grant path. No grant-tier case ran, so
+  the grant-tier proof of I-5 is still outstanding and nothing here is grant
+  evidence.
+
+What did not run, by name. Each is the host's or the toolchain's, and none of
+them turns a denial or a skip into proof:
+
+- `rustc` and `cargo` were again named as not run inside
+  `i5-ordinary-syscalls-work`: the rustup shims on this host fail unconfined
+  too, so they say nothing about the filter.
+- Three `rootless_guardrail` tests (`a_setns_call_dies_under_the_filter`,
+  `a_mount_call_dies_under_the_filter`, `a_descendant_unshare_is_caught`) fail
+  on this host at this commit and with `crates/fastenv` reverted to `main`
+  alike. They are the agent sandbox refusing the guardrail's own SIGSYS probe,
+  not a regression of this work, and the CI run on this commit did not report
+  them failing.
+- `scripts/ci-gates.sh fast` was run on this commit. Every step passed except
+  clippy, which stops on a lint in `melt/crates/melt-runtime/src/launch.rs`
+  under the local rust 1.99.1. CI pins rust 1.98 (`ci/Dockerfile`), where that
+  lint does not fire. `cargo clippy -p fastenv --all-targets -- -D warnings`
+  is clean, and the steps after clippy were each run by hand and passed.
+- The repository CI run on `953f12da` was not green, so this record claims
+  executed fixture-tier assertions and not a green CI run on the commit. Both
+  failures of that run are in melt-worker's own QUIC test PKI fixture
+  (`melt/crates/melt-worker/tests/transport.rs`, openssl CA generation). This
+  feature changed no file under `melt/`, and that fixture calls nothing of
+  fastenv; four other tests of the same file build the same fixture and were
+  not reported as failing in the same run, so the failure is melt-worker's to
+  place, under its own flake-audit rule.
