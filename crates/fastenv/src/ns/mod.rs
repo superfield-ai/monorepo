@@ -1777,6 +1777,29 @@ mod tests {
         assert_eq!(in_child(refuse_if_traced), Ok(()));
     }
 
+    /// Setup runs the second check after PR_SET_DUMPABLE 0, where this
+    /// process's /proc files belong to root (proc(5)). A process still reads
+    /// its own status there, so the check refuses a tracer, never the read
+    /// itself: the uid_map write of an untraced launcher is not blocked by it.
+    #[test]
+    fn the_tracer_check_reads_status_when_not_dumpable() {
+        let undumpable = || {
+            // SAFETY: prctl takes a flag word.
+            check(
+                unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) } as libc::c_long,
+                Step::Dumpable,
+            )
+        };
+        assert_eq!(
+            in_child(move || undumpable().and_then(|()| refuse_if_traced())),
+            Ok(())
+        );
+        assert_eq!(
+            in_traced_child(move || undumpable().and_then(|()| refuse_if_traced())),
+            Err((Step::Traced, libc::EPERM))
+        );
+    }
+
     /// The TracerPid refusal: a launcher with a tracer attached is refused by
     /// name before it writes uid_map (G-6 hygiene). Needs no grant: the
     /// refusal comes before the unshare.
