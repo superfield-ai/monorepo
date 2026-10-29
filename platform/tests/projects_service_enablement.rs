@@ -531,7 +531,9 @@ fn two_tenants_project_lifecycle_repository_association_and_service_enablement()
         Some(&t1.token),
         Some("ci-req-1"),
         &[],
-        Some(&json!({ "repository": "service-box", "commit_sha": sha_sbox, "operation": "test" })),
+        Some(
+            &json!({ "repository": "service-box", "commit_sha": sha_sbox, "operation": "test", "workflow_digest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc" }),
+        ),
     );
     assert_eq!(ci_run.status, 201, "{}", ci_run.body);
 
@@ -576,7 +578,9 @@ fn two_tenants_project_lifecycle_repository_association_and_service_enablement()
         Some(&t1.token),
         Some("ci-req-2"),
         &[],
-        Some(&json!({ "repository": "service-box", "commit_sha": sha_sbox, "operation": "test" })),
+        Some(
+            &json!({ "repository": "service-box", "commit_sha": sha_sbox, "operation": "test", "workflow_digest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc" }),
+        ),
     );
     assert_eq!(disabled_ci_run.status, 403, "{}", disabled_ci_run.body);
     assert_eq!(disabled_ci_run.json()["error"], "service_disabled");
@@ -646,7 +650,7 @@ fn two_tenants_project_lifecycle_repository_association_and_service_enablement()
             Some("ci-body-tenant"),
             &headers,
             Some(
-                &json!({ "repository": "service-box", "commit_sha": sha_sbox, "operation": "test", "tenant_id": t2.tenant }),
+                &json!({ "repository": "service-box", "commit_sha": sha_sbox, "operation": "test", "workflow_digest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc", "tenant_id": t2.tenant }),
             ),
         );
         assert_eq!(
@@ -684,7 +688,7 @@ fn two_tenants_project_lifecycle_repository_association_and_service_enablement()
             Some("ci-defeat-control"),
             &headers,
             Some(
-                &json!({ "repository": "service-box", "commit_sha": sha_sbox, "operation": "test" }),
+                &json!({ "repository": "service-box", "commit_sha": sha_sbox, "operation": "test", "workflow_digest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc" }),
             ),
         );
         assert_eq!(ci_refused.status, 403, "{}", ci_refused.body);
@@ -699,7 +703,9 @@ fn two_tenants_project_lifecycle_repository_association_and_service_enablement()
         Some(&t1.token),
         Some("ci-defeat-active"),
         &[],
-        Some(&json!({ "repository": "service-box", "commit_sha": sha_sbox, "operation": "test" })),
+        Some(
+            &json!({ "repository": "service-box", "commit_sha": sha_sbox, "operation": "test", "workflow_digest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc" }),
+        ),
     );
     assert_eq!(
         ci_admitted_defeat.status, 201,

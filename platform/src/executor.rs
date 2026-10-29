@@ -18,6 +18,8 @@
 //! - A report may carry an [`Inventory`]: the operation's children and credential grants that are still alive.
 //!   Platform ends a canceled request only on a stopped report whose inventory lists both, empty
 //!   (`cancellation.rs`).
+//! - A CI operation's succeeded report carries `receipt`, the execution receipt protected flowd signed for it.
+//!   The operation's `params` name the `workflow_digest` and the `sandbox` it must run under (`ci_runs.rs`).
 
 use std::io::Read;
 use std::sync::Arc;
@@ -88,6 +90,10 @@ pub struct Report {
     /// What of the operation is still alive. `None` when the executor said nothing about it.
     #[serde(default)]
     pub inventory: Option<Inventory>,
+    /// A CI operation's signed flowd execution receipt, `{ "payload", "signature" }`. A succeeded CI report
+    /// without one that Platform verifies fails its request (`ci_runs.rs`). Other kinds leave it out.
+    #[serde(default)]
+    pub receipt: Option<Value>,
 }
 
 /// The parts of one operation that are still alive, as its executor reports them. A list the executor left out is

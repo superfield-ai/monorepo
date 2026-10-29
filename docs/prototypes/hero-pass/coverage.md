@@ -394,8 +394,8 @@ Application synthesis: `melt_runtime::runtime_review` (FastEnv-level checks, run
 - Plan: feature, groups platform + stage-4-ci-tasks, status specced, ready false; depends on platform-request-cancel-reconcile, runtime-grant-runner-provisioning, forgectl-run-ci-uses-v2-execution-attempts.
 - Touchpoints: platform/src, platform/tests, ctl/docs/architecture.md.
 - Coverage: own. Seam: ProtectedCiIntent, ProtectedReceiptVerifier (now keyed by `customer_work::DispatchRef`).
-- Breadcrumbs: `platform/src/executors.rs:28`.
-- Connection and limits: Product-side seam separate from ctl's protected runner. A CI kind would plug into main's `executor::Executor`, and its terminal report still passes `dispatch.rs` verification. Platform never links ctl. No flowd transport or verifier exists.
+- Breadcrumbs: `platform/src/ci_runs.rs`, `platform/src/dispatch.rs` (`check_ci_receipt`), `platform/tests/ci_runs.rs`.
+- Connection and limits: Implemented at the product boundary. A CI request pins its workflow digest, and its succeeded report turns green only with a flowd receipt that a trusted key signed under the protected install profile and that binds the request's project, commit, workflow, and policy. Platform never links ctl: it verifies the wire format itself against flowd's golden vector. No flowd adapter behind the HTTP executor contract, and no protected flowd install, exists yet.
 
 ## platform-consented-audit-dataset
 

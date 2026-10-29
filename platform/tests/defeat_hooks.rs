@@ -41,6 +41,7 @@ fn the_shipped_build_has_no_defeat_switch_and_the_defeat_build_has_one() {
             "dataset-any-tenant",
             "accept-cancel-with-survivors",
             "leak-family-across-splits",
+            "trust-ci-success-claim",
         ]);
     for name in hook_names {
         assert!(

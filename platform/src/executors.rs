@@ -29,9 +29,11 @@ pub struct TaskExecutionIntent {
 // Plan: platform-ci-request-executor
 // Intent: customer CI requests on installed protected flowd, bound to source SHA, workflow and policy,
 //         with verified signed receipts; stale, replayed, wrong-project and developer-profile receipts fail.
-// Approach: the receipt is verified at the product boundary by `ProtectedReceiptVerifier`; a caller
-//           success string is never a result. Platform never links ctl implementation crates.
-// Status: proposed scaffold; no flowd transport or verifier exists.
+// Approach: the receipt is verified at the product boundary; a caller success string is never a result.
+//           Platform never links ctl implementation crates.
+// Status: the verifier and the binding are implemented in the binary's `ci_runs.rs` and `dispatch.rs`. This
+//         lib-side intent and trait remain the isolated example's seam only. The flowd adapter behind the
+//         HTTP executor contract, and a protected flowd install, do not exist yet.
 /// What a `ci` executor would bind a result to: the commit, the workflow and policy digests, and the receipt issuer (PRD P5).
 #[derive(Debug, Clone)]
 pub struct ProtectedCiIntent {
@@ -40,7 +42,8 @@ pub struct ProtectedCiIntent {
     pub policy_digest: [u8; 32],
     pub required_receipt_issuer: String,
 }
-/// Verifies a signed flowd receipt against a [`ProtectedCiIntent`]. Nothing implements it yet.
+/// Verifies a signed flowd receipt against a [`ProtectedCiIntent`]. The example's seam: the binary verifies with
+/// `ci_runs::verify`, and nothing implements this trait.
 pub trait ProtectedReceiptVerifier {
     type VerifiedReceipt;
     type Error;

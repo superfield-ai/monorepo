@@ -374,9 +374,9 @@ pub const RUNTIME_VISION_ACCEPTANCE: AcceptanceContract = AcceptanceContract {
 // Intent: the deployed Stage 4 public CI and task journey: a CI request whose signed protected flowd
 //         receipt binds source SHA, workflow, policy and tenant; a real isolated task with retrievable
 //         artifacts and logs; quotas, 402 admission and idempotent usage under dispatcher failure.
-// Approach: checked against this contract. Receipt verification is `executors::ProtectedReceiptVerifier`
-//           (platform-ci-request-executor), which nothing implements.
-// Status: proposed scaffold. No flowd, receipt or task exists.
+// Approach: checked against this contract. Receipt verification is the binary's `ci_runs::verify`
+//           (platform-ci-request-executor).
+// Status: proposed scaffold. No protected flowd install, flowd adapter, or task exists.
 const PROTECTED_CI: &[&str] = &["platform-edge", "platform-worker", "postgres", "flowd"];
 const NATIVE_TASK: &[&str] = &[
     "platform-edge",

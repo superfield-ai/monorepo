@@ -55,6 +55,9 @@ melt-queue = { path = "../melt/crates/melt-queue" }
 melt-quic = { path = "../melt/crates/melt-quic" }
 p256 = { version = "0.14.0", features = ["ecdsa", "pkcs8", "pem"] }
 rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
+# Ed25519 verification of flowd execution receipts (`ci_runs.rs`). The library flowd signs them with, already in the
+# lockfile. Platform links no ctl crate, so it verifies the wire format itself.
+ring = "0.17"
 # The TLS client settings that trust one private authority (`trust.rs`), for `sf` and the acceptance tests.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde ={ version = "1", features = ["derive"] }

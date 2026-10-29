@@ -46,6 +46,9 @@ pub enum Hook {
     AcceptCancelWithSurvivors,
     /// Admit a reviewed dataset whose scenario family or source tree sits in more than one split.
     LeakFamilyAcrossSplits,
+    /// Take a CI success claim as green: a caller's result, or an executor's success with no verified protected
+    /// receipt (`ci_runs.rs`).
+    TrustCiSuccessClaim,
 }
 
 /// Whether `hook` is armed. Always `false` in the shipped build.
@@ -77,7 +80,7 @@ mod armed {
 
     pub const WORKER_ENV: &[&str] = &[ENV];
 
-    const NAMES: [(&str, Hook); 14] = [
+    const NAMES: [(&str, Hook); 15] = [
         ("trust-body-tenant", Hook::TrustBodyTenant),
         ("skip-payment-gate", Hook::SkipPaymentGate),
         ("skip-service-enablement", Hook::SkipServiceEnablement),
@@ -101,6 +104,7 @@ mod armed {
             Hook::AcceptCancelWithSurvivors,
         ),
         ("leak-family-across-splits", Hook::LeakFamilyAcrossSplits),
+        ("trust-ci-success-claim", Hook::TrustCiSuccessClaim),
     ];
 
     fn parse(value: &str) -> Result<Vec<Hook>, String> {

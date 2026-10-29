@@ -948,7 +948,9 @@ fn enrolled_agents_share_one_tenant_bill_and_quotas() {
         "/v1/ci/runs",
         Some(&second),
         Some("second-ci"),
-        Some(&json!({ "repository": "repo-a", "commit_sha": sha, "operation": "test" })),
+        Some(
+            &json!({ "repository": "repo-a", "commit_sha": sha, "operation": "test", "workflow_digest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc" }),
+        ),
     );
     assert_eq!(ci.status, 201, "{}", ci.body);
     // One concurrency quota: two active requests, one from each agent, fill the tenant's limit of two.
