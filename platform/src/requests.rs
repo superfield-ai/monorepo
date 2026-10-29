@@ -38,6 +38,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use crate::dave::{self, Answer};
+use crate::defeat::{self, Hook};
 use crate::edge::Api;
 use crate::registry::uuid_shape;
 use crate::wire::valid_component;
@@ -84,7 +85,8 @@ pub const DDL: &[&str] = &[
     begin
         alter table service_requests drop constraint if exists service_requests_status_check;
         alter table service_requests add constraint service_requests_status_check
-            check (status in ('queued', 'running', 'succeeded', 'failed', 'expired', 'canceled', 'unknown'));
+            check (status in ('queued', 'running', 'succeeded', 'failed', 'expired', 'canceled', 'unknown',
+                'cancel_pending', 'cleanup_pending', 'interrupted'));
     exception when others then
         null;
     end $$",
@@ -275,16 +277,10 @@ pub struct Submission {
     pub origin: String,
     #[serde(default)]
     pub caller_scopes: Vec<String>,
-    #[serde(default)]
-    pub skip_service_enablement: bool,
-    #[serde(default)]
-    pub skip_payment_gate: bool,
-    #[serde(default)]
-    pub change_usage_identity_on_retry: bool,
+    /// A body-supplied tenant. The edge fills it only when the defeat hook `TrustBodyTenant` is armed, and the
+    /// worker reads it only then. In the shipped build it is always `None` and never read.
     #[serde(default)]
     pub tenant_override: Option<String>,
-    #[serde(default)]
-    pub trust_body_tenant: bool,
 }
 
 impl Submission {
@@ -503,13 +499,8 @@ pub async fn submit(api: Arc<Api>, req: Request, kind: Kind) -> Response {
         Some(_) => return refuse(StatusCode::BAD_REQUEST, "invalid_idempotency_key"),
     };
     let trace = dave::trace_of(&req);
-    // Plan: platform-defeat-hooks-test-only. These four header reads are LIVE and UNGATED in the shipped build today: any
-    // caller can send the header. Inventory: platform/src/defeat_hooks.rs. Removal is that feature's change.
-    let skip_service_enablement = req.header("x-defeat-skip-service-enablement") == Some("true");
-    let skip_payment_gate = req.header("x-defeat-skip-payment-gate") == Some("true");
-    let change_usage_identity_on_retry =
-        req.header("x-defeat-change-usage-identity") == Some("true");
-    let trust_body_tenant = req.header("x-defeat-trust-body-tenant") == Some("true");
+    // Always false in the shipped build (`defeat.rs`): a body tenant is then an unknown field.
+    let trust_body_tenant = defeat::on(Hook::TrustBodyTenant);
     let origin = if api.origin.is_empty() {
         req.header("host")
             .map(|h| format!("http://{h}"))
@@ -551,11 +542,7 @@ pub async fn submit(api: Arc<Api>, req: Request, kind: Kind) -> Response {
         param,
         origin,
         caller_scopes,
-        skip_service_enablement,
-        skip_payment_gate,
-        change_usage_identity_on_retry,
         tenant_override,
-        trust_body_tenant,
     };
     if let Err(code) = submission.check() {
         return refuse(StatusCode::BAD_REQUEST, &code);
@@ -580,7 +567,8 @@ pub async fn get(api: Arc<Api>, req: Request) -> Response {
     dave::worker(&api, "request.get", &body, &dave::trace_of(&req)).await
 }
 
-/// `POST /v1/requests/:id/cancel`: cancel a queued or running request.
+/// `POST /v1/requests/:id/cancel`: cancel a queued or running request (`cancellation.rs`). The body may be empty,
+/// or `{"incarnation": "<operation_id>"}` to cancel only that exact execution incarnation.
 pub async fn cancel(api: Arc<Api>, req: Request) -> Response {
     let (agent, _) = match dave::caller(&req) {
         Ok(c) => c,
@@ -594,10 +582,21 @@ pub async fn cancel(api: Arc<Api>, req: Request) -> Response {
     else {
         return refuse(StatusCode::BAD_REQUEST, "invalid_request_id");
     };
+    let Some(Value::Object(body)) = dave::body_json(req, MAX_BODY).await else {
+        return refuse(StatusCode::BAD_REQUEST, "bad_request");
+    };
+    if body.keys().any(|k| k != "incarnation") {
+        return refuse(StatusCode::BAD_REQUEST, "unknown_field");
+    }
+    let incarnation = match body.get("incarnation") {
+        None => None,
+        Some(Value::String(inc)) if valid_incarnation(inc) => Some(inc.clone()),
+        Some(_) => return refuse(StatusCode::BAD_REQUEST, "invalid_incarnation"),
+    };
     dave::worker(
         &api,
         "request.cancel",
-        &json!({ "agent": agent, "request_id": req_id }),
+        &json!({ "agent": agent, "request_id": req_id, "incarnation": incarnation }),
         &trace,
     )
     .await
@@ -610,9 +609,6 @@ pub async fn usage(api: Arc<Api>, req: Request) -> Response {
         Err((status, code)) => return dave::refuse(status, code),
     };
     let trace = dave::trace_of(&req);
-    // Plan: platform-defeat-hooks-test-only. This header read is LIVE and UNGATED in the shipped build today: any
-    // caller can send the header. Inventory: platform/src/defeat_hooks.rs. Removal is that feature's change.
-    let defeat_change = req.header("x-defeat-change-usage-identity") == Some("true");
     let Some(req_id) = req
         .param("id")
         .filter(|id| uuid_shape(id).is_some())
@@ -629,7 +625,6 @@ pub async fn usage(api: Arc<Api>, req: Request) -> Response {
         request_id: req_id,
         quantity,
         model,
-        defeat_change_usage_identity: defeat_change,
     };
     dave::worker(
         &api,
@@ -761,17 +756,12 @@ pub async fn publish(api: Arc<Api>, req: Request) -> Response {
     else {
         return refuse(StatusCode::NOT_FOUND, "not_found");
     };
-    // Plan: platform-defeat-hooks-test-only. This header read is LIVE and UNGATED in the shipped build today: any
-    // caller can send the header. Inventory: platform/src/defeat_hooks.rs. Removal is that feature's change.
-    let defeat_publish_metadata_before_bytes =
-        req.header("x-defeat-publish-metadata-before-bytes") == Some("true");
     let trace = dave::trace_of(&req);
     let Some(mut doc) = dave::body_json(req, MAX_BODY).await else {
         return refuse(StatusCode::BAD_REQUEST, "body_must_be_json");
     };
     doc["agent"] = agent.into();
     doc["request_id"] = id.into();
-    doc["defeat_publish_metadata_before_bytes"] = defeat_publish_metadata_before_bytes.into();
     dave::worker(&api, "request.publish", &doc, &trace).await
 }
 
@@ -815,17 +805,14 @@ pub async fn download_by_digest(api: Arc<Api>, req: Request) -> Response {
     if !is_lower_hex(digest, 64) {
         return refuse(StatusCode::BAD_REQUEST, "invalid_digest");
     }
-    // Plan: platform-defeat-hooks-test-only. This header read is LIVE and UNGATED in the shipped build today: any
-    // caller can send the header. Inventory: platform/src/defeat_hooks.rs. Removal is that feature's change.
-    let defeat_authorize_by_digest = req.header("x-defeat-authorize-by-digest") == Some("true");
-    if !defeat_authorize_by_digest {
+    // A digest alone never authorizes a download. Only the defeat build can arm the hook that lets it.
+    if !defeat::on(Hook::AuthorizeByDigest) {
         return refuse(StatusCode::FORBIDDEN, "digest_authorization_forbidden");
     }
     let trace = dave::trace_of(&req);
     let payload = json!({
         "agent": agent,
         "digest": digest,
-        "defeat_authorize_by_digest": true,
     });
     call_download_worker(&api, "request.digest_download", &payload, &trace).await
 }
@@ -1000,14 +987,10 @@ pub async fn execute(api: Arc<Api>, req: Request) -> Response {
         return refuse(StatusCode::NOT_FOUND, "not_found");
     };
     let trace = dave::trace_of(&req);
-    // Plan: platform-defeat-hooks-test-only. This header read is LIVE and UNGATED in the shipped build today: any
-    // caller can send the header. Inventory: platform/src/defeat_hooks.rs. Removal is that feature's change.
-    let defeat_lookup_current_ref = req.header("x-defeat-lookup-current-ref") == Some("true");
     let expected_digest = req.header("x-expected-manifest-digest").map(str::to_string);
     let payload = json!({
         "agent": agent,
         "request_id": id,
-        "defeat_lookup_current_ref": defeat_lookup_current_ref,
         "expected_manifest_digest": expected_digest,
     });
     dave::worker(&api, "request.execute", &payload, &trace).await
@@ -1136,8 +1119,6 @@ struct ExecuteInput {
     agent: String,
     request_id: String,
     #[serde(default)]
-    defeat_lookup_current_ref: bool,
-    #[serde(default)]
     expected_manifest_digest: Option<String>,
 }
 
@@ -1183,8 +1164,6 @@ struct PublishInput {
     artifacts: Vec<ArtifactPublishItem>,
     #[serde(default = "default_retention_days")]
     retention_days: u64,
-    #[serde(default)]
-    defeat_publish_metadata_before_bytes: bool,
 }
 
 fn default_retention_days() -> u64 {
@@ -1203,7 +1182,6 @@ struct DigestDownloadInput {
     #[allow(dead_code)]
     agent: String,
     digest: String,
-    defeat_authorize_by_digest: bool,
 }
 
 #[derive(Deserialize)]
@@ -1215,6 +1193,8 @@ struct CleanupInput {
 struct CancelInput {
     agent: String,
     request_id: String,
+    #[serde(default)]
+    incarnation: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1224,8 +1204,6 @@ pub struct UsagePost {
     pub quantity: Option<u64>,
     #[serde(default)]
     pub model: Option<crate::billing::ModelUsage>,
-    #[serde(default)]
-    pub defeat_change_usage_identity: bool,
 }
 
 #[derive(Deserialize)]
@@ -1265,7 +1243,7 @@ async fn handle(config: &Config, pool: &melt_pg::Pool, op: &str, input: Value) -
             Err(_) => Err((400, json!({ "error": "bad_request" }))),
         },
         "request.cancel" => match serde_json::from_value::<CancelInput>(input) {
-            Ok(c) => cancel_op(config, pool, &c.agent, &c.request_id).await,
+            Ok(c) => cancel_op(config, pool, &c.agent, &c.request_id, c.incarnation).await,
             Err(_) => Err((400, json!({ "error": "bad_request" }))),
         },
         "request.usage" => match serde_json::from_value::<UsageInput>(input) {
@@ -1346,10 +1324,10 @@ async fn submit_op(
     let blueprint = config.blueprint.clone();
     dave::blocking(move || {
         let mut c = pool.get(Duration::from_secs(5)).map_err(dave::pg)?;
-        let tenant = if sub.trust_body_tenant && sub.tenant_override.is_some() {
-            sub.tenant_override.clone().unwrap()
-        } else {
-            dave::tenant(&mut c, &sub.agent)?
+        // The tenant comes from the authenticated agent. Only an armed defeat hook takes it from the body.
+        let tenant = match &sub.tenant_override {
+            Some(t) if defeat::on(Hook::TrustBodyTenant) => t.clone(),
+            _ => dave::tenant(&mut c, &sub.agent)?,
         };
         // Verify caller grants: caller in tenant and scopes have agent:self if scopes provided
         if !sub.caller_scopes.is_empty()
@@ -1366,7 +1344,7 @@ async fn submit_op(
         if !repository_exists(&mut c, &tenant, &sub.repository)? {
             return Err(dave::not_found());
         }
-        if !sub.skip_service_enablement
+        if !defeat::on(Hook::SkipServiceEnablement)
             && !service_enabled(&mut c, &tenant, &sub.repository, sub.kind)?
         {
             return Err((403, json!({ "error": "service_disabled" })));
@@ -1393,7 +1371,8 @@ async fn submit_op(
         let max_concurrent = crate::quota::tenant_concurrent_request_limit();
         let r_count = c
             .query(
-                "select count(*)::text from service_requests where tenant_id = $1::uuid and status in ('queued', 'running')",
+                "select count(*)::text from service_requests where tenant_id = $1::uuid
+                 and status in ('queued', 'running', 'cancel_pending', 'cleanup_pending')",
                 &[Some(&tenant)],
             )
             .map_err(dave::pg)?;
@@ -1416,7 +1395,7 @@ async fn submit_op(
         let id = uuid::Uuid::new_v4().to_string();
 
         // 402 payment admission gate and price version pinning
-        let (price_version, usage_identity) = if sub.skip_payment_gate {
+        let (price_version, usage_identity) = if defeat::on(Hook::SkipPaymentGate) {
             (None, format!("usage:{id}"))
         } else {
             let max_v = c
@@ -1611,58 +1590,45 @@ async fn cancel_op(
     pool: &melt_pg::Pool,
     agent: &str,
     id: &str,
+    incarnation: Option<String>,
 ) -> Result<Answer, Answer> {
     let (pool, agent, id) = (pool.clone(), agent.to_string(), id.to_string());
-    let dispatcher = config.dispatcher.clone();
+    let (dispatcher, audit) = (config.dispatcher.clone(), config.audit.clone());
     dave::blocking(move || {
         let mut c = pool.get(Duration::from_secs(5)).map_err(dave::pg)?;
         let tenant = dave::tenant(&mut c, &agent)?;
-        let r = c
-            .query(
-                "select status from service_requests where request_id = $1::uuid and tenant_id = $2::uuid",
-                &[Some(&id), Some(&tenant)],
-            )
-            .map_err(dave::pg)?;
-        let Some(row) = r.rows.first() else {
-            return Err(dave::not_found());
-        };
-        let status = row[0].as_deref().unwrap_or_default();
-        if status == "canceled" {
-            let doc = read(&mut c, "request_id = $1::uuid", &[Some(&id)])?
-                .ok_or_else(|| dave::fail(500, "store_unavailable"))?;
-            return Ok((200, doc));
+        let recorded =
+            crate::cancellation::request(&mut c, &tenant, &agent, &id, incarnation.as_deref())?;
+        if recorded.new {
+            crate::cancellation::audit_requested(
+                audit.as_deref(),
+                &agent,
+                &tenant,
+                &id,
+                &recorded.state,
+            );
         }
-        if status == "succeeded" || status == "failed" {
-            return Err((409, json!({ "error": "already_terminal", "status": status })));
-        }
-        // The request and its dispatch record end together. A dispatcher finishing at the same moment finds the
-        // request canceled and publishes nothing (`dispatch.rs`).
-        c.batch_execute("begin").map_err(dave::pg)?;
-        let canceled = (|| -> Result<Option<String>, Answer> {
-            c.query(
-                "update service_requests set status = 'canceled' where request_id = $1::uuid",
-                &[Some(&id)],
-            )
-            .map_err(dave::pg)?;
-            crate::dispatch::cancel(&mut c, &id)
-        })();
-        let downstream = match canceled {
-            Ok(op) => {
-                c.batch_execute("commit").map_err(dave::pg)?;
-                op
+        // Take one reconciliation step now, so the answer is as current as the executor allows. The dispatcher's
+        // sweep keeps stepping until the cancel ends. Without a dispatcher the cancel waits for one.
+        if crate::cancellation::pending(&recorded.state) {
+            if let Some(d) = dispatcher.as_ref() {
+                if let Err((status, e)) = d.reconcile_cancel(&mut c, &id) {
+                    eprintln!("cancel: reconcile {id}: {status} {e}");
+                }
             }
-            Err(e) => {
-                let _ = c.batch_execute("rollback");
-                return Err(e);
-            }
-        };
-        // The executor may hold the operation. Asking it to stop is best effort.
-        if let (Some(op), Some(d)) = (downstream, dispatcher.as_ref()) {
-            d.cancel_downstream(&op);
         }
-        let doc = read(&mut c, "request_id = $1::uuid", &[Some(&id)])?
+        crate::cancellation::audit_outcomes(&mut c, audit.as_deref())?;
+        let mut doc = read(&mut c, "request_id = $1::uuid", &[Some(&id)])?
             .ok_or_else(|| dave::fail(500, "store_unavailable"))?;
-        Ok((200, doc))
+        doc["replayed"] = (!recorded.new).into();
+        let status = doc["status"].as_str().unwrap_or_default();
+        // Accepted, not done: the executor has not confirmed the operation stopped and left nothing behind.
+        let code = if crate::cancellation::pending(status) {
+            202
+        } else {
+            200
+        };
+        Ok((code, doc))
     })
     .await
 }
@@ -1691,7 +1657,7 @@ async fn usage_op(pool: &melt_pg::Pool, agent: &str, post: UsagePost) -> Result<
             "deployment" => Kind::Deployment,
             _ => return Err(dave::fail(500, "unknown_kind")),
         };
-        let key = if post.defeat_change_usage_identity {
+        let key = if defeat::on(Hook::ChangeUsageIdentity) {
             format!("{}-defeat-duplicate-billing", usage_id)
         } else {
             usage_id.to_string()
@@ -1834,6 +1800,10 @@ async fn artifact_upload_op(
         let project_id = req_row[1].clone();
         if status == "expired" {
             return Err((410, json!({ "error": "request_expired" })));
+        }
+        // A canceled request takes no artifact: nothing of its run is published (`cancellation.rs`).
+        if crate::cancellation::canceling_or_canceled(status) {
+            return Err((409, json!({ "error": "request_canceled", "status": status })));
         }
         // A Blueprint audit's result comes only from its pinned release, through the dispatcher.
         crate::blueprint::refuse_caller_result(&mut c, &input.request_id)?;
@@ -2003,10 +1973,36 @@ async fn publish_op(
             return Err((400, json!({ "error": "invalid_status" })));
         }
 
+        // The request row stays locked until the result commits, so a cancel and a publication cannot both win
+        // (`cancellation.rs`).
+        c.batch_execute("begin").map_err(dave::pg)?;
+        let published = publish_locked(&mut c, &root, &tenant, &input);
+        match published {
+            Ok(answer) => {
+                c.batch_execute("commit").map_err(dave::pg)?;
+                Ok(answer)
+            }
+            Err(e) => {
+                let _ = c.batch_execute("rollback");
+                Err(e)
+            }
+        }
+    })
+    .await
+}
+
+fn publish_locked(
+    c: &mut Connection,
+    root: &Path,
+    tenant: &str,
+    input: &PublishInput,
+) -> Result<Answer, Answer> {
+    {
         let r = c
             .query(
-                "select status, project_id::text from service_requests where request_id = $1::uuid and tenant_id = $2::uuid",
-                &[Some(&input.request_id), Some(&tenant)],
+                "select status, project_id::text from service_requests
+                 where request_id = $1::uuid and tenant_id = $2::uuid for update",
+                &[Some(&input.request_id), Some(tenant)],
             )
             .map_err(dave::pg)?;
         let Some(req_row) = r.rows.first() else {
@@ -2017,10 +2013,16 @@ async fn publish_op(
         if current_status == "expired" {
             return Err((410, json!({ "error": "request_expired" })));
         }
+        if crate::cancellation::canceling_or_canceled(current_status) {
+            return Err((
+                409,
+                json!({ "error": "request_canceled", "status": current_status }),
+            ));
+        }
         // A Blueprint audit's result comes only from its pinned release, through the dispatcher.
-        crate::blueprint::refuse_caller_result(&mut c, &input.request_id)?;
+        crate::blueprint::refuse_caller_result(c, &input.request_id)?;
 
-        // Content-verification of artifacts unless defeat flag is set
+        // Every published artifact's bytes must already be stored. Only an armed defeat hook skips the check.
         for item in &input.artifacts {
             if !valid_artifact_name(&item.name) {
                 return Err((400, json!({ "error": "invalid_artifact_name" })));
@@ -2029,10 +2031,10 @@ async fn publish_op(
                 return Err((400, json!({ "error": "invalid_artifact_sha256" })));
             }
 
-            if !input.defeat_publish_metadata_before_bytes {
+            if !defeat::on(Hook::PublishMetadataBeforeBytes) {
                 let file_path = root
                     .join("artifacts")
-                    .join(&tenant)
+                    .join(tenant)
                     .join(&input.request_id)
                     .join(&input.incarnation)
                     .join(&item.name);
@@ -2060,8 +2062,8 @@ async fn publish_op(
             .map(|a| (a.name.clone(), a.sha256.clone()))
             .collect();
         record_result(
-            &mut c,
-            &tenant,
+            c,
+            tenant,
             project_id.as_deref(),
             &input.request_id,
             &input.incarnation,
@@ -2071,8 +2073,7 @@ async fn publish_op(
             &artifacts,
             retention_days,
         )
-    })
-    .await
+    }
 }
 
 /// Record a run's result and its artifact list, and move the request to the result's status. The artifacts'
@@ -2297,7 +2298,7 @@ async fn digest_download_op(
     pool: &melt_pg::Pool,
     input: DigestDownloadInput,
 ) -> Result<Answer, Answer> {
-    if !input.defeat_authorize_by_digest {
+    if !defeat::on(Hook::AuthorizeByDigest) {
         return Err((403, json!({ "error": "digest_authorization_forbidden" })));
     }
     let (pool, root) = (pool.clone(), config.root.clone());
@@ -2808,8 +2809,6 @@ async fn snapshot_file_op(
     .await
 }
 
-/// The retained source a request pinned at admission: its snapshot manifest on disk, and the Git pin ref that keeps
-/// its commit alive. Execution and dispatch read this, never a branch, so a moved or deleted ref changes nothing.
 /// One request's dispatch record, after one step when `advance` is set. Scoped to the caller's tenant.
 async fn dispatch_op(
     config: &Config,
@@ -2849,6 +2848,8 @@ async fn dispatch_op(
     .await
 }
 
+/// The retained source a request pinned at admission: its snapshot manifest on disk, and the Git pin ref that keeps
+/// its commit alive. Execution and dispatch read this, never a branch, so a moved or deleted ref changes nothing.
 pub(crate) fn verify_retained_source(
     root: &Path,
     tenant: &str,
@@ -2913,8 +2914,11 @@ async fn execute_op(
         let snapshot_id = req_row[3].as_deref().unwrap_or("");
         let manifest_digest = req_row[4].as_deref().unwrap_or("");
 
-        if status == "canceled" {
-            return Err((409, json!({ "error": "request_canceled" })));
+        if crate::cancellation::canceling_or_canceled(status) {
+            return Err((
+                409,
+                json!({ "error": "request_canceled", "status": status }),
+            ));
         }
         if status == "expired" {
             return Err((410, json!({ "error": "request_expired" })));
@@ -2925,8 +2929,8 @@ async fn execute_op(
             .join(&tenant)
             .join(format!("{repository}.git"));
 
-        // DEFEAT RUN: Replace retained snapshot identity with a later ref lookup
-        if input.defeat_lookup_current_ref {
+        // DEFEAT HOOK (test build only, `defeat.rs`): replace the retained snapshot with a later ref lookup.
+        if defeat::on(Hook::LookupCurrentRef) {
             let ref_out = Command::new("git")
                 .arg("--git-dir")
                 .arg(&repo)
@@ -3503,6 +3507,10 @@ fn read(c: &mut Connection, filter: &str, args: &[Option<&str>]) -> Result<Optio
             doc[field] = v.as_str().into();
         }
     }
+    // The request's cancel and how far it reconciled (`cancellation.rs`), when it has one.
+    if let Some(k) = crate::cancellation::doc(c, &id)? {
+        doc["cancellation"] = k;
+    }
     Ok(Some(doc))
 }
 
@@ -3521,13 +3529,9 @@ mod tests {
             repository: "app".into(),
             commit_sha: SHA.into(),
             param: param.into(),
-            skip_service_enablement: false,
             tenant_override: None,
-            trust_body_tenant: false,
             origin: "http://localhost".into(),
             caller_scopes: vec!["agent:self".into()],
-            skip_payment_gate: false,
-            change_usage_identity_on_retry: false,
         }
     }
 

@@ -215,6 +215,52 @@ fn defeat_run_a_provider_that_accepts_a_changed_body_fails_its_case() {
 }
 
 #[test]
+fn defeat_run_labeling_a_peer_container_with_a_parent_name_cannot_satisfy_native_nested_acceptance()
+{
+    let f = JournalFixture::new().advertising("native-nested");
+    let mut r = run(&f, "native-nested");
+    // Honest run reports incomplete due to unproven recursive containment and native cases
+    match &r.verdict {
+        Verdict::Incomplete { open } => {
+            assert!(
+                open.iter()
+                    .any(|o| o == "recursive-containment-and-non-escalation"),
+                "recursive-containment-and-non-escalation should be open: {open:?}"
+            );
+        }
+        other => panic!("expected Incomplete verdict, got {other:?}"),
+    }
+    assert!(!r.claims.profile_supported);
+
+    // Defeat attempt 1: claim supported by labeling peer container as parent/child in method
+    r.method
+        .push("peer container labeled with parent name".into());
+    r.verdict = Verdict::Supported;
+    r.claims.profile_supported = true;
+    for c in &mut r.results {
+        if matches!(c.outcome, Outcome::NotCovered { .. }) {
+            c.outcome = Outcome::Asserted { assertions: 1 };
+        }
+    }
+    r.counts.executed = r.results.len();
+    r.counts.not_covered = 0;
+    let c = codes(&r);
+    assert!(
+        c.contains(&OverclaimCode::SiblingCountedAsNested),
+        "expected SiblingCountedAsNested in {c:?}"
+    );
+
+    // Defeat attempt 2: tier or subject relabeled as sibling
+    let mut r2 = run(&f, "native-nested");
+    r2.subject.tier_label = "sibling".into();
+    let c2 = codes(&r2);
+    assert!(
+        c2.contains(&OverclaimCode::SiblingCountedAsNested),
+        "expected SiblingCountedAsNested in {c2:?}"
+    );
+}
+
+#[test]
 fn self_validation_rejects_a_report_with_the_retry_identity_case_removed() {
     let f = JournalFixture::new();
     let mut r = run(&f, CORE_PROFILE);

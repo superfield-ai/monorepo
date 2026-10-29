@@ -211,7 +211,56 @@ pub enum Event {
         kind: u8,
         request_hash: [u8; 32],
     },
+    /// One deduplicated leak incident the monitor found in a privileged raw
+    /// log source (ADR 0006). Holds the keyed fingerprint and the position,
+    /// never the matched bytes and never an excerpt. `lease` is all zero when
+    /// the hit is a pattern or entropy guess with no attribution, which
+    /// freezes the source and revokes nothing.
+    LeakIncident {
+        time: u64,
+        source: String,
+        generation: u64,
+        segment: u64,
+        offset: u64,
+        length: u64,
+        fingerprint: [u8; 32],
+        lease: [u8; 16],
+        detector_version: u32,
+        /// `INCIDENT_ATTRIBUTED` or `INCIDENT_UNATTRIBUTED`.
+        kind: u8,
+    },
+    /// The monitor's authoritative cursor for one source. A restarting worker
+    /// resumes from here, so it is written only after every incident of the
+    /// range it covers.
+    MonitorCursor {
+        time: u64,
+        source: String,
+        generation: u64,
+        segment: u64,
+        offset: u64,
+        incidents: u64,
+    },
+    /// A recorded loss in a raw log source. The cursor may not pass a loss
+    /// that this record does not cover.
+    MonitorGap {
+        time: u64,
+        source: String,
+        generation: u64,
+        segment: u64,
+        offset: u64,
+        bytes_lost: u64,
+        /// See `log_source::GapKind`.
+        kind: u8,
+    },
 }
+
+/// A hit on a known lease's fingerprint: it denies.
+pub const INCIDENT_ATTRIBUTED: u8 = 1;
+/// A vendor-pattern or entropy hit with no lease: it freezes, never denies.
+pub const INCIDENT_UNATTRIBUTED: u8 = 2;
+
+/// Longest source id in one event.
+pub const MAX_SOURCE_ID: usize = 128;
 
 pub const PROXY_USE: u8 = 1;
 pub const PROXY_REAUTH: u8 = 2;
@@ -255,7 +304,10 @@ impl Event {
             | Event::ProviderMintIntent { time, .. }
             | Event::ProviderMintOutcome { time, .. }
             | Event::ProviderRevoke { time, .. }
-            | Event::ProxyIntent { time, .. } => *time,
+            | Event::ProxyIntent { time, .. }
+            | Event::LeakIncident { time, .. }
+            | Event::MonitorCursor { time, .. }
+            | Event::MonitorGap { time, .. } => *time,
             Event::SessionPrepared(s) => s.created,
         }
     }
@@ -453,6 +505,64 @@ impl Event {
                 uint(u64::from(*actor_uid)),
                 uint(u64::from(*status)),
             ]),
+            Event::LeakIncident {
+                time,
+                source,
+                generation,
+                segment,
+                offset,
+                length,
+                fingerprint,
+                lease,
+                detector_version,
+                kind,
+            } => array(vec![
+                uint(20),
+                uint(*time),
+                codec::text(source),
+                uint(*generation),
+                uint(*segment),
+                uint(*offset),
+                uint(*length),
+                bytes(fingerprint),
+                bytes(lease),
+                uint(u64::from(*detector_version)),
+                uint(u64::from(*kind)),
+            ]),
+            Event::MonitorCursor {
+                time,
+                source,
+                generation,
+                segment,
+                offset,
+                incidents,
+            } => array(vec![
+                uint(21),
+                uint(*time),
+                codec::text(source),
+                uint(*generation),
+                uint(*segment),
+                uint(*offset),
+                uint(*incidents),
+            ]),
+            Event::MonitorGap {
+                time,
+                source,
+                generation,
+                segment,
+                offset,
+                bytes_lost,
+                kind,
+            } => array(vec![
+                uint(22),
+                uint(*time),
+                codec::text(source),
+                uint(*generation),
+                uint(*segment),
+                uint(*offset),
+                uint(*bytes_lost),
+                uint(u64::from(*kind)),
+            ]),
         }
     }
 
@@ -588,6 +698,35 @@ impl Event {
                 id: f.fixed()?,
                 expiry: f.u64()?,
                 time: f.u64()?,
+            },
+            20 => Event::LeakIncident {
+                time: f.u64()?,
+                source: f.text(MAX_SOURCE_ID)?.to_string(),
+                generation: f.u64()?,
+                segment: f.u64()?,
+                offset: f.u64()?,
+                length: f.u64()?,
+                fingerprint: f.fixed()?,
+                lease: f.fixed()?,
+                detector_version: f.u32()?,
+                kind: f.u8()?,
+            },
+            21 => Event::MonitorCursor {
+                time: f.u64()?,
+                source: f.text(MAX_SOURCE_ID)?.to_string(),
+                generation: f.u64()?,
+                segment: f.u64()?,
+                offset: f.u64()?,
+                incidents: f.u64()?,
+            },
+            22 => Event::MonitorGap {
+                time: f.u64()?,
+                source: f.text(MAX_SOURCE_ID)?.to_string(),
+                generation: f.u64()?,
+                segment: f.u64()?,
+                offset: f.u64()?,
+                bytes_lost: f.u64()?,
+                kind: f.u8()?,
             },
             _ => return Err(CodecError::Shape),
         };

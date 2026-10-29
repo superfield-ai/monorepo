@@ -1,0 +1,10 @@
+meta:
+  domain: IMPL-ARCH
+rules:
+  - number: IMPL-ARCH-030
+    hash: 3030aaaa0001
+    name: stays
+    type: implementation
+    description: Stays.
+    deprecated: false
+    links: []

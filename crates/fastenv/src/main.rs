@@ -171,7 +171,10 @@ enum Commands {
         #[arg(long)]
         vm: bool,
     },
-    /// Check host prerequisites for running fastenv microVMs.
+    /// Check host prerequisites for the optional Firecracker tier (`fastenv-ext-vm`).
+    ///
+    /// Core fastenv never requires `/dev/kvm`, firecracker, or crun (prd.md N-2,
+    /// section 0.2); a failed report here does not block `exec` or `serve`.
     ///
     /// Prints a pass/fail report for: /dev/kvm, CPU virtualisation flags,
     /// firecracker binary, crun binary, /dev/net/tun, overlayfs, kernel
@@ -193,8 +196,8 @@ enum Commands {
     },
     /// Deployment-tier entrypoint: bring up long-lived workloads from a manifest.
     ///
-    /// Consumes a `FastenvManifest` (the engine-agnostic spec emitted by
-    /// packages/control-core/fastenv-translate.ts) and supervises the described
+    /// Consumes a `FastenvManifest` (the engine-agnostic spec; its TypeScript
+    /// emitter in `packages/control-core/` is retired) and supervises the described
     /// workloads as long-lived host processes via the deployment-tier
     /// `FastenvSupervisor` — no kubectl, Docker daemon, kube-proxy, or CoreDNS.
     /// Stateful workloads (Postgres) start before, and stop after, the app.

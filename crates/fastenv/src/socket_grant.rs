@@ -6,10 +6,15 @@
 //   - crates/fastenv/docs/service-seam.md ("Socket grant, as implemented")
 //
 // Authority is carried by a token, never by a connection. An accepted
-// connection proves only the peer identity (SO_PEERCRED and a pidfd). Every
-// request presents a token, and the daemon checks the token and the peer
-// together. Passing a connected descriptor to another process delegates
-// nothing: the new holder has no token bound to its own enrollment.
+// connection establishes only the initial peer identity; connection creation
+// identity alone cannot establish sender identity. Every request presents a
+// token, and the daemon verifies the actual request sender (via SCM_CREDENTIALS
+// and a pinned pidfd) bound to the enrolled incarnation, cgroup, boot and token,
+// with bounded framing.
+// Passing a connected descriptor to another process delegates nothing:
+// a live original holder transferring both descriptor and token to another
+// enrolled process cannot authorize that process. Authorized application proxying
+// is outside this guarantee.
 //
 // Fail closed. A token that is malformed, forged, from another service
 // generation, copied to another peer, expired, or revoked is refused with a
@@ -241,13 +246,46 @@ pub trait PeerProof: Send {
     fn now(&self) -> io::Result<Option<Peer>>;
 }
 
-/// SO_PEERCRED plus a pidfd held for the life of the connection. The pidfd
-/// names one process, so a reused PID is never taken for the peer.
-pub struct StreamPeer {
+/// One process held by a pidfd. The pidfd names one process, so a reused PID
+/// is never taken for it.
+struct Pinned {
     uid: u32,
     pid: u32,
     pin: Box<dyn Pin>,
 }
+
+impl Pinned {
+    fn of(pid: u32, uid: u32) -> io::Result<Pinned> {
+        let probe = LinuxProbe::new(Path::new("/sys/fs/cgroup"), "");
+        let first = crate::recovery::observe_proc(Path::new("/proc"), pid)?;
+        let pin = probe
+            .pin(pid)?
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "the process is gone"))?;
+        // The PID could have been reused before the pidfd opened.
+        if first.is_none() || pin.observed()? != first {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "the process identity changed while it was pinned",
+            ));
+        }
+        Ok(Pinned { uid, pid, pin })
+    }
+
+    fn now(&self) -> io::Result<Option<Peer>> {
+        Ok(self.pin.observed()?.map(|o: Observed| Peer {
+            uid: self.uid,
+            pid: self.pid,
+            start_time: o.start_time,
+            cgroup: o.cgroup,
+        }))
+    }
+}
+
+/// SO_PEERCRED plus a pidfd held for the life of the connection. It names the
+/// process that created the connection, which is not always the process that
+/// sends a request on it: a connected descriptor can be passed on. It never
+/// authorizes a request on a stream by itself (`Conn::admit_sender`).
+pub struct StreamPeer(Pinned);
 
 impl StreamPeer {
     pub fn of(stream: &UnixStream) -> io::Result<StreamPeer> {
@@ -277,35 +315,37 @@ impl StreamPeer {
                 "the peer has no PID in the daemon's namespace",
             ));
         }
-        let pid = cred.pid as u32;
-        let probe = LinuxProbe::new(Path::new("/sys/fs/cgroup"), "");
-        let first = crate::recovery::observe_proc(Path::new("/proc"), pid)?;
-        let pin = probe
-            .pin(pid)?
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "the peer is gone"))?;
-        // The PID could have been reused before the pidfd opened.
-        if first.is_none() || pin.observed()? != first {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "the peer identity changed while it was pinned",
-            ));
-        }
-        Ok(StreamPeer {
-            uid: cred.uid,
-            pid,
-            pin,
-        })
+        Ok(StreamPeer(Pinned::of(cred.pid as u32, cred.uid)?))
     }
 }
 
 impl PeerProof for StreamPeer {
     fn now(&self) -> io::Result<Option<Peer>> {
-        Ok(self.pin.observed()?.map(|o: Observed| Peer {
-            uid: self.uid,
-            pid: self.pid,
-            start_time: o.start_time,
-            cgroup: o.cgroup,
-        }))
+        self.0.now()
+    }
+}
+
+/// The process that sent one request, named by the kernel's `SCM_CREDENTIALS`
+/// for the bytes of that request and pinned through a pidfd.
+///
+/// The kernel lets a sender name another PID only with `CAP_SYS_ADMIN` over
+/// that PID's namespace, and another uid only with `CAP_SETUID`. A fastenv job
+/// holds no capability (`ns::drop_all_capabilities`). The PID is read when the
+/// gate reads the bytes: a sender that exited by then is refused, and a reused
+/// PID names a process whose start time no enrollment holds.
+pub struct SenderPeer(Pinned);
+
+impl SenderPeer {
+    /// Pin the sender. Fails if the process is gone or changed before it was
+    /// pinned.
+    pub fn of(pid: u32, uid: u32) -> io::Result<SenderPeer> {
+        Ok(SenderPeer(Pinned::of(pid, uid)?))
+    }
+}
+
+impl PeerProof for SenderPeer {
+    fn now(&self) -> io::Result<Option<Peer>> {
+        self.0.now()
     }
 }
 
@@ -651,14 +691,29 @@ impl Authority {
     // ---- connections -----------------------------------------------------------
 
     /// Accept a connection: pin the peer and register the stream so that a
-    /// revocation can close it.
+    /// revocation can close it. The pinned peer is only the creator of the
+    /// connection, so every request on it needs its own sender proof
+    /// (`Conn::admit_sender`). Bytes the peer wrote before SO_PASSCRED was on
+    /// carry no sender and are refused: turn it on for the listener
+    /// (`enable_passcred`) so that an accepted stream has it from the start.
     pub fn connect_stream(self: &Arc<Self>, stream: &UnixStream) -> io::Result<Conn> {
+        enable_passcred(stream)?;
         let peer = StreamPeer::of(stream)?;
-        Ok(self.connect(Box::new(peer), stream.try_clone().ok()))
+        Ok(self.register(Box::new(peer), stream.try_clone().ok(), true))
     }
 
-    /// Accept a connection with a given proof of the peer.
+    /// Accept a connection with a given proof of the peer. The caller vouches
+    /// that `peer` names the sender of every request `Conn::admit` checks.
     pub fn connect(self: &Arc<Self>, peer: Box<dyn PeerProof>, stream: Option<UnixStream>) -> Conn {
+        self.register(peer, stream, false)
+    }
+
+    fn register(
+        self: &Arc<Self>,
+        peer: Box<dyn PeerProof>,
+        stream: Option<UnixStream>,
+        creator_only: bool,
+    ) -> Conn {
         let mut g = self.lock();
         g.next_conn += 1;
         let id = g.next_conn;
@@ -673,7 +728,10 @@ impl Authority {
             auth: Arc::clone(self),
             id,
             peer,
+            creator_only,
             refusals: 0,
+            #[cfg(debug_assertions)]
+            defeat: Defeat::None,
         }
     }
 
@@ -691,8 +749,9 @@ impl Authority {
     // ---- verifying -------------------------------------------------------------
 
     /// Check a token against the peer and the current policy. Every check runs
-    /// on every request: nothing is cached from an earlier one.
-    fn verify(&self, wire: &str, peer: &dyn PeerProof) -> Result<Claims, Refusal> {
+    /// on every request: nothing is cached from an earlier one. Returns the
+    /// claims and the host uid the kernel reported for the verified peer.
+    fn verify(&self, wire: &str, peer: &dyn PeerProof) -> Result<(Claims, u32), Refusal> {
         self.check_ready()?;
         if wire.len() > MAX_TOKEN_BYTES {
             return Err(refuse("token", TOKEN_INVALID));
@@ -773,7 +832,7 @@ impl Authority {
                 return Err(refuse("token", TOKEN_INVALID));
             }
         }
-        Ok(claims)
+        Ok((claims, seen.uid))
     }
 
     /// Charge one mutation to the token and every ancestor, or to none.
@@ -801,6 +860,34 @@ impl Authority {
             }
         }
         Ok(())
+    }
+
+    /// Check one already-admitted read again, mid-flight. An open stream is
+    /// one admitted request that keeps answering, so every check the gate
+    /// makes per request line is made again for it: the signature, the claims,
+    /// the sender pinned through its pidfd, the enrollment, revocation of the
+    /// token and of every ancestor, the live state of the incarnation, expiry,
+    /// and the operation and scope against the grant. Nothing is cached, and a
+    /// stream whose authority has gone ends instead of carrying one more byte.
+    ///
+    /// It charges no budget: a read is not a mutation, and the open was
+    /// already admitted.
+    pub fn recheck_read(
+        &self,
+        token: &str,
+        peer: &dyn PeerProof,
+        request: &Value,
+    ) -> Result<String, Refusal> {
+        let (claims, _) = self.verify(token, peer)?;
+        let v = view_of(request)?;
+        if !READS.contains(&v.op.as_str()) {
+            return Err(refuse("op", OPERATION_NOT_GRANTED));
+        }
+        if !claims.grant.ops.contains(&v.op) {
+            return Err(refuse("op", OPERATION_NOT_GRANTED));
+        }
+        check_scope(self, &claims, &v)?;
+        Ok(claims.aud_principal)
     }
 
     fn note_seen(&self, conn: u64, claims: &Claims) {
@@ -849,6 +936,12 @@ const MUTATIONS: &[&str] = &[
     "acquire_controller",
     "renew_controller",
     "reserve_replica",
+    // The two the controller family needs to report a replica's state and to
+    // acknowledge its cleanup (`reservations`, 06-scheduler.md "Capacity,
+    // idle, and drain"). A grant that names neither cannot move or release a
+    // replica it reserved.
+    "replica_state",
+    "release_replica",
     "attest",
     "prepare",
     "activate",
@@ -875,8 +968,16 @@ const READS: &[&str] = &[
 /// Version 0 operations that name a fork and carry no scope.
 const FORK_OPS: &[&str] = &["fork", "exec", "diff", "du"];
 
+/// Operations whose scope is not a request field at all: they name an
+/// incarnation, and which service an incarnation belongs to is the journal's
+/// record. A caller that also sends a `scope` must send the matching one.
+const INCARNATION_SCOPED: &[&str] = &["logs"];
+
 /// Operations that need no scope: they name nothing a caller could hold.
-const SCOPELESS: &[&str] = &["capabilities"];
+/// `operation` names a request ID inside a durable client session, and the
+/// journal only ever returns a request of the presenting principal
+/// (`Journal::operation`), so a scope would add nothing to check.
+const SCOPELESS: &[&str] = &["capabilities", "operation"];
 
 /// Keys that would run a host command or name a host path or URL.
 const HOST_HOOK_KEYS: &[&str] = &[
@@ -1015,6 +1116,9 @@ fn mount_ids(v: Option<&Value>) -> Result<Vec<String>, Refusal> {
 struct View {
     op: String,
     scope: Option<(String, String)>,
+    /// The incarnation a `logs` request names. Its scope is the journal's
+    /// record, never this field's neighbour `scope`.
+    incarnation: Option<String>,
     fork: Option<String>,
     images: Vec<String>,
     endpoints: Vec<String>,
@@ -1024,11 +1128,195 @@ struct View {
     resources: BTreeMap<String, u64>,
 }
 
+fn scope_of(top: &serde_json::Map<String, Value>) -> Result<Option<(String, String)>, Refusal> {
+    match top.get("scope") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Object(s)) => {
+            let get = |k: &str| {
+                s.get(k)
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .ok_or_else(|| refuse("scope", TOKEN_INVALID))
+            };
+            Ok(Some((get("deployment_id")?, get("service_id")?)))
+        }
+        Some(_) => Err(refuse("scope", TOKEN_INVALID)),
+    }
+}
+
+/// The grant view of a version 1 line: an `Envelope` whose operation is in
+/// `body.op`, or a read query (`query`). Its tier, profile, image, egress,
+/// volumes and per-request ceilings live inside `body.spec`, so they are read
+/// from there and checked exactly as a version 0 request's own fields are.
+/// Nothing here is authority: the token is.
+fn v1_view(top: &serde_json::Map<String, Value>) -> Result<View, Refusal> {
+    let body = top.get("body").and_then(Value::as_object);
+    let op = match (body, top.get("query").and_then(Value::as_str)) {
+        (Some(b), _) => b
+            .get("op")
+            .and_then(Value::as_str)
+            .ok_or_else(|| refuse("op", TOKEN_INVALID))?
+            .to_owned(),
+        // A query is a read. `snapshot` is the `status` read of the contract.
+        (None, Some("snapshot")) => "status".to_owned(),
+        (None, Some("operation")) => "operation".to_owned(),
+        // The two stream opens (`fastenv-wire-event-log-streams`). They are
+        // reads and are checked exactly as every other read is.
+        (None, Some("events")) => "events".to_owned(),
+        (None, Some("logs")) => "logs".to_owned(),
+        (None, _) => return Err(refuse("op", TOKEN_INVALID)),
+    };
+    scan_reserved(top)?;
+    let spec = body
+        .and_then(|b| b.get("spec"))
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    scan_reserved(&spec)?;
+    let mut images = vec![];
+    if let Some(d) = spec
+        .get("image")
+        .and_then(Value::as_object)
+        .and_then(|i| i.get("digest"))
+        .and_then(Value::as_str)
+    {
+        images.push(d.to_owned());
+    }
+    // `pull` names the image directly, not through a spec.
+    if let Some(d) = body
+        .and_then(|b| b.get("image"))
+        .and_then(Value::as_object)
+        .and_then(|i| i.get("digest"))
+        .and_then(Value::as_str)
+    {
+        images.push(d.to_owned());
+    }
+    let endpoints = str_list(
+        spec.get("network")
+            .and_then(Value::as_object)
+            .and_then(|n| n.get("egress")),
+        "network.egress",
+    )?;
+    // A version 1 volume mount names an operator-registered volume by `name`.
+    let mut mounts = vec![];
+    for m in spec
+        .get("volumes")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+    {
+        let name = m
+            .as_object()
+            .and_then(|o| o.get("name"))
+            .and_then(Value::as_str)
+            .ok_or_else(|| refuse("volumes", HOST_PATH_REFUSED))?;
+        mounts.push(name.to_owned());
+    }
+    let mut resources = BTreeMap::new();
+    for src in [spec.get("limits"), body.and_then(|b| b.get("limits"))] {
+        let Some(Value::Object(l)) = src else {
+            continue;
+        };
+        for (k, val) in l {
+            match val {
+                Value::Null => {}
+                Value::Number(n) => {
+                    let n = n
+                        .as_u64()
+                        .or_else(|| n.as_f64().map(|f| (f.max(0.0) * 1000.0).ceil() as u64))
+                        .ok_or_else(|| refuse(k, TOKEN_INVALID))?;
+                    resources.insert(k.clone(), n);
+                }
+                _ => return Err(refuse(k, TOKEN_INVALID)),
+            }
+        }
+    }
+    Ok(View {
+        op,
+        scope: scope_of(top)?,
+        incarnation: top
+            .get("incarnation")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        fork: None,
+        images,
+        endpoints,
+        mounts,
+        tier: spec.get("tier").and_then(Value::as_str).map(str::to_owned),
+        profile: spec
+            .get("profile")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        resources,
+    })
+}
+
+/// Every scope check of one request line. A request that names a scope must
+/// name one the grant holds. A request whose scope is the journal's
+/// ([`INCARNATION_SCOPED`]) must name an incarnation of the presenting
+/// principal, and the scope that incarnation belongs to must be in the grant.
+fn check_scope(auth: &Authority, claims: &Claims, v: &View) -> Result<(), Refusal> {
+    let grant = &claims.grant;
+    if let Some((d, s)) = &v.scope {
+        if !grant.deployments.contains(d) || !grant.services.contains(s) {
+            return Err(refuse("scope", SCOPE_DENIED));
+        }
+    }
+    // An operation of [`INCARNATION_SCOPED`] may name its incarnation instead
+    // of its scope, because which service an incarnation belongs to is the
+    // journal's record and not the caller's to assert.
+    let resolved = match (
+        INCARNATION_SCOPED.contains(&v.op.as_str()),
+        v.incarnation.as_deref(),
+    ) {
+        (true, Some(id)) => {
+            let inc = IncarnationId::parse(id).map_err(|_| refuse("incarnation", TOKEN_INVALID))?;
+            // Unknown is denied, not "not found": a caller learns nothing
+            // about an incarnation of another principal from its refusal.
+            let view = auth
+                .journal
+                .incarnation(&inc)
+                .ok_or_else(|| refuse("incarnation", SCOPE_DENIED))?;
+            if view.principal != claims.aud_principal {
+                return Err(refuse("incarnation", SCOPE_DENIED));
+            }
+            let (d, s) = (
+                view.scope.deployment_id.to_string(),
+                view.scope.service_id.to_string(),
+            );
+            if !grant.deployments.contains(&d) || !grant.services.contains(&s) {
+                return Err(refuse("scope", SCOPE_DENIED));
+            }
+            Some((d, s))
+        }
+        _ => None,
+    };
+    // A request that names both must name the same thing twice.
+    if let (Some((rd, rs)), Some((d, s))) = (&v.scope, &resolved) {
+        if rd != d || rs != s {
+            return Err(refuse("scope", SCOPE_DENIED));
+        }
+    }
+    if v.scope.is_none()
+        && resolved.is_none()
+        && !FORK_OPS.contains(&v.op.as_str())
+        && !SCOPELESS.contains(&v.op.as_str())
+    {
+        return Err(refuse("scope", SCOPE_REQUIRED));
+    }
+    Ok(())
+}
+
 fn view_of(v: &Value) -> Result<View, Refusal> {
     let top = v
         .as_object()
         .ok_or_else(|| refuse("request", TOKEN_INVALID))?;
     scan(v, 0)?;
+    // A version 1 line carries its operation in `body.op` or in `query`, never
+    // at the top level. The version 0 requests below are unchanged.
+    if !top.contains_key("op") {
+        return v1_view(top);
+    }
     let op = top
         .get("op")
         .and_then(Value::as_str)
@@ -1039,19 +1327,7 @@ fn view_of(v: &Value) -> Result<View, Refusal> {
     if !matches!(op.as_str(), "delegate_token" | "revoke_token") {
         scan_reserved(top)?;
     }
-    let scope = match top.get("scope") {
-        None | Some(Value::Null) => None,
-        Some(Value::Object(s)) => {
-            let get = |k: &str| {
-                s.get(k)
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
-                    .ok_or_else(|| refuse("scope", TOKEN_INVALID))
-            };
-            Some((get("deployment_id")?, get("service_id")?))
-        }
-        Some(_) => return Err(refuse("scope", TOKEN_INVALID)),
-    };
+    let scope = scope_of(top)?;
     let mut images = vec![];
     if let Some(cli) = top.get("cli").and_then(Value::as_str) {
         images.push(cli.to_owned());
@@ -1103,6 +1379,10 @@ fn view_of(v: &Value) -> Result<View, Refusal> {
     Ok(View {
         op,
         scope,
+        incarnation: top
+            .get("incarnation")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
         fork,
         images,
         endpoints,
@@ -1125,15 +1405,78 @@ struct PendingClaim {
     principal: String,
 }
 
+/// What the gate verified about an admitted request: the token's signed
+/// claims and the kernel-reported uid of the sender the gate bound them to.
+/// Nothing here comes from the request body. A consumer that needs authority
+/// for another service (`registry_source::RegistryAuthority`) maps this, never
+/// the request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdmittedAuthority {
+    pub token_id: String,
+    pub principal: String,
+    /// The immutable incarnation of a sandbox caller. `None` is a host
+    /// controller enrolled by an operator-owned record.
+    pub incarnation: Option<String>,
+    pub job: String,
+    /// The service generation the token was issued for.
+    pub svc_gen: String,
+    /// The uid the kernel reported for the request sender the token is bound
+    /// to. It equals the enrolled `host_uid`, because enrollment matched it.
+    pub host_uid: u32,
+    /// Everything the token's grant names as an image: digests
+    /// (`sha256:<hex>`) and operator-catalogued CLI names.
+    pub images: BTreeSet<String>,
+    /// When the token dies, in the clock's epoch milliseconds.
+    pub expires_ms: u64,
+}
+
+impl AdmittedAuthority {
+    fn of(claims: &Claims, host_uid: u32) -> AdmittedAuthority {
+        AdmittedAuthority {
+            token_id: claims.tid.clone(),
+            principal: claims.aud_principal.clone(),
+            incarnation: (!claims.incarnation.is_empty()).then(|| claims.incarnation.clone()),
+            job: claims.job.clone(),
+            svc_gen: claims.svc_gen.clone(),
+            host_uid,
+            images: claims.grant.images.clone(),
+            expires_ms: claims.exp_ms,
+        }
+    }
+
+    /// The digests the grant names. A catalogued CLI name is not a digest and
+    /// is not returned.
+    pub fn granted_digests(&self) -> BTreeSet<String> {
+        self.images
+            .iter()
+            .filter(|i| {
+                i.strip_prefix("sha256:").is_some_and(|h| {
+                    h.len() == 64
+                        && h.bytes()
+                            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                })
+            })
+            .cloned()
+            .collect()
+    }
+}
+
 /// A request the daemon admitted. Run it, then call `commit` if it succeeded.
 pub struct Admission {
     /// The request without its token.
     pub request: Value,
+    /// Boxed so an admitted request does not make `Admit` large.
+    authority: Box<AdmittedAuthority>,
     auth: Arc<Authority>,
     claim: Option<PendingClaim>,
 }
 
 impl Admission {
+    /// What the gate verified. Not the request's word for any of it.
+    pub fn authority(&self) -> &AdmittedAuthority {
+        &self.authority
+    }
+
     /// The operation succeeded: a fork it created now belongs to the caller.
     pub fn commit(self) {
         if let Some(c) = self.claim {
@@ -1149,12 +1492,27 @@ pub enum Admit {
     Admitted(Admission),
 }
 
+/// A switch that turns one protection off so a test can show it is load-bearing.
+/// It exists only when debug assertions are on.
+#[cfg(debug_assertions)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Defeat {
+    #[default]
+    None,
+    /// Substitute the original connection peer for per-request sender verification.
+    SubstituteConnectionPeer,
+}
+
 /// One accepted connection. It carries no authority.
 pub struct Conn {
     auth: Arc<Authority>,
     id: u64,
     peer: Box<dyn PeerProof>,
+    /// `peer` is the creator of a stream, never the sender of a request on it.
+    creator_only: bool,
     refusals: u32,
+    #[cfg(debug_assertions)]
+    pub defeat: Defeat,
 }
 
 impl Drop for Conn {
@@ -1174,9 +1532,17 @@ impl Conn {
         self.refusals >= REFUSALS_BEFORE_CLOSE
     }
 
-    /// Check one request line. The line is never echoed into a reply.
+    /// Check one request line against the peer given to `Authority::connect`.
+    /// A stream connection (`Authority::connect_stream`) refuses it as
+    /// `peer-unverifiable`: its creator is not proof of who sent the line.
     pub fn admit(&mut self, line: &str) -> Admit {
-        match self.admit_inner(line) {
+        self.admit_sender(line, None)
+    }
+
+    /// Check one request line against the process that sent it. The line is
+    /// never echoed into a reply.
+    pub fn admit_sender(&mut self, line: &str, sender: Option<&dyn PeerProof>) -> Admit {
+        match self.admit_inner(line, sender) {
             Ok(a) => a,
             Err(r) => {
                 self.refusals += 1;
@@ -1186,7 +1552,11 @@ impl Conn {
         }
     }
 
-    fn admit_inner(&mut self, line: &str) -> Result<Admit, Refusal> {
+    fn admit_inner(
+        &mut self,
+        line: &str,
+        sender: Option<&dyn PeerProof>,
+    ) -> Result<Admit, Refusal> {
         if line.len() > MAX_LINE_BYTES {
             return Err(refuse("request", TOKEN_INVALID));
         }
@@ -1202,17 +1572,34 @@ impl Conn {
                 None => return Err(refuse("token", TOKEN_MISSING)),
             }
         };
-        let claims = self.auth.verify(&wire, self.peer.as_ref())?;
+
+        #[cfg(debug_assertions)]
+        let sender = match self.defeat {
+            Defeat::SubstituteConnectionPeer => Some(self.peer.as_ref()),
+            Defeat::None => sender,
+        };
+        let peer: &dyn PeerProof = match sender {
+            Some(p) => p,
+            None if self.creator_only => return Err(refuse("peer", PEER_UNVERIFIABLE)),
+            None => self.peer.as_ref(),
+        };
+        let (claims, host_uid) = self.auth.verify(&wire, peer)?;
         self.auth.note_seen(self.id, &claims);
         let view = view_of(&req)?;
         match view.op.as_str() {
             "delegate_token" => self.delegate(&claims, &req),
             "revoke_token" => self.revoke(&claims, &req),
-            _ => self.authorize(claims, view, req),
+            _ => self.authorize(claims, host_uid, view, req),
         }
     }
 
-    fn authorize(&self, claims: Claims, v: View, req: Value) -> Result<Admit, Refusal> {
+    fn authorize(
+        &self,
+        claims: Claims,
+        host_uid: u32,
+        v: View,
+        req: Value,
+    ) -> Result<Admit, Refusal> {
         let grant = &claims.grant;
         let is_mutation = MUTATIONS.contains(&v.op.as_str());
         if !is_mutation && !READS.contains(&v.op.as_str()) {
@@ -1222,13 +1609,7 @@ impl Conn {
             return Err(refuse("op", OPERATION_NOT_GRANTED));
         }
         // Scope: every operation, read or write, names a scope the grant holds.
-        if let Some((d, s)) = &v.scope {
-            if !grant.deployments.contains(d) || !grant.services.contains(s) {
-                return Err(refuse("scope", SCOPE_DENIED));
-            }
-        } else if !FORK_OPS.contains(&v.op.as_str()) && !SCOPELESS.contains(&v.op.as_str()) {
-            return Err(refuse("scope", SCOPE_REQUIRED));
-        }
+        check_scope(&self.auth, &claims, &v)?;
         // A version 0 fork operation: a name is not authority. The caller must
         // own the fork, and a fork nobody here created belongs to nobody.
         let mut claim = None;
@@ -1292,6 +1673,7 @@ impl Conn {
         }
         Ok(Admit::Admitted(Admission {
             request: req,
+            authority: Box::new(AdmittedAuthority::of(&claims, host_uid)),
             auth: Arc::clone(&self.auth),
             claim,
         }))
@@ -1368,4 +1750,194 @@ impl Conn {
             json!({ "ok": true, "result": { "revoked": target } }),
         ))
     }
+}
+
+/// Ask the kernel to attach the sender's SCM_CREDENTIALS to every message.
+/// On a listener, every accepted stream inherits it, and bytes a client
+/// writes before the accept carry credentials too.
+pub fn enable_passcred(stream: &impl AsRawFd) -> io::Result<()> {
+    let on: libc::c_int = 1;
+    // SAFETY: `on` is a valid c_int for the call; SO_PASSCRED reads one.
+    let rc = unsafe {
+        libc::setsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PASSCRED,
+            &on as *const _ as *const libc::c_void,
+            std::mem::size_of_val(&on) as libc::socklen_t,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// A reader for UnixStream that enforces bounded line framing and extracts
+/// per-request sender credentials via SO_PASSCRED.
+pub struct FramedStreamReader {
+    stream: UnixStream,
+    buf: Vec<u8>,
+    current_cred: Option<libc::ucred>,
+    max_line_bytes: usize,
+}
+
+impl FramedStreamReader {
+    /// Create a new framed stream reader and enable SO_PASSCRED on the stream.
+    pub fn new(stream: UnixStream) -> io::Result<Self> {
+        enable_passcred(&stream)?;
+        Ok(FramedStreamReader {
+            stream,
+            buf: Vec::new(),
+            current_cred: None,
+            max_line_bytes: MAX_LINE_BYTES,
+        })
+    }
+
+    /// Read the next non-empty request line and its sender credentials.
+    /// Returns `Ok(None)` on clean EOF.
+    pub fn next_request(&mut self) -> io::Result<Option<(String, libc::ucred)>> {
+        loop {
+            if let Some(pos) = self.buf.iter().position(|&b| b == b'\n') {
+                if pos > self.max_line_bytes {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "line exceeded maximum allowed length",
+                    ));
+                }
+                let line_bytes = &self.buf[..pos];
+                let line_bytes = if line_bytes.ends_with(b"\r") {
+                    &line_bytes[..line_bytes.len() - 1]
+                } else {
+                    line_bytes
+                };
+                let line_str = std::str::from_utf8(line_bytes)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
+                    .to_owned();
+
+                let cred = self.current_cred.ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "missing credentials")
+                })?;
+
+                self.buf.drain(..=pos);
+                if self.buf.is_empty() {
+                    self.current_cred = None;
+                }
+
+                if line_str.trim().is_empty() {
+                    continue;
+                }
+                return Ok(Some((line_str, cred)));
+            }
+
+            if self.buf.len() > self.max_line_bytes {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "request line exceeded maximum length without newline",
+                ));
+            }
+
+            let mut chunk = [0u8; 8192];
+            let mut iov = libc::iovec {
+                iov_base: chunk.as_mut_ptr() as *mut libc::c_void,
+                iov_len: chunk.len(),
+            };
+            // `u64` elements align the buffer for `cmsghdr`. It holds the
+            // credentials and a few descriptors; more sets MSG_CTRUNC.
+            let mut cmsg_buf = [0u64; 16];
+            let mut msg = libc::msghdr {
+                msg_name: std::ptr::null_mut(),
+                msg_namelen: 0,
+                msg_iov: &mut iov,
+                msg_iovlen: 1,
+                msg_control: cmsg_buf.as_mut_ptr() as *mut libc::c_void,
+                msg_controllen: std::mem::size_of_val(&cmsg_buf) as _,
+                msg_flags: 0,
+            };
+
+            // SAFETY: `msg` points at `iov`, `chunk` and `cmsg_buf`, which
+            // outlive the call, with their true lengths.
+            let n =
+                unsafe { libc::recvmsg(self.stream.as_raw_fd(), &mut msg, libc::MSG_CMSG_CLOEXEC) };
+            if n < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err);
+            }
+            if n == 0 {
+                if !self.buf.is_empty() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "unterminated request line before EOF",
+                    ));
+                }
+                return Ok(None);
+            }
+
+            // SAFETY: the kernel filled `msg` and its control buffer above.
+            let (new_cred, passed_fds) = unsafe { ancillary(&msg) };
+            // Descriptors sent to the gate would stay open in the daemon.
+            // They are closed, and the connection with them.
+            if passed_fds || msg.msg_flags & libc::MSG_CTRUNC != 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "a request carried ancillary data other than its credentials",
+                ));
+            }
+            let cred = new_cred.ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "kernel did not supply sender credentials",
+                )
+            })?;
+
+            if let Some(existing) = self.current_cred {
+                if existing.pid != cred.pid || existing.uid != cred.uid {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "request sender changed before line was terminated",
+                    ));
+                }
+            } else {
+                self.current_cred = Some(cred);
+            }
+
+            // The chunk may finish a line within the bound and start the
+            // next one, so the bound is checked per line at the top of the
+            // loop. The buffer never holds more than the bound plus a chunk.
+            self.buf.extend_from_slice(&chunk[..n as usize]);
+        }
+    }
+}
+
+/// The credentials in a received message, and whether it carried descriptors.
+/// Every descriptor it carried is closed.
+///
+/// # Safety
+///
+/// `msg` must be a message `recvmsg` has just filled.
+unsafe fn ancillary(msg: &libc::msghdr) -> (Option<libc::ucred>, bool) {
+    let (mut cred, mut fds) = (None, false);
+    let mut cmsg = libc::CMSG_FIRSTHDR(msg);
+    while !cmsg.is_null() {
+        let data = libc::CMSG_DATA(cmsg);
+        match ((*cmsg).cmsg_level, (*cmsg).cmsg_type) {
+            (libc::SOL_SOCKET, libc::SCM_CREDENTIALS) => {
+                cred = Some(std::ptr::read_unaligned(data as *const libc::ucred));
+            }
+            (libc::SOL_SOCKET, libc::SCM_RIGHTS) => {
+                fds = true;
+                let len = (*cmsg).cmsg_len as usize - libc::CMSG_LEN(0) as usize;
+                for k in 0..len / std::mem::size_of::<libc::c_int>() {
+                    let fd = std::ptr::read_unaligned((data as *const libc::c_int).add(k));
+                    libc::close(fd);
+                }
+            }
+            _ => {}
+        }
+        cmsg = libc::CMSG_NXTHDR(msg, cmsg);
+    }
+    (cred, fds)
 }

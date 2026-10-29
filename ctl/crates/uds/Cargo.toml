@@ -1,6 +1,6 @@
 [package]
 name = "forge-uds"
-version = "0.14.5"
+version = "0.15.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 description = "Unix-domain socket bind and connect at any path length, past the 107-byte sun_path limit"

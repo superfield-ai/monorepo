@@ -1,5 +1,6 @@
 //! Product acceptance evidence contracts. A record shape and a refusal check only: no case runs, no
-//! journey is driven and no pass is recorded. No route, worker, test or CI step reads this module.
+//! journey is driven and no pass is recorded. No route, worker, test or CI step reads this module; only the
+//! compile-only example `examples/customer_work_review.rs` imports it.
 //!
 //! FastEnv's `conformance::acceptance` holds the same idea for runtime contracts. Platform may link only
 //! Melt and Wham (`scripts/product-deps.toml`), and the library links melt-runtime only as a
@@ -252,8 +253,8 @@ pub const HOSTING_UI_PRODUCT_ACCEPTANCE: AcceptanceContract = AcceptanceContract
 // Intent: two real org workloads with separate VM authority, ingress, queues, volumes and credential
 //         sessions, with no cross-org socket, endpoint, layer, volume or secret access through normal
 //         operation and host/guest recovery; unsupported hosts stay refused.
-// Approach: checked against this contract. It depends on the org VM design, which is unrecorded
-//           (`fastenv::placement::OrgVmDesignQuestion`, reached here only by name).
+// Approach: checked against this contract. It depends on the org VM design, which is written down with two owner decisions
+//           still open (`fastenv::placement::OrgVmDesignQuestion`, reached here only by name).
 // Status: proposed scaffold. No VM, org or drill exists.
 const TWO_ORG_VMS: &[&str] = &[
     "platform-edge",

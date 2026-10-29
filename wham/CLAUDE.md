@@ -2,6 +2,8 @@
 
 ## Project
 
+Wham lives at `wham/` in the Superfield monorepo. The repository root's `AGENTS.md` and `docs/engineering-strategy.md` win where they differ from this file. Work on Wham is a feature in the monorepo's forgectl plan (`wham` group, wontfix under further notice since 25 October 2026). There are no GitHub issues, pull requests, or Actions. Paths below are relative to `wham/`. Run `cargo` commands from the repository root; the crates are members of the one workspace.
+
 GPU-rendered forms library. Rust + WebAssembly. All UI renders on a `<canvas>` via WebGL2. Zero DOM form elements.
 
 ## Build
@@ -74,7 +76,6 @@ docs/technical/        # Wasm memory constraints paper and review
 - `ARCHITECTURE.md` — System architecture, module boundaries, data flow
 - `ENGINEERING.md` — Goals, non-goals, constraints, patterns, implementation plan, risk register
 - `spec.md` — Original product specification
-- `plan.md` — Phase-by-phase engineering roadmap
 - `critique.md` — Engineering review with identified defects
 - `docs/technical/rust-wasm-memory-constraints.md` — Wasm memory constraints paper
 - `docs/technical/rust-wasm-memory-constraints-review.md` — Technical review of the paper

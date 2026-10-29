@@ -1,7 +1,7 @@
 //! Deploy-operator CLI commands.
 //!
-//! These commands mirror the TypeScript `deploy-env`, `rollback-env`, and
-//! `doctor` subcommands from `packages/cli/commands/`.  They are backed
+//! These commands replace the retired TypeScript `deploy-env`, `rollback-env`, and
+//! `doctor` subcommands (deleted with the `packages/` tree).  They are backed
 //! entirely by [`sf_deploy`] (config validation + [`sf_deploy::transport`])
 //! without requiring any TypeScript/Node runtime, GCP SDK, or GitHub client.
 //!

@@ -1,0 +1,14 @@
+meta:
+  domain: IMPL-ARCH
+rules:
+  - number: IMPL-ARCH-023
+    hash: 999268783193
+    name: dependency-doc-required
+    type: implementation
+    description: Uses /packages/core. A ruleset protects main.
+    deprecated: false
+    links:
+      - target: 183281319118
+        rel: implements
+      - target: deadbeef0000
+        rel: related

@@ -17,6 +17,13 @@
 //! `conventions` is the attribute registry as code and the `check_span` and `check_log` every emitter's tests run.
 //! `rollup` is the one-minute error rollup the store updates with each error span and log, and `query` ranks it.
 //! `metrics` is the metric series query: a series by name, labels and time range, with its exemplar trace ids.
+//! `agent` is the reading surface for an AI agent (`top`, `findings`, `search`, `trace`, `explain`, `changes`,
+//! `metrics`) built on those queries, and `proto` holds the OTLP wire types generated from the pinned `.proto`
+//! files under `proto/`.
+//!
+//! This crate is a library. It has no binary, no configuration file and no retention job: the receiver's
+//! deployment, its bearer tokens and its retention window belong to the caller (Melt's `melt-collector`,
+//! `docs/loop-collector.md`).
 //! Not built yet: the browser error endpoint.
 
 pub mod agent;

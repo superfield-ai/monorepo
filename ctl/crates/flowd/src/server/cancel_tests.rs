@@ -132,6 +132,20 @@ fn a_cancelled_run_leaves_no_container_frees_its_slot_and_is_recorded_cancelled(
         matches!(response, RunStepResponse::Ran { exit_code, .. } if exit_code != Some(0)),
         "{response:?}"
     );
+    // `ci-infrastructure-failure-classes-and-per-check-outcomes`: the client
+    // is told the run was stopped on purpose, so it does not rerun it as an
+    // infrastructure failure.
+    let RunStepResponse::Ran { stderr, .. } = &response else {
+        unreachable!()
+    };
+    assert!(
+        stderr.contains(&format!(
+            "{}{}",
+            crate::run_cancel::RUN_STOPPED_PREFIX,
+            crate::run_cancel::CANCELLED_PREFIX
+        )),
+        "{stderr}"
+    );
     assert!(!running(), "the cancelled run's container must be gone");
     assert!(
         forge_core::slot_custody::live(&slot_dir).is_empty(),

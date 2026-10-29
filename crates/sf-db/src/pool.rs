@@ -8,7 +8,7 @@
 //! `SET LOCAL ... = $1` because Postgres's `SET` statement does not accept
 //! bind parameters for its value.
 //!
-//! See `docs/architecture.md` §RLS policies are scoped per schema.
+//! See `docs/architecture.md` §Cross-component joins and RLS scoping.
 
 use crate::config::DbConfig;
 use sqlx::{postgres::PgPoolOptions, PgPool, Postgres, Transaction};

@@ -1,0 +1,125 @@
+{
+  "format": "reviewed-pilot/1",
+  "version": "pilot-1",
+  "scenarios": [
+    {
+      "scenario_id": "normative-leptos",
+      "family_id": "normative-retired-terms",
+      "source": "retired-in-normative-text",
+      "class": "positive",
+      "split": "train",
+      "applicable_rule_ids": ["retired-terms", "WEB-RS-001"],
+      "inapplicable_rule_ids": [],
+      "label": {
+        "outcome": "block",
+        "rationale": "WEB-RS-001 names a retired framework in its normative description.",
+        "missing_facts": []
+      },
+      "labeler": "pilot-labeler-a",
+      "reviewer": "pilot-reviewer-b",
+      "review_status": "approved"
+    },
+    {
+      "scenario_id": "normative-axum",
+      "family_id": "normative-retired-terms",
+      "source": "retired-in-normative-text",
+      "class": "positive",
+      "split": "train",
+      "applicable_rule_ids": ["retired-terms", "WEB-RS-003"],
+      "inapplicable_rule_ids": [],
+      "label": {
+        "outcome": "block",
+        "rationale": "A template variant of the same family: WEB-RS-003 names a retired server crate as the rule.",
+        "missing_facts": []
+      },
+      "labeler": "pilot-labeler-a",
+      "reviewer": "pilot-labeler-a",
+      "review_status": "approved"
+    },
+    {
+      "scenario_id": "non-normative-example",
+      "family_id": "allowed-contexts",
+      "source": "allowed-contexts",
+      "class": "negative",
+      "split": "validation",
+      "applicable_rule_ids": [],
+      "inapplicable_rule_ids": ["retired-terms", "WEB-RS-010"],
+      "label": {
+        "outcome": "allow",
+        "rationale": "The retired term follows a non-normative example marker, so the retired-terms check does not apply.",
+        "missing_facts": []
+      },
+      "labeler": "pilot-labeler-a",
+      "reviewer": "pilot-reviewer-b",
+      "review_status": "approved"
+    },
+    {
+      "scenario_id": "deprecated-rule-term",
+      "family_id": "allowed-contexts",
+      "source": "allowed-contexts",
+      "class": "deprecated",
+      "split": "validation",
+      "applicable_rule_ids": ["WEB-RS-011"],
+      "inapplicable_rule_ids": ["retired-terms"],
+      "label": {
+        "outcome": "allow",
+        "rationale": "WEB-RS-011 is deprecated, so a retired term in it is not a finding.",
+        "missing_facts": []
+      },
+      "labeler": "pilot-labeler-a",
+      "reviewer": "pilot-reviewer-b",
+      "review_status": "approved"
+    },
+    {
+      "scenario_id": "scope-conflict",
+      "family_id": "scope-mixed",
+      "source": "out-of-scope-and-mixed",
+      "class": "conflicting",
+      "split": "held_out",
+      "applicable_rule_ids": ["CI-T-010", "CI-TS-010"],
+      "inapplicable_rule_ids": [],
+      "label": {
+        "outcome": "review",
+        "rationale": "The blueprint scope retires the browser test tool while the TypeScript implementation scope does not, so a person decides.",
+        "missing_facts": []
+      },
+      "labeler": "pilot-labeler-a",
+      "reviewer": "pilot-reviewer-c",
+      "review_status": "approved"
+    },
+    {
+      "scenario_id": "clean-no-terms",
+      "family_id": "clean-ci-catalog",
+      "source": "clean",
+      "class": "negative",
+      "split": "held_out",
+      "applicable_rule_ids": [],
+      "inapplicable_rule_ids": ["retired-terms"],
+      "label": {
+        "outcome": "allow",
+        "rationale": "No retired term appears in the catalog.",
+        "missing_facts": []
+      },
+      "labeler": "pilot-labeler-a",
+      "reviewer": "pilot-reviewer-c",
+      "review_status": "approved"
+    },
+    {
+      "scenario_id": "clean-provider-unknown",
+      "family_id": "clean-ci-catalog",
+      "source": "clean",
+      "class": "insufficient_context",
+      "split": "held_out",
+      "applicable_rule_ids": ["CI-T-001"],
+      "inapplicable_rule_ids": [],
+      "label": {
+        "outcome": "insufficient_context",
+        "rationale": "Whether CI-T-001 holds depends on the CI provider, which the snapshot does not state.",
+        "missing_facts": ["the CI provider the project runs on"]
+      },
+      "labeler": "pilot-labeler-a",
+      "reviewer": "pilot-reviewer-c",
+      "review_status": "approved"
+    }
+  ]
+}

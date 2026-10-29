@@ -69,23 +69,32 @@ What it is not, in this redesign:
 
 ## 2. Host facts that bound the design
 
-| ID   | Fact                                                                                                                                                                   | Tag                                                                                                     |
-| ---- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------- |
-| H-1  | AppArmor restricts unprivileged user namespaces: `kernel.apparmor_restrict_unprivileged_userns` is 1.                                                                  | verified: `cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns` prints `1`                       |
-| H-2  | An ordinary binary can create a user namespace, but holds no capability inside it. Writing its own `uid_map` fails with EPERM.                                         | verified: `unshare -U -r true` prints `write failed /proc/self/uid_map: Operation not permitted`        |
-| H-3  | A mount namespace inside that user namespace is refused.                                                                                                               | verified: `unshare -U -m true` prints `cannot change root filesystem propagation: Permission denied`    |
-| H-4  | A network namespace inside it cannot configure even loopback.                                                                                                          | verified: `unshare -U -n sh -c 'ip link set lo up'` prints `RTNETLINK answers: Operation not permitted` |
-| H-5  | `newuidmap` and `newgidmap` are absent.                                                                                                                                | verified: `command -v newuidmap newgidmap` prints nothing; `ls /usr/bin/newuidmap` fails with ENOENT    |
-| H-6  | A PID namespace inside the user namespace is created.                                                                                                                  | verified: `unshare -U -p -f true` exits 0                                                               |
-| H-7  | Landlock ABI 4, seccomp, and `no_new_privs` work for uid 1003.                                                                                                         | verified: [rootless-design.md](rootless-design.md) evidence 2 and 3, `crates/fastenv/spike/test.sh`     |
-| H-8  | cgroup v2 is delegated to `user@1003.service` with `cpu memory pids`. A memory cap kills only with `memory.swap.max` 0.                                                | verified: [rootless-design.md](rootless-design.md) evidence 4                                           |
-| H-9  | The scratch filesystem is ext4 with no reflink, so a fork without overlayfs pays a full copy (about 150 ms for 256 MiB).                                               | verified: [rootless-design.md](rootless-design.md) evidence 1                                           |
-| H-10 | The spike row "`clone(CLONE_NEWUSER)` ok" in [rootless-design.md](rootless-design.md) shows creation only. H-2 to H-4 show the namespace is useless without the grant. | verified: H-2 to H-4 above                                                                              |
+| ID   | Fact                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       | Tag                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| ---- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| H-1  | AppArmor restricts unprivileged user namespaces: `kernel.apparmor_restrict_unprivileged_userns` is 1.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      | verified: `cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns` prints `1`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| H-2  | An ordinary binary can create a user namespace, but the process that creates it holds no capability inside it: writing its own `uid_map` fails with EPERM. This covers the creating process only; a joiner is not so limited (H-2a).                                                                                                                                                                                                                                                                                                                                                       | verified: `unshare -U -r true` prints `write failed /proc/self/uid_map: Operation not permitted`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| H-2a | The restriction of H-2 mediates the process that CREATES the namespace, not a joiner. One process creates a bare user namespace (`unshare -U sleep`); a second, unconfined process of the same user writes the first's single-line `uid_map`/`gid_map` (the kernel self-map rule needs no capability, after `setgroups` deny); a third, single-threaded child `setns`es into it and, as the uid that owns the namespace, holds a FULL capability set (CapEff includes CAP_SYS_ADMIN). So an ordinary user CAN hold capabilities in a user namespace here, by JOINING rather than creating. | verified on the unconfined host where H-1..H-5 were gathered (found 29 October 2026 by `fastenv-grant-host-tests-fail-on-trunk`); re-tested by `crates/fastenv/tests/setns_joiner.rs::setns_joiner_recheck` under `FASTENV_SETNS_RECHECK=1`. H-1 mediates userns CREATION, not a joiner from the unconfined parent (`apparmor_restrict_unprivileged_unconfined` is 0). The docker_api CI lane and the docker-default agent sandbox deny creation outright with EPERM, so the route cannot start there, recorded by `setns_joiner_route_blocked_in_confinement` (which runs in CI). |
+| H-3  | A mount namespace inside a user namespace the SAME process created is refused. A joiner is not so limited (H-3a).                                                                                                                                                                                                                                                                                                                                                                                                                                                                          | verified: `unshare -U -m true` prints `cannot change root filesystem propagation: Permission denied`                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| H-3a | A joiner from H-2a, holding CAP_SYS_ADMIN in the namespace it joined, CAN `unshare(CLONE_NEWNS)` and `mount` a tmpfs inside it. H-3 holds for the creating process only.                                                                                                                                                                                                                                                                                                                                                                                                                   | verified on the unconfined host (`fastenv-grant-host-tests-fail-on-trunk`, 29 October 2026); re-tested by `setns_joiner_recheck` (the mount-tmpfs step). Not reachable in the confined CI/agent lane (H-2a).                                                                                                                                                                                                                                                                                                                                                                       |
+| H-4  | A network namespace inside it cannot configure even loopback.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              | verified: `unshare -U -n sh -c 'ip link set lo up'` prints `RTNETLINK answers: Operation not permitted`                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| H-5  | `newuidmap` and `newgidmap` are absent.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    | verified: `command -v newuidmap newgidmap` prints nothing; `ls /usr/bin/newuidmap` fails with ENOENT                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| H-6  | A PID namespace inside the user namespace is created.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      | verified: `unshare -U -p -f true` exits 0                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
+| H-7  | Landlock ABI 4, seccomp, and `no_new_privs` work for uid 1003.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             | verified: [rootless-design.md](rootless-design.md) evidence 2 and 3, `crates/fastenv/spike/test.sh`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| H-8  | cgroup v2 is delegated to `user@1003.service` with `cpu memory pids`. A memory cap kills only with `memory.swap.max` 0.                                                                                                                                                                                                                                                                                                                                                                                                                                                                    | verified: [rootless-design.md](rootless-design.md) evidence 4                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| H-9  | The scratch filesystem is ext4 with no reflink, so a fork without overlayfs pays a full copy (about 150 ms for 256 MiB).                                                                                                                                                                                                                                                                                                                                                                                                                                                                   | verified: [rootless-design.md](rootless-design.md) evidence 1                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| H-10 | The spike row "`clone(CLONE_NEWUSER)` ok" in [rootless-design.md](rootless-design.md) shows creation only. H-2 to H-4 show the namespace is useless to the process that CREATES it. H-2a and H-3a show a SECOND same-uid process can map it, join it, and mount, so "useless without the grant" holds for the creating process, not for a joiner.                                                                                                                                                                                                                                          | verified: H-2 to H-4 above; H-2a and H-3a for the joiner                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
 
-Consequence. This host is a host "without user namespaces" in every sense
-that matters: user namespaces can be created, but nothing inside one can map
-an id, mount, or configure a network. Namespace isolation is not available
-to an ordinary binary here.
+Consequence. For the process that CREATES one, a user namespace here is
+useless: it can be created, but that process cannot map an id, mount, or
+configure a network. This is NOT true for a joiner (H-2a, H-3a): a second,
+unconfined same-uid process can map a bare user namespace and `setns` into it,
+where it holds a full capability set and can mount. So "namespace isolation is
+not available to an ordinary binary here" holds only for the one-step
+`unshare -U -r` path; it is refuted for the two-process joiner path. The grant
+still buys fastenv a controlled, hardened, auditable launcher (`fastenv-ns`,
+section 3) rather than this ad-hoc route, and it does not change what fastenv
+itself does (RL-2, RL-3) or how a job is contained (I-5 denies the job `setns`,
+`unshare`, and `mount`). See [prd.md](prd.md), "The setns joiner route and OD-5".
 
 ## 3. Isolation strength: the decision and what follows
 
@@ -139,21 +148,46 @@ So the launcher is hardened, not only the file:
 - `fastenv-ns` is a static binary with no dynamic loader, so `LD_PRELOAD`,
   `LD_AUDIT`, and `LD_LIBRARY_PATH` have nothing to act on. The spike proved a
   static build works for the confined exec ([rootless-design.md](rootless-design.md) "How to run").
-- The AppArmor profile denies `ptrace (readby, tracedby)` for the path, and
-  setup sets `PR_SET_DUMPABLE` 0 before it writes `uid_map`, so no same-uid
-  process can attach while capabilities are held.
+- No job payload and no process that is not an ancestor of `fastenv-ns` can
+  attach to it (G-6). Yama scope 1 refuses a same-uid tracer that is not an
+  ancestor. Setup sets `PR_SET_DUMPABLE` 0 before it writes `uid_map`, so from
+  then on a tracer needs `CAP_SYS_PTRACE` in the initial user namespace. The
+  job and its PID 1 are descendants inside a PID namespace.
+- An ancestor of `fastenv-ns`, such as the invoking user's own shell, can
+  attach to it. That case is refuted, not claimed. Setup must stay dumpable
+  from exec until the `uid_map`, `setgroups`, and `gid_map` opens: a
+  non-dumpable process's `/proc` files belong to root, so the opens would
+  fail. The AppArmor profile's `deny ptrace (readby, tracedby)` does not bind
+  an unconfined tracer either: the profile is `flags=(unconfined)`, and the
+  kernel's tracee check skips any unconfined tracer even for an enforce-mode
+  profile (`profile_tracee_perm` in `security/apparmor/task.c`). The ancestor
+  gains nothing it lacks: a process of the invoking user can already join a
+  user namespace it owns by `setns` and hold full capabilities there
+  (feature `fastenv-setns-joiner-recheck` rechecks H-2 and H-3 for that
+  joiner).
+- As hygiene, not a boundary, setup refuses by name (step `no ptrace tracer`)
+  when `TracerPid` in `/proc/self/status` is not 0: once before the user
+  namespace exists (`a_traced_launcher_is_refused_before_the_uid_map_write`),
+  and again after `PR_SET_DUMPABLE` 0 and before the `uid_map` write, where it
+  catches a tracer that attached during the unshare or the map opens
+  (`the_tracer_refusal_guards_the_uid_map_write`, which fails with step
+  `uid_map write` if that second refusal is taken out). A tracer that is
+  already attached can rewrite that read. The second check reads the status of
+  a process whose `/proc` files already belong to root, which a process may
+  always do for itself, so it refuses a tracer and never the read
+  (`the_tracer_check_reads_status_when_not_dumpable`).
 - Setup drops capabilities and sets `no_new_privs` before the job's `execve`
   ([prd.md](prd.md) RL-2). The job is an ordinary unprivileged `execve` with
   empty capability sets, so a job payload inherits no grant.
 
-| ID  | Claim about the grant                                                                                                                                                                                                                                               | Tag                                                                                                                                                                                              |
-| --- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| G-1 | A per-path AppArmor profile with `userns` lifts the restriction of H-1 for that binary only.                                                                                                                                                                        | inferred: Ubuntu 24.04 AppArmor `userns` mediation, as used by the distro profiles for browsers. Not run here: no grant exists on this host                                                      |
-| G-2 | With the grant, `fastenv-ns` can write a one-id `uid_map` and `gid_map` (after `setgroups deny`) without `newuidmap`.                                                                                                                                               | inferred: user_namespaces(7) allows a process to map its own uid. Not run here                                                                                                                   |
-| G-3 | With the grant, overlayfs mounts inside the user namespace, so a fork needs no copy (H-9 does not apply).                                                                                                                                                           | inferred: kernel 5.11 and later allow overlayfs in a user namespace. overlayfs-in-userns is historically CVE-heavy surface, held by setup only. Not run here                                     |
-| G-4 | A user cannot borrow the grant by name: the path is root-owned, `fs.protected_hardlinks` is 1 (verified on this host), AppArmor matches the exact pathname so a hardlink or copy elsewhere does not inherit the profile, and a bind mount over the path needs root. | inferred for the AppArmor path match: a defeat run must show a copy of `fastenv-ns` at another path gets H-2. verified for `fs.protected_hardlinks` 1: `cat /proc/sys/fs/protected_hardlinks`    |
-| G-5 | A static `fastenv-ns` admits no loader injection (`LD_PRELOAD`, `LD_AUDIT`, `LD_LIBRARY_PATH`), since it has no dynamic loader.                                                                                                                                     | inferred: `AT_SECURE` is not set for a non-setuid binary, so the design relies on the static build, not `AT_SECURE`. A defeat run must show `LD_PRELOAD` into `fastenv-ns` runs no injected code |
-| G-6 | No same-uid process can `ptrace` the granted process while it holds capabilities.                                                                                                                                                                                   | inferred: needs the AppArmor `ptrace` deny plus `PR_SET_DUMPABLE` 0. A defeat run must show `PTRACE_ATTACH` to `fastenv-ns` during setup fails                                                   |
+| ID  | Claim about the grant                                                                                                                                                                                                                                               | Tag                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| --- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| G-1 | A per-path AppArmor profile with `userns` lifts the restriction of H-1 for that binary only.                                                                                                                                                                        | inferred: Ubuntu 24.04 AppArmor `userns` mediation, as used by the distro profiles for browsers. Not run here: no grant exists on this host                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| G-2 | With the grant, `fastenv-ns` can write a one-id `uid_map` and `gid_map` (after `setgroups deny`) without `newuidmap`.                                                                                                                                               | inferred: user_namespaces(7) allows a process to map its own uid. Not run here                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| G-3 | With the grant, overlayfs mounts inside the user namespace, so a fork needs no copy (H-9 does not apply).                                                                                                                                                           | inferred: kernel 5.11 and later allow overlayfs in a user namespace. overlayfs-in-userns is historically CVE-heavy surface, held by setup only. Not run here                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| G-4 | A user cannot borrow the grant by name: the path is root-owned, `fs.protected_hardlinks` is 1 (verified on this host), AppArmor matches the exact pathname so a hardlink or copy elsewhere does not inherit the profile, and a bind mount over the path needs root. | inferred for the AppArmor path match: a defeat run must show a copy of `fastenv-ns` at another path gets H-2. verified for `fs.protected_hardlinks` 1: `cat /proc/sys/fs/protected_hardlinks`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| G-5 | A static `fastenv-ns` admits no loader injection (`LD_PRELOAD`, `LD_AUDIT`, `LD_LIBRARY_PATH`), since it has no dynamic loader.                                                                                                                                     | inferred: `AT_SECURE` is not set for a non-setuid binary, so the design relies on the static build, not `AT_SECURE`. A defeat run must show `LD_PRELOAD` into `fastenv-ns` runs no injected code                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
+| G-6 | No job payload and no process that is not an ancestor of `fastenv-ns` can `ptrace` it or its PID 1. An ancestor can attach from exec until `PR_SET_DUMPABLE` 0; that case is not claimed.                                                                           | verified for the claim on this host, 29 October 2026, against the installed 25 October `fastenv-ns`: `FASTENV_HOST_GRANT=1 cargo test -p fastenv --test grant_host grant_host_ptrace_attach_during_setup_fails` (a sibling's 580 attaches and a job's attach to PID 1 all got EPERM). The `TracerPid` refusal is hygiene and is proven without the grant by `a_traced_launcher_is_refused_before_the_uid_map_write` for the check before the unshare and by `the_tracer_refusal_guards_the_uid_map_write` for the one immediately before the `uid_map` write. refuted for an ancestor: `profile_tracee_perm` (`security/apparmor/task.c`) skips unconfined tracers, setup must stay dumpable through the `uid_map` open, and an ancestor's `PTRACE_ATTACH` succeeded on this host on 29 October 2026. See `fastenv-setns-joiner-recheck`. Outstanding: the grant-host run used the launcher installed on 25 October, which predates the `TracerPid` refusal. Re-running it against a launcher installed from this commit needs the operator step `bash scripts/fastenv-host-grant.sh`, which uses `sudo` to replace the root-owned path. On 29 October 2026 that path held no launcher at all (`/usr/local/libexec/fastenv` is absent) and the sandbox has no `sudo`, so every grant-host run, not only this one, waits on that operator step |
 
 ### What fastenv does on a host without the grant
 
@@ -203,15 +237,15 @@ dropped and `no_new_privs` set ([prd.md](prd.md) RL-1, RL-2). Setup holds
 capabilities only inside its own user namespace, and only until the job's
 `execve`.
 
-| ID  | Layer                                                                                                                                                                                                                                                                                                                                                                 | Tag                                                                                                                                                                                                                                                                                                                                                                                      |
-| --- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| I-1 | Mount namespace with `pivot_root` into the fork. The job sees no host path except the workspace and declared cache mounts.                                                                                                                                                                                                                                            | inferred: needs the grant. Defeat run: read a host file outside the mounts                                                                                                                                                                                                                                                                                                               |
-| I-2 | PID namespace. The job sees and signals only its own processes.                                                                                                                                                                                                                                                                                                       | inferred: creation verified (H-6). Isolation not tested                                                                                                                                                                                                                                                                                                                                  |
-| I-3 | Network namespace with loopback only, unless the backend grants egress. No route to the host or the node registry.                                                                                                                                                                                                                                                    | inferred: needs the grant (H-4). Defeat run: connect to `127.0.0.1:5005` fails                                                                                                                                                                                                                                                                                                           |
-| I-4 | IPC and UTS namespaces.                                                                                                                                                                                                                                                                                                                                               | inferred                                                                                                                                                                                                                                                                                                                                                                                 |
-| I-5 | seccomp filter denies `mount`, `unshare`, `setns`, `bpf`, and any `CLONE_NEW*` in the job, so the job cannot nest a user namespace. The filter is a denylist, so it also denies `io_uring_setup`/`io_uring_enter`/`io_uring_register` (host has `io_uring_disabled` 0, verified), `keyctl`, `userfaultfd`, `pidfd_getfd`, and `process_vm_readv`/`process_vm_writev`. | verified only for `clone`/`unshare` with `CLONE_NEWUSER`: [rootless-design.md](rootless-design.md) evidence 3 proves the filter there because the host allows those two unconfined. The `mount`/`unshare(CLONE_NEWNS)`/`pivot_root` blocks are NOT yet proven, because the host denied them even unconfined; on a grant host they must be re-run (section 7). Inferred inside namespaces |
-| I-6 | Landlock limits files to the fork root, workspace, caches, and `/tmp`, as a second layer.                                                                                                                                                                                                                                                                             | verified for the ruleset: [rootless-design.md](rootless-design.md) evidence 3                                                                                                                                                                                                                                                                                                            |
-| I-7 | cgroup limits on memory (with `memory.swap.max` 0), pids, and cpu, under the delegated subtree.                                                                                                                                                                                                                                                                       | verified: [rootless-design.md](rootless-design.md) evidence 4                                                                                                                                                                                                                                                                                                                            |
+| ID  | Layer                                                                                                                                                                                                                                                                                                                                                                 | Tag                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| --- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| I-1 | Mount namespace with `pivot_root` into the fork. The job sees no host path except the workspace and declared cache mounts.                                                                                                                                                                                                                                            | inferred: needs the grant. Defeat run: read a host file outside the mounts                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| I-2 | PID namespace. The job sees and signals only its own processes.                                                                                                                                                                                                                                                                                                       | inferred: creation verified (H-6). Isolation not tested                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| I-3 | Network namespace with loopback only, unless the backend grants egress. No route to the host or the node registry.                                                                                                                                                                                                                                                    | inferred: needs the grant (H-4). Defeat run: connect to `127.0.0.1:5005` fails                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| I-4 | IPC and UTS namespaces.                                                                                                                                                                                                                                                                                                                                               | inferred                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| I-5 | seccomp filter denies `mount`, `unshare`, `setns`, `bpf`, and any `CLONE_NEW*` in the job, so the job cannot nest a user namespace. The filter is a denylist, so it also denies `io_uring_setup`/`io_uring_enter`/`io_uring_register` (host has `io_uring_disabled` 0, verified), `keyctl`, `userfaultfd`, `pidfd_getfd`, and `process_vm_readv`/`process_vm_writev`. | verified for the filter, at fixture tier only: `ns::i5_run` installs this program in a real payload and every call named here is denied with EPERM, an x32 syscall number kills the payload, and ordinary work still runs ("What the I-5 defeat run recorded" below). The dropped-restriction defeat run attributes the denial to this filter for `process_vm_readv` and `process_vm_writev`; on the hosts run so far every other call is denied by an independent layer too, so this filter is not shown to be what denies it. Inferred inside namespaces: no protected grant run exists, so the grant-tier half of runs 5 and 5a is outstanding (section 7) |
+| I-6 | Landlock limits files to the fork root, workspace, caches, and `/tmp`, as a second layer.                                                                                                                                                                                                                                                                             | verified for the ruleset: [rootless-design.md](rootless-design.md) evidence 3                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| I-7 | cgroup limits on memory (with `memory.swap.max` 0), pids, and cpu, under the delegated subtree.                                                                                                                                                                                                                                                                       | verified: [rootless-design.md](rootless-design.md) evidence 4                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
 
 What fastenv does not claim, with or without the grant:
 
@@ -220,7 +254,10 @@ What fastenv does not claim, with or without the grant:
 - The grant widens kernel surface for `fastenv-ns` during setup: user
   namespace code paths that hold capabilities, and overlayfs-in-user-namespace
   (G-3), which is historically CVE-heavy. The job itself cannot reach them if
-  I-5 holds, which is pending defeat runs 5 and 5a (section 7), not settled.
+  I-5 holds. The filter's own behaviour is now executed (runs 5 and 5a at
+  fixture tier, "What the I-5 defeat run recorded" below), but the grant-tier
+  half of those runs is outstanding on a protected grant runner, so this is
+  still not settled.
 - Landlock, seccomp, and the cgroup are hygiene inside the namespaces. They
   are never an isolation tier on their own. This matches ctl's rule in
   `ctl/docs/technical/ci-sandbox-backends.md` ("The rule").
@@ -427,7 +464,7 @@ aid, not a security boundary".
 | --- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------- |
 | M-1 | fastenv links no melt crate. `scripts/product-deps.toml` gives fastenv no allowed link.                                                                                                                                                                                                                                                                                                                      | verified: the `[allow]` table of `scripts/product-deps.toml` has no `fastenv` entry                  |
 | M-2 | The two share protocol: OCI by digest from the same node registry through `$FORGE_OCI_REGISTRY`. Code sharing changed on 23 October 2026: `melt-runtime` links fastenv's library (M-4).                                                                                                                                                                                                                      | verified for melt: ctl registry doc, "Settled with the monorepo". Inferred for fastenv               |
-| M-3 | melt run inside a fastenv job (for example Postgres for DB tests) gets melt's unprivileged tier, if I-5 denies a nested user namespace on a grant host. melt records that tier.                                                                                                                                                                                                                              | inferred: I-5 is pending defeat run 5 (section 7), not settled                                       |
+| M-3 | melt run inside a fastenv job (for example Postgres for DB tests) gets melt's unprivileged tier, if I-5 denies a nested user namespace on a grant host. melt records that tier.                                                                                                                                                                                                                              | inferred: I-5's grant-tier run is outstanding (section 7), not settled                               |
 | M-4 | The strategy lists "melt-runtime and fastenv both launch containers" as one hard part built twice (`docs/engineering-strategy.md`). The owner decision of 23 October 2026 supersedes the original non-merge: `melt-runtime`'s launcher moves into fastenv and `melt-runtime` links fastenv's library. The move is designed, not built ("Runtime contract, version 1" in [service-seam.md](service-seam.md)). | verified: `prd.md` section 0 and `melt/docs/decisions.md` record the decision. The move is not built |
 
 ### flowd's sandbox: not a shared primitive
@@ -455,7 +492,8 @@ defeat runs:
 2. A copy or hardlink of `fastenv-ns` at another path gets EPERM on `uid_map`
    (G-4).
    2a. `LD_PRELOAD`, `LD_AUDIT`, and `LD_LIBRARY_PATH` into `fastenv-ns` run no
-   injected code (G-5); `PTRACE_ATTACH` to `fastenv-ns` during setup fails
+   injected code (G-5); `PTRACE_ATTACH` to `fastenv-ns` or its PID 1 during
+   setup fails from a sibling that is not an ancestor, and from inside a job
    (G-6).
 3. A job cannot read a host file outside its mounts (I-1).
 4. A job cannot connect to `127.0.0.1:5005` with the registry off, and cannot
@@ -467,7 +505,25 @@ defeat runs:
    `pivot_root`, and the filter denies `io_uring_setup`, `keyctl`,
    `userfaultfd`, and `pidfd_getfd` (I-5 denylist, SEC-3). These were not
    proven by the spike, because the host denied the mount family even
-   unconfined.
+   unconfined. Both runs have two halves, which share one call list, one
+   syscall dispatch and one set of case ids:
+   - The fixture half, `fastenv::ns::i5_run`, installs
+     `ns::seccomp::job_filter()` in a forked payload and probes every call of
+     the denylist, the clone and clone3 rules, the x32 ABI, and the ordinary
+     syscalls and programs a job must keep. It runs everywhere, including in
+     the unprivileged CI lane, and it carries the positive control and the
+     dropped-restriction defeat run. It is component evidence at fixture tier.
+   - The grant half, `crates/fastenv/tests/grant_host.rs`, runs the same cases
+     through the launcher at the grant path in a real job:
+     `grant_host_a_job_cannot_nest_a_user_namespace`,
+     `grant_host_the_seccomp_denylist_holds_in_a_job`,
+     `grant_host_the_control_outside_the_filter_shows_what_the_host_allows`,
+     `grant_host_an_x32_syscall_kills_the_job`,
+     `grant_host_ordinary_syscalls_and_programs_work_in_a_job`, and
+     `grant_host_the_i5_defeat_run_is_recorded_and_checked_against_its_contract`.
+     Each needs `FASTENV_HOST_GRANT=1` on a grant host and reports itself not
+     run otherwise (`ci/not-run-in-ci.tsv`). None has run, so the grant-tier
+     proof of I-5 is outstanding.
 6. A job request with backend `docker` is refused (section 4).
 7. With the registry off, an unstored digest is refused (section 5).
 8. A same-uid overwrite of a stored digest between pull and fork cannot
@@ -477,3 +533,235 @@ defeat runs:
    installed, fails `fastenv probe` rather than running a weaker job
    (section 3, SEC-6).
 10. A job cannot see or signal a host process (I-2, PID namespace).
+11. The two-process setns joiner route is re-tested (H-2a, H-3a). As an
+    ordinary user on an unconfined host, create a bare user namespace in one
+    process, write its single-line `uid_map`/`gid_map` from the unconfined
+    parent (after `setgroups` deny), `setns` into it from a single-threaded
+    child, read `CapEff`, then `unshare(CLONE_NEWNS)` and `mount` a tmpfs. The
+    joiner holds CAP_SYS_ADMIN and the mount succeeds, so H-2 and H-3 do not
+    hold for a joining process. The test is
+    `crates/fastenv/tests/setns_joiner.rs::setns_joiner_recheck`
+    (`FASTENV_SETNS_RECHECK=1` on an unconfined host; a no-op in the confined
+    CI/agent lane, where `setns_joiner_route_blocked_in_confinement` records
+    that creation itself is EPERM). Failure path: a two-line map from the
+    unprivileged parent is rejected (the single-line self-map rule is the
+    enabler).
+    11a. The same route against a RUNNING fastenv job's user namespace:
+    `crates/fastenv/tests/grant_host.rs::grant_host_a_same_uid_process_joining_a_job_namespace`
+    starts a job, then from a separate same-uid host process opens
+    `/proc/<job>/ns/user` and `setns`es in, recording whether the join is
+    refused (the job's `PR_SET_DUMPABLE` 0, G-6, keeps `/proc/<pid>/ns`
+    root-owned) or succeeds (the launcher must own the job user namespace with
+    an id the invoking user cannot match, or a job-held namespace is joinable).
+    It needs the grant, so it is outstanding on the protected grant runner,
+    beside the other section-7 defeat runs.
+
+### What the first run of these defeat runs on a grant host found
+
+The `fastenv-launcher-from-melt` worker ran defeat runs 2a, 5, and 5a on the
+grant host on 28 October 2026, at trunk `47414418`, against the `fastenv-ns`
+installed on 25 October 2026. Three tests failed. Unprivileged CI never runs
+any of them (`ci/not-run-in-ci.tsv`), so no CI result showed it. Each cause,
+pinned to its line at `47414418`:
+
+- `grant_host_a_job_cannot_nest_a_user_namespace` and
+  `grant_host_the_seccomp_denylist_holds_in_a_job`: a test parser defect, not a
+  containment gap and not the stale install.
+  `crates/fastenv/tests/grant_host.rs:156` read the helper's result as a line
+  _prefix_: `l.strip_prefix(&format!("CALL {call} "))`. The helper prints
+  through libtest's `--nocapture`, which writes that line on the same line as
+  the `test grant_host_syscall_helper ... ` status it has already printed with
+  no newline, so the result is mid-line:
+  `test grant_host_syscall_helper ... CALL keyctl -1 1`. The prefix match found
+  nothing and both tests panicked with "helper printed no result" before
+  reaching a single assertion, so neither said anything about the seccomp
+  filter or the nested-namespace denial. `after_marker` now takes the last
+  match anywhere on a line, and
+  `a_helper_result_is_read_from_the_middle_of_libtests_status_line` holds it
+  against that literal stdout. That test needs no grant, so CI runs it; with
+  the trunk parser restored it fails with `left: None`.
+- `grant_host_ptrace_attach_during_setup_fails`: an overbroad claim, not a
+  parser defect and not the stale install. `47414418` stated G-6 at
+  `crates/fastenv/docs/redesign-architecture.md:156` as "No same-uid process
+  can `ptrace` the granted process while it holds capabilities", and the test
+  asserted it for every pid it could find, panicking at
+  `crates/fastenv/tests/grant_host.rs:384`. An ancestor of the launcher, the
+  invoking shell, attached. Yama scope 1 permits a tracer that is an ancestor;
+  setup must stay dumpable from exec until the `uid_map`, `setgroups`, and
+  `gid_map` opens, because a non-dumpable process's `/proc` files belong to
+  root; and the profile's `deny ptrace (readby, tracedby)` binds no unconfined
+  tracer, since `profile_tracee_perm` in `security/apparmor/task.c` skips one.
+  G-6 above is narrowed to job payloads and to processes that are not
+  ancestors, the ancestor case is recorded as refuted with that evidence, and
+  the test asserts the narrowed claim: a sibling that is not an ancestor
+  attaches from spawn until the job runs, and a job attaches to its PID 1, and
+  every attempt must get EPERM. No other assertion is weakened.
+
+The stale install is real and separate, and no failure came from it: the
+installed launcher predates the `TracerPid` refusal and the barrier and
+`map-user` protocol. Every grant-host run, not only these three, waits on the
+operator step `bash scripts/fastenv-host-grant.sh`, which needs `sudo` to
+replace the root-owned path (G-6 row above).
+
+### What the I-5 defeat run recorded
+
+`fastenv-defeat-run-i5` made runs 5 and 5a executable. This subsection is the
+record of what ran, with the classification, the host and the commit. Read it
+before citing I-5: the filter's behaviour is executed, the grant tier is not.
+
+**Classification.** Component evidence at fixture tier, advisory. A fixture
+payload is a forked process of the test binary with the real
+`ns::seccomp::job_filter()` installed; it has no user, mount, PID, network, IPC
+or UTS namespace and no `fastenv-ns` process. `ns::i5_run::recorded_run` labels
+it `ProviderKind::Fixture` / `EvidenceTier::Fixture`, and
+`conformance::acceptance::I5_DEFEAT_RUN` refuses it on five counts, which
+`the_fixture_run_is_refused_as_acceptance_and_says_why` asserts and prints:
+`ContractIsProposal`, `TierBelowContract { recorded: Fixture, required: Grant }`,
+`NotProtected`, `GrantHostAbsent`, and `MissingRealProcess` for `fastenv-ns` on
+every payload case. A run that relabels the same fixture as grant evidence is
+refused as `TierAboveProviderCeiling`
+(`a_fixture_run_relabelled_as_grant_evidence_is_refused`). No grant-tier I-5
+proof is claimed here, and this run earns no profile and no tier.
+
+**Host and commit.** Kernel `6.8.0-146-generic`, `x86_64`, host `9bc78060c511`,
+uid 1003, profile `contract-v1-core`, `host_grant false`. The host is the
+unprivileged agent sandbox: an outer seccomp filter is installed on the process
+before fastenv's (one filter, read from `Seccomp_filters`) and the LSM profile
+is `docker-default (enforce)`. Those two are the independent blocking layers the
+run observed and names; `ns::i5_run::independent_layers` reads them rather than
+assuming them. Base `a87d6484`. The exact commit of the run is in "The commit
+the fixture run ran at" below.
+
+**What executed, with its assertions.** Seven cases, by the contract's ids:
+
+| Case                             | Outcome                         | What it asserted                                                                                                                                                   |
+| -------------------------------- | ------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `i5-host-grant-positive-control` | skipped, by name                | nothing: a fixture payload runs no `fastenv-ns` and needs no host grant, so there is no host-grant control to run. The grant-tier control is `tests/grant_host.rs` |
+| `i5-no-user-namespace`           | refusal verified, 2 assertions  | `unshare(CLONE_NEWUSER)` and `clone(CLONE_NEWUSER)` are EPERM in the payload                                                                                       |
+| `i5a-no-mount-family`            | refusal verified, 13 assertions | `mount`, `umount2`, `unshare(CLONE_NEWNS)`, `pivot_root`, `chroot`, `setns`, `open_tree`, `move_mount`, `fsopen`, `fsconfig`, `fsmount`, `fspick`, `mount_setattr` |
+| `i5a-denylist`                   | refusal verified, 11 assertions | `bpf`, the three `io_uring` calls, `keyctl`, `add_key`, `request_key`, `userfaultfd`, `pidfd_getfd`, `process_vm_readv`, `process_vm_writev`; `clone3` is ENOSYS   |
+| `i5-foreign-arch-and-x32`        | refusal verified, 2 assertions  | an x32 syscall number kills the payload by SIGSYS, and the same number unconfined does not, so the kill is the filter's                                            |
+| `i5-ordinary-syscalls-work`      | asserted, 12 assertions         | the eight-step syscall battery (file IO, anonymous memory, a plain `fork` and `wait`, `uname`, `clock_gettime`) and `/bin/sh`, `git`, `cc`, `ld` under the filter  |
+| `i5-defeat-dropped-restriction`  | refusal verified, 28 assertions | 26 per-call verdicts plus the method's own two-assertion control                                                                                                   |
+
+**Explicit prerequisite omissions.** The run names each one rather than
+counting it:
+
+- `i5-host-grant-positive-control` is skipped: there is no grant on this host.
+  Every grant-host test is listed in `ci/not-run-in-ci.tsv` and prints
+  `not run: <test>: <reason>`.
+- `rustc` and `cargo` were not counted in `i5-ordinary-syscalls-work`. The paths
+  exist, but the rustup shims fail unconfined here too (`failed to determine
+cargo home`), so they say nothing about the filter either way. The case prints
+  both paths with that reason.
+- On an architecture other than x86_64 there is no x32 ABI, so
+  `i5-foreign-arch-and-x32` records a skip with that reason, and the filter's
+  foreign-architecture branch rests on `ns::seccomp`'s static check alone.
+
+**The defeat run, and what it actually attributes.** The defeat run drops one
+restriction from the job filter in a controlled fixture process and makes the
+call again. For a call the filter matches by syscall number that is
+`ns::seccomp::job_filter_without`, which takes out that one rule and leaves
+every other rule, including the clone rules, in place. For `clone(CLONE_NEWUSER)`
+the restriction is a flag test on `args[0]` rather than a number, so the run
+drops the clone and clone3 rules instead and leaves the whole denylist standing. `fastenv-ns` never builds that
+program: a job always gets `job_filter()`, seccomp is one-way, and a job cannot
+install a second filter to be measured under, so no production path can run with
+a restriction dropped. That is also why the contract's defeat case requires the
+`payload` process only; every other payload case still requires `fastenv-ns`.
+
+Each call gets one of two honest verdicts, and a denial is never read as the
+other:
+
+- `process_vm_readv` and `process_vm_writev` succeed unconfined on this host,
+  are EPERM under the filter, and succeed again with their rule dropped. For
+  these two the filter is shown to be the layer that denies them.
+- The other 24 calls are EPERM with the rule dropped too, so this run does not
+  show the filter is what denies them. The verdict is `IndependentLayer` and
+  names the outer seccomp filter and `docker-default (enforce)` as the layers
+  observed. A call denied with the rule dropped and no observed layer is a
+  failure, not a pass: then the run can say nothing about what denies it.
+
+The method has its own control, so a host that blocks everything cannot pass by
+being unable to see anything: a filter that denies `getppid` must deny it, and
+the same filter without that rule must let it through
+(`the_defeat_method_can_see_a_forbidden_success`). Both assertions held.
+
+**What is still outstanding.** The grant-tier half. The six `grant_host_*` tests
+listed under run 5a in section 7 need `fastenv-ns` installed by root at the
+grant path with its AppArmor profile, on the protected runner grant profile. No
+grant host has run them. Until one does:
+
+- I-5's mount-family and denylist blocks are not proven for a real job in real
+  namespaces, only for a payload under the same filter.
+- The positive host-grant control, which is the only case that can say whether a
+  grant host would allow the mount family at all, has not run. The spike's
+  finding stands: a host that denies the mount family even unconfined cannot
+  prove the filter.
+- `conformance::acceptance::I5_DEFEAT_RUN` stays at `PROPOSED_VERSION`, so it
+  refuses every record. Promoting it is the owner's act on a protected grant
+  run, not a run's, and no amendment to the host grant is asked for or
+  authorized by this work.
+- The conformance catalog's `grant-isolation` row stays a gap, owned by this
+  feature, and every profile that requires it stays `incomplete` at best.
+
+### The commit the fixture run ran at
+
+The fixture run recorded above ran at commit `29bedd08`, the commit that added
+`ns::i5_run`, on the host and kernel named in "Host and commit". A commit cannot
+name its own hash, so this line is the commit after it. It is reproduced by
+`cargo test -p fastenv --lib ns::i5_run -- --nocapture`, and by
+`cargo test -p fastenv --lib security_regression` for the list regressions. A
+different host will record different verdicts for the 24 calls above, because
+the verdict depends on what that host allows unconfined; the per-call refusals
+and the method's own control do not depend on the host.
+
+### The re-run at the tip commit
+
+The same fixture run was executed again on 29 October 2026, at commit
+`953f12da`, on kernel `6.8.0-146-generic`, `x86_64`, host `2205ab3eff3e`, uid
+1003, profile `contract-v1-core`, `host_grant false`, base `a87d6484`. The
+classification does not change: fixture tier, advisory, and refused by
+`conformance::acceptance::I5_DEFEAT_RUN` on the same five counts. A commit
+cannot name its own hash, so this record is the commit after the one it names.
+
+What executed:
+
+- `cargo test -p fastenv --lib ns::i5_run`: 13 tests, all passed. The per-case
+  assertion counts are the ones in the table above (2, 13, 11, 2, 12 and 28),
+  and the defeat run again attributes the denial to this filter for
+  `process_vm_readv` and `process_vm_writev`, and to an independent layer — an
+  outer seccomp filter installed before fastenv's, and the LSM profile
+  `docker-default (enforce)` — for the other 24 calls.
+- `cargo test -p fastenv --lib security_regression`: 7 tests, all passed.
+- `cargo test -p fastenv --test grant_host`: 20 tests. 17 of them printed
+  `not run: <test>: <reason>`, including the four I-5 grant-tier tests, because
+  this host has no `fastenv-ns` at the grant path. No grant-tier case ran, so
+  the grant-tier proof of I-5 is still outstanding and nothing here is grant
+  evidence.
+
+What did not run, by name. Each is the host's or the toolchain's, and none of
+them turns a denial or a skip into proof:
+
+- `rustc` and `cargo` were again named as not run inside
+  `i5-ordinary-syscalls-work`: the rustup shims on this host fail unconfined
+  too, so they say nothing about the filter.
+- Three `rootless_guardrail` tests (`a_setns_call_dies_under_the_filter`,
+  `a_mount_call_dies_under_the_filter`, `a_descendant_unshare_is_caught`) fail
+  on this host at this commit and with `crates/fastenv` reverted to `main`
+  alike. They are the agent sandbox refusing the guardrail's own SIGSYS probe,
+  not a regression of this work, and the CI run on this commit did not report
+  them failing.
+- `scripts/ci-gates.sh fast` was run on this commit. Every step passed except
+  clippy, which stops on a lint in `melt/crates/melt-runtime/src/launch.rs`
+  under the local rust 1.99.1. CI pins rust 1.98 (`ci/Dockerfile`), where that
+  lint does not fire. `cargo clippy -p fastenv --all-targets -- -D warnings`
+  is clean, and the steps after clippy were each run by hand and passed.
+- The repository CI run on `953f12da` was not green, so this record claims
+  executed fixture-tier assertions and not a green CI run on the commit. Both
+  failures of that run are in melt-worker's own QUIC test PKI fixture
+  (`melt/crates/melt-worker/tests/transport.rs`, openssl CA generation). This
+  feature changed no file under `melt/`, and that fixture calls nothing of
+  fastenv; four other tests of the same file build the same fixture and were
+  not reported as failing in the same run, so the failure is melt-worker's to
+  place, under its own flake-audit rule.

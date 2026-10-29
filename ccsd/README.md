@@ -2,7 +2,7 @@
 
 CCSD is a proposed self-hosted credential system for developers, CI, and teams running potentially compromised tools or AI agents. It combines an encrypted store, an execution proxy, out-of-band leak monitoring, and multi-human approval.
 
-**Status, 3 October 2026:** design, Rust workspace scaffolding, and the local socket protocol. `ccsd` (in `ccsd-core`) serves version 1 CBOR frames on a Unix socket, checks each peer's kernel credentials against an allowed UID list, and answers `Ping`; `ccsd-protocol` and `ccsd-peercred` implement the framing and peer credentials, with tests in `ccsd/crates/core/tests/socket_protocol.rs`. Key operations, and a library subset for policy, journal, denial latch and signed audit (see `docs/architecture.md`), exist without a wire message or a sealed store. There is no supported deployment or release. The documents below specify intended behavior and release gates; they are not evidence of security guarantees.
+**Status, 28 October 2026:** design, the local socket protocol, key operations, and a development-only runtime library. `ccsd` (in `ccsd-core`) serves version 1 CBOR frames on a Unix socket, checks each peer's kernel credentials against an allowed UID list, and answers `Ping`, `KeyCreate`, `KeyInspect` and `KeySign` (ECDSA P-256, owner UID only); `ccsd-protocol` and `ccsd-peercred` implement the framing and peer credentials, with tests in `ccsd/crates/core/tests/socket_protocol.rs` and `key_ops.rs`. `ccsd-core` also holds a library for typed policy, a hash-chained journal, a denial latch, signed audit, sessions, a software-sealed development vault, the provider mint contract and the static-key broker path, proven against in-process fixtures only (the matrix in `docs/architecture.md` lists each capability and its refusals). Since 27 October 2026 the protocol also defines control messages for policy, vault, session and proxy operations (`ccsd-protocol` message types 32 to 57) and the daemon serves them when a `Runtime` is attached with `Daemon::with_runtime`; the shipped `ccsd` binary attaches none and answers them `Unavailable`. This is a non-deployable prototype (Hero Pass). There is no provider adapter, no approval, no hardened sealing, no supported deployment and no release. The documents below specify intended behavior and release gates; they are not evidence of security guarantees.
 
 ## Product and deployment
 
@@ -40,4 +40,4 @@ The name comes from the Portuguese interjection “Cruz, credo, sai demônio!”
 
 ## License
 
-Workspace package metadata declares Apache-2.0. A root license file and release notices still need to be added before distribution; see the release gate in [CI.md](docs/CI.md).
+The workspace package metadata declares `MIT OR Apache-2.0`, with the license texts at the repository root (`LICENSE-MIT`, `LICENSE-APACHE`, see `LICENSE.md`). Dependency notices for a release still need to be added before distribution; see the release gate in [CI.md](docs/CI.md).

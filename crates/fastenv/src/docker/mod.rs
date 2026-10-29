@@ -78,6 +78,47 @@ pub enum DockerDefeat {
     /// Offer a `collector` egress endpoint and put the container on Docker's
     /// ordinary bridge, as if bridge membership restricted traffic to a collector.
     BridgeAsCollectorPolicy,
+    /// Count an unapproved or refused mount as supported instead of rejecting it.
+    RefusedMountAsSupported,
+}
+
+/// Image admission authorizer wired to the backend.
+pub trait ImageAuthorizer: Send + Sync {
+    fn authorize_image(&self, image: &ImageRef) -> Result<(), String>;
+}
+
+/// An exact allow-list of approved `repository@digest` pairs. A name, a prefix or a
+/// substring of a repository never admits an image, and an empty list admits nothing.
+#[derive(Debug, Clone, Default)]
+pub struct ApprovedImages {
+    approved: std::collections::BTreeSet<(String, String)>,
+}
+
+impl ApprovedImages {
+    pub fn new<I: IntoIterator<Item = ImageRef>>(images: I) -> Self {
+        ApprovedImages {
+            approved: images
+                .into_iter()
+                .map(|i| (i.repository, i.digest))
+                .collect(),
+        }
+    }
+}
+
+impl ImageAuthorizer for ApprovedImages {
+    fn authorize_image(&self, image: &ImageRef) -> Result<(), String> {
+        if self
+            .approved
+            .contains(&(image.repository.clone(), image.digest.clone()))
+        {
+            Ok(())
+        } else {
+            Err(format!(
+                "{}@{} is not on the approved image list",
+                image.repository, image.digest
+            ))
+        }
+    }
 }
 
 pub struct DockerConfig {
@@ -88,6 +129,7 @@ pub struct DockerConfig {
     /// A journal fault hook, for the conformance harness.
     pub journal_fault: Option<FaultHook>,
     pub defeat: Option<DockerDefeat>,
+    pub authorizer: Option<Arc<dyn ImageAuthorizer>>,
 }
 
 impl DockerConfig {
@@ -98,6 +140,7 @@ impl DockerConfig {
             clock: None,
             journal_fault: None,
             defeat: None,
+            authorizer: None,
         }
     }
 }
@@ -127,6 +170,8 @@ pub struct DockerBackend {
     engine: Arc<dyn Engine>,
     info: EngineInfo,
     journal: Journal,
+    volumes: Arc<crate::quota::volume::Volumes>,
+    authorizer: Option<Arc<dyn ImageAuthorizer>>,
     live: Mutex<Live>,
 }
 
@@ -193,6 +238,10 @@ impl DockerBackend {
         }
         o.fault = cfg.journal_fault;
         let (journal, recovery) = Journal::open(&cfg.root.join("journal"), o).map_err(map)?;
+        let volumes = Arc::new(
+            crate::quota::volume::Volumes::open(&cfg.root.join("volumes"))
+                .map_err(|e| BackendError::Backend(format!("volumes registry: {e}")))?,
+        );
         let b = DockerBackend {
             cfg_defeat: cfg.defeat,
             root: cfg.root,
@@ -200,6 +249,8 @@ impl DockerBackend {
             engine,
             info,
             journal,
+            volumes,
+            authorizer: cfg.authorizer,
             live: Mutex::new(Live::default()),
         };
         b.reconcile()?;
@@ -284,22 +335,107 @@ impl DockerBackend {
 
     // ---- refusals only Docker has -------------------------------------------
 
+    fn parse_ingress_entry(entry: &str) -> Result<engine::PortSpec, Refusal> {
+        let entry = entry.trim();
+        let (host_ip, ports_part) = if let Some((ip, rest)) = entry.split_once(':') {
+            if ip.contains('.') {
+                if ip != "127.0.0.1" {
+                    return Err(Refusal::new(
+                        "network.ingress",
+                        "only local loopback (127.0.0.1) ingress is supported; public ingress is refused",
+                        Some("ingress"),
+                    ));
+                }
+                ("127.0.0.1", rest)
+            } else {
+                ("127.0.0.1", entry)
+            }
+        } else {
+            ("127.0.0.1", entry)
+        };
+        let (hport, cport) = if let Some((hp, cp)) = ports_part.split_once(':') {
+            let hp: u16 = hp.parse().map_err(|_| {
+                Refusal::new(
+                    "network.ingress",
+                    &format!("malformed host port in {entry:?}"),
+                    Some("ingress"),
+                )
+            })?;
+            let cp: u16 = cp.parse().map_err(|_| {
+                Refusal::new(
+                    "network.ingress",
+                    &format!("malformed container port in {entry:?}"),
+                    Some("ingress"),
+                )
+            })?;
+            (hp, cp)
+        } else {
+            let p: u16 = ports_part.parse().map_err(|_| {
+                Refusal::new(
+                    "network.ingress",
+                    &format!("malformed ingress port in {entry:?}"),
+                    Some("ingress"),
+                )
+            })?;
+            (p, p)
+        };
+        if hport == 0 || cport == 0 {
+            return Err(Refusal::new(
+                "network.ingress",
+                "port 0 is not a valid ingress port",
+                Some("ingress"),
+            ));
+        }
+        Ok(engine::PortSpec {
+            host_ip: host_ip.to_owned(),
+            host_port: hport,
+            container_port: cport,
+        })
+    }
+
     /// Refusals the shared `Capabilities::admit` cannot express. They run before
     /// any side effect and name the field and the missing capability.
     fn refuse_unsupported(&self, env: &Envelope) -> Result<(), Refusal> {
         match &env.body {
             Mutation::Create { spec } | Mutation::Replace { spec } => {
-                if !spec.network.ingress.is_empty() {
-                    return Err(Refusal::new(
-                        "network.ingress",
-                        "the Docker backend publishes no port and reserves no address; ingress is not implemented",
-                        Some("ingress"),
-                    ));
+                for entry in &spec.network.ingress {
+                    Self::parse_ingress_entry(entry)?;
+                }
+                for f in &spec.files {
+                    if !f.path.starts_with('/')
+                        || f.path.contains('\0')
+                        || f.path.contains("..")
+                        || f.path.starts_with("/proc")
+                        || f.path.starts_with("/sys")
+                        || f.path.starts_with("/dev")
+                    {
+                        return Err(Refusal::new(
+                            "files.path",
+                            &format!("invalid file mount path {:?}", f.path),
+                            None,
+                        ));
+                    }
+                }
+                for v in &spec.volumes {
+                    if !v.path.starts_with('/')
+                        || v.path.contains('\0')
+                        || v.path.contains("..")
+                        || v.path.starts_with("/proc")
+                        || v.path.starts_with("/sys")
+                        || v.path.starts_with("/dev")
+                    {
+                        return Err(Refusal::new(
+                            "volumes.path",
+                            &format!("invalid volume mount path {:?}", v.path),
+                            None,
+                        ));
+                    }
                 }
                 if spec.limits.wall_clock_secs.is_some() {
                     return Err(Refusal::new(
                         "limits.wall_clock_secs",
-                        "a deadline would die with this controller; no durable watchdog exists, so none is promised",
+                        "a deadline would die with this controller, and this adapter enrolls with no \
+                         watchdog, so none is promised",
                         Some("deadline"),
                     ));
                 }
@@ -560,6 +696,10 @@ impl DockerBackend {
             }
             Mutation::Remove => {
                 let id = inc.clone().expect("admit requires an incarnation");
+                let life = crate::quota::volume::JournalLiveness(&self.journal);
+                for vol_id in self.volumes.ids() {
+                    let _ = self.volumes.detach(PRINCIPAL, &vol_id, id.as_str(), &life);
+                }
                 match Self::container_of(live, &inc) {
                     // Nothing was ever created for this incarnation.
                     None => self.finish(
@@ -606,6 +746,11 @@ impl DockerBackend {
             Ok(s) => s,
             Err(m) => return fail(m),
         };
+        if let Some(auth) = &self.authorizer {
+            if let Err(why) = auth.authorize_image(&spec.image) {
+                return fail(format!("image admission refused: {why}"));
+            }
+        }
         let image = format!("{}@{}", spec.image.repository, spec.image.digest);
         match self.engine.image_present(&image) {
             Ok(true) => {}
@@ -616,8 +761,76 @@ impl DockerBackend {
             }
             Err(e) => return fail(format!("cannot check the image: {e}")),
         }
-        let bridge = self.cfg_defeat == Some(DockerDefeat::BridgeAsCollectorPolicy)
-            && !spec.network.egress.is_empty();
+        let mut ports = Vec::new();
+        for entry in &spec.network.ingress {
+            match Self::parse_ingress_entry(entry) {
+                Ok(p) => ports.push(p),
+                Err(r) => return fail(r.to_string()),
+            }
+        }
+        let mut mounts = Vec::new();
+        let scope_str = format!("{}/{}", t.scope.deployment_id, t.scope.service_id);
+        for v in &spec.volumes {
+            if let Err(e) = self
+                .volumes
+                .ensure_scoped_volume(PRINCIPAL, &scope_str, &v.name)
+            {
+                return fail(format!("volume error: {e}"));
+            }
+            let access = if v.read_only {
+                crate::quota::volume::Access::ReadOnly
+            } else {
+                crate::quota::volume::Access::ExclusiveWrite
+            };
+            let gen = self.volumes.get(&v.name).map_or(0, |r| r.generation);
+            let life = crate::quota::volume::JournalLiveness(&self.journal);
+            if let Err(e) = self.volumes.attach(
+                PRINCIPAL,
+                &scope_str,
+                &v.name,
+                inc.as_str(),
+                access,
+                gen,
+                &life,
+            ) {
+                return fail(format!("volume attach error: {e}"));
+            }
+            let host_dir = self.volumes.data_dir(&v.name);
+            mounts.push(engine::MountSpec {
+                host_path: host_dir.display().to_string(),
+                container_path: v.path.clone(),
+                read_only: v.read_only,
+            });
+        }
+        if !spec.files.is_empty() {
+            let files_dir = self.root.join("files").join(inc.as_str());
+            if let Err(e) = std::fs::create_dir_all(&files_dir) {
+                return fail(format!("cannot create files dir: {e}"));
+            }
+            for (idx, f) in spec.files.iter().enumerate() {
+                let file_path = files_dir.join(format!("file_{idx}"));
+                let mode = f.mode.unwrap_or(0o400);
+                use std::os::unix::fs::OpenOptionsExt;
+                let mut opts = std::fs::OpenOptions::new();
+                opts.write(true).create(true).truncate(true).mode(mode);
+                match opts.open(&file_path) {
+                    Ok(mut file) => {
+                        if let Err(e) = file.write_all(f.content.as_bytes()) {
+                            return fail(format!("cannot write file mount: {e}"));
+                        }
+                    }
+                    Err(e) => return fail(format!("cannot open file mount: {e}")),
+                }
+                mounts.push(engine::MountSpec {
+                    host_path: file_path.display().to_string(),
+                    container_path: f.path.clone(),
+                    read_only: true,
+                });
+            }
+        }
+        let bridge = (self.cfg_defeat == Some(DockerDefeat::BridgeAsCollectorPolicy)
+            && !spec.network.egress.is_empty())
+            || !ports.is_empty();
         let create = CreateSpec {
             image,
             argv: spec.command.clone(),
@@ -628,10 +841,12 @@ impl DockerBackend {
             pids: spec.limits.pids,
             bridge,
             name: None,
+            mounts: mounts.clone(),
+            ports,
         };
         match self.engine.create(&create) {
             Ok(cid) => {
-                if let Some(why) = self.check_created(&cid, &spec, bridge) {
+                if let Some(why) = self.check_created(&cid, &spec, bridge, &mounts) {
                     // The engine did not apply what was asked. Do not keep it.
                     let _ = self.engine.remove(&cid, true);
                     return fail(why);
@@ -651,7 +866,13 @@ impl DockerBackend {
     }
 
     /// Compare what the engine reports with what was requested. `None` when they agree.
-    fn check_created(&self, cid: &str, spec: &ServiceSpec, bridge: bool) -> Option<String> {
+    fn check_created(
+        &self,
+        cid: &str,
+        spec: &ServiceSpec,
+        bridge: bool,
+        expected_mounts: &[engine::MountSpec],
+    ) -> Option<String> {
         let s = match self.engine.inspect(cid) {
             Ok(Some(s)) => s,
             Ok(None) => return Some("the engine reports no such container after create".into()),
@@ -664,8 +885,43 @@ impl DockerBackend {
                 s.network_mode
             ));
         }
-        if s.privileged || !s.binds.is_empty() || !s.cap_add.is_empty() {
-            return Some("the container carries a privilege, a bind or an added capability that was never requested".into());
+        if s.privileged || !s.cap_add.is_empty() {
+            return Some(
+                "the container carries a privilege or an added capability that was never requested"
+                    .into(),
+            );
+        }
+        let defeat_mount = self.cfg_defeat == Some(DockerDefeat::RefusedMountAsSupported);
+        if !defeat_mount {
+            if expected_mounts.is_empty() && !s.binds.is_empty() {
+                return Some("the container carries a bind that was never requested".into());
+            }
+            for b in &s.binds {
+                let parts: Vec<&str> = b.split(':').collect();
+                if parts.len() < 2 {
+                    return Some(format!("malformed bind: {b}"));
+                }
+                let (src, dst) = (parts[0], parts[1]);
+                let ro = parts.get(2).is_some_and(|m| *m == "ro");
+                let matched = expected_mounts.iter().any(|m| {
+                    (m.host_path == src || Path::new(&m.host_path) == Path::new(src))
+                        && (m.container_path == dst
+                            || Path::new(&m.container_path) == Path::new(dst))
+                        && (m.read_only == ro || (!m.read_only && !ro))
+                });
+                if !matched {
+                    return Some(format!(
+                        "the container carries an unapproved bind mount {b}"
+                    ));
+                }
+            }
+            if s.binds.len() != expected_mounts.len() {
+                return Some(format!(
+                    "bind count mismatch: engine applied {} binds, expected {}",
+                    s.binds.len(),
+                    expected_mounts.len()
+                ));
+            }
         }
         if let Some(m) = spec.limits.memory_bytes {
             if s.memory_bytes != m {
@@ -1068,9 +1324,8 @@ impl DockerBackend {
             // not an isolation claim: the report labels this evidence `docker`.
             tiers: vec!["grant".into()],
             profiles: vec!["local-app".into()],
-            // `file` waits for a file object in the version 1 spec. `ccsd-proxy`
-            // waits for CCSD activation binding and a trusted entry barrier.
-            credential_modes: vec!["none".into()],
+            // `file` credentials deliver files; `ccsd-proxy` waits for CCSD activation binding.
+            credential_modes: vec!["none".into(), "file".into()],
             operations: [
                 "create", "prepare", "activate", "replace", "stop", "signal", "exec", "remove",
             ]
@@ -1087,8 +1342,95 @@ impl DockerBackend {
             durable_operations: true,
             generations: true,
             events: true,
-            logs: false,
+            logs: true,
             bounds: Bounds::default(),
+        }
+    }
+
+    fn check_readiness(
+        &self,
+        cid: &str,
+        probe: &ReadinessProbe,
+        spec: &ServiceSpec,
+    ) -> HealthState {
+        match probe {
+            ReadinessProbe::Exec { command } => {
+                let req = match crate::journal::fresh_uuid().and_then(|u| {
+                    RequestId::parse(&u).map_err(|e| std::io::Error::other(e.to_string()))
+                }) {
+                    Ok(r) => r,
+                    Err(_) => return HealthState::Starting,
+                };
+                match self.engine.exec(cid, &req, command) {
+                    Ok(res) if res.exit_code == 0 && res.engine_error.is_none() => {
+                        HealthState::Healthy
+                    }
+                    _ => HealthState::Starting,
+                }
+            }
+            ReadinessProbe::Tcp { port } => {
+                let host_port = spec
+                    .network
+                    .ingress
+                    .iter()
+                    .find_map(|entry| {
+                        if let Ok(p) = Self::parse_ingress_entry(entry) {
+                            if p.container_port == *port {
+                                return Some(p.host_port);
+                            }
+                        }
+                        None
+                    })
+                    .unwrap_or(*port);
+                let addr = std::net::SocketAddr::from(([127, 0, 0, 1], host_port));
+                if std::net::TcpStream::connect_timeout(
+                    &addr,
+                    std::time::Duration::from_millis(200),
+                )
+                .is_ok()
+                {
+                    HealthState::Healthy
+                } else {
+                    HealthState::Starting
+                }
+            }
+            ReadinessProbe::Http { port, path } => {
+                let host_port = spec
+                    .network
+                    .ingress
+                    .iter()
+                    .find_map(|entry| {
+                        if let Ok(p) = Self::parse_ingress_entry(entry) {
+                            if p.container_port == *port {
+                                return Some(p.host_port);
+                            }
+                        }
+                        None
+                    })
+                    .unwrap_or(*port);
+                let addr = std::net::SocketAddr::from(([127, 0, 0, 1], host_port));
+                if let Ok(mut stream) = std::net::TcpStream::connect_timeout(
+                    &addr,
+                    std::time::Duration::from_millis(200),
+                ) {
+                    let req = format!(
+                        "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{host_port}\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(300)));
+                    let _ = stream.set_write_timeout(Some(std::time::Duration::from_millis(300)));
+                    use std::io::{Read, Write};
+                    if stream.write_all(req.as_bytes()).is_ok() {
+                        let mut buf = [0u8; 64];
+                        if let Ok(n) = stream.read(&mut buf) {
+                            let resp = String::from_utf8_lossy(&buf[..n]);
+                            if resp.starts_with("HTTP/1.1 2") || resp.starts_with("HTTP/1.0 2") {
+                                return HealthState::Healthy;
+                            }
+                        }
+                    }
+                }
+                HealthState::Starting
+            }
         }
     }
 }
@@ -1143,7 +1485,26 @@ impl Backend for DockerBackend {
             };
             v.note = Some(format!("docker container {cid}"));
             if v.lifecycle == Lifecycle::Running {
-                if let Some(c) = self.engine.inspect(cid).map_err(engine_err)? {
+                let spec_opt = self
+                    .journal
+                    .incarnation(inc)
+                    .and_then(|info| {
+                        self.journal
+                            .spec_digest_of(PRINCIPAL, &v.scope, info.generation)
+                    })
+                    .and_then(|d| self.load_spec(&d).ok());
+                if let Some(spec) = spec_opt {
+                    if let Some(probe) = &spec.readiness {
+                        v.health = self.check_readiness(cid, probe, &spec);
+                    } else if let Some(c) = self.engine.inspect(cid).map_err(engine_err)? {
+                        v.health = match c.health.as_deref() {
+                            Some("starting") => HealthState::Starting,
+                            Some("healthy") => HealthState::Healthy,
+                            Some("unhealthy") => HealthState::Unhealthy,
+                            _ => HealthState::Unobserved,
+                        };
+                    }
+                } else if let Some(c) = self.engine.inspect(cid).map_err(engine_err)? {
                     v.health = match c.health.as_deref() {
                         Some("starting") => HealthState::Starting,
                         Some("healthy") => HealthState::Healthy,
@@ -1201,11 +1562,72 @@ impl Backend for DockerBackend {
         Ok(rx)
     }
 
-    fn logs(&self, _: &IncarnationId, _: LogCursor) -> Result<LogStream, BackendError> {
-        Err(BackendError::Refused(Refusal::new(
-            "logs",
-            "the Docker backend serves no log stream yet",
-            Some("logs"),
-        )))
+    fn logs(&self, inc: &IncarnationId, from: LogCursor) -> Result<LogStream, BackendError> {
+        let live = self.lock();
+        let Some(cid) = live.containers.get(inc.as_str()).cloned() else {
+            return Err(BackendError::Refused(Refusal::new(
+                "incarnation",
+                "no container is bound to this incarnation",
+                None,
+            )));
+        };
+        drop(live);
+        let lines = self
+            .engine
+            .logs(&cid, Some(MAX_STREAM_BUFFER))
+            .map_err(engine_err)?;
+        let (tx, rx) = stream(MAX_STREAM_BUFFER, None);
+        let start_offset = from.offset as usize;
+        for (i, line) in lines.into_iter().enumerate().skip(start_offset) {
+            tx.offer(
+                LogChunk {
+                    incarnation: inc.clone(),
+                    at: LogCursor {
+                        segment: from.segment,
+                        offset: i as u64,
+                    },
+                    text: line,
+                },
+                StreamItem::Gap {
+                    snapshot_revision: 0,
+                    earliest_cursor: Cursor(0),
+                },
+            );
+        }
+        Ok(rx)
+    }
+}
+
+#[cfg(test)]
+mod approved_images_tests {
+    use super::*;
+
+    fn image(repository: &str, digest: &str) -> ImageRef {
+        ImageRef {
+            repository: repository.into(),
+            digest: digest.into(),
+        }
+    }
+
+    #[test]
+    fn only_an_exact_repository_and_digest_pair_is_admitted() {
+        let d1 = format!("sha256:{}", "a".repeat(64));
+        let d2 = format!("sha256:{}", "b".repeat(64));
+        let list = ApprovedImages::new([image("registry.local/app", &d1)]);
+        assert!(list
+            .authorize_image(&image("registry.local/app", &d1))
+            .is_ok());
+        assert!(list
+            .authorize_image(&image("registry.local/app", &d2))
+            .is_err());
+        assert!(list
+            .authorize_image(&image("registry.local/app2", &d1))
+            .is_err());
+        assert!(list
+            .authorize_image(&image("registry.local/ap", &d1))
+            .is_err());
+        assert!(ApprovedImages::default()
+            .authorize_image(&image("registry.local/app", &d1))
+            .is_err());
     }
 }

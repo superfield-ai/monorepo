@@ -1,6 +1,11 @@
 //! Acceptance and defeat-run evidence contracts. A record shape and a refusal check only: nothing here
 //! runs a case, observes a process or records a pass. `CATALOG`, `PROFILES` and `Report::validate` are
-//! unchanged, and no runner, test or CI step reads this module.
+//! unchanged.
+//!
+//! One run feeds it today. `ns::i5_run` executes the cases of [`I5_DEFEAT_RUN`] in a real payload and
+//! hands the record here, and `crates/fastenv/tests/grant_host.rs` does the same through the launcher
+//! on a grant host. Both only read the refusals: the contract is at [`PROPOSED_VERSION`], so it
+//! refuses every record, and a run cannot promote itself.
 //!
 //! It reuses the conformance vocabulary instead of copying it: the run's subject is a [`Subject`]
 //! (provider kind, evidence tier, protected flag, host), each case is a [`CaseResult`] with its
@@ -20,7 +25,10 @@ use super::{CaseResult, EvidenceTier, Outcome, Subject};
 //           it and returns only reasons to refuse. There is no accepted state: while a contract is at
 //           `PROPOSED_VERSION` it always refuses with `ContractIsProposal`, and even a later empty list
 //           is not a pass. Acceptance is recorded by the owning feature's protected run and the plan.
-// Status: proposed scaffold. No run feeds it; the case ids are proposals each feature may rename.
+// Status: the shape is implemented. `I5_DEFEAT_RUN` has an executed run behind it (`ns::i5_run`,
+//         `tests/grant_host.rs`); the other contracts have none. Every contract is still at
+//         `PROPOSED_VERSION`, so none can be satisfied, and the case ids stay proposals each owning
+//         feature may rename.
 pub const PROPOSED_VERSION: u32 = 0;
 
 /// What one required case is for.
@@ -214,9 +222,19 @@ impl AcceptanceContract {
 // Approach: the run is the conformance `grant-isolation` gap row this feature already owns
 //           (`cases.rs`); its report is checked against this contract. Grant tier, a protected runner
 //           and a grant host are required, so a fixture, Docker or local-launcher run always refuses.
-// Status: proposed scaffold. No probe ran and no I-5 proof is claimed; `ns/seccomp.rs` and the
-//         `grant_host.rs` tests are unchanged and still listed in `ci/not-run-in-ci.tsv`.
+// Status: the cases are implemented and executed by `ns::i5_run` (fixture tier, runs in CI) and by
+//         `crates/fastenv/tests/grant_host.rs` (grant tier, outstanding on a protected grant runner
+//         and listed in `ci/not-run-in-ci.tsv`). No grant host has run them, so no grant-tier I-5
+//         proof is claimed and this contract stays at `PROPOSED_VERSION`: the fixture run is refused
+//         as below tier, unprotected, with no grant host and with no `fastenv-ns` observed. Promoting
+//         the contract past version 0 is the owner's act on a protected grant run, not a run's.
 const NS_PAYLOAD: &[&str] = &["fastenv-ns", "payload"];
+/// The defeat run observes the payload only. A job's seccomp filter is installed once and seccomp is
+/// one-way, so no job can run with a restriction dropped, and no launcher that installs a weakened
+/// filter exists or is authorized. The dropped-restriction run is therefore a controlled fixture
+/// process (`ns::seccomp::job_filter_without`, called only from `ns::i5_run`), which is why
+/// `fastenv-ns` is not required here. Every other payload case still requires it.
+const DEFEAT_FIXTURE: &[&str] = &["payload"];
 pub const I5_DEFEAT_RUN: AcceptanceContract = AcceptanceContract {
     feature: "fastenv-defeat-run-i5",
     version: PROPOSED_VERSION,
@@ -236,7 +254,7 @@ pub const I5_DEFEAT_RUN: AcceptanceContract = AcceptanceContract {
         RequiredCase { id: "i5-ordinary-syscalls-work", role: CaseRole::Positive,
             claim: "cargo, rustc, the linker, git and a shell run unchanged under the filter", real_processes: NS_PAYLOAD },
         RequiredCase { id: "i5-defeat-dropped-restriction", role: CaseRole::DefeatRun,
-            claim: "with one restriction dropped, the control exposes the call or names an independent blocking layer", real_processes: NS_PAYLOAD },
+            claim: "with one restriction dropped, the control exposes the call or names an independent blocking layer", real_processes: DEFEAT_FIXTURE },
     ],
 };
 

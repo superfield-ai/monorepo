@@ -37,7 +37,7 @@
 //!
 //! Route-level authorization layers on top of, and does not replace, the
 //! per-schema RLS policies that isolate workspace data at the database
-//! (`docs/architecture.md` §RLS policies are scoped per schema). A route gate
+//! (`docs/architecture.md` §Cross-component joins and RLS scoping). A route gate
 //! returns `403` before a handler runs; RLS additionally guarantees a handler
 //! can never read or write another workspace's rows.
 

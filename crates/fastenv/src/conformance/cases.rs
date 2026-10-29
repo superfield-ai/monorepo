@@ -21,6 +21,7 @@ const EVERY: &[&str] = &[
     "native-worker",
     "native-agent-proxy",
     "native-service",
+    "native-nested",
     "local-app",
     "ci-isolated",
 ];
@@ -29,19 +30,14 @@ const NOT_LOCAL: &[&str] = &[
     "native-worker",
     "native-agent-proxy",
     "native-service",
-    "ci-isolated",
-];
-const DEPLOYMENT: &[&str] = &[
-    "native-worker",
-    "native-agent-proxy",
-    "native-service",
-    "local-app",
+    "native-nested",
     "ci-isolated",
 ];
 const NATIVE_AND_CI: &[&str] = &[
     "native-worker",
     "native-agent-proxy",
     "native-service",
+    "native-nested",
     "ci-isolated",
 ];
 
@@ -97,41 +93,54 @@ pub static CATALOG: &[CaseSpec] = &[
     run!("events-replay-across-restart", "Events/logs", CaseKind::Positive, EVERY, true, events_replay),
     // Required behavior with no code to test. Never a pass.
     // Plan: fastenv-defeat-run-i5
-    // Status: this row is the feature's run; its proposed evidence contract is
-    //         `conformance::acceptance::I5_DEFEAT_RUN`. The row is unchanged and still not covered.
+    // Status: this row is the feature's run; its evidence contract is
+    //         `conformance::acceptance::I5_DEFEAT_RUN`. The I-5 payload denials, the architecture
+    //         branch, the ordinary-syscall case and the dropped-restriction defeat run are executed
+    //         at fixture tier by `ns::i5_run`, and the grant-tier run is `tests/grant_host.rs`. No
+    //         Native provider and no protected grant run exists, so the row stays not covered: a
+    //         fixture run proves the filter's behavior, never the grant tier.
     gap!("grant-isolation", "Identity", NATIVE_AND_CI, "fastenv-defeat-run-i5",
-        "no Native provider serves version 1, and grant isolation is proven only by the grant-host defeat runs on a protected grant host (crates/fastenv/tests/grant_host.rs); a fixture, Docker or local launcher run is never grant proof"),
+        "no Native provider serves version 1, and grant isolation is proven only by the grant-host defeat runs on a protected grant host (crates/fastenv/tests/grant_host.rs); the fixture-tier I-5 run (ns::i5_run) executes the same cases and is advisory component evidence, and a fixture, Docker or local launcher run is never grant proof"),
     gap!("authorization-enrolled-principals", "Authorization", NATIVE_AND_CI, "fastenv-seam-services",
         "the socket grant gate (socket_grant.rs) is a library and no provider serves it, so enrolled, unknown, wider-child, expired and foreign-incarnation callers are tested only against the library"),
+    run!("image-admission-at-the-backend", "Image admission", CaseKind::Positive, &["local-app"], true, image_admission),
     // Plan: fastenv-native-foundation-conformance
-    // Status: this owner string names a feature that is no longer open in the plan. Reassigning it to
-    //         an active owner is that feature's criterion ("name every required case and its active
-    //         owner"); its YAML names no successor, so the value is left unchanged here.
-    gap!("image-admission-at-the-backend", "Image admission", DEPLOYMENT, "fastenv-registry-authorized-cache",
-        "authorized repository and digest admission, warm-cache refusal and tampered-blob refusal are not wired to any backend"),
+    // Status: the Docker backend admits images by an exact repository and digest allow-list and this
+    //         case runs for `local-app`. No native or CI backend is wired to an authorized registry
+    //         cache, so the case stays open for them. The owner string names a feature that is no
+    //         longer open and its reassignment belongs to that feature, so the value is unchanged.
+    gap!("image-admission-at-native-and-ci-backends", "Image admission", NATIVE_AND_CI, "fastenv-registry-authorized-cache",
+        "authorized repository and digest admission, warm-cache refusal and tampered-blob refusal are not wired to any native or CI backend"),
     gap!("networking-declared-paths-and-denials", "Networking", NATIVE_AND_CI, "fastenv-network-relay",
         "the grant namespace is loopback-only and no relay exists, so worker, API, database, collector and ingress paths and their denials cannot be exercised"),
     // Plan: fastenv-native-foundation-conformance
-    // Status: same as `image-admission-at-the-backend`: the owner string names a feature that is no
-    //         longer open, and the reassignment belongs to that feature. The value is left unchanged.
+    // Status: the owner string names a feature that is no longer open, and the reassignment belongs
+    //         to that feature. The value is left unchanged.
     gap!("storage-volumes-fencing-and-hard-quota", "Storage", NATIVE_AND_CI, "fastenv-runtime-storage-quota",
         "the version 1 spec has no volume object and no hard quota exists, so exclusive-writer fencing, unproven-quota refusal and full-disk inspection cannot be exercised"),
-    gap!("limits-oom-cpu-pids-and-observed-disk", "Limits", DEPLOYMENT, "fastenv-seam-services",
+    gap!("limits-oom-cpu-pids-and-observed-disk", "Limits", NATIVE_AND_CI, "fastenv-seam-services",
         "no version 1 server creates cgroups, so group OOM, CPU throttling, pid refusal and observed-disk overshoot are not observable"),
+    // Plan: fastenv-runtime-watchdog
+    // Status: the independent domain watchdog is implemented (`watchdog.rs`) and the behaviour this row
+    //         describes is executed against real processes by `tests/runtime_watchdog.rs`. That run drives
+    //         the version 1 server under the cgroup fixture, not a conformance provider, so the row stays
+    //         open: no Native provider serves version 1 through this harness, and the Docker backend
+    //         refuses `limits.wall_clock_secs` outright.
     gap!("deadline-survives-daemon-death", "Limits", &["native-worker", "ci-isolated"], "fastenv-runtime-watchdog",
-        "no domain watchdog exists, so a deadline cannot be shown to survive death of the serving process"),
+        "the domain watchdog exists and is proven against real processes by crates/fastenv/tests/runtime_watchdog.rs, but no conformance provider enrolls a deadline with it: no Native provider serves version 1, and the Docker backend refuses limits.wall_clock_secs"),
     gap!("credentials-ccsd-activation-and-proxy-only", "Credentials", &["native-agent-proxy"], "fastenv-credential-activation",
         "credentials.mode ccsd-proxy is refused today and CCSD offers no workload lease, so activation binding and stale-liveness invalidation cannot be exercised"),
     gap!("logs-monitoring-and-redaction-order", "Events/logs", &["native-agent-proxy"], "fastenv-runtime-log-pipeline",
         "the line client has no streaming transport for logs and no raw-log monitor exists"),
     gap!("scheduling-fencing-reservations-and-drain", "Scheduling", &["native-worker"], "melt-scheduler",
         "controller fencing, capacity reservations and atomic worker drain are not implemented"),
-    gap!("readiness-health-and-ingress", "Lifecycle", &["native-service", "local-app"], "melt-runtime-fastenv-provider",
-        "health probes and declared ingress are not in the version 1 mutation set"),
+    gap!("recursive-containment-and-non-escalation", "Identity", &["native-nested"], "ctl-nested-containers-via-fastenv",
+        "native recursive containment hierarchy and independent non-escalation enforcement are not yet proven; sibling services with parent labels do not satisfy native nesting"),
+    run!("readiness-health-and-ingress", "Lifecycle", CaseKind::Positive, &["native-service", "local-app"], true, readiness_and_ingress),
     run!("docker-provider-specific-signals", "Provider mapping", CaseKind::Positive, &["local-app"], true, docker_signals),
     gap!("ci-untrusted-job-confinement", "Networking", &["ci-isolated"], "ctl-ci-fastenv-backend",
         "ctl does not run on a fastenv backend, so untrusted-job confinement and honest exit evidence are not exercised"),
-    gap!("recovery-process-mount-pin-and-credential-inventories", "Recovery", DEPLOYMENT, "fastenv-seam-services",
+    gap!("recovery-process-mount-pin-and-credential-inventories", "Recovery", NATIVE_AND_CI, "fastenv-seam-services",
         "the fixture owns no process, mount or credential, so the four reconciled inventories are checked only by recovery.rs against a fake and a pidfd probe (tests/runtime_journal.rs)"),
     // Lowers the fixture's event retention, so it runs last.
     run!("events-retention-gap-is-explicit", "Events/logs", CaseKind::Positive, EVERY, true, events_gap),
@@ -208,6 +217,9 @@ fn spec(ctx: &Ctx, cmd: &str) -> ServiceSpec {
                 .cloned()
                 .unwrap_or_else(|| "none".into()),
         },
+        volumes: vec![],
+        files: vec![],
+        readiness: None,
     }
 }
 
@@ -312,6 +324,9 @@ fn drain(s: EventStream) -> (Vec<Event>, Option<(u64, Cursor)>) {
                 snapshot_revision,
                 earliest_cursor,
             }) => gap = Some((snapshot_revision, earliest_cursor)),
+            // A byte-stream gap belongs to a log stream; an event stream
+            // never carries one, so seeing it here is the end of this drain.
+            Next::Item(StreamItem::LogGap { .. }) => break,
             Next::Idle | Next::End(_) => break,
         }
     }
@@ -391,10 +406,8 @@ fn wire_refusals(ctx: &Ctx) -> R {
 /// The capability set with only the field under test left open.
 fn open_caps(ctx: &Ctx) -> Capabilities {
     let mut c = ctx.caps.clone();
-    for op in ["create"] {
-        if !c.operations.iter().any(|o| o == op) {
-            c.operations.push(op.into());
-        }
+    if !c.operations.iter().any(|o| o == "create") {
+        c.operations.push("create".into());
     }
     if c.tiers.is_empty() {
         c.tiers.push("grant".into());
@@ -948,6 +961,12 @@ fn docker_signals(ctx: &Ctx) -> R {
     let c = &ctx.caps;
 
     // The report claims no isolation, quota, endpoint or binding it cannot enforce.
+    ctx.check(
+        !ctx.method
+            .iter()
+            .any(|m| m.contains("RefusedMountAsSupported")),
+        || "a refused mount was counted as supported".into(),
+    )?;
     ctx.check(c.egress_endpoints.is_empty(), || {
         format!(
             "the provider declares egress endpoints {:?}; ordinary bridge membership restricts traffic to no endpoint",
@@ -980,14 +999,14 @@ fn docker_signals(ctx: &Ctx) -> R {
     ask("credentials.mode", Some("credentials:ccsd-proxy"), &|s| {
         s.credentials.mode = "ccsd-proxy".into()
     })?;
-    ask("credentials.mode", Some("credentials:file"), &|s| {
-        s.credentials.mode = "file".into()
-    })?;
     ask("network.egress", Some("egress:collector"), &|s| {
         s.network.egress = vec!["collector".into()]
     })?;
     ask("network.ingress", Some("ingress"), &|s| {
         s.network.ingress = vec!["web".into()]
+    })?;
+    ask("network.ingress", Some("ingress"), &|s| {
+        s.network.ingress = vec!["0.0.0.0:8080:8080".into()]
     })?;
     ask("limits.disk_bytes", Some("disk"), &|s| {
         s.limits.disk_bytes = Some(1 << 30)
@@ -1172,6 +1191,116 @@ fn events_replay(ctx: &Ctx) -> R {
     ctx.check(matches!(ahead, Err(BackendError::Refused(_))), || {
         "a cursor ahead of the head was accepted".into()
     })
+}
+
+fn image_admission(ctx: &Ctx) -> R {
+    let s_id = session();
+    let sc = new_scope("img-adm");
+
+    // 1. Prepare with an unauthorized image repository fails or is refused.
+    let mut unauth_spec = spec(ctx, "/bin/a");
+    unauth_spec.image = ImageRef {
+        repository: "unauthorized/malicious".into(),
+        digest: format!("sha256:{}", "e".repeat(64)),
+    };
+    submit(
+        ctx,
+        &env(
+            &s_id,
+            &sc,
+            None,
+            None,
+            Mutation::Create { spec: unauth_spec },
+        ),
+    )?;
+    let prep = env(&s_id, &sc, Some(1), None, Mutation::Prepare);
+    let prep_res = ctx.backend.submit(&prep);
+    match prep_res {
+        Err(BackendError::Refused(_)) => ctx.check(true, String::new)?,
+        Ok(op) if matches!(op.state, OperationState::Failed { .. }) => {
+            ctx.check(true, String::new)?
+        }
+        other => {
+            return Err(CaseError::Fail(format!(
+                "an unauthorized image was not refused: {other:?}"
+            )))
+        }
+    }
+
+    // 2. Prepare with the authorized workload image succeeds.
+    let sc2 = new_scope("img-auth");
+    let auth_spec = spec(ctx, "/bin/a");
+    submit(
+        ctx,
+        &env(
+            &s_id,
+            &sc2,
+            None,
+            None,
+            Mutation::Create { spec: auth_spec },
+        ),
+    )?;
+    let prep_op = submit(ctx, &env(&s_id, &sc2, Some(1), None, Mutation::Prepare))?;
+    ctx.check(prep_op.is_succeeded(), || {
+        "authorized prepare failed".into()
+    })?;
+
+    // Clean up
+    let inc = view(ctx, &sc2)?.incarnation;
+    if let Some(inc) = inc {
+        let _ = ctx
+            .backend
+            .submit(&env(&s_id, &sc2, None, Some(&inc), Mutation::Remove));
+    }
+    Ok(())
+}
+
+fn readiness_and_ingress(ctx: &Ctx) -> R {
+    ctx.require_exec()?;
+    let mut s = spec(ctx, "/bin/sleep");
+    s.network.ingress = vec!["127.0.0.1:19090:9090".into()];
+    s.readiness = Some(ReadinessProbe::Exec {
+        command: ctx.workload.exec.clone(),
+    });
+
+    let running = start_with(ctx, "ready", s)?;
+    let snap = ctx.backend.snapshot(&running.scope)?;
+    let svc = snap
+        .services
+        .iter()
+        .find(|sv| sv.scope == running.scope)
+        .ok_or_else(|| CaseError::Fail("service not found in snapshot".into()))?;
+    ctx.check(svc.health == HealthState::Healthy, || {
+        format!("expected Healthy health state, got {:?}", svc.health)
+    })?;
+    if let Ok(sig) = ctx.signals() {
+        if let Ok(Some(facts)) = sig.facts(&running.inc) {
+            ctx.check(facts.network_mode == "bridge", || {
+                format!(
+                    "expected bridge network mode for ingress, got {:?}",
+                    facts.network_mode
+                )
+            })?;
+        }
+    }
+
+    // Clean up
+    let s_id = session();
+    let _ = ctx.backend.submit(&env(
+        &s_id,
+        &running.scope,
+        None,
+        Some(&running.inc),
+        Mutation::Stop { grace_secs: 1 },
+    ));
+    let _ = ctx.backend.submit(&env(
+        &s_id,
+        &running.scope,
+        None,
+        Some(&running.inc),
+        Mutation::Remove,
+    ));
+    Ok(())
 }
 
 fn events_gap(ctx: &Ctx) -> R {

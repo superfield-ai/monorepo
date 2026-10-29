@@ -186,9 +186,10 @@ evals/
 ```
 
 See [`evals/README.md`](../evals/README.md) for the full layout and rationale
-(scenario-first, not tier-first). Wiring: Tier 0/1 into PR CI; Tier 2 manual
-pre-release today, nightly once the planned workflow lands; Tier 3 as a Studio
-panel reading the `sharp.episodes` table.
+(scenario-first, not tier-first). Wiring: Tier 0/1 through the forgectl CI gate
+(`scripts/ci-gates.sh`); Tier 2 manual pre-release only, since nightly evals are
+wontfix (owner decision 25 October 2026, `engineering-strategy.md` section 5);
+Tier 3 as a Studio panel over the episode record.
 
 ## First scenario: `todo-app`
 

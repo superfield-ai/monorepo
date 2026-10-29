@@ -24,7 +24,7 @@
 //! setting and reject rows whose `workspace_id` does not match — making
 //! cross-workspace data access impossible at the database layer.
 //!
-//! See `docs/architecture.md` §RLS policies are scoped per schema.
+//! See `docs/architecture.md` §Cross-component joins and RLS scoping.
 
 use axum::{
     extract::{Request, State},

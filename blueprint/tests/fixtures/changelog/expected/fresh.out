@@ -1,0 +1,11 @@
+Diffing rules against 'main'...
+
+Changes: 1 modified
+  Base rules:    6
+  Current rules: 6
+
+  Modified (1):
+    * ARCH-T-001 (trunk-renamed) [name]
+
+Changelog entry v1 appended to ROOT/blueprint/rules/changelog.yaml
+exit 0

@@ -48,7 +48,7 @@ Initial test case: route a proposed dependency addition to architecture review, 
 
 Keep all variants of one scenario family in one split. Reserve an independently reviewed held-out set before training or threshold selection. Include positive, negative, conflicting, missing-context, and deprecated-rule cases. Compare against a lexical rule baseline, a retrieval-grounded LLM, direct option-logit scoring, and an encoder with a dynamic decision head. Evaluate retrieval and judgment separately so a missing retrieved rule is not misdiagnosed as model reasoning failure.
 
-Numerical acceptance thresholds require a pilot set and a target consumer's risk and latency needs. Until those are set, these tasks are research contracts and do not authorize automated enforcement of blueprint rules.
+Numerical acceptance thresholds for Task B are frozen for pilot-1 in the research program ([Frozen thresholds](research-program.md#frozen-thresholds)), and `evaluate_baselines.ts` judges them. Pilot-1 is too small to pass any of them, so these tasks remain research contracts and do not authorize automated enforcement of blueprint rules.
 
 ## Initial client inventory
 

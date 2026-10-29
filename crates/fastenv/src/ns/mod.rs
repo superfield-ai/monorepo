@@ -12,8 +12,10 @@
 // Setup, in order (`run`):
 //   1. Refuse a dynamic build, uid 0, or a dead parent. Set PDEATHSIG.
 //   2. Join the run cgroup fastenv made under the delegated subtree, if any.
-//   3. unshare(CLONE_NEWUSER). Open uid_map, setgroups, gid_map, then set
-//      PR_SET_DUMPABLE 0, then map the invoking uid and gid one to one.
+//   3. Refuse if a ptrace tracer is attached. unshare(CLONE_NEWUSER). Open
+//      uid_map, setgroups, gid_map, then set PR_SET_DUMPABLE 0, refuse
+//      again if a tracer attached meanwhile (TracerPid in
+//      /proc/self/status), then map the invoking uid and gid one to one.
 //   4. unshare mount, PID, network, IPC, and UTS namespaces.
 //   5. fork. The child is PID 1 of the new PID namespace. It mounts the
 //      fork's overlayfs at the fork root (or binds a plain root), binds the
@@ -23,13 +25,26 @@
 //   6. PID 1 forks the job. The job sets no_new_privs, drops every
 //      capability (bounding, ambient, effective, permitted, inheritable),
 //      installs the Landlock ruleset and the seccomp filter, and execs.
+//      With `--barrier` the job first holds at the prepare barrier: it
+//      writes "prepared" on the status fd and reads one byte from
+//      BARRIER_FD. Only BARRIER_RELEASE lets it exec. EOF (the daemon
+//      closed or died) or any other byte ends it, and no image code runs
+//      (runtime-architecture chapter 7, the trusted static entry barrier).
+//      The job's pid does not change across the exec.
 //   7. PID 1 drops its own capabilities and reaps until the job exits, then
 //      exits with the job's code. The kernel kills every process left in the
 //      PID namespace (I-2, no orphan survives).
 //
+// Step 3 maps one identity: the invoking uid and gid one to one, or, with
+// `--map-user UID:GID`, that non-zero image identity to the invoking one.
+// A zero image uid or gid is refused at parse and again before the user
+// namespace exists, so no job can hold root inside it
+// (launcher::mapping, runtime-architecture chapter 3).
+//
 // A setup failure is written to the status fd (3) as "<step-id> <errno>" and
 // fastenv-ns exits 125. The job never runs after a failed step.
 
+pub mod i5_run;
 pub mod landlock;
 pub mod seccomp;
 
@@ -42,6 +57,21 @@ pub const SETUP_FAILED: i32 = 125;
 
 /// The fd fastenv hands fastenv-ns for setup status.
 pub const STATUS_FD: i32 = 3;
+
+/// The fd fastenv hands fastenv-ns for the prepare barrier, with `--barrier`.
+/// It is the read end of a pipe whose only write end the daemon holds.
+pub const BARRIER_FD: i32 = 4;
+
+/// The one byte that releases a job held at the barrier. Anything else, or
+/// EOF, ends the job before it runs any image code.
+pub const BARRIER_RELEASE: u8 = b'A';
+
+/// The line a held job writes on the status fd once its sandbox is installed.
+pub const PREPARED_LINE: &str = "prepared";
+
+/// What `fastenv-ns features` prints: the launcher protocol this build speaks.
+/// A launcher installed before the barrier prints its usage instead.
+pub const FEATURES: &str = "barrier map-user";
 
 /// The last errno of the calling thread.
 pub fn errno() -> i32 {
@@ -75,6 +105,8 @@ pub fn errno_name(e: i32) -> String {
         libc::ELOOP => "ELOOP",
         libc::EUSERS => "EUSERS",
         libc::EOPNOTSUPP => "EOPNOTSUPP",
+        libc::ECANCELED => "ECANCELED",
+        libc::EPROTO => "EPROTO",
         _ => return format!("errno {e}"),
     };
     name.to_owned()
@@ -117,6 +149,8 @@ pub enum Step {
     Execve,
     ProbeChild,
     OverlayMount,
+    Barrier,
+    Traced,
 }
 
 const ALL_STEPS: &[Step] = &[
@@ -153,6 +187,8 @@ const ALL_STEPS: &[Step] = &[
     Step::Execve,
     Step::ProbeChild,
     Step::OverlayMount,
+    Step::Barrier,
+    Step::Traced,
 ];
 
 impl Step {
@@ -191,6 +227,8 @@ impl Step {
             Step::Execve => "job execve",
             Step::ProbeChild => "probe child",
             Step::OverlayMount => "overlay mount",
+            Step::Barrier => "prepare barrier",
+            Step::Traced => "no ptrace tracer",
         }
     }
 
@@ -353,11 +391,19 @@ struct IdMaps {
 
 impl IdMaps {
     fn current() -> IdMaps {
+        IdMaps::for_user(None)
+    }
+
+    /// One line per map: `image` (or the invoking id) inside, the invoking
+    /// id outside, a range of one. The invoking process may write exactly
+    /// this without a setuid helper or a subordinate range (RL-6).
+    fn for_user(image: Option<(u32, u32)>) -> IdMaps {
         // SAFETY: getuid and getgid cannot fail.
         let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
+        let (inner_uid, inner_gid) = image.unwrap_or((uid, gid));
         IdMaps {
-            uid_line: format!("{uid} {uid} 1\n").into_bytes(),
-            gid_line: format!("{gid} {gid} 1\n").into_bytes(),
+            uid_line: format!("{inner_uid} {uid} 1\n").into_bytes(),
+            gid_line: format!("{inner_gid} {gid} 1\n").into_bytes(),
         }
     }
 }
@@ -384,15 +430,125 @@ fn write_all(fd: i32, bytes: &[u8], step: Step) -> Result<(), Failure> {
     }
 }
 
+/// The TracerPid field of a /proc/<pid>/status text: the pid of the
+/// process tracing it, 0 when none. None when the field is missing or
+/// malformed.
+fn tracer_pid(status: &[u8]) -> Option<i32> {
+    const FIELD: &[u8] = b"TracerPid:";
+    let at = status.windows(FIELD.len()).position(|w| w == FIELD)?;
+    if at != 0 && status[at - 1] != b'\n' {
+        return None;
+    }
+    let mut rest = &status[at + FIELD.len()..];
+    while let [b' ' | b'\t', tail @ ..] = rest {
+        rest = tail;
+    }
+    let mut pid: i32 = 0;
+    let mut digits = 0;
+    for &b in rest {
+        match b {
+            b'0'..=b'9' => {
+                pid = pid.checked_mul(10)?.checked_add(i32::from(b - b'0'))?;
+                digits += 1;
+            }
+            b'\n' => break,
+            _ => return None,
+        }
+    }
+    (digits > 0).then_some(pid)
+}
+
+/// Refuse, by step `Traced` with EPERM, when a ptrace tracer is attached to
+/// this process: TracerPid in /proc/self/status is not 0. An unreadable or
+/// malformed status is refused too, never read as "not traced".
+///
+/// This is hygiene next to Yama and PR_SET_DUMPABLE 0, not a boundary: a
+/// tracer that is already attached can rewrite this read (G-6). It uses
+/// only syscalls on a stack buffer, so it is safe in a forked child.
+pub fn refuse_if_traced() -> Result<(), Failure> {
+    // SAFETY: the path is NUL-terminated.
+    let fd = unsafe {
+        libc::open(
+            c"/proc/self/status".as_ptr(),
+            libc::O_RDONLY | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err((Step::Traced, errno()));
+    }
+    let mut buf = [0u8; 4096];
+    let mut len = 0;
+    let mut read_errno = 0;
+    while len < buf.len() {
+        // SAFETY: the destination is the unread tail of buf.
+        let n = unsafe { libc::read(fd, buf[len..].as_mut_ptr().cast(), buf.len() - len) };
+        if n < 0 {
+            if errno() == libc::EINTR {
+                continue;
+            }
+            read_errno = errno();
+            break;
+        }
+        if n == 0 {
+            break;
+        }
+        len += n as usize;
+    }
+    // SAFETY: fd was opened above.
+    unsafe { libc::close(fd) };
+    if read_errno != 0 {
+        return Err((Step::Traced, read_errno));
+    }
+    match tracer_pid(&buf[..len]) {
+        Some(0) => Ok(()),
+        Some(_) => Err((Step::Traced, libc::EPERM)),
+        None => Err((Step::Traced, libc::EPROTO)),
+    }
+}
+
+/// Become non-dumpable, then write the id maps through the fds a caller
+/// opened while it still was dumpable.
+///
+/// The second tracer refusal sits here, between PR_SET_DUMPABLE 0 and the
+/// uid_map write: the launcher is about to hold the new namespace's
+/// capabilities, and a tracer that attached during the unshare or the opens
+/// was not there for the first check. Removing the refusal from here is
+/// caught by name by `the_tracer_refusal_guards_the_uid_map_write`.
+///
+/// The uid_map write comes first; an earlier failure to open setgroups or
+/// gid_map is reported only after it, so a host without the grant is named by
+/// its uid_map write (H-2).
+fn write_id_maps_undumpable(
+    maps: &IdMaps,
+    uid_fd: i32,
+    setgroups_fd: Result<i32, Failure>,
+    gid_fd: Result<i32, Failure>,
+) -> Result<(), Failure> {
+    // SAFETY: prctl with integer arguments.
+    check(
+        unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) } as libc::c_long,
+        Step::Dumpable,
+    )
+    .and_then(|()| refuse_if_traced())
+    .and_then(|()| write_all(uid_fd, &maps.uid_line, Step::UidMapWrite))
+    .and_then(|()| write_all(setgroups_fd?, b"deny", Step::SetgroupsWrite))
+    .and_then(|()| write_all(gid_fd?, &maps.gid_line, Step::GidMapWrite))
+}
+
 /// Enter a new user namespace and map the invoking uid and gid one to one.
 ///
 /// The map files are opened before PR_SET_DUMPABLE 0, because a
 /// non-dumpable process's /proc files belong to root and the open would
-/// fail. They are written after it, so no same-uid process can attach while
-/// the namespace's capabilities are held (G-6). The uid_map write comes
-/// first; an earlier failure to open setgroups or gid_map is reported only
-/// after it, so a host without the grant is named by its uid_map write (H-2).
+/// fail. They are written after it. So from exec until PR_SET_DUMPABLE 0 the
+/// launcher is dumpable, and an ancestor of it may attach (Yama scope 1
+/// permits that, and the AppArmor `tracedby` deny does not bind an
+/// unconfined tracer). G-6 claims only that no job payload and no process
+/// that is not an ancestor can attach. As hygiene, setup refuses by name
+/// (step `Traced`) if a tracer is attached before the unshare, or after
+/// PR_SET_DUMPABLE 0 and before the uid_map write
+/// (`write_id_maps_undumpable`).
 fn enter_user_namespace(maps: &IdMaps) -> Result<(), Failure> {
+    refuse_if_traced()?;
     // SAFETY: unshare takes a flag word.
     check(
         unsafe { libc::unshare(libc::CLONE_NEWUSER) } as libc::c_long,
@@ -401,14 +557,7 @@ fn enter_user_namespace(maps: &IdMaps) -> Result<(), Failure> {
     let uid_fd = open_wo(c"/proc/self/uid_map", Step::UidMapWrite)?;
     let setgroups_fd = open_wo(c"/proc/self/setgroups", Step::SetgroupsWrite);
     let gid_fd = open_wo(c"/proc/self/gid_map", Step::GidMapWrite);
-    // SAFETY: prctl with integer arguments.
-    let result = check(
-        unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) } as libc::c_long,
-        Step::Dumpable,
-    )
-    .and_then(|()| write_all(uid_fd, &maps.uid_line, Step::UidMapWrite))
-    .and_then(|()| write_all(setgroups_fd?, b"deny", Step::SetgroupsWrite))
-    .and_then(|()| write_all(gid_fd?, &maps.gid_line, Step::GidMapWrite));
+    let result = write_id_maps_undumpable(maps, uid_fd, setgroups_fd, gid_fd);
     for fd in [Ok(uid_fd), setgroups_fd, gid_fd].into_iter().flatten() {
         // SAFETY: fd was opened above.
         unsafe { libc::close(fd) };
@@ -531,6 +680,11 @@ pub struct RunSpec {
     pub cgroup: Option<PathBuf>,
     pub cwd: PathBuf,
     pub command: Vec<String>,
+    /// The image identity (uid, gid) mapped to the invoking one. Both are
+    /// non-zero (`launcher::mapping`). `None` maps the invoking id to itself.
+    pub map_user: Option<(u32, u32)>,
+    /// Hold the job at the prepare barrier on BARRIER_FD until released.
+    pub barrier: bool,
 }
 
 impl RunSpec {
@@ -558,6 +712,13 @@ impl RunSpec {
             a.push("--cgroup".into());
             a.push(cg.clone().into());
         }
+        if let Some((uid, gid)) = self.map_user {
+            a.push("--map-user".into());
+            a.push(format!("{uid}:{gid}").into());
+        }
+        if self.barrier {
+            a.push("--barrier".into());
+        }
         a.push("--cwd".into());
         a.push(self.cwd.clone().into());
         a.push("--".into());
@@ -574,6 +735,8 @@ impl RunSpec {
         let mut binds = Vec::new();
         let mut cgroup = None;
         let mut cwd = PathBuf::from("/");
+        let mut map_user = None;
+        let mut barrier = false;
         let mut i = 0;
         let abs = |v: Option<&std::ffi::OsString>, what: &str| -> Result<PathBuf, String> {
             let p = PathBuf::from(v.ok_or_else(|| format!("{what} needs a value"))?);
@@ -624,6 +787,15 @@ impl RunSpec {
                     cwd = abs(args.get(i + 1), "--cwd")?;
                     i += 2;
                 }
+                Some("--map-user") => {
+                    let v = args.get(i + 1).and_then(|v| v.to_str()).unwrap_or("");
+                    map_user = Some(parse_map_user(v)?);
+                    i += 2;
+                }
+                Some("--barrier") => {
+                    barrier = true;
+                    i += 1;
+                }
                 Some("--") => {
                     i += 1;
                     break;
@@ -668,8 +840,30 @@ impl RunSpec {
             cgroup,
             cwd,
             command,
+            map_user,
+            barrier,
         })
     }
+}
+
+/// Parse `--map-user UID:GID`. Both numeric and non-zero: an image that needs
+/// root inside its user namespace is refused, never mapped (no root core).
+pub fn parse_map_user(v: &str) -> Result<(u32, u32), String> {
+    let (u, g) = v
+        .split_once(':')
+        .ok_or_else(|| format!("--map-user {v:?} must be UID:GID"))?;
+    let uid: u32 = u
+        .parse()
+        .map_err(|_| format!("--map-user uid {u:?} is not a number"))?;
+    let gid: u32 = g
+        .parse()
+        .map_err(|_| format!("--map-user gid {g:?} is not a number"))?;
+    if uid == 0 || gid == 0 {
+        return Err(format!(
+            "--map-user {uid}:{gid} maps root; an image that needs root is refused"
+        ));
+    }
+    Ok((uid, gid))
 }
 
 fn set_no_new_privs() -> Result<(), Failure> {
@@ -1029,8 +1223,49 @@ fn report(status_fd: i32, (step, e): Failure) {
     unsafe { libc::write(2, human.as_ptr().cast(), human.len()) };
 }
 
-/// The job child: privilege drop, hygiene layers, then execve.
-fn exec_job(spec: &RunSpec, ruleset: &landlock::Ruleset, filter: &[seccomp::Insn]) -> Failure {
+/// Hold at the prepare barrier: say "prepared" on the status fd, then read one
+/// byte from BARRIER_FD. Only BARRIER_RELEASE returns Ok. EOF is ECANCELED
+/// (the daemon closed or died), another byte is EPROTO. It allocates nothing,
+/// so a forked child of a multi-threaded process may call it.
+pub fn hold_at_barrier(status_fd: i32) -> Result<(), Failure> {
+    const LINE: &[u8] = b"prepared\n";
+    if status_fd >= 0 {
+        // SAFETY: LINE is a valid buffer. A failed write is not fatal: the
+        // daemon that never sees "prepared" closes the barrier on its timeout.
+        unsafe { libc::write(status_fd, LINE.as_ptr().cast(), LINE.len()) };
+    }
+    let mut byte = 0u8;
+    loop {
+        // SAFETY: reading one byte into a valid buffer.
+        let n = unsafe { libc::read(BARRIER_FD, (&mut byte as *mut u8).cast(), 1) };
+        if n < 0 && errno() == libc::EINTR {
+            continue;
+        }
+        if n < 0 {
+            return Err((Step::Barrier, errno()));
+        }
+        if n == 0 {
+            return Err((Step::Barrier, libc::ECANCELED));
+        }
+        break;
+    }
+    // SAFETY: closing a descriptor this process owns.
+    unsafe { libc::close(BARRIER_FD) };
+    if byte == BARRIER_RELEASE {
+        Ok(())
+    } else {
+        Err((Step::Barrier, libc::EPROTO))
+    }
+}
+
+/// The job child: privilege drop, hygiene layers, the barrier if asked, then
+/// execve. Nothing runs between the barrier's release and the execve.
+fn exec_job(
+    spec: &RunSpec,
+    ruleset: &landlock::Ruleset,
+    filter: &[seccomp::Insn],
+    status_fd: i32,
+) -> Failure {
     let argv: Vec<CString> = spec
         .command
         .iter()
@@ -1047,6 +1282,11 @@ fn exec_job(spec: &RunSpec, ruleset: &landlock::Ruleset, filter: &[seccomp::Insn
     };
     if let Err(f) = steps() {
         return f;
+    }
+    if spec.barrier {
+        if let Err(f) = hold_at_barrier(status_fd) {
+            return f;
+        }
     }
     // Keep only stdio and the status fd, which closes on a successful exec.
     unsafe {
@@ -1083,7 +1323,7 @@ fn pid_one(spec: &RunSpec, status_fd: i32) -> i32 {
         return SETUP_FAILED;
     }
     if job == 0 {
-        let f = exec_job(spec, &ruleset, filter.as_slice());
+        let f = exec_job(spec, &ruleset, filter.as_slice(), status_fd);
         report(status_fd, f);
         unsafe {
             libc::_exit(if f.0 == Step::Execve {
@@ -1094,6 +1334,10 @@ fn pid_one(spec: &RunSpec, status_fd: i32) -> i32 {
         };
     }
     unsafe { libc::close(status_fd) };
+    if spec.barrier {
+        // Only the job reads the barrier.
+        unsafe { libc::close(BARRIER_FD) };
+    }
     // PID 1 keeps nothing it does not need while it reaps.
     let _ = set_no_new_privs();
     let _ = drop_all_capabilities();
@@ -1133,15 +1377,25 @@ fn setup_and_fork(spec: &RunSpec, status_fd: i32, is_static: bool) -> Result<i32
     if uid == 0 || euid == 0 {
         return Err((Step::RootUid, libc::EPERM));
     }
+    if let Some((uid, gid)) = spec.map_user {
+        // Parse refuses a zero id too. This holds for a spec built in code.
+        if uid == 0 || gid == 0 {
+            return Err((Step::RootUid, libc::EPERM));
+        }
+    }
     unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) };
     if unsafe { libc::getppid() } != parent {
         return Err((Step::ParentGone, libc::ESRCH));
+    }
+    // SAFETY: fcntl on a descriptor number.
+    if spec.barrier && unsafe { libc::fcntl(BARRIER_FD, libc::F_GETFD) } < 0 {
+        return Err((Step::Barrier, libc::EBADF));
     }
     if let Some(cg) = &spec.cgroup {
         std::fs::write(cg.join("cgroup.procs"), b"0")
             .map_err(|e| (Step::CgroupJoin, os_errno(&e)))?;
     }
-    enter_user_namespace(&IdMaps::current())?;
+    enter_user_namespace(&IdMaps::for_user(spec.map_user))?;
     check(
         unsafe { libc::unshare(libc::CLONE_NEWNS) } as libc::c_long,
         Step::MountNamespace,
@@ -1164,6 +1418,9 @@ fn setup_and_fork(spec: &RunSpec, status_fd: i32, is_static: bool) -> Result<i32
         unsafe { libc::_exit(code) };
     }
     unsafe { libc::close(status_fd) };
+    if spec.barrier {
+        unsafe { libc::close(BARRIER_FD) };
+    }
     let _ = set_no_new_privs();
     let _ = drop_all_capabilities();
     Ok(exit_code(wait_for(child)))
@@ -1196,6 +1453,10 @@ pub fn launcher_main(args: &[std::ffi::OsString], is_static: bool) -> i32 {
                 }
             }
         }
+        Some("features") => {
+            println!("{FEATURES}");
+            0
+        }
         Some("run") => match RunSpec::parse(&args[1..]) {
             Ok(spec) => run(&spec, status_fd, is_static),
             Err(msg) => {
@@ -1204,7 +1465,7 @@ pub fn launcher_main(args: &[std::ffi::OsString], is_static: bool) -> i32 {
             }
         },
         _ => {
-            eprintln!("usage: fastenv-ns probe | fastenv-ns run --root DIR [--overlay-lower DIR... --overlay-upper DIR --overlay-work DIR] [--bind SRC DST ro|rw]... [--cgroup DIR] [--cwd DIR] -- CMD...");
+            eprintln!("usage: fastenv-ns probe | fastenv-ns features | fastenv-ns run --root DIR [--overlay-lower DIR... --overlay-upper DIR --overlay-work DIR] [--bind SRC DST ro|rw]... [--cgroup DIR] [--map-user UID:GID] [--barrier] [--cwd DIR] -- CMD...");
             2
         }
     }
@@ -1276,6 +1537,8 @@ mod tests {
             cgroup: Some("/sys/fs/cgroup/x".into()),
             cwd: "/workspace".into(),
             command: vec!["sh".into(), "-c".into(), "echo --root".into()],
+            map_user: Some((1000, 1000)),
+            barrier: true,
         };
         let args = spec.to_args();
         assert_eq!(args[0], "run");
@@ -1391,11 +1654,69 @@ mod tests {
             cgroup: None,
             cwd: "/".into(),
             command: vec!["true".into()],
+            map_user: None,
+            barrier: false,
         };
         assert_eq!(
             setup_and_fork(&spec, -1, false).unwrap_err(),
             (Step::NotStatic, libc::ENOEXEC)
         );
+    }
+
+    /// A zero image uid or gid is refused at parse, and a spec built in code
+    /// with one is refused before any namespace exists (no root core).
+    #[test]
+    fn a_root_image_identity_is_refused_at_parse_and_before_setup() {
+        let a = |v: &[&str]| {
+            v.iter()
+                .map(Into::into)
+                .collect::<Vec<std::ffi::OsString>>()
+        };
+        for bad in ["0:1000", "1000:0", "0:0", "1000", "x:1", "1:-1"] {
+            let r = RunSpec::parse(&a(&["--root", "/r", "--map-user", bad, "--", "true"]));
+            assert!(r.is_err(), "{bad} was accepted");
+        }
+        let ok = RunSpec::parse(&a(&["--root", "/r", "--map-user", "70:71", "--", "true"]));
+        assert_eq!(ok.unwrap().map_user, Some((70, 71)));
+        assert!(parse_map_user("0:5").unwrap_err().contains("maps root"));
+        let spec = RunSpec {
+            root: "/".into(),
+            overlay: None,
+            binds: vec![],
+            cgroup: None,
+            cwd: "/".into(),
+            command: vec!["true".into()],
+            map_user: Some((0, 1000)),
+            barrier: false,
+        };
+        assert_eq!(
+            setup_and_fork(&spec, -1, true).unwrap_err(),
+            (Step::RootUid, libc::EPERM)
+        );
+    }
+
+    /// The map lines write the image id inside and the invoking id outside,
+    /// a range of one.
+    #[test]
+    fn the_id_map_maps_one_image_identity_to_the_invoking_one() {
+        let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
+        let m = IdMaps::for_user(Some((70, 71)));
+        assert_eq!(m.uid_line, format!("70 {uid} 1\n").into_bytes());
+        assert_eq!(m.gid_line, format!("71 {gid} 1\n").into_bytes());
+        let m = IdMaps::current();
+        assert_eq!(m.uid_line, format!("{uid} {uid} 1\n").into_bytes());
+    }
+
+    #[test]
+    fn the_barrier_step_is_neither_a_grant_step_nor_a_layer() {
+        assert!(!Step::Barrier.needs_grant());
+        assert!(!Step::Barrier.is_layer());
+        assert_eq!(Step::Barrier.name(), "prepare barrier");
+        assert_eq!(
+            parse_status_line(&format!("{} {}", Step::Barrier as u8, libc::ECANCELED)),
+            Some((Step::Barrier, libc::ECANCELED))
+        );
+        assert_eq!(parse_status_line(PREPARED_LINE), None);
     }
 
     #[test]
@@ -1404,6 +1725,128 @@ mod tests {
             Ok(()) => {}
             Err((step, _)) => assert!(step.is_layer(), "{step:?}"),
         }
+    }
+
+    #[test]
+    fn tracer_pid_reads_the_status_field() {
+        let status = b"Name:\tfastenv-ns\nState:\tR (running)\nTracerPid:\t0\nUid:\t1000\n";
+        assert_eq!(tracer_pid(status), Some(0));
+        assert_eq!(
+            tracer_pid(b"Name:\tx\nTracerPid:\t4242\nUid:\t1\n"),
+            Some(4242)
+        );
+        assert_eq!(tracer_pid(b"TracerPid:\t7"), Some(7));
+        // Missing, empty, malformed, or a lookalike field mid-line: no answer,
+        // which refuse_if_traced treats as a refusal, never as "not traced".
+        assert_eq!(tracer_pid(b"Name:\tx\nUid:\t1\n"), None);
+        assert_eq!(tracer_pid(b"TracerPid:\t\n"), None);
+        assert_eq!(tracer_pid(b"TracerPid:\t12x\n"), None);
+        assert_eq!(tracer_pid(b"XTracerPid:\t0\n"), None);
+        assert_eq!(tracer_pid(b"TracerPid:\t99999999999\n"), None);
+    }
+
+    #[test]
+    fn the_traced_step_is_named_and_is_neither_a_grant_step_nor_a_layer() {
+        assert!(!Step::Traced.needs_grant());
+        assert!(!Step::Traced.is_layer());
+        assert_eq!(Step::Traced.name(), "no ptrace tracer");
+    }
+
+    /// Run `f` in a forked child that first makes this process its ptrace
+    /// tracer (PTRACE_TRACEME), and return what `f` returned. The tracee asks
+    /// for the trace itself, so no Yama scope refuses it, and the child
+    /// neither execs nor takes a signal, so it reaches no ptrace-stop and
+    /// `in_child`'s wait still reaps it.
+    fn in_traced_child(f: impl FnOnce() -> Result<(), Failure>) -> Result<(), Failure> {
+        in_child(move || {
+            // SAFETY: PTRACE_TRACEME takes no other argument.
+            if unsafe { libc::ptrace(libc::PTRACE_TRACEME, 0, 0, 0) } != 0 {
+                // Named apart from any step `f` can fail at.
+                return Err((Step::ProbeChild, errno()));
+            }
+            f()
+        })
+    }
+
+    /// Setup's second half, as `enter_user_namespace` runs it: open the map
+    /// files while still dumpable, then `write_id_maps_undumpable`. Run in a
+    /// forked child, so the fds are that child's own /proc files and its
+    /// _exit closes them.
+    fn open_then_write_id_maps(maps: &IdMaps) -> Result<(), Failure> {
+        let uid_fd = open_wo(c"/proc/self/uid_map", Step::UidMapWrite)?;
+        let setgroups_fd = open_wo(c"/proc/self/setgroups", Step::SetgroupsWrite);
+        let gid_fd = open_wo(c"/proc/self/gid_map", Step::GidMapWrite);
+        write_id_maps_undumpable(maps, uid_fd, setgroups_fd, gid_fd)
+    }
+
+    #[test]
+    fn an_untraced_process_passes_the_tracer_check() {
+        assert_eq!(in_child(refuse_if_traced), Ok(()));
+    }
+
+    /// Setup runs the second check after PR_SET_DUMPABLE 0, where this
+    /// process's /proc files belong to root (proc(5)). A process still reads
+    /// its own status there, so the check refuses a tracer, never the read
+    /// itself: the uid_map write of an untraced launcher is not blocked by it.
+    #[test]
+    fn the_tracer_check_reads_status_when_not_dumpable() {
+        let undumpable = || {
+            // SAFETY: prctl takes a flag word.
+            check(
+                unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) } as libc::c_long,
+                Step::Dumpable,
+            )
+        };
+        assert_eq!(
+            in_child(move || undumpable().and_then(|()| refuse_if_traced())),
+            Ok(())
+        );
+        assert_eq!(
+            in_traced_child(move || undumpable().and_then(|()| refuse_if_traced())),
+            Err((Step::Traced, libc::EPERM))
+        );
+    }
+
+    /// The second refusal, the one immediately before the uid_map write, is
+    /// what catches a tracer that attached after the first check: during the
+    /// unshare or the map opens. The first check cannot stand in for it, so
+    /// this drives `write_id_maps_undumpable` on its own.
+    ///
+    /// Neither child is in a new user namespace, so the uid_map it opens
+    /// already has an extent and the kernel refuses the write with EPERM
+    /// (`map_write` in kernel/user_namespace.c). That is the point: the
+    /// untraced child reaches its uid_map write, the traced one is stopped by
+    /// name at `no ptrace tracer` before it. Removing the refusal from
+    /// `write_id_maps_undumpable` makes the traced child reach the write too,
+    /// and this test then fails with (UidMapWrite, EPERM).
+    #[test]
+    fn the_tracer_refusal_guards_the_uid_map_write() {
+        let maps = IdMaps::current();
+        assert_eq!(
+            in_child(move || open_then_write_id_maps(&maps)),
+            Err((Step::UidMapWrite, libc::EPERM))
+        );
+        let maps = IdMaps::current();
+        assert_eq!(
+            in_traced_child(move || open_then_write_id_maps(&maps)),
+            Err((Step::Traced, libc::EPERM))
+        );
+    }
+
+    /// The TracerPid refusal: a launcher with a tracer attached is refused by
+    /// name before it writes uid_map (G-6 hygiene). Needs no grant: the
+    /// refusal comes before the unshare.
+    #[test]
+    fn a_traced_launcher_is_refused_before_the_uid_map_write() {
+        assert_eq!(
+            in_traced_child(refuse_if_traced),
+            Err((Step::Traced, libc::EPERM))
+        );
+        let maps = IdMaps::current();
+        assert_eq!(
+            in_traced_child(move || enter_user_namespace(&maps)),
+            Err((Step::Traced, libc::EPERM))
+        );
     }
 
     #[test]

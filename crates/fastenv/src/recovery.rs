@@ -53,6 +53,20 @@ pub trait Pin: Send {
     /// What the host says about the pinned process now, or `None` if it exited.
     fn observed(&self) -> io::Result<Option<Observed>>;
     fn kill(&self) -> io::Result<()>;
+    /// Send `sig` to the pinned process, and to no other. A `Pin` that can
+    /// only end a process refuses anything but `SIGKILL`, so a graceful stop
+    /// is never silently turned into a kill, and no signal lands on a PID the
+    /// pin does not name.
+    fn signal(&self, sig: i32) -> io::Result<()> {
+        if sig == libc::SIGKILL {
+            self.kill()
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!("this pin cannot aim signal {sig}"),
+            ))
+        }
+    }
 }
 
 /// The host side of recovery. The Linux implementation reads `/proc`.
@@ -66,6 +80,11 @@ pub trait ProcessProbe {
     fn cgroup_pids(&self, name: &str) -> io::Result<Vec<u32>>;
     /// Kill every process in a daemon-owned cgroup, by its name.
     fn kill_cgroup(&self, name: &str) -> io::Result<()>;
+    /// Remove an empty daemon-owned cgroup, by its name. The default does
+    /// nothing, for a probe that owns no cgroup directory.
+    fn remove_cgroup(&self, _name: &str) -> io::Result<()> {
+        Ok(())
+    }
     /// The names under the reserved root.
     fn list_reserved(&self) -> io::Result<Vec<String>>;
 }
@@ -73,6 +92,27 @@ pub trait ProcessProbe {
 pub struct Adopted {
     pub incarnation: IncarnationId,
     pub pin: Box<dyn Pin>,
+}
+
+/// How long cleanup waits for a killed cgroup to empty. A kill is asynchronous:
+/// the kernel ends the members and the parent reaps them, neither instantly.
+pub const CLEANUP_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Kill every process in a daemon-owned cgroup, wait, bounded, until it holds
+/// no member, then remove the empty directory. `false` means a member outlived
+/// the grace and the directory was left: nothing is ever forced out from under
+/// a live process.
+pub fn kill_and_remove(probe: &dyn ProcessProbe, name: &str) -> io::Result<bool> {
+    probe.kill_cgroup(name)?;
+    let until = std::time::Instant::now() + CLEANUP_GRACE;
+    while !probe.cgroup_pids(name)?.is_empty() {
+        if std::time::Instant::now() >= until {
+            return Ok(false);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    probe.remove_cgroup(name)?;
+    Ok(true)
 }
 
 #[derive(Default)]
@@ -426,12 +466,16 @@ impl Pin for LinuxPin {
     }
 
     fn kill(&self) -> io::Result<()> {
+        self.signal(libc::SIGKILL)
+    }
+
+    fn signal(&self, sig: i32) -> io::Result<()> {
         // SAFETY: the pidfd is owned by this value; no siginfo, no flags.
         let rc = unsafe {
             libc::syscall(
                 libc::SYS_pidfd_send_signal,
                 self.fd.as_raw_fd(),
-                libc::SIGKILL,
+                sig,
                 std::ptr::null::<libc::siginfo_t>(),
                 0,
             )
@@ -526,6 +570,17 @@ impl ProcessProbe for LinuxProbe {
             .write(true)
             .open(self.dir_of(name)?.join("cgroup.kill"))?;
         f.write_all(b"1")
+    }
+
+    fn remove_cgroup(&self, name: &str) -> io::Result<()> {
+        // A cgroup directory holds only kernel interface files, so an empty one
+        // is removed with rmdir. A cgroup with members refuses, which is the
+        // safe direction: nothing is forced out from under a live process.
+        match std::fs::remove_dir(self.dir_of(name)?) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        }
     }
 
     fn list_reserved(&self) -> io::Result<Vec<String>> {

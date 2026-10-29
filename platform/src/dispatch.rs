@@ -13,6 +13,8 @@
 //! - A terminal report must echo the pinned tool, policy, commit, and manifest digest. Its artifacts must match
 //!   their digests. Otherwise the request fails, and nothing the executor sent is published.
 //! - The result, its artifacts, the request status, and the record's status commit in one transaction.
+//! - A canceled request's record turns `canceling`. Each step then reconciles the cancel (`cancellation.rs`) and
+//!   never submits, polls for a result, or publishes one.
 //! - Policy lives here. Transport lives in `executor.rs`.
 
 use std::path::PathBuf;
@@ -24,12 +26,17 @@ use melt_pg::Connection;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
+use melt_data::audit::AuditLog;
+
+use crate::cancellation;
 use crate::dave::{self, Answer};
+use crate::defeat::{self, Hook};
 use crate::executor::{Executor, Lookup, Operation, Report, Submit};
 use crate::requests::{self, Kind};
 
 /// The outbox. `request_id` is unique, so a request has one record and one executor identity.
-pub const DDL: &[&str] = &["create table if not exists service_request_dispatches (
+pub const DDL: &[&str] = &[
+    "create table if not exists service_request_dispatches (
         dispatch_id uuid primary key,
         request_id uuid not null unique references service_requests (request_id),
         tenant_id uuid not null references tenants (tenant_id),
@@ -40,7 +47,7 @@ pub const DDL: &[&str] = &["create table if not exists service_request_dispatche
         snapshot_id uuid not null references source_snapshots (snapshot_id),
         manifest_digest text not null check (manifest_digest ~ '^[0-9a-f]{64}$'),
         status text not null default 'pending'
-            check (status in ('pending', 'claimed', 'submitted', 'succeeded', 'failed', 'canceled')),
+            check (status in ('pending', 'claimed', 'submitted', 'canceling', 'succeeded', 'failed', 'canceled')),
         executor text,
         attempts integer not null default 0,
         claim_token uuid,
@@ -51,7 +58,14 @@ pub const DDL: &[&str] = &["create table if not exists service_request_dispatche
         updated_at timestamptz not null default now(),
         submitted_at timestamptz,
         finished_at timestamptz
-    )"];
+    )",
+    "do $$
+    begin
+        alter table service_request_dispatches drop constraint if exists service_request_dispatches_status_check;
+        alter table service_request_dispatches add constraint service_request_dispatches_status_check
+            check (status in ('pending', 'claimed', 'submitted', 'canceling', 'succeeded', 'failed', 'canceled'));
+    end $$",
+];
 
 /// The most artifacts one report may carry.
 const MAX_ARTIFACTS: usize = 64;
@@ -187,50 +201,13 @@ pub fn doc(c: &mut Connection, request_id: &str, tenant: &str) -> Result<Option<
     })))
 }
 
-/// Mark the request's record canceled, unless it already ended. Answers the operation ID when the executor may
-/// hold it, so the caller can ask the executor to stop.
-pub fn cancel(c: &mut Connection, request_id: &str) -> Result<Option<String>, Answer> {
-    let r = c
-        .query(
-            "select status, operation_id from service_request_dispatches where request_id = $1::uuid",
-            &[Some(request_id)],
-        )
-        .map_err(dave::pg)?;
-    let Some(row) = r.rows.first() else {
-        return Ok(None);
-    };
-    let prior = row[0].clone().unwrap_or_default();
-    let moved = c
-        .query(
-            "update service_request_dispatches
-             set status = 'canceled', claim_token = null, claim_expires_at = null, finished_at = now(),
-                 updated_at = now()
-             where request_id = $1::uuid and status = $2 and status in ('pending', 'claimed', 'submitted')
-             returning 1",
-            &[Some(request_id), Some(&prior)],
-        )
-        .map_err(dave::pg)?;
-    if moved.rows.is_empty() || prior == "pending" {
-        return Ok(None);
-    }
-    Ok(row[1].clone())
-}
-
-/// A deliberately broken dispatcher, for the defeat runs only. Set by `PLATFORM_DISPATCH_DEFEAT`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Defeat {
-    /// On a retry, skip the lookup and submit under a fresh operation ID.
-    FreshOperationId,
-    /// Mark the record submitted before the executor accepted its operation ID.
-    MarkBeforeIdentity,
-}
-
 /// The dispatcher's policy and its executor.
 pub struct Dispatcher {
     executor: Arc<dyn Executor>,
     root: PathBuf,
     claim_ttl: u64,
-    defeat: Option<Defeat>,
+    /// Where each cancel's final outcome is recorded (`cancellation.rs`).
+    audit: Option<Arc<AuditLog>>,
 }
 
 /// One record joined with its request, as a step reads it.
@@ -302,28 +279,25 @@ impl Dispatcher {
                 "PLATFORM_DISPATCH_CLAIM_TTL_SECS must be longer than PLATFORM_EXECUTOR_TIMEOUT_SECS".into(),
             );
         }
-        let defeat = match std::env::var("PLATFORM_DISPATCH_DEFEAT").as_deref() {
-            Err(_) => None,
-            Ok("fresh_operation_id_on_retry") => Some(Defeat::FreshOperationId),
-            Ok("mark_dispatched_before_identity") => Some(Defeat::MarkBeforeIdentity),
-            Ok(_) => return Err("PLATFORM_DISPATCH_DEFEAT names no known defeat run".into()),
-        };
-        if let Some(d) = defeat {
-            eprintln!("dispatch: DEFEAT RUN {d:?} is on. This dispatcher is broken on purpose.");
-        }
         Ok(Dispatcher {
             executor,
             root,
             claim_ttl,
-            defeat,
+            audit: None,
         })
     }
 
-    /// Ask the executor to stop an operation. Best effort: the record is already canceled.
-    pub fn cancel_downstream(&self, operation_id: &str) {
-        if let Err(e) = self.executor.cancel(operation_id) {
-            eprintln!("dispatch: cancel {operation_id}: {e}");
-        }
+    /// The same dispatcher, recording each cancel's final outcome in `audit`.
+    pub fn with_audit(mut self, audit: Arc<AuditLog>) -> Dispatcher {
+        self.audit = Some(audit);
+        self
+    }
+
+    /// One reconciliation step for the request's pending cancel, then the audit of every final outcome not yet
+    /// recorded.
+    pub fn reconcile_cancel(&self, c: &mut Connection, request_id: &str) -> Result<(), Answer> {
+        cancellation::reconcile(c, self.executor.as_ref(), request_id)?;
+        cancellation::audit_outcomes(c, self.audit.as_deref())
     }
 
     /// Visit every record that has work: create records for queued requests that lack one, then step each pending
@@ -346,7 +320,8 @@ impl Dispatcher {
         let due = c
             .query(
                 "select dispatch_id::text from service_request_dispatches
-                 where status in ('pending', 'submitted') or (status = 'claimed' and claim_expires_at < now())
+                 where status in ('pending', 'submitted', 'canceling')
+                    or (status = 'claimed' and claim_expires_at < now())
                  order by updated_at limit $1::int",
                 &[Some(&SWEEP_BATCH.to_string())],
             )
@@ -357,6 +332,7 @@ impl Dispatcher {
                 eprintln!("dispatch: step {id}: {status} {e}");
             }
         }
+        cancellation::audit_outcomes(c, self.audit.as_deref())?;
         Ok(ids.len())
     }
 
@@ -399,16 +375,25 @@ impl Dispatcher {
         let d = self.load(c, dispatch_id)?;
         match d.status.as_str() {
             "succeeded" | "failed" | "canceled" => return Ok(()),
+            "canceling" => return self.reconcile_cancel(c, &d.request_id),
             _ => {}
         }
         // The request ended by another path: a cancel, or a result published through the API.
+        if cancellation::canceling_or_canceled(&d.request_status) {
+            // A cancel records the request and this record together, so this is a record the cancel did not move.
+            // Treat it as the cancel would have.
+            c.query(
+                "update service_request_dispatches
+                 set status = case when status = 'pending' then 'canceled' else 'canceling' end,
+                     claim_token = null, updated_at = now(),
+                     finished_at = case when status = 'pending' then now() end
+                 where dispatch_id = $1::uuid and status in ('pending', 'claimed', 'submitted')",
+                &[Some(&d.dispatch_id)],
+            )
+            .map_err(dave::pg)?;
+            return self.reconcile_cancel(c, &d.request_id);
+        }
         match d.request_status.as_str() {
-            "canceled" => {
-                if let Some(op) = cancel(c, &d.request_id)? {
-                    self.cancel_downstream(&op);
-                }
-                return Ok(());
-            }
             "succeeded" | "failed" | "expired" | "unknown" => {
                 let ended = if d.request_status == "succeeded" {
                     "succeeded"
@@ -459,8 +444,9 @@ impl Dispatcher {
         };
         let attempts: u64 = row[0].as_deref().and_then(|s| s.parse().ok()).unwrap_or(1);
 
-        if self.defeat == Some(Defeat::FreshOperationId) && attempts > 1 {
-            // DEFEAT RUN: erase the doubt with fresh work instead of asking about the operation it holds.
+        if defeat::on(Hook::FreshOperationIdOnRetry) && attempts > 1 {
+            // DEFEAT HOOK (test build only, `defeat.rs`): erase the doubt with fresh work instead of asking about
+            // the operation it holds.
             d.operation_id = format!("op-{}", uuid::Uuid::new_v4());
             c.query(
                 "update service_request_dispatches set operation_id = $3
@@ -491,8 +477,15 @@ impl Dispatcher {
             return self.finish(c, &d, Outcome::failed(code, String::new()));
         }
 
-        if self.defeat == Some(Defeat::MarkBeforeIdentity) {
-            // DEFEAT RUN: claim the work is downstream before the executor holds its identity.
+        // A cancel may have taken the record since the claim. The lease holder then submits nothing. A cancel that
+        // lands after this check finds the submission in flight, and waits out the lease before it trusts a lookup.
+        if !self.still_held(c, &d, &token)? {
+            return Ok(());
+        }
+
+        if defeat::on(Hook::MarkDispatchedBeforeIdentity) {
+            // DEFEAT HOOK (test build only, `defeat.rs`): claim the work is downstream before the executor holds
+            // its identity.
             self.mark_submitted(c, &d, &token)?;
         }
 
@@ -537,6 +530,18 @@ impl Dispatcher {
                 )
             }
         }
+    }
+
+    /// True while the record is claimed under `token`.
+    fn still_held(&self, c: &mut Connection, d: &Row, token: &str) -> Result<bool, Answer> {
+        let r = c
+            .query(
+                "select 1 from service_request_dispatches
+                 where dispatch_id = $1::uuid and claim_token = $2::uuid and status = 'claimed'",
+                &[Some(&d.dispatch_id), Some(token)],
+            )
+            .map_err(dave::pg)?;
+        Ok(!r.rows.is_empty())
     }
 
     /// `claimed` to `submitted`, only for the lease holder. The request starts running.
@@ -660,18 +665,27 @@ impl Dispatcher {
         let incarnation = &d.operation_id;
         c.batch_execute("begin").map_err(dave::pg)?;
         let done = (|| -> Result<(), Answer> {
+            // Lock order everywhere: the request row, then its dispatch record (`cancellation.rs`).
             let r = c
                 .query(
-                    "select r.status, d.status from service_requests r
-                     join service_request_dispatches d on d.request_id = r.request_id
-                     where d.dispatch_id = $1::uuid for update",
+                    "select status from service_requests where request_id = $1::uuid for update",
+                    &[Some(&d.request_id)],
+                )
+                .map_err(dave::pg)?;
+            let request_status = r.rows.first().ok_or_else(dave::not_found)?[0].clone();
+            let r = c
+                .query(
+                    "select status from service_request_dispatches where dispatch_id = $1::uuid for update",
                     &[Some(&d.dispatch_id)],
                 )
                 .map_err(dave::pg)?;
-            let row = r.rows.first().ok_or_else(dave::not_found)?;
+            let dispatch_status = r.rows.first().ok_or_else(dave::not_found)?[0].clone();
             // Someone else ended it first: another dispatcher, a cancel, or a result published through the API.
-            if !matches!(row[0].as_deref(), Some("queued" | "running"))
-                || !matches!(row[1].as_deref(), Some("pending" | "claimed" | "submitted"))
+            if !matches!(request_status.as_deref(), Some("queued" | "running"))
+                || !matches!(
+                    dispatch_status.as_deref(),
+                    Some("pending" | "claimed" | "submitted")
+                )
             {
                 return Ok(());
             }

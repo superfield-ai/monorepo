@@ -16,8 +16,16 @@
 //! UID, see [`crate::keys`]. A request for a key the peer does not own gets
 //! `Unauthorized`. A request for a missing key gets `UnknownKey`.
 //!
-//! Not implemented yet: per-peer connection and concurrency limits, and every
-//! operation beyond `Ping` and the key operations.
+//! The control messages (`PolicyApply`, `VaultInit`, `VaultImport`,
+//! `VaultRetire`, the `Session*` messages, `EmergencyStop`,
+//! `ConfirmReconcile`, source health, `AuthorizeProxyRequest`,
+//! `ReauthorizeProxyStream`, `EndProxyRequest` and `ReleaseToBroker`) are
+//! dispatched to a [`Runtime`] only when one was attached with
+//! [`Daemon::with_runtime`]. Without one each gets
+//! [`ErrorCode::Unavailable`]. The `ccsd` binary attaches no runtime. This
+//! wire is a prototype (27 October 2026) and is not a supported deployment.
+//!
+//! Not implemented yet: per-peer connection and concurrency limits.
 
 use std::collections::BTreeSet;
 use std::io;

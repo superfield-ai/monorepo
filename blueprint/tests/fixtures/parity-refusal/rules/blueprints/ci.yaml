@@ -1,0 +1,22 @@
+meta:
+  domain: CI
+rules:
+  - number: CI-T-001
+    hash: aaaa00000001
+    name: one
+    type: threat
+    description: First.
+    deprecated: false
+    created: 2026-03-13
+  - number: CI-T-001
+    hash: aaaa00000001
+    name: duplicate
+    type: threat
+    description: Same number and hash.
+    deprecated: false
+  - number: CI-T-003
+    name: missing-fields
+    links:
+      - target: ffff00000000
+        rel: related
+      - CI-X-404

@@ -131,6 +131,9 @@ fn record(store: &Path, ev: Option<forge_flowd_protocol::job_evidence::JobEviden
             trace_id: None,
             speculative_tree: None,
             speculative_entries: Vec::new(),
+            per_check: Vec::new(),
+            infrastructure_class: None,
+            attempts: Vec::new(),
         },
     )
     .unwrap();

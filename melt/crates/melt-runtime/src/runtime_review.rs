@@ -167,7 +167,8 @@ pub fn review(inputs: RuntimeInputs) -> RuntimeReview {
     .map(|contract| (contract.feature, contract.review(&inputs.recorded_runs)))
     .collect();
     // Plan: fastenv-ext-vm-design
-    // Status: review-only; every design question is unrecorded, so an org VM placement lists them all.
+    // Status: review-only; the design is recorded in `ext-vm-design.md`, and an org VM placement lists the
+    //         questions that stay open owner decisions (the VMM and KVM access).
     let org_vm_design_open = match &inputs.placement {
         PlacementIntent::OrgVm { .. } => require_org_vm_design(&org_vm_design_record())
             .err()

@@ -471,6 +471,9 @@ pub fn serve_gated(
     root: PathBuf,
     auth: Arc<crate::socket_grant::Authority>,
 ) -> Result<()> {
+    // Before the first accept, so that no request byte arrives without the
+    // credentials of the process that sent it.
+    crate::socket_grant::enable_passcred(&listener).context("enable SO_PASSCRED")?;
     let root = Arc::new(root);
     let tel = Arc::new(Telemetry::from_env());
     for stream in listener.incoming() {
@@ -486,24 +489,85 @@ pub fn serve_gated(
 }
 
 /// Serve one connection behind the grant. A peer that cannot be pinned is
-/// closed without a reply.
+/// closed without a reply. Every request line is read using bounded framing
+/// and authenticates the actual sending process per-request.
 pub fn serve_gated_connection(
     root: &Path,
     tel: &Telemetry,
     auth: &Arc<crate::socket_grant::Authority>,
     stream: UnixStream,
 ) -> Result<()> {
-    use crate::socket_grant::Admit;
+    #[cfg(debug_assertions)]
+    {
+        serve_gated_connection_with_defeat(
+            root,
+            tel,
+            auth,
+            stream,
+            crate::socket_grant::Defeat::None,
+        )
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        serve_gated_connection_impl(root, tel, auth, stream)
+    }
+}
+
+/// Serve one connection behind the grant with an explicit defeat switch.
+#[cfg(debug_assertions)]
+pub fn serve_gated_connection_with_defeat(
+    root: &Path,
+    tel: &Telemetry,
+    auth: &Arc<crate::socket_grant::Authority>,
+    stream: UnixStream,
+    defeat: crate::socket_grant::Defeat,
+) -> Result<()> {
+    serve_gated_connection_impl(root, tel, auth, stream, defeat)
+}
+
+fn serve_gated_connection_impl(
+    root: &Path,
+    tel: &Telemetry,
+    auth: &Arc<crate::socket_grant::Authority>,
+    stream: UnixStream,
+    #[cfg(debug_assertions)] defeat: crate::socket_grant::Defeat,
+) -> Result<()> {
+    use crate::socket_grant::{Admit, FramedStreamReader, PeerProof, SenderPeer, TOKEN_INVALID};
     let mut conn = auth
         .connect_stream(&stream)
         .context("cannot pin the peer")?;
+    #[cfg(debug_assertions)]
+    {
+        conn.defeat = defeat;
+    }
     let mut writer = stream.try_clone().context("clone the socket")?;
-    for line in BufReader::new(stream).lines() {
-        let line = line.context("read a request")?;
-        if line.trim().is_empty() {
-            continue;
-        }
-        let reply = match conn.admit(&line) {
+    let mut reader = FramedStreamReader::new(stream).context("enable framed stream reading")?;
+
+    loop {
+        let (line, cred) = match reader.next_request() {
+            Ok(Some(item)) => item,
+            Ok(None) => break,
+            Err(e) => {
+                tracing::warn!(error = %e, "framing error on gated service connection");
+                let reply = json!({
+                    "ok": false,
+                    "error": { "kind": "refused", "message": TOKEN_INVALID }
+                });
+                if let Ok(mut out) = serde_json::to_string(&reply) {
+                    out.push('\n');
+                    let _ = writer.write_all(out.as_bytes());
+                }
+                break;
+            }
+        };
+        // The sender is pinned for this line alone. A PID of 0 is a sender
+        // the daemon cannot see, and one that is gone cannot be pinned: with
+        // no sender, the stream connection refuses as `peer-unverifiable`.
+        let sender = u32::try_from(cred.pid)
+            .ok()
+            .filter(|&pid| pid > 0)
+            .and_then(|pid| SenderPeer::of(pid, cred.uid).ok());
+        let reply = match conn.admit_sender(&line, sender.as_ref().map(|p| p as &dyn PeerProof)) {
             Admit::Reply(v) => v,
             Admit::Admitted(adm) => {
                 let reply = match serde_json::from_value::<Request>(adm.request.clone()) {
@@ -518,6 +582,7 @@ pub fn serve_gated_connection(
                 v
             }
         };
+
         let mut out = serde_json::to_string(&reply).context("serialize a reply")?;
         out.push('\n');
         writer.write_all(out.as_bytes()).context("write a reply")?;
@@ -526,4 +591,22 @@ pub fn serve_gated_connection(
         }
     }
     Ok(())
+}
+
+// ---- the version 1 lifecycle server (feature `fastenv-wire-lifecycle-server`) ---
+//
+// Kept apart from the version 0 code above, as the contract is: a connection
+// negotiates a major version before any operation, and version 0's
+// unversioned `fork`, `exec`, `diff` and `du` keep their meaning. A version 1
+// connection speaks `wire_server`, which carries its own gate, journal,
+// admission ledger and launcher.
+
+/// Bind `socket` and serve version 1 on it, behind the socket grant. The
+/// server reconciled the host before this returns its first reply: `Server::open`
+/// runs restart recovery, expires every controller lease the previous daemon
+/// held while preserving its replica reservations, and the token authority
+/// refuses every request until it completes.
+pub fn serve_v1(socket: &Path, server: &Arc<crate::wire_server::Server>) -> Result<()> {
+    let listener = bind(socket)?;
+    server.serve(listener).context("serve version 1")
 }

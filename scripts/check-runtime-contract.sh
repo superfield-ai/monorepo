@@ -3,13 +3,14 @@
 # publish one reconciled runtime contract (feature fastenv-general-runtime-design).
 #
 #   1. The contract section exists in the FastEnv seam document, with its
-#      service identities, operation states, profile schema and boundaries.
+#      service identities, operation states, profile schema and boundaries, and
+#      the seam says exactly which version 1 operations are served, which are
+#      not, and that the served ones have no grant-tier proof yet.
 #   2. No canonical document claims a native root core or a root fallback, and
 #      the rootless claims RL-1 to RL-9 stay in the PRD.
 #   3. No canonical document keeps the withdrawn no-link wording for Melt.
-#   4. The open owner decision (sibling placement) stays visibly open, and the
-#      decided ones (collector egress, job tokens, trusted tier, ctl agent
-#      migration) stay decided.
+#   4. The decided owner decisions (native recursive containment, collector
+#      egress, job tokens, trusted tier, ctl agent migration) stay decided.
 #   5. The CCSD key operations the documents list are the ones the protocol
 #      code defines.
 #
@@ -40,6 +41,14 @@ assert_match() {
 assert_absent() {
   if grep -qE "$2" "$3"; then note_fail "$1 (did not expect /$2/ in $3)"; else pass "$1"; fi
 }
+# A phrase the prose must carry, whatever line prettier wrapped it onto.
+assert_phrase() {
+  if tr '\n' ' ' <"$3" | tr -s ' ' | grep -qF "$2"; then
+    pass "$1"
+  else
+    note_fail "$1 (expected the phrase \"$2\" in $3)"
+  fi
+}
 
 for f in "$SEAM" "$PRD" "$DECISIONS" "$MELT_RT" "$MELT_DEPLOY" "$CCSD_PLAN" "$CCSD_LIB"; do
   if [ ! -f "$f" ]; then
@@ -50,7 +59,16 @@ done
 
 # 1. The published contract.
 assert_match "seam publishes the version 1 contract" '^## Runtime contract, version 1' "$SEAM"
-assert_match "seam says the contract is not implemented" 'designed and \*\*not implemented\*\*' "$SEAM"
+# A bounded subset of version 1 is served since `fastenv-wire-lifecycle-server`
+# (service-seam.md, "The version 1 lifecycle server, as implemented"). The seam
+# must name that subset, say the rest is still unserved, keep its own
+# not-claimed list, and keep saying the grant-tier proof is outstanding.
+assert_phrase "seam names the version 1 operations it serves" 'implements `capabilities`, `create`, `prepare`, `activate`, `status`, `operation`, `stop` and `remove` as a server' "$SEAM"
+assert_phrase "seam says the rest of the contract is still unserved" 'Everything else in the contract is still designed and not served.' "$SEAM"
+assert_match "seam has the section: The version 1 lifecycle server, as implemented" '^### The version 1 lifecycle server, as implemented' "$SEAM"
+assert_phrase "seam keeps the server's not-claimed list" 'Not implemented by this feature, and not claimed:' "$SEAM"
+assert_phrase "seam serves only credentials.mode none" 'is `none` only' "$SEAM"
+assert_phrase "seam says the server has no grant-tier proof" 'grant_host_the_v1_lifecycle_server_runs_a_real_service` has not run' "$SEAM"
 for h in "Service identities" "Operation states" "Profile schema" "Responsibility boundaries" "Owner decision state" "CCSD baseline"; do
   assert_match "seam has the section: $h" "^### $h" "$SEAM"
 done
@@ -78,10 +96,10 @@ assert_match "decisions.md says melt-runtime links the fastenv library" "links f
 assert_match "melt runtime.md records the supersession" 'supersedes that outcome' "$MELT_RT"
 
 # 4. Owner decision state.
-assert_match "seam keeps sibling placement open" 'Sibling placement .*\*\*Open\.\*\*' "$SEAM"
+assert_match "seam records native nesting as confirmed" 'Sibling placement versus native nesting .*\*\*Resolved\.\*\*' "$SEAM"
 assert_match "seam records the ctl agent migration as decided" 'ctl agent runtime migration +\| Decided 25 October 2026: allowed only after CI parity' "$SEAM"
-assert_match "prd.md keeps sibling placement open" 'open owner decision' "$PRD"
-assert_match "decisions.md keeps the sibling question open" 'Owner confirmation pending, and still open' "$DECISIONS"
+assert_match "prd.md confirms native recursive containment" 'recursive containment confirmed' "$PRD"
+assert_match "decisions.md records native nesting confirmed" 'native nesting requires recursive containment' "$DECISIONS"
 assert_match "seam records collector egress as decided" 'Collector egress +\| Decided 25 October 2026' "$SEAM"
 assert_match "seam records the job token as decided" 'Socket grant form +\| Decided 25 October 2026' "$SEAM"
 assert_match "seam records the trusted tier as rejected" '`trusted` tier +\| Decided 25 October 2026: rejected' "$SEAM"

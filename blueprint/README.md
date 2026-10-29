@@ -30,8 +30,8 @@ Blueprint lives at `blueprint/` in the Superfield monorepo. Its work is in the m
 
 ## Existing tools
 
-`generate_graph.py`, `generate_changelog.py`, `validate_rules.py`, `export_rule_records.py`, and `evaluate_rules.py` support the current rule catalog and its source export. The `web/` directory contains a rule graph viewer. Labeled dataset, model, and agent runtime workflows will be added as the plan progresses.
+`generate_graph.ts`, `generate_changelog.ts`, `validate_rules.ts`, `export_rule_records.ts`, and `evaluate_rules.ts` support the current rule catalog and its source export. They run with bun after `bun install --frozen-lockfile` in this directory. `web/serve.ts` serves the rule graph viewer in `web/`. Labeled dataset, model, and agent runtime workflows will be added as the plan progresses.
 
 ## CI
 
-CI runs through forgectl and flowd only. The monorepo's `.forgectl.yaml` runs the `blueprint` profile (`scripts/ci-gates.sh blueprint`) for a diff under `blueprint/` only, and `blueprint/ci/gates.sh` is a step of every mode: rule validation, the retired terms tests, and the graph drift check, in the monorepo CI image run as a non-root uid with no nested containers. There are no GitHub Actions.
+CI runs through forgectl and flowd only. The monorepo's `.forgectl.yaml` runs the `blueprint` profile (`scripts/ci-gates.sh blueprint`) for a diff under `blueprint/` only, and `blueprint/ci/gates.sh` is a step of every mode: rule validation, the unit tests under `tests/` (retired terms, rule paths, the deterministic evaluator), and the graph drift check, in the monorepo CI image run as a non-root uid with no nested containers. There are no GitHub Actions.

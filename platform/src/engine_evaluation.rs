@@ -8,6 +8,7 @@
 // Approach: thresholds are frozen by digest before tuning; an insufficient-data or unsupported outcome is
 //           reported as such. A resolving rule citation alone never counts as correctness.
 // Status: record shape only; no evaluation harness exists here (the research program owns it).
+/// A baseline a candidate engine is measured against.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Baseline {
     LexicalExact,
@@ -15,6 +16,7 @@ pub enum Baseline {
     RetrievalAblation { removed: String },
     Candidate { engine: String },
 }
+/// A reported measure of an evaluation run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Metric {
     Quality,
@@ -24,12 +26,14 @@ pub enum Metric {
     Cost,
     Latency,
 }
+/// How one evaluation ended. Too little data, or an unsupported case, is reported as such, never as a pass.
 #[derive(Debug, Clone)]
 pub enum EvaluationOutcome {
     Measured { report_digest: [u8; 32] },
     InsufficientData { reason: String },
     Unsupported { reason: String },
 }
+/// The frozen terms of an evaluation: thresholds by digest, held-out families, baselines, metrics, and index revisions.
 #[derive(Debug, Clone)]
 pub struct EvaluationContract {
     pub frozen_thresholds_digest: [u8; 32],
@@ -44,7 +48,11 @@ pub struct EvaluationContract {
 //         complete tool/stream/error/cancel/usage behavior, measured against the frozen baselines.
 // Approach: the current Dave engine stays until explicit promotion; tuning is conditional on a measured gap
 //           and an admitted rights-bearing dataset.
-// Status: record shape only; no engine is served.
+// Status: the engine is served by Blueprint (`blueprint/engine/serve.ts`), not by Platform. It speaks the
+//         OpenAI-compatible API Dave already calls, so it can stand in as Dave's provider by configuration alone;
+//         `tests/dave.rs` runs Dave through it. Nothing here selects it: Dave's configured provider stays the
+//         default until `platform-expert-model` promotes an engine. This record is still unused.
+/// A pinned candidate engine and the contract it is measured under.
 #[derive(Debug, Clone)]
 pub struct EngineBaselineIntent {
     pub engine: String,
@@ -59,6 +67,7 @@ pub struct EngineBaselineIntent {
 // Approach: promotion needs measured outcomes for every gate; insufficient evidence leaves the current
 //           engine active. Future training uses effective EULA rights (`eula.rs`).
 // Status: record shape only; no promotion path exists.
+/// A proposed promotion of a candidate over the current engine, with the gate outcomes and the rollback engine (Stage 6).
 #[derive(Debug, Clone)]
 pub struct EnginePromotionIntent {
     pub current_engine: String,

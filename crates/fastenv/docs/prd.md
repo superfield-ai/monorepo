@@ -52,6 +52,63 @@ chosen, so there is no degraded mode.
 detail, the refusal text, and what isolation is claimed. The decision amends
 RL-6, RL-7, and N-6 below.
 
+**The setns joiner route and OD-5, 29 October 2026.** Found 29 October 2026 by
+`fastenv-grant-host-tests-fail-on-trunk` and re-tested by this feature
+(`fastenv-setns-joiner-recheck`). Evidence:
+[redesign-architecture.md](redesign-architecture.md) H-2a, H-3a, section 7
+item 11, and `crates/fastenv/tests/setns_joiner.rs`.
+
+The finding. [redesign-architecture.md](redesign-architecture.md) H-2 and H-3
+were verified only for the process that CREATES a user namespace in one step
+(`unshare -U -r`). They do not hold for a JOINER. On the unconfined host
+(`apparmor_restrict_unprivileged_unconfined` 0), an ordinary user can create a
+bare user namespace in one process, write its single-line `uid_map`/`gid_map`
+from the unconfined parent (no capability needed), `setns` into it from a
+single-threaded child, hold a full capability set there (CapEff includes
+CAP_SYS_ADMIN), and `mount`. The AppArmor restriction (H-1) mediates userns
+creation, not a joiner. So the premise "an ordinary user cannot hold
+capabilities in a user namespace here" is **refuted**, and the
+[redesign-architecture.md](redesign-architecture.md) section 2 "Consequence"
+and H-2/H-3/H-10 are narrowed there.
+
+Does it change OD-5? No. OD-5 is the owner's choice of option (c), the host
+grant. Its evidence base is narrowed (the "ordinary users get no namespace
+isolation here" motivation is refuted for the joiner path), but the decision
+stands: the grant still buys fastenv a controlled, hardened, auditable launcher
+(`fastenv-ns`, static, AppArmor-pinned, non-dumpable from before the `uid_map`
+write, and unattachable by a job payload or by a process that is not an
+ancestor, G-6 as narrowed by the 28 October 2026 grant-host run) instead of
+this ad-hoc route, and OD-5 was never recorded as resting on that premise
+alone. N-6 (no weaker tier) and the 25 October 2026 trusted-tier rejection are
+unaffected: the joiner route is a HOST property available to any same-uid
+process, not a fastenv tier, so fastenv still refuses by name without the grant
+and never offers it.
+
+Does it change any RL claim? No. The RL invariants are about what a fastenv
+PROCESS does, and the joiner is an arbitrary same-uid process, not fastenv.
+RL-1 and RL-2 (fastenv processes run non-root with empty capability sets;
+`fastenv-ns` the only exception, holding caps in its own userns until the job's
+`execve`) are unchanged. RL-3 (fastenv never calls `mount`/`unshare`/`setns`/
+`pivot_root` against a HOST namespace) is unchanged: the joiner acts against a
+namespace it owns, and it is not a fastenv process. RL-4..RL-10 are untouched.
+
+Does it change any N claim? No, and it reinforces N-7. N-7 ("never claim a
+security boundary that a test has not shown") is exactly what caught the H-2/H-3
+overclaim; the narrowing is N-7 working as intended. N-1..N-6, N-8, N-9 stand.
+
+Does it breach a fastenv isolation (I) claim? Not for the job itself. I-5
+seccomp denies the JOB `mount`, `unshare`, and `setns`, so a job payload cannot
+run this route from inside; the finding is a separate same-uid host process. One
+open question for the launcher design, not a current claim: whether a RUNNING
+job's user namespace can be joined from outside by a same-uid process. The
+owner's 23 October 2026 non-escalation requirement already demands that nesting
+and delegation not widen authority; the launcher should own a job's user
+namespace with an id the invoking user cannot match so H-2a cannot be turned on
+a live job. The defeat run is
+`crates/fastenv/tests/grant_host.rs::grant_host_a_same_uid_process_joining_a_job_namespace`,
+outstanding on the protected grant runner
+([redesign-architecture.md](redesign-architecture.md) section 7 item 11a).
+
 **Decided: no trusted local-only tier without the host grant, 25 October 2026.**
 Owner decision of 25 October 2026, delegated to the coordinator, most
 conservative option. Recorded through the feature
@@ -94,24 +151,30 @@ later section.
   process inside a fastenv container.
 - Native nesting must provide recursive containment and parent-owned
   lifetime, rather than only a sibling with a parent label (owner
-  clarification, 23 October 2026). The non-escalation contract below governs
-  that design. Current claim I-5 in
+  clarification, 23 October 2026; reconciled 27 October 2026). The
+  non-escalation contract below governs that design. Current claim I-5 in
   [redesign-architecture.md](redesign-architecture.md) still forbids payload
   namespace creation; this decision does not claim nesting is implemented
-  or authorize removing that protection. The sibling proposal in
-  `docs/technical/runtime-architecture/` is a proposal only. Sibling
-  placement versus native nested scopes is an open owner decision, and no
-  document in this repository decides it.
+  or authorize removing that protection. Sibling services (peer containers
+  started beside the parent by the domain service) are explicitly distinct
+  and never count as native nesting acceptance. Claims that the confirmed
+  containment requirement awaits a new owner answer are retired; engineering
+  mechanism feasibility is left to the bounded prototype without weakening
+  RL-1 through RL-9 or payload I-5.
 - The reconciled runtime contract (service identities, operation states,
   profile schema, responsibility boundaries and the owner decision state) is
   published in "Runtime contract, version 1" in
   [service-seam.md](service-seam.md). It is a design, not an implementation.
   Native core keeps RL-1 through RL-9 and has no root mode and no root
-  fallback. Open owner decision: sibling placement. Decided on 25 October 2026:
+  fallback. Decided on 25 October 2026:
   collector egress is always explicitly granted, the grant form is the
-  job-scoped signed token, the `trusted` tier is rejected, and the ctl agent
+  job-scoped signed token with per-request sender authentication (transferring
+  connected descriptors does not confer authority; framing is bounded to
+  `MAX_LINE_BYTES`), the `trusted` tier is rejected, and the ctl agent
   sandbox may migrate to fastenv only after CI parity, with Docker the default
-  until then and an explicit operator switch required.
+  until then and an explicit operator switch required. Native recursive
+  containment is confirmed (23 October 2026) and reconciled (27 October 2026):
+  sibling services do not satisfy native nesting.
 - Fast start is a requirement. `melt-runtime` starts worker containers on
   demand, so the cold start is what a user waits for.
 - The Firecracker VM stays an optional `fastenv-ext-*` tier. When used, it
@@ -153,6 +216,30 @@ boundary. Already disclosed data and completed external effects cannot be revoke
 The [nesting paper](../../../docs/technical/fastenv-nesting.md) develops the
 enforcement and acceptance requirements. They are required future behavior,
 not claims about the current implementation.
+
+**Decided: recursive containment confirmed and sibling branch retired, 27 October 2026.**
+Reconciled per owner requirement (23 October 2026):
+
+- The native nested profile requires hierarchical recursive containment,
+  descendant PID namespace, aggregated cgroup v2 bounds, parent-owned
+  lifetime, and independent non-escalation enforcement.
+- Sibling services (peer containers started beside a parent in the domain) are
+  explicitly distinct and never count as native nesting acceptance. Labeling a
+  peer container with a parent name cannot satisfy native recursive-containment
+  acceptance.
+- Stale claims that the confirmed containment requirement awaits a new owner
+  answer are removed. Engineering mechanism feasibility (Candidate A supervised
+  launch broker inside enclosing scopes versus Candidate B domain launcher
+  entering pinned parent contexts) is left to the bounded prototype without
+  weakening RL-1 through RL-9 or payload I-5.
+- Re-review of unmerged branch a9800557/d6c6910c: The unmerged branch asserted a
+  self-described "conservative sibling approval" purporting to delegate an owner
+  decision to the coordinator on 25 October 2026 to choose bounded siblings and
+  reject nested namespaces. That branch directly contradicted confirmed trunk
+  canon (the owner's 23 October 2026 native containment and non-escalation
+  requirements), weakened isolation, and carried an old checklist with zero CI
+  execution evidence (collected=0 executed=0). It cannot satisfy this revised
+  specification and is rejected and retired.
 
 **Image source.** fastenv pulls OCI images by digest from the node registry
 that flowd optionally hosts, through its loopback host listener
@@ -218,14 +305,14 @@ redesign-pending under the `fastenv-design` group. The redesign replaces it
 with a rootless mechanism, relabels it as an optional `fastenv-ext-*` tier, or
 removes it. Core never requires it.
 
-| Feature                              | Privilege it needs today                                                                        | Status                                                                                                          |
-| ------------------------------------ | ----------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------- |
-| Overlay fork (`fork`, `discard`)     | none on the host; the overlay mounts inside fastenv-ns under the grant (G-3)                    | rebuilt (`fastenv-rootless-fork`); grant-host proof outstanding                                                 |
-| `crun` exec (`exec`)                 | root-only namespaces                                                                            | redesign-pending (`fastenv-rootless-exec`)                                                                      |
-| eBPF, host and guest                 | `bpf(2)`, `CAP_BPF` or root                                                                     | redesign-pending; if kept, `fastenv-ext-ebpf`; [unsupported, not approved](scout/ebpf-extension-disposition.md) |
-| Hard disk quota                      | rootless tmpfs in user namespace (synchronous ENOSPC byte & inode bounds); static host prjquota | implemented (`fastenv-runtime-storage-quota`); dynamic quotactl in `fastenv-ext-quota`                          |
-| Firecracker project VM               | `/dev/kvm`, `/dev/net/tun`, TAP setup                                                           | redesign-pending; if kept, `fastenv-ext-vm`                                                                     |
-| CI manifest executor (`ci_executor`) | the overlay fork and `crun` exec above                                                          | redesign-pending, with fork and exec                                                                            |
+| Feature                              | Privilege it needs today                                                                        | Status                                                                                                           |
+| ------------------------------------ | ----------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------- |
+| Overlay fork (`fork`, `discard`)     | none on the host; the overlay mounts inside fastenv-ns under the grant (G-3)                    | rebuilt (`fastenv-rootless-fork`); grant-host proof outstanding                                                  |
+| `crun` exec (`exec`)                 | root-only namespaces                                                                            | redesign-pending (`fastenv-rootless-exec`)                                                                       |
+| eBPF, host and guest                 | `bpf(2)`, `CAP_BPF` or root                                                                     | redesign-pending; if kept, `fastenv-ext-ebpf`; [unsupported, not approved](scout/ebpf-extension-disposition.md)  |
+| Hard disk quota                      | rootless tmpfs in user namespace (synchronous ENOSPC byte & inode bounds); static host prjquota | implemented (`fastenv-runtime-storage-quota`); dynamic quotactl in `fastenv-ext-quota`                           |
+| Firecracker project VM               | `/dev/kvm`, `/dev/net/tun`, TAP setup                                                           | redesign-pending; if kept, `fastenv-ext-vm`, keyed per org: [design](ext-vm-design.md), two owner decisions open |
+| CI manifest executor (`ci_executor`) | the overlay fork and `crun` exec above                                                          | redesign-pending, with fork and exec                                                                             |
 
 ### 0.3 Bounded Storage & Quota Architecture (`fastenv-runtime-storage-quota`)
 

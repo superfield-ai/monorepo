@@ -102,7 +102,7 @@ text describes one commit, not the current system.
 
 ## Reading the design
 
-- Start at `README.md` in the repository root (a tools overview), then this
+- Start at `ctl/README.md` (a tools overview), then this
   index, then [`engineering-plan.md`](engineering-plan.md) for the milestones,
   then [`architecture.md`](architecture.md) for the system as built.
 - For one component's contract, open the canonical owner above and follow its

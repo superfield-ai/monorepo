@@ -119,7 +119,9 @@ async fn handle(config: Arc<Config>, call: Call) {
         | "recovery_key.submit"
         | "recovery_key.status"
         | "agent_enrollment.challenge"
-        | "agent_enrollment.submit" => claims_op(&config, call).await,
+        | "agent_enrollment.submit"
+        | "organization_restore.challenge"
+        | "organization_restore.submit" => claims_op(&config, call).await,
         "dave.open" | "dave.get" | "dave.message" => crate::dave::worker_op(&config, call).await,
         "request.submit"
         | "request.get"

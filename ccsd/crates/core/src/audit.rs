@@ -59,6 +59,13 @@ pub enum Action {
     SourceHealth = 18,
     /// A bound session's local deadline was extended, or refused.
     SessionRenew = 19,
+    /// A leak incident the monitor stored durably (ADR 0006). `detail` is the
+    /// keyed fingerprint, never the matched bytes.
+    LeakIncident = 20,
+    /// The monitor's cursor for a source advanced durably.
+    MonitorAck = 21,
+    /// A recorded loss in a raw log source.
+    MonitorGap = 22,
 }
 
 /// Outcome codes. Values above 100 are refusals with a reason.

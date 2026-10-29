@@ -1,0 +1,1494 @@
+// wire_lifecycle.rs — the version 1 lifecycle server driven end to end over a
+// real unix socket by the real client (feature `fastenv-wire-lifecycle-server`).
+//
+// Canonical docs:
+//   - crates/fastenv/docs/service-seam.md, "The version 1 lifecycle server, as
+//     implemented"
+//   - docs/technical/runtime-architecture/04-fastenv-service.md
+//
+// What is real here: the daemon is a separate operating-system process, the
+// socket is a unix socket with SO_PASSCRED on, every request line presents a
+// signed job token and is bound to the kernel's view of the process that wrote
+// it, the journal is fsynced to disk, the admission ledger is on disk, the
+// prepare barrier is a real pipe the daemon alone holds the write end of, and
+// the service is a real `/bin/sh` that execs `sleep`. The daemon is ended with
+// SIGKILL, or stops dead at a named durable boundary, and the next daemon
+// reconciles from the journal and the host.
+//
+// What is a fixture: cgroup v2 delegation. An ordinary uid on a host with a
+// read-only `/sys/fs/cgroup` cannot make a cgroup, so `wire_server::fixture`
+// supplies a cgroup tree as ordinary files and reports its membership in place
+// of `/proc/<pid>/cgroup`. Start times, pidfds, signals and kills stay the
+// kernel's. This run therefore proves the server's wiring, its durability and
+// its refusals; it proves no containment and no profile, and it is advisory
+// developer-host evidence, never grant-tier proof. The same server against
+// `recovery::LinuxProbe`, a delegated cgroup subtree and `fastenv-ns` is
+// `grant_host_the_v1_lifecycle_server_runs_a_real_service` in grant_host.rs,
+// which has not run.
+//
+// Defeat runs, both at the end of this file:
+//   - `defeat_run_without_durable_request_verification_one_request_launches_twice`
+//     turns off durable request verification. A caller that lost its reply and
+//     retried gets a second launch for one request ID. The same sequence with
+//     the verification on launches once.
+//   - `defeat_run_without_incarnation_verification_a_stale_stop_kills_the_replacement`
+//     turns off incarnation verification. A stop that names an incarnation that
+//     has already exited ends the replacement instead. With it on the stale stop
+//     is refused by name and the replacement keeps running.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use fastenv::backend::{
+    Backend, BackendError, Credentials, DeploymentId, Envelope, Generation, ImageRef,
+    IncarnationId, Lifecycle, Limits, Mutation, NetworkSpec, Operation, OperationState, RequestId,
+    Scope, ServiceId, ServiceSpec, SessionId, UnixTransport, WireBackend,
+};
+use fastenv::journal::{IncarnationView, Journal, Options};
+use fastenv::launcher::barrier::conformance::PlainHold;
+use fastenv::launcher::barrier::host_boot_id;
+use fastenv::socket_grant::{Enrollment, Grant, Peer};
+use fastenv::wire_server::{self, fixture, CrashPoint};
+use serde_json::{json, Value};
+
+const PRINCIPAL: &str = "caller";
+const JOB: &str = "job-wire-lifecycle";
+const DEPLOYMENT: &str = "shop";
+const SERVICE: &str = "render";
+
+fn digest() -> String {
+    format!("sha256:{}", "c".repeat(64))
+}
+
+fn uuid(n: u64) -> String {
+    format!("00000000-0000-4000-8000-{n:012x}")
+}
+
+fn scope() -> Scope {
+    Scope {
+        deployment_id: DeploymentId::parse(DEPLOYMENT).unwrap(),
+        service_id: ServiceId::parse(SERVICE).unwrap(),
+    }
+}
+
+/// The grant the operator issues to the one enrolled caller. Every operation,
+/// scope, image, tier, profile and per-request ceiling is named: a resource the
+/// grant has no ceiling for is refused. `pull` is in it on purpose, so a test
+/// can show that an operation the grant allows and the provider has not
+/// implemented is still refused by name, with the capability it lacks.
+fn grant() -> Grant {
+    let set = |v: &[&str]| -> BTreeSet<String> { v.iter().map(|s| s.to_string()).collect() };
+    Grant {
+        ops: set(&[
+            "capabilities",
+            "create",
+            "prepare",
+            "activate",
+            "status",
+            "operation",
+            "stop",
+            "remove",
+            "pull",
+        ]),
+        deployments: set(&[DEPLOYMENT]),
+        services: set(&[SERVICE]),
+        images: set(&[&digest()]),
+        endpoints: BTreeSet::new(),
+        mounts: BTreeSet::new(),
+        tiers: set(&["grant"]),
+        profiles: set(&["native-worker"]),
+        ceilings: [
+            ("memory_bytes", 1u64 << 40),
+            ("cpus", 8_000),
+            ("pids", 4_096),
+            ("disk_bytes", 1 << 40),
+            ("wall_clock_secs", 86_400),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v))
+        .collect(),
+        mutation_budget: None,
+        delegate: false,
+    }
+}
+
+/// One compatible service: a shell that records that it ran, then execs a long
+/// sleep, so the held pid is the pid that runs the entrypoint.
+fn spec(job_dir: &Path, mode: &str, credentials: &str, tier: &str) -> ServiceSpec {
+    ServiceSpec {
+        image: ImageRef {
+            repository: "acme/render".into(),
+            digest: digest(),
+        },
+        command: vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            format!(
+                "echo ran >> {}/ran; exec sleep 300",
+                job_dir.join(mode).display()
+            ),
+        ],
+        env: BTreeMap::new(),
+        network: NetworkSpec::default(),
+        limits: Limits {
+            memory_bytes: Some(256 << 20),
+            cpus: Some(1.0),
+            pids: Some(64),
+            disk_bytes: Some(64 << 20),
+            // Zero is a service, not an unbounded credential lease.
+            wall_clock_secs: Some(0),
+        },
+        tier: tier.into(),
+        profile: "native-worker".into(),
+        credentials: Credentials {
+            mode: credentials.into(),
+        },
+        volumes: vec![],
+        files: vec![],
+        readiness: None,
+    }
+}
+
+fn envelope(
+    session: &SessionId,
+    request: u64,
+    generation: Option<u64>,
+    incarnation: Option<&IncarnationId>,
+    body: Mutation,
+) -> Envelope {
+    Envelope {
+        protocol: 1,
+        session: session.clone(),
+        request: RequestId::parse(&uuid(request)).unwrap(),
+        scope: scope(),
+        expected_generation: generation.and_then(Generation::new),
+        incarnation: incarnation.cloned(),
+        body,
+    }
+}
+
+// ---- the fixture ------------------------------------------------------------
+
+struct Fixture {
+    _tmp: tempfile::TempDir,
+    dir: PathBuf,
+    job: PathBuf,
+    sock: PathBuf,
+}
+
+impl Fixture {
+    fn new(tag: &str) -> Fixture {
+        // A short base: a unix socket path is bounded well under PATH_MAX.
+        let base = PathBuf::from(std::env::var_os("HOME").expect("HOME")).join("tmp");
+        std::fs::create_dir_all(&base).unwrap();
+        let tmp = tempfile::Builder::new()
+            .prefix(&format!("fe-wire-{tag}-"))
+            .tempdir_in(&base)
+            .unwrap();
+        let dir = tmp.path().to_path_buf();
+        let job = dir.join("job");
+        std::fs::create_dir_all(&job).unwrap();
+        Fixture {
+            _tmp: tmp,
+            sock: dir.join("s"),
+            dir,
+            job,
+        }
+    }
+
+    /// Start a daemon over this fixture's state and wait until it has bound the
+    /// socket and issued the caller's token.
+    fn daemon(&self, extra: &[(&str, &str)]) -> Daemon {
+        self.daemon_token("token", extra)
+    }
+
+    /// As `daemon`, writing the token to `<dir>/<name>`. Each daemon has its own
+    /// token authority, so each generation gets its own file and no caller can
+    /// pick up a token the previous daemon issued.
+    fn daemon_token(&self, name: &str, extra: &[(&str, &str)]) -> Daemon {
+        let token_path = self.dir.join(name);
+        let _ = std::fs::remove_file(&token_path);
+        let exe = std::env::current_exe().unwrap();
+        let mut cmd = Command::new(exe);
+        cmd.args([
+            "--exact",
+            "wire_lifecycle_daemon_helper",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env("FASTENV_WIRE_DAEMON", "1")
+        .env("FASTENV_WIRE_DIR", &self.dir)
+        .env("FASTENV_WIRE_JOB", &self.job)
+        .env("FASTENV_WIRE_SOCKET", &self.sock)
+        .env("FASTENV_WIRE_TOKEN", &token_path)
+        .stdin(Stdio::null());
+        for (k, v) in extra {
+            cmd.env(k, v);
+        }
+        let child = cmd.spawn().expect("spawn the daemon");
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let token = loop {
+            if let Ok(t) = std::fs::read_to_string(&token_path) {
+                if !t.trim().is_empty() {
+                    break t.trim().to_owned();
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the daemon never issued a token; see its output above"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        Daemon {
+            child,
+            token,
+            sock: self.sock.clone(),
+        }
+    }
+
+    /// Every incarnation the journal holds. Only call it with no daemon
+    /// running: the journal refuses a second holder of its lock.
+    fn incarnations(&self) -> Vec<IncarnationView> {
+        let (j, _) = Journal::open(
+            &self.dir.join("state").join("journal"),
+            Options::new(&host_boot_id().unwrap(), "/fastenv-fixture"),
+        )
+        .expect("open the journal for reading");
+        j.all_incarnations()
+    }
+
+    /// The `inc-*` directories the fixture cgroup tree holds right now.
+    fn reserved_cgroups(&self) -> Vec<String> {
+        let root = self.dir.join("host").join("cgroup");
+        let mut out: Vec<String> = std::fs::read_dir(root)
+            .map(|it| {
+                it.filter_map(Result::ok)
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .filter(|n| n.starts_with("inc-"))
+                    .collect()
+            })
+            .unwrap_or_default();
+        out.sort();
+        out
+    }
+
+    fn ran_lines(&self, mode: &str) -> usize {
+        std::fs::read_to_string(self.job.join(mode).join("ran"))
+            .map(|s| s.lines().count())
+            .unwrap_or(0)
+    }
+}
+
+struct Daemon {
+    child: Child,
+    token: String,
+    sock: PathBuf,
+}
+
+impl Daemon {
+    fn client(&self) -> WireBackend<UnixTransport> {
+        let t = UnixTransport::connect(&self.sock).expect("connect to the daemon");
+        WireBackend::connect_with_token(t, &[1], &self.token).expect("negotiate version 1")
+    }
+
+    /// A line client, for a request the typed client would refuse before it
+    /// reached the wire, and for a caller that writes and then dies.
+    fn raw(&self) -> Raw {
+        let s = UnixStream::connect(&self.sock).expect("connect to the daemon");
+        Raw {
+            w: s.try_clone().unwrap(),
+            r: BufReader::new(s),
+            token: self.token.clone(),
+        }
+    }
+
+    /// End the daemon the way a machine does: SIGKILL, no shutdown.
+    fn kill(mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+
+    /// Wait for a daemon that was configured to stop at a durable boundary.
+    fn wait_for_crash(mut self) -> i32 {
+        let status = self.child.wait().expect("wait for the daemon");
+        status.code().unwrap_or(-1)
+    }
+}
+
+struct Raw {
+    w: UnixStream,
+    r: BufReader<UnixStream>,
+    token: String,
+}
+
+impl Raw {
+    fn write(&mut self, mut v: Value) {
+        v["token"] = Value::String(self.token.clone());
+        let mut line = v.to_string();
+        line.push('\n');
+        self.w.write_all(line.as_bytes()).expect("write a request");
+        self.w.flush().unwrap();
+    }
+
+    fn call(&mut self, v: Value) -> Value {
+        self.write(v);
+        let mut line = String::new();
+        self.r.read_line(&mut line).expect("read a reply");
+        serde_json::from_str(&line).expect("a JSON reply")
+    }
+
+    fn refusal(&mut self, v: Value) -> String {
+        let r = self.call(v);
+        assert_eq!(r["ok"], json!(false), "{r}");
+        r["error"]["refusal"]["reason"]
+            .as_str()
+            .or_else(|| r["error"]["message"].as_str())
+            .unwrap_or("")
+            .to_owned()
+    }
+}
+
+fn alive(pid: u32) -> bool {
+    matches!(
+        fastenv::recovery::observe_proc(Path::new("/proc"), pid),
+        Ok(Some(_))
+    )
+}
+
+fn wait_gone(pid: u32, limit: Duration) -> bool {
+    let deadline = Instant::now() + limit;
+    while Instant::now() < deadline {
+        if !alive(pid) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    !alive(pid)
+}
+
+fn succeeded(op: &Operation) -> &Value {
+    match &op.state {
+        OperationState::Succeeded { result } => result,
+        other => panic!("expected success, got {other:?}"),
+    }
+}
+
+/// Drive one service from `create` to `remove` against `d`, returning the
+/// session, the incarnation and its host pid.
+fn run_service(
+    d: &Daemon,
+    f: &Fixture,
+    mode: &str,
+    first_request: u64,
+) -> (SessionId, IncarnationId, u32) {
+    let c = d.client();
+    let session = SessionId::parse(&uuid(1)).unwrap();
+    std::fs::create_dir_all(f.job.join(mode)).unwrap();
+    let created = c
+        .submit(&envelope(
+            &session,
+            first_request,
+            None,
+            None,
+            Mutation::Create {
+                spec: spec(&f.job, mode, "none", "grant"),
+            },
+        ))
+        .expect("create");
+    assert_eq!(succeeded(&created)["generation"], json!(1));
+    let prepared = c
+        .submit(&envelope(
+            &session,
+            first_request + 1,
+            Some(1),
+            None,
+            Mutation::Prepare,
+        ))
+        .expect("prepare");
+    let inc = IncarnationId::parse(succeeded(&prepared)["incarnation"].as_str().unwrap()).unwrap();
+    let activated = c
+        .submit(&envelope(
+            &session,
+            first_request + 2,
+            Some(1),
+            Some(&inc),
+            Mutation::Activate,
+        ))
+        .expect("activate");
+    let pid = succeeded(&activated)["pid"].as_u64().unwrap() as u32;
+    (session, inc, pid)
+}
+
+// ---- the daemon and the dying caller, re-executed from this binary ----------
+
+/// The daemon. It is not a test: it runs only when the harness above starts
+/// this binary again with FASTENV_WIRE_DAEMON=1, and it never returns.
+#[test]
+fn wire_lifecycle_daemon_helper() {
+    if std::env::var("FASTENV_WIRE_DAEMON").as_deref() != Ok("1") {
+        return;
+    }
+    let dir = PathBuf::from(std::env::var_os("FASTENV_WIRE_DIR").unwrap());
+    let job = PathBuf::from(std::env::var_os("FASTENV_WIRE_JOB").unwrap());
+    let sock = PathBuf::from(std::env::var_os("FASTENV_WIRE_SOCKET").unwrap());
+    let token_path = PathBuf::from(std::env::var_os("FASTENV_WIRE_TOKEN").unwrap());
+    // SAFETY: getuid cannot fail.
+    let uid = unsafe { libc::getuid() };
+    assert_ne!(uid, 0, "the version 1 server never runs as host root");
+
+    let host = fixture::Host::new(&dir.join("host")).expect("the fixture host");
+    let boot = host_boot_id().expect("boot id");
+    let mut cfg = wire_server::Config::new(
+        dir.join("state"),
+        &boot,
+        host.cgroup_root().to_path_buf(),
+        &host.reported_root(),
+    );
+    cfg.crash_at = match std::env::var("FASTENV_WIRE_CRASH_AT").as_deref() {
+        Ok("after-intent") => Some(CrashPoint::AfterIntent),
+        Ok("after-launch") => Some(CrashPoint::AfterLaunch),
+        Ok("before-result") => Some(CrashPoint::BeforeResult),
+        _ => None,
+    };
+    cfg.crash_op = std::env::var("FASTENV_WIRE_CRASH_OP").ok();
+    #[cfg(debug_assertions)]
+    {
+        cfg.defeat = match std::env::var("FASTENV_WIRE_DEFEAT").as_deref() {
+            Ok("no-durable-request") => wire_server::Defeat::NoDurableRequest,
+            Ok("no-incarnation-verification") => wire_server::Defeat::NoIncarnationVerification,
+            _ => wire_server::Defeat::None,
+        };
+    }
+    let launcher = Arc::new(PlainHold {
+        dir: job.clone(),
+        defeat: None,
+    });
+    let server = wire_server::Server::open(cfg, launcher, Box::new(host.probe()))
+        .expect("open the version 1 server");
+    eprintln!("daemon: recovery {:?}", server.recovery());
+
+    // The operator enrolls one pinned host controller and issues it one
+    // job-scoped token. Authority never comes from a request field.
+    let pid: u32 = std::env::var("FASTENV_WIRE_CLIENT_PID")
+        .expect("FASTENV_WIRE_CLIENT_PID")
+        .parse()
+        .unwrap();
+    let seen = fastenv::recovery::observe_proc(Path::new("/proc"), pid)
+        .expect("observe the caller")
+        .expect("the caller is gone");
+    let peer = Peer {
+        uid,
+        pid,
+        start_time: seen.start_time,
+        cgroup: seen.cgroup,
+    };
+    server
+        .authority()
+        .enroll(Enrollment::controller(PRINCIPAL, &peer, &boot))
+        .expect("enroll the caller");
+    let issued = server
+        .authority()
+        .issue_root(PRINCIPAL, JOB, grant(), None, None)
+        .expect("issue the caller's token");
+
+    let listener = fastenv::service::bind(&sock).expect("bind the socket");
+    let tmp = token_path.with_extension("tmp");
+    std::fs::write(&tmp, issued.token.expose()).unwrap();
+    std::fs::rename(&tmp, &token_path).unwrap();
+    server.serve(listener).expect("serve");
+}
+
+/// A caller that publishes its own pid for the operator to enrol, waits for its
+/// token, writes one request line, and then blocks on the reply until the test
+/// kills it. The gate pins the process that wrote the line, so a caller that is
+/// already gone when the gate reads its line is refused as `peer-unverifiable`;
+/// this one is alive when its request is admitted and dead before it reads the
+/// answer, which is the lost reply the contract is about.
+#[test]
+fn wire_lifecycle_dying_caller_helper() {
+    if std::env::var("FASTENV_WIRE_DYING_CALLER").as_deref() != Ok("1") {
+        return;
+    }
+    let sock = PathBuf::from(std::env::var_os("FASTENV_WIRE_SOCKET").unwrap());
+    let token_path = PathBuf::from(std::env::var_os("FASTENV_WIRE_TOKEN").unwrap());
+    let pid_path = PathBuf::from(std::env::var_os("FASTENV_WIRE_CALLER_PID_FILE").unwrap());
+    let line = std::env::var("FASTENV_WIRE_LINE").unwrap();
+    let tmp = pid_path.with_extension("tmp");
+    std::fs::write(&tmp, std::process::id().to_string()).unwrap();
+    std::fs::rename(&tmp, &pid_path).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let token = loop {
+        if let Ok(t) = std::fs::read_to_string(&token_path) {
+            if !t.trim().is_empty() {
+                break t.trim().to_owned();
+            }
+        }
+        assert!(Instant::now() < deadline, "no token for the dying caller");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let mut v: Value = serde_json::from_str(&line).unwrap();
+    v["token"] = Value::String(token);
+    let s = UnixStream::connect(&sock).unwrap();
+    let mut w = s.try_clone().unwrap();
+    let mut r = BufReader::new(s);
+    let mut out = v.to_string();
+    out.push('\n');
+    w.write_all(out.as_bytes()).unwrap();
+    w.flush().unwrap();
+    // Block on the reply. The test kills this process before it acts on one.
+    let mut reply = String::new();
+    let _ = r.read_line(&mut reply);
+    loop {
+        std::thread::sleep(Duration::from_secs(1));
+    }
+}
+
+/// Start the dying caller and wait until it has published its pid, so the
+/// operator can enrol the exact process that is about to die.
+fn start_dying_caller(f: &Fixture, token_name: &str, env: &Envelope) -> (Child, u32) {
+    let pid_file = f.dir.join("caller.pid");
+    let _ = std::fs::remove_file(&pid_file);
+    let line = serde_json::to_string(env).unwrap();
+    let child = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "wire_lifecycle_dying_caller_helper",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env("FASTENV_WIRE_DYING_CALLER", "1")
+        .env("FASTENV_WIRE_SOCKET", &f.sock)
+        .env("FASTENV_WIRE_TOKEN", f.dir.join(token_name))
+        .env("FASTENV_WIRE_CALLER_PID_FILE", &pid_file)
+        .env("FASTENV_WIRE_LINE", line)
+        .stdin(Stdio::null())
+        .spawn()
+        .expect("spawn the dying caller");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let pid = loop {
+        if let Ok(p) = std::fs::read_to_string(&pid_file) {
+            if let Ok(n) = p.trim().parse::<u32>() {
+                break n;
+            }
+        }
+        assert!(Instant::now() < deadline, "the dying caller never started");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    (child, pid)
+}
+
+/// The caller the daemon enrolls is this test process, unless a test says
+/// otherwise.
+fn caller_pid() -> String {
+    std::process::id().to_string()
+}
+
+// ---- the advertised contract ------------------------------------------------
+
+/// The server advertises the five mutations it implements, the one tier and the
+/// one credential mode, and nothing else. An unimplemented operation is refused
+/// by name with the capability it lacks.
+#[test]
+fn the_server_advertises_only_what_it_implements() {
+    let f = Fixture::new("caps");
+    let d = f.daemon(&[("FASTENV_WIRE_CLIENT_PID", &caller_pid())]);
+    let c = d.client();
+    let caps = c.capabilities().unwrap();
+    assert_eq!(caps.provider, "fastenv-native");
+    assert_eq!(caps.protocol_versions, vec![1]);
+    assert_eq!(caps.tiers, vec!["grant"]);
+    assert_eq!(caps.credential_modes, vec!["none"]);
+    assert_eq!(
+        caps.operations,
+        vec!["create", "prepare", "activate", "stop", "remove"]
+    );
+    assert!(caps.durable_operations, "the journal is durable");
+    assert!(caps.generations, "generations are allocated and compared");
+    assert!(
+        caps.events,
+        "the event stream is served from the durable journal (fastenv-wire-event-log-streams)"
+    );
+    assert!(
+        !caps.logs,
+        "this daemon configures no capture spool, so it advertises no log stream"
+    );
+    assert!(
+        caps.egress_endpoints.is_empty(),
+        "egress is never automatic"
+    );
+    assert_eq!(caps.bounds.max_frame_bytes, 1 << 20);
+
+    // The shared adapter vectors every provider must pass, against the real
+    // server over the real socket.
+    let outcomes = fastenv::backend::run_adapter_contract(&c);
+    for (id, r) in &outcomes {
+        eprintln!("  {id:<40} {r:?}");
+    }
+    let failed: Vec<&str> = outcomes
+        .iter()
+        .filter(|(_, r)| r.is_err())
+        .map(|(id, _)| *id)
+        .collect();
+    assert!(failed.is_empty(), "{outcomes:?}");
+
+    // An unadvertised operation, on the wire, is refused before any effect.
+    let mut raw = d.raw();
+    let reason = raw.refusal(json!({
+        "protocol": 1,
+        "session": uuid(1),
+        "request": uuid(900),
+        "scope": {"deployment_id": DEPLOYMENT, "service_id": SERVICE},
+        "body": {"op": "pull", "image": {"repository": "acme/render", "digest": digest()}},
+    }));
+    assert!(
+        reason.contains("does not implement pull"),
+        "an unimplemented operation must be refused by name: {reason}"
+    );
+    d.kill();
+}
+
+/// `credentials.mode` is `none` only, so nothing here waits on CCSD. `file` and
+/// `ccsd-proxy` are refused by field with the capability they need, and the
+/// `trusted` tier is refused whatever a grant says.
+#[test]
+fn only_credentials_mode_none_is_served_and_the_trusted_tier_is_refused() {
+    let f = Fixture::new("creds");
+    let d = f.daemon(&[("FASTENV_WIRE_CLIENT_PID", &caller_pid())]);
+    let mut raw = d.raw();
+    for (mode, want) in [
+        ("file", "credentials:file"),
+        ("ccsd-proxy", "credentials:ccsd-proxy"),
+    ] {
+        let line = json!({
+            "protocol": 1,
+            "session": uuid(1),
+            "request": uuid(910),
+            "scope": {"deployment_id": DEPLOYMENT, "service_id": SERVICE},
+            "body": {"op": "create", "spec": spec(&f.job, "creds", mode, "grant")},
+        });
+        let r = raw.call(line);
+        assert_eq!(r["ok"], json!(false), "{r}");
+        assert_eq!(r["error"]["refusal"]["field"], json!("credentials.mode"));
+        assert_eq!(
+            r["error"]["refusal"]["missing_capability"],
+            json!(want),
+            "{r}"
+        );
+    }
+    // The trusted tier is rejected, and the grant that names `grant` cannot
+    // widen it. The gate refuses it first, by its own name.
+    let mut raw = d.raw();
+    let reason = raw.refusal(json!({
+        "protocol": 1,
+        "session": uuid(1),
+        "request": uuid(911),
+        "scope": {"deployment_id": DEPLOYMENT, "service_id": SERVICE},
+        "body": {"op": "create", "spec": spec(&f.job, "creds", "none", "trusted")},
+    }));
+    assert_eq!(reason, "unsupported-tier", "{reason}");
+    // Nothing was created: a refusal has no side effect.
+    let c = d.client();
+    let snap = c.snapshot(&scope()).unwrap();
+    assert!(snap.services.is_empty(), "{snap:?}");
+    d.kill();
+}
+
+/// The gate refuses, on a version 1 line, every form that would reach a host
+/// path, a host account, a reserved attribute or an undeclared endpoint. None
+/// of them is a request field the server can be talked into honouring.
+#[test]
+fn the_gate_refuses_host_paths_host_accounts_and_reserved_attributes() {
+    let f = Fixture::new("gate");
+    let d = f.daemon(&[("FASTENV_WIRE_CLIENT_PID", &caller_pid())]);
+    let base = |extra: Value| -> Value {
+        let mut spec = serde_json::to_value(spec(&f.job, "gate", "none", "grant")).unwrap();
+        if let Some(o) = extra.as_object() {
+            for (k, v) in o {
+                spec[k] = v.clone();
+            }
+        }
+        json!({
+            "protocol": 1,
+            "session": uuid(1),
+            "request": uuid(920),
+            "scope": {"deployment_id": DEPLOYMENT, "service_id": SERVICE},
+            "body": {"op": "create", "spec": spec},
+        })
+    };
+    // A host path anywhere in the request.
+    let mut raw = d.raw();
+    assert_eq!(
+        raw.refusal(base(json!({"host_path": "/etc"}))),
+        "host-path-refused"
+    );
+    // A host account.
+    let mut raw = d.raw();
+    assert_eq!(
+        raw.refusal(base(json!({"run_as": "root"}))),
+        "host-account-unauthorized"
+    );
+    // An attribute that derives from enrollment.
+    let mut raw = d.raw();
+    assert_eq!(
+        raw.refusal(base(json!({"tenant": "someone-else"}))),
+        "reserved-attribute"
+    );
+    // A reserved attribute hidden inside the spec's own env map.
+    let mut raw = d.raw();
+    assert_eq!(
+        raw.refusal(base(json!({"env": {"principal_id": "someone-else"}}))),
+        "reserved-attribute"
+    );
+    // An endpoint the operator never declared. The collector is never added.
+    let mut raw = d.raw();
+    assert_eq!(
+        raw.refusal(base(
+            json!({"network": {"egress": ["collector"], "ingress": []}})
+        )),
+        "not-granted"
+    );
+    // A scope the grant does not hold.
+    let mut raw = d.raw();
+    let mut other = base(json!({}));
+    other["scope"]["service_id"] = json!("not-granted");
+    assert_eq!(raw.refusal(other), "scope-denied");
+    // No token at all.
+    let s = UnixStream::connect(&f.sock).unwrap();
+    let mut w = s.try_clone().unwrap();
+    let mut r = BufReader::new(s);
+    w.write_all(b"{\"op\":\"capabilities\"}\n").unwrap();
+    let mut line = String::new();
+    r.read_line(&mut line).unwrap();
+    assert!(line.contains("token-missing"), "{line}");
+    d.kill();
+}
+
+// ---- one real service, end to end -------------------------------------------
+
+/// One compatible service through the whole lifecycle on the real socket:
+/// `capabilities`, `create`, `prepare`, `activate`, `status`, `operation`,
+/// `stop`, `remove`. The entrypoint runs only after `activate`, the journal
+/// holds the exact incarnation and its durable identity, the admission ledger
+/// holds the charge while the service is up and frees it on stop, and the
+/// incarnation's cgroup is made and removed with it.
+#[test]
+fn one_real_service_runs_through_the_whole_version_one_lifecycle() {
+    let f = Fixture::new("happy");
+    let d = f.daemon(&[("FASTENV_WIRE_CLIENT_PID", &caller_pid())]);
+    let c = d.client();
+    let session = SessionId::parse(&uuid(1)).unwrap();
+    std::fs::create_dir_all(f.job.join("happy")).unwrap();
+
+    // create: an immutable generation, compare-and-swap from nothing.
+    let created = c
+        .submit(&envelope(
+            &session,
+            10,
+            None,
+            None,
+            Mutation::Create {
+                spec: spec(&f.job, "happy", "none", "grant"),
+            },
+        ))
+        .expect("create");
+    assert_eq!(succeeded(&created)["generation"], json!(1));
+    // A second create over the same service is refused: it already exists.
+    let again = c.submit(&envelope(
+        &session,
+        11,
+        None,
+        None,
+        Mutation::Create {
+            spec: spec(&f.job, "happy", "none", "grant"),
+        },
+    ));
+    assert!(
+        matches!(&again, Err(BackendError::Refused(r)) if r.reason == "already-exists"),
+        "{again:?}"
+    );
+
+    // prepare: a fresh incarnation, held at the barrier with no image code run.
+    let prepared = c
+        .submit(&envelope(&session, 12, Some(1), None, Mutation::Prepare))
+        .expect("prepare");
+    let inc = IncarnationId::parse(succeeded(&prepared)["incarnation"].as_str().unwrap()).unwrap();
+    assert_eq!(f.reserved_cgroups(), vec![format!("inc-{inc}")]);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(
+        f.ran_lines("happy"),
+        0,
+        "the entrypoint ran before activate; the barrier did not hold"
+    );
+    let snap = c.snapshot(&scope()).unwrap();
+    assert_eq!(snap.services.len(), 1);
+    assert_eq!(snap.services[0].lifecycle, Lifecycle::Prepared);
+    assert_eq!(snap.services[0].incarnation.as_ref(), Some(&inc));
+
+    // A second prepare of the same generation is refused while one is live.
+    let live = c.submit(&envelope(&session, 13, Some(1), None, Mutation::Prepare));
+    assert!(
+        matches!(&live, Err(BackendError::Refused(r)) if r.reason == "incarnation-live"),
+        "{live:?}"
+    );
+
+    // activate: the barrier is released only for the journalled identity.
+    let activated = c
+        .submit(&envelope(
+            &session,
+            14,
+            Some(1),
+            Some(&inc),
+            Mutation::Activate,
+        ))
+        .expect("activate");
+    let pid = succeeded(&activated)["pid"].as_u64().unwrap() as u32;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while f.ran_lines("happy") == 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(f.ran_lines("happy"), 1, "the entrypoint ran exactly once");
+    assert!(alive(pid), "the service process is not running");
+    let snap = c.snapshot(&scope()).unwrap();
+    assert_eq!(snap.services[0].lifecycle, Lifecycle::Running);
+
+    // operation: the stored result of a request, by request ID.
+    let op = c
+        .operation(&session, &RequestId::parse(&uuid(14)).unwrap())
+        .expect("operation");
+    assert!(op.is_succeeded(), "{op:?}");
+    assert_eq!(op.digest, activated.digest);
+    // A request this principal never made is not success.
+    let unseen = c.operation(&session, &RequestId::parse(&uuid(777)).unwrap());
+    assert!(!matches!(&unseen, Ok(o) if o.is_succeeded()), "{unseen:?}");
+
+    // stop: a graceful signal aimed through the pidfd of the journalled
+    // identity, then the cgroup takes whatever is left.
+    let stopped = c
+        .submit(&envelope(
+            &session,
+            15,
+            Some(1),
+            Some(&inc),
+            Mutation::Stop { grace_secs: 5 },
+        ))
+        .expect("stop");
+    assert!(succeeded(&stopped)["exit"].is_object(), "{stopped:?}");
+    assert!(wait_gone(pid, Duration::from_secs(10)), "the service lives");
+    let snap = c.snapshot(&scope()).unwrap();
+    assert_eq!(snap.services[0].lifecycle, Lifecycle::Exited);
+    assert!(
+        f.reserved_cgroups().is_empty(),
+        "the incarnation's cgroup outlived it: {:?}",
+        f.reserved_cgroups()
+    );
+
+    // remove: the terminal move. A running incarnation could not reach it.
+    let removed = c
+        .submit(&envelope(
+            &session,
+            16,
+            Some(1),
+            Some(&inc),
+            Mutation::Remove,
+        ))
+        .expect("remove");
+    assert!(removed.is_succeeded(), "{removed:?}");
+    let snap = c.snapshot(&scope()).unwrap();
+    assert_eq!(snap.services[0].lifecycle, Lifecycle::Removed);
+    d.kill();
+
+    // The journal holds one incarnation for the whole run: one request, one
+    // launch, one identity.
+    let incs = f.incarnations();
+    assert_eq!(incs.len(), 1, "{incs:?}");
+    assert_eq!(incs[0].id, inc);
+    let id = incs[0].identity.as_ref().expect("a durable identity");
+    assert_eq!(id.pid, pid);
+    assert!(
+        id.cgroup.ends_with(&format!("inc-{inc}")),
+        "the identity's cgroup is not the reserved one: {}",
+        id.cgroup
+    );
+}
+
+// ---- death at a durable boundary --------------------------------------------
+
+/// Create the service, then run `prepare` (or `activate`) under a daemon that
+/// stops dead at `point`. Returns the fixture, the session and what the client
+/// saw for the request that died.
+fn created(f: &Fixture, mode: &str, request: u64) -> (SessionId, Daemon) {
+    std::fs::create_dir_all(f.job.join(mode)).unwrap();
+    let session = SessionId::parse(&uuid(1)).unwrap();
+    let d = f.daemon(&[("FASTENV_WIRE_CLIENT_PID", &caller_pid())]);
+    let c = d.client();
+    c.submit(&envelope(
+        &session,
+        request,
+        None,
+        None,
+        Mutation::Create {
+            spec: spec(&f.job, mode, "none", "grant"),
+        },
+    ))
+    .expect("create");
+    drop(c);
+    (session, d)
+}
+
+/// The daemon stops dead after intent is durable and before anything is done.
+/// The next daemon turns the operation into `unknown`, it is never driven again
+/// under its request ID, and nothing was launched.
+#[test]
+fn a_daemon_that_dies_at_the_intent_boundary_leaves_unknown_and_launches_nothing() {
+    let f = Fixture::new("intent");
+    std::fs::create_dir_all(f.job.join("intent")).unwrap();
+    let session = SessionId::parse(&uuid(1)).unwrap();
+    // One daemon: it serves `create`, then stops the moment `prepare`'s intent
+    // is durable.
+    let d = f.daemon(&[
+        ("FASTENV_WIRE_CLIENT_PID", &caller_pid()),
+        ("FASTENV_WIRE_CRASH_AT", "after-intent"),
+        ("FASTENV_WIRE_CRASH_OP", "prepare"),
+    ]);
+    let c = d.client();
+    c.submit(&envelope(
+        &session,
+        20,
+        None,
+        None,
+        Mutation::Create {
+            spec: spec(&f.job, "intent", "none", "grant"),
+        },
+    ))
+    .expect("create");
+    let prepare = envelope(&session, 21, Some(1), None, Mutation::Prepare);
+    let lost = c.submit(&prepare);
+    // The request was written and no reply came: the client reports `unknown`
+    // and never resends. Only a request that was never written is a safe retry.
+    match &lost {
+        Ok(op) => assert!(op.is_unknown(), "{op:?}"),
+        Err(BackendError::NotSent(_)) => panic!("the request reached the daemon, so it was sent"),
+        Err(e) => panic!("{e:?}"),
+    }
+    drop(c);
+    assert_eq!(d.wait_for_crash(), wire_server::CRASH_EXIT);
+    assert!(
+        f.reserved_cgroups().is_empty(),
+        "a daemon that died at the intent boundary left a cgroup: {:?}",
+        f.reserved_cgroups()
+    );
+    assert_eq!(f.ran_lines("intent"), 0, "something was launched");
+    assert!(f.incarnations().is_empty(), "an incarnation was allocated");
+
+    // The next daemon makes it `unknown`, and the same request ID returns that
+    // forever: an unknown operation is never driven again.
+    let d = f.daemon_token("token2", &[("FASTENV_WIRE_CLIENT_PID", &caller_pid())]);
+    let c = d.client();
+    let op = c
+        .operation(&session, &RequestId::parse(&uuid(21)).unwrap())
+        .expect("operation");
+    assert!(op.is_unknown(), "{op:?}");
+    let retried = c.submit(&prepare).expect("the retry is answered");
+    assert!(retried.is_unknown(), "{retried:?}");
+    assert_eq!(f.ran_lines("intent"), 0, "the retry launched something");
+    assert!(
+        f.reserved_cgroups().is_empty(),
+        "the retry launched: {:?}",
+        f.reserved_cgroups()
+    );
+    // A new request ID is the only way forward, and it works.
+    let fresh = c
+        .submit(&envelope(&session, 22, Some(1), None, Mutation::Prepare))
+        .expect("a new request may act");
+    assert!(fresh.is_succeeded(), "{fresh:?}");
+    drop(c);
+    d.kill();
+    let incs = f.incarnations();
+    assert_eq!(
+        incs.len(),
+        1,
+        "the unknown request allocated an incarnation too: {incs:?}"
+    );
+}
+
+/// The daemon stops dead after the job is held and before its identity is
+/// durable. The job's barrier dies with the daemon, so it runs no image code,
+/// and the next daemon fails the incarnation and sweeps its cgroup.
+#[test]
+fn a_daemon_that_dies_at_the_launch_boundary_runs_no_code_and_reconciles() {
+    let f = Fixture::new("launch");
+    std::fs::create_dir_all(f.job.join("launch")).unwrap();
+    let session = SessionId::parse(&uuid(1)).unwrap();
+    let d = f.daemon(&[
+        ("FASTENV_WIRE_CLIENT_PID", &caller_pid()),
+        ("FASTENV_WIRE_CRASH_AT", "after-launch"),
+        ("FASTENV_WIRE_CRASH_OP", "prepare"),
+    ]);
+    let c = d.client();
+    c.submit(&envelope(
+        &session,
+        30,
+        None,
+        None,
+        Mutation::Create {
+            spec: spec(&f.job, "launch", "none", "grant"),
+        },
+    ))
+    .expect("create");
+    let prepare = envelope(&session, 31, Some(1), None, Mutation::Prepare);
+    let lost = c.submit(&prepare).expect("the reply is lost, not refused");
+    assert!(lost.is_unknown(), "{lost:?}");
+    drop(c);
+    assert_eq!(d.wait_for_crash(), wire_server::CRASH_EXIT);
+
+    // The daemon held the only write end of the barrier. It is gone, so the job
+    // read EOF and exited without running the entrypoint.
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(
+        f.ran_lines("launch"),
+        0,
+        "a job whose daemon died ran image code"
+    );
+    // One incarnation was allocated and never got a durable identity.
+    let incs = f.incarnations();
+    assert_eq!(incs.len(), 1, "{incs:?}");
+    assert!(incs[0].identity.is_none(), "{incs:?}");
+    assert_eq!(f.reserved_cgroups().len(), 1, "the cgroup was made");
+
+    // The next daemon reconciles: no durable identity means the process is
+    // unmatched, so the incarnation fails and its cgroup is swept.
+    let d = f.daemon_token("token2", &[("FASTENV_WIRE_CLIENT_PID", &caller_pid())]);
+    let c = d.client();
+    let snap = c.snapshot(&scope()).unwrap();
+    assert_eq!(snap.services[0].lifecycle, Lifecycle::Failed, "{snap:?}");
+    assert!(
+        f.reserved_cgroups().is_empty(),
+        "the swept cgroup is still there: {:?}",
+        f.reserved_cgroups()
+    );
+    let op = c
+        .operation(&session, &RequestId::parse(&uuid(31)).unwrap())
+        .unwrap();
+    assert!(op.is_unknown(), "{op:?}");
+    // The same request ID is still never driven again.
+    let retried = c.submit(&prepare).expect("answered from the record");
+    assert!(retried.is_unknown(), "{retried:?}");
+    assert!(
+        f.reserved_cgroups().is_empty(),
+        "the retry launched a second job: {:?}",
+        f.reserved_cgroups()
+    );
+    drop(c);
+    d.kill();
+    assert_eq!(
+        f.incarnations().len(),
+        1,
+        "one request ID allocated more than one incarnation"
+    );
+}
+
+/// The daemon stops dead after the barrier is released and before the result is
+/// durable. The service is running and nothing knows whether it is: the
+/// operation is `unknown`, the incarnation is `Uncertain`, it is pinned and left
+/// running, and the next daemon adopts it rather than signalling a process it
+/// cannot prove it is finished with.
+#[test]
+fn a_daemon_that_dies_at_the_result_boundary_leaves_a_running_service_uncertain() {
+    let f = Fixture::new("result");
+    std::fs::create_dir_all(f.job.join("result")).unwrap();
+    let session = SessionId::parse(&uuid(1)).unwrap();
+    let d = f.daemon(&[
+        ("FASTENV_WIRE_CLIENT_PID", &caller_pid()),
+        ("FASTENV_WIRE_CRASH_AT", "before-result"),
+        ("FASTENV_WIRE_CRASH_OP", "activate"),
+    ]);
+    let c = d.client();
+    c.submit(&envelope(
+        &session,
+        40,
+        None,
+        None,
+        Mutation::Create {
+            spec: spec(&f.job, "result", "none", "grant"),
+        },
+    ))
+    .expect("create");
+    let prepared = c
+        .submit(&envelope(&session, 41, Some(1), None, Mutation::Prepare))
+        .expect("prepare");
+    let inc = IncarnationId::parse(succeeded(&prepared)["incarnation"].as_str().unwrap()).unwrap();
+    let pid = succeeded(&prepared)["pid"].as_u64().expect("the held pid") as u32;
+    assert!(alive(pid), "the held job is gone");
+
+    let activate = envelope(&session, 42, Some(1), Some(&inc), Mutation::Activate);
+    let lost = c.submit(&activate).expect("the reply is lost, not refused");
+    assert!(lost.is_unknown(), "{lost:?}");
+    drop(c);
+    assert_eq!(d.wait_for_crash(), wire_server::CRASH_EXIT);
+
+    // The release did happen, so the entrypoint ran, and it is still running.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while f.ran_lines("result") == 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(f.ran_lines("result"), 1, "the released job never ran");
+    assert!(alive(pid), "the released service is gone");
+
+    let d = f.daemon_token("token2", &[("FASTENV_WIRE_CLIENT_PID", &caller_pid())]);
+    assert!(alive(pid), "restart signalled a process it cannot prove");
+    let c = d.client();
+    let snap = c.snapshot(&scope()).unwrap();
+    assert_eq!(snap.services[0].lifecycle, Lifecycle::Uncertain, "{snap:?}");
+    let op = c
+        .operation(&session, &RequestId::parse(&uuid(42)).unwrap())
+        .unwrap();
+    assert!(op.is_unknown(), "{op:?}");
+    // The retry is answered from the record, so nothing is activated twice.
+    assert!(c.submit(&activate).expect("answered").is_unknown());
+    assert_eq!(f.ran_lines("result"), 1, "the retry released a second time");
+
+    // A stop of an uncertain incarnation is allowed, and it ends the process the
+    // journal named and no other.
+    let stopped = c
+        .submit(&envelope(
+            &session,
+            43,
+            Some(1),
+            Some(&inc),
+            Mutation::Stop { grace_secs: 2 },
+        ))
+        .expect("stop an uncertain incarnation");
+    assert!(stopped.is_succeeded(), "{stopped:?}");
+    assert!(wait_gone(pid, Duration::from_secs(10)), "it still runs");
+    drop(c);
+    d.kill();
+}
+
+/// A caller that writes a request and is killed before it reads the reply. The
+/// effect happened once. A caller the operator re-enrols after that death
+/// retries the same request ID in the same durable session, and is answered
+/// from the record: nothing is launched a second time.
+#[test]
+fn a_caller_that_dies_before_its_reply_does_not_duplicate_the_launch() {
+    let f = Fixture::new("caller");
+    std::fs::create_dir_all(f.job.join("caller")).unwrap();
+    let session = SessionId::parse(&uuid(1)).unwrap();
+    let (_, d) = created(&f, "caller", 50);
+    d.kill();
+
+    // The caller that is about to die publishes its pid first, so the operator
+    // enrols the exact process that holds the token.
+    let prepare = envelope(&session, 51, Some(1), None, Mutation::Prepare);
+    let (mut child, caller) = start_dying_caller(&f, "token2", &prepare);
+    let d = f.daemon_token(
+        "token2",
+        &[("FASTENV_WIRE_CLIENT_PID", &caller.to_string())],
+    );
+    // Wait until the daemon has launched the job for that request, so the
+    // caller was alive when its request was admitted, then kill the caller
+    // before it acts on any reply.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while f.reserved_cgroups().is_empty() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        f.reserved_cgroups().len(),
+        1,
+        "the daemon did not serve the caller's request"
+    );
+    let _ = child.kill();
+    let _ = child.wait();
+    assert!(!alive(caller), "the caller is still running");
+    d.kill();
+
+    // The operator enrols the caller's replacement for the same principal. It
+    // reconnects to the durable session and retries the same request ID.
+    let d = f.daemon_token("token3", &[("FASTENV_WIRE_CLIENT_PID", &caller_pid())]);
+    let c = d.client();
+    let retried = c.submit(&prepare).expect("answered from the record");
+    assert!(
+        retried.is_succeeded() || retried.is_unknown(),
+        "a request the daemon already served must be answered from the record, \
+         never run again: {retried:?}"
+    );
+    assert!(
+        f.reserved_cgroups().is_empty(),
+        "the retry launched a second job: {:?}",
+        f.reserved_cgroups()
+    );
+    drop(c);
+    d.kill();
+    let incs = f.incarnations();
+    assert_eq!(
+        incs.len(),
+        1,
+        "one request ID launched more than once: {incs:?}"
+    );
+    assert_eq!(f.ran_lines("caller"), 0, "an unactivated job ran code");
+}
+
+// ---- stale requests and wrong PIDs ------------------------------------------
+
+/// A stop that names an incarnation that has already exited is refused by name,
+/// and the replacement the service is now running is untouched.
+#[test]
+fn a_stale_stop_is_refused_and_the_replacement_keeps_running() {
+    let f = Fixture::new("stale");
+    let d = f.daemon(&[("FASTENV_WIRE_CLIENT_PID", &caller_pid())]);
+    let (session, first, first_pid) = run_service(&d, &f, "stale", 60);
+    let c = d.client();
+    c.submit(&envelope(
+        &session,
+        63,
+        Some(1),
+        Some(&first),
+        Mutation::Stop { grace_secs: 2 },
+    ))
+    .expect("stop the first incarnation");
+    assert!(wait_gone(first_pid, Duration::from_secs(10)));
+
+    // The replacement: a fresh incarnation of the same generation, with a fresh
+    // activation. Its identity is its own.
+    let prepared = c
+        .submit(&envelope(&session, 64, Some(1), None, Mutation::Prepare))
+        .expect("prepare the replacement");
+    let second =
+        IncarnationId::parse(succeeded(&prepared)["incarnation"].as_str().unwrap()).unwrap();
+    assert_ne!(second, first, "an incarnation ID was reused");
+    let activated = c
+        .submit(&envelope(
+            &session,
+            65,
+            Some(1),
+            Some(&second),
+            Mutation::Activate,
+        ))
+        .expect("activate the replacement");
+    let second_pid = succeeded(&activated)["pid"].as_u64().unwrap() as u32;
+
+    // The stale stop: a new request ID, naming the incarnation that is gone.
+    let stale = c.submit(&envelope(
+        &session,
+        66,
+        Some(1),
+        Some(&first),
+        Mutation::Stop { grace_secs: 2 },
+    ));
+    match &stale {
+        Err(BackendError::Refused(r)) => {
+            assert_eq!(r.field, "incarnation");
+            assert_eq!(r.reason, "incarnation-state", "{r}");
+        }
+        other => panic!("a stale stop was not refused: {other:?}"),
+    }
+    assert!(
+        alive(second_pid),
+        "a stale stop reached the replacement's process"
+    );
+    // `status` names the incarnation the service is running, which is the
+    // replacement, not the exited one it shares a generation with.
+    let snap = c.snapshot(&scope()).unwrap();
+    assert_eq!(snap.services[0].incarnation.as_ref(), Some(&second));
+    assert_eq!(snap.services[0].lifecycle, Lifecycle::Running);
+    // Clean up through the server, so the test leaves no process behind.
+    c.submit(&envelope(
+        &session,
+        67,
+        Some(1),
+        Some(&second),
+        Mutation::Stop { grace_secs: 2 },
+    ))
+    .expect("stop the replacement");
+    assert!(wait_gone(second_pid, Duration::from_secs(10)));
+    drop(c);
+    d.kill();
+}
+
+/// The journalled PID now names another process. Nothing is signalled: the stop
+/// is refused as `identity-mismatch`, and the process that holds the PID is
+/// still running.
+#[test]
+fn a_journalled_pid_that_now_names_another_process_is_never_signalled() {
+    let f = Fixture::new("reused");
+    let d = f.daemon(&[("FASTENV_WIRE_CLIENT_PID", &caller_pid())]);
+    let (session, inc, pid) = run_service(&d, &f, "reused", 70);
+
+    // The host now reports that PID as another process: a different start time,
+    // and no membership of any incarnation's cgroup. That is what a PID reused
+    // after its process exited looks like to the daemon. The real process is
+    // untouched.
+    fixture::report_as_reused(&f.dir.join("host"), pid).unwrap();
+    let c = d.client();
+    let stop = c.submit(&envelope(
+        &session,
+        74,
+        Some(1),
+        Some(&inc),
+        Mutation::Stop { grace_secs: 2 },
+    ));
+    match &stop {
+        Err(BackendError::Refused(r)) => assert_eq!(r.reason, "identity-mismatch", "{r}"),
+        other => panic!("a foreign PID was not refused: {other:?}"),
+    }
+    assert!(
+        alive(pid),
+        "the daemon signalled a PID it could not prove was its own"
+    );
+    let _ = inc;
+    drop(c);
+    d.kill();
+    // The daemon refused to end it, correctly, so the test does: it started it.
+    // SAFETY: a signal to a PID this test's own fixture launched.
+    unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+    assert!(wait_gone(pid, Duration::from_secs(10)));
+}
+
+// ---- defeat runs ------------------------------------------------------------
+
+/// How many times one request ID launched a job, with durable request
+/// verification on and off. The sequence is the one the contract is about: a
+/// daemon dies at the launch boundary, so nothing is live, and the caller
+/// retries the same request ID.
+fn launches_for_one_retried_request(tag: &str, defeat: Option<&str>) -> usize {
+    let f = Fixture::new(tag);
+    std::fs::create_dir_all(f.job.join(tag)).unwrap();
+    let session = SessionId::parse(&uuid(1)).unwrap();
+    let d = f.daemon(&[("FASTENV_WIRE_CLIENT_PID", &caller_pid())]);
+    let c = d.client();
+    c.submit(&envelope(
+        &session,
+        80,
+        None,
+        None,
+        Mutation::Create {
+            spec: spec(&f.job, tag, "none", "grant"),
+        },
+    ))
+    .expect("create");
+    drop(c);
+    d.kill();
+
+    let prepare = envelope(&session, 81, Some(1), None, Mutation::Prepare);
+    let d = f.daemon_token(
+        "token2",
+        &[
+            ("FASTENV_WIRE_CLIENT_PID", &caller_pid()),
+            ("FASTENV_WIRE_CRASH_AT", "after-launch"),
+            ("FASTENV_WIRE_CRASH_OP", "prepare"),
+        ],
+    );
+    let c = d.client();
+    let lost = c.submit(&prepare).expect("the reply is lost");
+    assert!(lost.is_unknown(), "{lost:?}");
+    drop(c);
+    assert_eq!(d.wait_for_crash(), wire_server::CRASH_EXIT);
+
+    let mut extra = vec![("FASTENV_WIRE_CLIENT_PID", caller_pid())];
+    if let Some(def) = defeat {
+        extra.push(("FASTENV_WIRE_DEFEAT", def.to_owned()));
+    }
+    let extra: Vec<(&str, &str)> = extra.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let d = f.daemon_token("token3", &extra);
+    let c = d.client();
+    let _ = c.submit(&prepare);
+    drop(c);
+    d.kill();
+    // Every incarnation the journal holds for this one request ID. The first
+    // attempt's is one; a second is a duplicate launch.
+    f.incarnations().len()
+}
+
+/// Defeat run. With durable request verification removed, the server does not
+/// consult the stored record for a request ID it has already seen, so the
+/// caller's retry after a lost reply launches a second job for one request.
+/// With it on, the retry is answered from the record and launches nothing.
+#[test]
+#[cfg(debug_assertions)]
+fn defeat_run_without_durable_request_verification_one_request_launches_twice() {
+    assert_eq!(
+        launches_for_one_retried_request("ddr-on", None),
+        1,
+        "with durable request verification on, one request ID launches once"
+    );
+    assert_eq!(
+        launches_for_one_retried_request("ddr-off", Some("no-durable-request")),
+        2,
+        "the defeat run: with it off the retry duplicates the launch, so the \
+         check is load-bearing"
+    );
+}
+
+/// Whether a stale stop ended the replacement, with incarnation verification on
+/// and off.
+fn stale_stop_hits_the_replacement(tag: &str, defeat: Option<&str>) -> bool {
+    let f = Fixture::new(tag);
+    let mut extra = vec![("FASTENV_WIRE_CLIENT_PID", caller_pid())];
+    if let Some(def) = defeat {
+        extra.push(("FASTENV_WIRE_DEFEAT", def.to_owned()));
+    }
+    let extra: Vec<(&str, &str)> = extra.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let d = f.daemon(&extra);
+    let (session, first, first_pid) = run_service(&d, &f, tag, 90);
+    let c = d.client();
+    c.submit(&envelope(
+        &session,
+        93,
+        Some(1),
+        Some(&first),
+        Mutation::Stop { grace_secs: 2 },
+    ))
+    .expect("stop the first incarnation");
+    assert!(wait_gone(first_pid, Duration::from_secs(10)));
+    let prepared = c
+        .submit(&envelope(&session, 94, Some(1), None, Mutation::Prepare))
+        .expect("prepare the replacement");
+    let second =
+        IncarnationId::parse(succeeded(&prepared)["incarnation"].as_str().unwrap()).unwrap();
+    let activated = c
+        .submit(&envelope(
+            &session,
+            95,
+            Some(1),
+            Some(&second),
+            Mutation::Activate,
+        ))
+        .expect("activate the replacement");
+    let second_pid = succeeded(&activated)["pid"].as_u64().unwrap() as u32;
+    // The stale stop names the incarnation that is already gone.
+    let _ = c.submit(&envelope(
+        &session,
+        96,
+        Some(1),
+        Some(&first),
+        Mutation::Stop { grace_secs: 2 },
+    ));
+    let hit = wait_gone(second_pid, Duration::from_secs(5));
+    drop(c);
+    d.kill();
+    // SAFETY: the test owns this process; it is the service it started.
+    unsafe { libc::kill(second_pid as i32, libc::SIGKILL) };
+    hit
+}
+
+/// Defeat run. With incarnation verification removed, a stop that names an
+/// incarnation that has already exited resolves to whatever the service runs
+/// now, and ends the replacement. With it on, the stale stop is refused and the
+/// replacement keeps running.
+#[test]
+#[cfg(debug_assertions)]
+fn defeat_run_without_incarnation_verification_a_stale_stop_kills_the_replacement() {
+    assert!(
+        !stale_stop_hits_the_replacement("inc-on", None),
+        "with incarnation verification on, a stale stop must not reach the replacement"
+    );
+    assert!(
+        stale_stop_hits_the_replacement("inc-off", Some("no-incarnation-verification")),
+        "the defeat run: with it off the stale stop ends the replacement, so the \
+         check is load-bearing"
+    );
+}
