@@ -171,6 +171,12 @@ pub struct Held {
     pub status: File,
     /// Reap the launcher's own process and return its exit code.
     pub wait: Box<dyn FnOnce() -> i32 + Send>,
+    /// The read end of the job's own stdout and stderr, where the launcher
+    /// gave it one. The daemon owns it: it is the only reader, so the capture
+    /// spool is the only place the job's output goes
+    /// (`fastenv-runtime-log-pipeline`, `fastenv-wire-event-log-streams`).
+    /// `None` is a launcher that leaves the job the descriptors it inherited.
+    pub output: Option<File>,
 }
 
 /// Read one line from `f` within `timeout`. `Ok(None)` is EOF.
@@ -680,6 +686,9 @@ pub mod conformance {
                 pid: pid as u32,
                 status,
                 wait: Box::new(move || ns::exit_code(ns::wait_for(pid))),
+                // This fixture leaves the job the descriptors it inherited, so
+                // there is no capture pipe to hand over.
+                output: None,
             })
         }
     }

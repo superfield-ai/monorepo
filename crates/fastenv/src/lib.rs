@@ -97,6 +97,7 @@ pub mod watchdog;
 // the socket grant, on the journal, the admission ledger and the launcher
 // barrier (service-seam.md, "The version 1 lifecycle server, as implemented").
 pub mod wire_server;
+pub mod wire_streams;
 
 // parity_check is declared in main.rs only because it references crate::Cli.
 // It cannot be part of the library crate without moving the Cli struct here.

@@ -85,6 +85,7 @@ use crate::journal::{
     cgroup_name, Begin, Completed, Journal, JournalError, Options, Outcome, ProcessIdentity, Ticket,
 };
 use crate::launcher::barrier::{ActivationGrant, Barrier, Held, HoldLauncher};
+use crate::log_pipeline::{self, Monitoring, Pipeline, PipelineError};
 use crate::quota::admission::{DiskGuarantee, DomainConfig, Ledger, Phase, StorageCapability};
 use crate::recovery::{self, Adopted, ProcessProbe, Report};
 use crate::reservations::{
@@ -93,6 +94,7 @@ use crate::reservations::{
 use crate::run_cgroup;
 use crate::socket_grant::{self, Admit, Authority, FramedStreamReader, PeerProof, SenderPeer};
 use crate::watchdog::{self, DeadlineIntent, WatchdogError, WatchdogObservation};
+use crate::wire_streams::{self, EventFeed, LogFeed, LogSource, StreamKind, StreamOpen, Streams};
 
 /// The mutations this server implements. Nothing else is advertised, and
 /// `Capabilities::admit` refuses anything absent from this list by name.
@@ -164,6 +166,23 @@ pub enum Defeat {
     /// acknowledgment is required, so a daemon that dies takes the deadline
     /// with it and the job outlives it.
     NoIndependentDeadline,
+    /// Drop the mid-flight authority check of an open stream
+    /// (`wire_streams::Defeat::NoRecheck`): the open is admitted once and the
+    /// stream then answers from its source for as long as it is held, the way
+    /// a subscription that authorizes at subscribe time behaves. A token
+    /// revoked while the stream is open goes on being served.
+    NoStreamRecheck,
+    /// Drop the scope and principal narrowing of an event stream
+    /// (`wire_streams::Defeat::NoScope`): it tails the whole domain event
+    /// sequence instead of the caller's own scope, the way a shared tail of
+    /// one journal does. Another principal's events then reach this caller.
+    NoStreamScope,
+    /// Drop the disjoint offset spaces of the log pipeline
+    /// (`log_pipeline::Defeat::SharedOffsetSpace`): one cursor may address
+    /// either stream, so a raw position presented to the public log stream is
+    /// answered with whatever public bytes sit at that number instead of being
+    /// refused by name.
+    SharedLogOffsets,
 }
 
 /// What a daemon instance is: where its state lives, what it contains work in,
@@ -202,6 +221,18 @@ pub struct Config {
     /// worker type absent from this map has no reservation authority and is
     /// refused by name: a ceiling is never inferred from a request.
     pub worker_max: BTreeMap<String, u64>,
+    /// How many events the journal keeps. Retention is a count budget, and a
+    /// cursor older than it is an explicit gap, never silently resumed
+    /// elsewhere.
+    pub max_events: usize,
+    /// What this daemon bounds its streams by: how many one principal may hold
+    /// open, how much it buffers for a reader that is not draining, and how
+    /// often an open stream's authority is checked again.
+    pub streams: wire_streams::Bounds,
+    /// The log capture this daemon runs, if any. With none configured nothing
+    /// is captured and `logs` is reported as `false`: a capability is never
+    /// advertised for a source that does not exist.
+    pub capture: Option<LogCapture>,
     /// The profiles this daemon has passed. An empty list is a valid report.
     pub profiles: Vec<String>,
     /// The egress endpoint names an operator declared. Empty by default: the
@@ -216,6 +247,20 @@ pub struct Config {
     pub crash_op: Option<String>,
     #[cfg(debug_assertions)]
     pub defeat: Defeat,
+}
+
+/// The log capture one daemon runs: the bounded spool its jobs' output is
+/// written to, and the redactor the public stream is produced with. The raw
+/// spool it creates is reachable only through `Pipeline::enroll_monitor`, which
+/// is CCSD's (`ccsd-container-log-adapter`); no wire operation here reads it.
+pub struct LogCapture {
+    pub settings: log_pipeline::Settings,
+    /// What the capture may do with output it cannot scan. With no monitor
+    /// enrolled, a profile that declares the unmonitored-output gap is the
+    /// only honest setting: it publishes to the capture frontier and never
+    /// reports complete coverage.
+    pub monitoring: Monitoring,
+    pub redactor: log_pipeline::detect::Redactor,
 }
 
 impl Config {
@@ -270,6 +315,9 @@ impl Config {
             deadline_ack_wait_ms: 5_000,
             deadline_grace_ms: 2_000,
             worker_max: BTreeMap::new(),
+            max_events: crate::journal::DEFAULT_MAX_EVENTS,
+            streams: wire_streams::Bounds::default(),
+            capture: None,
             profiles: vec!["native-worker".to_owned()],
             egress_endpoints: vec![],
             storage: StorageCapability::PROVEN_TODAY,
@@ -308,6 +356,14 @@ pub struct Server {
     deadlines: Arc<watchdog::Enroller>,
     launcher: Arc<dyn HoldLauncher>,
     probe: Box<dyn ProcessProbe + Send + Sync>,
+    /// The bounded capture spool and redacted public stream every job's output
+    /// goes to, when one is configured. `None` is a daemon that captures
+    /// nothing and advertises `logs: false`.
+    logs: Option<Arc<Pipeline>>,
+    /// The authorized redacted-log seam the `logs` stream reads through.
+    log_source: Option<Arc<LogSource>>,
+    /// Every stream this daemon holds open, and the capacity each is charged.
+    streams: Arc<Streams>,
     caps: Capabilities,
     cfg: Config,
     jobs: Mutex<BTreeMap<String, Job>>,
@@ -383,6 +439,7 @@ impl RecoveryView {
 #[derive(Debug)]
 pub enum OpenError {
     Journal(JournalError),
+    Pipeline(PipelineError),
     Recovery(recovery::RecoveryError),
     Admission(crate::quota::admission::AdmissionError),
     Reservations(ReservationError),
@@ -394,6 +451,7 @@ impl std::fmt::Display for OpenError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             OpenError::Journal(e) => write!(f, "journal: {e}"),
+            OpenError::Pipeline(e) => write!(f, "log capture: {e:?}"),
             OpenError::Recovery(e) => write!(f, "recovery: {e}"),
             OpenError::Admission(e) => write!(f, "admission: {e}"),
             OpenError::Reservations(e) => write!(f, "reservations: {e}"),
@@ -447,6 +505,7 @@ impl Server {
         probe: Box<dyn ProcessProbe + Send + Sync>,
     ) -> Result<Arc<Server>, OpenError> {
         let mut opts = Options::new(&cfg.boot_id, &cfg.reported_cgroup_root);
+        opts.max_events = cfg.max_events;
         #[cfg(debug_assertions)]
         {
             opts.defeat = match cfg.defeat {
@@ -457,7 +516,10 @@ impl Server {
                 Defeat::None
                 | Defeat::CountRunningReplicasOnly
                 | Defeat::NoEpochFence
-                | Defeat::NoIndependentDeadline => crate::journal::Defeat::None,
+                | Defeat::NoIndependentDeadline
+                | Defeat::NoStreamRecheck
+                | Defeat::NoStreamScope
+                | Defeat::SharedLogOffsets => crate::journal::Defeat::None,
             };
         }
         let (journal, _replay) = Journal::open(&cfg.dir.join("journal"), opts)?;
@@ -477,6 +539,35 @@ impl Server {
                 cfg.grant_limits,
             )?;
         }
+        // The capture spool is opened before anything reconciles the ledger:
+        // every segment file is reconciled against its durable length, a
+        // capture that did not survive is marked as monitoring loss with its
+        // own gap record, and the spools it still holds are charged, so the
+        // ledger reconcile below cannot free a reservation this daemon holds.
+        let logs = match &cfg.capture {
+            None => None,
+            Some(c) => {
+                let (p, restored) = Pipeline::open(
+                    &cfg.dir.join("logs"),
+                    Arc::clone(&ledger),
+                    Arc::new(crate::journal::SystemClock),
+                    c.redactor.clone(),
+                    c.settings.clone(),
+                )
+                .map_err(OpenError::Pipeline)?;
+                tracing::info!(
+                    generation = restored.capture_generation,
+                    lost = restored.lost_capture.len(),
+                    "the log capture spool is open"
+                );
+                #[cfg(debug_assertions)]
+                if cfg.defeat == Defeat::SharedLogOffsets {
+                    p.set_defeat(crate::log_pipeline::Defeat::SharedOffsetSpace);
+                }
+                Some(Arc::new(p))
+            }
+        };
+
         // Every incarnation the journal still holds in a charged phase, after
         // reconcile moved the rest.
         let live: std::collections::BTreeSet<String> = journal
@@ -517,6 +608,9 @@ impl Server {
         // restart, which is exactly the over-capacity this feature prevents.
         let mut inventory = live.clone();
         inventory.extend(reservations.holders());
+        if let Some(p) = &logs {
+            inventory.extend(p.holders());
+        }
         view.released_reservations = ledger.reconcile(&inventory, true)?;
         let reservations = Arc::new(reservations);
 
@@ -588,12 +682,20 @@ impl Server {
             }),
             durable_operations: true,
             generations: true,
-            // No streaming transport is served, so neither is claimed.
-            events: false,
-            logs: false,
+            // Both streams are served on a connection of their own
+            // (`wire_streams`). The event stream is the durable journal, which
+            // every daemon has; the log stream exists only where a capture
+            // spool is configured, and a capability is never advertised for a
+            // source that does not exist.
+            events: true,
+            logs: logs.is_some(),
             bounds: Bounds::default(),
         };
 
+        let streams = Streams::new(Arc::clone(&ledger), &cfg.grant_node, cfg.streams);
+        let log_source = logs
+            .as_ref()
+            .map(|p| Arc::new(LogSource::new(Arc::clone(&journal), Arc::clone(p))));
         Ok(Arc::new(Server {
             journal,
             auth,
@@ -602,6 +704,9 @@ impl Server {
             deadlines,
             launcher,
             probe,
+            logs,
+            log_source,
+            streams,
             caps,
             cfg,
             jobs: Mutex::new(BTreeMap::new()),
@@ -635,6 +740,23 @@ impl Server {
 
     pub fn ledger(&self) -> &Ledger {
         &self.ledger
+    }
+
+    /// The bounded capture spool, where one is configured. The raw spool it
+    /// holds is reachable only through its own monitor enrollment; no wire
+    /// operation this server answers reads a raw byte.
+    pub fn logs(&self) -> Option<&Arc<Pipeline>> {
+        self.logs.as_ref()
+    }
+
+    /// The authorized redacted-log seam, for an in-process reader.
+    pub fn log_source(&self) -> Option<&Arc<LogSource>> {
+        self.log_source.as_ref()
+    }
+
+    /// Every stream this daemon holds open.
+    pub fn streams(&self) -> &Arc<Streams> {
+        &self.streams
     }
 
     /// The capacity authority: controller leases, epochs and replicas.
@@ -702,11 +824,35 @@ impl Server {
                 .ok()
                 .filter(|&pid| pid > 0)
                 .and_then(|pid| SenderPeer::of(pid, cred.uid).ok());
+            // The token is the caller's secret. It is read out of the line
+            // here only because a stream must present it again for every
+            // recheck of its life; it is never logged and never put in a reply.
+            let token = serde_json::from_str::<Value>(&line)
+                .ok()
+                .and_then(|v| v.get("token").and_then(Value::as_str).map(str::to_owned));
             let reply = match conn.admit_sender(&line, sender.as_ref().map(|p| p as &dyn PeerProof))
             {
                 Admit::Reply(v) => v,
                 Admit::Admitted(adm) => {
                     let principal = adm.authority().principal.clone();
+                    // A stream open takes the connection over: it carries no
+                    // further requests, and its reply is the first of many
+                    // lines. Everything else is one request, one reply.
+                    if let Some(kind) = Self::stream_query(&adm.request) {
+                        let caller = wire_streams::VerifiedCaller::of(adm.authority());
+                        let request = adm.request.clone();
+                        adm.commit();
+                        let socket = writer.try_clone()?;
+                        return self.serve_stream(
+                            caller,
+                            kind,
+                            &request,
+                            token,
+                            sender,
+                            socket,
+                            &mut writer,
+                        );
+                    }
                     let reply = self.answer(&principal, &adm.request);
                     // A grant commit only ever claims a version 0 fork name.
                     adm.commit();
@@ -730,6 +876,19 @@ impl Server {
         match req.get("query").and_then(Value::as_str) {
             Some("operation") => return self.query_operation(principal, req),
             Some("snapshot") => return self.query_snapshot(principal, req),
+            // A stream is not a request with a reply. `serve_connection`
+            // dispatches the two stream opens before they reach here, so a
+            // caller that sent one down a request connection is told what it
+            // must do instead.
+            Some(q) if StreamKind::of_query(q).is_some() => {
+                return refusal_reply(&Refusal::new(
+                    "query",
+                    &format!(
+                        "{q} opens a stream on a connection of its own, not on a request connection"
+                    ),
+                    Some(q),
+                ))
+            }
             Some(other) => {
                 return refusal_reply(&Refusal::new(
                     "query",
@@ -757,6 +916,217 @@ impl Server {
             Err(e) => return error_reply(&e),
         };
         self.mutate(principal, &env)
+    }
+
+    /// Which stream a line opens, if it opens one at all.
+    fn stream_query(req: &Value) -> Option<StreamKind> {
+        req.get("query")
+            .and_then(Value::as_str)
+            .and_then(StreamKind::of_query)
+    }
+
+    /// Serve one stream on the connection its open arrived on. The connection
+    /// carries no further requests: the reply to the open is the first of its
+    /// lines, and the reader cancels by closing its write half.
+    ///
+    /// Authority is rechecked for the stream's whole life against the token it
+    /// presented and the sender this daemon pinned when it was admitted. The
+    /// pidfd is held for as long as the stream is, so the pid cannot come to
+    /// mean another process underneath it.
+    #[allow(clippy::too_many_arguments)]
+    fn serve_stream(
+        &self,
+        caller: wire_streams::VerifiedCaller,
+        kind: StreamKind,
+        request: &Value,
+        token: Option<String>,
+        sender: Option<SenderPeer>,
+        socket: UnixStream,
+        writer: &mut UnixStream,
+    ) -> io::Result<()> {
+        let principal = caller.principal().to_owned();
+        let open = match StreamOpen::parse(request) {
+            Ok(o) => o,
+            Err(r) => return write_line(writer, &refusal_reply(&r)),
+        };
+        debug_assert_eq!(open.kind, kind);
+        // A stream needs both halves of what every request line needs: the
+        // token to check again, and the pinned sender to check it against.
+        let (Some(token), Some(peer)) = (token, sender) else {
+            return write_line(
+                writer,
+                &refusal_reply(&Refusal::new("peer", socket_grant::PEER_UNVERIFIABLE, None)),
+            );
+        };
+
+        let mut events = None;
+        let mut logs = None;
+        let resume = match kind {
+            StreamKind::Events => {
+                let scope = open.scope.clone().expect("parse requires it");
+                // A cursor past the head of the sequence is refused at the
+                // open, not answered with an empty stream.
+                if let Err(e) = self.journal.events_scoped(
+                    &principal,
+                    Some(&scope),
+                    open.incarnation.as_ref(),
+                    open.after,
+                    1,
+                ) {
+                    let r = e.refusal().unwrap_or_else(|| {
+                        Refusal::new(
+                            "after",
+                            &format!(
+                                "cursor-ahead: {} is past the head of the event sequence",
+                                open.after.0
+                            ),
+                            None,
+                        )
+                    });
+                    return write_line(writer, &refusal_reply(&r));
+                }
+                events = Some(EventFeed::new(
+                    Arc::clone(&self.journal),
+                    &principal,
+                    Some(scope),
+                    open.incarnation.clone(),
+                    open.after,
+                ));
+                json!(open.after)
+            }
+            StreamKind::Logs => {
+                let Some(pipeline) = self.logs.clone() else {
+                    return write_line(
+                        writer,
+                        &refusal_reply(&Refusal::new(
+                            "logs",
+                            &format!(
+                                "{}: this daemon captures no logs, so it serves no log stream",
+                                wire_streams::STREAM_NOT_SERVED
+                            ),
+                            Some("logs"),
+                        )),
+                    );
+                };
+                let inc = open.incarnation.clone().expect("parse requires it");
+                // The gate resolved this scope from the journal already. It is
+                // checked again here, so the stream does not depend on one
+                // check in one place for whose output it serves.
+                match self.journal.incarnation(&inc) {
+                    Some(v) if v.principal == principal => {}
+                    _ => {
+                        return write_line(
+                            writer,
+                            &refusal_reply(&Refusal::new(
+                                "incarnation",
+                                socket_grant::SCOPE_DENIED,
+                                None,
+                            )),
+                        )
+                    }
+                }
+                let version = open
+                    .redaction_version
+                    .clone()
+                    .unwrap_or_else(|| pipeline.redaction_version().to_owned());
+                // Where the read will start: the position asked for, or the
+                // start of what is retained. A raw position names no public
+                // segment and is refused by the read itself, by name.
+                let start = match open.from.filter(|c| c.segment != 0) {
+                    Some(c) => c,
+                    None => match pipeline.public_start(&inc) {
+                        Some(c) => c.position,
+                        None => {
+                            return write_line(
+                                writer,
+                                &refusal_reply(
+                                    &PipelineError::UnknownIncarnation {
+                                        incarnation: inc.to_string(),
+                                    }
+                                    .refusal(),
+                                ),
+                            )
+                        }
+                    },
+                };
+                // The position is checked before the stream is opened. A
+                // position in the raw offset space, or from another redaction
+                // version, is refused here by name and is never answered with
+                // whatever public bytes sit at that number. Retention is not
+                // refused: a reader behind it is given the explicit gap.
+                match pipeline.read_public(
+                    &crate::log_pipeline::PublicLogCursor {
+                        incarnation: inc.clone(),
+                        position: start,
+                        redaction_version: version.clone(),
+                    },
+                    1,
+                ) {
+                    Ok(_) | Err(PipelineError::PublicPruned { .. }) => {}
+                    Err(e) => return write_line(writer, &refusal_reply(&e.refusal())),
+                }
+                logs = Some(LogFeed::new(
+                    pipeline,
+                    &inc,
+                    open.from.filter(|c| c.segment != 0),
+                    Some(version.clone()),
+                    wire_streams::log_batch_bytes(open.buffer, self.cfg.streams.outbox_bytes),
+                ));
+                json!({ "segment": start.segment, "offset": start.offset, "redaction_version": version })
+            }
+        };
+
+        // The slot and its charge last exactly as long as the stream: the
+        // per-principal bound first, then the buffer reserved from the grant.
+        let slot = match self.streams.take(&principal) {
+            Ok(s) => s,
+            Err(r) => return write_line(writer, &refusal_reply(&r)),
+        };
+        let id = slot.id();
+        write_line(writer, &wire_streams::open_reply(id, &open, &resume))?;
+
+        let auth = Arc::clone(&self.auth);
+        let line = request.clone();
+        let want = principal.clone();
+        let recheck = Box::new(move || {
+            let seen = auth.recheck_read(&token, &peer as &dyn PeerProof, &line)?;
+            if seen != want {
+                return Err(Refusal::new(
+                    "token",
+                    socket_grant::TOKEN_AUDIENCE_MISMATCH,
+                    None,
+                ));
+            }
+            Ok(())
+        });
+        #[cfg(debug_assertions)]
+        let defeat = match self.cfg.defeat {
+            Defeat::NoStreamRecheck => wire_streams::Defeat::NoRecheck,
+            Defeat::NoStreamScope => wire_streams::Defeat::NoScope,
+            _ => wire_streams::Defeat::None,
+        };
+        let served = wire_streams::serve(
+            socket,
+            slot,
+            &open,
+            events,
+            logs,
+            recheck,
+            self.cfg.streams,
+            #[cfg(debug_assertions)]
+            defeat,
+        )?;
+        tracing::info!(
+            principal = %principal,
+            kind = kind.name(),
+            id = served.id,
+            reason = ?served.reason,
+            note = %served.note,
+            frames = served.frames,
+            backpressured = served.backpressured,
+            "a wire stream ended"
+        );
+        Ok(())
     }
 
     fn hello(&self, req: &Value) -> Value {
@@ -1282,6 +1652,7 @@ impl Server {
             pid,
             status,
             wait: reap,
+            output,
         } = held;
 
         // A failure once the job is held closes its barrier, so it exits
@@ -1351,7 +1722,51 @@ impl Server {
                 reap,
             },
         );
+        // Last, once nothing else here can fail: the job is held at the
+        // barrier and has run no image code, so no byte of its output can have
+        // been written yet, and the capture cannot miss any of it.
+        self.start_capture(inc, output);
         Ok(())
+    }
+
+    /// Take over the job's output. With a capture configured its bytes go to
+    /// the bounded spool and nowhere else; with none configured the pipe is
+    /// drained and discarded, because a job whose output nobody reads blocks
+    /// on a full pipe.
+    fn start_capture(&self, inc: &IncarnationId, output: Option<std::fs::File>) {
+        let Some(mut out) = output else {
+            return;
+        };
+        let (Some(pipeline), Some(capture)) = (self.logs.clone(), self.cfg.capture.as_ref()) else {
+            std::thread::spawn(move || {
+                let _ = io::copy(&mut out, &mut io::sink());
+            });
+            return;
+        };
+        let monitoring = capture.monitoring;
+        if let Err(e) = pipeline.open_capture(inc, monitoring) {
+            // A spool that cannot be charged is monitoring loss, not silence:
+            // the job runs with its output discarded and the capture says so.
+            tracing::warn!(incarnation = %inc, error = ?e, "no capture spool for this job");
+            std::thread::spawn(move || {
+                let _ = io::copy(&mut out, &mut io::sink());
+            });
+            return;
+        }
+        let inc = inc.clone();
+        std::thread::Builder::new()
+            .name("fastenv-capture".to_owned())
+            .spawn(move || {
+                // `pump` checks the spool's room before it takes a byte off
+                // the pipe, so a required-monitor profile backpressures the
+                // writer instead of discarding what it cannot store. It
+                // returns at EOF, having closed the capture.
+                match pipeline.pump(&inc, &mut out) {
+                    Ok(p) => tracing::debug!(incarnation = %inc, bytes = p.bytes, "capture ended"),
+                    Err(e) => tracing::warn!(incarnation = %inc, error = ?e, "capture ended"),
+                }
+            })
+            .ok();
     }
 
     fn do_activate(&self, ticket: &Ticket, env: &Envelope) -> Result<Step, StepError> {
@@ -1579,6 +1994,11 @@ impl Server {
         let _ = self.probe.remove_cgroup(&name);
         let _ = self.ledger.release(inc.as_str());
         let _ = self.deadlines.release(&inc);
+        // The spool goes with the incarnation: its files are removed and both
+        // its reservations released. Cleanup takes no work budget.
+        if let Some(p) = &self.logs {
+            let _ = p.release_capture(&inc);
+        }
         self.jobs
             .lock()
             .unwrap_or_else(|p| p.into_inner())
