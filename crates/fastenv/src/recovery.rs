@@ -94,6 +94,27 @@ pub struct Adopted {
     pub pin: Box<dyn Pin>,
 }
 
+/// How long cleanup waits for a killed cgroup to empty. A kill is asynchronous:
+/// the kernel ends the members and the parent reaps them, neither instantly.
+pub const CLEANUP_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Kill every process in a daemon-owned cgroup, wait, bounded, until it holds
+/// no member, then remove the empty directory. `false` means a member outlived
+/// the grace and the directory was left: nothing is ever forced out from under
+/// a live process.
+pub fn kill_and_remove(probe: &dyn ProcessProbe, name: &str) -> io::Result<bool> {
+    probe.kill_cgroup(name)?;
+    let until = std::time::Instant::now() + CLEANUP_GRACE;
+    while !probe.cgroup_pids(name)?.is_empty() {
+        if std::time::Instant::now() >= until {
+            return Ok(false);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    probe.remove_cgroup(name)?;
+    Ok(true)
+}
+
 #[derive(Default)]
 pub struct Report {
     /// Proven processes the daemon holds again.

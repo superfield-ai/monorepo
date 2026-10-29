@@ -293,7 +293,7 @@ no container ran for them.
 | Events (`journal.rs`)                                              | Implemented: journal-derived, cursors, replay after restart, explicit `gap`. Retention is a count budget, not 24 hours                                                                                                                                                                                                                                                                                                                                                                                          |
 | Restart recovery (`recovery.rs`)                                   | Implemented against a probe trait and the Linux `/proc` and pidfd probe. It adopts, kills or refuses by proven identity                                                                                                                                                                                                                                                                                                                                                                                         |
 | Corruption and competing roots                                     | Implemented: a corrupt history, a second daemon on one root, and a journal for another cgroup root are refused                                                                                                                                                                                                                                                                                                                                                                                                  |
-| Server wiring, domain watchdog                                     | Not implemented. Nothing creates cgroups, enrolls a deadline, or calls the journal or the launcher barrier from `serve`                                                                                                                                                                                                                                                                                                                                                                                         |
+| Domain watchdog (`watchdog.rs`)                                    | Implemented as a library and as a separate process: one locked, epoch-fenced watchdog per domain, fsynced deadline/cgroup enrollment pinned to the journal's process identity, acknowledgment before activation, enforcement through a re-checked pidfd, admission closed and jobs terminated when it is lost, and `unavailable`/`unknown` where a deadline cannot be established. No operator command starts it. See "The independent domain watchdog, as implemented"                                         |
 | Socket grant (`socket_grant.rs`)                                   | Implemented as a library and as `service::serve_gated`: signed job tokens, peer binding, expiry, durable revocation, delegation. Not wired to `fastenv serve`. See "Socket grant, as implemented"                                                                                                                                                                                                                                                                                                               |
 | `unknown` for a lost reply, a mismatched reply, no resend          | Implemented in `WireBackend`. A request never written is `NotSent`, the only safe retry                                                                                                                                                                                                                                                                                                                                                                                                                         |
 | Bounded, cancellable streams with an explicit gap                  | Implemented as `Stream` and `StreamSender`. `WireBackend` has no streaming transport, so its `events` and `logs` are refused                                                                                                                                                                                                                                                                                                                                                                                    |
@@ -643,6 +643,16 @@ case and the dropped-restriction defeat run are executed, but at fixture tier by
 Only the `grant_host_*` runs on a protected grant host can close the row, and
 none has run ("What the I-5 defeat run recorded" in
 [redesign-architecture.md](redesign-architecture.md)).
+
+`Deadline survives daemon death` is the row `fastenv-runtime-watchdog` owns, and
+it stays a gap. The watchdog exists and the behaviour the row describes is
+executed end to end against real processes
+(`crates/fastenv/tests/runtime_watchdog.rs`, "The independent domain watchdog,
+as implemented"), but that run is the version 1 server under the cgroup
+fixture, not a conformance provider: no provider of `Native` kind serves version
+1 through the conformance harness, and the `Docker` backend refuses
+`limits.wall_clock_secs` outright. The row closes when a `Native` provider runs
+the case, not before.
 
 The skipped case is `host-process-identity-is-pinned`, which needs a readable
 procfs and a child process. The two tests of `provider_conformance.rs` that run
@@ -1268,10 +1278,13 @@ Not implemented by this feature, and not claimed:
   admitted by form, must be named in the grant, and is hashed into the
   generation's immutable spec digest, and nothing else uses it. The layer cache
   and the live registry source are still called by no server.
-- The domain watchdog, the preparation timeout and the health contract. The
-  launcher owns its own wait for `prepared`; a job that never reaches the
-  barrier fails `prepare` through the launcher's error, with no deadline of the
-  server's own. `status` reports `health: unobserved`.
+- The preparation timeout and the health contract. The launcher owns its own
+  wait for `prepared`; a job that never reaches the barrier fails `prepare`
+  through the launcher's error, with no deadline of the server's own. `status`
+  reports `health: unobserved`. The wall-clock deadline of a timed job is not
+  the server's either: `fastenv-runtime-watchdog` put it in the independent
+  domain watchdog, and this server only admits, enrolls and reconciles it
+  ("The independent domain watchdog, as implemented").
 - Event and log streams. No streaming transport is served, so `events` and
   `logs` are `false` in `Capabilities` and the client refuses them.
 - Volumes, the per-grant caps on log retention, connections and network
@@ -1414,6 +1427,148 @@ Not implemented by this feature, and not claimed:
   evidence: it proves the lease, the fence, the atomic reservation, the
   durability and the refusals, and it proves no containment and no profile. No
   profile is supported because of this feature.
+
+### The independent domain watchdog, as implemented
+
+Feature `fastenv-runtime-watchdog`. Code: `crates/fastenv/src/watchdog.rs`
+(the watchdog process and the daemon's enroller) and its wiring in
+`crates/fastenv/src/wire_server.rs` (`admit_deadline`, `enroll_deadline`,
+`require_deadline_ack`, `abandon_prepared`, `reconcile_deadline`). Evidence is
+`crates/fastenv/src/watchdog.rs`'s unit suite (8 tests) and
+`crates/fastenv/tests/runtime_watchdog.rs` (9 fixtures and one defeat run,
+across three real operating-system processes).
+
+What it is. One watchdog per trust domain, in its own process, under the same
+ordinary uid as the daemon (RL-1). It holds no socket and accepts no command:
+its whole input is the fsynced enrollment records the daemon writes under
+`<state>/watchdog`, each naming one incarnation, its wall-clock deadline, its
+daemon-owned cgroup `inc-<incarnation>` and the pinned process identity the
+journal recorded for it. It runs inside the domain's control-plane reserve,
+which `quota::admission::DomainConfig::work_budget` already withholds from every
+workload, so it takes no workload reservation and adds no reservation class.
+
+Rules as implemented:
+
+- **Enforcement is the watchdog's alone.** The daemon admits, enrolls and
+  reconciles; it runs no deadline timer, because a timer in the request-serving
+  process is what a crash disables. The watchdog kills the job at its deadline
+  whether or not any daemon is alive.
+- **One per domain, with a monotonic epoch.** The directory is held by an
+  exclusive `flock`; a second watchdog on it refuses. Each generation takes the
+  next epoch, and an acknowledgment names the epoch that wrote it, so an
+  acknowledgment a dead generation wrote never passes for a live one.
+- **Liveness is proven, not assumed.** The holder record carries the watchdog's
+  boot ID, pid and start time, and a heartbeat it rewrites once per pass. The
+  daemon counts a watchdog live only when that process is the one the record
+  names and its heartbeat is inside `Config::watchdog_stale_after_ms`.
+- **A timed job is admitted only under a live watchdog.** `prepare` of a spec
+  with `limits.wall_clock_secs` above zero checks supervision before an
+  incarnation is allocated, anything is charged and anything is launched.
+  Without one it is refused by field with the capability it lacks, and nothing
+  is allocated or charged.
+- **A timed job activates only after acknowledgment.** `prepare` enrolls the
+  deadline after the process identity is durable and before the incarnation is
+  `Prepared`, then waits `Config::deadline_ack_wait_ms` for an acknowledgment at
+  the live epoch. Without one the held job is abandoned: the barrier closes, it
+  exits having run no image code, its cgroup goes and its reservation is
+  released. `activate` checks the acknowledgment again against the epoch that is
+  live then, so a watchdog that died between `prepare` and `activate` stops the
+  release.
+- **The deadline is measured from preparation.** The job runs no code until it
+  activates, so a deadline taken at `prepare` can only fire earlier than one
+  taken at activation, never later: the bound stays a bound. There is no
+  renewal, and none is claimed.
+- **Nothing is signalled that cannot be proven.** At the deadline the watchdog
+  opens a pidfd for the enrolled pid, re-observes its start time and cgroup
+  against the enrolled ones, and sends `SIGTERM` then `SIGKILL` through that
+  pidfd alone (`Config::deadline_grace_ms`). A pid that fails any part is left
+  alone; only the named cgroup is killed. An enrollment written under another
+  boot ID is retired without a signal, because its process died with the host.
+- **No outcome means "the deadline was met".** The terminal record is
+  `Enforced { pinned }` when something was ended, `Vanished` when the deadline
+  passed with nothing of the job left to end, or `HostRebooted`. A deadline with
+  no live watchdog reads `Unavailable` with the reason; records that cannot be
+  read read `Unknown`. `Enroller::observation` has no success arm.
+- **One unreadable record never hides the rest.** An enrollment that is present
+  and does not parse is reported by name — `Pass::undecided` in the watchdog,
+  `RecoveryView::deadlines_unknown` at restart — and every other deadline in the
+  directory is still acknowledged, enforced and reconciled.
+- **Loss of the watchdog closes admission and reconciles.** While no watchdog is
+  live, every timed-job `prepare` is refused. `Server::open` re-checks every
+  deadline it previously admitted before the first reply: one the live watchdog
+  acknowledges again is `deadlines_supervised`; one whose incarnation the journal
+  no longer holds live is `deadlines_released`; one nobody will acknowledge is
+  terminated by job policy, by cgroup and by name, and is
+  `deadlines_terminated_unsupervised`. A long-lived service without a wall clock
+  enrolls nothing and is adopted as before.
+- **Release is the daemon's.** `stop` and `remove` drop the enrollment after the
+  job is ended and its cgroup and reservation are released. The acknowledgment
+  is removed before the enrollment, so a watchdog reading between the two finds
+  an enrollment it has not acknowledged at its epoch and does not enforce it.
+  Any terminal record it already wrote stays readable.
+
+Refusals this feature adds. Each is a `Refusal` by field, with the `deadline`
+capability named, and each is answered before any image code runs.
+
+| Field                    | Reason                      | Refused when                                                                                                    | Missing capability |
+| ------------------------ | --------------------------- | --------------------------------------------------------------------------------------------------------------- | ------------------ |
+| `limits.wall_clock_secs` | `watchdog-unavailable`      | `prepare` or `activate` of a timed job while no live watchdog holds the domain. Nothing is allocated or charged | `deadline`         |
+| `limits.wall_clock_secs` | `deadline-not-acknowledged` | The live watchdog did not acknowledge the enrollment inside the bound, or has not acknowledged it by `activate` | `deadline`         |
+| `limits.wall_clock_secs` | `deadline-not-durable`      | The enrollment record cannot be written, so no deadline is durable                                              | `deadline`         |
+| `limits.wall_clock_secs` | `identity-not-durable`      | No pinned process identity exists to tie the deadline to                                                        | `deadline`         |
+| `limits.wall_clock_secs` | `deadline-unknown`          | The watchdog's records cannot be read, so the deadline cannot be established                                    | `deadline`         |
+
+A wall-clock deadline is not a static capability of the version 1 server, and
+`Capabilities` gains no field for it: support holds only while a live domain
+watchdog has acknowledged the deadline. The `Docker` backend still refuses
+`limits.wall_clock_secs` outright ("Docker backend, as implemented"); that
+adapter has no watchdog.
+
+What ran, and what is a fixture. `crates/fastenv/tests/runtime_watchdog.rs` runs
+three separate operating-system processes — the test, the version 1 daemon and
+the domain watchdog — over a real unix socket with `SO_PASSCRED`, signed job
+tokens bound to the kernel's view of the sender, a real fsynced journal, a real
+on-disk admission ledger, fsynced enrollment and acknowledgment records, a real
+barrier pipe and a real `/bin/sh` that execs `sleep`. The daemon and the
+watchdog are ended with `SIGKILL`, independently and together, and the next
+daemon reconciles. cgroup v2 delegation is the one fixture, the same
+`wire_server::fixture` tree `tests/wire_lifecycle.rs` uses, read by both the
+daemon and the watchdog. Start times, pidfds, signals and kills stay the
+kernel's. The run therefore proves the supervision, the durability and the
+refusals; it proves no containment and no profile, and it is developer-host
+(advisory) evidence, never grant-tier proof.
+
+| Case                                                                                 | What it asserts                                                                                                                                                                                                                                                              |
+| ------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `a_timed_job_outlives_its_daemon_and_the_watchdog_still_ends_it_at_its_deadline`     | The acknowledgment names the live epoch and the enrollment pins the exact pid; the daemon is SIGKILLed, the job keeps running, and the watchdog ends it at its deadline, `pinned`; the next daemon reports `exited_unobserved` and the cgroup is gone                        |
+| `a_timed_job_is_not_activated_until_its_deadline_is_acknowledged`                    | A watchdog that acknowledges nothing: `prepare` is `deadline-not-acknowledged` with `deadline`, the job ran no image code and its cgroup and reservation are gone; the next generation acknowledges and the same service runs                                                |
+| `a_timed_job_is_refused_while_no_watchdog_holds_the_domain_and_a_service_still_runs` | `watchdog-unavailable` with `deadline`, and no incarnation allocated at all; a service with no wall clock prepares, activates and enrolls nothing                                                                                                                            |
+| `losing_the_watchdog_closes_admission_and_the_restart_terminates_the_timed_job`      | The watchdog is SIGKILLed under a running timed job: another timed job is refused, the running one is not ended by the loss alone and reads `Unavailable`, and the next daemon terminates it as `deadlines_terminated_unsupervised`                                          |
+| `losing_every_supervisor_reports_an_unavailable_deadline_and_never_a_met_one`        | Daemon and watchdog both SIGKILLed: the job outlives its deadline, every reading is `Unavailable`, no outcome record claims an enforcement, and recovery terminates the job rather than call the deadline met                                                                |
+| `a_recovered_daemon_releases_the_deadline_of_a_job_that_is_already_over`             | Both supervisors and the job are gone, as a host reboot leaves them: the inventory reports `exited_unobserved`, the deadline is `deadlines_released` rather than supervised or enforced, and the reservation and cgroup are given back                                       |
+| `an_enrollment_from_a_previous_boot_is_retired_without_signalling_anything`          | The durable enrollment of a live timed job is rewritten to name another boot, as a reboot would leave it, and a real watchdog of this boot reads it: the verdict is `HostRebooted`, nothing is signalled, the process keeps its cgroup, and the deadline reads `Unavailable` |
+| `the_watchdog_never_signals_a_pid_that_is_no_longer_the_enrolled_process`            | The host reports the enrolled pid as another process: the verdict is `Vanished`, not an enforcement, and the process that holds the pid is alive and unsignalled                                                                                                             |
+| `a_second_watchdog_on_one_domain_refuses_and_the_first_keeps_the_domain`             | The second watchdog refuses on the lock and exits non-zero; the first still acknowledges a timed job at epoch 1                                                                                                                                                              |
+
+Defeat run, in `tests/runtime_watchdog.rs`:
+
+| Mechanism removed                                                 | Fixture and result                                                                                                                                                                                                                                                                                           |
+| ----------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Independent deadline enrollment (`Defeat::NoIndependentDeadline`) | The deadline is held by a thread of the request-serving daemon, the way a controller that owns its own timer holds it, and nothing is enrolled. The daemon is SIGKILLed: the timed job outlives its deadline and the watchdog has no record of it. The same sequence undefeated ends the job at its deadline |
+
+Not implemented by this feature, and not claimed:
+
+- Renewal. Deadlines are absolute from enrollment. There is no lease the daemon
+  refreshes, so "misses renewal" in chapter 3 is not a kill condition here.
+- An operator command. Nothing starts the watchdog but the tests above, the same
+  as `service::serve_v1` for the daemon it supervises. `fastenv serve` still
+  serves version 0 only.
+- CPU-time and disk deadlines. Only `limits.wall_clock_secs` is supervised;
+  `cpu` and `disk` stay the cgroup's and the quota's.
+- Grant-tier proof. The run uses the cgroup fixture, so it proves no profile and
+  no containment. `deadline-survives-daemon-death` therefore stays an open
+  conformance row (see the gap table above): no `Native` provider serves
+  version 1 through the conformance harness.
 
 ### The log pipeline, as implemented
 
@@ -1625,6 +1780,11 @@ and each writes a `denial` record except `persistence-failed`.
 | `incarnation`         | `identity-not-durable`            | `activate` before a process identity is durable                                |
 | `journal`             | `persistence-failed`              | A record cannot be written. New work is refused                                |
 
+The independent domain watchdog adds the `limits.wall_clock_secs` refusals of
+"The independent domain watchdog, as implemented". Each names the `deadline`
+capability, and none of them is a static `Capabilities` field: a wall-clock
+deadline holds only while a live domain watchdog has acknowledged it.
+
 The log pipeline adds these refusals (`log_pipeline::PipelineError::refusal`).
 They are a library's refusals: no server serves them yet, and each is a
 `Refusal` with a field, a reason and, where one applies, the missing capability.
@@ -1715,7 +1875,7 @@ missing capability named. They add to the shared matrix above.
 | Any `network.egress`, including `collector` | `network.egress`         | `egress:<name>`          | Bridge membership restricts traffic to no endpoint. A container has `--network none`         |
 | Any `network.ingress`                       | `network.ingress`        | `ingress`                | No port is published and no address reserved                                                 |
 | `limits.disk_bytes`                         | `limits.disk_bytes`      | `disk`                   | No hard or observed disk bound is implemented                                                |
-| `limits.wall_clock_secs`                    | `limits.wall_clock_secs` | `deadline`               | A deadline held by this controller dies with it, and no durable watchdog exists              |
+| `limits.wall_clock_secs`                    | `limits.wall_clock_secs` | `deadline`               | A deadline held by this controller dies with it, and this adapter enrolls with no watchdog   |
 | `exec` with limits                          | `limits`                 | `exec-limits`            | They are not enforced                                                                        |
 | `pull`                                      | `op`                     | `op:pull`                | No image admission is wired                                                                  |
 | Warm fork (`fork`)                          | not a version 1 mutation | none                     | Refused by name as an unknown operation                                                      |
@@ -1801,14 +1961,15 @@ from `ActivationGrant::authorize` and `Barrier::release`, and leave the barrier 
 
 ### Owner decision state
 
-| Decision                                | State                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
-| --------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Collector egress                        | Decided 25 October 2026: always explicitly granted, never automatic (chapter 8)                                                                                                                                                                                                                                                                                                                                                                                                                           |
-| Socket grant form                       | Decided 25 October 2026: job-scoped signed tokens, per-connection capabilities rejected (chapter 9). Implemented as a library and gated connection by `fastenv-socket-grant`                                                                                                                                                                                                                                                                                                                              |
-| `trusted` tier                          | Decided 25 October 2026: rejected (`prd.md` section 0). The Docker backend is the supported alternative                                                                                                                                                                                                                                                                                                                                                                                                   |
-| Sibling placement versus native nesting | **Resolved.** Confirmed owner requirement of 23 October 2026 (`prd.md`, nesting paper; reconciled 27 October 2026): native nesting requires recursive hierarchical containment, parent-owned lifetime and independent non-escalation enforcement. Sibling placement (peer services started with parent labels) is explicitly distinct and cannot satisfy native nested acceptance. Engineering mechanism feasibility belongs to the bounded prototype without weakening RL-1 through RL-9 or payload I-5. |
-| Activation in flight at restart         | **Implementer default, accepted under the owner delegation of 25 October 2026 (most conservative option: never signal a process the journal cannot prove, so it stays pinned and the owner can resolve it).** An `Activating` incarnation becomes `Uncertain`, stays pinned and keeps running. Killing it instead is the alternative. Chapter 4 does not say                                                                                                                                              |
-| ctl agent runtime migration             | Decided 25 October 2026: allowed only after CI parity. Docker stays the default. It needs its own explicit operator switch, and a request before the conditions hold is refused by name (chapter 10)                                                                                                                                                                                                                                                                                                      |
+| Decision                                  | State                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
+| ----------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Collector egress                          | Decided 25 October 2026: always explicitly granted, never automatic (chapter 8)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| Socket grant form                         | Decided 25 October 2026: job-scoped signed tokens, per-connection capabilities rejected (chapter 9). Implemented as a library and gated connection by `fastenv-socket-grant`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
+| `trusted` tier                            | Decided 25 October 2026: rejected (`prd.md` section 0). The Docker backend is the supported alternative                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| Sibling placement versus native nesting   | **Resolved.** Confirmed owner requirement of 23 October 2026 (`prd.md`, nesting paper; reconciled 27 October 2026): native nesting requires recursive hierarchical containment, parent-owned lifetime and independent non-escalation enforcement. Sibling placement (peer services started with parent labels) is explicitly distinct and cannot satisfy native nested acceptance. Engineering mechanism feasibility belongs to the bounded prototype without weakening RL-1 through RL-9 or payload I-5.                                                                                                                                                                                                                                                 |
+| Activation in flight at restart           | **Implementer default, accepted under the owner delegation of 25 October 2026 (most conservative option: never signal a process the journal cannot prove, so it stays pinned and the owner can resolve it).** An `Activating` incarnation becomes `Uncertain`, stays pinned and keeps running. Killing it instead is the alternative. Chapter 4 does not say                                                                                                                                                                                                                                                                                                                                                                                              |
+| Timed-job deadline origin and loss policy | **Implementer defaults, taken as the conservative options and not owner decisions.** Chapter 4 says a wall-clock deadline is enrolled "before job activation" and chapter 3 says "job policy can require termination", without fixing either. `fastenv-runtime-watchdog` measures the deadline from `prepare`, because the job runs no code until it activates so the bound can only fire early, never late; and at restart it terminates a timed job no live watchdog will acknowledge, rather than adopt it on a bound nobody holds. Adopting instead, and measuring from the barrier release, are the alternatives. Renewal is not implemented at all, so chapter 3's "misses renewal" is not a kill condition: deadlines are absolute from enrollment |
+| ctl agent runtime migration               | Decided 25 October 2026: allowed only after CI parity. Docker stays the default. It needs its own explicit operator switch, and a request before the conditions hold is refused by name (chapter 10)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
 
 This contract reflects the confirmed canonical owner requirements. Mechanism
 feasibility is prototyped under bounded tasks without weakening security invariants.

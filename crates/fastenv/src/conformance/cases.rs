@@ -120,8 +120,14 @@ pub static CATALOG: &[CaseSpec] = &[
         "the version 1 spec has no volume object and no hard quota exists, so exclusive-writer fencing, unproven-quota refusal and full-disk inspection cannot be exercised"),
     gap!("limits-oom-cpu-pids-and-observed-disk", "Limits", NATIVE_AND_CI, "fastenv-seam-services",
         "no version 1 server creates cgroups, so group OOM, CPU throttling, pid refusal and observed-disk overshoot are not observable"),
+    // Plan: fastenv-runtime-watchdog
+    // Status: the independent domain watchdog is implemented (`watchdog.rs`) and the behaviour this row
+    //         describes is executed against real processes by `tests/runtime_watchdog.rs`. That run drives
+    //         the version 1 server under the cgroup fixture, not a conformance provider, so the row stays
+    //         open: no Native provider serves version 1 through this harness, and the Docker backend
+    //         refuses `limits.wall_clock_secs` outright.
     gap!("deadline-survives-daemon-death", "Limits", &["native-worker", "ci-isolated"], "fastenv-runtime-watchdog",
-        "no domain watchdog exists, so a deadline cannot be shown to survive death of the serving process"),
+        "the domain watchdog exists and is proven against real processes by crates/fastenv/tests/runtime_watchdog.rs, but no conformance provider enrolls a deadline with it: no Native provider serves version 1, and the Docker backend refuses limits.wall_clock_secs"),
     gap!("credentials-ccsd-activation-and-proxy-only", "Credentials", &["native-agent-proxy"], "fastenv-credential-activation",
         "credentials.mode ccsd-proxy is refused today and CCSD offers no workload lease, so activation binding and stale-liveness invalidation cannot be exercised"),
     gap!("logs-monitoring-and-redaction-order", "Events/logs", &["native-agent-proxy"], "fastenv-runtime-log-pipeline",
