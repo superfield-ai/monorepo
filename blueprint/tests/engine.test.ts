@@ -10,9 +10,13 @@ import { messageSSE } from "../engine/anthropic.ts";
 import { checkToolTurns, Engine, EngineError, type EngineRequest, manifestRefusals, type Manifest, releaseIndex } from "../engine/core.ts";
 import { parseChat } from "../engine/openai.ts";
 import { configFromEnv, serve } from "../engine/serve.ts";
-import { OpenAIUpstream } from "../engine/upstream.ts";
+import { keepLoopbackDirect, OpenAIUpstream } from "../engine/upstream.ts";
 import { completion, type FakeUpstream, startFakeUpstream } from "./fixtures/fake-upstream.ts";
 import { REPO, tempDir, toolEnv } from "./helpers.ts";
+
+// A CI lane may set HTTP_PROXY with an empty NO_PROXY. These tests talk to loopback servers only, and must reach
+// them directly, as the engine does (engine/upstream.ts).
+keepLoopbackDirect();
 
 const TOKEN = "engine-test-token-0123456789abcdef";
 const MODEL = "blueprint-agent-v0";
@@ -530,6 +534,71 @@ describe("rule text stays on approved upstreams", () => {
     expect(manifestRefusals(without as unknown as Manifest).join()).toContain("approved_upstreams");
     expect(manifestRefusals({ ...manifest, approved_upstreams: ["http://example.com/v1"] }).join()).toContain("approved_upstreams");
   });
+});
+
+describe("a proxy in the environment never sees loopback traffic", () => {
+  // The CI lane's shape (ctl/crates/flowd/src/server.rs, apply_granted_capabilities): HTTP_PROXY and HTTPS_PROXY
+  // set, NO_PROXY empty. The stand-in proxy refuses everything and counts what reached it.
+  let proxyHits = 0;
+  let proxy: ReturnType<typeof Bun.serve>;
+  beforeAll(() => {
+    proxy = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => (proxyHits++, new Response("refused by proxy", { status: 403 })) });
+  });
+  afterAll(() => proxy.stop(true));
+  const proxied = (extra: Record<string, string>) => {
+    const p = `http://127.0.0.1:${proxy.port}`;
+    return toolEnv({ HTTP_PROXY: p, HTTPS_PROXY: p, http_proxy: p, https_proxy: p, NO_PROXY: "", no_proxy: "", ...extra });
+  };
+
+  test("keepLoopbackDirect adds the loopback hosts and keeps what was there", () => {
+    const env: Record<string, string | undefined> = { NO_PROXY: "corp.example", no_proxy: "" };
+    keepLoopbackDirect(env);
+    expect(env.NO_PROXY).toBe("corp.example,127.0.0.1,localhost,::1,[::1]");
+    expect(env.no_proxy).toBe("127.0.0.1,localhost,::1,[::1]");
+  });
+
+  test("the engine process reaches its loopback upstream directly, so rule text never reaches the proxy", async () => {
+    const dir = tempDir();
+    try {
+      const keyFile = path.join(dir, "key");
+      fs.writeFileSync(keyFile, TOKEN, { mode: 0o600 });
+      const p = Bun.spawn([process.execPath, "--no-install", path.join(REPO, "engine", "serve.ts")], {
+        env: proxied({ BLUEPRINT_ENGINE_API_KEY_FILE: keyFile, BLUEPRINT_ENGINE_UPSTREAM_URL: up.url, BLUEPRINT_ENGINE_UPSTREAM_MODEL: "fake-upstream-model", BLUEPRINT_ENGINE_PORT: "0" }),
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      try {
+        const { value } = await (p.stdout as ReadableStream<Uint8Array>).getReader().read();
+        const at = new TextDecoder().decode(value).match(/http:\/\/[0-9.]+:\d+/)?.[0] as string;
+        const before = up.requests.length;
+        const r = await openai({ model: MODEL, messages: [{ role: "user", content: "through no proxy" }] }, {}, at);
+        expect(r.status).toBe(200);
+        expect((await r.json()).choices[0].message.content).toContain("Blueprint engine answer");
+        expect(up.requests.length).toBe(before + 1);
+        expect(JSON.stringify(lastUpstream().body)).toContain("Release index sha256:");
+        expect(proxyHits).toBe(0);
+      } finally {
+        p.kill();
+        await p.exited;
+      }
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }, 20_000);
+
+  test("the decision generator reaches its loopback upstream directly", async () => {
+    const req = { format: "eval-generator-request/1", task: "t", question_rule_ids: ["X-1"], allowed_options: ["review", "insufficient_context"], context: [] };
+    const p = Bun.spawn([process.execPath, "--no-install", path.join(REPO, "engine", "decide.ts")], {
+      env: proxied({ BLUEPRINT_ENGINE_UPSTREAM_URL: up.url, BLUEPRINT_ENGINE_UPSTREAM_MODEL: "fake-upstream-model" }),
+      stdin: new TextEncoder().encode(JSON.stringify(req)),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const out = await new Response(p.stdout as ReadableStream).text();
+    expect(await p.exited).toBe(0);
+    expect(JSON.parse(out).decision).toBe("insufficient_context");
+    expect(proxyHits).toBe(0);
+  }, 20_000);
 });
 
 describe("tuning admission", () => {

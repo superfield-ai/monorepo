@@ -5,8 +5,13 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import * as path from "node:path";
 import { modelVersion } from "../engine/decide.ts";
 import { releaseIndex } from "../engine/core.ts";
+import { keepLoopbackDirect } from "../engine/upstream.ts";
 import { AGENT_WORKFLOWS, agentGate, run } from "../evaluate_baselines.ts";
 import { REPO, toolEnv } from "./helpers.ts";
+
+// The harness runs engine/decide.ts as a child; it reaches the loopback fake upstream directly even when the lane
+// sets a proxy (engine/upstream.ts). This process keeps loopback direct too.
+keepLoopbackDirect();
 
 const CLIENTS = ["opencode", "claude-code"];
 const index = releaseIndex();

@@ -3,7 +3,26 @@
 // The upstream is configuration, not code, as for Dave (platform/docs/onboarding.md section 3): a base URL, a
 // pinned model ID, and a key file. It is called without streaming. The adapters stream the finished answer in
 // their own protocol. Tool calls keep the IDs the engine mints, so the next turn's tool results match them.
-import { type Backend, type Block, EngineError, type EngineRequest, type Finish, newId, type Usage } from "./core.ts";
+import { type Backend, type Block, EngineError, type EngineRequest, type Finish, isLoopback, newId, type Usage } from "./core.ts";
+
+/** Hosts that never go through a proxy: a loopback upstream is on this machine, and its prompt holds rule text. */
+export const LOOPBACK_HOSTS = ["127.0.0.1", "localhost", "::1", "[::1]"];
+
+/**
+ * bun's fetch sends even a loopback request through HTTP_PROXY / HTTPS_PROXY unless NO_PROXY names the host (bun
+ * 1.3.14 and 1.4.4; in 1.3.14 node:http does too). A CI lane or sandbox that sets a proxy and an empty NO_PROXY
+ * (flowd's `apply_granted_capabilities`, ctl/crates/flowd/src/server.rs, and ctl/crates/sandbox/src/egress.rs)
+ * would then send a loopback upstream's prompt, which holds Blueprint rule text, to the proxy. So this process adds
+ * the loopback hosts to NO_PROXY and no_proxy, keeping what is already there. bun reads them on every request.
+ */
+export function keepLoopbackDirect(env: Record<string, string | undefined> = process.env): void {
+  for (const name of ["NO_PROXY", "no_proxy"]) {
+    const have = (env[name] ?? "").split(",").map((h) => h.trim()).filter(Boolean);
+    const add = LOOPBACK_HOSTS.filter((h) => !have.includes(h));
+    if (add.length > 0) env[name] = [...have, ...add].join(",");
+  }
+}
+keepLoopbackDirect();
 
 export interface UpstreamConfig {
   baseUrl: string;
@@ -97,6 +116,8 @@ export class OpenAIUpstream implements Backend {
   }
 
   async complete(req: EngineRequest, signal: AbortSignal) {
+    // Checked on every call, so nothing that resets the environment later can route rule text to a proxy.
+    if (isLoopback(this.cfg.baseUrl)) keepLoopbackDirect();
     const headers: Record<string, string> = { "content-type": "application/json" };
     if (this.cfg.key) headers.authorization = `Bearer ${this.cfg.key}`;
     const res = await fetch(`${this.cfg.baseUrl.replace(/\/$/, "")}/chat/completions`, {
