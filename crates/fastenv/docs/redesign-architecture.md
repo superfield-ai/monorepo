@@ -707,8 +707,9 @@ grant host has run them. Until one does:
 
 ### The commit the fixture run ran at
 
-The commit is recorded by the commit that follows the one adding this section,
-because a commit cannot name its own hash. It is reproduced by
+The fixture run recorded above ran at commit `29bedd08`, the commit that added
+`ns::i5_run`, on the host and kernel named in "Host and commit". A commit cannot
+name its own hash, so this line is the commit after it. It is reproduced by
 `cargo test -p fastenv --lib ns::i5_run -- --nocapture`, and by
 `cargo test -p fastenv --lib security_regression` for the list regressions. A
 different host will record different verdicts for the 24 calls above, because
