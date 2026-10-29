@@ -6,10 +6,15 @@
 //   - crates/fastenv/docs/service-seam.md ("Socket grant, as implemented")
 //
 // Authority is carried by a token, never by a connection. An accepted
-// connection proves only the peer identity (SO_PEERCRED and a pidfd). Every
-// request presents a token, and the daemon checks the token and the peer
-// together. Passing a connected descriptor to another process delegates
-// nothing: the new holder has no token bound to its own enrollment.
+// connection establishes only the initial peer identity; connection creation
+// identity alone cannot establish sender identity. Every request presents a
+// token, and the daemon verifies the actual request sender (via SCM_CREDENTIALS
+// and a pinned pidfd) bound to the enrolled incarnation, cgroup, boot and token,
+// with bounded framing.
+// Passing a connected descriptor to another process delegates nothing:
+// a live original holder transferring both descriptor and token to another
+// enrolled process cannot authorize that process. Authorized application proxying
+// is outside this guarantee.
 //
 // Fail closed. A token that is malformed, forged, from another service
 // generation, copied to another peer, expired, or revoked is refused with a
@@ -241,13 +246,46 @@ pub trait PeerProof: Send {
     fn now(&self) -> io::Result<Option<Peer>>;
 }
 
-/// SO_PEERCRED plus a pidfd held for the life of the connection. The pidfd
-/// names one process, so a reused PID is never taken for the peer.
-pub struct StreamPeer {
+/// One process held by a pidfd. The pidfd names one process, so a reused PID
+/// is never taken for it.
+struct Pinned {
     uid: u32,
     pid: u32,
     pin: Box<dyn Pin>,
 }
+
+impl Pinned {
+    fn of(pid: u32, uid: u32) -> io::Result<Pinned> {
+        let probe = LinuxProbe::new(Path::new("/sys/fs/cgroup"), "");
+        let first = crate::recovery::observe_proc(Path::new("/proc"), pid)?;
+        let pin = probe
+            .pin(pid)?
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "the process is gone"))?;
+        // The PID could have been reused before the pidfd opened.
+        if first.is_none() || pin.observed()? != first {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "the process identity changed while it was pinned",
+            ));
+        }
+        Ok(Pinned { uid, pid, pin })
+    }
+
+    fn now(&self) -> io::Result<Option<Peer>> {
+        Ok(self.pin.observed()?.map(|o: Observed| Peer {
+            uid: self.uid,
+            pid: self.pid,
+            start_time: o.start_time,
+            cgroup: o.cgroup,
+        }))
+    }
+}
+
+/// SO_PEERCRED plus a pidfd held for the life of the connection. It names the
+/// process that created the connection, which is not always the process that
+/// sends a request on it: a connected descriptor can be passed on. It never
+/// authorizes a request on a stream by itself (`Conn::admit_sender`).
+pub struct StreamPeer(Pinned);
 
 impl StreamPeer {
     pub fn of(stream: &UnixStream) -> io::Result<StreamPeer> {
@@ -277,35 +315,37 @@ impl StreamPeer {
                 "the peer has no PID in the daemon's namespace",
             ));
         }
-        let pid = cred.pid as u32;
-        let probe = LinuxProbe::new(Path::new("/sys/fs/cgroup"), "");
-        let first = crate::recovery::observe_proc(Path::new("/proc"), pid)?;
-        let pin = probe
-            .pin(pid)?
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "the peer is gone"))?;
-        // The PID could have been reused before the pidfd opened.
-        if first.is_none() || pin.observed()? != first {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "the peer identity changed while it was pinned",
-            ));
-        }
-        Ok(StreamPeer {
-            uid: cred.uid,
-            pid,
-            pin,
-        })
+        Ok(StreamPeer(Pinned::of(cred.pid as u32, cred.uid)?))
     }
 }
 
 impl PeerProof for StreamPeer {
     fn now(&self) -> io::Result<Option<Peer>> {
-        Ok(self.pin.observed()?.map(|o: Observed| Peer {
-            uid: self.uid,
-            pid: self.pid,
-            start_time: o.start_time,
-            cgroup: o.cgroup,
-        }))
+        self.0.now()
+    }
+}
+
+/// The process that sent one request, named by the kernel's `SCM_CREDENTIALS`
+/// for the bytes of that request and pinned through a pidfd.
+///
+/// The kernel lets a sender name another PID only with `CAP_SYS_ADMIN` over
+/// that PID's namespace, and another uid only with `CAP_SETUID`. A fastenv job
+/// holds no capability (`ns::drop_all_capabilities`). The PID is read when the
+/// gate reads the bytes: a sender that exited by then is refused, and a reused
+/// PID names a process whose start time no enrollment holds.
+pub struct SenderPeer(Pinned);
+
+impl SenderPeer {
+    /// Pin the sender. Fails if the process is gone or changed before it was
+    /// pinned.
+    pub fn of(pid: u32, uid: u32) -> io::Result<SenderPeer> {
+        Ok(SenderPeer(Pinned::of(pid, uid)?))
+    }
+}
+
+impl PeerProof for SenderPeer {
+    fn now(&self) -> io::Result<Option<Peer>> {
+        self.0.now()
     }
 }
 
@@ -651,14 +691,29 @@ impl Authority {
     // ---- connections -----------------------------------------------------------
 
     /// Accept a connection: pin the peer and register the stream so that a
-    /// revocation can close it.
+    /// revocation can close it. The pinned peer is only the creator of the
+    /// connection, so every request on it needs its own sender proof
+    /// (`Conn::admit_sender`). Bytes the peer wrote before SO_PASSCRED was on
+    /// carry no sender and are refused: turn it on for the listener
+    /// (`enable_passcred`) so that an accepted stream has it from the start.
     pub fn connect_stream(self: &Arc<Self>, stream: &UnixStream) -> io::Result<Conn> {
+        enable_passcred(stream)?;
         let peer = StreamPeer::of(stream)?;
-        Ok(self.connect(Box::new(peer), stream.try_clone().ok()))
+        Ok(self.register(Box::new(peer), stream.try_clone().ok(), true))
     }
 
-    /// Accept a connection with a given proof of the peer.
+    /// Accept a connection with a given proof of the peer. The caller vouches
+    /// that `peer` names the sender of every request `Conn::admit` checks.
     pub fn connect(self: &Arc<Self>, peer: Box<dyn PeerProof>, stream: Option<UnixStream>) -> Conn {
+        self.register(peer, stream, false)
+    }
+
+    fn register(
+        self: &Arc<Self>,
+        peer: Box<dyn PeerProof>,
+        stream: Option<UnixStream>,
+        creator_only: bool,
+    ) -> Conn {
         let mut g = self.lock();
         g.next_conn += 1;
         let id = g.next_conn;
@@ -673,7 +728,10 @@ impl Authority {
             auth: Arc::clone(self),
             id,
             peer,
+            creator_only,
             refusals: 0,
+            #[cfg(debug_assertions)]
+            defeat: Defeat::None,
         }
     }
 
@@ -1149,12 +1207,27 @@ pub enum Admit {
     Admitted(Admission),
 }
 
+/// A switch that turns one protection off so a test can show it is load-bearing.
+/// It exists only when debug assertions are on.
+#[cfg(debug_assertions)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Defeat {
+    #[default]
+    None,
+    /// Substitute the original connection peer for per-request sender verification.
+    SubstituteConnectionPeer,
+}
+
 /// One accepted connection. It carries no authority.
 pub struct Conn {
     auth: Arc<Authority>,
     id: u64,
     peer: Box<dyn PeerProof>,
+    /// `peer` is the creator of a stream, never the sender of a request on it.
+    creator_only: bool,
     refusals: u32,
+    #[cfg(debug_assertions)]
+    pub defeat: Defeat,
 }
 
 impl Drop for Conn {
@@ -1174,9 +1247,17 @@ impl Conn {
         self.refusals >= REFUSALS_BEFORE_CLOSE
     }
 
-    /// Check one request line. The line is never echoed into a reply.
+    /// Check one request line against the peer given to `Authority::connect`.
+    /// A stream connection (`Authority::connect_stream`) refuses it as
+    /// `peer-unverifiable`: its creator is not proof of who sent the line.
     pub fn admit(&mut self, line: &str) -> Admit {
-        match self.admit_inner(line) {
+        self.admit_sender(line, None)
+    }
+
+    /// Check one request line against the process that sent it. The line is
+    /// never echoed into a reply.
+    pub fn admit_sender(&mut self, line: &str, sender: Option<&dyn PeerProof>) -> Admit {
+        match self.admit_inner(line, sender) {
             Ok(a) => a,
             Err(r) => {
                 self.refusals += 1;
@@ -1186,7 +1267,11 @@ impl Conn {
         }
     }
 
-    fn admit_inner(&mut self, line: &str) -> Result<Admit, Refusal> {
+    fn admit_inner(
+        &mut self,
+        line: &str,
+        sender: Option<&dyn PeerProof>,
+    ) -> Result<Admit, Refusal> {
         if line.len() > MAX_LINE_BYTES {
             return Err(refuse("request", TOKEN_INVALID));
         }
@@ -1202,7 +1287,18 @@ impl Conn {
                 None => return Err(refuse("token", TOKEN_MISSING)),
             }
         };
-        let claims = self.auth.verify(&wire, self.peer.as_ref())?;
+
+        #[cfg(debug_assertions)]
+        let sender = match self.defeat {
+            Defeat::SubstituteConnectionPeer => Some(self.peer.as_ref()),
+            Defeat::None => sender,
+        };
+        let peer: &dyn PeerProof = match sender {
+            Some(p) => p,
+            None if self.creator_only => return Err(refuse("peer", PEER_UNVERIFIABLE)),
+            None => self.peer.as_ref(),
+        };
+        let claims = self.auth.verify(&wire, peer)?;
         self.auth.note_seen(self.id, &claims);
         let view = view_of(&req)?;
         match view.op.as_str() {
@@ -1368,4 +1464,194 @@ impl Conn {
             json!({ "ok": true, "result": { "revoked": target } }),
         ))
     }
+}
+
+/// Ask the kernel to attach the sender's SCM_CREDENTIALS to every message.
+/// On a listener, every accepted stream inherits it, and bytes a client
+/// writes before the accept carry credentials too.
+pub fn enable_passcred(stream: &impl AsRawFd) -> io::Result<()> {
+    let on: libc::c_int = 1;
+    // SAFETY: `on` is a valid c_int for the call; SO_PASSCRED reads one.
+    let rc = unsafe {
+        libc::setsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PASSCRED,
+            &on as *const _ as *const libc::c_void,
+            std::mem::size_of_val(&on) as libc::socklen_t,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// A reader for UnixStream that enforces bounded line framing and extracts
+/// per-request sender credentials via SO_PASSCRED.
+pub struct FramedStreamReader {
+    stream: UnixStream,
+    buf: Vec<u8>,
+    current_cred: Option<libc::ucred>,
+    max_line_bytes: usize,
+}
+
+impl FramedStreamReader {
+    /// Create a new framed stream reader and enable SO_PASSCRED on the stream.
+    pub fn new(stream: UnixStream) -> io::Result<Self> {
+        enable_passcred(&stream)?;
+        Ok(FramedStreamReader {
+            stream,
+            buf: Vec::new(),
+            current_cred: None,
+            max_line_bytes: MAX_LINE_BYTES,
+        })
+    }
+
+    /// Read the next non-empty request line and its sender credentials.
+    /// Returns `Ok(None)` on clean EOF.
+    pub fn next_request(&mut self) -> io::Result<Option<(String, libc::ucred)>> {
+        loop {
+            if let Some(pos) = self.buf.iter().position(|&b| b == b'\n') {
+                if pos > self.max_line_bytes {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "line exceeded maximum allowed length",
+                    ));
+                }
+                let line_bytes = &self.buf[..pos];
+                let line_bytes = if line_bytes.ends_with(b"\r") {
+                    &line_bytes[..line_bytes.len() - 1]
+                } else {
+                    line_bytes
+                };
+                let line_str = std::str::from_utf8(line_bytes)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
+                    .to_owned();
+
+                let cred = self.current_cred.ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "missing credentials")
+                })?;
+
+                self.buf.drain(..=pos);
+                if self.buf.is_empty() {
+                    self.current_cred = None;
+                }
+
+                if line_str.trim().is_empty() {
+                    continue;
+                }
+                return Ok(Some((line_str, cred)));
+            }
+
+            if self.buf.len() > self.max_line_bytes {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "request line exceeded maximum length without newline",
+                ));
+            }
+
+            let mut chunk = [0u8; 8192];
+            let mut iov = libc::iovec {
+                iov_base: chunk.as_mut_ptr() as *mut libc::c_void,
+                iov_len: chunk.len(),
+            };
+            // `u64` elements align the buffer for `cmsghdr`. It holds the
+            // credentials and a few descriptors; more sets MSG_CTRUNC.
+            let mut cmsg_buf = [0u64; 16];
+            let mut msg = libc::msghdr {
+                msg_name: std::ptr::null_mut(),
+                msg_namelen: 0,
+                msg_iov: &mut iov,
+                msg_iovlen: 1,
+                msg_control: cmsg_buf.as_mut_ptr() as *mut libc::c_void,
+                msg_controllen: std::mem::size_of_val(&cmsg_buf) as _,
+                msg_flags: 0,
+            };
+
+            // SAFETY: `msg` points at `iov`, `chunk` and `cmsg_buf`, which
+            // outlive the call, with their true lengths.
+            let n =
+                unsafe { libc::recvmsg(self.stream.as_raw_fd(), &mut msg, libc::MSG_CMSG_CLOEXEC) };
+            if n < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err);
+            }
+            if n == 0 {
+                if !self.buf.is_empty() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "unterminated request line before EOF",
+                    ));
+                }
+                return Ok(None);
+            }
+
+            // SAFETY: the kernel filled `msg` and its control buffer above.
+            let (new_cred, passed_fds) = unsafe { ancillary(&msg) };
+            // Descriptors sent to the gate would stay open in the daemon.
+            // They are closed, and the connection with them.
+            if passed_fds || msg.msg_flags & libc::MSG_CTRUNC != 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "a request carried ancillary data other than its credentials",
+                ));
+            }
+            let cred = new_cred.ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "kernel did not supply sender credentials",
+                )
+            })?;
+
+            if let Some(existing) = self.current_cred {
+                if existing.pid != cred.pid || existing.uid != cred.uid {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "request sender changed before line was terminated",
+                    ));
+                }
+            } else {
+                self.current_cred = Some(cred);
+            }
+
+            // The chunk may finish a line within the bound and start the
+            // next one, so the bound is checked per line at the top of the
+            // loop. The buffer never holds more than the bound plus a chunk.
+            self.buf.extend_from_slice(&chunk[..n as usize]);
+        }
+    }
+}
+
+/// The credentials in a received message, and whether it carried descriptors.
+/// Every descriptor it carried is closed.
+///
+/// # Safety
+///
+/// `msg` must be a message `recvmsg` has just filled.
+unsafe fn ancillary(msg: &libc::msghdr) -> (Option<libc::ucred>, bool) {
+    let (mut cred, mut fds) = (None, false);
+    let mut cmsg = libc::CMSG_FIRSTHDR(msg);
+    while !cmsg.is_null() {
+        let data = libc::CMSG_DATA(cmsg);
+        match ((*cmsg).cmsg_level, (*cmsg).cmsg_type) {
+            (libc::SOL_SOCKET, libc::SCM_CREDENTIALS) => {
+                cred = Some(std::ptr::read_unaligned(data as *const libc::ucred));
+            }
+            (libc::SOL_SOCKET, libc::SCM_RIGHTS) => {
+                fds = true;
+                let len = (*cmsg).cmsg_len as usize - libc::CMSG_LEN(0) as usize;
+                for k in 0..len / std::mem::size_of::<libc::c_int>() {
+                    let fd = std::ptr::read_unaligned((data as *const libc::c_int).add(k));
+                    libc::close(fd);
+                }
+            }
+            _ => {}
+        }
+        cmsg = libc::CMSG_NXTHDR(msg, cmsg);
+    }
+    (cred, fds)
 }

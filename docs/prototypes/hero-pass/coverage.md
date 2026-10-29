@@ -257,9 +257,9 @@ Application synthesis: `melt_runtime::runtime_review` (FastEnv-level checks, run
 
 - Plan: feature, group fastenv, status coded, ready true; depends on fastenv-socket-grant, fastenv-runtime-journal-recovery.
 - Touchpoints: crates/fastenv/src/socket_grant.rs, crates/fastenv/src/service.rs, crates/fastenv/tests/socket_grant.rs.
-- Coverage: own. Seam: RequestSenderAuthority, SenderObservation (own); ExecutionIdentity (shared).
-- Breadcrumbs: `crates/fastenv/src/lifecycle.rs:25`, `crates/fastenv/src/sender_binding.rs:6`, `melt/crates/melt-runtime/src/runtime_review.rs:63`.
-- Connection and limits: Phase 2 routed it through `socket_grant::{Peer, Enrollment}`. `melt_runtime::runtime_review` compares the frame sender with the pinned process. Feature status is coded on its own branch; this seam does not replace that work.
+- Coverage: own. Seam: SenderObservation (own data shape); ExecutionIdentity (shared). The `RequestSenderAuthority` trait is replaced by `socket_grant::{SenderPeer, FramedStreamReader, Conn::admit_sender}`.
+- Breadcrumbs: `crates/fastenv/src/lifecycle.rs:29`, `crates/fastenv/src/sender_binding.rs:9`, `melt/crates/melt-runtime/src/runtime_review.rs:68`.
+- Connection and limits: Delivered on its own branch. The gate authenticates the actual sender of every request line from `SCM_CREDENTIALS`, with a pinned pidfd and bounded framing. `SenderObservation` stays as the review data shape that `melt_runtime::runtime_review` compares. Advisory developer-host evidence.
 
 ## fastenv-wire-event-log-streams
 
