@@ -11,7 +11,11 @@
 //
 // The state machine, in one paragraph: each cycle, reload the plan from disk
 // (so work another process just added becomes visible without a restart),
-// pick an eligible feature, and dispatch it with an outer timeout. No ready
+// pick eligible features, and dispatch each with an outer timeout. `--workers
+// N` (default 1) lets up to N units run at once: the picks come from the
+// plan's ready wave (`select_batch`), so no two running features declare
+// overlapping touchpoints, and a unit finishing, failing, timing out or
+// parking never touches another unit's feature. Merges stay serial. No ready
 // work is WAIT, not termination — log "no ready work", sleep the configured
 // idle timeout (interruptibly), and recheck. A feature whose dispatch fails
 // for an infra reason (the forge binary is not runnable right now) is
@@ -118,7 +122,7 @@ struct ContinuousConfig {
     /// Criterion 5: once an attempt with real progress on file is abandoned
     /// (needs-operator, from any path), how long its execution record's
     /// cooldown keeps it out of this loop's own selection
-    /// (`pick_candidate`) after the forge-side claim is released. Bounded
+    /// (`candidate_admitted`) after the forge-side claim is released. Bounded
     /// and short relative to the claim lease on purpose — the claim's own
     /// 4h lease is `forge_core`'s protection against every caller; this is
     /// `workctl`'s own, tighter "don't immediately re-run the same busted
@@ -130,6 +134,36 @@ struct ContinuousConfig {
     /// cap on `Busy`'s jittered backoff. Never a tight loop: one attempt per
     /// probe interval at most.
     park_probe: std::time::Duration,
+    /// Units of work that may run at the same time (`--workers`). One is the
+    /// serial loop this command always was. Each unit has its own worktree,
+    /// claim, sandbox container and (so, by being inside that worktree) its
+    /// own cargo target directory.
+    workers: usize,
+}
+
+/// Why `--workers` above one cannot start, if it cannot.
+///
+/// Units run side by side only because each has a checkout and a cargo target
+/// directory of its own. `--no-worktree` has them all work in the directory
+/// the run was started in, and a `CARGO_TARGET_DIR` in the environment is
+/// inherited by every one of them, so either has them trample each other.
+fn workers_refusal(workers: usize, worktree: bool, target_dir: Option<&std::ffi::OsStr>) -> Option<String> {
+    if workers <= 1 {
+        return None;
+    }
+    if !worktree {
+        return Some(format!(
+            "--workers {workers} runs units side by side, each in a worktree of its own, but \
+             --no-worktree has every unit work in this directory. Drop --no-worktree for this run."
+        ));
+    }
+    let dir = target_dir.filter(|dir| !dir.is_empty())?;
+    Some(format!(
+        "--workers {workers} runs units side by side, each building in its own worktree, but \
+         CARGO_TARGET_DIR is set to {} and every unit would inherit it, so they would share one \
+         target directory. Unset it for this run.",
+        dir.to_string_lossy()
+    ))
 }
 
 /// `ContinuousConfig::park_probe`'s default: fifteen minutes. Long enough
@@ -174,6 +208,11 @@ enum DispatchOutcome {
     /// pauses dispatch until the earliest breaker closes instead, with no
     /// backoff counter, no needs-operator and no parked record.
     VendorExhausted { next_eligible_at: u64, detail: String },
+    /// Another unit of this run holds the merge turn and did not give it up
+    /// within `MERGE_QUEUE_PATIENCE`. Merges are serial, and nothing is wrong
+    /// with this feature or its merge, so nothing is counted, parked or
+    /// marked: it is simply offered again after the idle cadence.
+    MergeQueued,
     /// A sidecar store this loop's own bookkeeping stands on could not be
     /// read. Nothing about any feature is wrong, so nothing is parked and
     /// nothing is marked needs-operator: the runner stops and names the
@@ -214,7 +253,7 @@ fn unreadable_sidecar(what: &str, path: &Path, error: &str) -> String {
 }
 
 /// Everything `dispatch_one_unit` needs, owned rather than borrowed — it
-/// runs on a spawned thread (see `run_with_timeout`) against its own fresh
+/// runs on a spawned thread (see `spawn_cancellable`) against its own fresh
 /// `Database::load`, not the caller's, so nothing here may borrow from the
 /// outer loop's state.
 #[derive(Clone)]
@@ -279,7 +318,7 @@ fn foreign_claimant_of(feature: &Feature, caller: &str, now: u64) -> Option<Stri
 ///
 /// Owns its own `Database` — reloaded fresh from `db_path` rather than
 /// sharing the caller's, since this runs on a spawned thread under
-/// `run_with_timeout` and a timed-out call leaves that thread running in the
+/// `spawn_cancellable` and a timed-out call leaves that thread running in the
 /// background with no safe way to hand a borrowed `&mut Database` back.
 /// Reloading here also means a feature another process has since claimed is
 /// caught before this call touches it (`TakenByAnother`), rather than only
@@ -495,7 +534,15 @@ fn attempt_merge(cfg: &DispatchConfig, db_path: &Path, feature_id: &str) -> Resu
     if let Some(hold) = merge_gate::merge_hold(&db, db_path, feature_id, &cfg.override_checklist) {
         return Err(DispatchOutcome::NoProgress(format!("held from merge: {}", hold.reason())));
     }
-    match merge_feature(&cfg.forge, db_path, feature_id) {
+    // One merge at a time per plan, however many workers run. The forge then
+    // sees every later merge on a trunk that already moved, and refuses it as
+    // behind trunk until it has been through CI on the new trunk.
+    let Some(turn) = take_merge_turn(db_path) else {
+        return Err(DispatchOutcome::MergeQueued);
+    };
+    let merged = merge_feature(&cfg.forge, db_path, feature_id);
+    drop(turn);
+    match merged {
         Ok(_) => Ok(()),
         Err(e) if e.starts_with("could not run ") => Err(DispatchOutcome::Transient(e)),
         Err(e) if e.starts_with(&format!("exit {}:", forge_core::exit::EXIT_CAPABILITY)) => {
@@ -504,6 +551,63 @@ fn attempt_merge(cfg: &DispatchConfig, db_path: &Path, feature_id: &str) -> Resu
         Err(e) if is_behind_trunk_refusal(&e) => Err(resync_behind_trunk(cfg, db_path, feature_id, &e)),
         Err(e) if e.starts_with("exit ") => Err(DispatchOutcome::MergeRefused(e)),
         Err(e) => Err(DispatchOutcome::Permanent(e)),
+    }
+}
+
+/// How long a unit waits for another unit's merge before it gives the turn up
+/// and is offered again later. A merge is seconds; a wedged one must not make
+/// every other unit of the run time out behind it.
+const MERGE_QUEUE_PATIENCE: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// The merge turn of each plan this process runs, keyed by plan path so that
+/// two plans in one process (the unit tests) never queue behind each other.
+/// A flag rather than a `Mutex`, because the turn is taken by polling.
+static MERGE_TURNS: std::sync::Mutex<Vec<(std::path::PathBuf, std::sync::Arc<std::sync::atomic::AtomicBool>)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Holds one plan's merge turn until dropped.
+struct MergeTurn(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for MergeTurn {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Wait up to `MERGE_QUEUE_PATIENCE` for the plan's merge turn. `None` when
+/// the turn stayed taken, or when this unit was asked to stop meanwhile.
+fn take_merge_turn(db_path: &Path) -> Option<MergeTurn> {
+    let taken = {
+        let mut turns = MERGE_TURNS.lock().unwrap_or_else(|e| e.into_inner());
+        match turns.iter().find(|(path, _)| path == db_path) {
+            Some((_, flag)) => std::sync::Arc::clone(flag),
+            None => {
+                let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                turns.push((db_path.to_path_buf(), std::sync::Arc::clone(&flag)));
+                flag
+            }
+        }
+    };
+    let deadline = std::time::Instant::now() + MERGE_QUEUE_PATIENCE;
+    loop {
+        if forge_agent::current_runtime_cancel().is_some_and(|c| c.is_requested()) {
+            return None;
+        }
+        if taken
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::Acquire,
+                std::sync::atomic::Ordering::Relaxed,
+            )
+            .is_ok()
+        {
+            return Some(MergeTurn(taken));
+        }
+        if std::time::Instant::now() >= deadline {
+            return None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
     }
 }
 
@@ -557,10 +661,11 @@ fn trunk_conflict_outcome(paths: &[String]) -> DispatchOutcome {
     ))
 }
 
-/// A worker thread this process gave up on, and the stop token its vendor
-/// runs read. The thread cannot be killed, so the loop keeps the feature out
-/// of selection until `finished` says the worker really ended, and it returns
-/// only after `await_stop` confirms that.
+/// A worker thread this process started for one unit of work, and the stop
+/// token its vendor runs read. The thread cannot be killed, so once the loop
+/// gives up on it the feature stays out of selection until `finished` says
+/// the worker really ended, and the run returns only after `await_stop`
+/// confirms that.
 struct AbandonedCall {
     /// Clears when the worker thread has ended.
     running: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -616,18 +721,6 @@ impl AbandonedCall {
     }
 }
 
-/// What happened to the timed call `run_with_timeout` made.
-enum TimeoutOutcome<T> {
-    /// The work finished within the timeout.
-    Done(T),
-    /// The work did not finish in time. A stop has been requested; the
-    /// worker may still be running until its vendor confirms the stop.
-    TimedOut(AbandonedCall),
-    /// `shutdown` was set while waiting. A stop has been requested, and the
-    /// caller must wait for it before returning.
-    Interrupted(AbandonedCall),
-}
-
 /// How long a stop request may take to be confirmed before the run returns
 /// with the feature parked. A vendor container stops in seconds, so this is
 /// generous without letting a wedged worker hold the process open forever.
@@ -637,24 +730,20 @@ const STOP_CONFIRM_GRACE: std::time::Duration = std::time::Duration::from_secs(6
 /// thread to return before it leaves the claim to its lease.
 const WORKER_UNWIND_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// Run `f` on its own thread and wait up to `timeout` for it, polling
-/// `shutdown` every `CONTINUOUS_POLL_INTERVAL` so a SIGTERM that arrives
-/// mid-wait is noticed promptly rather than only once the full timeout (up
-/// to `work_timeout`, minutes by default) elapses.
-///
-/// The worker runs under a `RuntimeCancel` token, so giving up on it does
-/// not leave its vendor writing: a timeout or SIGTERM requests a stop, and
-/// the returned `AbandonedCall` says whether that stop is confirmed.
-fn run_with_timeout<T: Send + 'static>(
-    timeout: std::time::Duration,
-    shutdown: &std::sync::atomic::AtomicBool,
+/// Start `f` on its own thread under a fresh stop token and hand its answer to
+/// `deliver`. The returned call is the loop's only handle on the thread: it
+/// says when the thread has ended and carries the token a stop is requested
+/// through. Nothing is requested here.
+fn spawn_cancellable<T: Send + 'static>(
     f: impl FnOnce() -> T + Send + 'static,
-) -> TimeoutOutcome<T> {
-    let (tx, rx) = std::sync::mpsc::channel();
-    let running = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
-    let cancel = std::sync::Arc::new(forge_agent::RuntimeCancel::default());
-    let worker_running = std::sync::Arc::clone(&running);
-    let worker_cancel = std::sync::Arc::clone(&cancel);
+    deliver: impl FnOnce(T) + Send + 'static,
+) -> AbandonedCall {
+    let call = AbandonedCall {
+        running: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        cancel: std::sync::Arc::new(forge_agent::RuntimeCancel::default()),
+    };
+    let worker_running = std::sync::Arc::clone(&call.running);
+    let worker_cancel = std::sync::Arc::clone(&call.cancel);
     std::thread::spawn(move || {
         struct Finished(std::sync::Arc<std::sync::atomic::AtomicBool>);
         impl Drop for Finished {
@@ -662,44 +751,65 @@ fn run_with_timeout<T: Send + 'static>(
                 self.0.store(false, std::sync::atomic::Ordering::Release);
             }
         }
+        // Dropped after `deliver` returns, so a unit that reads as finished
+        // has already handed over its answer, if it had one.
         let _finished = Finished(worker_running);
-        let _ = tx.send(forge_agent::with_runtime_cancel(worker_cancel, f));
+        deliver(forge_agent::with_runtime_cancel(worker_cancel, f));
     });
-    let abandon = || {
-        let call = AbandonedCall {
-            running: std::sync::Arc::clone(&running),
-            cancel: std::sync::Arc::clone(&cancel),
-        };
-        call.cancel.request();
-        call
-    };
-    let deadline = std::time::Instant::now() + timeout;
+    call
+}
+
+/// One unit of work this run started, kept until the run is done with it.
+/// This is the run's live set: `deadline` is `Some` while the unit is within
+/// its `--work-timeout` and its answer is still awaited, and `None` once the
+/// unit was given up on (timed out, or stopped by a shutdown), when only its
+/// thread ending and its vendor stop remain to be settled.
+struct ActiveDispatch {
+    call: AbandonedCall,
+    /// Which spawn this is, so an answer that arrives late from an earlier
+    /// unit on the same feature is never taken for this one's.
+    seq: u64,
+    deadline: Option<std::time::Instant>,
+}
+
+impl ActiveDispatch {
+    fn is_live(&self) -> bool {
+        self.deadline.is_some()
+    }
+}
+
+/// An answer a unit sent: feature id, spawn sequence, outcome.
+type UnitAnswer = (String, u64, DispatchOutcome);
+
+/// Block until a unit has answered, a unit's deadline has passed, a unit's
+/// thread has ended, `shutdown` is set, or `until` (when given) is reached.
+/// Answers received on the way are left in `inbox`. Never reloads or decides
+/// anything: the caller does, once per return, so the plan is read when
+/// something happened rather than on every poll.
+fn wait_for_unit_event(
+    answers: &std::sync::mpsc::Receiver<UnitAnswer>,
+    inbox: &mut Vec<UnitAnswer>,
+    active: &HashMap<String, ActiveDispatch>,
+    shutdown: &std::sync::atomic::AtomicBool,
+    until: Option<std::time::Instant>,
+) {
     loop {
-        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-        if remaining.is_zero() {
-            return TimeoutOutcome::TimedOut(abandon());
+        let now = std::time::Instant::now();
+        let live = || active.values().filter(|a| a.is_live());
+        if shutdown.load(std::sync::atomic::Ordering::SeqCst)
+            || !inbox.is_empty()
+            || until.is_some_and(|t| now >= t)
+            || live().any(|a| a.deadline.is_some_and(|d| now >= d) || a.call.finished())
+        {
+            return;
         }
-        let poll = remaining.min(CONTINUOUS_POLL_INTERVAL);
-        match rx.recv_timeout(poll) {
-            Ok(v) => return TimeoutOutcome::Done(v),
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                // The worker thread panicked without sending — treated the
-                // same as a plain failure, not specially: `dispatch_one_unit`
-                // has no `panic!` in its own body, so this would mean a bug
-                // in something it calls, and it is exactly the kind of
-                // single-feature failure this loop must survive.
-                return TimeoutOutcome::TimedOut(abandon());
-            }
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                if shutdown.load(std::sync::atomic::Ordering::SeqCst) {
-                    return TimeoutOutcome::Interrupted(abandon());
-                }
-            }
+        if let Ok(answer) = answers.recv_timeout(CONTINUOUS_POLL_INTERVAL) {
+            inbox.push(answer);
         }
     }
 }
 
-/// Sleep up to `duration`, polling `shutdown` the same way `run_with_timeout`
+/// Sleep up to `duration`, polling `shutdown` the same way `wait_for_unit_event`
 /// does, so the idle WAIT state (criterion 2) responds to SIGTERM within
 /// `CONTINUOUS_POLL_INTERVAL` instead of sleeping the full idle timeout.
 /// Returns whether the sleep ran to completion (`false` means interrupted).
@@ -1047,11 +1157,57 @@ fn parking_trigger(
     Some((record, trigger))
 }
 
-/// One eligible candidate: the first feature in the plan's pick order that
-/// this run's own parking, backoff and needs-operator bookkeeping admits.
-/// That bookkeeping is local to this process, so `select_next` cannot know
-/// about it. A parked feature that is not yet due is skipped, and the next
-/// ready feature runs in the same cycle instead of the loop idling.
+/// Whether this run's own parking, backoff, cooldown and needs-operator
+/// bookkeeping admits `id` for selection. That bookkeeping is local to this
+/// process, so the plan's selectors cannot know about it.
+fn candidate_admitted(
+    db: &Database,
+    id: &str,
+    now: u64,
+    needs_operator: &HashMap<String, String>,
+    retry_state: &HashMap<String, RetryState>,
+    execs: &ExecutionStore,
+    parking: &ParkingStore,
+) -> bool {
+    // `workctl-parking`: a parked feature is admitted only by its own
+    // resumption trigger (changed inputs, elapsed backoff, or the slow
+    // probe) — never by this process having merely forgotten about it.
+    // A feature that is needs-operator but somehow *not* parked (the
+    // parking write failed) stays excluded for this run, as before.
+    match parking_trigger(db, parking, id, now) {
+        Some((_, None)) => return false,
+        Some((_, Some(_))) => {}
+        None if needs_operator.contains_key(id) => return false,
+        None => {}
+    }
+    let past_backoff = match retry_state.get(id) {
+        Some(state) => now >= state.retry_after,
+        None => true,
+    };
+    // Criterion 5's durable cooldown: an abandoned attempt with real
+    // progress on file is released (so `forge_core` itself considers it
+    // free) but stays out of *this loop's own* selection until its
+    // cooldown elapses — the durable analogue of `retry_state` above,
+    // and the reason it is checked the same way, as one more exclusion
+    // on top of what `ready_ordered` already offered.
+    let record = execs.get(id).ok().flatten();
+    let past_cooldown = record
+        .as_ref()
+        .and_then(|r| r.cooldown_until)
+        .is_none_or(|until| now >= until);
+    // `workctl-claim-execution-map`: a feature whose recorded runtime is
+    // verifiably alive in some other process is that process's — never
+    // offered here, whatever the claim's owner string says.
+    let live_elsewhere = record
+        .as_ref()
+        .and_then(|r| r.runtime.as_ref())
+        .is_some_and(|rt| rt.is_live_elsewhere());
+    past_backoff && past_cooldown && !live_elsewhere
+}
+
+/// The first feature in the plan's pick order that `candidate_admitted`
+/// lets through: the pick a run with one worker makes.
+#[cfg(test)]
 fn pick_candidate(
     db: &Database,
     caller: &str,
@@ -1061,47 +1217,132 @@ fn pick_candidate(
     execs: &ExecutionStore,
     parking: &ParkingStore,
 ) -> Option<String> {
-    let eligible = |id: &str| -> bool {
-        // `workctl-parking`: a parked feature is admitted only by its own
-        // resumption trigger (changed inputs, elapsed backoff, or the slow
-        // probe) — never by this process having merely forgotten about it.
-        // A feature that is needs-operator but somehow *not* parked (the
-        // parking write failed) stays excluded for this run, as before.
-        match parking_trigger(db, parking, id, now) {
-            Some((_, None)) => return false,
-            Some((_, Some(_))) => {}
-            None if needs_operator.contains_key(id) => return false,
-            None => {}
-        }
-        let past_backoff = match retry_state.get(id) {
-            Some(state) => now >= state.retry_after,
-            None => true,
-        };
-        // Criterion 5's durable cooldown: an abandoned attempt with real
-        // progress on file is released (so `forge_core` itself considers it
-        // free) but stays out of *this loop's own* selection until its
-        // cooldown elapses — the durable analogue of `retry_state` above,
-        // and the reason it is checked the same way, as one more exclusion
-        // on top of what `ready_ordered` already offered.
-        let record = execs.get(id).ok().flatten();
-        let past_cooldown = record
-            .as_ref()
-            .and_then(|r| r.cooldown_until)
-            .is_none_or(|until| now >= until);
-        // `workctl-claim-execution-map`: a feature whose recorded runtime is
-        // verifiably alive in some other process is that process's — never
-        // offered here, whatever the claim's owner string says.
-        let live_elsewhere = record
-            .as_ref()
-            .and_then(|r| r.runtime.as_ref())
-            .is_some_and(|rt| rt.is_live_elsewhere());
-        past_backoff && past_cooldown && !live_elsewhere
-    };
     // The whole pick order, not `select_batch`: its speculative slots drop
     // blind and same-group candidates, so a second ready feature can be
     // missing from it. `ready_ordered`'s head is `select_next`, so the first
-    // eligible entry is the same pick whenever the primary is eligible.
-    db.ready_ordered(Some(caller), now).into_iter().find(|id| eligible(id))
+    // admitted entry is the same pick whenever the primary is admitted.
+    db.ready_ordered(Some(caller), now)
+        .into_iter()
+        .find(|id| candidate_admitted(db, id, now, needs_operator, retry_state, execs, parking))
+}
+
+/// Who holds a claim no caller can match, so a selector reading the view it
+/// is applied to skips the feature.
+const HIDDEN_CLAIMANT: &str = "\u{0}workctl-run-hidden";
+
+/// How many ready waves one pick looks through before it stops. Each look
+/// hides what it has judged, so a plan whose head conflicts with something
+/// running still reaches the features behind it; the bound only keeps a
+/// pathological plan from costing a selector run per ready feature. What
+/// lies past it is offered again at the next pick.
+const MAX_WAVE_LOOKS: usize = 8;
+
+/// Whether `id` may start while `occupied` run: the rule `select_batch`
+/// applies to a speculative slot, applied against units already in flight,
+/// which a selector cannot see. Not parallel-safe, undeclared touchpoints on
+/// either side, overlapping touchpoints, or a shared group all refuse.
+/// Nothing running accepts anything, as `select_batch` accepts its head.
+fn fits_beside_running(db: &Database, id: &str, occupied: &[String]) -> bool {
+    if occupied.is_empty() {
+        return true;
+    }
+    let Some(candidate) = db.features.get(id) else {
+        return false;
+    };
+    if !candidate.parallel_safe || candidate.expected_touchpoints.is_empty() {
+        return false;
+    }
+    let group_of = |feature_id: &str| {
+        let target = forge_core::GroupChild::Feature(feature_id.to_string());
+        db.groups.values().find(|g| g.children.contains(&target)).map(|g| g.id.clone())
+    };
+    let group = group_of(id);
+    occupied.iter().all(|running| {
+        let Some(other) = db.features.get(running) else {
+            return true;
+        };
+        !other.expected_touchpoints.is_empty()
+            && !(group.is_some() && group == group_of(running))
+            && forge_core::shared_touchpoints(candidate, other).is_empty()
+    })
+}
+
+/// Everything `pick_wave` reads besides the plan.
+struct PickCtx<'a> {
+    caller: &'a str,
+    now: u64,
+    needs_operator: &'a HashMap<String, String>,
+    retry_state: &'a HashMap<String, RetryState>,
+    execs: &'a ExecutionStore,
+    parking: &'a ParkingStore,
+    /// Features this run has a thread on or a stop unconfirmed for: never
+    /// offered again while that holds.
+    held: &'a HashSet<String>,
+    /// The features of units running now, within their time. A pick must fit
+    /// beside every one of them.
+    running: &'a [String],
+}
+
+/// Up to `free` features to start now, in the plan's pick order.
+///
+/// They come from the plan's ready wave, `select_batch`: the head, and
+/// parallel-safe work of other groups whose declared touchpoints are
+/// disjoint from every other pick. The selector is shown a view of the plan
+/// in which everything this run must not offer — what its own bookkeeping
+/// excludes, what already runs — is held by someone else, so what it returns
+/// is what may be started, and `fits_beside_running` then holds each pick
+/// against the units already in flight, whose declarations the selector
+/// cannot compare. With nothing running and one slot this is the head of the
+/// pick order, the pick the serial loop always made.
+fn pick_wave(db: &Database, ctx: &PickCtx, free: usize) -> Vec<String> {
+    if free == 0 {
+        return Vec::new();
+    }
+    let mut view = db.features.clone();
+    let hide = |view: &mut HashMap<String, Feature>, id: &str| {
+        if let Some(f) = view.get_mut(id) {
+            f.claimed_by = Some(HIDDEN_CLAIMANT.to_string());
+            f.claimed_at = Some(ctx.now);
+        }
+    };
+    for id in db.ready_ordered(Some(ctx.caller), ctx.now) {
+        let admitted = !ctx.held.contains(&id)
+            && !ctx.running.contains(&id)
+            && candidate_admitted(db, &id, ctx.now, ctx.needs_operator, ctx.retry_state, ctx.execs, ctx.parking);
+        if !admitted {
+            hide(&mut view, &id);
+        }
+    }
+
+    let mut occupied: Vec<String> = ctx.running.to_vec();
+    let mut chosen: Vec<String> = Vec::new();
+    for _ in 0..MAX_WAVE_LOOKS {
+        if chosen.len() >= free {
+            break;
+        }
+        let wave = forge_core::select_batch(
+            &view,
+            &db.gated(),
+            &db.select_history,
+            Some(ctx.caller),
+            ctx.now,
+            free - 1,
+        );
+        if wave.is_empty() {
+            break;
+        }
+        // A wave is disjoint from itself; it is held against what was
+        // already in flight before it, not against its own members.
+        let before = occupied.clone();
+        for id in wave {
+            hide(&mut view, &id);
+            if chosen.len() < free && fits_beside_running(db, &id, &before) {
+                occupied.push(id.clone());
+                chosen.push(id);
+            }
+        }
+    }
+    chosen
 }
 
 /// Drive `db_path`'s plan continuously: WAIT on no ready work instead of
@@ -1192,20 +1433,38 @@ fn run_continuous(
     );
 
     let dispatch_cfg = DispatchConfig::from_continuous(&cfg);
+    let workers = cfg.workers.max(1);
     let mut retry_state: HashMap<String, RetryState> = HashMap::new();
     let mut needs_operator: HashMap<String, String> = HashMap::new();
     let mut no_progress: HashMap<String, u32> = HashMap::new();
-    // A timed-out Rust thread cannot be killed. Keep its feature excluded
-    // until the thread has ended; the durable runtime record excludes it
-    // from other processes while this controller is alive.
-    let mut active_dispatches: HashMap<String, AbandonedCall> = HashMap::new();
+    // Every unit of work this run has a thread for: the live ones, running
+    // within their `--work-timeout`, and the ones given up on after a
+    // timeout, whose threads cannot be killed. A feature in here stays out of
+    // selection until its thread ends; the durable runtime record excludes it
+    // from other processes while this controller is alive. Only the live ones
+    // take a worker slot.
+    let mut active_dispatches: HashMap<String, ActiveDispatch> = HashMap::new();
     // Workers that ended, but whose vendor stop was not confirmed. Their
     // features stay parked and their claims stay held: nothing may dispatch
     // again while a writer might still be running.
     let mut unconfirmed_dispatches: HashMap<String, AbandonedCall> = HashMap::new();
+    let (answer_tx, answers) = std::sync::mpsc::channel::<UnitAnswer>();
+    let mut inbox: Vec<UnitAnswer> = Vec::new();
+    let mut dispatch_seq: u64 = 0;
+    // Each running unit's feature as the plan had it when the unit started.
+    // A park fingerprints the feature's inputs, and those are the inputs it
+    // is stuck on once the attempt is abandoned and its claim given back, not
+    // what the claim and the work since have made of them: a fingerprint
+    // taken from a plan read after the unit would never match the plan after
+    // the release, and would resume the feature at once.
+    let mut dispatched_as: HashMap<String, Feature> = HashMap::new();
     let mut units_done: u32 = 0;
     let mut idle_cycles: u32 = 0;
     let mut trouble = CommandOutcome::ok();
+    // `--limit` reached, or the build replaced: no unit is started, and the
+    // run ends when the ones running have finished. A SIGTERM is different
+    // and does not wait for them: it stops them.
+    let mut stopping = false;
     // `ctl-run-restarts-on-new-build`: set once the running build is known
     // not to be the installed one, which ends the loop and owns the exit
     // code whatever else this run also found.
@@ -1219,33 +1478,25 @@ fn run_continuous(
     // the store at the top of every cycle. What is in here and no longer on
     // disk is what an operator's `workctl unpark` released.
     let durably_parked: std::cell::RefCell<HashSet<String>> = std::cell::RefCell::new(HashSet::new());
+    let live_ids = |active: &HashMap<String, ActiveDispatch>| -> Vec<String> {
+        let mut ids: Vec<String> = active.iter().filter(|(_, a)| a.is_live()).map(|(id, _)| id.clone()).collect();
+        ids.sort();
+        ids
+    };
+    // A SIGTERM ends every running unit: the stop is requested of all of them
+    // here, and the drain below waits for each to confirm it.
+    let stop_every_unit = |active: &mut HashMap<String, ActiveDispatch>| {
+        for unit in active.values_mut() {
+            unit.call.cancel.request();
+            unit.deadline = None;
+        }
+    };
 
     loop {
         if shutdown.load(std::sync::atomic::Ordering::SeqCst) {
             on_event(&ContinuousEvent::ShuttingDown);
+            stop_every_unit(&mut active_dispatches);
             break;
-        }
-        // The top of the cycle is both moments the plan asks for: it is the
-        // idle recheck (the interruptible sleep below returns here) and it
-        // is immediately before the one dispatch this cycle can make. The
-        // unit from the previous cycle has already returned by now, so
-        // breaking here stops *dispatching* without cutting anything short
-        // — and anything still running from an abandoned earlier cycle is
-        // drained below, exactly as it is on SIGTERM.
-        if let Some(replaced) = runner_build.replaced() {
-            on_event(&ContinuousEvent::BuildReplaced {
-                running: replaced.running.clone(),
-                installed: replaced.installed_label(),
-                how: replaced.how.clone(),
-            });
-            build_replaced = Some(replaced);
-            break;
-        }
-        if let Some(limit) = cfg.limit {
-            if units_done >= limit {
-                on_event(&ContinuousEvent::LimitReached { limit });
-                break;
-            }
         }
 
         // Reload so work another process added, or a claim it released,
@@ -1258,6 +1509,7 @@ fn run_continuous(
                 eprintln!("[run] could not reload the plan: {}", e);
                 if !interruptible_sleep(std::time::Duration::from_secs(5), shutdown) {
                     on_event(&ContinuousEvent::ShuttingDown);
+                    stop_every_unit(&mut active_dispatches);
                     break;
                 }
                 continue;
@@ -1276,6 +1528,7 @@ fn run_continuous(
                     reason: reason.clone(),
                 });
                 engineering_stop = Some(reason);
+                stop_every_unit(&mut active_dispatches);
                 break;
             }
         };
@@ -1298,13 +1551,14 @@ fn run_continuous(
 
         let finished: Vec<String> = active_dispatches
             .iter()
-            .filter(|(_, call)| call.finished())
+            .filter(|(_, unit)| !unit.is_live() && unit.call.finished())
             .map(|(id, _)| id.clone())
             .collect();
         for id in finished {
-            let Some(call) = active_dispatches.remove(&id) else {
+            let Some(unit) = active_dispatches.remove(&id) else {
                 continue;
             };
+            let call = unit.call;
             let park_ctx = ParkCtx {
                 db,
                 execs: &execution_store,
@@ -1338,6 +1592,256 @@ fn run_continuous(
             );
         }
 
+        // Units that answered, units that ran out their time, and units whose
+        // thread ended without an answer (it panicked). Which threads have
+        // ended is read before the answers are, because a thread sends its
+        // answer before it ends: one still unanswered after the read died.
+        let ended: Vec<String> = active_dispatches
+            .iter()
+            .filter(|(_, unit)| unit.is_live() && unit.call.finished())
+            .map(|(id, _)| id.clone())
+            .collect();
+        while let Ok(answer) = answers.try_recv() {
+            inbox.push(answer);
+        }
+        let mut answered: Vec<(String, DispatchOutcome)> = Vec::new();
+        for (id, seq, outcome) in inbox.drain(..) {
+            // An answer from a unit already given up on is dropped, as it
+            // always was; so is one from an earlier unit on the same feature.
+            if active_dispatches.get(&id).is_some_and(|unit| unit.seq == seq && unit.is_live()) {
+                active_dispatches.remove(&id);
+                answered.push((id, outcome));
+            }
+        }
+        let now_instant = std::time::Instant::now();
+        let mut given_up: Vec<String> = active_dispatches
+            .iter()
+            .filter(|(id, unit)| {
+                unit.is_live() && (ended.contains(id) || unit.deadline.is_some_and(|d| now_instant >= d))
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        given_up.sort();
+        let handled_any = !answered.is_empty() || !given_up.is_empty();
+
+        let unit_view = |feature_id: &str, dispatched_as: &mut HashMap<String, Feature>| {
+            let mut view = Database::new();
+            if let Some(feature) = dispatched_as.remove(feature_id) {
+                view.add_feature(feature);
+            }
+            view
+        };
+        for feature_id in given_up {
+            let view = unit_view(&feature_id, &mut dispatched_as);
+            let park_ctx = ParkCtx {
+                db: &view,
+                execs: &execution_store,
+                parking: &parking,
+                base_secs: cfg.idle_timeout.as_secs().max(1),
+                probe_secs: cfg.park_probe.as_secs().max(1),
+                written: &durably_parked,
+            };
+            if let Some(unit) = active_dispatches.get_mut(&feature_id) {
+                unit.call.cancel.request();
+                unit.deadline = None;
+            }
+            on_event(&ContinuousEvent::Stalled {
+                id: feature_id.clone(),
+                timeout_secs: cfg.work_timeout.as_secs(),
+            });
+            // Criterion 6: durably marked stalled the moment the timeout
+            // fires, independent of whether `max_stalls` has also been
+            // reached yet — a restarted supervisor reconciling this
+            // record should see that it is known to have stalled, not
+            // just that it has not checked in *yet*.
+            let _ = execution_store.mark_stalled(&feature_id);
+            park_feature(
+                &park_ctx,
+                &feature_id,
+                ParkReason::Busy,
+                "timed-out dispatch is still running; waiting for its runtime to stop",
+                now_secs(),
+                &mut on_event,
+            );
+        }
+        // Each answer is this feature's alone: nothing below touches another
+        // unit's feature, claim or bookkeeping.
+        for (feature_id, outcome) in answered {
+            let view = unit_view(&feature_id, &mut dispatched_as);
+            let park_ctx = ParkCtx {
+                db: &view,
+                execs: &execution_store,
+                parking: &parking,
+                base_secs: cfg.idle_timeout.as_secs().max(1),
+                probe_secs: cfg.park_probe.as_secs().max(1),
+                written: &durably_parked,
+            };
+            match outcome {
+                DispatchOutcome::TakenByAnother => {
+                    // Not a failure of this process — another caller's claim
+                    // simply beat this one to it — so it must not count toward
+                    // backoff or needs-operator. Left with no cooldown at all,
+                    // though, the same feature would be reselected and reloaded
+                    // every cycle for as long as the other caller holds it (up
+                    // to a full claim lease), spinning tight rather than trying
+                    // something else meanwhile — a short, fixed pause using the
+                    // idle-recheck cadence is enough to make that a non-issue
+                    // without inventing a second timing knob.
+                    // `workctl-parking`: that pause is now the durable `Busy`
+                    // record's own jittered backoff, so a restart does not
+                    // forget it either.
+                    park_feature(
+                        &park_ctx,
+                        &feature_id,
+                        ParkReason::Busy,
+                        "taken by another caller's live claim",
+                        now_secs(),
+                        &mut on_event,
+                    );
+                }
+                DispatchOutcome::MergeQueued => {
+                    let state = retry_state.entry(feature_id.clone()).or_default();
+                    state.retry_after = now_secs() + cfg.idle_timeout.as_secs().max(1);
+                }
+                DispatchOutcome::VendorExhausted { next_eligible_at, detail } => {
+                    // Not a stall, and not this feature's: every vendor is simply
+                    // out. `ctl-vendor-breaker-operator-controls` stopped parking
+                    // it here — a park is a statement about a feature, and the
+                    // only true statement to make is about the vendors. The next
+                    // cycle's own check pauses dispatch until one reopens, so
+                    // nothing about this feature is recorded, counted or
+                    // released: it is simply still ready.
+                    retry_state.remove(&feature_id);
+                    no_progress.remove(&feature_id);
+                    on_event(&ContinuousEvent::VendorsExhausted {
+                        next_eligible_at,
+                        wait_secs: next_eligible_at.saturating_sub(now_secs()),
+                        detail,
+                    });
+                }
+                DispatchOutcome::Engineering(reason) => {
+                    // A store the loop stands on cannot be read. Park nothing,
+                    // mark nothing needs-operator, stop.
+                    on_event(&ContinuousEvent::EngineeringStop {
+                        reason: reason.clone(),
+                    });
+                    engineering_stop.get_or_insert(reason);
+                }
+                DispatchOutcome::Progressed => {
+                    retry_state.remove(&feature_id);
+                    no_progress.remove(&feature_id);
+                    let _ = parking.release(&feature_id);
+                    on_event(&ContinuousEvent::Progressed {
+                        id: feature_id.clone(),
+                    });
+                }
+                DispatchOutcome::NoProgress(reason) => {
+                    record_no_progress(
+                        &AbandonCtx {
+                            db_path,
+                            execs: &execution_store,
+                            caller,
+                            cooldown_secs: cfg.cooldown.as_secs(),
+                            park: &park_ctx,
+                        },
+                        &feature_id,
+                        reason,
+                        &mut no_progress,
+                        &mut needs_operator,
+                        cfg.max_stalls,
+                        &mut on_event,
+                    );
+                }
+                DispatchOutcome::Transient(reason) => {
+                    let state = retry_state.entry(feature_id.clone()).or_default();
+                    state.attempts += 1;
+                    on_event(&ContinuousEvent::TransientFailure {
+                        id: feature_id.clone(),
+                        attempt: state.attempts,
+                        reason: reason.clone(),
+                    });
+                    if state.attempts > cfg.backoff.max_attempts {
+                        retry_state.remove(&feature_id);
+                        let msg = format!(
+                            "transient failure retried {} time(s) without succeeding: {}",
+                            cfg.backoff.max_attempts, reason
+                        );
+                        on_event(&ContinuousEvent::NeedsOperator {
+                            id: feature_id.clone(),
+                            reason: msg.clone(),
+                        });
+                        needs_operator.insert(feature_id.clone(), msg.clone());
+                        park_feature(&park_ctx, &feature_id, classify_refusal(&msg), &msg, now_secs(), &mut on_event);
+                    } else {
+                        let delay = cfg.backoff.delay_for(state.attempts);
+                        state.retry_after = now_secs() + delay.as_secs();
+                        on_event(&ContinuousEvent::RetryScheduled {
+                            id: feature_id.clone(),
+                            delay_secs: delay.as_secs(),
+                        });
+                    }
+                }
+                refused @ (DispatchOutcome::Permanent(_) | DispatchOutcome::MergeRefused(_)) => {
+                    let (kind, reason) = match refused {
+                        DispatchOutcome::MergeRefused(reason) => (ParkReason::MergeRefused, reason),
+                        DispatchOutcome::Permanent(reason) => (classify_refusal(&reason), reason),
+                        _ => unreachable!("matched as a refusal above"),
+                    };
+                    retry_state.remove(&feature_id);
+                    no_progress.remove(&feature_id);
+                    on_event(&ContinuousEvent::NeedsOperator {
+                        id: feature_id.clone(),
+                        reason: reason.clone(),
+                    });
+                    needs_operator.insert(feature_id.clone(), reason.clone());
+                    park_feature(&park_ctx, &feature_id, kind, &reason, now_secs(), &mut on_event);
+                    abandon_execution(db_path, &execution_store, &feature_id, caller, now_secs(), cfg.cooldown.as_secs());
+                }
+            }
+        }
+        if engineering_stop.is_some() {
+            stop_every_unit(&mut active_dispatches);
+            break;
+        }
+        // Handling an answer parks, releases claims and writes the plan, so
+        // what was read at the top of this cycle is out of date. Start the
+        // cycle again rather than select from it.
+        if handled_any {
+            continue;
+        }
+
+        // `ctl-run-restarts-on-new-build`: a replaced runner exits for a
+        // supervisor to restart, and the restart must not land beside a runner
+        // that is still draining its units. It starts no more of them and
+        // waits for the ones running.
+        if build_replaced.is_none() {
+            if let Some(replaced) = runner_build.replaced() {
+                on_event(&ContinuousEvent::BuildReplaced {
+                    running: replaced.running.clone(),
+                    installed: replaced.installed_label(),
+                    how: replaced.how.clone(),
+                });
+                build_replaced = Some(replaced);
+                stopping = true;
+            }
+        }
+        if cfg.limit.is_some_and(|limit| units_done >= limit) {
+            stopping = true;
+        }
+        let running = live_ids(&active_dispatches);
+        if stopping {
+            if running.is_empty() {
+                if build_replaced.is_none() {
+                    if let Some(limit) = cfg.limit {
+                        on_event(&ContinuousEvent::LimitReached { limit });
+                    }
+                }
+                break;
+            }
+            wait_for_unit_event(&answers, &mut inbox, &active_dispatches, shutdown, None);
+            continue;
+        }
+
         // `ctl-vendor-breaker-operator-controls`: every vendor in the policy
         // is out. Nothing is selected, claimed or parked — the feature is not
         // at fault, and a park would charge this outage to whichever feature
@@ -1349,6 +1853,13 @@ fn run_continuous(
         // the whole point.
         let spec = vendor_policy::effective_spec(db, &cfg.flow, &cfg.vendor);
         if let Some(next_eligible_at) = vendor_policy::policy_exhausted_until(db_path, &spec, now_secs()) {
+            // Units still running are not idle, and say nothing: the pause is
+            // reported, and counted, once they have all finished.
+            if !running.is_empty() {
+                let recheck = std::time::Instant::now() + cfg.idle_timeout;
+                wait_for_unit_event(&answers, &mut inbox, &active_dispatches, shutdown, Some(recheck));
+                continue;
+            }
             let wait_secs = next_eligible_at.saturating_sub(now_secs());
             on_event(&ContinuousEvent::VendorsExhausted {
                 next_eligible_at,
@@ -1373,23 +1884,41 @@ fn run_continuous(
             continue;
         }
 
-        // The ordinary retry exclusion is also a strict same-process guard:
-        // a still-running timed-out thread cannot be offered again even when
-        // a parking record's probe or backoff would otherwise admit it.
-        let mut selection_retries = retry_state.clone();
-        for id in active_dispatches.keys().chain(unconfirmed_dispatches.keys()) {
-            selection_retries.insert(id.clone(), RetryState { attempts: 0, retry_after: u64::MAX });
-        }
+        // Fill the free worker slots from the plan's ready wave. A thread
+        // this run still holds, live or given up on, is never offered again.
         let now = now_secs();
-        let Some(feature_id) = pick_candidate(
+        let held: HashSet<String> = active_dispatches
+            .keys()
+            .chain(unconfirmed_dispatches.keys())
+            .cloned()
+            .collect();
+        let mut free = workers.saturating_sub(running.len());
+        if let Some(limit) = cfg.limit {
+            free = free.min(limit.saturating_sub(units_done) as usize);
+        }
+        let picks = pick_wave(
             db,
-            caller,
-            now,
-            &needs_operator,
-            &selection_retries,
-            &execution_store,
-            &parking,
-        ) else {
+            &PickCtx {
+                caller,
+                now,
+                needs_operator: &needs_operator,
+                retry_state: &retry_state,
+                execs: &execution_store,
+                parking: &parking,
+                held: &held,
+                running: &running,
+            },
+            free,
+        );
+        if picks.is_empty() {
+            // Units running means the run is busy, not idle: nothing is
+            // reported or counted, and the plan is looked at again when one
+            // finishes, or after the idle cadence for work that is new.
+            if !running.is_empty() {
+                let recheck = (running.len() < workers).then(|| std::time::Instant::now() + cfg.idle_timeout);
+                wait_for_unit_event(&answers, &mut inbox, &active_dispatches, shutdown, recheck);
+                continue;
+            }
             on_event(&ContinuousEvent::NoReadyWork);
             idle_cycles += 1;
             if let Some(max_idle) = cfg.max_idle {
@@ -1406,194 +1935,60 @@ fn run_continuous(
                 break;
             }
             continue;
-        };
+        }
         idle_cycles = 0;
-        units_done += 1;
-
-        if let Some((_, Some(trigger))) = parking_trigger(db, &parking, &feature_id, now) {
-            // Admitted past a parked record: say why, and let it be reported
-            // afresh if it refuses again (a re-park renews the record).
-            needs_operator.remove(&feature_id);
-            on_event(&ContinuousEvent::Resumed {
+        let started = picks.len();
+        for feature_id in picks {
+            units_done += 1;
+            if let Some((_, Some(trigger))) = parking_trigger(db, &parking, &feature_id, now) {
+                // Admitted past a parked record: say why, and let it be reported
+                // afresh if it refuses again (a re-park renews the record).
+                needs_operator.remove(&feature_id);
+                on_event(&ContinuousEvent::Resumed {
+                    id: feature_id.clone(),
+                    trigger,
+                });
+            }
+            on_event(&ContinuousEvent::Dispatching {
                 id: feature_id.clone(),
-                trigger,
             });
+            dispatch_seq += 1;
+            let seq = dispatch_seq;
+            if let Some(feature) = db.features.get(&feature_id) {
+                dispatched_as.insert(feature_id.clone(), feature.clone());
+            }
+            let db_path_owned = db_path.to_path_buf();
+            let unit_cfg = dispatch_cfg.clone();
+            let unit_id = feature_id.clone();
+            let unit_caller = caller.to_string();
+            let answer_tx = answer_tx.clone();
+            let answer_id = feature_id.clone();
+            let call = spawn_cancellable(
+                move || dispatch_one_unit(db_path_owned, unit_id, unit_cfg, unit_caller),
+                move |outcome| {
+                    let _ = answer_tx.send((answer_id, seq, outcome));
+                },
+            );
+            active_dispatches.insert(
+                feature_id,
+                ActiveDispatch {
+                    call,
+                    seq,
+                    deadline: Some(std::time::Instant::now() + cfg.work_timeout),
+                },
+            );
         }
-        let park_ctx = ParkCtx {
-            db,
-            execs: &execution_store,
-            parking: &parking,
-            base_secs: cfg.idle_timeout.as_secs().max(1),
-            probe_secs: cfg.park_probe.as_secs().max(1),
-            written: &durably_parked,
-        };
-
-        on_event(&ContinuousEvent::Dispatching {
-            id: feature_id.clone(),
-        });
-        let db_path_owned = db_path.to_path_buf();
-        let unit_cfg = dispatch_cfg.clone();
-        let unit_id = feature_id.clone();
-        let unit_caller = caller.to_string();
-        let result = run_with_timeout(cfg.work_timeout, shutdown, move || {
-            dispatch_one_unit(db_path_owned, unit_id, unit_cfg, unit_caller)
-        });
-
-        match result {
-            TimeoutOutcome::Interrupted(call) => {
-                on_event(&ContinuousEvent::ShuttingDown);
-                // The stop is already requested. Keep the call so the drain
-                // below waits for its confirmation before this run returns.
-                active_dispatches.insert(feature_id.clone(), call);
-                break;
-            }
-            TimeoutOutcome::TimedOut(call) => {
-                on_event(&ContinuousEvent::Stalled {
-                    id: feature_id.clone(),
-                    timeout_secs: cfg.work_timeout.as_secs(),
-                });
-                // Criterion 6: durably marked stalled the moment the timeout
-                // fires, independent of whether `max_stalls` has also been
-                // reached yet — a restarted supervisor reconciling this
-                // record should see that it is known to have stalled, not
-                // just that it has not checked in *yet*.
-                let _ = execution_store.mark_stalled(&feature_id);
-                park_feature(
-                    &park_ctx,
-                    &feature_id,
-                    ParkReason::Busy,
-                    "timed-out dispatch is still running; waiting for its runtime to stop",
-                    now_secs(),
-                    &mut on_event,
-                );
-                active_dispatches.insert(feature_id.clone(), call);
-            }
-            TimeoutOutcome::Done(DispatchOutcome::TakenByAnother) => {
-                // Not a failure of this process — another caller's claim
-                // simply beat this one to it — so it must not count toward
-                // backoff or needs-operator. Left with no cooldown at all,
-                // though, the same feature would be reselected and reloaded
-                // every cycle for as long as the other caller holds it (up
-                // to a full claim lease), spinning tight rather than trying
-                // something else meanwhile — a short, fixed pause using the
-                // idle-recheck cadence is enough to make that a non-issue
-                // without inventing a second timing knob.
-                // `workctl-parking`: that pause is now the durable `Busy`
-                // record's own jittered backoff, so a restart does not
-                // forget it either.
-                park_feature(
-                    &park_ctx,
-                    &feature_id,
-                    ParkReason::Busy,
-                    "taken by another caller's live claim",
-                    now_secs(),
-                    &mut on_event,
-                );
-            }
-            TimeoutOutcome::Done(DispatchOutcome::VendorExhausted { next_eligible_at, detail }) => {
-                // Not a stall, and not this feature's: every vendor is simply
-                // out. `ctl-vendor-breaker-operator-controls` stopped parking
-                // it here — a park is a statement about a feature, and the
-                // only true statement to make is about the vendors. The next
-                // cycle's own check pauses dispatch until one reopens, so
-                // nothing about this feature is recorded, counted or
-                // released: it is simply still ready.
-                retry_state.remove(&feature_id);
-                no_progress.remove(&feature_id);
-                on_event(&ContinuousEvent::VendorsExhausted {
-                    next_eligible_at,
-                    wait_secs: next_eligible_at.saturating_sub(now_secs()),
-                    detail,
-                });
-            }
-            TimeoutOutcome::Done(DispatchOutcome::Engineering(reason)) => {
-                // A store the loop stands on cannot be read. Park nothing,
-                // mark nothing needs-operator, stop.
-                on_event(&ContinuousEvent::EngineeringStop {
-                    reason: reason.clone(),
-                });
-                engineering_stop = Some(reason);
-                break;
-            }
-            TimeoutOutcome::Done(DispatchOutcome::Progressed) => {
-                retry_state.remove(&feature_id);
-                no_progress.remove(&feature_id);
-                let _ = parking.release(&feature_id);
-                on_event(&ContinuousEvent::Progressed {
-                    id: feature_id.clone(),
-                });
-            }
-            TimeoutOutcome::Done(DispatchOutcome::NoProgress(reason)) => {
-                record_no_progress(
-                    &AbandonCtx {
-                        db_path,
-                        execs: &execution_store,
-                        caller,
-                        cooldown_secs: cfg.cooldown.as_secs(),
-                        park: &park_ctx,
-                    },
-                    &feature_id,
-                    reason,
-                    &mut no_progress,
-                    &mut needs_operator,
-                    cfg.max_stalls,
-                    &mut on_event,
-                );
-            }
-            TimeoutOutcome::Done(DispatchOutcome::Transient(reason)) => {
-                let state = retry_state.entry(feature_id.clone()).or_default();
-                state.attempts += 1;
-                on_event(&ContinuousEvent::TransientFailure {
-                    id: feature_id.clone(),
-                    attempt: state.attempts,
-                    reason: reason.clone(),
-                });
-                if state.attempts > cfg.backoff.max_attempts {
-                    retry_state.remove(&feature_id);
-                    let msg = format!(
-                        "transient failure retried {} time(s) without succeeding: {}",
-                        cfg.backoff.max_attempts, reason
-                    );
-                    on_event(&ContinuousEvent::NeedsOperator {
-                        id: feature_id.clone(),
-                        reason: msg.clone(),
-                    });
-                    needs_operator.insert(feature_id.clone(), msg.clone());
-                    park_feature(&park_ctx, &feature_id, classify_refusal(&msg), &msg, now_secs(), &mut on_event);
-                } else {
-                    let delay = cfg.backoff.delay_for(state.attempts);
-                    state.retry_after = now_secs() + delay.as_secs();
-                    on_event(&ContinuousEvent::RetryScheduled {
-                        id: feature_id.clone(),
-                        delay_secs: delay.as_secs(),
-                    });
-                }
-            }
-            TimeoutOutcome::Done(
-                refused @ (DispatchOutcome::Permanent(_) | DispatchOutcome::MergeRefused(_)),
-            ) => {
-                let (kind, reason) = match refused {
-                    DispatchOutcome::MergeRefused(reason) => (ParkReason::MergeRefused, reason),
-                    DispatchOutcome::Permanent(reason) => (classify_refusal(&reason), reason),
-                    _ => unreachable!("matched as a refusal above"),
-                };
-                retry_state.remove(&feature_id);
-                no_progress.remove(&feature_id);
-                on_event(&ContinuousEvent::NeedsOperator {
-                    id: feature_id.clone(),
-                    reason: reason.clone(),
-                });
-                needs_operator.insert(feature_id.clone(), reason.clone());
-                park_feature(&park_ctx, &feature_id, kind, &reason, now_secs(), &mut on_event);
-                abandon_execution(db_path, &execution_store, &feature_id, caller, now_secs(), cfg.cooldown.as_secs());
-            }
-        }
+        // Wait for a unit to finish or run out its time; a free slot looks
+        // at the plan again after the idle cadence, for work that is new.
+        let recheck = (running.len() + started < workers).then(|| std::time::Instant::now() + cfg.idle_timeout);
+        wait_for_unit_event(&answers, &mut inbox, &active_dispatches, shutdown, recheck);
     }
 
     // Do not return while a vendor this process started may still be writing.
     // A confirmed stop releases the claim as any other abandoned attempt; an
     // unconfirmed one keeps the feature parked and its claim held.
-    for (id, call) in std::mem::take(&mut active_dispatches) {
+    for (id, unit) in std::mem::take(&mut active_dispatches) {
+        let call = unit.call;
         match call.await_stop(STOP_CONFIRM_GRACE) {
             // The vendor is stopped, but its worker thread is still winding
             // down. Give it a moment to return, or the claim would be left
@@ -1756,7 +2151,7 @@ fn record_no_progress(
 /// Loads its own fresh `Database` rather than trusting the caller's, which
 /// may be a cycle stale relative to whatever `dispatch_one_unit` itself
 /// wrote on its own, separately-loaded copy (it runs on a spawned thread —
-/// see `run_with_timeout`'s doc comment). Best-effort throughout: a lock or
+/// see `spawn_cancellable`). Best-effort throughout: a lock or
 /// save hiccup here is reported and left for the claim's own lease/this
 /// record's own next reconciliation to eventually resolve, never something
 /// that can wedge the loop.
