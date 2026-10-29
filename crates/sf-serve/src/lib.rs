@@ -26,7 +26,7 @@
 //!   exits.
 //! - [`ServeError`] — top-level error type.
 //!
-//! See `docs/architecture.md` §Control Webapp for the full route inventory.
+//! See `docs/architecture.md` §HTTP Routes for the full route inventory.
 //!
 //! # Static asset serving
 //!

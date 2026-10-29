@@ -1,6 +1,6 @@
 # CCSD product requirements
 
-**Status:** proposed implementation baseline, updated 28 September 2026 and 2 October 2026. No capabilities below are implemented. [Plan](plan.md) milestones determine when a capability can be claimed.
+**Status:** proposed implementation baseline, updated 28 September 2026 and 2 October 2026. Since 25 October 2026 a development-only subset exists as a library, listed in the matrix in [architecture.md](architecture.md#implemented-runtime-subset-and-its-refusal-matrix); no capability below is supported for users yet. [Plan](plan.md) milestones determine when a capability can be claimed.
 
 ## 1. Problem and audience
 

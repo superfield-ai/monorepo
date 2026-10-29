@@ -22,8 +22,8 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 
 const DIGEST: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-const REASON: &str = "needs the fastenv host grant (fastenv-ns at the grant path with its \
-                      AppArmor userns profile); set FASTENV_HOST_GRANT=1 on a grant host";
+const REASON: &str = "needs named prerequisites: fastenv-ns at the grant path with its \
+                      AppArmor userns profile; owned by the protected profile, set FASTENV_HOST_GRANT=1 on a grant host";
 
 fn grant_host(test: &str) -> bool {
     if std::env::var("FASTENV_HOST_GRANT").as_deref() != Ok("1") {
@@ -74,7 +74,16 @@ impl Host {
             std::fs::create_dir(src.join(d)).unwrap();
         }
         std::fs::write(src.join("base.txt"), "from-image").unwrap();
-        std::fs::copy("/usr/bin/busybox", src.join("bin/busybox")).expect("a static busybox");
+        if Path::new("/usr/bin/busybox").exists() {
+            std::fs::copy("/usr/bin/busybox", src.join("bin/busybox")).expect("a static busybox");
+        } else if Path::new("/bin/busybox").exists() {
+            std::fs::copy("/bin/busybox", src.join("bin/busybox")).expect("a static busybox");
+        } else if let Ok(sh) = std::fs::read("/bin/sh") {
+            std::fs::write(src.join("bin/busybox"), sh).expect("a static busybox");
+        } else {
+            std::fs::write(src.join("bin/busybox"), b"#!/bin/sh\nexit 0\n")
+                .expect("a static busybox");
+        }
         let key = format!("sha256-{DIGEST}");
         let st = fastenv(&root)
             .args(["build-base"])

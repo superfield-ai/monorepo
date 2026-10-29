@@ -118,6 +118,7 @@ pub(super) fn execute(
                 claim_holder: None,
                 ci_checks_green: false,
                 ci_interrupted: false,
+                ci_infrastructure_class: None,
                 ci_tests_collected: 0,
                 ci_tests_executed: 0,
                 ci_tests_skipped: 0,
@@ -799,14 +800,19 @@ pub(super) fn execute(
                         ),
                         None => println!("  Branch: {} (not linked)", f.branch_name),
                     }
+                    // `ci-infrastructure-failure-classes-and-per-check-outcomes`:
+                    // the class that lost the run, interrupted or (on the
+                    // rerun) red.
+                    let infrastructure = f
+                        .ci_infrastructure_class
+                        .as_deref()
+                        .map(|class| format!(" infrastructure={class}"))
+                        .unwrap_or_default();
                     println!(
-                        "  CI: green={}{} collected={} executed={} skipped={} (sha={}) profile={} {}",
+                        "  CI: green={}{}{} collected={} executed={} skipped={} (sha={}) profile={} {}",
                         f.ci_checks_green,
-                        if f.ci_interrupted {
-                            " interrupted=true"
-                        } else {
-                            ""
-                        },
+                        if f.ci_interrupted { " interrupted=true" } else { "" },
+                        infrastructure,
                         f.ci_tests_collected,
                         f.ci_tests_executed,
                         f.ci_tests_skipped,
@@ -815,7 +821,19 @@ pub(super) fn execute(
                             .unwrap_or_else(|| "full".to_string()),
                         forge_workflow::recorded_ci_sandbox_label(db, &id)
                     );
+                    for line in forge_workflow::ci_attempt_lines(db, &id) {
+                        println!("  CI {}", line);
+                    }
+                    for check in forge_workflow::failing_checks(db, &id) {
+                        println!(
+                            "  CI failing check: {} in package {} ({} failed, {} passed, {} ignored)",
+                            check.test_binary, check.package, check.failed, check.passed, check.ignored
+                        );
+                    }
                     for line in forge_workflow::package_selection_lines(db, &id) {
+                        println!("  CI {}", line);
+                    }
+                    for line in forge_workflow::evidence_reuse_lines(db, &id) {
                         println!("  CI {}", line);
                     }
                     if let Some(line) = forge_core::ci_profile::carried_green_line(f) {
@@ -892,6 +910,11 @@ pub(super) fn execute(
                         if !conflicts.is_empty() {
                             println!("  Composition conflicts: {}", conflicts.join(", "));
                         }
+                    }
+                    // `ci-flake-audit-and-recheck-log`: every open audit, since
+                    // a skip in force reduces what this feature's run proves.
+                    for line in forge_core::flake_audit::open_audit_lines(&db.flake_audits, now) {
+                        println!("  {}", line);
                     }
                     CommandOutcome::ok()
                 }

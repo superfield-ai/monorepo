@@ -4,7 +4,7 @@
 #
 # Since flowd's private clone (run-ci-private-clone), a CI step runs in a clone of the commit. FORGECTL_CI_REPORT still names a
 # path under the live worktree, a directory the container does not have, so a plain open() raised FileNotFoundError and every full
-# run failed at the blueprint gate. The report writers (ci/write-test-report.py, blueprint/ci/report.py) now write the same file
+# run failed at the blueprint gate. The report writers (ci/write-test-report.py, blueprint/ci/report.ts) now write the same file
 # name at the top of the checkout when the named directory is missing; flowd copies it back from there.
 #
 # Cases, for each writer:
@@ -12,7 +12,8 @@
 #   present — the directory exists: the file lands at the path given;
 #   defeat  — a copy of the writer with a plain open() fails the missing case.
 #
-# Needs python3 on PATH. Reads files only otherwise.
+# Needs python3 and bun on PATH. Reads files only otherwise. blueprint/ci/report.ts was report.py until
+# blueprint-tooling-to-bun-typescript, and imports `yaml` from blueprint/node_modules or NODE_PATH.
 
 set -euo pipefail
 
@@ -52,7 +53,7 @@ if os.path.realpath(got) != os.path.realpath(want):
 PY
 }
 
-for writer in ci/write-test-report.py blueprint/ci/report.py; do
+for writer in ci/write-test-report.py; do
   probe "$writer" missing "$TMP/a" || fail "$writer: missing directory does not fall back to the checkout top"
   probe "$writer" present "$TMP/b" || fail "$writer: an existing directory is not used as given"
   # defeat: a plain open() has no report_target, so the probe cannot even load the fallback
@@ -62,4 +63,43 @@ for writer in ci/write-test-report.py blueprint/ci/report.py; do
   fi
   echo "ok: $writer writes at the checkout top when the live directory is missing"
 done
+
+# The bun writer. $1 = a copy of blueprint/ (holding ci/report.ts and tooling/), $2 = mode, $3 = workdir.
+probe_bun() {
+  mkdir -p "$3/.git" "$3/blueprint/ci"
+  (cd "$3/blueprint/ci" && NODE_PATH="$ROOT/blueprint/node_modules${NODE_PATH:+:$NODE_PATH}" \
+    bun --no-install -e '
+      const { reportTarget } = await import(process.argv[1] + "/ci/report.ts");
+      const [mode, workdir] = [process.argv[2], process.argv[3]];
+      const fs = await import("node:fs");
+      const path = await import("node:path");
+      const real = (p) => path.join(fs.realpathSync(path.dirname(p)), path.basename(p));
+      let got, want;
+      if (mode === "missing") {
+        got = reportTarget("/nonexistent-live-worktree/.forgectl-ci-report-1-0.json");
+        want = workdir + "/.forgectl-ci-report-1-0.json";
+      } else {
+        fs.mkdirSync(workdir + "/live", { recursive: true });
+        want = workdir + "/live/.forgectl-ci-report-2-0.json";
+        got = reportTarget(want);
+      }
+      if (real(got) !== real(want)) {
+        console.error(`${mode}: got ${got}, want ${want}`);
+        process.exit(1);
+      }' "$1" "$2" "$3")
+}
+
+writer=blueprint/ci/report.ts
+mkdir -p "$TMP/bp/ci"
+cp -r blueprint/tooling "$TMP/bp/tooling"
+cp "$writer" "$TMP/bp/ci/report.ts"
+probe_bun "$TMP/bp" missing "$TMP/d" || fail "$writer: missing directory does not fall back to the checkout top"
+probe_bun "$TMP/bp" present "$TMP/e" || fail "$writer: an existing directory is not used as given"
+# defeat: a copy whose reportTarget returns the path unchanged, as a plain open() would use it
+sed 's/^export function reportTarget(p: string): string {$/&\n  return p;/' "$writer" >"$TMP/bp/ci/report.ts"
+grep -q '^  return p;$' "$TMP/bp/ci/report.ts" || fail "$writer: the defeat edit did not apply"
+if probe_bun "$TMP/bp" missing "$TMP/f" 2>/dev/null; then
+  fail "$writer: the defeated copy still passed the missing case"
+fi
+echo "ok: $writer writes at the checkout top when the live directory is missing"
 echo "ci-report-path-selftest: PASS"

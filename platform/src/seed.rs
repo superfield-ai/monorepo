@@ -26,7 +26,7 @@ use melt_data::seed::{Seed, SeedError, Stmt};
 use melt_pg::{Connection, PgError};
 
 /// Bump on every schema change.
-pub const SCHEMA_VERSION: i32 = 21;
+pub const SCHEMA_VERSION: i32 = 28;
 
 /// Repositories, pairings, agents, claims, and recoveries.
 const PLATFORM_DDL: &[&str] = &[
@@ -71,6 +71,11 @@ const IDENTITY_DDL: &[&str] = &[
         public_key text not null,
         created_at timestamptz not null default now()
     )",
+    // The recovery key a first claim binds, and its challenge (`platform/docs/onboarding.md`, "Recovery-key
+    // protocol and provisioning"). Null only for a claim challenge issued before the key was bound at the claim:
+    // such a claim never completes.
+    "alter table claims add column if not exists recovery_public_key text",
+    "alter table claims add column if not exists recovery_challenge_id uuid",
     "alter table pairings add column if not exists revoked_at timestamptz",
     "create table if not exists recoveries (
         challenge_id uuid primary key,
@@ -92,7 +97,8 @@ const IDENTITY_DDL: &[&str] = &[
         tenant_id uuid primary key,
         created_at timestamptz not null default now()
     )",
-    // Null only for an agent enrolled before tenants existed. Its next session gives it one.
+    // Nullable for history only. Every route that makes an agent gives it a tenant, and an agent with none gets no
+    // session (`claims.rs`, owner decisions of 28 October 2026).
     "alter table agents add column if not exists tenant_id uuid references tenants (tenant_id)",
     // Null for the development space, which only bootstrap-minted tokens reach.
     "alter table repos add column if not exists tenant_id uuid references tenants (tenant_id)",
@@ -128,20 +134,20 @@ const RECOVERY_KEYS_DDL: &[&str] = &[
         challenge_id uuid primary key,
         tenant_id uuid not null references tenants (tenant_id),
         public_key text not null,
-        action text not null check (action in ('provision', 'prove', 'rotate', 'revoke', 'enroll')),
+        action text not null check (action in ('provision', 'prove', 'rotate', 'revoke', 'enroll', 'restore')),
         target_public_key text,
         created_at timestamptz not null default now()
     )",
-    // A database seeded before `enroll` existed keeps the old check. Replace it only when it lacks `enroll`.
+    // A database seeded before `restore` existed keeps an older check. Replace it only when it lacks `restore`.
     "do $$
     begin
         if exists (select 1 from pg_constraint where conname = 'recovery_key_challenges_action_check'
-                and pg_get_constraintdef(oid) not like '%enroll%') then
+                and pg_get_constraintdef(oid) not like '%restore%') then
             alter table recovery_key_challenges drop constraint recovery_key_challenges_action_check;
         end if;
         if not exists (select 1 from pg_constraint where conname = 'recovery_key_challenges_action_check') then
             alter table recovery_key_challenges add constraint recovery_key_challenges_action_check
-                check (action in ('provision', 'prove', 'rotate', 'revoke', 'enroll'));
+                check (action in ('provision', 'prove', 'rotate', 'revoke', 'enroll', 'restore'));
         end if;
     end $$",
     // Additional-agent enrollment (`platform/docs/onboarding.md`, "Organization recovery and ownership"): the
@@ -152,6 +158,29 @@ const RECOVERY_KEYS_DDL: &[&str] = &[
         pairing_address text not null,
         public_key text not null,
         created_at timestamptz not null default now()
+    )",
+    // What the new agent's challenge is for: joining beside the tenant's agents (`enroll`), or replacing all of
+    // them after every agent key is lost (`restore`). A proof for one is never a proof for the other.
+    "alter table agent_enrollment_challenges add column if not exists purpose text not null default 'enroll'",
+    "do $$
+    begin
+        if not exists (select 1 from pg_constraint where conname = 'agent_enrollment_challenges_purpose') then
+            alter table agent_enrollment_challenges add constraint agent_enrollment_challenges_purpose
+                check (purpose in ('enroll', 'restore'));
+        end if;
+    end $$",
+    // Key-loss recovery (`platform/docs/onboarding.md`, "Recovery after losing every agent key"). A retired agent
+    // keeps its row, so its key and pairing address are never reused, and it reaches nothing.
+    "alter table agents add column if not exists retired_at timestamptz",
+    // One row per completed restoration: the owner's spent approval, the new agent, and the access it retired.
+    "create table if not exists organization_restores (
+        challenge_id uuid primary key,
+        tenant_id uuid not null references tenants (tenant_id),
+        agent_id uuid not null references agents (agent_id),
+        owner_key_fingerprint text not null,
+        retired_agents text not null,
+        revoked_addresses text not null,
+        completed_at timestamptz not null default now()
     )",
     // Every agent is a member. The owner is the recovery-key holder, never an agent.
     "alter table agents add column if not exists role text not null default 'member'",
@@ -288,6 +317,8 @@ pub fn seed() -> &'static Seed {
             .chain(crate::requests::DDL)
             // Each admitted request's executor identity and dispatch state (`dispatch.rs`).
             .chain(crate::dispatch::DDL)
+            // Each request's cancel and its reconciled outcome (`cancellation.rs`).
+            .chain(crate::cancellation::DDL)
             .chain(crate::credit::CREDIT_DDL)
             .chain(crate::eula::EULA_DDL)
             // melt-queue's task table: usage events wait here until the ledger records them.

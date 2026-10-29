@@ -4,8 +4,11 @@
 //! These tests run as an ordinary user, with no root, no namespace, and no admin setup. `melt` is capped to the
 //! unprivileged tier (`MELT_RUNTIME_TIER`), so a host that cannot give the tier (Landlock ABI 4 and a seccomp filter)
 //! fails them by name. They never skip. Each test keeps its runtime root, layer cache, image layout, and secrets in
-//! its own directory under `~/tmp`, removed at the end. `melt deploy` runs as a separate process each time and leaves
-//! its services running, so the next run has to adopt them, as it would on a host.
+//! its own directory, `<CARGO_TARGET_TMPDIR>/melt-deploy/<pid>-<tag>`, removed at the end. `melt deploy` runs as a
+//! separate process each time and leaves its services running, so the next run has to adopt them, as it would on a
+//! host. So a test process that is killed would leave them running: melt-runtime's `testreap` watchdog kills every
+//! process that names a run of this process once it is gone, and a test process that starts sweeps the runs of
+//! dead ones first.
 //!
 //! The tier has no network namespace: every service shares this host's loopback, so each service gets its own port
 //! (`PORT`), and the test asks it over HTTP on `127.0.0.1`. A service on this tier is on the host network, so a
@@ -19,11 +22,11 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpStream;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-use melt_runtime::{Digest, TIER_CAP};
+use melt_runtime::{testreap, Digest, TIER_CAP};
 use support::*;
 
 struct Host {
@@ -46,11 +49,12 @@ impl Run {
 
 impl Host {
     fn new(tag: &str) -> Host {
-        let home = std::env::var_os("HOME").expect("HOME");
-        let dir = PathBuf::from(home)
-            .join("tmp")
-            .join(format!("melt-deploy-{tag}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
+        let runs = runs_dir();
+        fs::create_dir_all(&runs).unwrap();
+        testreap::sweep(&runs, stop_run);
+        testreap::guard(&runs);
+        let dir = runs.join(format!("{}-{tag}", std::process::id()));
+        testreap::remove_tree(&dir);
         for d in ["cache", "layout", "src"] {
             fs::create_dir_all(dir.join(d)).unwrap();
         }
@@ -229,18 +233,33 @@ impl Host {
 }
 
 impl Drop for Host {
-    /// Stop whatever the last spec left running, then remove the directory.
+    /// Stop whatever the last spec left running, kill any process that still names the run, then remove the
+    /// directory.
     fn drop(&mut self) {
-        let file = self.dir.join("src/deploy.yaml");
-        if file.exists() {
-            let _ = Command::new(env!("CARGO_BIN_EXE_melt"))
-                .args(["deploy", "stop"])
-                .arg(&file)
-                .env("XDG_CACHE_HOME", self.dir.join("cache"))
-                .env(TIER_CAP, "unprivileged")
-                .output();
+        stop_run(&self.dir);
+        if let Err(e) = testreap::reap(&format!("{}/", self.dir.display())) {
+            eprintln!("{e}");
         }
-        let _ = fs::remove_dir_all(&self.dir);
+        testreap::remove_tree(&self.dir);
+    }
+}
+
+/// Where each test keeps its run, `<pid>-<tag>`: under this build's target directory, so a sweep never reaches
+/// another checkout's runs.
+fn runs_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("melt-deploy")
+}
+
+/// `melt deploy stop` on the last spec of the run in `dir`.
+fn stop_run(dir: &Path) {
+    let file = dir.join("src/deploy.yaml");
+    if file.exists() {
+        let _ = Command::new(env!("CARGO_BIN_EXE_melt"))
+            .args(["deploy", "stop"])
+            .arg(&file)
+            .env("XDG_CACHE_HOME", dir.join("cache"))
+            .env(TIER_CAP, "unprivileged")
+            .output();
     }
 }
 

@@ -190,6 +190,33 @@ pub struct StepResultFile {
     /// The queue entries included ahead of this feature in the speculative tree.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub speculative_entries: Vec<String>,
+    /// One record per test binary the run executed, from the CI report's
+    /// `per_check` key (`ci-infrastructure-failure-classes-and-per-check-outcomes`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub per_check: Vec<crate::types::CheckOutcome>,
+    /// The infrastructure class that lost this run (`forge_ci::InfrastructureClass`
+    /// spelled as its snake-case name), when one did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub infrastructure_class: Option<String>,
+    /// Every attempt of this run when an infrastructure failure made
+    /// `run_ci` run it again, oldest first, this one last. Empty for a run
+    /// decided on its first attempt.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attempts: Vec<StepAttempt>,
+}
+
+/// One attempt of a step run (`ci-infrastructure-failure-classes-and-per-check-outcomes`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StepAttempt {
+    /// 1 for the first attempt.
+    pub attempt: u32,
+    pub conclusion: StepConclusion,
+    pub recorded_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub infrastructure_class: Option<String>,
+    /// The attempt's run log (`forgectl ci log <run id>`), when it wrote one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
 }
 
 /// Read the result recorded for exactly `key` and `step`, if there is one.
@@ -224,7 +251,6 @@ pub fn write_step_result(store: &Path, record: &StepResultFile) -> Result<(), St
         image: record.image.clone(),
     };
     let relative = key.relative_path(&record.step);
-    let abs = store.join(&relative);
 
     // Serialize into place first — nothing this locks is exclusive to us
     // among git-managed content until we take the lock right below, but
@@ -241,18 +267,35 @@ pub fn write_step_result(store: &Path, record: &StepResultFile) -> Result<(), St
             && existing.receipt == record.receipt
             && existing.job_evidence == record.job_evidence
             && existing.package_selection == record.package_selection
+            && existing.per_check == record.per_check
+            && existing.infrastructure_class == record.infrastructure_class
+            && existing.attempts == record.attempts
         {
             return Ok(());
         }
     }
 
+    let subject = format!(
+        "ci result: {} {} {}",
+        &record.sha[..record.sha.len().min(12)],
+        key.workflow,
+        record.step
+    );
+    commit_locked(store, &relative, &text, &subject)
+}
+
+/// Write `text` at `relative` in the plan repo at `store` and commit it as
+/// one file, the way [`write_step_result`] does, with the plan lock held by
+/// the caller.
+fn commit_locked(store: &Path, relative: &str, text: &str, subject: &str) -> Result<(), String> {
+    let abs = store.join(relative);
     if let Some(parent) = abs.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("could not create {}: {}", parent.display(), e))?;
     }
-    std::fs::write(&abs, &text).map_err(|e| format!("could not write {}: {}", abs.display(), e))?;
+    std::fs::write(&abs, text).map_err(|e| format!("could not write {}: {}", abs.display(), e))?;
 
-    let rel_arg = git::arg(Path::new(&relative))?;
+    let rel_arg = git::arg(Path::new(relative))?;
     // Blob hashed from the file this process just wrote, exactly as an
     // ordinary save hashes its own temporaries (`super::hash_staged`) — never
     // from a shared index or working tree another writer could be touching
@@ -278,12 +321,6 @@ pub fn write_step_result(store: &Path, record: &StepResultFile) -> Result<(), St
     )?;
     let tree = git::output_with_index(store, at, &["write-tree"])?;
 
-    let subject = format!(
-        "ci result: {} {} {}",
-        &record.sha[..record.sha.len().min(12)],
-        key.workflow,
-        record.step
-    );
     // Plumbing rather than `git commit`, for the reason this module's own
     // docs give and `super::record_one_commit`'s doc comment establishes
     // empirically: `git commit` reads `HEAD` itself when it starts and
@@ -298,19 +335,12 @@ pub fn write_step_result(store: &Path, record: &StepResultFile) -> Result<(), St
         args.push("-p");
         args.push(head.as_str());
     }
-    args.extend(["-m", subject.as_str()]);
+    args.extend(["-m", subject]);
     let made = git::output(store, &args)?;
     let expected = head.as_deref().unwrap_or("");
     git::output(
         store,
-        &[
-            "update-ref",
-            "-m",
-            subject.as_str(),
-            "HEAD",
-            &made,
-            expected,
-        ],
+        &["update-ref", "-m", subject, "HEAD", &made, expected],
     )?;
     // The commit went through a private index, so the checkout's own index
     // still knows nothing about the path: left alone, `git status` in the
@@ -320,8 +350,62 @@ pub fn write_step_result(store: &Path, record: &StepResultFile) -> Result<(), St
     // the commit has landed, and a contended `index.lock` costs a printed
     // note naming the fix rather than a failure that would make a caller
     // retry a write that already succeeded.
-    git::refresh_checkout_index(store, &[PathBuf::from(&relative)]);
+    git::refresh_checkout_index(store, &[PathBuf::from(relative)]);
     Ok(())
+}
+
+/// Read the file `name` beside the step results of `key`, parsed. `None` when
+/// it is absent or unreadable.
+pub fn read_beside<T: serde::de::DeserializeOwned>(
+    store: &Path,
+    key: &ResultKey,
+    name: &str,
+) -> Option<T> {
+    let text = std::fs::read_to_string(store.join(key.relative_dir()).join(name)).ok()?;
+    yaml::parse(&text).ok()
+}
+
+/// Record `value` as the file `name` beside the step results of `key`, as
+/// one commit (`ci-per-check-evidence-carry-forward` keeps its admission
+/// record there).
+pub fn write_beside<T: Serialize + serde::de::DeserializeOwned + PartialEq>(
+    store: &Path,
+    key: &ResultKey,
+    name: &str,
+    value: &T,
+) -> Result<(), String> {
+    let relative = format!("{}/{}", key.relative_dir(), name);
+    let text = yaml::emit(value)?;
+    let _guard = lock::hold(store).map_err(|e| format!("{:?}", e))?;
+    let subject = format!(
+        "ci record: {} {} {}",
+        &key.sha[..key.sha.len().min(12)],
+        key.workflow,
+        name
+    );
+    commit_locked(store, &relative, &text, &subject)
+}
+
+/// Every file named `name` beside any step result in the store, parsed;
+/// unreadable ones are left out.
+pub fn read_all_beside<T: serde::de::DeserializeOwned>(store: &Path, name: &str) -> Vec<T> {
+    let mut out = Vec::new();
+    let Ok(shas) = std::fs::read_dir(store.join("ci")) else {
+        return out;
+    };
+    for sha in shas.flatten() {
+        let Ok(dirs) = std::fs::read_dir(sha.path()) else {
+            continue;
+        };
+        for dir in dirs.flatten() {
+            if let Ok(text) = std::fs::read_to_string(dir.path().join(name)) {
+                if let Ok(v) = yaml::parse(&text) {
+                    out.push(v);
+                }
+            }
+        }
+    }
+    out
 }
 
 /// A private index beside the store, exactly as `super::TemporaryIndex` is —
@@ -465,6 +549,9 @@ mod tests {
             trace_id: None,
             speculative_tree: None,
             speculative_entries: Vec::new(),
+            per_check: Vec::new(),
+            infrastructure_class: None,
+            attempts: Vec::new(),
         }
     }
 
@@ -763,6 +850,9 @@ mod tests {
                 trace_id: None,
                 speculative_tree: None,
                 speculative_entries: Vec::new(),
+                per_check: Vec::new(),
+                infrastructure_class: None,
+                attempts: Vec::new(),
             },
         )
         .expect("write node A's second, config-real record");
@@ -824,6 +914,7 @@ mod tests {
             claim_holder: None,
             ci_checks_green: false,
             ci_interrupted: false,
+            ci_infrastructure_class: None,
             ci_tests_collected: 0,
             ci_tests_executed: 0,
             ci_tests_skipped: 0,

@@ -46,6 +46,9 @@ pub mod host_control_plane;
 pub mod host_ebpf;
 // journal — the durable operation journal of the runtime service (service-seam.md, version 1).
 pub mod journal;
+// launcher — the container launcher moved from melt-runtime, the identity mapping and the prepare
+// barrier (service-seam.md, "Launcher moved from Melt, as implemented").
+pub mod launcher;
 // layer_cache — authorized, bounded, pinned layer expansion (service-seam.md, "Layer cache, as implemented").
 pub mod layer_cache;
 // manifest — the versioned, substrate-agnostic CI job-manifest schema
@@ -54,6 +57,9 @@ pub mod manifest;
 pub mod mount_path;
 // ns — the fastenv-ns launcher: namespaces, mounts, Landlock, seccomp.
 pub mod ns;
+// org_vm — bounded prototype of the optional fastenv-ext-vm org VM profile (fastenv-ext-vm-design).
+// Core never calls it (N-8); docs/ext-vm-design.md states what it proves.
+pub mod org_vm;
 pub mod privileged_harness;
 pub mod quota;
 // recovery — daemon restart: adopt or kill by proven process identity.

@@ -1,0 +1,10 @@
+[deterministic] retired-terms rules/blueprints/arch.yaml:15 retired_terms.yaml#scopes/all-rules ARCH-T-001.name names trunk
+[deterministic] retired-terms rules/blueprints/arch.yaml:18 retired_terms.yaml#scopes/all-rules ARCH-T-001.description names trunk
+[deterministic] retired-terms rules/blueprints/arch.yaml:22 retired_terms.yaml#scopes/all-rules ARCH-T-001.problem names Leptos
+[deterministic] retired-terms rules/blueprints/arch.yaml:26 retired_terms.yaml#scopes/all-rules ARCH-T-001.solution names sqlx
+[deterministic] retired-terms rules/implementations/rs/arch-rs.yaml:11 retired_terms.yaml#scopes/all-rules IMPL-ARCH-RS-001.description names Tailwind
+[deterministic] retired-terms rules/implementations/rs/arch-rs.yaml:20 retired_terms.yaml#scopes/all-rules IMPL-ARCH-RS-002.description names testcontainers
+[deterministic] retired-terms rules/implementations/ts/arch-ts.yaml:8 retired_terms.yaml#scopes/ci-provider-neutral IMPL-ARCH-023.description names ruleset
+check retired-terms: evaluated, 7 findings
+not evaluated: 6 rules (no machine-checkable predicate)
+1

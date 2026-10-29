@@ -1,0 +1,24 @@
+{
+  "format": "eval-thresholds/1",
+  "dataset": {
+    "format": "reviewed-pilot/1",
+    "version": "pilot-1",
+    "sha256": "408f2ef842aa3ed1a1206590beaa1e5e2b84c2e1664ff52e5b97513fb495303c"
+  },
+  "fitted_on": ["train", "validation"],
+  "task": "bounded-action-judgment",
+  "retrieval": { "k": 2 },
+  "held_out_classes": ["positive", "negative", "conflicting", "deprecated", "insufficient_context"],
+  "quality": {
+    "metric": "outcome_correct",
+    "compare_to": ["exact", "lexical"],
+    "sign_test_alpha": 0.05,
+    "no_class_regression_vs": "exact"
+  },
+  "false_allow": { "max": 0, "at_risk_classes": ["positive", "conflicting", "insufficient_context"] },
+  "missing_facts": { "max_forced_decisions": 0 },
+  "calibration": { "fit_split": "validation", "brier_must_beat": "class_prior" },
+  "latency": { "p95_ms_max": 30000 },
+  "cost": { "peak_rss_bytes_max": 2147483648, "provider_calls_max": 0 },
+  "agent_compatibility": { "clients": ["opencode", "claude-code"] }
+}

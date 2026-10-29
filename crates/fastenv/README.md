@@ -1,5 +1,18 @@
 # fastenv
 
+> **Owner decisions, 14 October 2026.** [docs/prd.md](docs/prd.md) section 0
+> overrides this README. fastenv is ALWAYS rootless: it runs as the invoking
+> user, with no capability and no host-namespace mount. Its one admin
+> dependency is the fastenv host grant, given once per host (OD-5, 19 October
+> 2026). Since 23 October 2026 it is the one container launcher in the
+> monorepo, a general container runtime that `melt-runtime` links. The
+> Firecracker microVM, `crun`, and eBPF mechanisms described below are the
+> pre-redesign design and are redesign-pending (prd.md section 0.2); core
+> never requires them, and the Firecracker VM is at most an optional
+> `fastenv-ext-*` tier. The design of record for the redesign is
+> [docs/redesign-architecture.md](docs/redesign-architecture.md), and the
+> service seam Platform calls is [docs/service-seam.md](docs/service-seam.md).
+
 **Project-isolated workspace runtime for AI agents.**
 
 fastenv gives each project a durable Firecracker microVM boundary and runs
@@ -129,5 +142,5 @@ fastenv is a component of [Superfield](https://github.com/superfield-ai/monorepo
 
 Related:
 
-- [`superfield-ai/sharp`](https://github.com/superfield-ai/sharp) - agent-native VCS, backwards-compatible with Git
-- [`superfield-ai/nexum`](https://github.com/superfield-ai/nexum) - self-improving synthetic corpus for agent skills
+- [`crates/sharp`](../sharp/README.md) - agent version control on git's formats
+- [`crates/nexum`](../nexum/) - self-improving synthetic corpus for agent skills

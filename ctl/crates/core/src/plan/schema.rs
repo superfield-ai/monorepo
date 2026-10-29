@@ -463,6 +463,7 @@ impl FeatureFileV1 {
             claim_holder: None,
             ci_checks_green: false,
             ci_interrupted: false,
+            ci_infrastructure_class: None,
             ci_tests_collected: 0,
             ci_tests_executed: 0,
             ci_tests_skipped: 0,
@@ -956,6 +957,53 @@ pub fn read_barrier_file(text: &str) -> Result<FileRead<BarrierFile>, String> {
     read_versioned::<BarrierFile, BarrierFile>(text)
 }
 
+// --- flake-audits/<id>.yaml ---
+
+/// `flake-audits/<id>.yaml`: one flake audit (`ci-flake-audit-and-recheck-log`,
+/// [`crate::flake_audit`]). Never archived: a closed audit stays where it is,
+/// with its receipts and its recheck log, as the record of what a skip let
+/// through.
+///
+/// Born at format version 4 and its own ancestor, like [`BarrierFile`]. The
+/// record sits under one `audit` key rather than flattened beside
+/// `format_version`, because the model type is the shape and a flatten would
+/// buffer every number through serde's untyped content.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FlakeAuditFile {
+    #[serde(default)]
+    pub format_version: u32,
+    pub audit: crate::flake_audit::FlakeAudit,
+}
+
+impl FlakeAuditFile {
+    pub fn from_audit(audit: &crate::flake_audit::FlakeAudit) -> Self {
+        FlakeAuditFile {
+            format_version: PLAN_FORMAT_VERSION,
+            audit: audit.clone(),
+        }
+    }
+
+    /// The audit, checking the body `id` against the file's name.
+    pub fn into_audit(self, file_id: &str) -> Result<crate::flake_audit::FlakeAudit, String> {
+        if self.audit.id != file_id {
+            return Err(format!(
+                "the plan file for flake audit '{}' carries id '{}' — a plan file's name and its \
+                 `id` key must agree; fix whichever one is wrong.",
+                file_id, self.audit.id
+            ));
+        }
+        Ok(self.audit)
+    }
+
+    pub fn path(&self) -> PathBuf {
+        entity_path(crate::flake_audit::STORE_KIND, &self.audit.id, None)
+    }
+}
+
+pub fn read_flake_audit_file(text: &str) -> Result<FileRead<FlakeAuditFile>, String> {
+    read_versioned::<FlakeAuditFile, FlakeAuditFile>(text)
+}
+
 // --- Outcomes ---
 
 /// The `outcome` spelling for a status, or `None` for a status that is not
@@ -1407,6 +1455,13 @@ pub fn render(
     for (id, barrier) in barriers {
         validate_entity_id("barrier", id)?;
         let file = BarrierFile::from_barrier(barrier);
+        out.insert(file.path(), yaml::emit(&file)?);
+    }
+    let audits: BTreeMap<&String, &crate::flake_audit::FlakeAudit> =
+        db.flake_audits.iter().collect();
+    for (id, audit) in audits {
+        validate_entity_id("flake audit", id)?;
+        let file = FlakeAuditFile::from_audit(audit);
         out.insert(file.path(), yaml::emit(&file)?);
     }
     Ok(out)

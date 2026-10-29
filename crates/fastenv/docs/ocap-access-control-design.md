@@ -1,5 +1,12 @@
 # An Object-Capability Access-Control Model for AI-Agent Containment
 
+> **Pre-redesign design paper.** It assumes the Firecracker wall and `crun`
+> containers of the pre-redesign architecture. fastenv is ALWAYS rootless
+> (owner decision 14 October 2026, [prd.md](prd.md) section 0); those
+> mechanisms are redesign-pending (prd.md section 0.2), and the isolation
+> fastenv claims today is in [redesign-architecture.md](redesign-architecture.md)
+> section 3. Nothing in this paper is implemented.
+
 This document **designs** a replacement for the Linux Mandatory Access Control
 stack — **SELinux, AppArmor, and Landlock** — for the narrow but demanding job
 of governing _what an AI coding agent is allowed to do inside its sandbox_. It is

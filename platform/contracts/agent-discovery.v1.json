@@ -14,10 +14,29 @@
       "protocol_version",
       "pairing_address",
       "public_key",
-      "claim_id"
+      "claim_id",
+      "recovery_public_key"
     ],
     "challenge_use": "one-time",
-    "result": "short-lived scoped session credential"
+    "recovery_key": {
+      "required": true,
+      "request_field": "recovery_public_key",
+      "challenge_field": "recovery_challenge",
+      "proof_field": "recovery_proof",
+      "algorithm": "ES256",
+      "curve": "P-256",
+      "challenge_binds": [
+        "origin",
+        "protocol_version",
+        "pairing_address",
+        "public_key",
+        "claim_id"
+      ],
+      "challenge_use": "one-time",
+      "held_by": "the organization's owner, never the agent key",
+      "result": "the tenant is created with this recovery key active, in the same statement as the agent"
+    },
+    "result": "short-lived scoped session credential and a new tenant with its recovery key"
   },
   "key": {
     "provider": "ccsd",

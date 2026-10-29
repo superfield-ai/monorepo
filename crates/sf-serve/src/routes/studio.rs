@@ -1,7 +1,7 @@
 //! Studio/control-panel API routes (`/studio/*`) — requires auth.
 //!
 //! These routes correspond to the control-panel API surface described in
-//! `docs/architecture.md` §HTTP routes (control server, :7000).  All requests
+//! `docs/architecture.md` §HTTP Routes (control server, :7000).  All requests
 //! pass through the auth middleware and carry an [`AuthContext`] extension.
 //!
 //! # Implemented routes

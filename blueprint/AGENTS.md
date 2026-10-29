@@ -19,19 +19,28 @@ at the repository root.
 
 - `rules/blueprints/` holds the general rules. `rules/implementations/` holds
   the language-specific ones. Each rule keeps its number and hash.
-- `rules/graph.yaml` is generated. Run `python3 generate_graph.py` after any
+- The tools are TypeScript files run with bun (`bun validate_rules.ts`). Run
+  `bun install --frozen-lockfile` here once: their one dependency, `yaml`, is
+  pinned in `bun.lock`. See [docs/decisions.md](docs/decisions.md).
+- `rules/graph.yaml` is generated. Run `bun generate_graph.ts` after any
   rule change and commit the result.
 - `retired_terms.yaml` lists words normative rule text must not use.
-- `rule_paths.py` fails when an architecture rule fixes a directory path that a
+- `rule_paths.ts` fails when an architecture rule fixes a directory path that a
   rule linked with `rel: implements` contradicts with its own paths. It is
-  check 9 of `validate_rules.py`.
-- `evaluate_rules.py` runs the machine-checkable checks on a snapshot. See
+  check 9 of `validate_rules.ts`.
+- `evaluate_rules.ts` runs the machine-checkable checks on a snapshot. See
   [docs/deterministic-evaluator.md](docs/deterministic-evaluator.md).
+- `evaluate_baselines.ts` runs the baselines and a candidate on the reviewed
+  pilot set and decides promotion. See "Evaluation harness" and "Frozen
+  thresholds" in [docs/research-program.md](docs/research-program.md). Never
+  edit `evaluation/thresholds.json` without a new freeze recorded there.
 
 ## CI
 
 - `bash ci/gates.sh` runs rule validation (including the rule path check), the
-  unit tests, and the graph drift check. It is a step of every mode of the root's
+  unit tests (`bun test ./tests`), and the graph drift check. The unit tests
+  include `tests/parity.test.ts`, which holds the tools to the output of the
+  retired Python tools. A skipped test fails the gate. It is a step of every mode of the root's
   `scripts/ci-gates.sh`.
 - A diff under `blueprint/` only runs the `blueprint` CI profile ("The
   Blueprint lane" in section 4 of the root's `docs/engineering-strategy.md`).

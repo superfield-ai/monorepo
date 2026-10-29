@@ -1,0 +1,9 @@
+{
+  "name": "blueprint-tooling",
+  "private": true,
+  "type": "module",
+  "description": "Blueprint's rule tooling, run with bun. yaml is the one dependency (docs/decisions.md).",
+  "dependencies": {
+    "yaml": "2.8.3"
+  }
+}

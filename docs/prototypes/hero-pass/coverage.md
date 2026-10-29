@@ -1,25 +1,24 @@
 # Hero Pass coverage map
 
-Planner snapshot: 28 October 2026, after merging main `e61f9a0c`. Read from the 68 per-feature YAML files of the plan store, with status, readiness and dependencies from installed forgectl 0.14.5 (`show-plan --json`, read-only). platform-service-request-dispatch and platform-owner-agent-enrollment are done and no longer listed. This map is a review artifact, not a tracker, acceptance result or plan change. The live plan stays authoritative.
+Planner snapshot: 28 October 2026, after merging main `e61f9a0c`. Read from the 68 per-feature YAML files of the plan store, with status, readiness and dependencies from installed forgectl 0.14.5 (`show-plan --json`, read-only). platform-service-request-dispatch and platform-owner-agent-enrollment are done and no longer listed. platform-authorized-api-catalog is delivered on its feature branch (`platform/src/api_catalog.rs`) and its entry is removed; the entries that depend on it still name it until the plan drops the edge. platform-key-loss-recovery replaced its seam with the binary's implementation. This map is a review artifact, not a tracker, acceptance result or plan change. The live plan stays authoritative.
 
 Each breadcrumb location is a `Plan:` comment line, found by searching the files this branch changes against main. "Own" means at least one breadcrumb names only that feature. "Shared" means every breadcrumb naming it also names another feature. Acceptance, defeat-run and decision features get a record seam: a contract that names the required cases and only ever returns reasons to refuse, or a decision record whose only state is `Unrecorded`. None of these records a pass or a decision. Every proposal type holds unverified data. Matching fields are never authority. No type here executes, authorizes, bills, issues credentials or reports success.
 
-Application synthesis: `melt_runtime::runtime_review` (FastEnv-level checks, runtime acceptance contracts, nesting standing, org VM design and launcher blockers) feeds `platform/examples/customer_work_review.rs` (product and CCSD checks, product acceptance contracts and the live defeat hooks; compile-only, exits 2). Platform reaches FastEnv only through Melt, as `scripts/product-deps.toml` requires. Tooling synthesis: `forge_ci::selection::CiReviewPlan`. The two share no code, and Platform never links ctl. Blueprint's `tooling/port.ts` is separate.
+Application synthesis: `melt_runtime::runtime_review` (FastEnv-level checks, runtime acceptance contracts, nesting standing, org VM design and launcher blockers) feeds `platform/examples/customer_work_review.rs` (product and CCSD checks, product acceptance contracts; compile-only, exits 2). Platform reaches FastEnv only through Melt, as `scripts/product-deps.toml` requires. Tooling synthesis: `forge_ci::selection::CiReviewPlan`. The two share no code, and Platform never links ctl. Blueprint's `tooling/port.ts` seam was replaced by its implementation.
 
 ## blueprint-tooling-to-bun-typescript
 
-- Plan: chore, group repo, status specced, ready true; depends on blueprint-import-retire-old-repo.
+- Plan: chore, group repo; depends on blueprint-import-retire-old-repo.
 - Touchpoints: blueprint/*.py, blueprint/web/serve.py, blueprint/ci/report.py, blueprint/ci/gates.sh, blueprint/tests/, ci/Dockerfile.
-- Coverage: own. Seam: Port, Invocation, ObservedOutput, ParityObligation, `unported`.
-- Breadcrumbs: `blueprint/tooling/port.ts:2`.
-- Connection and limits: The only exported adapter throws unsupported and nothing imports it. Byte, refusal and exit parity against the legacy CLIs is the future migration contract. Checked with `bun build` only (no tsc). Not connected to the Rust synthesis.
+- Coverage: implemented, no longer a seam. The proposal `blueprint/tooling/port.ts` is deleted. `blueprint/tooling/` now holds the shared library of the bun tools.
+- Connection and limits: Every Python tool and test under blueprint/ is a TypeScript file run with bun. `blueprint/tests/parity.test.ts` checks byte, refusal and exit parity against output the Python tools wrote. Not connected to the Rust synthesis.
 
 ## ccsd-bind-session-to-container
 
 - Plan: feature, group ccsd, status specced, ready false; depends on ccsd-lease-for-workload, fastenv-seam-services, ccsd-proxy-transport-and-monitor, fastenv-wire-event-log-streams.
 - Touchpoints: ccsd/crates/protocol/src/lib.rs, ccsd/crates/core/src, crates/fastenv/docs/service-seam.md, ccsd/docs/architecture.md.
 - Coverage: own. Seam: BindingIntent, LifecycleWatcher, ActivationIssuer (CCSD); fastenv ExecutionIdentity and PreparedIdentity are the workload side.
-- Breadcrumbs: `ccsd/crates/protocol/src/binding.rs:5`, `crates/fastenv/src/lifecycle.rs:25`, `crates/fastenv/src/lifecycle.rs:38`, `melt/crates/melt-cred/src/lib.rs:16`, `platform/examples/customer_work_review.rs:59`.
+- Breadcrumbs: `ccsd/crates/protocol/src/binding.rs:5`, `crates/fastenv/src/lifecycle.rs:25`, `crates/fastenv/src/lifecycle.rs:38`, `melt/crates/melt-cred/src/lib.rs:16`, `platform/examples/customer_work_review.rs:57`.
 - Connection and limits: The example compares binding nonce, deployment, service, generation and incarnation with the prepared identity. Watcher enrollment, signatures, freshness, image evidence and durable receipts are absent.
 
 ## ccsd-container-log-adapter
@@ -60,7 +59,7 @@ Application synthesis: `melt_runtime::runtime_review` (FastEnv-level checks, run
 - Touchpoints: ctl/forgectl (check-merge-ready, run-ci, merge-feature), ctl/crates/core, ci/affected-packages.py.
 - Coverage: own. Seam: InputFingerprint, FingerprintState, EvidenceMode, CarryForwardIntent (`forge_core::evidence`).
 - Breadcrumbs: `ctl/crates/core/src/evidence.rs:7`.
-- Connection and limits: CiReviewPlan checks the carry destination is the job candidate. Fingerprints are unverified. No evidence is reused or relabeled.
+- Connection and limits: CiReviewPlan checks the carry destination is the job candidate. Delivered in shadow mode by `forge_core::evidence_reuse` and `forge_workflow::evidence_reuse` (`docs/engineering-strategy.md`, "Per-check evidence carry-forward"). No evidence is reused or relabeled, and nothing gates on a record.
 
 ## ctl-agent-sandbox-on-fastenv
 
@@ -92,7 +91,7 @@ Application synthesis: `melt_runtime::runtime_review` (FastEnv-level checks, run
 - Touchpoints: ctl/crates/sandbox/src/lib.rs, ctl/crates/sandbox/src/images.rs, ctl/src/fragments/ci_capacity_cli.rs.
 - Coverage: own. Seam: TagHolds, HeldTags, `keep_with_holds`, MissingImageTag (`forge_sandbox::image_holds`).
 - Breadcrumbs: `ctl/crates/sandbox/src/image_holds.rs:6`, `ctl/crates/sandbox/src/lib.rs:510`.
-- Connection and limits: An unreadable hold store yields `None`, which means prune nothing, so the seam fails toward retention. The build path in `lib.rs` still prunes every tag but the one just built, and `ci_capacity_cli.rs` is unchanged. The handoff's workaround still applies.
+- Connection and limits: Implemented by the feature itself in `forge_sandbox::images` (`ImageHolds`, `Retention`, `resolve_image_held`) and `forge_ci::missing_sandbox_image`. The `image_holds` seam is superseded and unused. The handoff's workaround applies until a ctl build with the fix is on `PATH`. See "Holds on a live run's tag" in `ctl/docs/technical/universal-isolation.md`.
 
 ## fastenv-ci-regression-coverage
 
@@ -100,7 +99,7 @@ Application synthesis: `melt_runtime::runtime_review` (FastEnv-level checks, run
 - Touchpoints: ci/select-packages.sh, scripts/ci-gates.sh, ci/skips.tsv, ci/not-run-in-ci.tsv, crates/fastenv/tests.
 - Coverage: own. Seam: PackageCoverageRequirement, GrantHostCase, CoverageShortfall, FASTENV_COVERAGE; `CiReviewPlan::fastenv_coverage_shortfalls` (`forge_ci::selection`).
 - Breadcrumbs: `ctl/crates/ci/src/selection.rs:71`.
-- Connection and limits: Reads the existing `forge_core::package_selection::PackageSelection`. A full (`all`) run does not count, because `list_ci_packages` leaves fastenv out of every lane today. An empty successful report and a skipped grant-host case are shortfalls, never coverage. ci/select-packages.sh, scripts/ci-gates.sh and the skip lists are unchanged, so CI selects exactly what it did. Status qa on its own branch; target paths and owning profiles are proposals.
+- Connection and limits: Reads the existing `forge_core::package_selection::PackageSelection`. Delivered: `list_ci_packages` in ci/select-packages.sh now lists fastenv, so a FastEnv change selects it and a full run includes it. An `all` record without a fastenv entry, an empty successful report and a skipped grant-host case are shortfalls, never coverage. Review-only: it grants no merge authority.
 
 ## fastenv-controller-reservations
 
@@ -132,15 +131,15 @@ Application synthesis: `melt_runtime::runtime_review` (FastEnv-level checks, run
 - Touchpoints: crates/fastenv/src/docker, crates/fastenv/src/conformance/docker.rs, melt/crates/melt-runtime/tests/docker_conformance.rs.
 - Coverage: own. Seam: LocalAppRequirement (own); PlacementIntent::DockerLocalApp (shared).
 - Breadcrumbs: `crates/fastenv/src/placement.rs:6`, `crates/fastenv/src/placement.rs:41`.
-- Connection and limits: Vocabulary only. The optional Docker backend is untouched; its adapters and conformance cases remain with the feature (status coded on its own branch).
+- Connection and limits: Vocabulary only. The Docker backend's local-app code and conformance cases are delivered on the feature's branch in `crates/fastenv/src/docker` and `crates/fastenv/src/conformance/cases.rs`. The enum is not read by any admission path.
 
 ## fastenv-ext-vm-design
 
-- Plan: dev-scout, group fastenv, status specced, ready false; depends on fastenv-general-runtime-design, fastenv-network-protocol-compat.
+- Plan: dev-scout, group fastenv, delivered by its own branch; depends on fastenv-general-runtime-design, fastenv-network-protocol-compat.
 - Touchpoints: crates/fastenv/src/guest_harness.rs, crates/fastenv/src/host_control_plane.rs, crates/fastenv/docs/migration-note.md, crates/fastenv/docs/architecture.md.
-- Coverage: own. Seam: OrgVmDesignQuestion, OrgVmDesignAnswer::Unrecorded, OrgVmDesignRecord, `org_vm_design_record`, `require_org_vm_design` (`placement.rs`).
-- Breadcrumbs: `crates/fastenv/src/host_control_plane.rs:8`, `crates/fastenv/src/placement.rs:70`, `melt/crates/melt-runtime/src/runtime_review.rs:130`.
-- Connection and limits: A decision-record seam with one answer state, `Unrecorded`. `require_org_vm_design` refuses until every question is recorded, and an empty input refuses all of them. Each question names the OrgVmLifecycle prerequisites it gates. `runtime_review` lists the open questions when the placement is an org VM. No design, KVM decision or prototype is recorded, and no canonical document was edited.
+- Coverage: own. Delivered: the design record `crates/fastenv/docs/ext-vm-design.md`, the bounded prototype `crates/fastenv/src/org_vm.rs` with `crates/fastenv/tests/org_vm.rs`, and `OrgVmDesignAnswer` revised to `Unrecorded`, `Designed` and `OwnerDecisionOpen` (`placement.rs`). The scaffold was revised, not kept: a ninth question (`VmmAdoption`) was split out of `KvmHostProvisioning`.
+- Breadcrumbs: `crates/fastenv/src/host_control_plane.rs:8`, `crates/fastenv/src/placement.rs`, `melt/crates/melt-runtime/src/runtime_review.rs:130`, `platform/src/acceptance.rs:194`. Each now points at the design.
+- Connection and limits: Seven questions are `Designed`. Two stay `OwnerDecisionOpen` (the VMM, and KVM access), so `require_org_vm_design` still refuses and `runtime_review` lists those two. The prototype ran against a stand-in VMM because this host grants no `/dev/kvm` and has no Firecracker. No guest booted and no multi-org claim follows.
 
 ## fastenv-ext-vm-per-org
 
@@ -307,7 +306,7 @@ Application synthesis: `melt_runtime::runtime_review` (FastEnv-level checks, run
 - Plan: feature, group melt, status specced, ready false; depends on fastenv-credential-activation, ccsd-container-log-adapter, ccsd-proxy-transport-and-monitor.
 - Touchpoints: melt/crates/melt-runtime/src/lib.rs, melt/crates/melt-cred/src, melt/docs/design/runtime.md, melt/docs/design/deploy.md.
 - Coverage: own. Seam: StartRecipe, StartStep, CredentialMode, Compensation.
-- Breadcrumbs: `melt/crates/melt-cred/src/lib.rs:16`, `melt/crates/melt-runtime/src/credential_start.rs:5`, `melt/crates/melt-runtime/src/runtime_review.rs:63`, `platform/examples/customer_work_review.rs:59`.
+- Breadcrumbs: `melt/crates/melt-cred/src/lib.rs:16`, `melt/crates/melt-runtime/src/credential_start.rs:5`, `melt/crates/melt-runtime/src/runtime_review.rs:63`, `platform/examples/customer_work_review.rs:57`.
 - Connection and limits: `StartRecipe::describe` returns an ordered review artifact only. No store mutation, proxy issue, rollback or reconcile executor exists.
 
 ## melt-runtime-delete-launcher
@@ -374,21 +373,13 @@ Application synthesis: `melt_runtime::runtime_review` (FastEnv-level checks, run
 - Breadcrumbs: `platform/src/engine_evaluation.rs:4`.
 - Connection and limits: Dev scout whose baselines are code plus reports. Record shape only; no harness, model or number.
 
-## platform-authorized-api-catalog
-
-- Plan: feature, groups platform + stage-5-hosting-ui, status specced, ready false; depends on platform-projects-service-enablement, platform-owner-agent-enrollment, platform-customer-deploy-executor.
-- Touchpoints: platform/src, platform/tests, platform/docs/ui-scheme.md.
-- Coverage: own. Seam: CatalogIntent, Audience, CatalogAuthority.
-- Breadcrumbs: `platform/src/telemetry_catalog.rs:27`.
-- Connection and limits: The example checks the catalog tenant. No catalog route or authorization exists.
-
 ## platform-blueprint-audit
 
 - Plan: feature, groups platform + stage-5-hosting-ui, status in-progress, ready false; depends on blueprint-deterministic-evaluator, platform-service-request-dispatch, platform-eula-training-provenance.
 - Touchpoints: platform.
-- Coverage: own. Seam: AuditExecutionIntent, RuleOutcome, Finding, Severity (own); RightsProvenanceRef (shared with the dataset).
-- Breadcrumbs: `platform/src/blueprint_audit.rs:4`, `platform/src/data_rights.rs:6`.
-- Connection and limits: Rights provenance points at `eula::current_rights_provenance` on main. The example checks the rights tenant. No rule evaluation or result writer exists.
+- Coverage: implemented by the feature, not by the Hero Pass. The scaffold seam (`blueprint_audit.rs`, `AuditExecutionIntent`) was removed when the feature landed. RightsProvenanceRef was removed with `data_rights.rs` when platform-consented-audit-dataset landed.
+- Breadcrumbs: `platform/src/blueprint.rs` (binary-only: release pinning, the Blueprint executor, the report), `platform/tests/blueprint_audit.rs`, "Blueprint audits" in `platform/docs/architecture.md`.
+- Connection and limits: The isolated library and its example no longer carry an audit intent. Results carry rights provenance from `eula::current_rights_provenance`. Evidence is advisory.
 
 ## platform-blueprint-engine-baseline
 
@@ -410,9 +401,9 @@ Application synthesis: `melt_runtime::runtime_review` (FastEnv-level checks, run
 
 - Plan: feature, groups platform + stage-6-expert-model, status specced, ready false; depends on platform-blueprint-audit, platform-eula-training-provenance, platform-hosting-ui-product-acceptance.
 - Touchpoints: platform, blueprint/docs/research-program.md, blueprint/tests.
-- Coverage: own. Seam: ReviewedDatasetIntent, ReviewedItem, Split, CaseClass, ReviewedDatasetBuilder.
-- Breadcrumbs: `platform/src/data_rights.rs:6`, `platform/src/data_rights.rs:18`.
-- Connection and limits: Every future run is meant to go through `eula::admit_dataset_op` on main. The example checks item source digest and rights tenant.
+- Coverage: implemented, no seam. The Hero Pass seam (`data_rights.rs`: ReviewedDatasetIntent, ReviewedItem, Split, CaseClass, ReviewedDatasetBuilder, RightsProvenanceRef) was removed when this feature landed, and the example no longer carries a dataset input.
+- Implementation: `platform/src/reviewed_dataset.rs` builds the manifests, and `eula::admit_dataset_op` admits them under live rights. `eula::train_model_op` checks the rights again at training. The rule is "Reviewed audit datasets" in `platform/docs/architecture.md`.
+- Tests: `platform/tests/reviewed_audit_dataset.rs`, with defeat runs that arm `stale-consent` and `leak-family-across-splits`. `blueprint/tests/reviewed_pilot.test.ts` checks the pilot labels.
 
 ## platform-customer-deploy-executor
 
@@ -432,19 +423,19 @@ Application synthesis: `melt_runtime::runtime_review` (FastEnv-level checks, run
 
 ## platform-dataset-admit-tenant-scope
 
-- Plan: feature, group platform, status specced, ready false; depends on platform-defeat-hooks-test-only.
+- Plan: feature, group platform, status in-progress, ready false; depends on platform-defeat-hooks-test-only.
 - Touchpoints: platform/src/eula.rs, platform/src/edge.rs, platform/tests/eula_training_provenance.rs.
-- Coverage: own. Seam: CrossTenantReport::Unconfirmed, DatasetCaller, DatasetScope (`data_rights.rs`).
-- Breadcrumbs: `platform/src/data_rights.rs:49`, `platform/src/eula.rs:789`, `platform/src/eula.rs:812`.
-- Connection and limits: The cross-tenant report stays unconfirmed: confirming it needs a two-tenant test, which is the feature's work. Breadcrumbs sit at `eula::edge_admit_dataset` and `edge_get_dataset`. Nothing implements the trait, and the dataset handlers are unchanged.
+- Coverage: implemented, no seam. The Hero Pass seam (`CrossTenantReport`, `DatasetCaller`, `DatasetScope` in `data_rights.rs`) was removed when this feature landed.
+- Implementation: the report was confirmed. `eula.rs` now resolves the caller's tenant from its agent for every dataset and model operation. Admission reads only that tenant's audit results and refuses a candidate item naming another tenant with `404 not_found`. A dataset or model of another tenant answers 404 like a missing one. `dataset_manifests` and `trained_models` carry `tenant_id`. The rule is "Datasets and models" in `platform/docs/architecture.md`.
+- Tests: `dataset_admission_reads_and_training_stay_in_the_callers_tenant` in `platform/tests/eula_training_provenance.rs`, with a defeat run that arms `dataset-any-tenant` in the defeat build.
 
 ## platform-defeat-hooks-test-only
 
 - Plan: feature, group platform, status in-progress, ready false; depends on platform-service-request-dispatch, platform-projects-service-enablement, platform-billable-service-admission, platform-eula-training-provenance, platform-artifact-access-retention, platform-source-snapshot-pinning.
 - Touchpoints: platform/src/requests.rs, platform/src/projects.rs, platform/src/eula.rs, platform/Cargo.toml, platform/tests/service_requests.rs, platform/tests/billable_service_admission.rs, platform/tests/eula_training_provenance.rs, platform/docs/architecture.md.
-- Coverage: own. Seam: DEFEAT_HOOKS, DefeatHook, GateToday, SHIPPED_BUILD_RULE, `shipped_build_violations` (`defeat_hooks.rs`).
-- Breadcrumbs: `platform/examples/customer_work_review.rs:151`, `platform/src/defeat_hooks.rs:4`, `platform/src/eula.rs:797`, `platform/src/projects.rs:85`, `platform/src/projects.rs:157`, `platform/src/projects.rs:200`, `platform/src/projects.rs:244`, `platform/src/requests.rs:506`, `platform/src/requests.rs:613`, `platform/src/requests.rs:764`, `platform/src/requests.rs:818`, `platform/src/requests.rs:1003`.
-- Connection and limits: Inventory only. Nine hooks are read at ten sites, and every one is live and ungated in the shipped binary today. No header read was removed, gated or changed; comments were added beside each one. The example lists all nine as live.
+- Coverage: implemented, no seam. The Hero Pass inventory (`defeat_hooks.rs`) and its example field were removed when this feature landed.
+- Implementation: `platform/src/defeat.rs` holds every hook. `defeat::on` is a constant `false` without the `defeat-hooks` cargo feature, so the shipped binary reads no `x-defeat-*` header, no defeat body field and no `PLATFORM_DEFEAT` setting. The feature builds the test-only binary `superfield-platform-defeat-hooks` (`platform/src/bin/superfield-platform-defeat-hooks.rs`). The rule is "Defeat hooks never ship" in `platform/docs/architecture.md`.
+- Tests: `platform/tests/defeat_hooks.rs` scans the shipped binary. The defeat runs in `platform/tests/billable_service_admission.rs`, `projects_service_enablement.rs`, `eula_training_provenance.rs` and `service_requests.rs` send the old headers to the shipped build, then arm each hook in the defeat build through `platform/tests/common/defeat.rs`. Main's `PLATFORM_DISPATCH_DEFEAT` is now two hooks of the same build.
 
 ## platform-deploy-test-orphaned-processes
 
@@ -466,23 +457,22 @@ Application synthesis: `melt_runtime::runtime_review` (FastEnv-level checks, run
 - Plan: feature, groups platform + stage-5-hosting-ui, status specced, ready false; depends on platform-customer-deploy-executor, platform-customer-telemetry, platform-surface-publication, platform-key-loss-recovery.
 - Touchpoints: platform/tests, platform/docs/prd.md, platform/docs/architecture.md.
 - Coverage: own. Seam: `acceptance::HOSTING_UI_PRODUCT_ACCEPTANCE` on Platform's AcceptanceContract, RecordedRun, Substitute, AcceptanceRefusal.
-- Breadcrumbs: `platform/examples/customer_work_review.rs:151`, `platform/src/acceptance.rs:9`, `platform/src/acceptance.rs:166`.
+- Breadcrumbs: `platform/examples/customer_work_review.rs:153`, `platform/src/acceptance.rs:9`, `platform/src/acceptance.rs:166`.
 - Connection and limits: Public-API cases for deploy, restart and rollback with retained data, tenant telemetry, surface publication, billing and recovery, and the fixture or cross-tenant defeat run. Advisory evidence, skips, substitutes and missing processes refuse. The example reports its refusals. Platform cannot link FastEnv, so this is a smaller Platform copy of the contract shape; converging them is a buy-versus-build decision.
 
 ## platform-key-loss-recovery
 
-- Plan: feature, group platform, status specced, ready true; depends on platform-owner-agent-enrollment.
-- Touchpoints: platform/src, platform/src/bin/sf, platform/tests/onboarding_acceptance.rs, platform/docs/onboarding.md.
-- Coverage: own. Seam: KeyLossRecoveryIntent, KeyLossRecovery.
-- Breadcrumbs: `platform/src/owner_recovery.rs:8`.
-- Connection and limits: Re-pointed at main's `claims.rs::recovery_key_challenge`. The proposal is one more action beside provision, prove, rotate, revoke and enroll. Like `enroll`, it binds `target_public_key`. Unlike it, its submit retires superseded agent keys atomically. The example checks the tenant only. No restoration path exists.
+- Plan: feature, group platform, in progress; depends on platform-owner-agent-enrollment.
+- Touchpoints: platform/src, platform/src/bin/sf, platform/tests/key_loss_recovery.rs, platform/docs/onboarding.md.
+- Coverage: implemented in the binary, no seam left. The `restore` recovery-key action, `organization_restore.challenge` and `organization_restore.submit` in `claims.rs`, `Registry::complete_restore`, and `sf agent restore` replace the KeyLossRecoveryIntent and KeyLossRecovery proposal. `platform/src/owner_recovery.rs` and its `lib.rs` line are deleted, and the example no longer carries a key-loss input.
+- Connection and limits: The binary serves it (`platform/docs/onboarding.md`, "Recovery after losing every agent key"). Its evidence is `platform/tests/key_loss_recovery.rs`, which is advisory: it runs under the developer's own UID.
 
 ## platform-org-vm-acceptance
 
 - Plan: feature, group platform, status specced, ready false; depends on fastenv-ext-vm-per-org, platform-runtime-vision-acceptance, platform-customer-deploy-executor.
 - Touchpoints: platform/tests, platform/docs/architecture.md, platform/docs/prd.md, crates/fastenv/docs/migration-note.md.
 - Coverage: own. Seam: `acceptance::ORG_VM_ACCEPTANCE`.
-- Breadcrumbs: `platform/examples/customer_work_review.rs:151`, `platform/src/acceptance.rs:9`, `platform/src/acceptance.rs:190`.
+- Breadcrumbs: `platform/examples/customer_work_review.rs:153`, `platform/src/acceptance.rs:9`, `platform/src/acceptance.rs:190`.
 - Connection and limits: Two-org cases for deploy, task and Git, no cross-org access, stop, reboot, adoption and restore, unsupported-host refusal, and the cross-wired binding defeat run. It also waits on the unrecorded org VM design questions. The example reports its refusals.
 
 ## platform-request-cancel-reconcile
@@ -491,14 +481,14 @@ Application synthesis: `melt_runtime::runtime_review` (FastEnv-level checks, run
 - Touchpoints: platform/src/requests.rs, platform/src/worker.rs, platform/tests.
 - Coverage: own. Seam: CancelOutcome, CancelReconciler (`cancel_reconcile.rs`), over `customer_work::DispatchRef`.
 - Breadcrumbs: `platform/src/cancel_reconcile.rs:9`.
-- Connection and limits: Re-pointed at main's dispatcher. Main's `requests::cancel_op` marks the request and its dispatch record canceled in one transaction, then calls `Dispatcher::cancel_downstream` once, best effort, and answers 200. This seam would report pending cleanup until the same operation id reconciles through main's `executor::Executor::query`. Nothing implements it, and main's cancel path is unchanged.
+- Connection and limits: Superseded by `platform-request-cancel-reconcile`. Main's `platform/src/cancellation.rs` records the cancel durably and reports `cancel_pending`, `cleanup_pending`, `canceled`, `interrupted` or `unknown` until the same operation id reconciles through `executor::Executor::query` (`platform/docs/architecture.md`, "Request cancellation"). Nothing implements this seam's trait.
 
 ## platform-runtime-vision-acceptance
 
 - Plan: feature, group platform, status specced, ready false; depends on melt-runtime-fastenv-provider, melt-runtime-credential-orchestration, fastenv-network-datagrams, runtime-grant-profile-release-evidence, platform-task-request-executor, melt-scheduler-recovery-acceptance.
 - Touchpoints: platform/tests/git_roundtrip.sh, platform/tests, platform/docs/architecture.md, platform/docs/prd.md.
 - Coverage: own. Seam: `acceptance::RUNTIME_VISION_ACCEPTANCE`.
-- Breadcrumbs: `platform/examples/customer_work_review.rs:151`, `platform/src/acceptance.rs:9`, `platform/src/acceptance.rs:215`.
+- Breadcrumbs: `platform/examples/customer_work_review.rs:153`, `platform/src/acceptance.rs:9`, `platform/src/acceptance.rs:215`.
 - Connection and limits: Cases for the Git round trip, a queued task from scale zero, rollback and exact-incarnation adoption, credential denial, cancellation without fallback, and the lost-completion defeat run, all through public APIs. Direct queue or runtime calls are a refused substitute. git_roundtrip.sh is unchanged and did not run.
 
 ## platform-surface-publication
@@ -506,7 +496,7 @@ Application synthesis: `melt_runtime::runtime_review` (FastEnv-level checks, run
 - Plan: feature, groups platform + stage-5-hosting-ui, status specced, ready false; depends on platform-authorized-api-catalog, studio-vamp-checks, melt-wham-demo-adapter.
 - Touchpoints: platform/src, platform/tests, platform/docs/ui-scheme.md, melt/examples/wham-demo.
 - Coverage: own. Seam: SurfaceIntent, PublicationAuthority.
-- Breadcrumbs: `platform/src/telemetry_catalog.rs:43`.
+- Breadcrumbs: `platform/src/telemetry_catalog.rs:46`.
 - Connection and limits: Executed-evidence digests are unverified inputs. No preview, journey or publication exists.
 
 ## platform-task-request-executor
@@ -514,7 +504,7 @@ Application synthesis: `melt_runtime::runtime_review` (FastEnv-level checks, run
 - Plan: feature, groups platform + stage-4-ci-tasks, status specced, ready false; depends on platform-request-cancel-reconcile, melt-runtime-fastenv-provider, melt-runtime-credential-orchestration, runtime-grant-profile-release-evidence.
 - Touchpoints: platform/src, platform/tests, platform/docs/architecture.md.
 - Coverage: own. Seam: TaskExecutionIntent, for an implementation of main's `executor::Executor` (binary-only `executor.rs`).
-- Breadcrumbs: `platform/examples/customer_work_review.rs:59`, `platform/src/executors.rs:13`.
+- Breadcrumbs: `platform/examples/customer_work_review.rs:57`, `platform/src/executors.rs:13`.
 - Connection and limits: The scaffold `ExecutorAdapter` was removed because main's `Executor` trait (submit, query, cancel by one `op-<uuid>` id) does that job. No task adapter exists and no task runs.
 
 ## platform-tasks-ci-acceptance
@@ -522,7 +512,7 @@ Application synthesis: `melt_runtime::runtime_review` (FastEnv-level checks, run
 - Plan: feature, groups platform + stage-4-ci-tasks, status specced, ready false; depends on platform-task-request-executor, platform-ci-request-executor, platform-runtime-vision-acceptance, platform-artifact-access-retention, runtime-grant-runner-provisioning.
 - Touchpoints: platform.
 - Coverage: own. Seam: `acceptance::TASKS_CI_ACCEPTANCE`.
-- Breadcrumbs: `platform/examples/customer_work_review.rs:151`, `platform/src/acceptance.rs:9`, `platform/src/acceptance.rs:242`.
+- Breadcrumbs: `platform/examples/customer_work_review.rs:153`, `platform/src/acceptance.rs:9`, `platform/src/acceptance.rs:242`.
 - Connection and limits: Cases for the signed protected receipt binding, stale, replayed and developer receipts, isolated task artifacts, cross-project denial, quotas and 402 with idempotent usage, and the substitutes defeat run. Receipt verification is `executors::ProtectedReceiptVerifier`, which nothing implements.
 
 ## runtime-efficiency-bench
@@ -551,4 +541,4 @@ Application synthesis: `melt_runtime::runtime_review` (FastEnv-level checks, run
 
 ## Totals
 
-68 features are listed. 67 have their own seam and breadcrumb. None has only a shared seam. 1 has none (platform-deploy-test-orphaned-processes), with the reason above. Acceptance, defeat-run, coverage, decision and inventory records only refuse. A breadcrumb means only that a proposal type or comment exists. No feature is delivered.
+68 features are listed. 66 have their own seam and breadcrumb. None has only a shared seam. 1 has none (platform-deploy-test-orphaned-processes), with the reason above. 1 (platform-defeat-hooks-test-only) is implemented and its seam was removed. Acceptance, defeat-run, coverage, decision and inventory records only refuse. A breadcrumb means only that a proposal type or comment exists. No feature is delivered.

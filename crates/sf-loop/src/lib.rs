@@ -13,7 +13,7 @@
 //! 3. `TechnicalResearch`— research technical implementations → "technical" page revision
 //! 4. `ArchitectureProposal` — derive architecture from PRD + technical → "architecture" page revision
 //! 5. `PlanProposal`     — derive implementation plan from architecture → "plan" page revision
-//! 6. `IntentSpecInference` — read `sharp.runtime_signals`, compare actual usage
+//! 6. `IntentSpecInference` — read `forge.runtime_signals`, compare actual usage
 //!    to stated intent, and propose a spec delta → "spec-delta-proposal" page
 //!    revision. No-ops (writes nothing) when there are no signals. The proposal
 //!    is never auto-applied; a human confirms or corrects it (#709, PRD US6).

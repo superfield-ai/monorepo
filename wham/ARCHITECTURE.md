@@ -2,7 +2,7 @@
 
 ## System Overview
 
-wasm-ui is a GPU-rendered forms library. All UI widgets, text, and interaction render via WebGL2 on a single `<canvas>`. There are zero DOM form elements. The architecture is split between a platform-agnostic Rust core and a thin browser-specific WASM binding layer.
+wham (formerly wasm-ui) is a GPU-rendered forms library. All UI widgets, text, and interaction render via WebGL2 on a single `<canvas>`. There are zero DOM form elements. The architecture is split between a platform-agnostic Rust core and a thin browser-specific WASM binding layer.
 
 ```
 ┌─────────────────────────────────────────────────────────┐

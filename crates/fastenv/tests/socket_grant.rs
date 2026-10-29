@@ -64,6 +64,9 @@ fn spec() -> ServiceSpec {
         credentials: Credentials {
             mode: "none".into(),
         },
+        volumes: vec![],
+        files: vec![],
+        readiness: None,
     }
 }
 

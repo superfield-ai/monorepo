@@ -136,6 +136,8 @@ pub struct DerivedFeature {
     pub ci_checks_green: bool,
     #[serde(default)]
     pub ci_interrupted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ci_infrastructure_class: Option<String>,
     #[serde(default)]
     pub ci_tests_collected: u32,
     #[serde(default)]
@@ -199,6 +201,7 @@ impl Default for DerivedFeature {
             branch_behind: false,
             ci_checks_green: false,
             ci_interrupted: false,
+            ci_infrastructure_class: None,
             ci_tests_collected: 0,
             ci_tests_executed: 0,
             ci_tests_skipped: 0,
@@ -232,6 +235,7 @@ impl DerivedFeature {
             branch_behind: feature.branch_behind,
             ci_checks_green: feature.ci_checks_green,
             ci_interrupted: feature.ci_interrupted,
+            ci_infrastructure_class: feature.ci_infrastructure_class.clone(),
             ci_tests_collected: feature.ci_tests_collected,
             ci_tests_executed: feature.ci_tests_executed,
             ci_tests_skipped: feature.ci_tests_skipped,
@@ -266,6 +270,7 @@ impl DerivedFeature {
         feature.branch_behind = self.branch_behind;
         feature.ci_checks_green = self.ci_checks_green;
         feature.ci_interrupted = self.ci_interrupted;
+        feature.ci_infrastructure_class = self.ci_infrastructure_class;
         feature.ci_tests_collected = self.ci_tests_collected;
         feature.ci_tests_executed = self.ci_tests_executed;
         feature.ci_head_sha = self.ci_head_sha;
@@ -1350,6 +1355,22 @@ pub fn load(store: &Path) -> Result<(Database, StoreState), String> {
         db.barriers.insert(slot.id.clone(), barrier);
     }
 
+    // Flake audits are never archived either.
+    for slot in index_active(store, crate::flake_audit::STORE_KIND)? {
+        let Some(text) = read_into_baseline(store, &slot.relative, &mut state)? else {
+            continue;
+        };
+        let read =
+            schema::read_flake_audit_file(&text).map_err(|d| corruption(&slot.relative, d))?;
+        let Some(file) = accept(read, &slot.relative, &mut state) else {
+            continue;
+        };
+        let audit = file
+            .into_audit(&slot.id)
+            .map_err(|e| format!("{}: {}", slot.relative.display(), e))?;
+        db.flake_audits.insert(slot.id.clone(), audit);
+    }
+
     state.sidecars = self::hydrate(store, &mut db)?;
 
     let now = now_secs();
@@ -1476,7 +1497,12 @@ pub fn adopt_baseline(store: &Path, state: &mut StoreState) -> Result<(), String
     // to write, so a baseline that omits it reads the file this very save
     // put there as somebody else's concurrent creation.
     read_into_baseline(store, Path::new(".gitattributes"), state)?;
-    for kind in ["features", "groups", "barriers"] {
+    for kind in [
+        "features",
+        "groups",
+        "barriers",
+        crate::flake_audit::STORE_KIND,
+    ] {
         for slot in index(store, kind)? {
             read_into_baseline(store, &slot.relative, state)?;
         }

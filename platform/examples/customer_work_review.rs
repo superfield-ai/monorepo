@@ -12,11 +12,8 @@ use melt_runtime::runtime_review::RuntimeReview;
 use std::convert::Infallible;
 use superfield_platform::acceptance::{AcceptanceRefusal, RecordedRun, PRODUCT_ACCEPTANCE};
 use superfield_platform::customer_work::CustomerWorkIntent;
-use superfield_platform::data_rights::ReviewedDatasetIntent;
-use superfield_platform::defeat_hooks::{shipped_build_violations, DefeatHook};
 use superfield_platform::engine_evaluation::EnginePromotionIntent;
 use superfield_platform::executors::ExecutorIntent;
-use superfield_platform::owner_recovery::KeyLossRecoveryIntent;
 use superfield_platform::telemetry_catalog::{SurfaceIntent, TelemetryQueryIntent};
 
 /// Proposed connections are input-dependent and are not canned successful outcomes.
@@ -26,8 +23,6 @@ pub struct Inputs {
     pub binding: Option<BindingIntent>,
     pub monitor: Option<MonitorSource>,
     pub graph: GraphIntent,
-    pub key_loss: Option<KeyLossRecoveryIntent>,
-    pub dataset: ReviewedDatasetIntent,
     pub telemetry: TelemetryQueryIntent,
     pub surface: SurfaceIntent,
     pub engine: EnginePromotionIntent,
@@ -55,8 +50,6 @@ pub struct Review {
     pub mismatched_bindings: Vec<&'static str>,
     /// Per product acceptance contract, every reason it is not accepted. Never empty while proposals.
     pub product_acceptance: Vec<(&'static str, Vec<AcceptanceRefusal>)>,
-    /// Request hooks that break the shipped-build rule today (all of them).
-    pub defeat_hooks_live: Vec<&'static DefeatHook>,
 }
 
 // Plan: platform-task-request-executor, melt-runtime-credential-orchestration, ccsd-bind-session-to-container
@@ -115,26 +108,10 @@ pub fn connect(inputs: Inputs) -> Review {
     {
         mismatched_bindings.push("telemetry/catalog tenant and project");
     }
-    if inputs.key_loss.as_ref().is_some_and(|k| k.tenant != tenant) {
-        mismatched_bindings.push("key-loss recovery tenant");
-    }
-    for item in &inputs.dataset.items {
-        if item.request_id == admitted.scope.request
-            && (item.source_manifest_digest != admitted.manifest_digest
-                || item.rights.tenant != tenant)
-        {
-            mismatched_bindings.push("dataset item source and rights lineage");
-        }
-    }
     match &inputs.work.executor {
         ExecutorIntent::Deployment(deploy) => {
             if deploy.build_provenance != runtime.start.intent.source_artifact_provenance {
                 mismatched_bindings.push("deployment/runtime source artifact provenance");
-            }
-        }
-        ExecutorIntent::Audit(audit) => {
-            if audit.rights.tenant != tenant {
-                mismatched_bindings.push("audit rights provenance tenant");
             }
         }
         ExecutorIntent::Task(_) | ExecutorIntent::Ci(_) => {}
@@ -164,25 +141,22 @@ pub fn connect(inputs: Inputs) -> Review {
         cancellation_id: inputs.graph.cancellation_id.clone(),
     };
     // Plan: platform-hosting-ui-product-acceptance, platform-org-vm-acceptance,
-    //       platform-runtime-vision-acceptance, platform-tasks-ci-acceptance, platform-defeat-hooks-test-only
-    // Status: review-only. Every contract is a proposal and refuses; every defeat hook is reported live.
+    //       platform-runtime-vision-acceptance, platform-tasks-ci-acceptance
+    // Status: review-only. Every contract is a proposal and refuses.
     let product_acceptance = PRODUCT_ACCEPTANCE
         .iter()
         .map(|contract| (contract.feature, contract.review(&inputs.acceptance_runs)))
         .collect();
-    let defeat_hooks_live = shipped_build_violations();
     Review {
         inputs,
         connections,
         mismatched_bindings,
         product_acceptance,
-        defeat_hooks_live,
         disconnected: vec![
             Disconnected { owner_feature: "platform-request-cancel-reconcile", reason: "main's cancel_op marks the request and its dispatch record canceled at once and asks the executor to stop once, best effort; no reconciler exists" },
             Disconnected { owner_feature: "melt-scheduler-event-sources", reason: "trigger source authentication, durable cursors and deduplication have no runnable adapter" },
             Disconnected { owner_feature: "platform-expert-model", reason: "engine/dataset evaluation and threshold evidence cannot be derived from proposal records" },
             Disconnected { owner_feature: "platform-surface-publication", reason: "catalog consistency is not current server authorization or executed accessibility/journey evidence" },
-            Disconnected { owner_feature: "platform-key-loss-recovery", reason: "no recovery-key action bound to a replacement key exists in claims.rs" },
             Disconnected { owner_feature: "melt-agent-flow-runtime", reason: "graph references are related, but effect ids, cycles, approvals and cancellation are not executed or verified" },
             Disconnected { owner_feature: "platform-ci-request-executor", reason: "installed protected flowd transport/receipt verification remains external; ctl implementation is never linked into this application" },
             Disconnected { owner_feature: "blueprint-tooling-to-bun-typescript", reason: "TypeScript parity port is an external process boundary; no interpreter or legacy CLI is invoked" },
@@ -192,7 +166,6 @@ pub fn connect(inputs: Inputs) -> Review {
             Disconnected { owner_feature: "ccsd-container-log-adapter", reason: "raw/public cursor types do not implement protected capture, scanning or local denial" },
             Disconnected { owner_feature: "platform-blueprint-engine-baseline", reason: "no trained/served/evaluated engine or preserved client behavior evidence" },
             Disconnected { owner_feature: "ctl-ci-fastenv-backend", reason: "ctl CI proposals connect only through forge_ci::selection::CiReviewPlan; Platform never links ctl" },
-            Disconnected { owner_feature: "platform-defeat-hooks-test-only", reason: "nine x-defeat-* hooks are listed but stay live and ungated in requests.rs, projects.rs and eula.rs" },
             Disconnected { owner_feature: "platform-hosting-ui-product-acceptance", reason: "contract only; no deployed Stage 5 journey, browser or collector run exists" },
             Disconnected { owner_feature: "platform-org-vm-acceptance", reason: "contract only; no org VM exists and its design questions are unrecorded" },
             Disconnected { owner_feature: "platform-runtime-vision-acceptance", reason: "contract only; git_roundtrip.sh and the native queue/credential cases did not run" },

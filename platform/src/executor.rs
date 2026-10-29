@@ -12,7 +12,12 @@
 //!   A `5xx`, a transport error, or a reply naming another operation ID leaves the outcome unknown.
 //! - `GET <url>/operations/<operation_id>` answers the operation's [`Report`], or `404` when the executor never
 //!   accepted that ID. Anything else is an error, and the dispatcher learns nothing from it.
-//! - `POST <url>/operations/<operation_id>/cancel` asks the executor to stop. It is best effort.
+//! - `POST <url>/operations/<operation_id>/cancel` asks the executor to stop that exact operation, end its
+//!   children, and revoke its credential grants. A repeat is harmless. Any `2xx` or `404` is an answer. Platform
+//!   learns whether the operation stopped only from a later lookup, never from this call.
+//! - A report may carry an [`Inventory`]: the operation's children and credential grants that are still alive.
+//!   Platform ends a canceled request only on a stopped report whose inventory lists both, empty
+//!   (`cancellation.rs`).
 
 use std::io::Read;
 use std::sync::Arc;
@@ -62,7 +67,7 @@ pub struct Artifact {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Report {
     pub operation_id: String,
-    /// `queued`, `running`, `succeeded`, or `failed`.
+    /// `queued`, `running`, `canceling`, `canceled`, `succeeded`, or `failed`.
     pub status: String,
     #[serde(default)]
     pub tool_version: Option<String>,
@@ -80,6 +85,36 @@ pub struct Report {
     pub logs: String,
     #[serde(default)]
     pub artifacts: Vec<Artifact>,
+    /// What of the operation is still alive. `None` when the executor said nothing about it.
+    #[serde(default)]
+    pub inventory: Option<Inventory>,
+}
+
+/// The parts of one operation that are still alive, as its executor reports them. A list the executor left out is
+/// `None`, which is not the same as empty: Platform never reads a missing list as "nothing survives".
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Inventory {
+    /// Child processes, VMs, or sessions the operation started that have not ended.
+    #[serde(default)]
+    pub children: Option<Vec<Value>>,
+    /// Credential grants issued for the operation that are not yet revoked.
+    #[serde(default)]
+    pub credential_grants: Option<Vec<Value>>,
+}
+
+impl Inventory {
+    /// The inventory of an operation that holds nothing: no child and no credential grant.
+    pub fn empty() -> Inventory {
+        Inventory {
+            children: Some(Vec::new()),
+            credential_grants: Some(Vec::new()),
+        }
+    }
+
+    /// True only when both lists are present and empty.
+    pub fn is_clean(&self) -> bool {
+        matches!((&self.children, &self.credential_grants), (Some(c), Some(g)) if c.is_empty() && g.is_empty())
+    }
 }
 
 /// The outcome of one submission.

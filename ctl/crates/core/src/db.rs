@@ -882,6 +882,15 @@ impl Database {
                 reasons.push("composition-conflict");
             }
         }
+        // `ci-flake-audit-and-recheck-log`: an expired audit, an audit whose
+        // repair closed, or this candidate's own audit awaiting its grade.
+        let audits = &self.flake_audits;
+        reasons.extend(crate::flake_audit::gate_reasons(
+            audits,
+            &self.features,
+            feature_id,
+            now_secs(),
+        ));
         reasons
     }
 
@@ -1211,6 +1220,7 @@ impl Database {
             claim_holder: None,
             ci_checks_green: false,
             ci_interrupted: false,
+            ci_infrastructure_class: None,
             ci_tests_collected: 0,
             ci_tests_executed: 0,
             ci_tests_skipped: 0,

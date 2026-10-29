@@ -14,10 +14,23 @@ builds = ["ccsd-core", "melt-cli"]
 name = "superfield-platform"
 path = "src/main.rs"
 
+# The defeat build: Platform with its defeat hooks (`src/defeat.rs`), for the tests only. It needs the
+# `defeat-hooks` feature, which no default build and no release build enables, so `cargo build --release` never
+# makes it. `tests/common/defeat.rs` builds it.
+[[bin]]
+name = "superfield-platform-defeat-hooks"
+path = "src/bin/superfield-platform-defeat-hooks.rs"
+required-features = ["defeat-hooks"]
+
 # The agent's CLI. It pairs with a pairing URL through a key held by the local CCSD daemon.
 [[bin]]
 name = "sf"
 path = "src/bin/sf/main.rs"
+
+[features]
+# Compiles the defeat hooks in, so a test can break a gate on purpose. Test builds only: a shipped build never
+# enables it, and `src/defeat.rs` refuses it under the release profile.
+defeat-hooks = []
 
 [dependencies]
 base64 = "0.23.1"
@@ -35,6 +48,8 @@ melt-core = { path = "../melt/crates/melt-core" }
 melt-cred = { path = "../melt/crates/melt-cred" }
 melt-data = { path = "../melt/crates/melt-data" }
 melt-http = { path = "../melt/crates/melt-http" }
+# The pinned Chord runtimeVersion 1 contract and its registries, for the authorized API catalog (`src/api_catalog.rs`).
+melt-ui = { path = "../melt/crates/melt-ui", default-features = false }
 melt-pg = { path = "../melt/crates/melt-pg" }
 melt-queue = { path = "../melt/crates/melt-queue" }
 melt-quic = { path = "../melt/crates/melt-quic" }
@@ -63,8 +78,7 @@ melt-runtime = { path = "../melt/crates/melt-runtime" }
 # The Stage 5 acceptance suite reads a deployment's lifecycle spans back out of the `episodes` store, by tenant.
 melt-telemetry = { path = "../melt/crates/melt-telemetry" }
 # The Stage 5 generated-surface checks: Melt validates and scopes a Chord surface, the demo adapter hands it to
-# Wham, and Wham's headless session draws it at a mobile and a desktop width.
-melt-ui = { path = "../melt/crates/melt-ui", default-features = false }
+# Wham, and Wham's headless session draws it at a mobile and a desktop width. (melt-ui is a normal dependency.)
 melt-example-wham-demo = { path = "../melt/examples/wham-demo" }
 ui-core = { path = "../wham/crates/ui-core" }
 wham-test = { path = "../wham/crates/wham-test" }

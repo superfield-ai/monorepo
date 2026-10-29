@@ -84,6 +84,9 @@ pub fn write_job_evidence_result(
             trace_id: None,
             speculative_tree: None,
             speculative_entries: Vec::new(),
+            per_check: Vec::new(),
+            infrastructure_class: None,
+            attempts: Vec::new(),
         },
     )?;
     Ok(true)

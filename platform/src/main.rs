@@ -1,12 +1,19 @@
-//! Platform development server. The API edge runs on melt-http. It serves TLS from a configured certificate,
-//! or plain HTTP on loopback only (`listen.rs`). It spawns a Git worker as a separate process and reaches it
-//! over melt-quic with mutual TLS. The worker holds no token.
+// Platform development server. The API edge runs on melt-http. It serves TLS from a configured certificate,
+// or plain HTTP on loopback only (`listen.rs`). It spawns a Git worker as a separate process and reaches it
+// over melt-quic with mutual TLS. The worker holds no token.
+//
+// Plain comments, not `//!`: the test-only defeat build (`src/bin/superfield-platform-defeat-hooks.rs`) includes
+// this file whole, and an included file holds no inner attributes.
 
+mod api_catalog;
 mod backup;
 mod billing;
+mod blueprint;
+mod cancellation;
 mod claims;
 mod credit;
 mod dave;
+mod defeat;
 mod discovery;
 mod dispatch;
 mod edge;
@@ -25,6 +32,7 @@ mod refs;
 mod registry;
 mod release;
 mod requests;
+mod reviewed_dataset;
 mod seed;
 mod wire;
 mod worker;
@@ -71,6 +79,8 @@ async fn data_root() -> BoxResult<PathBuf> {
 
 #[tokio::main]
 async fn main() -> BoxResult<()> {
+    // The shipped build reads nothing here. The defeat build refuses an unknown hook name (`defeat.rs`).
+    defeat::check()?;
     match std::env::args().nth(1).as_deref() {
         Some("worker") => run_worker().await,
         Some("seed") => run_seed(),
@@ -87,6 +97,10 @@ async fn main() -> BoxResult<()> {
         Some(cmd @ ("backup" | "restore")) => {
             let args: Vec<String> = std::env::args().skip(2).collect();
             backup::run_cli(cmd, &data_root().await?, &args).map_err(Into::into)
+        }
+        Some("blueprint-release") => {
+            let args: Vec<String> = std::env::args().skip(2).collect();
+            blueprint::run_release_cli(&args).map_err(Into::into)
         }
         Some("release") => {
             let args: Vec<String> = std::env::args().skip(2).collect();
@@ -195,8 +209,14 @@ async fn run_worker() -> BoxResult<()> {
             break;
         }
     }
-    // A bad executor or dispatch setting stops the worker, so the API refuses to start.
-    let executor = executor::from_env()?;
+    // A bad executor, Blueprint release, or dispatch setting stops the worker, so the API refuses to start.
+    let blueprint_release =
+        blueprint::Release::from_env().map_err(|e| format!("worker refuses to start: {e}"))?;
+    let executor = blueprint::executor(
+        data_root().await?,
+        blueprint_release.clone(),
+        executor::from_env()?,
+    );
     let dispatch_every = dispatch::interval_from_env()?;
     let (registry, challenges, ledger, payments, audit, dispatcher) =
         match registry::options_from_env() {
@@ -236,7 +256,8 @@ async fn run_worker() -> BoxResult<()> {
                     Some((executor, timeout)) => {
                         let d = Arc::new(
                             dispatch::Dispatcher::from_env(data_root().await?, executor, timeout)
-                                .map_err(|e| format!("worker refuses to start: {e}"))?,
+                                .map_err(|e| format!("worker refuses to start: {e}"))?
+                                .with_audit(audit.clone()),
                         );
                         dispatch::spawn_loop(
                             d.clone(),
@@ -275,6 +296,7 @@ async fn run_worker() -> BoxResult<()> {
         sizes: Arc::new(quota::SizeCaps::from_env()?),
         audit,
         dispatcher,
+        blueprint: blueprint_release,
     };
     worker::run(config, &bundle).await
 }
@@ -352,10 +374,16 @@ async fn run_api() -> BoxResult<()> {
         "PLATFORM_EXECUTOR_TIMEOUT_SECS",
         "PLATFORM_DISPATCH_CLAIM_TTL_SECS",
         "PLATFORM_DISPATCH_INTERVAL_SECS",
-        "PLATFORM_DISPATCH_DEFEAT",
+        // The pinned Blueprint release the dispatcher runs audits from (`blueprint.rs`).
+        "PLATFORM_BLUEPRINT_RELEASE_DIR",
+        "PLATFORM_BLUEPRINT_RELEASE_DIGEST",
+        "PLATFORM_BLUEPRINT_BUN",
+        "PLATFORM_BLUEPRINT_TIMEOUT_SECS",
     ]
     .into_iter()
     .chain(quota::WORKER_ENV)
+    // The armed defeat hooks. Empty in the shipped build (`defeat.rs`).
+    .chain(defeat::WORKER_ENV.iter().copied())
     {
         if let Ok(value) = std::env::var(key) {
             worker_cmd.env(key, value);

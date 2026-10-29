@@ -15,9 +15,9 @@
 # comes from forgectl's per-run, policy-checked socket (DOCKER_HOST). Tests that
 # need root are skipped by name and listed (ci/not-run-in-ci.tsv).
 #
-# `ci` runs `cargo test` for the packages under platform/, melt/, ccsd/, anomaly/, and ctl/, plus
-# studio/chord-server-rs, that the change reaches (ci/select-packages.sh; every package for a change it cannot place,
-# and for CI_FULL=1). chord-server-rs grades the pinned Chord
+# `ci` runs `cargo test` for the packages under platform/, melt/, ccsd/, anomaly/, ctl/, and
+# crates/fastenv, plus studio/chord-server-rs, that the change reaches (ci/select-packages.sh;
+# every package for a change it cannot place, and for CI_FULL=1). chord-server-rs grades the pinned Chord
 # contract and its four frozen verdict vectors. It needs no database and has no
 # skipped test. Those tests never skip: Postgres comes from melt-runtime's testpg on
 # melt's own launcher (root, cgroup v2, no Docker), CCSD and sf are built by cargo
@@ -30,11 +30,14 @@
 # embedding tests read the governed weights the CI image carries (NEXUM_MODEL_DIR).
 # None is #[ignore]d, none reads DATABASE_URL, and the "database test harness"
 # step below fails if one does.
+# fastenv runs in `ci` (fastenv-ci-regression-coverage). Its runnable unit and contract/integration
+# tests run in CI, while host-grant launcher and unshared namespace defeat probes are declared
+# by name in ci/not-run-in-ci.tsv and ci/skips.tsv.
 # wham's host-side crates (ui-core, wham-core, wham-elements, wham-font, wham-ui) and the
 # cdp-runner unit tests run in `ci`, and so do its browser tests (wham/crates/cdp-runner/tests/cdp.rs). They
 # need no database. The browser tests drive the CI image's Chromium and build ui-wasm with the image's
 # wasm32-unknown-unknown target and wasm-bindgen CLI (`ci-image-wasm-toolchain-for-browser-tests`).
-# The older Forge crates (crates/* apart from sharp, sf-db, and nexum, the rest of wham, and studio apart
+# The older Forge crates (crates/* apart from sharp, sf-db, nexum, and fastenv, the rest of wham, and studio apart
 # from chord-server-rs) are left out of `ci` on purpose. Their database tests return early, or are
 # #[ignore]d, when DATABASE_URL, initdb, or a pgvector image is absent, so a green run there
 # would not prove they ran. `full` still runs them on a developer host.
@@ -77,7 +80,7 @@
 #
 # `blueprint` is the command of the `blueprint` CI profile in `.forgectl.yaml`
 # (`blueprint-import-ci-lane`). forgectl runs it instead of `ci` when every path a
-# branch changes is under `blueprint/`. Blueprint is rules, Python and YAML, so
+# branch changes is under `blueprint/`. Blueprint is rules, YAML and bun tools, so
 # the profile skips the Rust steps and reports the counts of Blueprint's own gate
 # (blueprint/ci/gates.sh: rule validation, the retired terms tests, graph drift).
 # That gate is a step of every mode, so a diff that touches blueprint/** and
@@ -210,6 +213,13 @@ if { [ "$mode" = "ci" ] || [ "$mode" = "ctl" ] || [ "$mode" = "platform" ]; } &&
   guard_pid=$!
 fi
 
+step "flake audits"
+# `ci-flake-audit-and-recheck-log`: every run, in every mode, names each open flake audit with its age, owning
+# feature, expiry and recheck-log length, and which tests this run skips provisionally. forgectl hands the audits to
+# the run in FORGECTL_FLAKE_AUDITS; they live in the plan store, never in this tree. A provisional skip is not
+# coverage, so it is said on every run. The expiry gate is ci/skips.sh, after the test report.
+python3 ci/flake-audits.py --banner
+
 step "product dependency boundaries"
 check python3 scripts/check-product-deps.py --selftest
 check python3 scripts/check-product-deps.py
@@ -283,6 +293,9 @@ step "run-time skip gate"
 # Without it libtest discards a passing test's stderr and a whole class of tests
 # can stop running inside a green gate.
 check bash ci/skips-selftest.sh
+# The flake audit grading runner (`ci-flake-audit-and-recheck-log`): it runs a test alone and in its suite on fixed
+# trees and records every outcome, with a build failure recorded as infrastructure, never as a pass or a failure.
+check python3 ci/flake-grade.py --selftest
 # The report script's own selftest, here rather than only in the modes that
 # write a report: it holds the shape forgectl can read. Both lists the lane
 # produces — the tests it never starts and the ones that skipped at run time —
@@ -390,11 +403,12 @@ if [ "$mode" != "docs" ] && [ "$mode" != "blueprint" ]; then
 fi
 
 step "seccomp profile"
-# melt-runtime's seccomp allow list is generated from a vendored, hash-pinned copy of moby's default
+# The launcher's seccomp allow list (fastenv::launcher, moved from melt-runtime by
+# fastenv-launcher-from-melt) is generated from a vendored, hash-pinned copy of moby's default
 # profile and a vendored, hash-pinned syscall-number table. A hand edit to the generated file, or to
 # either vendored file, fails here. It reads only those files and needs no cargo registry or network.
-check python3 melt/scripts/gen-seccomp-profile.py --selftest
-check python3 melt/scripts/gen-seccomp-profile.py --check
+check python3 crates/fastenv/scripts/gen-seccomp-profile.py --selftest
+check python3 crates/fastenv/scripts/gen-seccomp-profile.py --check
 
 step "anomaly OTLP protos"
 # anomaly's OTLP message types are generated by prost-build from vendored, pinned .proto files.
@@ -411,7 +425,8 @@ check melt_check
 
 step "blueprint gates"
 # Blueprint's own gate (blueprint/ci/gates.sh): rule validation, the retired terms
-# tests, and graph drift. It needs python3 and PyYAML, which the CI image carries.
+# tests, and graph drift. Its tools run with bun and import `yaml`, which the CI image
+# carries on NODE_PATH (`blueprint-tooling-to-bun-typescript`).
 # Its log is kept so the blueprint mode can report the counts.
 blueprint_log=$(mktemp)
 # Not `check ... || handler`: a command run in an `||` list ignores set -e, so `check` would return 0.
@@ -427,7 +442,7 @@ checks=$((checks + 1))
 
 if [ "$mode" = "blueprint" ]; then
   step "test report"
-  python3 blueprint/ci/report.py "$blueprint_log"
+  bun --no-install blueprint/ci/report.ts "$blueprint_log"
 fi
 rm -f "$blueprint_log"
 
@@ -452,8 +467,12 @@ platform/src/payments.rs"
   fi
   checks=$((checks + 1))
   test_log=$(mktemp)
-  # melt-cli embeds Melt's conformance ledger and its pull request template.
-  cargo test --no-fail-fast -p melt-cli 2>&1 | tee "$test_log"
+  # melt-cli embeds Melt's conformance ledger and its pull request template. A test an open flake audit skips
+  # provisionally is left out by exact name (ci/flake-audits.py).
+  docs_skip=()
+  mapfile -t docs_skip < <(python3 ci/flake-audits.py --skip-args)
+  if [ "${#docs_skip[@]}" -gt 0 ]; then docs_skip=(-- --exact "${docs_skip[@]}"); fi
+  cargo test --no-fail-fast -p melt-cli "${docs_skip[@]}" 2>&1 | tee "$test_log"
   # Platform's vendor guard reads platform/docs/billing.md.
   vendor_test=payments::tests::no_vendor_is_named_outside_the_mock
   cargo test --no-fail-fast -p superfield-platform --bin superfield-platform "$vendor_test" -- --exact 2>&1 |
@@ -483,7 +502,7 @@ if [ "$mode" = "ci" ] || [ "$mode" = "ctl" ] || [ "$mode" = "platform" ]; then
     mapfile -t packages < <(list_ci_packages)
   fi
   if [ "${#packages[@]}" -eq 0 ]; then
-    echo "found no package under platform/, melt/, ccsd/, anomaly/, or ctl/" >&2
+    echo "found no package under platform/, melt/, ccsd/, anomaly/, ctl/, or crates/fastenv" >&2
     exit 1
   fi
   printf '%s\n' "${packages[@]}"
@@ -522,6 +541,9 @@ if [ "$mode" = "ci" ] || [ "$mode" = "ctl" ] || [ "$mode" = "platform" ]; then
     ci/not-run-in-ci.sh
     skip_args=()
     mapfile -t skip_args < <(ci/not-run-in-ci.sh --skip-args)
+    # `ci-flake-audit-and-recheck-log`: a test whose flake audit has the skip in force leaves the run by exact name.
+    # The banner above named it, and the report lists it under skipped with the class flaky.
+    mapfile -t -O "${#skip_args[@]}" skip_args < <(python3 ci/flake-audits.py --skip-args)
     if [ "${#skip_args[@]}" -gt 0 ]; then
       skip_args=(-- --exact "${skip_args[@]}")
     fi
@@ -558,7 +580,17 @@ if [ "$mode" = "ci" ] || [ "$mode" = "ctl" ] || [ "$mode" = "platform" ]; then
     fi
     printf '\ntest time per binary (longest first):\n'
     test_times "$test_log"
+    # Level three's shadow report (`ci-merge-runs-select-by-symbol-graph`): the tests this package run executed and
+    # failed, against the symbol selection recorded beside it, before a red run exits. Advisory: it never changes the
+    # verdict, and the symbol selection gates nothing until the owner approves a report with no miss.
+    python3 ci/affected-packages.py --shadow-report --record "$selection_json" --test-log "$test_log" \
+      --metadata <(cargo metadata --no-deps --format-version 1) || echo "symbol shadow report: not computed"
     if [ "$test_status" -ne 0 ]; then
+      # A red run still writes its report, so forgectl stores the per-check record and `show-feature` names the
+      # failing checks (`ci-infrastructure-failure-classes-and-per-check-outcomes`). The test status stays the
+      # verdict: the report cannot turn the run green, and a log with no test summary writes no report.
+      step "test report (red run)"
+      python3 ci/write-test-report.py "$test_log" || true
       exit "$test_status"
     fi
   fi
@@ -604,7 +636,8 @@ if [ "$mode" = "ci" ] || [ "$mode" = "ctl" ] || [ "$mode" = "platform" ]; then
 
   step "run-time skips"
   # Every test that skipped at run time, by name with its reason, and the gate
-  # on them: a skip ci/skips.tsv does not declare fails the run here. After the
+  # on them: a skip ci/skips.tsv does not declare fails the run here, and so
+  # does a flake audit the day after its expiry. After the
   # report, not before, so a run this gate turns red still carries the counts
   # and the same list as evidence rather than being refused as report-missing.
   ci/skips.sh

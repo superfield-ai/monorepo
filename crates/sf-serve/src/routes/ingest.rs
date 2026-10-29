@@ -34,7 +34,7 @@
 //!
 //! # Canonical docs
 //!
-//! - `docs/architecture.md` §Nexum — ingestion pipeline / §Control Webapp.
+//! - `docs/architecture.md` §Nexum — ingestion pipeline / §HTTP Routes.
 //! - Issue #677 (this seam), #673 (this feature).
 
 use axum::{

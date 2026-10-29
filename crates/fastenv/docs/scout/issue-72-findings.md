@@ -2,7 +2,7 @@
 
 **Issue:** #72
 **Scout date:** 2026-05-13
-**Canonical docs:** [docs/prd.md](/home/lucas/tmp/superfield-worktrees/fastenv/feat-72-dev-scout-validate-firecracker-host-guest-ebpf-b/docs/prd.md), [docs/architecture.md](/home/lucas/tmp/superfield-worktrees/fastenv/feat-72-dev-scout-validate-firecracker-host-guest-ebpf-b/docs/architecture.md), [docs/implementation-plan.md](/home/lucas/tmp/superfield-worktrees/fastenv/feat-72-dev-scout-validate-firecracker-host-guest-ebpf-b/docs/implementation-plan.md)
+**Canonical docs:** [docs/prd.md](../prd.md), [docs/architecture.md](../architecture.md), [docs/implementation-plan.md](../implementation-plan.md)
 **Firecracker release:** v1.15.1 x86_64
 **Guest image:** `hello-rootfs.ext4` + `vmlinux.bin` from the Firecracker quickstart assets
 

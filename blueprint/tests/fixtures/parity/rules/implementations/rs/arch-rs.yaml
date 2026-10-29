@@ -1,0 +1,24 @@
+base: &base
+  type: implementation
+  deprecated: false
+meta:
+  domain: IMPL-ARCH-RS
+rules:
+  - <<: *base
+    number: IMPL-ARCH-RS-001
+    hash: 506408041032
+    name: crates-layout
+    description: Code lives in /crates/web and /tests/e2e. Use Tailwind for styles.
+    links:
+      - target: 183281319118
+        rel: implements
+  - <<: *base
+    number: IMPL-ARCH-RS-002
+    hash: 1e1cdc5ea63a
+    name: plain-multiline
+    description: A plain scalar that runs
+      across two lines and names testcontainers
+      on the second.
+    details:
+      nested: {a: 1, b: [x, 2.0, -0.5, .inf]}
+    links: []

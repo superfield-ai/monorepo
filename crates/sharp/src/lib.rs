@@ -80,6 +80,7 @@ pub mod oracle;
 pub mod rust_analyzer_client;
 pub mod semantic_merge;
 pub mod semantic_merge_ts;
+pub mod symbol_graph;
 pub mod tier1;
 pub mod tsserver_bridge_client;
 

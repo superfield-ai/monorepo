@@ -26,10 +26,27 @@ does not count them, because they passed without running. The gate on an
 undeclared skip is ci/skips.sh itself, run as its own step so a red gate still
 leaves a report behind.
 
-Both lists go into the report under the one key `skipped` (see SKIPPED_KEY).
+A test an open flake audit skips provisionally (`ci-flake-audit-and-recheck-log`)
+never starts either: scripts/ci-gates.sh passes it to `cargo test --skip` from
+ci/flake-audits.py, which reads the audits forgectl hands the run in
+FORGECTL_FLAKE_AUDITS. The report lists it under `skipped` with the class
+`flaky`, when this run selected its package, so a provisional skip is never
+mistaken for coverage.
+
+All three lists go into the report under the one key `skipped` (see SKIPPED_KEY).
 forgectl has a single field for them, and `not_run` is its alias rather than a
 second key, so a report that writes both spellings parses as nothing at all
 and the run is refused for having no evidence.
+
+The report carries one record per test binary under `per_check`
+(`ci-infrastructure-failure-classes-and-per-check-outcomes`): the package, the
+test binary, and its passed, failed and ignored counts, read from the
+`Running ...` or `Doc-tests ...` line before each summary. The package comes
+from `cargo metadata` (or the JSON file CI_CARGO_METADATA names), matched by
+the binary's target name and source path; a binary it cannot match is
+`unknown`. forgectl stores the records on the CI result and `show-feature`
+prints the failing ones. scripts/ci-gates.sh writes the report before it
+returns a failing test status, so a red run carries its failing checks.
 
 It also prints the two records ctl's contextctl tests publish
 (CONTEXTCTL_E2E_CASE_RECORD, CONTEXTCTL_CODING_EVAL_RECORD) into the run log:
@@ -71,6 +88,75 @@ def counts(lines):
         "ignored": ignored,
         "binaries": binaries,
     }
+
+
+RUNNING = re.compile(r"^Running (?:unittests )?(\S+) \((.+)\)$")
+DOCTESTS = re.compile(r"^Doc-tests (\S+)$")
+# cargo names a test executable <target name with _ for ->-<16 hex digit hash>.
+HASH_SUFFIX = re.compile(r"-[0-9a-f]{16}$")
+# The report key forgectl reads the records from (`forge_ci::CiEvidence::per_check`).
+PER_CHECK_KEY = "per_check"
+
+
+def cargo_targets():
+    """{(target name with _ for -, source path relative to its package): [package names]}, and the same for a
+    library under (name, None) so a doc-test can find it. From the JSON file CI_CARGO_METADATA names, else from
+    `cargo metadata --no-deps`. Empty when neither answers: every check is then `unknown`, never a guess."""
+    path = os.environ.get("CI_CARGO_METADATA")
+    try:
+        if path:
+            with open(path, encoding="utf-8") as fh:
+                meta = json.load(fh)
+        else:
+            out = subprocess.run(
+                ["cargo", "metadata", "--no-deps", "--format-version", "1", "--offline"],
+                check=True, capture_output=True, text=True, timeout=120,
+            ).stdout
+            meta = json.loads(out)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return {}
+    targets = {}
+    for pkg in meta.get("packages", []):
+        root = os.path.dirname(pkg["manifest_path"])
+        for t in pkg.get("targets", []):
+            name = t["name"].replace("-", "_")
+            rel = os.path.relpath(t["src_path"], root)
+            targets.setdefault((name, rel), []).append(pkg["name"])
+            if "lib" in t.get("kind", []) or "proc-macro" in t.get("kind", []):
+                targets.setdefault((name, None), []).append(pkg["name"])
+    return targets
+
+
+def per_check(lines, targets):
+    """One record per libtest summary line: the package, the test binary, passed, failed, ignored. The binary is
+    the `Running` line's target and source (`forge_ci (src/lib.rs)`), or `doc-tests <crate>`."""
+    checks = []
+    current = None
+    for line in lines:
+        text = line.strip()
+        m = RUNNING.match(text)
+        if m:
+            src, exe = m.groups()
+            name = HASH_SUFFIX.sub("", os.path.basename(exe))
+            current = ((name, src), f"{name} ({src})")
+            continue
+        m = DOCTESTS.match(text)
+        if m:
+            current = ((m.group(1), None), f"doc-tests {m.group(1)}")
+            continue
+        m = SUMMARY.match(text)
+        if m:
+            key, binary = current or ((None, None), "unknown")
+            packages = targets.get(key, [])
+            checks.append({
+                "package": packages[0] if len(packages) == 1 else "unknown",
+                "test_binary": binary,
+                "passed": int(m.group(1)),
+                "failed": int(m.group(2)),
+                "ignored": int(m.group(3)),
+            })
+            current = None
+    return checks
 
 
 def add_checks(c, checks):
@@ -122,17 +208,20 @@ def selection_summary():
     with open(path, encoding="utf-8") as fh:
         record = json.load(fh)
     pick = lambda want: {p["name"]: p["reason"] for p in record["packages"] if p["selected"] is want}
-    return {
+    summary = {
         "mode": record["mode"],
         "reason": record.get("all_reason", ""),
         "selected": pick(True),
         "skipped": pick(False),
     }
+    if "symbol_selection" in record:
+        summary["symbol_selection"] = record["symbol_selection"]
+    return summary
 
 
-def report_doc(c, not_started, skipped_at_run):
-    """The report JSON: the two counts, the package selection, and both lists under the one key. forgectl reads only
-    the counts and the skipped list. The selection is for the person reading the report."""
+def report_doc(c, not_started, skipped_at_run, checks=()):
+    """The report JSON: the two counts, the package selection, both lists under the one key, and the per-check
+    records. forgectl reads the counts, the skipped list, the selection and the per-check records."""
     doc = {"collected": c["collected"], "executed": c["executed"]}
     selection = selection_summary()
     if selection:
@@ -140,6 +229,8 @@ def report_doc(c, not_started, skipped_at_run):
     entries = list(not_started) + list(skipped_at_run)
     if entries:
         doc[SKIPPED_KEY] = entries
+    if checks:
+        doc[PER_CHECK_KEY] = list(checks)
     return doc
 
 
@@ -180,6 +271,12 @@ def not_run():
 def skipped_at_run_time():
     """The tests that skipped at run time, from ci/skips.sh (empty with no skip log)."""
     return _json_script("skips.sh")
+
+
+def flaky_skips():
+    """The tests an open flake audit skips in this run, from ci/flake-audits.py (empty with no audit)."""
+    script = os.path.join(CI_DIR, "flake-audits.py")
+    return json.loads(subprocess.run([sys.executable, script, "--json"], check=True, capture_output=True, text=True).stdout)
 
 
 def print_records():
@@ -294,6 +391,15 @@ def main():
             )
             env.pop("CONTEXTCTL_E2E_CASE_RECORD", None)
             env.pop("CONTEXTCTL_CODING_EVAL_RECORD", None)
+            env.pop("CI_SELECTION_RECORD", None)
+            # One open flake audit whose skip is in force, one still being graded.
+            env["FORGECTL_FLAKE_AUDITS"] = json.dumps([
+                {"id": "lock", "test": "binary::lock::t", "libtest": "lock::t", "package": "forgectl",
+                 "owner": "repair", "state": "skipped", "age_days": 1, "expires": "2999-01-01",
+                 "recheck_log": 0, "skip": True},
+                {"id": "pending", "test": "binary::x::y", "libtest": "x::y", "package": "forgectl",
+                 "owner": "repair-y", "state": "grading", "age_days": 0, "expires": "2999-01-01",
+                 "recheck_log": 0, "skip": False}])
             run = subprocess.run(
                 [sys.executable, os.path.abspath(__file__), log],
                 env=env, capture_output=True, text=True,
@@ -305,7 +411,10 @@ def main():
             assert written["collected"] == 42 and written["executed"] == 39, written
             entries = written[SKIPPED_KEY]
             assert {"test": "c::returns_early", "reason": "no strace in the CI image"} in entries, entries
-            assert len(entries) == len(not_run()) + 1, len(entries)
+            flaky = [e for e in entries if e.get("class") == "flaky"]
+            assert [e["test"] for e in flaky] == ["binary::lock::t"], entries
+            assert flaky[0]["reason"].startswith("flaky: provisional skip under flake audit lock"), flaky
+            assert len(entries) == len(not_run()) + 2, len(entries)
         # A scoped run whose packages hold no test reports its file checks. A full run that shows no test is refused.
         with tempfile.TemporaryDirectory() as tmp:
             log = os.path.join(tmp, "empty.log")
@@ -327,12 +436,89 @@ def main():
                 written = json.load(fh)
             assert written["collected"] == 7 and written["executed"] == 7, written
             assert written["selection"]["mode"] == "scoped", written
+            # When fastenv is selected, an empty test run is refused even in scoped mode with checks-if-empty.
+            rec_fastenv = os.path.join(tmp, "selection-fastenv.json")
+            with open(rec_fastenv, "w", encoding="utf-8") as fh:
+                json.dump({"mode": "scoped", "packages": [{"name": "fastenv", "selected": True, "reason": "changed: crates/fastenv"}]}, fh)
+            env = dict(os.environ, FORGECTL_CI_REPORT=out, CI_SELECTION_RECORD=rec_fastenv)
+            env.pop("FORGE_DOCKER_API_CHILD", None)
+            run = subprocess.run(
+                [sys.executable, os.path.abspath(__file__), "--checks-if-empty", "7", log],
+                env=env, capture_output=True, text=True,
+            )
+            assert run.returncode == 1, (run.returncode, run.stdout, run.stderr)
+            assert "fastenv was selected but 0 tests were executed; refusing empty test report" in run.stderr, run.stderr
+        # Per-check records from a log with several binaries of two packages, a doc-test, and a failing binary,
+        # with a second package holding a test target of the same name (told apart by its source path),
+        # through the real write path. The package comes from the metadata file, matched by target and source.
+        with tempfile.TemporaryDirectory() as tmp:
+            meta = os.path.join(tmp, "metadata.json")
+            with open(meta, "w", encoding="utf-8") as fh:
+                json.dump({"packages": [
+                    {"name": "forge-ci", "manifest_path": "/r/ctl/crates/ci/Cargo.toml", "targets": [
+                        {"name": "forge_ci", "kind": ["lib"], "src_path": "/r/ctl/crates/ci/src/lib.rs"}]},
+                    {"name": "forgectl", "manifest_path": "/r/ctl/Cargo.toml", "targets": [
+                        {"name": "forgectl", "kind": ["lib"], "src_path": "/r/ctl/src/lib.rs"},
+                        {"name": "forgectl", "kind": ["bin"], "src_path": "/r/ctl/src/main.rs"},
+                        {"name": "binary", "kind": ["test"], "src_path": "/r/ctl/tests/binary_tests.rs"}]},
+                    {"name": "other", "manifest_path": "/r/other/Cargo.toml", "targets": [
+                        {"name": "binary", "kind": ["test"], "src_path": "/r/other/tests/binary.rs"}]},
+                ]}, fh)
+            log = os.path.join(tmp, "multi.log")
+            with open(log, "w", encoding="utf-8") as fh:
+                fh.write(
+                    "     Running unittests src/lib.rs (target/debug/deps/forge_ci-0123456789abcdef)\n"
+                    "running 12 tests\n"
+                    "test result: ok. 12 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.1s\n"
+                    "     Running unittests src/main.rs (/w/target/debug/deps/forgectl-fedcba9876543210)\n"
+                    "test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n"
+                    "     Running tests/binary_tests.rs (target/debug/deps/binary-00112233445566aa)\n"
+                    "test result: FAILED. 40 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out\n"
+                    "   Doc-tests forge_ci\n"
+                    "test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n"
+                )
+            out = os.path.join(tmp, "report.json")
+            env = dict(os.environ, FORGECTL_CI_REPORT=out, CI_CARGO_METADATA=meta)
+            for k in ("FORGE_DOCKER_API_CHILD", "FORGE_TEST_SKIP_LOG", "CI_SELECTION_RECORD"):
+                env.pop(k, None)
+            run = subprocess.run([sys.executable, os.path.abspath(__file__), log], env=env, capture_output=True, text=True)
+            assert run.returncode == 0, run.stderr
+            assert "failing check: binary (tests/binary_tests.rs) in package forgectl: 2 failed" in run.stdout, run.stdout
+            with open(out, encoding="utf-8") as fh:
+                written = json.load(fh)
+            assert written[PER_CHECK_KEY] == [
+                {"package": "forge-ci", "test_binary": "forge_ci (src/lib.rs)", "passed": 12, "failed": 0, "ignored": 1},
+                {"package": "forgectl", "test_binary": "forgectl (src/main.rs)", "passed": 3, "failed": 0, "ignored": 0},
+                {"package": "forgectl", "test_binary": "binary (tests/binary_tests.rs)", "passed": 40, "failed": 2,
+                 "ignored": 0},
+                {"package": "forge-ci", "test_binary": "doc-tests forge_ci", "passed": 4, "failed": 0, "ignored": 0},
+            ], written[PER_CHECK_KEY]
+            # The records agree with the summed counts, and sit beside the one skipped key, never not_run.
+            assert sum(ch["passed"] + ch["failed"] + ch["ignored"] for ch in written[PER_CHECK_KEY]) == written["collected"]
+            assert SKIPPED_ALIAS not in written, written
+            # A binary two packages could own, or a summary with no Running line, is unknown, never a guess.
+            unmatched = per_check([
+                "Running tests/binary_tests.rs (target/debug/deps/binary-00112233445566aa)",
+                "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out",
+                "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out",
+            ], {("binary", "tests/binary_tests.rs"): ["forgectl", "other"]})
+            assert [ch["package"] for ch in unmatched] == ["unknown", "unknown"], unmatched
+            assert unmatched[1]["test_binary"] == "unknown", unmatched
+            # A report with per_check and skipped together keeps both keys; one with skipped and not_run is never
+            # written (above), since forgectl refuses it as a duplicate field.
+            both = report_doc(counts(["test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out"]),
+                              [{"test": "a", "reason": "r"}], [], unmatched)
+            assert set(both) == {"collected", "executed", SKIPPED_KEY, PER_CHECK_KEY}, both
         print("write-test-report selftest: OK")
         return 0
     args = sys.argv[1:]
     if len(args) == 2 and args[0] == "--checks-only" and args[1].isdigit() and int(args[1]) > 0:
         # A feature run whose change reaches no tested package (ci/affected-packages.py). The file checks it ran are
         # the whole evidence, and the report says so. No test log is read, so a run with tests cannot use this.
+        sel = selection_summary() or {}
+        if "fastenv" in sel.get("selected", {}):
+            print("write-test-report: fastenv was selected but 0 tests were executed; refusing empty test report", file=sys.stderr)
+            return 1
         n = int(args[1])
         print(f"report: {n} file checks, no test package reached by this change")
         return checks_only_report(n)
@@ -351,12 +537,21 @@ def main():
         return 2
     print_records()
     with open(args[0], encoding="utf-8", errors="replace") as f:
-        c = counts(f)
+        log_lines = f.readlines()
+    c = counts(log_lines)
+    checks_run = per_check(log_lines, cargo_targets()) if c["binaries"] else []
+    for check in checks_run:
+        if check["failed"]:
+            print("failing check: {test_binary} in package {package}: {failed} failed".format(**check))
     print(
         "tests: {collected} collected, {executed} executed ({passed} passed, {failed} failed), "
         "{ignored} ignored, across {binaries} test binaries".format(**c)
     )
-    if c["executed"] == 0 and if_empty > 0 and (selection_summary() or {}).get("mode") == "scoped":
+    sel = selection_summary() or {}
+    if "fastenv" in sel.get("selected", {}) and c["executed"] == 0:
+        print("write-test-report: fastenv was selected but 0 tests were executed; refusing empty test report", file=sys.stderr)
+        return 1
+    if c["executed"] == 0 and if_empty > 0 and sel.get("mode") == "scoped":
         print(f"report: the selected packages hold no executed test, so the {if_empty} file checks are the evidence")
         return checks_only_report(if_empty)
     if c["executed"] == 0:
@@ -374,14 +569,22 @@ def main():
     ran_skips = skipped_at_run_time()
     for t in ran_skips:
         print(f"skipped at run time: {t['test']} ({t['reason']})")
+    # Never started, so never counted as executed: nothing to subtract.
+    flaky = flaky_skips()
+    for t in flaky:
+        print(f"skipped, flaky: {t['test']} ({t['reason']})")
+    skipped = skipped + flaky
     if ran_skips:
         c = without_skips(c, len(ran_skips))
         print(f"report: {len(ran_skips)} test(s) skipped at run time leave executed at {c['executed']}")
+        if c["executed"] == 0:
+            print("write-test-report: tests skipped at run time left 0 executed tests; refusing empty test report", file=sys.stderr)
+            return 1
     report = os.environ.get("FORGECTL_CI_REPORT")
     if report:
         report = report_target(report)
         with open(report, "w", encoding="utf-8") as f:
-            json.dump(report_doc(c, skipped, ran_skips), f)
+            json.dump(report_doc(c, skipped, ran_skips, checks_run), f)
             f.write("\n")
         print(f"wrote {report}")
     return 0

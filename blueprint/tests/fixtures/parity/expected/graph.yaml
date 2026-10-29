@@ -1,0 +1,16 @@
+corpus_version: 1
+generated: '2026-03-14T00:00:00Z'
+rule_count: 6
+nodes:
+  183281319118: [ARCH-A-001, monorepo-layout, architecture, ARCH, blueprints/arch]
+  0a1b2c3d4e5f: [ARCH-T-001, trunk-based, threat, ARCH, blueprints/arch]
+  7d2a9f1e50c3: [ARCH-T-002, deprecated-axum, threat, ARCH, blueprints/arch]
+  506408041032: [IMPL-ARCH-RS-001, crates-layout, implementation, IMPL-ARCH-RS, implementations/rs/arch-rs]
+  1e1cdc5ea63a: [IMPL-ARCH-RS-002, plain-multiline, implementation, IMPL-ARCH-RS, implementations/rs/arch-rs]
+  999268783193: [IMPL-ARCH-023, dependency-doc-required, implementation, IMPL-ARCH, implementations/ts/arch-ts]
+edges:
+- [0a1b2c3d4e5f, related, 183281319118]
+- [7d2a9f1e50c3, related, 0a1b2c3d4e5f]
+- [506408041032, implements, 183281319118]
+- [999268783193, implements, 183281319118]
+files: {ARCH: rules/blueprints/arch.yaml, IMPL-ARCH-RS: rules/implementations/rs/arch-rs.yaml, IMPL-ARCH: rules/implementations/ts/arch-ts.yaml}

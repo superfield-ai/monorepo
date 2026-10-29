@@ -48,8 +48,11 @@ pub struct Config {
     /// melt-data's audit log. Every push and fetch is recorded in it. Present exactly when `registry` is.
     pub audit: Option<Arc<melt_data::audit::AuditLog>>,
     /// The service request dispatcher and its executor (`dispatch.rs`). Present when `registry` is and
-    /// `PLATFORM_EXECUTOR_URL` names an executor.
+    /// `PLATFORM_EXECUTOR_URL` names an executor or a Blueprint release is configured.
     pub dispatcher: Option<Arc<crate::dispatch::Dispatcher>>,
+    /// The pinned Blueprint release, from `PLATFORM_BLUEPRINT_RELEASE_DIR` (`blueprint.rs`). Audit admission pins
+    /// it for a Blueprint profile.
+    pub blueprint: Option<Arc<crate::blueprint::Release>>,
 }
 
 /// The pieces the API sends over the worker's stdin, split by a line holding `====`.
@@ -116,7 +119,9 @@ async fn handle(config: Arc<Config>, call: Call) {
         | "recovery_key.submit"
         | "recovery_key.status"
         | "agent_enrollment.challenge"
-        | "agent_enrollment.submit" => claims_op(&config, call).await,
+        | "agent_enrollment.submit"
+        | "organization_restore.challenge"
+        | "organization_restore.submit" => claims_op(&config, call).await,
         "dave.open" | "dave.get" | "dave.message" => crate::dave::worker_op(&config, call).await,
         "request.submit"
         | "request.get"
@@ -136,6 +141,9 @@ async fn handle(config: Arc<Config>, call: Call) {
         | "request.dispatch_get" => crate::requests::worker_op(&config, call).await,
         "project.create" | "project.get" | "project.list" | "project.attach" | "project.enable"
         | "project.disable" => crate::projects::worker_op(&config, call).await,
+        "catalog.member" | "catalog.browser" | "catalog.owner" => {
+            crate::api_catalog::worker_op(&config, call).await
+        }
         "eula.terms" | "eula.accept" | "eula.withdraw" | "eula.rights" | "dataset.admit"
         | "dataset.get" | "model.train" | "model.get" => {
             crate::eula::worker_op(&config, call).await

@@ -1,0 +1,177 @@
+{
+ "kind": "flake-grade-receipt",
+ "test": "binary::store_lock::two_writers_take_turns",
+ "package": "forgectl",
+ "repeats": 3,
+ "target": "--test binary",
+ "trees": {
+  "candidate": "",
+  "trunk": ""
+ },
+ "environment": {
+  "host": "pinza",
+  "kernel": "6.8.0-146-generic",
+  "image": "",
+  "cargo": "fake-cargo",
+  "cargo_target_dir": "",
+  "seed": "none: libtest runs in declaration order on stable"
+ },
+ "runs": [
+  {
+   "tree": "candidate",
+   "sha": "",
+   "mode": "alone",
+   "iteration": 1,
+   "outcome": "pass",
+   "duration_ms": 1,
+   "seed": null,
+   "resources": {
+    "loadavg": "7.35 9.31 8.06",
+    "mem_available_kb": "40036860"
+   }
+  },
+  {
+   "tree": "candidate",
+   "sha": "",
+   "mode": "alone",
+   "iteration": 2,
+   "outcome": "pass",
+   "duration_ms": 1,
+   "seed": null,
+   "resources": {
+    "loadavg": "7.35 9.31 8.06",
+    "mem_available_kb": "40034300"
+   }
+  },
+  {
+   "tree": "candidate",
+   "sha": "",
+   "mode": "alone",
+   "iteration": 3,
+   "outcome": "pass",
+   "duration_ms": 1,
+   "seed": null,
+   "resources": {
+    "loadavg": "7.35 9.31 8.06",
+    "mem_available_kb": "40031780"
+   }
+  },
+  {
+   "tree": "candidate",
+   "sha": "",
+   "mode": "suite",
+   "iteration": 1,
+   "outcome": "pass",
+   "duration_ms": 1,
+   "seed": null,
+   "resources": {
+    "loadavg": "7.35 9.31 8.06",
+    "mem_available_kb": "40033200"
+   }
+  },
+  {
+   "tree": "candidate",
+   "sha": "",
+   "mode": "suite",
+   "iteration": 2,
+   "outcome": "pass",
+   "duration_ms": 1,
+   "seed": null,
+   "resources": {
+    "loadavg": "7.35 9.31 8.06",
+    "mem_available_kb": "40035216"
+   }
+  },
+  {
+   "tree": "candidate",
+   "sha": "",
+   "mode": "suite",
+   "iteration": 3,
+   "outcome": "pass",
+   "duration_ms": 1,
+   "seed": null,
+   "resources": {
+    "loadavg": "7.35 9.31 8.06",
+    "mem_available_kb": "40035216"
+   }
+  },
+  {
+   "tree": "trunk",
+   "sha": "",
+   "mode": "alone",
+   "iteration": 1,
+   "outcome": "pass",
+   "duration_ms": 1,
+   "seed": null,
+   "resources": {
+    "loadavg": "7.35 9.31 8.06",
+    "mem_available_kb": "40030124"
+   }
+  },
+  {
+   "tree": "trunk",
+   "sha": "",
+   "mode": "alone",
+   "iteration": 2,
+   "outcome": "pass",
+   "duration_ms": 1,
+   "seed": null,
+   "resources": {
+    "loadavg": "7.35 9.31 8.06",
+    "mem_available_kb": "40030124"
+   }
+  },
+  {
+   "tree": "trunk",
+   "sha": "",
+   "mode": "alone",
+   "iteration": 3,
+   "outcome": "fail",
+   "duration_ms": 1,
+   "seed": null,
+   "resources": {
+    "loadavg": "7.35 9.31 8.06",
+    "mem_available_kb": "40030124"
+   }
+  },
+  {
+   "tree": "trunk",
+   "sha": "",
+   "mode": "suite",
+   "iteration": 1,
+   "outcome": "pass",
+   "duration_ms": 0,
+   "seed": null,
+   "resources": {
+    "loadavg": "7.35 9.31 8.06",
+    "mem_available_kb": "40030124"
+   }
+  },
+  {
+   "tree": "trunk",
+   "sha": "",
+   "mode": "suite",
+   "iteration": 2,
+   "outcome": "pass",
+   "duration_ms": 4,
+   "seed": null,
+   "resources": {
+    "loadavg": "7.35 9.31 8.06",
+    "mem_available_kb": "40030124"
+   }
+  },
+  {
+   "tree": "trunk",
+   "sha": "",
+   "mode": "suite",
+   "iteration": 3,
+   "outcome": "fail",
+   "duration_ms": 3,
+   "seed": null,
+   "resources": {
+    "loadavg": "7.35 9.31 8.06",
+    "mem_available_kb": "40030124"
+   }
+  }
+ ]
+}
