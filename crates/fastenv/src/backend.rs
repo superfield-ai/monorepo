@@ -195,7 +195,10 @@ pub struct ImageRef {
 }
 
 impl ImageRef {
-    fn digest_is_valid(&self) -> bool {
+    /// `sha256:` and 64 hex digits. The authorized registry source
+    /// (`registry_source`) refuses a reference that fails this before it asks
+    /// the transport anything, so a path-shaped digest never reaches a socket.
+    pub fn digest_is_valid(&self) -> bool {
         self.digest
             .strip_prefix("sha256:")
             .is_some_and(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))

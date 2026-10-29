@@ -65,6 +65,11 @@ pub mod quota;
 // recovery — daemon restart: adopt or kill by proven process identity.
 pub mod recovery;
 pub mod registry;
+// registry_source — the live authorized source of the layer cache: the
+// `ctl-registry-descriptor-transport` wire protocol and the verified
+// enrollment-to-registry grant mapping (service-seam.md, "Layer cache, as
+// implemented"). Links no ctl crate.
+pub mod registry_source;
 // rootless_guardrail — the unit suite under the namespace kill filter (RL-3).
 mod rootless_guardrail;
 // run_cgroup — the per-run cgroup under the delegated subtree (I-7).
@@ -90,7 +95,6 @@ pub mod lifecycle;
 pub mod log_pipeline;
 pub mod network;
 pub mod placement;
-pub mod registry_source;
 pub mod reservations;
 pub mod sender_binding;
 pub mod watchdog;
