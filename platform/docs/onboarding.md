@@ -146,6 +146,8 @@ Dave is reachable only by a claimed agent, through the conversation endpoint the
 
 The integration test is `tests/dave.rs`. It runs a fake OpenAI-compatible provider on loopback. Its evidence is advisory.
 
+**The Blueprint engine as a provider, 29 October 2026.** The Blueprint engine (`blueprint/engine/serve.ts`, [client compatibility](../../blueprint/docs/client-compatibility.md)) serves the same OpenAI-compatible API, so pointing `PLATFORM_DAVE_BASE_URL` at it and `PLATFORM_DAVE_MODEL` at its model ID makes it Dave's provider with no Platform change. `tests/dave.rs` runs Dave through the real engine process: the conversation API, the `create_repository` tool turn under the caller's grants, the ledger's token counts, and history are unchanged, and the engine puts its Blueprint rule grounding in front of Dave's prompt. With the engine down a reply answers 502 and bills nothing, and the same request key succeeds after a restart. The engine's grounding is Blueprint release rules only, never repository content, so P18 still holds. This is not a promotion. No deployment points Dave at the engine, and the switch waits for `platform-expert-model` and its gates.
+
 ### Conversation retention
 
 Version 1, decided 11 October 2026 from PRD P18 and the retention shape of [the loop collector](../../docs/loop-collector.md#retention). The owner may change every number.
