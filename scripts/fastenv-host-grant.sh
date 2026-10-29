@@ -19,7 +19,9 @@ profile=/etc/apparmor.d/fastenv-ns
 
 # The profile names the exact path, so a copy of the launcher elsewhere gets no grant (G-4).
 # `userns` lifts the unprivileged-userns restriction for this binary only. The ptrace deny
-# keeps a same-uid process from attaching while the launcher holds capabilities (G-6).
+# binds only confined tracers: the kernel skips it for an unconfined one. G-6 containment
+# comes from Yama scope 1, the PID namespace, PR_SET_DUMPABLE 0, and the launcher's
+# TracerPid refusal (crates/fastenv/docs/redesign-architecture.md, G-6).
 profile_text() {
   cat <<EOF
 abi <abi/4.0>,

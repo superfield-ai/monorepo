@@ -20,8 +20,10 @@
 //!    ahead of the sandbox-null check that follows it).
 //! 3. Build the `SandboxConfig` — `network` granted sets `network` to the
 //!    configured egress-only docker network and pushes `HTTP_PROXY`/
-//!    `HTTPS_PROXY` as literal `docker_args` env; `image`/`docker_arg`
-//!    grants applied as before; cache mounts from `step.cache` appended
+//!    `HTTPS_PROXY`, plus the loopback `NO_PROXY`/`no_proxy` that keep a
+//!    step's own `127.0.0.1` requests off that proxy, as literal
+//!    `docker_args` env; `image`/`docker_arg` grants applied as before;
+//!    cache mounts from `step.cache` appended
 //!    (`forge_core::cache::prepare_mounts`, the same mechanism
 //!    `crates/ci/src/exec.rs` used in-process before this feature).
 //! 4. Image resolution and the docker-availability refusal
@@ -1442,6 +1444,14 @@ pub(crate) fn resolve_run_step_for(
 /// `network` as an opaque network name and `docker_args` as literal argv to
 /// copy verbatim.
 ///
+/// `flowd-lane-proxy-sets-no-no-proxy`: whenever `HTTP_PROXY`/`HTTPS_PROXY`
+/// are pushed, `NO_PROXY` and `no_proxy` are pushed too, carrying the
+/// loopback hosts ([`LOOPBACK_NO_PROXY`]) merged into whatever value the
+/// step or the grant already set ([`merged_no_proxy`]). Without them a
+/// client that honors the proxy for every destination — bun's `fetch`, 1.3.14
+/// and 1.4.4 — sends even a `127.0.0.1` request to the egress proxy, which
+/// refuses it with a bare 403.
+///
 /// `flowd-network-egress-self-provisioned`: the proxy env pushed is
 /// `network_grant.proxy` (an operator's explicit bring-your-own override,
 /// criterion 4) when set, else `default_proxy` — flowd's own
@@ -1460,6 +1470,7 @@ fn apply_granted_capabilities(
     network_grant: Option<&NetworkGrant>,
     default_proxy: Option<&str>,
 ) -> SandboxConfig {
+    let mut proxy_pushed = false;
     if granted.network() {
         cfg.network = egress_network.to_string();
         if let Some(grant) = network_grant {
@@ -1469,6 +1480,7 @@ fn apply_granted_capabilities(
                 cfg.docker_args.push(format!("HTTP_PROXY={proxy}"));
                 cfg.docker_args.push("-e".to_string());
                 cfg.docker_args.push(format!("HTTPS_PROXY={proxy}"));
+                proxy_pushed = true;
             }
         }
     }
@@ -1481,7 +1493,72 @@ fn apply_granted_capabilities(
     if granted.nested_containers() {
         cfg.nested_containers = true;
     }
+    // `flowd-lane-proxy-sets-no-no-proxy`: pushed last, after the grant's
+    // own `docker_arg` args, so that for a duplicated name — where docker
+    // keeps the last `-e` it was given — the merged value is the one the
+    // step sees, rather than a bare `NO_PROXY` the step or the grant set
+    // winning and dropping the loopback hosts back out again.
+    if proxy_pushed {
+        let merged = merged_no_proxy(&cfg.docker_args);
+        cfg.docker_args.push("-e".to_string());
+        cfg.docker_args.push(format!("NO_PROXY={merged}"));
+        cfg.docker_args.push("-e".to_string());
+        cfg.docker_args.push(format!("no_proxy={merged}"));
+    }
     cfg
+}
+
+/// The loopback hosts a proxy-honoring client must not send to the egress
+/// proxy. `flowd-lane-proxy-sets-no-no-proxy`: bun's `fetch` (1.3.14 and
+/// 1.4.4) honors `HTTP_PROXY` for every destination, loopback included, so
+/// a step that is granted network and starts a server of its own on
+/// `127.0.0.1` had its own requests to that server answered by the egress
+/// proxy with a bare 403. Found 29 October 2026 by run
+/// `20261029T012729Z-platform-blueprint-engine-baseline`, where 24
+/// blueprint engine tests failed in the lane and passed in the CI image.
+const LOOPBACK_NO_PROXY: [&str; 3] = ["127.0.0.1", "localhost", "::1"];
+
+/// The `NO_PROXY` value to set for a step that is getting proxy env:
+/// whatever `NO_PROXY`/`no_proxy` value `args` already carries, in the
+/// order it was given, with any missing [`LOOPBACK_NO_PROXY`] host appended.
+/// Keeping the existing value matters because a step or an operator's
+/// `docker_arg` grant may already exempt a host this function knows nothing
+/// about, and replacing that value outright would send those requests back
+/// through the proxy.
+///
+/// Reads the `-e NAME=value`/`--env NAME=value`/`--env=NAME=value` forms,
+/// which are the ones flowd and a workflow's `docker_args` produce. A
+/// name-only `-e NO_PROXY`, which forwards the host's value rather than
+/// stating one, carries no value to merge and is left alone: the merged
+/// `-e NO_PROXY=...` pushed after it supersedes it.
+fn merged_no_proxy(args: &[String]) -> String {
+    let mut hosts: Vec<String> = Vec::new();
+    let mut push = |host: &str| {
+        let host = host.trim();
+        if !host.is_empty() && !hosts.iter().any(|h| h == host) {
+            hosts.push(host.to_string());
+        }
+    };
+    let mut env_value_next = false;
+    for arg in args {
+        let assignment = if env_value_next {
+            env_value_next = false;
+            Some(arg.as_str())
+        } else if arg == "-e" || arg == "--env" {
+            env_value_next = true;
+            None
+        } else {
+            arg.strip_prefix("--env=")
+        };
+        let Some((name, value)) = assignment.and_then(|a| a.split_once('=')) else {
+            continue;
+        };
+        if name.eq_ignore_ascii_case("NO_PROXY") {
+            value.split(',').for_each(&mut push);
+        }
+    }
+    LOOPBACK_NO_PROXY.iter().for_each(|h| push(h));
+    hosts.join(",")
 }
 
 /// The run-ledger line for a finished `run_step`. `workflow_source` is copied

@@ -148,21 +148,46 @@ So the launcher is hardened, not only the file:
 - `fastenv-ns` is a static binary with no dynamic loader, so `LD_PRELOAD`,
   `LD_AUDIT`, and `LD_LIBRARY_PATH` have nothing to act on. The spike proved a
   static build works for the confined exec ([rootless-design.md](rootless-design.md) "How to run").
-- The AppArmor profile denies `ptrace (readby, tracedby)` for the path, and
-  setup sets `PR_SET_DUMPABLE` 0 before it writes `uid_map`, so no same-uid
-  process can attach while capabilities are held.
+- No job payload and no process that is not an ancestor of `fastenv-ns` can
+  attach to it (G-6). Yama scope 1 refuses a same-uid tracer that is not an
+  ancestor. Setup sets `PR_SET_DUMPABLE` 0 before it writes `uid_map`, so from
+  then on a tracer needs `CAP_SYS_PTRACE` in the initial user namespace. The
+  job and its PID 1 are descendants inside a PID namespace.
+- An ancestor of `fastenv-ns`, such as the invoking user's own shell, can
+  attach to it. That case is refuted, not claimed. Setup must stay dumpable
+  from exec until the `uid_map`, `setgroups`, and `gid_map` opens: a
+  non-dumpable process's `/proc` files belong to root, so the opens would
+  fail. The AppArmor profile's `deny ptrace (readby, tracedby)` does not bind
+  an unconfined tracer either: the profile is `flags=(unconfined)`, and the
+  kernel's tracee check skips any unconfined tracer even for an enforce-mode
+  profile (`profile_tracee_perm` in `security/apparmor/task.c`). The ancestor
+  gains nothing it lacks: a process of the invoking user can already join a
+  user namespace it owns by `setns` and hold full capabilities there
+  (feature `fastenv-setns-joiner-recheck` rechecks H-2 and H-3 for that
+  joiner).
+- As hygiene, not a boundary, setup refuses by name (step `no ptrace tracer`)
+  when `TracerPid` in `/proc/self/status` is not 0: once before the user
+  namespace exists (`a_traced_launcher_is_refused_before_the_uid_map_write`),
+  and again after `PR_SET_DUMPABLE` 0 and before the `uid_map` write, where it
+  catches a tracer that attached during the unshare or the map opens
+  (`the_tracer_refusal_guards_the_uid_map_write`, which fails with step
+  `uid_map write` if that second refusal is taken out). A tracer that is
+  already attached can rewrite that read. The second check reads the status of
+  a process whose `/proc` files already belong to root, which a process may
+  always do for itself, so it refuses a tracer and never the read
+  (`the_tracer_check_reads_status_when_not_dumpable`).
 - Setup drops capabilities and sets `no_new_privs` before the job's `execve`
   ([prd.md](prd.md) RL-2). The job is an ordinary unprivileged `execve` with
   empty capability sets, so a job payload inherits no grant.
 
-| ID  | Claim about the grant                                                                                                                                                                                                                                               | Tag                                                                                                                                                                                              |
-| --- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| G-1 | A per-path AppArmor profile with `userns` lifts the restriction of H-1 for that binary only.                                                                                                                                                                        | inferred: Ubuntu 24.04 AppArmor `userns` mediation, as used by the distro profiles for browsers. Not run here: no grant exists on this host                                                      |
-| G-2 | With the grant, `fastenv-ns` can write a one-id `uid_map` and `gid_map` (after `setgroups deny`) without `newuidmap`.                                                                                                                                               | inferred: user_namespaces(7) allows a process to map its own uid. Not run here                                                                                                                   |
-| G-3 | With the grant, overlayfs mounts inside the user namespace, so a fork needs no copy (H-9 does not apply).                                                                                                                                                           | inferred: kernel 5.11 and later allow overlayfs in a user namespace. overlayfs-in-userns is historically CVE-heavy surface, held by setup only. Not run here                                     |
-| G-4 | A user cannot borrow the grant by name: the path is root-owned, `fs.protected_hardlinks` is 1 (verified on this host), AppArmor matches the exact pathname so a hardlink or copy elsewhere does not inherit the profile, and a bind mount over the path needs root. | inferred for the AppArmor path match: a defeat run must show a copy of `fastenv-ns` at another path gets H-2. verified for `fs.protected_hardlinks` 1: `cat /proc/sys/fs/protected_hardlinks`    |
-| G-5 | A static `fastenv-ns` admits no loader injection (`LD_PRELOAD`, `LD_AUDIT`, `LD_LIBRARY_PATH`), since it has no dynamic loader.                                                                                                                                     | inferred: `AT_SECURE` is not set for a non-setuid binary, so the design relies on the static build, not `AT_SECURE`. A defeat run must show `LD_PRELOAD` into `fastenv-ns` runs no injected code |
-| G-6 | No same-uid process can `ptrace` the granted process while it holds capabilities.                                                                                                                                                                                   | inferred: needs the AppArmor `ptrace` deny plus `PR_SET_DUMPABLE` 0. A defeat run must show `PTRACE_ATTACH` to `fastenv-ns` during setup fails                                                   |
+| ID  | Claim about the grant                                                                                                                                                                                                                                               | Tag                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| --- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| G-1 | A per-path AppArmor profile with `userns` lifts the restriction of H-1 for that binary only.                                                                                                                                                                        | inferred: Ubuntu 24.04 AppArmor `userns` mediation, as used by the distro profiles for browsers. Not run here: no grant exists on this host                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| G-2 | With the grant, `fastenv-ns` can write a one-id `uid_map` and `gid_map` (after `setgroups deny`) without `newuidmap`.                                                                                                                                               | inferred: user_namespaces(7) allows a process to map its own uid. Not run here                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| G-3 | With the grant, overlayfs mounts inside the user namespace, so a fork needs no copy (H-9 does not apply).                                                                                                                                                           | inferred: kernel 5.11 and later allow overlayfs in a user namespace. overlayfs-in-userns is historically CVE-heavy surface, held by setup only. Not run here                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| G-4 | A user cannot borrow the grant by name: the path is root-owned, `fs.protected_hardlinks` is 1 (verified on this host), AppArmor matches the exact pathname so a hardlink or copy elsewhere does not inherit the profile, and a bind mount over the path needs root. | inferred for the AppArmor path match: a defeat run must show a copy of `fastenv-ns` at another path gets H-2. verified for `fs.protected_hardlinks` 1: `cat /proc/sys/fs/protected_hardlinks`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| G-5 | A static `fastenv-ns` admits no loader injection (`LD_PRELOAD`, `LD_AUDIT`, `LD_LIBRARY_PATH`), since it has no dynamic loader.                                                                                                                                     | inferred: `AT_SECURE` is not set for a non-setuid binary, so the design relies on the static build, not `AT_SECURE`. A defeat run must show `LD_PRELOAD` into `fastenv-ns` runs no injected code                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
+| G-6 | No job payload and no process that is not an ancestor of `fastenv-ns` can `ptrace` it or its PID 1. An ancestor can attach from exec until `PR_SET_DUMPABLE` 0; that case is not claimed.                                                                           | verified for the claim on this host, 29 October 2026, against the installed 25 October `fastenv-ns`: `FASTENV_HOST_GRANT=1 cargo test -p fastenv --test grant_host grant_host_ptrace_attach_during_setup_fails` (a sibling's 580 attaches and a job's attach to PID 1 all got EPERM). The `TracerPid` refusal is hygiene and is proven without the grant by `a_traced_launcher_is_refused_before_the_uid_map_write` for the check before the unshare and by `the_tracer_refusal_guards_the_uid_map_write` for the one immediately before the `uid_map` write. refuted for an ancestor: `profile_tracee_perm` (`security/apparmor/task.c`) skips unconfined tracers, setup must stay dumpable through the `uid_map` open, and an ancestor's `PTRACE_ATTACH` succeeded on this host on 29 October 2026. See `fastenv-setns-joiner-recheck`. Outstanding: the grant-host run used the launcher installed on 25 October, which predates the `TracerPid` refusal. Re-running it against a launcher installed from this commit needs the operator step `bash scripts/fastenv-host-grant.sh`, which uses `sudo` to replace the root-owned path. On 29 October 2026 that path held no launcher at all (`/usr/local/libexec/fastenv` is absent) and the sandbox has no `sudo`, so every grant-host run, not only this one, waits on that operator step |
 
 ### What fastenv does on a host without the grant
 
@@ -464,7 +489,8 @@ defeat runs:
 2. A copy or hardlink of `fastenv-ns` at another path gets EPERM on `uid_map`
    (G-4).
    2a. `LD_PRELOAD`, `LD_AUDIT`, and `LD_LIBRARY_PATH` into `fastenv-ns` run no
-   injected code (G-5); `PTRACE_ATTACH` to `fastenv-ns` during setup fails
+   injected code (G-5); `PTRACE_ATTACH` to `fastenv-ns` or its PID 1 during
+   setup fails from a sibling that is not an ancestor, and from inside a job
    (G-6).
 3. A job cannot read a host file outside its mounts (I-1).
 4. A job cannot connect to `127.0.0.1:5005` with the registry off, and cannot
@@ -508,3 +534,50 @@ defeat runs:
     an id the invoking user cannot match, or a job-held namespace is joinable).
     It needs the grant, so it is outstanding on the protected grant runner,
     beside the other section-7 defeat runs.
+
+### What the first run of these defeat runs on a grant host found
+
+The `fastenv-launcher-from-melt` worker ran defeat runs 2a, 5, and 5a on the
+grant host on 28 October 2026, at trunk `47414418`, against the `fastenv-ns`
+installed on 25 October 2026. Three tests failed. Unprivileged CI never runs
+any of them (`ci/not-run-in-ci.tsv`), so no CI result showed it. Each cause,
+pinned to its line at `47414418`:
+
+- `grant_host_a_job_cannot_nest_a_user_namespace` and
+  `grant_host_the_seccomp_denylist_holds_in_a_job`: a test parser defect, not a
+  containment gap and not the stale install.
+  `crates/fastenv/tests/grant_host.rs:156` read the helper's result as a line
+  _prefix_: `l.strip_prefix(&format!("CALL {call} "))`. The helper prints
+  through libtest's `--nocapture`, which writes that line on the same line as
+  the `test grant_host_syscall_helper ... ` status it has already printed with
+  no newline, so the result is mid-line:
+  `test grant_host_syscall_helper ... CALL keyctl -1 1`. The prefix match found
+  nothing and both tests panicked with "helper printed no result" before
+  reaching a single assertion, so neither said anything about the seccomp
+  filter or the nested-namespace denial. `after_marker` now takes the last
+  match anywhere on a line, and
+  `a_helper_result_is_read_from_the_middle_of_libtests_status_line` holds it
+  against that literal stdout. That test needs no grant, so CI runs it; with
+  the trunk parser restored it fails with `left: None`.
+- `grant_host_ptrace_attach_during_setup_fails`: an overbroad claim, not a
+  parser defect and not the stale install. `47414418` stated G-6 at
+  `crates/fastenv/docs/redesign-architecture.md:156` as "No same-uid process
+  can `ptrace` the granted process while it holds capabilities", and the test
+  asserted it for every pid it could find, panicking at
+  `crates/fastenv/tests/grant_host.rs:384`. An ancestor of the launcher, the
+  invoking shell, attached. Yama scope 1 permits a tracer that is an ancestor;
+  setup must stay dumpable from exec until the `uid_map`, `setgroups`, and
+  `gid_map` opens, because a non-dumpable process's `/proc` files belong to
+  root; and the profile's `deny ptrace (readby, tracedby)` binds no unconfined
+  tracer, since `profile_tracee_perm` in `security/apparmor/task.c` skips one.
+  G-6 above is narrowed to job payloads and to processes that are not
+  ancestors, the ancestor case is recorded as refuted with that evidence, and
+  the test asserts the narrowed claim: a sibling that is not an ancestor
+  attaches from spawn until the job runs, and a job attaches to its PID 1, and
+  every attempt must get EPERM. No other assertion is weakened.
+
+The stale install is real and separate, and no failure came from it: the
+installed launcher predates the `TracerPid` refusal and the barrier and
+`map-user` protocol. Every grant-host run, not only these three, waits on the
+operator step `bash scripts/fastenv-host-grant.sh`, which needs `sudo` to
+replace the root-owned path (G-6 row above).
