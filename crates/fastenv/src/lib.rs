@@ -65,6 +65,16 @@ pub mod quota;
 // recovery — daemon restart: adopt or kill by proven process identity.
 pub mod recovery;
 pub mod registry;
+// registry_source — the live authorized source of the layer cache: the
+// `ctl-registry-descriptor-transport` wire protocol and the verified
+// enrollment-to-registry grant mapping (service-seam.md, "Layer cache, as
+// implemented"). Links no ctl crate.
+pub mod registry_source;
+// reservations — the deployment controller lease, its monotonically fenced
+// epochs, and atomic worker-type and ancestry-budget replica reservations
+// (06-scheduler.md, "One fenced controller"). The version 1 server serves its
+// five operations; it keeps no second store of generations or processes.
+pub mod reservations;
 // rootless_guardrail — the unit suite under the namespace kill filter (RL-3).
 mod rootless_guardrail;
 // run_cgroup — the per-run cgroup under the delegated subtree (I-7).
@@ -76,6 +86,18 @@ pub mod socket_grant;
 pub mod service;
 // telemetry — one OTLP span per job step (job contract, "Trace context").
 pub mod telemetry;
+// watchdog — the independent domain watchdog: one rootless, locked,
+// epoch-fenced supervisor process per trust domain that holds every timed job's
+// wall-clock deadline in durable enrollment records pinned to the journal's
+// process identity, so a crash of the request-serving daemon cannot disable a
+// deadline (service-seam.md, "The independent domain watchdog, as implemented").
+pub mod watchdog;
+// wire_server — the version 1 lifecycle server: capabilities, create, prepare,
+// activate, status, operation, stop and remove over the real unix socket, behind
+// the socket grant, on the journal, the admission ledger and the launcher
+// barrier (service-seam.md, "The version 1 lifecycle server, as implemented").
+pub mod wire_server;
+pub mod wire_streams;
 
 // parity_check is declared in main.rs only because it references crate::Cli.
 // It cannot be part of the library crate without moving the Cli struct here.
@@ -90,7 +112,4 @@ pub mod lifecycle;
 pub mod log_pipeline;
 pub mod network;
 pub mod placement;
-pub mod registry_source;
-pub mod reservations;
 pub mod sender_binding;
-pub mod watchdog;

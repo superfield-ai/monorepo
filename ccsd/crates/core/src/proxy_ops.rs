@@ -296,7 +296,7 @@ struct Gate {
 }
 
 impl Inner {
-    fn sources_ok(&self, now: u64) -> bool {
+    pub(super) fn sources_ok(&self, now: u64) -> bool {
         let from_cfg = self.cfg.mandatory_sources.iter();
         let from_policy: Box<dyn Iterator<Item = &String>> = match &self.policy {
             Some(p) => Box::new(p.sources.iter().filter_map(|(s, m)| {
@@ -370,8 +370,8 @@ impl Inner {
         if let Some(r) = stale {
             return self.refuse(broker_uid, action, session_id, r);
         }
-        if !self.sources_ok(now) {
-            return self.refuse(broker_uid, action, session_id, Refusal::SourcePaused);
+        if let Err(r) = self.source_gate(now) {
+            return self.refuse(broker_uid, action, session_id, r);
         }
         let found = self
             .vault

@@ -16,9 +16,16 @@
 // shares no code with melt's unprivileged tier (section 6).
 //
 // Plan: fastenv-defeat-run-i5
-// Intent: grant-host proof that this filter holds (defeat runs 5 and 5a), with positive controls.
-// Approach: the run's report is checked against `conformance::acceptance::I5_DEFEAT_RUN`.
-// Status: the filter here is implemented; its grant-host proof is not. No code here changed.
+// Intent: proof that this filter holds (defeat runs 5 and 5a), with positive controls outside the
+//         filter and a defeat run that drops one restriction.
+// Approach: `ns::i5_run` installs these programs in a real payload, makes each prohibited call, and
+//           records the run; `job_filter_without` below builds the dropped-restriction variant for
+//           the controlled fixture. The run's report is checked against
+//           `conformance::acceptance::I5_DEFEAT_RUN`, which refuses anything below grant tier.
+// Status: the filter is implemented and its payload denials are executed at fixture tier
+//         (`ns::i5_run::tests`, and `security_regression.rs` for the denylist contract). The
+//         grant-tier run is `crates/fastenv/tests/grant_host.rs`, outstanding on a protected grant
+//         runner: no grant host ran it, so no grant-tier proof is claimed.
 
 /// One classic BPF instruction, `struct sock_filter`.
 pub type Insn = libc::sock_filter;
@@ -105,6 +112,23 @@ const OFF_ARG0: u32 = 16;
 /// so a host that cannot install it fails the probe (defeat run 9).
 pub fn job_filter() -> Vec<Insn> {
     filter_denying(DENIED.iter().map(|(_, nr)| *nr), libc::EPERM, true)
+}
+
+/// The job filter with the rule for one syscall number dropped, for the
+/// controlled fixture of defeat runs 5 and 5a (`ns::i5_run`). Every other
+/// rule, including the clone and clone3 rules, is unchanged, so the run
+/// changes one thing at a time.
+///
+/// `fastenv-ns` never calls this: a job always gets [`job_filter`]. It exists
+/// so a run can show whether dropping the restriction exposes the call, and so
+/// a denial that survives the drop is attributed to another layer instead of
+/// to this filter.
+pub fn job_filter_without(dropped: libc::c_long) -> Vec<Insn> {
+    filter_denying(
+        DENIED.iter().map(|(_, nr)| *nr).filter(|nr| *nr != dropped),
+        libc::EPERM,
+        true,
+    )
 }
 
 /// Build a filter that answers each call in `denied` with `errno`. When

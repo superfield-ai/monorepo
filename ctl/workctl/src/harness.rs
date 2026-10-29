@@ -313,6 +313,15 @@ enum Commands {
         /// cycles (no ready work). Omit to wait indefinitely.
         #[arg(long)]
         max_idle: Option<u32>,
+        /// Units of work to run at the same time (default 1, one at a time).
+        /// Each runs in its own worktree, with its own claim, sandbox
+        /// container and cargo target directory. The picks come from the
+        /// plan's ready wave, so two running features never declare
+        /// overlapping touchpoints. Merges stay one at a time and CI stays
+        /// capped by `ci.max_concurrent`. SIGTERM stops every running unit
+        /// before the run exits.
+        #[arg(long, default_value = "1", value_parser = clap::value_parser!(u32).range(1..))]
+        workers: u32,
         /// Backoff before the first retry of a transient infra failure.
         #[arg(long, default_value = "5")]
         backoff_initial: u64,
@@ -709,6 +718,7 @@ fn execute_command(db: &mut Database, db_path: &Path, command: Commands) -> Comm
             work_timeout,
             limit,
             max_idle,
+            workers,
             backoff_initial,
             backoff_cap,
             backoff_max_attempts,
@@ -744,7 +754,12 @@ fn execute_command(db: &mut Database, db_path: &Path, command: Commands) -> Comm
                 stall_timeout: Duration::from_secs(stall_timeout),
                 cooldown: Duration::from_secs(cooldown),
                 park_probe: DEFAULT_PARK_PROBE,
+                workers: workers as usize,
             };
+            if let Some(refusal) = workers_refusal(cfg.workers, cfg.worktree, std::env::var_os("CARGO_TARGET_DIR").as_deref()) {
+                eprintln!("Error: {}", refusal);
+                return CommandOutcome::refused();
+            }
             if let Some(warning) = timeout_below_work_timeout_warning(timeout, work_timeout) {
                 eprintln!("{}", warning);
             }
@@ -761,6 +776,7 @@ fn execute_command(db: &mut Database, db_path: &Path, command: Commands) -> Comm
                     cfg.work_timeout.as_secs(),
                     cfg.max_stalls
                 );
+                println!("workers: {}", cfg.workers);
                 println!(
                     "limit: {}   max-idle: {}",
                     cfg.limit.map(|n| n.to_string()).unwrap_or_else(|| "none (continuous)".to_string()),

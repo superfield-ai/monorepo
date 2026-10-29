@@ -2,7 +2,7 @@
 
 ## Responsibility
 
-One service per trust domain admits images, reserves resources, starts supported OCI workloads, and supervises their complete lifecycle. It provides bounded, authorized operations over a Unix socket. It keeps unpacked layers shared within the domain and uses copy-on-write workspaces. Those mechanisms are intended to reduce cost; chapter 11 measures the result. The extended service described here is proposed, while today's smaller `fork`/`exec` seam already exists.
+One service per trust domain admits images, reserves resources, starts supported OCI workloads, and supervises their complete lifecycle. It provides bounded, authorized operations over a Unix socket. It keeps unpacked layers shared within the domain and uses copy-on-write workspaces. Those mechanisms are intended to reduce cost; chapter 11 measures the result. The extended service described here is proposed, while today's smaller `fork`/`exec` seam already exists. Implementation state: `fastenv-wire-lifecycle-server` serves a bounded subset of version 1 — `capabilities`, `create`, `prepare`, `activate`, `status`, `operation`, `stop` and `remove` — on the real socket behind the socket grant, with the durable journal, the admission ledger, a real `inc-<id>` cgroup, the prepare barrier and restart reconciliation. `credentials.mode` is `none` only. Every other operation here has no server and is refused by field with the capability it lacks. `crates/fastenv/docs/service-seam.md` ("The version 1 lifecycle server, as implemented") says exactly what ran, what is a fixture, and what is not claimed.
 
 ## Protocol and identities
 
@@ -107,7 +107,7 @@ A zero wall-clock limit means a service rather than a timed job; it does not mea
 
 ## Admission and quotas
 
-Implementation state: the reservation ledger, volume registry and cgroup limit semantics below are implemented as libraries by `fastenv-runtime-admission-storage`, with no server calling them and no hard disk bound. `crates/fastenv/docs/service-seam.md` ("Admission and volumes, as implemented") says exactly what ran and what is simulated.
+Implementation state: the reservation ledger, volume registry and cgroup limit semantics below are implemented as libraries by `fastenv-runtime-admission-storage`, with no hard disk bound. The version 1 lifecycle server's `prepare` takes the workload reservation through the ledger and `stop`/`remove` release it; the volume registry is still called by no server. The controller lease, its fenced epochs and the replica reservations of chapter 6 are implemented by `fastenv-controller-reservations` (`crates/fastenv/src/reservations.rs`) and served on the same version 1 connection; a replica reservation and `prepare`'s workload reservation are two separate charges until the scheduler integration joins them. `crates/fastenv/docs/service-seam.md` ("Admission and volumes, as implemented") says exactly what ran and what is simulated.
 
 Reservations are atomic across concurrent clients, counted for prepared, starting, running, and stopping incarnations, and charged to the entire grant ancestry. A child cannot create extra capacity by delegation. The domain reserves control-plane memory and disk before admitting workloads. Each grant bounds total requested memory/CPU, live processes, prepared containers, pull concurrency, expanded image bytes, writable bytes, retained logs, records, streams, connections, and network buffers. A refusal identifies the exhausted budget. No admission succeeds when required cgroup controllers or storage enforcement are absent.
 

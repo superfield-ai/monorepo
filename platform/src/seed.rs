@@ -323,6 +323,8 @@ pub fn seed() -> &'static Seed {
             .chain(crate::ci_runs::DDL)
             .chain(crate::credit::CREDIT_DDL)
             .chain(crate::eula::EULA_DDL)
+            // Stored company surfaces, their evidence, publications and browser proofs (`surfaces.rs`).
+            .chain(crate::surfaces::DDL)
             // melt-queue's task table: usage events wait here until the ledger records them.
             .chain(melt_queue::QUEUE_DDL)
             // melt-data's audit log, which melt-queue's sweep writes before it resets a claim, and which

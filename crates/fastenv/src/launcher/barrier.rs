@@ -137,6 +137,12 @@ impl Barrier {
 
     /// Close the barrier without releasing it. The job exits and runs no image code.
     pub fn abort(mut self) {
+        self.close();
+    }
+
+    /// Close the barrier in place, for a caller that holds it in a collection.
+    /// Same effect as [`Barrier::abort`]: the job reads EOF and exits 125.
+    pub fn close(&mut self) {
         self.release.take();
     }
 
@@ -144,6 +150,33 @@ impl Barrier {
     pub fn is_held(&self) -> bool {
         self.release.is_some()
     }
+}
+
+/// A launcher that can start a command held at the prepare barrier. The version 1 lifecycle server
+/// (`wire_server`) drives its `prepare` from the `prepare` operation, and the barrier conformance below
+/// drives the same trait, so a launcher is proven by the same seam the server uses.
+pub trait HoldLauncher: Send + Sync {
+    fn name(&self) -> String;
+    /// Where a workload writes `tag`: the path it uses, and the same file seen from the host.
+    fn sentinel(&self, tag: &str) -> (String, PathBuf);
+    /// Start `argv` held at the barrier whose read end is `barrier`. Returns once the job said "prepared".
+    fn prepare(&self, argv: &[String], barrier: OwnedFd) -> io::Result<Held>;
+}
+
+/// A started, held job.
+pub struct Held {
+    /// The host pid of the process that will exec the workload.
+    pub pid: u32,
+    /// The rest of the status stream after "prepared".
+    pub status: File,
+    /// Reap the launcher's own process and return its exit code.
+    pub wait: Box<dyn FnOnce() -> i32 + Send>,
+    /// The read end of the job's own stdout and stderr, where the launcher
+    /// gave it one. The daemon owns it: it is the only reader, so the capture
+    /// spool is the only place the job's output goes
+    /// (`fastenv-runtime-log-pipeline`, `fastenv-wire-event-log-streams`).
+    /// `None` is a launcher that leaves the job the descriptors it inherited.
+    pub output: Option<File>,
 }
 
 /// Read one line from `f` within `timeout`. `Ok(None)` is EOF.
@@ -203,24 +236,7 @@ pub mod conformance {
     use crate::ns::{self, BARRIER_FD, PREPARED_LINE, SETUP_FAILED, STATUS_FD};
     use crate::recovery::observe_proc;
 
-    /// A launcher that can start a command held at a barrier.
-    pub trait HoldLauncher {
-        fn name(&self) -> String;
-        /// Where a workload writes `tag`: the path it uses, and the same file seen from the host.
-        fn sentinel(&self, tag: &str) -> (String, PathBuf);
-        /// Start `argv` held at the barrier whose read end is `barrier`. Returns once the job said "prepared".
-        fn prepare(&self, argv: &[String], barrier: OwnedFd) -> io::Result<Held>;
-    }
-
-    /// A started, held job.
-    pub struct Held {
-        /// The host pid of the process that will exec the workload.
-        pub pid: u32,
-        /// The rest of the status stream after "prepared".
-        pub status: File,
-        /// Reap the launcher's own process and return its exit code.
-        pub wait: Box<dyn FnOnce() -> i32>,
-    }
+    pub use super::{Held, HoldLauncher};
 
     /// One case: its id, and `Ok(assertions)` or the reason it failed.
     pub type CaseResult = (&'static str, Result<u32, String>);
@@ -670,6 +686,9 @@ pub mod conformance {
                 pid: pid as u32,
                 status,
                 wait: Box::new(move || ns::exit_code(ns::wait_for(pid))),
+                // This fixture leaves the job the descriptors it inherited, so
+                // there is no capture pipe to hand over.
+                output: None,
             })
         }
     }

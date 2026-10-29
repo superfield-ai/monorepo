@@ -232,6 +232,51 @@ fn refuse(what: String) -> Refusal {
     Refusal::Unsupported { what }
 }
 
+/// Make the cgroup `name` under the delegated `root`, with `limits` written,
+/// and return its path. The caller owns its lifetime: unlike [`RunCgroup`],
+/// nothing is killed or removed when the value is dropped. The version 1
+/// lifecycle server uses this, and names an incarnation's cgroup
+/// `inc-<incarnation>` (`journal::cgroup_name`), because the journal's durable
+/// process identity and `recovery::reconcile` prove membership by that exact
+/// name. A daemon that shuts down must not kill a running service, so its
+/// cgroups do not die with the value that made them.
+pub fn create_cgroup(root: &Path, name: &str, limits: &Limits) -> Result<PathBuf, Refusal> {
+    let available = std::fs::read_to_string(root.join("cgroup.controllers")).unwrap_or_default();
+    let enabled = std::fs::read_to_string(root.join("cgroup.subtree_control")).unwrap_or_default();
+    for c in limits.controllers() {
+        if !available.split_whitespace().any(|a| a == c) {
+            return Err(refuse(format!(
+                "the job asks for a {c} limit, and the {c} controller is not delegated at {}",
+                root.display()
+            )));
+        }
+        if !enabled.split_whitespace().any(|a| a == c) {
+            std::fs::write(root.join("cgroup.subtree_control"), format!("+{c}")).map_err(|e| {
+                refuse(format!(
+                    "the job asks for a {c} limit, and {c} cannot be enabled at {} ({e})",
+                    root.display()
+                ))
+            })?;
+        }
+    }
+    let path = root.join(name);
+    std::fs::create_dir(&path).map_err(|e| {
+        refuse(format!(
+            "the run cgroup {} cannot be created ({e})",
+            path.display()
+        ))
+    })?;
+    for (file, value) in limits.files() {
+        std::fs::write(path.join(file), &value).map_err(|e| {
+            refuse(format!(
+                "the job asks for {file} {value}, and it cannot be written at {} ({e})",
+                path.display()
+            ))
+        })?;
+    }
+    Ok(path)
+}
+
 impl RunCgroup {
     /// Make the run cgroup `fastenv-<run_id>` under the delegated subtree
     /// and write `limits`.
@@ -250,45 +295,15 @@ impl RunCgroup {
 
     /// As `create`, under an explicit delegated cgroup directory.
     pub fn create_under(root: &Path, run_id: &str, limits: &Limits) -> Result<RunCgroup, Refusal> {
-        let available =
-            std::fs::read_to_string(root.join("cgroup.controllers")).unwrap_or_default();
-        let enabled =
-            std::fs::read_to_string(root.join("cgroup.subtree_control")).unwrap_or_default();
-        for c in limits.controllers() {
-            if !available.split_whitespace().any(|a| a == c) {
-                return Err(refuse(format!(
-                    "the job asks for a {c} limit, and the {c} controller is not delegated at {}",
-                    root.display()
-                )));
-            }
-            if !enabled.split_whitespace().any(|a| a == c) {
-                std::fs::write(root.join("cgroup.subtree_control"), format!("+{c}")).map_err(
-                    |e| {
-                        refuse(format!(
-                            "the job asks for a {c} limit, and {c} cannot be enabled at {} ({e})",
-                            root.display()
-                        ))
-                    },
-                )?;
-            }
-        }
-        let path = root.join(format!("fastenv-{run_id}"));
-        std::fs::create_dir(&path).map_err(|e| {
-            refuse(format!(
-                "the run cgroup {} cannot be created ({e})",
-                path.display()
-            ))
-        })?;
-        let cg = RunCgroup { path };
-        for (file, value) in limits.files() {
-            std::fs::write(cg.path.join(file), &value).map_err(|e| {
-                refuse(format!(
-                    "the job asks for {file} {value}, and it cannot be written at {} ({e})",
-                    cg.path.display()
-                ))
-            })?;
-        }
-        Ok(cg)
+        Self::create_named(root, &format!("fastenv-{run_id}"), limits)
+    }
+
+    /// As `create_under`, with the cgroup directory named outright, and killed
+    /// and removed when the value is dropped.
+    pub fn create_named(root: &Path, name: &str, limits: &Limits) -> Result<RunCgroup, Refusal> {
+        Ok(RunCgroup {
+            path: create_cgroup(root, name, limits)?,
+        })
     }
 
     /// Kill every process in the cgroup and wait until it is empty.

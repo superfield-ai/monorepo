@@ -1,6 +1,6 @@
 # Hero Pass coverage map
 
-Planner snapshot: 28 October 2026, after merging main `e61f9a0c`. Read from the 68 per-feature YAML files of the plan store, with status, readiness and dependencies from installed forgectl 0.14.5 (`show-plan --json`, read-only). platform-service-request-dispatch and platform-owner-agent-enrollment are done and no longer listed. platform-authorized-api-catalog is delivered on its feature branch (`platform/src/api_catalog.rs`) and its entry is removed; the entries that depend on it still name it until the plan drops the edge. platform-key-loss-recovery replaced its seam with the binary's implementation. This map is a review artifact, not a tracker, acceptance result or plan change. The live plan stays authoritative.
+Planner snapshot: 28 October 2026, after merging main `e61f9a0c`. Read from the 68 per-feature YAML files of the plan store, with status, readiness and dependencies from installed forgectl 0.14.5 (`show-plan --json`, read-only). platform-service-request-dispatch and platform-owner-agent-enrollment are done and no longer listed. platform-authorized-api-catalog (`platform/src/api_catalog.rs`) and platform-surface-publication (`platform/src/surfaces.rs`) are delivered on their feature branches and their entries are removed; the entries that depend on them still name them until the plan drops the edge. This map is a review artifact, not a tracker, acceptance result or plan change. platform-key-loss-recovery replaced its seam with the binary's implementation. The live plan stays authoritative.
 
 Each breadcrumb location is a `Plan:` comment line, found by searching the files this branch changes against main. "Own" means at least one breadcrumb names only that feature. "Shared" means every breadcrumb naming it also names another feature. Acceptance, defeat-run and decision features get a record seam: a contract that names the required cases and only ever returns reasons to refuse, or a decision record whose only state is `Unrecorded`. None of these records a pass or a decision. Every proposal type holds unverified data. Matching fields are never authority. No type here executes, authorizes, bills, issues credentials or reports success.
 
@@ -106,8 +106,8 @@ Application synthesis: `melt_runtime::runtime_review` (FastEnv-level checks, run
 - Plan: feature, group fastenv, status specced, ready false; depends on fastenv-wire-lifecycle-server.
 - Touchpoints: crates/fastenv/src/service.rs, crates/fastenv/src/journal.rs, crates/fastenv/src, crates/fastenv/tests.
 - Coverage: own. Seam: ReservationIntent, CapacityState, ControllerReservations.
-- Breadcrumbs: `crates/fastenv/src/reservations.rs:5`.
-- Connection and limits: `melt_runtime::runtime_review` compares the scheduler's reservation scope and generation with the execution. `CapacityState::Unknown` is never free capacity. No store, epoch or recovery exists.
+- Breadcrumbs: `crates/fastenv/src/reservations.rs`, `crates/fastenv/tests/controller_reservations.rs`.
+- Connection and limits: implemented. `reservations.rs` is the durable capacity authority and the version 1 server serves its five operations: leases per `(principal, deployment)`, monotonically fenced epochs from a durable high-water mark, atomic worker-type and ancestry-budget reservations through `quota::admission`, a restart that expires leases and preserves reservations, and release only after cleanup is reconciled against the journal. `CapacityState::Unknown` is never free capacity. `melt_runtime::runtime_review` compares the scheduler's reservation scope and generation with the execution. The scheduler loop, the queue drain gate and handing a replica reservation over to `prepare`'s workload reservation are `melt-scheduler`'s. See `crates/fastenv/docs/service-seam.md`, "The controller and replica reservations, as implemented".
 
 ## fastenv-credential-activation
 
@@ -217,9 +217,9 @@ Application synthesis: `melt_runtime::runtime_review` (FastEnv-level checks, run
 
 - Plan: feature, group fastenv, status specced, ready false; depends on ctl-registry-descriptor-transport, fastenv-registry-authorized-cache, fastenv-socket-sender-binding.
 - Touchpoints: crates/fastenv/src/layer_cache.rs, crates/fastenv/src/backend.rs, crates/fastenv/tests.
-- Coverage: own. Seam: LiveRegistrySource implementing the existing `layer_cache::DescriptorSource`, JobRegistryGrant.
-- Breadcrumbs: `crates/fastenv/src/registry_source.rs:5`.
-- Connection and limits: Phase 2 moved image authorization here from the sender seam. `describe` always refuses `AuthorityUnavailable` and nothing constructs it. FixtureSource remains the only working source.
+- Coverage: own. Seam: LiveRegistrySource implementing the existing `layer_cache::DescriptorSource`, RegistryGrant.
+- Breadcrumbs: `crates/fastenv/src/registry_source.rs:1`.
+- Connection and limits: implemented. `registry_source.rs` speaks the `ctl-registry-descriptor-transport` wire protocol with `SCM_RIGHTS` descriptor passing, and `RegistryAuthority` derives the grant from a verified `socket_grant::AdmittedAuthority`. Evidence is `crates/fastenv/tests/registry_live_source.rs` against an in-test stand-in host; the installed flowd was not on `PATH`, so its live half is a declared run-time skip. No server operation calls `Preparation` yet. See service-seam.md, "Live registry source, as implemented".
 
 ## fastenv-runtime-log-pipeline
 
@@ -243,7 +243,7 @@ Application synthesis: `melt_runtime::runtime_review` (FastEnv-level checks, run
 - Touchpoints: crates/fastenv/src/service.rs, crates/fastenv/src/run_cgroup.rs, crates/fastenv/src/deployment.rs.
 - Coverage: own. Seam: IndependentWatchdog, DeadlineIntent, WatchdogObservation (`watchdog.rs`).
 - Breadcrumbs: `crates/fastenv/src/watchdog.rs:6`.
-- Connection and limits: Phase 2 moved DeadlineIntent out of containment and pinned it to `journal::ProcessIdentity`. `melt_runtime::runtime_review` checks the deadline's process. No watchdog exists, so no deadline guarantee is implied.
+- Connection and limits: Phase 2 moved DeadlineIntent out of containment and pinned it to `journal::ProcessIdentity`. `melt_runtime::runtime_review` checks the deadline's process. The watchdog now exists: one locked, epoch-fenced process per domain holds fsynced deadline enrollments and enforces them without the serving daemon (`crates/fastenv/docs/service-seam.md`, "The independent domain watchdog, as implemented"). The guarantee is bounded to that document's claims: no renewal, `limits.wall_clock_secs` only, and the evidence is developer-host advisory, so the conformance row `deadline-survives-daemon-death` stays open.
 
 ## fastenv-seam-services
 
@@ -490,14 +490,6 @@ Application synthesis: `melt_runtime::runtime_review` (FastEnv-level checks, run
 - Coverage: own. Seam: `acceptance::RUNTIME_VISION_ACCEPTANCE`.
 - Breadcrumbs: `platform/examples/customer_work_review.rs:153`, `platform/src/acceptance.rs:9`, `platform/src/acceptance.rs:215`.
 - Connection and limits: Cases for the Git round trip, a queued task from scale zero, rollback and exact-incarnation adoption, credential denial, cancellation without fallback, and the lost-completion defeat run, all through public APIs. Direct queue or runtime calls are a refused substitute. git_roundtrip.sh is unchanged and did not run.
-
-## platform-surface-publication
-
-- Plan: feature, groups platform + stage-5-hosting-ui, status specced, ready false; depends on platform-authorized-api-catalog, studio-vamp-checks, melt-wham-demo-adapter.
-- Touchpoints: platform/src, platform/tests, platform/docs/ui-scheme.md, melt/examples/wham-demo.
-- Coverage: own. Seam: SurfaceIntent, PublicationAuthority.
-- Breadcrumbs: `platform/src/telemetry_catalog.rs:46`.
-- Connection and limits: Executed-evidence digests are unverified inputs. No preview, journey or publication exists.
 
 ## platform-task-request-executor
 

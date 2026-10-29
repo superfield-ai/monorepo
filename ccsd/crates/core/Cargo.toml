@@ -11,6 +11,9 @@ path = "src/bin/ccsd.rs"
 [dependencies]
 ccsd-peercred = { path = "../peercred" }
 ccsd-protocol = { path = "../protocol" }
+# The bounded leak detector the log monitor scans a raw batch with. Inside the
+# same product, so no cross-product link (scripts/product-deps.toml).
+ccsd-scanner = { path = "../scanner" }
 p256 = { version = "0.14.0", features = ["ecdsa"] }
 getrandom = "0.4.3"
 zeroize = "1.9.0"
@@ -21,6 +24,9 @@ tokio = { workspace = true }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
 rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
+# `getuid`, to refuse a capture spool this process does not own. The same
+# version `ccsd-peercred` already pins.
+libc = "0.2"
 
 [dev-dependencies]
 tempfile = { workspace = true }

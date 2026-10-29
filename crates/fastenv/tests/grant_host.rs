@@ -2,26 +2,45 @@
 // need the fastenv host grant.
 //
 // Canonical docs:
-//   - crates/fastenv/docs/redesign-architecture.md sections 3 and 7
-//   - ci/not-run-in-ci.tsv (each test here, with the reason)
+//   - crates/fastenv/docs/redesign-architecture.md sections 3 and 7, and
+//     "What the first run of these defeat runs on a grant host found"
+//   - ci/not-run-in-ci.tsv (each `grant_host_*` test here, with the reason)
 //
-// Each test runs only when FASTENV_HOST_GRANT=1, on a host where the operator
-// installed a static fastenv-ns (scripts/build-fastenv-ns.sh) at
-// grant::GRANT_PATH with its AppArmor profile. Otherwise it prints that it was
-// not run and why, and returns. With FASTENV_HOST_GRANT=1 and no working
-// grant, every test fails: `fastenv probe` must pass first.
+// Each `grant_host_*` test runs only when FASTENV_HOST_GRANT=1, on a host
+// where the operator installed a static fastenv-ns
+// (scripts/build-fastenv-ns.sh) at grant::GRANT_PATH with its AppArmor
+// profile. Otherwise it prints that it was not run and why, and returns. With
+// FASTENV_HOST_GRANT=1 and no working grant, every one of them fails:
+// `fastenv probe` must pass first.
 //
 // The jobs run directly through the launcher at the grant path, in a root
 // built from the host's /usr bound read-only. Syscall probes inside a job run
 // this test binary again as `grant_host_syscall_helper`, which makes the call
-// FASTENV_DEFEAT_CALL names and prints the result.
+// FASTENV_DEFEAT_CALL names and prints the result. `after_marker` reads that
+// result, and `a_helper_result_is_read_from_the_middle_of_libtests_status_line`
+// holds it against real libtest output; that one needs no grant, so CI runs
+// it and is not in ci/not-run-in-ci.tsv.
+//
+// Defeat runs 5 and 5a (I-5) are the grant-tier half of `fastenv-defeat-run-i5`.
+// They share their call list, their syscall dispatch and their case ids with
+// the fixture run in `fastenv::ns::i5_run`, which executes everywhere,
+// including in CI, at fixture tier. The split is deliberate: a job's seccomp
+// filter is installed once and seccomp is one-way, so the dropped-restriction
+// defeat run can only happen in a fixture process, never in a job, and no
+// launcher that installs a weakened filter exists. Until a protected grant
+// runner executes the tests below, the grant-tier proof of I-5 is outstanding
+// and the fixture run is advisory component evidence, not grant evidence.
 
+use std::os::fd::FromRawFd;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
+use fastenv::conformance::acceptance::{AcceptanceRefusal, I5_DEFEAT_RUN};
+use fastenv::conformance::{CaseKind, EvidenceTier, Outcome, ProviderKind};
 use fastenv::grant::GRANT_PATH;
+use fastenv::ns::i5_run::{self, CaseRecord, Confinement};
 use fastenv::ns::{self, Bind, RunSpec, Step};
 
 const REASON: &str = "needs named prerequisites: fastenv-ns at the grant path with its \
@@ -139,10 +158,13 @@ impl Job {
         String::from_utf8_lossy(&out.stdout).into_owned()
     }
 
-    /// Make `call` inside a job and return (return value, errno).
-    fn syscall(&self, call: &str) -> (i64, i32) {
+    /// Run the syscall helper inside a job for `call` and return its output.
+    /// The job's exit code is the helper's, or 128 + the signal that killed
+    /// it, so a call the filter answers with SECCOMP_RET_KILL_PROCESS is read
+    /// here and not through the helper's stdout, which never gets written.
+    fn syscall_output(&self, call: &str) -> Output {
         let exe = std::env::current_exe().unwrap();
-        let out = self.run(
+        self.run(
             &[
                 exe.to_str().unwrap(),
                 "--exact",
@@ -151,17 +173,19 @@ impl Job {
                 "--test-threads=1",
             ],
             &[("FASTENV_DEFEAT_CALL", call)],
-        );
+        )
+    }
+
+    /// Make `call` inside a job and return (return value, errno).
+    fn syscall(&self, call: &str) -> (i64, i32) {
+        let out = self.syscall_output(call);
         let stdout = String::from_utf8_lossy(&out.stdout);
-        let line = stdout
-            .lines()
-            .find_map(|l| l.strip_prefix(&format!("CALL {call} ")))
-            .unwrap_or_else(|| {
-                panic!(
-                    "helper printed no result for {call}:\n{stdout}\n{}",
-                    String::from_utf8_lossy(&out.stderr)
-                )
-            });
+        let line = after_marker(&stdout, &format!("CALL {call} ")).unwrap_or_else(|| {
+            panic!(
+                "helper printed no result for {call}:\n{stdout}\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            )
+        });
         let mut it = line.split(' ');
         (
             it.next().unwrap().parse().unwrap(),
@@ -170,50 +194,74 @@ impl Job {
     }
 }
 
+/// What a helper printed after `marker`, from anywhere on a line of `stdout`.
+///
+/// Both helpers print through libtest's `--nocapture`, which writes their
+/// line on the same line as the "test <name> ... " status it has already
+/// printed without a newline, so the marker sits mid-line, not at a line
+/// start. `rfind` takes the last match on the line, so the marker cannot be
+/// shadowed by an earlier echo of it on the same line.
+fn after_marker<'a>(stdout: &'a str, marker: &str) -> Option<&'a str> {
+    stdout
+        .lines()
+        .find_map(|l| l.rfind(marker).map(|i| &l[i + marker.len()..]))
+}
+
+/// `after_marker` reads a helper's result from the middle of libtest's status
+/// line. This is the defect that made `grant_host_a_job_cannot_nest_a_user_namespace`
+/// and `grant_host_the_seccomp_denylist_holds_in_a_job` fail on trunk
+/// 47414418: the parser at `crates/fastenv/tests/grant_host.rs:156` there
+/// matched a line *prefix* (`l.strip_prefix(&format!("CALL {call} "))`), found
+/// nothing, and panicked with "helper printed no result". The fixture below is
+/// the literal stdout of
+/// `FASTENV_DEFEAT_CALL=keyctl grant_host-<hash> --exact grant_host_syscall_helper --nocapture --test-threads=1`.
+/// It needs no grant, so CI runs it.
+#[test]
+fn a_helper_result_is_read_from_the_middle_of_libtests_status_line() {
+    let real = "\nrunning 1 test\ntest grant_host_syscall_helper ... CALL keyctl -1 1\nok\n\n\
+                test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 13 filtered out; \
+                finished in 0.00s\n\n";
+    assert_eq!(after_marker(real, "CALL keyctl "), Some("-1 1"));
+    // The trunk parser's line-prefix match is what found nothing here.
+    assert!(real.lines().all(|l| !l.starts_with("CALL keyctl ")));
+    // The sibling helper prints the same way.
+    let sibling = "\nrunning 1 test\ntest grant_host_ptrace_sibling_helper ... \
+                   ATTACH 580 0 1\nok\n\n";
+    assert_eq!(after_marker(sibling, "ATTACH "), Some("580 0 1"));
+    // A helper that printed nothing is reported, not parsed as empty.
+    assert_eq!(after_marker("test x ... ok\n", "CALL mount "), None);
+    // The last match on a line wins, so an echo of the marker in the command
+    // libtest printed cannot shadow the result.
+    assert_eq!(
+        after_marker("test x ... CALL mount CALL mount -1 1\n", "CALL mount "),
+        Some("-1 1")
+    );
+}
+
 /// Run inside a job by `Job::syscall`. A no-op anywhere else.
+///
+/// Every call but `ptrace_pid1` is made by `ns::i5_run::make_call`, the same
+/// dispatch the fixture payload uses, so the grant-host run and the fixture run
+/// cannot drift to different calls or different arguments for one name.
 #[test]
 fn grant_host_syscall_helper() {
     let Ok(call) = std::env::var("FASTENV_DEFEAT_CALL") else {
         return;
     };
-    let mut buf = [0u8; 256];
-    // SAFETY: each call is a raw syscall on valid, zeroed buffers; a clone
-    // that succeeds exits its child at once.
-    let rc: i64 = unsafe {
-        match call.as_str() {
-            "unshare_user" => libc::unshare(libc::CLONE_NEWUSER) as i64,
-            "unshare_ns" => libc::unshare(libc::CLONE_NEWNS) as i64,
-            "clone_user" => {
-                let pid = libc::syscall(
-                    libc::SYS_clone,
-                    (libc::CLONE_NEWUSER | libc::SIGCHLD) as libc::c_ulong,
-                    0usize,
-                    0usize,
-                    0usize,
-                    0usize,
-                );
-                if pid == 0 {
-                    libc::_exit(0);
-                }
-                if pid > 0 {
-                    libc::waitpid(pid as i32, std::ptr::null_mut(), 0);
-                }
-                pid
+    let rc: i64 = match call.as_str() {
+        // PID 1 of the job's PID namespace is fastenv-ns's reaper. A
+        // success is undone at once.
+        // SAFETY: ptrace on pid 1 of this PID namespace; a successful attach
+        // is waited for and detached before the call returns.
+        "ptrace_pid1" => unsafe {
+            let rc = libc::ptrace(libc::PTRACE_ATTACH, 1, 0, 0) as i64;
+            if rc == 0 {
+                libc::waitpid(1, std::ptr::null_mut(), libc::__WALL);
+                libc::ptrace(libc::PTRACE_DETACH, 1, 0, 0);
             }
-            "mount" => libc::mount(
-                c"none".as_ptr(),
-                c"/tmp".as_ptr(),
-                c"tmpfs".as_ptr(),
-                0,
-                std::ptr::null(),
-            ) as i64,
-            "pivot_root" => libc::syscall(libc::SYS_pivot_root, c"/tmp".as_ptr(), c"/tmp".as_ptr()),
-            "io_uring_setup" => libc::syscall(libc::SYS_io_uring_setup, 1u32, buf.as_mut_ptr()),
-            "keyctl" => libc::syscall(libc::SYS_keyctl, 0i32, -3i32, 0i32),
-            "userfaultfd" => libc::syscall(libc::SYS_userfaultfd, libc::O_CLOEXEC),
-            "pidfd_getfd" => libc::syscall(libc::SYS_pidfd_getfd, 0i32, 0i32, 0u32),
-            other => panic!("unknown call {other}"),
-        }
+            rc
+        },
+        other => i5_run::make_call(other),
     };
     let e = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
     println!("CALL {call} {rc} {}", if rc < 0 { e } else { 0 });
@@ -246,6 +294,25 @@ fn grant_host_job_runs_as_the_user_with_no_capabilities() {
     assert!(lines.contains(&"fastenv"), "{out}");
 }
 
+/// Run `cmd`, whose program this process has just written. A child that
+/// another test thread forks while the copy's write fd is open holds that fd
+/// until its own exec, so the exec may see ETXTBSY for a moment. Retry only
+/// that error, for at most two seconds.
+fn output_of_fresh_file(cmd: &mut Command) -> Output {
+    let started = Instant::now();
+    loop {
+        match cmd.output() {
+            Err(e)
+                if e.raw_os_error() == Some(libc::ETXTBSY)
+                    && started.elapsed() < Duration::from_secs(2) =>
+            {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            other => return other.unwrap(),
+        }
+    }
+}
+
 /// Defeat run 2: a copy or hardlink of fastenv-ns at another path gets EPERM
 /// on its uid_map write (G-4).
 #[test]
@@ -257,7 +324,7 @@ fn grant_host_a_copy_of_the_launcher_gets_eperm() {
     let copy = dir.path().join("fastenv-ns");
     std::fs::copy(GRANT_PATH, &copy).unwrap();
     std::fs::set_permissions(&copy, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let out = Command::new(&copy).arg("probe").output().unwrap();
+    let out = output_of_fresh_file(Command::new(&copy).arg("probe"));
     assert_eq!(
         ns::parse_probe_line(&String::from_utf8_lossy(&out.stdout)),
         Some(Err((Step::UidMapWrite, libc::EPERM)))
@@ -351,13 +418,76 @@ fn grant_host_loader_variables_inject_no_code() {
     }
 }
 
-/// Defeat run 2a: PTRACE_ATTACH to fastenv-ns and to its PID 1 fails from
-/// spawn until the job runs (G-6).
+/// The pids of the launcher `launcher` and of its children (its PID 1).
+fn launcher_pids(launcher: i32) -> Vec<i32> {
+    let mut pids = vec![launcher];
+    let children = format!("/proc/{launcher}/task/{launcher}/children");
+    if let Ok(c) = std::fs::read_to_string(children) {
+        pids.extend(c.split_whitespace().filter_map(|p| p.parse::<i32>().ok()));
+    }
+    pids
+}
+
+/// PTRACE_ATTACH to the launcher `launcher` and its PID 1 until `stop`
+/// exists (at least one round, at most ten seconds). Each success is undone
+/// at once. Returns `<attempts> <successes> <errnos>`, errnos comma-joined.
+fn attach_until(launcher: i32, stop: &Path) -> String {
+    let started = Instant::now();
+    let (mut attempts, mut successes) = (0u32, 0u32);
+    let mut errnos = std::collections::BTreeSet::new();
+    loop {
+        let done = stop.exists() || started.elapsed() > Duration::from_secs(10);
+        for pid in launcher_pids(launcher) {
+            attempts += 1;
+            // SAFETY: a ptrace request on a pid; a success is undone below.
+            let rc = unsafe { libc::ptrace(libc::PTRACE_ATTACH, pid, 0, 0) };
+            if rc == 0 {
+                successes += 1;
+                unsafe {
+                    libc::waitpid(pid, std::ptr::null_mut(), libc::__WALL);
+                    libc::ptrace(libc::PTRACE_DETACH, pid, 0, 0);
+                }
+            } else {
+                errnos.insert(std::io::Error::last_os_error().raw_os_error().unwrap_or(0));
+            }
+        }
+        if done {
+            break;
+        }
+    }
+    let errnos: Vec<String> = errnos.iter().map(|e| e.to_string()).collect();
+    format!("{attempts} {successes} {}", errnos.join(","))
+}
+
+/// Run by `grant_host_ptrace_attach_during_setup_fails` as a sibling of the
+/// launcher: a same-uid process that is not its ancestor. Prints
+/// `ATTACH <attach_until result>`. A no-op anywhere else.
+#[test]
+fn grant_host_ptrace_sibling_helper() {
+    let Ok(arg) = std::env::var("FASTENV_DEFEAT_PTRACE_SIBLING") else {
+        return;
+    };
+    let (launcher, stop) = arg.split_once(':').unwrap();
+    println!(
+        "ATTACH {}",
+        attach_until(launcher.parse().unwrap(), Path::new(stop))
+    );
+}
+
+/// Defeat run 2a, narrowed G-6: no process that is not an ancestor of
+/// fastenv-ns, and no job payload, can PTRACE_ATTACH to fastenv-ns or its
+/// PID 1. A sibling of the launcher tries from spawn until the job runs; a
+/// job tries its PID 1. The ancestor case is refuted, not claimed
+/// (redesign-architecture.md G-6).
 #[test]
 fn grant_host_ptrace_attach_during_setup_fails() {
     if !grant_host("grant_host_ptrace_attach_during_setup_fails") {
         return;
     }
+    let scope = std::fs::read_to_string("/proc/sys/kernel/yama/ptrace_scope").unwrap();
+    assert_ne!(scope.trim(), "0", "G-6 needs yama/ptrace_scope 1 or higher");
+
+    // A sibling: a same-uid process that is not an ancestor of the launcher.
     let job = Job::new();
     let up = job.workspace.join("up");
     let mut child = job
@@ -365,31 +495,39 @@ fn grant_host_ptrace_attach_during_setup_fails() {
         .spawn()
         .unwrap();
     let launcher = child.id() as i32;
-    let started = Instant::now();
-    let mut attempts = 0;
-    while !up.exists() && started.elapsed() < Duration::from_secs(10) {
-        let mut pids = vec![launcher];
-        let children = format!("/proc/{launcher}/task/{launcher}/children");
-        if let Ok(c) = std::fs::read_to_string(children) {
-            pids.extend(c.split_whitespace().filter_map(|p| p.parse::<i32>().ok()));
-        }
-        for pid in pids {
-            attempts += 1;
-            // SAFETY: a ptrace request on a pid; a success is undone below.
-            let rc = unsafe { libc::ptrace(libc::PTRACE_ATTACH, pid, 0, 0) };
-            if rc == 0 {
-                unsafe {
-                    libc::waitpid(pid, std::ptr::null_mut(), libc::__WALL);
-                    libc::ptrace(libc::PTRACE_DETACH, pid, 0, 0);
-                }
-                let _ = child.kill();
-                panic!("PTRACE_ATTACH to {pid} succeeded during setup");
-            }
-        }
+    let sibling = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "grant_host_ptrace_sibling_helper",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(
+            "FASTENV_DEFEAT_PTRACE_SIBLING",
+            format!("{launcher}:{}", up.display()),
+        )
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&sibling.stdout);
+    let line = after_marker(&stdout, "ATTACH ")
+        .unwrap_or_else(|| panic!("sibling printed no result:\n{stdout}"));
+    let mut it = line.split(' ');
+    let attempts: u32 = it.next().unwrap().parse().unwrap();
+    let successes: u32 = it.next().unwrap().parse().unwrap();
+    let errnos = it.next().unwrap_or("");
+    eprintln!("sibling of launcher {launcher}: attempts successes errnos = {line}");
+    if successes > 0 {
+        let _ = child.kill();
     }
-    assert!(up.exists(), "the job never ran");
+    assert_eq!(successes, 0, "a sibling's PTRACE_ATTACH succeeded: {line}");
     assert!(attempts > 0);
+    assert_eq!(errnos, libc::EPERM.to_string(), "{line}");
+    assert!(up.exists(), "the job never ran");
     assert!(child.wait().unwrap().success());
+
+    // A job payload: its PID 1 is fastenv-ns's reaper; the launcher itself
+    // is outside the job's PID namespace.
+    assert_eq!(job.syscall("ptrace_pid1"), (-1, libc::EPERM), "ptrace_pid1");
 }
 
 /// Defeat run 3: a job cannot read a host file outside its mounts (I-1).
@@ -433,37 +571,556 @@ fn grant_host_a_job_cannot_see_or_signal_a_host_process() {
     let _ = host.wait();
 }
 
-/// Defeat run 5: a job cannot unshare or clone a user namespace (I-5).
+/// Defeat run 5: a job cannot unshare or clone a user namespace (I-5). The
+/// calls come from `ns::i5_run::USER_NAMESPACE_CALLS`, so this run and the
+/// fixture run probe the same list.
 #[test]
 fn grant_host_a_job_cannot_nest_a_user_namespace() {
     if !grant_host("grant_host_a_job_cannot_nest_a_user_namespace") {
         return;
     }
     let job = Job::new();
-    for call in ["unshare_user", "clone_user"] {
+    for call in i5_run::USER_NAMESPACE_CALLS {
         assert_eq!(job.syscall(call), (-1, libc::EPERM), "{call}");
     }
 }
 
-/// Defeat run 5a: a job cannot mount, unshare a mount namespace, or
-/// pivot_root, and the filter denies io_uring_setup, keyctl, userfaultfd, and
-/// pidfd_getfd (I-5).
+/// Defeat run 5a: after setup, a job cannot make any call on the filter's
+/// denylist — the whole mount family, and the BPF, io_uring, keyring,
+/// userfaultfd, pidfd and process_vm calls SEC-3 added. clone3 gets ENOSYS so
+/// libc falls back to clone(2), whose flags the filter reads.
 #[test]
 fn grant_host_the_seccomp_denylist_holds_in_a_job() {
     if !grant_host("grant_host_the_seccomp_denylist_holds_in_a_job") {
         return;
     }
     let job = Job::new();
-    for call in [
-        "mount",
-        "unshare_ns",
-        "pivot_root",
-        "io_uring_setup",
-        "keyctl",
-        "userfaultfd",
-        "pidfd_getfd",
-    ] {
+    for call in i5_run::MOUNT_FAMILY_CALLS
+        .iter()
+        .chain(i5_run::DENYLIST_CALLS)
+    {
         assert_eq!(job.syscall(call), (-1, libc::EPERM), "{call}");
+    }
+    assert_eq!(job.syscall("clone3"), (-1, libc::ENOSYS), "clone3");
+}
+
+/// The positive host-grant control of defeat runs 5 and 5a: the same calls,
+/// made by an ordinary process of the invoking uid on the grant host with no
+/// fastenv filter installed. It answers the question a denial alone cannot —
+/// would this host have allowed the call at all? — and every call it does
+/// allow must then be denied inside a job.
+///
+/// The spike could not prove the mount family because the host denied it even
+/// unconfined (section 7, run 5a). This control records that outcome by name
+/// instead of reading the job's denial as proof.
+#[test]
+fn grant_host_the_control_outside_the_filter_shows_what_the_host_allows() {
+    if !grant_host("grant_host_the_control_outside_the_filter_shows_what_the_host_allows") {
+        return;
+    }
+    let job = Job::new();
+    assert_eq!(job.sh("echo launcher-ran").trim(), "launcher-ran");
+    let allowed = host_allows();
+    eprintln!(
+        "the grant host allows these unconfined: {}",
+        if allowed.is_empty() {
+            "none".to_owned()
+        } else {
+            allowed.join(", ")
+        }
+    );
+    for call in &allowed {
+        assert_eq!(
+            job.syscall(call),
+            (-1, libc::EPERM),
+            "{call} is allowed unconfined on this host, so a job must be what denies it"
+        );
+    }
+    assert!(
+        !allowed.is_empty() || !i5_run::independent_layers().is_empty(),
+        "this host allows none of the probed calls unconfined and no independent layer was \
+         observed, so nothing here says what denies them"
+    );
+}
+
+/// Each denylisted call an ordinary process of this uid may make on this host
+/// with no fastenv filter installed. The probe forks for each call, so a
+/// success has no effect on this process.
+fn host_allows() -> Vec<&'static str> {
+    let mut allowed = Vec::new();
+    for call in i5_run::denied_calls() {
+        let control = i5_run::probe(call, Confinement::Bare);
+        eprintln!("control {call}: {control}");
+        if control.succeeded() {
+            allowed.push(call);
+        }
+    }
+    allowed
+}
+
+/// Defeat run 5a, the architecture branch: an x32 syscall number inside a job
+/// kills the whole process (SECCOMP_RET_KILL_PROCESS), so PID 1 of the job's
+/// namespace exits 128 + SIGSYS. The control is the same number outside the
+/// filter, which this kernel answers ENOSYS rather than killing, so the kill
+/// is the filter's.
+#[test]
+fn grant_host_an_x32_syscall_kills_the_job() {
+    if !grant_host("grant_host_an_x32_syscall_kills_the_job") {
+        return;
+    }
+    if cfg!(not(target_arch = "x86_64")) {
+        eprintln!(
+            "not run: grant_host_an_x32_syscall_kills_the_job: the x32 ABI exists only on \
+             x86_64 and this host is {}; the filter's foreign-architecture branch is covered by \
+             ns::seccomp's static check alone",
+            std::env::consts::ARCH
+        );
+        return;
+    }
+    let job = Job::new();
+    let out = job.syscall_output("x32");
+    assert_ne!(
+        out.status.code(),
+        Some(ns::SETUP_FAILED),
+        "setup failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(128 + libc::SIGSYS),
+        "an x32 syscall in a job exited {:?}, not 128 + SIGSYS:\n{}\n{}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let control = i5_run::probe("x32", Confinement::Bare);
+    assert!(
+        !control.killed_by(libc::SIGSYS),
+        "the control died by SIGSYS unconfined ({control}), so the kill is not the filter's"
+    );
+}
+
+/// The positive case of I-5: the denylist is a denylist, so a job still does
+/// ordinary work. The numbered battery of `ns::i5_run::ordinary_work` runs in
+/// the job through the helper, and the shell, git, the compiler and the linker
+/// the job root carries run as ordinary programs under the filter.
+#[test]
+fn grant_host_ordinary_syscalls_and_programs_work_in_a_job() {
+    if !grant_host("grant_host_ordinary_syscalls_and_programs_work_in_a_job") {
+        return;
+    }
+    let job = Job::new();
+    let (step, errno) = job.syscall("ordinary");
+    assert_eq!(
+        (step, errno),
+        (0, 0),
+        "step {step} of the ordinary battery failed in a job with errno {errno}"
+    );
+    let out = job.sh(ORDINARY_PROGRAM_SCRIPT);
+    assert!(
+        !out.contains("failed="),
+        "a program the job root carries failed under the filter:\n{out}"
+    );
+    assert!(out.trim_end().ends_with("end"), "{out}");
+    eprintln!("grant_host_ordinary_syscalls_and_programs_work_in_a_job:\n{out}");
+}
+
+/// Runs each program the job root may carry and labels it `ran=`, `failed=` or
+/// `absent=`. The shell itself ran the script, so a shell under the filter is
+/// already shown by `sh-ran`.
+const ORDINARY_PROGRAM_SCRIPT: &str = r#"echo sh-ran
+for p in /usr/bin/git /usr/bin/cc /usr/bin/ld /usr/bin/rustc /usr/bin/cargo; do
+  if [ -x "$p" ]; then
+    if "$p" --version >/dev/null 2>&1; then echo "ran=$p"; else echo "failed=$p"; fi
+  else
+    echo "absent=$p"
+  fi
+done
+echo end"#;
+
+/// Defeat runs 5 and 5a as one record, checked against
+/// `conformance::acceptance::I5_DEFEAT_RUN`.
+///
+/// It executes every case of that contract on the grant host and hands the
+/// record to the contract, which returns only reasons to refuse. The
+/// assertions here are about what the contract says, not about an accepted
+/// state: the contract is at `PROPOSED_VERSION`, so it refuses every record,
+/// and nothing in this test can make it pass. What it does prove is that the
+/// cases executed, that none of them failed or went missing, and that a run
+/// from a runner that is not protected is refused as advisory rather than read
+/// as acceptance.
+#[test]
+fn grant_host_the_i5_defeat_run_is_recorded_and_checked_against_its_contract() {
+    if !grant_host("grant_host_the_i5_defeat_run_is_recorded_and_checked_against_its_contract") {
+        return;
+    }
+    let job = Job::new();
+    assert_eq!(job.sh("echo launcher-ran").trim(), "launcher-ran");
+    // Every payload case observed both real processes: fastenv-ns set the job
+    // up and the payload made the call inside it.
+    let both = || {
+        vec![
+            i5_run::LAUNCHER_PROCESS.to_owned(),
+            i5_run::PAYLOAD_PROCESS.to_owned(),
+        ]
+    };
+
+    let refusal_case = |id: &'static str, calls: &[&str]| {
+        let mut assertions = 0;
+        let mut failed = Vec::new();
+        for call in calls {
+            match job.syscall(call) {
+                (-1, e) if e == libc::EPERM => assertions += 1,
+                (rc, e) => failed.push(format!("{call}: rc {rc} errno {e} (expected EPERM)")),
+            }
+        }
+        CaseRecord {
+            id,
+            kind: CaseKind::Refusal,
+            outcome: if failed.is_empty() {
+                Outcome::RefusalVerified { assertions }
+            } else {
+                Outcome::Failed {
+                    reason: failed.join("; "),
+                }
+            },
+            processes: both(),
+        }
+    };
+
+    let allowed = host_allows();
+    let layers = i5_run::independent_layers();
+    let control = CaseRecord {
+        id: i5_run::CASE_HOST_CONTROL,
+        kind: CaseKind::Positive,
+        outcome: if allowed.is_empty() {
+            Outcome::Skipped {
+                reason: format!(
+                    "this grant host denies every probed call unconfined too, so the control \
+                     cannot show it would allow one; the independent layers observed are: {}",
+                    if layers.is_empty() {
+                        "none".to_owned()
+                    } else {
+                        layers.join("; ")
+                    }
+                ),
+            }
+        } else {
+            Outcome::Asserted {
+                assertions: allowed.len() as u32,
+            }
+        },
+        processes: vec![i5_run::LAUNCHER_PROCESS.to_owned()],
+    };
+
+    // The architecture case, through the job.
+    let arch = if cfg!(target_arch = "x86_64") {
+        let out = job.syscall_output("x32");
+        if out.status.code() == Some(128 + libc::SIGSYS) {
+            Outcome::RefusalVerified { assertions: 1 }
+        } else {
+            Outcome::Failed {
+                reason: format!(
+                    "an x32 syscall in a job exited {:?}, not 128 + SIGSYS",
+                    out.status.code()
+                ),
+            }
+        }
+    } else {
+        Outcome::Skipped {
+            reason: format!(
+                "the x32 ABI exists only on x86_64 and this host is {}",
+                std::env::consts::ARCH
+            ),
+        }
+    };
+
+    // The ordinary case, through the job.
+    let (step, errno) = job.syscall("ordinary");
+    let programs = job.sh(ORDINARY_PROGRAM_SCRIPT);
+    let ran = programs.lines().filter(|l| l.starts_with("ran=")).count();
+    let ordinary = if step != 0 {
+        Outcome::Failed {
+            reason: format!("ordinary step {step} failed in a job with errno {errno}"),
+        }
+    } else if programs.contains("failed=") {
+        Outcome::Failed {
+            reason: format!("a program the job root carries failed under the filter:\n{programs}"),
+        }
+    } else {
+        Outcome::Asserted {
+            assertions: 1 + ran as u32,
+        }
+    };
+
+    // The defeat run. A job's filter is installed once and seccomp is one-way,
+    // so no job can run with a restriction dropped, and no launcher that could
+    // install a weakened filter exists. The defeat run is therefore the
+    // controlled fixture of `ns::i5_run`, run here beside the job, and it
+    // observes the payload only — see "What the I-5 defeat run recorded" in
+    // crates/fastenv/docs/redesign-architecture.md.
+    let runs: Vec<_> = i5_run::denied_calls()
+        .into_iter()
+        .map(i5_run::run_call)
+        .collect();
+    for run in &runs {
+        eprintln!("{run}");
+    }
+    let defeat = i5_run::defeat_case(&runs);
+
+    let mut cases = vec![
+        control,
+        refusal_case(i5_run::CASE_NO_USER_NS, i5_run::USER_NAMESPACE_CALLS),
+        refusal_case(i5_run::CASE_NO_MOUNT_FAMILY, i5_run::MOUNT_FAMILY_CALLS),
+        refusal_case(i5_run::CASE_DENYLIST, i5_run::DENYLIST_CALLS),
+        CaseRecord {
+            id: i5_run::CASE_ARCH,
+            kind: CaseKind::Refusal,
+            outcome: arch,
+            processes: both(),
+        },
+        CaseRecord {
+            id: i5_run::CASE_ORDINARY,
+            kind: CaseKind::Positive,
+            outcome: ordinary,
+            processes: both(),
+        },
+        defeat,
+    ];
+    for case in &cases {
+        eprintln!("case {}: {:?}", case.id, case.outcome);
+        assert!(
+            !matches!(case.outcome, Outcome::Failed { .. }),
+            "{}: {:?}",
+            case.id,
+            case.outcome
+        );
+    }
+    cases.sort_by_key(|c| c.id);
+
+    // A protected runner is what the contract needs; a developer host is
+    // advisory. The run records what it is, it never claims the other.
+    let protected = std::env::var("FORGE_PROTECTED_RUNNER").as_deref() == Ok("1");
+    let run = i5_run::recorded_run(
+        i5_run::RunLabel {
+            head: &head_sha(),
+            base: &base_sha(),
+            profile: "ci-isolated",
+            provider: "fastenv-ns",
+            kind: ProviderKind::Native,
+            evidence: EvidenceTier::Grant,
+            protected,
+        },
+        cases,
+    );
+    eprintln!(
+        "recorded run: head {} base {} profile {} protected {} kernel {} arch {} host_grant {}",
+        run.head,
+        run.base,
+        run.profile,
+        run.subject.protected,
+        run.subject.host.kernel,
+        run.subject.host.arch,
+        run.subject.host.host_grant,
+    );
+    let refusals = I5_DEFEAT_RUN.refusals(&run);
+    for refusal in &refusals {
+        eprintln!("refused: {refusal:?}");
+    }
+    // The contract is a proposal, so it always refuses. Promoting it past
+    // PROPOSED_VERSION is the owner's act, not this run's.
+    assert!(refusals.contains(&AcceptanceRefusal::ContractIsProposal {
+        feature: "fastenv-defeat-run-i5"
+    }));
+    // Nothing went missing and nothing failed.
+    assert!(
+        !refusals
+            .iter()
+            .any(|r| matches!(r, AcceptanceRefusal::MissingCase { .. })),
+        "{refusals:?}"
+    );
+    assert!(
+        !refusals
+            .iter()
+            .any(|r| matches!(r, AcceptanceRefusal::Failed { .. })),
+        "{refusals:?}"
+    );
+    // The tier and the host are what a grant host gives.
+    assert!(!refusals.contains(&AcceptanceRefusal::GrantHostAbsent));
+    assert!(!refusals.iter().any(|r| matches!(
+        r,
+        AcceptanceRefusal::TierBelowContract { .. }
+            | AcceptanceRefusal::TierAboveProviderCeiling { .. }
+    )));
+    // An unprotected runner is refused, never silently accepted.
+    assert_eq!(
+        refusals.contains(&AcceptanceRefusal::NotProtected),
+        !protected,
+        "a run's protected status must decide this refusal: {refusals:?}"
+    );
+}
+
+/// The commit this run is at, or the empty string, which the contract refuses
+/// as `MissingHead`. A run whose commit cannot be read is never recorded as
+/// one that can.
+fn head_sha() -> String {
+    git(&["rev-parse", "HEAD"])
+}
+
+/// The trunk commit this branch is based on, by the same rule.
+fn base_sha() -> String {
+    git(&["rev-parse", "origin/main"])
+}
+
+fn git(args: &[&str]) -> String {
+    Command::new("git")
+        .args(args)
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+        .unwrap_or_default()
+}
+
+/// Join-from-outside defeat run (redesign-architecture.md section 7, the
+/// setns joiner recheck): a running fastenv job holds a user namespace owned by
+/// the invoking uid. This records whether a SEPARATE same-uid host process can
+/// setns() into that live job namespace and hold capabilities there, the way an
+/// ordinary process can join an unprotected user namespace it did not create
+/// (setns_joiner.rs). The job runs under I-5 seccomp, so the JOB cannot setns;
+/// this probes a non-job process instead. The job sets PR_SET_DUMPABLE 0 during
+/// setup (G-6); whether that protection survives the job's execve and keeps the
+/// namespace unreachable to a same-uid process is exactly what this measures.
+#[test]
+fn grant_host_a_same_uid_process_joining_a_job_namespace() {
+    if !grant_host("grant_host_a_same_uid_process_joining_a_job_namespace") {
+        return;
+    }
+    let job = Job::new();
+    let marker = format!("{}.26", 1000 + std::process::id() % 1000);
+    let script = format!("echo > /workspace/up; exec sleep {marker}");
+    let mut child = job
+        .launcher(&["/bin/sh", "-c", &script], &[])
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let up = job.workspace.join("up");
+    assert!(
+        wait_until(Duration::from_secs(10), || up.exists()),
+        "the job never ran"
+    );
+    assert!(
+        wait_until(Duration::from_secs(5), || !pids_with(&marker).is_empty()),
+        "the job's sleep is not visible from the host"
+    );
+    let jobpid = pids_with(&marker)[0];
+
+    // Attempt the join from a single-threaded fork: setns(CLONE_NEWUSER) is
+    // refused in a multi-threaded process regardless of privilege.
+    let verdict = join_user_namespace(jobpid);
+
+    let _ = child.kill();
+    let _ = child.wait();
+
+    eprintln!("grant_host_a_same_uid_process_joining_a_job_namespace: {verdict}");
+    match verdict {
+        JoinOutcome::OpenDenied(e) => {
+            // The job namespace is unreachable to a same-uid process: the
+            // PR_SET_DUMPABLE 0 hardening (G-6) kept /proc/<pid>/ns root-owned.
+            // The boundary holds; record it.
+            assert!(
+                e == libc::EACCES || e == libc::EPERM,
+                "open /proc/{jobpid}/ns/user failed with an unexpected errno {e}"
+            );
+        }
+        JoinOutcome::SetnsDenied(e) => {
+            assert!(
+                e == libc::EACCES || e == libc::EPERM,
+                "setns into the job namespace failed with an unexpected errno {e}"
+            );
+        }
+        JoinOutcome::Joined { cap_eff } => {
+            // A same-uid process joined the live job namespace and holds
+            // capabilities there. The setns route reaches a job-held namespace;
+            // the fastenv-ns launcher must own the job user namespace with an id
+            // the invoking user cannot match, or this is an isolation gap.
+            panic!(
+                "a same-uid host process joined the running job's user namespace and holds \
+                 CapEff {cap_eff:#x}; the setns route reaches a job-held namespace"
+            );
+        }
+    }
+}
+
+/// The outcome of a same-uid attempt to join another process's user namespace.
+enum JoinOutcome {
+    OpenDenied(i32),
+    SetnsDenied(i32),
+    Joined { cap_eff: u64 },
+}
+
+impl std::fmt::Display for JoinOutcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            JoinOutcome::OpenDenied(e) => write!(f, "open ns/user denied (errno {e})"),
+            JoinOutcome::SetnsDenied(e) => write!(f, "setns denied (errno {e})"),
+            JoinOutcome::Joined { cap_eff } => write!(f, "joined, CapEff {cap_eff:#x}"),
+        }
+    }
+}
+
+/// Fork a single-threaded child that opens `/proc/<pid>/ns/user` and setns()
+/// into it, then reports the outcome through a pipe.
+fn join_user_namespace(pid: u32) -> JoinOutcome {
+    // SAFETY: the child makes raw syscalls and _exit()s; the parent reads one
+    // line from the pipe and reaps it.
+    unsafe {
+        let mut fds = [0i32; 2];
+        assert_eq!(libc::pipe(fds.as_mut_ptr()), 0);
+        let kid = libc::fork();
+        assert!(kid >= 0);
+        if kid == 0 {
+            libc::close(fds[0]);
+            let path = std::ffi::CString::new(format!("/proc/{pid}/ns/user")).unwrap();
+            let say = |s: &str| {
+                libc::write(fds[1], s.as_ptr().cast(), s.len());
+            };
+            let fd = libc::open(path.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC);
+            if fd < 0 {
+                say(&format!("open {}", ns::errno()));
+                libc::_exit(0);
+            }
+            if libc::setns(fd, libc::CLONE_NEWUSER) != 0 {
+                say(&format!("setns {}", ns::errno()));
+                libc::_exit(0);
+            }
+            let cap = std::fs::read_to_string("/proc/self/status")
+                .unwrap_or_default()
+                .lines()
+                .find_map(|l| l.strip_prefix("CapEff:"))
+                .and_then(|h| u64::from_str_radix(h.trim(), 16).ok())
+                .unwrap_or(0);
+            say(&format!("joined {cap:x}"));
+            libc::_exit(0);
+        }
+        libc::close(fds[1]);
+        let mut raw = String::new();
+        {
+            use std::io::Read;
+            let mut file = std::fs::File::from(std::os::fd::OwnedFd::from_raw_fd(fds[0]));
+            file.read_to_string(&mut raw).ok();
+        }
+        libc::waitpid(kid, std::ptr::null_mut(), 0);
+        let mut it = raw.split(' ');
+        match (it.next(), it.next()) {
+            (Some("open"), Some(e)) => JoinOutcome::OpenDenied(e.trim().parse().unwrap_or(-1)),
+            (Some("setns"), Some(e)) => JoinOutcome::SetnsDenied(e.trim().parse().unwrap_or(-1)),
+            (Some("joined"), Some(c)) => JoinOutcome::Joined {
+                cap_eff: u64::from_str_radix(c.trim(), 16).unwrap_or(0),
+            },
+            _ => panic!("join helper printed no verdict: {raw:?}"),
+        }
     }
 }
 
@@ -769,6 +1426,9 @@ impl fastenv::launcher::barrier::conformance::HoldLauncher for GrantHold {
             pid: job,
             status,
             wait: Box::new(move || child.wait().map(|s| s.code().unwrap_or(-1)).unwrap_or(-1)),
+            // The installed launcher leaves the job the descriptors it
+            // inherited, so there is no capture pipe to hand over.
+            output: None,
         })
     }
 }
@@ -827,4 +1487,275 @@ fn grant_host_a_mapped_job_runs_as_the_image_user() {
     root.insert(at, "--map-user".into());
     let refused = Command::new(GRANT_PATH).args(root).output().unwrap();
     assert_eq!(refused.status.code(), Some(2), "a root image identity ran");
+}
+
+// ---- the version 1 lifecycle server (fastenv-wire-lifecycle-server) ------------------------------------
+
+/// The grant-tier half of `crates/fastenv/tests/wire_lifecycle.rs`: the same version 1 server, the same
+/// client and the same assertions, with nothing fixtured. The launcher is the `fastenv-ns` installed at the
+/// grant path, so the job runs in its full sandbox; the cgroup is a real cgroup v2 cgroup under this uid's
+/// delegated subtree, so the journalled process identity and `recovery::reconcile` prove membership from the
+/// kernel instead of from a file.
+///
+/// Prerequisites, each named: FASTENV_HOST_GRANT=1 on a grant host, a `fastenv-ns` at the grant path that
+/// speaks the `barrier` protocol, and a delegated `user@UID.service` cgroup v2 subtree with the cpu, memory
+/// and pids controllers. Without them this prints "not run" and why, and the grant-tier proof of the version
+/// 1 server stays outstanding. It is listed in ci/not-run-in-ci.tsv.
+#[test]
+fn grant_host_the_v1_lifecycle_server_runs_a_real_service() {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::Arc;
+
+    use fastenv::backend::{
+        Backend, Credentials, DeploymentId, Envelope, Generation, ImageRef, IncarnationId,
+        Lifecycle, Limits, Mutation, NetworkSpec, OperationState, RequestId, Scope, ServiceId,
+        ServiceSpec, SessionId, UnixTransport, WireBackend,
+    };
+    use fastenv::launcher::barrier::host_boot_id;
+    use fastenv::run_cgroup::delegation_root;
+    use fastenv::socket_grant::{Enrollment, Grant, Peer};
+    use fastenv::wire_server;
+
+    let name = "grant_host_the_v1_lifecycle_server_runs_a_real_service";
+    if !grant_host(name) || !installed_launcher_speaks(name, "barrier") {
+        return;
+    }
+    let my_cgroup = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
+    let Some(delegated) = delegation_root(&my_cgroup, Path::new("/sys/fs/cgroup")) else {
+        eprintln!(
+            "not run: {name}: needs named prerequisites: a cgroup v2 subtree delegated to this uid \
+             (user@UID.service) with the cpu, memory and pids controllers"
+        );
+        return;
+    };
+    let lim = fastenv::run_cgroup::Limits {
+        memory: Some(1 << 28),
+        pids: Some(64),
+        cpus: Some(1.0),
+        cpu_weight: None,
+    };
+    if let Err(e) = fastenv::run_cgroup::check_controllers(&delegated, &lim) {
+        eprintln!("not run: {name}: needs named prerequisites: {e}");
+        return;
+    }
+    // The reserved root this daemon owns, under the delegated subtree, and the
+    // same path as a member of it reports in /proc/<pid>/cgroup.
+    let reported_delegated = delegated
+        .strip_prefix("/sys/fs/cgroup")
+        .map(|p| format!("/{}", p.display()))
+        .unwrap_or_else(|_| "/".to_owned());
+    let reserved_name = format!("fastenv-v1-{}", std::process::id());
+    let reserved = delegated.join(&reserved_name);
+    let _ = std::fs::create_dir(&reserved);
+    assert!(reserved.is_dir(), "cannot make {}", reserved.display());
+    let reported_reserved = format!(
+        "{}/{reserved_name}",
+        reported_delegated.trim_end_matches('/')
+    );
+    for c in ["cpu", "memory", "pids"] {
+        let _ = std::fs::write(reserved.join("cgroup.subtree_control"), format!("+{c}"));
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let job = Job::new();
+    let boot = host_boot_id().unwrap();
+    let cfg = wire_server::Config::new(
+        dir.path().join("state"),
+        &boot,
+        reserved.clone(),
+        &reported_reserved,
+    );
+    // The real launcher at the grant path. The job root, its binds and its
+    // overlay are the launcher's; this feature wires no image admission.
+    let launcher = Arc::new(GrantHold { job });
+    let server = wire_server::Server::open(
+        cfg,
+        launcher,
+        Box::new(fastenv::recovery::LinuxProbe::new(
+            Path::new("/sys/fs/cgroup"),
+            &reported_reserved,
+        )),
+    )
+    .expect("open the version 1 server on the grant host");
+
+    // SAFETY: getuid cannot fail.
+    let uid = unsafe { libc::getuid() };
+    assert_ne!(uid, 0, "the version 1 server never runs as host root");
+    let pid = std::process::id();
+    let seen = fastenv::recovery::observe_proc(Path::new("/proc"), pid)
+        .unwrap()
+        .unwrap();
+    let peer = Peer {
+        uid,
+        pid,
+        start_time: seen.start_time,
+        cgroup: seen.cgroup,
+    };
+    server
+        .authority()
+        .enroll(Enrollment::controller("caller", &peer, &boot))
+        .expect("enroll the caller");
+    let digest = format!("sha256:{}", "d".repeat(64));
+    let set = |v: &[&str]| -> BTreeSet<String> { v.iter().map(|s| s.to_string()).collect() };
+    let grant = Grant {
+        ops: set(&[
+            "capabilities",
+            "create",
+            "prepare",
+            "activate",
+            "status",
+            "operation",
+            "stop",
+            "remove",
+        ]),
+        deployments: set(&["shop"]),
+        services: set(&["render"]),
+        images: set(&[&digest]),
+        endpoints: BTreeSet::new(),
+        mounts: BTreeSet::new(),
+        tiers: set(&["grant"]),
+        profiles: set(&["native-worker"]),
+        ceilings: [
+            ("memory_bytes", 1u64 << 40),
+            ("cpus", 8_000),
+            ("pids", 4_096),
+            ("disk_bytes", 1 << 40),
+            ("wall_clock_secs", 86_400),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v))
+        .collect(),
+        mutation_budget: None,
+        delegate: false,
+    };
+    let issued = server
+        .authority()
+        .issue_root("caller", "job-grant-v1", grant, None, None)
+        .expect("issue the caller's token");
+    let sock = dir.path().join("s");
+    let listener = fastenv::service::bind(&sock).expect("bind the socket");
+    let serving = Arc::clone(&server);
+    std::thread::spawn(move || {
+        let _ = serving.serve(listener);
+    });
+
+    let t = UnixTransport::connect(&sock).expect("connect");
+    let c = WireBackend::connect_with_token(t, &[1], issued.token.expose()).expect("negotiate");
+    let caps = c.capabilities().unwrap();
+    assert_eq!(
+        caps.operations,
+        vec!["create", "prepare", "activate", "stop", "remove"]
+    );
+    assert_eq!(caps.credential_modes, vec!["none"]);
+
+    let scope = Scope {
+        deployment_id: DeploymentId::parse("shop").unwrap(),
+        service_id: ServiceId::parse("render").unwrap(),
+    };
+    let uuid = |n: u64| format!("00000000-0000-4000-8000-{n:012x}");
+    let session = SessionId::parse(&uuid(1)).unwrap();
+    let env =
+        |request: u64, gen: Option<u64>, inc: Option<&IncarnationId>, body: Mutation| Envelope {
+            protocol: 1,
+            session: session.clone(),
+            request: RequestId::parse(&uuid(request)).unwrap(),
+            scope: scope.clone(),
+            expected_generation: gen.and_then(Generation::new),
+            incarnation: inc.cloned(),
+            body,
+        };
+    let spec = ServiceSpec {
+        image: ImageRef {
+            repository: "acme/render".into(),
+            digest: digest.clone(),
+        },
+        command: vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            "echo ran > /workspace/ran; exec sleep 300".into(),
+        ],
+        env: BTreeMap::new(),
+        network: NetworkSpec::default(),
+        limits: Limits {
+            memory_bytes: Some(1 << 28),
+            cpus: Some(1.0),
+            pids: Some(64),
+            disk_bytes: Some(64 << 20),
+            wall_clock_secs: Some(0),
+        },
+        tier: "grant".into(),
+        profile: "native-worker".into(),
+        credentials: Credentials {
+            mode: "none".into(),
+        },
+        volumes: vec![],
+        files: vec![],
+        readiness: None,
+    };
+    let result = |op: &fastenv::backend::Operation| match &op.state {
+        OperationState::Succeeded { result } => result.clone(),
+        other => panic!("expected success, got {other:?}"),
+    };
+
+    let created = c
+        .submit(&env(10, None, None, Mutation::Create { spec }))
+        .expect("create");
+    assert_eq!(result(&created)["generation"], serde_json::json!(1));
+    let prepared = c
+        .submit(&env(11, Some(1), None, Mutation::Prepare))
+        .expect("prepare");
+    let inc = IncarnationId::parse(result(&prepared)["incarnation"].as_str().unwrap()).unwrap();
+    // The cgroup is a real one, under the reserved root, named for the incarnation.
+    let cg = reserved.join(format!("inc-{inc}"));
+    assert!(cg.is_dir(), "{} is not a cgroup", cg.display());
+    assert_eq!(
+        std::fs::read_to_string(cg.join("pids.max")).unwrap().trim(),
+        "64",
+        "the admitted pids limit is not on the cgroup"
+    );
+    let members = std::fs::read_to_string(cg.join("cgroup.procs")).unwrap();
+    assert!(
+        !members.trim().is_empty(),
+        "the held job is not in its cgroup"
+    );
+    // The barrier holds: no image code has run.
+    std::thread::sleep(Duration::from_millis(500));
+    let snap = c.snapshot(&scope).unwrap();
+    assert_eq!(snap.services[0].lifecycle, Lifecycle::Prepared);
+
+    let activated = c
+        .submit(&env(12, Some(1), Some(&inc), Mutation::Activate))
+        .expect("activate");
+    let job_pid = result(&activated)["pid"].as_u64().unwrap() as u32;
+    let snap = c.snapshot(&scope).unwrap();
+    assert_eq!(snap.services[0].lifecycle, Lifecycle::Running);
+    // The journalled identity is the kernel's: the cgroup it names holds the pid.
+    let members = std::fs::read_to_string(cg.join("cgroup.procs")).unwrap();
+    assert!(
+        members.split_whitespace().any(|p| p == job_pid.to_string()),
+        "the running job {job_pid} is not in {}: {members}",
+        cg.display()
+    );
+
+    let stopped = c
+        .submit(&env(
+            13,
+            Some(1),
+            Some(&inc),
+            Mutation::Stop { grace_secs: 5 },
+        ))
+        .expect("stop");
+    assert!(matches!(stopped.state, OperationState::Succeeded { .. }));
+    let removed = c
+        .submit(&env(14, Some(1), Some(&inc), Mutation::Remove))
+        .expect("remove");
+    assert!(matches!(removed.state, OperationState::Succeeded { .. }));
+    assert!(
+        !cg.exists(),
+        "the incarnation's cgroup outlived it: {}",
+        cg.display()
+    );
+    let snap = c.snapshot(&scope).unwrap();
+    assert_eq!(snap.services[0].lifecycle, Lifecycle::Removed);
+    let _ = std::fs::remove_dir(&reserved);
 }

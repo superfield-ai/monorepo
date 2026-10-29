@@ -6,11 +6,12 @@
 //   - docs/technical/runtime-architecture/04-fastenv-service.md
 //   - docs/technical/runtime-architecture/05-providers.md ("One backend contract")
 //
-// This module is the interface and its client half. It is not a service. No
-// fastenv server speaks version 1 yet, so nothing here claims that a native
-// provider exists. An adapter implements `Backend`, reports its own
-// `Capabilities`, and refuses what it has not proven, by field, before any
-// side effect. `run_adapter_contract` holds the vectors every adapter passes.
+// This module is the interface and its client half. It is not a service: the
+// server half of the operations fastenv serves today is `wire_server`
+// (`service::serve_v1`), and nothing here claims that a `Native` adapter
+// exists. An adapter implements `Backend`, reports its own `Capabilities`, and
+// refuses what it has not proven, by field, before any side effect.
+// `run_adapter_contract` holds the vectors every adapter passes.
 //
 // Rules this file keeps:
 //   - An operation is `pending`, `succeeded`, `failed` or `unknown`. An
@@ -195,7 +196,10 @@ pub struct ImageRef {
 }
 
 impl ImageRef {
-    fn digest_is_valid(&self) -> bool {
+    /// `sha256:` and 64 hex digits. The authorized registry source
+    /// (`registry_source`) refuses a reference that fails this before it asks
+    /// the transport anything, so a path-shaped digest never reaches a socket.
+    pub fn digest_is_valid(&self) -> bool {
         self.digest
             .strip_prefix("sha256:")
             .is_some_and(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
@@ -777,6 +781,16 @@ pub enum StreamItem<T> {
         snapshot_revision: u64,
         earliest_cursor: Cursor,
     },
+    /// Retention, rotation or restart loss in a byte stream, whose positions
+    /// are `(segment, offset)` and not a domain cursor. `at` is where the loss
+    /// is, and `earliest` is the first position still retained: resume there.
+    /// A log stream carries this; an event stream never does.
+    LogGap {
+        kind: String,
+        at: LogCursor,
+        bytes_lost: u64,
+        earliest: LogCursor,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -789,6 +803,12 @@ pub enum StreamEnd {
     Lagged,
     /// The producer finished or dropped.
     Closed,
+    /// The authority ended it: the token was revoked, expired, or the scope it
+    /// was opened under is no longer granted. Never a retry on the same token.
+    Revoked,
+    /// The source refused or failed while the stream was open. The note on
+    /// [`StreamStatus`] says which.
+    Failed,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -812,6 +832,9 @@ struct Inner<T> {
     closed: bool,
     overflowed: bool,
     lagged: Option<StreamItem<T>>,
+    /// Why the producer ended it, when it said so. `None` is `Closed`, or
+    /// `Lagged` after an overflow.
+    end: Option<StreamEnd>,
 }
 
 /// The reading half. Dropping it cancels the stream.
@@ -841,6 +864,7 @@ pub fn stream<T>(capacity: usize, deadline: Option<Duration>) -> (StreamSender<T
             closed: false,
             overflowed: false,
             lagged: None,
+            end: None,
         }),
         cv: Condvar::new(),
         cancel: AtomicBool::new(false),
@@ -875,6 +899,18 @@ impl<T> StreamSender<T> {
     pub fn end_with_gap(&self, gap: StreamItem<T>) {
         let mut q = self.s.q.lock().unwrap_or_else(|p| p.into_inner());
         q.lagged = Some(gap);
+        q.closed = true;
+        self.s.cv.notify_all();
+    }
+
+    /// End the stream with the reason the producer knows, after whatever it
+    /// has already offered. The reader drains the buffer first and then sees
+    /// this reason, so a revocation never hides the bytes already sent.
+    pub fn end_with_reason(&self, reason: StreamEnd) {
+        let mut q = self.s.q.lock().unwrap_or_else(|p| p.into_inner());
+        if q.end.is_none() {
+            q.end = Some(reason);
+        }
         q.closed = true;
         self.s.cv.notify_all();
     }
@@ -921,11 +957,11 @@ impl<T> Stream<T> {
                 return Next::End(StreamEnd::Deadline);
             }
             if q.closed {
-                return Next::End(if q.overflowed {
+                return Next::End(q.end.unwrap_or(if q.overflowed {
                     StreamEnd::Lagged
                 } else {
                     StreamEnd::Closed
-                });
+                }));
             }
             if now >= until {
                 return Next::Idle;
@@ -950,8 +986,454 @@ impl<T> Drop for Stream<T> {
     }
 }
 
+impl<T> fmt::Debug for Stream<T> {
+    /// The items are not printed: a log chunk is output, and output is not
+    /// something a diagnostic puts in a message by itself.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let q = self.s.q.lock().unwrap_or_else(|p| p.into_inner());
+        f.debug_struct("Stream")
+            .field("buffered", &q.items.len())
+            .field("capacity", &self.s.capacity)
+            .field("closed", &q.closed)
+            .finish_non_exhaustive()
+    }
+}
+
 pub type EventStream = Stream<Event>;
 pub type LogStream = Stream<LogChunk>;
+
+// ---- the stream transport --------------------------------------------------
+//
+// A request and its reply are one line each, so a stream needs a transport of
+// its own: one connection per stream, the open request written first, and
+// every frame after it a line on that connection. The client cancels by
+// closing its write half, which is also what a client that dies does, so the
+// server needs no separate cancel opcode to free the stream.
+
+/// The default buffer of a wire stream, in items.
+pub const DEFAULT_STREAM_BUFFER: usize = 64;
+/// The default deadline of a wire stream. A reader that wants longer asks.
+pub const DEFAULT_STREAM_DEADLINE: Duration = Duration::from_secs(300);
+
+/// What a reader asks of a stream: how much the server may buffer for it and
+/// how long it may stay open. Both are clamped by the server's own bounds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StreamRequest {
+    pub buffer: usize,
+    pub deadline: Duration,
+}
+
+impl Default for StreamRequest {
+    fn default() -> StreamRequest {
+        StreamRequest {
+            buffer: DEFAULT_STREAM_BUFFER,
+            deadline: DEFAULT_STREAM_DEADLINE,
+        }
+    }
+}
+
+impl StreamRequest {
+    fn wire(&self) -> Value {
+        json!({
+            "buffer": self.buffer,
+            "deadline_ms": u64::try_from(self.deadline.as_millis()).unwrap_or(u64::MAX),
+        })
+    }
+}
+
+/// One frame of an open stream, as the client reads it.
+#[derive(Debug, Clone, PartialEq)]
+pub enum StreamFrame<T> {
+    /// An item and, for a byte stream, the position just past it: that is the
+    /// cursor to persist and resume from, because a chunk's own `at` says
+    /// where it starts and not where the next one does.
+    Item {
+        item: T,
+        through: Option<LogCursor>,
+    },
+    Gap(StreamItem<T>),
+    End {
+        reason: StreamEnd,
+        note: String,
+    },
+}
+
+/// Decode one frame line of an open stream.
+pub fn decode_stream_frame<T: serde::de::DeserializeOwned>(
+    line: &str,
+) -> Result<StreamFrame<T>, BackendError> {
+    if line.len() > MAX_FRAME_BYTES {
+        return Err(BackendError::Frame(format!(
+            "{} bytes exceeds the {MAX_FRAME_BYTES} byte frame bound",
+            line.len()
+        )));
+    }
+    let v: Value = serde_json::from_str(line).map_err(|e| BackendError::Frame(e.to_string()))?;
+    if let Some(item) = v.get("item") {
+        let item: T =
+            serde_json::from_value(item.clone()).map_err(|e| BackendError::Frame(e.to_string()))?;
+        let through = match v.get("through") {
+            None | Some(Value::Null) => None,
+            Some(t) => Some(
+                serde_json::from_value::<LogCursor>(t.clone())
+                    .map_err(|e| BackendError::Frame(e.to_string()))?,
+            ),
+        };
+        return Ok(StreamFrame::Item { item, through });
+    }
+    if let Some(g) = v.get("gap") {
+        let snapshot_revision = g
+            .get("snapshot_revision")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| BackendError::Frame("a gap with no snapshot revision".into()))?;
+        let earliest_cursor = g
+            .get("earliest_cursor")
+            .and_then(Value::as_u64)
+            .map(Cursor)
+            .ok_or_else(|| BackendError::Frame("a gap with no earliest cursor".into()))?;
+        return Ok(StreamFrame::Gap(StreamItem::Gap {
+            snapshot_revision,
+            earliest_cursor,
+        }));
+    }
+    if let Some(g) = v.get("log_gap") {
+        let at = serde_json::from_value::<LogCursor>(g.get("at").cloned().unwrap_or(Value::Null))
+            .map_err(|e| BackendError::Frame(e.to_string()))?;
+        let earliest =
+            serde_json::from_value::<LogCursor>(g.get("earliest").cloned().unwrap_or(Value::Null))
+                .map_err(|e| BackendError::Frame(e.to_string()))?;
+        return Ok(StreamFrame::Gap(StreamItem::LogGap {
+            kind: g
+                .get("kind")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown")
+                .to_owned(),
+            at,
+            bytes_lost: g.get("bytes_lost").and_then(Value::as_u64).unwrap_or(0),
+            earliest,
+        }));
+    }
+    if let Some(e) = v.get("end") {
+        let note = e
+            .get("note")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let reason = match e.get("reason").and_then(Value::as_str) {
+            Some("cancelled") => StreamEnd::Cancelled,
+            Some("deadline") => StreamEnd::Deadline,
+            Some("lagged") => StreamEnd::Lagged,
+            Some("closed") => StreamEnd::Closed,
+            Some("revoked") => StreamEnd::Revoked,
+            // An end whose reason this client does not know is not read as a
+            // clean finish: it is a failure with the note it carried.
+            _ => StreamEnd::Failed,
+        };
+        return Ok(StreamFrame::End { reason, note });
+    }
+    Err(BackendError::Frame(
+        "a stream frame with no item, gap or end".into(),
+    ))
+}
+
+/// What one read of a stream connection produced.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Frame {
+    Line(String),
+    /// Nothing arrived within the transport's own wait. The connection is
+    /// open, and the reader checks whether it has been cancelled before it
+    /// waits again: a reader that drops its `Stream` must not go unnoticed
+    /// until the next frame happens to arrive.
+    Idle,
+    /// The peer ended the connection.
+    End,
+}
+
+/// The reading half of one stream connection.
+pub trait StreamTransport: Send {
+    /// The next frame. It waits a bounded time and then reports `Idle`.
+    fn next_frame(&mut self) -> Result<Frame, TransportError>;
+    /// Tell the peer to stop producing. Closing the write half is the signal,
+    /// so this must not close the read half: the end frame still arrives.
+    fn cancel(&mut self);
+}
+
+/// Opens one connection per stream. The dialer owns the address, so
+/// `backend.rs` stays transport-generic.
+pub trait StreamDialer: Send + Sync {
+    /// Connect, write `request` as one line, and return the reply line
+    /// together with the transport the frames arrive on.
+    fn dial(&self, request: &str) -> Result<(String, Box<dyn StreamTransport>), TransportError>;
+}
+
+/// A unix socket stream connection.
+pub struct UnixStreamDialer {
+    path: std::path::PathBuf,
+}
+
+impl UnixStreamDialer {
+    pub fn new(path: &Path) -> UnixStreamDialer {
+        UnixStreamDialer {
+            path: path.to_path_buf(),
+        }
+    }
+}
+
+/// How long one read of a stream connection waits before it reports `Idle`.
+const FRAME_POLL: Duration = Duration::from_millis(200);
+
+struct UnixFrames {
+    reader: BufReader<UnixStream>,
+    /// A frame the socket's read timeout cut in half. It is kept here and
+    /// finished by the next read, so a timeout never loses bytes.
+    pending: String,
+}
+
+impl StreamTransport for UnixFrames {
+    fn next_frame(&mut self) -> Result<Frame, TransportError> {
+        if self.pending.len() > MAX_FRAME_BYTES {
+            return Err(TransportError {
+                sent: true,
+                message: "a frame exceeds the frame bound".into(),
+            });
+        }
+        match self.reader.read_line(&mut self.pending) {
+            Ok(0) => Ok(Frame::End),
+            Ok(_) if self.pending.ends_with('\n') => {
+                let line = std::mem::take(&mut self.pending);
+                Ok(Frame::Line(line.trim_end().to_owned()))
+            }
+            Ok(_) => Ok(Frame::Idle),
+            Err(ref e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                Ok(Frame::Idle)
+            }
+            Err(e) => Err(TransportError {
+                sent: true,
+                message: e.to_string(),
+            }),
+        }
+    }
+
+    fn cancel(&mut self) {
+        let _ = self.reader.get_ref().shutdown(std::net::Shutdown::Write);
+    }
+}
+
+impl StreamDialer for UnixStreamDialer {
+    fn dial(&self, request: &str) -> Result<(String, Box<dyn StreamTransport>), TransportError> {
+        let s = UnixStream::connect(&self.path).map_err(|e| TransportError {
+            sent: false,
+            message: e.to_string(),
+        })?;
+        let mut w = s.try_clone().map_err(|e| TransportError {
+            sent: false,
+            message: e.to_string(),
+        })?;
+        w.write_all(request.as_bytes())
+            .and_then(|()| w.write_all(b"\n"))
+            .and_then(|()| w.flush())
+            .map_err(|e| TransportError {
+                sent: false,
+                message: e.to_string(),
+            })?;
+        // A bounded read wait, so the reader notices that it was cancelled
+        // instead of sitting in a read until the next frame arrives.
+        s.set_read_timeout(Some(FRAME_POLL))
+            .map_err(|e| TransportError {
+                sent: true,
+                message: e.to_string(),
+            })?;
+        let mut frames = UnixFrames {
+            reader: BufReader::new(s),
+            pending: String::new(),
+        };
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            match frames.next_frame()? {
+                Frame::Line(reply) => return Ok((reply, Box::new(frames))),
+                Frame::Idle if Instant::now() < deadline => {}
+                Frame::Idle => {
+                    return Err(TransportError {
+                        sent: true,
+                        message: "the peer did not answer the stream request".into(),
+                    })
+                }
+                Frame::End => {
+                    return Err(TransportError {
+                        sent: true,
+                        message: "the peer closed before answering the stream request".into(),
+                    })
+                }
+            }
+        }
+    }
+}
+
+/// What a stream has reached, for a reader that persists its cursor. The
+/// client's frame reader keeps it current, so a caller that stores
+/// `event`/`public` after each item resumes a new connection exactly there.
+#[derive(Debug, Default)]
+struct Cursors {
+    event: Option<Cursor>,
+    public: Option<LogCursor>,
+    items: u64,
+    gaps: u64,
+    end: Option<(StreamEnd, String)>,
+}
+
+/// A handle on the durable position and the outcome of one open stream.
+#[derive(Debug, Default)]
+pub struct StreamStatus {
+    inner: Mutex<Cursors>,
+}
+
+impl StreamStatus {
+    /// The cursor of the last event delivered. Persist it only after the
+    /// event is applied: the server replays from just after it.
+    pub fn event_cursor(&self) -> Option<Cursor> {
+        self.lock().event
+    }
+
+    /// The position just past the last log bytes delivered.
+    pub fn public_cursor(&self) -> Option<LogCursor> {
+        self.lock().public
+    }
+
+    pub fn items(&self) -> u64 {
+        self.lock().items
+    }
+
+    pub fn gaps(&self) -> u64 {
+        self.lock().gaps
+    }
+
+    /// How the stream ended, and the note the server sent with it. `None`
+    /// while it is still open.
+    pub fn end(&self) -> Option<(StreamEnd, String)> {
+        self.lock().end.clone()
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Cursors> {
+        self.inner.lock().unwrap_or_else(|p| p.into_inner())
+    }
+}
+
+/// Read frames off `t` into `tx` until the stream ends. One thread per stream.
+fn pump_frames<T: serde::de::DeserializeOwned + Send + 'static>(
+    mut t: Box<dyn StreamTransport>,
+    tx: StreamSender<T>,
+    status: Arc<StreamStatus>,
+    note_cursor: fn(&mut Cursors, &T, Option<LogCursor>),
+) {
+    let gap_of = |g: &StreamItem<T>| match g {
+        StreamItem::Gap {
+            snapshot_revision,
+            earliest_cursor,
+        } => StreamItem::Gap {
+            snapshot_revision: *snapshot_revision,
+            earliest_cursor: *earliest_cursor,
+        },
+        StreamItem::LogGap {
+            kind,
+            at,
+            bytes_lost,
+            earliest,
+        } => StreamItem::LogGap {
+            kind: kind.clone(),
+            at: *at,
+            bytes_lost: *bytes_lost,
+            earliest: *earliest,
+        },
+        StreamItem::Item(_) => StreamItem::Gap {
+            snapshot_revision: 0,
+            earliest_cursor: Cursor(0),
+        },
+    };
+    loop {
+        // The reader dropped its `Stream`, or its deadline passed: stop
+        // producing and tell the server, so its buffer and its reservation go.
+        if tx.is_stopped() {
+            t.cancel();
+            return;
+        }
+        let line = match t.next_frame() {
+            Ok(Frame::Line(l)) => l,
+            // Nothing yet: turn again, which is where a cancelled reader is
+            // noticed and the server is told to stop.
+            Ok(Frame::Idle) => continue,
+            Ok(Frame::End) => {
+                status
+                    .lock()
+                    .end
+                    .get_or_insert((StreamEnd::Closed, "the stream connection ended".to_owned()));
+                return;
+            }
+            Err(e) => {
+                status
+                    .lock()
+                    .end
+                    .get_or_insert((StreamEnd::Failed, e.message));
+                tx.end_with_reason(StreamEnd::Failed);
+                return;
+            }
+        };
+        match decode_stream_frame::<T>(&line) {
+            Ok(StreamFrame::Item { item, through }) => {
+                {
+                    let mut g = status.lock();
+                    g.items += 1;
+                    note_cursor(&mut g, &item, through);
+                }
+                let overflow = StreamItem::Gap {
+                    snapshot_revision: 0,
+                    earliest_cursor: Cursor(0),
+                };
+                match tx.offer(item, overflow) {
+                    Offer::Sent => {}
+                    Offer::Overflow | Offer::Stopped => {
+                        t.cancel();
+                        return;
+                    }
+                }
+            }
+            Ok(StreamFrame::Gap(g)) => {
+                status.lock().gaps += 1;
+                // A gap ends the stream: the reader reconciles a snapshot and
+                // opens another one at the earliest retained position.
+                tx.end_with_gap(gap_of(&g));
+                if let StreamItem::Gap { .. } | StreamItem::LogGap { .. } = g {
+                    // Take the server's own end frame if it comes, then stop.
+                    if let Ok(Frame::Line(l)) = t.next_frame() {
+                        if let Ok(StreamFrame::End { reason, note }) = decode_stream_frame::<T>(&l)
+                        {
+                            status.lock().end.get_or_insert((reason, note));
+                        }
+                    }
+                }
+                t.cancel();
+                return;
+            }
+            Ok(StreamFrame::End { reason, note }) => {
+                status.lock().end.get_or_insert((reason, note));
+                tx.end_with_reason(reason);
+                return;
+            }
+            Err(e) => {
+                status
+                    .lock()
+                    .end
+                    .get_or_insert((StreamEnd::Failed, e.to_string()));
+                tx.end_with_reason(StreamEnd::Failed);
+                return;
+            }
+        }
+    }
+}
 
 // ---- the trait -------------------------------------------------------------
 
@@ -1092,13 +1574,44 @@ pub struct WireBackend<T: Transport> {
     caps: Capabilities,
     started: Instant,
     window: Duration,
+    /// The job-scoped signed token (`socket_grant`) this client presents on
+    /// every line. `None` for a peer that serves version 1 without the gate.
+    token: Option<String>,
+    /// How a stream gets a connection of its own. Without one this client has
+    /// no streaming transport and refuses `events` and `logs` by name.
+    dialer: Option<Arc<dyn StreamDialer>>,
 }
 
 impl<T: Transport> WireBackend<T> {
     /// Negotiate a version and read the peer's capabilities. Fails if no
     /// common version exists.
-    pub fn connect(mut t: T, supported: &[u32]) -> Result<WireBackend<T>, BackendError> {
-        let hello = json!({ "hello": { "versions": supported } }).to_string();
+    pub fn connect(t: T, supported: &[u32]) -> Result<WireBackend<T>, BackendError> {
+        Self::connect_inner(t, supported, None)
+    }
+
+    /// As `connect`, presenting `token` on the negotiation line and on every
+    /// request after it. A gated server (`service::serve_v1`) refuses a line
+    /// with no token as `token-missing`, so a client of one connects this way.
+    /// The token is a secret: it is never logged and never put in a reply.
+    pub fn connect_with_token(
+        t: T,
+        supported: &[u32],
+        token: &str,
+    ) -> Result<WireBackend<T>, BackendError> {
+        Self::connect_inner(t, supported, Some(token.to_owned()))
+    }
+
+    fn connect_inner(
+        mut t: T,
+        supported: &[u32],
+        token: Option<String>,
+    ) -> Result<WireBackend<T>, BackendError> {
+        // `op` names the read the gate authorizes; `hello` carries the versions.
+        let mut hello = json!({ "op": "capabilities", "hello": { "versions": supported } });
+        if let Some(tok) = &token {
+            hello["token"] = Value::String(tok.clone());
+        }
+        let hello = hello.to_string();
         let reply = t
             .exchange(&hello)
             .map_err(|e| BackendError::NotSent(e.message))?;
@@ -1126,7 +1639,17 @@ impl<T: Transport> WireBackend<T> {
             caps,
             started: Instant::now(),
             window: SESSION_RETRY_WINDOW,
+            token,
+            dialer: None,
         })
+    }
+
+    /// Give this client a stream transport: one connection per stream, dialled
+    /// on demand. Without it `events` and `logs` are refused, whatever the
+    /// peer's capabilities say.
+    pub fn with_stream_dialer(mut self, dialer: Arc<dyn StreamDialer>) -> Self {
+        self.dialer = Some(dialer);
+        self
     }
 
     /// Shorten the session's retry window (tests, stricter operators).
@@ -1136,7 +1659,14 @@ impl<T: Transport> WireBackend<T> {
     }
 
     fn call(&self, v: &Value) -> Result<Result<Value, BackendError>, TransportError> {
-        let line = v.to_string();
+        let line = match (&self.token, v.as_object()) {
+            (Some(tok), Some(o)) => {
+                let mut o = o.clone();
+                o.insert("token".into(), Value::String(tok.clone()));
+                Value::Object(o).to_string()
+            }
+            _ => v.to_string(),
+        };
         if line.len() > self.caps.bounds.max_frame_bytes {
             return Ok(Err(BackendError::Frame(format!(
                 "{} bytes exceeds the frame bound",
@@ -1254,24 +1784,145 @@ impl<T: Transport> Backend for WireBackend<T> {
         }
     }
 
-    fn events(&self, _scope: &Scope, _after: Cursor) -> Result<EventStream, BackendError> {
-        Err(BackendError::Refused(Refusal::new(
-            "events",
-            "the line client has no streaming transport yet",
-            Some("events"),
-        )))
+    fn events(&self, scope: &Scope, after: Cursor) -> Result<EventStream, BackendError> {
+        self.event_stream(scope, after, StreamRequest::default())
+            .map(|(s, _)| s)
     }
 
     fn logs(
         &self,
-        _incarnation: &IncarnationId,
-        _from: LogCursor,
+        incarnation: &IncarnationId,
+        from: LogCursor,
     ) -> Result<LogStream, BackendError> {
-        Err(BackendError::Refused(Refusal::new(
-            "logs",
-            "the line client has no streaming transport yet",
-            Some("logs"),
-        )))
+        self.log_stream(incarnation, from, None, StreamRequest::default())
+            .map(|(s, _)| s)
+    }
+}
+
+// ---- the client's streams ---------------------------------------------------
+
+impl<T: Transport> WireBackend<T> {
+    /// Open the event stream of one scope, replaying from just after `after`.
+    /// The returned [`StreamStatus`] carries the cursor to persist and the
+    /// reason the stream ended, neither of which fits in `Stream` itself.
+    pub fn event_stream(
+        &self,
+        scope: &Scope,
+        after: Cursor,
+        want: StreamRequest,
+    ) -> Result<(EventStream, Arc<StreamStatus>), BackendError> {
+        if !self.caps.events {
+            return Err(BackendError::Refused(Refusal::new(
+                "events",
+                &format!("{} serves no event stream", self.caps.provider),
+                Some("events"),
+            )));
+        }
+        let req = json!({
+            "protocol": self.protocol(),
+            "query": "events",
+            "scope": scope,
+            "after": after,
+            "stream": want.wire(),
+        });
+        self.open_stream(req, want, |c, e: &Event, _| c.event = Some(e.cursor))
+    }
+
+    /// Open the redacted log stream of one incarnation. `from` is a position
+    /// in the public stream's own offset space; `LogCursor { segment: 0,
+    /// offset: 0 }` means the start of what is retained. A raw position is not
+    /// a public one and is refused by name, never served other bytes.
+    pub fn log_stream(
+        &self,
+        incarnation: &IncarnationId,
+        from: LogCursor,
+        redaction_version: Option<&str>,
+        want: StreamRequest,
+    ) -> Result<(LogStream, Arc<StreamStatus>), BackendError> {
+        if !self.caps.logs {
+            return Err(BackendError::Refused(Refusal::new(
+                "logs",
+                &format!("{} serves no log stream", self.caps.provider),
+                Some("logs"),
+            )));
+        }
+        let mut req = json!({
+            "protocol": self.protocol(),
+            "query": "logs",
+            "incarnation": incarnation,
+            "from": from,
+            "stream": want.wire(),
+        });
+        if let Some(v) = redaction_version {
+            req["redaction_version"] = Value::String(v.to_owned());
+        }
+        self.open_stream(req, want, |c, _: &LogChunk, through| {
+            if let Some(t) = through {
+                c.public = Some(t);
+            }
+        })
+    }
+
+    fn protocol(&self) -> u32 {
+        self.caps
+            .protocol_versions
+            .iter()
+            .copied()
+            .max()
+            .unwrap_or(PROTOCOL_VERSION)
+    }
+
+    fn open_stream<I: serde::de::DeserializeOwned + Send + 'static>(
+        &self,
+        mut req: Value,
+        want: StreamRequest,
+        note: fn(&mut Cursors, &I, Option<LogCursor>),
+    ) -> Result<(Stream<I>, Arc<StreamStatus>), BackendError> {
+        let dialer = self.dialer.as_ref().ok_or_else(|| {
+            BackendError::Refused(Refusal::new(
+                "stream",
+                "this client was given no stream transport",
+                None,
+            ))
+        })?;
+        if let Some(tok) = &self.token {
+            req["token"] = Value::String(tok.clone());
+        }
+        let line = req.to_string();
+        if line.len() > self.caps.bounds.max_frame_bytes {
+            return Err(BackendError::Frame(format!(
+                "{} bytes exceeds the frame bound",
+                line.len()
+            )));
+        }
+        let (reply, transport) = dialer
+            .dial(&line)
+            .map_err(|e| BackendError::NotSent(e.message))?;
+        let v: Value =
+            serde_json::from_str(&reply).map_err(|e| BackendError::Frame(e.to_string()))?;
+        let result = reply_result(&v)?;
+        if result.get("stream").is_none() {
+            return Err(BackendError::Frame(
+                "the reply to a stream request opened no stream".into(),
+            ));
+        }
+        // The server clamps both bounds; buffer what it agreed to.
+        let buffer = result
+            .get("stream")
+            .and_then(|s| s.get("buffer"))
+            .and_then(Value::as_u64)
+            .map(|b| b as usize)
+            .unwrap_or(want.buffer);
+        // A grace over the server's deadline, so its own `end` frame arrives
+        // before this side gives up and reports a deadline of its own.
+        let (tx, rx) = stream::<I>(buffer, Some(want.deadline + Duration::from_secs(5)));
+        let status = Arc::new(StreamStatus::default());
+        let theirs = Arc::clone(&status);
+        std::thread::Builder::new()
+            .name("fastenv-stream".to_owned())
+            .spawn(move || pump_frames(transport, tx, theirs, note))
+            .map_err(|e| BackendError::Backend(format!("cannot start a stream reader: {e}")))?;
+        Ok((rx, status))
     }
 }
 

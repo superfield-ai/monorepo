@@ -42,6 +42,26 @@ If the monitor is unavailable, the required-monitor profile stops activation of 
 
 This changes a real trust boundary: runtime log capture sees secrets an application prints. CCSD's monitor adapter and protected spool are prerequisites for a monitored-container claim; anomaly scrubbing alone does not implement leak response. Restored cursors are checked against segment generation so a rotated or reused file cannot be mistaken for old content.
 
+### What is implemented, as of `fastenv-runtime-log-pipeline`
+
+The fastenv half of the section above is implemented as a library in `crates/fastenv/src/log_pipeline.rs` and `crates/fastenv/src/log_pipeline/detect.rs`: the bounded protected spool on `0600` files under a `0700` directory, the privileged monitor subscription, the durable segment and cursor acknowledgment, the separately addressed redacted public stream with its own segment space, explicit gap records, the required-monitor fail-closed path, and the reserved cleanup headroom. The implemented state, the refusals it adds and the evidence are in `crates/fastenv/docs/service-seam.md`, "The log pipeline, as implemented". Three things that section records and this one should not be read as claiming:
+
+- **No transport serves either stream.** As of that feature the version 1 wire server reported `events` and `logs` as `false` and `WireBackend` refused both. (The optional Docker adapter reports its own `logs`; that is the engine's log tail, not this spool, and it is not a monitored-container claim.) `fastenv-wire-event-log-streams` has since served both — see "What the wire streams add" below.
+- **Source registration is not signed.** The enrollment value an adapter presents is an operator-configured string compared for equality. ADR 0006's signed source registration, CCSD's incident store, provider revocation, the denial latch and the freeze are `ccsd-container-log-adapter`. fastenv implements the protected source that adapter reads and the acknowledgment it must earn, and the monitor loop in fastenv's own tests is a fixture.
+- **Denying credential use that is already running is CCSD's.** fastenv's `admit_activation` stops activation of new credentialed work on a required-monitor source that is paused or lost. Denying a live credential is CCSD's monitored-source policy.
+
+The evidence is developer-host (advisory): real workload processes, real pipes, real fsynced files and real crash boundaries as an ordinary uid. It proves no containment, no profile and no CCSD incident handling, so no conformance profile is supported because of it.
+
+### What the wire streams add, as of `fastenv-wire-event-log-streams`
+
+The two reads of the section above are served over the version 1 socket (`crates/fastenv/src/wire_streams.rs`), each on a connection of its own, bounded, cancellable and scoped by the authenticated principal. A configured daemon captures each job's output into the spool above and serves `Pipeline::read_public` as `logs`; `events` is the durable journal, narrowed to the one service the request names. The implemented state, the protocol, the bounds, the gaps and the evidence are in `crates/fastenv/docs/service-seam.md`, "The wire event and log streams, as implemented". What that section records and this one should not be read as claiming:
+
+- **"No raw-log access is granted through the ordinary `logs` API" now holds by construction alone.** The `logs` stream only ever calls `read_public`, the two offset spaces are disjoint, and a raw position presented to it is refused by name. There is no wire operation that subscribes to the raw stream at all: the monitor subscription stays in process, for CCSD's adapter.
+- **No monitor is enrolled by the server.** The capture a daemon configures declares the unmonitored-output gap, so it publishes to the capture frontier and never reports complete coverage. A monitored source, its acknowledgment and its freeze are still `ccsd-container-log-adapter`'s.
+- **Nothing is exported.** The streams count their frames and their backpressured turns and log them; the collector and the attribution of this chapter are `fastenv-runtime-telemetry`.
+
+Its evidence is developer-host (advisory) too: real daemon and caller processes, real unix sockets, real pipes and real fsynced files as an ordinary uid, over the same cgroup and launcher fixtures the version 1 lifecycle server's evidence uses. It supports no conformance profile either.
+
 ## Efficiency evidence
 
 Seven cgroup file reads describe one sample pass, not its total cost. Record sampler interval, threads/processes, relay and monitor costs, serialization, exporter queue memory, dropped samples, collector CPU/storage, and worker API traffic. Report per-workload and shared overhead separately. Benchmarks use an independent local clock as well as exported measurements so lost telemetry cannot make a slow or failed start disappear from the latency distribution.

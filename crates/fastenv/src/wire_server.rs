@@ -1,0 +1,2467 @@
+// wire_server.rs — the version 1 lifecycle server: the fastenv side of the
+// runtime contract, over the real unix socket.
+//
+// Canonical docs:
+//   - crates/fastenv/docs/service-seam.md ("Runtime contract, version 1", and
+//     "The version 1 lifecycle server, as implemented")
+//   - docs/technical/runtime-architecture/04-fastenv-service.md
+//
+// This is the server half of `backend.rs`. It serves a negotiated, bounded
+// version 1 connection and wires together the libraries the dependency
+// features built, each one at the boundary that owns it:
+//
+//   - `socket_grant` gates every request line. Authority is the token and the
+//     kernel's view of the process that wrote the line, never a request field.
+//   - `journal` makes intent durable before any effect and the result durable
+//     before the reply. A repeated request ID returns the stored operation.
+//     A mutation names the exact incarnation it targets.
+//   - `quota::admission` reserves memory, CPU, pids, disk and a container slot
+//     atomically, up the grant chain, before anything is launched.
+//   - `run_cgroup` makes the incarnation's cgroup, named `inc-<incarnation>`,
+//     so the journalled identity and `recovery` can prove membership.
+//   - `launcher::barrier` holds the job after every containment layer is
+//     installed and before any image code runs. The daemon holds the only
+//     write end, so a daemon that dies releases nothing.
+//   - `recovery::reconcile` runs once at open, before the first accept, and
+//     adopts, kills or refuses by proven process identity.
+//   - `reservations` owns the deployment controller lease, its monotonically
+//     fenced epochs and the atomic worker-type and ancestry-budget replica
+//     reservations. Opening expires every lease the previous daemon held and
+//     preserves every replica reservation.
+//   - `watchdog` holds every timed job's wall-clock deadline in a separate
+//     process. This daemon runs no deadline timer of its own: it admits a timed
+//     job only while a live domain watchdog exists, enrolls the deadline
+//     durably with the pinned process identity, releases the job's barrier only
+//     against an acknowledgment at the live watchdog's epoch, and at restart
+//     re-checks every deadline it previously admitted.
+//
+// Rules this file keeps:
+//   - Only implemented operations are advertised. `capabilities` reports the
+//     five mutations below and nothing else, and `Capabilities::admit` refuses
+//     every other operation by name before any side effect.
+//   - `credentials.mode` is `none` only. `file` and `ccsd-proxy` are refused
+//     by name, so nothing here depends on CCSD.
+//   - A process is only ever signalled through a pidfd whose observed start
+//     time and cgroup equal the ones the journal recorded for the incarnation
+//     the request named. A PID that fails any part is never signalled.
+//   - There is no host root, no host-account change, and no fallback to a
+//     weaker provider. A refusal is the answer, never a retry somewhere else.
+//
+// A wall-clock deadline is not a static capability of this provider: it holds
+// only while a live domain watchdog has acknowledged it. A `prepare` of a timed
+// job on a domain with no live watchdog, or one the watchdog does not
+// acknowledge, is refused by field (`limits.wall_clock_secs`) naming the
+// `deadline` capability, and the job is left behind its barrier for cleanup.
+//
+// Not implemented here, and not advertised: `pull`, `replace`, `signal`,
+// `exec`, `list`, `adopt`, `events`, `logs`, `gc`, `bind_resource` and
+// `attest`. Image admission (`layer_cache`,
+// `registry_source`) is not wired: `prepare` runs the spec's command through
+// the launcher's own root and does not resolve the spec's image digest to a
+// tree. The spec's digest is still admitted by form, named in the grant, and
+// hashed into the generation's immutable spec digest.
+//
+// The five controller and replica operations ARE served, as their own request
+// family on the same version 1 connection (`reservations::ControllerOp`). They
+// are not `Mutation`s, so `Capabilities::operations` -- which the shared
+// adapter contract requires to hold mutation names only -- does not list them,
+// and `Capabilities::admit` is not what gates them: the socket grant's own op
+// table is.
+
+use std::collections::BTreeMap;
+use std::io::{self, Write};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use serde_json::{json, Value};
+
+use crate::backend::{
+    decode_envelope, negotiate, Bounds, Capabilities, DiskBound, Envelope, ExitView, Generation,
+    IncarnationId, Lifecycle, Mutation, Refusal, ServiceSpec, Snapshot, PROTOCOL_VERSION,
+};
+use crate::journal::{
+    cgroup_name, Begin, Completed, Journal, JournalError, Options, Outcome, ProcessIdentity, Ticket,
+};
+use crate::launcher::barrier::{ActivationGrant, Barrier, Held, HoldLauncher};
+use crate::log_pipeline::{self, Monitoring, Pipeline, PipelineError};
+use crate::quota::admission::{DiskGuarantee, DomainConfig, Ledger, Phase, StorageCapability};
+use crate::recovery::{self, Adopted, ProcessProbe, Report};
+use crate::reservations::{
+    ControllerEnvelope, JournalRecord, ReservationError, Reservations, Restart,
+};
+use crate::run_cgroup;
+use crate::socket_grant::{self, Admit, Authority, FramedStreamReader, PeerProof, SenderPeer};
+use crate::watchdog::{self, DeadlineIntent, WatchdogError, WatchdogObservation};
+use crate::wire_streams::{self, EventFeed, LogFeed, LogSource, StreamKind, StreamOpen, Streams};
+
+/// The mutations this server implements. Nothing else is advertised, and
+/// `Capabilities::admit` refuses anything absent from this list by name.
+pub const SERVED_MUTATIONS: [&str; 5] = ["create", "prepare", "activate", "stop", "remove"];
+
+/// The only credential mode this server serves. `file` needs a materialised
+/// secret this feature does not place, and `ccsd-proxy` is refused until CCSD
+/// activation binding exists (`service-seam.md`, "CCSD baseline").
+pub const SERVED_CREDENTIAL_MODES: [&str; 1] = ["none"];
+
+/// The controller and replica operations this server serves. They are a
+/// separate request family, so they are not in [`SERVED_MUTATIONS`] and not in
+/// `Capabilities::operations`: see this file's header.
+pub const SERVED_CONTROLLER_OPERATIONS: [&str; 5] = crate::reservations::SERVED_OPERATIONS;
+
+/// The only tier of the contract.
+pub const TIER: &str = "grant";
+
+/// The exit status a daemon that stopped at a [`CrashPoint`] leaves.
+pub const CRASH_EXIT: i32 = 70;
+
+// ---- configuration ----------------------------------------------------------
+
+/// A deterministic point at which the daemon stops dead, for a crash test.
+/// `serve` never sets one: only a test that constructs a [`Server`] does, and
+/// it names the boundary it is proving.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CrashPoint {
+    /// Intent is durable and nothing has been done yet.
+    AfterIntent,
+    /// The job is launched and held, and no identity is journalled.
+    AfterLaunch,
+    /// The effect is complete and its result is not journalled.
+    BeforeResult,
+}
+
+/// A switch that turns one protection off so a test can show it is
+/// load-bearing. It exists only when debug assertions are on, so a release
+/// build has no such field.
+#[cfg(debug_assertions)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Defeat {
+    #[default]
+    None,
+    /// Drop durable request verification: the journal forgets a repeated
+    /// request ID (`journal::Defeat::DisableDedup`) and the server stops
+    /// returning the stored operation for one. A caller that lost a reply and
+    /// retried then gets its effect a second time.
+    NoDurableRequest,
+    /// Drop incarnation verification: the journal stops checking the target of
+    /// a mutation (`journal::Defeat::DisableIncarnationChecks`) and the server
+    /// resolves a `stop` to whatever process the service runs now instead of
+    /// to the incarnation the request named. A stale stop then reaches the
+    /// replacement.
+    NoIncarnationVerification,
+    /// Drop the replica states from the capacity count
+    /// (`reservations::Defeat::CountRunningOnly`): only a running replica
+    /// counts against the worker type's ceiling, the way a scheduler that
+    /// reads "healthy replicas" from a status API counts. Prepared, starting,
+    /// draining and uncertain starts then look like free capacity.
+    CountRunningReplicasOnly,
+    /// Drop epoch fencing (`reservations::Defeat::NoEpochFence`): a
+    /// reservation mutation is admitted whatever epoch it presents, so a stale
+    /// controller keeps acting on a deployment a successor owns.
+    NoEpochFence,
+    /// Drop independent deadline enrollment: a timed job's wall clock is held
+    /// by a thread of this daemon instead of by the domain watchdog, the way a
+    /// controller that owns its own timer holds it. Nothing is enrolled and no
+    /// acknowledgment is required, so a daemon that dies takes the deadline
+    /// with it and the job outlives it.
+    NoIndependentDeadline,
+    /// Drop the mid-flight authority check of an open stream
+    /// (`wire_streams::Defeat::NoRecheck`): the open is admitted once and the
+    /// stream then answers from its source for as long as it is held, the way
+    /// a subscription that authorizes at subscribe time behaves. A token
+    /// revoked while the stream is open goes on being served.
+    NoStreamRecheck,
+    /// Drop the scope and principal narrowing of an event stream
+    /// (`wire_streams::Defeat::NoScope`): it tails the whole domain event
+    /// sequence instead of the caller's own scope, the way a shared tail of
+    /// one journal does. Another principal's events then reach this caller.
+    NoStreamScope,
+    /// Drop the disjoint offset spaces of the log pipeline
+    /// (`log_pipeline::Defeat::SharedOffsetSpace`): one cursor may address
+    /// either stream, so a raw position presented to the public log stream is
+    /// answered with whatever public bytes sit at that number instead of being
+    /// refused by name.
+    SharedLogOffsets,
+}
+
+/// What a daemon instance is: where its state lives, what it contains work in,
+/// and what it is willing to say it proves.
+pub struct Config {
+    /// The daemon's state root. The journal is `<dir>/journal`, the admission
+    /// ledger `<dir>/admission`, and the immutable generation specs
+    /// `<dir>/specs`.
+    pub dir: PathBuf,
+    pub boot_id: String,
+    /// The cgroup directory the daemon owns and makes `inc-<id>` under.
+    pub cgroup_root: PathBuf,
+    /// The same root as a member of it reports in `/proc/<pid>/cgroup`. On a
+    /// host with cgroup v2 delegation this is `cgroup_root` without the
+    /// `/sys/fs/cgroup` prefix.
+    pub reported_cgroup_root: String,
+    /// The trust domain's capacity and its two reserves.
+    pub domain: DomainConfig,
+    /// The grant node every reservation is charged to, under the domain.
+    pub grant_node: String,
+    /// The grant node's own limits. They may not exceed the work budget.
+    pub grant_limits: crate::quota::admission::Resources,
+    /// How long a deployment controller lease lasts, in milliseconds.
+    pub lease_ms: u64,
+    /// How old the domain watchdog's heartbeat may be and still count as live.
+    /// Past it, timed-job admission closes. The watchdog reads the same bound.
+    pub watchdog_stale_after_ms: u64,
+    /// How long `prepare` waits for the watchdog to acknowledge a deadline
+    /// before it abandons the held job. A job is never activated on a deadline
+    /// nobody has acknowledged.
+    pub deadline_ack_wait_ms: u64,
+    /// How long the watchdog gives a timed job between `SIGTERM` and `SIGKILL`
+    /// when its deadline passes.
+    pub deadline_grace_ms: u64,
+    /// The operator's replica ceiling per worker type (`scope.service_id`). A
+    /// worker type absent from this map has no reservation authority and is
+    /// refused by name: a ceiling is never inferred from a request.
+    pub worker_max: BTreeMap<String, u64>,
+    /// How many events the journal keeps. Retention is a count budget, and a
+    /// cursor older than it is an explicit gap, never silently resumed
+    /// elsewhere.
+    pub max_events: usize,
+    /// What this daemon bounds its streams by: how many one principal may hold
+    /// open, how much it buffers for a reader that is not draining, and how
+    /// often an open stream's authority is checked again.
+    pub streams: wire_streams::Bounds,
+    /// The log capture this daemon runs, if any. With none configured nothing
+    /// is captured and `logs` is reported as `false`: a capability is never
+    /// advertised for a source that does not exist.
+    pub capture: Option<LogCapture>,
+    /// The profiles this daemon has passed. An empty list is a valid report.
+    pub profiles: Vec<String>,
+    /// The egress endpoint names an operator declared. Empty by default: the
+    /// collector is never added for a caller.
+    pub egress_endpoints: Vec<String>,
+    /// How the storage bound of this host was proven. `Observed` never claims
+    /// a hard bound, and refuses a hostile-writer profile.
+    pub storage: StorageCapability,
+    /// A test hook. `None` in every served configuration.
+    pub crash_at: Option<CrashPoint>,
+    /// Which operation `crash_at` fires for. `None` is every operation.
+    pub crash_op: Option<String>,
+    #[cfg(debug_assertions)]
+    pub defeat: Defeat,
+}
+
+/// The log capture one daemon runs: the bounded spool its jobs' output is
+/// written to, and the redactor the public stream is produced with. The raw
+/// spool it creates is reachable only through `Pipeline::enroll_monitor`, which
+/// is CCSD's (`ccsd-container-log-adapter`); no wire operation here reads it.
+pub struct LogCapture {
+    pub settings: log_pipeline::Settings,
+    /// What the capture may do with output it cannot scan. With no monitor
+    /// enrolled, a profile that declares the unmonitored-output gap is the
+    /// only honest setting: it publishes to the capture frontier and never
+    /// reports complete coverage.
+    pub monitoring: Monitoring,
+    pub redactor: log_pipeline::detect::Redactor,
+}
+
+impl Config {
+    /// A configuration with the contract's defaults: one grant node, the
+    /// `native-worker` profile, no egress, and an observed disk bound.
+    pub fn new(dir: PathBuf, boot_id: &str, cgroup_root: PathBuf, reported: &str) -> Config {
+        use crate::quota::admission::Resources;
+        let capacity = Resources {
+            memory_bytes: 64 << 30,
+            cpu_millis: 64_000,
+            pids: 65_536,
+            containers: 256,
+            pulls: 16,
+            expanded_bytes: 1 << 40,
+            writable_bytes: 1 << 40,
+            log_bytes: 1 << 30,
+            records: 1 << 20,
+            streams: 256,
+            connections: 1024,
+            network_buffer_bytes: 1 << 30,
+        };
+        let reserve = Resources {
+            memory_bytes: 1 << 30,
+            cpu_millis: 1_000,
+            pids: 1_024,
+            containers: 1,
+            pulls: 1,
+            expanded_bytes: 1 << 30,
+            writable_bytes: 1 << 30,
+            log_bytes: 1 << 20,
+            records: 4_096,
+            streams: 4,
+            connections: 16,
+            network_buffer_bytes: 1 << 20,
+        };
+        let domain = DomainConfig {
+            capacity,
+            control_plane: reserve,
+            headroom: reserve,
+        };
+        let grant_limits = domain.work_budget().unwrap_or_default();
+        Config {
+            dir,
+            boot_id: boot_id.to_owned(),
+            cgroup_root,
+            reported_cgroup_root: reported.trim_end_matches('/').to_owned(),
+            domain,
+            grant_node: "grant-root".to_owned(),
+            grant_limits,
+            lease_ms: crate::reservations::DEFAULT_LEASE_MS,
+            watchdog_stale_after_ms: 5_000,
+            deadline_ack_wait_ms: 5_000,
+            deadline_grace_ms: 2_000,
+            worker_max: BTreeMap::new(),
+            max_events: crate::journal::DEFAULT_MAX_EVENTS,
+            streams: wire_streams::Bounds::default(),
+            capture: None,
+            profiles: vec!["native-worker".to_owned()],
+            egress_endpoints: vec![],
+            storage: StorageCapability::PROVEN_TODAY,
+            crash_at: None,
+            crash_op: None,
+            #[cfg(debug_assertions)]
+            defeat: Defeat::None,
+        }
+    }
+}
+
+// ---- the server -------------------------------------------------------------
+
+/// One prepared or running incarnation, as this daemon instance holds it. None
+/// of it survives a restart: `recovery::reconcile` decides from the journal and
+/// the host, never from memory.
+struct Job {
+    /// The only write end of the job's barrier pipe. Dropping it closes the
+    /// barrier, and the held job exits without running any image code.
+    barrier: Option<Barrier>,
+    /// The rest of the launcher's status stream, kept so the descriptor the
+    /// job writes to stays open.
+    _status: std::fs::File,
+    reap: Option<Box<dyn FnOnce() -> i32 + Send>>,
+}
+
+pub struct Server {
+    journal: Arc<Journal>,
+    auth: Arc<Authority>,
+    ledger: Arc<Ledger>,
+    /// The capacity authority: the controller lease, its fenced epochs and the
+    /// replica reservations.
+    reservations: Arc<Reservations>,
+    /// This daemon's handle on the domain watchdog. It enrolls and reads; it
+    /// never enforces, because the enforcer must not be the process that dies.
+    deadlines: Arc<watchdog::Enroller>,
+    launcher: Arc<dyn HoldLauncher>,
+    probe: Box<dyn ProcessProbe + Send + Sync>,
+    /// The bounded capture spool and redacted public stream every job's output
+    /// goes to, when one is configured. `None` is a daemon that captures
+    /// nothing and advertises `logs: false`.
+    logs: Option<Arc<Pipeline>>,
+    /// The authorized redacted-log seam the `logs` stream reads through.
+    log_source: Option<Arc<LogSource>>,
+    /// Every stream this daemon holds open, and the capacity each is charged.
+    streams: Arc<Streams>,
+    caps: Capabilities,
+    cfg: Config,
+    jobs: Mutex<BTreeMap<String, Job>>,
+    /// What `recovery::reconcile` decided when this daemon opened.
+    recovery: RecoveryView,
+    /// The pidfd of every incarnation this daemon adopted at restart. Holding
+    /// them open means a PID the journal names cannot be reused under the
+    /// daemon's feet, so nothing it later signals is another process.
+    adopted: Mutex<Vec<Adopted>>,
+}
+
+/// What a restart decided, by incarnation. The pidfds themselves stay inside
+/// the server; this is the part a caller or a test can read.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RecoveryView {
+    pub adopted: Vec<IncarnationId>,
+    pub killed_unactivated: Vec<IncarnationId>,
+    pub exited_unobserved: Vec<IncarnationId>,
+    pub failed: Vec<IncarnationId>,
+    pub uncertain: Vec<(IncarnationId, String)>,
+    /// A PID that exists and is not the recorded process. Never signalled.
+    pub foreign_pids_untouched: Vec<(IncarnationId, u32)>,
+    pub killed_cgroups: Vec<String>,
+    /// Names under the reserved root that are not `inc-<uuid>`. Left alone.
+    pub unrecognized: Vec<String>,
+    /// Admission reservations freed because their holder is no longer live.
+    pub released_reservations: Vec<String>,
+    /// `(deployment, epoch)` of every controller lease this restart expired.
+    /// None of those epochs can act again.
+    pub expired_controllers: Vec<(String, u64)>,
+    /// Replica reservations the restart preserved. A new controller accounts
+    /// for each of them before it allocates another.
+    pub preserved_replicas: Vec<String>,
+    /// Replica reservations released because the journal reports their bound
+    /// incarnation gone.
+    pub released_replicas: Vec<String>,
+    /// Timed jobs whose enrolled deadline the live domain watchdog acknowledged
+    /// again at this restart. Enforcement was never interrupted.
+    pub deadlines_supervised: Vec<IncarnationId>,
+    /// Timed jobs terminated because no live watchdog would acknowledge their
+    /// deadline. A job is never left running past a deadline nobody holds.
+    pub deadlines_terminated_unsupervised: Vec<IncarnationId>,
+    /// Deadlines released because the journal no longer holds their incarnation
+    /// live. Nothing is supervised for a job that is already over.
+    pub deadlines_released: Vec<IncarnationId>,
+    /// Enrollment records this restart could not read, with the reason. Each is
+    /// an unknown deadline, never a met one.
+    pub deadlines_unknown: Vec<String>,
+}
+
+impl RecoveryView {
+    fn of(r: &Report) -> RecoveryView {
+        RecoveryView {
+            adopted: r.adopted.iter().map(|a| a.incarnation.clone()).collect(),
+            killed_unactivated: r.killed_unactivated.clone(),
+            exited_unobserved: r.exited_unobserved.clone(),
+            failed: r.failed.clone(),
+            uncertain: r.uncertain.clone(),
+            foreign_pids_untouched: r.foreign_pids_untouched.clone(),
+            killed_cgroups: r.killed_cgroups.clone(),
+            unrecognized: r.unrecognized.clone(),
+            ..RecoveryView::default()
+        }
+    }
+
+    fn note_restart(&mut self, r: &Restart) {
+        self.expired_controllers = r.expired_controllers.clone();
+        self.preserved_replicas = r.preserved_replicas.clone();
+    }
+}
+
+/// An error that stops a daemon from opening at all.
+#[derive(Debug)]
+pub enum OpenError {
+    Journal(JournalError),
+    Pipeline(PipelineError),
+    Recovery(recovery::RecoveryError),
+    Admission(crate::quota::admission::AdmissionError),
+    Reservations(ReservationError),
+    Watchdog(WatchdogError),
+    Io(io::Error),
+}
+
+impl std::fmt::Display for OpenError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            OpenError::Journal(e) => write!(f, "journal: {e}"),
+            OpenError::Pipeline(e) => write!(f, "log capture: {e:?}"),
+            OpenError::Recovery(e) => write!(f, "recovery: {e}"),
+            OpenError::Admission(e) => write!(f, "admission: {e}"),
+            OpenError::Reservations(e) => write!(f, "reservations: {e}"),
+            OpenError::Watchdog(e) => write!(f, "watchdog: {e}"),
+            OpenError::Io(e) => write!(f, "io: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for OpenError {}
+
+impl From<JournalError> for OpenError {
+    fn from(e: JournalError) -> OpenError {
+        OpenError::Journal(e)
+    }
+}
+impl From<recovery::RecoveryError> for OpenError {
+    fn from(e: recovery::RecoveryError) -> OpenError {
+        OpenError::Recovery(e)
+    }
+}
+impl From<crate::quota::admission::AdmissionError> for OpenError {
+    fn from(e: crate::quota::admission::AdmissionError) -> OpenError {
+        OpenError::Admission(e)
+    }
+}
+impl From<ReservationError> for OpenError {
+    fn from(e: ReservationError) -> OpenError {
+        OpenError::Reservations(e)
+    }
+}
+impl From<WatchdogError> for OpenError {
+    fn from(e: WatchdogError) -> OpenError {
+        OpenError::Watchdog(e)
+    }
+}
+impl From<io::Error> for OpenError {
+    fn from(e: io::Error) -> OpenError {
+        OpenError::Io(e)
+    }
+}
+
+impl Server {
+    /// Open the daemon: replay the journal, reconcile the host, free the
+    /// reservations of holders that are gone, then mark the token authority
+    /// recovered. Every request before this returns is refused as
+    /// `recovery-incomplete`, because the authority is not ready yet.
+    pub fn open(
+        cfg: Config,
+        launcher: Arc<dyn HoldLauncher>,
+        probe: Box<dyn ProcessProbe + Send + Sync>,
+    ) -> Result<Arc<Server>, OpenError> {
+        let mut opts = Options::new(&cfg.boot_id, &cfg.reported_cgroup_root);
+        opts.max_events = cfg.max_events;
+        #[cfg(debug_assertions)]
+        {
+            opts.defeat = match cfg.defeat {
+                Defeat::NoDurableRequest => crate::journal::Defeat::DisableDedup,
+                Defeat::NoIncarnationVerification => {
+                    crate::journal::Defeat::DisableIncarnationChecks
+                }
+                Defeat::None
+                | Defeat::CountRunningReplicasOnly
+                | Defeat::NoEpochFence
+                | Defeat::NoIndependentDeadline
+                | Defeat::NoStreamRecheck
+                | Defeat::NoStreamScope
+                | Defeat::SharedLogOffsets => crate::journal::Defeat::None,
+            };
+        }
+        let (journal, _replay) = Journal::open(&cfg.dir.join("journal"), opts)?;
+        let journal = Arc::new(journal);
+
+        // Reconcile the host before anything is served. A restart turns every
+        // operation with intent and no result into `unknown`; this decides what
+        // each process the journal names is now.
+        let report = recovery::reconcile(&journal, probe.as_ref())?;
+        let mut view = RecoveryView::of(&report);
+
+        let ledger = Arc::new(Ledger::open(&cfg.dir.join("admission"), cfg.domain)?);
+        if ledger.usage(&cfg.grant_node).is_none() {
+            ledger.add_grant(
+                crate::quota::admission::DOMAIN,
+                &cfg.grant_node,
+                cfg.grant_limits,
+            )?;
+        }
+        // The capture spool is opened before anything reconciles the ledger:
+        // every segment file is reconciled against its durable length, a
+        // capture that did not survive is marked as monitoring loss with its
+        // own gap record, and the spools it still holds are charged, so the
+        // ledger reconcile below cannot free a reservation this daemon holds.
+        let logs = match &cfg.capture {
+            None => None,
+            Some(c) => {
+                let (p, restored) = Pipeline::open(
+                    &cfg.dir.join("logs"),
+                    Arc::clone(&ledger),
+                    Arc::new(crate::journal::SystemClock),
+                    c.redactor.clone(),
+                    c.settings.clone(),
+                )
+                .map_err(OpenError::Pipeline)?;
+                tracing::info!(
+                    generation = restored.capture_generation,
+                    lost = restored.lost_capture.len(),
+                    "the log capture spool is open"
+                );
+                #[cfg(debug_assertions)]
+                if cfg.defeat == Defeat::SharedLogOffsets {
+                    p.set_defeat(crate::log_pipeline::Defeat::SharedOffsetSpace);
+                }
+                Some(Arc::new(p))
+            }
+        };
+
+        // Every incarnation the journal still holds in a charged phase, after
+        // reconcile moved the rest.
+        let live: std::collections::BTreeSet<String> = journal
+            .live_incarnations()
+            .iter()
+            .map(|i| i.id.to_string())
+            .collect();
+
+        // The capacity authority. Opening it expires every controller lease
+        // the previous daemon handed out and preserves every replica
+        // reservation, so a resumed controller is fenced and a successor
+        // inherits the capacity it must account for.
+        let mut settings = crate::reservations::Settings::new(&cfg.grant_node, cfg.grant_limits);
+        settings.lease_ms = cfg.lease_ms;
+        settings.worker_max = cfg.worker_max.clone();
+        let (reservations, restart) = Reservations::open(
+            &cfg.dir.join("controllers"),
+            Arc::clone(&ledger),
+            Arc::new(JournalRecord(Arc::clone(&journal))),
+            Arc::new(crate::journal::SystemClock),
+            settings,
+        )?;
+        #[cfg(debug_assertions)]
+        reservations.set_defeat(match cfg.defeat {
+            Defeat::CountRunningReplicasOnly => crate::reservations::Defeat::CountRunningOnly,
+            Defeat::NoEpochFence => crate::reservations::Defeat::NoEpochFence,
+            _ => crate::reservations::Defeat::None,
+        });
+        view.note_restart(&restart);
+        // A replica whose bound incarnation the journal reports gone is
+        // cleaned up; one it cannot speak for keeps its capacity.
+        view.released_replicas = reservations.reconcile(&live, true)?;
+
+        // The ledger's live inventory is only complete once the replica
+        // reservations are in it: each one is a holder of its own charge, and
+        // a replica the restart preserved must keep it. Reconciling against
+        // the incarnations alone would free every replica's capacity at every
+        // restart, which is exactly the over-capacity this feature prevents.
+        let mut inventory = live.clone();
+        inventory.extend(reservations.holders());
+        if let Some(p) = &logs {
+            inventory.extend(p.holders());
+        }
+        view.released_reservations = ledger.reconcile(&inventory, true)?;
+        let reservations = Arc::new(reservations);
+
+        // A reserved cgroup of an incarnation that is no longer live has had
+        // its members killed by reconcile. Remove the empty directory.
+        for name in probe.list_reserved()? {
+            let Some(uuid) = name.strip_prefix("inc-") else {
+                continue;
+            };
+            let Ok(id) = IncarnationId::parse(uuid) else {
+                continue;
+            };
+            if !live.contains(id.as_str()) {
+                let _ = probe.remove_cgroup(&name);
+            }
+        }
+
+        // Every deadline this domain previously admitted is re-checked before
+        // the first reply. One the live watchdog acknowledges again was never
+        // unenforced; one nobody will acknowledge is terminated, because a timed
+        // job must not keep running on a deadline no process holds.
+        let deadlines = Arc::new(watchdog::Enroller::open(
+            &cfg.dir.join(watchdog::DIR),
+            &cfg.boot_id,
+            Arc::new(crate::journal::SystemClock),
+            Duration::from_millis(cfg.watchdog_stale_after_ms),
+        )?);
+        let enrolled = deadlines.enrolled();
+        // An enrollment record that cannot be read is an unknown deadline,
+        // never a met one, and it never hides the records beside it.
+        for (record, why) in enrolled.unreadable {
+            view.deadlines_unknown.push(format!("{record}: {why}"));
+        }
+        for e in &enrolled.deadlines {
+            reconcile_deadline(
+                &journal,
+                probe.as_ref(),
+                &ledger,
+                &deadlines,
+                &cfg,
+                &live,
+                e,
+                &mut view,
+            );
+        }
+
+        std::fs::create_dir_all(cfg.dir.join("specs"))?;
+        // SAFETY: getuid cannot fail.
+        let uid = unsafe { libc::getuid() };
+        let auth = Authority::new(
+            Arc::clone(&journal),
+            Arc::new(crate::journal::SystemClock),
+            uid,
+        )?;
+        auth.mark_recovered();
+
+        let caps = Capabilities {
+            provider: "fastenv-native".to_owned(),
+            backend_version: 1,
+            protocol_versions: vec![PROTOCOL_VERSION],
+            tiers: vec![TIER.to_owned()],
+            profiles: cfg.profiles.clone(),
+            credential_modes: SERVED_CREDENTIAL_MODES.map(String::from).to_vec(),
+            operations: SERVED_MUTATIONS.map(String::from).to_vec(),
+            egress_endpoints: cfg.egress_endpoints.clone(),
+            disk: Some(match cfg.storage {
+                StorageCapability::Hard => DiskBound::Hard,
+                _ => DiskBound::Observed,
+            }),
+            durable_operations: true,
+            generations: true,
+            // Both streams are served on a connection of their own
+            // (`wire_streams`). The event stream is the durable journal, which
+            // every daemon has; the log stream exists only where a capture
+            // spool is configured, and a capability is never advertised for a
+            // source that does not exist.
+            events: true,
+            logs: logs.is_some(),
+            bounds: Bounds::default(),
+        };
+
+        let streams = Streams::new(Arc::clone(&ledger), &cfg.grant_node, cfg.streams);
+        let log_source = logs
+            .as_ref()
+            .map(|p| Arc::new(LogSource::new(Arc::clone(&journal), Arc::clone(p))));
+        Ok(Arc::new(Server {
+            journal,
+            auth,
+            ledger,
+            reservations,
+            deadlines,
+            launcher,
+            probe,
+            logs,
+            log_source,
+            streams,
+            caps,
+            cfg,
+            jobs: Mutex::new(BTreeMap::new()),
+            recovery: view,
+            adopted: Mutex::new(report.adopted),
+        }))
+    }
+
+    pub fn journal(&self) -> &Arc<Journal> {
+        &self.journal
+    }
+
+    pub fn authority(&self) -> &Arc<Authority> {
+        &self.auth
+    }
+
+    pub fn capabilities(&self) -> &Capabilities {
+        &self.caps
+    }
+
+    /// What `recovery::reconcile` decided when this daemon opened.
+    pub fn recovery(&self) -> &RecoveryView {
+        &self.recovery
+    }
+
+    /// How many adopted processes this daemon still holds a pidfd for. While a
+    /// pidfd is open the PID it names cannot come to mean another process.
+    pub fn adopted_pins(&self) -> usize {
+        self.adopted.lock().unwrap_or_else(|p| p.into_inner()).len()
+    }
+
+    pub fn ledger(&self) -> &Ledger {
+        &self.ledger
+    }
+
+    /// The bounded capture spool, where one is configured. The raw spool it
+    /// holds is reachable only through its own monitor enrollment; no wire
+    /// operation this server answers reads a raw byte.
+    pub fn logs(&self) -> Option<&Arc<Pipeline>> {
+        self.logs.as_ref()
+    }
+
+    /// The authorized redacted-log seam, for an in-process reader.
+    pub fn log_source(&self) -> Option<&Arc<LogSource>> {
+        self.log_source.as_ref()
+    }
+
+    /// Every stream this daemon holds open.
+    pub fn streams(&self) -> &Arc<Streams> {
+        &self.streams
+    }
+
+    /// The capacity authority: controller leases, epochs and replicas.
+    pub fn reservations(&self) -> &Arc<Reservations> {
+        &self.reservations
+    }
+
+    /// This daemon's handle on the domain watchdog. Enrollment and observation
+    /// only: enforcement belongs to the watchdog process.
+    pub fn deadlines(&self) -> &Arc<watchdog::Enroller> {
+        &self.deadlines
+    }
+
+    fn crash_if(&self, at: CrashPoint, op: &str) {
+        let this_op = self.cfg.crash_op.as_deref().is_none_or(|want| want == op);
+        if self.cfg.crash_at == Some(at) && this_op {
+            // The whole process stops here, with nothing flushed and no
+            // destructor run: exactly what a SIGKILL leaves behind. The
+            // barrier's write end closes with it, so every job this daemon
+            // holds reads EOF and runs no image code.
+            // SAFETY: `_exit` makes no allocation and runs no destructor.
+            unsafe { libc::_exit(CRASH_EXIT) };
+        }
+    }
+
+    // ---- the connection loop ------------------------------------------------
+
+    /// Serve connections behind the socket grant until the listener fails. One
+    /// thread per connection.
+    pub fn serve(self: &Arc<Self>, listener: UnixListener) -> io::Result<()> {
+        socket_grant::enable_passcred(&listener)?;
+        for stream in listener.incoming() {
+            let stream = stream?;
+            let me = Arc::clone(self);
+            std::thread::spawn(move || {
+                if let Err(e) = me.serve_connection(stream) {
+                    tracing::warn!(error = %e, "version 1 connection ended");
+                }
+            });
+        }
+        Ok(())
+    }
+
+    /// Serve one connection. Every request line presents a token and is bound
+    /// to the process that wrote it; a sender the daemon cannot pin is refused
+    /// as `peer-unverifiable` and no operation runs.
+    pub fn serve_connection(self: &Arc<Self>, stream: UnixStream) -> io::Result<()> {
+        let mut conn = self.auth.connect_stream(&stream)?;
+        let mut writer = stream.try_clone()?;
+        let mut reader = FramedStreamReader::new(stream)?;
+        loop {
+            let (line, cred) = match reader.next_request() {
+                Ok(Some(item)) => item,
+                Ok(None) => break,
+                Err(e) => {
+                    tracing::warn!(error = %e, "framing error on a version 1 connection");
+                    write_line(
+                        &mut writer,
+                        &refusal_reply(&Refusal::new("request", socket_grant::TOKEN_INVALID, None)),
+                    )?;
+                    break;
+                }
+            };
+            let sender = u32::try_from(cred.pid)
+                .ok()
+                .filter(|&pid| pid > 0)
+                .and_then(|pid| SenderPeer::of(pid, cred.uid).ok());
+            // The token is the caller's secret. It is read out of the line
+            // here only because a stream must present it again for every
+            // recheck of its life; it is never logged and never put in a reply.
+            let token = serde_json::from_str::<Value>(&line)
+                .ok()
+                .and_then(|v| v.get("token").and_then(Value::as_str).map(str::to_owned));
+            let reply = match conn.admit_sender(&line, sender.as_ref().map(|p| p as &dyn PeerProof))
+            {
+                Admit::Reply(v) => v,
+                Admit::Admitted(adm) => {
+                    let principal = adm.authority().principal.clone();
+                    // A stream open takes the connection over: it carries no
+                    // further requests, and its reply is the first of many
+                    // lines. Everything else is one request, one reply.
+                    if let Some(kind) = Self::stream_query(&adm.request) {
+                        let caller = wire_streams::VerifiedCaller::of(adm.authority());
+                        let request = adm.request.clone();
+                        adm.commit();
+                        let socket = writer.try_clone()?;
+                        return self.serve_stream(
+                            caller,
+                            kind,
+                            &request,
+                            token,
+                            sender,
+                            socket,
+                            &mut writer,
+                        );
+                    }
+                    let reply = self.answer(&principal, &adm.request);
+                    // A grant commit only ever claims a version 0 fork name.
+                    adm.commit();
+                    reply
+                }
+            };
+            write_line(&mut writer, &reply)?;
+            if conn.should_close() {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// Answer one admitted line. `principal` comes from the gate, never from
+    /// the line.
+    pub fn answer(&self, principal: &str, req: &Value) -> Value {
+        if req.get("hello").is_some() {
+            return self.hello(req);
+        }
+        match req.get("query").and_then(Value::as_str) {
+            Some("operation") => return self.query_operation(principal, req),
+            Some("snapshot") => return self.query_snapshot(principal, req),
+            // A stream is not a request with a reply. `serve_connection`
+            // dispatches the two stream opens before they reach here, so a
+            // caller that sent one down a request connection is told what it
+            // must do instead.
+            Some(q) if StreamKind::of_query(q).is_some() => {
+                return refusal_reply(&Refusal::new(
+                    "query",
+                    &format!(
+                        "{q} opens a stream on a connection of its own, not on a request connection"
+                    ),
+                    Some(q),
+                ))
+            }
+            Some(other) => {
+                return refusal_reply(&Refusal::new(
+                    "query",
+                    &format!("{other:?} is not a query this server serves"),
+                    Some(&format!("query:{other}")),
+                ))
+            }
+            None => {}
+        }
+        // The controller and replica family is its own request shape on the
+        // same connection: it carries no `Mutation`, so it is dispatched
+        // before the envelope is decoded.
+        if let Some(op) = req
+            .get("body")
+            .and_then(|b| b.get("op"))
+            .and_then(Value::as_str)
+        {
+            if crate::reservations::is_controller_op(op) {
+                return self.controller(principal, req);
+            }
+        }
+        let line = req.to_string();
+        let env = match decode_envelope(&line, &self.caps.protocol_versions) {
+            Ok(e) => e,
+            Err(e) => return error_reply(&e),
+        };
+        self.mutate(principal, &env)
+    }
+
+    /// Which stream a line opens, if it opens one at all.
+    fn stream_query(req: &Value) -> Option<StreamKind> {
+        req.get("query")
+            .and_then(Value::as_str)
+            .and_then(StreamKind::of_query)
+    }
+
+    /// Serve one stream on the connection its open arrived on. The connection
+    /// carries no further requests: the reply to the open is the first of its
+    /// lines, and the reader cancels by closing its write half.
+    ///
+    /// Authority is rechecked for the stream's whole life against the token it
+    /// presented and the sender this daemon pinned when it was admitted. The
+    /// pidfd is held for as long as the stream is, so the pid cannot come to
+    /// mean another process underneath it.
+    #[allow(clippy::too_many_arguments)]
+    fn serve_stream(
+        &self,
+        caller: wire_streams::VerifiedCaller,
+        kind: StreamKind,
+        request: &Value,
+        token: Option<String>,
+        sender: Option<SenderPeer>,
+        socket: UnixStream,
+        writer: &mut UnixStream,
+    ) -> io::Result<()> {
+        let principal = caller.principal().to_owned();
+        let open = match StreamOpen::parse(request) {
+            Ok(o) => o,
+            Err(r) => return write_line(writer, &refusal_reply(&r)),
+        };
+        debug_assert_eq!(open.kind, kind);
+        // A stream needs both halves of what every request line needs: the
+        // token to check again, and the pinned sender to check it against.
+        let (Some(token), Some(peer)) = (token, sender) else {
+            return write_line(
+                writer,
+                &refusal_reply(&Refusal::new("peer", socket_grant::PEER_UNVERIFIABLE, None)),
+            );
+        };
+
+        let mut events = None;
+        let mut logs = None;
+        let resume = match kind {
+            StreamKind::Events => {
+                let scope = open.scope.clone().expect("parse requires it");
+                // A cursor past the head of the sequence is refused at the
+                // open, not answered with an empty stream.
+                if let Err(e) = self.journal.events_scoped(
+                    &principal,
+                    Some(&scope),
+                    open.incarnation.as_ref(),
+                    open.after,
+                    1,
+                ) {
+                    let r = e.refusal().unwrap_or_else(|| {
+                        Refusal::new(
+                            "after",
+                            &format!(
+                                "cursor-ahead: {} is past the head of the event sequence",
+                                open.after.0
+                            ),
+                            None,
+                        )
+                    });
+                    return write_line(writer, &refusal_reply(&r));
+                }
+                events = Some(EventFeed::new(
+                    Arc::clone(&self.journal),
+                    &principal,
+                    Some(scope),
+                    open.incarnation.clone(),
+                    open.after,
+                ));
+                json!(open.after)
+            }
+            StreamKind::Logs => {
+                let Some(pipeline) = self.logs.clone() else {
+                    return write_line(
+                        writer,
+                        &refusal_reply(&Refusal::new(
+                            "logs",
+                            &format!(
+                                "{}: this daemon captures no logs, so it serves no log stream",
+                                wire_streams::STREAM_NOT_SERVED
+                            ),
+                            Some("logs"),
+                        )),
+                    );
+                };
+                let inc = open.incarnation.clone().expect("parse requires it");
+                // The gate resolved this scope from the journal already. It is
+                // checked again here, so the stream does not depend on one
+                // check in one place for whose output it serves.
+                match self.journal.incarnation(&inc) {
+                    Some(v) if v.principal == principal => {}
+                    _ => {
+                        return write_line(
+                            writer,
+                            &refusal_reply(&Refusal::new(
+                                "incarnation",
+                                socket_grant::SCOPE_DENIED,
+                                None,
+                            )),
+                        )
+                    }
+                }
+                let version = open
+                    .redaction_version
+                    .clone()
+                    .unwrap_or_else(|| pipeline.redaction_version().to_owned());
+                // Where the read will start: the position asked for, or the
+                // start of what is retained. A raw position names no public
+                // segment and is refused by the read itself, by name.
+                let start = match open.from.filter(|c| c.segment != 0) {
+                    Some(c) => c,
+                    None => match pipeline.public_start(&inc) {
+                        Some(c) => c.position,
+                        None => {
+                            return write_line(
+                                writer,
+                                &refusal_reply(
+                                    &PipelineError::UnknownIncarnation {
+                                        incarnation: inc.to_string(),
+                                    }
+                                    .refusal(),
+                                ),
+                            )
+                        }
+                    },
+                };
+                // The position is checked before the stream is opened. A
+                // position in the raw offset space, or from another redaction
+                // version, is refused here by name and is never answered with
+                // whatever public bytes sit at that number. Retention is not
+                // refused: a reader behind it is given the explicit gap.
+                match pipeline.read_public(
+                    &crate::log_pipeline::PublicLogCursor {
+                        incarnation: inc.clone(),
+                        position: start,
+                        redaction_version: version.clone(),
+                    },
+                    1,
+                ) {
+                    Ok(_) | Err(PipelineError::PublicPruned { .. }) => {}
+                    Err(e) => return write_line(writer, &refusal_reply(&e.refusal())),
+                }
+                logs = Some(LogFeed::new(
+                    pipeline,
+                    &inc,
+                    open.from.filter(|c| c.segment != 0),
+                    Some(version.clone()),
+                    wire_streams::log_batch_bytes(open.buffer, self.cfg.streams.outbox_bytes),
+                ));
+                json!({ "segment": start.segment, "offset": start.offset, "redaction_version": version })
+            }
+        };
+
+        // The slot and its charge last exactly as long as the stream: the
+        // per-principal bound first, then the buffer reserved from the grant.
+        let slot = match self.streams.take(&principal) {
+            Ok(s) => s,
+            Err(r) => return write_line(writer, &refusal_reply(&r)),
+        };
+        let id = slot.id();
+        write_line(writer, &wire_streams::open_reply(id, &open, &resume))?;
+
+        let auth = Arc::clone(&self.auth);
+        let line = request.clone();
+        let want = principal.clone();
+        let recheck = Box::new(move || {
+            let seen = auth.recheck_read(&token, &peer as &dyn PeerProof, &line)?;
+            if seen != want {
+                return Err(Refusal::new(
+                    "token",
+                    socket_grant::TOKEN_AUDIENCE_MISMATCH,
+                    None,
+                ));
+            }
+            Ok(())
+        });
+        #[cfg(debug_assertions)]
+        let defeat = match self.cfg.defeat {
+            Defeat::NoStreamRecheck => wire_streams::Defeat::NoRecheck,
+            Defeat::NoStreamScope => wire_streams::Defeat::NoScope,
+            _ => wire_streams::Defeat::None,
+        };
+        let served = wire_streams::serve(
+            socket,
+            slot,
+            &open,
+            events,
+            logs,
+            recheck,
+            self.cfg.streams,
+            #[cfg(debug_assertions)]
+            defeat,
+        )?;
+        tracing::info!(
+            principal = %principal,
+            kind = kind.name(),
+            id = served.id,
+            reason = ?served.reason,
+            note = %served.note,
+            frames = served.frames,
+            backpressured = served.backpressured,
+            "a wire stream ended"
+        );
+        Ok(())
+    }
+
+    fn hello(&self, req: &Value) -> Value {
+        let offered: Vec<u32> = req
+            .get("hello")
+            .and_then(|h| h.get("versions"))
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_u64)
+                    .map(|v| v as u32)
+                    .collect()
+            })
+            .unwrap_or_default();
+        match negotiate(&offered, &self.caps.protocol_versions) {
+            Ok(version) => {
+                json!({"ok": true, "result": {"version": version, "capabilities": self.caps}})
+            }
+            Err(e) => error_reply(&e),
+        }
+    }
+
+    fn query_operation(&self, principal: &str, req: &Value) -> Value {
+        let Some(request) = req
+            .get("request")
+            .and_then(Value::as_str)
+            .and_then(|s| crate::backend::RequestId::parse(s).ok())
+        else {
+            return refusal_reply(&Refusal::new("request", "not a request id", None));
+        };
+        match self.journal.operation(principal, &request) {
+            Some(op) => json!({"ok": true, "result": op}),
+            // Never seen is never success. The caller may act under a new
+            // request ID; it may not read this as done.
+            None => json!({"ok": false, "error": {
+                "kind": "not_found",
+                "message": "no such request in this session's principal",
+            }}),
+        }
+    }
+
+    fn query_snapshot(&self, principal: &str, req: &Value) -> Value {
+        let scope = req.get("scope").cloned().unwrap_or(Value::Null);
+        let scope = match serde_json::from_value::<crate::backend::Scope>(scope) {
+            Ok(s) => s,
+            Err(e) => return refusal_reply(&Refusal::new("scope", &e.to_string(), None)),
+        };
+        let all = self.journal.snapshot(principal);
+        let snap = Snapshot {
+            revision: all.revision,
+            cursor: all.cursor,
+            services: all
+                .services
+                .into_iter()
+                .filter(|v| v.scope == scope)
+                .collect(),
+        };
+        json!({"ok": true, "result": snap})
+    }
+
+    // ---- the controller and replica family ----------------------------------
+
+    /// Answer one controller or replica line. The epoch, the generation, the
+    /// worker-type ceiling and the ancestry budget are all checked by
+    /// `reservations`; this only parses the line and names the session.
+    fn controller(&self, principal: &str, req: &Value) -> Value {
+        let env: ControllerEnvelope = match serde_json::from_value(req.clone()) {
+            Ok(e) => e,
+            Err(e) => return refusal_reply(&Refusal::new("request", &e.to_string(), None)),
+        };
+        if !self.caps.protocol_versions.contains(&env.protocol) {
+            return refusal_reply(&Refusal::new(
+                "protocol",
+                &format!(
+                    "version {} is not supported (supported {:?})",
+                    env.protocol, self.caps.protocol_versions
+                ),
+                Some("protocol-version"),
+            ));
+        }
+        // The session is durable before anything is reserved, the same as for
+        // a lifecycle mutation: a controller that lost its reply reconnects
+        // into the same session and its request IDs still mean one thing.
+        if let Err(e) = self.journal.open_session(principal, &env.session) {
+            return journal_error_reply(&e);
+        }
+        match self.reservations.serve(principal, &env) {
+            Ok(result) => json!({"ok": true, "result": result}),
+            Err(e) => {
+                let r = e.refusal();
+                json!({"ok": false, "error": {
+                    "kind": "refused",
+                    "message": r.to_string(),
+                    "refusal": r,
+                }})
+            }
+        }
+    }
+
+    // ---- mutations ----------------------------------------------------------
+
+    fn mutate(&self, principal: &str, env: &Envelope) -> Value {
+        // The shared admission rule runs first, in the server as in the client,
+        // so an unadvertised operation, tier, profile, mode or endpoint is
+        // refused by field before any side effect.
+        if let Err(r) = self.caps.admit(env) {
+            return refusal_reply(&r);
+        }
+        // A session is durable, and `begin` refuses an unopened one. Opening is
+        // idempotent for the principal that owns it, so a caller that lost its
+        // reply and reconnected keeps its retry window.
+        if let Err(e) = self.journal.open_session(principal, &env.session) {
+            return journal_error_reply(&e);
+        }
+        // The defeated server does not verify the caller's request against the
+        // durable record: it treats every line as a new request. A caller that
+        // lost its reply and retried then gets its effect a second time.
+        #[cfg(debug_assertions)]
+        let defeated = (self.cfg.defeat == Defeat::NoDurableRequest)
+            .then(|| rerequested(env))
+            .flatten();
+        #[cfg(debug_assertions)]
+        let env = defeated.as_ref().unwrap_or(env);
+        let ticket = match self.journal.begin(principal, env) {
+            Ok(Begin::Fresh(t)) => t,
+            Ok(Begin::Replay(op)) => return json!({"ok": true, "result": op}),
+            Err(e) => return journal_error_reply(&e),
+        };
+        self.crash_if(CrashPoint::AfterIntent, env.body.op());
+        let done = match &env.body {
+            Mutation::Create { spec } => self.do_create(&ticket, env, spec),
+            Mutation::Prepare => self.do_prepare(&ticket, env),
+            Mutation::Activate => self.do_activate(&ticket, env),
+            Mutation::Stop { grace_secs } => self.do_stop(&ticket, env, *grace_secs),
+            Mutation::Remove => self.do_remove(&ticket, env),
+            // `Capabilities::admit` refused every other operation above.
+            other => Err(StepError::Refused(Refusal::new(
+                "op",
+                &format!("{} does not implement {}", self.caps.provider, other.op()),
+                Some(&format!("op:{}", other.op())),
+            ))),
+        };
+        self.finish(&ticket, done)
+    }
+
+    /// Journal the outcome, then reply. A refusal that reached here already had
+    /// durable intent, so it is a failed operation and not a bare refusal: the
+    /// request ID is spent either way.
+    fn finish(&self, ticket: &Ticket, done: Result<Step, StepError>) -> Value {
+        self.crash_if(CrashPoint::BeforeResult, &ticket.op);
+        let (outcome, lifecycle, refusal) = match done {
+            Ok(step) => (Outcome::Succeeded(step.result), step.lifecycle, None),
+            Err(StepError::Refused(r)) => (Outcome::Failed(r.reason.clone()), None, Some(r)),
+            Err(StepError::RefusedWithLifecycle { refusal, lifecycle }) => (
+                Outcome::Failed(refusal.reason.clone()),
+                Some(lifecycle),
+                Some(refusal),
+            ),
+            Err(StepError::Failed { reason, lifecycle }) => {
+                (Outcome::Failed(reason), lifecycle, None)
+            }
+            Err(StepError::Unknown(reason)) => {
+                return match self.journal.mark_unknown(ticket, &reason) {
+                    Ok(op) => json!({"ok": true, "result": op}),
+                    Err(e) => journal_error_reply(&e),
+                }
+            }
+        };
+        match self.journal.complete(ticket, outcome, lifecycle) {
+            Ok(Completed { operation, durable }) => {
+                if let Some(r) = refusal {
+                    return json!({"ok": false, "error": {
+                        "kind": "refused",
+                        "message": r.to_string(),
+                        "refusal": r,
+                        "operation": operation,
+                    }});
+                }
+                let mut v = json!({"ok": true, "result": operation});
+                if !durable {
+                    v["result"]["durable"] = json!(false);
+                }
+                v
+            }
+            Err(e) => journal_error_reply(&e),
+        }
+    }
+
+    fn do_create(
+        &self,
+        ticket: &Ticket,
+        env: &Envelope,
+        spec: &ServiceSpec,
+    ) -> Result<Step, StepError> {
+        // The profile is admitted against the storage bound this host proved.
+        // An observed bound refuses a hostile-writer profile rather than
+        // substituting polling for a bound it does not have.
+        self.ledger
+            .admit_profile(&spec.profile, self.cfg.storage)
+            .map_err(|e| StepError::Refused(e.refusal()))?;
+        let generation = self
+            .journal
+            .allocate_generation(ticket, spec)
+            .map_err(journal_step_error)?;
+        // The spec is immutable once its generation is allocated: it is written
+        // once, under the generation's key, and never rewritten.
+        self.write_spec(&ticket.principal, env, generation, spec)
+            .map_err(|e| StepError::Failed {
+                reason: format!("the generation spec cannot be stored: {e}"),
+                lifecycle: None,
+            })?;
+        Ok(Step {
+            result: json!({"generation": generation.get()}),
+            lifecycle: None,
+        })
+    }
+
+    fn do_prepare(&self, ticket: &Ticket, env: &Envelope) -> Result<Step, StepError> {
+        // Losing the watchdog closes timed-job admission. This runs before an
+        // incarnation is allocated, anything is charged and anything is
+        // launched, so a refusal costs the caller nothing.
+        self.admit_deadline(ticket, env)?;
+        let incarnation = self
+            .journal
+            .allocate_incarnation(ticket)
+            .map_err(journal_step_error)?;
+        let generation = self
+            .journal
+            .incarnation(&incarnation)
+            .map(|v| v.generation)
+            .ok_or_else(|| StepError::Failed {
+                reason: "the incarnation just allocated is not in the journal".to_owned(),
+                lifecycle: None,
+            })?;
+        let spec = self
+            .read_spec(&ticket.principal, env, generation)
+            .map_err(|e| StepError::Failed {
+                reason: format!("the generation spec cannot be read: {e}"),
+                lifecycle: Some((incarnation.clone(), Lifecycle::Failed, None)),
+            })?;
+        let fail = |reason: String| StepError::Failed {
+            reason,
+            lifecycle: Some((incarnation.clone(), Lifecycle::Failed, None)),
+        };
+        self.journal
+            .transition(&incarnation, Lifecycle::Preparing, None, None)
+            .map_err(journal_step_error)?;
+
+        // Admission before any launch: memory, CPU, pids, disk and one
+        // container slot, charged to the grant and every ancestor in one step.
+        // Nothing is charged by a refusal.
+        let guarantee = if self.cfg.storage == StorageCapability::Hard {
+            DiskGuarantee::Hard
+        } else {
+            DiskGuarantee::Observed
+        };
+        self.ledger
+            .admit_workload(
+                incarnation.as_str(),
+                &self.cfg.grant_node,
+                &spec.limits,
+                &self.cfg.cgroup_root,
+                guarantee,
+                self.cfg.storage,
+            )
+            .map_err(|e| {
+                let r = e.refusal();
+                StepError::Failed {
+                    reason: format!("{}: {}", r.field, r.reason),
+                    lifecycle: Some((incarnation.clone(), Lifecycle::Failed, None)),
+                }
+            })?;
+
+        let step = self.launch(&incarnation, &spec);
+        if step.is_err() {
+            let _ = self.ledger.release(incarnation.as_str());
+        }
+        step.map_err(|e| match e {
+            StepError::Failed { reason, .. } => fail(reason),
+            other => other,
+        })?;
+        // The deadline is enrolled with the watchdog, and acknowledged by it,
+        // before the incarnation is `Prepared` and so before it can activate.
+        // The job is held at its barrier throughout, so losing either half of
+        // the acknowledgment leaves it there for cleanup and runs no image code.
+        self.enroll_deadline(&incarnation, &spec)?;
+        self.journal
+            .transition(&incarnation, Lifecycle::Prepared, None, None)
+            .map_err(journal_step_error)?;
+        let _ = self.ledger.set_phase(incarnation.as_str(), Phase::Prepared);
+        let pid = self
+            .journal
+            .incarnation(&incarnation)
+            .and_then(|v| v.identity.map(|i| i.pid))
+            .unwrap_or_default();
+        Ok(Step {
+            result: json!({
+                "incarnation": incarnation.to_string(),
+                "generation": generation.get(),
+                "pid": pid,
+            }),
+            lifecycle: None,
+        })
+    }
+
+    // ---- the independent deadline -------------------------------------------
+
+    /// Refuse a timed job while this domain has no live watchdog. It reads the
+    /// current generation's immutable spec, because the spec is what says
+    /// whether the job is timed; a spec it cannot resolve is left to the
+    /// ordinary path, which refuses an absent service by name.
+    fn admit_deadline(&self, ticket: &Ticket, env: &Envelope) -> Result<(), StepError> {
+        #[cfg(debug_assertions)]
+        if self.cfg.defeat == Defeat::NoIndependentDeadline {
+            return Ok(());
+        }
+        let Some(g) = env.expected_generation.or_else(|| {
+            self.journal
+                .current_generation(&ticket.principal, &env.scope)
+        }) else {
+            return Ok(());
+        };
+        let Ok(spec) = self.read_spec(&ticket.principal, env, g) else {
+            return Ok(());
+        };
+        if deadline_secs(&spec).is_none() {
+            return Ok(());
+        }
+        let supervision = self.deadlines.supervision();
+        if supervision.live_epoch().is_some() {
+            return Ok(());
+        }
+        Err(StepError::Refused(Refusal::new(
+            "limits.wall_clock_secs",
+            &format!("watchdog-unavailable: {}", supervision.reason()),
+            Some("deadline"),
+        )))
+    }
+
+    /// Enroll the held job's deadline with the domain watchdog and wait for its
+    /// acknowledgment. The pinned identity is the journal's own durable record,
+    /// never a second observation. A deadline that is not acknowledged abandons
+    /// the held job: the barrier closes, the cgroup goes and the reservation is
+    /// released, so no image code ever runs on an unsupervised deadline.
+    fn enroll_deadline(&self, inc: &IncarnationId, spec: &ServiceSpec) -> Result<(), StepError> {
+        let Some(secs) = deadline_secs(spec) else {
+            return Ok(());
+        };
+        #[cfg(debug_assertions)]
+        if self.cfg.defeat == Defeat::NoIndependentDeadline {
+            self.defeated_deadline_in_this_daemon(inc, secs);
+            return Ok(());
+        }
+        // Every refusal from here gives the held job and its deadline back
+        // before it answers: the barrier closes so no image code runs, the
+        // cgroup and the reservation go, and the enrollment is released. The
+        // incarnation fails with the refusal, so nothing stays live.
+        let refuse = |reason: String| -> StepError {
+            let _ = self.deadlines.release(inc);
+            self.abandon_prepared(inc);
+            StepError::RefusedWithLifecycle {
+                refusal: Refusal::new("limits.wall_clock_secs", &reason, Some("deadline")),
+                lifecycle: (inc.clone(), Lifecycle::Failed, None),
+            }
+        };
+        let Some(process) = self.journal.incarnation(inc).and_then(|v| v.identity) else {
+            return Err(refuse(
+                "identity-not-durable: a deadline is pinned to the exact process, and none is \
+                 durable"
+                    .to_owned(),
+            ));
+        };
+        let supervision = self.deadlines.supervision();
+        let Some(epoch) = supervision.live_epoch() else {
+            return Err(refuse(format!(
+                "watchdog-unavailable: {}",
+                supervision.reason()
+            )));
+        };
+        let now = crate::journal::Clock::now_ms(&crate::journal::SystemClock);
+        // The deadline is measured from preparation, not from the release of the
+        // barrier. The job runs no code until it activates, so a deadline from
+        // here can only fire earlier than one from activation, never later: the
+        // bound stays a bound.
+        let Some(deadline) =
+            std::num::NonZeroU64::new(now.saturating_add(secs.saturating_mul(1000)))
+        else {
+            return Err(refuse(
+                "no-clock: the host clock cannot time a deadline".to_owned(),
+            ));
+        };
+        let grace = std::num::NonZeroU64::new(self.cfg.deadline_grace_ms.max(1))
+            .unwrap_or(std::num::NonZeroU64::MIN);
+        let intent = DeadlineIntent {
+            incarnation: inc.clone(),
+            process,
+            deadline_unix_ms: deadline,
+            kill_grace_ms: grace,
+        };
+        if let Err(e) = self.deadlines.enroll_durably(&intent) {
+            return Err(refuse(format!("deadline-not-durable: {e}")));
+        }
+        if let Err(e) = self.deadlines.await_acknowledgment(
+            inc,
+            epoch,
+            Duration::from_millis(self.cfg.deadline_ack_wait_ms),
+        ) {
+            return Err(refuse(format!("deadline-not-acknowledged: {e}")));
+        }
+        Ok(())
+    }
+
+    /// A timed job activates only against an acknowledgment from the watchdog
+    /// that is live now. An acknowledgment a dead generation wrote is not one.
+    fn require_deadline_ack(
+        &self,
+        ticket: &Ticket,
+        env: &Envelope,
+        inc: &IncarnationId,
+    ) -> Result<(), StepError> {
+        #[cfg(debug_assertions)]
+        if self.cfg.defeat == Defeat::NoIndependentDeadline {
+            return Ok(());
+        }
+        let Some(view) = self.journal.incarnation(inc) else {
+            return Ok(());
+        };
+        let Ok(spec) = self.read_spec(&ticket.principal, env, view.generation) else {
+            return Ok(());
+        };
+        if deadline_secs(&spec).is_none() {
+            return Ok(());
+        }
+        let refuse = |reason: String| {
+            StepError::Refused(Refusal::new(
+                "limits.wall_clock_secs",
+                &reason,
+                Some("deadline"),
+            ))
+        };
+        match self.deadlines.observation(inc) {
+            WatchdogObservation::Acknowledged { .. } => Ok(()),
+            WatchdogObservation::Unavailable { reason } => {
+                Err(refuse(format!("watchdog-unavailable: {reason}")))
+            }
+            WatchdogObservation::Unknown(why) => {
+                Err(refuse(format!("deadline-unknown: {why}")))
+            }
+            other => Err(refuse(format!(
+                "deadline-not-acknowledged: the live watchdog has not acknowledged this deadline ({other:?})"
+            ))),
+        }
+    }
+
+    /// End a job that is still held at its barrier, and give back everything
+    /// `prepare` took for it. No image code has run, so nothing of the
+    /// workload is lost by it.
+    fn abandon_prepared(&self, inc: &IncarnationId) {
+        let name = cgroup_name(inc);
+        self.close_barrier(inc);
+        self.reap(inc);
+        let _ = recovery::kill_and_remove(self.probe.as_ref(), &name);
+        let _ = self.ledger.release(inc.as_str());
+        self.jobs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(inc.as_str());
+    }
+
+    /// The defeated deadline: a timer inside the request-serving daemon, which
+    /// is the design this feature exists to replace. Nothing is enrolled, so
+    /// the deadline lives only as long as this process does.
+    #[cfg(debug_assertions)]
+    fn defeated_deadline_in_this_daemon(&self, inc: &IncarnationId, secs: u64) {
+        let Some(pin) = self
+            .journal
+            .incarnation(inc)
+            .and_then(|v| v.identity)
+            .and_then(|id| self.probe.pin(id.pid).ok().flatten())
+        else {
+            return;
+        };
+        let wait = Duration::from_secs(secs);
+        std::thread::spawn(move || {
+            std::thread::sleep(wait);
+            let _ = pin.kill();
+        });
+    }
+
+    /// Make the cgroup, start the job held at the barrier, place it in the
+    /// cgroup, then journal the identity the host reports for it. No image code
+    /// has run when this returns.
+    fn launch(&self, inc: &IncarnationId, spec: &ServiceSpec) -> Result<(), StepError> {
+        let name = cgroup_name(inc);
+        let limits = run_cgroup::Limits {
+            memory: spec.limits.memory_bytes,
+            pids: spec.limits.pids,
+            cpus: spec.limits.cpus,
+            cpu_weight: None,
+        };
+        let cgroup =
+            run_cgroup::create_cgroup(&self.cfg.cgroup_root, &name, &limits).map_err(|r| {
+                StepError::Failed {
+                    reason: format!("the run cgroup cannot be made: {r}"),
+                    lifecycle: None,
+                }
+            })?;
+        // A failure before the job is held leaves only the cgroup to remove.
+        let no_job = |reason: String| {
+            let _ = self.probe.remove_cgroup(&name);
+            StepError::Failed {
+                reason,
+                lifecycle: None,
+            }
+        };
+        let (mut barrier, read) =
+            Barrier::new(inc.clone()).map_err(|e| no_job(format!("the barrier pipe: {e}")))?;
+        let held: Held = self
+            .launcher
+            .prepare(&spec.command, read)
+            .map_err(|e| no_job(format!("the launcher did not hold the job: {e}")))?;
+        let Held {
+            pid,
+            status,
+            wait: reap,
+            output,
+        } = held;
+
+        // A failure once the job is held closes its barrier, so it exits
+        // without running any image code, waits for it, then removes the
+        // cgroup. Nothing is left running, unreaped or reserved.
+        let mut reap = Some(reap);
+        let mut abandon = |barrier: &mut Barrier, reason: String| -> StepError {
+            barrier.close();
+            if let Some(f) = reap.take() {
+                f();
+            }
+            let _ = self.probe.kill_cgroup(&name);
+            let _ = self.probe.remove_cgroup(&name);
+            StepError::Failed {
+                reason,
+                lifecycle: None,
+            }
+        };
+
+        // The job is held with every containment layer installed. Placing it in
+        // its cgroup now means the limits bind before the entrypoint execs, and
+        // the identity journalled below is an observation, not an intention.
+        let placed = std::fs::write(cgroup.join("cgroup.procs"), pid.to_string());
+        let observed = self.probe.observe(pid);
+        let identity = match (placed, observed) {
+            (Ok(()), Ok(Some(o))) if o.cgroup.ends_with(&name) => ProcessIdentity {
+                boot_id: self.cfg.boot_id.clone(),
+                pid,
+                start_time: o.start_time,
+                cgroup: o.cgroup,
+            },
+            (Err(e), _) => {
+                return Err(abandon(
+                    &mut barrier,
+                    format!("the job cannot be placed in {name}: {e}"),
+                ))
+            }
+            (_, Ok(Some(o))) => {
+                return Err(abandon(
+                    &mut barrier,
+                    format!("the held job reports cgroup {:?}, not {name}", o.cgroup),
+                ))
+            }
+            (_, Ok(None)) => return Err(abandon(&mut barrier, "the held job is gone".to_owned())),
+            (_, Err(e)) => {
+                return Err(abandon(
+                    &mut barrier,
+                    format!("the held job cannot be observed: {e}"),
+                ))
+            }
+        };
+        self.crash_if(CrashPoint::AfterLaunch, "prepare");
+        if let Err(e) = self.journal.record_identity(inc, identity.clone()) {
+            return Err(abandon(
+                &mut barrier,
+                format!("the identity is not durable: {e}"),
+            ));
+        }
+        if let Err(r) = barrier.bind_identity(identity) {
+            return Err(abandon(&mut barrier, format!("the barrier identity: {r}")));
+        }
+        self.jobs.lock().unwrap_or_else(|p| p.into_inner()).insert(
+            inc.to_string(),
+            Job {
+                barrier: Some(barrier),
+                _status: status,
+                reap,
+            },
+        );
+        // Last, once nothing else here can fail: the job is held at the
+        // barrier and has run no image code, so no byte of its output can have
+        // been written yet, and the capture cannot miss any of it.
+        self.start_capture(inc, output);
+        Ok(())
+    }
+
+    /// Take over the job's output. With a capture configured its bytes go to
+    /// the bounded spool and nowhere else; with none configured the pipe is
+    /// drained and discarded, because a job whose output nobody reads blocks
+    /// on a full pipe.
+    fn start_capture(&self, inc: &IncarnationId, output: Option<std::fs::File>) {
+        let Some(mut out) = output else {
+            return;
+        };
+        let (Some(pipeline), Some(capture)) = (self.logs.clone(), self.cfg.capture.as_ref()) else {
+            std::thread::spawn(move || {
+                let _ = io::copy(&mut out, &mut io::sink());
+            });
+            return;
+        };
+        let monitoring = capture.monitoring;
+        if let Err(e) = pipeline.open_capture(inc, monitoring) {
+            // A spool that cannot be charged is monitoring loss, not silence:
+            // the job runs with its output discarded and the capture says so.
+            tracing::warn!(incarnation = %inc, error = ?e, "no capture spool for this job");
+            std::thread::spawn(move || {
+                let _ = io::copy(&mut out, &mut io::sink());
+            });
+            return;
+        }
+        let inc = inc.clone();
+        std::thread::Builder::new()
+            .name("fastenv-capture".to_owned())
+            .spawn(move || {
+                // `pump` checks the spool's room before it takes a byte off
+                // the pipe, so a required-monitor profile backpressures the
+                // writer instead of discarding what it cannot store. It
+                // returns at EOF, having closed the capture.
+                match pipeline.pump(&inc, &mut out) {
+                    Ok(p) => tracing::debug!(incarnation = %inc, bytes = p.bytes, "capture ended"),
+                    Err(e) => tracing::warn!(incarnation = %inc, error = ?e, "capture ended"),
+                }
+            })
+            .ok();
+    }
+
+    fn do_activate(&self, ticket: &Ticket, env: &Envelope) -> Result<Step, StepError> {
+        let inc = ticket
+            .incarnation
+            .clone()
+            .ok_or_else(|| StepError::Refused(Refusal::new("incarnation", "none named", None)))?;
+        // A timed job activates only after its deadline is acknowledged. This
+        // runs before any lifecycle move, so a refused activation leaves the
+        // job prepared and held, exactly where cleanup can reach it.
+        self.require_deadline_ack(ticket, env, &inc)?;
+        // `Activating` needs the durable identity, so the journal refuses the
+        // move before any release can be authorized.
+        self.journal
+            .transition(&inc, Lifecycle::Activating, None, None)
+            .map_err(journal_step_error)?;
+        let view = self.journal.incarnation(&inc).ok_or_else(|| {
+            StepError::Refused(Refusal::new("incarnation", "unknown-incarnation", None))
+        })?;
+        let want = view.identity.clone().ok_or_else(|| {
+            StepError::Refused(Refusal::new("incarnation", "identity-not-durable", None))
+        })?;
+        // The identity is read from the host again now. A release is authorized
+        // only against what the journal holds and what the daemon sees.
+        let observed = match self.probe.observe(want.pid) {
+            Ok(Some(o)) => ProcessIdentity {
+                boot_id: self.cfg.boot_id.clone(),
+                pid: want.pid,
+                start_time: o.start_time,
+                cgroup: o.cgroup,
+            },
+            Ok(None) => {
+                return Err(StepError::Failed {
+                    reason: "the prepared job is gone".to_owned(),
+                    lifecycle: Some((inc, Lifecycle::Exited, Some(ExitView::Unobserved))),
+                })
+            }
+            Err(e) => {
+                return Err(StepError::Unknown(format!(
+                    "the prepared job cannot be observed: {e}"
+                )))
+            }
+        };
+        let grant = ActivationGrant::authorize(&self.journal, &inc, &observed)
+            .map_err(StepError::Refused)?;
+        let mut jobs = self.jobs.lock().unwrap_or_else(|p| p.into_inner());
+        let job = jobs.get_mut(inc.as_str()).ok_or_else(|| {
+            // Nothing in this daemon holds the barrier. Whatever is prepared was
+            // prepared by another instance, and its barrier closed when that
+            // instance died. The job cannot be released, and nothing pretends it was.
+            StepError::Refused(Refusal::new("incarnation", "barrier-closed", None))
+        })?;
+        let barrier = job.barrier.as_mut().ok_or_else(|| {
+            StepError::Refused(Refusal::new("incarnation", "barrier-closed", None))
+        })?;
+        // The release is the only external effect of `activate`. A crash after
+        // it and before the result leaves the operation `unknown`, which is
+        // what the contract says for an effect that cannot be re-run.
+        barrier.release(&grant).map_err(StepError::Refused)?;
+        drop(jobs);
+        let _ = self.ledger.set_phase(inc.as_str(), Phase::Running);
+        Ok(Step {
+            result: json!({"incarnation": inc.to_string(), "pid": want.pid}),
+            lifecycle: Some((inc, Lifecycle::Running, None)),
+        })
+    }
+
+    fn do_stop(
+        &self,
+        _ticket: &Ticket,
+        env: &Envelope,
+        grace_secs: u64,
+    ) -> Result<Step, StepError> {
+        let named = env
+            .incarnation
+            .clone()
+            .ok_or_else(|| StepError::Refused(Refusal::new("incarnation", "none named", None)))?;
+        let target = self.stop_target(env, &named)?;
+        let view = self.journal.incarnation(&target).ok_or_else(|| {
+            StepError::Refused(Refusal::new("incarnation", "unknown-incarnation", None))
+        })?;
+        let identity = view.identity.clone().ok_or_else(|| {
+            StepError::Refused(Refusal::new("incarnation", "identity-not-durable", None))
+        })?;
+
+        // A job this daemon still holds at the barrier has never run image
+        // code. Closing the barrier ends it without a signal.
+        let held = self
+            .jobs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get_mut(target.as_str())
+            .and_then(|j| j.barrier.as_mut().map(|b| b.is_held()))
+            .unwrap_or(false);
+
+        // `Stopping` is only on the lifecycle diagram from `Running`,
+        // `Prepared` through `Uncertain`, or `Uncertain`. A prepared job that
+        // never activated goes straight to `Exited`, which the diagram allows,
+        // and no state is invented for it.
+        if crate::journal::can_transition(view.lifecycle, Lifecycle::Stopping) {
+            self.journal
+                .transition(&target, Lifecycle::Stopping, None, None)
+                .map_err(journal_step_error)?;
+            let _ = self.ledger.set_phase(target.as_str(), Phase::Stopping);
+        }
+
+        let exit = if held {
+            // The barrier closes, the job reads EOF and exits 125 with
+            // `prepare barrier: ECANCELED`. No image code ever ran, and
+            // nothing was signalled.
+            self.close_barrier(&target);
+            ExitView::Code(crate::ns::SETUP_FAILED)
+        } else {
+            self.signal_proven(&target, &identity, grace_secs)?
+        };
+        // The cgroup takes whatever the entrypoint left behind. A member is
+        // killed by cgroup, never by a PID the daemon read from a file.
+        let name = cgroup_name(&target);
+        let _ = self.probe.kill_cgroup(&name);
+        self.reap(&target);
+        let _ = self.probe.remove_cgroup(&name);
+        let _ = self.ledger.release(target.as_str());
+        // The job is over, so its deadline is given back. Any terminal record
+        // the watchdog already wrote for it stays readable.
+        let _ = self.deadlines.release(&target);
+        Ok(Step {
+            result: json!({"incarnation": target.to_string(), "exit": exit}),
+            lifecycle: Some((target, Lifecycle::Exited, Some(exit))),
+        })
+    }
+
+    /// Which incarnation a `stop` acts on. Only the one the request named, and
+    /// only when the journal holds it under this principal and scope: `begin`
+    /// already refused anything else. The defeated server resolves the
+    /// service's live process instead, which is what makes a stale stop land
+    /// on the replacement.
+    fn stop_target(
+        &self,
+        env: &Envelope,
+        named: &IncarnationId,
+    ) -> Result<IncarnationId, StepError> {
+        #[cfg(debug_assertions)]
+        if self.cfg.defeat == Defeat::NoIncarnationVerification {
+            let live = self
+                .journal
+                .live_incarnations()
+                .into_iter()
+                .find(|v| v.scope == env.scope);
+            if let Some(v) = live {
+                return Ok(v.id);
+            }
+        }
+        let _ = env;
+        Ok(named.clone())
+    }
+
+    /// Signal the pinned process of `identity`, and nothing else. The pidfd is
+    /// opened for the journalled PID and then checked again: a start time or a
+    /// cgroup that is not the journalled one is a foreign process and is never
+    /// signalled.
+    fn signal_proven(
+        &self,
+        inc: &IncarnationId,
+        identity: &ProcessIdentity,
+        grace_secs: u64,
+    ) -> Result<ExitView, StepError> {
+        let pin = match self.probe.pin(identity.pid) {
+            Ok(Some(p)) => p,
+            Ok(None) => return Ok(ExitView::Unobserved),
+            Err(e) => {
+                return Err(StepError::Unknown(format!(
+                    "the target cannot be pinned: {e}"
+                )))
+            }
+        };
+        match pin.observed() {
+            Ok(Some(o)) if o.start_time == identity.start_time && o.cgroup == identity.cgroup => {}
+            Ok(None) => return Ok(ExitView::Unobserved),
+            Ok(Some(o)) => {
+                tracing::warn!(
+                    incarnation = %inc,
+                    pid = identity.pid,
+                    "the journalled PID is another process now; nothing is signalled"
+                );
+                let _ = o;
+                return Err(StepError::Refused(Refusal::new(
+                    "incarnation",
+                    "identity-mismatch",
+                    None,
+                )));
+            }
+            Err(e) => {
+                return Err(StepError::Unknown(format!(
+                    "the target cannot be re-observed: {e}"
+                )))
+            }
+        }
+        if grace_secs > 0 && pin.signal(libc::SIGTERM).is_ok() {
+            let deadline = std::time::Instant::now() + Duration::from_secs(grace_secs.min(600));
+            while std::time::Instant::now() < deadline {
+                match pin.observed() {
+                    Ok(None) => return Ok(ExitView::Signal(libc::SIGTERM)),
+                    _ => std::thread::sleep(Duration::from_millis(20)),
+                }
+            }
+        }
+        match pin.kill() {
+            Ok(()) => Ok(ExitView::Signal(libc::SIGKILL)),
+            Err(e) => Err(StepError::Unknown(format!(
+                "the target cannot be ended: {e}"
+            ))),
+        }
+    }
+
+    fn do_remove(&self, ticket: &Ticket, _env: &Envelope) -> Result<Step, StepError> {
+        let inc = ticket
+            .incarnation
+            .clone()
+            .ok_or_else(|| StepError::Refused(Refusal::new("incarnation", "none named", None)))?;
+        // `begin` refused anything but an exited or failed incarnation, so
+        // nothing here can end a running process.
+        let name = cgroup_name(&inc);
+        let _ = self.probe.kill_cgroup(&name);
+        self.reap(&inc);
+        let _ = self.probe.remove_cgroup(&name);
+        let _ = self.ledger.release(inc.as_str());
+        let _ = self.deadlines.release(&inc);
+        // The spool goes with the incarnation: its files are removed and both
+        // its reservations released. Cleanup takes no work budget.
+        if let Some(p) = &self.logs {
+            let _ = p.release_capture(&inc);
+        }
+        self.jobs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(inc.as_str());
+        Ok(Step {
+            result: json!({"incarnation": inc.to_string()}),
+            lifecycle: Some((inc, Lifecycle::Removed, None)),
+        })
+    }
+
+    fn close_barrier(&self, inc: &IncarnationId) {
+        if let Some(job) = self
+            .jobs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get_mut(inc.as_str())
+        {
+            if let Some(b) = job.barrier.take() {
+                b.abort();
+            }
+        }
+    }
+
+    fn reap(&self, inc: &IncarnationId) {
+        let reap = self
+            .jobs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get_mut(inc.as_str())
+            .and_then(|j| j.reap.take());
+        if let Some(f) = reap {
+            f();
+        }
+    }
+
+    // ---- the immutable generation spec --------------------------------------
+
+    fn spec_path(&self, principal: &str, env: &Envelope, g: Generation) -> PathBuf {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        h.update(principal.as_bytes());
+        h.update([0]);
+        h.update(env.scope.deployment_id.as_str().as_bytes());
+        h.update([0]);
+        h.update(env.scope.service_id.as_str().as_bytes());
+        h.update([0]);
+        h.update(g.get().to_le_bytes());
+        self.cfg
+            .dir
+            .join("specs")
+            .join(format!("{}.json", hex::encode(h.finalize())))
+    }
+
+    fn write_spec(
+        &self,
+        principal: &str,
+        env: &Envelope,
+        g: Generation,
+        spec: &ServiceSpec,
+    ) -> io::Result<()> {
+        let path = self.spec_path(principal, env, g);
+        let tmp = path.with_extension("tmp");
+        let bytes = serde_json::to_vec(spec).map_err(io::Error::other)?;
+        {
+            let mut f = std::fs::File::create(&tmp)?;
+            f.write_all(&bytes)?;
+            f.sync_all()?;
+        }
+        std::fs::rename(&tmp, &path)?;
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::File::open(dir).and_then(|d| d.sync_all());
+        }
+        Ok(())
+    }
+
+    fn read_spec(&self, principal: &str, env: &Envelope, g: Generation) -> io::Result<ServiceSpec> {
+        let bytes = std::fs::read(self.spec_path(principal, env, g))?;
+        let spec: ServiceSpec = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+        // The spec that comes back must be the one the generation was
+        // allocated for, or the journal and the store disagree and nothing runs.
+        match self.journal.spec_digest_of(principal, &env.scope, g) {
+            Some(d) if d == crate::journal::spec_digest(&spec) => Ok(spec),
+            other => Err(io::Error::other(format!(
+                "the stored spec digests to {}, and the journal holds {other:?}",
+                crate::journal::spec_digest(&spec)
+            ))),
+        }
+    }
+}
+
+/// What one operation's effect produced.
+struct Step {
+    result: Value,
+    lifecycle: Option<(IncarnationId, Lifecycle, Option<ExitView>)>,
+}
+
+/// Why one operation's effect did not produce a result.
+enum StepError {
+    /// Refused by field. The operation is recorded as failed.
+    Refused(Refusal),
+    /// Refused by field after an incarnation was allocated. The operation is
+    /// recorded as failed with the refusal, and the incarnation moves with it,
+    /// so a refusal never leaves a live incarnation nothing can use.
+    RefusedWithLifecycle {
+        refusal: Refusal,
+        lifecycle: (IncarnationId, Lifecycle, Option<ExitView>),
+    },
+    Failed {
+        reason: String,
+        lifecycle: Option<(IncarnationId, Lifecycle, Option<ExitView>)>,
+    },
+    /// The effect may or may not have happened. Never retried, never success.
+    Unknown(String),
+}
+
+/// The same mutation under a request ID nobody has seen. Only the defeat run
+/// in `mutate` calls it: it is what "no durable request verification" means.
+#[cfg(debug_assertions)]
+fn rerequested(env: &Envelope) -> Option<Envelope> {
+    let mut next = env.clone();
+    next.request = crate::backend::RequestId::parse(&crate::journal::fresh_uuid().ok()?).ok()?;
+    Some(next)
+}
+
+/// The wall clock a spec asks for, in seconds, or `None` when it is not a timed
+/// job. Zero is a service, not an unbounded deadline (`backend::Limits`).
+fn deadline_secs(spec: &ServiceSpec) -> Option<u64> {
+    spec.limits.wall_clock_secs.filter(|s| *s > 0)
+}
+
+/// Decide one previously admitted deadline at restart, before the first reply.
+///
+/// A deadline whose incarnation the journal no longer holds live is released. A
+/// deadline the watchdog that is live now acknowledges again stays enforced. A
+/// deadline nobody will acknowledge terminates its job: the alternative is a
+/// timed job running on a bound no process holds, which is the silence this
+/// feature exists to prevent.
+#[allow(clippy::too_many_arguments)]
+fn reconcile_deadline(
+    journal: &Arc<Journal>,
+    probe: &(dyn ProcessProbe + Send + Sync),
+    ledger: &Arc<Ledger>,
+    deadlines: &Arc<watchdog::Enroller>,
+    cfg: &Config,
+    live: &std::collections::BTreeSet<String>,
+    enrollment: &watchdog::Enrollment,
+    view: &mut RecoveryView,
+) {
+    let inc = enrollment.incarnation.clone();
+    if !live.contains(inc.as_str()) {
+        let _ = deadlines.release(&inc);
+        view.deadlines_released.push(inc);
+        return;
+    }
+    let supervised = match deadlines.supervision().live_epoch() {
+        Some(epoch) => deadlines
+            .await_acknowledgment(&inc, epoch, Duration::from_millis(cfg.deadline_ack_wait_ms))
+            .is_ok(),
+        None => false,
+    };
+    if supervised {
+        view.deadlines_supervised.push(inc);
+        return;
+    }
+    // Job policy: terminate. Members go by cgroup, by name, never by a PID read
+    // from a file, so nothing outside this incarnation's own cgroup is touched.
+    let name = cgroup_name(&inc);
+    let _ = recovery::kill_and_remove(probe, &name);
+    let _ = ledger.release(inc.as_str());
+    let note = "the timed job's deadline had no live watchdog at restart; terminated by job policy";
+    let current = journal.incarnation(&inc).map(|v| v.lifecycle);
+    let moved = match current {
+        Some(l) if crate::journal::can_transition(l, Lifecycle::Exited) => journal.transition(
+            &inc,
+            Lifecycle::Exited,
+            Some(ExitView::Signal(libc::SIGKILL)),
+            Some(note.to_owned()),
+        ),
+        // `Created` and `Preparing` have no exit the daemon can speak for.
+        _ => journal.transition(&inc, Lifecycle::Failed, None, Some(note.to_owned())),
+    };
+    match moved {
+        Ok(()) => {
+            let _ = deadlines.release(&inc);
+            view.deadlines_terminated_unsupervised.push(inc);
+        }
+        // The termination happened and the journal would not record it. That is
+        // an unknown deadline, never a met one.
+        Err(e) => view
+            .deadlines_unknown
+            .push(format!("{inc}: the termination is not durable: {e}")),
+    }
+}
+
+fn journal_step_error(e: JournalError) -> StepError {
+    match e.refusal() {
+        Some(r) => StepError::Refused(r),
+        None => StepError::Failed {
+            reason: e.to_string(),
+            lifecycle: None,
+        },
+    }
+}
+
+fn write_line(w: &mut impl Write, v: &Value) -> io::Result<()> {
+    let mut out = serde_json::to_string(v).map_err(io::Error::other)?;
+    out.push('\n');
+    w.write_all(out.as_bytes())
+}
+
+fn refusal_reply(r: &Refusal) -> Value {
+    json!({"ok": false, "error": {"kind": "refused", "message": r.to_string(), "refusal": r}})
+}
+
+fn error_reply(e: &crate::backend::BackendError) -> Value {
+    use crate::backend::BackendError;
+    match e {
+        BackendError::Refused(r) => refusal_reply(r),
+        other => json!({"ok": false, "error": {
+            "kind": "bad_request",
+            "message": other.to_string(),
+        }}),
+    }
+}
+
+fn journal_error_reply(e: &JournalError) -> Value {
+    match e.refusal() {
+        Some(r) => refusal_reply(&r),
+        None => json!({"ok": false, "error": {"kind": "failed", "message": e.to_string()}}),
+    }
+}
+
+// ---- the fixture host -------------------------------------------------------
+
+/// A fixture of the parts of a host the server needs and an ordinary uid
+/// cannot have: cgroup v2 delegation.
+///
+/// It is not a launch path and makes no containment claim. The journal, the
+/// admission ledger, the grant, the socket, the barrier, the launcher and every
+/// process are real; only cgroup *membership* is simulated. The fixture keeps a
+/// file per placed PID under its own directory, and reports that path in place
+/// of what `/proc/<pid>/cgroup` says, so the identity the journal records and
+/// the identity recovery proves are the fixture's, not the kernel's. Start
+/// times, pidfds, signals and kills are the kernel's throughout.
+///
+/// Grant-tier proof is the same server against [`recovery::LinuxProbe`] and a
+/// delegated cgroup subtree (`crates/fastenv/tests/grant_host.rs`).
+pub mod fixture {
+    use super::*;
+    use crate::recovery::{Observed, Pin};
+
+    /// The fixture's record of the host: which PID it placed in which
+    /// `inc-<id>`, and which PID it was told to report as another process.
+    #[derive(Clone)]
+    struct Lens {
+        root: PathBuf,
+        placed: PathBuf,
+        foreign: PathBuf,
+        reported: String,
+    }
+
+    impl Lens {
+        /// The `inc-<id>` the fixture placed `pid` in, if any. The daemon writes
+        /// the PID into `<cgroup>/inc-<id>/cgroup.procs`, which on this host is
+        /// an ordinary file, so the fixture reads those files back. A placement
+        /// is also kept beside the tree, so a restarted daemon sees the same
+        /// host it left.
+        fn placement(&self, pid: u32) -> Option<String> {
+            if let Ok(dir) = std::fs::read_dir(&self.root) {
+                for e in dir.filter_map(Result::ok) {
+                    let name = e.file_name().to_string_lossy().into_owned();
+                    if !name.starts_with("inc-") {
+                        continue;
+                    }
+                    let procs =
+                        std::fs::read_to_string(e.path().join("cgroup.procs")).unwrap_or_default();
+                    if procs.split_whitespace().any(|p| p == pid.to_string()) {
+                        let _ = std::fs::write(self.placed.join(pid.to_string()), &name);
+                        return Some(name);
+                    }
+                }
+            }
+            let kept = std::fs::read_to_string(self.placed.join(pid.to_string())).ok()?;
+            Some(kept.trim().to_owned())
+        }
+
+        fn is_foreign(&self, pid: u32) -> bool {
+            self.foreign.join(pid.to_string()).exists()
+        }
+
+        /// What the fixture says the host reports for `pid`.
+        fn skew(&self, pid: u32, o: Option<Observed>) -> Option<Observed> {
+            let mut o = o?;
+            if self.is_foreign(pid) {
+                // A reused PID: the process is live, and it is not the one any
+                // identity names. Both the start time and the cgroup differ.
+                o.start_time = o.start_time.wrapping_add(1);
+                o.cgroup = format!("{}/not-this-daemons", self.reported);
+                return Some(o);
+            }
+            if let Some(name) = self.placement(pid) {
+                o.cgroup = format!("{}/{name}", self.reported);
+            }
+            Some(o)
+        }
+    }
+
+    /// Tell the fixture host laid out under `dir` to report `pid` as another
+    /// process from now on: a different start time, and no membership of any
+    /// `inc-<id>`. That is what a reused PID looks like to the daemon. The real
+    /// process is untouched, so a test can show the daemon never signals it.
+    /// A test calls this while the daemon runs, so the daemon's next
+    /// observation is the changed one.
+    pub fn report_as_reused(dir: &Path, pid: u32) -> io::Result<()> {
+        let foreign = dir.join("foreign");
+        std::fs::create_dir_all(&foreign)?;
+        std::fs::write(foreign.join(pid.to_string()), b"1")
+    }
+
+    /// A fixture cgroup tree: a directory that answers `cgroup.controllers`,
+    /// plus a record of which PID was placed in which `inc-<id>`.
+    pub struct Host {
+        lens: Lens,
+    }
+
+    impl Host {
+        /// Lay out a fixture cgroup root under `dir` with `cpu`, `memory` and
+        /// `pids` "delegated", and an empty placement record.
+        pub fn new(dir: &Path) -> io::Result<Host> {
+            let root = dir.join("cgroup");
+            let placed = dir.join("placed");
+            let foreign = dir.join("foreign");
+            std::fs::create_dir_all(&root)?;
+            std::fs::create_dir_all(&placed)?;
+            std::fs::create_dir_all(&foreign)?;
+            std::fs::write(root.join("cgroup.controllers"), "cpu memory pids\n")?;
+            std::fs::write(root.join("cgroup.subtree_control"), "cpu memory pids\n")?;
+            Ok(Host {
+                lens: Lens {
+                    root,
+                    placed,
+                    foreign,
+                    reported: "/fastenv-fixture".to_owned(),
+                },
+            })
+        }
+
+        pub fn cgroup_root(&self) -> &Path {
+            &self.lens.root
+        }
+
+        /// The root as a member reports it. A fixture name, chosen so it cannot
+        /// be mistaken for a real delegated path.
+        pub fn reported_root(&self) -> String {
+            self.lens.reported.clone()
+        }
+
+        /// Report `pid` as another process from now on. See the free function
+        /// [`report_as_reused`], which a test calls while the daemon runs.
+        pub fn report_as_reused(&self, pid: u32) -> io::Result<()> {
+            std::fs::write(self.lens.foreign.join(pid.to_string()), b"1")
+        }
+
+        /// A probe that reads real `/proc` for start times and real pidfds for
+        /// pins, and substitutes the fixture's cgroup for a placed PID.
+        pub fn probe(&self) -> Probe {
+            Probe {
+                inner: recovery::LinuxProbe::new(&self.lens.root, ""),
+                lens: self.lens.clone(),
+            }
+        }
+    }
+
+    /// The fixture's view of the host. Every PID, start time, pidfd and signal
+    /// is the kernel's; the cgroup of a placed PID is the fixture's.
+    pub struct Probe {
+        inner: recovery::LinuxProbe,
+        lens: Lens,
+    }
+
+    impl ProcessProbe for Probe {
+        fn boot_id(&self) -> io::Result<String> {
+            self.inner.boot_id()
+        }
+
+        fn observe(&self, pid: u32) -> io::Result<Option<Observed>> {
+            Ok(self.lens.skew(pid, self.inner.observe(pid)?))
+        }
+
+        fn pin(&self, pid: u32) -> io::Result<Option<Box<dyn Pin>>> {
+            let Some(inner) = self.inner.pin(pid)? else {
+                return Ok(None);
+            };
+            Ok(Some(Box::new(FixturePin {
+                inner,
+                pid,
+                lens: self.lens.clone(),
+            })))
+        }
+
+        fn cgroup_pids(&self, name: &str) -> io::Result<Vec<u32>> {
+            let procs =
+                match std::fs::read_to_string(self.lens.root.join(name).join("cgroup.procs")) {
+                    Ok(s) => s,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(vec![]),
+                    Err(e) => return Err(e),
+                };
+            // Only a PID that is still alive, and that the fixture has not
+            // been told is another process now, is a member.
+            Ok(procs
+                .split_whitespace()
+                .filter_map(|p| p.parse::<u32>().ok())
+                .filter(|p| !self.lens.is_foreign(*p))
+                .filter(|p| matches!(recovery::observe_proc(Path::new("/proc"), *p), Ok(Some(_))))
+                .collect())
+        }
+
+        fn kill_cgroup(&self, name: &str) -> io::Result<()> {
+            // The fixture has no `cgroup.kill`, so it ends each member through
+            // its own pidfd. A PID that is gone is not signalled.
+            for pid in self.cgroup_pids(name)? {
+                if let Some(p) = self.inner.pin(pid)? {
+                    let _ = p.kill();
+                }
+            }
+            Ok(())
+        }
+
+        fn remove_cgroup(&self, name: &str) -> io::Result<()> {
+            // The fixture's controller files are ordinary files, which `rmdir`
+            // would refuse, so the whole directory goes. A live member is never
+            // forced out: the caller killed the cgroup first, and a member that
+            // is still alive keeps its own placement record.
+            if !self.cgroup_pids(name)?.is_empty() {
+                return Err(io::Error::other("the fixture cgroup still has members"));
+            }
+            match std::fs::remove_dir_all(self.lens.root.join(name)) {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(e),
+            }
+        }
+
+        fn list_reserved(&self) -> io::Result<Vec<String>> {
+            self.inner.list_reserved()
+        }
+    }
+
+    struct FixturePin {
+        inner: Box<dyn Pin>,
+        pid: u32,
+        lens: Lens,
+    }
+
+    impl Pin for FixturePin {
+        fn observed(&self) -> io::Result<Option<Observed>> {
+            Ok(self.lens.skew(self.pid, self.inner.observed()?))
+        }
+        fn kill(&self) -> io::Result<()> {
+            self.inner.kill()
+        }
+        fn signal(&self, sig: i32) -> io::Result<()> {
+            self.inner.signal(sig)
+        }
+    }
+}

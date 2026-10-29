@@ -144,6 +144,18 @@ async fn handle(config: Arc<Config>, call: Call) {
         "catalog.member" | "catalog.browser" | "catalog.owner" => {
             crate::api_catalog::worker_op(&config, call).await
         }
+        "surface.create"
+        | "surface.list"
+        | "surface.catalog"
+        | "surface.get"
+        | "surface.preview"
+        | "surface.preview_page"
+        | "surface.preview_action"
+        | "surface.preview_report"
+        | "surface.publish"
+        | "surface.revoke"
+        | "surface.page"
+        | "surface.action" => crate::surfaces::worker_op(&config, call).await,
         "eula.terms" | "eula.accept" | "eula.withdraw" | "eula.rights" | "dataset.admit"
         | "dataset.get" | "model.train" | "model.get" => {
             crate::eula::worker_op(&config, call).await

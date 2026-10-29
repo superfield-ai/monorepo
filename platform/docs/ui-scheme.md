@@ -1,6 +1,6 @@
 # Agent-generated company interfaces
 
-**Status:** integration contract, with the catalog live. Platform serves the versioned, principal-scoped catalog described in [The implemented catalog](#the-implemented-catalog) (`src/api_catalog.rs`). It does not yet host Chord or Vamp, store surface specs, or publish surfaces. The tables below distinguish existing Studio protocol vocabulary from proposed Platform API operations.
+**Status:** integration contract, with the catalog and surface publication live. Platform serves the versioned, principal-scoped catalog described in [The implemented catalog](#the-implemented-catalog) (`src/api_catalog.rs`). It stores tenant-scoped surface versions, executes preview checks, publishes and revokes them on the owner's proof, and serves them to members and browsers, as [The implemented surfaces](#the-implemented-surfaces) describes (`src/surfaces.rs`). It does not host the Vamp harness, which is Studio's TypeScript. The tables below distinguish existing Studio protocol vocabulary from proposed Platform API operations.
 
 ## Ownership and publication
 
@@ -18,7 +18,7 @@ The [Vamp harness](https://github.com/superfield-ai/studio/tree/main/vamp) check
 
 ## Proposed Platform API catalog
 
-These operation names describe the intended agent-visible catalog. The catalog route and the operations that [the implemented catalog](#the-implemented-catalog) lists are served. The others are **not implemented** in the current Git development server. Every operation requires a scoped principal, schema validation, idempotency for writes, tenant binding, and an auditable result.
+These operation names describe the intended agent-visible catalog. The catalog route, the surface routes and the operations that [the implemented catalog](#the-implemented-catalog) lists are served. The others are **not implemented** in the current Git development server. Every operation requires a scoped principal, schema validation, idempotency for writes, tenant binding, and an auditable result.
 
 | Domain | Read operations | Mutating operations |
 |---|---|---|
@@ -32,7 +32,7 @@ These operation names describe the intended agent-visible catalog. The catalog r
 | Data and secrets | `GET /v1/databases`, secret metadata only | provision database, request CCSD grant/rotation |
 | Telemetry | traces, metrics, logs, anomaly findings | alert and retention policy proposals |
 | Usage and billing | metered usage, price version, deferred-credit balance, amount owed, invoices, payment state | payment authorization and credit acceptance through separately authorized flow |
-| UI surfaces | `GET /v1/catalog`, `/v1/surfaces`, preview evidence | create spec version, preview, publish, revoke |
+| UI surfaces | `GET /v1/catalog` and `/v1/surfaces` (live, see [the implemented surfaces](#the-implemented-surfaces)) | create spec version, preview, publish, revoke (live) |
 
 The generated page receives only the subset of operations and data that its audience may use. Billing actions, secret grants, deployment promotion, and agent revocation require authority beyond merely rendering a button. The catalog carries schema and capability versions so an agent can generate a surface against a stable contract and revalidate it before publication.
 
@@ -62,3 +62,41 @@ A bearer that is present decides: one that is not a claimed agent's session is r
 **Not listed yet.** Dataset and model operations (tenant-scoped since `platform-dataset-admit-tenant-scope`, not yet in the table), EULA acceptance and withdrawal, request artifact and snapshot transfer, usage posting, and anything only the executor calls. Absence is safe. A later feature adds an operation by adding a row to the table in `src/api_catalog.rs`.
 
 **Evidence.** `tests/authorized_api_catalog.rs` reads the catalog as a member, a browser, an unrelated browser and the owner, compares each listed and omitted operation with the route, and sends forged capabilities, an edited catalog, a foreign tenant and stale digests. Its evidence is advisory: it runs against a real Platform binary and Postgres under the developer's uid, not under a protected runner.
+
+## The implemented surfaces
+
+`platform-surface-publication`. A surface is a Chord domain spec stored as data. Platform renders a fixed set of components, escapes every string, and serves two scripts of its own. Nothing a spec says is run.
+
+**Routes.** None needs a bearer at the auth layer. Each route identifies its caller itself and refuses what it cannot identify.
+
+| Route | Credential | Does |
+|---|---|---|
+| `POST /v1/surfaces` with `{"spec", "catalog", "audience"?}` | A claimed agent's session bearer (`member`) | Stores a version, or returns the one already stored. |
+| `GET /v1/surfaces`, `GET /v1/surfaces/:digest` | `member` | Lists the tenant's versions. Reads one with its spec, state, publication and latest evidence. |
+| `GET /v1/surfaces/catalogs/browser` | `member` | The tenant's browser catalog, to author a browser surface against. |
+| `POST /v1/surfaces/:digest/preview` | `member` | Executes the server checks, records them, and issues one browser proof URL per role and class. |
+| `GET /v1/surfaces/:digest/preview?token=`, `POST .../preview/action`, `POST .../preview/report` | A proof token | The preview page, its action round trips, and its report. |
+| `POST /v1/surfaces/:digest/publish` with `{"proof", "role"}`, `POST .../revoke` with `{"proof"}` | The owner's proof of possession | Publishes the version bound to a spec role, or revokes it. |
+| `GET /v1/surfaces/:digest/page?class=desktop\|mobile`, `POST /v1/surfaces/:digest/actions/:name` | A `member` bearer, or a browser's session cookie | Serves the published page, or runs one action. |
+
+**Versions are immutable and belong to one tenant.** The digest is the SHA-256 of the canonical spec, the catalog operations it binds and its audience. The same bytes in two tenants are two rows. A digest another tenant holds is `404 surface_not_found`. A database trigger refuses every update and delete of a version or of its evidence. A stored row is addressed by its digest, and a row that no longer hashes to it is not served.
+
+**A version is catalog-bound.** Creating one runs `POST /v1/catalog/check` over the capabilities the spec actually names, so a declaration can add a reference and never hide one. An unknown capability, a capability Platform does not offer (today only `view.navigate`), a stale policy digest or Chord version, and an operation the audience's catalog lacks are refused. Every entity and field must be one the audience's catalog describes. `audience` is `member` (default) or `browser`. A surface for browsers is written against the browser catalog, which holds no project data.
+
+**Executable content is refused.** A string with markup, a script or data scheme, a template expression, a control character or a backtick is `422 executable_content`. Any key or component outside the pinned contract is `422 spec_invalid`. A component the contract names and Platform cannot render (`form`, `chart`, `tree` and the rest) is `422 component_not_supported`. An unresolved binding, an unknown action, or a control with no label is `422 binding_unresolved`. A spec over 64 KB is `413`. A tenant holds at most 200 versions.
+
+**The server executes these checks, and records each as evidence.** The order is Vamp's: schema, vocabulary, bindings (`vamp`). Then every role is run against every declared action through the server's authority and compared with the spec's grants (`role_journey`). Then each role and class is rendered, and the rendered model is checked for accessible control names, table headers and a surface that holds something the role may see (`accessibility`, `responsive`). The authority is checked by name and by capability: the pinned library checks the capability alone, so a role holding one action could run a sibling that shares its capability. Platform requires both.
+
+**A real browser draws every role at its width.** A preview issues one single-use URL per role and class. The page carries a probe, Platform's own script, that clicks every control (each click is a server round trip that authorizes again under the token's role), tries every declared action the role lacks, measures its controls and reports. Platform compares the report with what it rendered and with the action calls it served for that token: controls and names, table headers, target size of at least 24 px, no sideways scroll, no script error, a viewport of at most 600 px for mobile and at least 900 px for desktop, and a refusal for each action the role lacks. A mismatch is recorded as a failed proof and spends the token. The report is the publisher's browser speaking. It is not an attestation by a protected runner, so the evidence is advisory.
+
+**Only the owner publishes or revokes.** The proof is the recovery key's `prove` challenge, as the owner catalog read uses. The challenge is single use and the key must still be the tenant's active key. The gate then executes the server checks again, requires a current passing browser proof for the bound role at both widths whose render still matches, and rechecks the audience's catalog. A version binds its audience to one spec role. A failed gate publishes nothing and is audited with its failures. Revocation is final for that version. A new version is needed to publish again.
+
+**Every serve and every action decides again.** A page or an action needs a published version, the caller's audience to be the version's audience, the caller's own catalog to still hold the version's references (`409 catalog_grant_stale` otherwise, and the surface returns with the grant), and a passing browser proof of the render. The role is the binding's. A tenant, role or audience in a path, query, header or body is never read. A revoked version is `410 surface_revoked`. The page's content security policy admits only Platform's script, by hash, and only requests to its own origin.
+
+**Rows.** A table shows rows only for entities Platform holds data for. Today that is the tenant's `Project` rows for members. Another entity draws its header and an empty body.
+
+**Audit.** `surface.create`, `surface.preview`, `surface.browser_proof`, `surface.publish`, `surface.revoke`, `surface.action` and a refused `surface.serve` write rows. A refused owner proof writes `surface.owner_proof`. No key material or signature is written.
+
+**Not here.** The Studio Vamp harness (TypeScript) does not run, so its judge and ranking stages are absent. Wham is not a renderer of these pages. Entity writes, `surface.promote`, `studio.steer` and `studio.publish` stay unoffered. A browser audience is the paired browser that holds the `billing` role. No finer role exists yet.
+
+**Evidence.** `tests/surface_publication.rs` runs the real binary against Postgres and drives a real headless Chromium. It authors, previews, publishes, operates and revokes desktop and mobile surfaces as a member, the owner and a paired browser, with a second tenant and unauthenticated callers beside them. It restarts Platform and reads the versions and evidence back. Its defeat runs publish with schema validation alone, publish after the server checks alone, send a forged browser report, and force an action the role lacks. `src/surfaces.rs` has the unit defeat run of the role gate against an executor that skips authorization. The evidence is advisory: it runs under the developer's uid, not under a protected runner.

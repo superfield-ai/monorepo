@@ -19,7 +19,8 @@
 //     unsupported, not_applicable, or refused. Only outcome correctness counts as quality: a cited rule that
 //     resolves is reported as a citation metric and never makes an answer correct.
 //
-//     bun evaluate_baselines.ts [--pilot FILE] [--scenarios DIR] [--thresholds FILE] [--generator CMD] [--json]
+//     bun evaluate_baselines.ts [--pilot FILE] [--scenarios DIR] [--thresholds FILE] [--generator CMD]
+//                               [--agent-evidence FILE] [--json]
 //     bun evaluate_baselines.ts --promote MODEL [...]
 //
 // Exit status: 0 when the report was produced (and, with --promote, the model was promoted), 1 when --promote
@@ -635,7 +636,7 @@ export interface RunOptions {
   /** Retrieval over one index of every source together. Tests use it to prove the isolation refusal. */
   pooledIndex?: boolean;
   candidate?: Partial<Pick<CandidateOptions, "trainSplits" | "calibrateOn">>;
-  /** Evidence that both client protocols completed the fixed coding-agent workflow. None exists yet. */
+  /** Evidence that both client protocols completed the coding-agent workflows (engine/client_conformance.ts). */
   agentEvidence?: unknown;
   /** Extra models, for tests. */
   extraModels?: (ctx: { contextFor: (s: Scenario, c: Condition) => Input }) => Model[];
@@ -856,7 +857,7 @@ export function run(opts: RunOptions = {}) {
           threshold: { brier_below: "reference_brier", fit_split: thresholds.calibration.fit_split },
           reason: b !== null && priorBrier !== null && b >= priorBrier ? "no better than the class prior" : insufficientCoverage || "beats the class prior",
         };
-    g.agent_compatibility = agentGate(opts.agentEvidence, thresholds.agent_compatibility.clients);
+    g.agent_compatibility = agentGate(opts.agentEvidence, thresholds.agent_compatibility.clients, m.card.revision || null);
     gates[id] = g;
   }
 
@@ -943,24 +944,42 @@ export function run(opts: RunOptions = {}) {
   return { ...body, evaluation_digest, operations: opsReport, promotion };
 }
 
+/**
+ * The coding-agent benchmark's workflows: the rows of the conformance gate in docs/client-compatibility.md. Its
+ * completion threshold (engine baseline, docs/research-program.md "Engine baseline") is every workflow completed
+ * through every required client, by unmodified CLIs, on the model being judged.
+ */
+export const AGENT_WORKFLOWS = ["startup", "text", "multi_turn", "streaming", "cancellation", "tool_round_trip", "errors", "recovery"] as const;
+
 /** The coding-agent gate. Only completed client workflows count; rule citations never do. */
-export function agentGate(evidence: unknown, clients: string[]): Gate {
+export function agentGate(evidence: unknown, clients: string[], revision: string | null = null): Gate {
+  const threshold = { clients, workflows: [...AGENT_WORKFLOWS], completed: "all" };
   if (evidence === undefined || evidence === null)
-    return { outcome: "unsupported", reason: "no coding-agent benchmark has run: no runtime serves OpenCode or Claude Code yet", threshold: { clients } };
-  const workflows = (evidence as { client_workflows?: { client: string; completed: boolean }[] }).client_workflows;
+    return { outcome: "unsupported", reason: "no coding-agent benchmark has run for this report: pass --agent-evidence", threshold };
+  const ev = evidence as { client_workflows?: { client: string; workflow?: string; completed: boolean }[]; engine?: { model_version?: unknown } };
+  const workflows = ev.client_workflows;
   if (!Array.isArray(workflows) || workflows.length === 0)
     return { outcome: "fail", observed: evidence, reason: "citation_is_not_agent_evidence: evidence names no client workflow" };
-  const missing = clients.filter((c) => !workflows.some((w) => w.client === c && w.completed === true));
-  return missing.length > 0
-    ? { outcome: "fail", observed: workflows, reason: `incomplete client workflows: ${missing.join(", ")}` }
-    : { outcome: "unsupported", observed: workflows, reason: "workflow completion thresholds are set by the agent benchmark feature, not yet" };
+  const missing = clients.flatMap((c) =>
+    AGENT_WORKFLOWS.filter((w) => !workflows.some((x) => x.client === c && x.workflow === w && x.completed === true)).map((w) => `${c}/${w}`),
+  );
+  if (missing.length > 0) return { outcome: "fail", observed: workflows, threshold, reason: `incomplete client workflows: ${missing.join(", ")}` };
+  const ranOn = typeof ev.engine?.model_version === "string" ? ev.engine.model_version : null;
+  if (revision === null || ranOn === null || !revision.split(",").includes(ranOn))
+    return {
+      outcome: "unsupported",
+      observed: { ran_on: ranOn, workflows: workflows.length },
+      threshold,
+      reason: `the client workflows ran on ${ranOn ?? "an unnamed model"}, not on this model: they prove protocol compatibility only`,
+    };
+  return { outcome: "pass", observed: { ran_on: ranOn, workflows: workflows.length }, threshold, reason: "every workflow completed through every client on this model" };
 }
 
 // ---------------------------------------------------------------------------------------------------------------
 // CLI
 
 const USAGE =
-  "usage: evaluate_baselines.ts [-h] [--pilot FILE] [--scenarios DIR] [--thresholds FILE] [--generator CMD] [--json] [--promote MODEL]";
+  "usage: evaluate_baselines.ts [-h] [--pilot FILE] [--scenarios DIR] [--thresholds FILE] [--generator CMD] [--agent-evidence FILE] [--json] [--promote MODEL]";
 
 function summary(report: ReturnType<typeof run>): string {
   const lines = [`dataset ${report.inputs.dataset.version} sha256:${report.inputs.dataset.sha256.slice(0, 12)}  evaluation sha256:${report.evaluation_digest.slice(0, 12)}`];
@@ -986,6 +1005,7 @@ export function main(argv: string[]): number {
         scenarios: { type: "string" },
         thresholds: { type: "string" },
         generator: { type: "string" },
+        "agent-evidence": { type: "string" },
         json: { type: "boolean" },
         promote: { type: "string" },
         help: { type: "boolean", short: "h" },
@@ -1003,7 +1023,9 @@ export function main(argv: string[]): number {
   const generator = gen ? (gen.endsWith(".ts") ? [process.execPath, "--no-install", path.resolve(gen)] : [path.resolve(gen)]) : null;
   let report;
   try {
-    report = run({ pilot: args.values.pilot, scenarios: args.values.scenarios, thresholds: args.values.thresholds, generator });
+    const evidenceFile = args.values["agent-evidence"];
+    const agentEvidence = evidenceFile ? JSON.parse(fs.readFileSync(evidenceFile, "utf8")) : undefined;
+    report = run({ pilot: args.values.pilot, scenarios: args.values.scenarios, thresholds: args.values.thresholds, generator, agentEvidence });
   } catch (e) {
     if (e instanceof Refused) {
       console.error(`evaluate_baselines.ts: refused: ${e.message}`);

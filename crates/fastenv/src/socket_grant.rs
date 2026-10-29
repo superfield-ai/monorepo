@@ -749,8 +749,9 @@ impl Authority {
     // ---- verifying -------------------------------------------------------------
 
     /// Check a token against the peer and the current policy. Every check runs
-    /// on every request: nothing is cached from an earlier one.
-    fn verify(&self, wire: &str, peer: &dyn PeerProof) -> Result<Claims, Refusal> {
+    /// on every request: nothing is cached from an earlier one. Returns the
+    /// claims and the host uid the kernel reported for the verified peer.
+    fn verify(&self, wire: &str, peer: &dyn PeerProof) -> Result<(Claims, u32), Refusal> {
         self.check_ready()?;
         if wire.len() > MAX_TOKEN_BYTES {
             return Err(refuse("token", TOKEN_INVALID));
@@ -831,7 +832,7 @@ impl Authority {
                 return Err(refuse("token", TOKEN_INVALID));
             }
         }
-        Ok(claims)
+        Ok((claims, seen.uid))
     }
 
     /// Charge one mutation to the token and every ancestor, or to none.
@@ -859,6 +860,34 @@ impl Authority {
             }
         }
         Ok(())
+    }
+
+    /// Check one already-admitted read again, mid-flight. An open stream is
+    /// one admitted request that keeps answering, so every check the gate
+    /// makes per request line is made again for it: the signature, the claims,
+    /// the sender pinned through its pidfd, the enrollment, revocation of the
+    /// token and of every ancestor, the live state of the incarnation, expiry,
+    /// and the operation and scope against the grant. Nothing is cached, and a
+    /// stream whose authority has gone ends instead of carrying one more byte.
+    ///
+    /// It charges no budget: a read is not a mutation, and the open was
+    /// already admitted.
+    pub fn recheck_read(
+        &self,
+        token: &str,
+        peer: &dyn PeerProof,
+        request: &Value,
+    ) -> Result<String, Refusal> {
+        let (claims, _) = self.verify(token, peer)?;
+        let v = view_of(request)?;
+        if !READS.contains(&v.op.as_str()) {
+            return Err(refuse("op", OPERATION_NOT_GRANTED));
+        }
+        if !claims.grant.ops.contains(&v.op) {
+            return Err(refuse("op", OPERATION_NOT_GRANTED));
+        }
+        check_scope(self, &claims, &v)?;
+        Ok(claims.aud_principal)
     }
 
     fn note_seen(&self, conn: u64, claims: &Claims) {
@@ -907,6 +936,12 @@ const MUTATIONS: &[&str] = &[
     "acquire_controller",
     "renew_controller",
     "reserve_replica",
+    // The two the controller family needs to report a replica's state and to
+    // acknowledge its cleanup (`reservations`, 06-scheduler.md "Capacity,
+    // idle, and drain"). A grant that names neither cannot move or release a
+    // replica it reserved.
+    "replica_state",
+    "release_replica",
     "attest",
     "prepare",
     "activate",
@@ -933,8 +968,16 @@ const READS: &[&str] = &[
 /// Version 0 operations that name a fork and carry no scope.
 const FORK_OPS: &[&str] = &["fork", "exec", "diff", "du"];
 
+/// Operations whose scope is not a request field at all: they name an
+/// incarnation, and which service an incarnation belongs to is the journal's
+/// record. A caller that also sends a `scope` must send the matching one.
+const INCARNATION_SCOPED: &[&str] = &["logs"];
+
 /// Operations that need no scope: they name nothing a caller could hold.
-const SCOPELESS: &[&str] = &["capabilities"];
+/// `operation` names a request ID inside a durable client session, and the
+/// journal only ever returns a request of the presenting principal
+/// (`Journal::operation`), so a scope would add nothing to check.
+const SCOPELESS: &[&str] = &["capabilities", "operation"];
 
 /// Keys that would run a host command or name a host path or URL.
 const HOST_HOOK_KEYS: &[&str] = &[
@@ -1073,6 +1116,9 @@ fn mount_ids(v: Option<&Value>) -> Result<Vec<String>, Refusal> {
 struct View {
     op: String,
     scope: Option<(String, String)>,
+    /// The incarnation a `logs` request names. Its scope is the journal's
+    /// record, never this field's neighbour `scope`.
+    incarnation: Option<String>,
     fork: Option<String>,
     images: Vec<String>,
     endpoints: Vec<String>,
@@ -1082,11 +1128,195 @@ struct View {
     resources: BTreeMap<String, u64>,
 }
 
+fn scope_of(top: &serde_json::Map<String, Value>) -> Result<Option<(String, String)>, Refusal> {
+    match top.get("scope") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Object(s)) => {
+            let get = |k: &str| {
+                s.get(k)
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .ok_or_else(|| refuse("scope", TOKEN_INVALID))
+            };
+            Ok(Some((get("deployment_id")?, get("service_id")?)))
+        }
+        Some(_) => Err(refuse("scope", TOKEN_INVALID)),
+    }
+}
+
+/// The grant view of a version 1 line: an `Envelope` whose operation is in
+/// `body.op`, or a read query (`query`). Its tier, profile, image, egress,
+/// volumes and per-request ceilings live inside `body.spec`, so they are read
+/// from there and checked exactly as a version 0 request's own fields are.
+/// Nothing here is authority: the token is.
+fn v1_view(top: &serde_json::Map<String, Value>) -> Result<View, Refusal> {
+    let body = top.get("body").and_then(Value::as_object);
+    let op = match (body, top.get("query").and_then(Value::as_str)) {
+        (Some(b), _) => b
+            .get("op")
+            .and_then(Value::as_str)
+            .ok_or_else(|| refuse("op", TOKEN_INVALID))?
+            .to_owned(),
+        // A query is a read. `snapshot` is the `status` read of the contract.
+        (None, Some("snapshot")) => "status".to_owned(),
+        (None, Some("operation")) => "operation".to_owned(),
+        // The two stream opens (`fastenv-wire-event-log-streams`). They are
+        // reads and are checked exactly as every other read is.
+        (None, Some("events")) => "events".to_owned(),
+        (None, Some("logs")) => "logs".to_owned(),
+        (None, _) => return Err(refuse("op", TOKEN_INVALID)),
+    };
+    scan_reserved(top)?;
+    let spec = body
+        .and_then(|b| b.get("spec"))
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    scan_reserved(&spec)?;
+    let mut images = vec![];
+    if let Some(d) = spec
+        .get("image")
+        .and_then(Value::as_object)
+        .and_then(|i| i.get("digest"))
+        .and_then(Value::as_str)
+    {
+        images.push(d.to_owned());
+    }
+    // `pull` names the image directly, not through a spec.
+    if let Some(d) = body
+        .and_then(|b| b.get("image"))
+        .and_then(Value::as_object)
+        .and_then(|i| i.get("digest"))
+        .and_then(Value::as_str)
+    {
+        images.push(d.to_owned());
+    }
+    let endpoints = str_list(
+        spec.get("network")
+            .and_then(Value::as_object)
+            .and_then(|n| n.get("egress")),
+        "network.egress",
+    )?;
+    // A version 1 volume mount names an operator-registered volume by `name`.
+    let mut mounts = vec![];
+    for m in spec
+        .get("volumes")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+    {
+        let name = m
+            .as_object()
+            .and_then(|o| o.get("name"))
+            .and_then(Value::as_str)
+            .ok_or_else(|| refuse("volumes", HOST_PATH_REFUSED))?;
+        mounts.push(name.to_owned());
+    }
+    let mut resources = BTreeMap::new();
+    for src in [spec.get("limits"), body.and_then(|b| b.get("limits"))] {
+        let Some(Value::Object(l)) = src else {
+            continue;
+        };
+        for (k, val) in l {
+            match val {
+                Value::Null => {}
+                Value::Number(n) => {
+                    let n = n
+                        .as_u64()
+                        .or_else(|| n.as_f64().map(|f| (f.max(0.0) * 1000.0).ceil() as u64))
+                        .ok_or_else(|| refuse(k, TOKEN_INVALID))?;
+                    resources.insert(k.clone(), n);
+                }
+                _ => return Err(refuse(k, TOKEN_INVALID)),
+            }
+        }
+    }
+    Ok(View {
+        op,
+        scope: scope_of(top)?,
+        incarnation: top
+            .get("incarnation")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        fork: None,
+        images,
+        endpoints,
+        mounts,
+        tier: spec.get("tier").and_then(Value::as_str).map(str::to_owned),
+        profile: spec
+            .get("profile")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        resources,
+    })
+}
+
+/// Every scope check of one request line. A request that names a scope must
+/// name one the grant holds. A request whose scope is the journal's
+/// ([`INCARNATION_SCOPED`]) must name an incarnation of the presenting
+/// principal, and the scope that incarnation belongs to must be in the grant.
+fn check_scope(auth: &Authority, claims: &Claims, v: &View) -> Result<(), Refusal> {
+    let grant = &claims.grant;
+    if let Some((d, s)) = &v.scope {
+        if !grant.deployments.contains(d) || !grant.services.contains(s) {
+            return Err(refuse("scope", SCOPE_DENIED));
+        }
+    }
+    // An operation of [`INCARNATION_SCOPED`] may name its incarnation instead
+    // of its scope, because which service an incarnation belongs to is the
+    // journal's record and not the caller's to assert.
+    let resolved = match (
+        INCARNATION_SCOPED.contains(&v.op.as_str()),
+        v.incarnation.as_deref(),
+    ) {
+        (true, Some(id)) => {
+            let inc = IncarnationId::parse(id).map_err(|_| refuse("incarnation", TOKEN_INVALID))?;
+            // Unknown is denied, not "not found": a caller learns nothing
+            // about an incarnation of another principal from its refusal.
+            let view = auth
+                .journal
+                .incarnation(&inc)
+                .ok_or_else(|| refuse("incarnation", SCOPE_DENIED))?;
+            if view.principal != claims.aud_principal {
+                return Err(refuse("incarnation", SCOPE_DENIED));
+            }
+            let (d, s) = (
+                view.scope.deployment_id.to_string(),
+                view.scope.service_id.to_string(),
+            );
+            if !grant.deployments.contains(&d) || !grant.services.contains(&s) {
+                return Err(refuse("scope", SCOPE_DENIED));
+            }
+            Some((d, s))
+        }
+        _ => None,
+    };
+    // A request that names both must name the same thing twice.
+    if let (Some((rd, rs)), Some((d, s))) = (&v.scope, &resolved) {
+        if rd != d || rs != s {
+            return Err(refuse("scope", SCOPE_DENIED));
+        }
+    }
+    if v.scope.is_none()
+        && resolved.is_none()
+        && !FORK_OPS.contains(&v.op.as_str())
+        && !SCOPELESS.contains(&v.op.as_str())
+    {
+        return Err(refuse("scope", SCOPE_REQUIRED));
+    }
+    Ok(())
+}
+
 fn view_of(v: &Value) -> Result<View, Refusal> {
     let top = v
         .as_object()
         .ok_or_else(|| refuse("request", TOKEN_INVALID))?;
     scan(v, 0)?;
+    // A version 1 line carries its operation in `body.op` or in `query`, never
+    // at the top level. The version 0 requests below are unchanged.
+    if !top.contains_key("op") {
+        return v1_view(top);
+    }
     let op = top
         .get("op")
         .and_then(Value::as_str)
@@ -1097,19 +1327,7 @@ fn view_of(v: &Value) -> Result<View, Refusal> {
     if !matches!(op.as_str(), "delegate_token" | "revoke_token") {
         scan_reserved(top)?;
     }
-    let scope = match top.get("scope") {
-        None | Some(Value::Null) => None,
-        Some(Value::Object(s)) => {
-            let get = |k: &str| {
-                s.get(k)
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
-                    .ok_or_else(|| refuse("scope", TOKEN_INVALID))
-            };
-            Some((get("deployment_id")?, get("service_id")?))
-        }
-        Some(_) => return Err(refuse("scope", TOKEN_INVALID)),
-    };
+    let scope = scope_of(top)?;
     let mut images = vec![];
     if let Some(cli) = top.get("cli").and_then(Value::as_str) {
         images.push(cli.to_owned());
@@ -1161,6 +1379,10 @@ fn view_of(v: &Value) -> Result<View, Refusal> {
     Ok(View {
         op,
         scope,
+        incarnation: top
+            .get("incarnation")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
         fork,
         images,
         endpoints,
@@ -1183,15 +1405,78 @@ struct PendingClaim {
     principal: String,
 }
 
+/// What the gate verified about an admitted request: the token's signed
+/// claims and the kernel-reported uid of the sender the gate bound them to.
+/// Nothing here comes from the request body. A consumer that needs authority
+/// for another service (`registry_source::RegistryAuthority`) maps this, never
+/// the request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdmittedAuthority {
+    pub token_id: String,
+    pub principal: String,
+    /// The immutable incarnation of a sandbox caller. `None` is a host
+    /// controller enrolled by an operator-owned record.
+    pub incarnation: Option<String>,
+    pub job: String,
+    /// The service generation the token was issued for.
+    pub svc_gen: String,
+    /// The uid the kernel reported for the request sender the token is bound
+    /// to. It equals the enrolled `host_uid`, because enrollment matched it.
+    pub host_uid: u32,
+    /// Everything the token's grant names as an image: digests
+    /// (`sha256:<hex>`) and operator-catalogued CLI names.
+    pub images: BTreeSet<String>,
+    /// When the token dies, in the clock's epoch milliseconds.
+    pub expires_ms: u64,
+}
+
+impl AdmittedAuthority {
+    fn of(claims: &Claims, host_uid: u32) -> AdmittedAuthority {
+        AdmittedAuthority {
+            token_id: claims.tid.clone(),
+            principal: claims.aud_principal.clone(),
+            incarnation: (!claims.incarnation.is_empty()).then(|| claims.incarnation.clone()),
+            job: claims.job.clone(),
+            svc_gen: claims.svc_gen.clone(),
+            host_uid,
+            images: claims.grant.images.clone(),
+            expires_ms: claims.exp_ms,
+        }
+    }
+
+    /// The digests the grant names. A catalogued CLI name is not a digest and
+    /// is not returned.
+    pub fn granted_digests(&self) -> BTreeSet<String> {
+        self.images
+            .iter()
+            .filter(|i| {
+                i.strip_prefix("sha256:").is_some_and(|h| {
+                    h.len() == 64
+                        && h.bytes()
+                            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                })
+            })
+            .cloned()
+            .collect()
+    }
+}
+
 /// A request the daemon admitted. Run it, then call `commit` if it succeeded.
 pub struct Admission {
     /// The request without its token.
     pub request: Value,
+    /// Boxed so an admitted request does not make `Admit` large.
+    authority: Box<AdmittedAuthority>,
     auth: Arc<Authority>,
     claim: Option<PendingClaim>,
 }
 
 impl Admission {
+    /// What the gate verified. Not the request's word for any of it.
+    pub fn authority(&self) -> &AdmittedAuthority {
+        &self.authority
+    }
+
     /// The operation succeeded: a fork it created now belongs to the caller.
     pub fn commit(self) {
         if let Some(c) = self.claim {
@@ -1298,17 +1583,23 @@ impl Conn {
             None if self.creator_only => return Err(refuse("peer", PEER_UNVERIFIABLE)),
             None => self.peer.as_ref(),
         };
-        let claims = self.auth.verify(&wire, peer)?;
+        let (claims, host_uid) = self.auth.verify(&wire, peer)?;
         self.auth.note_seen(self.id, &claims);
         let view = view_of(&req)?;
         match view.op.as_str() {
             "delegate_token" => self.delegate(&claims, &req),
             "revoke_token" => self.revoke(&claims, &req),
-            _ => self.authorize(claims, view, req),
+            _ => self.authorize(claims, host_uid, view, req),
         }
     }
 
-    fn authorize(&self, claims: Claims, v: View, req: Value) -> Result<Admit, Refusal> {
+    fn authorize(
+        &self,
+        claims: Claims,
+        host_uid: u32,
+        v: View,
+        req: Value,
+    ) -> Result<Admit, Refusal> {
         let grant = &claims.grant;
         let is_mutation = MUTATIONS.contains(&v.op.as_str());
         if !is_mutation && !READS.contains(&v.op.as_str()) {
@@ -1318,13 +1609,7 @@ impl Conn {
             return Err(refuse("op", OPERATION_NOT_GRANTED));
         }
         // Scope: every operation, read or write, names a scope the grant holds.
-        if let Some((d, s)) = &v.scope {
-            if !grant.deployments.contains(d) || !grant.services.contains(s) {
-                return Err(refuse("scope", SCOPE_DENIED));
-            }
-        } else if !FORK_OPS.contains(&v.op.as_str()) && !SCOPELESS.contains(&v.op.as_str()) {
-            return Err(refuse("scope", SCOPE_REQUIRED));
-        }
+        check_scope(&self.auth, &claims, &v)?;
         // A version 0 fork operation: a name is not authority. The caller must
         // own the fork, and a fork nobody here created belongs to nobody.
         let mut claim = None;
@@ -1388,6 +1673,7 @@ impl Conn {
         }
         Ok(Admit::Admitted(Admission {
             request: req,
+            authority: Box::new(AdmittedAuthority::of(&claims, host_uid)),
             auth: Arc::clone(&self.auth),
             claim,
         }))

@@ -434,7 +434,8 @@ impl DockerBackend {
                 if spec.limits.wall_clock_secs.is_some() {
                     return Err(Refusal::new(
                         "limits.wall_clock_secs",
-                        "a deadline would die with this controller; no durable watchdog exists, so none is promised",
+                        "a deadline would die with this controller, and this adapter enrolls with no \
+                         watchdog, so none is promised",
                         Some("deadline"),
                     ));
                 }

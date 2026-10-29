@@ -190,7 +190,18 @@ impl TestHarness {
             digest: [3u8; 32],
             observed_at: 1000,
         };
+        // Activation needs every mandatory source healthy (ADR 0006). Bind
+        // under a healthy report and then take the report away again: core
+        // forgets it, which is the never-reported state the proxy gate tests.
+        if with_mandatory_source {
+            rt.report_source_health(caller_uid, "agent-log", true)
+                .unwrap();
+        }
         rt.bind_session(caller_uid, session_id, evidence).unwrap();
+        if with_mandatory_source {
+            rt.report_source_health(caller_uid, "agent-log", false)
+                .unwrap();
+        }
 
         // Start daemon
         let daemon_cfg = DaemonConfig {
@@ -758,7 +769,7 @@ async fn test_stale_monitoring_source_pauses_authorization() {
     let server_name = ServerName::try_from("api.example.test".to_string()).unwrap();
     let mut tls_client = connector.connect(server_name, client).await.unwrap();
 
-    // Mandatory source 'agent-log' has never reported healthy -> SourcePaused!
+    // Mandatory source 'agent-log' has no healthy report in force -> SourcePaused!
     let req = b"POST /v1/chat HTTP/1.1\r\nHost: api.example.test\r\nContent-Length: 2\r\n\r\nhi";
     tls_client.write_all(req).await.unwrap();
 
