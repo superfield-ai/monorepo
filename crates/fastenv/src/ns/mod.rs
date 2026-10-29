@@ -44,6 +44,7 @@
 // A setup failure is written to the status fd (3) as "<step-id> <errno>" and
 // fastenv-ns exits 125. The job never runs after a failed step.
 
+pub mod i5_run;
 pub mod landlock;
 pub mod seccomp;
 
