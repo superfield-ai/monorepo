@@ -1754,6 +1754,16 @@ fn run_ci_command(db: &Database, command: CiCommands, now: u64) -> CommandOutcom
 
         CiCommands::Capacity { json } => run_ci_capacity(db, json, now),
 
+        // `ci-per-check-evidence-carry-forward`: read-only; activates nothing.
+        CiCommands::EvidenceReuse => {
+            let (report, mode) = forge_workflow::evidence_reuse_report(db);
+            println!("evidence reuse mode on trunk: {}", mode.as_str());
+            for line in report.lines() {
+                println!("{}", line);
+            }
+            CommandOutcome::ok()
+        }
+
         CiCommands::Cancel { run_id } => match forge_workflow::cancel_ci_run(db, &run_id) {
             Ok(msg) => {
                 println!("{}", msg);

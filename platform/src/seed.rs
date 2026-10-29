@@ -26,7 +26,7 @@ use melt_data::seed::{Seed, SeedError, Stmt};
 use melt_pg::{Connection, PgError};
 
 /// Bump on every schema change.
-pub const SCHEMA_VERSION: i32 = 25;
+pub const SCHEMA_VERSION: i32 = 28;
 
 /// Repositories, pairings, agents, claims, and recoveries.
 const PLATFORM_DDL: &[&str] = &[
@@ -317,6 +317,8 @@ pub fn seed() -> &'static Seed {
             .chain(crate::requests::DDL)
             // Each admitted request's executor identity and dispatch state (`dispatch.rs`).
             .chain(crate::dispatch::DDL)
+            // Each request's cancel and its reconciled outcome (`cancellation.rs`).
+            .chain(crate::cancellation::DDL)
             .chain(crate::credit::CREDIT_DDL)
             .chain(crate::eula::EULA_DDL)
             // melt-queue's task table: usage events wait here until the ledger records them.

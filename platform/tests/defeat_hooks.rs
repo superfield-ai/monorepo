@@ -3,8 +3,8 @@
 //! The shipped build, the binary cargo builds with Platform's default features, holds no reader for any
 //! `x-defeat-*` header and no reader for `PLATFORM_DEFEAT`, the setting that arms a hook in the test-only defeat
 //! build. Each defeat run in `billable_service_admission.rs`, `projects_service_enablement.rs`,
-//! `eula_training_provenance.rs`, and `service_requests.rs` sends the old headers to the shipped build and shows
-//! the gate holds, then arms the hook in the defeat build and shows the gate breaks.
+//! `eula_training_provenance.rs`, `reviewed_audit_dataset.rs`, and `service_requests.rs` sends the old headers to
+//! the shipped build and shows the gate holds, then arms the hook in the defeat build and shows the gate breaks.
 
 mod common;
 
@@ -39,6 +39,8 @@ fn the_shipped_build_has_no_defeat_switch_and_the_defeat_build_has_one() {
             "fresh-operation-id-on-retry",
             "mark-dispatched-before-identity",
             "dataset-any-tenant",
+            "accept-cancel-with-survivors",
+            "leak-family-across-splits",
         ]);
     for name in hook_names {
         assert!(

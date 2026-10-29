@@ -5,8 +5,10 @@ mod registry_sync;
 pub use registry_sync::sync_registry;
 mod ledger_adopt;
 pub use ci_cancel::cancel_ci_run;
+mod evidence_reuse;
 mod package_scope;
 mod scope;
+pub use evidence_reuse::{evidence_reuse_lines, evidence_reuse_report, recorded_evidence_reuse};
 pub use ledger_adopt::{adopt_ledger_verdict, adopt_ledger_verdict_from, ledger_project, Adoption};
 pub use package_scope::{
     ci_attempt_lines, failing_checks, package_selection_lines, recorded_package_selection,
@@ -1156,11 +1158,18 @@ fn run_ci_attempt(
             }
         }
     }
+    // `ci-flake-audit-and-recheck-log`: the open flake audits, for the CI
+    // command's banner, its provisional skips and its expiry gate. A v2
+    // attempt resolves its steps in flowd and does not carry them yet.
+    let flake_env: Vec<(String, String)> =
+        forge_core::flake_audit::ci_env_value(&db.flake_audits, feature_id, now_secs())
+            .map(|v| vec![(forge_core::flake_audit::CI_ENV.to_string(), v)])
+            .unwrap_or_default();
     for command in commands_to_run.iter().filter(|_| job_ready && !v2_listener) {
         let mut sandbox = with_override(sandbox.clone(), run_dir);
         sandbox.docker_args.push("--name".to_string());
         sandbox.docker_args.push(job_name.clone());
-        let one = forge_ci::run_ci_script_in_with_grants(
+        let one = forge_ci::run_ci_script_in_with_grants_env(
             command,
             run_dir,
             Some(&sandbox),
@@ -1169,6 +1178,7 @@ fn run_ci_attempt(
             Some(&ledger_ctx),
             &cache,
             Some(&cache_root),
+            &flake_env,
         );
         if scoped {
             ci.stdout.push_str(&format!("== {} ==\n", command));
@@ -1403,6 +1413,26 @@ fn run_ci_attempt(
             }
             if let Err(why) = forge_core::plan::results::write_step_result(&store, &record) {
                 log_note.push_str(&format!(" ci-result-write-failed({})", why));
+            }
+            // `ci-per-check-evidence-carry-forward`: in shadow mode, the
+            // admission record of what reuse would have done. It gates nothing.
+            let reuse_note = evidence_reuse::record_shadow(
+                db,
+                evidence_reuse::ShadowRun {
+                    source: db.features.get(feature_id).and_then(scope::carry_base),
+                    worktree: worktree.as_deref(),
+                    trunk: &trunk,
+                    result: &record,
+                    run_id: run_log.as_ref().map(|log| log.run_id()),
+                    queued: speculative_info.is_some(),
+                    decided: prior.is_empty()
+                        && !ci.interrupted
+                        && ci.infrastructure_class.is_none(),
+                    commands: &commands_to_run,
+                },
+            );
+            if let Some(note) = reuse_note {
+                log_note.push_str(&format!(" {note}"));
             }
         }
     }
@@ -1775,4 +1805,5 @@ mod tests {
     include!("tests/v2_attempt.rs");
     include!("tests/speculative_queue.rs");
     include!("tests/infrastructure_rerun.rs");
+    include!("tests/evidence_reuse.rs");
 }

@@ -103,6 +103,8 @@ EULA acceptance, withdrawal, and training-admission enforcement are implemented 
 - Queryable effective rights state at `GET /v1/eula/rights` reports live permission and withdrawal status.
 - Service request results and audit outputs retain inspectable rights provenance and consent lineage (`rights_provenance`, `consent_lineage`).
 - Controlled dataset admission at `POST /v1/datasets/admit`, scoped to the caller's tenant, dynamically verifies live unwithdrawn grants for candidate data, excluding all withdrawn data (including previously collected data) while preserving previously trained models (`POST /v1/models/train`, `GET /v1/models/:id`) as valid.
+- A reviewed dataset admitted through the same call carries versioned scenario, source, rule, label, reviewer, and split manifests built from the tenant's own Blueprint audits, with each family in one split ([Reviewed audit datasets](architecture.md#reviewed-audit-datasets)).
+- `POST /v1/models/train` checks the live grant again for every tenant whose data the dataset admitted, so a withdrawal after admission stops later training runs on that dataset.
 
 ## Service independence
 

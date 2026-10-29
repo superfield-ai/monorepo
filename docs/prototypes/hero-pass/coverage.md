@@ -59,7 +59,7 @@ Application synthesis: `melt_runtime::runtime_review` (FastEnv-level checks, run
 - Touchpoints: ctl/forgectl (check-merge-ready, run-ci, merge-feature), ctl/crates/core, ci/affected-packages.py.
 - Coverage: own. Seam: InputFingerprint, FingerprintState, EvidenceMode, CarryForwardIntent (`forge_core::evidence`).
 - Breadcrumbs: `ctl/crates/core/src/evidence.rs:7`.
-- Connection and limits: CiReviewPlan checks the carry destination is the job candidate. Fingerprints are unverified. No evidence is reused or relabeled.
+- Connection and limits: CiReviewPlan checks the carry destination is the job candidate. Delivered in shadow mode by `forge_core::evidence_reuse` and `forge_workflow::evidence_reuse` (`docs/engineering-strategy.md`, "Per-check evidence carry-forward"). No evidence is reused or relabeled, and nothing gates on a record.
 
 ## ctl-agent-sandbox-on-fastenv
 
@@ -377,8 +377,8 @@ Application synthesis: `melt_runtime::runtime_review` (FastEnv-level checks, run
 
 - Plan: feature, groups platform + stage-5-hosting-ui, status in-progress, ready false; depends on blueprint-deterministic-evaluator, platform-service-request-dispatch, platform-eula-training-provenance.
 - Touchpoints: platform.
-- Coverage: implemented by the feature, not by the Hero Pass. The scaffold seam (`blueprint_audit.rs`, `AuditExecutionIntent`) was removed when the feature landed. RightsProvenanceRef stays, shared with the dataset.
-- Breadcrumbs: `platform/src/blueprint.rs` (binary-only: release pinning, the Blueprint executor, the report), `platform/tests/blueprint_audit.rs`, "Blueprint audits" in `platform/docs/architecture.md`, `platform/src/data_rights.rs:6`.
+- Coverage: implemented by the feature, not by the Hero Pass. The scaffold seam (`blueprint_audit.rs`, `AuditExecutionIntent`) was removed when the feature landed. RightsProvenanceRef was removed with `data_rights.rs` when platform-consented-audit-dataset landed.
+- Breadcrumbs: `platform/src/blueprint.rs` (binary-only: release pinning, the Blueprint executor, the report), `platform/tests/blueprint_audit.rs`, "Blueprint audits" in `platform/docs/architecture.md`.
 - Connection and limits: The isolated library and its example no longer carry an audit intent. Results carry rights provenance from `eula::current_rights_provenance`. Evidence is advisory.
 
 ## platform-blueprint-engine-baseline
@@ -401,9 +401,9 @@ Application synthesis: `melt_runtime::runtime_review` (FastEnv-level checks, run
 
 - Plan: feature, groups platform + stage-6-expert-model, status specced, ready false; depends on platform-blueprint-audit, platform-eula-training-provenance, platform-hosting-ui-product-acceptance.
 - Touchpoints: platform, blueprint/docs/research-program.md, blueprint/tests.
-- Coverage: own. Seam: ReviewedDatasetIntent, ReviewedItem, Split, CaseClass, ReviewedDatasetBuilder.
-- Breadcrumbs: `platform/src/data_rights.rs:6`, `platform/src/data_rights.rs:18`.
-- Connection and limits: Every future run is meant to go through `eula::admit_dataset_op` on main. The example checks item source digest and rights tenant.
+- Coverage: implemented, no seam. The Hero Pass seam (`data_rights.rs`: ReviewedDatasetIntent, ReviewedItem, Split, CaseClass, ReviewedDatasetBuilder, RightsProvenanceRef) was removed when this feature landed, and the example no longer carries a dataset input.
+- Implementation: `platform/src/reviewed_dataset.rs` builds the manifests, and `eula::admit_dataset_op` admits them under live rights. `eula::train_model_op` checks the rights again at training. The rule is "Reviewed audit datasets" in `platform/docs/architecture.md`.
+- Tests: `platform/tests/reviewed_audit_dataset.rs`, with defeat runs that arm `stale-consent` and `leak-family-across-splits`. `blueprint/tests/reviewed_pilot.test.ts` checks the pilot labels.
 
 ## platform-customer-deploy-executor
 
@@ -481,7 +481,7 @@ Application synthesis: `melt_runtime::runtime_review` (FastEnv-level checks, run
 - Touchpoints: platform/src/requests.rs, platform/src/worker.rs, platform/tests.
 - Coverage: own. Seam: CancelOutcome, CancelReconciler (`cancel_reconcile.rs`), over `customer_work::DispatchRef`.
 - Breadcrumbs: `platform/src/cancel_reconcile.rs:9`.
-- Connection and limits: Re-pointed at main's dispatcher. Main's `requests::cancel_op` marks the request and its dispatch record canceled in one transaction, then calls `Dispatcher::cancel_downstream` once, best effort, and answers 200. This seam would report pending cleanup until the same operation id reconciles through main's `executor::Executor::query`. Nothing implements it, and main's cancel path is unchanged.
+- Connection and limits: Superseded by `platform-request-cancel-reconcile`. Main's `platform/src/cancellation.rs` records the cancel durably and reports `cancel_pending`, `cleanup_pending`, `canceled`, `interrupted` or `unknown` until the same operation id reconciles through `executor::Executor::query` (`platform/docs/architecture.md`, "Request cancellation"). Nothing implements this seam's trait.
 
 ## platform-runtime-vision-acceptance
 

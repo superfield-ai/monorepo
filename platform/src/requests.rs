@@ -85,7 +85,8 @@ pub const DDL: &[&str] = &[
     begin
         alter table service_requests drop constraint if exists service_requests_status_check;
         alter table service_requests add constraint service_requests_status_check
-            check (status in ('queued', 'running', 'succeeded', 'failed', 'expired', 'canceled', 'unknown'));
+            check (status in ('queued', 'running', 'succeeded', 'failed', 'expired', 'canceled', 'unknown',
+                'cancel_pending', 'cleanup_pending', 'interrupted'));
     exception when others then
         null;
     end $$",
@@ -566,7 +567,8 @@ pub async fn get(api: Arc<Api>, req: Request) -> Response {
     dave::worker(&api, "request.get", &body, &dave::trace_of(&req)).await
 }
 
-/// `POST /v1/requests/:id/cancel`: cancel a queued or running request.
+/// `POST /v1/requests/:id/cancel`: cancel a queued or running request (`cancellation.rs`). The body may be empty,
+/// or `{"incarnation": "<operation_id>"}` to cancel only that exact execution incarnation.
 pub async fn cancel(api: Arc<Api>, req: Request) -> Response {
     let (agent, _) = match dave::caller(&req) {
         Ok(c) => c,
@@ -580,10 +582,21 @@ pub async fn cancel(api: Arc<Api>, req: Request) -> Response {
     else {
         return refuse(StatusCode::BAD_REQUEST, "invalid_request_id");
     };
+    let Some(Value::Object(body)) = dave::body_json(req, MAX_BODY).await else {
+        return refuse(StatusCode::BAD_REQUEST, "bad_request");
+    };
+    if body.keys().any(|k| k != "incarnation") {
+        return refuse(StatusCode::BAD_REQUEST, "unknown_field");
+    }
+    let incarnation = match body.get("incarnation") {
+        None => None,
+        Some(Value::String(inc)) if valid_incarnation(inc) => Some(inc.clone()),
+        Some(_) => return refuse(StatusCode::BAD_REQUEST, "invalid_incarnation"),
+    };
     dave::worker(
         &api,
         "request.cancel",
-        &json!({ "agent": agent, "request_id": req_id }),
+        &json!({ "agent": agent, "request_id": req_id, "incarnation": incarnation }),
         &trace,
     )
     .await
@@ -1180,6 +1193,8 @@ struct CleanupInput {
 struct CancelInput {
     agent: String,
     request_id: String,
+    #[serde(default)]
+    incarnation: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1228,7 +1243,7 @@ async fn handle(config: &Config, pool: &melt_pg::Pool, op: &str, input: Value) -
             Err(_) => Err((400, json!({ "error": "bad_request" }))),
         },
         "request.cancel" => match serde_json::from_value::<CancelInput>(input) {
-            Ok(c) => cancel_op(config, pool, &c.agent, &c.request_id).await,
+            Ok(c) => cancel_op(config, pool, &c.agent, &c.request_id, c.incarnation).await,
             Err(_) => Err((400, json!({ "error": "bad_request" }))),
         },
         "request.usage" => match serde_json::from_value::<UsageInput>(input) {
@@ -1356,7 +1371,8 @@ async fn submit_op(
         let max_concurrent = crate::quota::tenant_concurrent_request_limit();
         let r_count = c
             .query(
-                "select count(*)::text from service_requests where tenant_id = $1::uuid and status in ('queued', 'running')",
+                "select count(*)::text from service_requests where tenant_id = $1::uuid
+                 and status in ('queued', 'running', 'cancel_pending', 'cleanup_pending')",
                 &[Some(&tenant)],
             )
             .map_err(dave::pg)?;
@@ -1574,58 +1590,45 @@ async fn cancel_op(
     pool: &melt_pg::Pool,
     agent: &str,
     id: &str,
+    incarnation: Option<String>,
 ) -> Result<Answer, Answer> {
     let (pool, agent, id) = (pool.clone(), agent.to_string(), id.to_string());
-    let dispatcher = config.dispatcher.clone();
+    let (dispatcher, audit) = (config.dispatcher.clone(), config.audit.clone());
     dave::blocking(move || {
         let mut c = pool.get(Duration::from_secs(5)).map_err(dave::pg)?;
         let tenant = dave::tenant(&mut c, &agent)?;
-        let r = c
-            .query(
-                "select status from service_requests where request_id = $1::uuid and tenant_id = $2::uuid",
-                &[Some(&id), Some(&tenant)],
-            )
-            .map_err(dave::pg)?;
-        let Some(row) = r.rows.first() else {
-            return Err(dave::not_found());
-        };
-        let status = row[0].as_deref().unwrap_or_default();
-        if status == "canceled" {
-            let doc = read(&mut c, "request_id = $1::uuid", &[Some(&id)])?
-                .ok_or_else(|| dave::fail(500, "store_unavailable"))?;
-            return Ok((200, doc));
+        let recorded =
+            crate::cancellation::request(&mut c, &tenant, &agent, &id, incarnation.as_deref())?;
+        if recorded.new {
+            crate::cancellation::audit_requested(
+                audit.as_deref(),
+                &agent,
+                &tenant,
+                &id,
+                &recorded.state,
+            );
         }
-        if status == "succeeded" || status == "failed" {
-            return Err((409, json!({ "error": "already_terminal", "status": status })));
-        }
-        // The request and its dispatch record end together. A dispatcher finishing at the same moment finds the
-        // request canceled and publishes nothing (`dispatch.rs`).
-        c.batch_execute("begin").map_err(dave::pg)?;
-        let canceled = (|| -> Result<Option<String>, Answer> {
-            c.query(
-                "update service_requests set status = 'canceled' where request_id = $1::uuid",
-                &[Some(&id)],
-            )
-            .map_err(dave::pg)?;
-            crate::dispatch::cancel(&mut c, &id)
-        })();
-        let downstream = match canceled {
-            Ok(op) => {
-                c.batch_execute("commit").map_err(dave::pg)?;
-                op
+        // Take one reconciliation step now, so the answer is as current as the executor allows. The dispatcher's
+        // sweep keeps stepping until the cancel ends. Without a dispatcher the cancel waits for one.
+        if crate::cancellation::pending(&recorded.state) {
+            if let Some(d) = dispatcher.as_ref() {
+                if let Err((status, e)) = d.reconcile_cancel(&mut c, &id) {
+                    eprintln!("cancel: reconcile {id}: {status} {e}");
+                }
             }
-            Err(e) => {
-                let _ = c.batch_execute("rollback");
-                return Err(e);
-            }
-        };
-        // The executor may hold the operation. Asking it to stop is best effort.
-        if let (Some(op), Some(d)) = (downstream, dispatcher.as_ref()) {
-            d.cancel_downstream(&op);
         }
-        let doc = read(&mut c, "request_id = $1::uuid", &[Some(&id)])?
+        crate::cancellation::audit_outcomes(&mut c, audit.as_deref())?;
+        let mut doc = read(&mut c, "request_id = $1::uuid", &[Some(&id)])?
             .ok_or_else(|| dave::fail(500, "store_unavailable"))?;
-        Ok((200, doc))
+        doc["replayed"] = (!recorded.new).into();
+        let status = doc["status"].as_str().unwrap_or_default();
+        // Accepted, not done: the executor has not confirmed the operation stopped and left nothing behind.
+        let code = if crate::cancellation::pending(status) {
+            202
+        } else {
+            200
+        };
+        Ok((code, doc))
     })
     .await
 }
@@ -1798,6 +1801,10 @@ async fn artifact_upload_op(
         if status == "expired" {
             return Err((410, json!({ "error": "request_expired" })));
         }
+        // A canceled request takes no artifact: nothing of its run is published (`cancellation.rs`).
+        if crate::cancellation::canceling_or_canceled(status) {
+            return Err((409, json!({ "error": "request_canceled", "status": status })));
+        }
         // A Blueprint audit's result comes only from its pinned release, through the dispatcher.
         crate::blueprint::refuse_caller_result(&mut c, &input.request_id)?;
         if status == "succeeded" || status == "failed" {
@@ -1966,10 +1973,36 @@ async fn publish_op(
             return Err((400, json!({ "error": "invalid_status" })));
         }
 
+        // The request row stays locked until the result commits, so a cancel and a publication cannot both win
+        // (`cancellation.rs`).
+        c.batch_execute("begin").map_err(dave::pg)?;
+        let published = publish_locked(&mut c, &root, &tenant, &input);
+        match published {
+            Ok(answer) => {
+                c.batch_execute("commit").map_err(dave::pg)?;
+                Ok(answer)
+            }
+            Err(e) => {
+                let _ = c.batch_execute("rollback");
+                Err(e)
+            }
+        }
+    })
+    .await
+}
+
+fn publish_locked(
+    c: &mut Connection,
+    root: &Path,
+    tenant: &str,
+    input: &PublishInput,
+) -> Result<Answer, Answer> {
+    {
         let r = c
             .query(
-                "select status, project_id::text from service_requests where request_id = $1::uuid and tenant_id = $2::uuid",
-                &[Some(&input.request_id), Some(&tenant)],
+                "select status, project_id::text from service_requests
+                 where request_id = $1::uuid and tenant_id = $2::uuid for update",
+                &[Some(&input.request_id), Some(tenant)],
             )
             .map_err(dave::pg)?;
         let Some(req_row) = r.rows.first() else {
@@ -1980,8 +2013,14 @@ async fn publish_op(
         if current_status == "expired" {
             return Err((410, json!({ "error": "request_expired" })));
         }
+        if crate::cancellation::canceling_or_canceled(current_status) {
+            return Err((
+                409,
+                json!({ "error": "request_canceled", "status": current_status }),
+            ));
+        }
         // A Blueprint audit's result comes only from its pinned release, through the dispatcher.
-        crate::blueprint::refuse_caller_result(&mut c, &input.request_id)?;
+        crate::blueprint::refuse_caller_result(c, &input.request_id)?;
 
         // Every published artifact's bytes must already be stored. Only an armed defeat hook skips the check.
         for item in &input.artifacts {
@@ -1995,7 +2034,7 @@ async fn publish_op(
             if !defeat::on(Hook::PublishMetadataBeforeBytes) {
                 let file_path = root
                     .join("artifacts")
-                    .join(&tenant)
+                    .join(tenant)
                     .join(&input.request_id)
                     .join(&input.incarnation)
                     .join(&item.name);
@@ -2023,8 +2062,8 @@ async fn publish_op(
             .map(|a| (a.name.clone(), a.sha256.clone()))
             .collect();
         record_result(
-            &mut c,
-            &tenant,
+            c,
+            tenant,
             project_id.as_deref(),
             &input.request_id,
             &input.incarnation,
@@ -2034,8 +2073,7 @@ async fn publish_op(
             &artifacts,
             retention_days,
         )
-    })
-    .await
+    }
 }
 
 /// Record a run's result and its artifact list, and move the request to the result's status. The artifacts'
@@ -2876,8 +2914,11 @@ async fn execute_op(
         let snapshot_id = req_row[3].as_deref().unwrap_or("");
         let manifest_digest = req_row[4].as_deref().unwrap_or("");
 
-        if status == "canceled" {
-            return Err((409, json!({ "error": "request_canceled" })));
+        if crate::cancellation::canceling_or_canceled(status) {
+            return Err((
+                409,
+                json!({ "error": "request_canceled", "status": status }),
+            ));
         }
         if status == "expired" {
             return Err((410, json!({ "error": "request_expired" })));
@@ -3465,6 +3506,10 @@ fn read(c: &mut Connection, filter: &str, args: &[Option<&str>]) -> Result<Optio
         if let Some(v) = row.get(i).and_then(|v| v.as_ref()) {
             doc[field] = v.as_str().into();
         }
+    }
+    // The request's cancel and how far it reconciled (`cancellation.rs`), when it has one.
+    if let Some(k) = crate::cancellation::doc(c, &id)? {
+        doc["cancellation"] = k;
     }
     Ok(Some(doc))
 }
