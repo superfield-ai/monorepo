@@ -195,6 +195,7 @@
                 timeout: 10,
                 verbose: false,
                 stall_timeout_secs: 300,
+                stack_depth: 0,
             },
             TEST_CALLER.to_string(),
         );

@@ -505,6 +505,17 @@
     // --- Selecting a wave: `pick_wave` ---
 
     fn wave_of(db_path: &std::path::Path, db: &Database, free: usize, running: &[&str], held: &[&str]) -> Vec<String> {
+        wave_stacking(db_path, db, free, running, held, 0)
+    }
+
+    fn wave_stacking(
+        db_path: &std::path::Path,
+        db: &Database,
+        free: usize,
+        running: &[&str],
+        held: &[&str],
+        stack_depth: usize,
+    ) -> Vec<String> {
         let execs = ExecutionStore::at(db_path);
         let parking = ParkingStore::at(db_path);
         let running: Vec<String> = running.iter().map(|s| s.to_string()).collect();
@@ -522,6 +533,8 @@
                 parking: &parking,
                 held: &held,
                 running: &running,
+                db_path,
+                stack_depth,
             },
             free,
         );
@@ -637,6 +650,8 @@
                 parking: &parking,
                 held: &held,
                 running: &[],
+                db_path: &p,
+                stack_depth: 0,
             },
             2,
         );

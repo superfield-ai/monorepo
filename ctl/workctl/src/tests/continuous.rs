@@ -46,6 +46,7 @@
             cooldown: Duration::from_secs(60),
             park_probe: Duration::from_secs(3_600),
             workers: 1,
+            stack_depth: 0,
         }
     }
 
@@ -1041,6 +1042,7 @@
             timeout: 10,
             verbose: false,
             stall_timeout_secs: 300,
+            stack_depth: 0,
         };
         // The merge gate reads the plan first. An empty plan holds nothing.
         let db_path = store.path().join("plan");
@@ -1076,6 +1078,7 @@
             timeout: 10,
             verbose: false,
             stall_timeout_secs: 300,
+            stack_depth: 0,
         };
         // The merge gate reads the plan first. An empty plan holds nothing.
         let db_path = store.path().join("plan");
@@ -1267,6 +1270,7 @@ steps:
             timeout: 10,
             verbose: false,
             stall_timeout_secs: 300,
+            stack_depth: 0,
         }
     }
 

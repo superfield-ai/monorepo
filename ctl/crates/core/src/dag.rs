@@ -50,6 +50,8 @@ pub fn has_cycle(features: &HashMap<String, Feature>, feature_id: &str, dep: &st
 
 pub use forge_flow_model::transitions::ready_among;
 
+use crate::stacking::feature_deps_stackable;
+
 pub fn feature_deps_closed(features: &HashMap<String, Feature>, feature_id: &str) -> bool {
     features.get(feature_id).is_some_and(|f| {
         f.dependencies
@@ -661,11 +663,33 @@ fn selectable(
     now: u64,
     feature_id: &str,
 ) -> bool {
+    eligible_given_deps(
+        features,
+        gates,
+        history,
+        caller,
+        now,
+        feature_id,
+        feature_deps_closed(features, feature_id),
+    )
+}
+
+/// [`selectable`] with the dependency question answered by the caller, so the
+/// stacked-candidate list asks everything else the same way.
+fn eligible_given_deps(
+    features: &HashMap<String, Feature>,
+    gates: &impl Gates,
+    history: &[SelectRecord],
+    caller: Option<&str>,
+    now: u64,
+    feature_id: &str,
+    deps_ok: bool,
+) -> bool {
     let Some(f) = features.get(feature_id) else {
         return false;
     };
     !f.status.is_done()
-        && feature_deps_closed(features, feature_id)
+        && deps_ok
         && gates_clear(features, gates, feature_id)
         && !is_spinning(history, feature_id)
         && !is_claim_blocking(f, caller, now)
@@ -743,10 +767,22 @@ pub fn ordering_keys(
     caller: Option<&str>,
     now: u64,
 ) -> Vec<OrderingKey> {
+    ordering_keys_where(features, gates, |id| {
+        selectable(features, gates, history, caller, now, id)
+    })
+}
+
+/// [`ordering_keys`] over whatever `eligible` lets through, in the same
+/// comparator order.
+fn ordering_keys_where(
+    features: &HashMap<String, Feature>,
+    gates: &impl Gates,
+    eligible: impl Fn(&str) -> bool,
+) -> Vec<OrderingKey> {
     let sorted_leaf_ids = sorted_leaf_group_ids(features, gates.groups());
     let mut keys: Vec<OrderingKey> = features
         .iter()
-        .filter(|(id, _)| selectable(features, gates, history, caller, now, id))
+        .filter(|(id, _)| eligible(id))
         .filter_map(|(id, f)| {
             plan_score(features, gates.groups(), &sorted_leaf_ids, id).map(|plan_order| {
                 OrderingKey {
@@ -831,6 +867,32 @@ pub fn ready_ordered(
         .into_iter()
         .map(|k| k.id)
         .collect()
+}
+
+/// Features that are not ready but could start stacked on their one open
+/// dependency ([`crate::feature_deps_stackable`]), in pick order. They pass
+/// every other test a ready feature does: group dependencies, barriers, spin,
+/// and claims.
+///
+/// Kept apart from [`ready_ordered`] on purpose. A selector that hands out a
+/// stacked feature as if it were ready would let a caller that cannot stack it
+/// start from trunk without the dependency's work.
+pub fn stackable_ordered(
+    features: &HashMap<String, Feature>,
+    gates: &impl Gates,
+    history: &[SelectRecord],
+    caller: Option<&str>,
+    now: u64,
+    max_depth: usize,
+    gate_sha: &dyn Fn(&str) -> Option<String>,
+) -> Vec<String> {
+    ordering_keys_where(features, gates, |id| {
+        feature_deps_stackable(features, id, max_depth, gate_sha)
+            && eligible_given_deps(features, gates, history, caller, now, id, true)
+    })
+    .into_iter()
+    .map(|k| k.id)
+    .collect()
 }
 
 pub fn select_next(

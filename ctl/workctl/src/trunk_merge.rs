@@ -86,7 +86,7 @@ fn try_merge(worktree: &Path, trunk: &str) -> Result<TrunkMerge, String> {
 }
 
 /// Run git in `dir` and return its stdout, or the stderr as the error.
-fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
+pub(crate) fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
     let out = Command::new("git")
         .arg("-C")
         .arg(dir)
@@ -105,14 +105,14 @@ fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
 }
 
 /// True when no tracked file differs from HEAD or from the index.
-fn tracked_clean(dir: &Path) -> Result<bool, String> {
+pub(crate) fn tracked_clean(dir: &Path) -> Result<bool, String> {
     Ok(git(dir, &["status", "--porcelain", "--untracked-files=no"])?
         .trim()
         .is_empty())
 }
 
 /// The paths git left unmerged, sorted. Empty when there is no conflict.
-fn unmerged_paths(dir: &Path) -> Result<Vec<String>, String> {
+pub(crate) fn unmerged_paths(dir: &Path) -> Result<Vec<String>, String> {
     let mut paths: Vec<String> = git(dir, &["diff", "--name-only", "--diff-filter=U"])?
         .lines()
         .filter(|line| !line.is_empty())

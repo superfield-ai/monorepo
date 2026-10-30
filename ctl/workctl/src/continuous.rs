@@ -139,6 +139,11 @@ struct ContinuousConfig {
     /// claim, sandbox container and (so, by being inside that worktree) its
     /// own cargo target directory.
     workers: usize,
+    /// How many stacked features may sit over a dependency that has not
+    /// merged (`--stack-depth`): a feature may start on the branch of a
+    /// dependency that is coded and in CI. Zero is the old rule, that a
+    /// dependency must merge first. Needs worktrees.
+    stack_depth: usize,
 }
 
 /// Why `--workers` above one cannot start, if it cannot.
@@ -213,6 +218,10 @@ enum DispatchOutcome {
     /// with this feature or its merge, so nothing is counted, parked or
     /// marked: it is simply offered again after the idle cadence.
     MergeQueued,
+    /// A stacked feature has to wait for its dependency: to merge, or to be
+    /// fixed. Nothing is wrong with the feature, so nothing is counted,
+    /// parked or marked; it is offered again after the idle cadence.
+    Waiting(String),
     /// A sidecar store this loop's own bookkeeping stands on could not be
     /// read. Nothing about any feature is wrong, so nothing is parked and
     /// nothing is marked needs-operator: the runner stops and names the
@@ -272,6 +281,7 @@ struct DispatchConfig {
     /// exactly-once gate (criterion 8), see `execution_store.rs`'s module
     /// doc.
     stall_timeout_secs: u64,
+    stack_depth: usize,
 }
 
 impl DispatchConfig {
@@ -288,6 +298,7 @@ impl DispatchConfig {
             timeout: cfg.timeout,
             verbose: cfg.verbose,
             stall_timeout_secs: cfg.stall_timeout.as_secs(),
+            stack_depth: if cfg.worktree { cfg.stack_depth } else { 0 },
         }
     }
 }
@@ -324,6 +335,18 @@ fn foreign_claimant_of(feature: &Feature, caller: &str, now: u64) -> Option<Stri
 /// caught before this call touches it (`TakenByAnother`), rather than only
 /// at whatever staleness the outer loop's own last reload happened to have.
 fn dispatch_one_unit(db_path: std::path::PathBuf, feature_id: String, cfg: DispatchConfig, caller: String) -> DispatchOutcome {
+    dispatch_one_unit_at(db_path, feature_id, cfg, caller, false)
+}
+
+/// [`dispatch_one_unit`]. `stack_settled` is set on the one re-dispatch that
+/// follows a stack being settled, so a stack that keeps moving cannot loop.
+fn dispatch_one_unit_at(
+    db_path: std::path::PathBuf,
+    feature_id: String,
+    cfg: DispatchConfig,
+    caller: String,
+    stack_settled: bool,
+) -> DispatchOutcome {
     let mut db = match Database::load(&db_path) {
         Ok(d) => d,
         Err(e) => return DispatchOutcome::Transient(format!("could not load the plan: {}", e)),
@@ -343,6 +366,38 @@ fn dispatch_one_unit(db_path: std::path::PathBuf, feature_id: String, cfg: Dispa
     if let Some(holder) = state.holder() {
         if holder != caller && !state.is_reclaimable() {
             return DispatchOutcome::TakenByAnother;
+        }
+    }
+
+    // A feature standing on a dependency's branch is held to that dependency
+    // before anything else: it may only be worked, synced or merged against a
+    // base that is still the dependency's head.
+    let stack_store = stacking::StackStore::at(&db_path);
+    let stack_record = match stack_store.get(&feature_id) {
+        Ok(record) => record,
+        Err(e) => return DispatchOutcome::Engineering(e),
+    };
+    if stack_record.is_some() || cfg.stack_depth > 0 {
+        let stance = stacking::stance(&db, &db_path, &feature_id, stack_record.as_ref());
+        match stance {
+            stacking::Stance::Ordinary => {}
+            stacking::Stance::Hold(reason) => {
+                if stack_record.is_some() {
+                    let _ = stack_store.set_stale(&feature_id, Some(reason.clone()));
+                }
+                return DispatchOutcome::Waiting(reason);
+            }
+            stacking::Stance::Current { dep } => {
+                if db.check_merge_ready(&feature_id).is_empty() {
+                    return DispatchOutcome::Waiting(format!("ready, and waiting for {dep} to merge"));
+                }
+            }
+            needs_git => {
+                if stack_settled {
+                    return DispatchOutcome::Waiting("its stack moved again while it was being settled".to_string());
+                }
+                return settle_stack_unit(&cfg, &db_path, &db, &feature_id, &caller, &needs_git);
+            }
         }
     }
 
@@ -452,7 +507,14 @@ fn dispatch_one_unit(db_path: std::path::PathBuf, feature_id: String, cfg: Dispa
     if foreign_claimant(&db_path, &feature_id, &caller, now_secs()).is_some() {
         return DispatchOutcome::TakenByAnother;
     }
-    let synced = match forge_sync_or_conflict(&mut db, &db_path, &cfg.forge, &feature_id) {
+    // The round may have outlived its base: a dependency whose CI failed, or
+    // whose head moved, is dealt with before this feature syncs.
+    if stack_record.is_some() {
+        if let Some(outcome) = settle_stack_before_sync(&cfg, &db_path, &mut db, &feature_id, &stack_store, &execs) {
+            return outcome;
+        }
+    }
+    let synced = match sync_noting_fast_gate(&mut db, &db_path, &cfg.forge, &feature_id, FastGate::Passed) {
         Ok(synced) => synced,
         Err(paths) => return trunk_conflict_outcome(&paths),
     };
@@ -482,6 +544,11 @@ fn dispatch_one_unit(db_path: std::path::PathBuf, feature_id: String, cfg: Dispa
             None => {
                 return match attempt_merge(&cfg, &db_path, &feature_id) {
                     Ok(()) => DispatchOutcome::Progressed,
+                    Err(waiting @ DispatchOutcome::Waiting(_)) => {
+                        release_claim_and_save(&mut db, &db_path, &feature_id);
+                        let _ = execs.release(&feature_id);
+                        waiting
+                    }
                     Err(outcome) => outcome,
                 }
             }
@@ -531,6 +598,12 @@ fn attempt_merge(cfg: &DispatchConfig, db_path: &Path, feature_id: &str) -> Resu
     let db = Database::load(db_path).map_err(|e| {
         DispatchOutcome::Transient(format!("could not load the plan to check the merge gate: {}", e))
     })?;
+    // A stacked feature never lands before the branch it stands on.
+    if matches!(stacking::StackStore::at(db_path).get(feature_id), Ok(Some(_))) {
+        if let Some(reason) = stacking::merge_block(&db, feature_id) {
+            return Err(DispatchOutcome::Waiting(reason));
+        }
+    }
     if let Some(hold) = merge_gate::merge_hold(&db, db_path, feature_id, &cfg.override_checklist) {
         return Err(DispatchOutcome::NoProgress(format!("held from merge: {}", hold.reason())));
     }
@@ -632,7 +705,7 @@ fn resync_behind_trunk(cfg: &DispatchConfig, db_path: &Path, feature_id: &str, r
         Err(e) => return DispatchOutcome::Transient(format!("could not load the plan to re-sync: {}", e)),
     };
     let before = progress_of(&db, feature_id);
-    match forge_sync_or_conflict(&mut db, db_path, &cfg.forge, feature_id) {
+    match sync_noting_fast_gate(&mut db, db_path, &cfg.forge, feature_id, FastGate::Carried) {
         Err(paths) => return trunk_conflict_outcome(&paths),
         Ok(synced) if synced.succeeded() => {}
         Ok(_) => {
@@ -947,6 +1020,11 @@ enum ContinuousEvent {
     /// A store this loop stands on cannot be read. The runner stops; nothing
     /// is parked and nothing is marked needs-operator.
     EngineeringStop { reason: String },
+    /// A stacked feature's dependency failed CI or moved on: the feature is
+    /// marked stale, and is rebased before it syncs or merges.
+    StackStale { id: String, reason: String },
+    /// A stacked feature waits for its dependency, and nothing is wrong with it.
+    StackWaiting { id: String, reason: String },
 }
 
 /// The first feature in the plan's pick order that `candidate_admitted`
@@ -1025,6 +1103,10 @@ struct PickCtx<'a> {
     /// The features of units running now, within their time. A pick must fit
     /// beside every one of them.
     running: &'a [String],
+    /// The plan store, for the sidecar records stacking reads.
+    db_path: &'a Path,
+    /// `--stack-depth`; zero offers only ready features.
+    stack_depth: usize,
 }
 
 /// Up to `free` features to start now, in the plan's pick order.
@@ -1081,6 +1163,21 @@ fn pick_wave(db: &Database, ctx: &PickCtx, free: usize) -> Vec<String> {
         for id in wave {
             hide(&mut view, &id);
             if chosen.len() < free && fits_beside_running(db, &id, &before) {
+                occupied.push(id.clone());
+                chosen.push(id);
+            }
+        }
+    }
+    // Free slots the ready wave left empty go to features that could start on
+    // the branch of a dependency that is still in CI. They are offered after
+    // every ready feature, and held to the same touchpoint, parallel-safe and
+    // group rules against everything already running.
+    if ctx.stack_depth > 0 && chosen.len() < free {
+        for id in stack_candidates(db, ctx) {
+            if chosen.len() >= free {
+                break;
+            }
+            if fits_beside_running(db, &id, &occupied) {
                 occupied.push(id.clone());
                 chosen.push(id);
             }
@@ -1276,6 +1373,16 @@ fn run_continuous(
                 break;
             }
         };
+        // A stacked feature whose dependency failed CI or moved on is marked
+        // stale here, whether or not a unit is working it.
+        match stacking::refresh_marks(db, db_path, &stacking::StackStore::at(db_path)) {
+            Ok(stale) => {
+                for (id, reason) in stale {
+                    on_event(&ContinuousEvent::StackStale { id, reason });
+                }
+            }
+            Err(e) => eprintln!("[run] could not refresh the stack records: {}", e),
+        }
         // A record this process parked that is no longer on disk was released
         // by an operator (`workctl unpark`). The durable record is the truth;
         // the in-memory needs-operator/no-progress/backoff bookkeeping is
@@ -1444,6 +1551,14 @@ fn run_continuous(
                     );
                 }
                 DispatchOutcome::MergeQueued => {
+                    let state = retry_state.entry(feature_id.clone()).or_default();
+                    state.retry_after = now_secs() + cfg.idle_timeout.as_secs().max(1);
+                }
+                DispatchOutcome::Waiting(reason) => {
+                    on_event(&ContinuousEvent::StackWaiting {
+                        id: feature_id.clone(),
+                        reason,
+                    });
                     let state = retry_state.entry(feature_id.clone()).or_default();
                     state.retry_after = now_secs() + cfg.idle_timeout.as_secs().max(1);
                 }
@@ -1651,6 +1766,8 @@ fn run_continuous(
                 parking: &parking,
                 held: &held,
                 running: &running,
+                db_path,
+                stack_depth: if cfg.worktree { cfg.stack_depth } else { 0 },
             },
             free,
         );

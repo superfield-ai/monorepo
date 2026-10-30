@@ -21,6 +21,7 @@ include!("governance.rs");
 include!("continuous.rs");
 include!("continuous_parking.rs");
 include!("continuous_abandon.rs");
+include!("continuous_stack.rs");
 include!("claim_holder.rs");
 include!("continuous_events.rs");
 include!("work_stop.rs");
@@ -124,6 +125,7 @@ mod tests {
     include!("tests/status.rs");
     include!("tests/context_adapter.rs");
     include!("tests/trunk_merge.rs");
+    include!("tests/stacking.rs");
     include!("tests/unattended.rs");
     include!("tests/step_bindings.rs");
 }
