@@ -11,25 +11,37 @@
 //! [`accept`] refuses every run and every observation that omits an integration or claims completeness it
 //! does not have.
 //!
+//! Image admission, fenced volumes and telemetry are wired in `wire_server` and are supported only
+//! when the operator configures them (`Config::images`, `Config::volumes`, `Config::telemetry`).
 //! Wired today: the authenticated client gate, the lifecycle on the durable journal, the event stream,
 //! controller reservations (when a replica ceiling is configured), the declared network and health relay
-//! (when a relay table is configured), and restart cleanup. Not wired, so refused as unsupported: authorized
-//! image admission (`layer_cache` is not called by `prepare`), fenced volumes (the version 1 spec has no
-//! volume object) and runtime telemetry (`runtime_telemetry` is not called by the server). The
+//! (when a relay table is configured), and restart cleanup. An integration whose configuration is absent
+//! is refused as unsupported, never defaulted on. The
 //! `native-worker`, `native-agent-proxy`, `native-service` and `ci-isolated` profiles stay gated by their
 //! own features: a foundation pass never publishes them.
 
 // Plan: fastenv-seam-services
 // Intent: honest integrated foundation: observe the real server, publish exact supported and refused
 //         capabilities, refuse an omitted integration or forged profile completeness.
+//         Image admission (`LiveImageAdmission`), operator volumes (`Config::volumes`) and a collector
+//         (`Config::telemetry`) are wired into `wire_server`'s `prepare`, `activate`, `stop` and `remove`.
 // Status: observation, publication and acceptance are implemented and tested, including the defeat run.
-//         Image admission, fenced volumes and telemetry are not wired into the server and are published
-//         as refused. No Native provider run on a grant host exists, so no foundation pass is claimed.
+//         An integration is published as supported only when its configuration is present on the server.
+//         No Native provider run on a grant host exists, so no foundation pass is claimed.
 
 use crate::conformance::foundation::{
     FoundationContract, FoundationRefusal, FoundationRun, NATIVE_FOUNDATION,
 };
-use crate::wire_server::{Server, SERVED_CONTROLLER_OPERATIONS, SERVED_MUTATIONS};
+use std::collections::BTreeMap;
+use std::sync::Mutex;
+
+use crate::backend::ImageRef;
+use crate::layer_cache::{ExpansionLimits, LayerCache, PinnedLayer};
+use crate::registry_source::{
+    DescriptorTransport, LiveRegistrySource, Preparation, RegistryAuthority,
+};
+use crate::socket_grant::AdmittedAuthority;
+use crate::wire_server::{ImageAdmission, Server, SERVED_CONTROLLER_OPERATIONS, SERVED_MUTATIONS};
 
 /// The integrations the foundation requires, in the order of the acceptance criterion.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -120,9 +132,13 @@ pub fn observe(server: &Server) -> Observation {
                 // `Server::open` always builds the socket grant authority, and `answer` refuses a
                 // principal it does not enroll.
                 Integration::AuthenticatedClient => wired(),
-                Integration::AuthorizedImages => unwired(
-                    "prepare runs the spec command and does not call the authorized layer cache or registry source",
-                ),
+                Integration::AuthorizedImages => {
+                    if cfg.images.is_some() {
+                        wired()
+                    } else {
+                        unwired("no image admission is configured, so prepare admits an image by form only")
+                    }
+                }
                 Integration::LifecycleJournal => {
                     if caps.durable_operations
                         && caps.generations
@@ -158,12 +174,20 @@ pub fn observe(server: &Server) -> Observation {
                         unwired("no relay table declares an ingress or health endpoint, so a job has loopback only")
                     }
                 }
-                Integration::FencedVolumes => unwired(
-                    "the version 1 spec has no volume object, so no exclusive-writer fence or hard quota is served",
-                ),
-                Integration::Telemetry => unwired(
-                    "runtime_telemetry is a library the server does not call, so no signal reaches a collector",
-                ),
+                Integration::FencedVolumes => {
+                    if cfg.volumes.is_some() {
+                        wired()
+                    } else {
+                        unwired("no operator volumes are configured, so a spec that names one is refused")
+                    }
+                }
+                Integration::Telemetry => {
+                    if cfg.telemetry.is_some() {
+                        wired()
+                    } else {
+                        unwired("no collector is configured, so no signal is exported")
+                    }
+                }
                 // `Server::open` runs `recovery::reconcile` and enrolls deadlines before it serves.
                 Integration::Cleanup => wired(),
             };
@@ -253,4 +277,93 @@ pub fn accept(
             .map(AcceptanceRefusal::Run),
     );
     out
+}
+
+/// Image admission over the authorized layer cache and the live registry source: the one
+/// `ImageAdmission` the server uses. A pin is held for the incarnation from `prepare` until it ends.
+pub struct LiveImageAdmission<T: DescriptorTransport> {
+    pub cache: LayerCache,
+    pub source: LiveRegistrySource<T>,
+    pub authority: RegistryAuthority,
+    /// The policy revision callers are authorized under. An input, as in `registry_source`.
+    pub policy_revision: u64,
+    pub limits: ExpansionLimits,
+    pins: Mutex<BTreeMap<String, PinnedLayer>>,
+}
+
+impl<T: DescriptorTransport> LiveImageAdmission<T> {
+    pub fn new(
+        cache: LayerCache,
+        source: LiveRegistrySource<T>,
+        authority: RegistryAuthority,
+        policy_revision: u64,
+        limits: ExpansionLimits,
+    ) -> Self {
+        LiveImageAdmission {
+            cache,
+            source,
+            authority,
+            policy_revision,
+            limits,
+            pins: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    /// The incarnations that hold a pin now.
+    pub fn holders(&self) -> Vec<String> {
+        self.pins
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .keys()
+            .cloned()
+            .collect()
+    }
+}
+
+impl<T: DescriptorTransport + Send + Sync> ImageAdmission for LiveImageAdmission<T> {
+    fn admit(
+        &self,
+        who: &AdmittedAuthority,
+        image: &ImageRef,
+        holder: &str,
+        now_secs: u64,
+    ) -> Result<(), String> {
+        let prep = Preparation::new(&self.cache, &self.source, &self.authority);
+        let pin = prep
+            .prepare(
+                who,
+                image,
+                holder,
+                self.policy_revision,
+                self.limits,
+                now_secs,
+            )
+            .map_err(|e| e.name().to_owned())?;
+        self.pins
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(holder.to_owned(), pin);
+        Ok(())
+    }
+
+    fn recheck(&self, holder: &str) -> Result<(), String> {
+        let g = self.pins.lock().unwrap_or_else(|p| p.into_inner());
+        match g.get(holder) {
+            // An incarnation prepared by an earlier daemon has no pin here: it was never admitted by
+            // this one, and nothing is assumed.
+            None => Err("pin-lost: no image pin is held for this incarnation".to_owned()),
+            Some(p) => self.cache.recheck(p).map_err(|e| e.name().to_owned()),
+        }
+    }
+
+    fn release(&self, holder: &str) {
+        let pin = self
+            .pins
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(holder);
+        if let Some(p) = pin {
+            let _ = self.cache.release(&p);
+        }
+    }
 }

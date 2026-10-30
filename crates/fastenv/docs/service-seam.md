@@ -701,17 +701,58 @@ evidence today.
 live `wire_server::Server` and records, for nine integrations, whether the server serves each one. The
 result is advisory wiring evidence: it launches nothing and is never grant-tier proof.
 
-| Integration               | Observed wired when                                                    | Today                                                   |
-| ------------------------- | ---------------------------------------------------------------------- | ------------------------------------------------------- |
-| `authenticated-client`    | always: `Server::open` builds the socket grant authority               | wired                                                   |
-| `authorized-images`       | never: `prepare` does not call `layer_cache` or `registry_source`      | refused as unsupported                                  |
-| `lifecycle-journal`       | every served mutation is advertised on a durable journal, generations  | wired                                                   |
-| `streams`                 | `events` is advertised                                                 | wired (`logs` only where a capture spool is configured) |
-| `controller-reservations` | an operator replica ceiling exists in `worker_max`                     | wired only when a ceiling is configured                 |
-| `network-and-health`      | a relay table declares an ingress or health endpoint                   | wired only when a relay table is configured             |
-| `fenced-volumes`          | never: the version 1 spec has no volume object                         | refused as unsupported                                  |
-| `telemetry`               | never: `runtime_telemetry` is not called by the server                 | refused as unsupported                                  |
-| `cleanup`                 | always: `Server::open` reconciles and enrolls deadlines before serving | wired                                                   |
+| Integration               | Observed wired when                                                    | Wired in                                                                                          |
+| ------------------------- | ---------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------- |
+| `authenticated-client`    | always: `Server::open` builds the socket grant authority               | `serve_connection`                                                                                |
+| `authorized-images`       | `Config::images` is set                                                | `do_prepare` admits and pins, `do_activate` rechecks, `release_held` releases                     |
+| `lifecycle-journal`       | every served mutation is advertised on a durable journal, generations  | `mutate`                                                                                          |
+| `streams`                 | `events` is advertised                                                 | `wire_streams` (`logs` only where a capture spool is configured)                                  |
+| `controller-reservations` | an operator replica ceiling exists in `worker_max`                     | `reservations`                                                                                    |
+| `network-and-health`      | a relay table declares an ingress or health endpoint                   | `relay`                                                                                           |
+| `fenced-volumes`          | `Config::volumes` is set                                               | `attach_volumes` in `do_prepare`, `detach_volumes` in `do_remove` and `abandon_prepared`          |
+| `telemetry`               | `Config::telemetry` is set                                             | `enable_telemetry` in `do_prepare`, `Started` in `do_activate`, `Stopped` and shutdown in release |
+| `cleanup`                 | always: `Server::open` reconciles and enrolls deadlines before serving | `recovery::reconcile`                                                                             |
+
+An integration whose configuration is absent is refused as unsupported and never defaulted on.
+
+How the three new integrations behave, all failing closed:
+
+- **Images.** `Server::answer_admitted` passes the gate's `AdmittedAuthority` to `prepare`. The server calls
+  `ImageAdmission::admit` before any charge or launch. The one implementation, `LiveImageAdmission`, runs
+  `registry_source::Preparation` over the authorized `LayerCache`: the grant is derived from the verified
+  authority, the registry is asked on every call (a warm cache is not permission), and the pin is held for
+  the incarnation. A refusal fails the incarnation with field `image` and capability `image-admission`, and
+  no process is launched. A call with no verified authority (the `answer` entry point) is refused as
+  `no-verified-authority`. `do_activate` calls `recheck`, so a tree edited after the pin refuses the
+  activation and the held job runs no code. The pin is released on stop, remove, abandon and failure.
+- **Volumes.** A spec's `volumes[].name` names an operator volume in `Config::volumes`. A read-only mount
+  attaches as a reader and any other as the one exclusive writer. The expected generation is the volume's
+  current one, so the fence is the liveness proof of the old writer from the journal: a live, failed or
+  uncertain writer refuses the handover. A name with no volume is refused `unknown-volume`, and a daemon
+  with no volumes refuses a spec that names one (`volumes-not-served`). `remove` detaches with the journal
+  as proof and never deletes data.
+- **Telemetry.** `Config::telemetry` names one enrolled collector. The spec never names a destination. An
+  incarnation is exported only when its own `network.egress` lists `collector`, which the shared gate admits
+  only when the operator's relay table declares a `collector` endpoint. `RuntimeTelemetry` then records
+  `Started` at activation, `Stopped` and the shutdown at release, and admission refusals by field.
+
+Owner decision recorded here: the collector an incarnation exports to is the daemon's single configured
+`collector_id`. The version 1 spec has no `collector_id` field, and `deny_unknown_fields` keeps it that way.
+A per-service collector choice needs a spec change and is not made here.
+
+Not claimed, and the reason:
+
+- The pinned image tree is verified and held but is not the job's root. `HoldLauncher::prepare_relayed`
+  takes only argv, a barrier and relay descriptors, so the launcher still runs the spec command in its own
+  root. No open feature in `ACTIVE_OWNERS` owns running from the pinned tree, and no canon section I searched (`service-seam.md` "Layer cache" and "Live registry source", `prd.md`) assigns it. It needs a plan feature before any claim.
+- A volume's data directory is attached and fenced but is not mounted into the job, for the same launcher
+  reason. `check_write` is therefore not called on a write path: the fence is at attach.
+- The image admission policy revision is an input (`LiveImageAdmission::policy_revision`), as in
+  `registry_source`. The registry enrollment is in memory and does not survive a restart.
+- The telemetry run drives a launcher that drops the job's relay ends, so no collector connection was
+  carried and no row left the process. The sink in the test is in memory.
+- Every test uses the cgroup fixture, an in-process registry stand-in and a hand-built `AdmittedAuthority`
+  in the shape the gate produces. None is grant-tier proof.
 
 `publish` lists the wired integrations (labeled `advisory`) and the refused ones with reasons. It always
 refuses `native-worker`, `native-agent-proxy`, `native-service` and `ci-isolated` by name: their own
@@ -721,13 +762,13 @@ never claims, and every refusal of `FoundationContract::refusals` for the record
 an accepted state. The defeat runs omit one integration at a time and forge profile completeness, and
 each fails acceptance (`crates/fastenv/tests/native_seam_services.rs`).
 
-Owner decision state: none is open. The six catalog rows moved to this feature
-(`grant-isolation`, `image-admission-at-native-and-ci-backends`, `networking-declared-paths-and-denials`,
+The six catalog rows moved to this feature (`grant-isolation`,
+`image-admission-at-native-and-ci-backends`, `networking-declared-paths-and-denials`,
 `storage-volumes-fencing-and-hard-quota`, `deadline-survives-daemon-death`,
 `logs-monitoring-and-redaction-order`) stay `not covered`. Each needs a Native provider run on a protected
-grant host, and none exists. Wiring authorized images, volumes and telemetry into the server is the
-remaining scope of this feature and is not claimed here. `Server::open` still defaults `profiles` to
-`native-worker`, which `accept` refuses as forged completeness until the profile's own feature passes.
+grant host, and none exists. `Server::open` still defaults `profiles` to `native-worker`, which `accept`
+refuses as forged completeness until the profile's own feature passes. A server serving the
+`contract-v1-core` profile only is what the integration tests use.
 
 ### Layer cache, as implemented
 
@@ -967,8 +1008,9 @@ Defeat runs:
 
 Not implemented by this feature, and not claimed:
 
-- No server operation calls it. `Mutation::Pull` and `Mutation::Prepare` are not
-  wired to `Preparation`, and `build_base.rs`, `gc.rs` and `fork.rs` still
+- `Mutation::Prepare` is wired to `Preparation` by `fastenv-seam-services`
+  (see "The integrated native foundation, as implemented"). `Mutation::Pull` is
+  not, and `build_base.rs`, `gc.rs` and `fork.rs` still
   unpack without these checks.
 - The registry enrollment is in memory. Nothing persists it across a restart,
   and no operator command writes one.

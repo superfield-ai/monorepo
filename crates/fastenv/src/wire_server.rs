@@ -62,11 +62,14 @@
 //
 // Not implemented here, and not advertised: `pull`, `replace`, `signal`,
 // `exec`, `list`, `adopt`, `events`, `logs`, `gc`, `bind_resource` and
-// `attest`. Image admission (`layer_cache`,
-// `registry_source`) is not wired: `prepare` runs the spec's command through
-// the launcher's own root and does not resolve the spec's image digest to a
-// tree. The spec's digest is still admitted by form, named in the grant, and
-// hashed into the generation's immutable spec digest.
+// `attest`. Image admission, operator volumes and telemetry are served when
+// the operator configures them (`Config::images`, `Config::volumes`,
+// `Config::telemetry`) and are refused or absent otherwise. The pinned image
+// tree and the attached volume are verified and fenced but the launcher does
+// not run from or mount them: see "The integrated native foundation, as
+// implemented" in `service-seam.md`. With no image admission the spec's digest
+// is admitted by form, named in the grant, and hashed into the generation's
+// immutable spec digest.
 //
 // The five controller and replica operations ARE served, as their own request
 // family on the same version 1 connection (`reservations::ControllerOp`). They
@@ -95,12 +98,15 @@ use crate::journal::{
 use crate::launcher::barrier::{ActivationGrant, Barrier, Held, HoldLauncher};
 use crate::log_pipeline::{self, Monitoring, Pipeline, PipelineError};
 use crate::quota::admission::{DiskGuarantee, DomainConfig, Ledger, Phase, StorageCapability};
+use crate::quota::volume::{Access, JournalLiveness, Life, Liveness, Volumes};
 use crate::recovery::{self, Adopted, ProcessProbe, Report};
 use crate::relay::{self, Readiness};
 use crate::reservations::{
     ControllerEnvelope, JournalRecord, ReservationError, Reservations, Restart,
 };
 use crate::run_cgroup;
+use crate::runtime_telemetry::{self, CollectorPolicy, RuntimeTelemetry};
+use crate::socket_grant::AdmittedAuthority;
 use crate::socket_grant::{self, Admit, Authority, FramedStreamReader, PeerProof, SenderPeer};
 use crate::watchdog::{self, DeadlineIntent, WatchdogError, WatchdogObservation};
 use crate::wire_streams::{self, EventFeed, LogFeed, LogSource, StreamKind, StreamOpen, Streams};
@@ -212,9 +218,63 @@ pub enum Defeat {
     SharedLogOffsets,
 }
 
+/// Image admission as the server needs it: authorize, pin and verify an image for one incarnation.
+/// The one implementation, `native_foundation::LiveImageAdmission`, runs the authorized layer cache
+/// over the live registry source. A refusal is the reason name and is the whole answer.
+pub trait ImageAdmission: Send + Sync {
+    /// Authorize `image` for the verified caller, pin it for `holder` and verify its tree.
+    fn admit(
+        &self,
+        who: &AdmittedAuthority,
+        image: &crate::backend::ImageRef,
+        holder: &str,
+        now_secs: u64,
+    ) -> Result<(), String>;
+    /// Re-check, just before the entrypoint is released, that the pin is held and the tree intact.
+    fn recheck(&self, holder: &str) -> Result<(), String>;
+    /// Release every pin `holder` holds.
+    fn release(&self, holder: &str);
+}
+
+/// Builds the sink one incarnation's telemetry is exported through, from the resolved destination.
+pub type SinkFactory = Arc<
+    dyn Fn(&runtime_telemetry::Destination) -> Result<Box<dyn anomaly::exporter::Sink>, String>
+        + Send
+        + Sync,
+>;
+
+struct BoxedSink(Box<dyn anomaly::exporter::Sink>);
+
+impl anomaly::exporter::Sink for BoxedSink {
+    fn write(&self, rows: Vec<anomaly::model::Row>) -> anomaly::exporter::Delivery {
+        self.0.write(rows)
+    }
+}
+
+/// The operator's telemetry configuration. The collector is the operator's: a spec never names a
+/// destination, and a job is exported only when its own `network.egress` lists `collector`.
+pub struct TelemetryConfig {
+    pub policy: CollectorPolicy,
+    /// The enrolled collector every granted job exports to.
+    pub collector_id: String,
+    pub tenant: String,
+    pub project: String,
+    pub limits: runtime_telemetry::Limits,
+    /// `None` is OTLP/HTTP to the destination.
+    pub sink: Option<SinkFactory>,
+}
+
 /// What a daemon instance is: where its state lives, what it contains work in,
 /// and what it is willing to say it proves.
 pub struct Config {
+    /// Authorized image admission. `None` is a daemon that cannot admit an image: a spec's image is
+    /// admitted by form only, and the foundation publishes `authorized-images` as refused.
+    pub images: Option<Arc<dyn ImageAdmission>>,
+    /// The operator's volumes. A spec's `volumes[].name` names one. `None` serves no volume, and a
+    /// spec that names one is refused.
+    pub volumes: Option<Arc<Volumes>>,
+    /// Runtime telemetry. `None` exports nothing.
+    pub telemetry: Option<TelemetryConfig>,
     /// The daemon's state root. The journal is `<dir>/journal`, the admission
     /// ledger `<dir>/admission`, and the immutable generation specs
     /// `<dir>/specs`.
@@ -346,6 +406,9 @@ impl Config {
         };
         let grant_limits = domain.work_budget().unwrap_or_default();
         Config {
+            images: None,
+            volumes: None,
+            telemetry: None,
             dir,
             boot_id: boot_id.to_owned(),
             cgroup_root,
@@ -424,6 +487,8 @@ pub struct Server {
     caps: Capabilities,
     cfg: Config,
     jobs: Mutex<BTreeMap<String, Job>>,
+    /// One exporter per incarnation whose spec granted `collector`.
+    telemetry: Mutex<BTreeMap<String, Arc<RuntimeTelemetry>>>,
     /// What `recovery::reconcile` decided when this daemon opened.
     recovery: RecoveryView,
     /// The pidfd of every incarnation this daemon adopted at restart. Holding
@@ -793,6 +858,7 @@ impl Server {
             caps,
             cfg,
             jobs: Mutex::new(BTreeMap::new()),
+            telemetry: Mutex::new(BTreeMap::new()),
             recovery: view,
             adopted: Mutex::new(report.adopted),
         }))
@@ -942,7 +1008,8 @@ impl Server {
                             &mut writer,
                         );
                     }
-                    let reply = self.answer(&principal, &adm.request);
+                    let reply =
+                        self.answer_admitted(&principal, Some(adm.authority()), &adm.request);
                     // A grant commit only ever claims a version 0 fork name.
                     adm.commit();
                     reply
@@ -959,6 +1026,18 @@ impl Server {
     /// Answer one admitted line. `principal` comes from the gate, never from
     /// the line.
     pub fn answer(&self, principal: &str, req: &Value) -> Value {
+        self.answer_admitted(principal, None, req)
+    }
+
+    /// As `answer`, with the verified authority the gate admitted the line under. Image admission
+    /// needs it: it is the only source of the grant's image digests and the caller's incarnation.
+    /// With none, a daemon that has image admission configured refuses `prepare` by name.
+    pub fn answer_admitted(
+        &self,
+        principal: &str,
+        admitted: Option<&AdmittedAuthority>,
+        req: &Value,
+    ) -> Value {
         if req.get("hello").is_some() {
             return self.hello(req);
         }
@@ -1004,7 +1083,7 @@ impl Server {
             Ok(e) => e,
             Err(e) => return error_reply(&e),
         };
-        self.mutate(principal, &env)
+        self.mutate(principal, admitted, &env)
     }
 
     /// Which stream a line opens, if it opens one at all.
@@ -1317,7 +1396,12 @@ impl Server {
 
     // ---- mutations ----------------------------------------------------------
 
-    fn mutate(&self, principal: &str, env: &Envelope) -> Value {
+    fn mutate(
+        &self,
+        principal: &str,
+        admitted: Option<&AdmittedAuthority>,
+        env: &Envelope,
+    ) -> Value {
         // The shared admission rule runs first, in the server as in the client,
         // so an unadvertised operation, tier, profile, mode or endpoint is
         // refused by field before any side effect.
@@ -1347,7 +1431,7 @@ impl Server {
         self.crash_if(CrashPoint::AfterIntent, env.body.op());
         let done = match &env.body {
             Mutation::Create { spec } => self.do_create(&ticket, env, spec),
-            Mutation::Prepare => self.do_prepare(&ticket, env),
+            Mutation::Prepare => self.do_prepare(&ticket, env, admitted),
             Mutation::Activate => self.do_activate(&ticket, env),
             Mutation::Stop { grace_secs } => self.do_stop(&ticket, env, *grace_secs),
             Mutation::Remove => self.do_remove(&ticket, env),
@@ -1433,7 +1517,12 @@ impl Server {
         })
     }
 
-    fn do_prepare(&self, ticket: &Ticket, env: &Envelope) -> Result<Step, StepError> {
+    fn do_prepare(
+        &self,
+        ticket: &Ticket,
+        env: &Envelope,
+        admitted: Option<&AdmittedAuthority>,
+    ) -> Result<Step, StepError> {
         // Losing the watchdog closes timed-job admission. This runs before an
         // incarnation is allocated, anything is charged and anything is
         // launched, so a refusal costs the caller nothing.
@@ -1463,6 +1552,26 @@ impl Server {
         self.journal
             .transition(&incarnation, Lifecycle::Preparing, None, None)
             .map_err(journal_step_error)?;
+        self.enable_telemetry(ticket, env, &incarnation, &spec);
+
+        // Image admission and volumes come before any charge or launch. A refusal fails the
+        // incarnation, gives back whatever was taken, and never falls back to an unadmitted image.
+        if let Err(refusal) = self.admit_image(admitted, &incarnation, &spec) {
+            self.telemetry_refused(&incarnation, &refusal);
+            self.release_held(&incarnation);
+            return Err(StepError::RefusedWithLifecycle {
+                refusal,
+                lifecycle: (incarnation.clone(), Lifecycle::Failed, None),
+            });
+        }
+        if let Err(refusal) = self.check_volumes_named(&spec) {
+            self.telemetry_refused(&incarnation, &refusal);
+            self.release_held(&incarnation);
+            return Err(StepError::RefusedWithLifecycle {
+                refusal,
+                lifecycle: (incarnation.clone(), Lifecycle::Failed, None),
+            });
+        }
 
         // Admission before any launch: memory, CPU, pids, disk and one
         // container slot, charged to the grant and every ancestor in one step.
@@ -1492,11 +1601,22 @@ impl Server {
         let step = self.launch(&incarnation, &spec);
         if step.is_err() {
             let _ = self.ledger.release(incarnation.as_str());
+            self.release_held(&incarnation);
         }
         step.map_err(|e| match e {
             StepError::Failed { reason, .. } => fail(reason),
             other => other,
         })?;
+        // Volumes attach once the job is held, so an attach refused here abandons a job that ran
+        // no code. An exclusive writer is fenced: a live or unknown old writer refuses.
+        if let Err(refusal) = self.attach_volumes(ticket, &incarnation, &spec) {
+            self.telemetry_refused(&incarnation, &refusal);
+            self.abandon_prepared(&incarnation);
+            return Err(StepError::RefusedWithLifecycle {
+                refusal,
+                lifecycle: (incarnation.clone(), Lifecycle::Failed, None),
+            });
+        }
         // The deadline is enrolled with the watchdog, and acknowledged by it,
         // before the incarnation is `Prepared` and so before it can activate.
         // The job is held at its barrier throughout, so losing either half of
@@ -1684,6 +1804,10 @@ impl Server {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .remove(inc.as_str());
+        // The cgroup was killed and the job never ran code, so its volume attachments are
+        // proven over and its pins and exporter are given back.
+        self.detach_volumes(inc, &Proven);
+        self.release_held(inc);
     }
 
     /// The defeated deadline: a timer inside the request-serving daemon, which
@@ -2050,6 +2174,14 @@ impl Server {
         // runs before any lifecycle move, so a refused activation leaves the
         // job prepared and held, exactly where cleanup can reach it.
         self.require_deadline_ack(ticket, env, &inc)?;
+        // The pinned image tree is verified again immediately before the entrypoint may run.
+        if let Some(images) = &self.cfg.images {
+            if let Err(e) = images.recheck(inc.as_str()) {
+                let r = Refusal::new("image", &e, Some("image-admission"));
+                self.telemetry_refused(&inc, &r);
+                return Err(StepError::Refused(r));
+            }
+        }
         // `Activating` needs the durable identity, so the journal refuses the
         // move before any release can be authorized.
         self.journal
@@ -2109,6 +2241,9 @@ impl Server {
             .read_spec(&ticket.principal, env, view.generation)
             .ok()
             .and_then(|spec| self.readiness(&inc, &spec));
+        if let Some(t) = self.telemetry_of(&inc) {
+            t.lifecycle(runtime_telemetry::Lifecycle::Started);
+        }
         let mut result = json!({"incarnation": inc.to_string(), "pid": want.pid});
         if let Some(r) = ready {
             result["ready"] = json!(r.ready);
@@ -2183,6 +2318,7 @@ impl Server {
         // The job is over, so its deadline is given back. Any terminal record
         // the watchdog already wrote for it stays readable.
         let _ = self.deadlines.release(&target);
+        self.release_held(&target);
         Ok(Step {
             result: json!({"incarnation": target.to_string(), "exit": exit}),
             lifecycle: Some((target, Lifecycle::Exited, Some(exit))),
@@ -2286,6 +2422,10 @@ impl Server {
         self.close_relay(&inc);
         let _ = self.ledger.release(inc.as_str());
         let _ = self.deadlines.release(&inc);
+        // `begin` refused anything but an exited or failed incarnation, so the journal can prove
+        // the writer terminated. The data stays: removing a service detaches and never deletes.
+        self.detach_volumes(&inc, &JournalLiveness(&self.journal));
+        self.release_held(&inc);
         // The spool goes with the incarnation: its files are removed and both
         // its reservations released. Cleanup takes no work budget.
         if let Some(p) = &self.logs {
@@ -2299,6 +2439,192 @@ impl Server {
             result: json!({"incarnation": inc.to_string()}),
             lifecycle: Some((inc, Lifecycle::Removed, None)),
         })
+    }
+
+    // ---- the integrated foundation: images, volumes, telemetry ----------------
+
+    fn telemetry_of(&self, inc: &IncarnationId) -> Option<Arc<RuntimeTelemetry>> {
+        self.telemetry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(inc.as_str())
+            .cloned()
+    }
+
+    fn telemetry_refused(&self, inc: &IncarnationId, r: &Refusal) {
+        if let Some(t) = self.telemetry_of(inc) {
+            t.admission_refused(&r.field, r.missing_capability.as_deref());
+        }
+    }
+
+    /// Enable this incarnation's exporter when the daemon has a collector and the spec's own egress
+    /// grant lists `collector`. Any refusal leaves telemetry off: observability never blocks a job,
+    /// and nothing is exported to a destination the operator did not enroll.
+    fn enable_telemetry(
+        &self,
+        ticket: &Ticket,
+        env: &Envelope,
+        inc: &IncarnationId,
+        spec: &ServiceSpec,
+    ) {
+        let Some(cfg) = &self.cfg.telemetry else {
+            return;
+        };
+        let egress = spec.network.egress.clone();
+        let Ok(attribution) = runtime_telemetry::Attribution::new(
+            &ticket.principal,
+            inc.as_str(),
+            &spec.tier,
+            &cfg.tenant,
+            &cfg.project,
+            env.scope.deployment_id.as_str(),
+            env.scope.service_id.as_str(),
+        ) else {
+            return;
+        };
+        let attrs = serde_json::Map::new();
+        let req = runtime_telemetry::Request {
+            collector_id: &cfg.collector_id,
+            egress: &egress,
+            traceparent: None,
+            attributes: &attrs,
+        };
+        let made = match &cfg.sink {
+            Some(f) => {
+                RuntimeTelemetry::enable_with(&cfg.policy, attribution, &req, cfg.limits, |d| {
+                    f(d).map(BoxedSink)
+                })
+            }
+            None => RuntimeTelemetry::enable(&cfg.policy, attribution, &req, cfg.limits),
+        };
+        if let Ok(t) = made {
+            self.telemetry
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(inc.to_string(), Arc::new(t));
+        }
+    }
+
+    /// Authorize and pin the spec's image for this incarnation. A daemon with no image admission
+    /// admits by form only, as before, and publishes that it cannot.
+    fn admit_image(
+        &self,
+        admitted: Option<&AdmittedAuthority>,
+        inc: &IncarnationId,
+        spec: &ServiceSpec,
+    ) -> Result<(), Refusal> {
+        let Some(images) = &self.cfg.images else {
+            return Ok(());
+        };
+        let Some(who) = admitted else {
+            return Err(Refusal::new(
+                "image",
+                "no-verified-authority: image admission needs the gate's verified authority",
+                Some("image-admission"),
+            ));
+        };
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        images
+            .admit(who, &spec.image, inc.as_str(), now)
+            .map_err(|name| Refusal::new("image", &name, Some("image-admission")))
+    }
+
+    /// A spec that names a volume on a daemon with none is refused by name: a mount that cannot be
+    /// served is never silently dropped.
+    fn check_volumes_named(&self, spec: &ServiceSpec) -> Result<(), Refusal> {
+        if spec.volumes.is_empty() || self.cfg.volumes.is_some() {
+            return Ok(());
+        }
+        Err(Refusal::new(
+            "volumes",
+            "volumes-not-served: this daemon has no operator volumes",
+            Some("volumes"),
+        ))
+    }
+
+    /// Attach every named volume: read-only mounts as readers, the rest as the one exclusive writer.
+    /// The expected generation is the volume's current one, so the fence is the liveness proof of
+    /// the old writer, never a caller's number.
+    fn attach_volumes(
+        &self,
+        ticket: &Ticket,
+        inc: &IncarnationId,
+        spec: &ServiceSpec,
+    ) -> Result<(), Refusal> {
+        let Some(vols) = &self.cfg.volumes else {
+            return Ok(());
+        };
+        let scope = format!(
+            "{}/{}",
+            ticket.scope.deployment_id.as_str(),
+            ticket.scope.service_id.as_str()
+        );
+        let life = JournalLiveness(&self.journal);
+        for m in &spec.volumes {
+            let access = if m.read_only {
+                Access::ReadOnly
+            } else {
+                Access::ExclusiveWrite
+            };
+            let Some(rec) = vols.get(&m.name) else {
+                return Err(Refusal::new(
+                    "volumes",
+                    &format!("unknown-volume: {}", m.name),
+                    Some("volumes"),
+                ));
+            };
+            vols.attach(
+                &ticket.principal,
+                &scope,
+                &m.name,
+                inc.as_str(),
+                access,
+                rec.generation,
+                &life,
+            )
+            .map_err(|e| e.refusal())?;
+        }
+        Ok(())
+    }
+
+    /// Detach `inc` from every volume it is attached to. Best effort: a writer that cannot be proven
+    /// terminated stays attached, which is the safe side.
+    fn detach_volumes(&self, inc: &IncarnationId, life: &dyn Liveness) {
+        let Some(vols) = &self.cfg.volumes else {
+            return;
+        };
+        for id in vols.ids() {
+            if let Some(rec) = vols.get(&id) {
+                if rec
+                    .attachments
+                    .iter()
+                    .any(|a| a.incarnation == inc.as_str())
+                {
+                    let _ = vols.detach(&rec.owner, &id, inc.as_str(), life);
+                }
+            }
+        }
+    }
+
+    /// Give back the pins and the exporter of a finished or abandoned incarnation.
+    fn release_held(&self, inc: &IncarnationId) {
+        if let Some(images) = &self.cfg.images {
+            images.release(inc.as_str());
+        }
+        let t = self
+            .telemetry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(inc.as_str());
+        if let Some(t) = t {
+            t.lifecycle(runtime_telemetry::Lifecycle::Stopped(
+                runtime_telemetry::StopCause::Requested,
+            ));
+            let _ = t.shutdown(Duration::from_millis(500));
+        }
     }
 
     fn close_barrier(&self, inc: &IncarnationId) {
@@ -2772,5 +3098,14 @@ pub mod fixture {
         fn signal(&self, sig: i32) -> io::Result<()> {
             self.inner.signal(sig)
         }
+    }
+}
+
+/// A liveness proof for a job the daemon itself killed before it ran any code.
+struct Proven;
+
+impl Liveness for Proven {
+    fn life(&self, _incarnation: &str) -> Life {
+        Life::Terminated
     }
 }
