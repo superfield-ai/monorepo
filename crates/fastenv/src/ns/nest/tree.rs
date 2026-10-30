@@ -23,7 +23,7 @@
 // state for the daemon. This is a scout's own small journal for the nested-scope relation, so the
 // prototype does not change the daemon's records.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
@@ -102,6 +102,9 @@ pub enum TreeRefusal {
     ParentGenerationChanged { parent: String },
     ReleaseFailed(String),
     Journal(String),
+    /// A policy-tightening transaction has fenced this scope: no launch, delegation or activation
+    /// proceeds under it until the transaction commits or is released.
+    PolicyFenced { scope: String, txn: String },
 }
 
 impl std::fmt::Display for TreeRefusal {
@@ -129,6 +132,10 @@ impl std::fmt::Display for TreeRefusal {
             }
             TreeRefusal::ReleaseFailed(e) => write!(f, "the release was not delivered: {e}"),
             TreeRefusal::Journal(e) => write!(f, "the journal refused the record: {e}"),
+            TreeRefusal::PolicyFenced { scope, txn } => write!(
+                f,
+                "scope {scope} is fenced by policy-tightening transaction {txn}: admission, delegation and activation are closed"
+            ),
         }
     }
 }
@@ -173,6 +180,15 @@ enum Record {
     Closed {
         id: String,
     },
+    /// A policy-tightening transaction fenced these scopes (the scope and everything below it).
+    PolicyFence {
+        txn: String,
+        ids: Vec<String>,
+    },
+    /// The transaction committed or was abandoned: its fence is lifted.
+    PolicyRelease {
+        txn: String,
+    },
 }
 
 /// An ordered fact the tests read: what happened, and its place in the one total order.
@@ -197,6 +213,8 @@ struct Inner {
     journal: File,
     seq: u64,
     events: Vec<Event>,
+    /// transaction -> the scopes it fences. Persisted in the journal, replayed by `open`.
+    policy_fences: BTreeMap<String, BTreeSet<String>>,
 }
 
 /// A claim on a parent generation. Not `Clone`: it is spent by `activate` or `cancel`.
@@ -399,8 +417,25 @@ impl Inner {
         out
     }
 
+    /// The transaction fencing `id`, when one does.
+    fn fenced_by(&self, id: &str) -> Option<&String> {
+        self.policy_fences
+            .iter()
+            .find(|(_, ids)| ids.contains(id))
+            .map(|(txn, _)| txn)
+    }
+
     fn apply(&mut self, r: &Record) {
         match r {
+            Record::PolicyFence { txn, ids } => {
+                self.policy_fences
+                    .entry(txn.clone())
+                    .or_default()
+                    .extend(ids.iter().cloned());
+            }
+            Record::PolicyRelease { txn } => {
+                self.policy_fences.remove(txn);
+            }
             Record::Reserve {
                 id, parent, depth, ..
             } => {
@@ -468,6 +503,7 @@ impl ScopeTree {
             journal: File::open("/dev/null")?,
             seq: 0,
             events: Vec::new(),
+            policy_fences: BTreeMap::new(),
         };
         if path.exists() {
             let lines: Vec<String> = io::BufReader::new(File::open(&path)?)
@@ -520,6 +556,12 @@ impl ScopeTree {
                     return Err(TreeRefusal::ParentNotActive {
                         parent: p.to_owned(),
                         state: pn.state,
+                    });
+                }
+                if let Some(txn) = g.fenced_by(p) {
+                    return Err(TreeRefusal::PolicyFenced {
+                        scope: p.to_owned(),
+                        txn: txn.clone(),
                     });
                 }
                 (pn.depth + 1, pn.generation)
@@ -580,6 +622,25 @@ impl ScopeTree {
             return Err(TreeRefusal::NotReserved {
                 scope: r.id.clone(),
                 state,
+            });
+        }
+        // A policy fence holds a prepared child at its barrier: it is in the transaction's inventory,
+        // and it is released only after the transaction commits, or never if it is terminated.
+        let fenced = g
+            .fenced_by(&r.id)
+            .or_else(|| r.parent.as_deref().and_then(|p| g.fenced_by(p)))
+            .cloned();
+        if let Some(txn) = fenced {
+            // The reservation is spent by this call, so the held child is never released.
+            g.record(Record::Cancelled { id: r.id.clone() })?;
+            let seq = g.next_seq();
+            g.events.push(Event::Refused {
+                id: r.id.clone(),
+                seq,
+            });
+            return Err(TreeRefusal::PolicyFenced {
+                scope: r.id.clone(),
+                txn,
             });
         }
         if let Some(p) = &r.parent {
@@ -735,6 +796,59 @@ impl ScopeTree {
             outcomes.push((node.id, outcome));
         }
         Ok(CloseReport { outcomes })
+    }
+
+    /// Fence `root` and everything below it for a policy-tightening transaction, durably, before this
+    /// returns. Every prepared (`Reserved`) and activated scope is in the inventory returned. Calling it
+    /// again for the same transaction extends the fence to scopes that appeared since, so a retry after
+    /// a restart is the same call.
+    pub fn fence_policy(&self, txn: &str, root: &str) -> Result<Vec<NodeView>, TreeRefusal> {
+        let mut g = self.lock();
+        if !g.nodes.contains_key(root) {
+            return Err(TreeRefusal::UnknownScope(root.to_owned()));
+        }
+        let ids = g.descendants(root);
+        let have = g.policy_fences.get(txn);
+        let new: Vec<String> = ids
+            .iter()
+            .filter(|i| !have.is_some_and(|h| h.contains(*i)))
+            .cloned()
+            .collect();
+        if !new.is_empty() {
+            g.record(Record::PolicyFence {
+                txn: txn.to_owned(),
+                ids: new,
+            })?;
+        }
+        Ok(ids
+            .iter()
+            .map(|i| view(i, &g.nodes[i.as_str()]))
+            .collect())
+    }
+
+    /// Lift a transaction's fence, durably. Only the transaction commit (or an explicit abandon) calls it.
+    pub fn release_policy_fence(&self, txn: &str) -> Result<(), TreeRefusal> {
+        let mut g = self.lock();
+        if g.policy_fences.contains_key(txn) {
+            g.record(Record::PolicyRelease {
+                txn: txn.to_owned(),
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Transaction -> the scopes it fences now.
+    pub fn policy_fences(&self) -> BTreeMap<String, Vec<String>> {
+        self.lock()
+            .policy_fences
+            .iter()
+            .map(|(t, ids)| (t.clone(), ids.iter().cloned().collect()))
+            .collect()
+    }
+
+    /// The transaction fencing `id`, when one does.
+    pub fn policy_fence_of(&self, id: &str) -> Option<String> {
+        self.lock().fenced_by(id).cloned()
     }
 
     pub fn state(&self, id: &str) -> Option<State> {

@@ -232,6 +232,10 @@ pub enum NestRefusal {
         step: &'static str,
         errno: i32,
     },
+    /// A request to narrow a pinned policy that would widen it, or change what it is bound to.
+    NarrowWidens {
+        what: String,
+    },
 }
 
 impl NestRefusal {
@@ -253,6 +257,7 @@ impl NestRefusal {
             NestRefusal::CapabilityRequested { .. } => "capability-requested",
             NestRefusal::CredentialNotHeld { .. } => "credential-not-held",
             NestRefusal::Io { .. } => "io",
+            NestRefusal::NarrowWidens { .. } => "narrow-widens",
         }
     }
 }
@@ -296,6 +301,7 @@ impl std::fmt::Display for NestRefusal {
             }
             NestRefusal::CredentialNotHeld { name } => write!(f, " (the parent holds no credential {name})"),
             NestRefusal::Io { step, errno } => write!(f, " ({step}: errno {errno})"),
+            NestRefusal::NarrowWidens { what } => write!(f, " ({what})"),
         }
     }
 }
@@ -628,6 +634,65 @@ impl ParentAuthority {
         &self.policy
     }
 
+    /// Replace the pinned policy with a narrower one at a higher version, in place. Only a policy that
+    /// is the same scope at the same depth, with a higher version, no deeper a maximum, no larger a
+    /// ceiling, and only grants already pinned (same path, no wider access, no new delegation) is
+    /// accepted. Grants that are gone are unpinned: their descriptors are closed. Nothing is widened,
+    /// and a refused narrowing changes nothing. An approval made against the old version is stale after
+    /// this returns, which is the version binding the policy-tightening transaction relies on.
+    pub fn narrow(&mut self, next: Policy) -> Result<(), NestRefusal> {
+        let widens = |what: String| Err(NestRefusal::NarrowWidens { what });
+        let cur = &self.policy;
+        if next.incarnation != cur.incarnation || next.depth != cur.depth {
+            return widens("a narrowing keeps the scope's incarnation and depth".into());
+        }
+        if next.version <= cur.version {
+            return widens(format!(
+                "version {} is not past the pinned {}",
+                next.version, cur.version
+            ));
+        }
+        if next.max_depth > cur.max_depth {
+            return widens(format!(
+                "maximum depth {} is past the pinned {}",
+                next.max_depth, cur.max_depth
+            ));
+        }
+        if next.max_depth < next.depth {
+            return widens("the maximum depth is above the scope itself".into());
+        }
+        if next.bounds.memory_bytes == 0
+            || next.bounds.pids == 0
+            || next.bounds.memory_bytes > cur.bounds.memory_bytes
+            || next.bounds.pids > cur.bounds.pids
+        {
+            return widens("a ceiling is zero or larger than the pinned one".into());
+        }
+        let mut names = std::collections::BTreeSet::new();
+        for g in &next.grants {
+            if !names.insert(g.name.clone()) {
+                return widens(format!("grant {} is named twice", g.name));
+            }
+            let Some(old) = cur.grants.iter().find(|o| o.name == g.name) else {
+                return widens(format!("grant {} is not pinned", g.name));
+            };
+            if old.path != g.path
+                || !old.access.allows(g.access)
+                || (g.delegable && !old.delegable)
+            {
+                return widens(format!("grant {} is wider than the pinned one", g.name));
+            }
+        }
+        self.pinned.retain(|p| names.contains(&p.grant.name));
+        for p in &mut self.pinned {
+            if let Some(g) = next.grants.iter().find(|g| g.name == p.grant.name) {
+                p.grant = g.clone();
+            }
+        }
+        self.policy = next;
+        Ok(())
+    }
+
     /// The (device, inode) of the directory a grant was pinned to.
     pub fn pinned_object(&self, grant: &str) -> Option<(u64, u64)> {
         self.pinned
@@ -786,6 +851,19 @@ impl ParentAuthority {
             child_policy,
         })
     }
+}
+
+/// For each bind of an approved request, the parent grant it is resolved beneath: `(bind name, grant
+/// name)`. This is how a later narrowing of a grant finds the descendants that hold what came from it.
+pub fn source_grants(parent: &Policy, request: &ChildRequest) -> Vec<(String, String)> {
+    request
+        .binds
+        .iter()
+        .filter_map(|b| {
+            let src = clean(&b.source, "bind source").ok()?;
+            best_grant(&parent.grants, &src).map(|(_, g)| (b.name.clone(), g.name.clone()))
+        })
+        .collect()
 }
 
 /// The policy a child's own spawner will pin, derived from the parent's policy and the approved request:

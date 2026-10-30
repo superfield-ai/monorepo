@@ -37,6 +37,9 @@ pub enum Order {
     /// pipe (read end), its cgroup's `cgroup.procs` opened for writing, and, if `own_spawner`, the
     /// scope end of the child's own order channel.
     Spawn(Box<SpawnOrder>),
+    /// Replace the pinned policy with a narrower one at a higher version (launcher feature
+    /// `nest-narrow`). A policy that is not strictly narrower is refused and nothing changes.
+    Narrow { policy: Box<super::authority::Policy> },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -82,6 +85,8 @@ pub enum Reply {
         scope: String,
         code: i32,
     },
+    /// The spawner now pins this version. It refuses approvals made against any other.
+    Narrowed { version: u64 },
 }
 
 /// A connected pair; both ends close on exec here, so a launch hands one on by `dup2` explicitly.

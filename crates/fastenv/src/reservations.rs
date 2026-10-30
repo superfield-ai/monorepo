@@ -287,6 +287,9 @@ pub enum ReservationError {
     EpochStale { held: u64, presented: u64 },
     /// The lease exists and its time is up, or a restart expired it.
     LeaseExpired { epoch: u64 },
+    /// A policy-tightening transaction fences this deployment's controller: it acquires, renews and
+    /// mutates nothing until the transaction commits.
+    PolicyFenced { deployment: String },
     /// The caller's generation is not the deployment's current one.
     GenerationStale {
         expected: Option<u64>,
@@ -354,6 +357,11 @@ impl ReservationError {
             E::LeaseExpired { epoch } => Refusal::new(
                 "epoch",
                 &format!("lease-expired: epoch {epoch} is over; acquire a new one"),
+                None,
+            ),
+            E::PolicyFenced { deployment } => Refusal::new(
+                "controller",
+                &format!("policy-fenced: a policy-tightening transaction fences {deployment}"),
                 None,
             ),
             E::GenerationStale { expected, current } => Refusal::new(
@@ -617,6 +625,9 @@ pub struct Reservations {
     record: Arc<dyn DurableRecord>,
     clock: Arc<dyn Clock>,
     settings: Settings,
+    /// `<principal>/<deployment>` keys a policy-tightening transaction fences. In memory: the
+    /// transaction's own journal is the durable record and re-fences on recovery.
+    policy_fenced: Mutex<BTreeSet<String>>,
     #[cfg(debug_assertions)]
     defeat: Mutex<Defeat>,
 }
@@ -687,6 +698,7 @@ impl Reservations {
                 record,
                 clock,
                 settings,
+                policy_fenced: Mutex::new(BTreeSet::new()),
                 #[cfg(debug_assertions)]
                 defeat: Mutex::new(Defeat::None),
             },
@@ -739,6 +751,7 @@ impl Reservations {
     ) -> Result<ControllerLease, ReservationError> {
         let now = self.clock.now_ms();
         let key = controller_key(&who.principal, &who.deployment);
+        self.check_policy_fence(&key, &who.deployment)?;
         let mut g = self.lock();
         if let Some(rec) = g.controllers.get(&key) {
             let live = !rec.expired_at_restart && now < rec.expires_ms;
@@ -784,6 +797,7 @@ impl Reservations {
     ) -> Result<ControllerLease, ReservationError> {
         let now = self.clock.now_ms();
         let key = controller_key(&who.principal, &who.deployment);
+        self.check_policy_fence(&key, &who.deployment)?;
         let mut g = self.lock();
         let rec = g
             .controllers
@@ -813,6 +827,71 @@ impl Reservations {
         Ok(lease_of(&renewed, who))
     }
 
+    fn check_policy_fence(
+        &self,
+        key: &str,
+        deployment: &DeploymentId,
+    ) -> Result<(), ReservationError> {
+        if self
+            .policy_fenced
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains(key)
+        {
+            return Err(ReservationError::PolicyFenced {
+                deployment: deployment.to_string(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Fence a deployment's controller for a policy-tightening transaction: no acquire, renew or
+    /// reservation mutation until `unfence_controller`. Idempotent.
+    pub fn fence_controller(&self, principal: &str, deployment: &DeploymentId) {
+        self.policy_fenced
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(controller_key(principal, deployment));
+    }
+
+    pub fn unfence_controller(&self, principal: &str, deployment: &DeploymentId) {
+        self.policy_fenced
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&controller_key(principal, deployment));
+    }
+
+    /// End the controller lease now, durably, so the epoch it names can never act again. Returns the
+    /// epoch that was ended, or `None` when no lease exists. A new controller must acquire a higher epoch.
+    pub fn expire_controller(
+        &self,
+        principal: &str,
+        deployment: &DeploymentId,
+    ) -> Result<Option<u64>, ReservationError> {
+        let key = controller_key(principal, deployment);
+        let mut g = self.lock();
+        let Some(rec) = g.controllers.get(&key).cloned() else {
+            return Ok(None);
+        };
+        if rec.expires_ms == 0 {
+            return Ok(Some(rec.epoch));
+        }
+        let mut ended = rec.clone();
+        ended.expires_ms = 0;
+        let mut next = g.clone();
+        next.controllers.insert(key, ended);
+        self.commit(&mut g, next)?;
+        Ok(Some(rec.epoch))
+    }
+
+    /// True while the deployment's lease is unexpired, by the clock and by the record.
+    pub fn controller_live(&self, principal: &str, deployment: &DeploymentId) -> bool {
+        self.lock()
+            .controllers
+            .get(&controller_key(principal, deployment))
+            .is_some_and(|r| !r.expired_at_restart && self.clock.now_ms() < r.expires_ms)
+    }
+
     /// The epoch a deployment's record holds right now, whatever its state.
     pub fn held_epoch(&self, principal: &str, deployment: &DeploymentId) -> Option<u64> {
         self.lock()
@@ -833,6 +912,7 @@ impl Reservations {
         if self.defeat() == Defeat::NoEpochFence {
             return Ok(());
         }
+        self.check_policy_fence(&controller_key(&who.principal, &who.deployment), &who.deployment)?;
         let rec = g
             .controllers
             .get(&controller_key(&who.principal, &who.deployment))
