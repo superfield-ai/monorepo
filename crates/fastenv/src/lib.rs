@@ -71,6 +71,10 @@ pub mod registry;
 // revocation closing live pairs, and every pair and buffer charged
 // (service-seam.md, "The bounded TCP relay, as implemented").
 pub mod relay;
+// protocol_compat — the per-workload protocol inventory, the probes against the relay profile and the
+// judge that refuses a TCP reachability result for a QUIC or datagram need (service-seam.md, "Protocol
+// compatibility, as implemented").
+pub mod protocol_compat;
 // registry_source — the live authorized source of the layer cache: the
 // `ctl-registry-descriptor-transport` wire protocol and the verified
 // enrollment-to-registry grant mapping (service-seam.md, "Layer cache, as
