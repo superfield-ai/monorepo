@@ -44,6 +44,32 @@ pub struct TestMail {
 }
 
 impl TestMail {
+    /// The needs of the real Greenmail image, for the native backend check: its file tree, two loopback ports and
+    /// a tcp readiness probe. It starts as the image's own user.
+    pub fn profile() -> crate::testrt::HelperProfile {
+        crate::testrt::HelperProfile {
+            helper: "testmail",
+            image: IMAGE.to_string(),
+            startup_user: None,
+            needs_image_tree: true,
+            needs_data_volume: false,
+            loopback_ports: &[IMAP_PORT, SMTP_PORT],
+            readiness: "tcp",
+        }
+    }
+
+    /// Start on an explicitly selected backend. Legacy is [`TestMail::start`]. A native request is refused by field
+    /// and never falls back to the legacy launcher.
+    pub fn start_on(backend: crate::testrt::HelperBackend) -> Result<TestMail, String> {
+        crate::testrt::decide(backend, &Self::profile(), &crate::testrt::NATIVE_OBSERVED)?;
+        Self::start()
+    }
+
+    /// [`TestMail::start_on`] with the backend named by `MELT_TEST_BACKEND`. Unset is the legacy launcher.
+    pub fn start_selected() -> Result<TestMail, String> {
+        Self::start_on(crate::testrt::HelperBackend::from_env()?)
+    }
+
     pub fn start() -> Result<TestMail, String> {
         if plain::applies() {
             return Self::start_plain();
