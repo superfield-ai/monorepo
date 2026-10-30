@@ -226,13 +226,19 @@ fn grace_secs(v: &Value) -> Result<u64, String> {
             digits.push(c);
             continue;
         }
-        let n: u64 = digits.parse().map_err(|_| format!("{s:?} is not a duration"))?;
+        let n: u64 = digits
+            .parse()
+            .map_err(|_| format!("{s:?} is not a duration"))?;
         digits.clear();
         total += n * match c {
             's' => 1,
             'm' => 60,
             'h' => 3600,
-            _ => return Err(format!("{s:?} uses a unit Melt does not record (whole s, m, h only)")),
+            _ => {
+                return Err(format!(
+                    "{s:?} uses a unit Melt does not record (whole s, m, h only)"
+                ))
+            }
         };
     }
     if !digits.is_empty() {
@@ -328,7 +334,8 @@ pub fn import(text: &str, o: &ImportOpts) -> Imported {
     let yaml = match serde_saphyr::to_string(&v) {
         Ok(y) => y,
         Err(e) => {
-            out.report.refuse("admission", &format!("cannot write the spec: {e}"));
+            out.report
+                .refuse("admission", &format!("cannot write the spec: {e}"));
             return out;
         }
     };
@@ -396,8 +403,12 @@ fn import_value(text: &str, o: &ImportOpts, rep: &mut Report) -> Option<Value> {
     let (root, cgroup) = match (&o.root, &o.cgroup, &x_runtime) {
         (Some(r), Some(c), _) => (Some(r.display().to_string()), Some(c.display().to_string())),
         (r, c, Some((xr, xc))) => (
-            r.as_ref().map(|p| p.display().to_string()).or(Some(xr.clone())),
-            c.as_ref().map(|p| p.display().to_string()).or(Some(xc.clone())),
+            r.as_ref()
+                .map(|p| p.display().to_string())
+                .or(Some(xr.clone())),
+            c.as_ref()
+                .map(|p| p.display().to_string())
+                .or(Some(xc.clone())),
         ),
         _ => (None, None),
     };
@@ -500,11 +511,23 @@ fn import_value(text: &str, o: &ImportOpts, rep: &mut Report) -> Option<Value> {
             );
         }
     }
-    for v in declared_volumes.iter().filter(|v| !volume_users.contains_key(*v)) {
-        rep.note(&format!("volumes.{v}"), "declared and used by no service. Nothing is created for it");
+    for v in declared_volumes
+        .iter()
+        .filter(|v| !volume_users.contains_key(*v))
+    {
+        rep.note(
+            &format!("volumes.{v}"),
+            "declared and used by no service. Nothing is created for it",
+        );
     }
-    for s in declared_secrets.keys().filter(|s| !secrets_used.contains(*s)) {
-        rep.note(&format!("secrets.{s}"), "declared and used by no service. Nothing is mounted for it");
+    for s in declared_secrets
+        .keys()
+        .filter(|s| !secrets_used.contains(*s))
+    {
+        rep.note(
+            &format!("secrets.{s}"),
+            "declared and used by no service. Nothing is mounted for it",
+        );
     }
     rep.note(
         "volumes",
@@ -596,7 +619,9 @@ fn import_service(
                             Some((k, v)) => pairs.push((k.to_string(), Some(v.to_string()))),
                             None => pairs.push((s.to_string(), None)),
                         },
-                        None => rep.refuse(&p("environment"), "list entries must be KEY=value text"),
+                        None => {
+                            rep.refuse(&p("environment"), "list entries must be KEY=value text")
+                        }
                     }
                 }
             }
@@ -624,7 +649,10 @@ fn import_service(
             }
         }
         if !env.is_empty() {
-            rep.mapped(&p("environment"), &format!("{} variable(s) -> env", env.len()));
+            rep.mapped(
+                &p("environment"),
+                &format!("{} variable(s) -> env", env.len()),
+            );
             let sorted: BTreeMap<String, Value> = env.into_iter().collect();
             out.insert("env".into(), json!(sorted));
         }
@@ -688,7 +716,10 @@ fn import_service(
         },
         None => {
             out.insert("stop_grace_secs".into(), json!(10));
-            rep.mapped(&p("stop_grace_period"), "absent. Compose and Melt both default to 10 seconds");
+            rep.mapped(
+                &p("stop_grace_period"),
+                "absent. Compose and Melt both default to 10 seconds",
+            );
         }
     }
 
@@ -708,7 +739,10 @@ fn import_service(
                 limits.insert("pids".into(), json!(n));
                 rep.mapped(&p("pids_limit"), "-> limits.pids");
             }
-            None => rep.refuse(&p("pids_limit"), "must be a positive whole number. Unlimited has no Melt value"),
+            None => rep.refuse(
+                &p("pids_limit"),
+                "must be a positive whole number. Unlimited has no Melt value",
+            ),
         }
     }
     if let Some(c) = obj.get("cpus") {
@@ -735,11 +769,17 @@ fn import_service(
                         Ok((src, target)) => {
                             let vp = p(&format!("volumes.{src}"));
                             if !declared_volumes.contains(&src) {
-                                rep.refuse(&vp, "not declared in the top-level volumes, or not a plain name");
+                                rep.refuse(
+                                    &vp,
+                                    "not declared in the top-level volumes, or not a plain name",
+                                );
                             } else if map.contains_key(&src) {
                                 rep.refuse(&vp, "mounted twice");
                             } else {
-                                volume_users.entry(src.clone()).or_default().push(name.to_string());
+                                volume_users
+                                    .entry(src.clone())
+                                    .or_default()
+                                    .push(name.to_string());
                                 map.insert(src, json!(target));
                                 rep.mapped(&vp, "retained single-writer volume");
                             }
@@ -762,7 +802,10 @@ fn import_service(
                     let (source, target) = match item {
                         Value::String(s) => (s.clone(), s.clone()),
                         Value::Object(m) => {
-                            for k in m.keys().filter(|k| !["source", "target"].contains(&k.as_str())) {
+                            for k in m
+                                .keys()
+                                .filter(|k| !["source", "target"].contains(&k.as_str()))
+                            {
                                 rep.refuse(
                                     &p(&format!("secrets.{k}")),
                                     "a secret mode (uid, gid, mode). Melt mounts every secret read-only, mode 0400, owned by the service's user",
@@ -775,10 +818,9 @@ fn import_service(
                             let t = match m.get("target") {
                                 None => src.to_string(),
                                 Some(t) => match t.as_str() {
-                                    Some(t) => t
-                                        .strip_prefix("/run/secrets/")
-                                        .unwrap_or(t)
-                                        .to_string(),
+                                    Some(t) => {
+                                        t.strip_prefix("/run/secrets/").unwrap_or(t).to_string()
+                                    }
                                     None => {
                                         rep.refuse(&p("secrets"), "target must be text");
                                         continue;
@@ -794,10 +836,15 @@ fn import_service(
                     };
                     let sp = p(&format!("secrets.{source}"));
                     match declared_secrets.get(&source) {
-                        None => rep.refuse(&sp, "not declared as a host file in the top-level secrets"),
+                        None => {
+                            rep.refuse(&sp, "not declared as a host file in the top-level secrets")
+                        }
                         Some(path) => {
                             if !valid_file_name(&target) {
-                                rep.refuse(&sp, "the target is not a plain file name under /run/secrets");
+                                rep.refuse(
+                                    &sp,
+                                    "the target is not a plain file name under /run/secrets",
+                                );
                             } else {
                                 secrets_used.insert(source.clone());
                                 map.insert(target, json!(path));
@@ -865,7 +912,10 @@ fn import_service(
     }
     if let Some(ports) = obj.get("x-melt-ports") {
         out.insert("ports".into(), ports.clone());
-        rep.mapped(&p("x-melt-ports"), "-> ports (local ports the service may bind)");
+        rep.mapped(
+            &p("x-melt-ports"),
+            "-> ports (local ports the service may bind)",
+        );
     }
     Some(out)
 }
@@ -893,8 +943,13 @@ fn volume_entry(item: &Value) -> Result<(String, String), String> {
             {
                 return Err(format!("the volume field {k} has no Melt meaning"));
             }
-            if m.get("type").and_then(Value::as_str).is_some_and(|t| t != "volume") {
-                return Err("only type: volume maps. A bind or tmpfs mount reaches a host path".into());
+            if m.get("type")
+                .and_then(Value::as_str)
+                .is_some_and(|t| t != "volume")
+            {
+                return Err(
+                    "only type: volume maps. A bind or tmpfs mount reaches a host path".into(),
+                );
             }
             let f = |k: &str| m.get(k).and_then(Value::as_str).map(str::to_string);
             (
@@ -905,7 +960,9 @@ fn volume_entry(item: &Value) -> Result<(String, String), String> {
         _ => return Err("a volume entry must be text or a mapping".into()),
     };
     if src.starts_with(['.', '/', '~']) {
-        return Err(format!("{src:?} is a host path (a bind mount). Melt mounts only retained named volumes"));
+        return Err(format!(
+            "{src:?} is a host path (a bind mount). Melt mounts only retained named volumes"
+        ));
     }
     if !target.starts_with('/') {
         return Err(format!("{target:?} must be an absolute container path"));
@@ -1004,7 +1061,9 @@ pub fn export_with(spec: &Spec, tamper: impl Fn(&mut Value)) -> Exported {
         );
     }
     let name_ok = !spec.release.is_empty()
-        && spec.release.starts_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit())
+        && spec
+            .release
+            .starts_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit())
         && spec
             .release
             .bytes()
@@ -1043,12 +1102,18 @@ pub fn export_with(spec: &Spec, tamper: impl Fn(&mut Value)) -> Exported {
                 "native provider fields (profile, credentials, egress, ingress, rollback). Compose cannot enforce them",
             );
         }
-        for (field, list, key) in [("args", &w.args, "command"), ("entrypoint", &w.entrypoint, "entrypoint")] {
+        for (field, list, key) in [
+            ("args", &w.args, "command"),
+            ("entrypoint", &w.entrypoint, "entrypoint"),
+        ] {
             if let Some(l) = list {
                 if l.is_empty() {
                     rep.refuse(&p(field), "an empty list. Compose treats it as unset");
                 } else {
-                    m.insert(key.into(), json!(l.iter().map(|s| escape(s)).collect::<Vec<_>>()));
+                    m.insert(
+                        key.into(),
+                        json!(l.iter().map(|s| escape(s)).collect::<Vec<_>>()),
+                    );
                     rep.mapped(&p(field), &format!("-> {key}"));
                 }
             }
@@ -1072,12 +1137,21 @@ pub fn export_with(spec: &Spec, tamper: impl Fn(&mut Value)) -> Exported {
             }
             Network::Private => {
                 m.insert("network_mode".into(), json!("none"));
-                rep.mapped(&p("network"), "private -> network_mode: none (loopback only)");
+                rep.mapped(
+                    &p("network"),
+                    "private -> network_mode: none (loopback only)",
+                );
             }
-            Network::Bridge => rep.refuse(&p("network"), "bridge has no spec spelling and no Compose equivalent here"),
+            Network::Bridge => rep.refuse(
+                &p("network"),
+                "bridge has no spec spelling and no Compose equivalent here",
+            ),
         }
         m.insert("read_only".into(), json!(w.read_only_root));
-        m.insert("stop_grace_period".into(), json!(format!("{}s", w.stop_grace_secs)));
+        m.insert(
+            "stop_grace_period".into(),
+            json!(format!("{}s", w.stop_grace_secs)),
+        );
         if let Some(n) = w.memory_mb {
             m.insert("mem_limit".into(), json!(format!("{n}m")));
         }
@@ -1102,7 +1176,10 @@ pub fn export_with(spec: &Spec, tamper: impl Fn(&mut Value)) -> Exported {
                     );
                 }
                 list.push(format!("{vol}:{target}"));
-                rep.mapped(&p(&format!("volumes.{vol}")), "retained single-writer volume");
+                rep.mapped(
+                    &p(&format!("volumes.{vol}")),
+                    "retained single-writer volume",
+                );
             }
             m.insert("volumes".into(), json!(list));
         }
@@ -1119,7 +1196,10 @@ pub fn export_with(spec: &Spec, tamper: impl Fn(&mut Value)) -> Exported {
                     }
                 }
                 list.push(s.clone());
-                rep.mapped(&p(&format!("secrets.{s}")), "host file -> top-level secret with file");
+                rep.mapped(
+                    &p(&format!("secrets.{s}")),
+                    "host file -> top-level secret with file",
+                );
             }
             m.insert("secrets".into(), json!(list));
         }
@@ -1129,7 +1209,10 @@ pub fn export_with(spec: &Spec, tamper: impl Fn(&mut Value)) -> Exported {
                 if service_names.contains(a.as_str()) {
                     dep.insert(a.clone(), json!({"condition": "service_healthy"}));
                 } else {
-                    rep.refuse(&p(&format!("after.{a}")), "names a job. Compose has no job step");
+                    rep.refuse(
+                        &p(&format!("after.{a}")),
+                        "names a job. Compose has no job step",
+                    );
                 }
             }
             m.insert("depends_on".into(), Value::Object(dep));
@@ -1205,10 +1288,21 @@ pub fn export_with(spec: &Spec, tamper: impl Fn(&mut Value)) -> Exported {
         );
     }
     if let Some(b) = &back.spec {
-        let mine: BTreeMap<&str, Value> = spec.services.iter().map(|w| (w.name.as_str(), semantic(w))).collect();
-        let theirs: BTreeMap<&str, Value> = b.services.iter().map(|w| (w.name.as_str(), semantic(w))).collect();
+        let mine: BTreeMap<&str, Value> = spec
+            .services
+            .iter()
+            .map(|w| (w.name.as_str(), semantic(w)))
+            .collect();
+        let theirs: BTreeMap<&str, Value> = b
+            .services
+            .iter()
+            .map(|w| (w.name.as_str(), semantic(w)))
+            .collect();
         if mine.keys().ne(theirs.keys()) {
-            rep.refuse("round-trip.services", "the service set changed on the way out");
+            rep.refuse(
+                "round-trip.services",
+                "the service set changed on the way out",
+            );
         }
         for (n, a) in &mine {
             if let Some(c) = theirs.get(n) {
@@ -1217,20 +1311,29 @@ pub fn export_with(spec: &Spec, tamper: impl Fn(&mut Value)) -> Exported {
                     if c.get(k) != Some(v) {
                         rep.refuse(
                             &format!("round-trip.services.{n}.{k}"),
-                            &format!("differs after the round trip: spec {v}, file {}", c.get(k).unwrap_or(&Value::Null)),
+                            &format!(
+                                "differs after the round trip: spec {v}, file {}",
+                                c.get(k).unwrap_or(&Value::Null)
+                            ),
                         );
                     }
                 }
             }
         }
         if (b.release != spec.release) || (b.root != spec.root) || (b.cgroup != spec.cgroup) {
-            rep.refuse("round-trip.runtime", "the release, root or cgroup changed on the way out");
+            rep.refuse(
+                "round-trip.runtime",
+                "the release, root or cgroup changed on the way out",
+            );
         }
     }
     if rep.is_refused() {
         return none(rep);
     }
-    rep.mapped("round-trip", "the file imports again to the same workloads, field by field");
+    rep.mapped(
+        "round-trip",
+        "the file imports again to the same workloads, field by field",
+    );
     Exported {
         report: rep,
         compose_text: Some(text),
@@ -1260,7 +1363,11 @@ pub fn cli(args: &[String]) -> Result<(i32, String), String> {
     let (mut release, mut root, mut cgroup, mut out) = (None, None, None, None);
     let mut it = rest.iter();
     while let Some(a) = it.next() {
-        let mut val = |what: &str| it.next().cloned().ok_or(format!("{what} needs a value. {USAGE}"));
+        let mut val = |what: &str| {
+            it.next()
+                .cloned()
+                .ok_or(format!("{what} needs a value. {USAGE}"))
+        };
         match a.as_str() {
             "--release" if sub == "import-compose" => release = Some(val("--release")?),
             "--root" if sub == "import-compose" => root = Some(PathBuf::from(val("--root")?)),
@@ -1308,7 +1415,9 @@ pub fn cli(args: &[String]) -> Result<(i32, String), String> {
                     publish(o, t)?;
                     s.push_str(&format!("wrote {}\n", o.display()));
                 }
-                (Some(_), None) => s.push_str("report only: no --out, so no Compose file was written\n"),
+                (Some(_), None) => {
+                    s.push_str("report only: no --out, so no Compose file was written\n")
+                }
                 (None, _) => s.push_str("no Compose file was written\n"),
             }
             Ok((if r.report.is_refused() { 2 } else { 0 }, s))
@@ -1321,7 +1430,8 @@ pub fn cli(args: &[String]) -> Result<(i32, String), String> {
 mod tests {
     use super::*;
 
-    const SUPPORTED: &str = include_str!("../../melt-runtime/tests/fixtures/compose/supported.yaml");
+    const SUPPORTED: &str =
+        include_str!("../../melt-runtime/tests/fixtures/compose/supported.yaml");
 
     fn opts() -> ImportOpts {
         ImportOpts {
@@ -1353,8 +1463,14 @@ mod tests {
         assert!(!r.report.is_refused(), "{}", r.report.render("x"));
         let spec = r.spec.unwrap();
         let db = spec.services.iter().find(|w| w.name == "db").unwrap();
-        assert_eq!(db.image.split('@').next(), Some("registry.example/postgres:16"));
-        assert_eq!(db.entrypoint.as_deref(), Some(&["/usr/lib/postgresql/16/bin/postgres".to_string()][..]));
+        assert_eq!(
+            db.image.split('@').next(),
+            Some("registry.example/postgres:16")
+        );
+        assert_eq!(
+            db.entrypoint.as_deref(),
+            Some(&["/usr/lib/postgresql/16/bin/postgres".to_string()][..])
+        );
         assert_eq!(db.args.as_ref().unwrap().len(), 4);
         assert_eq!(db.env["PGDATA_NOTE"], "cost is $5", "$$ is one dollar sign");
         assert_eq!(db.env["POSTGRES_DB"], "app");
@@ -1362,17 +1478,39 @@ mod tests {
         assert_eq!(db.network, Network::Host);
         assert!(db.read_only_root);
         assert_eq!(db.stop_grace_secs, 30);
-        assert_eq!((db.memory_mb, db.pids, db.cpu_millis), (Some(512), Some(256), Some(1500)));
+        assert_eq!(
+            (db.memory_mb, db.pids, db.cpu_millis),
+            (Some(512), Some(256), Some(1500))
+        );
         assert_eq!(db.volumes["data"], "/home/data/pg");
-        assert_eq!(db.secrets["pgpass"], PathBuf::from("/home/melt/secrets/pgpass"));
-        assert!(matches!(db.health.as_ref().unwrap().probe, Probe::Tcp { port: 5432 }));
+        assert_eq!(
+            db.secrets["pgpass"],
+            PathBuf::from("/home/melt/secrets/pgpass")
+        );
+        assert!(matches!(
+            db.health.as_ref().unwrap().probe,
+            Probe::Tcp { port: 5432 }
+        ));
         let web = spec.services.iter().find(|w| w.name == "web").unwrap();
         assert_eq!(web.network, Network::Private);
         assert_eq!(web.after, vec!["db".to_string()]);
         assert_eq!(web.ports, vec![8080]);
-        assert!(!web.read_only_root, "absent read_only keeps the Compose meaning");
-        assert!(r.report.entries.iter().any(|e| e.path == "services.web.read_only" && e.level == Level::Note));
-        assert!(r.report.entries.iter().any(|e| e.path == "volumes" && e.level == Level::Note), "volume data is not copied");
+        assert!(
+            !web.read_only_root,
+            "absent read_only keeps the Compose meaning"
+        );
+        assert!(r
+            .report
+            .entries
+            .iter()
+            .any(|e| e.path == "services.web.read_only" && e.level == Level::Note));
+        assert!(
+            r.report
+                .entries
+                .iter()
+                .any(|e| e.path == "volumes" && e.level == Level::Note),
+            "volume data is not copied"
+        );
     }
 
     #[test]
@@ -1389,25 +1527,47 @@ mod tests {
             ("    build: .", "services.web.build"),
             ("    privileged: true", "services.web.privileged"),
             ("    cap_add: [SYS_ADMIN]", "services.web.cap_add"),
-            ("    security_opt: [seccomp=unconfined]", "services.web.security_opt"),
-            ("    devices: [\"/dev/kvm:/dev/kvm\"]", "services.web.devices"),
+            (
+                "    security_opt: [seccomp=unconfined]",
+                "services.web.security_opt",
+            ),
+            (
+                "    devices: [\"/dev/kvm:/dev/kvm\"]",
+                "services.web.devices",
+            ),
             ("    pid: host", "services.web.pid"),
             ("    ipc: host", "services.web.ipc"),
             ("    userns_mode: host", "services.web.userns_mode"),
-            ("    post_start: [{command: [\"/bin/true\"]}]", "services.web.post_start"),
-            ("    pre_stop: [{command: [\"/bin/true\"]}]", "services.web.pre_stop"),
+            (
+                "    post_start: [{command: [\"/bin/true\"]}]",
+                "services.web.post_start",
+            ),
+            (
+                "    pre_stop: [{command: [\"/bin/true\"]}]",
+                "services.web.pre_stop",
+            ),
             ("    ports: [\"8080:8080\"]", "services.web.ports"),
             ("    restart: always", "services.web.restart"),
             ("    env_file: .env", "services.web.env_file"),
-            ("    healthcheck: {test: [\"CMD\", \"true\"]}", "services.web.healthcheck"),
+            (
+                "    healthcheck: {test: [\"CMD\", \"true\"]}",
+                "services.web.healthcheck",
+            ),
             ("    tmpfs: [/run]", "services.web.tmpfs"),
             ("    x-other: 1", "services.web.x-other"),
         ];
         for (line, field) in cases {
             let text = with_web_line(line);
             let r = import(&text, &opts());
-            assert!(r.report.refusals().iter().any(|e| &e.path == field), "{field}: {}", r.report.render("x"));
-            assert!(r.spec_text.is_none() && r.spec.is_none(), "{field} published a result");
+            assert!(
+                r.report.refusals().iter().any(|e| &e.path == field),
+                "{field}: {}",
+                r.report.render("x")
+            );
+            assert!(
+                r.spec_text.is_none() && r.spec.is_none(),
+                "{field} published a result"
+            );
         }
     }
 
@@ -1418,15 +1578,31 @@ mod tests {
             "registry.example/web:1",
         );
         assert!(refused_fields(&tag).contains(&"services.web.image".to_string()));
-        let secret_env = SUPPORTED.replace("    file: /home/melt/secrets/pgpass", "    environment: PGPASS");
-        assert!(refused_fields(&secret_env).contains(&"secrets.pgpass.environment".to_string()), "a secret taken from the environment");
-        let secret_mode = SUPPORTED.replace("      - pgpass\n", "      - {source: pgpass, mode: 0440}\n");
+        let secret_env = SUPPORTED.replace(
+            "    file: /home/melt/secrets/pgpass",
+            "    environment: PGPASS",
+        );
+        assert!(
+            refused_fields(&secret_env).contains(&"secrets.pgpass.environment".to_string()),
+            "a secret taken from the environment"
+        );
+        let secret_mode =
+            SUPPORTED.replace("      - pgpass\n", "      - {source: pgpass, mode: 0440}\n");
         assert!(refused_fields(&secret_mode).contains(&"services.db.secrets.mode".to_string()));
-        let secret_var = with_web_line("    environment:\n      - API_TOKEN=abc").replace("    environment:\n      - MODE=production\n", "");
-        assert!(refused_fields(&secret_var).iter().any(|f| f.ends_with("API_TOKEN")), "{secret_var}");
+        let secret_var = with_web_line("    environment:\n      - API_TOKEN=abc")
+            .replace("    environment:\n      - MODE=production\n", "");
+        assert!(
+            refused_fields(&secret_var)
+                .iter()
+                .any(|f| f.ends_with("API_TOKEN")),
+            "{secret_var}"
+        );
         let bind = SUPPORTED.replace("      - data:/home/data/pg", "      - ./data:/home/data/pg");
         assert!(refused_fields(&bind).contains(&"services.db.volumes".to_string()));
-        let ro = SUPPORTED.replace("      - data:/home/data/pg", "      - data:/home/data/pg:ro");
+        let ro = SUPPORTED.replace(
+            "      - data:/home/data/pg",
+            "      - data:/home/data/pg:ro",
+        );
         assert!(refused_fields(&ro).contains(&"services.db.volumes".to_string()));
         let default_net = SUPPORTED.replace("    network_mode: none\n", "");
         assert!(refused_fields(&default_net).contains(&"services.web.network_mode".to_string()));
@@ -1438,10 +1614,16 @@ mod tests {
             "    command: [\"serve\", \"--port\", \"8080\"]\n",
             "    command: [\"serve\"]\n    volumes: [\"data:/x\"]\n",
         );
-        assert!(refused_fields(&shared).contains(&"volumes.data".to_string()), "single writer");
+        assert!(
+            refused_fields(&shared).contains(&"volumes.data".to_string()),
+            "single writer"
+        );
         let started = SUPPORTED.replace("condition: service_healthy", "condition: service_started");
         assert!(refused_fields(&started).contains(&"services.web.depends_on.db".to_string()));
-        let no_health = SUPPORTED.replace("    x-melt-health:\n      kind: http\n      port: 8080\n      path: /health\n", "");
+        let no_health = SUPPORTED.replace(
+            "    x-melt-health:\n      kind: http\n      port: 8080\n      path: /health\n",
+            "",
+        );
         assert!(refused_fields(&no_health).contains(&"services.web.x-melt-health".to_string()));
     }
 
@@ -1454,7 +1636,11 @@ mod tests {
         );
         let r = import(&text, &opts());
         assert!(r.spec_text.is_none());
-        assert!(r.report.refusals().iter().any(|e| e.path == "admission"), "{}", r.report.render("x"));
+        assert!(
+            r.report.refusals().iter().any(|e| e.path == "admission"),
+            "{}",
+            r.report.render("x")
+        );
     }
 
     fn supported_spec() -> Spec {
@@ -1467,7 +1653,13 @@ mod tests {
         let e = export(&spec);
         assert!(!e.report.is_refused(), "{}", e.report.render("x"));
         let compose = e.compose_text.unwrap();
-        let back = import(&compose, &ImportOpts { base_dir: PathBuf::from("/"), ..ImportOpts::default() });
+        let back = import(
+            &compose,
+            &ImportOpts {
+                base_dir: PathBuf::from("/"),
+                ..ImportOpts::default()
+            },
+        );
         let back = back.spec.expect("the export imports");
         for w in &spec.services {
             let b = back.services.iter().find(|b| b.name == w.name).unwrap();
@@ -1475,7 +1667,11 @@ mod tests {
         }
         // Health stays a Melt probe and is reported as not evaluated by Docker.
         assert!(compose.contains("x-melt-health"));
-        assert!(e.report.entries.iter().any(|x| x.path == "services.db.health" && x.level == Level::Note));
+        assert!(e
+            .report
+            .entries
+            .iter()
+            .any(|x| x.path == "services.db.health" && x.level == Level::Note));
         // The same spec exports to the same bytes.
         assert_eq!(compose, export(&spec).compose_text.unwrap());
     }
@@ -1484,19 +1680,38 @@ mod tests {
     fn an_export_refuses_what_compose_cannot_say() {
         let mut spec = supported_spec();
         spec.provider = Some("fastenv".into());
-        assert!(export(&spec).report.refusals().iter().any(|e| e.path == "provider"));
+        assert!(export(&spec)
+            .report
+            .refusals()
+            .iter()
+            .any(|e| e.path == "provider"));
         let mut spec = supported_spec();
         spec.services[0].layout = Some(PathBuf::from("/srv/layout"));
-        assert!(export(&spec).report.refusals().iter().any(|e| e.path.ends_with(".layout")));
+        assert!(export(&spec)
+            .report
+            .refusals()
+            .iter()
+            .any(|e| e.path.ends_with(".layout")));
         let mut spec = supported_spec();
         spec.release = "Bad.Name".into();
-        assert!(export(&spec).report.refusals().iter().any(|e| e.path == "release"));
+        assert!(export(&spec)
+            .report
+            .refusals()
+            .iter()
+            .any(|e| e.path == "release"));
         let mut spec = supported_spec();
         let mut other = spec.services[0].clone();
         other.name = "other".into();
         other.after.clear();
         spec.services.push(other);
-        assert!(export(&spec).report.refusals().iter().any(|e| e.path.contains("volumes.data")), "two services, one volume name");
+        assert!(
+            export(&spec)
+                .report
+                .refusals()
+                .iter()
+                .any(|e| e.path.contains("volumes.data")),
+            "two services, one volume name"
+        );
     }
 
     // ---- the defeat run: a silent omission must be caught, never exported as a false equivalent ------------
@@ -1512,7 +1727,14 @@ mod tests {
             service_mut(d, "db").remove("secrets");
         });
         assert!(e.compose_text.is_none(), "a false equivalent was published");
-        assert!(e.report.refusals().iter().any(|x| x.path == "round-trip.services.db.secrets"), "{}", e.report.render("x"));
+        assert!(
+            e.report
+                .refusals()
+                .iter()
+                .any(|x| x.path == "round-trip.services.db.secrets"),
+            "{}",
+            e.report.render("x")
+        );
     }
 
     #[test]
@@ -1522,13 +1744,27 @@ mod tests {
             service_mut(d, "web").remove("network_mode");
         });
         assert!(e.compose_text.is_none());
-        assert!(e.report.refusals().iter().any(|x| x.path.starts_with("round-trip.") && x.path.ends_with("network_mode")), "{}", e.report.render("x"));
+        assert!(
+            e.report
+                .refusals()
+                .iter()
+                .any(|x| x.path.starts_with("round-trip.") && x.path.ends_with("network_mode")),
+            "{}",
+            e.report.render("x")
+        );
         // Quietly swapping host for none is caught as a difference, not as a refusal of the file.
         let e = export_with(&spec, |d| {
             service_mut(d, "db").insert("network_mode".into(), json!("none"));
         });
         assert!(e.compose_text.is_none());
-        assert!(e.report.refusals().iter().any(|x| x.path == "round-trip.services.db.network"), "{}", e.report.render("x"));
+        assert!(
+            e.report
+                .refusals()
+                .iter()
+                .any(|x| x.path == "round-trip.services.db.network"),
+            "{}",
+            e.report.render("x")
+        );
     }
 
     #[test]
@@ -1538,7 +1774,14 @@ mod tests {
             service_mut(d, "db").insert("privileged".into(), json!(true));
         });
         assert!(e.compose_text.is_none());
-        assert!(e.report.refusals().iter().any(|x| x.path == "round-trip.services.db.privileged"), "{}", e.report.render("x"));
+        assert!(
+            e.report
+                .refusals()
+                .iter()
+                .any(|x| x.path == "round-trip.services.db.privileged"),
+            "{}",
+            e.report.render("x")
+        );
     }
 
     #[test]
@@ -1553,8 +1796,19 @@ mod tests {
             let e = export_with(&spec, |d| {
                 service_mut(d, svc).remove(key);
             });
-            assert!(e.compose_text.is_none(), "{key} was dropped and the file was published");
-            assert!(e.report.refusals().iter().any(|x| x.path.starts_with("round-trip.") && (x.path.ends_with(field) || x.path.contains(field))), "{key}: {}", e.report.render("x"));
+            assert!(
+                e.compose_text.is_none(),
+                "{key} was dropped and the file was published"
+            );
+            assert!(
+                e.report
+                    .refusals()
+                    .iter()
+                    .any(|x| x.path.starts_with("round-trip.")
+                        && (x.path.ends_with(field) || x.path.contains(field))),
+                "{key}: {}",
+                e.report.render("x")
+            );
         }
     }
 

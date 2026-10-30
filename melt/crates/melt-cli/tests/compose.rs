@@ -111,7 +111,8 @@ fn a_refused_conversion_exits_2_and_publishes_nothing() {
 fn an_export_the_spec_cannot_support_is_refused_and_no_file_exists() {
     let d = scratch("export-refused");
     let spec = d.join("spec.yaml");
-    let img = "r.example/a:1@sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+    let img =
+        "r.example/a:1@sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
     fs::write(
         &spec,
         format!("release: r1\nruntime: {{ root: /home/m, cgroup: /sys/fs/cgroup/melt }}\njobs:\n  - name: seed\n    image: {img}\nservices:\n  - name: web\n    image: {img}\n    health: {{ kind: tcp, port: 80 }}\n"),

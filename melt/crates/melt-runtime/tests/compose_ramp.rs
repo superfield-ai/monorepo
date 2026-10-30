@@ -82,7 +82,9 @@ fn spec_of(name: &str) -> ServiceSpec {
         },
         tier: "grant".into(),
         profile: "local-app".into(),
-        credentials: Credentials { mode: "none".into() },
+        credentials: Credentials {
+            mode: "none".into(),
+        },
         volumes: volume_target(&b)
             .map(|(name, path)| {
                 vec![VolumeMount {
@@ -97,7 +99,12 @@ fn spec_of(name: &str) -> ServiceSpec {
     }
 }
 
-fn envelope(service: &str, gen: Option<u64>, inc: Option<&IncarnationId>, body: Mutation) -> Envelope {
+fn envelope(
+    service: &str,
+    gen: Option<u64>,
+    inc: Option<&IncarnationId>,
+    body: Mutation,
+) -> Envelope {
     Envelope {
         protocol: 1,
         session: SessionId::parse(SESSION).unwrap(),
@@ -121,20 +128,38 @@ struct Rig {
 fn rig(tag: &str) -> Rig {
     let dir = TempDir::new(tag);
     let engine = FakeEngine::new();
-    let (b, _) = DockerBackend::open(DockerConfig::new(dir.path().join("adapter")), engine.clone()).unwrap();
-    Rig { _dir: dir, engine, b }
+    let (b, _) = DockerBackend::open(
+        DockerConfig::new(dir.path().join("adapter")),
+        engine.clone(),
+    )
+    .unwrap();
+    Rig {
+        _dir: dir,
+        engine,
+        b,
+    }
 }
 
 impl Rig {
-    fn create_and_prepare(&self, service: &str, spec: ServiceSpec) -> fastenv::docker::ContainerState {
+    fn create_and_prepare(
+        &self,
+        service: &str,
+        spec: ServiceSpec,
+    ) -> fastenv::docker::ContainerState {
         let op = self
             .b
             .submit(&envelope(service, None, None, Mutation::Create { spec }))
             .unwrap();
         assert!(op.is_succeeded(), "{:?}", op.state);
-        let op = self.b.submit(&envelope(service, Some(1), None, Mutation::Prepare)).unwrap();
+        let op = self
+            .b
+            .submit(&envelope(service, Some(1), None, Mutation::Prepare))
+            .unwrap();
         assert!(op.is_succeeded(), "{:?}", op.state);
-        let owned = self.engine.list_by_label(LABEL_OWNER, self.b.owner()).unwrap();
+        let owned = self
+            .engine
+            .list_by_label(LABEL_OWNER, self.b.owner())
+            .unwrap();
         assert_eq!(owned.len(), 1);
         owned.into_iter().next().unwrap()
     }
@@ -149,7 +174,10 @@ fn the_adapter_applies_the_fixtures_limits_volume_and_no_privilege() {
     assert_eq!(c.pids_limit, 256, "pids_limit: 256");
     assert_eq!(c.binds.len(), 1, "one retained volume: {:?}", c.binds);
     assert!(c.binds[0].ends_with(":/home/data/pg:rw"), "{:?}", c.binds);
-    assert!(!c.privileged && c.cap_add.is_empty(), "the adapter grants no privilege");
+    assert!(
+        !c.privileged && c.cap_add.is_empty(),
+        "the adapter grants no privilege"
+    );
 }
 
 #[test]
@@ -157,7 +185,10 @@ fn network_none_is_the_adapters_only_network_and_host_is_not_expressible() {
     let r = rig("compose-ramp-web");
     let c = r.create_and_prepare("web", spec_of("web"));
     assert_eq!(c.network_mode, "none", "web: network_mode none");
-    assert!(c.binds.is_empty() && c.memory_bytes == 0, "web has no volume and no limit");
+    assert!(
+        c.binds.is_empty() && c.memory_bytes == 0,
+        "web has no volume and no limit"
+    );
     // db's `network_mode: host` has no spelling in the adapter's spec: the only network fields are named
     // egress and ingress, and the adapter refuses both. So host networking is a Compose-only outcome, and a
     // user who wants it gets the explicit note in the export report, not an adapter that quietly allows it.
@@ -168,12 +199,20 @@ fn network_none_is_the_adapters_only_network_and_host_is_not_expressible() {
         deployment_id: DeploymentId::parse("compose-ramp").unwrap(),
         service_id: ServiceId::parse("web").unwrap(),
     };
-    match r2.b.submit(&envelope("web", None, None, Mutation::Create { spec: s })) {
-        Err(BackendError::Refused(x)) => assert_eq!(x.missing_capability.as_deref(), Some("ingress")),
+    match r2
+        .b
+        .submit(&envelope("web", None, None, Mutation::Create { spec: s }))
+    {
+        Err(BackendError::Refused(x)) => {
+            assert_eq!(x.missing_capability.as_deref(), Some("ingress"))
+        }
         other => panic!("{other:?} for {sc:?}"),
     }
     assert!(
-        r2.engine.calls().iter().all(|c| c == "list" || c == "inspect"),
+        r2.engine
+            .calls()
+            .iter()
+            .all(|c| c == "list" || c == "inspect"),
         "a refusal made engine calls: {:?}",
         r2.engine.calls()
     );
@@ -187,7 +226,10 @@ fn defeat_a_converter_that_drops_a_limit_or_the_volume_is_visible_on_the_adapter
     let full = rig("compose-ramp-full");
     let want = full.create_and_prepare("db", spec_of("db"));
     for (what, change) in [
-        ("memory", (|s: &mut ServiceSpec| s.limits.memory_bytes = None) as fn(&mut ServiceSpec)),
+        (
+            "memory",
+            (|s: &mut ServiceSpec| s.limits.memory_bytes = None) as fn(&mut ServiceSpec),
+        ),
         ("pids", |s| s.limits.pids = None),
         ("volume", |s| s.volumes.clear()),
     ] {
@@ -197,6 +239,9 @@ fn defeat_a_converter_that_drops_a_limit_or_the_volume_is_visible_on_the_adapter
         let got = r.create_and_prepare("db", s);
         let same = (got.memory_bytes, got.pids_limit, got.binds.len())
             == (want.memory_bytes, want.pids_limit, want.binds.len());
-        assert!(!same, "dropping {what} must change the container, or the comparison proves nothing");
+        assert!(
+            !same,
+            "dropping {what} must change the container, or the comparison proves nothing"
+        );
     }
 }
