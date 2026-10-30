@@ -2190,15 +2190,15 @@ protocol than the one needed is never a pass.
 
 **The inventory.** Each row is read from the code or canon in its `source`.
 
-| Workload                  | Protocol | Disposition against the relay profile                                                                                                                                                                       |
-| ------------------------- | -------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Workload                  | Protocol | Disposition against the relay profile                                                                                                                                 |
+| ------------------------- | -------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `platform-edge-to-worker` | QUIC/UDP | The relay refuses `quic` as `protocol-unsupported`, so the relay does not carry it (`NeedsDatagramExtension`). The recorded supported topology is co-location, below. |
-| `platform-edge-ingress`   | HTTP     | `SupportedByRelay` as a declared `ingress` over TCP. The declaration loader accepts it.                                                                                                                       |
-| `testpg`                  | TCP      | `SupportedByRelay` as a declared `database` endpoint. The declaration loader accepts it.                                                                                                                      |
-| `testmail`                | TCP      | `SupportedByRelay` as declared TCP endpoints. The declaration loader accepts it.                                                                                                                              |
-| `ci-node-oci-registry`    | HTTP     | `SupportedByRelay` as a declared TCP endpoint. The declaration loader accepts it.                                                                                                                             |
-| `job-name-resolution`     | DNS      | `Refused` as `no-dns-relay`. A job resolves nothing, the daemon resolves a pinned destination on connect.                                                                                                   |
-| `unix-socket-peer`        | unix     | `Refused` as `no-unix-relay`.                                                                                                                                                                               |
+| `platform-edge-ingress`   | HTTP     | `SupportedByRelay` as a declared `ingress` over TCP. The declaration loader accepts it.                                                                               |
+| `testpg`                  | TCP      | `SupportedByRelay` as a declared `database` endpoint. The declaration loader accepts it.                                                                              |
+| `testmail`                | TCP      | `SupportedByRelay` as declared TCP endpoints. The declaration loader accepts it.                                                                                      |
+| `ci-node-oci-registry`    | HTTP     | `SupportedByRelay` as a declared TCP endpoint. The declaration loader accepts it.                                                                                     |
+| `job-name-resolution`     | DNS      | `Refused` as `no-dns-relay`. A job resolves nothing, the daemon resolves a pinned destination on connect.                                                             |
+| `unix-socket-peer`        | unix     | `Refused` as `no-unix-relay`.                                                                                                                                         |
 
 `SupportedByRelay` here means the relay profile accepts the declaration. It is
 not a run of the workload. The relay's own carrying of TCP bytes is proven by

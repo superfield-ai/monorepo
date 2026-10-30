@@ -67,14 +67,19 @@ fn real_tcp_connect() -> Evidence {
 #[test]
 fn every_inventory_row_gets_the_disposition_its_real_probe_supports() {
     let udp = real_datagram_exchange();
-    let tcp_rows = ["testpg", "testmail", "platform-edge-ingress", "ci-node-oci-registry"];
+    let tcp_rows = [
+        "testpg",
+        "testmail",
+        "platform-edge-ingress",
+        "ci-node-oci-registry",
+    ];
     for w in tcp_rows {
         let n = need(w);
         let ev = probe_relay(n.protocol);
-        assert!(matches!(
-            ev,
-            Evidence::RelayLoad { accepted: true, .. }
-        ), "{w}: the relay must accept a tcp declaration");
+        assert!(
+            matches!(ev, Evidence::RelayLoad { accepted: true, .. }),
+            "{w}: the relay must accept a tcp declaration"
+        );
         assert!(
             matches!(judge(&n, &ev), Disposition::SupportedByRelay { .. }),
             "{w}"

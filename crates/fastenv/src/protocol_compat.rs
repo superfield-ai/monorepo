@@ -169,7 +169,10 @@ pub enum Evidence {
     /// A TCP connection to the endpoint's port succeeded. Says nothing of datagrams.
     TcpConnect { port: u16 },
     /// A datagram exchange outside the relay, on the job's own loopback.
-    DatagramExchange { packets: u32, trace_digest: [u8; 32] },
+    DatagramExchange {
+        packets: u32,
+        trace_digest: [u8; 32],
+    },
 }
 
 /// Run the relay profile's declaration loader on a declaration of `protocol`. This is the relay's own
