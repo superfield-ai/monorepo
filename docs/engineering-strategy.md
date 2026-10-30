@@ -219,6 +219,19 @@ The Blueprint rules change in `blueprint/` in this repository, and it merges lik
 
 ## 4. The loop
 
+### Planner only, decided 30 October 2026
+
+Owner decision 30 October 2026: for now forgectl is the planner and nothing else. This repository does not run `workctl` or `flowd`, and it does not use forgectl's CI, sync, or merge commands. The first dogfooding run (29 to 30 October) merged four features in six and a half hours and none in the last three. The postmortem is [docs/postmortems/2026-10-30-workctl-dogfood.md](postmortems/2026-10-30-workctl-dogfood.md). It lists what must be true before the loop is used again.
+
+What stays in force:
+
+- The plan. `forgectl show-plan`, `show-feature`, `add-feature`, the `set-*` spec commands, groups, and dependencies. The plan is still this repository's only tracker ("One plan" below). A harness defect still goes to the `consumer-findings` group.
+- Gates, run by hand. `bash scripts/ci-gates.sh fast` before every commit. `ci`, `ctl`, `platform`, and `blueprint` modes in the CI image as the developer's own user, with the command in `AGENTS.md`. Select packages with `bash ci/select-packages.sh`.
+- Isolation. Every feature is built in a git worktree under `~/tmp/superfield-worktrees/<repo>/<name>` on its feature branch.
+- Recording a merge. A branch merges to `main` with git after its gates pass. The plan is then told with `forgectl adopt-merged <id> --commit <sha>`. That command takes the gate exit status as advisory evidence only.
+
+What is paused until the postmortem's resume conditions hold: `workctl` (`run`, `work`, `loop`), `flowd` and its lanes, `forgectl run-ci`, `sync-all`, `check-merge-ready`, `merge-feature`, and the `develop-feature` flow. The rest of this section and section 5 describe that loop. Read them as the design and the history, not as the working rules, wherever they conflict with this paragraph.
+
 ### One plan
 
 This repository runs one forgectl instance with one plan, `~/superfield/monorepo.plan`. That plan is this repository's only tracker, and it holds ctl's work too. Until 22 October 2026 ctl ran its own instance and plan, `~/superfield/ctl.plan`. `ctl-import-plan-store` merged that plan's history into this one, and the old store is archived ("The ctl import" in section 3). A finding about the harness that comes out of this repository's loop is filed as a feature in this plan, in the `consumer-findings` group.
