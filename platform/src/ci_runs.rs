@@ -634,6 +634,123 @@ mod tests {
         assert!(verify(Some(&r), &golden_binding(), &keys(), NOW).is_ok());
     }
 
+    /// Receipts the real flowd v2 attempt engine signed through the flowd adapter
+    /// (`ctl/crates/ci/tests/platform_executor.rs`, `platform-ci-protected-flowd-dispatch`), one under the protected
+    /// profile and one under the developer profile. Nothing in them is made by this crate.
+    fn real_flowd(kind: &str) -> (Value, TrustedKeys, Binding<'static>, u64) {
+        let doc: Value = serde_json::from_str(match kind {
+            "protected" => include_str!("ci_runs_fixtures/real_flowd_protected.json"),
+            _ => include_str!("ci_runs_fixtures/real_flowd_developer.json"),
+        })
+        .unwrap();
+        let receipt = doc["receipt"].clone();
+        let key_id = receipt["payload"]["key_id"].as_str().unwrap().to_string();
+        let keys = TrustedKeys::parse(&format!("{key_id}:{}", doc["public_key"].as_str().unwrap()))
+            .unwrap();
+        let p = &receipt["payload"];
+        let binding = Binding {
+            project_id: Box::leak(
+                p["project_id"]
+                    .as_str()
+                    .unwrap()
+                    .to_string()
+                    .into_boxed_str(),
+            ),
+            commit_sha: Box::leak(
+                p["source_oid"]
+                    .as_str()
+                    .unwrap()
+                    .to_string()
+                    .into_boxed_str(),
+            ),
+            workflow_digest: Box::leak(
+                doc["workflow_digest"]
+                    .as_str()
+                    .unwrap()
+                    .to_string()
+                    .into_boxed_str(),
+            ),
+            policy_version: "ci-policy/1",
+        };
+        let now = p["created_at"].as_u64().unwrap() + 1;
+        (receipt, keys, binding, now)
+    }
+
+    #[test]
+    fn a_receipt_the_real_flowd_signed_verifies_and_every_replay_of_it_is_refused() {
+        let (receipt, keys, b, now) = real_flowd("protected");
+        let v = verify(Some(&receipt), &b, &keys, now).expect("a real protected receipt verifies");
+        assert_eq!(v.install_profile, "protected");
+        assert_eq!(v.project_id, b.project_id);
+        // The same receipt replayed against another commit, another workflow, another project, and another policy.
+        let other = "1".repeat(40);
+        let wrong_commit = Binding {
+            commit_sha: &other,
+            ..b.clone()
+        };
+        assert_eq!(
+            verify(Some(&receipt), &wrong_commit, &keys, now).unwrap_err(),
+            "receipt_wrong_commit"
+        );
+        let wrong_workflow = Binding {
+            workflow_digest: &format!("sha256:{}", "0".repeat(64)),
+            ..b.clone()
+        };
+        assert_eq!(
+            verify(Some(&receipt), &wrong_workflow, &keys, now).unwrap_err(),
+            "receipt_wrong_workflow"
+        );
+        let wrong_project = Binding {
+            project_id: "another-project",
+            ..b.clone()
+        };
+        assert_eq!(
+            verify(Some(&receipt), &wrong_project, &keys, now).unwrap_err(),
+            "receipt_wrong_project"
+        );
+        let wrong_policy = Binding {
+            policy_version: "ci-policy/2",
+            ..b.clone()
+        };
+        assert_eq!(
+            verify(Some(&receipt), &wrong_policy, &keys, now).unwrap_err(),
+            "receipt_wrong_policy"
+        );
+        // A flowd key Platform was not told to trust.
+        assert_eq!(
+            verify(Some(&receipt), &b, &TrustedKeys::default(), now).unwrap_err(),
+            "receipt_untrusted_key"
+        );
+        // A receipt edited after signing.
+        let mut forged = receipt.clone();
+        forged["payload"]["source_oid"] = other.clone().into();
+        assert_eq!(
+            verify(
+                Some(&forged),
+                &Binding {
+                    commit_sha: &other,
+                    ..b.clone()
+                },
+                &keys,
+                now
+            )
+            .unwrap_err(),
+            "receipt_bad_signature"
+        );
+    }
+
+    /// The defeat run of `platform-ci-protected-flowd-dispatch`: a same-uid developer flowd signs a valid receipt
+    /// under its own key, and Platform still refuses it, even when the operator trusts that key.
+    #[test]
+    fn a_developer_flowd_receipt_is_refused_never_green() {
+        let (receipt, keys, b, now) = real_flowd("developer");
+        assert_eq!(receipt["payload"]["install_profile"], "developer");
+        assert_eq!(
+            verify(Some(&receipt), &b, &keys, now).unwrap_err(),
+            "receipt_developer_profile"
+        );
+    }
+
     #[test]
     fn every_refusal_names_its_reason() {
         let b = golden_binding();
