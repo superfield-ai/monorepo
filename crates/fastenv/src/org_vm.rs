@@ -40,6 +40,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
+use crate::org_vm_guest::{ChannelError, ChannelKey, ConfigDrive, GuestChannel};
 use crate::placement::OrgVmPrerequisite;
 
 // ---------------------------------------------------------------------------
@@ -181,6 +182,8 @@ pub struct OrgLayout {
     pub api_sock: PathBuf,
     pub vsock: PathBuf,
     pub config: PathBuf,
+    /// The read-only identity drive (org, generation, canary, per-boot key). See `org_vm_guest`.
+    pub config_drive: PathBuf,
     pub state: PathBuf,
     pub lock: PathBuf,
 }
@@ -196,6 +199,7 @@ impl OrgLayout {
             api_sock: org_dir.join("api.sock"),
             vsock: org_dir.join("v.sock"),
             config: org_dir.join("vm-config.json"),
+            config_drive: org_dir.join("config.img"),
             state: org_dir.join("state.json"),
             lock: org_dir.join("lifecycle.lock"),
             org_dir,
@@ -233,6 +237,8 @@ pub enum ViolationKind {
     ResourceCeiling,
     /// A path the document names does not exist or cannot be read.
     Missing,
+    /// The identity drive does not name this org and generation, or is not the org's own file.
+    IdentityMismatch,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -310,6 +316,17 @@ pub fn classify_host(firecracker_bin: &Path) -> Vec<HostCheck> {
             state: bin,
         },
         HostCheck {
+            name: "guest_agent_observed",
+            // No real guest has booted on any host this code has seen. The agent exists as host
+            // code (`org_vm_guest::GuestAgent`) and is proven in process and against a stand-in.
+            // The prerequisite is met only by an observed handshake with an agent inside a booted
+            // guest, which no code here can fabricate. It is never reported present.
+            state: HostCheckState::Missing(
+                "no authenticated handshake with a guest agent inside a booted guest has been observed"
+                    .into(),
+            ),
+        },
+        HostCheck {
             name: "dev_net_tun",
             state: HostCheckState::NotRequired(
                 "the profile has no guest NIC, so no TAP device is created",
@@ -338,6 +355,7 @@ pub fn missing_prerequisites(checks: &[HostCheck]) -> Vec<OrgVmPrerequisite> {
             match c.name {
                 "kvm_device_rw" => out.push(OrgVmPrerequisite::Kvm),
                 "firecracker_binary" => out.push(OrgVmPrerequisite::OperatorConfiguration),
+                "guest_agent_observed" => out.push(OrgVmPrerequisite::HostGuestTransport),
                 _ => {}
             }
         }
@@ -521,8 +539,22 @@ impl OrgVmSupervisor {
             limits,
             vmm: None,
         };
+        self.write_config_drive(&l, &st)?;
         persist_state(&l, &st)?;
         Ok(st)
+    }
+
+    /// Write the identity drive for the state's generation with a fresh key. The key comes from
+    /// the kernel, goes only into this 0400 file, and is replaced at every boot.
+    fn write_config_drive(&self, l: &OrgLayout, st: &OrgVmState) -> Result<()> {
+        let drive = ConfigDrive {
+            org: st.org.clone(),
+            generation: st.generation,
+            canary: st.canary.clone(),
+            key: ChannelKey::generate()?,
+        };
+        drive.write(&l.config_drive)?;
+        Ok(())
     }
 
     fn check_ceilings(&self, l: &OrgVmLimits) -> Result<()> {
@@ -652,6 +684,7 @@ impl OrgVmSupervisor {
         st.vmm = None;
         persist_state(&l, &st)?;
         remove_sockets(&l);
+        self.write_config_drive(&l, &st)?;
 
         let plan = LaunchPlan {
             org: st.org.clone(),
@@ -793,6 +826,72 @@ impl OrgVmSupervisor {
         self.boot(org)
     }
 
+    // -- cleanup ------------------------------------------------------------
+
+    /// Remove what a boot created and a stopped org no longer needs: the sockets, the VMM
+    /// config document and the identity drive (so the per-boot key does not outlive its boot).
+    /// Refused while a VMM is alive. The volume, the state record and the logs are kept: the
+    /// retention and deletion of an org volume is Platform's tenant offboarding policy, which is
+    /// not recorded, so no operation deletes a volume. Returns the paths it removed.
+    pub fn cleanup(&self, org: &str) -> Result<Vec<PathBuf>> {
+        let org = OrgId::new(org)?;
+        let l = self.layout(&org);
+        if !l.state.exists() {
+            return Err(OrgVmError::NotProvisioned {
+                org: org.as_str().to_string(),
+            }
+            .into());
+        }
+        let _lock = lock(&l)?;
+        let st = load_state(&l)?;
+        if live_identity(&st, &self.tag).is_some()
+            || (st.phase == Phase::Booting
+                && find_by_token(&self.vmm_token(org.as_str(), st.generation)).is_some())
+        {
+            return Err(OrgVmError::AlreadyRunning {
+                org: st.org,
+                generation: st.generation,
+            }
+            .into());
+        }
+        let mut removed = Vec::new();
+        for p in [&l.api_sock, &l.vsock, &l.config, &l.config_drive] {
+            if fs::remove_file(p).is_ok() {
+                removed.push(p.clone());
+            }
+        }
+        Ok(removed)
+    }
+
+    // -- host and guest control channel ----------------------------------------
+
+    /// One authenticated control request to the org's guest agent, over the org's own vsock path
+    /// and with the per-boot key from the org's own identity drive. Only an approved ingress port
+    /// is tried. The reply is authenticated. A refused frame is an error, never a result.
+    pub fn guest_call(&self, org: &str, port: u32, request: &Value) -> Result<Value> {
+        let org = OrgId::new(org)?;
+        let l = self.layout(&org);
+        let st = load_state(&l).map_err(|_| OrgVmError::NotProvisioned {
+            org: org.as_str().to_string(),
+        })?;
+        if !st.limits.ingress_ports.contains(&port) {
+            return Err(OrgVmError::IngressRefused { org: st.org, port }.into());
+        }
+        if live_identity(&st, &self.tag).is_none() {
+            return Err(OrgVmError::NotRunning { org: st.org }.into());
+        }
+        let drive = ConfigDrive::read(&l.config_drive)
+            .map_err(|e: ChannelError| anyhow!("identity drive: {e}"))?;
+        if drive.org != st.org || drive.generation != st.generation {
+            return Err(anyhow!(
+                "the identity drive does not match the recorded generation {}",
+                st.generation
+            ));
+        }
+        let mut ch = GuestChannel::connect(&l.vsock, port, &drive, Duration::from_secs(5))?;
+        Ok(ch.call(request)?)
+    }
+
     // -- ingress ------------------------------------------------------------
 
     /// One request from the host broker to the org's guest, over the org's own vsock socket,
@@ -846,6 +945,12 @@ impl OrgVmSupervisor {
                     "path_on_host": l.volume,
                     "is_root_device": false,
                     "is_read_only": false,
+                },
+                {
+                    "drive_id": "config",
+                    "path_on_host": l.config_drive,
+                    "is_root_device": false,
+                    "is_read_only": true,
                 },
             ],
             "machine-config": { "vcpu_count": st.limits.vcpus, "mem_size_mib": st.limits.mem_mib },
@@ -911,7 +1016,7 @@ impl OrgVmSupervisor {
             None => rep.violate(ViolationKind::Missing, "kernel", "no kernel_image_path"),
         }
 
-        let (mut seen_rootfs, mut seen_data) = (false, false);
+        let (mut seen_rootfs, mut seen_data, mut seen_config) = (false, false, false);
         for d in config
             .get("drives")
             .and_then(Value::as_array)
@@ -947,10 +1052,21 @@ impl OrgVmSupervisor {
                     }
                     self.check_volume(&mut rep, org, &st.canary, &l, p);
                 }
+                ("config", Some(p)) => {
+                    seen_config = true;
+                    if !read_only {
+                        rep.violate(
+                            ViolationKind::WrongAccess,
+                            "config",
+                            "the identity drive must be read-only",
+                        );
+                    }
+                    self.check_config_drive(&mut rep, org, &st, &l, p);
+                }
                 (other, _) => rep.violate(
                     ViolationKind::Unlisted,
                     other,
-                    "the profile lists only the rootfs and data drives",
+                    "the profile lists only the rootfs, data and config drives",
                 ),
             }
         }
@@ -959,6 +1075,9 @@ impl OrgVmSupervisor {
         }
         if !seen_data {
             rep.violate(ViolationKind::Missing, "data", "no data drive");
+        }
+        if !seen_config {
+            rep.violate(ViolationKind::Missing, "config", "no identity drive");
         }
 
         match config.pointer("/vsock/uds_path").and_then(Value::as_str) {
@@ -998,6 +1117,62 @@ impl OrgVmSupervisor {
             );
         }
         Ok(rep)
+    }
+
+    /// The identity drive must be this org's own file and must name this org, this generation and
+    /// this org's canary. A drive carrying another org's key would let that org's guest talk to
+    /// this org's host channel, so it is a violation even when the path is right.
+    fn check_config_drive(
+        &self,
+        rep: &mut InventoryReport,
+        org: &OrgId,
+        st: &OrgVmState,
+        l: &OrgLayout,
+        path: &Path,
+    ) {
+        let Ok(resolved) = fs::canonicalize(path) else {
+            rep.violate(
+                ViolationKind::Missing,
+                "config",
+                format!("{} does not exist", path.display()),
+            );
+            return;
+        };
+        let own = fs::canonicalize(&l.config_drive).unwrap_or_else(|_| l.config_drive.clone());
+        if resolved != own {
+            let kind = self.classify_outside(&resolved, l);
+            rep.violate(
+                kind,
+                "config",
+                format!("{} is not the org's own identity drive", resolved.display()),
+            );
+            return;
+        }
+        match ConfigDrive::read(&resolved) {
+            Ok(d)
+                if d.org == org.as_str()
+                    && d.generation == st.generation
+                    && d.canary == st.canary =>
+            {
+                rep.entries.push(InventoryEntry {
+                    role: "config".into(),
+                    path: resolved,
+                })
+            }
+            Ok(d) => rep.violate(
+                ViolationKind::IdentityMismatch,
+                "config",
+                format!(
+                    "the identity drive names org '{}' generation {}, not this org's",
+                    d.org, d.generation
+                ),
+            ),
+            Err(e) => rep.violate(
+                ViolationKind::IdentityMismatch,
+                "config",
+                format!("unreadable identity drive: {e}"),
+            ),
+        }
     }
 
     fn check_image(&self, rep: &mut InventoryReport, role: &str, path: &Path, pin: &str) {
@@ -1389,6 +1564,83 @@ fn sha256_file(path: &Path) -> Result<String> {
         h.update(&buf[..n]);
     }
     Ok(hex::encode(h.finalize()))
+}
+
+// ---------------------------------------------------------------------------
+// The lifecycle trait
+// ---------------------------------------------------------------------------
+
+impl crate::placement::OrgVmLifecycle for OrgVmSupervisor {
+    type VmHandle = OrgVmState;
+    type Error = anyhow::Error;
+
+    /// Refuses before any side effect. Only `PlacementIntent::OrgVm` is this profile; any other
+    /// placement is refused, never redirected. The image digest must be the pinned rootfs, and
+    /// every host prerequisite the probe reports missing is named.
+    fn preflight(
+        &self,
+        intent: &crate::placement::PlacementIntent,
+    ) -> Result<(), Vec<OrgVmPrerequisite>> {
+        let crate::placement::PlacementIntent::OrgVm {
+            org, image_digest, ..
+        } = intent
+        else {
+            return Err(vec![OrgVmPrerequisite::OperatorConfiguration]);
+        };
+        let mut missing = (self.cfg.prerequisites)();
+        let pinned = hex::decode(&self.cfg.pins.rootfs_sha256).unwrap_or_default();
+        if OrgId::new(org).is_err() || pinned.as_slice() != image_digest.as_slice() {
+            missing.push(OrgVmPrerequisite::ApprovedGuestImage);
+        }
+        missing.dedup();
+        if missing.is_empty() {
+            Ok(())
+        } else {
+            Err(missing)
+        }
+    }
+
+    /// Boot the org's VM. `generation` is the generation the caller expects this boot to be, so
+    /// a caller holding a stale view is refused instead of silently booting another one.
+    fn boot(
+        &self,
+        intent: &crate::placement::PlacementIntent,
+        generation: std::num::NonZeroU64,
+    ) -> Result<OrgVmState, anyhow::Error> {
+        if let Err(missing) = self.preflight(intent) {
+            return Err(OrgVmError::PrerequisitesMissing(missing).into());
+        }
+        let crate::placement::PlacementIntent::OrgVm { org, .. } = intent else {
+            unreachable!("preflight refused every other intent")
+        };
+        match self.status(org)? {
+            OrgVmStatus::NotProvisioned => {
+                return Err(OrgVmError::NotProvisioned { org: org.clone() }.into())
+            }
+            _ => {
+                let current = load_state(&self.layout(&OrgId::new(org)?))?.generation;
+                if current + 1 != generation.get() {
+                    return Err(OrgVmError::StaleGeneration {
+                        expected: generation.get(),
+                        current,
+                    }
+                    .into());
+                }
+            }
+        }
+        OrgVmSupervisor::boot(self, org)
+    }
+
+    fn adopt(&self, org: &str) -> Result<Option<OrgVmState>, anyhow::Error> {
+        OrgVmSupervisor::adopt(self, org)
+    }
+
+    /// Stop the handle's generation, then clean. A stale handle is refused by the fence.
+    fn stop_and_clean(&self, vm: OrgVmState) -> Result<(), anyhow::Error> {
+        self.stop(&vm.org, vm.generation)?;
+        self.cleanup(&vm.org)?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]

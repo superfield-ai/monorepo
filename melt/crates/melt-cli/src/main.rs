@@ -7,6 +7,7 @@ mod image;
 mod init_host;
 mod ledger;
 mod migrate_cmd;
+mod native_deploy;
 mod new;
 mod prune_cmd;
 mod runbook;

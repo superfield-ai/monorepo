@@ -62,6 +62,7 @@ pub mod ns;
 // org_vm — bounded prototype of the optional fastenv-ext-vm org VM profile (fastenv-ext-vm-design).
 // Core never calls it (N-8); docs/ext-vm-design.md states what it proves.
 pub mod org_vm;
+pub mod org_vm_guest;
 pub mod privileged_harness;
 pub mod quota;
 // recovery — daemon restart: adopt or kill by proven process identity.

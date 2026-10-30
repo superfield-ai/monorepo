@@ -75,7 +75,9 @@ pub enum LocalAppRequirement {
 //         transport; hosts without approved optional prerequisites refuse the VM profile.
 // Approach: explicit boot/start/stop/adopt/reboot/cleanup on one org's VM; no cross-org mount or reuse.
 //           The design is `crates/fastenv/docs/ext-vm-design.md` (fastenv-ext-vm-design); its record is `OrgVmDesignQuestion`.
-// Status: proposed scaffold; nothing implements the trait and no VM is provisioned.
+// Status: `org_vm::OrgVmSupervisor` implements the trait (explicit boot, adopt, stop and cleanup, generation
+//         fenced, refusing before any side effect). It is proven only against a stand-in VMM: no guest has
+//         booted, no provider lists the profile, and `Capabilities::admit` does not admit it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OrgVmPrerequisite {
     Kvm,

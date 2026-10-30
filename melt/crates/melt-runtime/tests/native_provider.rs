@@ -1,0 +1,889 @@
+//! The native deployment client (`melt_runtime::native`) against a stateful in-process provider double and
+//! against `LocalProvider`, the transitional adapter. No test here starts a container.
+//!
+//! What these runs are. The double (`Fake`) models generations, incarnations, exact-incarnation stops, an
+//! exclusive-writer volume and health. It is advisory component evidence of the client's logic: it proves
+//! nothing about fastenv's server, containment, or any profile. The real version 1 server needs a helper daemon
+//! and a cgroup fixture that only `crates/fastenv/tests` can build, and the real server serves no `replace`
+//! (service-seam.md, "The version 1 lifecycle server, as implemented"). So the changed-spec paths below are
+//! client logic against a double, and against the real server the same preflight refuses `replace` by name
+//! (`a_provider_without_replace_refuses_a_changed_spec_before_any_stop`).
+//!
+//! Defeat runs: `defeat_run_without_preflight_*` and `defeat_run_stale_stop_target_*` turn the guard off and
+//! show the same scenario then partially deploys or stops the wrong incarnation.
+
+mod support;
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use fastenv::backend::*;
+use melt_runtime::native::{
+    select, Defeat, DeployError, Deployer, Desired, DesiredService, Options, Phase, ProviderKind,
+    RollbackClaim, Selection, State,
+};
+use melt_runtime::{LocalProvider, Runtime, RuntimeConfig};
+use serde_json::{json, Value};
+use support::TempDir;
+
+const DEPLOYMENT: &str = "shop";
+
+// ---------------------------------------------------------------------------------------------------------------
+// The double
+// ---------------------------------------------------------------------------------------------------------------
+
+struct Inc {
+    id: IncarnationId,
+    gen: u64,
+    lifecycle: Lifecycle,
+    health: HealthState,
+    exclusive: bool,
+}
+
+#[derive(Default)]
+struct Svc {
+    gens: Vec<ServiceSpec>,
+    incs: Vec<Inc>,
+}
+
+#[derive(Default)]
+struct Inner {
+    svcs: BTreeMap<String, Svc>,
+    ops: HashMap<(String, String), (String, Operation)>,
+    log: Vec<String>,
+    next: u64,
+    wrong_stops: u32,
+    unknown_on: Option<&'static str>,
+}
+
+struct Fake {
+    inner: Mutex<Inner>,
+    ops: Vec<String>,
+}
+
+fn uuid(n: u64) -> String {
+    format!("11111111-0000-4000-8000-{n:012x}")
+}
+
+impl Fake {
+    fn new(with_replace: bool) -> Fake {
+        let mut ops: Vec<String> = ["create", "prepare", "activate", "stop", "remove"]
+            .map(String::from)
+            .to_vec();
+        if with_replace {
+            ops.push("replace".into());
+        }
+        Fake {
+            inner: Mutex::new(Inner::default()),
+            ops,
+        }
+    }
+
+    fn caps(&self) -> Capabilities {
+        Capabilities {
+            provider: "test-double".into(),
+            backend_version: 1,
+            protocol_versions: vec![PROTOCOL_VERSION],
+            tiers: vec!["grant".into()],
+            profiles: vec!["native-service".into()],
+            credential_modes: vec!["none".into()],
+            operations: self.ops.clone(),
+            egress_endpoints: vec!["queue-api".into()],
+            network_admission: NetworkAdmission::None,
+            ingress_endpoints: vec![],
+            health_endpoints: vec![],
+            disk: None,
+            durable_operations: true,
+            generations: true,
+            events: false,
+            logs: false,
+            bounds: Bounds::default(),
+        }
+    }
+
+    fn mutations(&self) -> usize {
+        self.inner.lock().unwrap().log.len()
+    }
+
+    fn log(&self) -> Vec<String> {
+        self.inner.lock().unwrap().log.clone()
+    }
+
+    fn wrong_stops(&self) -> u32 {
+        self.inner.lock().unwrap().wrong_stops
+    }
+
+    fn running(&self, service: &str) -> Vec<String> {
+        let g = self.inner.lock().unwrap();
+        g.svcs
+            .get(service)
+            .map(|s| {
+                s.incs
+                    .iter()
+                    .filter(|i| i.lifecycle == Lifecycle::Running)
+                    .map(|i| i.id.to_string())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn sicken(&self, service: &str) {
+        let mut g = self.inner.lock().unwrap();
+        for i in g.svcs.get_mut(service).unwrap().incs.iter_mut() {
+            if i.lifecycle == Lifecycle::Running {
+                i.health = HealthState::Unhealthy;
+            }
+        }
+    }
+
+    fn fail_next(&self, op: &'static str) {
+        self.inner.lock().unwrap().unknown_on = Some(op);
+    }
+}
+
+fn failed(req: &Envelope, why: &str) -> Operation {
+    Operation {
+        request: req.request.clone(),
+        digest: req.body_digest(),
+        state: OperationState::Failed { reason: why.into() },
+    }
+}
+
+impl Backend for Fake {
+    fn capabilities(&self) -> Result<Capabilities, BackendError> {
+        Ok(self.caps())
+    }
+
+    fn submit(&self, env: &Envelope) -> Result<Operation, BackendError> {
+        self.caps().admit(env)?;
+        let mut g = self.inner.lock().unwrap();
+        let key = (env.session.to_string(), env.request.to_string());
+        let digest = env.body_digest();
+        if let Some((d, op)) = g.ops.get(&key) {
+            if *d != digest {
+                return Err(BackendError::Refused(Refusal::new(
+                    "request",
+                    "the request id was used with another body",
+                    None,
+                )));
+            }
+            return Ok(op.clone());
+        }
+        let name = env.scope.service_id.to_string();
+        g.log.push(format!("{}:{name}", env.body.op()));
+        let ok = |result: Value| Operation {
+            request: env.request.clone(),
+            digest: digest.clone(),
+            state: OperationState::Succeeded { result },
+        };
+        let op = if g.unknown_on == Some(env.body.op()) {
+            g.unknown_on = None;
+            Operation {
+                request: env.request.clone(),
+                digest: digest.clone(),
+                state: OperationState::Unknown {
+                    reason: "the double lost the reply".into(),
+                },
+            }
+        } else {
+            match &env.body {
+                Mutation::Create { spec } => {
+                    if g.svcs.contains_key(&name) {
+                        failed(env, "already-exists")
+                    } else {
+                        g.svcs.insert(
+                            name.clone(),
+                            Svc {
+                                gens: vec![spec.clone()],
+                                incs: vec![],
+                            },
+                        );
+                        ok(json!({"generation": 1}))
+                    }
+                }
+                Mutation::Replace { spec } => match g.svcs.get_mut(&name) {
+                    Some(s)
+                        if Some(s.gens.len() as u64)
+                            == env.expected_generation.map(|x| x.get()) =>
+                    {
+                        s.gens.push(spec.clone());
+                        ok(json!({"generation": s.gens.len()}))
+                    }
+                    _ => failed(env, "generation-conflict"),
+                },
+                Mutation::Prepare => {
+                    let n = g.next + 1;
+                    let Some(s) = g.svcs.get_mut(&name) else {
+                        return Ok(failed(env, "no such service"));
+                    };
+                    let gen = s.gens.len() as u64;
+                    if env.expected_generation.map(|x| x.get()) != Some(gen) {
+                        return Ok(failed(env, "generation-conflict"));
+                    }
+                    let spec = &s.gens[gen as usize - 1];
+                    let exclusive = spec.volumes.iter().any(|v| !v.read_only);
+                    if exclusive
+                        && s.incs
+                            .iter()
+                            .any(|i| i.exclusive && i.lifecycle == Lifecycle::Running)
+                    {
+                        return Ok(failed(env, "volume-writer-live"));
+                    }
+                    let id = IncarnationId::parse(&uuid(n)).unwrap();
+                    s.incs.push(Inc {
+                        id: id.clone(),
+                        gen,
+                        lifecycle: Lifecycle::Prepared,
+                        health: HealthState::Unobserved,
+                        exclusive,
+                    });
+                    g.next = n;
+                    ok(json!({"incarnation": id.to_string()}))
+                }
+                Mutation::Activate => {
+                    let want = env.incarnation.clone().unwrap();
+                    let Some(s) = g.svcs.get_mut(&name) else {
+                        return Ok(failed(env, "no such service"));
+                    };
+                    let bad =
+                        |s: &Svc, gen: u64| s.gens[gen as usize - 1].image.digest.contains("bbbb");
+                    let Some(pos) = s.incs.iter().position(|i| i.id == want) else {
+                        return Ok(failed(env, "no such incarnation"));
+                    };
+                    if s.incs[pos].lifecycle != Lifecycle::Prepared {
+                        return Ok(failed(env, "not prepared"));
+                    }
+                    let unhealthy = bad(s, s.incs[pos].gen);
+                    s.incs[pos].lifecycle = Lifecycle::Running;
+                    s.incs[pos].health = if unhealthy {
+                        HealthState::Unhealthy
+                    } else {
+                        HealthState::Healthy
+                    };
+                    ok(json!({"incarnation": want.to_string()}))
+                }
+                Mutation::Stop { .. } => {
+                    let want = env.incarnation.clone().unwrap();
+                    let known = g
+                        .svcs
+                        .get(&name)
+                        .is_some_and(|s| s.incs.iter().any(|i| i.id == want));
+                    if !known {
+                        g.wrong_stops += 1;
+                        failed(env, "wrong-incarnation: not an incarnation of this service")
+                    } else {
+                        let s = g.svcs.get_mut(&name).unwrap();
+                        let i = s.incs.iter_mut().find(|i| i.id == want).unwrap();
+                        if i.lifecycle == Lifecycle::Running {
+                            i.lifecycle = Lifecycle::Exited;
+                            ok(json!({"incarnation": want.to_string()}))
+                        } else {
+                            failed(env, "not running")
+                        }
+                    }
+                }
+                Mutation::Remove => {
+                    let want = env.incarnation.clone().unwrap();
+                    match g
+                        .svcs
+                        .get_mut(&name)
+                        .and_then(|s| s.incs.iter_mut().find(|i| i.id == want))
+                    {
+                        Some(i) if i.lifecycle != Lifecycle::Running => {
+                            i.lifecycle = Lifecycle::Removed;
+                            ok(json!({"incarnation": want.to_string()}))
+                        }
+                        _ => failed(env, "cannot remove"),
+                    }
+                }
+                other => failed(env, &format!("double does not run {}", other.op())),
+            }
+        };
+        g.ops.insert(key, (digest, op.clone()));
+        Ok(op)
+    }
+
+    fn operation(
+        &self,
+        session: &SessionId,
+        request: &RequestId,
+    ) -> Result<Operation, BackendError> {
+        let g = self.inner.lock().unwrap();
+        g.ops
+            .get(&(session.to_string(), request.to_string()))
+            .map(|(_, op)| op.clone())
+            .ok_or_else(|| BackendError::Refused(Refusal::new("request", "no record", None)))
+    }
+
+    fn snapshot(&self, scope: &Scope) -> Result<Snapshot, BackendError> {
+        let g = self.inner.lock().unwrap();
+        let mut services = Vec::new();
+        if let Some(s) = g.svcs.get(scope.service_id.as_str()) {
+            let pick = s
+                .incs
+                .iter()
+                .rev()
+                .find(|i| i.lifecycle == Lifecycle::Running)
+                .or_else(|| s.incs.last());
+            services.push(match pick {
+                Some(i) => ServiceView {
+                    scope: scope.clone(),
+                    generation: Generation::new(i.gen),
+                    incarnation: Some(i.id.clone()),
+                    lifecycle: i.lifecycle,
+                    health: i.health,
+                    exit: None,
+                    note: None,
+                },
+                None => ServiceView {
+                    scope: scope.clone(),
+                    generation: Generation::new(s.gens.len() as u64),
+                    incarnation: None,
+                    lifecycle: Lifecycle::Created,
+                    health: HealthState::Unobserved,
+                    exit: None,
+                    note: None,
+                },
+            });
+        }
+        Ok(Snapshot {
+            revision: 0,
+            cursor: Cursor(0),
+            services,
+        })
+    }
+
+    fn events(&self, _: &Scope, _: Cursor) -> Result<EventStream, BackendError> {
+        Err(BackendError::Refused(Refusal::new(
+            "events",
+            "none",
+            Some("events"),
+        )))
+    }
+
+    fn logs(&self, _: &IncarnationId, _: LogCursor) -> Result<LogStream, BackendError> {
+        Err(BackendError::Refused(Refusal::new(
+            "logs",
+            "none",
+            Some("logs"),
+        )))
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------------------------------------------
+
+fn wire_spec(digest_char: char, volume: bool) -> ServiceSpec {
+    ServiceSpec {
+        image: ImageRef {
+            repository: "acme/app".into(),
+            digest: format!("sha256:{}", digest_char.to_string().repeat(64)),
+        },
+        command: vec!["/app".into()],
+        env: BTreeMap::new(),
+        network: NetworkSpec::default(),
+        limits: Limits::default(),
+        tier: "grant".into(),
+        profile: "native-service".into(),
+        credentials: Credentials {
+            mode: "none".into(),
+        },
+        volumes: if volume {
+            vec![VolumeMount {
+                name: "data".into(),
+                path: "/data".into(),
+                read_only: false,
+            }]
+        } else {
+            vec![]
+        },
+        files: vec![],
+        readiness: None,
+    }
+}
+
+fn svc(name: &str, spec: ServiceSpec) -> DesiredService {
+    DesiredService {
+        name: name.into(),
+        spec,
+        rollback: RollbackClaim::Code,
+    }
+}
+
+fn desired(services: Vec<DesiredService>) -> Desired {
+    Desired {
+        release: "r1".into(),
+        provider: ProviderKind::Fastenv,
+        tier: "grant".into(),
+        deployment: DeploymentId::parse(DEPLOYMENT).unwrap(),
+        services,
+    }
+}
+
+fn opts() -> Options {
+    Options {
+        health_deadline: Duration::from_secs(2),
+        poll: Duration::from_millis(5),
+        stop_grace_secs: 1,
+        ..Options::default()
+    }
+}
+
+fn state_path(dir: &TempDir) -> PathBuf {
+    State::path_for(dir.path(), &DeploymentId::parse(DEPLOYMENT).unwrap())
+}
+
+fn deployer<'a>(b: &'a dyn Backend, dir: &TempDir, o: Options) -> Deployer<'a> {
+    Deployer::new(b, state_path(dir), o)
+}
+
+fn refused_fields(e: &DeployError) -> Vec<String> {
+    match e {
+        DeployError::Refused(rs) => rs.iter().map(|r| r.field.clone()).collect(),
+        other => panic!("expected a refusal, got {other}"),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Selection
+// ---------------------------------------------------------------------------------------------------------------
+
+#[test]
+fn selection_is_explicit_and_the_legacy_default_stays() {
+    assert_eq!(select(None, None).unwrap(), Selection::Legacy);
+    assert!(matches!(
+        select(Some("fastenv"), Some("grant")).unwrap(),
+        Selection::Native { .. }
+    ));
+    let e = select(Some("fastenv"), Some("trusted")).unwrap_err();
+    assert_eq!(e.missing_capability.as_deref(), Some("tier:trusted"));
+    assert_eq!(select(Some("fastenv"), None).unwrap_err().field, "tier");
+    assert_eq!(select(None, Some("grant")).unwrap_err().field, "tier");
+    assert_eq!(
+        select(Some(concat!("dock", "er")), Some("grant"))
+            .unwrap_err()
+            .field,
+        "provider"
+    );
+    assert_eq!(select(Some("podman"), None).unwrap_err().field, "provider");
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Deploy, adopt
+// ---------------------------------------------------------------------------------------------------------------
+
+#[test]
+fn a_new_deploy_runs_records_desired_and_observed_and_a_second_run_adopts() {
+    let dir = TempDir::new("native-deploy");
+    let f = Fake::new(true);
+    let want = desired(vec![svc("web", wire_spec('a', false))]);
+    let r = deployer(&f, &dir, opts()).reconcile(&want).unwrap();
+    assert_eq!(r.changed, vec!["web"]);
+    let running = f.running("web");
+    assert_eq!(running.len(), 1);
+
+    let st = State::load(&state_path(&dir)).unwrap().unwrap();
+    let rec = &st.services["web"];
+    assert_eq!(rec.desired.generation, 1);
+    assert_eq!(rec.incarnation.as_deref(), Some(running[0].as_str()));
+    assert_eq!(rec.phase, Phase::Running);
+    assert!(rec.intent.is_none());
+
+    // The record is what the next run reads: a second run changes nothing.
+    let before = f.mutations();
+    let r2 = deployer(&f, &dir, opts()).reconcile(&want).unwrap();
+    assert_eq!(r2.adopted, vec!["web"]);
+    assert_eq!(f.mutations(), before, "adopting sends no mutation");
+}
+
+#[test]
+fn a_service_the_provider_has_and_the_record_lacks_is_drift_not_adoption() {
+    let dir = TempDir::new("native-drift-unknown");
+    let f = Fake::new(true);
+    let want = desired(vec![svc("web", wire_spec('a', false))]);
+    deployer(&f, &dir, opts()).reconcile(&want).unwrap();
+    std::fs::remove_file(state_path(&dir)).unwrap();
+    let before = f.mutations();
+    let e = deployer(&f, &dir, opts()).reconcile(&want).unwrap_err();
+    assert!(matches!(e, DeployError::Drift(_)), "{e}");
+    assert_eq!(f.mutations(), before);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Preflight
+// ---------------------------------------------------------------------------------------------------------------
+
+fn two_services_second_unsupported() -> Desired {
+    let mut bad = wire_spec('a', false);
+    bad.profile = "native-nested".into();
+    desired(vec![svc("a", wire_spec('a', false)), svc("b", bad)])
+}
+
+#[test]
+fn preflight_refuses_the_whole_spec_before_any_side_effect() {
+    let dir = TempDir::new("native-preflight");
+    let f = Fake::new(true);
+    let e = deployer(&f, &dir, opts())
+        .reconcile(&two_services_second_unsupported())
+        .unwrap_err();
+    assert_eq!(refused_fields(&e), vec!["services.b.profile"]);
+    if let DeployError::Refused(rs) = &e {
+        assert_eq!(
+            rs[0].missing_capability.as_deref(),
+            Some("profile:native-nested")
+        );
+    }
+    assert_eq!(
+        f.mutations(),
+        0,
+        "the first, valid service was not even created"
+    );
+    assert!(!state_path(&dir).exists());
+}
+
+#[test]
+fn preflight_refuses_unsupported_credential_egress_and_trusted_tier_by_name() {
+    let dir = TempDir::new("native-preflight-fields");
+    let f = Fake::new(true);
+    let mut s = wire_spec('a', false);
+    s.credentials.mode = "ccsd-proxy".into();
+    let mut t = wire_spec('a', false);
+    t.network.egress = vec!["collector".into()];
+    let e = deployer(&f, &dir, opts())
+        .reconcile(&desired(vec![svc("a", s), svc("b", t)]))
+        .unwrap_err();
+    let fields = refused_fields(&e);
+    assert!(
+        fields.contains(&"services.a.credentials.mode".to_string()),
+        "{fields:?}"
+    );
+    assert!(
+        fields.contains(&"services.b.network.egress".to_string()),
+        "{fields:?}"
+    );
+    assert_eq!(f.mutations(), 0);
+
+    let mut d = desired(vec![svc("a", wire_spec('a', false))]);
+    d.tier = "trusted".into();
+    let e = deployer(&f, &dir, opts()).reconcile(&d).unwrap_err();
+    assert_eq!(refused_fields(&e), vec!["tier"]);
+    assert_eq!(f.mutations(), 0);
+}
+
+#[test]
+fn a_data_rollback_claim_is_refused() {
+    let dir = TempDir::new("native-data-rollback");
+    let f = Fake::new(true);
+    let mut s = svc("a", wire_spec('a', true));
+    s.rollback = RollbackClaim::Data;
+    let e = deployer(&f, &dir, opts())
+        .reconcile(&desired(vec![s]))
+        .unwrap_err();
+    assert_eq!(refused_fields(&e), vec!["services.a.rollback"]);
+    assert_eq!(f.mutations(), 0);
+}
+
+#[test]
+fn provider_and_tier_drift_against_the_record_are_refused() {
+    let dir = TempDir::new("native-provider-drift");
+    let f = Fake::new(true);
+    let want = desired(vec![svc("web", wire_spec('a', false))]);
+    deployer(&f, &dir, opts()).reconcile(&want).unwrap();
+    // A record made on another tier, as another provider's earlier run would leave.
+    let text = std::fs::read_to_string(state_path(&dir)).unwrap();
+    std::fs::write(
+        state_path(&dir),
+        text.replace("\"tier\": \"grant\"", "\"tier\": \"other\""),
+    )
+    .unwrap();
+    let before = f.mutations();
+    let e = deployer(&f, &dir, opts()).reconcile(&want).unwrap_err();
+    assert!(refused_fields(&e).contains(&"tier".to_string()));
+    assert_eq!(f.mutations(), before);
+}
+
+#[test]
+fn a_provider_without_replace_refuses_a_changed_spec_before_any_stop() {
+    let dir = TempDir::new("native-no-replace");
+    let f = Fake::new(false);
+    let v1 = desired(vec![svc("web", wire_spec('a', false))]);
+    deployer(&f, &dir, opts()).reconcile(&v1).unwrap();
+    let before = f.log();
+    let v2 = desired(vec![svc("web", wire_spec('c', false))]);
+    let e = deployer(&f, &dir, opts()).reconcile(&v2).unwrap_err();
+    assert_eq!(refused_fields(&e), vec!["services.web.op"]);
+    if let DeployError::Refused(rs) = &e {
+        assert_eq!(rs[0].missing_capability.as_deref(), Some("op:replace"));
+    }
+    assert_eq!(f.log(), before, "the old process was not stopped");
+    assert_eq!(f.running("web").len(), 1);
+}
+
+#[test]
+fn the_transitional_local_provider_is_refused_by_name_and_nothing_changes() {
+    let dir = TempDir::new("native-local");
+    let rt = Runtime::open(RuntimeConfig {
+        root: dir.path().join("root"),
+        cgroup_root: PathBuf::from("melt-native-provider"),
+    })
+    .expect("a runtime opens as an ordinary user");
+    let local = LocalProvider::new(Arc::new(rt), DeploymentId::parse(DEPLOYMENT).unwrap());
+    let want = desired(vec![svc("web", wire_spec('a', false))]);
+    let e = Deployer::new(&local, dir.path().join("native.json"), opts())
+        .reconcile(&want)
+        .unwrap_err();
+    // LocalProvider proves no tier, no profile, and no create: its capabilities refuse create first.
+    assert_eq!(refused_fields(&e)[0], "services.web.op");
+    assert!(!dir.path().join("native.json").exists());
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Replacement, health gates, rollback, volumes
+// ---------------------------------------------------------------------------------------------------------------
+
+#[test]
+fn an_unhealthy_service_is_replaced_by_stopping_the_exact_observed_incarnation() {
+    let dir = TempDir::new("native-unhealthy");
+    let f = Fake::new(true);
+    let want = desired(vec![svc("web", wire_spec('a', false))]);
+    deployer(&f, &dir, opts()).reconcile(&want).unwrap();
+    let old = f.running("web");
+    f.sicken("web");
+    let r = deployer(&f, &dir, opts()).reconcile(&want).unwrap();
+    assert_eq!(r.changed, vec!["web"]);
+    let now = f.running("web");
+    assert_eq!(now.len(), 1);
+    assert_ne!(now, old, "a fresh incarnation");
+    assert_eq!(f.wrong_stops(), 0);
+    let st = State::load(&state_path(&dir)).unwrap().unwrap();
+    assert_eq!(
+        st.services["web"].incarnation.as_deref(),
+        Some(now[0].as_str())
+    );
+    assert_eq!(
+        st.services["web"].desired.generation, 1,
+        "the same spec keeps its generation"
+    );
+}
+
+#[test]
+fn a_changed_spec_rolls_out_behind_a_gate_and_stops_the_old_incarnation_after() {
+    let dir = TempDir::new("native-replace");
+    let f = Fake::new(true);
+    deployer(&f, &dir, opts())
+        .reconcile(&desired(vec![svc("web", wire_spec('a', false))]))
+        .unwrap();
+    let old = f.running("web");
+    deployer(&f, &dir, opts())
+        .reconcile(&desired(vec![svc("web", wire_spec('c', false))]))
+        .unwrap();
+    let now = f.running("web");
+    assert_eq!(now.len(), 1);
+    assert_ne!(now, old);
+    let st = State::load(&state_path(&dir)).unwrap().unwrap();
+    assert_eq!(st.services["web"].desired.generation, 2);
+    assert!(st.services["web"].rollback_incarnation.is_none());
+    // Order: the new process was active before the old one was stopped.
+    let log = f.log();
+    let act = log.iter().rposition(|l| l.starts_with("activate")).unwrap();
+    let stop = log.iter().rposition(|l| l.starts_with("stop")).unwrap();
+    assert!(act < stop, "{log:?}");
+}
+
+#[test]
+fn a_failed_gate_rolls_the_code_back_and_the_old_process_keeps_running() {
+    let dir = TempDir::new("native-rollback");
+    let f = Fake::new(true);
+    deployer(&f, &dir, opts())
+        .reconcile(&desired(vec![svc("web", wire_spec('a', false))]))
+        .unwrap();
+    let old = f.running("web");
+    let e = deployer(&f, &dir, opts())
+        .reconcile(&desired(vec![svc("web", wire_spec('b', false))]))
+        .unwrap_err();
+    let DeployError::Failed {
+        rolled_back, lines, ..
+    } = &e
+    else {
+        panic!("expected a failed rollout, got {e}")
+    };
+    assert_eq!(rolled_back, &vec!["web".to_string()]);
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("volume data was not rolled back")),
+        "{lines:?}"
+    );
+    assert_eq!(f.running("web"), old, "the old incarnation never stopped");
+    let st = State::load(&state_path(&dir)).unwrap().unwrap();
+    let rec = &st.services["web"];
+    assert_eq!(
+        rec.desired.spec,
+        wire_spec('a', false),
+        "the record holds the previous spec again"
+    );
+    assert_eq!(rec.incarnation.as_deref(), Some(old[0].as_str()));
+    assert_eq!(f.wrong_stops(), 0);
+}
+
+#[test]
+fn an_exclusive_volume_hands_off_with_the_old_writer_stopped_first() {
+    let dir = TempDir::new("native-volume");
+    let f = Fake::new(true);
+    deployer(&f, &dir, opts())
+        .reconcile(&desired(vec![svc("db", wire_spec('a', true))]))
+        .unwrap();
+    deployer(&f, &dir, opts())
+        .reconcile(&desired(vec![svc("db", wire_spec('c', true))]))
+        .unwrap();
+    // The double refuses a second writer ("volume-writer-live"), so success proves the order.
+    let log = f.log();
+    let stop = log.iter().rposition(|l| l.starts_with("stop")).unwrap();
+    let replace = log.iter().position(|l| l.starts_with("replace")).unwrap();
+    assert!(
+        stop < replace,
+        "the old writer stops before the replacement: {log:?}"
+    );
+    assert_eq!(f.running("db").len(), 1);
+}
+
+#[test]
+fn a_failed_exclusive_handoff_restores_the_old_spec_and_states_that_data_was_not_rolled_back() {
+    let dir = TempDir::new("native-volume-rollback");
+    let f = Fake::new(true);
+    deployer(&f, &dir, opts())
+        .reconcile(&desired(vec![svc("db", wire_spec('a', true))]))
+        .unwrap();
+    let e = deployer(&f, &dir, opts())
+        .reconcile(&desired(vec![svc("db", wire_spec('b', true))]))
+        .unwrap_err();
+    let DeployError::Failed {
+        lines, rolled_back, ..
+    } = &e
+    else {
+        panic!("{e}")
+    };
+    assert_eq!(rolled_back, &vec!["db".to_string()]);
+    assert!(
+        lines.iter().any(|l| l.contains("outage begins")),
+        "{lines:?}"
+    );
+    assert!(lines
+        .iter()
+        .any(|l| l.contains("volume data was not rolled back")));
+    assert_eq!(f.running("db").len(), 1, "the previous spec runs again");
+    let st = State::load(&state_path(&dir)).unwrap().unwrap();
+    assert_eq!(st.services["db"].desired.spec, wire_spec('a', true));
+    assert!(st.services["db"]
+        .note
+        .as_deref()
+        .unwrap()
+        .contains("data is as the failed run left it"));
+}
+
+#[test]
+fn a_later_service_failing_rolls_back_the_new_earlier_service_too() {
+    let dir = TempDir::new("native-multi");
+    let f = Fake::new(true);
+    let e = deployer(&f, &dir, opts())
+        .reconcile(&desired(vec![
+            svc("a", wire_spec('a', false)),
+            svc("b", wire_spec('b', false)),
+        ]))
+        .unwrap_err();
+    assert!(matches!(e, DeployError::Failed { .. }), "{e}");
+    assert!(
+        f.running("a").is_empty(),
+        "the service new in this release was stopped"
+    );
+    assert!(f.running("b").is_empty());
+    let st = State::load(&state_path(&dir)).unwrap().unwrap();
+    assert!(st.services.is_empty(), "nothing is recorded as running");
+}
+
+#[test]
+fn an_unknown_outcome_is_never_retried_and_blocks_the_next_run() {
+    let dir = TempDir::new("native-unknown");
+    let f = Fake::new(true);
+    let want = desired(vec![svc("web", wire_spec('a', false))]);
+    f.fail_next("activate");
+    let e = deployer(&f, &dir, opts()).reconcile(&want).unwrap_err();
+    assert!(matches!(e, DeployError::Unknown(_)), "{e}");
+    let sent = f.log().iter().filter(|l| l.starts_with("activate")).count();
+    assert_eq!(sent, 1, "no automatic retry");
+    // The intent is on disk. The next run resolves it, finds it unknown, and changes nothing.
+    let st = State::load(&state_path(&dir)).unwrap().unwrap();
+    assert!(st.services["web"].intent.is_some());
+    let before = f.mutations();
+    let e = deployer(&f, &dir, opts()).reconcile(&want).unwrap_err();
+    assert!(matches!(e, DeployError::Unknown(_)), "{e}");
+    assert_eq!(f.mutations(), before);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Defeat runs
+// ---------------------------------------------------------------------------------------------------------------
+
+#[test]
+fn defeat_run_without_preflight_the_partial_deployment_happens() {
+    // With the preflight on, nothing is created (see the preflight test). With it removed, the first service
+    // is created and started and the second is refused after: an unsafe partial deployment.
+    let dir = TempDir::new("native-defeat-preflight");
+    let f = Fake::new(true);
+    let o = Options {
+        defeat: Defeat::SkipPreflight,
+        ..opts()
+    };
+    let e = deployer(&f, &dir, o)
+        .reconcile(&two_services_second_unsupported())
+        .unwrap_err();
+    assert!(
+        f.mutations() > 0 && !f.log().is_empty(),
+        "the defeat run must send mutations before refusing: {e}"
+    );
+    assert!(
+        f.log().iter().any(|l| l == "create:a"),
+        "service a was created: {:?}",
+        f.log()
+    );
+    // And the same scenario with the guard on sends none.
+    let g = Fake::new(true);
+    let dir2 = TempDir::new("native-defeat-preflight-on");
+    assert!(deployer(&g, &dir2, opts())
+        .reconcile(&two_services_second_unsupported())
+        .is_err());
+    assert_eq!(g.mutations(), 0);
+}
+
+#[test]
+fn defeat_run_stale_stop_target_is_detected_as_a_wrong_incarnation_stop() {
+    let run = |defeat: Defeat| {
+        let dir = TempDir::new("native-defeat-stale");
+        let f = Fake::new(true);
+        let want = desired(vec![svc("web", wire_spec('a', false))]);
+        deployer(&f, &dir, opts()).reconcile(&want).unwrap();
+        f.sicken("web");
+        let o = Options { defeat, ..opts() };
+        let r = deployer(&f, &dir, o).reconcile(&want);
+        (f.wrong_stops(), r.is_ok(), f.running("web").len())
+    };
+    let (wrong, ok, _) = run(Defeat::None);
+    assert_eq!(
+        (wrong, ok),
+        (0, true),
+        "the real client stops the observed incarnation"
+    );
+    let (wrong, ok, running) = run(Defeat::StaleStopTarget);
+    assert!(
+        wrong > 0,
+        "the stale stop reached the provider and was detected"
+    );
+    assert!(!ok, "the replacement did not complete");
+    assert_eq!(
+        running, 1,
+        "and the unhealthy original was not the one reported stopped"
+    );
+}
