@@ -122,7 +122,10 @@ pub enum RunState {
     /// Pending approvals. A later `run` with the same journal continues.
     Waiting(Vec<String>),
     Cancelled,
-    Failed { node: String, reason: String },
+    Failed {
+        node: String,
+        reason: String,
+    },
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -132,7 +135,10 @@ pub struct RunReport {
 }
 
 fn ident_ok(s: &str) -> bool {
-    !s.is_empty() && s.len() <= 128 && s.chars().all(|c| c.is_ascii_alphanumeric() || "_.-".contains(c))
+    !s.is_empty()
+        && s.len() <= 128
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || "_.-".contains(c))
 }
 
 fn refuse<T>(m: impl Into<String>) -> Result<T, FlowError> {
@@ -154,24 +160,46 @@ pub fn validate(g: &GraphIntent) -> Result<(), FlowError> {
             return refuse(format!("node id `{}` is invalid or duplicated", n.id));
         }
         if n.attempts.get() > MAX_ATTEMPTS {
-            return refuse(format!("node `{}` asks for more than {MAX_ATTEMPTS} attempts", n.id));
+            return refuse(format!(
+                "node `{}` asks for more than {MAX_ATTEMPTS} attempts",
+                n.id
+            ));
         }
         let mut seen = BTreeSet::new();
         if !n.needs.iter().all(|d| seen.insert(d)) {
             return refuse(format!("node `{}` repeats a dependency", n.id));
         }
         match &n.action {
-            ActionIntent::Workload { deployment, effect_key } => {
-                if !ident_ok(deployment) || !ident_ok(effect_key) || !effects.insert(effect_key.as_str()) {
-                    return refuse(format!("node `{}` has a bad deployment or a shared effect key", n.id));
+            ActionIntent::Workload {
+                deployment,
+                effect_key,
+            } => {
+                if !ident_ok(deployment)
+                    || !ident_ok(effect_key)
+                    || !effects.insert(effect_key.as_str())
+                {
+                    return refuse(format!(
+                        "node `{}` has a bad deployment or a shared effect key",
+                        n.id
+                    ));
                 }
                 if n.attempts.get() > 1 && effect_key.is_empty() {
                     return refuse("retries need an effect key");
                 }
             }
-            ActionIntent::HumanApproval { action_digest, artifact_digest, environment } => {
-                if *action_digest == [0; 32] || *artifact_digest == [0; 32] || !ident_ok(environment) {
-                    return refuse(format!("approval `{}` is not pinned to an action, artifact and environment", n.id));
+            ActionIntent::HumanApproval {
+                action_digest,
+                artifact_digest,
+                environment,
+            } => {
+                if *action_digest == [0; 32]
+                    || *artifact_digest == [0; 32]
+                    || !ident_ok(environment)
+                {
+                    return refuse(format!(
+                        "approval `{}` is not pinned to an action, artifact and environment",
+                        n.id
+                    ));
                 }
                 if n.attempts.get() != 1 {
                     return refuse("an approval is not retried");
@@ -190,8 +218,16 @@ pub fn validate(g: &GraphIntent) -> Result<(), FlowError> {
         }
     }
     // Kahn: refuse cycles.
-    let mut left: BTreeMap<&str, usize> = g.nodes.iter().map(|n| (n.id.as_str(), n.needs.len())).collect();
-    let mut ready: Vec<&str> = left.iter().filter(|(_, c)| **c == 0).map(|(k, _)| *k).collect();
+    let mut left: BTreeMap<&str, usize> = g
+        .nodes
+        .iter()
+        .map(|n| (n.id.as_str(), n.needs.len()))
+        .collect();
+    let mut ready: Vec<&str> = left
+        .iter()
+        .filter(|(_, c)| **c == 0)
+        .map(|(k, _)| *k)
+        .collect();
     let mut visited = 0;
     while let Some(id) = ready.pop() {
         visited += 1;
@@ -238,20 +274,30 @@ pub fn run<J: Journal + ?Sized>(
         }
     }
     let span = |node: &str, name: &'static str, attempt: u64, detail: String| {
-        ports.telemetry.span(Span { execution: execution.into(), node: node.into(), name, attempt, detail })
+        ports.telemetry.span(Span {
+            execution: execution.into(),
+            node: node.into(),
+            name,
+            attempt,
+            detail,
+        })
     };
-    let finish_cancel = |journal: &mut J, done: &BTreeSet<String>| -> Result<RunReport, FlowError> {
-        ports.executor.cancel(execution);
-        let alive = ports.executor.active_children(execution);
-        if alive > 0 {
-            return Err(FlowError::ChildCleanupLost(alive));
-        }
-        if !was_cancelled {
-            journal.append(Event::Cancelled)?;
-        }
-        span("", "flow.cancelled", 0, g.cancellation_id.clone());
-        Ok(RunReport { state: RunState::Cancelled, done: done.iter().cloned().collect() })
-    };
+    let finish_cancel =
+        |journal: &mut J, done: &BTreeSet<String>| -> Result<RunReport, FlowError> {
+            ports.executor.cancel(execution);
+            let alive = ports.executor.active_children(execution);
+            if alive > 0 {
+                return Err(FlowError::ChildCleanupLost(alive));
+            }
+            if !was_cancelled {
+                journal.append(Event::Cancelled)?;
+            }
+            span("", "flow.cancelled", 0, g.cancellation_id.clone());
+            Ok(RunReport {
+                state: RunState::Cancelled,
+                done: done.iter().cloned().collect(),
+            })
+        };
     if was_cancelled {
         return finish_cancel(journal, &done);
     }
@@ -265,7 +311,10 @@ pub fn run<J: Journal + ?Sized>(
             .filter(|n| !done.contains(&n.id) && n.needs.iter().all(|d| done.contains(d)))
             .collect();
         if ready.is_empty() {
-            let report = RunReport { state: RunState::Completed, done: done.iter().cloned().collect() };
+            let report = RunReport {
+                state: RunState::Completed,
+                done: done.iter().cloned().collect(),
+            };
             span("", "flow.completed", 0, String::new());
             return Ok(report);
         }
@@ -280,13 +329,20 @@ pub fn run<J: Journal + ?Sized>(
                     span(&n.id, "flow.join", 0, String::new());
                     progressed = true;
                 }
-                ActionIntent::HumanApproval { action_digest, artifact_digest, environment } => {
+                ActionIntent::HumanApproval {
+                    action_digest,
+                    artifact_digest,
+                    environment,
+                } => {
                     match ports.approvals.decide(execution, n) {
                         ApprovalDecision::Pending => waiting.push(n.id.clone()),
                         ApprovalDecision::Denied => {
                             span(&n.id, "flow.approval.denied", 0, String::new());
                             return Ok(RunReport {
-                                state: RunState::Failed { node: n.id.clone(), reason: "approval denied".into() },
+                                state: RunState::Failed {
+                                    node: n.id.clone(),
+                                    reason: "approval denied".into(),
+                                },
                                 done: done.iter().cloned().collect(),
                             });
                         }
@@ -298,11 +354,19 @@ pub fn run<J: Journal + ?Sized>(
                                 || !ident_ok(&grant.approver)
                             {
                                 span(&n.id, "flow.approval.mismatch", 0, String::new());
-                                return refuse(format!("approval for `{}` does not match its pinned digests", n.id));
+                                return refuse(format!(
+                                    "approval for `{}` does not match its pinned digests",
+                                    n.id
+                                ));
                             }
                             journal.append(Event::Done { node: n.id.clone() })?;
                             done.insert(n.id.clone());
-                            span(&n.id, "flow.approval.granted", 0, format!("approver={}", grant.approver));
+                            span(
+                                &n.id,
+                                "flow.approval.granted",
+                                0,
+                                format!("approver={}", grant.approver),
+                            );
                             progressed = true;
                         }
                     }
@@ -319,11 +383,14 @@ pub fn run<J: Journal + ?Sized>(
                     .map(|n| {
                         let shared = &shared;
                         let first = used.get(&n.id).copied().unwrap_or(0);
-                        let h = s.spawn(move || run_node(n, execution, first, cancel, ports, shared));
+                        let h =
+                            s.spawn(move || run_node(n, execution, first, cancel, ports, shared));
                         (n.id.clone(), h)
                     })
                     .collect();
-                hs.into_iter().map(|(id, h)| (id, h.join().expect("node thread"))).collect()
+                hs.into_iter()
+                    .map(|(id, h)| (id, h.join().expect("node thread")))
+                    .collect()
             });
             let mut failed = None;
             for (id, r) in results {
@@ -341,11 +408,17 @@ pub fn run<J: Journal + ?Sized>(
                 continue;
             }
             if let Some((node, reason)) = failed {
-                return Ok(RunReport { state: RunState::Failed { node, reason }, done: done.iter().cloned().collect() });
+                return Ok(RunReport {
+                    state: RunState::Failed { node, reason },
+                    done: done.iter().cloned().collect(),
+                });
             }
         }
         if !progressed {
-            return Ok(RunReport { state: RunState::Waiting(waiting), done: done.iter().cloned().collect() });
+            return Ok(RunReport {
+                state: RunState::Waiting(waiting),
+                done: done.iter().cloned().collect(),
+            });
         }
     }
 }
@@ -359,18 +432,36 @@ fn run_node<J: Journal + ?Sized>(
     ports: &Ports,
     journal: &Mutex<&mut J>,
 ) -> Result<StepOutcome, FlowError> {
-    let ActionIntent::Workload { deployment, effect_key } = &n.action else { unreachable!("workloads only") };
+    let ActionIntent::Workload {
+        deployment,
+        effect_key,
+    } = &n.action
+    else {
+        unreachable!("workloads only")
+    };
     let max = n.attempts.get();
     let span = |name: &'static str, attempt: u64, detail: String| {
-        ports.telemetry.span(Span { execution: execution.into(), node: n.id.clone(), name, attempt, detail })
+        ports.telemetry.span(Span {
+            execution: execution.into(),
+            node: n.id.clone(),
+            name,
+            attempt,
+            detail,
+        })
     };
     let mut last = StepOutcome::Fatal("retry bound exhausted by earlier attempts".into());
     for attempt in used + 1..=max {
         if cancel.is_cancelled() {
             return Ok(StepOutcome::Cancelled);
         }
-        journal.lock().expect("journal").append(Event::Started { node: n.id.clone(), attempt })?;
-        let lease = match ports.credentials.lease(&format!("{execution}/{}", n.id), deployment) {
+        journal.lock().expect("journal").append(Event::Started {
+            node: n.id.clone(),
+            attempt,
+        })?;
+        let lease = match ports
+            .credentials
+            .lease(&format!("{execution}/{}", n.id), deployment)
+        {
             Ok(l) => l,
             Err(e) => return Ok(StepOutcome::Fatal(format!("credential lease refused: {e}"))),
         };
@@ -388,7 +479,10 @@ fn run_node<J: Journal + ?Sized>(
         span("flow.step.end", attempt, format!("{out:?}"));
         match out {
             StepOutcome::Acknowledged => {
-                journal.lock().expect("journal").append(Event::Done { node: n.id.clone() })?;
+                journal
+                    .lock()
+                    .expect("journal")
+                    .append(Event::Done { node: n.id.clone() })?;
                 return Ok(out);
             }
             StepOutcome::Retryable(_) => last = out,

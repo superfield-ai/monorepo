@@ -10,7 +10,10 @@ fn wl(id: &str, needs: &[&str], attempts: u64) -> NodeIntent {
     NodeIntent {
         id: id.into(),
         needs: needs.iter().map(|s| s.to_string()).collect(),
-        action: ActionIntent::Workload { deployment: format!("dep-{id}"), effect_key: format!("fx-{id}") },
+        action: ActionIntent::Workload {
+            deployment: format!("dep-{id}"),
+            effect_key: format!("fx-{id}"),
+        },
         attempts: NonZeroU64::new(attempts).unwrap(),
     }
 }
@@ -26,21 +29,43 @@ fn approval(id: &str, needs: &[&str]) -> NodeIntent {
     NodeIntent {
         id: id.into(),
         needs: needs.iter().map(|s| s.to_string()).collect(),
-        action: ActionIntent::HumanApproval { action_digest: [1; 32], artifact_digest: [2; 32], environment: "prod".into() },
+        action: ActionIntent::HumanApproval {
+            action_digest: [1; 32],
+            artifact_digest: [2; 32],
+            environment: "prod".into(),
+        },
         attempts: NonZeroU64::new(1).unwrap(),
     }
 }
 fn graph(nodes: Vec<NodeIntent>) -> GraphIntent {
-    GraphIntent { digest: [9; 32], nodes, cancellation_id: "cancel-1".into() }
+    GraphIntent {
+        digest: [9; 32],
+        nodes,
+        cancellation_id: "cancel-1".into(),
+    }
 }
 fn linear() -> GraphIntent {
-    graph(vec![wl("fetch", &[], 2), wl("summarize", &["fetch"], 2), wl("store", &["summarize"], 2)])
+    graph(vec![
+        wl("fetch", &[], 2),
+        wl("summarize", &["fetch"], 2),
+        wl("store", &["summarize"], 2),
+    ])
 }
 fn fanout() -> GraphIntent {
-    graph(vec![wl("a", &[], 1), wl("b", &["a"], 2), wl("c", &["a"], 1), join("j", &["b", "c"]), wl("z", &["j"], 1)])
+    graph(vec![
+        wl("a", &[], 1),
+        wl("b", &["a"], 2),
+        wl("c", &["a"], 2),
+        join("j", &["b", "c"]),
+        wl("z", &["j"], 1),
+    ])
 }
 fn gated() -> GraphIntent {
-    graph(vec![wl("build", &[], 1), approval("ok", &["build"]), wl("ship", &["ok"], 1)])
+    graph(vec![
+        wl("build", &[], 1),
+        approval("ok", &["build"]),
+        wl("ship", &["ok"], 1),
+    ])
 }
 fn grant(approver: &str) -> ApprovalDecision {
     ApprovalDecision::Granted(ApprovalGrant {
@@ -59,10 +84,25 @@ struct Rig {
 }
 impl Rig {
     fn new() -> Self {
-        Rig { ex: Default::default(), br: Default::default(), ap: Default::default(), te: Default::default() }
+        Rig {
+            ex: Default::default(),
+            br: Default::default(),
+            ap: Default::default(),
+            te: Default::default(),
+        }
     }
-    fn run(&self, g: &GraphIntent, j: &mut dyn Journal, c: &CancelToken) -> Result<RunReport, FlowError> {
-        let ports = Ports { executor: &self.ex, credentials: &self.br, approvals: &self.ap, telemetry: &self.te };
+    fn run(
+        &self,
+        g: &GraphIntent,
+        j: &mut dyn Journal,
+        c: &CancelToken,
+    ) -> Result<RunReport, FlowError> {
+        let ports = Ports {
+            executor: &self.ex,
+            credentials: &self.br,
+            approvals: &self.ap,
+            telemetry: &self.te,
+        };
         run(g, "exec-1", c, &ports, j)
     }
 }
@@ -70,7 +110,13 @@ impl Rig {
 #[test]
 fn linear_runs_each_effect_once_with_scoped_leases_and_spans() {
     let r = Rig::new();
-    let rep = r.run(&linear(), &mut MemoryJournal::default(), &CancelToken::default()).unwrap();
+    let rep = r
+        .run(
+            &linear(),
+            &mut MemoryJournal::default(),
+            &CancelToken::default(),
+        )
+        .unwrap();
     assert_eq!(rep.state, RunState::Completed);
     for k in ["fx-fetch", "fx-summarize", "fx-store"] {
         assert_eq!(r.ex.effect_count(k), 1);
@@ -88,10 +134,25 @@ fn linear_runs_each_effect_once_with_scoped_leases_and_spans() {
 fn bounded_retry_then_success_and_exhaustion() {
     let r = Rig::new();
     r.ex.fail_times.lock().unwrap().insert("fetch".into(), 1);
-    assert_eq!(r.run(&linear(), &mut MemoryJournal::default(), &CancelToken::default()).unwrap().state, RunState::Completed);
+    assert_eq!(
+        r.run(
+            &linear(),
+            &mut MemoryJournal::default(),
+            &CancelToken::default()
+        )
+        .unwrap()
+        .state,
+        RunState::Completed
+    );
     let r = Rig::new();
     r.ex.fail_times.lock().unwrap().insert("fetch".into(), 5);
-    let rep = r.run(&linear(), &mut MemoryJournal::default(), &CancelToken::default()).unwrap();
+    let rep = r
+        .run(
+            &linear(),
+            &mut MemoryJournal::default(),
+            &CancelToken::default(),
+        )
+        .unwrap();
     assert!(matches!(rep.state, RunState::Failed { ref node, .. } if node == "fetch"));
     assert_eq!(r.ex.effect_count("fx-summarize"), 0);
 }
@@ -116,14 +177,29 @@ fn fanout_join_restart_does_not_repeat_acknowledged_effects() {
 #[test]
 fn defeat_run_repeated_effect_is_detected() {
     // Without a journal-driven resume and effect dedupe the same acceptance assertion fails.
-    let r = Rig { ex: FixtureExecutor { dedupe: false, ..Default::default() }, ..Rig::new() };
+    let r = Rig {
+        ex: FixtureExecutor {
+            dedupe: false,
+            ..Default::default()
+        },
+        ..Rig::new()
+    };
     r.ex.fatal.lock().unwrap().insert("c".into());
     let mut j = MemoryJournal::default();
     r.run(&fanout(), &mut j, &CancelToken::default()).unwrap();
     r.ex.fatal.lock().unwrap().clear();
     // a fresh journal models a runner that lost its identity: every effect repeats
-    r.run(&fanout(), &mut MemoryJournal::default(), &CancelToken::default()).unwrap();
-    assert_eq!(r.ex.effect_count("fx-a"), 2, "the acceptance check sees the repeat");
+    r.run(
+        &fanout(),
+        &mut MemoryJournal::default(),
+        &CancelToken::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        r.ex.effect_count("fx-a"),
+        2,
+        "the acceptance check sees the repeat"
+    );
 }
 
 #[test]
@@ -131,11 +207,23 @@ fn approval_waits_survives_restart_and_gates_the_dependent() {
     let r = Rig::new();
     let dir = std::env::temp_dir().join(format!("melt-flow-{}", std::process::id()));
     let _ = std::fs::remove_file(&dir);
-    let rep = r.run(&gated(), &mut FileJournal::new(&dir), &CancelToken::default()).unwrap();
+    let rep = r
+        .run(
+            &gated(),
+            &mut FileJournal::new(&dir),
+            &CancelToken::default(),
+        )
+        .unwrap();
     assert_eq!(rep.state, RunState::Waiting(vec!["ok".into()]));
     assert_eq!(r.ex.effect_count("fx-ship"), 0);
     r.ap.set("ok", grant("alice"));
-    let rep = r.run(&gated(), &mut FileJournal::new(&dir), &CancelToken::default()).unwrap();
+    let rep = r
+        .run(
+            &gated(),
+            &mut FileJournal::new(&dir),
+            &CancelToken::default(),
+        )
+        .unwrap();
     assert_eq!(rep.state, RunState::Completed);
     assert_eq!(r.ex.effect_count("fx-build"), 1);
     assert_eq!(r.ex.effect_count("fx-ship"), 1);
@@ -145,15 +233,40 @@ fn approval_waits_survives_restart_and_gates_the_dependent() {
 #[test]
 fn approval_bypass_attempts_refuse_or_fail() {
     let r = Rig::new();
-    let mut wrong = ApprovalGrant { action_digest: [7; 32], artifact_digest: [2; 32], environment: "prod".into(), approver: "a".into() };
+    let mut wrong = ApprovalGrant {
+        action_digest: [7; 32],
+        artifact_digest: [2; 32],
+        environment: "prod".into(),
+        approver: "a".into(),
+    };
     r.ap.set("ok", ApprovalDecision::Granted(wrong.clone()));
-    assert!(matches!(r.run(&gated(), &mut MemoryJournal::default(), &CancelToken::default()), Err(FlowError::Refused(_))));
+    assert!(matches!(
+        r.run(
+            &gated(),
+            &mut MemoryJournal::default(),
+            &CancelToken::default()
+        ),
+        Err(FlowError::Refused(_))
+    ));
     wrong.action_digest = [1; 32];
     wrong.environment = "stage".into();
     r.ap.set("ok", ApprovalDecision::Granted(wrong));
-    assert!(matches!(r.run(&gated(), &mut MemoryJournal::default(), &CancelToken::default()), Err(FlowError::Refused(_))));
+    assert!(matches!(
+        r.run(
+            &gated(),
+            &mut MemoryJournal::default(),
+            &CancelToken::default()
+        ),
+        Err(FlowError::Refused(_))
+    ));
     r.ap.set("ok", ApprovalDecision::Denied);
-    let rep = r.run(&gated(), &mut MemoryJournal::default(), &CancelToken::default()).unwrap();
+    let rep = r
+        .run(
+            &gated(),
+            &mut MemoryJournal::default(),
+            &CancelToken::default(),
+        )
+        .unwrap();
     assert!(matches!(rep.state, RunState::Failed { .. }));
     assert_eq!(r.ex.effect_count("fx-ship"), 0);
 }
@@ -169,15 +282,32 @@ fn cancel_with_child_active_cleans_up_and_is_terminal() {
     assert!(r.br.live.lock().unwrap().is_empty());
     // a restart never resumes a cancelled execution
     *r.ex.cancel_on.lock().unwrap() = None;
-    assert_eq!(r.run(&fanout(), &mut j, &CancelToken::default()).unwrap().state, RunState::Cancelled);
+    assert_eq!(
+        r.run(&fanout(), &mut j, &CancelToken::default())
+            .unwrap()
+            .state,
+        RunState::Cancelled
+    );
     assert_eq!(r.ex.effect_count("fx-z"), 0);
 }
 
 #[test]
 fn defeat_run_lost_child_cleanup_is_detected() {
-    let r = Rig { ex: FixtureExecutor { clears_children: false, ..Default::default() }, ..Rig::new() };
+    let r = Rig {
+        ex: FixtureExecutor {
+            clears_children: false,
+            ..Default::default()
+        },
+        ..Rig::new()
+    };
     *r.ex.cancel_on.lock().unwrap() = Some("b".into());
-    let e = r.run(&fanout(), &mut MemoryJournal::default(), &CancelToken::default()).unwrap_err();
+    let e = r
+        .run(
+            &fanout(),
+            &mut MemoryJournal::default(),
+            &CancelToken::default(),
+        )
+        .unwrap_err();
     assert_eq!(e, FlowError::ChildCleanupLost(1));
 }
 
@@ -188,13 +318,28 @@ fn execution_identity_is_bound_to_the_graph_digest() {
     r.run(&linear(), &mut j, &CancelToken::default()).unwrap();
     let mut other = linear();
     other.digest = [8; 32];
-    assert_eq!(r.run(&other, &mut j, &CancelToken::default()), Err(FlowError::Journal(JournalError::DigestMismatch)));
+    assert_eq!(
+        r.run(&other, &mut j, &CancelToken::default()),
+        Err(FlowError::Journal(JournalError::DigestMismatch))
+    );
 }
 
 #[test]
 fn credential_refusal_fails_the_step_without_running_it() {
-    let r = Rig { br: FixtureBroker { refuse: true, ..Default::default() }, ..Rig::new() };
-    let rep = r.run(&linear(), &mut MemoryJournal::default(), &CancelToken::default()).unwrap();
+    let r = Rig {
+        br: FixtureBroker {
+            refuse: true,
+            ..Default::default()
+        },
+        ..Rig::new()
+    };
+    let rep = r
+        .run(
+            &linear(),
+            &mut MemoryJournal::default(),
+            &CancelToken::default(),
+        )
+        .unwrap();
     assert!(matches!(rep.state, RunState::Failed { .. }));
     assert_eq!(r.ex.effect_count("fx-fetch"), 0);
 }
@@ -208,18 +353,35 @@ fn unsupported_graph_semantics_refuse_before_any_step() {
     cases.push(graph(vec![wl("a", &[], 1), wl("a", &[], 1)])); // duplicate id
     cases.push(graph(vec![wl("a", &[], 99)])); // unbounded retries
     cases.push(graph(vec![wl("a", &[], 1), join("j", &["a"])])); // one-input join
-    cases.push(graph(vec![wl("a", &[], 1), NodeIntent { attempts: NonZeroU64::new(1).unwrap(), ..approval("p", &["a"]) }]).tap(|g| {
-        if let ActionIntent::HumanApproval { action_digest, .. } = &mut g.nodes[1].action {
-            *action_digest = [0; 32]; // unpinned approval
-        }
-    }));
-    cases.push(graph((0..65).map(|i| wl(&format!("n{i}"), &[], 1)).collect()));
+    cases.push(
+        graph(vec![
+            wl("a", &[], 1),
+            NodeIntent {
+                attempts: NonZeroU64::new(1).unwrap(),
+                ..approval("p", &["a"])
+            },
+        ])
+        .tap(|g| {
+            if let ActionIntent::HumanApproval { action_digest, .. } = &mut g.nodes[1].action {
+                *action_digest = [0; 32]; // unpinned approval
+            }
+        }),
+    );
+    cases.push(graph(
+        (0..65).map(|i| wl(&format!("n{i}"), &[], 1)).collect(),
+    ));
     let mut shared = graph(vec![wl("a", &[], 1), wl("b", &[], 1)]);
-    shared.nodes[1].action = ActionIntent::Workload { deployment: "d".into(), effect_key: "fx-a".into() };
+    shared.nodes[1].action = ActionIntent::Workload {
+        deployment: "d".into(),
+        effect_key: "fx-a".into(),
+    };
     cases.push(shared);
     for g in cases {
         let r = Rig::new();
-        assert!(matches!(r.run(&g, &mut MemoryJournal::default(), &CancelToken::default()), Err(FlowError::Refused(_))));
+        assert!(matches!(
+            r.run(&g, &mut MemoryJournal::default(), &CancelToken::default()),
+            Err(FlowError::Refused(_))
+        ));
         assert!(r.br.issued.lock().unwrap().is_empty(), "no step started");
     }
 }
@@ -237,6 +399,9 @@ fn crate_links_no_ctl_implementation_crate() {
     let toml = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml")).unwrap();
     let deps = toml.split("[dependencies]").nth(1).unwrap_or("");
     for banned in ["forge", "flowd", "workctl", "forgectl", "ctl"] {
-        assert!(!deps.contains(banned), "melt-flow must not depend on {banned}");
+        assert!(
+            !deps.contains(banned),
+            "melt-flow must not depend on {banned}"
+        );
     }
 }

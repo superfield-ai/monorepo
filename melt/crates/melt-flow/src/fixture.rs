@@ -45,7 +45,12 @@ impl FixtureExecutor {
 impl StepExecutor for FixtureExecutor {
     fn run(&self, req: &StepRequest) -> StepOutcome {
         if self.cancel_on.lock().unwrap().as_deref() == Some(req.node) {
-            *self.children.lock().unwrap().entry(req.execution.into()).or_default() += 1;
+            *self
+                .children
+                .lock()
+                .unwrap()
+                .entry(req.execution.into())
+                .or_default() += 1;
             req.cancel.cancel();
             return StepOutcome::Cancelled;
         }
@@ -71,7 +76,12 @@ impl StepExecutor for FixtureExecutor {
         }
     }
     fn active_children(&self, execution: &str) -> usize {
-        self.children.lock().unwrap().get(execution).copied().unwrap_or(0)
+        self.children
+            .lock()
+            .unwrap()
+            .get(execution)
+            .copied()
+            .unwrap_or(0)
     }
 }
 
@@ -88,7 +98,10 @@ impl CredentialBroker for FixtureBroker {
             return Err("fixture broker refuses".into());
         }
         let mut issued = self.issued.lock().unwrap();
-        let l = Lease { id: format!("lease-{}", issued.len()), scope: scope.into() };
+        let l = Lease {
+            id: format!("lease-{}", issued.len()),
+            scope: scope.into(),
+        };
         self.live.lock().unwrap().insert(l.id.clone());
         issued.push(l.clone());
         Ok(l)
@@ -110,7 +123,12 @@ impl FixtureApprovals {
 }
 impl ApprovalSource for FixtureApprovals {
     fn decide(&self, _execution: &str, node: &NodeIntent) -> ApprovalDecision {
-        self.decisions.lock().unwrap().get(&node.id).cloned().unwrap_or(ApprovalDecision::Pending)
+        self.decisions
+            .lock()
+            .unwrap()
+            .get(&node.id)
+            .cloned()
+            .unwrap_or(ApprovalDecision::Pending)
     }
 }
 

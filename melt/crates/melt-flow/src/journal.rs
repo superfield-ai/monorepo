@@ -7,9 +7,14 @@ use std::path::PathBuf;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
     /// An attempt began. Written before the effect, so a crash mid-attempt still counts against the bound.
-    Started { node: String, attempt: u64 },
+    Started {
+        node: String,
+        attempt: u64,
+    },
     /// The node finished: a workload acknowledged, an approval verified, or a join satisfied.
-    Done { node: String },
+    Done {
+        node: String,
+    },
     Cancelled,
 }
 
@@ -115,7 +120,9 @@ impl Journal for FileJournal {
                     node: n.to_string(),
                     attempt: a.parse().map_err(|_| JournalError::Corrupt(l.clone()))?,
                 },
-                ["D", n] => Event::Done { node: n.to_string() },
+                ["D", n] => Event::Done {
+                    node: n.to_string(),
+                },
                 ["C"] => Event::Cancelled,
                 _ => return Err(JournalError::Corrupt(l.clone())),
             });
