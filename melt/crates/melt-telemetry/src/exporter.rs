@@ -9,7 +9,7 @@ use melt_core::Config;
 use std::ops::Deref;
 use std::time::Duration;
 
-pub use anomaly::exporter::{ExporterConfig, Stats};
+pub use anomaly::exporter::{Delivery, ExporterConfig, Sink, Stats};
 
 /// Set to any non-empty value to turn telemetry off.
 pub const DISABLE_KEY: &str = "MELT_TELEMETRY_DISABLED";

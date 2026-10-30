@@ -52,6 +52,8 @@ melt-http = { path = "../melt/crates/melt-http" }
 melt-ui = { path = "../melt/crates/melt-ui", default-features = false }
 melt-pg = { path = "../melt/crates/melt-pg" }
 melt-queue = { path = "../melt/crates/melt-queue" }
+# The `episodes` store, the OTLP receiver and the trace and metric queries behind customer telemetry (`src/telemetry.rs`).
+melt-telemetry = { path = "../melt/crates/melt-telemetry" }
 melt-quic = { path = "../melt/crates/melt-quic" }
 p256 = { version = "0.14.0", features = ["ecdsa", "pkcs8", "pem"] }
 rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
@@ -78,8 +80,6 @@ tar = "0.4"
 # The pkt-line encoder, so unit tests build Git requests and reports.
 gix-packetline = { version = "0.21.4", features = ["blocking-io"] }
 melt-runtime = { path = "../melt/crates/melt-runtime" }
-# The Stage 5 acceptance suite reads a deployment's lifecycle spans back out of the `episodes` store, by tenant.
-melt-telemetry = { path = "../melt/crates/melt-telemetry" }
 # The Stage 5 generated-surface checks: Melt validates and scopes a Chord surface, the demo adapter hands it to
 # Wham, and Wham's headless session draws it at a mobile and a desktop width. (melt-ui is a normal dependency.)
 melt-example-wham-demo = { path = "../melt/examples/wham-demo" }
