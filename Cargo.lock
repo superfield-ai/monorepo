@@ -4633,6 +4633,9 @@ dependencies = [
 [[package]]
 name = "melt-example-agent-graph"
 version = "0.1.0"
+dependencies = [
+ "melt-flow",
+]
 
 [[package]]
 name = "melt-example-wham-demo"
@@ -4647,6 +4650,15 @@ dependencies = [
 [[package]]
 name = "melt-flow"
 version = "0.1.0"
+dependencies = [
+ "fastenv",
+ "prost 0.13.5",
+ "serde_json",
+ "sha2 0.10.9",
+ "tokio",
+ "tokio-stream",
+ "tonic",
+]
 
 [[package]]
 name = "melt-http"
