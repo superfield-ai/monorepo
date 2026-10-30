@@ -741,7 +741,7 @@ impl<'a, H: ProcessHost, A: SessionAuthority> Orchestrator<'a, H, A> {
                 {
                     return Err("session id reuse across incarnations".into());
                 }
-                let cap = req.job_deadline.map_or(u64::MAX, |d| d);
+                let cap = req.job_deadline.unwrap_or(u64::MAX);
                 if prepared.expires_at <= now
                     || prepared.expires_at > now + SESSION_WINDOW_SECS
                     || prepared.expires_at > cap
