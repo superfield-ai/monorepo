@@ -729,6 +729,10 @@ impl ScopeTree {
         self.lock().nodes.get(id).map(|n| n.state)
     }
 
+    pub fn node(&self, id: &str) -> Option<NodeView> {
+        self.lock().nodes.get(id).map(|n| view(id, n))
+    }
+
     pub fn snapshot(&self) -> Vec<NodeView> {
         let g = self.lock();
         g.nodes.iter().map(|(i, n)| view(i, n)).collect()
