@@ -89,7 +89,6 @@ pub(crate) const PROJECT_SECTIONS: &[(&str, &[&str])] = &[
             "pessimistic_memory_bytes",
             "prefetch",
             "profiles",
-            "require_independent_review",
             "require_test_evidence",
             "require",
             "required_checks",

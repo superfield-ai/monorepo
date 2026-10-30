@@ -1,6 +1,6 @@
 [package]
 name = "contextctl-retention"
-version = "0.16.0"
+version = "0.16.1"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 description = "Backup, restore, purge overlays and retention policies for contextctl namespaces"

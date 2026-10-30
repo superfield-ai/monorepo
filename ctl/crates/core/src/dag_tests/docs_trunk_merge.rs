@@ -40,7 +40,6 @@
         let mut f = make_merge_ready_feature("a");
         f.ci_head_sha = Some("green".to_string());
         f.branch_sha = Some("head".to_string());
-        f.review_head_sha = Some("head".to_string());
         let changed: Vec<String> = changed.iter().map(|s| s.to_string()).collect();
         let profiles = docs_profiles();
         let carried =
@@ -79,7 +78,6 @@
         assert!(crate::ci_profile::carried_green_profile("green", &span, &changed, &profiles).is_ok());
         let mut f = make_merge_ready_feature("a");
         f.branch_sha = Some("head".to_string());
-        f.review_head_sha = Some("head".to_string());
         f.ci_code_sha = Some("green".to_string());
         f.ci_head_sha = Some("head".to_string());
         f.ci_checks_green = false;

@@ -1,0 +1,2940 @@
+// relay.rs — the bounded TCP relay: how a job in the grant namespace reaches
+// its queue API, its database and its collector, and how a declared ingress
+// reaches it back, without a route, a bridge, a firewall rule or any other
+// host privilege.
+//
+// Canonical docs:
+//   - crates/fastenv/docs/service-seam.md ("The bounded TCP relay, as
+//     implemented", and the capability and refusal matrix)
+//   - crates/fastenv/docs/redesign-architecture.md section 3 (the grant) and
+//     prd.md section 4.6 (network and secrets)
+//
+// The grant namespace is loopback-only: `ns::setup_and_fork` unshares
+// `CLONE_NEWNET` and `ns::loopback_up` brings up `lo` and nothing else, so a
+// job has no route out and the host has no route in. This module is the only
+// way across that line, and it carries bytes, never authority:
+//
+//   - **Setup-time socketpairs, and no descriptor afterwards.** Every TCP
+//     connection the job will ever make or receive is one `AF_UNIX` socketpair
+//     made before the job is launched. The job's ends are installed by the
+//     launcher at `RELAY_FD_BASE..`; the daemon keeps the peer ends. After
+//     setup no descriptor is created for the job and none is sent to it: this
+//     module never calls `sendmsg` with `SCM_RIGHTS`, so there is no payload
+//     relay descriptor and no control descriptor to leak. A slot is spent when
+//     it closes, so the number of connections is bounded by construction and
+//     not by a counter the job could race.
+//   - **Immutable endpoint IDs.** A slot is bound at setup to exactly one
+//     operator-declared endpoint, and the endpoint's id is the digest of the
+//     incarnation and that declaration. The open frame the job writes names
+//     the id of the slot it was given; it carries no host, no port and no
+//     name. A frame that names another endpoint, or that carries a
+//     destination at all, is refused by name. Changing the declaration never
+//     moves a live endpoint: the next incarnation gets a new id.
+//   - **Destinations and DNS are validated on connect.** A literal address is
+//     the declared one. A DNS name resolves at connect time, and every
+//     address it resolves to must be one the operator pinned; a name that has
+//     come to mean one allowed and one other address is refused whole, so a
+//     rebind cannot be answered with the allowed half.
+//   - **Expiry and revocation close pairs.** Every open checks the grant's
+//     expiry and its revocation, and `Relay::revoke` shuts down every
+//     daemon-side end it holds, so pairs that are already carrying bytes end
+//     too. The daemon holds the only daemon-side ends, so a daemon that dies
+//     closes every pair with it.
+//   - **The relay is charged.** The slots, their buffers and the agent process
+//     are reserved from the admission ledger before any pair exists, up the
+//     grant chain, and released when the relay closes.
+//   - **Unsupported is refused, never worked around.** TCP only. UDP, QUIC and
+//     a unix destination are refused by name at declaration load. A listen
+//     address that is not loopback is refused. There is no fallback path: a
+//     refusal is the answer.
+//
+// What is not here: a general outbound socket, name resolution inside the job,
+// a datagram flow (`fastenv-network-datagrams`), and the protocol inventory
+// (`fastenv-network-protocol-compat`). `network.rs` holds the shared vocabulary
+// those two features extend.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::io;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::backend::Refusal;
+use crate::journal::Clock;
+use crate::quota::admission::{Class as ResClass, Kind, Ledger, ReserveRequest, Resources};
+
+/// The first descriptor number a relay slot takes in the job. The launcher
+/// installs the job's ends at `RELAY_FD_BASE..RELAY_FD_BASE + slots`, above
+/// `ns::STATUS_FD` and `ns::BARRIER_FD`, so the job's own
+/// `close_range(STATUS_FD + 1, ..)` before `execve` closes every one of them:
+/// the workload itself never holds a relay descriptor, only the agent does.
+pub const RELAY_FD_BASE: RawFd = 10;
+
+/// How many TCP connections one incarnation's whole relay may ever carry. One
+/// setup-time socketpair each, so this is also the descriptor and thread bound.
+pub const MAX_SLOTS_PER_GRANT: u32 = 64;
+
+/// How many endpoints one incarnation may be granted.
+pub const MAX_ENDPOINTS: usize = 16;
+
+/// The per-direction relay buffer bounds. Both are charged.
+pub const MIN_BUFFER_BYTES: u64 = 4 << 10;
+pub const MAX_BUFFER_BYTES: u64 = 1 << 20;
+
+/// The largest open or reply frame either side will read.
+pub const MAX_FRAME_BYTES: usize = 4 << 10;
+
+/// How long a connect to a declared destination may take.
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long either half waits for the other's open or reply frame.
+pub const FRAME_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The field a relay refusal names.
+pub const FIELD: &str = "network.relay";
+
+// Refusal reasons. Each one is a name, and a name is the whole answer: there
+// is no second path to try.
+pub const ENDPOINT_NOT_DECLARED: &str = "endpoint-not-declared";
+pub const ENDPOINT_NOT_GRANTED: &str = "endpoint-not-granted";
+pub const ENDPOINT_MISMATCH: &str = "endpoint-mismatch";
+pub const CALLER_DESTINATION_REFUSED: &str = "caller-destination-refused";
+pub const SLOTS_EXHAUSTED: &str = "slots-exhausted";
+pub const RELAY_EXPIRED: &str = "relay-expired";
+pub const RELAY_REVOKED: &str = "relay-revoked";
+pub const RELAY_CLOSED: &str = "relay-closed";
+pub const DNS_NOT_DECLARED: &str = "dns-not-declared";
+pub const DNS_UNRESOLVED: &str = "dns-unresolved";
+pub const DNS_NOT_PINNED: &str = "dns-not-pinned";
+pub const DESTINATION_UNREACHABLE: &str = "destination-unreachable";
+pub const HEALTH_PATH_NOT_SCOPED: &str = "health-path-not-scoped";
+pub const HEALTH_NOT_DECLARED: &str = "health-not-declared";
+pub const PROTOCOL_UNSUPPORTED: &str = "protocol-unsupported";
+pub const HOST_UNSUPPORTED: &str = "host-unsupported";
+pub const LISTEN_NOT_LOOPBACK: &str = "listen-not-loopback";
+pub const RELAY_BUDGET: &str = "relay-budget";
+pub const AGENT_GONE: &str = "agent-gone";
+pub const TOO_MANY_SLOTS: &str = "too-many-slots";
+pub const TOO_MANY_ENDPOINTS: &str = "too-many-endpoints";
+pub const BUFFER_OUT_OF_RANGE: &str = "buffer-out-of-range";
+pub const NAME_INVALID: &str = "name-invalid";
+pub const CLASS_FLOW_MISMATCH: &str = "class-flow-mismatch";
+
+fn refuse(reason: &str, detail: &str) -> Refusal {
+    Refusal::new(
+        FIELD,
+        &format!("{reason}: {detail}"),
+        Some(&format!("relay:{reason}")),
+    )
+}
+
+/// The reason name of a relay refusal, for a caller that matches on it.
+pub fn reason_of(r: &Refusal) -> Option<&str> {
+    r.reason.split(':').next()
+}
+
+// ---- the declaration ---------------------------------------------------------
+
+/// What an endpoint is for. The class fixes the direction, so a declaration
+/// cannot name `database` and then point inward.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Class {
+    /// The application's queue API. Job to host.
+    Queue,
+    /// The application's database. Job to host.
+    Database,
+    /// The telemetry collector. Job to host, and never added for a caller.
+    Collector,
+    /// A declared service ingress: host loopback to the job.
+    Ingress,
+    /// The readiness path of the job, reached by the daemon only.
+    Health,
+}
+
+/// Which way the bytes go.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Direction {
+    /// Job to host. The agent listens inside the job; the daemon connects out.
+    Egress,
+    /// Host to job. The daemon listens on host loopback; the agent connects in.
+    Inbound,
+    /// Daemon to job, for readiness only. Nothing listens for a caller.
+    Probe,
+}
+
+impl Class {
+    pub fn name(self) -> &'static str {
+        match self {
+            Class::Queue => "queue",
+            Class::Database => "database",
+            Class::Collector => "collector",
+            Class::Ingress => "ingress",
+            Class::Health => "health",
+        }
+    }
+
+    pub fn direction(self) -> Direction {
+        match self {
+            Class::Queue | Class::Database | Class::Collector => Direction::Egress,
+            Class::Ingress => Direction::Inbound,
+            Class::Health => Direction::Probe,
+        }
+    }
+
+    /// Every class, for a report that must be complete.
+    pub const ALL: [Class; 5] = [
+        Class::Queue,
+        Class::Database,
+        Class::Collector,
+        Class::Ingress,
+        Class::Health,
+    ];
+}
+
+/// Where an endpoint's bytes go. There is no variant for a host the caller
+/// names, because no caller ever names one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Target {
+    /// A host service at a literal address.
+    Addr { addr: IpAddr, port: u16 },
+    /// A host service by DNS name, with every address it is allowed to resolve
+    /// to. The name is resolved on connect, and the whole answer must be
+    /// inside this set.
+    Dns {
+        name: String,
+        allowed: Vec<IpAddr>,
+        port: u16,
+    },
+    /// A port on the job's own loopback, inside its network namespace.
+    JobPort { port: u16 },
+}
+
+/// One endpoint, as the operator declared it. This is the whole source of a
+/// destination: nothing a caller sends ever adds to it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Declared {
+    /// The operator-declared endpoint name a spec may put in `network.egress`
+    /// or `network.ingress`.
+    pub name: String,
+    pub class: Class,
+    /// `tcp` only. `udp`, `quic` and `unix` are refused by name at load, with
+    /// no fallback (`fastenv-network-datagrams` owns the datagram capability).
+    #[serde(default = "tcp")]
+    pub protocol: String,
+    /// The loopback port this endpoint is reached on: inside the job for an
+    /// egress class, on the host for `ingress`. `health` has none, because
+    /// nothing listens for a caller.
+    #[serde(default)]
+    pub listen_port: Option<u16>,
+    pub to: Target,
+    /// How many TCP connections this endpoint ever carries.
+    pub slots: u32,
+    /// The per-direction relay buffer. Charged twice: once each way.
+    pub max_buffer_bytes: u64,
+    /// `health` only: the exact paths a readiness probe may ask for. A path
+    /// outside this set is refused, so a health endpoint is not a way in.
+    #[serde(default)]
+    pub health_paths: Vec<String>,
+}
+
+fn tcp() -> String {
+    "tcp".to_owned()
+}
+
+/// A plain word, the same shape a fork name and a grant id take.
+fn valid_name(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 64
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+/// A DNS name of ordinary labels. A wildcard, a scheme, a port, a path or an
+/// empty label is not one.
+fn valid_dns_name(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 253
+        && s.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        })
+}
+
+/// A health path: absolute, no query, no fragment, no space, no control byte.
+fn valid_health_path(s: &str) -> bool {
+    s.starts_with('/')
+        && s.len() <= 256
+        && !s.contains('?')
+        && !s.contains('#')
+        && s.bytes().all(|b| (0x21..0x7f).contains(&b))
+}
+
+impl Declared {
+    /// Refuse anything this module does not implement, before it is ever used.
+    /// Every refusal names the endpoint and the field.
+    pub fn check(&self) -> Result<(), Refusal> {
+        let at = |reason: &str, detail: &str| {
+            refuse(reason, &format!("endpoint {:?}: {detail}", self.name))
+        };
+        if !valid_name(&self.name) {
+            return Err(at(NAME_INVALID, "a name is 1 to 64 of [A-Za-z0-9_-]"));
+        }
+        if self.protocol != "tcp" {
+            return Err(at(
+                PROTOCOL_UNSUPPORTED,
+                &format!(
+                    "protocol {:?} has no relay; this relay carries tcp and refuses the rest \
+                     without a fallback",
+                    self.protocol
+                ),
+            ));
+        }
+        if self.slots == 0 || self.slots > MAX_SLOTS_PER_GRANT {
+            return Err(at(
+                TOO_MANY_SLOTS,
+                &format!("slots is 1 to {MAX_SLOTS_PER_GRANT}, not {}", self.slots),
+            ));
+        }
+        if !(MIN_BUFFER_BYTES..=MAX_BUFFER_BYTES).contains(&self.max_buffer_bytes) {
+            return Err(at(
+                BUFFER_OUT_OF_RANGE,
+                &format!(
+                    "max_buffer_bytes is {MIN_BUFFER_BYTES} to {MAX_BUFFER_BYTES}, not {}",
+                    self.max_buffer_bytes
+                ),
+            ));
+        }
+        match (self.class.direction(), &self.to) {
+            (Direction::Egress, Target::Addr { port, .. } | Target::Dns { port, .. }) => {
+                if *port == 0 {
+                    return Err(at(HOST_UNSUPPORTED, "port 0 is not a destination"));
+                }
+            }
+            (Direction::Inbound | Direction::Probe, Target::JobPort { port }) => {
+                if *port == 0 {
+                    return Err(at(HOST_UNSUPPORTED, "port 0 is not a destination"));
+                }
+            }
+            (dir, to) => {
+                return Err(at(
+                    CLASS_FLOW_MISMATCH,
+                    &format!(
+                        "class {} is {dir:?} and does not take the {} target",
+                        self.class.name(),
+                        match to {
+                            Target::Addr { .. } => "addr",
+                            Target::Dns { .. } => "dns",
+                            Target::JobPort { .. } => "job_port",
+                        }
+                    ),
+                ))
+            }
+        }
+        if let Target::Dns { name, allowed, .. } = &self.to {
+            if !valid_dns_name(name) {
+                return Err(at(
+                    HOST_UNSUPPORTED,
+                    &format!("{name:?} is not a plain DNS name"),
+                ));
+            }
+            if allowed.is_empty() {
+                return Err(at(
+                    DNS_NOT_PINNED,
+                    "a DNS destination names every address it may resolve to; an empty set \
+                     would make the resolver the authority",
+                ));
+            }
+        }
+        match self.class.direction() {
+            Direction::Egress | Direction::Inbound => {
+                if self.listen_port.is_none_or(|p| p == 0) {
+                    return Err(at(
+                        HOST_UNSUPPORTED,
+                        "an egress or ingress endpoint names the loopback port it is reached on",
+                    ));
+                }
+            }
+            Direction::Probe => {
+                if self.listen_port.is_some() {
+                    return Err(at(
+                        CLASS_FLOW_MISMATCH,
+                        "a health endpoint has no listener: only the daemon reaches it",
+                    ));
+                }
+            }
+        }
+        if self.class == Class::Health {
+            if self.health_paths.is_empty() {
+                return Err(at(
+                    HEALTH_PATH_NOT_SCOPED,
+                    "a health endpoint names the exact paths a probe may ask for",
+                ));
+            }
+            if let Some(bad) = self.health_paths.iter().find(|p| !valid_health_path(p)) {
+                return Err(at(
+                    HEALTH_PATH_NOT_SCOPED,
+                    &format!("{bad:?} is not an absolute path without a query"),
+                ));
+            }
+        } else if !self.health_paths.is_empty() {
+            return Err(at(
+                CLASS_FLOW_MISMATCH,
+                "only a health endpoint scopes paths",
+            ));
+        }
+        Ok(())
+    }
+
+    /// The canonical bytes the endpoint id is taken over. Field order is the
+    /// declaration's own, so the id of one declaration is one value.
+    fn canonical(&self) -> Vec<u8> {
+        serde_json::to_vec(self).unwrap_or_default()
+    }
+}
+
+/// What `Capabilities` reports for one health endpoint: the job port it probes
+/// and the only paths it may ask for.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HealthEndpoint {
+    pub name: String,
+    pub port: u16,
+    pub paths: Vec<String>,
+}
+
+/// The operator's whole relay table for one daemon.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Declarations {
+    by_name: BTreeMap<String, Declared>,
+}
+
+impl Declarations {
+    /// Load a table. Every endpoint is checked, duplicate names and reused
+    /// loopback ports are refused, and nothing is used until all of it passes.
+    pub fn load(list: Vec<Declared>) -> Result<Declarations, Refusal> {
+        if list.len() > MAX_ENDPOINTS {
+            return Err(refuse(
+                TOO_MANY_ENDPOINTS,
+                &format!(
+                    "{} endpoints declared, {MAX_ENDPOINTS} is the bound",
+                    list.len()
+                ),
+            ));
+        }
+        let mut by_name = BTreeMap::new();
+        // The agent's listeners inside the job, the daemon's listeners on the
+        // host, and the ports the job's own servers are declared to be on.
+        // The first two are separate spaces: one is in the job's network
+        // namespace and one is on the host.
+        let mut job_listeners = BTreeSet::new();
+        let mut host_listeners = BTreeSet::new();
+        let mut job_targets = BTreeSet::new();
+        let mut health_ports = BTreeSet::new();
+        for d in list {
+            d.check()?;
+            let (space, port) = match d.class.direction() {
+                Direction::Egress => (&mut job_listeners, d.listen_port.unwrap_or_default()),
+                Direction::Inbound => (&mut host_listeners, d.listen_port.unwrap_or_default()),
+                Direction::Probe => (&mut job_listeners, 0),
+            };
+            if port != 0 && !space.insert(port) {
+                return Err(refuse(
+                    HOST_UNSUPPORTED,
+                    &format!(
+                        "endpoint {:?}: loopback port {port} is already declared for another \
+                         endpoint of the same side",
+                        d.name
+                    ),
+                ));
+            }
+            // An inbound or probe endpoint names the port the job's own server
+            // is on. Two of them may name one port — an ingress and the
+            // readiness of the same server is the ordinary case — but two
+            // health endpoints may not: a readiness probe is admitted by port
+            // (`Capabilities::admit`), so one port names one endpoint or the
+            // scoped path set is whichever name happens to sort first.
+            if let Target::JobPort { port } = d.to {
+                job_targets.insert(port);
+                if d.class == Class::Health && !health_ports.insert(port) {
+                    return Err(refuse(
+                        HOST_UNSUPPORTED,
+                        &format!(
+                            "endpoint {:?}: job port {port} already has a health endpoint, and a \
+                             readiness probe is admitted by port, so one port names one",
+                            d.name
+                        ),
+                    ));
+                }
+            }
+            if by_name.insert(d.name.clone(), d.clone()).is_some() {
+                return Err(refuse(
+                    NAME_INVALID,
+                    &format!("endpoint {:?} is declared twice", d.name),
+                ));
+            }
+        }
+        // One job-side port is one service. A port that is both an egress
+        // endpoint's listener inside the job and another endpoint's job port
+        // would cross the two: an inbound connection would land in the agent's
+        // own egress listener and be carried out to that endpoint's host
+        // destination, so a declared ingress would expose the egress path
+        // instead of the job. Declaration order does not decide it, so it is
+        // checked once the whole table is read.
+        if let Some(port) = job_listeners.intersection(&job_targets).next() {
+            return Err(refuse(
+                HOST_UNSUPPORTED,
+                &format!(
+                    "job loopback port {port} is both an egress endpoint's listener inside the \
+                     job and another endpoint's job port; one job-side port is one service"
+                ),
+            ));
+        }
+        Ok(Declarations { by_name })
+    }
+
+    /// Load from the operator's JSON array. A malformed table is a refusal,
+    /// never an empty one.
+    pub fn from_json(text: &str) -> Result<Declarations, Refusal> {
+        let list: Vec<Declared> = serde_json::from_str(text).map_err(|e| {
+            refuse(
+                NAME_INVALID,
+                &format!("the relay table is not readable: {e}"),
+            )
+        })?;
+        Declarations::load(list)
+    }
+
+    pub fn get(&self, name: &str) -> Option<&Declared> {
+        self.by_name.get(name)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.by_name.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.by_name.len()
+    }
+
+    pub fn all(&self) -> impl Iterator<Item = &Declared> {
+        self.by_name.values()
+    }
+
+    /// The names a spec may put in `network.egress`.
+    pub fn egress_names(&self) -> Vec<String> {
+        self.names_where(|c| c.direction() == Direction::Egress)
+    }
+
+    /// The names a spec may put in `network.ingress`.
+    pub fn ingress_names(&self) -> Vec<String> {
+        self.names_where(|c| c == Class::Ingress)
+    }
+
+    fn names_where(&self, f: impl Fn(Class) -> bool) -> Vec<String> {
+        self.by_name
+            .values()
+            .filter(|d| f(d.class))
+            .map(|d| d.name.clone())
+            .collect()
+    }
+
+    /// The health endpoints, for the capability report. A readiness probe is
+    /// admitted against these and nothing else.
+    pub fn health(&self) -> Vec<HealthEndpoint> {
+        self.by_name
+            .values()
+            .filter(|d| d.class == Class::Health)
+            .map(|d| HealthEndpoint {
+                name: d.name.clone(),
+                port: match d.to {
+                    Target::JobPort { port } => port,
+                    _ => 0,
+                },
+                paths: d.health_paths.clone(),
+            })
+            .collect()
+    }
+}
+
+// ---- the immutable endpoint id ----------------------------------------------
+
+/// The id of one endpoint of one incarnation: the digest of the incarnation and
+/// the declaration as it stood when the pairs were made. It is in no request
+/// field and cannot be chosen: the daemon binds it to a slot at setup and the
+/// job can only name the one it was given.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct EndpointId([u8; 32]);
+
+impl EndpointId {
+    /// Derive the id. Changing any byte of the declaration, or using it for
+    /// another incarnation, is a different id.
+    pub fn derive(incarnation: &str, d: &Declared) -> EndpointId {
+        let mut h = Sha256::new();
+        h.update(b"fastenv-relay-endpoint-v1\0");
+        h.update(incarnation.as_bytes());
+        h.update([0u8]);
+        h.update(d.canonical());
+        EndpointId(h.finalize().into())
+    }
+
+    pub fn bytes(&self) -> [u8; 32] {
+        self.0
+    }
+
+    pub fn hex(&self) -> String {
+        hex::encode(self.0)
+    }
+
+    pub fn parse_hex(s: &str) -> Option<EndpointId> {
+        let raw = hex::decode(s).ok()?;
+        let fixed: [u8; 32] = raw.try_into().ok()?;
+        Some(EndpointId(fixed))
+    }
+}
+
+impl Serialize for EndpointId {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&self.hex())
+    }
+}
+
+impl<'de> Deserialize<'de> for EndpointId {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<EndpointId, D::Error> {
+        let s = String::deserialize(d)?;
+        EndpointId::parse_hex(&s).ok_or_else(|| serde::de::Error::custom("not a relay endpoint id"))
+    }
+}
+
+// ---- the wire between the two halves of a pair -------------------------------
+
+/// The first frame on a slot, written by whichever side opens it. It names the
+/// endpoint id of the slot it is written on, and nothing else that could pick
+/// a destination. `host`, `port` and `addr` are parsed only so that a frame
+/// that carries one is refused by name instead of ignored.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Open {
+    pub endpoint: String,
+    #[serde(default)]
+    pub slot: u32,
+    /// `health` only: the path the probe asks for. Checked against the
+    /// declared scope.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// Never honoured. Present so that a caller-chosen destination is a named
+    /// refusal and not a silently dropped field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub addr: Option<String>,
+}
+
+impl Open {
+    pub fn of(id: &EndpointId, slot: u32) -> Open {
+        Open {
+            endpoint: id.hex(),
+            slot,
+            ..Open::default()
+        }
+    }
+
+    /// True when the frame tries to choose where the bytes go.
+    pub fn names_a_destination(&self) -> bool {
+        self.host.is_some() || self.port.is_some() || self.addr.is_some()
+    }
+}
+
+/// The answer to an open. A refused open carries no bytes after it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Reply {
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refusal: Option<Refusal>,
+}
+
+impl Reply {
+    fn ok() -> Reply {
+        Reply {
+            ok: true,
+            refusal: None,
+        }
+    }
+    fn refused(r: Refusal) -> Reply {
+        Reply {
+            ok: false,
+            refusal: Some(r),
+        }
+    }
+}
+
+/// Write one length-prefixed JSON frame. Nothing else is ever written before
+/// the payload, and no control message is ever attached: this is a plain
+/// `write`, so no descriptor can travel with it.
+fn write_frame<T: Serialize>(fd: RawFd, v: &T) -> io::Result<()> {
+    let body = serde_json::to_vec(v).map_err(io::Error::other)?;
+    if body.len() > MAX_FRAME_BYTES {
+        return Err(io::Error::other("frame too large"));
+    }
+    let mut out = Vec::with_capacity(4 + body.len());
+    out.extend_from_slice(&(body.len() as u32).to_be_bytes());
+    out.extend_from_slice(&body);
+    write_all(fd, &out)
+}
+
+fn write_all(fd: RawFd, mut buf: &[u8]) -> io::Result<()> {
+    while !buf.is_empty() {
+        // SAFETY: a write of `buf.len()` bytes from a valid slice.
+        let n = unsafe { libc::write(fd, buf.as_ptr().cast(), buf.len()) };
+        if n < 0 {
+            let e = io::Error::last_os_error();
+            if e.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(e);
+        }
+        if n == 0 {
+            return Err(io::Error::from(io::ErrorKind::WriteZero));
+        }
+        buf = &buf[n as usize..];
+    }
+    Ok(())
+}
+
+/// Read exactly `buf.len()` bytes within `deadline`. `Ok(false)` is a clean EOF
+/// before the first byte.
+fn read_exact_by(fd: RawFd, buf: &mut [u8], deadline: Instant) -> io::Result<bool> {
+    let mut at = 0;
+    while at < buf.len() {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(io::Error::from(io::ErrorKind::TimedOut));
+        }
+        if !poll_in(fd, left)? {
+            continue;
+        }
+        // SAFETY: a read into the remainder of a valid slice.
+        let n = unsafe {
+            libc::read(
+                fd,
+                buf[at..].as_mut_ptr().cast::<libc::c_void>(),
+                buf.len() - at,
+            )
+        };
+        if n < 0 {
+            let e = io::Error::last_os_error();
+            if e.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(e);
+        }
+        if n == 0 {
+            if at == 0 {
+                return Ok(false);
+            }
+            return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+        }
+        at += n as usize;
+    }
+    Ok(true)
+}
+
+fn poll_in(fd: RawFd, left: Duration) -> io::Result<bool> {
+    let mut p = libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: one valid pollfd.
+    let n = unsafe { libc::poll(&mut p, 1, left.as_millis().min(i32::MAX as u128) as i32) };
+    if n < 0 {
+        let e = io::Error::last_os_error();
+        if e.kind() == io::ErrorKind::Interrupted {
+            return Ok(false);
+        }
+        return Err(e);
+    }
+    Ok(n > 0)
+}
+
+/// Read one length-prefixed JSON frame within `timeout`. `Ok(None)` is EOF
+/// before any byte: the other half closed without opening.
+fn read_frame<T: for<'de> Deserialize<'de>>(fd: RawFd, timeout: Duration) -> io::Result<Option<T>> {
+    let deadline = Instant::now() + timeout;
+    let mut len = [0u8; 4];
+    if !read_exact_by(fd, &mut len, deadline)? {
+        return Ok(None);
+    }
+    let n = u32::from_be_bytes(len) as usize;
+    if n == 0 || n > MAX_FRAME_BYTES {
+        return Err(io::Error::other(format!(
+            "frame length {n} is out of range"
+        )));
+    }
+    let mut body = vec![0u8; n];
+    if !read_exact_by(fd, &mut body, deadline)? {
+        return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+    }
+    serde_json::from_slice(&body)
+        .map(Some)
+        .map_err(io::Error::other)
+}
+
+// ---- the bounded pump --------------------------------------------------------
+
+/// Bytes carried each way by one pair.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Carried {
+    pub to_destination: u64,
+    pub to_job: u64,
+}
+
+/// Copy bytes both ways between `a` and `b` until both directions end, with one
+/// bounded buffer per direction and nothing queued beyond them. Returns what
+/// was carried. `a` is the slot side.
+fn pump(a: RawFd, b: RawFd, cap: usize) -> io::Result<Carried> {
+    let cap = cap.clamp(MIN_BUFFER_BYTES as usize, MAX_BUFFER_BYTES as usize);
+    let mut ab = vec![0u8; cap];
+    let mut ba = vec![0u8; cap];
+    // (from, to, buffer, filled, at, read_open, write_open)
+    let mut a_open = true;
+    let mut b_open = true;
+    let mut carried = Carried::default();
+    let mut ab_len = 0usize;
+    let mut ab_at = 0usize;
+    let mut ba_len = 0usize;
+    let mut ba_at = 0usize;
+    while a_open || b_open || ab_at < ab_len || ba_at < ba_len {
+        let mut fds = [
+            libc::pollfd {
+                fd: a,
+                events: 0,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: b,
+                events: 0,
+                revents: 0,
+            },
+        ];
+        // Read only when this direction's buffer is drained, so nothing is
+        // buffered past the bound and a slow destination backpressures the job.
+        if a_open && ab_at == ab_len {
+            fds[0].events |= libc::POLLIN;
+        }
+        if b_open && ba_at == ba_len {
+            fds[1].events |= libc::POLLIN;
+        }
+        if ab_at < ab_len {
+            fds[1].events |= libc::POLLOUT;
+        }
+        if ba_at < ba_len {
+            fds[0].events |= libc::POLLOUT;
+        }
+        if fds[0].events == 0 && fds[1].events == 0 {
+            break;
+        }
+        // SAFETY: two valid pollfds.
+        let n = unsafe { libc::poll(fds.as_mut_ptr(), 2, 1_000) };
+        if n < 0 {
+            let e = io::Error::last_os_error();
+            if e.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(e);
+        }
+        if n == 0 {
+            continue;
+        }
+        if fds[0].revents & libc::POLLIN != 0 {
+            match read_some(a, &mut ab) {
+                Ok(0) => {
+                    a_open = false;
+                    // SAFETY: a shutdown of the write half of a valid fd.
+                    unsafe { libc::shutdown(b, libc::SHUT_WR) };
+                }
+                Ok(got) => {
+                    ab_len = got;
+                    ab_at = 0;
+                }
+                Err(_) => a_open = false,
+            }
+        }
+        if fds[1].revents & libc::POLLIN != 0 {
+            match read_some(b, &mut ba) {
+                Ok(0) => {
+                    b_open = false;
+                    // SAFETY: a shutdown of the write half of a valid fd.
+                    unsafe { libc::shutdown(a, libc::SHUT_WR) };
+                }
+                Ok(got) => {
+                    ba_len = got;
+                    ba_at = 0;
+                }
+                Err(_) => b_open = false,
+            }
+        }
+        if ab_at < ab_len && fds[1].revents & (libc::POLLOUT | libc::POLLERR | libc::POLLHUP) != 0 {
+            match write_some(b, &ab[ab_at..ab_len]) {
+                Ok(n) => {
+                    ab_at += n;
+                    carried.to_destination += n as u64;
+                }
+                Err(_) => {
+                    b_open = false;
+                    ab_at = ab_len;
+                }
+            }
+        }
+        if ba_at < ba_len && fds[0].revents & (libc::POLLOUT | libc::POLLERR | libc::POLLHUP) != 0 {
+            match write_some(a, &ba[ba_at..ba_len]) {
+                Ok(n) => {
+                    ba_at += n;
+                    carried.to_job += n as u64;
+                }
+                Err(_) => {
+                    a_open = false;
+                    ba_at = ba_len;
+                }
+            }
+        }
+        if (fds[0].revents & (libc::POLLERR | libc::POLLNVAL) != 0) && ba_at >= ba_len {
+            a_open = false;
+        }
+        if (fds[1].revents & (libc::POLLERR | libc::POLLNVAL) != 0) && ab_at >= ab_len {
+            b_open = false;
+        }
+        if !a_open && !b_open {
+            break;
+        }
+    }
+    Ok(carried)
+}
+
+fn read_some(fd: RawFd, buf: &mut [u8]) -> io::Result<usize> {
+    // SAFETY: a read into a valid slice.
+    let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast::<libc::c_void>(), buf.len()) };
+    if n < 0 {
+        let e = io::Error::last_os_error();
+        if e.kind() == io::ErrorKind::Interrupted || e.kind() == io::ErrorKind::WouldBlock {
+            return Err(e);
+        }
+        return Err(e);
+    }
+    Ok(n as usize)
+}
+
+fn write_some(fd: RawFd, buf: &[u8]) -> io::Result<usize> {
+    // SAFETY: a write from a valid slice.
+    let n = unsafe { libc::write(fd, buf.as_ptr().cast(), buf.len()) };
+    if n < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(n as usize)
+}
+
+/// One `AF_UNIX` stream socketpair, made before the job exists.
+fn socketpair() -> io::Result<(OwnedFd, OwnedFd)> {
+    let mut fds = [0i32; 2];
+    // SAFETY: fds is a valid two-int buffer.
+    let rc = unsafe {
+        libc::socketpair(
+            libc::AF_UNIX,
+            libc::SOCK_STREAM | libc::SOCK_CLOEXEC,
+            0,
+            fds.as_mut_ptr(),
+        )
+    };
+    if rc < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: socketpair returned two descriptors nobody else owns.
+    Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
+}
+
+// ---- resolution --------------------------------------------------------------
+
+/// How a DNS destination is resolved. The declaration pins what the answer may
+/// be; this only produces it.
+pub trait Resolve: Send + Sync {
+    fn resolve(&self, name: &str, port: u16) -> io::Result<Vec<SocketAddr>>;
+}
+
+/// The host's own resolver.
+pub struct SystemResolver;
+
+impl Resolve for SystemResolver {
+    fn resolve(&self, name: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
+        (name, port).to_socket_addrs().map(|it| it.collect())
+    }
+}
+
+/// A resolver whose answers an operator or a test sets. Used to show that a
+/// name which has come to mean another address is refused on the next connect.
+#[derive(Debug, Default)]
+pub struct FixedResolver {
+    answers: Mutex<BTreeMap<String, Vec<IpAddr>>>,
+}
+
+impl FixedResolver {
+    pub fn new() -> FixedResolver {
+        FixedResolver::default()
+    }
+
+    pub fn set(&self, name: &str, addrs: Vec<IpAddr>) {
+        self.answers
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(name.to_owned(), addrs);
+    }
+}
+
+impl Resolve for FixedResolver {
+    fn resolve(&self, name: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
+        let g = self.answers.lock().unwrap_or_else(|p| p.into_inner());
+        match g.get(name) {
+            Some(a) => Ok(a.iter().map(|ip| SocketAddr::new(*ip, port)).collect()),
+            None => Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("{name} does not resolve"),
+            )),
+        }
+    }
+}
+
+// ---- the defeat switch -------------------------------------------------------
+
+/// A switch that turns one protection off so a test can show it is
+/// load-bearing. Debug builds only, so a release build has no such field.
+#[cfg(debug_assertions)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Defeat {
+    #[default]
+    None,
+    /// Honour a destination the caller named in its open frame instead of the
+    /// immutable endpoint id's declared one, the way a SOCKS or an HTTP
+    /// CONNECT proxy does. The job then reaches any host address it can name.
+    CallerDestination,
+    /// Hand the job a relay control descriptor: the daemon-side end of a slot
+    /// of another incarnation's grant. The job then drives a pair whose
+    /// destination its own grant does not name.
+    LeakControlDescriptor,
+    /// Stop binding a slot to one endpoint id: an open frame is honoured
+    /// whatever id it names, so one granted slot reaches every declared
+    /// endpoint of the daemon.
+    NoEndpointBinding,
+    /// Stop checking expiry and revocation on open, the way a relay that
+    /// authorizes once at setup behaves.
+    NoExpiryCheck,
+}
+
+#[cfg(not(debug_assertions))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Defeat {
+    #[default]
+    None,
+}
+
+// ---- what the daemon builds at setup ----------------------------------------
+
+/// What one incarnation's relay is to be: the endpoints it is granted, the
+/// budget it is charged to, and when the grant ends.
+pub struct Setup {
+    /// The incarnation the endpoint ids are derived for.
+    pub incarnation: String,
+    /// The operator's whole table. Only the granted names are used.
+    pub declarations: Arc<Declarations>,
+    /// The endpoint names the spec asked for, from `network.egress` and
+    /// `network.ingress`. A name the table does not hold is refused.
+    pub granted: Vec<String>,
+    /// Every health endpoint of the table is granted to the daemon itself, so
+    /// readiness does not need a spec field. `false` leaves them out.
+    pub health: bool,
+    pub expires_unix_ms: u64,
+    pub clock: Arc<dyn Clock>,
+    pub resolver: Arc<dyn Resolve>,
+    /// The ledger and the grant node every slot and buffer is charged to.
+    pub ledger: Option<(Arc<Ledger>, String)>,
+    pub defeat: Defeat,
+}
+
+/// The agent's whole view: one row per endpoint, naming the id, the direction,
+/// the loopback port inside the job and the descriptors it was given. It holds
+/// no host destination, because the agent never picks one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentEndpoint {
+    pub endpoint: EndpointId,
+    pub class: Class,
+    /// The port the agent listens on inside the job, for an egress class.
+    #[serde(default)]
+    pub listen_port: Option<u16>,
+    /// The port inside the job the agent connects to, for an inbound class.
+    #[serde(default)]
+    pub job_port: Option<u16>,
+    /// The first descriptor of this endpoint's slots, and how many there are.
+    pub first_fd: RawFd,
+    pub slots: u32,
+    pub max_buffer_bytes: u64,
+}
+
+/// The `--relay` argument of fastenv-ns.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentSpec {
+    pub endpoints: Vec<AgentEndpoint>,
+}
+
+impl AgentSpec {
+    pub fn is_empty(&self) -> bool {
+        self.endpoints.is_empty()
+    }
+
+    /// How many descriptors the launcher installs, starting at
+    /// [`RELAY_FD_BASE`].
+    pub fn fd_count(&self) -> usize {
+        self.endpoints.iter().map(|e| e.slots as usize).sum()
+    }
+
+    pub fn to_arg(&self) -> String {
+        serde_json::to_string(self).unwrap_or_else(|_| "{\"endpoints\":[]}".to_owned())
+    }
+
+    pub fn parse(s: &str) -> Result<AgentSpec, String> {
+        serde_json::from_str(s).map_err(|e| format!("--relay is not a relay table: {e}"))
+    }
+}
+
+/// The result of setup: the job's descriptors, the agent's table, and the
+/// daemon's half.
+#[derive(Debug)]
+pub struct Pairs {
+    /// The job's ends, in the order the launcher installs them at
+    /// `RELAY_FD_BASE..`. The daemon drops them as soon as the launcher has
+    /// them, so nothing but the agent holds one.
+    pub job_ends: Vec<OwnedFd>,
+    pub agent: AgentSpec,
+    pub relay: Relay,
+}
+
+struct SlotState {
+    /// The daemon's end, held for the whole life of the relay. It is never
+    /// handed to anything that could close it, because a descriptor number
+    /// that has been freed can come to mean another socket, and a later
+    /// `shutdown` of the number would then reach a stranger.
+    fd: OwnedFd,
+    /// Taken by the one server thread that serves this slot. A slot is single
+    /// use, so this is set once and never cleared.
+    used: AtomicBool,
+    /// True only while this pair is actually carrying bytes. `revoke` shuts
+    /// down exactly these, so a pair in flight ends and a slot still waiting
+    /// for its open is left able to answer that open with its reason.
+    live: AtomicBool,
+}
+
+struct EndpointState {
+    id: EndpointId,
+    declared: Declared,
+    slots: Vec<SlotState>,
+}
+
+/// What a relay has done, for an operator and for a test.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Stats {
+    pub opened: u64,
+    pub refused: u64,
+    pub live: u64,
+    pub carried_to_destination: u64,
+    pub carried_to_job: u64,
+    /// Every refusal reason, with how often it was the answer.
+    pub reasons: BTreeMap<String, u64>,
+    /// Every destination a pair actually connected to.
+    pub connected: BTreeSet<String>,
+}
+
+struct Inner {
+    incarnation: String,
+    grant_id: [u8; 32],
+    endpoints: Vec<EndpointState>,
+    /// The whole table, so a defeated daemon can be shown reaching an endpoint
+    /// this grant does not hold.
+    declarations: Arc<Declarations>,
+    expires_unix_ms: u64,
+    clock: Arc<dyn Clock>,
+    resolver: Arc<dyn Resolve>,
+    ledger: Option<(Arc<Ledger>, String)>,
+    revoked: AtomicBool,
+    closed: AtomicBool,
+    stats: Mutex<Stats>,
+    threads: Mutex<Vec<std::thread::JoinHandle<()>>>,
+    listeners: Mutex<Vec<TcpListener>>,
+    agent_gone: AtomicU64,
+    /// The defeat switch, in a debug build only. A release build's `Defeat`
+    /// has one variant, so there is nothing to keep and nothing to read.
+    #[cfg(debug_assertions)]
+    defeat: Defeat,
+}
+
+/// The daemon's half of one incarnation's relay.
+#[derive(Clone)]
+pub struct Relay {
+    inner: Arc<Inner>,
+}
+
+impl std::fmt::Debug for Relay {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Relay")
+            .field("incarnation", &self.inner.incarnation)
+            .field("grant", &hex::encode(self.inner.grant_id))
+            .field("endpoints", &self.endpoint_ids().keys().collect::<Vec<_>>())
+            .field("revoked", &self.inner.revoked.load(Ordering::SeqCst))
+            .field("closed", &self.inner.closed.load(Ordering::SeqCst))
+            .finish()
+    }
+}
+
+/// The holder name a relay's reservation is charged under.
+pub fn holder(incarnation: &str) -> String {
+    format!("relay-{incarnation}")
+}
+
+impl Setup {
+    /// Make every pair. Nothing is launched and no byte moves: this only
+    /// creates the socketpairs, derives the ids and charges the budget. A
+    /// refusal creates nothing and charges nothing.
+    pub fn open(self) -> Result<Pairs, Refusal> {
+        let Setup {
+            incarnation,
+            declarations,
+            granted,
+            health,
+            expires_unix_ms,
+            clock,
+            resolver,
+            ledger,
+            defeat,
+        } = self;
+        // A release build has no defeat path to take and `Inner` keeps no
+        // such field, so the switch is read nowhere.
+        #[cfg(not(debug_assertions))]
+        let _ = defeat;
+        if expires_unix_ms <= clock.now_ms() {
+            return Err(refuse(
+                RELAY_EXPIRED,
+                "a relay is granted with an expiry in the future",
+            ));
+        }
+        // Resolve the granted names against the table first, so an undeclared
+        // name costs nothing.
+        let mut wanted: Vec<Declared> = Vec::new();
+        let mut seen = BTreeSet::new();
+        for name in &granted {
+            let Some(d) = declarations.get(name) else {
+                return Err(refuse(
+                    ENDPOINT_NOT_DECLARED,
+                    &format!(
+                        "endpoint {name:?} is not declared; a destination is the operator's and \
+                         never a caller's"
+                    ),
+                ));
+            };
+            if d.class == Class::Health {
+                return Err(refuse(
+                    HEALTH_NOT_DECLARED,
+                    &format!(
+                        "endpoint {name:?} is a health endpoint: only the daemon reaches it, so a \
+                         spec does not name it"
+                    ),
+                ));
+            }
+            if seen.insert(name.clone()) {
+                wanted.push(d.clone());
+            }
+        }
+        if health {
+            for d in declarations.all().filter(|d| d.class == Class::Health) {
+                if seen.insert(d.name.clone()) {
+                    wanted.push(d.clone());
+                }
+            }
+        }
+        // The defeat: the daemon hands the job a control descriptor for every
+        // endpoint it declares, not only the ones this grant names. Each extra
+        // descriptor is the whole capability of that endpoint, so the job can
+        // drive a pair to a destination its own grant does not hold. The
+        // undefeated path builds exactly `granted` and nothing else, and sends
+        // no descriptor at all after setup.
+        #[cfg(debug_assertions)]
+        if defeat == Defeat::LeakControlDescriptor {
+            for d in declarations
+                .all()
+                .filter(|d| d.class.direction() == Direction::Egress)
+            {
+                if seen.insert(d.name.clone()) {
+                    wanted.push(d.clone());
+                }
+            }
+        }
+        if wanted.len() > MAX_ENDPOINTS {
+            return Err(refuse(
+                TOO_MANY_ENDPOINTS,
+                &format!(
+                    "{} endpoints granted, {MAX_ENDPOINTS} is the bound",
+                    wanted.len()
+                ),
+            ));
+        }
+        let total: u64 = wanted.iter().map(|d| u64::from(d.slots)).sum();
+        if total > u64::from(MAX_SLOTS_PER_GRANT) {
+            return Err(refuse(
+                TOO_MANY_SLOTS,
+                &format!(
+                    "{total} slots across the grant, {MAX_SLOTS_PER_GRANT} is the bound; a relay \
+                     is bounded by the pairs made at setup and never grows"
+                ),
+            ));
+        }
+        let buffer_bytes: u64 = wanted
+            .iter()
+            .map(|d| {
+                u64::from(d.slots)
+                    .saturating_mul(d.max_buffer_bytes)
+                    .saturating_mul(2)
+            })
+            .sum();
+        // The budget first: nothing is created for a relay the grant chain
+        // cannot hold. The agent process is one pid, and each slot is one
+        // connection with one buffer each way.
+        if let Some((ledger, node)) = &ledger {
+            let amount = Resources {
+                pids: 1,
+                connections: total,
+                network_buffer_bytes: buffer_bytes,
+                ..Resources::default()
+            };
+            ledger
+                .reserve(ReserveRequest {
+                    holder: holder(&incarnation),
+                    node: node.clone(),
+                    kind: Kind::Relay,
+                    class: ResClass::Work,
+                    amount,
+                })
+                .map_err(|e| {
+                    let r = e.refusal();
+                    refuse(RELAY_BUDGET, &format!("{}: {}", r.field, r.reason))
+                })?;
+        }
+        let release = |ledger: &Option<(Arc<Ledger>, String)>| {
+            if let Some((l, _)) = ledger {
+                let _ = l.release(&holder(&incarnation));
+            }
+        };
+        let mut job_ends: Vec<OwnedFd> = Vec::new();
+        let mut agent = AgentSpec::default();
+        let mut states: Vec<EndpointState> = Vec::new();
+        for d in &wanted {
+            let id = EndpointId::derive(&incarnation, d);
+            let first_fd = RELAY_FD_BASE + job_ends.len() as RawFd;
+            let mut slots = Vec::with_capacity(d.slots as usize);
+            for _ in 0..d.slots {
+                match socketpair() {
+                    Ok((job, daemon)) => {
+                        job_ends.push(job);
+                        slots.push(SlotState {
+                            fd: daemon,
+                            used: AtomicBool::new(false),
+                            live: AtomicBool::new(false),
+                        });
+                    }
+                    Err(e) => {
+                        release(&ledger);
+                        return Err(refuse(
+                            RELAY_BUDGET,
+                            &format!("a setup-time socketpair cannot be made: {e}"),
+                        ));
+                    }
+                }
+            }
+            agent.endpoints.push(AgentEndpoint {
+                endpoint: id,
+                class: d.class,
+                listen_port: match d.class.direction() {
+                    Direction::Egress => d.listen_port,
+                    _ => None,
+                },
+                job_port: match (&d.to, d.class.direction()) {
+                    (Target::JobPort { port }, Direction::Inbound | Direction::Probe) => {
+                        Some(*port)
+                    }
+                    _ => None,
+                },
+                first_fd,
+                slots: d.slots,
+                max_buffer_bytes: d.max_buffer_bytes,
+            });
+            states.push(EndpointState {
+                id,
+                declared: d.clone(),
+                slots,
+            });
+        }
+        let mut h = Sha256::new();
+        h.update(b"fastenv-relay-grant-v1\0");
+        h.update(incarnation.as_bytes());
+        for s in &states {
+            h.update(s.id.bytes());
+        }
+        let grant_id: [u8; 32] = h.finalize().into();
+        Ok(Pairs {
+            job_ends,
+            agent,
+            relay: Relay {
+                inner: Arc::new(Inner {
+                    incarnation,
+                    grant_id,
+                    endpoints: states,
+                    declarations,
+                    expires_unix_ms,
+                    clock,
+                    resolver,
+                    ledger,
+                    revoked: AtomicBool::new(false),
+                    closed: AtomicBool::new(false),
+                    stats: Mutex::new(Stats::default()),
+                    threads: Mutex::new(Vec::new()),
+                    listeners: Mutex::new(Vec::new()),
+                    agent_gone: AtomicU64::new(0),
+                    #[cfg(debug_assertions)]
+                    defeat,
+                }),
+            },
+        })
+    }
+}
+
+impl Relay {
+    pub fn incarnation(&self) -> &str {
+        &self.inner.incarnation
+    }
+
+    pub fn grant_id(&self) -> [u8; 32] {
+        self.inner.grant_id
+    }
+
+    pub fn expires_unix_ms(&self) -> u64 {
+        self.inner.expires_unix_ms
+    }
+
+    /// The endpoint ids this relay holds, by name. The id is the whole
+    /// authority: it is derived at setup and never reissued.
+    pub fn endpoint_ids(&self) -> BTreeMap<String, EndpointId> {
+        self.inner
+            .endpoints
+            .iter()
+            .map(|e| (e.declared.name.clone(), e.id))
+            .collect()
+    }
+
+    pub fn stats(&self) -> Stats {
+        self.inner
+            .stats
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    /// How many opens ended because the agent was gone. A job whose agent died
+    /// has no network at all, and nothing pretends otherwise.
+    pub fn agent_gone(&self) -> u64 {
+        self.inner.agent_gone.load(Ordering::SeqCst)
+    }
+
+    /// The host loopback addresses a declared ingress is reachable on, by
+    /// endpoint name, once `start` has bound them.
+    pub fn ingress_addrs(&self) -> BTreeMap<String, SocketAddr> {
+        let mut out = BTreeMap::new();
+        for l in self
+            .inner
+            .listeners
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+        {
+            if let Ok(a) = l.local_addr() {
+                if let Some(e) = self
+                    .inner
+                    .endpoints
+                    .iter()
+                    .find(|e| e.declared.listen_port == Some(a.port()))
+                {
+                    out.insert(e.declared.name.clone(), a);
+                }
+            }
+        }
+        out
+    }
+
+    /// Start serving. One thread per egress slot waits for the job's open; one
+    /// acceptor per declared ingress listens on host loopback and spends a slot
+    /// per connection. Health slots are left for `probe`.
+    ///
+    /// Nothing here touches a route, a bridge, a firewall rule or any
+    /// interface: the only host object it makes is a loopback TCP listener for
+    /// each declared ingress, in this process, as this uid.
+    pub fn start(&self) -> Result<(), Refusal> {
+        for (i, e) in self.inner.endpoints.iter().enumerate() {
+            match e.declared.class.direction() {
+                Direction::Egress => {
+                    for s in 0..e.slots.len() {
+                        let me = self.clone();
+                        let h = std::thread::Builder::new()
+                            .name("fastenv-relay-egress".to_owned())
+                            .spawn(move || me.serve_egress_slot(i, s))
+                            .map_err(|err| {
+                                refuse(RELAY_BUDGET, &format!("a relay thread: {err}"))
+                            })?;
+                        self.inner
+                            .threads
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .push(h);
+                    }
+                }
+                Direction::Inbound => {
+                    let port = e.declared.listen_port.unwrap_or_default();
+                    // Loopback only. A declaration that named another address
+                    // was refused at load; this is the second place that holds.
+                    let listener =
+                        TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port))
+                            .map_err(|err| {
+                            refuse(
+                                LISTEN_NOT_LOOPBACK,
+                                &format!("127.0.0.1:{port} cannot be bound for ingress: {err}"),
+                            )
+                        })?;
+                    let dup = listener.try_clone().map_err(|err| {
+                        refuse(LISTEN_NOT_LOOPBACK, &format!("the ingress listener: {err}"))
+                    })?;
+                    self.inner
+                        .listeners
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .push(listener);
+                    let me = self.clone();
+                    let h = std::thread::Builder::new()
+                        .name("fastenv-relay-ingress".to_owned())
+                        .spawn(move || me.serve_ingress(i, dup))
+                        .map_err(|err| refuse(RELAY_BUDGET, &format!("a relay thread: {err}")))?;
+                    self.inner
+                        .threads
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .push(h);
+                }
+                Direction::Probe => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// The live check every open makes, before anything is resolved or
+    /// connected. Expiry and revocation are checked here and nowhere else.
+    fn admit(&self) -> Result<(), Refusal> {
+        #[cfg(debug_assertions)]
+        if self.inner.defeat == Defeat::NoExpiryCheck {
+            return Ok(());
+        }
+        if self.inner.closed.load(Ordering::SeqCst) {
+            return Err(refuse(RELAY_CLOSED, "the relay is closed"));
+        }
+        if self.inner.revoked.load(Ordering::SeqCst) {
+            return Err(refuse(
+                RELAY_REVOKED,
+                "the relay grant was revoked; no pair opens and every live pair is closed",
+            ));
+        }
+        let now = self.inner.clock.now_ms();
+        if now >= self.inner.expires_unix_ms {
+            return Err(refuse(
+                RELAY_EXPIRED,
+                &format!(
+                    "the relay grant expired at {} and it is {now}",
+                    self.inner.expires_unix_ms
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    fn note_refusal(&self, r: &Refusal) {
+        let mut g = self.inner.stats.lock().unwrap_or_else(|p| p.into_inner());
+        g.refused += 1;
+        let reason = reason_of(r).unwrap_or("unknown").to_owned();
+        *g.reasons.entry(reason).or_default() += 1;
+    }
+
+    fn note_open(&self, to: &str) {
+        let mut g = self.inner.stats.lock().unwrap_or_else(|p| p.into_inner());
+        g.opened += 1;
+        g.live += 1;
+        g.connected.insert(to.to_owned());
+    }
+
+    fn note_closed(&self, c: Carried) {
+        let mut g = self.inner.stats.lock().unwrap_or_else(|p| p.into_inner());
+        g.live = g.live.saturating_sub(1);
+        g.carried_to_destination += c.to_destination;
+        g.carried_to_job += c.to_job;
+    }
+
+    /// Claim a slot and borrow its daemon-side descriptor. A slot is single
+    /// use, so this succeeds at most once for each one. The descriptor stays
+    /// owned by the relay: the caller carries bytes over it and never closes
+    /// it.
+    fn take(&self, e: usize, s: usize) -> Option<RawFd> {
+        let slot = &self.inner.endpoints[e].slots[s];
+        if slot.used.swap(true, Ordering::SeqCst) {
+            return None;
+        }
+        Some(slot.fd.as_raw_fd())
+    }
+
+    /// Mark one slot's pair as carrying bytes, or as done.
+    fn mark_live(&self, e: usize, s: usize, live: bool) {
+        self.inner.endpoints[e].slots[s]
+            .live
+            .store(live, Ordering::SeqCst);
+    }
+
+    /// Which endpoint an open frame's id names, and whether that is the slot's
+    /// own endpoint. Nothing else in the frame can pick one.
+    fn endpoint_of_frame(&self, slot_endpoint: usize, open: &Open) -> Result<usize, Refusal> {
+        let named = EndpointId::parse_hex(&open.endpoint);
+        #[cfg(debug_assertions)]
+        if self.inner.defeat == Defeat::NoEndpointBinding {
+            if let Some(id) = named {
+                if let Some(i) = self.inner.endpoints.iter().position(|e| e.id == id) {
+                    return Ok(i);
+                }
+            }
+            return Ok(slot_endpoint);
+        }
+        match named {
+            Some(id) if id == self.inner.endpoints[slot_endpoint].id => Ok(slot_endpoint),
+            _ => Err(refuse(
+                ENDPOINT_MISMATCH,
+                &format!(
+                    "this slot carries endpoint {:?} and no other; an id is bound at setup and \
+                     is not a request field",
+                    self.inner.endpoints[slot_endpoint].declared.name
+                ),
+            )),
+        }
+    }
+
+    /// Resolve the declared destination now. A literal address is the declared
+    /// one; a name must resolve wholly inside the pinned set.
+    fn destination(&self, d: &Declared) -> Result<SocketAddr, Refusal> {
+        match &d.to {
+            Target::Addr { addr, port } => Ok(SocketAddr::new(*addr, *port)),
+            Target::JobPort { port } => Ok(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), *port)),
+            Target::Dns {
+                name,
+                allowed,
+                port,
+            } => {
+                if allowed.is_empty() {
+                    return Err(refuse(
+                        DNS_NOT_PINNED,
+                        &format!("{name:?} names no allowed address"),
+                    ));
+                }
+                let got = self.inner.resolver.resolve(name, *port).map_err(|e| {
+                    refuse(DNS_UNRESOLVED, &format!("{name:?} does not resolve: {e}"))
+                })?;
+                if got.is_empty() {
+                    return Err(refuse(
+                        DNS_UNRESOLVED,
+                        &format!("{name:?} resolves to nothing"),
+                    ));
+                }
+                // The whole answer must be pinned. A name that has come to
+                // mean one allowed and one other address is refused whole: the
+                // allowed half is not a safe reading of a changed name.
+                if let Some(bad) = got.iter().find(|a| !allowed.contains(&a.ip())) {
+                    return Err(refuse(
+                        DNS_NOT_DECLARED,
+                        &format!(
+                            "{name:?} resolves to {} which the operator did not declare; the \
+                             answer is refused whole and no allowed address is substituted",
+                            bad.ip()
+                        ),
+                    ));
+                }
+                let first = got
+                    .iter()
+                    .find(|a| allowed.contains(&a.ip()))
+                    .copied()
+                    .ok_or_else(|| {
+                        refuse(
+                            DNS_NOT_DECLARED,
+                            &format!("{name:?} resolves to nothing declared"),
+                        )
+                    })?;
+                Ok(SocketAddr::new(first.ip(), *port))
+            }
+        }
+    }
+
+    /// What a caller-chosen destination would be, for the defeat run only.
+    #[cfg(debug_assertions)]
+    fn caller_destination(&self, open: &Open) -> Option<SocketAddr> {
+        let port = open.port?;
+        let host = open.host.as_deref().or(open.addr.as_deref())?;
+        let ip: IpAddr = host.parse().ok()?;
+        Some(SocketAddr::new(ip, port))
+    }
+
+    /// Serve one egress slot: wait for the job's open, validate it, connect to
+    /// the declared destination, then carry bytes until either side ends.
+    fn serve_egress_slot(&self, e: usize, s: usize) {
+        let Some(raw) = self.take(e, s) else {
+            return;
+        };
+        let open: Open = match read_frame(raw, FRAME_TIMEOUT) {
+            Ok(Some(o)) => o,
+            // The agent closed without opening, or died: the job has no
+            // network through this slot and nothing is invented for it.
+            Ok(None) => {
+                self.inner.agent_gone.fetch_add(1, Ordering::SeqCst);
+                return;
+            }
+            Err(_) => {
+                self.inner.agent_gone.fetch_add(1, Ordering::SeqCst);
+                return;
+            }
+        };
+        match self.authorize_egress(e, &open) {
+            Ok(to) => {
+                let cap = self.inner.endpoints[e].declared.max_buffer_bytes as usize;
+                self.connect_and_pump(e, s, raw, to, cap);
+            }
+            Err(r) => {
+                self.note_refusal(&r);
+                let _ = write_frame(raw, &Reply::refused(r));
+            }
+        }
+    }
+
+    /// Everything that must hold before a byte leaves the host, in the order
+    /// that costs least: the grant, then the slot's own endpoint, then the
+    /// frame, then the destination.
+    fn authorize_egress(&self, e: usize, open: &Open) -> Result<SocketAddr, Refusal> {
+        self.admit()?;
+        // A frame that names where to go is refused by name. The field is
+        // parsed only so this refusal exists: ignoring it would read as
+        // support.
+        #[cfg(debug_assertions)]
+        if self.inner.defeat == Defeat::CallerDestination {
+            if let Some(to) = self.caller_destination(open) {
+                return Ok(to);
+            }
+        }
+        if open.names_a_destination() {
+            return Err(refuse(
+                CALLER_DESTINATION_REFUSED,
+                "an open frame names no host, port or address; the destination is the \
+                 operator's declaration for the endpoint this slot is bound to",
+            ));
+        }
+        if open.path.is_some() {
+            return Err(refuse(
+                CLASS_FLOW_MISMATCH,
+                "only a health open carries a path",
+            ));
+        }
+        let at = self.endpoint_of_frame(e, open)?;
+        let d = &self.inner.endpoints[at].declared;
+        if d.class.direction() != Direction::Egress {
+            return Err(refuse(
+                CLASS_FLOW_MISMATCH,
+                &format!("endpoint {:?} does not carry egress", d.name),
+            ));
+        }
+        self.destination(d)
+    }
+
+    fn connect_and_pump(&self, e: usize, s: usize, slot: RawFd, to: SocketAddr, cap: usize) {
+        let stream = match TcpStream::connect_timeout(&to, CONNECT_TIMEOUT) {
+            Ok(s) => s,
+            Err(e) => {
+                let r = refuse(
+                    DESTINATION_UNREACHABLE,
+                    &format!("the declared destination {to} did not accept: {e}"),
+                );
+                self.note_refusal(&r);
+                let _ = write_frame(slot, &Reply::refused(r));
+                return;
+            }
+        };
+        if write_frame(slot, &Reply::ok()).is_err() {
+            return;
+        }
+        self.note_open(&to.to_string());
+        self.mark_live(e, s, true);
+        let peer = stream.into_raw_fd();
+        let carried = pump(slot, peer, cap).unwrap_or_default();
+        // SAFETY: a descriptor this function took ownership of.
+        unsafe { libc::close(peer) };
+        self.mark_live(e, s, false);
+        self.note_closed(carried);
+    }
+
+    /// Accept on the declared ingress listener and spend one slot per
+    /// connection. When the slots are gone the connection is closed at once:
+    /// the bound is the pairs made at setup, and nothing grows it.
+    fn serve_ingress(&self, e: usize, listener: TcpListener) {
+        let mut next = 0usize;
+        loop {
+            let (stream, _) = match listener.accept() {
+                Ok(v) => v,
+                Err(_) => return,
+            };
+            if self.inner.closed.load(Ordering::SeqCst) {
+                return;
+            }
+            let slot = loop {
+                if next >= self.inner.endpoints[e].slots.len() {
+                    break None;
+                }
+                let at = next;
+                next += 1;
+                if let Some(fd) = self.take(e, at) {
+                    break Some((at, fd));
+                }
+            };
+            let Some((at, fd)) = slot else {
+                let r = refuse(
+                    SLOTS_EXHAUSTED,
+                    &format!(
+                        "endpoint {:?} was granted {} pairs at setup and every one is spent",
+                        self.inner.endpoints[e].declared.name,
+                        self.inner.endpoints[e].slots.len()
+                    ),
+                );
+                self.note_refusal(&r);
+                drop(stream);
+                continue;
+            };
+            let me = self.clone();
+            let h = std::thread::Builder::new()
+                .name("fastenv-relay-inbound".to_owned())
+                .spawn(move || me.serve_inbound_pair(e, at, fd, stream));
+            match h {
+                Ok(h) => self
+                    .inner
+                    .threads
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .push(h),
+                Err(_) => return,
+            }
+        }
+    }
+
+    /// One accepted ingress connection: open the slot toward the agent, which
+    /// connects to the job's own loopback port, then carry bytes.
+    fn serve_inbound_pair(&self, e: usize, at: usize, raw: RawFd, stream: TcpStream) {
+        if let Err(r) = self.admit() {
+            self.note_refusal(&r);
+            return;
+        }
+        let id = self.inner.endpoints[e].id;
+        if write_frame(raw, &Open::of(&id, 0)).is_err() {
+            self.inner.agent_gone.fetch_add(1, Ordering::SeqCst);
+            return;
+        }
+        match read_frame::<Reply>(raw, FRAME_TIMEOUT) {
+            Ok(Some(r)) if r.ok => {}
+            Ok(Some(r)) => {
+                if let Some(refusal) = r.refusal {
+                    self.note_refusal(&refusal);
+                }
+                return;
+            }
+            _ => {
+                self.inner.agent_gone.fetch_add(1, Ordering::SeqCst);
+                return;
+            }
+        }
+        let name = self.inner.endpoints[e].declared.name.clone();
+        self.note_open(&format!("job:{name}"));
+        self.mark_live(e, at, true);
+        let cap = self.inner.endpoints[e].declared.max_buffer_bytes as usize;
+        let peer = stream.into_raw_fd();
+        let carried = pump(raw, peer, cap).unwrap_or_default();
+        // SAFETY: a descriptor this function took ownership of.
+        unsafe { libc::close(peer) };
+        self.mark_live(e, at, false);
+        self.note_closed(carried);
+    }
+
+    /// Probe the job's readiness through a declared health endpoint. The path
+    /// must be one the operator scoped; nothing else is ever asked for, so a
+    /// health endpoint is not a way into the job.
+    pub fn probe(&self, name: &str, path: &str, timeout: Duration) -> Result<Readiness, Refusal> {
+        self.admit()?;
+        let Some(e) = self
+            .inner
+            .endpoints
+            .iter()
+            .position(|e| e.declared.name == name && e.declared.class == Class::Health)
+        else {
+            let r = refuse(
+                HEALTH_NOT_DECLARED,
+                &format!("no health endpoint {name:?} is declared for this incarnation"),
+            );
+            self.note_refusal(&r);
+            return Err(r);
+        };
+        let d = self.inner.endpoints[e].declared.clone();
+        if !d.health_paths.iter().any(|p| p == path) {
+            let r = refuse(
+                HEALTH_PATH_NOT_SCOPED,
+                &format!(
+                    "{path:?} is not one of the scoped health paths {:?} of endpoint {name:?}",
+                    d.health_paths
+                ),
+            );
+            self.note_refusal(&r);
+            return Err(r);
+        }
+        let slot = (0..self.inner.endpoints[e].slots.len())
+            .find_map(|s| self.take(e, s).map(|fd| (s, fd)));
+        let Some((at, raw)) = slot else {
+            let r = refuse(
+                SLOTS_EXHAUSTED,
+                &format!(
+                    "endpoint {name:?} was granted {} probe pairs at setup and every one is spent",
+                    self.inner.endpoints[e].slots.len()
+                ),
+            );
+            self.note_refusal(&r);
+            return Err(r);
+        };
+        let mut open = Open::of(&self.inner.endpoints[e].id, 0);
+        open.path = Some(path.to_owned());
+        if write_frame(raw, &open).is_err() {
+            self.inner.agent_gone.fetch_add(1, Ordering::SeqCst);
+            let r = refuse(AGENT_GONE, "the relay agent in the job is gone");
+            self.note_refusal(&r);
+            return Err(r);
+        }
+        match read_frame::<Reply>(raw, timeout) {
+            Ok(Some(r)) if r.ok => {}
+            Ok(Some(r)) => {
+                let refusal = r.refusal.unwrap_or_else(|| {
+                    refuse(DESTINATION_UNREACHABLE, "the job refused the probe")
+                });
+                self.note_refusal(&refusal);
+                return Err(refusal);
+            }
+            _ => {
+                self.inner.agent_gone.fetch_add(1, Ordering::SeqCst);
+                let r = refuse(AGENT_GONE, "the relay agent in the job answered nothing");
+                self.note_refusal(&r);
+                return Err(r);
+            }
+        }
+        self.note_open(&format!("health:{name}{path}"));
+        self.mark_live(e, at, true);
+        let request = format!(
+            "GET {path} HTTP/1.0\r\nHost: localhost\r\nUser-Agent: fastenv-relay\r\n\
+             Connection: close\r\n\r\n"
+        );
+        let status = (|| -> io::Result<String> {
+            write_all(raw, request.as_bytes())?;
+            let deadline = Instant::now() + timeout;
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            while head.len() < 512 {
+                if !read_exact_by(raw, &mut byte, deadline)? {
+                    break;
+                }
+                if byte[0] == b'\n' {
+                    break;
+                }
+                head.push(byte[0]);
+            }
+            Ok(String::from_utf8_lossy(&head).trim().to_owned())
+        })();
+        self.mark_live(e, at, false);
+        self.note_closed(Carried::default());
+        let status = match status {
+            Ok(s) => s,
+            Err(e) => {
+                let r = refuse(
+                    DESTINATION_UNREACHABLE,
+                    &format!("the readiness path {path:?} answered nothing: {e}"),
+                );
+                self.note_refusal(&r);
+                return Err(r);
+            }
+        };
+        let code = status
+            .split_whitespace()
+            .nth(1)
+            .and_then(|c| c.parse::<u16>().ok())
+            .unwrap_or(0);
+        Ok(Readiness {
+            endpoint: name.to_owned(),
+            path: path.to_owned(),
+            status: code,
+            ready: (200..300).contains(&code),
+            status_line: status,
+        })
+    }
+
+    /// Poll a scoped health path until it answers ready or `within` passes.
+    pub fn wait_ready(
+        &self,
+        name: &str,
+        path: &str,
+        within: Duration,
+    ) -> Result<Readiness, Refusal> {
+        let deadline = Instant::now() + within;
+        let mut last;
+        loop {
+            let r = self.probe(name, path, Duration::from_secs(2));
+            let done = match &r {
+                Ok(v) => v.ready,
+                // A refusal of the scope, the grant or the declaration is the
+                // answer: retrying it cannot change it.
+                Err(e) => !matches!(
+                    reason_of(e),
+                    Some(DESTINATION_UNREACHABLE) | Some(AGENT_GONE)
+                ),
+            };
+            last = Some(r);
+            if done || Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        last.expect("the loop runs at least once")
+    }
+
+    /// Revoke the grant. Every pair already carrying bytes is shut down both
+    /// ways, so revocation reaches work in flight and not only the next open,
+    /// and every pair still unspent stays readable just far enough to answer
+    /// its next open with `relay-revoked`: a job learns why it was cut off
+    /// rather than being handed a dead descriptor with no reason.
+    pub fn revoke(&self) {
+        self.inner.revoked.store(true, Ordering::SeqCst);
+        // The defeated relay authorizes once at setup: revocation is a flag
+        // nothing consults, and it closes nothing either.
+        #[cfg(debug_assertions)]
+        if self.inner.defeat == Defeat::NoExpiryCheck {
+            return;
+        }
+        self.shutdown_pairs(true);
+    }
+
+    /// Close the relay and give back everything it was charged. Every pair
+    /// ends, spent or not; the job keeps no network after it.
+    pub fn close(&self) {
+        if self.inner.closed.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        self.shutdown_pairs(false);
+        // Closing the listeners makes the acceptors return.
+        for l in self
+            .inner
+            .listeners
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .drain(..)
+        {
+            // Connecting once wakes an acceptor that is blocked in `accept`.
+            if let Ok(a) = l.local_addr() {
+                let _ = TcpStream::connect_timeout(&a, Duration::from_millis(50));
+            }
+            drop(l);
+        }
+        if let Some((ledger, _)) = &self.inner.ledger {
+            let _ = ledger.release(&holder(&self.inner.incarnation));
+        }
+    }
+
+    /// Shut down daemon-side ends, which ends a pair that is carrying bytes
+    /// and makes the agent's own side read EOF. `spent_only` leaves the pairs
+    /// nobody has opened yet alone, so their next open is still answered with
+    /// the reason they are refused.
+    fn shutdown_pairs(&self, live_only: bool) {
+        for e in &self.inner.endpoints {
+            for s in &e.slots {
+                if live_only && !s.live.load(Ordering::SeqCst) {
+                    continue;
+                }
+                // SAFETY: a shutdown of a descriptor this relay owns for its
+                // whole life, so the number cannot mean another socket.
+                unsafe { libc::shutdown(s.fd.as_raw_fd(), libc::SHUT_RDWR) };
+            }
+        }
+    }
+
+    /// True while the relay still has an unspent pair for `name`.
+    pub fn has_slot(&self, name: &str) -> bool {
+        self.inner
+            .endpoints
+            .iter()
+            .filter(|e| e.declared.name == name)
+            .flat_map(|e| e.slots.iter())
+            .any(|s| !s.used.load(Ordering::SeqCst))
+    }
+
+    /// The whole operator table this daemon holds, for a report.
+    pub fn declarations(&self) -> &Declarations {
+        &self.inner.declarations
+    }
+}
+
+/// What a readiness probe found at a scoped health path.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Readiness {
+    pub endpoint: String,
+    pub path: String,
+    pub status: u16,
+    pub ready: bool,
+    pub status_line: String,
+}
+
+impl Drop for Inner {
+    fn drop(&mut self) {
+        // The daemon holds the only daemon-side ends, so dropping the relay is
+        // what a daemon that dies does: every pair closes with it.
+        for e in &self.endpoints {
+            for s in &e.slots {
+                // SAFETY: a shutdown of a descriptor this relay still owns;
+                // the `OwnedFd` is dropped after this, which closes it.
+                unsafe { libc::shutdown(s.fd.as_raw_fd(), libc::SHUT_RDWR) };
+            }
+        }
+        if let Some((ledger, _)) = &self.ledger {
+            if !self.closed.load(Ordering::SeqCst) {
+                let _ = ledger.release(&holder(&self.incarnation));
+            }
+        }
+    }
+}
+
+// ---- the proposed seam, now implemented -------------------------------------
+
+impl crate::network::RelayAuthority for Relay {
+    type RelayPair = Readiness;
+    type Error = Refusal;
+
+    /// The only pair a caller can ask for after setup is a readiness probe on a
+    /// scoped path: a payload pair is one of the setup-time socketpairs and is
+    /// never created on demand.
+    fn open_pair(
+        &self,
+        intent: &crate::network::NetworkIntent,
+        endpoint: &crate::network::RelayEndpoint,
+    ) -> Result<Readiness, Refusal> {
+        if intent.grant_id != self.inner.grant_id {
+            return Err(refuse(
+                ENDPOINT_NOT_GRANTED,
+                "the intent names another relay grant",
+            ));
+        }
+        let Some(e) = self
+            .inner
+            .endpoints
+            .iter()
+            .find(|e| e.id.bytes() == endpoint.endpoint_id)
+        else {
+            return Err(refuse(
+                ENDPOINT_NOT_GRANTED,
+                "no endpoint of this grant has that id",
+            ));
+        };
+        let path = e
+            .declared
+            .health_paths
+            .first()
+            .cloned()
+            .ok_or_else(|| refuse(HEALTH_NOT_DECLARED, "the endpoint scopes no health path"))?;
+        self.probe(&e.declared.name, &path, Duration::from_secs(2))
+    }
+
+    fn revoke(&self, grant_id: &[u8; 32]) -> Result<(), Refusal> {
+        if grant_id != &self.inner.grant_id {
+            return Err(refuse(
+                ENDPOINT_NOT_GRANTED,
+                "the revocation names another relay grant",
+            ));
+        }
+        Relay::revoke(self);
+        Ok(())
+    }
+}
+
+// ---- the agent, inside the job ----------------------------------------------
+
+/// The relay agent: the half of the relay that runs inside the job's network
+/// namespace, as a sibling of the workload under the job's PID 1.
+///
+/// It holds the job's ends of the setup-time socketpairs and nothing else. It
+/// never learns a host destination, and it cannot create one: for an egress
+/// endpoint it listens on the declared loopback port inside the job and hands
+/// each connection to one slot, and for an inbound endpoint it waits for the
+/// daemon's open and connects to the declared loopback port inside the job.
+///
+/// The workload itself holds no relay descriptor: `ns::exec_job` closes every
+/// descriptor above the status fd before `execve`, and the agent's are all
+/// above it ([`RELAY_FD_BASE`]).
+pub mod agent {
+    use super::*;
+
+    /// Serve the table until every endpoint is done. Returns the exit code.
+    pub fn run(spec: &AgentSpec) -> i32 {
+        let mut handles = Vec::new();
+        for e in &spec.endpoints {
+            match e.class.direction() {
+                Direction::Egress => {
+                    let e = e.clone();
+                    match std::thread::Builder::new()
+                        .name("relay-agent-listen".to_owned())
+                        .spawn(move || listen(&e))
+                    {
+                        Ok(h) => handles.push(h),
+                        Err(_) => return 1,
+                    }
+                }
+                Direction::Inbound | Direction::Probe => {
+                    for s in 0..e.slots {
+                        let e = e.clone();
+                        match std::thread::Builder::new()
+                            .name("relay-agent-inbound".to_owned())
+                            .spawn(move || inbound(&e, e.first_fd + s as RawFd))
+                        {
+                            Ok(h) => handles.push(h),
+                            Err(_) => return 1,
+                        }
+                    }
+                }
+            }
+        }
+        for h in handles {
+            let _ = h.join();
+        }
+        0
+    }
+
+    /// Listen on the endpoint's declared loopback port inside the job, and
+    /// spend one setup-time slot per accepted connection. When the slots are
+    /// gone the connection is closed at once: there is no new descriptor to
+    /// make and nothing to grow.
+    fn listen(e: &AgentEndpoint) {
+        let Some(port) = e.listen_port else {
+            return;
+        };
+        let Ok(listener) =
+            TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port))
+        else {
+            // Say so on the job's own output, which the capture takes, and end
+            // the endpoint: a relay that cannot listen is not a relay that
+            // half works.
+            eprintln!("fastenv-relay: cannot listen on 127.0.0.1:{port}");
+            return;
+        };
+        let mut next = 0u32;
+        loop {
+            let Ok((stream, _)) = listener.accept() else {
+                return;
+            };
+            if next >= e.slots {
+                eprintln!(
+                    "fastenv-relay: endpoint {} has spent all {} setup-time pairs",
+                    e.endpoint.hex(),
+                    e.slots
+                );
+                drop(stream);
+                continue;
+            }
+            let fd = e.first_fd + next as RawFd;
+            next += 1;
+            let e = e.clone();
+            if std::thread::Builder::new()
+                .name("relay-agent-egress".to_owned())
+                .spawn(move || egress(&e, fd, stream))
+                .is_err()
+            {
+                return;
+            }
+        }
+    }
+
+    /// One accepted connection inside the job: open the slot by naming the id
+    /// the daemon bound to it, and carry bytes if the daemon admits it. The
+    /// frame names no destination, because the agent has none to name.
+    fn egress(e: &AgentEndpoint, fd: RawFd, stream: TcpStream) {
+        if write_frame(fd, &Open::of(&e.endpoint, 0)).is_err() {
+            return;
+        }
+        match read_frame::<Reply>(fd, FRAME_TIMEOUT) {
+            Ok(Some(r)) if r.ok => {}
+            Ok(Some(r)) => {
+                if let Some(x) = r.refusal {
+                    eprintln!("fastenv-relay: refused: {x}");
+                }
+                return;
+            }
+            _ => return,
+        }
+        let peer = stream.into_raw_fd();
+        let _ = pump(fd, peer, e.max_buffer_bytes as usize);
+        // SAFETY: a descriptor this function took ownership of.
+        unsafe { libc::close(peer) };
+        // SAFETY: the slot is spent; nothing else in the agent holds it.
+        unsafe { libc::close(fd) };
+    }
+
+    /// One inbound or probe slot: wait for the daemon's open, check that it
+    /// names this slot's own endpoint, connect to the declared loopback port
+    /// inside the job, then carry bytes.
+    fn inbound(e: &AgentEndpoint, fd: RawFd) {
+        let open: Open = match read_frame(fd, Duration::from_secs(86_400)) {
+            Ok(Some(o)) => o,
+            _ => return,
+        };
+        let named = EndpointId::parse_hex(&open.endpoint);
+        if named != Some(e.endpoint) {
+            let _ = write_frame(
+                fd,
+                &Reply::refused(refuse(
+                    ENDPOINT_MISMATCH,
+                    "this slot carries one endpoint and no other",
+                )),
+            );
+            return;
+        }
+        let Some(port) = e.job_port else {
+            let _ = write_frame(
+                fd,
+                &Reply::refused(refuse(
+                    CLASS_FLOW_MISMATCH,
+                    "the endpoint declares no port inside the job",
+                )),
+            );
+            return;
+        };
+        let to = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+        let stream = match TcpStream::connect_timeout(&to, CONNECT_TIMEOUT) {
+            Ok(s) => s,
+            Err(err) => {
+                let _ = write_frame(
+                    fd,
+                    &Reply::refused(refuse(
+                        DESTINATION_UNREACHABLE,
+                        &format!("nothing in the job accepts on 127.0.0.1:{port}: {err}"),
+                    )),
+                );
+                return;
+            }
+        };
+        if write_frame(fd, &Reply::ok()).is_err() {
+            return;
+        }
+        let peer = stream.into_raw_fd();
+        let _ = pump(fd, peer, e.max_buffer_bytes as usize);
+        // SAFETY: descriptors this function took ownership of.
+        unsafe {
+            libc::close(peer);
+            libc::close(fd);
+        }
+    }
+}
+
+/// The whole capability one relay descriptor carries, for the side that holds
+/// the job's end of a slot: write the open frame, read the answer, then carry
+/// bytes. The agent uses exactly this, and nothing else is reachable through a
+/// slot. It is public so that a test can hold a descriptor the way a job does.
+pub mod job {
+    use super::*;
+
+    /// Write the open frame and read the answer.
+    pub fn open(fd: RawFd, frame: &Open) -> io::Result<Reply> {
+        write_frame(fd, frame)?;
+        read_frame(fd, FRAME_TIMEOUT)?.ok_or_else(|| io::Error::from(io::ErrorKind::UnexpectedEof))
+    }
+
+    /// Send payload bytes on an opened slot.
+    pub fn send(fd: RawFd, bytes: &[u8]) -> io::Result<()> {
+        write_all(fd, bytes)
+    }
+
+    /// Receive up to `buf.len()` payload bytes within `timeout`.
+    pub fn recv(fd: RawFd, buf: &mut [u8], timeout: Duration) -> io::Result<usize> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(io::Error::from(io::ErrorKind::TimedOut));
+            }
+            if !poll_in(fd, left)? {
+                continue;
+            }
+            return read_some(fd, buf);
+        }
+    }
+
+    /// Whether any control message — a descriptor — ever arrives on a slot.
+    /// This module sends none, so the answer is always zero; a test asserts it
+    /// rather than taking the claim on trust.
+    pub fn control_messages_waiting(fd: RawFd) -> io::Result<usize> {
+        let mut byte = [0u8; 1];
+        let mut iov = libc::iovec {
+            iov_base: byte.as_mut_ptr().cast(),
+            iov_len: 1,
+        };
+        let mut control = [0u8; 256];
+        let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+        msg.msg_iov = &mut iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = control.as_mut_ptr().cast();
+        msg.msg_controllen = control.len() as _;
+        // SAFETY: a peek with a valid msghdr over buffers owned here.
+        let n = unsafe {
+            libc::recvmsg(
+                fd,
+                &mut msg,
+                libc::MSG_PEEK | libc::MSG_DONTWAIT | libc::MSG_CMSG_CLOEXEC,
+            )
+        };
+        if n < 0 {
+            let e = io::Error::last_os_error();
+            if e.kind() == io::ErrorKind::WouldBlock {
+                return Ok(0);
+            }
+            return Err(e);
+        }
+        let mut count = 0usize;
+        // SAFETY: cmsg walking over the control buffer recvmsg just filled.
+        unsafe {
+            let mut c = libc::CMSG_FIRSTHDR(&msg);
+            while !c.is_null() {
+                if (*c).cmsg_level == libc::SOL_SOCKET && (*c).cmsg_type == libc::SCM_RIGHTS {
+                    count += 1;
+                }
+                c = libc::CMSG_NXTHDR(&msg, c);
+            }
+        }
+        Ok(count)
+    }
+}
+
+/// Every loopback address this module is willing to bind or connect to on the
+/// host side, for a reader checking that nothing else is reachable.
+pub fn loopback_only(a: &SocketAddr) -> bool {
+    match a.ip() {
+        IpAddr::V4(v4) => v4 == Ipv4Addr::LOCALHOST || v4.is_loopback(),
+        IpAddr::V6(v6) => v6 == Ipv6Addr::LOCALHOST || v6.is_loopback(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::journal::SystemClock;
+
+    fn declared(name: &str, class: Class, port: u16) -> Declared {
+        Declared {
+            name: name.to_owned(),
+            class,
+            protocol: "tcp".to_owned(),
+            listen_port: match class.direction() {
+                Direction::Probe => None,
+                _ => Some(port),
+            },
+            to: match class.direction() {
+                Direction::Egress => Target::Addr {
+                    addr: IpAddr::V4(Ipv4Addr::LOCALHOST),
+                    port: 9,
+                },
+                _ => Target::JobPort { port: 8080 },
+            },
+            slots: 2,
+            max_buffer_bytes: 64 << 10,
+            health_paths: match class {
+                Class::Health => vec!["/healthz".to_owned()],
+                _ => vec![],
+            },
+        }
+    }
+
+    #[test]
+    fn a_declaration_refuses_every_protocol_but_tcp_and_every_mismatched_class() {
+        let mut d = declared("db", Class::Database, 5432);
+        d.protocol = "udp".to_owned();
+        let r = d.check().expect_err("udp has no relay");
+        assert_eq!(reason_of(&r), Some(PROTOCOL_UNSUPPORTED));
+        assert_eq!(
+            r.missing_capability.as_deref(),
+            Some("relay:protocol-unsupported")
+        );
+        for p in ["quic", "unix", "http", ""] {
+            let mut d = declared("db", Class::Database, 5432);
+            d.protocol = p.to_owned();
+            assert_eq!(
+                reason_of(&d.check().expect_err("not tcp")),
+                Some(PROTOCOL_UNSUPPORTED),
+                "{p} must be refused by name"
+            );
+        }
+        // An egress class pointing inward, and an ingress class pointing out.
+        let mut d = declared("db", Class::Database, 5432);
+        d.to = Target::JobPort { port: 1 };
+        assert_eq!(
+            reason_of(&d.check().expect_err("inward database")),
+            Some(CLASS_FLOW_MISMATCH)
+        );
+        let mut d = declared("web", Class::Ingress, 8080);
+        d.to = Target::Addr {
+            addr: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            port: 80,
+        };
+        assert_eq!(
+            reason_of(&d.check().expect_err("outward ingress")),
+            Some(CLASS_FLOW_MISMATCH)
+        );
+        // A health endpoint scopes paths, and only a health endpoint does.
+        let mut d = declared("probe", Class::Health, 0);
+        d.health_paths.clear();
+        assert_eq!(
+            reason_of(&d.check().expect_err("no scoped path")),
+            Some(HEALTH_PATH_NOT_SCOPED)
+        );
+        let mut d = declared("probe", Class::Health, 0);
+        d.health_paths = vec!["/ok?x=1".to_owned()];
+        assert_eq!(
+            reason_of(&d.check().expect_err("a query is not a path")),
+            Some(HEALTH_PATH_NOT_SCOPED)
+        );
+        let mut d = declared("db", Class::Database, 5432);
+        d.health_paths = vec!["/healthz".to_owned()];
+        assert_eq!(
+            reason_of(&d.check().expect_err("not a health endpoint")),
+            Some(CLASS_FLOW_MISMATCH)
+        );
+        // A DNS destination pins its addresses.
+        let mut d = declared("db", Class::Database, 5432);
+        d.to = Target::Dns {
+            name: "db.internal".to_owned(),
+            allowed: vec![],
+            port: 5432,
+        };
+        assert_eq!(
+            reason_of(&d.check().expect_err("unpinned dns")),
+            Some(DNS_NOT_PINNED)
+        );
+        let mut d = declared("db", Class::Database, 5432);
+        d.to = Target::Dns {
+            name: "*.internal".to_owned(),
+            allowed: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+            port: 5432,
+        };
+        assert_eq!(
+            reason_of(&d.check().expect_err("a wildcard is not a name")),
+            Some(HOST_UNSUPPORTED)
+        );
+        // The bounds.
+        let mut d = declared("db", Class::Database, 5432);
+        d.slots = MAX_SLOTS_PER_GRANT + 1;
+        assert_eq!(
+            reason_of(&d.check().expect_err("too many slots")),
+            Some(TOO_MANY_SLOTS)
+        );
+        let mut d = declared("db", Class::Database, 5432);
+        d.max_buffer_bytes = MAX_BUFFER_BYTES + 1;
+        assert_eq!(
+            reason_of(&d.check().expect_err("buffer too large")),
+            Some(BUFFER_OUT_OF_RANGE)
+        );
+        assert!(declared("db", Class::Database, 5432).check().is_ok());
+    }
+
+    #[test]
+    fn an_endpoint_id_is_the_incarnation_and_the_whole_declaration() {
+        let d = declared("db", Class::Database, 5432);
+        let a = EndpointId::derive("inc-1", &d);
+        assert_eq!(a, EndpointId::derive("inc-1", &d));
+        assert_ne!(a, EndpointId::derive("inc-2", &d));
+        let mut moved = d.clone();
+        moved.to = Target::Addr {
+            addr: IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)),
+            port: 9,
+        };
+        assert_ne!(
+            a,
+            EndpointId::derive("inc-1", &moved),
+            "a changed destination is a different endpoint, so a live id cannot be re-pointed"
+        );
+        let mut wider = d.clone();
+        wider.slots += 1;
+        assert_ne!(a, EndpointId::derive("inc-1", &wider));
+        assert_eq!(EndpointId::parse_hex(&a.hex()), Some(a));
+        assert_eq!(EndpointId::parse_hex("nope"), None);
+    }
+
+    #[test]
+    fn a_table_refuses_a_duplicate_name_and_a_reused_loopback_port() {
+        let ok = Declarations::load(vec![
+            declared("queue", Class::Queue, 5001),
+            declared("db", Class::Database, 5432),
+            declared("web", Class::Ingress, 8080),
+            declared("probe", Class::Health, 0),
+        ])
+        .expect("a valid table");
+        assert_eq!(ok.egress_names(), vec!["db", "queue"]);
+        assert_eq!(ok.ingress_names(), vec!["web"]);
+        assert_eq!(
+            ok.health(),
+            vec![HealthEndpoint {
+                name: "probe".to_owned(),
+                port: 8080,
+                paths: vec!["/healthz".to_owned()],
+            }]
+        );
+        let dup = Declarations::load(vec![
+            declared("db", Class::Database, 5432),
+            declared("db", Class::Queue, 5001),
+        ])
+        .expect_err("a duplicate name");
+        assert_eq!(reason_of(&dup), Some(NAME_INVALID));
+        let port = Declarations::load(vec![
+            declared("db", Class::Database, 5432),
+            declared("queue", Class::Queue, 5432),
+        ])
+        .expect_err("a reused job port");
+        assert_eq!(reason_of(&port), Some(HOST_UNSUPPORTED));
+        // An egress and an ingress endpoint may share a number: one port is
+        // inside the job's namespace and one is on the host.
+        Declarations::load(vec![
+            declared("db", Class::Database, 5432),
+            declared("web", Class::Ingress, 5432),
+        ])
+        .expect("two sides, two spaces");
+        // An ingress and the readiness of the same job server name one job
+        // port. That is the ordinary case and stays allowed.
+        Declarations::load(vec![
+            declared("web", Class::Ingress, 9001),
+            declared("probe", Class::Health, 0),
+        ])
+        .expect("one job server, an ingress and a readiness");
+        // Two health endpoints on one job port are refused: readiness is
+        // admitted by port, so one port would name two path sets.
+        let mut second = declared("probe2", Class::Health, 0);
+        second.health_paths = vec!["/admin".to_owned()];
+        let two = Declarations::load(vec![declared("probe", Class::Health, 0), second])
+            .expect_err("two health endpoints on one job port");
+        assert_eq!(reason_of(&two), Some(HOST_UNSUPPORTED));
+        // A job-side port that is both an egress listener inside the job and
+        // another endpoint's job port is refused whichever order it is
+        // declared in: an inbound connection would otherwise land in the
+        // agent's own egress listener and be carried out to the host.
+        for order in [false, true] {
+            let crossed = vec![
+                declared("db", Class::Database, 8080),
+                declared("web", Class::Ingress, 9002),
+            ];
+            let crossed = if order {
+                crossed.into_iter().rev().collect()
+            } else {
+                crossed
+            };
+            let e = Declarations::load(crossed).expect_err("a crossed job-side port");
+            assert_eq!(reason_of(&e), Some(HOST_UNSUPPORTED));
+        }
+    }
+
+    #[test]
+    fn setup_makes_one_pair_per_slot_and_refuses_an_undeclared_name() {
+        let table = Arc::new(
+            Declarations::load(vec![
+                declared("db", Class::Database, 5432),
+                declared("probe", Class::Health, 0),
+            ])
+            .expect("a valid table"),
+        );
+        let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+        let base = Setup {
+            incarnation: "inc-1".to_owned(),
+            declarations: Arc::clone(&table),
+            granted: vec!["db".to_owned()],
+            health: true,
+            expires_unix_ms: clock.now_ms() + 60_000,
+            clock: Arc::clone(&clock),
+            resolver: Arc::new(SystemResolver),
+            ledger: None,
+            defeat: Defeat::None,
+        };
+        let pairs = base.open().expect("setup");
+        // Two endpoints, two slots each, so four descriptors from
+        // RELAY_FD_BASE, and the agent's table says so.
+        assert_eq!(pairs.job_ends.len(), 4);
+        assert_eq!(pairs.agent.fd_count(), 4);
+        assert_eq!(pairs.agent.endpoints[0].first_fd, RELAY_FD_BASE);
+        assert_eq!(pairs.agent.endpoints[1].first_fd, RELAY_FD_BASE + 2);
+        // The agent's table carries no host destination at all.
+        let arg = pairs.agent.to_arg();
+        assert!(!arg.contains("addr"), "{arg}");
+        assert!(!arg.contains("dns"), "{arg}");
+        assert_eq!(AgentSpec::parse(&arg).expect("round trip"), pairs.agent);
+        let ids = pairs.relay.endpoint_ids();
+        assert_eq!(
+            ids.get("db"),
+            Some(&EndpointId::derive("inc-1", table.get("db").unwrap()))
+        );
+        drop(pairs);
+
+        let undeclared = Setup {
+            incarnation: "inc-1".to_owned(),
+            declarations: Arc::clone(&table),
+            granted: vec!["whatever-the-caller-wants".to_owned()],
+            health: false,
+            expires_unix_ms: clock.now_ms() + 60_000,
+            clock: Arc::clone(&clock),
+            resolver: Arc::new(SystemResolver),
+            ledger: None,
+            defeat: Defeat::None,
+        }
+        .open()
+        .expect_err("an undeclared endpoint");
+        assert_eq!(reason_of(&undeclared), Some(ENDPOINT_NOT_DECLARED));
+
+        // A spec cannot name a health endpoint: only the daemon reaches it.
+        let health = Setup {
+            incarnation: "inc-1".to_owned(),
+            declarations: Arc::clone(&table),
+            granted: vec!["probe".to_owned()],
+            health: false,
+            expires_unix_ms: clock.now_ms() + 60_000,
+            clock: Arc::clone(&clock),
+            resolver: Arc::new(SystemResolver),
+            ledger: None,
+            defeat: Defeat::None,
+        }
+        .open()
+        .expect_err("a health endpoint is not a spec field");
+        assert_eq!(reason_of(&health), Some(HEALTH_NOT_DECLARED));
+
+        // An expiry in the past grants nothing.
+        let expired = Setup {
+            incarnation: "inc-1".to_owned(),
+            declarations: table,
+            granted: vec!["db".to_owned()],
+            health: false,
+            expires_unix_ms: 1,
+            clock,
+            resolver: Arc::new(SystemResolver),
+            ledger: None,
+            defeat: Defeat::None,
+        }
+        .open()
+        .expect_err("an expired grant");
+        assert_eq!(reason_of(&expired), Some(RELAY_EXPIRED));
+    }
+
+    #[test]
+    fn an_open_frame_that_names_a_destination_is_refused_by_name() {
+        let o: Open = serde_json::from_str(r#"{"endpoint":"00","host":"10.0.0.1","port":5432}"#)
+            .expect("the fields are parsed so that they can be refused");
+        assert!(o.names_a_destination());
+        let plain = Open::of(
+            &EndpointId::derive("i", &declared("db", Class::Database, 1)),
+            0,
+        );
+        assert!(!plain.names_a_destination());
+        let wire = serde_json::to_string(&plain).expect("serialize");
+        assert!(!wire.contains("host"), "{wire}");
+        assert!(!wire.contains("port"), "{wire}");
+    }
+
+    #[test]
+    fn a_dns_destination_is_refused_whole_when_it_moves() {
+        let resolver = Arc::new(FixedResolver::new());
+        resolver.set("db.internal", vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]);
+        let mut d = declared("db", Class::Database, 5432);
+        d.to = Target::Dns {
+            name: "db.internal".to_owned(),
+            allowed: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+            port: 5432,
+        };
+        let table = Arc::new(Declarations::load(vec![d]).expect("a valid table"));
+        let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+        let pairs = Setup {
+            incarnation: "inc-1".to_owned(),
+            declarations: table,
+            granted: vec!["db".to_owned()],
+            health: false,
+            expires_unix_ms: clock.now_ms() + 60_000,
+            clock,
+            resolver: Arc::clone(&resolver) as Arc<dyn Resolve>,
+            ledger: None,
+            defeat: Defeat::None,
+        }
+        .open()
+        .expect("setup");
+        let d = pairs.relay.inner.endpoints[0].declared.clone();
+        assert_eq!(
+            pairs.relay.destination(&d).expect("the pinned address"),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 5432)
+        );
+        // The name comes to mean one pinned and one other address.
+        resolver.set(
+            "db.internal",
+            vec![
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                IpAddr::V4(Ipv4Addr::new(10, 0, 0, 7)),
+            ],
+        );
+        let r = pairs
+            .relay
+            .destination(&d)
+            .expect_err("a moved name is refused whole");
+        assert_eq!(reason_of(&r), Some(DNS_NOT_DECLARED));
+        resolver.set("db.internal", vec![]);
+        assert_eq!(
+            reason_of(&pairs.relay.destination(&d).expect_err("nothing")),
+            Some(DNS_UNRESOLVED)
+        );
+    }
+
+    #[test]
+    fn revocation_and_expiry_close_the_gate_for_every_open() {
+        struct Fixed(AtomicU64);
+        impl Clock for Fixed {
+            fn now_ms(&self) -> u64 {
+                self.0.load(Ordering::SeqCst)
+            }
+        }
+        let clock = Arc::new(Fixed(AtomicU64::new(1_000)));
+        let table = Arc::new(
+            Declarations::load(vec![declared("db", Class::Database, 5432)]).expect("table"),
+        );
+        let pairs = Setup {
+            incarnation: "inc-1".to_owned(),
+            declarations: table,
+            granted: vec!["db".to_owned()],
+            health: false,
+            expires_unix_ms: 5_000,
+            clock: Arc::clone(&clock) as Arc<dyn Clock>,
+            resolver: Arc::new(SystemResolver),
+            ledger: None,
+            defeat: Defeat::None,
+        }
+        .open()
+        .expect("setup");
+        assert!(pairs.relay.admit().is_ok());
+        clock.0.store(5_000, Ordering::SeqCst);
+        assert_eq!(
+            reason_of(&pairs.relay.admit().expect_err("expired")),
+            Some(RELAY_EXPIRED)
+        );
+        clock.0.store(1_000, Ordering::SeqCst);
+        pairs.relay.revoke();
+        assert_eq!(
+            reason_of(&pairs.relay.admit().expect_err("revoked")),
+            Some(RELAY_REVOKED)
+        );
+    }
+
+    #[test]
+    fn a_slot_is_spent_once_and_the_bound_is_the_pairs_made_at_setup() {
+        let table = Arc::new(
+            Declarations::load(vec![declared("db", Class::Database, 5432)]).expect("table"),
+        );
+        let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+        let pairs = Setup {
+            incarnation: "inc-1".to_owned(),
+            declarations: table,
+            granted: vec!["db".to_owned()],
+            health: false,
+            expires_unix_ms: clock.now_ms() + 60_000,
+            clock,
+            resolver: Arc::new(SystemResolver),
+            ledger: None,
+            defeat: Defeat::None,
+        }
+        .open()
+        .expect("setup");
+        assert!(pairs.relay.has_slot("db"));
+        assert!(pairs.relay.take(0, 0).is_some());
+        assert!(pairs.relay.take(0, 0).is_none(), "a slot is single use");
+        assert!(pairs.relay.take(0, 1).is_some());
+        assert!(!pairs.relay.has_slot("db"));
+    }
+
+    #[test]
+    fn a_frame_is_bounded_and_a_slot_carries_one_endpoint() {
+        let (a, b) = socketpair().expect("a pair");
+        let id = EndpointId::derive("inc-1", &declared("db", Class::Database, 1));
+        write_frame(a.as_raw_fd(), &Open::of(&id, 3)).expect("write");
+        let got: Open = read_frame(b.as_raw_fd(), Duration::from_secs(1))
+            .expect("read")
+            .expect("a frame");
+        assert_eq!(got.endpoint, id.hex());
+        assert_eq!(got.slot, 3);
+        // A length past the bound is refused rather than allocated.
+        write_all(a.as_raw_fd(), &u32::MAX.to_be_bytes()).expect("write a length");
+        let e = read_frame::<Open>(b.as_raw_fd(), Duration::from_secs(1))
+            .expect_err("an unbounded frame");
+        assert!(e.to_string().contains("out of range"), "{e}");
+    }
+
+    #[test]
+    fn the_pump_carries_both_ways_within_its_bound() {
+        let (a, b) = socketpair().expect("a pair");
+        let (c, d) = socketpair().expect("a pair");
+        let brw = b.as_raw_fd();
+        let crw = c.as_raw_fd();
+        let h = std::thread::spawn(move || pump(brw, crw, MIN_BUFFER_BYTES as usize));
+        write_all(a.as_raw_fd(), b"ping").expect("write");
+        let mut got = [0u8; 4];
+        let deadline = Instant::now() + Duration::from_secs(5);
+        assert!(read_exact_by(d.as_raw_fd(), &mut got, deadline).expect("read"));
+        assert_eq!(&got, b"ping");
+        write_all(d.as_raw_fd(), b"pong").expect("write back");
+        let mut back = [0u8; 4];
+        assert!(read_exact_by(a.as_raw_fd(), &mut back, deadline).expect("read"));
+        assert_eq!(&back, b"pong");
+        drop(a);
+        drop(d);
+        let carried = h.join().expect("the pump").expect("no error");
+        assert_eq!(carried.to_destination, 4);
+        assert_eq!(carried.to_job, 4);
+        drop((b, c));
+    }
+
+    #[test]
+    fn a_relay_binds_and_connects_on_loopback_only() {
+        assert!(loopback_only(&"127.0.0.1:1".parse().unwrap()));
+        assert!(loopback_only(&"[::1]:1".parse().unwrap()));
+        assert!(!loopback_only(&"0.0.0.0:1".parse().unwrap()));
+        assert!(!loopback_only(&"10.0.0.1:1".parse().unwrap()));
+    }
+}

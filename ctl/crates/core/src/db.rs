@@ -871,12 +871,6 @@ impl Database {
         );
         let f = self.features.get(feature_id);
         reasons.extend(crate::executor_trust::feature_blockers(&self.config, f));
-        if let Some(f) = f {
-            reasons.extend(crate::independent_review::reasons(
-                f,
-                self.config.ci_require_independent_review.value,
-            ));
-        }
         if let Some(conflicts) = self.composition_conflicts.get(feature_id) {
             if !conflicts.is_empty() {
                 reasons.push("composition-conflict");
@@ -1229,9 +1223,6 @@ impl Database {
             ci_run_started_at: None,
             ci_run_pid: None,
             ci_code_sha: None,
-            review_verdict: GateVerdict::None,
-            review_head_sha: None,
-            independent_review: None,
             spec_quality: None,
             ci_output: None,
             adopted_ci_evidence: None,
@@ -1965,10 +1956,6 @@ impl Database {
 
     pub fn audit_groups(&self) -> Vec<String> {
         dag::audit_groups(&self.features, &self.groups)
-    }
-
-    pub fn audit_gates(&self) -> Vec<String> {
-        dag::audit_gates(&self.features)
     }
 }
 

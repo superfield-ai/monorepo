@@ -99,7 +99,7 @@ cannot alter):
 - Perform any gate action policy allows. If `policy.yaml` says uid 1000 may
   `merge-feature` in project `ctl` until Friday, an agent under uid 1000 that
   decides to merge will be allowed to — and the audit line will say so.
-- Write `set-ci`, `set-review`, `set-default-branch`, `import --force` into
+- Write `set-ci`, `set-default-branch`, `import --force` into
   its own local plan store. These are files the agent's uid owns; flowd's
   role is policy plus audit. Their fleet-level effect is bounded by the
   previous bullet: they do not by themselves move trunk.
@@ -240,7 +240,7 @@ answered with `Error{kind: "protocol", ...}` and nothing else is read.
   "dry_run":   false }              // new: workctl-flow-show-dry-run, see below
 
 { "protocol": 1, "kind": "gate",
-  "command":   "merge-feature",     // set-ci | set-review | merge-feature |
+  "command":   "merge-feature",     // set-ci | merge-feature |
                                     // set-default-branch | import
   "project":   "ctl",
   "feature_id":"flowd-secrets",
@@ -632,7 +632,7 @@ separate-uid) install must actually do, not merely read about.
 gate:
   - uid: 1000                          # from SO_PEERCRED
     project: ctl                       # or "*"
-    commands: [merge-feature, set-ci, set-review]   # subset of the gate family
+    commands: [merge-feature, set-ci]   # subset of the gate family
     expires_at: 2026-09-05T18:00:00Z   # optional; absent = does not expire.
                                        # Mirrors the claim lease: a grant that
                                        # lapses on its own.
@@ -775,7 +775,7 @@ slot is free only after both.
    | command | flowd does | `args` |
    |---|---|---|
    | `merge-feature` | Requires a run-ledger line: `project`, `sha == args.head_sha`, `workflow_hash == args.workflow_hash`, `exit_code == 0`. Missing → `refused` ("flowd has no passing run for 6926e54 under workflow hash …; run `forgectl sync-all <id>`"). Then, in a private clone under `~/.local/state/flowd/repos/<project>` kept in sync by fetch: fetch `args.branch` from the caller's repo path, verify it fast-forwards or merges cleanly onto the remote trunk tip `args.expected_trunk_sha`, create the merge commit as `push.git_identity`, `git push --force-with-lease=<trunk>:<expected_trunk_sha>` to `push.remote` with `push.key`. Return the new trunk sha. The caller then fetches, fast-forwards its own trunk, deletes the branch and updates the plan store — all in the caller's own files, as today. | `head_sha`, `branch`, `workflow_hash`, `expected_trunk_sha` |
-   | `set-ci`, `set-review`, `set-default-branch`, `import` | Policy + audit only; returns `done`. The caller performs the local write. (These write the caller's own plan store; flowd's contribution is that the act is policy-gated, expiring, and recorded where the caller cannot edit — see §2.) | command-specific echo |
+   | `set-ci`, `set-default-branch`, `import` | Policy + audit only; returns `done`. The caller performs the local write. (These write the caller's own plan store; flowd's contribution is that the act is policy-gated, expiring, and recorded where the caller cannot edit — see §2.) | command-specific echo |
 
    The merge is performed from flowd's own clone, not the caller's
    worktree, because flowd must not write into files the caller owns and
@@ -1307,7 +1307,7 @@ Carried, not closed:
   directory, its ownership dance, and what `docker inspect` (now
   flowd-only) still shows — is required before `flowd-secrets` ships, not
   assumed from this description.
-- **`set-ci`/`set-review` through flowd are policy+audit only.** Whether
+- **`set-ci` through flowd is policy+audit only.** Whether
   they should also require a matching run-ledger line (as `merge-feature`
   does) is a cheap strengthening; left out of `flowd-gate-authority`'s
   first cut so that the ledger's shape settles first.

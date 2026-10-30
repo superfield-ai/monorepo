@@ -561,7 +561,7 @@ fn dispatch_one_unit_at(
     } else {
         DispatchOutcome::NoProgress(match report_hold {
             Some(reason) => format!("held from merge: {}", reason),
-            None => "no observable progress (status/branch/CI/review unchanged)".to_string(),
+            None => "no observable progress (status/branch/CI unchanged)".to_string(),
         })
     }
 }

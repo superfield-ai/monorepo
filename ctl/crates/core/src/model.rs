@@ -61,48 +61,6 @@ impl std::str::FromStr for FeatureStatus {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum GateVerdict {
-    Pass,
-    Advisory,
-    Fail,
-    Blocker,
-    None,
-}
-
-impl GateVerdict {
-    pub fn is_acceptable(self) -> bool {
-        matches!(self, GateVerdict::Pass | GateVerdict::Advisory)
-    }
-}
-
-impl std::fmt::Display for GateVerdict {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let s = match self {
-            GateVerdict::Pass => "pass",
-            GateVerdict::Advisory => "advisory",
-            GateVerdict::Fail => "fail",
-            GateVerdict::Blocker => "blocker",
-            GateVerdict::None => "none",
-        };
-        write!(f, "{}", s)
-    }
-}
-
-impl std::str::FromStr for GateVerdict {
-    type Err = String;
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s {
-            "pass" => Ok(GateVerdict::Pass),
-            "advisory" => Ok(GateVerdict::Advisory),
-            "fail" => Ok(GateVerdict::Fail),
-            "blocker" => Ok(GateVerdict::Blocker),
-            "none" => Ok(GateVerdict::None),
-            _ => Err(format!("unknown verdict: {}", s)),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FeatureKind {
     Feature,
     DevScout,

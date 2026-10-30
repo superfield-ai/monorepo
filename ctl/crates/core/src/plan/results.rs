@@ -880,7 +880,7 @@ mod tests {
     /// `required-check-missing` reason actually reads: a branch sha and
     /// nothing else that would introduce an unrelated reason into the
     /// result, so a test asserting this one reason's absence is not also
-    /// silently depending on `mergeable`/`review_verdict`/etc. being right.
+    /// silently depending on `mergeable`/`draft`/etc. being right.
     fn minimal_feature(id: &str, branch_sha: &str) -> crate::types::Feature {
         crate::types::Feature {
             archived_at: None,
@@ -923,9 +923,6 @@ mod tests {
             ci_run_started_at: None,
             ci_run_pid: None,
             ci_code_sha: None,
-            review_verdict: crate::model::GateVerdict::None,
-            review_head_sha: None,
-            independent_review: None,
             spec_quality: None,
             ci_output: None,
             adopted_ci_evidence: None,

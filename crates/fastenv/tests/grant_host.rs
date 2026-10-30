@@ -128,6 +128,7 @@ impl Job {
             command: command.iter().map(|s| s.to_string()).collect(),
             map_user: None,
             barrier: false,
+            relay: None,
         }
     }
 
@@ -1256,6 +1257,7 @@ fn grant_host_an_overlay_fork_runs_rootless_and_discards_clean() {
         ],
         map_user: None,
         barrier: false,
+        relay: None,
     };
     let out = Command::new(GRANT_PATH)
         .args(spec.to_args())
@@ -1429,6 +1431,9 @@ impl fastenv::launcher::barrier::conformance::HoldLauncher for GrantHold {
             // The installed launcher leaves the job the descriptors it
             // inherited, so there is no capture pipe to hand over.
             output: None,
+            // On the fastenv-ns path the relay agent is a child of the job's
+            // own PID 1, so the kernel reaps it with the namespace.
+            relay_agent: None,
         })
     }
 }

@@ -44,9 +44,6 @@
             ci_run_started_at: None,
             ci_run_pid: None,
             ci_code_sha: None,
-            review_verdict: GateVerdict::None,
-            review_head_sha: None,
-            independent_review: None,
             spec_quality: None,
             ci_output: None,
             adopted_ci_evidence: None,
@@ -105,8 +102,6 @@
         f.ci_checks_green = true;
         f.ci_tests_executed = 10;
         f.ci_head_sha = Some("abc".to_string());
-        f.review_verdict = GateVerdict::Pass;
-        f.review_head_sha = Some("abc".to_string());
         f
     }
 
@@ -467,16 +462,6 @@
     }
 
     #[test]
-    fn merge_ready_advisory_ok() {
-        let mut db = Database::new();
-        let mut f = make_mergeable_feature("a");
-        f.review_verdict = GateVerdict::Advisory;
-        db.add_feature(f);
-        let reasons = db.check_merge_ready("a");
-        assert!(!reasons.contains(&"review-fail"));
-    }
-
-    #[test]
     fn merge_ready_pr_not_mergeable() {
         let mut db = Database::new();
         let mut f = make_mergeable_feature("a");
@@ -491,7 +476,6 @@
         let mut f = make_mergeable_feature("a");
         f.branch_sha = None;
         f.mergeable = false;
-        f.review_head_sha = None;
         db.add_feature(f);
         let reasons = db.check_merge_ready("a");
         assert!(reasons.contains(&"no-branch"));
@@ -541,31 +525,18 @@
         assert!(db.check_merge_ready("a").contains(&"ci-report-missing"));
     }
 
-    /// `ci.require_independent_review` reaches `check_merge_ready` through
-    /// `Database::config`: off, a feature with no independent verdict is not
-    /// refused for it; on, it is, until a readable passing one for the branch
-    /// head is stored (`workctl-independent-reviewer-readonly-verdict`).
+    /// A review is not a CI primitive: a feature with no review data of any
+    /// kind carries no review reason, and a red CI still blocks it.
     #[test]
-    fn merge_ready_needs_the_independent_verdict_only_when_the_project_requires_it() {
+    fn merge_ready_has_no_review_reasons() {
         let mut db = Database::new();
         db.add_feature(make_mergeable_feature("a"));
-        let sha = db.features["a"].branch_sha.clone().unwrap();
-        assert!(!db.check_merge_ready("a").iter().any(|r| r.starts_with("independent-review")));
+        assert!(db.check_merge_ready("a").is_empty());
 
-        let mut config = crate::config::Config::default();
-        config.ci_require_independent_review = crate::config::Resolved {
-            value: true,
-            layer: crate::config::Layer::Project,
-        };
-        db.set_config(config);
-        assert!(db.check_merge_ready("a").contains(&"independent-review-missing"));
-
-        db.features.get_mut("a").unwrap().independent_review = Some(crate::IndependentReview {
-            sha,
-            verdict: r#"{"pass": true, "findings": []}"#.to_string(),
-            recorded_at: 0,
-        });
-        assert!(!db.check_merge_ready("a").iter().any(|r| r.starts_with("independent-review")));
+        db.features.get_mut("a").unwrap().ci_checks_green = false;
+        let reasons = db.check_merge_ready("a");
+        assert!(!reasons.iter().any(|r| r.contains("review")));
+        assert!(reasons.contains(&"checks-not-green"));
     }
 
     #[test]
@@ -573,7 +544,6 @@
         let mut db = Database::new();
         let mut f = make_mergeable_feature("a");
         f.branch_sha = None;
-        f.review_head_sha = None;
         db.add_feature(f);
         assert!(db.check_merge_ready("a").contains(&"no-branch"));
     }

@@ -69,9 +69,6 @@
             ci_run_started_at: None,
             ci_run_pid: None,
             ci_code_sha: None,
-            review_verdict: GateVerdict::None,
-            review_head_sha: None,
-            independent_review: None,
             spec_quality: None,
             ci_output: None,
             adopted_ci_evidence: None,
@@ -372,8 +369,6 @@
         f.ci_head_sha = Some("cccc333".to_string());
         f.ci_run_id = Some("20260823T141530Z-auth".to_string());
         f.ci_output = Some("test result: FAILED. 1 failed".to_string());
-        f.review_verdict = GateVerdict::Advisory;
-        f.review_head_sha = Some("dddd444".to_string());
         f.claimed_by = Some("agent-7".to_string());
         f.claimed_at = Some(1_700_000_400);
         db.add_feature(f);
@@ -405,8 +400,6 @@
             got.ci_output.as_deref(),
             Some("test result: FAILED. 1 failed")
         );
-        assert_eq!(got.review_verdict, GateVerdict::Advisory);
-        assert_eq!(got.review_head_sha.as_deref(), Some("dddd444"));
         assert_eq!(got.claimed_by.as_deref(), Some("agent-7"));
         assert_eq!(got.claimed_at, Some(1_700_000_400));
 
@@ -475,6 +468,42 @@
             DerivedFeature::default(),
             "an unreadable cache must cost no more than a missing one"
         );
+
+        cleanup(&path);
+    }
+
+    /// A `derived.json` written before the review primitive was removed still
+    /// loads: the old review keys are ignored on read, the real derived facts
+    /// beside them survive, and saving the store does not write them back.
+    #[test]
+    fn a_legacy_cache_with_review_fields_loads_and_saving_drops_them() {
+        let path = store("forgectl-plan-sidecar-legacy-review-test");
+
+        std::fs::create_dir_all(paths::sidecar_dir(&path)).unwrap();
+        std::fs::write(
+            derived_path(&path),
+            r#"{"features": {"auth": {
+                "branch_sha": "aaaa111",
+                "ci_checks_green": true,
+                "review_verdict": "Pass",
+                "review_head_sha": "aaaa111",
+                "independent_review": {"sha": "aaaa111", "verdict": "{}", "recorded_at": 0}
+            }}}"#,
+        )
+        .unwrap();
+
+        let mut db = Database::new();
+        db.add_feature(feature("auth"));
+        hydrate(&path, &mut db).expect("a legacy cache must hydrate");
+        assert_eq!(db.features["auth"].branch_sha.as_deref(), Some("aaaa111"));
+        assert!(db.features["auth"].ci_checks_green);
+
+        write(&path, &db, &mut Baseline::default()).unwrap();
+        let text = std::fs::read_to_string(derived_path(&path)).unwrap();
+        assert!(text.contains("aaaa111"), "the real facts are kept: {text}");
+        for gone in ["review_verdict", "review_head_sha", "independent_review"] {
+            assert!(!text.contains(gone), "{gone} must not be written back: {text}");
+        }
 
         cleanup(&path);
     }

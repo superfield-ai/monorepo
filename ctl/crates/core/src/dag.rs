@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::barrier::{self, Gates};
-use crate::model::{FeatureStatus, GateVerdict};
+use crate::model::FeatureStatus;
 use crate::rank::OrderingKey;
 use crate::types::{CompletionRule, Feature, Group, GroupChild, SelectRecord};
 
@@ -379,19 +379,6 @@ pub fn check_merge_ready(
     if require_test_evidence && f.ci_tests_collected == 0 && f.ci_checks_green && !f.draft {
         reasons.push("ci-report-missing");
     }
-    // One honest reason per block. No verdict recorded is `review-missing`,
-    // never a failure or a stale verdict that nobody ever gave. A verdict
-    // that exists is judged on its own: unacceptable, or about another sha.
-    if f.review_verdict == GateVerdict::None {
-        reasons.push("review-missing");
-    } else {
-        if !f.review_verdict.is_acceptable() {
-            reasons.push("review-fail");
-        }
-        if f.review_head_sha.as_deref() != f.branch_sha.as_deref() {
-            reasons.push("review-stale");
-        }
-    }
     if f.branch_sha.is_none() {
         reasons.push("no-branch");
     }
@@ -464,11 +451,7 @@ pub fn recompute_status(f: &mut Feature, now: u64) -> bool {
         FeatureStatus::InProgress
     } else if f.branch_sha.is_none() || f.draft {
         FeatureStatus::Specced
-    } else if !(f.ci_checks_green
-        && f.ci_head_sha.as_deref() == f.branch_sha.as_deref()
-        && f.review_verdict.is_acceptable()
-        && f.review_head_sha.as_deref() == f.branch_sha.as_deref())
-    {
+    } else if !(f.ci_checks_green && f.ci_head_sha.as_deref() == f.branch_sha.as_deref()) {
         FeatureStatus::Coded
     } else {
         FeatureStatus::Qa
@@ -1710,24 +1693,6 @@ pub fn audit_groups(
                     }
                 }
             }
-        }
-    }
-    issues
-}
-
-pub fn audit_gates(features: &HashMap<String, Feature>) -> Vec<String> {
-    let mut issues = Vec::new();
-    for (id, f) in features {
-        if f.status.is_done() {
-            continue;
-        }
-        if f.branch_sha.is_some() && f.review_head_sha.as_deref() != f.branch_sha.as_deref() {
-            issues.push(format!(
-                "{}: review SHA stale (review={}, branch={})",
-                id,
-                f.review_head_sha.as_deref().unwrap_or("none"),
-                f.branch_sha.as_deref().unwrap_or("none")
-            ));
         }
     }
     issues

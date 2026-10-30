@@ -1335,7 +1335,7 @@ impl Install {
     /// every gate command on every project, plus the registered projects.
     pub fn write_policy(&self, projects: &[ProjectSpec]) {
         let mut text = String::from(
-            "gate:\n  - uid: 0\n    project: \"*\"\n    commands: [merge-feature, set-ci, set-review, set-default-branch, import]\n",
+            "gate:\n  - uid: 0\n    project: \"*\"\n    commands: [merge-feature, set-ci, set-default-branch, import]\n",
         );
         if projects.is_empty() {
             text.push_str("projects: []\n");

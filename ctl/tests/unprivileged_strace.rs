@@ -285,7 +285,7 @@ fn a_user_mode_loop_opens_nothing_under_a_root_folder() {
     std::fs::write(
         scratch.home.join(".config/flowd/policy.yaml"),
         format!(
-            "gate:\n  - uid: {uid}\n    project: \"*\"\n    commands: [merge-feature, set-ci, set-review]\n    features: [\"*\"]\n"
+            "gate:\n  - uid: {uid}\n    project: \"*\"\n    commands: [merge-feature, set-ci]\n    features: [\"*\"]\n"
         ),
     )
     .unwrap();

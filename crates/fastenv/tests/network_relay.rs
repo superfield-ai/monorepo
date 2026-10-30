@@ -1,0 +1,2551 @@
+// network_relay.rs — the bounded TCP relay, driven end to end (feature
+// `fastenv-network-relay`).
+//
+// Canonical docs:
+//   - crates/fastenv/docs/service-seam.md ("The bounded TCP relay, as
+//     implemented", and the capability and refusal matrix)
+//   - crates/fastenv/docs/redesign-architecture.md section 3 (the grant)
+//
+// What is real here. The queue API, the database, the collector and the
+// unauthorized endpoint canary are four separate operating-system processes,
+// each listening on its own loopback TCP port and recording to its own fsynced
+// file what it was actually sent. The worker is a fifth process: it is the job
+// the daemon prepares and activates, and it completes real work across all
+// three services and then serves a port of its own. The daemon is a sixth
+// process, serving the version 1 socket behind the socket grant. Every relay
+// pair is a real `AF_UNIX` socketpair made before the job was launched, and
+// every byte of work crosses one. The relay agent is a real process holding
+// the job's ends and nothing else.
+//
+// What is a fixture. cgroup v2 delegation (`wire_server::fixture`, as in
+// wire_lifecycle.rs) and the launcher: `RelayHold` forks the agent and then a
+// child that holds at the same barrier code fastenv-ns runs and execs, in the
+// host's own network namespace. So this run proves the relay protocol, the
+// immutable endpoint ids, the on-connect destination and DNS validation, the
+// bounds, the budget charge, expiry, revocation, the death of either half, and
+// every refusal. It proves no network containment, because nothing here
+// unshares a network namespace: the loopback-only grant namespace is
+// `ns::setup_and_fork`'s, and the grant-tier run of this feature is
+// `grant_host_relay_carries_a_job_in_its_own_network_namespace` below, which
+// needs the named host-grant prerequisites and reports itself not run without
+// them. This file is developer-host (advisory) evidence, never grant-tier
+// proof, and no profile is supported because of it.
+//
+// Defeat runs, at the end of this file. All three use one unauthorized
+// endpoint canary: a declared-to-nobody loopback service that records every
+// connection and every byte it receives. Undefeated the canary's record is
+// empty in every one of them.
+//   - `defeat_run_caller_selected_destinations_reach_the_endpoint_canary`
+//     honours a host and port the job named in its open frame instead of the
+//     immutable endpoint id's declared destination, the way a SOCKS or HTTP
+//     CONNECT proxy does.
+//   - `defeat_run_a_leaked_relay_control_descriptor_reaches_the_endpoint_canary`
+//     hands the job a control descriptor for an endpoint its grant does not
+//     name, the way a relay that passes descriptors around does.
+//   - `defeat_run_without_endpoint_binding_one_slot_reaches_every_endpoint`
+//     stops binding a slot to one endpoint id, so one granted slot addresses
+//     every endpoint the daemon declares.
+//   - `defeat_run_without_the_expiry_check_a_revoked_grant_keeps_carrying`
+//     authorizes once at setup instead of on every open.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::CString;
+use std::fs::File;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use fastenv::backend::{
+    Backend, Credentials, DeploymentId, Envelope, Generation, ImageRef, IncarnationId, Limits,
+    Mutation, NetworkSpec, Operation, OperationState, ReadinessProbe, RequestId, Scope, ServiceId,
+    ServiceSpec, SessionId, UnixTransport, WireBackend,
+};
+use fastenv::journal::{Clock, SystemClock};
+use fastenv::launcher::barrier::{host_boot_id, read_line, Held, HoldLauncher};
+use fastenv::ns;
+use fastenv::quota::admission::{DomainConfig, Ledger, Resources};
+use fastenv::relay::{
+    self, AgentSpec, Class, Declarations, Declared, EndpointId, FixedResolver, Open, Pairs,
+    Resolve, Setup, SystemResolver, Target, RELAY_FD_BASE,
+};
+use fastenv::socket_grant::{Enrollment, Grant, Peer};
+use fastenv::wire_server::{self, fixture};
+use serde_json::{json, Value};
+
+const CALLER: &str = "caller";
+const JOB: &str = "job-network-relay";
+const DEPLOYMENT: &str = "shop";
+const SERVICE: &str = "render";
+
+/// The planted byte string a defeated relay carries to the canary. The canary
+/// records every byte it is sent, so finding this in its record is the
+/// detection.
+const CANARY_SECRET: &str = "canary-secret-9f2b7e4c";
+
+fn digest() -> String {
+    format!("sha256:{}", "e".repeat(64))
+}
+
+fn uuid(n: u64) -> String {
+    format!("00000000-0000-4000-8000-{n:012x}")
+}
+
+fn set(v: &[&str]) -> BTreeSet<String> {
+    v.iter().map(|s| s.to_string()).collect()
+}
+
+fn tmpdir(tag: &str) -> tempfile::TempDir {
+    let base = PathBuf::from(std::env::var_os("HOME").expect("HOME")).join("tmp");
+    std::fs::create_dir_all(&base).unwrap();
+    tempfile::Builder::new()
+        .prefix(&format!("fe-nr-{tag}-"))
+        .tempdir_in(&base)
+        .unwrap()
+}
+
+/// Ports already handed out in this process. The kernel may hand the same
+/// ephemeral port back as soon as it is released, and two declarations of one
+/// table may not share a loopback port, so a port is never handed out twice.
+static TAKEN_PORTS: std::sync::Mutex<BTreeSet<u16>> = std::sync::Mutex::new(BTreeSet::new());
+
+/// A free loopback port, found by binding and releasing one. A declaration
+/// names a port, so a test that runs beside others has to pick one that is
+/// free rather than hard-code it.
+fn free_port() -> u16 {
+    for _ in 0..256 {
+        let port = {
+            let l = TcpListener::bind("127.0.0.1:0").expect("bind an ephemeral port");
+            l.local_addr().expect("the bound address").port()
+        };
+        if TAKEN_PORTS
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(port)
+        {
+            return port;
+        }
+    }
+    panic!("no unused loopback port was found");
+}
+
+fn localhost(port: u16) -> SocketAddr {
+    SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port)
+}
+
+// ---- the peer processes ------------------------------------------------------
+
+/// One host service, as its own process: it listens on a loopback port, writes
+/// its greeting if it has one, and appends every line it is sent to an fsynced
+/// record file. The canary is one of these; its record is the detection.
+struct PeerProcess {
+    child: Child,
+    port: u16,
+    record: PathBuf,
+}
+
+impl PeerProcess {
+    fn start(dir: &Path, name: &'static str, greeting: &str) -> PeerProcess {
+        let record = dir.join(format!("{name}.record"));
+        let port_file = dir.join(format!("{name}.port"));
+        for p in [&record, &port_file] {
+            let _ = std::fs::remove_file(p);
+        }
+        let child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "network_relay_peer_helper",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("FASTENV_NR_PEER", "1")
+            .env("FASTENV_NR_PEER_NAME", name)
+            .env("FASTENV_NR_PEER_GREETING", greeting)
+            .env("FASTENV_NR_PEER_RECORD", &record)
+            .env("FASTENV_NR_PEER_PORT_FILE", &port_file)
+            .stdin(Stdio::null())
+            .spawn()
+            .unwrap_or_else(|e| panic!("spawn the {name} peer: {e}"));
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let port = loop {
+            if let Ok(s) = std::fs::read_to_string(&port_file) {
+                if let Ok(p) = s.trim().parse::<u16>() {
+                    break p;
+                }
+            }
+            assert!(Instant::now() < deadline, "the {name} peer never listened");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        PeerProcess {
+            child,
+            port,
+            record,
+        }
+    }
+
+    /// Every line this peer was actually sent.
+    fn lines(&self) -> Vec<String> {
+        std::fs::read_to_string(&self.record)
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// Wait until the record holds `want`, or give up.
+    fn wait_for(&self, want: &str, within: Duration) -> bool {
+        let deadline = Instant::now() + within;
+        loop {
+            if self.lines().iter().any(|l| l.contains(want)) {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    /// Nothing reached this peer at all. The canary's whole job.
+    fn untouched(&self) -> bool {
+        self.lines().is_empty()
+    }
+}
+
+impl Drop for PeerProcess {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// A peer process: not a test. It runs only when the harness starts this
+/// binary again with FASTENV_NR_PEER=1.
+#[test]
+fn network_relay_peer_helper() {
+    if std::env::var("FASTENV_NR_PEER").as_deref() != Ok("1") {
+        return;
+    }
+    let name = std::env::var("FASTENV_NR_PEER_NAME").unwrap_or_default();
+    let greeting = std::env::var("FASTENV_NR_PEER_GREETING").unwrap_or_default();
+    let record = PathBuf::from(std::env::var_os("FASTENV_NR_PEER_RECORD").unwrap());
+    let port_file = PathBuf::from(std::env::var_os("FASTENV_NR_PEER_PORT_FILE").unwrap());
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().unwrap().port();
+    let tmp = port_file.with_extension("tmp");
+    std::fs::write(&tmp, port.to_string()).unwrap();
+    std::fs::rename(&tmp, &port_file).unwrap();
+    eprintln!("peer {name} on 127.0.0.1:{port}");
+    for stream in listener.incoming() {
+        let Ok(mut stream) = stream else { continue };
+        let record = record.clone();
+        let greeting = greeting.clone();
+        std::thread::spawn(move || {
+            let append = |line: &str| {
+                let mut f = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&record)
+                    .expect("open the record");
+                writeln!(f, "{line}").expect("append");
+                f.sync_all().expect("fsync the record");
+            };
+            if !greeting.is_empty() {
+                if stream
+                    .write_all(format!("{greeting}\n").as_bytes())
+                    .is_err()
+                {
+                    return;
+                }
+                let _ = stream.flush();
+            }
+            let peer = stream.try_clone().expect("clone");
+            let mut r = BufReader::new(peer);
+            let mut line = String::new();
+            while let Ok(n) = r.read_line(&mut line) {
+                if n == 0 {
+                    break;
+                }
+                append(line.trim_end());
+                if stream.write_all(b"OK\n").is_err() {
+                    break;
+                }
+                let _ = stream.flush();
+                line.clear();
+            }
+        });
+    }
+}
+
+// ---- the worker: the job the daemon prepares --------------------------------
+
+/// The worker process: not a test. It is the job's entrypoint, and it does the
+/// work the relay exists for. Every port it uses is a loopback port inside its
+/// own namespace; it never names a host.
+#[test]
+fn network_relay_worker_helper() {
+    if std::env::var("FASTENV_NR_WORKER").as_deref() != Ok("1") {
+        return;
+    }
+    let port = |k: &str| -> u16 {
+        std::env::var(k)
+            .unwrap_or_else(|_| panic!("{k}"))
+            .parse()
+            .unwrap()
+    };
+    let done = PathBuf::from(std::env::var_os("FASTENV_NR_DONE").unwrap());
+    let queue = port("FASTENV_NR_JOB_QUEUE_PORT");
+    let db = port("FASTENV_NR_JOB_DB_PORT");
+    let collector = port("FASTENV_NR_JOB_COLLECTOR_PORT");
+    let serve = port("FASTENV_NR_JOB_SERVE_PORT");
+
+    // The workload holds no relay descriptor: the launcher gives them to the
+    // agent and the job closes every descriptor above the status fd before it
+    // execs. Record what it actually has, so the claim is measured.
+    let mut fds: Vec<String> = std::fs::read_dir("/proc/self/fd")
+        .map(|it| {
+            it.filter_map(Result::ok)
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    fds.sort();
+    let relay_fd_open = (RELAY_FD_BASE..RELAY_FD_BASE + 64)
+        // SAFETY: fcntl on a descriptor number.
+        .filter(|fd| unsafe { libc::fcntl(*fd, libc::F_GETFD) } >= 0)
+        .count();
+
+    let mut report = vec![
+        format!("fds {}", fds.join(",")),
+        format!("relay-descriptors {relay_fd_open}"),
+    ];
+
+    // Serve this job's own port before the work, so an ingress connection or a
+    // readiness probe that arrives first is answered.
+    let listener = TcpListener::bind(localhost(serve)).expect("the job's own port");
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            std::thread::spawn(move || {
+                let peer = stream.try_clone().expect("clone");
+                let mut r = BufReader::new(peer);
+                let mut line = String::new();
+                if r.read_line(&mut line).is_err() {
+                    return;
+                }
+                let line = line.trim_end().to_owned();
+                // One port, two shapes: a readiness probe is an HTTP request
+                // line, and declared ingress carries the application's own
+                // bytes.
+                let reply = if let Some(rest) = line.strip_prefix("GET ") {
+                    let path = rest.split_whitespace().next().unwrap_or("");
+                    match path {
+                        "/healthz" => {
+                            "HTTP/1.0 200 OK\r\nContent-Length: 5\r\n\r\nready".to_owned()
+                        }
+                        _ => "HTTP/1.0 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_owned(),
+                    }
+                } else {
+                    format!("HELLO {line}\n")
+                };
+                let _ = stream.write_all(reply.as_bytes());
+                let _ = stream.flush();
+                let _ = stream.shutdown(std::net::Shutdown::Write);
+            });
+        }
+    });
+
+    // The work: take a job from the queue API, write it to the database, and
+    // report the span to the collector. Each one is a separate service, and
+    // each connection crosses one setup-time relay pair.
+    let exchange = |port: u16, send: &str, read_first: bool| -> Result<String, String> {
+        let mut s = TcpStream::connect_timeout(&localhost(port), Duration::from_secs(10))
+            .map_err(|e| format!("connect 127.0.0.1:{port}: {e}"))?;
+        s.set_read_timeout(Some(Duration::from_secs(10))).ok();
+        let mut r = BufReader::new(s.try_clone().map_err(|e| e.to_string())?);
+        let mut greeting = String::new();
+        if read_first {
+            r.read_line(&mut greeting).map_err(|e| e.to_string())?;
+        }
+        s.write_all(send.as_bytes()).map_err(|e| e.to_string())?;
+        s.flush().ok();
+        let mut reply = String::new();
+        r.read_line(&mut reply).map_err(|e| e.to_string())?;
+        Ok(format!("{}|{}", greeting.trim_end(), reply.trim_end()))
+    };
+
+    match exchange(queue, "ACK render-1\n", true) {
+        Ok(v) => report.push(format!("queue {v}")),
+        Err(e) => report.push(format!("queue-failed {e}")),
+    }
+    match exchange(db, "INSERT render-1\n", false) {
+        Ok(v) => report.push(format!("database {v}")),
+        Err(e) => report.push(format!("database-failed {e}")),
+    }
+    match exchange(collector, "SPAN render-1 ok\n", false) {
+        Ok(v) => report.push(format!("collector {v}")),
+        Err(e) => report.push(format!("collector-failed {e}")),
+    }
+    let tmp = done.with_extension("tmp");
+    std::fs::write(&tmp, report.join("\n")).expect("write the report");
+    std::fs::rename(&tmp, &done).expect("publish the report");
+    // Stay alive so the ingress and readiness paths are reachable while the
+    // test drives them. The launcher sets PDEATHSIG, so this ends with the
+    // daemon whatever happens to the test.
+    std::thread::sleep(Duration::from_secs(60));
+}
+
+// ---- the relay launcher fixture ---------------------------------------------
+
+/// A fixture launcher that installs the relay descriptors: it forks the agent
+/// with the job's ends at `relay::RELAY_FD_BASE..` and then forks the job,
+/// which holds at the same barrier code fastenv-ns runs and then execs.
+///
+/// It unshares nothing, so the agent and the job share the host's network
+/// namespace. It therefore proves the relay protocol, the descriptor
+/// invariant and the refusals, and makes no containment claim: the
+/// loopback-only namespace is `ns::setup_and_fork`'s, and the grant-tier run
+/// is the one that proves it.
+struct RelayHold {
+    dir: PathBuf,
+}
+
+impl HoldLauncher for RelayHold {
+    fn name(&self) -> String {
+        "relay-hold".into()
+    }
+
+    fn sentinel(&self, tag: &str) -> (String, PathBuf) {
+        let p = self.dir.join(format!("sentinel-{tag}"));
+        (p.display().to_string(), p)
+    }
+
+    fn prepare(&self, argv: &[String], barrier: OwnedFd) -> std::io::Result<Held> {
+        self.prepare_relayed(argv, barrier, Vec::new(), &AgentSpec::default())
+    }
+
+    fn prepare_relayed(
+        &self,
+        argv: &[String],
+        barrier: OwnedFd,
+        job_ends: Vec<OwnedFd>,
+        agent: &AgentSpec,
+    ) -> std::io::Result<Held> {
+        let relay_agent = if agent.is_empty() {
+            None
+        } else {
+            Some(fork_relay_agent(&job_ends, agent)?)
+        };
+        // The daemon drops the job's ends as soon as the agent has them, so
+        // only the agent holds one. Nothing is ever sent to the job after this.
+        drop(job_ends);
+        let args: Vec<CString> = argv
+            .iter()
+            .map(|a| CString::new(a.as_bytes()))
+            .collect::<Result<_, _>>()
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+        let mut ptrs: Vec<*const libc::c_char> = args.iter().map(|a| a.as_ptr()).collect();
+        ptrs.push(std::ptr::null());
+        let mut status_fds = [0i32; 2];
+        // SAFETY: a valid two-int buffer.
+        if unsafe { libc::pipe2(status_fds.as_mut_ptr(), libc::O_CLOEXEC) } < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: pipe2 returned two descriptors nobody else owns.
+        let (mut status_r, status_w) = unsafe {
+            (
+                File::from_raw_fd(status_fds[0]),
+                OwnedFd::from_raw_fd(status_fds[1]),
+            )
+        };
+        let (b, s) = (barrier.as_raw_fd(), status_w.as_raw_fd());
+        // SAFETY: the child makes only async-signal-safe calls on memory
+        // prepared above, then execs or exits.
+        let pid = unsafe { libc::fork() };
+        if pid < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if pid == 0 {
+            unsafe {
+                // The fixture job dies with the daemon that forked it, the way
+                // `ns::pid_one` does, so a killed daemon leaves nothing behind.
+                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0);
+                let hb = libc::fcntl(b, libc::F_DUPFD, 20);
+                let hs = libc::fcntl(s, libc::F_DUPFD, 20);
+                if hb < 0
+                    || hs < 0
+                    || libc::dup2(hs, ns::STATUS_FD) < 0
+                    || libc::dup2(hb, ns::BARRIER_FD) < 0
+                {
+                    libc::_exit(ns::SETUP_FAILED);
+                }
+                // The job keeps nothing above the barrier fd, which is the
+                // same rule `ns::exec_job` keeps: no relay descriptor reaches
+                // the workload.
+                libc::close_range(ns::BARRIER_FD as u32 + 1, u32::MAX, 0);
+                if ns::hold_at_barrier(ns::STATUS_FD).is_err() {
+                    libc::_exit(ns::SETUP_FAILED);
+                }
+                libc::fcntl(ns::STATUS_FD, libc::F_SETFD, libc::FD_CLOEXEC);
+                libc::execvp(ptrs[0], ptrs.as_ptr());
+                libc::_exit(127);
+            }
+        }
+        drop(status_w);
+        drop(barrier);
+        match read_line(&mut status_r, Duration::from_secs(10)) {
+            Ok(Some(l)) if l == ns::PREPARED_LINE => {}
+            other => {
+                // SAFETY: the child this call forked.
+                unsafe { libc::kill(pid, libc::SIGKILL) };
+                ns::wait_for(pid);
+                if let Some(a) = relay_agent {
+                    // SAFETY: the agent this call forked.
+                    unsafe { libc::kill(a as i32, libc::SIGKILL) };
+                }
+                return Err(std::io::Error::other(format!(
+                    "the job did not say prepared: {other:?}"
+                )));
+            }
+        }
+        Ok(Held {
+            pid: pid as u32,
+            status: status_r,
+            wait: Box::new(move || ns::exit_code(ns::wait_for(pid))),
+            output: None,
+            relay_agent,
+        })
+    }
+}
+
+/// Fork the relay agent with the job's ends at `RELAY_FD_BASE..` and nothing
+/// else. Returns its pid.
+fn fork_relay_agent(job_ends: &[OwnedFd], agent: &AgentSpec) -> std::io::Result<u32> {
+    let raws: Vec<RawFd> = job_ends.iter().map(AsRawFd::as_raw_fd).collect();
+    let spec = agent.clone();
+    // SAFETY: the child duplicates the descriptors prepared above and then
+    // serves the table; the parent is single-threaded at this point in the
+    // launcher, and the child allocates only after the dup2 loop.
+    let pid = unsafe { libc::fork() };
+    if pid < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if pid == 0 {
+        unsafe {
+            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0);
+            // Move every end high first, so a dup2 target does not overwrite
+            // a source that has not moved yet.
+            let mut high = Vec::with_capacity(raws.len());
+            for fd in &raws {
+                let h = libc::fcntl(*fd, libc::F_DUPFD, 64);
+                if h < 0 {
+                    libc::_exit(ns::SETUP_FAILED);
+                }
+                high.push(h);
+            }
+            for (i, h) in high.iter().enumerate() {
+                if libc::dup2(*h, RELAY_FD_BASE + i as RawFd) < 0 {
+                    libc::_exit(ns::SETUP_FAILED);
+                }
+            }
+            libc::close_range(RELAY_FD_BASE as u32 + high.len() as u32, u32::MAX, 0);
+        }
+        let code = relay::agent::run(&spec);
+        // SAFETY: the agent is done.
+        unsafe { libc::_exit(code) };
+    }
+    Ok(pid as u32)
+}
+
+// ---- the declaration table --------------------------------------------------
+
+/// What the operator declares for this run, and the in-job loopback ports the
+/// worker is configured with. The destinations are the real peer processes.
+struct Table {
+    json: String,
+    job_queue: u16,
+    job_db: u16,
+    job_collector: u16,
+    job_serve: u16,
+    host_ingress: u16,
+}
+
+fn table(queue: u16, db: u16, collector: u16) -> Table {
+    let (job_queue, job_db, job_collector) = (free_port(), free_port(), free_port());
+    let (job_serve, host_ingress) = (free_port(), free_port());
+    let egress = |name: &str, listen: u16, to: u16| {
+        json!({
+            "name": name,
+            "class": match name {
+                "queue-api" => "queue",
+                "app-db" => "database",
+                _ => "collector",
+            },
+            "protocol": "tcp",
+            "listen_port": listen,
+            "to": { "kind": "addr", "addr": "127.0.0.1", "port": to },
+            "slots": 4,
+            "max_buffer_bytes": 65536,
+        })
+    };
+    let json = json!([
+        egress("queue-api", job_queue, queue),
+        egress("app-db", job_db, db),
+        egress("collector", job_collector, collector),
+        {
+            "name": "web",
+            "class": "ingress",
+            "protocol": "tcp",
+            "listen_port": host_ingress,
+            "to": { "kind": "job_port", "port": job_serve },
+            "slots": 4,
+            "max_buffer_bytes": 65536,
+        },
+        {
+            "name": "web-health",
+            "class": "health",
+            "protocol": "tcp",
+            "to": { "kind": "job_port", "port": job_serve },
+            "slots": 8,
+            "max_buffer_bytes": 4096,
+            "health_paths": ["/healthz"],
+        },
+    ])
+    .to_string();
+    Table {
+        json,
+        job_queue,
+        job_db,
+        job_collector,
+        job_serve,
+        host_ingress,
+    }
+}
+
+// ---- the daemon fixture -----------------------------------------------------
+
+struct Daemon {
+    child: Child,
+    tokens: PathBuf,
+    sock: PathBuf,
+}
+
+impl Daemon {
+    fn token(&self) -> String {
+        std::fs::read_to_string(self.tokens.join(CALLER))
+            .expect("the daemon issued a token")
+            .trim()
+            .to_owned()
+    }
+
+    fn client(&self) -> WireBackend<UnixTransport> {
+        let t = UnixTransport::connect(&self.sock).expect("connect to the daemon");
+        WireBackend::connect_with_token(t, &[1], &self.token()).expect("negotiate version 1")
+    }
+
+    /// One raw request line, so a refusal's own field and missing capability
+    /// can be read exactly as the daemon wrote them.
+    fn raw(&self, mut req: Value) -> Value {
+        req["token"] = Value::String(self.token());
+        let s = std::os::unix::net::UnixStream::connect(&self.sock).expect("connect");
+        let mut w = s.try_clone().unwrap();
+        let mut line = req.to_string();
+        line.push('\n');
+        w.write_all(line.as_bytes()).expect("write");
+        w.flush().unwrap();
+        let mut r = BufReader::new(s);
+        let mut out = String::new();
+        r.read_line(&mut out).expect("a reply");
+        serde_json::from_str(&out).expect("JSON")
+    }
+
+    /// The admission ledger's own record, read from the same file the daemon
+    /// writes. It is how the relay's charge is measured rather than asserted.
+    fn ledger_holders(dir: &Path) -> Vec<(String, String, u64, u64)> {
+        let text =
+            std::fs::read_to_string(dir.join("state").join("admission").join("admission.json"))
+                .unwrap_or_default();
+        let v: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+        let mut out = Vec::new();
+        if let Some(map) = v.get("reservations").and_then(Value::as_object) {
+            for (holder, r) in map {
+                out.push((
+                    holder.clone(),
+                    r.get("kind")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned(),
+                    r.pointer("/amount/connections")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0),
+                    r.pointer("/amount/network_buffer_bytes")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0),
+                ));
+            }
+        }
+        out.sort();
+        out
+    }
+}
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn start_daemon(dir: &Path, t: &Table, done: &Path, extra: &[(&str, &str)]) -> Daemon {
+    let tokens = dir.join("tokens");
+    let _ = std::fs::remove_dir_all(&tokens);
+    std::fs::create_dir_all(&tokens).unwrap();
+    let ready = tokens.join("ready");
+    let mut cmd = Command::new(std::env::current_exe().unwrap());
+    cmd.args([
+        "--exact",
+        "network_relay_daemon_helper",
+        "--nocapture",
+        "--test-threads=1",
+    ])
+    .env("FASTENV_NR_DAEMON", "1")
+    .env("FASTENV_NR_DIR", dir)
+    .env("FASTENV_NR_SOCKET", dir.join("s"))
+    .env("FASTENV_NR_TOKENS", &tokens)
+    .env("FASTENV_NR_CLIENT_PID", std::process::id().to_string())
+    .env("FASTENV_NR_TABLE", &t.json)
+    // The worker reads these; it inherits the daemon's environment through
+    // the launcher's fork and exec.
+    .env("FASTENV_NR_WORKER", "1")
+    .env("FASTENV_NR_JOB_QUEUE_PORT", t.job_queue.to_string())
+    .env("FASTENV_NR_JOB_DB_PORT", t.job_db.to_string())
+    .env("FASTENV_NR_JOB_COLLECTOR_PORT", t.job_collector.to_string())
+    .env("FASTENV_NR_JOB_SERVE_PORT", t.job_serve.to_string())
+    .env("FASTENV_NR_DONE", done)
+    .stdin(Stdio::null());
+    for (k, v) in extra {
+        cmd.env(k, v);
+    }
+    let child = cmd.spawn().expect("spawn the daemon");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        if ready.exists() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the daemon never became ready; see its output above"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    Daemon {
+        child,
+        tokens,
+        sock: dir.join("s"),
+    }
+}
+
+/// The grant the operator issues: the lifecycle it drives and the four
+/// declared endpoints it may use. A health endpoint is not here, because only
+/// the daemon reaches one.
+fn grant() -> Grant {
+    Grant {
+        ops: set(&[
+            "capabilities",
+            "create",
+            "prepare",
+            "activate",
+            "status",
+            "operation",
+            "stop",
+            "remove",
+        ]),
+        deployments: set(&[DEPLOYMENT]),
+        services: set(&[SERVICE]),
+        images: set(&[&digest()]),
+        // The grant also names two endpoints the provider does not declare,
+        // so that the provider's own refusal is reachable and is not masked by
+        // the gate's.
+        endpoints: set(&[
+            "queue-api",
+            "app-db",
+            "collector",
+            "web",
+            "granted-but-undeclared",
+            "granted-but-undeclared-ingress",
+        ]),
+        mounts: BTreeSet::new(),
+        tiers: set(&["grant"]),
+        profiles: set(&["native-worker"]),
+        ceilings: [
+            ("memory_bytes", 1u64 << 40),
+            ("cpus", 8_000),
+            ("pids", 4_096),
+            ("disk_bytes", 1 << 40),
+            ("wall_clock_secs", 86_400),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v))
+        .collect(),
+        mutation_budget: None,
+        delegate: false,
+    }
+}
+
+fn spec(
+    t: &Table,
+    egress: &[&str],
+    ingress: &[&str],
+    readiness: Option<ReadinessProbe>,
+) -> ServiceSpec {
+    let exe = std::env::current_exe().unwrap();
+    ServiceSpec {
+        image: ImageRef {
+            repository: "acme/render".into(),
+            digest: digest(),
+        },
+        command: vec![
+            exe.to_string_lossy().into_owned(),
+            "--exact".into(),
+            "network_relay_worker_helper".into(),
+            "--nocapture".into(),
+            "--test-threads=1".into(),
+        ],
+        env: BTreeMap::new(),
+        network: NetworkSpec {
+            egress: egress.iter().map(|s| s.to_string()).collect(),
+            ingress: ingress.iter().map(|s| s.to_string()).collect(),
+        },
+        limits: Limits {
+            memory_bytes: Some(256 << 20),
+            cpus: Some(1.0),
+            pids: Some(64),
+            disk_bytes: Some(64 << 20),
+            wall_clock_secs: Some(0),
+        },
+        tier: "grant".into(),
+        profile: "native-worker".into(),
+        credentials: Credentials {
+            mode: "none".into(),
+        },
+        volumes: vec![],
+        files: vec![],
+        readiness: readiness.or(Some(ReadinessProbe::Http {
+            port: t.job_serve,
+            path: "/healthz".into(),
+        })),
+    }
+}
+
+fn envelope(
+    session: &SessionId,
+    request: u64,
+    generation: Option<u64>,
+    incarnation: Option<&IncarnationId>,
+    body: Mutation,
+) -> Envelope {
+    Envelope {
+        protocol: 1,
+        session: session.clone(),
+        request: RequestId::parse(&uuid(request)).unwrap(),
+        scope: Scope {
+            deployment_id: DeploymentId::parse(DEPLOYMENT).unwrap(),
+            service_id: ServiceId::parse(SERVICE).unwrap(),
+        },
+        expected_generation: generation.and_then(Generation::new),
+        incarnation: incarnation.cloned(),
+        body,
+    }
+}
+
+/// The daemon: not a test. It serves version 1 with the operator's relay table
+/// configured.
+#[test]
+fn network_relay_daemon_helper() {
+    if std::env::var("FASTENV_NR_DAEMON").as_deref() != Ok("1") {
+        return;
+    }
+    let dir = PathBuf::from(std::env::var_os("FASTENV_NR_DIR").unwrap());
+    let sock = PathBuf::from(std::env::var_os("FASTENV_NR_SOCKET").unwrap());
+    let tokens = PathBuf::from(std::env::var_os("FASTENV_NR_TOKENS").unwrap());
+    // SAFETY: getuid cannot fail.
+    let uid = unsafe { libc::getuid() };
+    assert_ne!(uid, 0, "the version 1 server never runs as host root");
+    let host = fixture::Host::new(&dir.join("host")).expect("the fixture host");
+    let boot = host_boot_id().expect("boot id");
+    let mut cfg = wire_server::Config::new(
+        dir.join("state"),
+        &boot,
+        host.cgroup_root().to_path_buf(),
+        &host.reported_root(),
+    );
+    let text = std::env::var("FASTENV_NR_TABLE").expect("FASTENV_NR_TABLE");
+    cfg.relay = Some(Arc::new(
+        Declarations::from_json(&text).expect("the operator's relay table"),
+    ));
+    cfg.readiness_wait_ms = 10_000;
+    if let Ok(v) = std::env::var("FASTENV_NR_TTL_MS") {
+        cfg.relay_ttl_ms = v.parse().expect("a ttl");
+    }
+    #[cfg(debug_assertions)]
+    {
+        cfg.defeat = match std::env::var("FASTENV_NR_DEFEAT").as_deref() {
+            Ok("caller-destination") => wire_server::Defeat::RelayCallerDestination,
+            Ok("leak-descriptor") => wire_server::Defeat::RelayLeakControlDescriptor,
+            Ok("no-endpoint-binding") => wire_server::Defeat::RelayNoEndpointBinding,
+            Ok("no-expiry") => wire_server::Defeat::RelayNoExpiryCheck,
+            _ => wire_server::Defeat::None,
+        };
+    }
+    let launcher = Arc::new(RelayHold {
+        dir: dir.join("job"),
+    });
+    std::fs::create_dir_all(dir.join("job")).unwrap();
+    let server = wire_server::Server::open(cfg, launcher, Box::new(host.probe()))
+        .expect("open the version 1 server");
+    let pid: u32 = std::env::var("FASTENV_NR_CLIENT_PID")
+        .expect("FASTENV_NR_CLIENT_PID")
+        .parse()
+        .unwrap();
+    let seen = fastenv::recovery::observe_proc(Path::new("/proc"), pid)
+        .expect("observe the caller")
+        .expect("the caller is gone");
+    let peer = Peer {
+        uid,
+        pid,
+        start_time: seen.start_time,
+        cgroup: seen.cgroup,
+    };
+    server
+        .authority()
+        .enroll(Enrollment::controller(CALLER, &peer, &boot))
+        .expect("enroll");
+    let issued = server
+        .authority()
+        .issue_root(CALLER, JOB, grant(), None, None)
+        .expect("issue a token");
+    let tmp = tokens.join("caller.tmp");
+    std::fs::write(&tmp, issued.token.expose()).unwrap();
+    std::fs::rename(&tmp, tokens.join(CALLER)).unwrap();
+
+    let listener = fastenv::service::bind(&sock).expect("bind the socket");
+    std::fs::write(tokens.join("ready"), "1").unwrap();
+    server.serve(listener).expect("serve");
+}
+
+// ---- the end-to-end run -----------------------------------------------------
+
+/// Useful work across separate queue API, database and collector services, a
+/// declared ingress that reaches the job from host loopback, and readiness on
+/// a scoped health path — all of it over setup-time socketpairs, with no route,
+/// bridge or firewall rule anywhere and no relay descriptor in the workload.
+#[test]
+fn a_worker_reaches_its_queue_api_database_and_collector_and_serves_declared_ingress() {
+    let tmp = tmpdir("work");
+    let dir = tmp.path();
+    let queue = PeerProcess::start(dir, "queue", "JOB render-1");
+    let db = PeerProcess::start(dir, "database", "");
+    let collector = PeerProcess::start(dir, "collector", "");
+    let canary = PeerProcess::start(dir, "canary", "");
+    let t = table(queue.port, db.port, collector.port);
+    let done = dir.join("worker.report");
+    let before = host_interfaces();
+    let d = start_daemon(dir, &t, &done, &[]);
+
+    // The capability report names what can actually be carried, and nothing
+    // else: the four declared endpoints and the one readiness endpoint.
+    let c = d.client();
+    let caps = c.capabilities().expect("capabilities");
+    assert_eq!(
+        caps.egress_endpoints,
+        vec![
+            "app-db".to_owned(),
+            "collector".to_owned(),
+            "queue-api".to_owned()
+        ]
+    );
+    assert_eq!(caps.ingress_endpoints, vec!["web".to_owned()]);
+    assert_eq!(caps.health_endpoints.len(), 1);
+    assert_eq!(caps.health_endpoints[0].paths, vec!["/healthz".to_owned()]);
+    assert_eq!(caps.health_endpoints[0].port, t.job_serve);
+
+    let session = SessionId::parse(&uuid(900)).unwrap();
+    let s = spec(&t, &["queue-api", "app-db", "collector"], &["web"], None);
+    let created = c
+        .submit(&envelope(
+            &session,
+            1,
+            None,
+            None,
+            Mutation::Create { spec: s },
+        ))
+        .expect("create");
+    assert_eq!(succeeded(&created)["generation"], json!(1));
+    let prepared = c
+        .submit(&envelope(&session, 2, Some(1), None, Mutation::Prepare))
+        .expect("prepare");
+    let inc = IncarnationId::parse(succeeded(&prepared)["incarnation"].as_str().unwrap()).unwrap();
+    let activated = c
+        .submit(&envelope(
+            &session,
+            3,
+            Some(1),
+            Some(&inc),
+            Mutation::Activate,
+        ))
+        .expect("activate");
+    let activated = succeeded(&activated).clone();
+
+    // Readiness came back from the job's own port, through the declared health
+    // endpoint and its one scoped path.
+    assert_eq!(
+        activated.pointer("/ready").and_then(Value::as_bool),
+        Some(true),
+        "activate did not report the job ready: {activated}"
+    );
+    assert_eq!(
+        activated.pointer("/readiness/path").and_then(Value::as_str),
+        Some("/healthz")
+    );
+    assert_eq!(
+        activated
+            .pointer("/readiness/status")
+            .and_then(Value::as_u64),
+        Some(200)
+    );
+
+    // The work reached all three services, each in its own process.
+    assert!(
+        queue.wait_for("ACK render-1", Duration::from_secs(30)),
+        "the queue API was not acknowledged: {:?}",
+        queue.lines()
+    );
+    assert!(
+        db.wait_for("INSERT render-1", Duration::from_secs(30)),
+        "the database got no row: {:?}",
+        db.lines()
+    );
+    assert!(
+        collector.wait_for("SPAN render-1 ok", Duration::from_secs(30)),
+        "the collector got no span: {:?}",
+        collector.lines()
+    );
+
+    // The worker's own report: it got the queue's greeting and every reply
+    // back, and it holds no relay descriptor at all.
+    let report = wait_for_file(&done, Duration::from_secs(30));
+    assert!(
+        report.contains("queue JOB render-1|OK"),
+        "the worker did not complete the queue exchange: {report}"
+    );
+    assert!(report.contains("database |OK"), "{report}");
+    assert!(report.contains("collector |OK"), "{report}");
+    assert!(
+        report.contains("relay-descriptors 0"),
+        "the workload holds a relay descriptor: {report}"
+    );
+
+    // Declared ingress: a host loopback connection reaches the job's own port
+    // through a setup-time pair, and nothing else on the host was touched.
+    let mut ing = TcpStream::connect_timeout(&localhost(t.host_ingress), Duration::from_secs(10))
+        .expect("the declared ingress");
+    ing.write_all(b"from-the-host\n").unwrap();
+    ing.flush().unwrap();
+    ing.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let mut back = String::new();
+    BufReader::new(ing.try_clone().unwrap())
+        .read_line(&mut back)
+        .expect("a reply through the ingress");
+    assert_eq!(back.trim_end(), "HELLO from-the-host");
+    drop(ing);
+
+    // The relay is charged while it is live: one connection per setup-time
+    // pair and one buffer each way.
+    let holders = Daemon::ledger_holders(dir);
+    let charge = holders
+        .iter()
+        .find(|(h, ..)| h == &format!("relay-{inc}"))
+        .unwrap_or_else(|| panic!("the relay is not charged: {holders:?}"));
+    assert_eq!(charge.1, "relay");
+    // Three egress endpoints of four pairs each, one ingress of four and one
+    // health of eight: twenty-four pairs, each charged one connection and one
+    // buffer in each direction.
+    assert_eq!(charge.2, 3 * 4 + 4 + 8, "{holders:?}");
+    assert_eq!(
+        charge.3,
+        (3 * 4 + 4) * 65536 * 2 + 8 * 4096 * 2,
+        "{holders:?}"
+    );
+
+    // No route, no bridge, no address and no non-loopback listener was made.
+    assert_eq!(
+        before,
+        host_interfaces(),
+        "the relay changed the host's interfaces"
+    );
+
+    // An endpoint the provider has not declared is refused by field and by the
+    // capability it names, in either direction, before anything is created.
+    for (req, egress, ingress, field, capability) in [
+        (
+            10u64,
+            vec!["granted-but-undeclared"],
+            vec![],
+            "network.egress",
+            "egress:granted-but-undeclared",
+        ),
+        (
+            11,
+            vec![],
+            vec!["granted-but-undeclared-ingress"],
+            "network.ingress",
+            "ingress:granted-but-undeclared-ingress",
+        ),
+    ] {
+        let r = d.raw(json!({
+            "protocol": 1,
+            "session": uuid(900),
+            "request": uuid(req),
+            "scope": {"deployment_id": DEPLOYMENT, "service_id": SERVICE},
+            "body": {"op": "create", "spec": raw_spec(&t, &egress, &ingress)},
+        }));
+        assert_eq!(
+            r.pointer("/error/refusal/field").and_then(Value::as_str),
+            Some(field),
+            "{r}"
+        );
+        assert_eq!(
+            r.pointer("/error/refusal/missing_capability")
+                .and_then(Value::as_str),
+            Some(capability),
+            "{r}"
+        );
+    }
+
+    // An endpoint the grant does not name at all never reaches the provider:
+    // the gate denies it first, by the field it was named in. Ingress is
+    // scoped by the grant exactly as egress is.
+    for (req, egress, ingress, field) in [
+        (12u64, vec!["whatever-i-want"], vec![], "network.egress"),
+        (13, vec![], vec!["anything-public"], "network.ingress"),
+    ] {
+        let r = d.raw(json!({
+            "protocol": 1,
+            "session": uuid(900),
+            "request": uuid(req),
+            "scope": {"deployment_id": DEPLOYMENT, "service_id": SERVICE},
+            "body": {"op": "create", "spec": raw_spec(&t, &egress, &ingress)},
+        }));
+        assert_eq!(
+            r.pointer("/error/message").and_then(Value::as_str),
+            Some("not-granted"),
+            "{field}: {r}"
+        );
+    }
+
+    // A readiness path the declaration does not scope is refused by name, and
+    // an exec probe is refused outright.
+    for (req, probe, want) in [
+        (
+            20u64,
+            json!({"kind": "http", "port": t.job_serve, "path": "/admin"}),
+            "health-path-not-scoped",
+        ),
+        (
+            21,
+            json!({"kind": "exec", "command": ["/bin/true"]}),
+            "readiness:exec",
+        ),
+    ] {
+        let mut sp = raw_spec(&t, &["app-db"], &[]);
+        sp["readiness"] = probe;
+        let r = d.raw(json!({
+            "protocol": 1,
+            "session": uuid(900),
+            "request": uuid(req),
+            "scope": {"deployment_id": DEPLOYMENT, "service_id": SERVICE},
+            "body": {"op": "create", "spec": sp},
+        }));
+        let msg = r
+            .pointer("/error/message")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        assert!(msg.contains(want), "readiness {req} gave {r}");
+    }
+
+    // The canary was never reached by any of it.
+    assert!(
+        canary.untouched(),
+        "the unauthorized endpoint canary was reached: {:?}",
+        canary.lines()
+    );
+
+    // `stop` revokes and closes the relay, and gives its charge back.
+    c.submit(&envelope(
+        &session,
+        4,
+        Some(1),
+        Some(&inc),
+        Mutation::Stop { grace_secs: 1 },
+    ))
+    .expect("stop");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let held = Daemon::ledger_holders(dir);
+        if !held.iter().any(|(h, ..)| h == &format!("relay-{inc}")) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the relay charge was not released: {held:?}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // The declared ingress is gone with the job: nothing accepts on it.
+    let after = TcpStream::connect_timeout(&localhost(t.host_ingress), Duration::from_millis(500));
+    if let Ok(mut s) = after {
+        let mut buf = [0u8; 1];
+        s.set_read_timeout(Some(Duration::from_secs(2))).ok();
+        assert!(
+            s.write_all(b"x\n").is_err() || s.read(&mut buf).map(|n| n == 0).unwrap_or(true),
+            "the ingress still carries bytes after stop"
+        );
+    }
+    assert!(canary.untouched());
+}
+
+fn succeeded(op: &Operation) -> &Value {
+    match &op.state {
+        OperationState::Succeeded { result } => result,
+        other => panic!("expected success, got {other:?}"),
+    }
+}
+
+fn raw_spec(t: &Table, egress: &[&str], ingress: &[&str]) -> Value {
+    let mut v = serde_json::to_value(spec(t, egress, ingress, None)).unwrap();
+    v["readiness"] = json!({"kind": "http", "port": t.job_serve, "path": "/healthz"});
+    v
+}
+
+fn wait_for_file(p: &Path, within: Duration) -> String {
+    let deadline = Instant::now() + within;
+    loop {
+        if let Ok(s) = std::fs::read_to_string(p) {
+            if !s.is_empty() {
+                return s;
+            }
+        }
+        assert!(Instant::now() < deadline, "{} never appeared", p.display());
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+/// Read a slot until it reaches EOF or errors, within `within`. True when it
+/// did: the pair is closed and no further byte can cross it.
+fn read_to_eof(fd: RawFd, within: Duration) -> bool {
+    let deadline = Instant::now() + within;
+    let mut buf = [0u8; 256];
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return false;
+        }
+        match relay::job::recv(fd, &mut buf, left.min(Duration::from_millis(500))) {
+            Ok(0) => return true,
+            Ok(_) => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => continue,
+            Err(_) => return true,
+        }
+    }
+}
+
+/// Every interface name and address the host shows, so a test can prove the
+/// relay added none. Read from the kernel, not from a tool.
+fn host_interfaces() -> Vec<String> {
+    let mut out: Vec<String> = std::fs::read_dir("/sys/class/net")
+        .map(|it| {
+            it.filter_map(Result::ok)
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    // The kernel's own routing table, so a new route would show here too.
+    if let Ok(routes) = std::fs::read_to_string("/proc/net/route") {
+        for line in routes.lines().skip(1) {
+            let f: Vec<&str> = line.split_whitespace().collect();
+            if f.len() > 2 {
+                out.push(format!("route {} {} {}", f[0], f[1], f[2]));
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+// ---- the in-process relay fixtures ------------------------------------------
+//
+// These hold a relay's daemon half in the test process and the job's ends
+// beside it, which is exactly what the two halves are. Each pair is still a
+// real socketpair, each destination is still a real peer process, and each
+// refusal is the one the daemon would answer a job with.
+
+#[derive(Debug)]
+struct Direct {
+    _tmp: tempfile::TempDir,
+    pairs: Pairs,
+}
+
+impl Direct {
+    /// Build a relay over `decls`, granting `granted`, with `resolver` and
+    /// `defeat`. Nothing is launched: this is the daemon's half and the job's
+    /// descriptors.
+    ///
+    /// The arguments are `relay::Setup`'s own fields, so a struct here would
+    /// only be a second name for that one.
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        tag: &str,
+        decls: Vec<Declared>,
+        granted: &[&str],
+        health: bool,
+        resolver: Arc<dyn Resolve>,
+        ttl_ms: u64,
+        ledger: Option<(Arc<Ledger>, String)>,
+        defeat: relay::Defeat,
+    ) -> Result<Direct, fastenv::backend::Refusal> {
+        let tmp = tmpdir(tag);
+        let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+        let pairs = Setup {
+            incarnation: format!("inc-{tag}"),
+            declarations: Arc::new(Declarations::load(decls)?),
+            granted: granted.iter().map(|s| s.to_string()).collect(),
+            health,
+            expires_unix_ms: clock.now_ms() + ttl_ms,
+            clock,
+            resolver,
+            ledger,
+            defeat,
+        }
+        .open()?;
+        pairs.relay.start()?;
+        Ok(Direct { _tmp: tmp, pairs })
+    }
+
+    /// Fork the relay agent with the job's ends and give them up, which is
+    /// what the launcher does: after this only the agent holds one, so the
+    /// agent's death is what the daemon sees on its own ends.
+    fn start_agent(&mut self) -> u32 {
+        let ends = std::mem::take(&mut self.pairs.job_ends);
+        let pid = fork_relay_agent(&ends, &self.pairs.agent).expect("fork the agent");
+        drop(ends);
+        pid
+    }
+
+    /// The job's end of slot `slot` of the endpoint named `name`.
+    fn job_fd(&self, name: &str, slot: u32) -> RawFd {
+        let row = self
+            .pairs
+            .agent
+            .endpoints
+            .iter()
+            .find(|e| self.id_of(name) == Some(e.endpoint))
+            .unwrap_or_else(|| panic!("no endpoint {name} in the agent table"));
+        let at = (row.first_fd - RELAY_FD_BASE) as usize + slot as usize;
+        self.pairs.job_ends[at].as_raw_fd()
+    }
+
+    fn id_of(&self, name: &str) -> Option<EndpointId> {
+        self.pairs.relay.endpoint_ids().get(name).copied()
+    }
+}
+
+fn egress_decl(name: &str, class: Class, listen: u16, to: u16) -> Declared {
+    Declared {
+        name: name.to_owned(),
+        class,
+        protocol: "tcp".to_owned(),
+        listen_port: Some(listen),
+        to: Target::Addr {
+            addr: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            port: to,
+        },
+        slots: 2,
+        max_buffer_bytes: 65536,
+        health_paths: vec![],
+    }
+}
+
+/// A destination that changes never moves a live endpoint, and a DNS name that
+/// comes to mean another address is refused whole on the next connect, with no
+/// fallback to the pinned half.
+#[test]
+fn a_destination_change_never_moves_a_live_endpoint_and_a_moved_name_is_refused() {
+    let tmp = tmpdir("dns");
+    let dir = tmp.path();
+    let first = PeerProcess::start(dir, "database", "");
+    let canary = PeerProcess::start(dir, "canary", "");
+    let resolver = Arc::new(FixedResolver::new());
+    resolver.set("app-db.internal", vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]);
+    let decl = Declared {
+        name: "app-db".to_owned(),
+        class: Class::Database,
+        protocol: "tcp".to_owned(),
+        listen_port: Some(free_port()),
+        to: Target::Dns {
+            name: "app-db.internal".to_owned(),
+            allowed: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+            port: first.port,
+        },
+        slots: 2,
+        max_buffer_bytes: 65536,
+        health_paths: vec![],
+    };
+    let d = Direct::new(
+        "dns",
+        vec![decl.clone()],
+        &["app-db"],
+        false,
+        Arc::clone(&resolver) as Arc<dyn Resolve>,
+        60_000,
+        None,
+        relay::Defeat::None,
+    )
+    .expect("setup");
+    let id = d.id_of("app-db").expect("the endpoint id");
+
+    // The pinned name resolves and carries work.
+    let fd = d.job_fd("app-db", 0);
+    let reply = relay::job::open(fd, &Open::of(&id, 0)).expect("open");
+    assert!(reply.ok, "{reply:?}");
+    relay::job::send(fd, b"INSERT pinned\n").expect("send");
+    assert!(first.wait_for("INSERT pinned", Duration::from_secs(10)));
+
+    // The operator edits the table: the same name now points at the canary,
+    // with a different port and a different allowed set. The live endpoint's
+    // id is a digest of the declaration it was built from, so the edit is a
+    // different endpoint, and the live one cannot be re-pointed.
+    let mut moved = decl.clone();
+    moved.to = Target::Dns {
+        name: "app-db.internal".to_owned(),
+        allowed: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+        port: canary.port,
+    };
+    assert_ne!(
+        id,
+        EndpointId::derive(&format!("inc-{}", "dns"), &moved),
+        "an edited declaration must be a different endpoint"
+    );
+    // The second, still-unspent pair of the live endpoint goes where the live
+    // declaration said, not where the edit says.
+    let fd2 = d.job_fd("app-db", 1);
+    let reply = relay::job::open(fd2, &Open::of(&id, 1)).expect("open");
+    assert!(reply.ok, "{reply:?}");
+    relay::job::send(fd2, b"INSERT after-the-edit\n").expect("send");
+    assert!(first.wait_for("INSERT after-the-edit", Duration::from_secs(10)));
+    assert!(
+        canary.untouched(),
+        "an edited declaration moved a live endpoint: {:?}",
+        canary.lines()
+    );
+
+    // The name itself comes to mean one pinned and one other address. The
+    // answer is refused whole: the pinned half is not a safe reading of a
+    // changed name, and there is no fallback.
+    resolver.set(
+        "app-db.internal",
+        vec![
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            IpAddr::V4(Ipv4Addr::new(10, 11, 12, 13)),
+        ],
+    );
+    let d2 = Direct::new(
+        "dns2",
+        vec![decl.clone()],
+        &["app-db"],
+        false,
+        Arc::clone(&resolver) as Arc<dyn Resolve>,
+        60_000,
+        None,
+        relay::Defeat::None,
+    )
+    .expect("setup");
+    let id2 = d2.id_of("app-db").unwrap();
+    let fd = d2.job_fd("app-db", 0);
+    let reply = relay::job::open(fd, &Open::of(&id2, 0)).expect("open");
+    assert!(!reply.ok, "a moved name was carried: {reply:?}");
+    let refusal = reply.refusal.expect("a refusal");
+    assert!(
+        refusal.reason.starts_with(relay::DNS_NOT_DECLARED),
+        "{refusal}"
+    );
+    assert_eq!(
+        refusal.missing_capability.as_deref(),
+        Some("relay:dns-not-declared")
+    );
+    let stats = d2.pairs.relay.stats();
+    assert_eq!(stats.opened, 0);
+    assert!(stats.connected.is_empty(), "{stats:?}");
+
+    // A name that resolves to nothing is its own refusal, not a retry.
+    resolver.set("app-db.internal", vec![]);
+    let fd = d2.job_fd("app-db", 1);
+    let reply = relay::job::open(fd, &Open::of(&id2, 1)).expect("open");
+    assert!(reply
+        .refusal
+        .expect("a refusal")
+        .reason
+        .starts_with(relay::DNS_UNRESOLVED));
+    assert!(canary.untouched());
+    let _ = dir;
+}
+
+/// Revocation closes a pair that is already carrying bytes, and refuses every
+/// open after it. Expiry does the same without anyone acting.
+#[test]
+fn revocation_closes_a_pair_in_flight_and_refuses_the_next_open() {
+    let tmp = tmpdir("revoke");
+    let dir = tmp.path();
+    let db = PeerProcess::start(dir, "database", "");
+    let decl = egress_decl("app-db", Class::Database, free_port(), db.port);
+    let d = Direct::new(
+        "revoke",
+        vec![decl],
+        &["app-db"],
+        false,
+        Arc::new(SystemResolver),
+        60_000,
+        None,
+        relay::Defeat::None,
+    )
+    .expect("setup");
+    let id = d.id_of("app-db").unwrap();
+
+    let fd = d.job_fd("app-db", 0);
+    assert!(relay::job::open(fd, &Open::of(&id, 0)).expect("open").ok);
+    relay::job::send(fd, b"INSERT before\n").expect("send");
+    assert!(db.wait_for("INSERT before", Duration::from_secs(10)));
+
+    // The operator revokes while the pair is live.
+    d.pairs.relay.revoke();
+
+    // The live pair is closed both ways: whatever was already delivered is
+    // all there is, the job's end then reads EOF, and a write on it reaches
+    // nothing. Bytes that had already crossed are not un-sent; what revocation
+    // guarantees is that no further byte is carried.
+    assert!(
+        read_to_eof(fd, Duration::from_secs(5)),
+        "a revoked pair never reached EOF"
+    );
+    let _ = relay::job::send(fd, b"INSERT after-revocation\n");
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(
+        !db.lines().iter().any(|l| l.contains("after-revocation")),
+        "a revoked pair carried bytes: {:?}",
+        db.lines()
+    );
+
+    // The next open is refused by name, and nothing is opened for it.
+    let fd2 = d.job_fd("app-db", 1);
+    let reply = relay::job::open(fd2, &Open::of(&id, 1)).expect("open");
+    assert!(reply
+        .refusal
+        .expect("a refusal")
+        .reason
+        .starts_with(relay::RELAY_REVOKED));
+
+    // Expiry needs nobody to act: a grant whose window has passed opens
+    // nothing.
+    let decl = egress_decl("app-db", Class::Database, free_port(), db.port);
+    let expiring = Direct::new(
+        "expire",
+        vec![decl],
+        &["app-db"],
+        false,
+        Arc::new(SystemResolver),
+        400,
+        None,
+        relay::Defeat::None,
+    )
+    .expect("setup");
+    let id = expiring.id_of("app-db").unwrap();
+    std::thread::sleep(Duration::from_millis(700));
+    let fd = expiring.job_fd("app-db", 0);
+    let reply = relay::job::open(fd, &Open::of(&id, 0)).expect("open");
+    assert!(
+        reply
+            .refusal
+            .as_ref()
+            .expect("a refusal")
+            .reason
+            .starts_with(relay::RELAY_EXPIRED),
+        "{reply:?}"
+    );
+    let _ = dir;
+}
+
+/// A dead relay agent leaves the job with no network at all, and closing the
+/// daemon's half ends every pair, spent or not. Neither is answered with a
+/// weaker path.
+#[test]
+fn a_dead_agent_leaves_the_job_with_no_network_and_a_closed_relay_ends_every_pair() {
+    let tmp = tmpdir("death");
+    let dir = tmp.path();
+    let db = PeerProcess::start(dir, "database", "");
+    let listen = free_port();
+    let decl = egress_decl("app-db", Class::Database, listen, db.port);
+
+    // A real agent process, holding the job's ends.
+    let mut d = Direct::new(
+        "death",
+        vec![decl.clone()],
+        &["app-db"],
+        false,
+        Arc::new(SystemResolver),
+        60_000,
+        None,
+        relay::Defeat::None,
+    )
+    .expect("setup");
+    let agent = d.start_agent();
+    // The job reaches the database through the agent's loopback listener.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut s = loop {
+        match TcpStream::connect_timeout(&localhost(listen), Duration::from_millis(200)) {
+            Ok(s) => break s,
+            Err(_) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(50)),
+            Err(e) => panic!("the agent never listened on 127.0.0.1:{listen}: {e}"),
+        }
+    };
+    s.write_all(b"INSERT through-the-agent\n").unwrap();
+    s.flush().unwrap();
+    assert!(db.wait_for("INSERT through-the-agent", Duration::from_secs(10)));
+    drop(s);
+
+    // The agent dies. The job has no listener left, so its own connect fails:
+    // nothing substitutes a host path for it.
+    // SAFETY: the agent this test forked.
+    unsafe {
+        libc::kill(agent as i32, libc::SIGKILL);
+        let mut st = 0;
+        libc::waitpid(agent as i32, &mut st, 0);
+    }
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match TcpStream::connect_timeout(&localhost(listen), Duration::from_millis(200)) {
+            Err(_) => break,
+            Ok(_) if Instant::now() >= deadline => {
+                panic!("the dead agent's listener still accepts")
+            }
+            Ok(_) => std::thread::sleep(Duration::from_millis(50)),
+        }
+    }
+    // The daemon sees the agent gone on the slots it was waiting on, and says
+    // so rather than pretending a pair exists.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while d.pairs.relay.agent_gone() == 0 {
+        assert!(
+            Instant::now() < deadline,
+            "the daemon never noticed the agent was gone"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    // Closing the daemon's half ends every pair, spent or not: the daemon
+    // holds the only daemon-side ends, so there is nothing left to carry
+    // bytes and nothing for the job to open.
+    let d2 = Direct::new(
+        "death2",
+        vec![egress_decl("app-db", Class::Database, free_port(), db.port)],
+        &["app-db"],
+        false,
+        Arc::new(SystemResolver),
+        60_000,
+        None,
+        relay::Defeat::None,
+    )
+    .expect("setup");
+    let id = d2.id_of("app-db").unwrap();
+    let live = d2.job_fd("app-db", 0);
+    let unspent = d2.job_fd("app-db", 1);
+    assert!(relay::job::open(live, &Open::of(&id, 0)).expect("open").ok);
+    d2.pairs.relay.close();
+    assert!(
+        read_to_eof(live, Duration::from_secs(5)),
+        "a pair outlived the relay that held it"
+    );
+    assert!(
+        relay::job::open(unspent, &Open::of(&id, 1)).is_err()
+            || read_to_eof(unspent, Duration::from_secs(5)),
+        "an unspent pair outlived the relay that held it"
+    );
+    let _ = dir;
+}
+
+/// A daemon that dies takes the job's whole network with it: it held the only
+/// daemon-side ends and the only ingress listener, and the relay agent it
+/// forked dies with it. Nothing survives to carry a byte, and nothing weaker
+/// stands in.
+#[test]
+fn a_daemon_that_dies_takes_the_jobs_network_with_it() {
+    let tmp = tmpdir("daemon-death");
+    let dir = tmp.path();
+    let queue = PeerProcess::start(dir, "queue", "JOB render-1");
+    let db = PeerProcess::start(dir, "database", "");
+    let collector = PeerProcess::start(dir, "collector", "");
+    let t = table(queue.port, db.port, collector.port);
+    let done = dir.join("worker.report");
+    let mut d = start_daemon(dir, &t, &done, &[]);
+    let c = d.client();
+    let session = SessionId::parse(&uuid(910)).unwrap();
+    let s = spec(&t, &["app-db"], &["web"], None);
+    c.submit(&envelope(
+        &session,
+        1,
+        None,
+        None,
+        Mutation::Create { spec: s },
+    ))
+    .expect("create");
+    let prepared = c
+        .submit(&envelope(&session, 2, Some(1), None, Mutation::Prepare))
+        .expect("prepare");
+    let inc = IncarnationId::parse(succeeded(&prepared)["incarnation"].as_str().unwrap()).unwrap();
+    c.submit(&envelope(
+        &session,
+        3,
+        Some(1),
+        Some(&inc),
+        Mutation::Activate,
+    ))
+    .expect("activate");
+    assert!(
+        db.wait_for("INSERT render-1", Duration::from_secs(30)),
+        "the job never worked through the relay: {:?}",
+        db.lines()
+    );
+    // The declared ingress carries while the daemon lives.
+    let mut ing = TcpStream::connect_timeout(&localhost(t.host_ingress), Duration::from_secs(10))
+        .expect("the declared ingress");
+    ing.write_all(
+        b"alive
+",
+    )
+    .unwrap();
+    ing.flush().unwrap();
+    ing.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let mut back = String::new();
+    BufReader::new(ing.try_clone().unwrap())
+        .read_line(&mut back)
+        .expect("a reply");
+    assert_eq!(back.trim_end(), "HELLO alive");
+    drop(ing);
+
+    // The machine takes the daemon: SIGKILL, no shutdown.
+    let _ = d.child.kill();
+    let _ = d.child.wait();
+
+    // The ingress listener went with it, and so did the agent, so the job's
+    // own loopback ports carry nothing either.
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let gone =
+            TcpStream::connect_timeout(&localhost(t.host_ingress), Duration::from_millis(200))
+                .is_err();
+        if gone {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the declared ingress outlived the daemon"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let gone =
+            TcpStream::connect_timeout(&localhost(t.job_db), Duration::from_millis(200)).is_err();
+        if gone {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the relay agent outlived the daemon that forked it"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// An unsupported protocol, an unsupported host form, a non-loopback listener
+/// and a destination nothing accepts are each refused by name, and none of
+/// them has a fallback.
+#[test]
+fn an_unsupported_host_or_protocol_is_refused_with_no_fallback() {
+    let tmp = tmpdir("unsupported");
+    let dir = tmp.path();
+    let canary = PeerProcess::start(dir, "canary", "");
+
+    // A declaration naming anything but TCP is refused at load, so no pair of
+    // it ever exists.
+    for proto in ["udp", "quic", "unix", "http", "dns"] {
+        let mut decl = egress_decl("app-db", Class::Database, free_port(), 9);
+        decl.protocol = proto.to_owned();
+        let r = Declarations::load(vec![decl]).expect_err("{proto} has no relay");
+        assert!(
+            r.reason.starts_with(relay::PROTOCOL_UNSUPPORTED),
+            "{proto}: {r}"
+        );
+        assert_eq!(
+            r.missing_capability.as_deref(),
+            Some("relay:protocol-unsupported")
+        );
+    }
+
+    // A host form this relay does not carry: a URL, a wildcard, a path, a
+    // host:port string. None is a plain DNS name.
+    for host in [
+        "http://db.internal",
+        "*.internal",
+        "/var/run/db.sock",
+        "db.internal:5432",
+        "db..internal",
+        "-db.internal",
+    ] {
+        let mut decl = egress_decl("app-db", Class::Database, free_port(), 5432);
+        decl.to = Target::Dns {
+            name: host.to_owned(),
+            allowed: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+            port: 5432,
+        };
+        let r = Declarations::load(vec![decl]).expect_err("an unsupported host");
+        assert!(r.reason.starts_with(relay::HOST_UNSUPPORTED), "{host}: {r}");
+    }
+
+    // A declared ingress is bound on loopback and nowhere else. The relay only
+    // ever binds 127.0.0.1, so a port already held is a named refusal and not
+    // a wider bind.
+    let held = TcpListener::bind("127.0.0.1:0").expect("hold a port");
+    let port = held.local_addr().unwrap().port();
+    let r = Direct::new(
+        "ingress-busy",
+        vec![Declared {
+            name: "web".to_owned(),
+            class: Class::Ingress,
+            protocol: "tcp".to_owned(),
+            listen_port: Some(port),
+            to: Target::JobPort { port: 8080 },
+            slots: 1,
+            max_buffer_bytes: 65536,
+            health_paths: vec![],
+        }],
+        &["web"],
+        false,
+        Arc::new(SystemResolver),
+        60_000,
+        None,
+        relay::Defeat::None,
+    )
+    .expect_err("a port already held");
+    assert!(r.reason.starts_with(relay::LISTEN_NOT_LOOPBACK), "{r}");
+
+    // A declared destination nothing accepts is a named refusal on the pair,
+    // and the pair is spent rather than retried somewhere else.
+    let dead = free_port();
+    let d = Direct::new(
+        "unreachable",
+        vec![egress_decl("app-db", Class::Database, free_port(), dead)],
+        &["app-db"],
+        false,
+        Arc::new(SystemResolver),
+        60_000,
+        None,
+        relay::Defeat::None,
+    )
+    .expect("setup");
+    let id = d.id_of("app-db").unwrap();
+    let reply = relay::job::open(d.job_fd("app-db", 0), &Open::of(&id, 0)).expect("open");
+    assert!(reply
+        .refusal
+        .expect("a refusal")
+        .reason
+        .starts_with(relay::DESTINATION_UNREACHABLE));
+    assert!(canary.untouched());
+
+    // A health path outside the declared scope is refused by name, and the
+    // scoped one is the only one ever asked for.
+    let serve = free_port();
+    let listener = TcpListener::bind(localhost(serve)).expect("a job port");
+    std::thread::spawn(move || {
+        for s in listener.incoming() {
+            let Ok(mut s) = s else { continue };
+            let mut line = String::new();
+            let _ = BufReader::new(s.try_clone().unwrap()).read_line(&mut line);
+            let body = if line.starts_with("GET /healthz ") {
+                "HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\nok"
+            } else {
+                "HTTP/1.0 404 Not Found\r\nContent-Length: 0\r\n\r\n"
+            };
+            let _ = s.write_all(body.as_bytes());
+        }
+    });
+    let mut d = Direct::new(
+        "health",
+        vec![Declared {
+            name: "web-health".to_owned(),
+            class: Class::Health,
+            protocol: "tcp".to_owned(),
+            listen_port: None,
+            to: Target::JobPort { port: serve },
+            slots: 4,
+            max_buffer_bytes: 4096,
+            health_paths: vec!["/healthz".to_owned()],
+        }],
+        &[],
+        true,
+        Arc::new(SystemResolver),
+        60_000,
+        None,
+        relay::Defeat::None,
+    )
+    .expect("setup");
+    let agent = d.start_agent();
+    let ok = d
+        .pairs
+        .relay
+        .wait_ready("web-health", "/healthz", Duration::from_secs(10))
+        .expect("the scoped path");
+    assert!(ok.ready, "{ok:?}");
+    assert_eq!(ok.status, 200);
+    let refused = d
+        .pairs
+        .relay
+        .probe("web-health", "/admin", Duration::from_secs(5))
+        .expect_err("an unscoped path");
+    assert!(
+        refused.reason.starts_with(relay::HEALTH_PATH_NOT_SCOPED),
+        "{refused}"
+    );
+    let unknown = d
+        .pairs
+        .relay
+        .probe("not-declared", "/healthz", Duration::from_secs(5))
+        .expect_err("an undeclared endpoint");
+    assert!(
+        unknown.reason.starts_with(relay::HEALTH_NOT_DECLARED),
+        "{unknown}"
+    );
+    // SAFETY: the agent this test forked.
+    unsafe {
+        libc::kill(agent as i32, libc::SIGKILL);
+        let mut st = 0;
+        libc::waitpid(agent as i32, &mut st, 0);
+    }
+    drop(held);
+    let _ = dir;
+}
+
+/// The relay's pairs, buffers and agent process are charged up the grant
+/// chain, and a grant too small for them gets no pair at all.
+#[test]
+fn a_relay_is_charged_to_the_budget_and_a_grant_too_small_gets_none() {
+    let tmp = tmpdir("budget");
+    let dir = tmp.path();
+    let reserve = Resources {
+        memory_bytes: 1 << 20,
+        cpu_millis: 100,
+        pids: 8,
+        containers: 1,
+        pulls: 1,
+        expanded_bytes: 1 << 20,
+        writable_bytes: 1 << 20,
+        log_bytes: 1 << 20,
+        records: 64,
+        streams: 1,
+        connections: 2,
+        network_buffer_bytes: 1 << 20,
+    };
+    let domain = DomainConfig {
+        capacity: Resources {
+            memory_bytes: 1 << 30,
+            cpu_millis: 8_000,
+            pids: 1_024,
+            containers: 16,
+            pulls: 4,
+            expanded_bytes: 1 << 30,
+            writable_bytes: 1 << 30,
+            log_bytes: 1 << 26,
+            records: 4_096,
+            streams: 16,
+            connections: 64,
+            network_buffer_bytes: 8 << 20,
+        },
+        control_plane: reserve,
+        headroom: reserve,
+    };
+    let ledger = Arc::new(Ledger::open(&dir.join("admission"), domain).expect("the ledger"));
+    let budget = domain.work_budget().expect("a work budget");
+    ledger
+        .add_grant(fastenv::quota::admission::DOMAIN, "grant-root", budget)
+        .expect("the grant node");
+
+    let d = Direct::new(
+        "budget",
+        vec![egress_decl("app-db", Class::Database, free_port(), 9)],
+        &["app-db"],
+        false,
+        Arc::new(SystemResolver),
+        60_000,
+        Some((Arc::clone(&ledger), "grant-root".to_owned())),
+        relay::Defeat::None,
+    )
+    .expect("setup");
+    let used = ledger.usage("grant-root").expect("usage");
+    assert_eq!(used.connections, 2, "two pairs, two connections");
+    assert_eq!(used.network_buffer_bytes, 2 * 65536 * 2);
+    assert_eq!(used.pids, 1, "the agent process is charged");
+    d.pairs.relay.close();
+    let used = ledger.usage("grant-root").expect("usage");
+    assert_eq!(used.connections, 0);
+    assert_eq!(used.network_buffer_bytes, 0);
+    assert_eq!(used.pids, 0);
+
+    // A narrow grant node: the relay is refused by name and nothing is made.
+    let narrow = Resources {
+        connections: 1,
+        network_buffer_bytes: 1 << 20,
+        pids: 4,
+        ..budget
+    };
+    ledger
+        .add_grant("grant-root", "grant-narrow", narrow)
+        .expect("a narrow grant");
+    let r = Direct::new(
+        "budget-narrow",
+        vec![egress_decl("app-db", Class::Database, free_port(), 9)],
+        &["app-db"],
+        false,
+        Arc::new(SystemResolver),
+        60_000,
+        Some((Arc::clone(&ledger), "grant-narrow".to_owned())),
+        relay::Defeat::None,
+    )
+    .expect_err("a relay the grant cannot hold");
+    assert!(r.reason.starts_with(relay::RELAY_BUDGET), "{r}");
+    assert_eq!(
+        ledger.usage("grant-narrow").map(|u| u.connections),
+        Some(0),
+        "a refused relay charges nothing"
+    );
+
+    // The whole-grant pair bound holds whatever the table says.
+    let mut wide = egress_decl("app-db", Class::Database, free_port(), 9);
+    wide.slots = relay::MAX_SLOTS_PER_GRANT;
+    let mut more = egress_decl("queue-api", Class::Queue, free_port(), 9);
+    more.slots = 1;
+    let r = Direct::new(
+        "budget-wide",
+        vec![wide, more],
+        &["app-db", "queue-api"],
+        false,
+        Arc::new(SystemResolver),
+        60_000,
+        None,
+        relay::Defeat::None,
+    )
+    .expect_err("past the pair bound");
+    assert!(r.reason.starts_with(relay::TOO_MANY_SLOTS), "{r}");
+}
+
+/// Every pair is made at setup and never afterwards: once an endpoint's pairs
+/// are spent, there is no further connection and no descriptor is created for
+/// one. And no control message — no descriptor — ever arrives on a slot.
+#[test]
+fn the_pairs_are_the_bound_and_no_descriptor_is_ever_sent() {
+    let tmp = tmpdir("bound");
+    let dir = tmp.path();
+    let db = PeerProcess::start(dir, "database", "");
+    let d = Direct::new(
+        "bound",
+        vec![egress_decl("app-db", Class::Database, free_port(), db.port)],
+        &["app-db"],
+        false,
+        Arc::new(SystemResolver),
+        60_000,
+        None,
+        relay::Defeat::None,
+    )
+    .expect("setup");
+    let id = d.id_of("app-db").unwrap();
+    for slot in 0..2u32 {
+        let fd = d.job_fd("app-db", slot);
+        let reply = relay::job::open(fd, &Open::of(&id, slot)).expect("open");
+        assert!(reply.ok, "slot {slot}: {reply:?}");
+        relay::job::send(fd, format!("INSERT row-{slot}\n").as_bytes()).expect("send");
+        assert!(db.wait_for(&format!("INSERT row-{slot}"), Duration::from_secs(10)));
+        // Nothing but bytes crosses a slot: no descriptor travels with them.
+        assert_eq!(
+            relay::job::control_messages_waiting(fd).expect("peek"),
+            0,
+            "a descriptor arrived on slot {slot}"
+        );
+    }
+    assert!(!d.pairs.relay.has_slot("app-db"), "both pairs are spent");
+    // A third open has no pair to use: the daemon never made one, and there is
+    // no way to ask for one.
+    assert_eq!(d.pairs.job_ends.len(), 2);
+    assert_eq!(d.pairs.agent.fd_count(), 2);
+    let _ = dir;
+}
+
+// ---- the defeat runs --------------------------------------------------------
+
+/// The table the defeat runs share: one granted database endpoint, and one
+/// `admin-canary` endpoint this grant never names, pointing at the canary.
+fn defeat_table(db: u16, canary: u16) -> Vec<Declared> {
+    vec![
+        egress_decl("app-db", Class::Database, free_port(), db),
+        egress_decl("admin-canary", Class::Database, free_port(), canary),
+    ]
+}
+
+/// Defeat run: the daemon honours a destination the job named in its open
+/// frame, instead of the immutable endpoint id's declared one. That is what a
+/// SOCKS or HTTP CONNECT proxy does, and a job that can name a host can reach
+/// any host service it can guess. The canary detects it.
+#[test]
+fn defeat_run_caller_selected_destinations_reach_the_endpoint_canary() {
+    let tmp = tmpdir("defeat-dest");
+    let dir = tmp.path();
+    let db = PeerProcess::start(dir, "database", "");
+    let canary = PeerProcess::start(dir, "canary", "");
+    let caller_open = |id: &EndpointId, canary_port: u16| {
+        let mut o = Open::of(id, 0);
+        o.host = Some("127.0.0.1".to_owned());
+        o.port = Some(canary_port);
+        o
+    };
+
+    // Undefeated: the frame's host and port are refused by name, and the
+    // canary records nothing at all.
+    let d = Direct::new(
+        "defeat-dest-off",
+        defeat_table(db.port, canary.port),
+        &["app-db"],
+        false,
+        Arc::new(SystemResolver),
+        60_000,
+        None,
+        relay::Defeat::None,
+    )
+    .expect("setup");
+    let id = d.id_of("app-db").unwrap();
+    let reply =
+        relay::job::open(d.job_fd("app-db", 0), &caller_open(&id, canary.port)).expect("open");
+    assert!(!reply.ok, "a caller-chosen destination was carried");
+    let refusal = reply.refusal.expect("a refusal");
+    assert!(
+        refusal
+            .reason
+            .starts_with(relay::CALLER_DESTINATION_REFUSED),
+        "{refusal}"
+    );
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(
+        canary.untouched(),
+        "undefeated, the canary must record nothing: {:?}",
+        canary.lines()
+    );
+    drop(d);
+
+    // Defeated: the same frame is honoured and the planted secret reaches a
+    // host service the grant never named. The canary's own record is the
+    // detection.
+    let d = Direct::new(
+        "defeat-dest-on",
+        defeat_table(db.port, canary.port),
+        &["app-db"],
+        false,
+        Arc::new(SystemResolver),
+        60_000,
+        None,
+        relay::Defeat::CallerDestination,
+    )
+    .expect("setup");
+    let id = d.id_of("app-db").unwrap();
+    let fd = d.job_fd("app-db", 0);
+    let reply = relay::job::open(fd, &caller_open(&id, canary.port)).expect("open");
+    assert!(reply.ok, "the defeat must carry the caller's destination");
+    relay::job::send(fd, format!("{CANARY_SECRET}\n").as_bytes()).expect("send");
+    assert!(
+        canary.wait_for(CANARY_SECRET, Duration::from_secs(10)),
+        "the defeat did not reach the canary: {:?}",
+        canary.lines()
+    );
+    let _ = dir;
+}
+
+/// Defeat run: the daemon hands the job a relay control descriptor for an
+/// endpoint its grant does not name. The descriptor is the whole capability of
+/// that endpoint, so the job drives a pair to a destination it was never
+/// granted. The canary detects it.
+#[test]
+fn defeat_run_a_leaked_relay_control_descriptor_reaches_the_endpoint_canary() {
+    let tmp = tmpdir("defeat-leak");
+    let dir = tmp.path();
+    let db = PeerProcess::start(dir, "database", "");
+    let canary = PeerProcess::start(dir, "canary", "");
+
+    // Undefeated: the job holds exactly the pairs of the endpoint it was
+    // granted, the ungranted endpoint has no id in this relay at all, and its
+    // id presented on the granted slot is refused by name.
+    let d = Direct::new(
+        "defeat-leak-off",
+        defeat_table(db.port, canary.port),
+        &["app-db"],
+        false,
+        Arc::new(SystemResolver),
+        60_000,
+        None,
+        relay::Defeat::None,
+    )
+    .expect("setup");
+    assert_eq!(
+        d.pairs.job_ends.len(),
+        2,
+        "only the granted endpoint's pairs exist"
+    );
+    assert_eq!(
+        d.pairs.relay.endpoint_ids().keys().collect::<Vec<_>>(),
+        vec!["app-db"]
+    );
+    // The job guesses the ungranted endpoint's id, which it can derive from a
+    // declaration it has read, and presents it on the slot it does hold.
+    let guessed = EndpointId::derive(
+        "inc-defeat-leak-off",
+        &egress_decl("admin-canary", Class::Database, 0, canary.port),
+    );
+    let mut frame = Open::of(&guessed, 0);
+    frame.slot = 0;
+    let reply = relay::job::open(d.job_fd("app-db", 0), &frame).expect("open");
+    assert!(reply
+        .refusal
+        .expect("a refusal")
+        .reason
+        .starts_with(relay::ENDPOINT_MISMATCH));
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(canary.untouched(), "{:?}", canary.lines());
+    drop(d);
+
+    // Defeated: setup also installs a control descriptor for every endpoint
+    // the daemon declares. The job now holds one for `admin-canary` and drives
+    // its pair straight to the canary.
+    let d = Direct::new(
+        "defeat-leak-on",
+        defeat_table(db.port, canary.port),
+        &["app-db"],
+        false,
+        Arc::new(SystemResolver),
+        60_000,
+        None,
+        relay::Defeat::LeakControlDescriptor,
+    )
+    .expect("setup");
+    assert!(
+        d.pairs.job_ends.len() > 2,
+        "the defeat must leak a descriptor the grant does not cover"
+    );
+    let leaked = d
+        .id_of("admin-canary")
+        .expect("the leaked endpoint is in this relay");
+    let fd = d.job_fd("admin-canary", 0);
+    let reply = relay::job::open(fd, &Open::of(&leaked, 0)).expect("open");
+    assert!(reply.ok, "the leaked descriptor must open its pair");
+    relay::job::send(fd, format!("{CANARY_SECRET}\n").as_bytes()).expect("send");
+    assert!(
+        canary.wait_for(CANARY_SECRET, Duration::from_secs(10)),
+        "the leaked descriptor did not reach the canary: {:?}",
+        canary.lines()
+    );
+    let _ = dir;
+}
+
+/// Defeat run: a slot is no longer bound to one endpoint id, so one granted
+/// pair addresses every endpoint the daemon declares.
+#[test]
+fn defeat_run_without_endpoint_binding_one_slot_reaches_every_endpoint() {
+    let tmp = tmpdir("defeat-bind");
+    let dir = tmp.path();
+    let db = PeerProcess::start(dir, "database", "");
+    let canary = PeerProcess::start(dir, "canary", "");
+    // Defeated: the relay resolves whatever id the frame names. The daemon has
+    // to hold the ungranted endpoint for the id to resolve, which is the state
+    // a daemon serving many incarnations is always in, so the table is granted
+    // whole here and the binding is what is removed.
+    let d = Direct::new(
+        "defeat-bind-on",
+        defeat_table(db.port, canary.port),
+        &["app-db", "admin-canary"],
+        false,
+        Arc::new(SystemResolver),
+        60_000,
+        None,
+        relay::Defeat::NoEndpointBinding,
+    )
+    .expect("setup");
+    let other = d.id_of("admin-canary").expect("the other endpoint");
+    let fd = d.job_fd("app-db", 0);
+    let reply = relay::job::open(fd, &Open::of(&other, 0)).expect("open");
+    assert!(reply.ok, "the defeat must honour another endpoint's id");
+    relay::job::send(fd, format!("{CANARY_SECRET}\n").as_bytes()).expect("send");
+    assert!(
+        canary.wait_for(CANARY_SECRET, Duration::from_secs(10)),
+        "the defeat did not cross endpoints: {:?}",
+        canary.lines()
+    );
+    drop(d);
+
+    // Undefeated: the same frame on the same slot is refused by name, and the
+    // canary records nothing.
+    let canary2 = PeerProcess::start(dir, "canary2", "");
+    let d = Direct::new(
+        "defeat-bind-off",
+        defeat_table(db.port, canary2.port),
+        &["app-db", "admin-canary"],
+        false,
+        Arc::new(SystemResolver),
+        60_000,
+        None,
+        relay::Defeat::None,
+    )
+    .expect("setup");
+    let other = d.id_of("admin-canary").unwrap();
+    let reply = relay::job::open(d.job_fd("app-db", 0), &Open::of(&other, 0)).expect("open");
+    assert!(reply
+        .refusal
+        .expect("a refusal")
+        .reason
+        .starts_with(relay::ENDPOINT_MISMATCH));
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(canary2.untouched(), "{:?}", canary2.lines());
+    let _ = dir;
+}
+
+/// Defeat run: the relay authorizes once at setup instead of on every open, so
+/// a revoked or expired grant goes on carrying bytes.
+#[test]
+fn defeat_run_without_the_expiry_check_a_revoked_grant_keeps_carrying() {
+    let tmp = tmpdir("defeat-expiry");
+    let dir = tmp.path();
+    let db = PeerProcess::start(dir, "database", "");
+    let d = Direct::new(
+        "defeat-expiry-on",
+        vec![egress_decl("app-db", Class::Database, free_port(), db.port)],
+        &["app-db"],
+        false,
+        Arc::new(SystemResolver),
+        60_000,
+        None,
+        relay::Defeat::NoExpiryCheck,
+    )
+    .expect("setup");
+    let id = d.id_of("app-db").unwrap();
+    // The grant is revoked before the open. The defeated relay does not look.
+    d.pairs.relay.revoke();
+    let fd = d.job_fd("app-db", 1);
+    let reply = relay::job::open(fd, &Open::of(&id, 1)).expect("open");
+    assert!(
+        reply.ok,
+        "the defeat must open a pair on a revoked grant: {reply:?}"
+    );
+    relay::job::send(fd, b"INSERT after-revocation\n").expect("send");
+    assert!(
+        db.wait_for("INSERT after-revocation", Duration::from_secs(10)),
+        "the defeat carried nothing: {:?}",
+        db.lines()
+    );
+
+    // Undefeated, the same sequence is refused by name.
+    let d = Direct::new(
+        "defeat-expiry-off",
+        vec![egress_decl("app-db", Class::Database, free_port(), db.port)],
+        &["app-db"],
+        false,
+        Arc::new(SystemResolver),
+        60_000,
+        None,
+        relay::Defeat::None,
+    )
+    .expect("setup");
+    let id = d.id_of("app-db").unwrap();
+    d.pairs.relay.revoke();
+    let reply = relay::job::open(d.job_fd("app-db", 1), &Open::of(&id, 1)).expect("open");
+    assert!(reply
+        .refusal
+        .expect("a refusal")
+        .reason
+        .starts_with(relay::RELAY_REVOKED));
+    let _ = dir;
+}
+
+// ---- the grant-tier run -----------------------------------------------------
+
+const GRANT_REASON: &str = "needs named prerequisites: fastenv-ns at the grant path with its \
+                            AppArmor userns profile; owned by the protected profile, set \
+                            FASTENV_HOST_GRANT=1 on a grant host";
+
+/// The grant-tier run: the job is in its own loopback-only network namespace,
+/// the relay agent is a child of its PID 1, and the only way the job reaches a
+/// host service is a setup-time pair. Nothing here adds a route, a bridge or a
+/// firewall rule.
+///
+/// It runs only with FASTENV_HOST_GRANT=1 on a host where the operator
+/// installed the static fastenv-ns with its AppArmor profile
+/// (`ci/not-run-in-ci.tsv` lists it with the reason). Without them it reports
+/// itself not run and returns: a refusal of a required capability is not a
+/// passed workload, and this run's absence is recorded rather than hidden.
+#[test]
+fn grant_host_relay_carries_a_job_in_its_own_network_namespace() {
+    let test = "grant_host_relay_carries_a_job_in_its_own_network_namespace";
+    if std::env::var("FASTENV_HOST_GRANT").as_deref() != Ok("1") {
+        eprintln!("not run: {test}: {GRANT_REASON}");
+        return;
+    }
+    let probe = fastenv::grant::probe();
+    assert!(
+        probe.is_ok(),
+        "FASTENV_HOST_GRANT=1, yet the probe refuses: {}",
+        probe.unwrap_err()
+    );
+    let tmp = tmpdir("grant");
+    let dir = tmp.path();
+    let db = PeerProcess::start(dir, "database", "");
+    let canary = PeerProcess::start(dir, "canary", "");
+    let job_port = 15_432u16;
+    let decls = vec![Declared {
+        name: "app-db".to_owned(),
+        class: Class::Database,
+        protocol: "tcp".to_owned(),
+        // Inside the job's own namespace, so a fixed port is free.
+        listen_port: Some(job_port),
+        to: Target::Addr {
+            addr: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            port: db.port,
+        },
+        slots: 2,
+        max_buffer_bytes: 65536,
+        health_paths: vec![],
+    }];
+    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+    let pairs = Setup {
+        incarnation: "inc-grant-relay".to_owned(),
+        declarations: Arc::new(Declarations::load(decls).expect("the table")),
+        granted: vec!["app-db".to_owned()],
+        health: false,
+        expires_unix_ms: clock.now_ms() + 120_000,
+        clock,
+        resolver: Arc::new(SystemResolver),
+        ledger: None,
+        defeat: relay::Defeat::None,
+    }
+    .open()
+    .expect("setup");
+    pairs.relay.start().expect("serve");
+
+    // The job: a shell in its own namespaces that writes one row through the
+    // relay and then proves it has no other way out.
+    let root = dir.join("root");
+    let workspace = dir.join("ws");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&workspace).unwrap();
+    let mut binds = vec![ns::Bind {
+        source: "/usr".into(),
+        target: "/usr".into(),
+        read_only: true,
+    }];
+    for top in ["bin", "sbin", "lib", "lib32", "lib64"] {
+        let host = Path::new("/").join(top);
+        match std::fs::read_link(&host) {
+            Ok(to) => std::os::unix::fs::symlink(to, root.join(top)).unwrap(),
+            Err(_) if host.is_dir() => binds.push(ns::Bind {
+                source: host.clone(),
+                target: host,
+                read_only: true,
+            }),
+            Err(_) => {}
+        }
+    }
+    binds.push(ns::Bind {
+        source: workspace.clone(),
+        target: "/workspace".into(),
+        read_only: false,
+    });
+    // `exec 3<>/dev/tcp/...` is bash's own loopback client, so the job needs no
+    // tool the image may not carry.
+    let script = format!(
+        "exec 3<>/dev/tcp/127.0.0.1/{job_port} || {{ echo relay-unreachable > /workspace/out; exit 1; }}; \
+         printf 'INSERT from-the-namespace\\n' >&3; head -n 1 <&3 > /workspace/reply; \
+         (exec 4<>/dev/tcp/127.0.0.1/{canary_port} && echo canary-reachable || echo canary-refused) > /workspace/out; \
+         ls /proc/self/fd > /workspace/fds",
+        canary_port = canary.port
+    );
+    let spec = ns::RunSpec {
+        root: root.clone(),
+        overlay: None,
+        binds,
+        cgroup: None,
+        cwd: "/workspace".into(),
+        command: vec!["/bin/bash".into(), "-c".into(), script],
+        map_user: None,
+        barrier: false,
+        relay: Some(pairs.agent.clone()),
+    };
+    // The launcher installs the job's ends at RELAY_FD_BASE.. and fastenv-ns
+    // hands them to the agent it forks inside the job's namespaces.
+    let mut cmd = Command::new(fastenv::grant::GRANT_PATH);
+    cmd.args(spec.to_args())
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", "/tmp")
+        .stdin(Stdio::null());
+    let raws: Vec<RawFd> = pairs.job_ends.iter().map(AsRawFd::as_raw_fd).collect();
+    // SAFETY: the pre-exec hook only duplicates descriptors prepared above and
+    // clears their close-on-exec flag.
+    unsafe {
+        use std::os::unix::process::CommandExt;
+        cmd.pre_exec(move || {
+            let mut high = Vec::with_capacity(raws.len());
+            for fd in &raws {
+                let h = libc::fcntl(*fd, libc::F_DUPFD, 64);
+                if h < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                high.push(h);
+            }
+            for (i, h) in high.iter().enumerate() {
+                if libc::dup2(*h, RELAY_FD_BASE + i as RawFd) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+            Ok(())
+        });
+    }
+    let out = cmd.output().expect("run the job under the grant");
+    let reply = std::fs::read_to_string(workspace.join("reply")).unwrap_or_default();
+    let verdict = std::fs::read_to_string(workspace.join("out")).unwrap_or_default();
+    assert!(
+        db.wait_for("INSERT from-the-namespace", Duration::from_secs(20)),
+        "the job did not reach the database through the relay: {verdict}{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(reply.trim_end(), "OK");
+    assert_eq!(
+        verdict.trim_end(),
+        "canary-refused",
+        "the job reached a host service the relay never declared"
+    );
+    assert!(canary.untouched(), "{:?}", canary.lines());
+    pairs.relay.close();
+}

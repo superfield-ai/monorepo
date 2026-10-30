@@ -87,7 +87,6 @@ grep -q '^receipt: null' "$result" && pass "bound: the result carries no signed 
 
 # control
 forgectl sync-branch f1 >/dev/null 2>&1 || true
-forgectl set-review f1 pass >/dev/null 2>&1
 out=$(forgectl check-merge-ready f1 2>&1)
 grep -q 'READY to merge' <<<"$out" || fail "control: the branch is not READY at the commit CI ran on: $out"
 pass "control: READY at the commit and digest CI ran on"
@@ -103,7 +102,6 @@ pass "stale-sha: the green for ${sha_a:0:9} is refused against the newer commit 
 # digest: trunk's CI definition changes, so the workflow digest does
 forgectl run-ci f1 >/dev/null 2>&1
 forgectl sync-branch f1 >/dev/null 2>&1 || true
-forgectl set-review f1 pass >/dev/null 2>&1
 out=$(forgectl check-merge-ready f1 2>&1 || true)
 grep -q 'READY to merge' <<<"$out" || fail "digest: not READY before the definition changed: $out"
 sha_b=$(git -C "$wt" rev-parse HEAD)

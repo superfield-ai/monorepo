@@ -250,8 +250,8 @@ pub fn sync_branch(db: &mut Database, feature_id: &str) -> Result<String, String
     }
 
     // Enough is known here (branch existence, draft-ness) to tell
-    // proposed/specced/in-progress apart; reaching coded/qa needs CI and
-    // review too, which is why `sync_all_feature` recomputes again at the end.
+    // proposed/specced/in-progress apart; reaching coded/qa needs CI
+    // too, which is why `sync_all_feature` recomputes again at the end.
     let old_status = f.status;
     let status_note = if recompute_status(f, now_secs()) {
         format!(" status: {} -> {}", old_status, f.status)
@@ -1449,7 +1449,7 @@ fn run_ci_attempt(
     // Whatever the `ci_command` reported via `FORGECTL_CI_REPORT`
     // (`forge_ci::run_ci_script_in`, `ci-zero-tests-blocks-merge`) — `0` when
     // it wrote nothing, which is every `ci_command` today and stays read as
-    // *unknown* rather than *failed* by `run_review`/`check_merge_ready`.
+    // *unknown* rather than *failed* by `check_merge_ready`.
     f.ci_tests_collected = ci.tests_collected;
     f.ci_tests_executed = ci.tests_executed;
     f.ci_tests_skipped = ci.skipped.len() as u32;
@@ -1569,7 +1569,7 @@ fn run_ci_attempt(
 /// `flowd-lazy-spawn-dies-silently`: `interrupted` was dropped here, so a
 /// flowd that died mid-exchange (`flowd protocol error: ... failed to fill
 /// whole buffer`), which `forge_ci` already classifies as a lost executor,
-/// reached the plan as a red run and a failing review.
+/// reached the plan as a red run.
 fn absorb_command_result(ci: &mut forge_ci::CiResult, one: forge_ci::CiResult) {
     ci.stdout.push_str(&one.stdout);
     ci.stderr.push_str(&one.stderr);
@@ -1636,54 +1636,6 @@ fn enforce_log_policy(db: &Database, root: &std::path::Path, now: u64) -> Option
     }
 }
 
-pub fn sync_review(db: &mut Database, feature_id: &str) -> Result<String, String> {
-    let sha = db
-        .features
-        .get(feature_id)
-        .and_then(|f| f.branch_sha.clone())
-        .ok_or_else(|| format!("{}: no SHA (run sync-branch first)", feature_id))?;
-
-    let f = db.features.get(feature_id).unwrap();
-    // `sync-all-reports-pass-on-red-ledger`: `run_review` judges only test
-    // counts, and a `ci_command` that writes no `FORGECTL_CI_REPORT` (every
-    // one today) leaves both at 0, which it reads as "no signal" and passes.
-    // So a CI run that exited non-zero for this very commit printed
-    // `review=pass` beside a ledger line that said it failed. A red CI result
-    // recorded against the reviewed sha is a failing review, named with the
-    // run that recorded it.
-    let ci_here = !f.ci_checks_green && f.ci_head_sha.as_deref() == Some(sha.as_str());
-    // `flowd-lazy-spawn-dies-silently`: an interrupted run (a lost executor,
-    // a killed container) decided nothing about this commit. It is no
-    // verdict, never a failing review, and never a passing one either.
-    let ci_lost_here = ci_here && f.ci_interrupted;
-    let ci_red_here = ci_here && !f.ci_interrupted;
-    let verdict = if ci_red_here {
-        forge_core::GateVerdict::Fail
-    } else if ci_lost_here {
-        forge_core::GateVerdict::None
-    } else {
-        forge_ci::run_review(f.ci_tests_executed, f.ci_tests_collected, f.status)
-    };
-    let label = if ci_lost_here { "INTERRUPTED" } else { "FAIL" };
-    let run_label = match (&f.ci_run_id, ci_here) {
-        (Some(run), true) => format!(" ci={} run={}", label, run),
-        (None, true) => format!(" ci={}", label),
-        _ => String::new(),
-    };
-
-    let f = db.features.get_mut(feature_id).unwrap();
-    f.review_verdict = verdict;
-    f.review_head_sha = Some(sha.clone());
-
-    Ok(format!(
-        "{}: review={} sha={}{}",
-        feature_id,
-        verdict,
-        &sha[..8],
-        run_label
-    ))
-}
-
 /// What running every gate for one feature said, and whether they all ran.
 ///
 /// The messages were the whole return value until callers started needing the
@@ -1701,7 +1653,7 @@ pub struct SyncReport {
 impl SyncReport {
     /// Whether every gate that applies to this feature actually ran.
     ///
-    /// A gate that ran and said "no" — CI red, review fail, a branch that does
+    /// A gate that ran and said "no" — CI red, a branch that does
     /// not exist yet — is not a failure: it is the answer, and the feature's
     /// own record now carries it.
     pub fn every_gate_ran(&self) -> bool {
@@ -1716,27 +1668,10 @@ impl SyncReport {
 /// false forever with nothing in the output to explain why.
 pub fn sync_all_feature(db: &mut Database, feature_id: &str) -> SyncReport {
     // Order matters: sync_branch records the SHA the later gates report against.
-    let mut gates = vec![
+    let gates = vec![
         ("sync-branch", sync_branch(db, feature_id)),
         ("ci", run_ci(db, feature_id)),
     ];
-    // Review is asked for only once there is something to review. It reports
-    // "no SHA (run sync-branch first)" as an error, which is the right answer
-    // to `forgectl sync-review` run out of order but not to a proposed feature
-    // whose branch does not exist yet — and counting that as a failed gate
-    // would make `sync-all-features` red on every plan that has one.
-    if db
-        .features
-        .get(feature_id)
-        .is_some_and(|f| f.branch_sha.is_some())
-    {
-        gates.push(("review", sync_review(db, feature_id)));
-    } else {
-        gates.push((
-            "review",
-            Ok(format!("{}: review skipped: no branch yet", feature_id)),
-        ));
-    }
 
     let mut failed_gates = 0;
     let mut messages: Vec<String> = gates
@@ -1751,7 +1686,7 @@ pub fn sync_all_feature(db: &mut Database, feature_id: &str) -> SyncReport {
         .collect();
 
     // Recomputed again here, not just inside sync_branch above: only once CI
-    // and review have also run does the feature have enough fresh state to
+    // has also run does the feature have enough fresh state to
     // potentially reach `coded` or `qa`.
     if let Some(f) = db.features.get_mut(feature_id) {
         let old_status = f.status;

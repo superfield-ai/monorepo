@@ -537,25 +537,6 @@
         assert!(db.features.is_empty());
     }
 
-    // --- Gate verdict ---
-
-    #[test]
-    fn verdict_parse_roundtrip() {
-        for s in &["pass", "advisory", "fail", "blocker", "none"] {
-            let parsed: GateVerdict = s.parse().unwrap();
-            assert_eq!(parsed.to_string(), *s);
-        }
-    }
-
-    #[test]
-    fn verdict_is_acceptable() {
-        assert!(GateVerdict::Pass.is_acceptable());
-        assert!(GateVerdict::Advisory.is_acceptable());
-        assert!(!GateVerdict::Fail.is_acceptable());
-        assert!(!GateVerdict::Blocker.is_acceptable());
-        assert!(!GateVerdict::None.is_acceptable());
-    }
-
     // --- Feature kind ---
 
     #[test]
@@ -1129,17 +1110,6 @@
         db.add_group(p);
         let issues = db.audit_groups();
         assert!(issues.iter().any(|i| i.contains("goal")));
-    }
-
-    #[test]
-    fn audit_gates_catches_stale_sha() {
-        let mut db = Database::new();
-        let mut f = make_feature("a");
-        f.branch_sha = Some("abc".to_string());
-        f.review_head_sha = Some("xyz".to_string());
-        db.add_feature(f);
-        let issues = db.audit_gates();
-        assert!(issues.iter().any(|i| i.contains("review SHA stale")));
     }
 
     /// The two references only a group can hold, neither of which is a

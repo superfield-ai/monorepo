@@ -391,8 +391,6 @@
         f.ci_checks_green = true;
         f.branch_sha = Some("abc123".to_string());
         f.ci_head_sha = Some("abc123".to_string());
-        f.review_verdict = forge_core::GateVerdict::Pass;
-        f.review_head_sha = Some("abc123".to_string());
         db.add_feature(f);
         assert!(
             db.check_merge_ready("auth").is_empty(),

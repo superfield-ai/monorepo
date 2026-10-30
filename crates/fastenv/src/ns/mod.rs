@@ -22,7 +22,14 @@
 //      declared mounts, mounts /proc, a minimal /dev, and a tmpfs
 //      /tmp, pivots into the root, remounts it read-only, sets the hostname,
 //      and brings loopback up.
-//   6. PID 1 forks the job. The job sets no_new_privs, drops every
+//   6. With `--relay`, PID 1 forks the relay agent first, inside the job's
+//      own network namespace, and then closes every relay descriptor itself,
+//      so only the agent holds one. The agent is `relay::agent::run`: it
+//      listens on the declared loopback ports inside the job and carries bytes
+//      over the setup-time socketpairs the daemon made. It never learns a host
+//      destination (`relay.rs`). The workload holds no relay descriptor
+//      either: step 7's `close_range` closes every one of them before execve.
+//   7. PID 1 forks the job. The job sets no_new_privs, drops every
 //      capability (bounding, ambient, effective, permitted, inheritable),
 //      installs the Landlock ruleset and the seccomp filter, and execs.
 //      With `--barrier` the job first holds at the prepare barrier: it
@@ -31,7 +38,7 @@
 //      closed or died) or any other byte ends it, and no image code runs
 //      (runtime-architecture chapter 7, the trusted static entry barrier).
 //      The job's pid does not change across the exec.
-//   7. PID 1 drops its own capabilities and reaps until the job exits, then
+//   8. PID 1 drops its own capabilities and reaps until the job exits, then
 //      exits with the job's code. The kernel kills every process left in the
 //      PID namespace (I-2, no orphan survives).
 //
@@ -46,6 +53,7 @@
 
 pub mod i5_run;
 pub mod landlock;
+pub mod nest;
 pub mod seccomp;
 
 use std::ffi::{CStr, CString};
@@ -62,6 +70,10 @@ pub const STATUS_FD: i32 = 3;
 /// It is the read end of a pipe whose only write end the daemon holds.
 pub const BARRIER_FD: i32 = 4;
 
+/// The fd a nesting-enabled scope's spawner reads orders from. It is the scope end of a socket pair
+/// whose other end only the host holds (`ns::nest::wire`). The payload never has it.
+pub const ORDER_FD: i32 = 5;
+
 /// The one byte that releases a job held at the barrier. Anything else, or
 /// EOF, ends the job before it runs any image code.
 pub const BARRIER_RELEASE: u8 = b'A';
@@ -71,7 +83,7 @@ pub const PREPARED_LINE: &str = "prepared";
 
 /// What `fastenv-ns features` prints: the launcher protocol this build speaks.
 /// A launcher installed before the barrier prints its usage instead.
-pub const FEATURES: &str = "barrier map-user";
+pub const FEATURES: &str = "barrier map-user nest-scope relay";
 
 /// The last errno of the calling thread.
 pub fn errno() -> i32 {
@@ -151,6 +163,9 @@ pub enum Step {
     OverlayMount,
     Barrier,
     Traced,
+    NestSpawner,
+    RelayAgent,
+    RelayFd,
 }
 
 const ALL_STEPS: &[Step] = &[
@@ -189,6 +204,9 @@ const ALL_STEPS: &[Step] = &[
     Step::OverlayMount,
     Step::Barrier,
     Step::Traced,
+    Step::NestSpawner,
+    Step::RelayAgent,
+    Step::RelayFd,
 ];
 
 impl Step {
@@ -229,6 +247,9 @@ impl Step {
             Step::OverlayMount => "overlay mount",
             Step::Barrier => "prepare barrier",
             Step::Traced => "no ptrace tracer",
+            Step::NestSpawner => "nested scope spawner",
+            Step::RelayAgent => "relay agent",
+            Step::RelayFd => "relay descriptor",
         }
     }
 
@@ -685,6 +706,11 @@ pub struct RunSpec {
     pub map_user: Option<(u32, u32)>,
     /// Hold the job at the prepare barrier on BARRIER_FD until released.
     pub barrier: bool,
+    /// The relay table the agent serves inside the job, when the daemon
+    /// installed the job's ends of its setup-time socketpairs at
+    /// `relay::RELAY_FD_BASE..`. `None` is a job with loopback and nothing
+    /// else.
+    pub relay: Option<crate::relay::AgentSpec>,
 }
 
 impl RunSpec {
@@ -719,6 +745,10 @@ impl RunSpec {
         if self.barrier {
             a.push("--barrier".into());
         }
+        if let Some(r) = &self.relay {
+            a.push("--relay".into());
+            a.push(r.to_arg().into());
+        }
         a.push("--cwd".into());
         a.push(self.cwd.clone().into());
         a.push("--".into());
@@ -737,6 +767,7 @@ impl RunSpec {
         let mut cwd = PathBuf::from("/");
         let mut map_user = None;
         let mut barrier = false;
+        let mut relay = None;
         let mut i = 0;
         let abs = |v: Option<&std::ffi::OsString>, what: &str| -> Result<PathBuf, String> {
             let p = PathBuf::from(v.ok_or_else(|| format!("{what} needs a value"))?);
@@ -796,6 +827,21 @@ impl RunSpec {
                     barrier = true;
                     i += 1;
                 }
+                Some("--relay") => {
+                    let v = args
+                        .get(i + 1)
+                        .and_then(|v| v.to_str())
+                        .ok_or("--relay needs a relay table")?;
+                    let spec = crate::relay::AgentSpec::parse(v)?;
+                    if spec.endpoints.len() > crate::relay::MAX_ENDPOINTS {
+                        return Err("--relay names more endpoints than the bound".to_owned());
+                    }
+                    if spec.fd_count() > crate::relay::MAX_SLOTS_PER_GRANT as usize {
+                        return Err("--relay names more pairs than the bound".to_owned());
+                    }
+                    relay = Some(spec);
+                    i += 2;
+                }
                 Some("--") => {
                     i += 1;
                     break;
@@ -842,6 +888,7 @@ impl RunSpec {
             command,
             map_user,
             barrier,
+            relay,
         })
     }
 }
@@ -1148,8 +1195,10 @@ fn set_hostname() -> Result<(), Failure> {
 }
 
 /// Bring up loopback in the job's own network namespace (I-3). Nothing else
-/// is configured, so the job has no route out.
-fn loopback_up() -> Result<(), Failure> {
+/// is configured, so the job has no route out: the only way across that line
+/// is the bounded TCP relay (`relay.rs`), which carries bytes over
+/// setup-time socketpairs and adds no route, bridge or firewall rule.
+pub fn loopback_up() -> Result<(), Failure> {
     // SAFETY: a plain datagram socket for the interface ioctls.
     let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
     if fd < 0 {
@@ -1297,12 +1346,39 @@ fn exec_job(
     (Step::Execve, errno())
 }
 
+/// What a nested scope adds to the top-level setup. All of it is absent for the legacy launch, so a
+/// launch without `--nest-*` runs exactly the code it ran before.
+struct Ctx<'a> {
+    /// This scope's own policy. `Some` makes PID 1 fork a spawner before the payload.
+    policy: Option<&'a nest::Policy>,
+    /// `cgroup.procs` of the scope's leaf, opened by the host. The setup process writes `0` to it.
+    cgroup_fd: Option<i32>,
+    /// The mounted objects the setup must find, compared with those the parent's launcher resolved.
+    expect: Vec<(PathBuf, (u64, u64))>,
+    is_static: bool,
+}
+
+/// After the root is pivoted, every object the parent's launcher resolved beneath a pinned grant must be
+/// the object now mounted at its target. A path that was swapped between the resolve and the mount shows
+/// up here as a different (device, inode), and the setup ends before any payload runs.
+fn verify_objects(expect: &[(PathBuf, (u64, u64))]) -> Result<(), Failure> {
+    use std::os::unix::fs::MetadataExt;
+    for (target, (dev, ino)) in expect {
+        let m = std::fs::metadata(target).map_err(|e| (Step::BindMount, os_errno(&e)))?;
+        if (m.dev(), m.ino()) != (*dev, *ino) {
+            return Err((Step::BindMount, libc::EXDEV));
+        }
+    }
+    Ok(())
+}
+
 /// PID 1 of the job's PID namespace.
-fn pid_one(spec: &RunSpec, status_fd: i32) -> i32 {
+fn pid_one(spec: &RunSpec, status_fd: i32, ctx: &Ctx) -> i32 {
     // SAFETY: prctl with integer arguments.
     unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) };
     let setup = || -> Result<(), Failure> {
         build_root(spec)?;
+        verify_objects(&ctx.expect)?;
         set_hostname()?;
         loopback_up()?;
         check(
@@ -1314,6 +1390,27 @@ fn pid_one(spec: &RunSpec, status_fd: i32) -> i32 {
         report(status_fd, f);
         return SETUP_FAILED;
     }
+    if let Some(policy) = ctx.policy {
+        if let Err(f) = start_spawner(policy, spec, status_fd, ctx.is_static) {
+            report(status_fd, f);
+            return SETUP_FAILED;
+        }
+    }
+    // The relay agent, before the job and inside the job's own network
+    // namespace. It holds the job's ends of the daemon's setup-time
+    // socketpairs and is the only process in here that does: PID 1 closes
+    // every one of them below, and the job's own close_range in `exec_job`
+    // closes them before execve. A relay that cannot be started is a setup
+    // failure, not a job that runs without its network.
+    if let Some(relay) = &spec.relay {
+        match start_relay_agent(relay) {
+            Ok(()) => {}
+            Err(f) => {
+                report(status_fd, f);
+                return SETUP_FAILED;
+            }
+        }
+    }
     let ruleset = job_ruleset(spec);
     let filter = seccomp::job_filter();
     // SAFETY: PID 1 is single-threaded; the child runs exec_job and exits.
@@ -1323,6 +1420,10 @@ fn pid_one(spec: &RunSpec, status_fd: i32) -> i32 {
         return SETUP_FAILED;
     }
     if job == 0 {
+        if ctx.policy.is_some() {
+            // The payload never holds the order channel, not even until it execs.
+            unsafe { libc::close(ORDER_FD) };
+        }
         let f = exec_job(spec, &ruleset, filter.as_slice(), status_fd);
         report(status_fd, f);
         unsafe {
@@ -1337,6 +1438,10 @@ fn pid_one(spec: &RunSpec, status_fd: i32) -> i32 {
     if spec.barrier {
         // Only the job reads the barrier.
         unsafe { libc::close(BARRIER_FD) };
+    }
+    if ctx.policy.is_some() {
+        // Only the spawner reads the order channel. A copy here would keep it open after the spawner died.
+        unsafe { libc::close(ORDER_FD) };
     }
     // PID 1 keeps nothing it does not need while it reaps.
     let _ = set_no_new_privs();
@@ -1356,10 +1461,287 @@ fn pid_one(spec: &RunSpec, status_fd: i32) -> i32 {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Nested scopes (launcher feature `nest-scope`)
+// ---------------------------------------------------------------------------
+//
+// Canonical docs: crates/fastenv/src/ns/nest/mod.rs, docs/technical/fastenv-nesting.md Candidate A.
+//
+// A scope launched with `--nest-*` gets a spawner beside its payload. The spawner holds no capability
+// (empty sets, no_new_privs, not dumpable) and is never under the payload's seccomp or Landlock. It
+// creates a child scope by forking a setup process that runs `setup_and_fork_with` again, from inside
+// this scope's PID, mount and user namespaces, so the child's PID namespace is a descendant of this
+// one's and its processes are in this scope's PID namespace tree. That setup process holds only the
+// capabilities of the user namespace it creates, and drops them before its own PID 1 forks the
+// payload, exactly as the top-level launcher does. Nothing here asks the host grant for more.
+
+/// Fork this scope's spawner and return once it has pinned the scope's policy, so the payload that is
+/// forked next cannot run before the authority it will be judged against exists.
+fn start_spawner(
+    policy: &nest::Policy,
+    spec: &RunSpec,
+    status_fd: i32,
+    is_static: bool,
+) -> Result<(), Failure> {
+    // Nothing a parent's launch left open above the order channel is needed any more.
+    // SAFETY: close_range on descriptor numbers this process owns.
+    unsafe { libc::close_range(ORDER_FD as u32 + 1, u32::MAX, 0) };
+    let mut ready = [0i32; 2];
+    // SAFETY: ready is a valid two-int buffer.
+    check(
+        unsafe { libc::pipe2(ready.as_mut_ptr(), libc::O_CLOEXEC) } as libc::c_long,
+        Step::NestSpawner,
+    )?;
+    // SAFETY: PID 1 is single-threaded; the child runs the spawner and exits.
+    let pid = unsafe { libc::fork() };
+    if pid < 0 {
+        let e = errno();
+        unsafe {
+            libc::close(ready[0]);
+            libc::close(ready[1]);
+        }
+        return Err((Step::NestSpawner, e));
+    }
+    if pid == 0 {
+        unsafe { libc::close(ready[0]) };
+        let code = run_spawner(policy, spec.barrier, status_fd, ready[1], is_static);
+        unsafe { libc::_exit(code) };
+    }
+    unsafe { libc::close(ready[1]) };
+    let mut byte = 0u8;
+    let n = loop {
+        // SAFETY: reading one byte into a valid buffer.
+        let n = unsafe { libc::read(ready[0], (&mut byte as *mut u8).cast(), 1) };
+        if n < 0 && errno() == libc::EINTR {
+            continue;
+        }
+        break n;
+    };
+    unsafe { libc::close(ready[0]) };
+    if n == 1 && byte == 1 {
+        Ok(())
+    } else {
+        Err((Step::NestSpawner, libc::ECANCELED))
+    }
+}
+
+/// The spawner process: drop everything, pin the policy, tell PID 1, serve orders.
+fn run_spawner(
+    policy: &nest::Policy,
+    barrier: bool,
+    status_fd: i32,
+    ready_fd: i32,
+    is_static: bool,
+) -> i32 {
+    // SAFETY: prctl and descriptor calls with integer arguments.
+    unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) };
+    let _ = (barrier, status_fd);
+    // Hold descriptors 3 and 4 on /dev/null, so a descriptor this process opens never takes a number a
+    // child's status or barrier pipe is moved to, and so the scope's own status and barrier pipes are
+    // closed here: only PID 1 and the payload hold them.
+    let null = unsafe { libc::open(c"/dev/null".as_ptr(), libc::O_RDWR) };
+    if null < 0 {
+        return SETUP_FAILED;
+    }
+    unsafe {
+        libc::dup2(null, STATUS_FD);
+        libc::dup2(null, BARRIER_FD);
+        if null > BARRIER_FD {
+            libc::close(null);
+        }
+    }
+    if set_no_new_privs().is_err() || drop_all_capabilities().is_err() {
+        return SETUP_FAILED;
+    }
+    // SAFETY: prctl with integer arguments. A payload of the same user cannot ptrace or read it.
+    unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) };
+    let authority = match nest::ParentAuthority::pin(policy.clone()) {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("fastenv-ns: spawner: {e}");
+            return SETUP_FAILED;
+        }
+    };
+    // SAFETY: writing one byte from a valid buffer, then closing our end.
+    unsafe {
+        libc::write(ready_fd, [1u8].as_ptr().cast(), 1);
+        libc::close(ready_fd);
+    }
+    // SAFETY: ORDER_FD was checked open by the launcher and nothing else in this process owns it.
+    let sock = unsafe { std::os::fd::FromRawFd::from_raw_fd(ORDER_FD) };
+    nest::spawner::serve(sock, authority, &mut NsLaunch { is_static })
+}
+
+/// The real `Launch`: fork a setup process that builds the child scope in this scope's namespaces.
+struct NsLaunch {
+    is_static: bool,
+}
+
+impl nest::spawner::Launch for NsLaunch {
+    fn launch(&mut self, plan: nest::spawner::LaunchPlan) -> std::io::Result<i32> {
+        use std::os::fd::AsRawFd;
+        // The mounts are made by path, in the child's own copy of this mount namespace, because a bind
+        // cannot take its source from a descriptor of another mount namespace's mount. The path is read
+        // from the descriptor now and the mounted object is compared with the descriptor's afterwards.
+        let at = |fd: &std::os::fd::OwnedFd| -> std::io::Result<PathBuf> {
+            let p = std::fs::read_link(format!("/proc/self/fd/{}", fd.as_raw_fd()))?;
+            if !p.is_absolute() || p.to_string_lossy().ends_with(" (deleted)") {
+                return Err(std::io::Error::from_raw_os_error(libc::ENOENT));
+            }
+            Ok(p)
+        };
+        let c = &plan.confined;
+        let mut binds = Vec::new();
+        let mut expect = vec![(PathBuf::from("/"), c.root_object)];
+        for b in &c.binds {
+            binds.push(Bind {
+                source: at(&b.fd)?,
+                target: b.target.clone(),
+                read_only: b.access == nest::Access::ReadOnly,
+            });
+            expect.push((b.target.clone(), b.object));
+        }
+        let spec = RunSpec {
+            root: at(&c.root)?,
+            overlay: None,
+            binds,
+            cgroup: None,
+            cwd: plan.cwd.clone(),
+            command: plan.command.clone(),
+            map_user: c.map_user,
+            barrier: true,
+            // A nested scope has no relay: its network is the private loopback the order allowed.
+            relay: None,
+        };
+        let policy = plan.own_order.as_ref().map(|_| c.child_policy.clone());
+        // SAFETY: the spawner is single-threaded; the child runs the setup and exits.
+        let pid = unsafe { libc::fork() };
+        if pid < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if pid == 0 {
+            let code = nested_setup(&spec, &plan, policy.as_ref(), expect, self.is_static);
+            unsafe { libc::_exit(code) };
+        }
+        Ok(pid)
+    }
+}
+
+/// The setup process of a child scope, in the spawner's namespaces. Runs `setup_and_fork_with` with the
+/// child's pipes at the descriptor numbers the launcher protocol fixes.
+fn nested_setup(
+    spec: &RunSpec,
+    plan: &nest::spawner::LaunchPlan,
+    policy: Option<&nest::Policy>,
+    expect: Vec<(PathBuf, (u64, u64))>,
+    is_static: bool,
+) -> i32 {
+    use std::os::fd::AsRawFd;
+    // SAFETY: prctl and descriptor calls with integer arguments.
+    unsafe {
+        // The spawner is not dumpable, and a non-dumpable process cannot open the map files of the user
+        // namespace it creates. `enter_user_namespace` makes the process non-dumpable again before it
+        // writes them, and refuses if a tracer attached in between, as at the top level.
+        libc::prctl(libc::PR_SET_DUMPABLE, 1, 0, 0, 0);
+        if libc::dup2(plan.status.as_raw_fd(), STATUS_FD) < 0
+            || libc::dup2(plan.barrier.as_raw_fd(), BARRIER_FD) < 0
+        {
+            return SETUP_FAILED;
+        }
+        match &plan.own_order {
+            Some(order) => {
+                if libc::dup2(order.as_raw_fd(), ORDER_FD) < 0 {
+                    return SETUP_FAILED;
+                }
+            }
+            None => {
+                libc::close(ORDER_FD);
+            }
+        }
+    }
+    let ctx = Ctx {
+        policy,
+        cgroup_fd: Some(plan.cgroup_procs.as_raw_fd()),
+        expect,
+        is_static,
+    };
+    match setup_and_fork_with(spec, STATUS_FD, is_static, &ctx) {
+        Ok(code) => code,
+        Err(f) => {
+            report(STATUS_FD, f);
+            SETUP_FAILED
+        }
+    }
+}
+
+/// Fork the relay agent and then close every relay descriptor in PID 1, so the
+/// agent is the only process in the job's namespaces that holds one. The agent
+/// keeps no other descriptor: it closes the status fd and the barrier fd before
+/// it serves anything.
+fn start_relay_agent(relay: &crate::relay::AgentSpec) -> Result<(), Failure> {
+    use crate::relay::RELAY_FD_BASE;
+    let count = relay.fd_count() as i32;
+    // Every descriptor the table names must actually be here. A table that
+    // names one the launcher did not install is a refusal, never a relay that
+    // half works.
+    for fd in RELAY_FD_BASE..RELAY_FD_BASE + count {
+        // SAFETY: fcntl on a descriptor number.
+        if unsafe { libc::fcntl(fd, libc::F_GETFD) } < 0 {
+            return Err((Step::RelayFd, libc::EBADF));
+        }
+    }
+    let spec = relay.clone();
+    // SAFETY: PID 1 is single-threaded, so the child may allocate and start
+    // threads of its own after the fork.
+    let pid = unsafe { libc::fork() };
+    if pid < 0 {
+        return Err((Step::RelayAgent, errno()));
+    }
+    if pid == 0 {
+        // SAFETY: plain prctl and close calls in a fresh single-threaded child.
+        unsafe {
+            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0);
+            libc::close(STATUS_FD);
+            libc::close(BARRIER_FD);
+            libc::close_range(RELAY_FD_BASE as u32 + count as u32, u32::MAX, 0);
+        }
+        // The agent carries bytes and nothing else: it needs no privilege and
+        // keeps none.
+        let _ = set_no_new_privs();
+        let _ = drop_all_capabilities();
+        let code = crate::relay::agent::run(&spec);
+        // SAFETY: the agent is done; nothing of PID 1 runs in this child.
+        unsafe { libc::_exit(code) };
+    }
+    // PID 1 keeps no relay descriptor, so a pair closes when the agent ends.
+    for fd in RELAY_FD_BASE..RELAY_FD_BASE + count {
+        // SAFETY: a close of a descriptor this process owns.
+        unsafe { libc::close(fd) };
+    }
+    Ok(())
+}
+
 /// `fastenv-ns run`: set up the namespaces and run the job. Returns the
 /// process exit code.
 pub fn run(spec: &RunSpec, status_fd: i32, is_static: bool) -> i32 {
-    match setup_and_fork(spec, status_fd, is_static) {
+    run_scope(spec, status_fd, is_static, None)
+}
+
+/// `run`, for a scope that may create child scopes. `policy` is its committed policy: the launcher pins
+/// it and forks a spawner for it before the payload exists. `None` is the legacy launch, unchanged.
+pub fn run_scope(
+    spec: &RunSpec,
+    status_fd: i32,
+    is_static: bool,
+    policy: Option<&nest::Policy>,
+) -> i32 {
+    let ctx = Ctx {
+        policy,
+        cgroup_fd: None,
+        expect: Vec::new(),
+        is_static,
+    };
+    match setup_and_fork_with(spec, status_fd, is_static, &ctx) {
         Ok(code) => code,
         Err(f) => {
             report(status_fd, f);
@@ -1368,9 +1750,29 @@ pub fn run(spec: &RunSpec, status_fd: i32, is_static: bool) -> i32 {
     }
 }
 
+#[cfg(test)]
 fn setup_and_fork(spec: &RunSpec, status_fd: i32, is_static: bool) -> Result<i32, Failure> {
+    let ctx = Ctx {
+        policy: None,
+        cgroup_fd: None,
+        expect: Vec::new(),
+        is_static,
+    };
+    setup_and_fork_with(spec, status_fd, is_static, &ctx)
+}
+
+fn setup_and_fork_with(
+    spec: &RunSpec,
+    status_fd: i32,
+    is_static: bool,
+    ctx: &Ctx,
+) -> Result<i32, Failure> {
     if !is_static {
         return Err((Step::NotStatic, libc::ENOEXEC));
+    }
+    // SAFETY: fcntl on a descriptor number.
+    if ctx.policy.is_some() && unsafe { libc::fcntl(ORDER_FD, libc::F_GETFD) } < 0 {
+        return Err((Step::NestSpawner, libc::EBADF));
     }
     // SAFETY: plain id and process queries.
     let (uid, euid, parent) = unsafe { (libc::getuid(), libc::geteuid(), libc::getppid()) };
@@ -1395,6 +1797,11 @@ fn setup_and_fork(spec: &RunSpec, status_fd: i32, is_static: bool) -> Result<i32
         std::fs::write(cg.join("cgroup.procs"), b"0")
             .map_err(|e| (Step::CgroupJoin, os_errno(&e)))?;
     }
+    if let Some(fd) = ctx.cgroup_fd {
+        // The host opened the child's leaf; this moves this process, and so everything it makes, into it
+        // before any namespace or allocation of the workload exists.
+        write_all(fd, b"0", Step::CgroupJoin)?;
+    }
     enter_user_namespace(&IdMaps::for_user(spec.map_user))?;
     check(
         unsafe { libc::unshare(libc::CLONE_NEWNS) } as libc::c_long,
@@ -1414,12 +1821,15 @@ fn setup_and_fork(spec: &RunSpec, status_fd: i32, is_static: bool) -> Result<i32
         return Err((Step::Fork, errno()));
     }
     if child == 0 {
-        let code = pid_one(spec, status_fd);
+        let code = pid_one(spec, status_fd, ctx);
         unsafe { libc::_exit(code) };
     }
     unsafe { libc::close(status_fd) };
     if spec.barrier {
         unsafe { libc::close(BARRIER_FD) };
+    }
+    if ctx.policy.is_some() {
+        unsafe { libc::close(ORDER_FD) };
     }
     let _ = set_no_new_privs();
     let _ = drop_all_capabilities();
@@ -1457,15 +1867,19 @@ pub fn launcher_main(args: &[std::ffi::OsString], is_static: bool) -> i32 {
             println!("{FEATURES}");
             0
         }
-        Some("run") => match RunSpec::parse(&args[1..]) {
-            Ok(spec) => run(&spec, status_fd, is_static),
-            Err(msg) => {
-                eprintln!("fastenv-ns: {msg}");
-                2
+        Some("run") => {
+            let parsed = nest::Policy::split_args(&args[1..])
+                .and_then(|(policy, rest)| RunSpec::parse(&rest).map(|spec| (policy, spec)));
+            match parsed {
+                Ok((policy, spec)) => run_scope(&spec, status_fd, is_static, policy.as_ref()),
+                Err(msg) => {
+                    eprintln!("fastenv-ns: {msg}");
+                    2
+                }
             }
-        },
+        }
         _ => {
-            eprintln!("usage: fastenv-ns probe | fastenv-ns features | fastenv-ns run --root DIR [--overlay-lower DIR... --overlay-upper DIR --overlay-work DIR] [--bind SRC DST ro|rw]... [--cgroup DIR] [--map-user UID:GID] [--barrier] [--cwd DIR] -- CMD...");
+            eprintln!("usage: fastenv-ns probe | fastenv-ns features | fastenv-ns run --root DIR [--overlay-lower DIR... --overlay-upper DIR --overlay-work DIR] [--bind SRC DST ro|rw]... [--cgroup DIR] [--map-user UID:GID] [--barrier] [--nest-* ...] [--cwd DIR] -- CMD...");
             2
         }
     }
@@ -1539,10 +1953,58 @@ mod tests {
             command: vec!["sh".into(), "-c".into(), "echo --root".into()],
             map_user: Some((1000, 1000)),
             barrier: true,
+            // The relay table travels on the argv, so a launcher and the
+            // agent inside the job read one value.
+            relay: Some(crate::relay::AgentSpec {
+                endpoints: vec![crate::relay::AgentEndpoint {
+                    endpoint: crate::relay::EndpointId::parse_hex(&"ab".repeat(32)).unwrap(),
+                    class: crate::relay::Class::Database,
+                    listen_port: Some(5432),
+                    job_port: None,
+                    first_fd: crate::relay::RELAY_FD_BASE,
+                    slots: 2,
+                    max_buffer_bytes: 64 << 10,
+                }],
+            }),
         };
         let args = spec.to_args();
         assert_eq!(args[0], "run");
         assert_eq!(RunSpec::parse(&args[1..]).unwrap(), spec);
+    }
+
+    /// A relay table past the bounds, or one that is not a table at all, is
+    /// refused at parse: a launcher never starts an agent it cannot bound.
+    #[test]
+    fn a_relay_table_is_bounded_at_parse() {
+        let a = |v: &[&str]| {
+            v.iter()
+                .map(Into::into)
+                .collect::<Vec<std::ffi::OsString>>()
+        };
+        assert!(RunSpec::parse(&a(&["--root", "/r", "--relay", "{}", "--", "x"])).is_err());
+        assert!(RunSpec::parse(&a(&["--root", "/r", "--relay", "nope", "--", "x"])).is_err());
+        let row = |slots: u32| crate::relay::AgentEndpoint {
+            endpoint: crate::relay::EndpointId::parse_hex(&"cd".repeat(32)).unwrap(),
+            class: crate::relay::Class::Queue,
+            listen_port: Some(5001),
+            job_port: None,
+            first_fd: crate::relay::RELAY_FD_BASE,
+            slots,
+            max_buffer_bytes: 4096,
+        };
+        let too_many = crate::relay::AgentSpec {
+            endpoints: vec![row(crate::relay::MAX_SLOTS_PER_GRANT + 1)],
+        };
+        let args = a(&["--root", "/r", "--relay", &too_many.to_arg(), "--", "x"]);
+        assert!(
+            RunSpec::parse(&args).is_err(),
+            "the pair bound holds at parse"
+        );
+        let ok = crate::relay::AgentSpec {
+            endpoints: vec![row(1)],
+        };
+        let args = a(&["--root", "/r", "--relay", &ok.to_arg(), "--", "x"]);
+        assert_eq!(RunSpec::parse(&args).unwrap().relay, Some(ok));
     }
 
     #[test]
@@ -1656,6 +2118,7 @@ mod tests {
             command: vec!["true".into()],
             map_user: None,
             barrier: false,
+            relay: None,
         };
         assert_eq!(
             setup_and_fork(&spec, -1, false).unwrap_err(),
@@ -1688,6 +2151,7 @@ mod tests {
             command: vec!["true".into()],
             map_user: Some((0, 1000)),
             barrier: false,
+            relay: None,
         };
         assert_eq!(
             setup_and_fork(&spec, -1, true).unwrap_err(),
