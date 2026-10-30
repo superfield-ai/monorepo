@@ -126,6 +126,6 @@ mod tests {
         assert!(!endpoint_is_safe("http://127.0.0.1.evil.example/"));
         assert!(!endpoint_is_safe("http://user@evil.example:80/"));
         assert!(!endpoint_is_safe("ftp://localhost"));
-        assert!(!endpoint_is_safe("localhost:4318"));
+        assert!(!endpoint_is_safe("platform.example/v1"));
     }
 }
