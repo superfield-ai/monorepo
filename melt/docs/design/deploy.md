@@ -232,6 +232,9 @@ Capability and refusal outcomes of this client:
 
 Not run, and why. No run used the real fastenv server. Its fixture is a helper daemon plus a cgroup fixture that only `crates/fastenv/tests` builds, and `fastenv` cannot depend on `melt-runtime`. No run was protected or grant-tier. The legacy consumers were not compared through their real path here: `melt/crates/melt-cli/tests/deploy.rs` needs a launched container, which the CI image cannot start. Nothing in the legacy path changed except the parse-time fields above. Open owner decision: whether the production default ever switches to the native provider. This feature does not make it, and no implicit switch exists.
 
+Credential orchestration (feature `melt-runtime-credential-orchestration`) is a library in `melt-runtime` and is not wired into `melt deploy`. `credentials: { mode: ccsd-proxy }` stays refused at preflight. Nothing here switches a mode or a provider: `file` and `ccsd-proxy` are never substituted for each other, and an unsupported request is reported `Unsupported`. The contract and the matrix are in [runtime.md](runtime.md), "Credential orchestration, as implemented".
+
+
 ## Compose ramp, as implemented
 
 Feature `melt-deploy-compose-ramp`. Owner decision of 23 October 2026 (`docs/decisions.md`): Docker and Compose are an on-ramp and an off-ramp, never the production path. Code: `melt/crates/melt-cli/src/compose.rs`. Tests: its unit tests, `melt/crates/melt-cli/tests/compose.rs` (the real binary, files only) and `melt/crates/melt-runtime/tests/compose_ramp.rs` (the Docker adapter over the in-memory engine). Fixture: `melt/crates/melt-runtime/tests/fixtures/compose/supported.yaml`.
