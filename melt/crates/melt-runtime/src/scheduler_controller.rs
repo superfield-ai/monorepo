@@ -22,8 +22,8 @@
 //!   and mutates nothing. An epoch refused in the middle of a tick ends that tick.
 //! - A wake only hastens the next tick. Polling at `reconcile_interval_ms` is independent of wakes, so a lost
 //!   notification delays work by at most that interval.
-//! - Event-source triggers (schedule, webhook, database event) are not built here. [`TriggerConfig::check`]
-//!   refuses them (`melt-scheduler-event-sources` owns them).
+//! - Event-source triggers (schedule, webhook, database event) never reach the controller. [`TriggerConfig::check`]
+//!   refuses them: `event_sources.rs` enqueues for them and the controller scales from the queue.
 //!
 //! Evidence: the unit and integration tests drive the real `fastenv::reservations::Reservations` authority
 //! with a fixture queue API and a fixture launcher. That is advisory developer-host evidence. No real container,

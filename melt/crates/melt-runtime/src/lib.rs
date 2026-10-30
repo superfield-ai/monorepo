@@ -51,6 +51,7 @@ pub mod launcher_retirement;
 pub mod native;
 pub mod provider_migration;
 pub mod runtime_review;
+pub mod event_sources;
 pub mod scheduler;
 pub mod scheduler_controller;
 
