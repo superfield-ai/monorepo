@@ -4552,6 +4552,7 @@ name = "melt-cli"
 version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
+ "fastenv",
  "flate2",
  "hkdf 0.13.0",
  "libc",

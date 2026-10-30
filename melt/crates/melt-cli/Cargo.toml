@@ -25,6 +25,7 @@ melt-test = { version = "0.1.0", path = "../melt-test" }
 melt-telemetry = { version = "0.1.0", path = "../melt-telemetry" }
 melt-worker = { version = "0.1.0", path = "../melt-worker" }
 melt-runtime = { version = "0.1.0", path = "../melt-runtime" }
+fastenv = { version = "0.1.0", path = "../../../crates/fastenv" }
 flate2 = "1"
 tar = "0.4"
 serde_json = "1"
