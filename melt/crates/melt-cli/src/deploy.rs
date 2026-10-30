@@ -93,8 +93,40 @@ pub struct Workload {
     /// TCP ports the service may bind and connect to besides its health check's port. The unprivileged tier
     /// confines the service to these (Landlock). Port 0 allows a random port. Other tiers ignore them.
     pub ports: Vec<u16>,
+    /// Native provider fields. Empty on the legacy path, where they are refused when set.
+    pub native: NativeFields,
     /// The entry as written in the spec, so the record of a release can be parsed again by the same code.
     raw: Value,
+}
+
+/// The per-service fields only the native provider reads. A spec that sets one without `provider: fastenv` is
+/// refused at parse time, so no field is silently ignored.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NativeFields {
+    pub profile: Option<String>,
+    pub credentials: Option<String>,
+    pub egress: Vec<String>,
+    pub ingress: Vec<String>,
+    /// `code` (the default) or `data`. A `data` claim is refused at preflight.
+    pub rollback: Option<String>,
+}
+
+impl NativeFields {
+    fn is_set(&self) -> bool {
+        self.profile.is_some()
+            || self.credentials.is_some()
+            || !self.egress.is_empty()
+            || !self.ingress.is_empty()
+            || self.rollback.is_some()
+    }
+}
+
+/// Where the native provider's service listens, and who this client is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FastenvConn {
+    pub socket: PathBuf,
+    pub token_file: PathBuf,
+    pub deployment: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -120,6 +152,10 @@ pub struct Spec {
     pub cgroup: PathBuf,
     pub jobs: Vec<Workload>,
     pub services: Vec<Workload>,
+    /// `fastenv` when the spec chose the native provider. `None` is today's launcher and today's defaults.
+    pub provider: Option<String>,
+    pub tier: Option<String>,
+    pub fastenv: Option<FastenvConn>,
 }
 
 /// Reads one YAML mapping and refuses any key nobody asked for.
@@ -435,6 +471,39 @@ fn parse_workload(entry: &Value, job: bool) -> Result<Workload, String> {
         }
         Some(_) => return Err(format!("{what}: ports must be a list")),
     }
+    let mut native = NativeFields {
+        profile: f.string("profile")?,
+        ..NativeFields::default()
+    };
+    if let Some(c) = f.get("credentials") {
+        let mut cf = Fields::new(&format!("{what} credentials"), c)?;
+        native.credentials = Some(cf.required("mode")?);
+        cf.done()?;
+    }
+    for (key, out) in [("egress", &mut native.egress), ("ingress", &mut native.ingress)] {
+        match f.get(key) {
+            None => {}
+            Some(Value::Array(a)) => {
+                for v in a {
+                    out.push(
+                        v.as_str()
+                            .ok_or_else(|| format!("{what}: {key} entries must be endpoint names"))?
+                            .to_string(),
+                    );
+                }
+            }
+            Some(_) => return Err(format!("{what}: {key} must be a list")),
+        }
+    }
+    native.rollback = f.string("rollback")?;
+    if let Some(r) = &native.rollback {
+        if r != "code" && r != "data" {
+            return Err(format!("{what}: rollback must be code or data"));
+        }
+    }
+    if job && native.is_set() {
+        return Err(format!("{what}: a job has no native provider fields"));
+    }
     f.done()?;
     if let Some(skip) = &skip_if_exists {
         if !volumes.values().any(|t| under_target(skip, t).is_some()) {
@@ -472,6 +541,7 @@ fn parse_workload(entry: &Value, job: bool) -> Result<Workload, String> {
         secrets,
         volumes,
         ports,
+        native,
         raw: entry.clone(),
     })
 }
@@ -551,6 +621,32 @@ impl Spec {
         let root = PathBuf::from(rf.required("root")?);
         let cgroup = PathBuf::from(rf.required("cgroup")?);
         rf.done()?;
+        let provider = f.string("provider")?;
+        let tier = f.string("tier")?;
+        let fastenv = match f.get("fastenv") {
+            None => None,
+            Some(v) => {
+                let mut ff = Fields::new("fastenv", v)?;
+                let c = FastenvConn {
+                    socket: PathBuf::from(ff.required("socket")?),
+                    token_file: PathBuf::from(ff.required("token_file")?),
+                    deployment: ff.required("deployment")?,
+                };
+                ff.done()?;
+                if !c.socket.is_absolute() || !c.token_file.is_absolute() {
+                    return Err("fastenv socket and token_file must be absolute paths".into());
+                }
+                Some(c)
+            }
+        };
+        let selection = melt_runtime::native::select(provider.as_deref(), tier.as_deref())
+            .map_err(|r| format!("deploy spec: {r}"))?;
+        if matches!(selection, melt_runtime::native::Selection::Native { .. }) && fastenv.is_none() {
+            return Err("deploy spec: provider fastenv needs a fastenv section (socket, token_file, deployment)".into());
+        }
+        if provider.is_none() && fastenv.is_some() {
+            return Err("deploy spec: a fastenv section needs provider: fastenv".into());
+        }
         if !root.is_absolute() || !cgroup.is_absolute() {
             return Err("runtime root and cgroup must be absolute paths".into());
         }
@@ -586,12 +682,23 @@ impl Spec {
                 }
             }
         }
+        if provider.is_none() {
+            if let Some(w) = services.iter().find(|w| w.native.is_set()) {
+                return Err(format!(
+                    "service {}: profile, credentials, egress, ingress and rollback need provider: fastenv",
+                    w.name
+                ));
+            }
+        }
         let spec = Spec {
             release,
             root,
             cgroup,
             jobs,
             services,
+            provider,
+            tier,
+            fastenv,
         };
         spec.order()?;
         Ok(spec)
@@ -1187,6 +1294,9 @@ pub struct Report {
 
 /// `melt deploy <spec>`.
 pub fn deploy(spec: &Spec) -> Result<Report, String> {
+    if spec.provider.is_some() {
+        return crate::native_deploy::deploy(spec);
+    }
     let mut lines: Vec<String> = Vec::new();
     let hold = open_runtime(spec)?;
     let rt = hold.rt();
@@ -1368,6 +1478,9 @@ pub fn deploy(spec: &Spec) -> Result<Report, String> {
 
 /// `melt deploy status <spec>`: one line per service.
 pub fn status(spec: &Spec) -> Result<Vec<String>, String> {
+    if spec.provider.is_some() {
+        return crate::native_deploy::status(spec);
+    }
     let hold = open_runtime(spec)?;
     let rt = hold.rt();
     let recorded = read_recorded(spec)?;
@@ -1403,6 +1516,9 @@ pub fn status(spec: &Spec) -> Result<Vec<String>, String> {
 
 /// `melt deploy stop <spec>`: stop every service the spec names. Volumes, secrets, and records stay.
 pub fn stop(spec: &Spec) -> Result<Vec<String>, String> {
+    if spec.provider.is_some() {
+        return Err("melt deploy stop is not implemented for the native provider: it would stop by service name, and the native provider stops only an exact incarnation".into());
+    }
     let hold = open_runtime(spec)?;
     let rt = hold.rt();
     let mut lines = Vec::new();

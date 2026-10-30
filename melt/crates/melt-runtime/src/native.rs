@@ -1,0 +1,1301 @@
+//! Native deployment client: explicit provider selection, full-spec preflight, persisted desired versus observed
+//! reconciliation, health gates and volume-safe replacement and rollback, over any `fastenv::backend::Backend`.
+//!
+//! Design: `docs/design/deploy.md` ("Provider and profile selection", "Native deployment client, as implemented")
+//! and `crates/fastenv/docs/service-seam.md` ("Runtime contract, version 1"). Nothing here runs by default.
+//! [`select`] returns [`Selection::Legacy`] unless a spec names a provider, so `melt deploy` keeps its own
+//! launcher until the accepted switch. A request for the native provider never falls back to the legacy one.
+//!
+//! What it does, in order, for one deployment:
+//!
+//! 1. [`select`] refuses provider and tier drift, `docker` (no deploy wiring), and any tier but `grant`.
+//! 2. [`Deployer::preflight`] reads the provider's capabilities and the observed services, plans every action,
+//!    and admits every planned envelope against the capabilities and every mapping rule before any mutation. A
+//!    refusal names the field, the reason and the missing capability, and nothing has changed.
+//! 3. [`Deployer::reconcile`] persists its intent before each mutation (`State`, fsynced and renamed into place),
+//!    sends it under a request id derived from the persisted session and a persisted sequence, and compares the
+//!    desired spec digest and recorded generation with the observed generation and incarnation. A mutation names
+//!    the exact incarnation it targets, taken from the observation and never from a service name.
+//! 4. A new incarnation passes a health gate before the old one is stopped. An exclusive-write volume stops and
+//!    detaches the old writer first, and the record states the outage.
+//! 5. A failed gate rolls the code back to the previous recorded spec. The data on a volume is never rolled back,
+//!    and a request that claims it is refused.
+//!
+//! An `unknown` operation is never retried and stops the run. An unobserved health state is reported as running
+//! with health unobserved, never as healthy.
+
+use std::collections::BTreeMap;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::thread::sleep;
+use std::time::{Duration, Instant};
+
+use fastenv::backend::{
+    Backend, BackendError, Capabilities, DeploymentId, Envelope, Generation, HealthState,
+    IncarnationId, Lifecycle, Mutation, Operation, OperationState, Refusal, RequestId, Scope,
+    ServiceId, ServiceSpec, ServiceView, SessionId, PROTOCOL_VERSION,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sha2::{Digest as _, Sha256};
+
+/// The only native tier. `trusted` is rejected by the contract.
+pub const NATIVE_TIER: &str = "grant";
+
+/// The providers a spec may name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ProviderKind {
+    Fastenv,
+}
+
+/// What a spec selected.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Selection {
+    /// No provider named: today's launcher and today's defaults, unchanged.
+    Legacy,
+    /// The native provider on the one native tier.
+    Native { provider: ProviderKind, tier: String },
+}
+
+/// Turn the two optional spec fields into a selection. Selection is always explicit.
+pub fn select(provider: Option<&str>, tier: Option<&str>) -> Result<Selection, Refusal> {
+    match (provider, tier) {
+        (None, None) => Ok(Selection::Legacy),
+        (None, Some(_)) => Err(Refusal::new(
+            "tier",
+            "a tier is only meaningful with an explicit provider; none is chosen for you",
+            Some("provider"),
+        )),
+        (Some("fastenv"), Some(NATIVE_TIER)) => Ok(Selection::Native {
+            provider: ProviderKind::Fastenv,
+            tier: NATIVE_TIER.into(),
+        }),
+        (Some("fastenv"), Some("trusted")) => Err(Refusal::new(
+            "tier",
+            "the trusted tier is rejected; there is no run without the host grant",
+            Some("tier:trusted"),
+        )),
+        (Some("fastenv"), Some(other)) => Err(Refusal::new(
+            "tier",
+            &format!("tier {other:?} is not a native tier; the only one is grant"),
+            Some(&format!("tier:{other}")),
+        )),
+        (Some("fastenv"), None) => Err(Refusal::new(
+            "tier",
+            "the native provider needs an explicit tier: grant",
+            Some("tier"),
+        )),
+        (Some("docker"), _) => Err(Refusal::new(
+            "provider",
+            "the Docker provider is a fastenv backend for local-app tests; melt deploy has no wiring for it",
+            Some("provider:docker"),
+        )),
+        (Some(other), _) => Err(Refusal::new(
+            "provider",
+            &format!("provider {other:?} is unknown; the choices are fastenv and docker"),
+            Some(&format!("provider:{other}")),
+        )),
+    }
+}
+
+/// What a caller claims a rollback restores.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RollbackClaim {
+    /// The previous spec runs again. Volume data is whatever the failed run left.
+    #[default]
+    Code,
+    /// A claim that data is restored. No provider proves it, so it is refused.
+    Data,
+}
+
+/// One service the deployment wants.
+#[derive(Clone, Debug)]
+pub struct DesiredService {
+    pub name: String,
+    pub spec: ServiceSpec,
+    pub rollback: RollbackClaim,
+}
+
+/// The whole deployment the spec wants.
+#[derive(Clone, Debug)]
+pub struct Desired {
+    pub release: String,
+    pub provider: ProviderKind,
+    pub tier: String,
+    pub deployment: DeploymentId,
+    pub services: Vec<DesiredService>,
+}
+
+/// The spec digest a record and a comparison use.
+pub fn spec_digest(spec: &ServiceSpec) -> String {
+    let bytes = serde_json::to_vec(spec).expect("a service spec serializes");
+    let d = Sha256::digest(bytes);
+    d.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn exclusive_volume(spec: &ServiceSpec) -> bool {
+    spec.volumes.iter().any(|v| !v.read_only)
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The persisted state
+// ---------------------------------------------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Applied {
+    pub spec: ServiceSpec,
+    pub digest: String,
+    pub generation: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Phase {
+    /// A step was sent and its result is not recorded yet.
+    Intent,
+    Running,
+    Failed,
+    Stopped,
+    /// An exclusive volume's old writer is stopped and the new one is not yet healthy.
+    Outage,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Intent {
+    pub step: String,
+    pub request: String,
+}
+
+/// The desired state this client last applied and the incarnation it last observed, for one service.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ServiceRecord {
+    pub desired: Applied,
+    pub incarnation: Option<String>,
+    pub phase: Phase,
+    pub note: Option<String>,
+    /// The spec to restore if this one fails its gate.
+    pub previous: Option<Applied>,
+    pub intent: Option<Intent>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct State {
+    pub provider: ProviderKind,
+    pub tier: String,
+    pub deployment: String,
+    pub release: String,
+    pub session: String,
+    pub seq: u64,
+    pub services: BTreeMap<String, ServiceRecord>,
+    #[serde(skip)]
+    path: PathBuf,
+}
+
+impl State {
+    /// The record file of one deployment under a runtime root.
+    pub fn path_for(root: &Path, deployment: &DeploymentId) -> PathBuf {
+        root.join("native").join(format!("{deployment}.json"))
+    }
+
+    pub fn load(path: &Path) -> Result<Option<State>, String> {
+        match std::fs::read(path) {
+            Ok(bytes) => {
+                let mut s: State = serde_json::from_slice(&bytes)
+                    .map_err(|e| format!("{}: not a native deployment record: {e}", path.display()))?;
+                s.path = path.to_owned();
+                Ok(Some(s))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(format!("{}: {e}", path.display())),
+        }
+    }
+
+    fn fresh(path: &Path, d: &Desired) -> Result<State, String> {
+        Ok(State {
+            provider: d.provider,
+            tier: d.tier.clone(),
+            deployment: d.deployment.to_string(),
+            release: d.release.clone(),
+            session: random_uuid()?,
+            seq: 0,
+            services: BTreeMap::new(),
+            path: path.to_owned(),
+        })
+    }
+
+    /// Write through a temp file, fsync, rename, fsync the directory.
+    pub fn save(&self) -> Result<(), String> {
+        let dir = self.path.parent().ok_or("record path has no parent")?;
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        let tmp = self.path.with_extension("json.tmp");
+        let bytes = serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?;
+        let mut f = std::fs::File::create(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
+        f.write_all(&bytes)
+            .and_then(|()| f.sync_all())
+            .map_err(|e| format!("{}: {e}", tmp.display()))?;
+        std::fs::rename(&tmp, &self.path).map_err(|e| format!("{}: {e}", self.path.display()))?;
+        if let Ok(d) = std::fs::File::open(dir) {
+            let _ = d.sync_all();
+        }
+        Ok(())
+    }
+}
+
+fn uuid_from(bytes: &[u8]) -> String {
+    let hex: String = bytes.iter().take(16).map(|b| format!("{b:02x}")).collect();
+    format!(
+        "{}-{}-{}-{}-{}",
+        &hex[0..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..32]
+    )
+}
+
+fn random_uuid() -> Result<String, String> {
+    let mut raw = [0u8; 16];
+    getrandom::fill(&mut raw).map_err(|e| e.to_string())?;
+    Ok(uuid_from(&raw))
+}
+
+/// A request id that depends only on persisted state, so a retry after a crash sends the same request.
+fn request_for(session: &str, service: &str, seq: u64) -> String {
+    let d = Sha256::digest(format!("melt-native-request:{session}:{service}:{seq}").as_bytes());
+    uuid_from(&d)
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Errors and options
+// ---------------------------------------------------------------------------------------------------------------
+
+#[derive(Debug)]
+pub enum DeployError {
+    /// Refused before any side effect.
+    Refused(Vec<Refusal>),
+    /// The record and the provider disagree about who owns a service. Nothing was changed.
+    Drift(String),
+    /// A step failed after effects began. `rolled_back` names what was restored and `lines` is the log.
+    Failed {
+        reason: String,
+        rolled_back: Vec<String>,
+        lines: Vec<String>,
+    },
+    /// An effect may or may not have happened. Never retried.
+    Unknown(String),
+    /// The record or the provider could not be read or written.
+    Io(String),
+}
+
+impl std::fmt::Display for DeployError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            DeployError::Refused(rs) => {
+                write!(f, "refused before any change: ")?;
+                for (i, r) in rs.iter().enumerate() {
+                    if i > 0 {
+                        f.write_str("; ")?;
+                    }
+                    write!(f, "{r}")?;
+                }
+                Ok(())
+            }
+            DeployError::Drift(m) => write!(f, "drift, nothing changed: {m}"),
+            DeployError::Failed { reason, .. } => write!(f, "failed: {reason}"),
+            DeployError::Unknown(m) => write!(f, "unknown outcome, not retried: {m}"),
+            DeployError::Io(m) => f.write_str(m),
+        }
+    }
+}
+
+impl std::error::Error for DeployError {}
+
+/// Which deliberate fault a defeat run injects. `None` in every real use.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Defeat {
+    #[default]
+    None,
+    /// Send mutations without the preflight: the unsafe partial deployment the preflight prevents.
+    SkipPreflight,
+    /// Stop by an incarnation recorded earlier instead of the observed one: the wrong-incarnation stop.
+    StaleStopTarget,
+}
+
+#[derive(Clone, Debug)]
+pub struct Options {
+    pub health_deadline: Duration,
+    pub poll: Duration,
+    pub stop_grace_secs: u64,
+    #[doc(hidden)]
+    pub defeat: Defeat,
+}
+
+impl Default for Options {
+    fn default() -> Options {
+        Options {
+            health_deadline: Duration::from_secs(60),
+            poll: Duration::from_millis(100),
+            stop_grace_secs: 10,
+            defeat: Defeat::None,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The plan
+// ---------------------------------------------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Action {
+    /// Already as desired and observed healthy: adopt it, change nothing.
+    Adopt,
+    /// A service the provider does not know: create, prepare, activate.
+    Create,
+    /// The recorded spec runs on a prepared incarnation that never activated.
+    Activate,
+    /// The same spec needs a new process (exited, failed or unhealthy): stop the exact old one, prepare, activate.
+    NewIncarnation,
+    /// The spec changed: a new generation by compare-and-swap.
+    ReplaceSpec { exclusive: bool },
+}
+
+#[derive(Clone, Debug)]
+pub struct Planned {
+    pub name: String,
+    pub action: Action,
+    pub observed: Option<ServiceView>,
+}
+
+fn placeholder_incarnation() -> IncarnationId {
+    IncarnationId::parse("00000000-0000-4000-8000-000000000000").expect("a UUID shape")
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The deployer
+// ---------------------------------------------------------------------------------------------------------------
+
+pub struct Deployer<'a> {
+    backend: &'a dyn Backend,
+    state_path: PathBuf,
+    opts: Options,
+}
+
+#[derive(Debug, Default)]
+pub struct Report {
+    pub lines: Vec<String>,
+    pub adopted: Vec<String>,
+    pub changed: Vec<String>,
+}
+
+impl<'a> Deployer<'a> {
+    pub fn new(backend: &'a dyn Backend, state_path: PathBuf, opts: Options) -> Deployer<'a> {
+        Deployer {
+            backend,
+            state_path,
+            opts,
+        }
+    }
+
+    fn scope(d: &DeploymentId, name: &str) -> Result<Scope, Refusal> {
+        let service_id = ServiceId::parse(name).map_err(|e| {
+            Refusal::new("services.name", &format!("not a service label: {e}"), None)
+        })?;
+        Ok(Scope {
+            deployment_id: d.clone(),
+            service_id,
+        })
+    }
+
+    fn observe(&self, scope: &Scope) -> Result<Option<ServiceView>, DeployError> {
+        let snap = self
+            .backend
+            .snapshot(scope)
+            .map_err(|e| DeployError::Io(format!("snapshot of {}: {e}", scope.service_id)))?;
+        Ok(snap
+            .services
+            .into_iter()
+            .find(|v| v.scope.service_id == scope.service_id))
+    }
+
+    /// Compare each desired service with the record and the observation, and name the action. Read only.
+    pub fn plan(
+        &self,
+        desired: &Desired,
+        state: Option<&State>,
+    ) -> Result<Vec<Planned>, DeployError> {
+        let mut out = Vec::new();
+        for s in &desired.services {
+            let scope = Self::scope(&desired.deployment, &s.name)
+                .map_err(|r| DeployError::Refused(vec![r]))?;
+            let observed = self.observe(&scope)?;
+            let rec = state.and_then(|st| st.services.get(&s.name));
+            let digest = spec_digest(&s.spec);
+            let action = match (&observed, rec) {
+                (None, _) => Action::Create,
+                (Some(v), _) if v.lifecycle == Lifecycle::Removed => Action::Create,
+                (Some(_), None) => {
+                    return Err(DeployError::Drift(format!(
+                        "{} exists at the provider and this deployment has no record of it; adopting needs a record",
+                        s.name
+                    )))
+                }
+                (Some(v), Some(rec)) => {
+                    if let (Some(og), rg) = (v.generation, rec.desired.generation) {
+                        if og.get() != rg {
+                            return Err(DeployError::Drift(format!(
+                                "{}: the provider is at generation {} and the record says {rg}",
+                                s.name,
+                                og.get()
+                            )));
+                        }
+                    }
+                    if let (Some(oi), Some(ri)) = (&v.incarnation, &rec.incarnation) {
+                        // A different incarnation is a restart the provider did; the observation wins and the
+                        // record is updated, so it is not drift. Nothing to refuse here.
+                        let _ = (oi, ri);
+                    }
+                    if rec.desired.digest != digest {
+                        Action::ReplaceSpec {
+                            exclusive: exclusive_volume(&s.spec)
+                                || exclusive_volume(&rec.desired.spec),
+                        }
+                    } else {
+                        match v.lifecycle {
+                            Lifecycle::Running => match (v.health, s.spec.readiness.is_some()) {
+                                (HealthState::Unhealthy, _) => Action::NewIncarnation,
+                                (HealthState::Healthy, _) => Action::Adopt,
+                                (_, false) => Action::Adopt,
+                                // A probe is declared and the provider has not seen it pass.
+                                (_, true) => Action::NewIncarnation,
+                            },
+                            Lifecycle::Prepared | Lifecycle::Created => Action::Activate,
+                            Lifecycle::Exited | Lifecycle::Failed => Action::NewIncarnation,
+                            other => {
+                                return Err(DeployError::Drift(format!(
+                                    "{}: lifecycle {other:?} cannot be reconciled without proof of the process",
+                                    s.name
+                                )))
+                            }
+                        }
+                    }
+                }
+            };
+            out.push(Planned {
+                name: s.name.clone(),
+                action,
+                observed,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Everything that can be refused is refused here, before a pull or a process change.
+    pub fn preflight(
+        &self,
+        desired: &Desired,
+        state: Option<&State>,
+    ) -> Result<Vec<Planned>, DeployError> {
+        let mut refusals = Vec::new();
+        if let Some(st) = state {
+            if st.provider != desired.provider {
+                refusals.push(Refusal::new(
+                    "provider",
+                    "the record was made by another provider; provider drift is refused",
+                    Some("provider"),
+                ));
+            }
+            if st.tier != desired.tier {
+                refusals.push(Refusal::new(
+                    "tier",
+                    &format!(
+                        "the record was made on tier {:?}; tier drift is refused",
+                        st.tier
+                    ),
+                    Some("tier"),
+                ));
+            }
+        }
+        if desired.tier != NATIVE_TIER {
+            refusals.push(Refusal::new(
+                "tier",
+                "the only native tier is grant",
+                Some(&format!("tier:{}", desired.tier)),
+            ));
+        }
+        for s in &desired.services {
+            if s.rollback == RollbackClaim::Data {
+                refusals.push(Refusal::new(
+                    &format!("services.{}.rollback", s.name),
+                    "no provider restores volume data; a rollback restores the previous spec only",
+                    Some("data-rollback"),
+                ));
+            }
+        }
+        if !refusals.is_empty() {
+            return Err(DeployError::Refused(refusals));
+        }
+        let caps = self
+            .backend
+            .capabilities()
+            .map_err(|e| DeployError::Io(format!("capabilities: {e}")))?;
+        let plan = self.plan(desired, state)?;
+        if self.opts.defeat == Defeat::SkipPreflight {
+            return Ok(plan);
+        }
+        for p in &plan {
+            let svc = desired
+                .services
+                .iter()
+                .find(|s| s.name == p.name)
+                .expect("planned from the desired list");
+            for env in self.envelopes_for(&caps, desired, svc, p) {
+                if let Err(r) = caps.admit(&env) {
+                    refusals.push(Refusal {
+                        field: format!("services.{}.{}", p.name, r.field),
+                        reason: r.reason,
+                        missing_capability: r.missing_capability,
+                    });
+                }
+            }
+        }
+        if refusals.is_empty() {
+            Ok(plan)
+        } else {
+            Err(DeployError::Refused(refusals))
+        }
+    }
+
+    /// Every envelope the action would send, with placeholders where an observed value is not known yet.
+    fn envelopes_for(
+        &self,
+        _caps: &Capabilities,
+        desired: &Desired,
+        svc: &DesiredService,
+        p: &Planned,
+    ) -> Vec<Envelope> {
+        let scope = Self::scope(&desired.deployment, &svc.name).expect("checked by plan");
+        let session = SessionId::parse("00000000-0000-4000-8000-000000000001").expect("uuid");
+        let req = RequestId::parse("00000000-0000-4000-8000-000000000002").expect("uuid");
+        let gen = p
+            .observed
+            .as_ref()
+            .and_then(|v| v.generation)
+            .or_else(|| Generation::new(1));
+        let mk = |expected: Option<Generation>, inc: Option<IncarnationId>, body: Mutation| {
+            Envelope {
+                protocol: PROTOCOL_VERSION,
+                session: session.clone(),
+                request: req.clone(),
+                scope: scope.clone(),
+                expected_generation: expected,
+                incarnation: inc,
+                body,
+            }
+        };
+        let stop = |g: u64| {
+            mk(
+                None,
+                Some(placeholder_incarnation()),
+                Mutation::Stop { grace_secs: g },
+            )
+        };
+        let start = |g: Option<Generation>| {
+            vec![
+                mk(g, None, Mutation::Prepare),
+                mk(None, Some(placeholder_incarnation()), Mutation::Activate),
+            ]
+        };
+        match &p.action {
+            Action::Adopt => vec![],
+            Action::Create => {
+                let mut v = vec![mk(
+                    None,
+                    None,
+                    Mutation::Create {
+                        spec: svc.spec.clone(),
+                    },
+                )];
+                v.extend(start(None));
+                v
+            }
+            Action::Activate => vec![mk(
+                None,
+                Some(placeholder_incarnation()),
+                Mutation::Activate,
+            )],
+            Action::NewIncarnation => {
+                let mut v = vec![stop(self.opts.stop_grace_secs)];
+                v.extend(start(gen));
+                v
+            }
+            Action::ReplaceSpec { .. } => {
+                let mut v = vec![
+                    stop(self.opts.stop_grace_secs),
+                    mk(
+                        gen,
+                        None,
+                        Mutation::Replace {
+                            spec: svc.spec.clone(),
+                        },
+                    ),
+                ];
+                v.extend(start(gen));
+                v
+            }
+        }
+    }
+
+    // -- mutation plumbing ------------------------------------------------------------------------------------
+
+    fn settle(&self, mut op: Operation, session: &SessionId) -> Operation {
+        let until = Instant::now() + self.opts.health_deadline;
+        while matches!(op.state, OperationState::Pending) && Instant::now() < until {
+            sleep(self.opts.poll);
+            if let Ok(next) = self.backend.operation(session, &op.request) {
+                op = next;
+            }
+        }
+        op
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn send(
+        &self,
+        st: &mut State,
+        desired: &Desired,
+        name: &str,
+        step: &str,
+        expected: Option<Generation>,
+        incarnation: Option<IncarnationId>,
+        body: Mutation,
+    ) -> Result<Value, DeployError> {
+        let io = |e: String| DeployError::Io(e);
+        st.seq += 1;
+        let request = request_for(&st.session, name, st.seq);
+        if let Some(rec) = st.services.get_mut(name) {
+            rec.intent = Some(Intent {
+                step: step.to_owned(),
+                request: request.clone(),
+            });
+        }
+        st.save().map_err(io)?;
+        let session = SessionId::parse(&st.session).map_err(|e| DeployError::Io(e.to_string()))?;
+        let env = Envelope {
+            protocol: PROTOCOL_VERSION,
+            session: session.clone(),
+            request: RequestId::parse(&request).map_err(|e| DeployError::Io(e.to_string()))?,
+            scope: Self::scope(&desired.deployment, name)
+                .map_err(|r| DeployError::Refused(vec![r]))?,
+            expected_generation: expected,
+            incarnation,
+            body,
+        };
+        let clear = |st: &mut State| -> Result<(), DeployError> {
+            if let Some(rec) = st.services.get_mut(name) {
+                rec.intent = None;
+            }
+            st.save().map_err(DeployError::Io)
+        };
+        let op = match self.backend.submit(&env) {
+            Ok(op) => op,
+            Err(BackendError::Refused(r)) => {
+                clear(st)?;
+                return Err(DeployError::Refused(vec![r]));
+            }
+            Err(BackendError::NotSent(m)) => {
+                clear(st)?;
+                return Err(DeployError::Io(format!("{step}: not sent: {m}")));
+            }
+            // The effect may have happened: the intent stays so the next run resolves it first.
+            Err(e) => return Err(DeployError::Unknown(format!("{name} {step}: {e}"))),
+        };
+        match self.settle(op, &session).state {
+            OperationState::Succeeded { result } => {
+                clear(st)?;
+                Ok(result)
+            }
+            OperationState::Failed { reason } => {
+                clear(st)?;
+                Err(DeployError::Failed {
+                    reason: format!("{name} {step}: {reason}"),
+                    rolled_back: vec![],
+                    lines: vec![],
+                })
+            }
+            OperationState::Unknown { reason } => {
+                Err(DeployError::Unknown(format!("{name} {step}: {reason}")))
+            }
+            OperationState::Pending => Err(DeployError::Unknown(format!(
+                "{name} {step}: still pending at the deadline"
+            ))),
+        }
+    }
+
+    /// Resolve the intents a crashed run left. Success and failure clear them. An unknown stops the deploy.
+    fn resolve_intents(&self, st: &mut State, lines: &mut Vec<String>) -> Result<(), DeployError> {
+        let session = SessionId::parse(&st.session).map_err(|e| DeployError::Io(e.to_string()))?;
+        let names: Vec<String> = st.services.keys().cloned().collect();
+        for n in names {
+            let Some(intent) = st.services[&n].intent.clone() else {
+                continue;
+            };
+            let req = RequestId::parse(&intent.request).map_err(|e| DeployError::Io(e.to_string()))?;
+            match self.backend.operation(&session, &req) {
+                Ok(op) => match self.settle(op, &session).state {
+                    OperationState::Unknown { reason } => {
+                        return Err(DeployError::Unknown(format!(
+                            "{n} {}: {reason}; resolve it before deploying again",
+                            intent.step
+                        )))
+                    }
+                    OperationState::Pending => {
+                        return Err(DeployError::Unknown(format!(
+                            "{n} {}: still pending",
+                            intent.step
+                        )))
+                    }
+                    _ => lines.push(format!("{n}: settled the earlier {} step", intent.step)),
+                },
+                // The provider has no record: the request was never sent.
+                Err(BackendError::Refused(_)) => {
+                    lines.push(format!("{n}: the earlier {} step never reached the provider", intent.step))
+                }
+                Err(e) => return Err(DeployError::Io(format!("operation {n}: {e}"))),
+            }
+            if let Some(rec) = st.services.get_mut(&n) {
+                rec.intent = None;
+            }
+            st.save().map_err(DeployError::Io)?;
+        }
+        Ok(())
+    }
+
+    fn result_incarnation(v: &Value) -> Result<IncarnationId, DeployError> {
+        v.get("incarnation")
+            .and_then(Value::as_str)
+            .ok_or_else(|| DeployError::Unknown("prepare reported no incarnation".into()))
+            .and_then(|s| {
+                IncarnationId::parse(s).map_err(|e| DeployError::Unknown(e.to_string()))
+            })
+    }
+
+    fn result_generation(v: &Value) -> Result<Generation, DeployError> {
+        v.get("generation")
+            .and_then(Value::as_u64)
+            .and_then(Generation::new)
+            .ok_or_else(|| DeployError::Unknown("the provider reported no generation".into()))
+    }
+
+    /// Wait for the new incarnation to pass its gate. A declared probe needs healthy. Without one, running with
+    /// health unobserved is reported as exactly that.
+    fn gate(
+        &self,
+        scope: &Scope,
+        inc: &IncarnationId,
+        probe_declared: bool,
+        lines: &mut Vec<String>,
+    ) -> Result<(), String> {
+        let until = Instant::now() + self.opts.health_deadline;
+        loop {
+            let v = self
+                .observe(scope)
+                .map_err(|e| e.to_string())?
+                .filter(|v| v.incarnation.as_ref() == Some(inc));
+            if let Some(v) = v {
+                match (v.lifecycle, v.health) {
+                    (Lifecycle::Running, HealthState::Healthy) => {
+                        lines.push(format!("{}: healthy", scope.service_id));
+                        return Ok(());
+                    }
+                    (Lifecycle::Running, HealthState::Unhealthy) => {
+                        return Err("the gate saw unhealthy".into())
+                    }
+                    (Lifecycle::Running, _) if !probe_declared => {
+                        lines.push(format!(
+                            "{}: running, health not observed (no probe declared)",
+                            scope.service_id
+                        ));
+                        return Ok(());
+                    }
+                    (Lifecycle::Exited | Lifecycle::Failed | Lifecycle::Uncertain, _) => {
+                        return Err(format!("the incarnation is {:?} at the gate", v.lifecycle))
+                    }
+                    _ => {}
+                }
+            }
+            if Instant::now() >= until {
+                return Err("the health gate timed out".into());
+            }
+            sleep(self.opts.poll);
+        }
+    }
+
+    fn start_incarnation(
+        &self,
+        st: &mut State,
+        desired: &Desired,
+        svc: &DesiredService,
+        generation: Generation,
+        lines: &mut Vec<String>,
+    ) -> Result<IncarnationId, DeployError> {
+        let r = self.send(
+            st,
+            desired,
+            &svc.name,
+            "prepare",
+            Some(generation),
+            None,
+            Mutation::Prepare,
+        )?;
+        let inc = Self::result_incarnation(&r)?;
+        self.record_incarnation(st, &svc.name, &inc, Phase::Intent)?;
+        self.activate_and_gate(st, desired, svc, &inc, lines)?;
+        Ok(inc)
+    }
+
+    fn record_incarnation(
+        &self,
+        st: &mut State,
+        name: &str,
+        inc: &IncarnationId,
+        phase: Phase,
+    ) -> Result<(), DeployError> {
+        if let Some(rec) = st.services.get_mut(name) {
+            rec.incarnation = Some(inc.to_string());
+            rec.phase = phase;
+        }
+        st.save().map_err(DeployError::Io)
+    }
+
+    fn activate_and_gate(
+        &self,
+        st: &mut State,
+        desired: &Desired,
+        svc: &DesiredService,
+        inc: &IncarnationId,
+        lines: &mut Vec<String>,
+    ) -> Result<(), DeployError> {
+        self.send(
+            st,
+            desired,
+            &svc.name,
+            "activate",
+            None,
+            Some(inc.clone()),
+            Mutation::Activate,
+        )?;
+        let scope = Self::scope(&desired.deployment, &svc.name)
+            .map_err(|r| DeployError::Refused(vec![r]))?;
+        match self.gate(&scope, inc, svc.spec.readiness.is_some(), lines) {
+            Ok(()) => {
+                self.record_incarnation(st, &svc.name, inc, Phase::Running)?;
+                Ok(())
+            }
+            Err(reason) => {
+                // The exact incarnation that failed its gate, never a name.
+                let _ = self.send(
+                    st,
+                    desired,
+                    &svc.name,
+                    "stop-failed-gate",
+                    None,
+                    Some(inc.clone()),
+                    Mutation::Stop {
+                        grace_secs: self.opts.stop_grace_secs,
+                    },
+                );
+                if let Some(rec) = st.services.get_mut(&svc.name) {
+                    rec.phase = Phase::Failed;
+                    rec.note = Some(reason.clone());
+                }
+                let _ = st.save();
+                Err(DeployError::Failed {
+                    reason: format!("{}: {reason}", svc.name),
+                    rolled_back: vec![],
+                    lines: vec![],
+                })
+            }
+        }
+    }
+
+    /// Stop the exact incarnation the observation names. The defeat run swaps in an older one.
+    fn stop_exact(
+        &self,
+        st: &mut State,
+        desired: &Desired,
+        name: &str,
+        observed: &IncarnationId,
+    ) -> Result<(), DeployError> {
+        let target = if self.opts.defeat == Defeat::StaleStopTarget {
+            st.services
+                .get(name)
+                .and_then(|r| r.incarnation.as_deref())
+                .and_then(|s| IncarnationId::parse(s).ok())
+                .map(|rec| {
+                    if &rec == observed {
+                        stale_of(observed)
+                    } else {
+                        rec
+                    }
+                })
+                .unwrap_or_else(|| stale_of(observed))
+        } else {
+            observed.clone()
+        };
+        self.send(
+            st,
+            desired,
+            name,
+            "stop",
+            None,
+            Some(target),
+            Mutation::Stop {
+                grace_secs: self.opts.stop_grace_secs,
+            },
+        )?;
+        // Wait for the provider to say the process is gone before anything reuses its volume or ports.
+        let scope = Self::scope(&desired.deployment, name)
+            .map_err(|r| DeployError::Refused(vec![r]))?;
+        let until = Instant::now() + self.opts.health_deadline;
+        loop {
+            match self.observe(&scope)? {
+                None => return Ok(()),
+                Some(v) if v.incarnation.as_ref() != Some(observed) => return Ok(()),
+                Some(v) if matches!(v.lifecycle, Lifecycle::Exited | Lifecycle::Removed) => {
+                    return Ok(())
+                }
+                Some(_) if Instant::now() >= until => {
+                    return Err(DeployError::Unknown(format!(
+                        "{name}: the old incarnation did not report exited after stop"
+                    )))
+                }
+                Some(_) => sleep(self.opts.poll),
+            }
+        }
+    }
+
+    // -- reconcile --------------------------------------------------------------------------------------------
+
+    /// Bring the provider to the desired state. Preflight runs first and a refusal changes nothing.
+    pub fn reconcile(&self, desired: &Desired) -> Result<Report, DeployError> {
+        let mut state = State::load(&self.state_path).map_err(DeployError::Io)?;
+        self.preflight(desired, state.as_ref())?;
+        let mut st = match state.take() {
+            Some(s) => s,
+            None => State::fresh(&self.state_path, desired).map_err(DeployError::Io)?,
+        };
+        let mut report = Report::default();
+        st.release = desired.release.clone();
+        self.resolve_intents(&mut st, &mut report.lines)?;
+        // Resolving may have changed what is observed, so the plan is made again from the record.
+        let plan = self.plan(desired, Some(&st))?;
+        let mut done: Vec<(String, Option<Applied>, bool)> = Vec::new();
+        for p in &plan {
+            let svc = desired
+                .services
+                .iter()
+                .find(|s| s.name == p.name)
+                .expect("planned from the desired list");
+            if p.action == Action::Adopt {
+                if let Some(v) = &p.observed {
+                    if let Some(rec) = st.services.get_mut(&p.name) {
+                        rec.incarnation = v.incarnation.as_ref().map(ToString::to_string);
+                        rec.phase = Phase::Running;
+                    }
+                }
+                report.adopted.push(p.name.clone());
+                report.lines.push(format!("{}: adopted, nothing to change", p.name));
+                continue;
+            }
+            let prev = st.services.get(&p.name).map(|r| r.desired.clone());
+            let was_new = prev.is_none();
+            match self.apply(&mut st, desired, svc, p, &mut report.lines) {
+                Ok(()) => {
+                    done.push((p.name.clone(), prev, was_new));
+                    report.changed.push(p.name.clone());
+                }
+                Err(e) => {
+                    done.push((p.name.clone(), prev, was_new));
+                    return Err(self.unwind(&mut st, desired, e, &done, &mut report.lines));
+                }
+            }
+        }
+        st.save().map_err(DeployError::Io)?;
+        report
+            .lines
+            .push(format!("release {} is reconciled", desired.release));
+        Ok(report)
+    }
+
+    fn apply(
+        &self,
+        st: &mut State,
+        desired: &Desired,
+        svc: &DesiredService,
+        p: &Planned,
+        lines: &mut Vec<String>,
+    ) -> Result<(), DeployError> {
+        let digest = spec_digest(&svc.spec);
+        let observed_inc = p.observed.as_ref().and_then(|v| v.incarnation.clone());
+        match &p.action {
+            Action::Adopt => Ok(()),
+            Action::Create => {
+                st.services.insert(
+                    svc.name.clone(),
+                    ServiceRecord {
+                        desired: Applied {
+                            spec: svc.spec.clone(),
+                            digest: digest.clone(),
+                            generation: 0,
+                        },
+                        incarnation: None,
+                        phase: Phase::Intent,
+                        note: None,
+                        previous: None,
+                        intent: None,
+                    },
+                );
+                let r = self.send(
+                    st,
+                    desired,
+                    &svc.name,
+                    "create",
+                    None,
+                    None,
+                    Mutation::Create {
+                        spec: svc.spec.clone(),
+                    },
+                )?;
+                let g = Self::result_generation(&r)?;
+                st.services.get_mut(&svc.name).expect("inserted").desired.generation = g.get();
+                st.save().map_err(DeployError::Io)?;
+                self.start_incarnation(st, desired, svc, g, lines)?;
+                lines.push(format!("{}: created at generation {}", svc.name, g.get()));
+                Ok(())
+            }
+            Action::Activate => {
+                let inc = observed_inc.ok_or_else(|| {
+                    DeployError::Drift(format!("{}: prepared but no incarnation observed", svc.name))
+                })?;
+                self.activate_and_gate(st, desired, svc, &inc, lines)
+            }
+            Action::NewIncarnation => {
+                let g = Generation::new(st.services[&svc.name].desired.generation)
+                    .ok_or_else(|| DeployError::Drift(format!("{}: no recorded generation", svc.name)))?;
+                if let Some(old) = &observed_inc {
+                    if p.observed.as_ref().map(|v| v.lifecycle) == Some(Lifecycle::Running) {
+                        self.stop_exact(st, desired, &svc.name, old)?;
+                    }
+                }
+                self.start_incarnation(st, desired, svc, g, lines)?;
+                lines.push(format!("{}: replaced the process on generation {}", svc.name, g.get()));
+                Ok(())
+            }
+            Action::ReplaceSpec { exclusive } => {
+                let old = st.services[&svc.name].desired.clone();
+                let expected = Generation::new(old.generation)
+                    .ok_or_else(|| DeployError::Drift(format!("{}: no recorded generation", svc.name)))?;
+                if *exclusive {
+                    // One writer at a time: the old one is stopped and gone before the new one is prepared.
+                    if let Some(oi) = &observed_inc {
+                        self.stop_exact(st, desired, &svc.name, oi)?;
+                    }
+                    let rec = st.services.get_mut(&svc.name).expect("recorded");
+                    rec.phase = Phase::Outage;
+                    rec.note = Some(
+                        "outage: an exclusive-write volume needs the old writer stopped and detached first"
+                            .into(),
+                    );
+                    st.save().map_err(DeployError::Io)?;
+                    lines.push(format!(
+                        "{}: outage begins, the old writer is stopped before the replacement starts",
+                        svc.name
+                    ));
+                }
+                let r = self.send(
+                    st,
+                    desired,
+                    &svc.name,
+                    "replace",
+                    Some(expected),
+                    None,
+                    Mutation::Replace {
+                        spec: svc.spec.clone(),
+                    },
+                )?;
+                let g = Self::result_generation(&r)?;
+                {
+                    let rec = st.services.get_mut(&svc.name).expect("recorded");
+                    rec.previous = Some(old);
+                    rec.desired = Applied {
+                        spec: svc.spec.clone(),
+                        digest,
+                        generation: g.get(),
+                    };
+                }
+                st.save().map_err(DeployError::Io)?;
+                self.start_incarnation(st, desired, svc, g, lines)?;
+                if !*exclusive {
+                    if let Some(oi) = &observed_inc {
+                        self.stop_exact(st, desired, &svc.name, oi)?;
+                    }
+                }
+                if let Some(rec) = st.services.get_mut(&svc.name) {
+                    rec.note = None;
+                }
+                st.save().map_err(DeployError::Io)?;
+                lines.push(format!("{}: replaced at generation {}", svc.name, g.get()));
+                Ok(())
+            }
+        }
+    }
+
+    /// Restore the previous spec of everything this run changed, newest first. Data is never rolled back.
+    fn unwind(
+        &self,
+        st: &mut State,
+        desired: &Desired,
+        cause: DeployError,
+        done: &[(String, Option<Applied>, bool)],
+        lines: &mut Vec<String>,
+    ) -> DeployError {
+        let (reason, mut lines_in) = match cause {
+            DeployError::Failed { reason, lines, .. } => (reason, lines),
+            // A refusal during the run, an unknown or a drift is reported as it is. Nothing is rolled back
+            // after an unknown: the effect is not provable.
+            other @ (DeployError::Unknown(_) | DeployError::Io(_)) => return other,
+            other => (other.to_string(), vec![]),
+        };
+        lines.append(&mut lines_in);
+        lines.push(format!("error: {reason}"));
+        let mut rolled = Vec::new();
+        for (name, prev, was_new) in done.iter().rev() {
+            let out = self.rollback_one(st, desired, name, prev.as_ref(), *was_new, lines);
+            match out {
+                Ok(()) => rolled.push(name.clone()),
+                Err(e) => lines.push(format!("error: {name}: rollback failed: {e}")),
+            }
+        }
+        lines.push("rollback restores the previous spec only; volume data was not rolled back".into());
+        DeployError::Failed {
+            reason,
+            rolled_back: rolled,
+            lines: lines.clone(),
+        }
+    }
+
+    fn rollback_one(
+        &self,
+        st: &mut State,
+        desired: &Desired,
+        name: &str,
+        prev: Option<&Applied>,
+        was_new: bool,
+        lines: &mut Vec<String>,
+    ) -> Result<(), DeployError> {
+        let scope = Self::scope(&desired.deployment, name)
+            .map_err(|r| DeployError::Refused(vec![r]))?;
+        let observed = self.observe(&scope)?;
+        let running = observed.as_ref().and_then(|v| {
+            (v.lifecycle == Lifecycle::Running)
+                .then(|| v.incarnation.clone())
+                .flatten()
+        });
+        if was_new {
+            if let Some(inc) = running {
+                self.stop_exact(st, desired, name, &inc)?;
+            }
+            if let Some(inc) = observed.and_then(|v| v.incarnation) {
+                self.send(st, desired, name, "remove", None, Some(inc), Mutation::Remove)?;
+            }
+            st.services.remove(name);
+            st.save().map_err(DeployError::Io)?;
+            lines.push(format!("{name}: removed, it was new in this release"));
+            return Ok(());
+        }
+        let Some(prev) = prev else { return Ok(()) };
+        let svc = DesiredService {
+            name: name.to_owned(),
+            spec: prev.spec.clone(),
+            rollback: RollbackClaim::Code,
+        };
+        let cur = st.services[name].desired.clone();
+        if cur.digest != prev.digest {
+            if let Some(inc) = &running {
+                // A volume's old writer must be gone before the previous spec's process starts.
+                if exclusive_volume(&cur.spec) || exclusive_volume(&prev.spec) {
+                    self.stop_exact(st, desired, name, inc)?;
+                }
+            }
+            let g = Generation::new(cur.generation)
+                .ok_or_else(|| DeployError::Drift(format!("{name}: no recorded generation")))?;
+            let r = self.send(
+                st,
+                desired,
+                name,
+                "rollback-replace",
+                Some(g),
+                None,
+                Mutation::Replace {
+                    spec: prev.spec.clone(),
+                },
+            )?;
+            let ng = Self::result_generation(&r)?;
+            if let Some(rec) = st.services.get_mut(name) {
+                rec.desired = Applied {
+                    spec: prev.spec.clone(),
+                    digest: prev.digest.clone(),
+                    generation: ng.get(),
+                };
+                rec.previous = None;
+                rec.note = Some("rolled back: the previous spec runs, volume data is as the failed run left it".into());
+            }
+            st.save().map_err(DeployError::Io)?;
+            let still = self
+                .observe(&scope)?
+                .filter(|v| v.lifecycle == Lifecycle::Running && v.generation == Some(ng));
+            if still.is_none() {
+                self.start_incarnation(st, desired, &svc, ng, lines)?;
+            }
+        }
+        lines.push(format!("{name}: rolled back to the previous spec"));
+        Ok(())
+    }
+
+    /// One line per service: the desired digest and generation against what the provider observes now.
+    pub fn status(&self, desired: &Desired) -> Result<Vec<String>, DeployError> {
+        let state = State::load(&self.state_path).map_err(DeployError::Io)?;
+        let mut out = Vec::new();
+        for s in &desired.services {
+            let scope = Self::scope(&desired.deployment, &s.name)
+                .map_err(|r| DeployError::Refused(vec![r]))?;
+            let obs = self.observe(&scope)?;
+            let rec = state.as_ref().and_then(|st| st.services.get(&s.name));
+            let want = spec_digest(&s.spec);
+            out.push(format!(
+                "{}: desired {} recorded {} observed {}",
+                s.name,
+                &want[..12],
+                rec.map(|r| format!("gen {} {}", r.desired.generation, &r.desired.digest[..12]))
+                    .unwrap_or_else(|| "none".into()),
+                obs.map(|v| format!(
+                    "{:?}/{:?} incarnation {}",
+                    v.lifecycle,
+                    v.health,
+                    v.incarnation.map(|i| i.to_string()).unwrap_or_else(|| "none".into())
+                ))
+                .unwrap_or_else(|| "none".into()),
+            ));
+        }
+        Ok(out)
+    }
+}
+
+/// An incarnation id that differs from `of` and was never issued: the defeat run's stale target.
+fn stale_of(of: &IncarnationId) -> IncarnationId {
+    let d = Sha256::digest(format!("stale:{of}").as_bytes());
+    IncarnationId::parse(&uuid_from(&d)).expect("a formatted digest is a UUID")
+}
