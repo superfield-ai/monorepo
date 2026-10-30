@@ -4,7 +4,8 @@
 #
 #   rule files parse, rule records have the required fields (validate_rules.ts)
 #   no retired term in normative rule text (validate_rules.ts check 8)
-#   the unit tests under tests/: retired terms, rule paths, the deterministic evaluator, the evaluation harness
+#   the unit tests under tests/: retired terms, rule paths, the deterministic evaluator, the evaluation harness,
+#   the engine's adapters (tests/engine.test.ts) and the engine against the frozen baselines
 #   the tools match the retired Python tools byte for byte (tests/parity.test.ts)
 #   graph.yaml is up to date (regenerated in a scratch copy and compared)
 #

@@ -424,7 +424,9 @@ fn real_prepaid_advance_and_exhausted_balance_for_all_service_kinds() {
         Some(&prepaid_agent.token),
         Some("k-ci-1"),
         &[],
-        Some(&json!({ "repository": "prep-box", "commit_sha": sha_prep, "operation": "test" })),
+        Some(
+            &json!({ "repository": "prep-box", "commit_sha": sha_prep, "operation": "test", "workflow_digest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc" }),
+        ),
     );
     assert_eq!(ci_res.status, 201, "{}", ci_res.body);
     let ci_doc = ci_res.json();
@@ -517,7 +519,7 @@ fn real_prepaid_advance_and_exhausted_balance_for_all_service_kinds() {
         ),
         (
             "/v1/ci/runs",
-            json!({ "repository": "exh-box", "commit_sha": sha_exh, "operation": "test" }),
+            json!({ "repository": "exh-box", "commit_sha": sha_exh, "operation": "test", "workflow_digest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc" }),
         ),
         (
             "/v1/tasks",
@@ -598,7 +600,9 @@ fn operation_crossing_balance_completes_and_later_requests_get_402() {
         Some(&agent.token),
         Some("k-cross-1"),
         &[],
-        Some(&json!({ "repository": "cross-box", "commit_sha": sha, "operation": "test" })),
+        Some(
+            &json!({ "repository": "cross-box", "commit_sha": sha, "operation": "test", "workflow_digest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc" }),
+        ),
     );
     assert_eq!(r1.status, 201, "{}", r1.body);
     let r1_id = r1.json()["request_id"].as_str().unwrap().to_string();

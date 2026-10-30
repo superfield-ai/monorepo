@@ -568,6 +568,32 @@
         assert!(!db.check_merge_ready("a").iter().any(|r| r.starts_with("independent-review")));
     }
 
+    /// `ci.waive_review` drops the three verdict reasons and nothing else: a
+    /// feature with no verdict is refused by default, is not once the project
+    /// waives review, and a red CI still refuses it either way.
+    #[test]
+    fn waive_review_drops_only_the_review_reasons() {
+        let mut db = Database::new();
+        let mut f = make_mergeable_feature("a");
+        f.review_verdict = crate::GateVerdict::None;
+        f.review_head_sha = None;
+        db.add_feature(f);
+        assert!(db.check_merge_ready("a").contains(&"review-missing"));
+
+        let mut config = crate::config::Config::default();
+        config.ci_waive_review = crate::config::Resolved {
+            value: true,
+            layer: crate::config::Layer::Project,
+        };
+        db.set_config(config);
+        assert!(db.check_merge_ready("a").is_empty());
+
+        db.features.get_mut("a").unwrap().ci_checks_green = false;
+        let reasons = db.check_merge_ready("a");
+        assert!(!reasons.iter().any(|r| r.starts_with("review-")));
+        assert!(reasons.contains(&"checks-not-green"));
+    }
+
     #[test]
     fn merge_ready_no_branch() {
         let mut db = Database::new();

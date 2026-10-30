@@ -273,6 +273,10 @@ pub struct Submission {
     pub commit_sha: String,
     /// The value of the kind's field, as `Kind::param` names it.
     pub param: String,
+    /// A CI request's pinned workflow: the `sha256:` digest of the flowd execution manifest it expects
+    /// (`ci_runs.rs`). Required for CI, and refused for every other kind.
+    #[serde(default)]
+    pub workflow_digest: Option<String>,
     #[serde(default)]
     pub origin: String,
     #[serde(default)]
@@ -301,6 +305,12 @@ impl Submission {
         if !self.kind.param_holds(&self.param) {
             return Err(format!("invalid_{}", self.kind.param()));
         }
+        match (self.kind, &self.workflow_digest) {
+            (Kind::Ci, Some(w)) if crate::ci_runs::valid_workflow_digest(w) => {}
+            (Kind::Ci, _) => return Err("invalid_workflow_digest".into()),
+            (_, Some(_)) => return Err("unknown_field".into()),
+            (_, None) => {}
+        }
         Ok(())
     }
 
@@ -314,6 +324,10 @@ impl Submission {
             self.commit_sha,
             self.param
         ));
+        // A CI request's workflow is part of what a retry must repeat. Other kinds' digests are unchanged.
+        if let Some(w) = &self.workflow_digest {
+            hasher.update(format!("\n{w}"));
+        }
         hex::encode(hasher.finalize())
     }
 }
@@ -517,6 +531,7 @@ pub async fn submit(api: Arc<Api>, req: Request, kind: Kind) -> Response {
     let known = |name: &str| {
         matches!(name, "repository" | "commit_sha")
             || name == kind.param()
+            || (kind == Kind::Ci && name == crate::ci_runs::WORKFLOW_FIELD)
             || (trust_body_tenant && matches!(name, "tenant" | "tenant_id"))
     };
     if fields.keys().any(|k| !known(k)) {
@@ -533,6 +548,10 @@ pub async fn submit(api: Arc<Api>, req: Request, kind: Kind) -> Response {
     } else {
         None
     };
+    let workflow_digest = text(crate::ci_runs::WORKFLOW_FIELD);
+    if kind == Kind::Ci && workflow_digest.is_none() {
+        return refuse(StatusCode::BAD_REQUEST, "missing_field");
+    }
     let submission = Submission {
         agent,
         kind,
@@ -540,6 +559,7 @@ pub async fn submit(api: Arc<Api>, req: Request, kind: Kind) -> Response {
         repository,
         commit_sha,
         param,
+        workflow_digest,
         origin,
         caller_scopes,
         tenant_override,
@@ -1464,11 +1484,16 @@ async fn submit_op(
             }
         };
 
-        let params = Value::Object(serde_json::Map::from_iter([(
+        let mut params = serde_json::Map::from_iter([(
             sub.kind.param().to_string(),
             Value::from(sub.param.as_str()),
-        )]))
-        .to_string();
+        )]);
+        // A CI request pins its workflow and the sandbox Platform selects for CI today (`ci_runs.rs`).
+        if let Some(w) = &sub.workflow_digest {
+            params.insert(crate::ci_runs::WORKFLOW_FIELD.into(), w.as_str().into());
+            params.insert("sandbox".into(), crate::ci_runs::SANDBOX.into());
+        }
+        let params = Value::Object(params).to_string();
 
         let project_id: Option<String> = c
             .query(
@@ -1807,6 +1832,8 @@ async fn artifact_upload_op(
         }
         // A Blueprint audit's result comes only from its pinned release, through the dispatcher.
         crate::blueprint::refuse_caller_result(&mut c, &input.request_id)?;
+        // A CI result comes only through the dispatcher, with a verified receipt.
+        crate::ci_runs::refuse_caller_result(&mut c, &input.request_id)?;
         if status == "succeeded" || status == "failed" {
             return Err((409, json!({ "error": "result_already_published" })));
         }
@@ -2021,6 +2048,8 @@ fn publish_locked(
         }
         // A Blueprint audit's result comes only from its pinned release, through the dispatcher.
         crate::blueprint::refuse_caller_result(c, &input.request_id)?;
+        // A CI result comes only through the dispatcher, with a verified receipt.
+        crate::ci_runs::refuse_caller_result(c, &input.request_id)?;
 
         // Every published artifact's bytes must already be stored. Only an armed defeat hook skips the check.
         for item in &input.artifacts {
@@ -2445,6 +2474,9 @@ async fn results_get_op(
         }
         if let Some(pid) = &row[7] {
             doc["project_id"] = pid.as_str().into();
+        }
+        if let Some(ci) = ci_result_view(&mut c, &request_id, row[0].as_deref().unwrap_or(""))? {
+            doc["ci"] = ci;
         }
         Ok((200, doc))
     })
@@ -3077,7 +3109,32 @@ fn read_result_doc(
     if let Some(pid) = project_id {
         doc["project_id"] = pid.into();
     }
+    if let Some(ci) = ci_result_view(c, request_id, row[0].as_deref().unwrap_or(""))? {
+        doc["ci"] = ci;
+    }
     Ok(doc)
+}
+
+/// A CI result's view: whether it is green, and which receipt made it so (`ci_runs.rs`). `None` for other kinds.
+fn ci_result_view(
+    c: &mut Connection,
+    request_id: &str,
+    status: &str,
+) -> Result<Option<Value>, Answer> {
+    let k = c
+        .query(
+            "select kind, params::text from service_requests where request_id = $1::uuid",
+            &[Some(request_id)],
+        )
+        .map_err(dave::pg)?;
+    let Some(row) = k.rows.first().filter(|r| r[0].as_deref() == Some("ci")) else {
+        return Ok(None);
+    };
+    let params: Value = row[1]
+        .as_deref()
+        .and_then(|p| serde_json::from_str(p).ok())
+        .unwrap_or_default();
+    crate::ci_runs::doc(c, request_id, status, &params).map(Some)
 }
 
 /// The record a tenant's idempotency key names, or `None`. The same key with another request is refused.
@@ -3511,6 +3568,10 @@ fn read(c: &mut Connection, filter: &str, args: &[Option<&str>]) -> Result<Optio
     if let Some(k) = crate::cancellation::doc(c, &id)? {
         doc["cancellation"] = k;
     }
+    // A CI request says whether it is green, and which receipt made it so (`ci_runs.rs`).
+    if col(1) == "ci" {
+        doc["ci"] = crate::ci_runs::doc(c, &id, &col(7), &params)?;
+    }
     Ok(Some(doc))
 }
 
@@ -3529,10 +3590,27 @@ mod tests {
             repository: "app".into(),
             commit_sha: SHA.into(),
             param: param.into(),
+            workflow_digest: (kind == Kind::Ci).then(|| format!("sha256:{}", "a".repeat(64))),
             tenant_override: None,
             origin: "http://localhost".into(),
             caller_scopes: vec!["agent:self".into()],
         }
+    }
+
+    #[test]
+    fn a_ci_request_pins_a_workflow_digest_and_no_other_kind_takes_one() {
+        let mut ci = sub(Kind::Ci, "unit");
+        let pinned = ci.digest();
+        ci.workflow_digest = Some(format!("sha256:{}", "b".repeat(64)));
+        assert!(ci.check().is_ok());
+        assert_ne!(ci.digest(), pinned, "another workflow is another request");
+        ci.workflow_digest = Some("b".repeat(64));
+        assert_eq!(ci.check(), Err("invalid_workflow_digest".into()));
+        ci.workflow_digest = None;
+        assert_eq!(ci.check(), Err("invalid_workflow_digest".into()));
+        let mut task = sub(Kind::Task, "unit");
+        task.workflow_digest = Some(format!("sha256:{}", "b".repeat(64)));
+        assert_eq!(task.check(), Err("unknown_field".into()));
     }
 
     #[test]

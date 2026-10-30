@@ -48,7 +48,10 @@ pub struct EvaluationContract {
 //         complete tool/stream/error/cancel/usage behavior, measured against the frozen baselines.
 // Approach: the current Dave engine stays until explicit promotion; tuning is conditional on a measured gap
 //           and an admitted rights-bearing dataset.
-// Status: record shape only; no engine is served.
+// Status: the engine is served by Blueprint (`blueprint/engine/serve.ts`), not by Platform. It speaks the
+//         OpenAI-compatible API Dave already calls, so it can stand in as Dave's provider by configuration alone;
+//         `tests/dave.rs` runs Dave through it. Nothing here selects it: Dave's configured provider stays the
+//         default until `platform-expert-model` promotes an engine. This record is still unused.
 /// A pinned candidate engine and the contract it is measured under.
 #[derive(Debug, Clone)]
 pub struct EngineBaselineIntent {

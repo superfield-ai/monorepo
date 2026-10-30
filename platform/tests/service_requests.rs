@@ -19,6 +19,8 @@ use sha2::{Digest, Sha256};
 
 const TOKEN: &str = "0123456789abcdef0123456789abcdef";
 const SHA_MISSING: &str = "ffffffffffffffffffffffffffffffffffffffff";
+/// The workflow a CI request pins (`ci_runs.rs`).
+const WORKFLOW: &str = "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
 
 // ---- Postgres and the Platform binary ----
 
@@ -441,7 +443,7 @@ fn concurrent_retries_with_one_key_make_one_record() {
     let scratch = Dir::new("race");
     let a = claim(&api.origin);
     let sha = tenant_with_app(&api, &a, &scratch);
-    let body = json!({ "repository": "app", "commit_sha": sha, "operation": "unit-tests" });
+    let body = json!({ "repository": "app", "commit_sha": sha, "operation": "unit-tests", "workflow_digest": WORKFLOW });
 
     let replies: Vec<Reply> = std::thread::scope(|s| {
         let handles: Vec<_> = (0..8)
@@ -514,6 +516,10 @@ fn every_kind_is_recorded_with_its_own_field_and_refuses_the_rest() {
     for (path, field, value, kind, policy) in cases {
         let mut body = json!({ "repository": "app", "commit_sha": sha });
         body[field] = json!(value);
+        // A CI request also pins its workflow (`ci_runs.rs`).
+        if kind == "ci" {
+            body["workflow_digest"] = json!(WORKFLOW);
+        }
         let r = file(&api, &a, path, &format!("{kind}-1"), &body);
         assert_eq!(r.status, 201, "{path}: {}", r.body);
         assert_eq!(r.json()["kind"], kind);
@@ -1671,7 +1677,7 @@ fn defeat_run_ref_moved_changes_source() {
         &a,
         "/v1/ci/runs",
         "ci-snap-1",
-        &json!({ "repository": "app", "commit_sha": sha1, "operation": "build" }),
+        &json!({ "repository": "app", "commit_sha": sha1, "operation": "build", "workflow_digest": WORKFLOW }),
     );
     assert_eq!(filed.status, 201, "{}", filed.body);
     let req_id = filed.json()["request_id"].as_str().unwrap().to_string();
@@ -2389,13 +2395,12 @@ fn wait_dispatch(api: &Api, a: &Agent, request_id: &str, status: &str) -> Value 
 }
 
 fn file_kind(api: &Api, a: &Agent, path: &str, key: &str, sha: &str, field: (&str, &str)) -> Value {
-    let filed = file(
-        api,
-        a,
-        path,
-        key,
-        &json!({ "repository": "app", "commit_sha": sha, field.0: field.1 }),
-    );
+    let mut body = json!({ "repository": "app", "commit_sha": sha, field.0: field.1 });
+    // A CI request also pins its workflow (`ci_runs.rs`).
+    if path == "/v1/ci/runs" {
+        body["workflow_digest"] = json!(WORKFLOW);
+    }
+    let filed = file(api, a, path, key, &body);
     assert_eq!(filed.status, 201, "{}", filed.body);
     filed.json()
 }
@@ -2534,11 +2539,12 @@ fn a_crash_before_the_submission_lands_recovers_the_same_operation_after_the_lea
     let scratch = Dir::new("disp_before");
     let a = claim(&api.origin);
     let sha = tenant_with_app(&api, &a, &scratch);
+    // A task: a succeeded CI report would also need a flowd receipt (`ci_runs.rs`), which `tests/ci_runs.rs` covers.
     let filed = file_kind(
         &api,
         &a,
-        "/v1/ci/runs",
-        "ci-before",
+        "/v1/tasks",
+        "task-before",
         &sha,
         ("operation", "build"),
     );
@@ -2580,7 +2586,7 @@ fn a_crash_before_the_submission_lands_recovers_the_same_operation_after_the_lea
     assert_eq!(read(&api, &a, &id).json()["status"], "succeeded");
     let res = results(&api, &a, &id);
     assert_eq!(res.status, 200, "{}", res.body);
-    assert_eq!(res.json()["summary"], "ci finished");
+    assert_eq!(res.json()["summary"], "task finished");
     assert_eq!(ex.operations_for(&id).len(), 1);
 }
 

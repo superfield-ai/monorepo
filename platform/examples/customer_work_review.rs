@@ -14,7 +14,7 @@ use superfield_platform::acceptance::{AcceptanceRefusal, RecordedRun, PRODUCT_AC
 use superfield_platform::customer_work::CustomerWorkIntent;
 use superfield_platform::engine_evaluation::EnginePromotionIntent;
 use superfield_platform::executors::ExecutorIntent;
-use superfield_platform::telemetry_catalog::{SurfaceIntent, TelemetryQueryIntent};
+use superfield_platform::telemetry_catalog::{CatalogIntent, TelemetryQueryIntent};
 
 /// Proposed connections are input-dependent and are not canned successful outcomes.
 pub struct Inputs {
@@ -24,7 +24,7 @@ pub struct Inputs {
     pub monitor: Option<MonitorSource>,
     pub graph: GraphIntent,
     pub telemetry: TelemetryQueryIntent,
-    pub surface: SurfaceIntent,
+    pub catalog: CatalogIntent,
     pub engine: EnginePromotionIntent,
     /// Recorded product acceptance runs, unverified copies. None is needed to build a review.
     pub acceptance_runs: Vec<RecordedRun>,
@@ -104,7 +104,7 @@ pub fn connect(inputs: Inputs) -> Review {
     }
     if inputs.telemetry.scope.tenant != tenant
         || inputs.telemetry.scope.project != admitted.scope.project
-        || inputs.surface.catalog.tenant != tenant
+        || inputs.catalog.tenant != tenant
     {
         mismatched_bindings.push("telemetry/catalog tenant and project");
     }
@@ -156,7 +156,6 @@ pub fn connect(inputs: Inputs) -> Review {
             Disconnected { owner_feature: "platform-request-cancel-reconcile", reason: "main's cancel_op marks the request and its dispatch record canceled at once and asks the executor to stop once, best effort; no reconciler exists" },
             Disconnected { owner_feature: "melt-scheduler-event-sources", reason: "trigger source authentication, durable cursors and deduplication have no runnable adapter" },
             Disconnected { owner_feature: "platform-expert-model", reason: "engine/dataset evaluation and threshold evidence cannot be derived from proposal records" },
-            Disconnected { owner_feature: "platform-surface-publication", reason: "catalog consistency is not current server authorization or executed accessibility/journey evidence" },
             Disconnected { owner_feature: "melt-agent-flow-runtime", reason: "graph references are related, but effect ids, cycles, approvals and cancellation are not executed or verified" },
             Disconnected { owner_feature: "platform-ci-request-executor", reason: "installed protected flowd transport/receipt verification remains external; ctl implementation is never linked into this application" },
             Disconnected { owner_feature: "blueprint-tooling-to-bun-typescript", reason: "TypeScript parity port is an external process boundary; no interpreter or legacy CLI is invoked" },

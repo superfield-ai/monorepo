@@ -333,11 +333,13 @@ fn a_retry_after_failed_ci_renders_the_failure_into_the_prompt() {
 
 /// The route the flow takes, read back from the registered flow: the build
 /// step feeds a deterministic `run:` precheck, which falls to the fix step on
-/// `.success == false`; the review is a nested flow whose failure also falls to
-/// the fix step; and the last step declares the `report` output the merge hold
-/// reads. A step that lost its branch would let a red precheck reach review.
+/// `.success == false`; the precheck then reports; and the last step declares
+/// the `report` output the merge hold reads. There is no review step: the
+/// owner decided on 30 October 2026 that CI alone gates a merge
+/// (`ci.waive_review`). A step that lost its branch would let a red precheck
+/// reach the report.
 #[test]
-fn the_registered_flow_prechecks_reviews_and_reports() {
+fn the_registered_flow_prechecks_and_reports() {
     let fx = Fixture::new("route");
     fx.populate();
 
@@ -346,16 +348,19 @@ fn the_registered_flow_prechecks_reviews_and_reports() {
         "Step: build",
         "Step: precheck",
         "Step: fix-checks",
-        "Step: review",
-        "Step: fix-review",
         "Step: report",
         ".success == false => fix-checks",
-        ".pass == false => fix-review",
         ".status == BLOCKED => report",
     ] {
         assert!(
             shown.contains(expected),
             "missing {expected:?} in:\n{shown}"
+        );
+    }
+    for gone in ["Step: review", "Step: fix-review", "Step: inventory"] {
+        assert!(
+            !shown.contains(gone),
+            "{gone:?} is retired but still in:\n{shown}"
         );
     }
 
@@ -370,72 +375,35 @@ fn the_registered_flow_prechecks_reviews_and_reports() {
             .contains("bash scripts/ci-gates.sh fast"),
         "the precheck must run the fast gate"
     );
-    assert!(
-        step("review")
-            .prompt
-            .contains("@skill:develop-feature-review"),
-        "the review step must run the nested reviewer"
-    );
     assert_eq!(
         step("report").output.as_deref(),
         Some("report"),
         "the final step must declare the report the merge hold reads"
     );
-    let reviewer = db.flow_get(REVIEW_FLOW).expect("registered reviewer");
-    assert!(
-        reviewer.vendor.is_some() && reviewer.vendor != flow.vendor,
-        "the reviewer must name its own vendor, not the author's"
-    );
-    // The reviewer is independent in the way that matters
-    // (`workctl-independent-reviewer-readonly-verdict`): its worktree is a
-    // read-only mount, and the author's is not. A reviewer that lost the key
-    // would run in the author's writable sandbox and could delete a test.
     let parsed = |raw: &str| {
         forge_flow::parse_flow_yaml_named(raw, "registered").expect("registered flow parses")
     };
-    assert_eq!(
-        parsed(&reviewer.raw_yaml).worktree,
-        forge_flow::WorktreeAccess::ReadOnly,
-        "the reviewer must declare `worktree: read-only`"
-    );
     assert_eq!(
         parsed(&flow.raw_yaml).worktree,
         forge_flow::WorktreeAccess::ReadWrite,
         "the author flow edits its worktree"
     );
-    // A failing verdict reaches the next fix round with its citations: the
-    // reviewer is told to cite, and the fix step reads the verdict it gave.
-    let reviewer_prompt = &reviewer.steps[0].prompt;
-    assert!(
-        reviewer_prompt.contains("\"cites\"")
-            && reviewer_prompt.contains("A finding with no citation is not a finding"),
-        "the reviewer must be told every finding cites a criterion or rule"
-    );
-    assert!(step("fix-review")
-        .prompt
-        .contains("Each of its `findings` cites a criterion or a rule"));
-    // The hand-offs are bindings, not files
-    // (`workctl-step-output-binding-max-visits-ci-event-wait`): each fix step
-    // reads the step that failed, and the untracked review file is gone.
+    // The hand-off is a binding, not a file
+    // (`workctl-step-output-binding-max-visits-ci-event-wait`): the fix step
+    // reads the step that failed.
     assert!(step("fix-checks")
         .prompt
         .contains("{{steps.precheck.output}}"));
-    assert!(step("fix-review")
-        .prompt
-        .contains("{{steps.review.output}}"));
     assert_eq!(step("precheck").max_visits, Some(4));
     assert_eq!(
         step("precheck").max_visits_outcome.as_deref(),
         Some("fix-loop-exhausted")
     );
-    for file in [committed_flow(), committed_review_flow()] {
-        let text = std::fs::read_to_string(&file).expect("read flow");
-        assert!(
-            !text.contains(".flow-review.json"),
-            "{} still hands findings over in an untracked file",
-            file.display()
-        );
-    }
+    let text = std::fs::read_to_string(committed_flow()).expect("read flow");
+    assert!(
+        !text.contains(".flow-review.json"),
+        "the flow still hands findings over in an untracked file"
+    );
 }
 
 #[test]

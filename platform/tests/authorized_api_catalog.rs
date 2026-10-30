@@ -322,6 +322,10 @@ fn project_with_repo(api: &Api, a: &Agent, project: &str, repo: &str, services: 
 fn submit(api: &Api, token: &str, path: &str, param: (&str, &str), repo: &str) -> Reply {
     let mut body = json!({ "repository": repo, "commit_sha": SHA });
     body[param.0] = json!(param.1);
+    // A CI request also pins its workflow (`ci_runs.rs`).
+    if path == "/v1/ci/runs" {
+        body["workflow_digest"] = json!(format!("sha256:{}", "c".repeat(64)));
+    }
     call(
         api,
         "POST",

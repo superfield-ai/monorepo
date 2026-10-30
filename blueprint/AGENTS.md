@@ -34,6 +34,12 @@ at the repository root.
   pilot set and decides promotion. See "Evaluation harness" and "Frozen
   thresholds" in [docs/research-program.md](docs/research-program.md). Never
   edit `evaluation/thresholds.json` without a new freeze recorded there.
+- `engine/serve.ts` serves the Blueprint engine to OpenCode and Claude Code.
+  `engine/client_conformance.ts` runs the installed CLIs against it and writes
+  the evidence `evaluate_baselines.ts --agent-evidence` reads. See "Engine
+  baseline" in [docs/research-program.md](docs/research-program.md) and
+  [docs/client-compatibility.md](docs/client-compatibility.md). Rerun the
+  conformance run after any change under `engine/` and commit its evidence.
 
 ## CI
 

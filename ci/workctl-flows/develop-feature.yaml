@@ -1,15 +1,16 @@
 # The monorepo's one development flow. Routed: every step names the next with
 # `branches:` / `default:`, so do not add `needs:` (the two modes do not mix).
 #
-#   build -> precheck -> inventory -> review -> report
-#               |                        |
-#          fix-checks                 fix-review   (each fix returns to precheck)
+#   build -> precheck -> report
+#               |
+#          fix-checks   (the fix returns to precheck)
+#
+# There is no review step. CI alone gates a merge (`ci.waive_review` in
+# `.forgectl.yaml`, owner decision 30 October 2026).
 #
 # What a step hands the next one is read with `{{steps.<id>.output}}`, so no
 # step leaves a findings file behind:
 #   {{steps.precheck.output}}  the tail of `scripts/ci-gates.sh fast`, on failure
-#   {{steps.inventory.output}} the test inventory diff against trunk (ci/test-inventory-diff.sh)
-#   {{steps.review.output}}    the reviewer's verdict, as the JSON object it replied
 # The full gate log is still written to `.flow-precheck.log`. It is untracked
 # (precheck adds it to .git/info/exclude). Never commit it.
 #
@@ -37,12 +38,12 @@ steps:
       3. Read docs/engineering-strategy.md sections 3 and 7. Obey the contribution rule: no sibling crate links, and do not rewrite mature libraries.
       4. Implement only what the acceptance criteria require. A design, a stub, or a canned reply is not evidence.
       5. Write the tests the test plan names, including failure paths. Never delete, ignore, skip, or weaken a test to make a gate pass.
-      6. Run `bash ci/select-packages.sh` and then `cargo test -p <package>` on each package it selects, with a private CARGO_TARGET_DIR. Report which of them you could not run, and why.
+      6. Run only the tests you added or changed, by name, with a private CARGO_TARGET_DIR (`cargo test -p <package> <test name>`), and the defeat run the test plan names. Do not run a whole package or `bash ci/select-packages.sh`: forge CI runs every selected package after this flow, and a second full run here only repeats it. Report which named tests you could not run, and why.
       7. Run `bash scripts/ci-gates.sh fast`. Fix every failure you caused. The flow runs it again after you, so a failure you leave is found there.
       8. Commit on the current branch with a clear message. Do not push. Do not touch other features' files. Do not commit `.flow-*` files.
 
       If an owner decision is needed, or the work needs a ctl change, commit nothing.
-      Reply with JSON only: {"status": "DONE" | "BLOCKED", "commit": "<hash or empty>", "files": ["..."], "not_run": ["package: reason"], "reason": "<why BLOCKED, else empty>"}
+      Reply with JSON only: {"status": "DONE" | "BLOCKED", "commit": "<hash or empty>", "files": ["..."], "not_run": ["test name: reason"], "reason": "<why BLOCKED, else empty>"}
     expect: json
     branches:
       - condition: .status == BLOCKED
@@ -65,22 +66,7 @@ steps:
     branches:
       - condition: .success == false
         goto: fix-checks
-    default: inventory
-
-  # Advisory: always succeeds. Prints the tests the branch removes, ignores or
-  # weakens, snapshot and skip-list edits, and timeout edits. The report is
-  # also saved in `.flow-inventory.txt` (untracked, never commit it) for the
-  # reviewer, who judges it. The gate does not fail on it.
-  - id: inventory
-    run: |
-      exclude=$(git rev-parse --git-path info/exclude)
-      mkdir -p "$(dirname "$exclude")"
-      grep -qxF .flow-inventory.txt "$exclude" 2>/dev/null || echo .flow-inventory.txt >> "$exclude"
-      bash ci/test-inventory-diff.sh > .flow-inventory.txt 2>&1 || echo "test inventory diff could not run" > .flow-inventory.txt
-      cat .flow-inventory.txt
-      exit 0
-    shell: bash
-    default: review
+    default: report
 
   - id: fix-checks
     prompt: |
@@ -97,43 +83,6 @@ steps:
       Rules: never delete, ignore, skip, or weaken a test to make a gate pass. Run `bash scripts/ci-gates.sh fast` yourself before you finish. Commit the fix on the current branch. Do not push.
 
       If the failure needs an owner decision or a ctl change, commit nothing.
-      Reply with JSON only: {"status": "DONE" | "BLOCKED", "commit": "<hash or empty>", "files": ["..."], "reason": "<why BLOCKED, else empty>"}
-    expect: json
-    branches:
-      - condition: .status == BLOCKED
-        goto: report
-    default: precheck
-
-  - id: review
-    prompt: |
-      The independent review of the commit on this branch ran under another vendor. Its verdict is the JSON object below.
-      Reply with that JSON object exactly as given, with no other text.
-
-      The test inventory diff the reviewer is given (removed, newly ignored, weakened tests; skip list, snapshot and timeout edits; advisory):
-      {{steps.inventory.output}}
-
-      @skill:develop-feature-review
-    expect: json
-    branches:
-      - condition: .pass == false
-        goto: fix-review
-    default: report
-
-  - id: fix-review
-    prompt: |
-      You are working in a git worktree for feature `{{feature.id}}` on branch `{{feature.branch}}`.
-      The independent review of your last commit failed. Fix what it found, and change nothing else.
-
-      Acceptance criteria: {{feature.criteria}}
-      Test plan: {{feature.test_plan}}
-      Touchpoints: {{feature.touchpoints}}
-
-      The reviewer's verdict. Each of its `findings` cites a criterion or a rule. Address every finding, or say in your reply why a finding is wrong:
-      {{steps.review.output}}
-
-      Rules: never delete, ignore, skip, or weaken a test to make a gate pass. Run `bash scripts/ci-gates.sh fast` yourself before you finish. Commit the fix on the current branch. Do not push.
-
-      If a finding needs an owner decision or a ctl change, commit nothing.
       Reply with JSON only: {"status": "DONE" | "BLOCKED", "commit": "<hash or empty>", "files": ["..."], "reason": "<why BLOCKED, else empty>"}
     expect: json
     branches:

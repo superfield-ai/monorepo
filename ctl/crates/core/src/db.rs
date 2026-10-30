@@ -869,6 +869,11 @@ impl Database {
             required,
             &steps_at,
         );
+        // `ci.waive_review`: the owner decided CI alone gates a merge. Only the
+        // three verdict reasons go; every other reason still blocks.
+        if self.config.ci_waive_review.value {
+            reasons.retain(|r| !matches!(*r, "review-missing" | "review-fail" | "review-stale"));
+        }
         let f = self.features.get(feature_id);
         reasons.extend(crate::executor_trust::feature_blockers(&self.config, f));
         if let Some(f) = f {

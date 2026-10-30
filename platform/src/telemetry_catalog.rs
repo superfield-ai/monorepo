@@ -1,5 +1,5 @@
-//! Telemetry query and surface publication seams, and the catalog shape a surface binds to. No collector,
-//! arbitrary UI code or publication is enabled.
+//! Telemetry query seam, and the catalog shape a customer review binds to.
+//! No collector is enabled.
 use std::num::NonZeroU64;
 use uuid::Uuid;
 
@@ -24,10 +24,12 @@ pub trait ScopedTelemetryQuery {
     fn query(&self, intent: &TelemetryQueryIntent) -> Result<Self::Records, Self::Error>;
 }
 
-// Delivered: platform-authorized-api-catalog. The catalog is served by the binary (`api_catalog.rs`, `GET /v1/catalog`),
-// which the library does not link. `CatalogIntent` stays as the shape `SurfaceIntent` binds a surface to: the tenant, the
-// principal, the audience, the catalog's `policy_digest` and the pinned Chord `runtime_version`. Verification is
-// `POST /v1/catalog/check`, and the owner audience has no principal ID (its proof is a recovery key).
+// Delivered: platform-authorized-api-catalog and platform-surface-publication. The catalog is served by the binary
+// (`api_catalog.rs`, `GET /v1/catalog`), and stored surfaces are previewed, published, served and revoked by it
+// (`surfaces.rs`, `/v1/surfaces`). The library links neither. `CatalogIntent` stays as the shape a customer review
+// binds a catalog to: the tenant, the principal, the audience, the catalog's `policy_digest` and the pinned Chord
+// `runtime_version`. Verification is `POST /v1/catalog/check`, and the owner audience has no principal ID (its proof
+// is a recovery key).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Audience {
     Owner,
@@ -41,25 +43,4 @@ pub struct CatalogIntent {
     pub audience: Audience,
     pub policy_digest: [u8; 32],
     pub chord_version: String,
-}
-
-// Plan: platform-surface-publication
-// Intent: tenant-scoped immutable surface versions, catalog-bound preview, executed role/action/
-//         accessibility/mobile/desktop checks, and authorized publication and revocation.
-// Approach: executed-evidence digests are inputs to verification, never proof by themselves.
-// Status: proposed scaffold; no preview, journey, check or publication exists.
-#[derive(Debug, Clone)]
-pub struct SurfaceIntent {
-    pub catalog: CatalogIntent,
-    pub immutable_spec_digest: [u8; 32],
-    pub preview_evidence_digest: [u8; 32],
-    pub executed_role_journey_digest: [u8; 32],
-    pub executed_accessibility_digest: [u8; 32],
-    pub executed_responsive_digest: [u8; 32],
-}
-pub trait PublicationAuthority {
-    type Published;
-    type Error;
-    fn verify_and_publish(&self, surface: &SurfaceIntent) -> Result<Self::Published, Self::Error>;
-    fn revoke(&self, tenant: Uuid, spec_digest: [u8; 32]) -> Result<(), Self::Error>;
 }
