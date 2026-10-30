@@ -33,7 +33,6 @@ use fastenv::conformance::foundation::*;
 use fastenv::conformance::*;
 use fastenv::launcher::barrier::conformance::PlainHold;
 use fastenv::launcher::barrier::host_boot_id;
-use fastenv::launcher::barrier::HoldLauncher as _;
 use fastenv::native_foundation::*;
 use fastenv::wire_server::{self, fixture};
 
