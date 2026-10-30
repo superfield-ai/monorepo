@@ -178,6 +178,10 @@ pub struct ServiceRecord {
     /// The spec to restore if this one fails its gate.
     pub previous: Option<Applied>,
     pub intent: Option<Intent>,
+    /// A rolling replacement keeps the old incarnation running until the new one passes its gate. If the gate
+    /// fails, this is the process the rollback keeps. Cleared once the old one is stopped.
+    #[serde(default)]
+    pub rollback_incarnation: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1056,6 +1060,7 @@ impl<'a> Deployer<'a> {
                         note: None,
                         previous: None,
                         intent: None,
+                        rollback_incarnation: None,
                     },
                 );
                 let r = self.send(
@@ -1136,6 +1141,11 @@ impl<'a> Deployer<'a> {
                         generation: g.get(),
                     };
                 }
+                if !*exclusive {
+                    if let Some(rec) = st.services.get_mut(&svc.name) {
+                        rec.rollback_incarnation = observed_inc.as_ref().map(ToString::to_string);
+                    }
+                }
                 st.save().map_err(DeployError::Io)?;
                 self.start_incarnation(st, desired, svc, g, lines)?;
                 if !*exclusive {
@@ -1145,6 +1155,7 @@ impl<'a> Deployer<'a> {
                 }
                 if let Some(rec) = st.services.get_mut(&svc.name) {
                     rec.note = None;
+                    rec.rollback_incarnation = None;
                 }
                 st.save().map_err(DeployError::Io)?;
                 lines.push(format!("{}: replaced at generation {}", svc.name, g.get()));
@@ -1254,10 +1265,21 @@ impl<'a> Deployer<'a> {
                 rec.note = Some("rolled back: the previous spec runs, volume data is as the failed run left it".into());
             }
             st.save().map_err(DeployError::Io)?;
-            let still = self
-                .observe(&scope)?
-                .filter(|v| v.lifecycle == Lifecycle::Running && v.generation == Some(ng));
-            if still.is_none() {
+            let keep = st.services[name].rollback_incarnation.clone();
+            let kept_alive = self.observe(&scope)?.is_some_and(|v| {
+                v.lifecycle == Lifecycle::Running
+                    && keep.is_some()
+                    && v.incarnation.as_ref().map(ToString::to_string) == keep
+            });
+            if kept_alive {
+                // The old process never stopped and still runs the previous spec.
+                if let Some(rec) = st.services.get_mut(name) {
+                    rec.incarnation = keep;
+                    rec.phase = Phase::Running;
+                    rec.rollback_incarnation = None;
+                }
+                st.save().map_err(DeployError::Io)?;
+            } else {
                 self.start_incarnation(st, desired, &svc, ng, lines)?;
             }
         }

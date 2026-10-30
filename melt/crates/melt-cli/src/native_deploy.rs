@@ -41,9 +41,6 @@ pub fn map_workload(w: &Workload, tier: &str) -> Result<WireSpec, Vec<String>> {
     if w.network != melt_runtime::Network::Private {
         refuse("network", "only the private network exists natively; host and bridge are legacy");
     }
-    if w.read_only_root {
-        refuse("read_only_root", "the native root is not selectable by the spec");
-    }
     let mut command: Vec<String> = w.entrypoint.clone().unwrap_or_default();
     command.extend(w.args.clone().unwrap_or_default());
     if command.is_empty() {
@@ -228,4 +225,108 @@ pub fn status(spec: &Spec) -> Result<Vec<String>, String> {
     Deployer::new(&backend, path, options(spec))
         .status(&want)
         .map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const DIGEST: &str = "sha256:0000000000000000000000000000000000000000000000000000000000000001";
+
+    fn text(top: &str, svc: &str) -> String {
+        format!(
+            "release: r1\n{top}runtime:\n  root: /srv/melt\n  cgroup: /sys/fs/cgroup/melt\nservices:\n  - name: web\n    image: registry.example/web:1@{DIGEST}\n    entrypoint: [/web]\n    health: {{kind: tcp, port: 8080}}\n{svc}"
+        )
+    }
+
+    const NATIVE_TOP: &str = "provider: fastenv\ntier: grant\nfastenv: {socket: /srv/fastenv.sock, token_file: /srv/fastenv.token, deployment: shop}\n";
+
+    #[test]
+    fn the_legacy_spec_selects_no_provider() {
+        let s = Spec::parse(&text("", "")).unwrap();
+        assert!(s.provider.is_none() && s.fastenv.is_none());
+    }
+
+    #[test]
+    fn native_fields_without_a_provider_are_refused_not_ignored() {
+        let e = Spec::parse(&text("", "    profile: native-service\n")).unwrap_err();
+        assert!(e.contains("need provider: fastenv"), "{e}");
+    }
+
+    #[test]
+    fn provider_selection_is_validated_when_the_spec_parses() {
+        for (top, want) in [
+            (
+                "provider: fastenv\nfastenv: {socket: /s, token_file: /t, deployment: d}\n",
+                "explicit tier",
+            ),
+            (
+                "provider: fastenv\ntier: trusted\nfastenv: {socket: /s, token_file: /t, deployment: d}\n",
+                "trusted",
+            ),
+            ("provider: docker\ntier: grant\n", "Docker"),
+            ("provider: fastenv\ntier: grant\n", "fastenv section"),
+            ("tier: grant\n", "explicit provider"),
+        ] {
+            let e = Spec::parse(&text(top, "    profile: native-service\n")).unwrap_err();
+            assert!(e.contains(want), "{top:?}: {e}");
+        }
+    }
+
+    #[test]
+    fn a_native_spec_maps_and_every_unmappable_field_is_named_at_once() {
+        let ok = Spec::parse(&text(
+            NATIVE_TOP,
+            "    profile: native-service\n    egress: [queue-api]\n",
+        ))
+        .unwrap();
+        let d = desired(&ok).unwrap();
+        assert_eq!(d.tier, "grant");
+        let s = &d.services[0].spec;
+        assert_eq!(s.profile, "native-service");
+        assert_eq!(s.credentials.mode, "none");
+        assert_eq!(s.network.egress, vec!["queue-api"]);
+        assert_eq!(s.readiness, Some(ReadinessProbe::Tcp { port: 8080 }));
+        assert_eq!(s.image.repository, "registry.example/web");
+
+        let bad = Spec::parse(&text(
+            NATIVE_TOP,
+            "    profile: native-service\n    user: '1000:1000'\n    network: host\n    ports: [9000]\n    secrets: {pw: /srv/pw}\n",
+        ))
+        .unwrap();
+        let refusals = desired(&bad).unwrap_err();
+        for field in ["user", "network", "ports", "secrets"] {
+            assert!(
+                refusals
+                    .iter()
+                    .any(|r| r.starts_with(&format!("services.web.{field}"))),
+                "{field}: {refusals:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_native_spec_with_no_profile_or_with_jobs_is_refused() {
+        let s = Spec::parse(&text(NATIVE_TOP, "")).unwrap();
+        assert!(desired(&s).unwrap_err().iter().any(|r| r.contains("profile")));
+        let jobs = format!(
+            "{NATIVE_TOP}jobs:\n  - name: seed\n    image: registry.example/web:1@{DIGEST}\n"
+        );
+        let s = Spec::parse(&text(&jobs, "    profile: native-service\n")).unwrap();
+        assert!(desired(&s).unwrap_err().iter().any(|r| r.starts_with("jobs")));
+    }
+
+    #[test]
+    fn a_data_rollback_claim_parses_and_reaches_the_preflight() {
+        let s = Spec::parse(&text(
+            NATIVE_TOP,
+            "    profile: native-service\n    rollback: data\n",
+        ))
+        .unwrap();
+        assert_eq!(
+            desired(&s).unwrap().services[0].rollback,
+            RollbackClaim::Data
+        );
+        assert!(Spec::parse(&text(NATIVE_TOP, "    rollback: everything\n")).is_err());
+    }
 }
