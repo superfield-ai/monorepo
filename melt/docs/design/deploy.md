@@ -155,7 +155,7 @@ Neither file holds a secret.
 
 ## Provider and profile selection
 
-Designed 25 October 2026 by feature `fastenv-general-runtime-design`. Not implemented. Today `melt deploy` runs only on `melt-runtime`'s own launcher, and the spec above is the whole schema.
+Designed 25 October 2026 by feature `fastenv-general-runtime-design`. The Melt-side client is implemented by feature `melt-runtime-fastenv-provider` ("Native deployment client, as implemented" below). It is off unless a spec names `provider: fastenv`. A spec without `provider` runs on `melt-runtime`'s own launcher exactly as before, and that remains the default until a separate consumer cutover passes its evidence.
 
 The target spec gains explicit selection fields. Unknown fields stay refused.
 
@@ -173,4 +173,37 @@ services:
 - Collector egress is never added by a telemetry setting. The spec names `collector` in `egress` to get it.
 - A rolling replacement reserves capacity for both generations. An exclusive-write volume needs the old writer stopped and detached first, so the record states the outage.
 - `local-app` runs on the Docker provider only. A host-network Docker deployment makes no native confinement claim.
-- The shape of this section is a proposal. The authoritative profile table is in `crates/fastenv/docs/service-seam.md`.
+- The authoritative profile table is in `crates/fastenv/docs/service-seam.md`.
+- Implemented spelling differs from the proposal in one place. `network` is already the legacy text field (`private`, `host`, `bridge`), so the native endpoint lists are the flat service fields `egress` and `ingress`, and `credentials` is `{ mode: ... }`.
+
+## Native deployment client, as implemented
+
+Feature `melt-runtime-fastenv-provider`. Code: `melt/crates/melt-runtime/src/native.rs` (the client), `melt/crates/melt-cli/src/native_deploy.rs` (spec mapping and the socket connection), `Spec::parse` in `deploy.rs` (the fields). Tests: `melt/crates/melt-runtime/tests/native_provider.rs` and the unit tests of `native_deploy.rs`.
+
+The new spec fields, all optional, are `provider` (`fastenv`), `tier` (`grant`), a `fastenv` section (`socket`, `token_file`, `deployment`, all required with it), and per service `profile`, `credentials: { mode }`, `egress`, `ingress` and `rollback` (`code` or `data`). A native field without `provider: fastenv` is refused at parse time. `provider: docker` is refused: the Docker backend is a `local-app` subset of the fastenv library with no deploy wiring here. `tier: trusted`, any other tier, a tier without a provider and a provider without a tier are refused by name. There is no fallback from a refused native request to the legacy launcher.
+
+What a native `melt deploy` does:
+
+1. `native_deploy::desired` maps every service to a version 1 `ServiceSpec`. It names every field it cannot map, all at once, and changes nothing. Unmapped today: `jobs`, `layout`, `user`, `secrets`, `ports`, a `network` other than `private`, a health kind other than `tcp` and `http`, and a service with no explicit `entrypoint` or `args`. `read_only_root` is not mapped and is not read.
+2. `Deployer::preflight` reads the provider's capabilities and the observed services. It plans every action and admits every envelope the plan would send through `Capabilities::admit`, plus the client's own rules, before any pull, create or process change. It refuses provider or tier drift against the persisted record, a tier other than `grant`, and a `rollback: data` claim. A refusal names `services.<name>.<field>`, the reason and the missing capability.
+3. `Deployer::reconcile` persists intent before every mutation in `<root>/native/<deployment>.json` (temp file, fsync, rename). The record holds the provider, tier, session, a sequence, and per service the applied spec digest, generation, observed incarnation, phase, the previous spec for rollback and the pending intent. A request id is derived from the persisted session, the service and the sequence, so a retry after a crash sends the same request. The next run resolves a pending intent first through `operation`. An `unknown` outcome is never retried and blocks the run.
+4. A service the provider has and the record lacks is drift and is refused, never adopted. A recorded generation that differs from the observed one is drift. A running, healthy service with the recorded digest is adopted with no mutation.
+5. Every stop names the exact incarnation taken from the observation and waits for the provider to report it exited. A service name never stands in for an incarnation.
+6. A new incarnation passes a health gate before the old one is stopped. A declared probe needs `healthy`. With no probe declared, `running` is reported as running with health not observed, never as healthy. A failed gate stops that exact incarnation and rolls back.
+7. An exclusive-write volume (any volume not `read_only`) stops the old writer first and waits for it to exit. The record carries the outage until the new incarnation passes its gate.
+8. Rollback restores the previous spec through a compare-and-swap `replace`, newest change first, and removes a service that was new in the release. It never rolls volume data back, and the report says so.
+
+Capability and refusal outcomes of this client:
+
+| Request                                           | Outcome                                                                                    | Evidence                                                                          |
+| ------------------------------------------------- | ------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------- |
+| Create, adopt, unhealthy replacement              | Implemented in the client. Run against a stateful double only                              | `native_provider.rs`, advisory                                                    |
+| Changed spec (`replace`) rollout and rollback     | Implemented in the client. Run against a double only. The real version 1 server has no `replace`, so preflight refuses `op:replace` before any stop | `a_provider_without_replace_refuses_a_changed_spec_before_any_stop` |
+| Exclusive-volume handoff                          | Ordering implemented and run against a double that refuses a second writer                 | `an_exclusive_volume_hands_off_with_the_old_writer_stopped_first`                 |
+| `LocalProvider` as the native target              | Refused by name before any change: it lists only `stop`, no tier and no profile            | `the_transitional_local_provider_is_refused_by_name_and_nothing_changes`          |
+| Provider or tier drift, `trusted`, `docker`       | Refused                                                                                    | `selection_is_explicit_and_the_legacy_default_stays`, drift test                  |
+| Data rollback claim                               | Refused (`data-rollback`)                                                                  | `a_data_rollback_claim_is_refused`                                                |
+| `ccsd-proxy`, undeclared egress, unmapped fields  | Refused by the shared `admit` or by the mapping, before any side effect                    | preflight tests                                                                   |
+| Image tree and volume data inside the job         | Still refused: the launcher holds and fences them but does not mount them (service-seam.md, "The integrated native foundation, as implemented") | no run                                                |
+
+Not run, and why. No run used the real fastenv server. Its fixture is a helper daemon plus a cgroup fixture that only `crates/fastenv/tests` builds, and `fastenv` cannot depend on `melt-runtime`. No run was protected or grant-tier. The legacy consumers were not compared through their real path here: `melt/crates/melt-cli/tests/deploy.rs` needs a launched container, which the CI image cannot start. Nothing in the legacy path changed except the parse-time fields above. Open owner decision: whether the production default ever switches to the native provider. This feature does not make it, and no implicit switch exists.
