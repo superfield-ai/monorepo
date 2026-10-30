@@ -800,7 +800,7 @@ fn restart_backoff_survives_a_service_restart_and_the_task_is_still_applied_once
     let env = Env::new();
     let auth = env.authority(2);
     let mut s = env.sched(&auth, 1, env.cfg(0, 2), "a");
-    let mut q = QueueModel::new(1_000);
+    let mut q = QueueModel::new(400);
     let mut d = Dest::new(true);
     q.add("job-2");
     bring_up(&env, &auth, &mut s, &mut q, 1);
@@ -809,9 +809,10 @@ fn restart_backoff_survives_a_service_restart_and_the_task_is_still_applied_once
     d.apply(&c1.key, c1.fence);
     env.cl.kill(&i);
     // Let the crash be counted, then the scheduler and the authority both die.
-    for _ in 0..8 {
+    for _ in 0..3 {
         step(&env, &mut s, &mut q, 250);
     }
+    assert_eq!(q.pending(), 1, "swept back to pending inside the backoff");
     let failures = s.restart_state().failures;
     assert_eq!(failures, 1);
     drop(s);
