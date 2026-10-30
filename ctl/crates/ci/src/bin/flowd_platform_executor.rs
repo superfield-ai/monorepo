@@ -1,0 +1,60 @@
+//! The flowd adapter behind Platform's HTTP executor contract (`forge_ci::platform_executor`).
+//!
+//! Usage: `flowd_platform_executor --listen 127.0.0.1:<port> --state-dir <dir>`
+//!
+//! It reaches flowd the way `forgectl run-ci` does: the `flowd.*` keys of the node's config name the v2
+//! endpoint, the trust anchor, and the session credential. Point Platform's `PLATFORM_EXECUTOR_URL` at the
+//! listener. The listener must be loopback.
+
+use std::sync::Arc;
+
+use forge_ci::platform_executor::{parse_listen, serve, Adapter};
+use forge_flowd_client::GrpcFlowdClient;
+
+fn main() {
+    if let Err(e) = run() {
+        eprintln!("flowd_platform_executor: {e}");
+        std::process::exit(1);
+    }
+}
+
+fn run() -> Result<(), String> {
+    let mut listen = None;
+    let mut state_dir = None;
+    let mut args = std::env::args().skip(1);
+    while let Some(a) = args.next() {
+        match a.as_str() {
+            "--listen" => listen = args.next(),
+            "--state-dir" => state_dir = args.next().map(std::path::PathBuf::from),
+            other => return Err(format!("unknown argument {other}")),
+        }
+    }
+    let addr = parse_listen(&listen.ok_or("--listen <loopback addr:port> is required")?)?;
+    let state_dir = state_dir.ok_or("--state-dir <dir> is required")?;
+    let config =
+        forge_core::config::resolve_from_process(&forge_core::config::Overrides::default())?;
+    if !forge_ci::v2_attempt::v2_listener_configured(&config) {
+        return Err("the node config names no flowd v2 endpoint (flowd.endpoint)".into());
+    }
+    let client_config = forge_ci::v2_attempt::client_config(&config);
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("tokio runtime: {e}"))?;
+    rt.block_on(async move {
+        let client = GrpcFlowdClient::connect(&client_config).await.map_err(|e| {
+            format!(
+                "flowd v2 listener {} is unreachable: {e}",
+                client_config.endpoint.address
+            )
+        })?;
+        let adapter = Adapter::new(Arc::new(client), Some(state_dir));
+        let resumed = adapter.resume()?;
+        let listener = tokio::net::TcpListener::bind(addr)
+            .await
+            .map_err(|e| format!("bind {addr}: {e}"))?;
+        eprintln!("flowd_platform_executor: listening on {addr}, resumed {resumed} operation(s)");
+        serve(adapter, listener).await;
+        Ok(())
+    })
+}

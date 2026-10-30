@@ -31,6 +31,7 @@ pub mod selection;
 pub mod slots;
 #[cfg(test)]
 pub(crate) mod test_flowd;
+pub mod platform_executor;
 pub mod v2_attempt;
 pub use forge_core::ci_trigger as trigger;
 pub mod watch;

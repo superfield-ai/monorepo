@@ -1,0 +1,753 @@
+//! The flowd adapter behind Platform's HTTP executor contract
+//! (`platform-ci-protected-flowd-dispatch`; `platform/src/executor.rs` is the contract, `platform/src/ci_runs.rs`
+//! the verifier of what this adapter returns).
+//!
+//! Platform's dispatcher speaks three calls about one operation ID. This adapter answers them from a flowd v2
+//! execution attempt:
+//!
+//! - `POST /operations` takes a CI [`Operation`]. It admits it once: the first time answers `202`, a repeat of the
+//!   same ID answers `409` and starts nothing. A kind other than `ci`, a missing project, a commit that is not a
+//!   40-hex object ID, a missing `workflow_digest`, or a sandbox other than `docker` is a `422` and starts nothing.
+//! - `GET /operations/<id>` answers the operation's report, or `404` when this adapter never accepted that ID.
+//! - `POST /operations/<id>/cancel` asks flowd to cancel that exact attempt. A repeat is harmless.
+//!
+//! **What flowd decides, and what this adapter never does.** The adapter holds no policy and signs nothing. It
+//! begins an attempt on the project Platform named (`project_id`), at the commit Platform pinned, expecting the
+//! workflow digest Platform pinned (`ExecutionSpec.workflow_digest`, which flowd compares with the manifest it
+//! resolved). flowd resolves the steps, runs them under its own uid, and signs the receipt only for a whole
+//! successful attempt. The adapter returns that receipt untouched, exactly as `GetExecution` reported it.
+//! Whether the receipt makes a request green is Platform's check, never this adapter's: a same-uid developer
+//! flowd signs a developer-profile receipt, this adapter relays it, and Platform ends the request
+//! `ci_receipt_refused: receipt_developer_profile`.
+//!
+//! **Retries.** The attempt's idempotency key is the operation ID, and each step's is `<operation id>:step:<step>`.
+//! A restart resumes every unfinished operation from the state directory with the same keys, so flowd hands back
+//! the same attempt and never starts a second one for the same ID.
+//!
+//! **What the report carries.** `logs` is the adapter's account of the attempt (the steps and their exit codes).
+//! flowd keeps the step output under its own uid, out of the caller's reach. The artifacts are `attempt.json`
+//! (flowd's `GetExecution` state) and, for a green attempt, `flowd-receipt.json`. `tool_version`,
+//! `policy_version`, `commit_sha` and `manifest_digest` echo the operation's pins. The workflow binding is in the
+//! receipt, not in that echo. `inventory` is empty only once flowd reports the attempt terminal, because flowd
+//! ends an attempt only after it removed the attempt's containers and revoked its grants.
+//!
+//! **Where it listens.** Platform's executor sends no credential, so the listener must be loopback
+//! ([`require_loopback`]).
+
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use forge_flowd_client::{BeginExecutionOptions, ClientError, FlowdClient};
+use forge_flowd_protocol::{ExecutionSpec, OperationId, ProtocolError};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+/// The largest request body the adapter reads.
+const MAX_BODY: usize = 1024 * 1024;
+/// How long the adapter waits before asking flowd for its busy slot again.
+const BUSY_RETRY: Duration = Duration::from_secs(2);
+/// How long a cancel waits for flowd to report the attempt ended.
+const CANCEL_SETTLE: Duration = Duration::from_secs(120);
+
+/// Refuse a listener that is not loopback: Platform's executor client sends no credential.
+pub fn require_loopback(addr: &SocketAddr) -> Result<(), String> {
+    if addr.ip().is_loopback() {
+        Ok(())
+    } else {
+        Err(format!(
+            "{addr} is not a loopback address: Platform's executor sends no credential, so the adapter must listen on loopback"
+        ))
+    }
+}
+
+/// What Platform pinned for one operation. These fields are the whole of the request the adapter keeps.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Pin {
+    pub operation_id: String,
+    pub project_id: String,
+    pub commit_sha: String,
+    pub workflow_digest: String,
+    pub tool_version: String,
+    pub policy_version: String,
+    pub manifest_digest: String,
+}
+
+/// How an operation ended.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Final {
+    /// `succeeded`, `failed`, or `canceled`.
+    status: String,
+    summary: Option<String>,
+    error: Option<String>,
+    /// flowd's receipt exactly as reported, for a green attempt.
+    receipt: Option<Value>,
+    /// flowd's `GetExecution` state, for the `attempt.json` artifact.
+    attempt: Option<Value>,
+    /// Whether flowd reported the attempt terminal, which is when nothing of it is alive.
+    flowd_terminal: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Entry {
+    pin: Pin,
+    execution_id: Option<String>,
+    logs: String,
+    cancel_requested: bool,
+    done: Option<Final>,
+}
+
+type Shared = Arc<Mutex<Entry>>;
+
+/// The adapter: one flowd client and the operations it holds.
+pub struct Adapter {
+    client: Arc<dyn FlowdClient>,
+    state_dir: Option<PathBuf>,
+    ops: Mutex<HashMap<String, Shared>>,
+    busy_retry: Duration,
+}
+
+impl Adapter {
+    /// An adapter over `client`. `state_dir` holds one JSON file per operation, so a restart resumes them.
+    pub fn new(client: Arc<dyn FlowdClient>, state_dir: Option<PathBuf>) -> Arc<Adapter> {
+        Arc::new(Adapter {
+            client,
+            state_dir,
+            ops: Mutex::new(HashMap::new()),
+            busy_retry: BUSY_RETRY,
+        })
+    }
+
+    /// Load every operation in the state directory and resume the unfinished ones.
+    pub fn resume(self: &Arc<Self>) -> Result<usize, String> {
+        let Some(dir) = &self.state_dir else {
+            return Ok(0);
+        };
+        std::fs::create_dir_all(dir).map_err(|e| format!("state dir {}: {e}", dir.display()))?;
+        let mut resumed = 0;
+        for f in std::fs::read_dir(dir).map_err(|e| format!("state dir: {e}"))? {
+            let path = f.map_err(|e| format!("state dir: {e}"))?.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            let entry: Entry = serde_json::from_slice(&bytes)
+                .map_err(|e| format!("{}: not an operation record: {e}", path.display()))?;
+            let unfinished = entry.done.is_none();
+            let id = entry.pin.operation_id.clone();
+            let shared = Arc::new(Mutex::new(entry));
+            self.ops.lock().unwrap().insert(id, shared.clone());
+            if unfinished {
+                resumed += 1;
+                self.spawn_driver(shared);
+            }
+        }
+        Ok(resumed)
+    }
+
+    fn persist(&self, e: &Entry) {
+        let Some(dir) = &self.state_dir else { return };
+        if std::fs::create_dir_all(dir).is_err() {
+            return;
+        }
+        let tmp = dir.join(format!("{}.tmp", e.pin.operation_id));
+        let path = dir.join(format!("{}.json", e.pin.operation_id));
+        if let Ok(bytes) = serde_json::to_vec(e) {
+            if std::fs::write(&tmp, bytes).is_ok() {
+                let _ = std::fs::rename(&tmp, &path);
+            }
+        }
+    }
+
+    fn update(&self, shared: &Shared, f: impl FnOnce(&mut Entry)) {
+        let mut e = shared.lock().unwrap();
+        f(&mut e);
+        self.persist(&e);
+    }
+
+    fn get(&self, id: &str) -> Option<Shared> {
+        self.ops.lock().unwrap().get(id).cloned()
+    }
+
+    fn spawn_driver(self: &Arc<Self>, shared: Shared) {
+        let me = Arc::clone(self);
+        tokio::spawn(async move { me.drive(shared).await });
+    }
+
+    // ---- The three calls ----
+
+    /// Admit one operation. Answers the HTTP status and body.
+    pub fn submit(self: &Arc<Self>, body: &[u8]) -> (u16, Value) {
+        let doc: Value = match serde_json::from_slice(body) {
+            Ok(d) => d,
+            Err(_) => return (400, json!({ "error": "body_not_json" })),
+        };
+        let pin = match pin_of(&doc) {
+            Ok(p) => p,
+            Err(why) => return (422, json!({ "error": why })),
+        };
+        let id = pin.operation_id.clone();
+        let shared = {
+            let mut ops = self.ops.lock().unwrap();
+            if ops.contains_key(&id) {
+                return (409, json!({ "operation_id": id }));
+            }
+            let entry = Entry {
+                pin,
+                execution_id: None,
+                logs: String::new(),
+                cancel_requested: false,
+                done: None,
+            };
+            // The record is on disk before the answer: a restart after a `202` still holds the operation.
+            self.persist(&entry);
+            let shared = Arc::new(Mutex::new(entry));
+            ops.insert(id.clone(), shared.clone());
+            shared
+        };
+        self.spawn_driver(shared);
+        (202, json!({ "operation_id": id }))
+    }
+
+    /// The report for `id`, or `None` when this adapter never accepted it.
+    pub fn report(&self, id: &str) -> Option<Value> {
+        let shared = self.get(id)?;
+        let e = shared.lock().unwrap();
+        Some(report_of(&e))
+    }
+
+    /// Ask flowd to cancel `id`. `false` when the adapter never accepted it.
+    pub async fn cancel(self: &Arc<Self>, id: &str) -> bool {
+        let Some(shared) = self.get(id) else {
+            return false;
+        };
+        let exec = {
+            let mut e = shared.lock().unwrap();
+            if e.done.is_some() {
+                return true;
+            }
+            e.cancel_requested = true;
+            self.persist(&e);
+            e.execution_id.clone()
+        };
+        if let Some(exec) = exec.and_then(|x| x.parse::<OperationId>().ok()) {
+            // Stops a step already running. The driver settles the operation from flowd's own state.
+            let _ = self.client.cancel_execution(exec).await;
+        }
+        true
+    }
+
+    // ---- The driver ----
+
+    async fn drive(self: Arc<Self>, shared: Shared) {
+        let pin = shared.lock().unwrap().pin.clone();
+        let op = pin.operation_id.clone();
+        let spec = ExecutionSpec {
+            project_id: pin.project_id.clone(),
+            source_oid: pin.commit_sha.clone(),
+            // flowd compares this with the manifest it resolved and refuses a mismatch.
+            workflow_digest: pin.workflow_digest.clone(),
+            ..ExecutionSpec::default()
+        };
+
+        // Begin. The key is the operation ID, so a repeat after a restart returns the same attempt.
+        let (execution_id, manifest_digest, steps) = loop {
+            if shared.lock().unwrap().cancel_requested {
+                self.finish(&shared, "canceled", None, None, None, None, true);
+                return;
+            }
+            match self
+                .client
+                .begin_execution(spec.clone(), op.clone(), BeginExecutionOptions::default())
+                .await
+            {
+                Ok((exec, _prep, digest, steps)) => break (exec, digest, steps),
+                Err(ClientError::Protocol(ProtocolError::ResourceExhausted(_))) => {
+                    // flowd runs one attempt per project at a time. The operation stays queued.
+                    tokio::time::sleep(self.busy_retry).await;
+                }
+                Err(e) => {
+                    self.finish(
+                        &shared,
+                        "failed",
+                        Some(format!("flowd_begin_failed: {e}")),
+                        None,
+                        None,
+                        None,
+                        false,
+                    );
+                    return;
+                }
+            }
+        };
+        self.update(&shared, |e| {
+            e.execution_id = Some(execution_id.to_string());
+            e.logs.push_str(&format!(
+                "flowd attempt {execution_id}: manifest {manifest_digest}, steps [{}]\n",
+                steps.join(", ")
+            ));
+        });
+
+        // A resumed operation skips the steps flowd already ran.
+        let done_steps: Vec<String> = match self.client.get_execution(execution_id).await {
+            Ok(s) => s
+                .steps
+                .iter()
+                .filter(|st| {
+                    st.status == forge_flowd_protocol::OperationStatus::Succeeded
+                })
+                .map(|st| st.step_id.clone())
+                .collect(),
+            Err(_) => Vec::new(),
+        };
+
+        let mut failure: Option<String> = None;
+        for step in &steps {
+            if shared.lock().unwrap().cancel_requested {
+                break;
+            }
+            if done_steps.contains(step) {
+                continue;
+            }
+            let key = format!("{op}:step:{step}");
+            match self
+                .client
+                .submit_step(spec.clone(), key, execution_id, step.clone())
+                .await
+            {
+                Ok(done) => {
+                    self.update(&shared, |e| {
+                        e.logs
+                            .push_str(&format!("== {step} == exit {:?}\n", done.exit_code))
+                    });
+                    if done.exit_code != Some(0) {
+                        failure = Some(format!("step_failed: {step} exit {:?}", done.exit_code));
+                        break;
+                    }
+                }
+                Err(e) => {
+                    self.update(&shared, |en| {
+                        en.logs.push_str(&format!("== {step} == lost: {e}\n"))
+                    });
+                    if !shared.lock().unwrap().cancel_requested {
+                        failure = Some(format!("step_lost: {step}: {e}"));
+                        // The attempt may still hold flowd's slot, and a cancelled attempt is invalid for
+                        // passing evidence.
+                        let _ = self.client.cancel_execution(execution_id).await;
+                    }
+                    break;
+                }
+            }
+        }
+
+        // Settle from flowd's own state, never from the loop above.
+        let cancel = shared.lock().unwrap().cancel_requested;
+        if cancel {
+            let _ = self.client.cancel_execution(execution_id).await;
+        }
+        let deadline = tokio::time::Instant::now() + CANCEL_SETTLE;
+        loop {
+            let state = self.client.get_execution(execution_id).await;
+            let terminal = matches!(&state, Ok(s) if is_terminal(&s.status));
+            if terminal || !cancel || tokio::time::Instant::now() >= deadline {
+                self.settle(&shared, state, cancel, failure);
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    }
+
+    fn settle(
+        &self,
+        shared: &Shared,
+        state: Result<forge_flowd_protocol::ExecutionState, ClientError>,
+        cancel: bool,
+        failure: Option<String>,
+    ) {
+        let state = match state {
+            Ok(s) => s,
+            Err(e) => {
+                let status = if cancel { "canceled" } else { "failed" };
+                self.finish(
+                    shared,
+                    status,
+                    Some(format!("flowd_get_execution_failed: {e}")),
+                    None,
+                    None,
+                    None,
+                    false,
+                );
+                return;
+            }
+        };
+        let attempt = serde_json::to_value(&state).ok();
+        let terminal = is_terminal(&state.status);
+        if state.status == "succeeded" && !state.receipt_json.is_empty() {
+            match serde_json::from_str::<Value>(&state.receipt_json) {
+                Ok(receipt) => {
+                    self.finish(
+                        shared,
+                        "succeeded",
+                        None,
+                        Some(format!("flowd attempt {} succeeded", state.execution_id)),
+                        Some(receipt),
+                        attempt,
+                        terminal,
+                    );
+                }
+                Err(e) => self.finish(
+                    shared,
+                    "failed",
+                    Some(format!("flowd_receipt_unreadable: {e}")),
+                    None,
+                    None,
+                    attempt,
+                    terminal,
+                ),
+            }
+            return;
+        }
+        if state.status == "succeeded" {
+            // flowd signed nothing: it holds no receipt key, or the attempt was not whole. Never green.
+            self.finish(
+                shared,
+                "failed",
+                Some("flowd_signed_no_receipt".into()),
+                None,
+                None,
+                attempt,
+                terminal,
+            );
+            return;
+        }
+        if cancel || matches!(state.status.as_str(), "cancelled" | "cancelling") {
+            self.finish(shared, "canceled", None, None, None, attempt, terminal);
+            return;
+        }
+        let why = failure
+            .or_else(|| (!state.failure_reason.is_empty()).then(|| state.failure_reason.clone()))
+            .unwrap_or_else(|| format!("attempt_status_{}", state.status));
+        self.finish(shared, "failed", Some(why), None, None, attempt, terminal);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish(
+        &self,
+        shared: &Shared,
+        status: &str,
+        error: Option<String>,
+        summary: Option<String>,
+        receipt: Option<Value>,
+        attempt: Option<Value>,
+        flowd_terminal: bool,
+    ) {
+        self.update(shared, |e| {
+            e.done = Some(Final {
+                status: status.to_string(),
+                summary,
+                error,
+                receipt,
+                attempt,
+                flowd_terminal,
+            });
+        });
+    }
+}
+
+/// flowd's attempt statuses after which nothing of the attempt is alive.
+fn is_terminal(status: &str) -> bool {
+    matches!(
+        status,
+        "succeeded" | "failed" | "cancelled" | "abandoned" | "expired"
+    )
+}
+
+fn pin_of(doc: &Value) -> Result<Pin, &'static str> {
+    let text = |k: &str| doc[k].as_str().filter(|s| !s.is_empty()).map(str::to_string);
+    let operation_id = text("operation_id").ok_or("missing_operation_id")?;
+    if !operation_id
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        || operation_id.len() > 64
+    {
+        return Err("invalid_operation_id");
+    }
+    if doc["kind"].as_str() != Some("ci") {
+        return Err("unsupported_kind");
+    }
+    let project_id = text("project_id").ok_or("missing_project_id")?;
+    let commit_sha = text("commit_sha").ok_or("missing_commit_sha")?;
+    if commit_sha.len() != 40 || !commit_sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("invalid_commit_sha");
+    }
+    let params = &doc["params"];
+    let workflow_digest = params["workflow_digest"]
+        .as_str()
+        .filter(|s| s.starts_with("sha256:"))
+        .map(str::to_string)
+        .ok_or("missing_workflow_digest")?;
+    if params["sandbox"].as_str() != Some("docker") {
+        return Err("unsupported_sandbox");
+    }
+    Ok(Pin {
+        operation_id,
+        project_id,
+        commit_sha,
+        workflow_digest,
+        tool_version: text("tool_version").ok_or("missing_tool_version")?,
+        policy_version: text("policy_version").ok_or("missing_policy_version")?,
+        manifest_digest: text("manifest_digest").ok_or("missing_manifest_digest")?,
+    })
+}
+
+fn artifact(name: &str, bytes: &[u8], mime: &str) -> Value {
+    json!({
+        "name": name,
+        "content_base64": base64_standard(bytes),
+        "sha256": hex_lower(&Sha256::digest(bytes)),
+        "mime_type": mime,
+    })
+}
+
+/// Standard base64 with padding, which is what Platform's artifact check decodes.
+fn base64_standard(bytes: &[u8]) -> String {
+    const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for c in bytes.chunks(3) {
+        let n = (u32::from(c[0]) << 16)
+            | (u32::from(*c.get(1).unwrap_or(&0)) << 8)
+            | u32::from(*c.get(2).unwrap_or(&0));
+        out.push(A[(n >> 18) as usize & 63] as char);
+        out.push(A[(n >> 12) as usize & 63] as char);
+        out.push(if c.len() > 1 { A[(n >> 6) as usize & 63] as char } else { '=' });
+        out.push(if c.len() > 2 { A[n as usize & 63] as char } else { '=' });
+    }
+    out
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn report_of(e: &Entry) -> Value {
+    let pin = &e.pin;
+    let mut r = json!({
+        "operation_id": pin.operation_id,
+        "tool_version": pin.tool_version,
+        "policy_version": pin.policy_version,
+        "commit_sha": pin.commit_sha,
+        "manifest_digest": pin.manifest_digest,
+        "logs": e.logs,
+    });
+    let Some(done) = &e.done else {
+        r["status"] = if e.cancel_requested {
+            "canceling".into()
+        } else if e.execution_id.is_some() {
+            "running".into()
+        } else {
+            "queued".into()
+        };
+        return r;
+    };
+    r["status"] = done.status.clone().into();
+    r["summary"] = done.summary.clone().map(Value::from).unwrap_or(Value::Null);
+    r["error"] = done.error.clone().map(Value::from).unwrap_or(Value::Null);
+    let mut artifacts = Vec::new();
+    if let Some(attempt) = &done.attempt {
+        artifacts.push(artifact(
+            "attempt.json",
+            attempt.to_string().as_bytes(),
+            "application/json",
+        ));
+    }
+    if let Some(receipt) = &done.receipt {
+        artifacts.push(artifact(
+            "flowd-receipt.json",
+            receipt.to_string().as_bytes(),
+            "application/json",
+        ));
+        r["receipt"] = receipt.clone();
+    }
+    r["artifacts"] = artifacts.into();
+    // Empty lists only when flowd reports the attempt ended. Otherwise the lists are left out, which Platform
+    // never reads as "nothing survives".
+    if done.flowd_terminal || (e.execution_id.is_none() && done.status == "canceled") {
+        r["inventory"] = json!({ "children": [], "credential_grants": [] });
+    }
+    r
+}
+
+// ---- The HTTP listener ----
+
+/// Serve the three calls on `listener` until the process ends.
+pub async fn serve(adapter: Arc<Adapter>, listener: tokio::net::TcpListener) {
+    loop {
+        let Ok((stream, _)) = listener.accept().await else {
+            continue;
+        };
+        let adapter = Arc::clone(&adapter);
+        tokio::spawn(async move {
+            let _ = handle(adapter, stream).await;
+        });
+    }
+}
+
+async fn handle(adapter: Arc<Adapter>, mut stream: tokio::net::TcpStream) -> std::io::Result<()> {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 8192];
+    let head_end = loop {
+        if let Some(i) = find(&buf, b"\r\n\r\n") {
+            break i;
+        }
+        if buf.len() > 64 * 1024 {
+            return respond(&mut stream, 431, &json!({ "error": "headers_too_large" })).await;
+        }
+        let n = stream.read(&mut chunk).await?;
+        if n == 0 {
+            return Ok(());
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    };
+    let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
+    let mut lines = head.split("\r\n");
+    let request_line = lines.next().unwrap_or("");
+    let mut parts = request_line.split(' ');
+    let method = parts.next().unwrap_or("");
+    let path = parts.next().unwrap_or("");
+    let length = lines
+        .filter_map(|l| l.split_once(':'))
+        .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+        .and_then(|(_, v)| v.trim().parse::<usize>().ok())
+        .unwrap_or(0);
+    if length > MAX_BODY {
+        return respond(&mut stream, 413, &json!({ "error": "body_too_large" })).await;
+    }
+    let mut body = buf[head_end + 4..].to_vec();
+    while body.len() < length {
+        let n = stream.read(&mut chunk).await?;
+        if n == 0 {
+            break;
+        }
+        body.extend_from_slice(&chunk[..n]);
+    }
+    body.truncate(length);
+
+    let segments: Vec<&str> = path.trim_matches('/').split('/').collect();
+    let (status, doc) = match (method, segments.as_slice()) {
+        ("POST", ["operations"]) => adapter.submit(&body),
+        ("GET", ["operations", id]) => match adapter.report(id) {
+            Some(r) => (200, r),
+            None => (404, json!({ "error": "unknown_operation" })),
+        },
+        ("POST", ["operations", id, "cancel"]) => {
+            if adapter.cancel(id).await {
+                (202, json!({ "operation_id": id }))
+            } else {
+                (404, json!({ "error": "unknown_operation" }))
+            }
+        }
+        _ => (404, json!({ "error": "not_found" })),
+    };
+    respond(&mut stream, status, &doc).await
+}
+
+fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    hay.windows(needle.len()).position(|w| w == needle)
+}
+
+async fn respond(
+    stream: &mut tokio::net::TcpStream,
+    status: u16,
+    doc: &Value,
+) -> std::io::Result<()> {
+    let body = doc.to_string();
+    let reason = match status {
+        200 => "OK",
+        202 => "Accepted",
+        400 => "Bad Request",
+        404 => "Not Found",
+        409 => "Conflict",
+        413 => "Payload Too Large",
+        422 => "Unprocessable Entity",
+        _ => "Error",
+    };
+    let head = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(head.as_bytes()).await?;
+    stream.write_all(body.as_bytes()).await?;
+    stream.shutdown().await
+}
+
+/// Parse `--listen` into a loopback address.
+pub fn parse_listen(text: &str) -> Result<SocketAddr, String> {
+    let addr: SocketAddr = text
+        .parse()
+        .map_err(|e| format!("--listen {text}: {e}"))?;
+    require_loopback(&addr)?;
+    Ok(addr)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn op() -> Value {
+        json!({
+            "operation_id": "op-1234", "dispatch_id": "d", "request_id": "r", "tenant_id": "t",
+            "project_id": "proj", "kind": "ci", "repository": "repo",
+            "commit_sha": "4b825dc642cb6eb9a060e54bf8d69288fbee4904",
+            "snapshot_id": "s", "manifest_digest": "sha256:aa", "tool_version": "t/1",
+            "policy_version": "ci-policy/1",
+            "params": { "operation": "run", "workflow_digest": "sha256:bb", "sandbox": "docker" }
+        })
+    }
+
+    #[test]
+    fn a_well_formed_ci_operation_pins_every_binding() {
+        let pin = pin_of(&op()).unwrap();
+        assert_eq!(pin.project_id, "proj");
+        assert_eq!(pin.workflow_digest, "sha256:bb");
+    }
+
+    #[test]
+    fn an_operation_that_is_not_a_pinned_docker_ci_run_is_refused() {
+        for (field, value, want) in [
+            ("kind", json!("task"), "unsupported_kind"),
+            ("commit_sha", json!("abc"), "invalid_commit_sha"),
+            ("project_id", Value::Null, "missing_project_id"),
+            ("operation_id", json!("../x"), "invalid_operation_id"),
+        ] {
+            let mut doc = op();
+            doc[field] = value;
+            assert_eq!(pin_of(&doc).unwrap_err(), want, "{field}");
+        }
+        let mut doc = op();
+        doc["params"]["workflow_digest"] = Value::Null;
+        assert_eq!(pin_of(&doc).unwrap_err(), "missing_workflow_digest");
+        let mut doc = op();
+        doc["params"]["sandbox"] = json!("none");
+        assert_eq!(pin_of(&doc).unwrap_err(), "unsupported_sandbox");
+    }
+
+    #[test]
+    fn base64_matches_the_standard_vectors() {
+        assert_eq!(base64_standard(b""), "");
+        assert_eq!(base64_standard(b"f"), "Zg==");
+        assert_eq!(base64_standard(b"fo"), "Zm8=");
+        assert_eq!(base64_standard(b"foobar"), "Zm9vYmFy");
+    }
+
+    #[test]
+    fn only_a_loopback_listener_is_accepted() {
+        assert!(parse_listen("127.0.0.1:9").is_ok());
+        assert!(parse_listen("[::1]:9").is_ok());
+        assert!(parse_listen("0.0.0.0:9").is_err());
+        assert!(parse_listen("10.0.0.5:9").is_err());
+    }
+}
