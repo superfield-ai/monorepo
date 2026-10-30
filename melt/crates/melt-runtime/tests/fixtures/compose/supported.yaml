@@ -7,7 +7,7 @@ services:
   db:
     image: registry.example/postgres:16@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
     entrypoint: ["/usr/lib/postgresql/16/bin/postgres"]
-    command: ["-D", "/home/data/pg", "-p", "5432"]
+    command: ["-D", "/home/data/pg", "-p", "7000"]
     environment:
       POSTGRES_DB: app
       PGDATA_NOTE: "cost is $$5"
@@ -25,7 +25,7 @@ services:
       - pgpass
     x-melt-health:
       kind: tcp
-      port: 5432
+      port: 7000
       deadline_secs: 120
   web:
     image: registry.example/web:1@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb

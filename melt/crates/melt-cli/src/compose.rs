@@ -1489,7 +1489,7 @@ mod tests {
         );
         assert!(matches!(
             db.health.as_ref().unwrap().probe,
-            Probe::Tcp { port: 5432 }
+            Probe::Tcp { port: 7000 }
         ));
         let web = spec.services.iter().find(|w| w.name == "web").unwrap();
         assert_eq!(web.network, Network::Private);
@@ -1631,8 +1631,8 @@ mod tests {
     fn an_admission_failure_after_a_clean_mapping_still_refuses() {
         // Every field maps, but the pg probe names a secret the service does not mount: Spec::parse refuses.
         let text = SUPPORTED.replace(
-            "      kind: tcp\n      port: 5432\n",
-            "      kind: pg\n      port: 5432\n      password_secret: missing\n",
+            "      kind: tcp\n      port: 7000\n",
+            "      kind: pg\n      port: 7000\n      password_secret: missing\n",
         );
         let r = import(&text, &opts());
         assert!(r.spec_text.is_none());

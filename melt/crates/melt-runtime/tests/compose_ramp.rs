@@ -64,7 +64,7 @@ fn spec_of(name: &str) -> ServiceSpec {
             path: "/health".into(),
         }
     } else {
-        ReadinessProbe::Tcp { port: 5432 }
+        ReadinessProbe::Tcp { port: 7000 }
     };
     ServiceSpec {
         image: ImageRef {
