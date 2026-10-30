@@ -399,3 +399,204 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// Backend selection for the helpers (feature `melt-runtime-testhelpers-native`).
+//
+// `testpg` and `testmail` run on melt-runtime's own launcher. They may be asked, explicitly, to run on the native
+// fastenv provider instead. The legacy launcher stays the default and nothing falls back to it from a refused native
+// request. A native request is judged against what the native client has been observed to do, field by field. An
+// unobserved capability is unsupported, never passed (docs/design/deploy.md, "Native deployment client, as
+// implemented"; docs/design/runtime.md, "Test helpers").
+// ---------------------------------------------------------------------------------------------------------------
+
+/// The environment variable that names a helper backend. Unset, or `legacy`, is the launcher in this crate.
+/// `fastenv` asks for the native provider. Any other value is an error, so a misspelling cannot select a backend.
+pub const BACKEND_VAR: &str = "MELT_TEST_BACKEND";
+
+/// Which backend a helper starts its server on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HelperBackend {
+    /// melt-runtime's own launcher (root, rootless or plain process). The default.
+    Legacy,
+    /// The native fastenv provider, grant tier. Explicit selection only.
+    Native,
+}
+
+impl HelperBackend {
+    /// The backend named by [`BACKEND_VAR`]. Unset is [`HelperBackend::Legacy`].
+    pub fn from_env() -> Result<HelperBackend, String> {
+        Self::parse(std::env::var(BACKEND_VAR).ok().as_deref())
+    }
+
+    /// Parse the variable's value. Exposed so a test need not mutate the process environment.
+    pub fn parse(value: Option<&str>) -> Result<HelperBackend, String> {
+        match value {
+            None | Some("") | Some("legacy") => Ok(HelperBackend::Legacy),
+            Some("fastenv") => Ok(HelperBackend::Native),
+            Some(other) => Err(format!(
+                "{BACKEND_VAR}={other:?} is not a backend: use `legacy` (the default) or `fastenv`"
+            )),
+        }
+    }
+}
+
+/// What a helper needs from the backend that runs it. Each field is a requirement of the real server, taken from
+/// the image and from the helper's acceptance cases, never from a stand-in.
+#[derive(Debug, Clone)]
+pub struct HelperProfile {
+    pub helper: &'static str,
+    /// The image reference. It must carry a digest.
+    pub image: String,
+    /// A user the image must start as, when it is not the invoking user's. Postgres's entrypoint starts as root and
+    /// drops to `postgres` itself (docs/decisions.md, 2026-10-12).
+    pub startup_user: Option<&'static str>,
+    /// The helper needs the image's file tree mounted as the job's root.
+    pub needs_image_tree: bool,
+    /// The helper needs a writable data volume (`PGDATA`).
+    pub needs_data_volume: bool,
+    /// Loopback ports the host client reaches the server on.
+    pub loopback_ports: &'static [u16],
+    /// How readiness is proved. `postgres-login` is a real authenticated login, `tcp` is a connect.
+    pub readiness: &'static str,
+}
+
+/// One refused request: the field, the reason, and the capability the native client lacks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refusal {
+    pub field: &'static str,
+    pub reason: String,
+    pub capability: &'static str,
+}
+
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{}: {} (missing capability {})",
+            self.field, self.reason, self.capability
+        )
+    }
+}
+
+/// What the native client is recorded to do for a helper. Every flag is false because none has been observed on the
+/// real fastenv server: the launcher holds and fences the image tree and volume data but does not mount them
+/// (`HoldLauncher::prepare_relayed` takes only argv, a barrier and relay fds), the spec mapping has no `user`, no
+/// ports and only `tcp` and `http` health, and no run used the real server (docs/design/deploy.md, "Native
+/// deployment client, as implemented"). Change a flag only with an observed run that names its evidence.
+#[derive(Debug, Clone, Copy)]
+pub struct NativeObserved {
+    pub image_tree_mounted: bool,
+    pub data_volume_mounted: bool,
+    pub startup_user_override: bool,
+    pub loopback_publication: bool,
+    pub tcp_health: bool,
+    pub login_health: bool,
+}
+
+/// The recorded observation. See [`NativeObserved`].
+pub const NATIVE_OBSERVED: NativeObserved = NativeObserved {
+    image_tree_mounted: false,
+    data_volume_mounted: false,
+    startup_user_override: false,
+    loopback_publication: false,
+    tcp_health: false,
+    login_health: false,
+};
+
+/// Judge `profile` against `observed`. Every unsupported field is named, all at once. An empty list means the
+/// request is supported. Nothing here starts anything.
+pub fn native_refusals(profile: &HelperProfile, observed: &NativeObserved) -> Vec<Refusal> {
+    let mut out = Vec::new();
+    if !profile.image.contains("@sha256:") {
+        out.push(Refusal {
+            field: "image",
+            reason: format!("{:?} has no digest", profile.image),
+            capability: "image-admission",
+        });
+    }
+    if let Some(user) = profile.startup_user {
+        if !observed.startup_user_override {
+            out.push(Refusal {
+                field: "user",
+                reason: format!("the image must start as {user:?} and the native job runs as the invoking user, which is not changed"),
+                capability: "startup-user",
+            });
+        }
+    }
+    if profile.needs_image_tree && !observed.image_tree_mounted {
+        out.push(Refusal {
+            field: "image",
+            reason: "the image tree is held and fenced but not mounted into the job".into(),
+            capability: "image-tree-mount",
+        });
+    }
+    if profile.needs_data_volume && !observed.data_volume_mounted {
+        out.push(Refusal {
+            field: "volumes",
+            reason: "volume data is fenced but not mounted into the job".into(),
+            capability: "volume-mount",
+        });
+    }
+    if !profile.loopback_ports.is_empty() && !observed.loopback_publication {
+        out.push(Refusal {
+            field: "ingress",
+            reason: format!(
+                "loopback ports {:?} are not published by the native provider",
+                profile.loopback_ports
+            ),
+            capability: "loopback-publication",
+        });
+    }
+    match profile.readiness {
+        "tcp" if !observed.tcp_health => out.push(Refusal {
+            field: "health",
+            reason: "a tcp probe has not been observed against the real server".into(),
+            capability: "network-and-health",
+        }),
+        "postgres-login" if !observed.login_health => out.push(Refusal {
+            field: "health",
+            reason: "a Postgres login probe is not a version 1 health kind (only tcp and http map)"
+                .into(),
+            capability: "network-and-health",
+        }),
+        _ => {}
+    }
+    out
+}
+
+/// The message of a native request that was refused. It names each field and says that the legacy launcher was not
+/// used in its place.
+pub fn native_unsupported(profile: &HelperProfile, refusals: &[Refusal]) -> String {
+    let fields: Vec<String> = refusals.iter().map(|r| r.to_string()).collect();
+    format!(
+        "unsupported: {} on the native fastenv provider ({BACKEND_VAR}=fastenv) is refused before any pull or start: {}. No fallback to the legacy launcher was made: unset {BACKEND_VAR} to use it",
+        profile.helper,
+        fields.join("; ")
+    )
+}
+
+/// Decide a helper's start on `backend`. `Ok(())` means the caller starts on the legacy launcher. A native request
+/// returns the refusal text unless every field is supported.
+pub fn decide(
+    backend: HelperBackend,
+    profile: &HelperProfile,
+    observed: &NativeObserved,
+) -> Result<(), String> {
+    match backend {
+        HelperBackend::Legacy => Ok(()),
+        HelperBackend::Native => {
+            let r = native_refusals(profile, observed);
+            if r.is_empty() {
+                // Supported fields exist only after an observed run. This crate starts no native server, so a
+                // supported verdict cannot be acted on and is refused by name rather than faked.
+                Err(format!(
+                    "unsupported: {} passed the field check but no native server start is implemented in melt-runtime; nothing was started",
+                    profile.helper
+                ))
+            } else {
+                Err(native_unsupported(profile, &r))
+            }
+        }
+    }
+}
