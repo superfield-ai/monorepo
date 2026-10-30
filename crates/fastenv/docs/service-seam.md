@@ -2326,14 +2326,14 @@ What it does not do:
 
 Refusals this module adds to the matrix below:
 
-| Request field            | Refused when                                                                          | Missing capability named |
-| ------------------------ | ------------------------------------------------------------------------------------- | ------------------------ |
-| `network.egress`         | Telemetry is enabled and `collector` is not listed                                    | `egress:collector`       |
-| `collector_id`           | The id is not enrolled, or is a URL or address                                        | none                     |
-| `telemetry.attributes`   | A key is reserved or names a destination, or a count or length bound is exceeded      | none                     |
-| `trace`                  | The `traceparent` is not a valid W3C header                                           | none                     |
-| `env`                    | The caller sets `TRACEPARENT`, `TRACESTATE` or `OTEL_*`, or the relay is not loopback | none                     |
-| `docker.stat`            | A Docker statistic is off the closed list, which includes any start duration          | none                     |
+| Request field          | Refused when                                                                          | Missing capability named |
+| ---------------------- | ------------------------------------------------------------------------------------- | ------------------------ |
+| `network.egress`       | Telemetry is enabled and `collector` is not listed                                    | `egress:collector`       |
+| `collector_id`         | The id is not enrolled, or is a URL or address                                        | none                     |
+| `telemetry.attributes` | A key is reserved or names a destination, or a count or length bound is exceeded      | none                     |
+| `trace`                | The `traceparent` is not a valid W3C header                                           | none                     |
+| `env`                  | The caller sets `TRACEPARENT`, `TRACESTATE` or `OTEL_*`, or the relay is not loopback | none                     |
+| `docker.stat`          | A Docker statistic is off the closed list, which includes any start duration          | none                     |
 
 ### Docker backend, as implemented
 
