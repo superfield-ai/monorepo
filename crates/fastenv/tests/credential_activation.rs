@@ -507,9 +507,11 @@ fn bind_resource_slots_are_declared_registered_frozen_and_required_before_prepar
         .unwrap_err();
     assert_eq!(nope.reason, "unknown-generation");
 
-    // The first refusal froze the attachments: prepare froze them before any launch.
+    // A refused prepare froze nothing: the slot can still be bound, and the prepare then succeeds.
+    r.bind("render", SLOT, RESOURCE).unwrap();
+    assert_eq!(r.prepare("render", 12)["ok"], json!(true));
     assert_eq!(
-        r.bind("render", SLOT, RESOURCE).unwrap_err(),
+        r.bind("render", SLOT, "other-mount").unwrap_err(),
         "frozen-before-prepare"
     );
 
