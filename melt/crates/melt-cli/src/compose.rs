@@ -625,7 +625,8 @@ fn import_service(
         }
         if !env.is_empty() {
             rep.mapped(&p("environment"), &format!("{} variable(s) -> env", env.len()));
-            out.insert("env".into(), Value::Object(env));
+            let sorted: BTreeMap<String, Value> = env.into_iter().collect();
+            out.insert("env".into(), json!(sorted));
         }
     }
 
@@ -685,7 +686,10 @@ fn import_service(
             }
             Err(e) => rep.refuse(&p("stop_grace_period"), &e),
         },
-        None => rep.mapped(&p("stop_grace_period"), "absent. Compose and Melt both default to 10 seconds"),
+        None => {
+            out.insert("stop_grace_secs".into(), json!(10));
+            rep.mapped(&p("stop_grace_period"), "absent. Compose and Melt both default to 10 seconds");
+        }
     }
 
     let mut limits = Map::new();
@@ -840,7 +844,18 @@ fn import_service(
 
     match obj.get("x-melt-health") {
         Some(h) => {
-            out.insert("health".into(), h.clone());
+            // Melt's timing defaults are written out, so the published spec states what it runs.
+            let mut h = h.clone();
+            if let Some(m) = h.as_object_mut() {
+                for (k, d) in [("timeout_ms", 2000), ("interval_ms", 200), ("deadline_secs", 30)] {
+                    m.entry(k).or_insert(json!(d));
+                }
+            }
+            if let Value::Object(m) = h {
+                let sorted: BTreeMap<String, Value> = m.into_iter().collect();
+                h = json!(sorted);
+            }
+            out.insert("health".into(), h);
             rep.mapped(&p("x-melt-health"), "-> health (checked by the admission)");
         }
         None => rep.refuse(
