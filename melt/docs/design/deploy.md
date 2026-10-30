@@ -27,14 +27,14 @@ jobs: # one-shot workloads, run in order before any service changes, unless `aft
     layout: /srv/images/platform # optional: import from an OCI layout instead of pulling
     args: [seed]
     env: { PLATFORM_DB_USER: postgres }
-    user: '10001:10001'
+    user: "10001:10001"
     network: host # private (the default) or host
     timeout_secs: 120
     secrets: { admin-password: /etc/melt/admin.password }
 services: # rolled out in order
   - name: platform
     image: registry.example/platform:1@sha256:<64 hex>
-    user: '10001:10001'
+    user: "10001:10001"
     network: host
     env: { PLATFORM_TOKEN_FILE: /run/secrets/token }
     secrets: { token: /etc/melt/platform.token }
@@ -95,7 +95,18 @@ jobs:
   - name: initdb
     image: registry-1.docker.io/library/postgres:16@sha256:<64 hex>
     entrypoint: [/usr/lib/postgresql/16/bin/initdb]
-    args: [-D, /var/lib/postgresql/data, -U, postgres, --auth=scram-sha-256, -E, UTF8, --locale=C, --pwfile=/run/secrets/pgpass]
+    args:
+      [
+        -D,
+        /var/lib/postgresql/data,
+        -U,
+        postgres,
+        --auth=scram-sha-256,
+        -E,
+        UTF8,
+        --locale=C,
+        --pwfile=/run/secrets/pgpass,
+      ]
     network: host
     volumes_of: postgres
     volumes: { data: /var/lib/postgresql/data }
@@ -105,7 +116,19 @@ services:
   - name: postgres
     image: registry-1.docker.io/library/postgres:16@sha256:<64 hex>
     entrypoint: [/usr/lib/postgresql/16/bin/postgres]
-    args: [-D, /var/lib/postgresql/data, -c, listen_addresses=127.0.0.1, -p, '5432', -c, unix_socket_directories=, -c, dynamic_shared_memory_type=mmap]
+    args:
+      [
+        -D,
+        /var/lib/postgresql/data,
+        -c,
+        listen_addresses=127.0.0.1,
+        -p,
+        "5432",
+        -c,
+        unix_socket_directories=,
+        -c,
+        dynamic_shared_memory_type=mmap,
+      ]
     network: host
     volumes: { data: /var/lib/postgresql/data }
     health: { kind: tcp, port: 5432, deadline_secs: 120 }
@@ -195,15 +218,15 @@ What a native `melt deploy` does:
 
 Capability and refusal outcomes of this client:
 
-| Request                                           | Outcome                                                                                    | Evidence                                                                          |
-| ------------------------------------------------- | ------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------- |
-| Create, adopt, unhealthy replacement              | Implemented in the client. Run against a stateful double only                              | `native_provider.rs`, advisory                                                    |
-| Changed spec (`replace`) rollout and rollback     | Implemented in the client. Run against a double only. The real version 1 server has no `replace`, so preflight refuses `op:replace` before any stop | `a_provider_without_replace_refuses_a_changed_spec_before_any_stop` |
-| Exclusive-volume handoff                          | Ordering implemented and run against a double that refuses a second writer                 | `an_exclusive_volume_hands_off_with_the_old_writer_stopped_first`                 |
-| `LocalProvider` as the native target              | Refused by name before any change: it lists only `stop`, no tier and no profile            | `the_transitional_local_provider_is_refused_by_name_and_nothing_changes`          |
-| Provider or tier drift, `trusted`, `docker`       | Refused                                                                                    | `selection_is_explicit_and_the_legacy_default_stays`, drift test                  |
-| Data rollback claim                               | Refused (`data-rollback`)                                                                  | `a_data_rollback_claim_is_refused`                                                |
-| `ccsd-proxy`, undeclared egress, unmapped fields  | Refused by the shared `admit` or by the mapping, before any side effect                    | preflight tests                                                                   |
-| Image tree and volume data inside the job         | Still refused: the launcher holds and fences them but does not mount them (service-seam.md, "The integrated native foundation, as implemented") | no run                                                |
+| Request                                          | Outcome                                                                                                                                             | Evidence                                                                 |
+| ------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------ |
+| Create, adopt, unhealthy replacement             | Implemented in the client. Run against a stateful double only                                                                                       | `native_provider.rs`, advisory                                           |
+| Changed spec (`replace`) rollout and rollback    | Implemented in the client. Run against a double only. The real version 1 server has no `replace`, so preflight refuses `op:replace` before any stop | `a_provider_without_replace_refuses_a_changed_spec_before_any_stop`      |
+| Exclusive-volume handoff                         | Ordering implemented and run against a double that refuses a second writer                                                                          | `an_exclusive_volume_hands_off_with_the_old_writer_stopped_first`        |
+| `LocalProvider` as the native target             | Refused by name before any change: it lists only `stop`, no tier and no profile                                                                     | `the_transitional_local_provider_is_refused_by_name_and_nothing_changes` |
+| Provider or tier drift, `trusted`, `docker`      | Refused                                                                                                                                             | `selection_is_explicit_and_the_legacy_default_stays`, drift test         |
+| Data rollback claim                              | Refused (`data-rollback`)                                                                                                                           | `a_data_rollback_claim_is_refused`                                       |
+| `ccsd-proxy`, undeclared egress, unmapped fields | Refused by the shared `admit` or by the mapping, before any side effect                                                                             | preflight tests                                                          |
+| Image tree and volume data inside the job        | Still refused: the launcher holds and fences them but does not mount them (service-seam.md, "The integrated native foundation, as implemented")     | no run                                                                   |
 
 Not run, and why. No run used the real fastenv server. Its fixture is a helper daemon plus a cgroup fixture that only `crates/fastenv/tests` builds, and `fastenv` cannot depend on `melt-runtime`. No run was protected or grant-tier. The legacy consumers were not compared through their real path here: `melt/crates/melt-cli/tests/deploy.rs` needs a launched container, which the CI image cannot start. Nothing in the legacy path changed except the parse-time fields above. Open owner decision: whether the production default ever switches to the native provider. This feature does not make it, and no implicit switch exists.

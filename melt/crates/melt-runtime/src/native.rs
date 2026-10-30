@@ -55,7 +55,10 @@ pub enum Selection {
     /// No provider named: today's launcher and today's defaults, unchanged.
     Legacy,
     /// The native provider on the one native tier.
-    Native { provider: ProviderKind, tier: String },
+    Native {
+        provider: ProviderKind,
+        tier: String,
+    },
 }
 
 /// Turn the two optional spec fields into a selection. Selection is always explicit.
@@ -206,8 +209,9 @@ impl State {
     pub fn load(path: &Path) -> Result<Option<State>, String> {
         match std::fs::read(path) {
             Ok(bytes) => {
-                let mut s: State = serde_json::from_slice(&bytes)
-                    .map_err(|e| format!("{}: not a native deployment record: {e}", path.display()))?;
+                let mut s: State = serde_json::from_slice(&bytes).map_err(|e| {
+                    format!("{}: not a native deployment record: {e}", path.display())
+                })?;
                 s.path = path.to_owned();
                 Ok(Some(s))
             }
@@ -588,8 +592,8 @@ impl<'a> Deployer<'a> {
             .as_ref()
             .and_then(|v| v.generation)
             .or_else(|| Generation::new(1));
-        let mk = |expected: Option<Generation>, inc: Option<IncarnationId>, body: Mutation| {
-            Envelope {
+        let mk =
+            |expected: Option<Generation>, inc: Option<IncarnationId>, body: Mutation| Envelope {
                 protocol: PROTOCOL_VERSION,
                 session: session.clone(),
                 request: req.clone(),
@@ -597,8 +601,7 @@ impl<'a> Deployer<'a> {
                 expected_generation: expected,
                 incarnation: inc,
                 body,
-            }
-        };
+            };
         let stop = |g: u64| {
             mk(
                 None,
@@ -746,7 +749,8 @@ impl<'a> Deployer<'a> {
             let Some(intent) = st.services[&n].intent.clone() else {
                 continue;
             };
-            let req = RequestId::parse(&intent.request).map_err(|e| DeployError::Io(e.to_string()))?;
+            let req =
+                RequestId::parse(&intent.request).map_err(|e| DeployError::Io(e.to_string()))?;
             match self.backend.operation(&session, &req) {
                 Ok(op) => match self.settle(op, &session).state {
                     OperationState::Unknown { reason } => {
@@ -764,9 +768,10 @@ impl<'a> Deployer<'a> {
                     _ => lines.push(format!("{n}: settled the earlier {} step", intent.step)),
                 },
                 // The provider has no record: the request was never sent.
-                Err(BackendError::Refused(_)) => {
-                    lines.push(format!("{n}: the earlier {} step never reached the provider", intent.step))
-                }
+                Err(BackendError::Refused(_)) => lines.push(format!(
+                    "{n}: the earlier {} step never reached the provider",
+                    intent.step
+                )),
                 Err(e) => return Err(DeployError::Io(format!("operation {n}: {e}"))),
             }
             if let Some(rec) = st.services.get_mut(&n) {
@@ -781,9 +786,7 @@ impl<'a> Deployer<'a> {
         v.get("incarnation")
             .and_then(Value::as_str)
             .ok_or_else(|| DeployError::Unknown("prepare reported no incarnation".into()))
-            .and_then(|s| {
-                IncarnationId::parse(s).map_err(|e| DeployError::Unknown(e.to_string()))
-            })
+            .and_then(|s| IncarnationId::parse(s).map_err(|e| DeployError::Unknown(e.to_string())))
     }
 
     fn result_generation(v: &Value) -> Result<Generation, DeployError> {
@@ -961,8 +964,8 @@ impl<'a> Deployer<'a> {
             },
         )?;
         // Wait for the provider to say the process is gone before anything reuses its volume or ports.
-        let scope = Self::scope(&desired.deployment, name)
-            .map_err(|r| DeployError::Refused(vec![r]))?;
+        let scope =
+            Self::scope(&desired.deployment, name).map_err(|r| DeployError::Refused(vec![r]))?;
         let until = Instant::now() + self.opts.health_deadline;
         loop {
             match self.observe(&scope)? {
@@ -1011,7 +1014,9 @@ impl<'a> Deployer<'a> {
                     }
                 }
                 report.adopted.push(p.name.clone());
-                report.lines.push(format!("{}: adopted, nothing to change", p.name));
+                report
+                    .lines
+                    .push(format!("{}: adopted, nothing to change", p.name));
                 continue;
             }
             let prev = st.services.get(&p.name).map(|r| r.desired.clone());
@@ -1075,7 +1080,11 @@ impl<'a> Deployer<'a> {
                     },
                 )?;
                 let g = Self::result_generation(&r)?;
-                st.services.get_mut(&svc.name).expect("inserted").desired.generation = g.get();
+                st.services
+                    .get_mut(&svc.name)
+                    .expect("inserted")
+                    .desired
+                    .generation = g.get();
                 st.save().map_err(DeployError::Io)?;
                 self.start_incarnation(st, desired, svc, g, lines)?;
                 lines.push(format!("{}: created at generation {}", svc.name, g.get()));
@@ -1083,26 +1092,35 @@ impl<'a> Deployer<'a> {
             }
             Action::Activate => {
                 let inc = observed_inc.ok_or_else(|| {
-                    DeployError::Drift(format!("{}: prepared but no incarnation observed", svc.name))
+                    DeployError::Drift(format!(
+                        "{}: prepared but no incarnation observed",
+                        svc.name
+                    ))
                 })?;
                 self.activate_and_gate(st, desired, svc, &inc, lines)
             }
             Action::NewIncarnation => {
-                let g = Generation::new(st.services[&svc.name].desired.generation)
-                    .ok_or_else(|| DeployError::Drift(format!("{}: no recorded generation", svc.name)))?;
+                let g = Generation::new(st.services[&svc.name].desired.generation).ok_or_else(
+                    || DeployError::Drift(format!("{}: no recorded generation", svc.name)),
+                )?;
                 if let Some(old) = &observed_inc {
                     if p.observed.as_ref().map(|v| v.lifecycle) == Some(Lifecycle::Running) {
                         self.stop_exact(st, desired, &svc.name, old)?;
                     }
                 }
                 self.start_incarnation(st, desired, svc, g, lines)?;
-                lines.push(format!("{}: replaced the process on generation {}", svc.name, g.get()));
+                lines.push(format!(
+                    "{}: replaced the process on generation {}",
+                    svc.name,
+                    g.get()
+                ));
                 Ok(())
             }
             Action::ReplaceSpec { exclusive } => {
                 let old = st.services[&svc.name].desired.clone();
-                let expected = Generation::new(old.generation)
-                    .ok_or_else(|| DeployError::Drift(format!("{}: no recorded generation", svc.name)))?;
+                let expected = Generation::new(old.generation).ok_or_else(|| {
+                    DeployError::Drift(format!("{}: no recorded generation", svc.name))
+                })?;
                 if *exclusive {
                     // One writer at a time: the old one is stopped and gone before the new one is prepared.
                     if let Some(oi) = &observed_inc {
@@ -1190,7 +1208,9 @@ impl<'a> Deployer<'a> {
                 Err(e) => lines.push(format!("error: {name}: rollback failed: {e}")),
             }
         }
-        lines.push("rollback restores the previous spec only; volume data was not rolled back".into());
+        lines.push(
+            "rollback restores the previous spec only; volume data was not rolled back".into(),
+        );
         DeployError::Failed {
             reason,
             rolled_back: rolled,
@@ -1207,8 +1227,8 @@ impl<'a> Deployer<'a> {
         was_new: bool,
         lines: &mut Vec<String>,
     ) -> Result<(), DeployError> {
-        let scope = Self::scope(&desired.deployment, name)
-            .map_err(|r| DeployError::Refused(vec![r]))?;
+        let scope =
+            Self::scope(&desired.deployment, name).map_err(|r| DeployError::Refused(vec![r]))?;
         let observed = self.observe(&scope)?;
         let running = observed.as_ref().and_then(|v| {
             (v.lifecycle == Lifecycle::Running)
@@ -1220,7 +1240,15 @@ impl<'a> Deployer<'a> {
                 self.stop_exact(st, desired, name, &inc)?;
             }
             if let Some(inc) = observed.and_then(|v| v.incarnation) {
-                self.send(st, desired, name, "remove", None, Some(inc), Mutation::Remove)?;
+                self.send(
+                    st,
+                    desired,
+                    name,
+                    "remove",
+                    None,
+                    Some(inc),
+                    Mutation::Remove,
+                )?;
             }
             st.services.remove(name);
             st.save().map_err(DeployError::Io)?;
@@ -1262,7 +1290,10 @@ impl<'a> Deployer<'a> {
                     generation: ng.get(),
                 };
                 rec.previous = None;
-                rec.note = Some("rolled back: the previous spec runs, volume data is as the failed run left it".into());
+                rec.note = Some(
+                    "rolled back: the previous spec runs, volume data is as the failed run left it"
+                        .into(),
+                );
             }
             st.save().map_err(DeployError::Io)?;
             let keep = st.services[name].rollback_incarnation.clone();
@@ -1307,7 +1338,9 @@ impl<'a> Deployer<'a> {
                     "{:?}/{:?} incarnation {}",
                     v.lifecycle,
                     v.health,
-                    v.incarnation.map(|i| i.to_string()).unwrap_or_else(|| "none".into())
+                    v.incarnation
+                        .map(|i| i.to_string())
+                        .unwrap_or_else(|| "none".into())
                 ))
                 .unwrap_or_else(|| "none".into()),
             ));

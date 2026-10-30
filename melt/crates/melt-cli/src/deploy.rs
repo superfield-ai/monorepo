@@ -480,7 +480,10 @@ fn parse_workload(entry: &Value, job: bool) -> Result<Workload, String> {
         native.credentials = Some(cf.required("mode")?);
         cf.done()?;
     }
-    for (key, out) in [("egress", &mut native.egress), ("ingress", &mut native.ingress)] {
+    for (key, out) in [
+        ("egress", &mut native.egress),
+        ("ingress", &mut native.ingress),
+    ] {
         match f.get(key) {
             None => {}
             Some(Value::Array(a)) => {
@@ -641,7 +644,8 @@ impl Spec {
         };
         let selection = melt_runtime::native::select(provider.as_deref(), tier.as_deref())
             .map_err(|r| format!("deploy spec: {r}"))?;
-        if matches!(selection, melt_runtime::native::Selection::Native { .. }) && fastenv.is_none() {
+        if matches!(selection, melt_runtime::native::Selection::Native { .. }) && fastenv.is_none()
+        {
             return Err("deploy spec: provider fastenv needs a fastenv section (socket, token_file, deployment)".into());
         }
         if provider.is_none() && fastenv.is_some() {

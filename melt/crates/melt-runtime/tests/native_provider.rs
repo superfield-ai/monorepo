@@ -204,7 +204,10 @@ impl Backend for Fake {
                     }
                 }
                 Mutation::Replace { spec } => match g.svcs.get_mut(&name) {
-                    Some(s) if Some(s.gens.len() as u64) == env.expected_generation.map(|x| x.get()) => {
+                    Some(s)
+                        if Some(s.gens.len() as u64)
+                            == env.expected_generation.map(|x| x.get()) =>
+                    {
                         s.gens.push(spec.clone());
                         ok(json!({"generation": s.gens.len()}))
                     }
@@ -221,7 +224,11 @@ impl Backend for Fake {
                     }
                     let spec = &s.gens[gen as usize - 1];
                     let exclusive = spec.volumes.iter().any(|v| !v.read_only);
-                    if exclusive && s.incs.iter().any(|i| i.exclusive && i.lifecycle == Lifecycle::Running) {
+                    if exclusive
+                        && s.incs
+                            .iter()
+                            .any(|i| i.exclusive && i.lifecycle == Lifecycle::Running)
+                    {
                         return Ok(failed(env, "volume-writer-live"));
                     }
                     let id = IncarnationId::parse(&uuid(n)).unwrap();
@@ -240,7 +247,8 @@ impl Backend for Fake {
                     let Some(s) = g.svcs.get_mut(&name) else {
                         return Ok(failed(env, "no such service"));
                     };
-                    let bad = |s: &Svc, gen: u64| s.gens[gen as usize - 1].image.digest.contains("bbbb");
+                    let bad =
+                        |s: &Svc, gen: u64| s.gens[gen as usize - 1].image.digest.contains("bbbb");
                     let Some(pos) = s.incs.iter().position(|i| i.id == want) else {
                         return Ok(failed(env, "no such incarnation"));
                     };
@@ -297,7 +305,11 @@ impl Backend for Fake {
         Ok(op)
     }
 
-    fn operation(&self, session: &SessionId, request: &RequestId) -> Result<Operation, BackendError> {
+    fn operation(
+        &self,
+        session: &SessionId,
+        request: &RequestId,
+    ) -> Result<Operation, BackendError> {
         let g = self.inner.lock().unwrap();
         g.ops
             .get(&(session.to_string(), request.to_string()))
@@ -344,11 +356,19 @@ impl Backend for Fake {
     }
 
     fn events(&self, _: &Scope, _: Cursor) -> Result<EventStream, BackendError> {
-        Err(BackendError::Refused(Refusal::new("events", "none", Some("events"))))
+        Err(BackendError::Refused(Refusal::new(
+            "events",
+            "none",
+            Some("events"),
+        )))
     }
 
     fn logs(&self, _: &IncarnationId, _: LogCursor) -> Result<LogStream, BackendError> {
-        Err(BackendError::Refused(Refusal::new("logs", "none", Some("logs"))))
+        Err(BackendError::Refused(Refusal::new(
+            "logs",
+            "none",
+            Some("logs"),
+        )))
     }
 }
 
@@ -368,7 +388,9 @@ fn wire_spec(digest_char: char, volume: bool) -> ServiceSpec {
         limits: Limits::default(),
         tier: "grant".into(),
         profile: "native-service".into(),
-        credentials: Credentials { mode: "none".into() },
+        credentials: Credentials {
+            mode: "none".into(),
+        },
         volumes: if volume {
             vec![VolumeMount {
                 name: "data".into(),
@@ -440,7 +462,10 @@ fn selection_is_explicit_and_the_legacy_default_stays() {
     assert_eq!(e.missing_capability.as_deref(), Some("tier:trusted"));
     assert_eq!(select(Some("fastenv"), None).unwrap_err().field, "tier");
     assert_eq!(select(None, Some("grant")).unwrap_err().field, "tier");
-    assert_eq!(select(Some("docker"), Some("grant")).unwrap_err().field, "provider");
+    assert_eq!(
+        select(Some("docker"), Some("grant")).unwrap_err().field,
+        "provider"
+    );
     assert_eq!(select(Some("podman"), None).unwrap_err().field, "provider");
 }
 
@@ -504,9 +529,16 @@ fn preflight_refuses_the_whole_spec_before_any_side_effect() {
         .unwrap_err();
     assert_eq!(refused_fields(&e), vec!["services.b.profile"]);
     if let DeployError::Refused(rs) = &e {
-        assert_eq!(rs[0].missing_capability.as_deref(), Some("profile:native-nested"));
+        assert_eq!(
+            rs[0].missing_capability.as_deref(),
+            Some("profile:native-nested")
+        );
     }
-    assert_eq!(f.mutations(), 0, "the first, valid service was not even created");
+    assert_eq!(
+        f.mutations(),
+        0,
+        "the first, valid service was not even created"
+    );
     assert!(!state_path(&dir).exists());
 }
 
@@ -522,8 +554,14 @@ fn preflight_refuses_unsupported_credential_egress_and_trusted_tier_by_name() {
         .reconcile(&desired(vec![svc("a", s), svc("b", t)]))
         .unwrap_err();
     let fields = refused_fields(&e);
-    assert!(fields.contains(&"services.a.credentials.mode".to_string()), "{fields:?}");
-    assert!(fields.contains(&"services.b.network.egress".to_string()), "{fields:?}");
+    assert!(
+        fields.contains(&"services.a.credentials.mode".to_string()),
+        "{fields:?}"
+    );
+    assert!(
+        fields.contains(&"services.b.network.egress".to_string()),
+        "{fields:?}"
+    );
     assert_eq!(f.mutations(), 0);
 
     let mut d = desired(vec![svc("a", wire_spec('a', false))]);
@@ -539,7 +577,9 @@ fn a_data_rollback_claim_is_refused() {
     let f = Fake::new(true);
     let mut s = svc("a", wire_spec('a', true));
     s.rollback = RollbackClaim::Data;
-    let e = deployer(&f, &dir, opts()).reconcile(&desired(vec![s])).unwrap_err();
+    let e = deployer(&f, &dir, opts())
+        .reconcile(&desired(vec![s]))
+        .unwrap_err();
     assert_eq!(refused_fields(&e), vec!["services.a.rollback"]);
     assert_eq!(f.mutations(), 0);
 }
@@ -552,7 +592,11 @@ fn provider_and_tier_drift_against_the_record_are_refused() {
     deployer(&f, &dir, opts()).reconcile(&want).unwrap();
     // A record made on another tier, as another provider's earlier run would leave.
     let text = std::fs::read_to_string(state_path(&dir)).unwrap();
-    std::fs::write(state_path(&dir), text.replace("\"tier\": \"grant\"", "\"tier\": \"other\"")).unwrap();
+    std::fs::write(
+        state_path(&dir),
+        text.replace("\"tier\": \"grant\"", "\"tier\": \"other\""),
+    )
+    .unwrap();
     let before = f.mutations();
     let e = deployer(&f, &dir, opts()).reconcile(&want).unwrap_err();
     assert!(refused_fields(&e).contains(&"tier".to_string()));
@@ -613,8 +657,14 @@ fn an_unhealthy_service_is_replaced_by_stopping_the_exact_observed_incarnation()
     assert_ne!(now, old, "a fresh incarnation");
     assert_eq!(f.wrong_stops(), 0);
     let st = State::load(&state_path(&dir)).unwrap().unwrap();
-    assert_eq!(st.services["web"].incarnation.as_deref(), Some(now[0].as_str()));
-    assert_eq!(st.services["web"].desired.generation, 1, "the same spec keeps its generation");
+    assert_eq!(
+        st.services["web"].incarnation.as_deref(),
+        Some(now[0].as_str())
+    );
+    assert_eq!(
+        st.services["web"].desired.generation, 1,
+        "the same spec keeps its generation"
+    );
 }
 
 #[test]
@@ -652,15 +702,27 @@ fn a_failed_gate_rolls_the_code_back_and_the_old_process_keeps_running() {
     let e = deployer(&f, &dir, opts())
         .reconcile(&desired(vec![svc("web", wire_spec('b', false))]))
         .unwrap_err();
-    let DeployError::Failed { rolled_back, lines, .. } = &e else {
+    let DeployError::Failed {
+        rolled_back, lines, ..
+    } = &e
+    else {
         panic!("expected a failed rollout, got {e}")
     };
     assert_eq!(rolled_back, &vec!["web".to_string()]);
-    assert!(lines.iter().any(|l| l.contains("volume data was not rolled back")), "{lines:?}");
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("volume data was not rolled back")),
+        "{lines:?}"
+    );
     assert_eq!(f.running("web"), old, "the old incarnation never stopped");
     let st = State::load(&state_path(&dir)).unwrap().unwrap();
     let rec = &st.services["web"];
-    assert_eq!(rec.desired.spec, wire_spec('a', false), "the record holds the previous spec again");
+    assert_eq!(
+        rec.desired.spec,
+        wire_spec('a', false),
+        "the record holds the previous spec again"
+    );
     assert_eq!(rec.incarnation.as_deref(), Some(old[0].as_str()));
     assert_eq!(f.wrong_stops(), 0);
 }
@@ -679,7 +741,10 @@ fn an_exclusive_volume_hands_off_with_the_old_writer_stopped_first() {
     let log = f.log();
     let stop = log.iter().rposition(|l| l.starts_with("stop")).unwrap();
     let replace = log.iter().position(|l| l.starts_with("replace")).unwrap();
-    assert!(stop < replace, "the old writer stops before the replacement: {log:?}");
+    assert!(
+        stop < replace,
+        "the old writer stops before the replacement: {log:?}"
+    );
     assert_eq!(f.running("db").len(), 1);
 }
 
@@ -693,16 +758,28 @@ fn a_failed_exclusive_handoff_restores_the_old_spec_and_states_that_data_was_not
     let e = deployer(&f, &dir, opts())
         .reconcile(&desired(vec![svc("db", wire_spec('b', true))]))
         .unwrap_err();
-    let DeployError::Failed { lines, rolled_back, .. } = &e else {
+    let DeployError::Failed {
+        lines, rolled_back, ..
+    } = &e
+    else {
         panic!("{e}")
     };
     assert_eq!(rolled_back, &vec!["db".to_string()]);
-    assert!(lines.iter().any(|l| l.contains("outage begins")), "{lines:?}");
-    assert!(lines.iter().any(|l| l.contains("volume data was not rolled back")));
+    assert!(
+        lines.iter().any(|l| l.contains("outage begins")),
+        "{lines:?}"
+    );
+    assert!(lines
+        .iter()
+        .any(|l| l.contains("volume data was not rolled back")));
     assert_eq!(f.running("db").len(), 1, "the previous spec runs again");
     let st = State::load(&state_path(&dir)).unwrap().unwrap();
     assert_eq!(st.services["db"].desired.spec, wire_spec('a', true));
-    assert!(st.services["db"].note.as_deref().unwrap().contains("data is as the failed run left it"));
+    assert!(st.services["db"]
+        .note
+        .as_deref()
+        .unwrap()
+        .contains("data is as the failed run left it"));
 }
 
 #[test]
@@ -716,7 +793,10 @@ fn a_later_service_failing_rolls_back_the_new_earlier_service_too() {
         ]))
         .unwrap_err();
     assert!(matches!(e, DeployError::Failed { .. }), "{e}");
-    assert!(f.running("a").is_empty(), "the service new in this release was stopped");
+    assert!(
+        f.running("a").is_empty(),
+        "the service new in this release was stopped"
+    );
     assert!(f.running("b").is_empty());
     let st = State::load(&state_path(&dir)).unwrap().unwrap();
     assert!(st.services.is_empty(), "nothing is recorded as running");
@@ -762,7 +842,11 @@ fn defeat_run_without_preflight_the_partial_deployment_happens() {
         f.mutations() > 0 && !f.log().is_empty(),
         "the defeat run must send mutations before refusing: {e}"
     );
-    assert!(f.log().iter().any(|l| l == "create:a"), "service a was created: {:?}", f.log());
+    assert!(
+        f.log().iter().any(|l| l == "create:a"),
+        "service a was created: {:?}",
+        f.log()
+    );
     // And the same scenario with the guard on sends none.
     let g = Fake::new(true);
     let dir2 = TempDir::new("native-defeat-preflight-on");
@@ -785,9 +869,19 @@ fn defeat_run_stale_stop_target_is_detected_as_a_wrong_incarnation_stop() {
         (f.wrong_stops(), r.is_ok(), f.running("web").len())
     };
     let (wrong, ok, _) = run(Defeat::None);
-    assert_eq!((wrong, ok), (0, true), "the real client stops the observed incarnation");
+    assert_eq!(
+        (wrong, ok),
+        (0, true),
+        "the real client stops the observed incarnation"
+    );
     let (wrong, ok, running) = run(Defeat::StaleStopTarget);
-    assert!(wrong > 0, "the stale stop reached the provider and was detected");
+    assert!(
+        wrong > 0,
+        "the stale stop reached the provider and was detected"
+    );
     assert!(!ok, "the replacement did not complete");
-    assert_eq!(running, 1, "and the unhealthy original was not the one reported stopped");
+    assert_eq!(
+        running, 1,
+        "and the unhealthy original was not the one reported stopped"
+    );
 }

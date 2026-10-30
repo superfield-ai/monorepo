@@ -13,8 +13,8 @@ use fastenv::backend::{
     ServiceSpec as WireSpec, UnixTransport, VolumeMount, WireBackend, PROTOCOL_VERSION,
 };
 use melt_runtime::native::{
-    Deployer, Desired, DesiredService, DeployError, Options, ProviderKind, RollbackClaim, Selection,
-    State,
+    DeployError, Deployer, Desired, DesiredService, Options, ProviderKind, RollbackClaim,
+    Selection, State,
 };
 use melt_runtime::Probe;
 
@@ -25,26 +25,39 @@ const MIB: u64 = 1 << 20;
 /// Map one workload to a version 1 spec, or name every field that has no mapping.
 pub fn map_workload(w: &Workload, tier: &str) -> Result<WireSpec, Vec<String>> {
     let mut no = Vec::new();
-    let mut refuse = |field: &str, why: &str| no.push(format!("services.{}.{field}: {why}", w.name));
+    let mut refuse =
+        |field: &str, why: &str| no.push(format!("services.{}.{field}: {why}", w.name));
     if w.layout.is_some() {
-        refuse("layout", "a local layout import has no native mapping; the provider pulls by digest");
+        refuse(
+            "layout",
+            "a local layout import has no native mapping; the provider pulls by digest",
+        );
     }
     if w.user.is_some() {
         refuse("user", "the native provider chooses the job's identity");
     }
     if !w.secrets.is_empty() {
-        refuse("secrets", "host secret files have no native mapping; credentials are a mode");
+        refuse(
+            "secrets",
+            "host secret files have no native mapping; credentials are a mode",
+        );
     }
     if !w.ports.is_empty() {
         refuse("ports", "port confinement is a legacy unprivileged-tier field; use ingress and egress endpoints");
     }
     if w.network != melt_runtime::Network::Private {
-        refuse("network", "only the private network exists natively; host and bridge are legacy");
+        refuse(
+            "network",
+            "only the private network exists natively; host and bridge are legacy",
+        );
     }
     let mut command: Vec<String> = w.entrypoint.clone().unwrap_or_default();
     command.extend(w.args.clone().unwrap_or_default());
     if command.is_empty() {
-        refuse("entrypoint", "the native provider runs an explicit command; the image default is not read");
+        refuse(
+            "entrypoint",
+            "the native provider runs an explicit command; the image default is not read",
+        );
     }
     let readiness = match w.health.as_ref().map(|h| &h.probe) {
         None => None,
@@ -54,7 +67,10 @@ pub fn map_workload(w: &Workload, tier: &str) -> Result<WireSpec, Vec<String>> {
             path: path.clone(),
         }),
         Some(_) => {
-            refuse("health", "only tcp and http probes map to a native readiness probe");
+            refuse(
+                "health",
+                "only tcp and http probes map to a native readiness probe",
+            );
             None
         }
     };
@@ -93,7 +109,11 @@ pub fn map_workload(w: &Workload, tier: &str) -> Result<WireSpec, Vec<String>> {
         tier: tier.to_owned(),
         profile: w.native.profile.clone().unwrap_or_default(),
         credentials: Credentials {
-            mode: w.native.credentials.clone().unwrap_or_else(|| "none".into()),
+            mode: w
+                .native
+                .credentials
+                .clone()
+                .unwrap_or_else(|| "none".into()),
         },
         volumes: w
             .volumes
@@ -120,7 +140,10 @@ pub fn desired(spec: &Spec) -> Result<Desired, Vec<String>> {
     if !spec.jobs.is_empty() {
         refusals.push("jobs: one-shot jobs have no native mapping".to_string());
     }
-    let conn = spec.fastenv.as_ref().expect("checked when the spec was parsed");
+    let conn = spec
+        .fastenv
+        .as_ref()
+        .expect("checked when the spec was parsed");
     let deployment = match DeploymentId::parse(&conn.deployment) {
         Ok(d) => Some(d),
         Err(e) => {
@@ -131,7 +154,10 @@ pub fn desired(spec: &Spec) -> Result<Desired, Vec<String>> {
     let mut services = Vec::new();
     for w in &spec.services {
         if w.native.profile.is_none() {
-            refusals.push(format!("services.{}.profile: a native service names its profile", w.name));
+            refusals.push(format!(
+                "services.{}.profile: a native service names its profile",
+                w.name
+            ));
         }
         match map_workload(w, &tier) {
             Ok(s) => services.push(DesiredService {
@@ -159,17 +185,29 @@ pub fn desired(spec: &Spec) -> Result<Desired, Vec<String>> {
 }
 
 fn connect(spec: &Spec) -> Result<WireBackend<UnixTransport>, String> {
-    let c = spec.fastenv.as_ref().expect("checked when the spec was parsed");
+    let c = spec
+        .fastenv
+        .as_ref()
+        .expect("checked when the spec was parsed");
     let token = fs::read_to_string(&c.token_file)
         .map_err(|e| format!("cannot read the job token {}: {e}", c.token_file.display()))?;
-    let t = UnixTransport::connect(&c.socket)
-        .map_err(|e| format!("cannot reach the fastenv service at {}: {e}", c.socket.display()))?;
+    let t = UnixTransport::connect(&c.socket).map_err(|e| {
+        format!(
+            "cannot reach the fastenv service at {}: {e}",
+            c.socket.display()
+        )
+    })?;
     WireBackend::connect_with_token(t, &[PROTOCOL_VERSION], token.trim())
         .map_err(|e| format!("the fastenv service refused the connection: {e}"))
 }
 
 fn options(spec: &Spec) -> Options {
-    let grace = spec.services.iter().map(|w| w.stop_grace_secs).max().unwrap_or(10);
+    let grace = spec
+        .services
+        .iter()
+        .map(|w| w.stop_grace_secs)
+        .max()
+        .unwrap_or(10);
     let deadline = spec
         .services
         .iter()
@@ -196,7 +234,10 @@ pub fn deploy(spec: &Spec) -> Result<Report, String> {
     let path = State::path_for(&spec.root, &want.deployment);
     let d = Deployer::new(&backend, path, options(spec));
     Ok(match d.reconcile(&want) {
-        Ok(r) => Report { code: 0, lines: r.lines },
+        Ok(r) => Report {
+            code: 0,
+            lines: r.lines,
+        },
         Err(DeployError::Refused(rs)) => {
             let mut lines: Vec<String> = rs.iter().map(|r| format!("refused: {r}")).collect();
             lines.push("nothing was changed".into());
@@ -206,7 +247,9 @@ pub fn deploy(spec: &Spec) -> Result<Report, String> {
             code: 2,
             lines: vec![format!("refused: {m}"), "nothing was changed".into()],
         },
-        Err(DeployError::Failed { reason, mut lines, .. }) => {
+        Err(DeployError::Failed {
+            reason, mut lines, ..
+        }) => {
             lines.push(format!("error: {reason}"));
             Report { code: 1, lines }
         }
@@ -308,12 +351,18 @@ mod tests {
     #[test]
     fn a_native_spec_with_no_profile_or_with_jobs_is_refused() {
         let s = Spec::parse(&text(NATIVE_TOP, "")).unwrap();
-        assert!(desired(&s).unwrap_err().iter().any(|r| r.contains("profile")));
+        assert!(desired(&s)
+            .unwrap_err()
+            .iter()
+            .any(|r| r.contains("profile")));
         let jobs = format!(
             "{NATIVE_TOP}jobs:\n  - name: seed\n    image: registry.example/web:1@{DIGEST}\n"
         );
         let s = Spec::parse(&text(&jobs, "    profile: native-service\n")).unwrap();
-        assert!(desired(&s).unwrap_err().iter().any(|r| r.starts_with("jobs")));
+        assert!(desired(&s)
+            .unwrap_err()
+            .iter()
+            .any(|r| r.starts_with("jobs")));
     }
 
     #[test]
