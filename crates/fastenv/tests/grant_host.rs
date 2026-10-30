@@ -1438,6 +1438,62 @@ impl fastenv::launcher::barrier::conformance::HoldLauncher for GrantHold {
     }
 }
 
+/// `JobMounts::apply` (fastenv-launcher-job-root-and-volume-mounts) on the installed fastenv-ns: the
+/// daemon's root and binds replace the spec's, a writable volume bind accepts a write that lands in the
+/// operator's directory, and a read-only bind refuses one. The root here is the harness's stand-in job
+/// root, not a pinned layer-cache tree: pivoting into a real pinned tree is not observed by this test.
+#[test]
+fn grant_host_job_mounts_bind_a_volume_writable_and_another_read_only() {
+    let name = "grant_host_job_mounts_bind_a_volume_writable_and_another_read_only";
+    if !grant_host(name) {
+        return;
+    }
+    let job = Job::new();
+    let vol = tempfile::tempdir().unwrap();
+    let rw = vol.path().join("rw");
+    let ro = vol.path().join("ro");
+    std::fs::create_dir(&rw).unwrap();
+    std::fs::create_dir(&ro).unwrap();
+    let mut binds: Vec<Bind> = job
+        .binds
+        .iter()
+        .filter(|b| b.target != Path::new("/workspace"))
+        .cloned()
+        .collect();
+    binds.push(Bind {
+        source: rw.clone(),
+        target: "/vol-rw".into(),
+        read_only: false,
+    });
+    binds.push(Bind {
+        source: ro.clone(),
+        target: "/vol-ro".into(),
+        read_only: true,
+    });
+    let mounts = fastenv::launcher::barrier::JobMounts {
+        root: Some(job.root.clone()),
+        binds,
+    };
+    assert_eq!(mounts.check_shape(), Ok(()));
+    let mut spec = job.spec(&[
+        "/bin/sh",
+        "-c",
+        "echo w > /vol-rw/f; echo r > /vol-ro/f 2>/dev/null; echo ro-write=$?",
+    ]);
+    mounts.apply(&mut spec);
+    spec.cwd = "/".into();
+    let mut cmd = Command::new(GRANT_PATH);
+    cmd.args(spec.to_args())
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .stdin(Stdio::null());
+    let out = cmd.output().unwrap();
+    assert_ne!(out.status.code(), Some(ns::SETUP_FAILED), "{out:?}");
+    assert_eq!(std::fs::read(rw.join("f")).unwrap(), b"w\n");
+    assert!(!ro.join("f").exists(), "the read-only bind took a write");
+    assert!(String::from_utf8_lossy(&out.stdout).contains("ro-write=1"));
+}
+
 /// The prepare barrier holds a job inside its installed sandbox until a journal-authorized release, the
 /// release execs in the same process, and a closed barrier runs nothing (runtime-architecture chapter 7).
 #[test]
