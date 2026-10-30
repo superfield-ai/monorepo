@@ -621,15 +621,15 @@ and owner, and every profile that requires one is `incomplete` at best:
 
 | Case                                               | Profiles                        | Owner                               |
 | -------------------------------------------------- | ------------------------------- | ----------------------------------- |
-| Grant isolation                                    | the native three, `ci-isolated` | `fastenv-defeat-run-i5`             |
+| Grant isolation                                    | the native three, `ci-isolated` | `fastenv-seam-services`             |
 | Authorization of enrolled principals at a provider | the native three, `ci-isolated` | `fastenv-seam-services`             |
-| Image admission at the backend                     | all five                        | `fastenv-registry-authorized-cache` |
-| Networking paths and denials                       | the native three, `ci-isolated` | `fastenv-network-relay`             |
-| Volumes, writer fencing and hard quota             | the native three, `ci-isolated` | `fastenv-runtime-storage-quota`     |
+| Image admission at the backend                     | all five                        | `fastenv-seam-services`             |
+| Networking paths and denials                       | the native three, `ci-isolated` | `fastenv-seam-services`             |
+| Volumes, writer fencing and hard quota             | the native three, `ci-isolated` | `fastenv-seam-services`             |
 | Group OOM, CPU, pids and observed disk             | all five                        | `fastenv-seam-services`             |
-| Deadline survives daemon death                     | `native-worker`, `ci-isolated`  | `fastenv-runtime-watchdog`          |
+| Deadline survives daemon death                     | `native-worker`, `ci-isolated`  | `fastenv-seam-services`             |
 | CCSD activation and proxy-only mode                | `native-agent-proxy`            | `fastenv-credential-activation`     |
-| Log monitoring and redaction order                 | `native-agent-proxy`            | `fastenv-runtime-log-pipeline`      |
+| Log monitoring and redaction order                 | `native-agent-proxy`            | `fastenv-seam-services`             |
 | Controller fencing, reservations and drain         | `native-worker`                 | `melt-scheduler`                    |
 | Readiness and ingress                              | `native-service`, `local-app`   | `melt-runtime-fastenv-provider`     |
 | Recursive containment and non-escalation           | `native-nested`                 | `ctl-nested-containers-via-fastenv` |
@@ -675,6 +675,25 @@ containment and parent-owned lifetime per the confirmed 23 October 2026 requirem
 sibling services are explicitly distinct and never count as native nesting acceptance.
 Mechanism feasibility is left to the bounded prototype without weakening RL-1
 through RL-9 or payload I-5.
+
+### Native foundation evidence contract
+
+`conformance::foundation::NATIVE_FOUNDATION` (version 1, `FOUNDATION_CONTRACT_VERSION`) names the fifteen
+cases a native foundation pass needs. They cover seven mechanisms: authority, image, lifecycle, resource,
+network, volume and recovery. Each case has an open owning feature, held to `ACTIVE_OWNERS`. A merged feature
+cannot own a case, so the table above names `fastenv-seam-services` for every foundation gap.
+
+`FoundationContract::refusals` compares a recorded `FoundationRun` (head, base, kernel, profile, subject,
+results) with the contract and returns only reasons to refuse. It refuses a provider that is not Native, a
+tier below grant, an unprotected runner, an absent grant host, a missing or repeated case, a kind rewritten
+from refusal to positive, a refusal recorded as an assertion (or the reverse), a case that was skipped,
+not covered, unknown or refused as unsupported, a pass with no assertion, and any claim of
+`native-worker`, `native-agent-proxy`, `native-service` or `ci-isolated`. A foundation pass never advertises
+those profiles. `downstream_gaps` lists each of their other required cases with its owner.
+
+No Native provider serves version 1, so no run satisfies the contract. The journal fixture runs the matrix
+for real and the contract refuses it (`crates/fastenv/tests/native_foundation.rs`). That refusal is the
+evidence today.
 
 ### Layer cache, as implemented
 
