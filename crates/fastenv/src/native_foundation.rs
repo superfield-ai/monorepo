@@ -28,6 +28,10 @@
 // Status: observation, publication and acceptance are implemented and tested, including the defeat run.
 //         An integration is published as supported only when its configuration is present on the server.
 //         No Native provider run on a grant host exists, so no foundation pass is claimed.
+// Plan: fastenv-launcher-job-root-and-volume-mounts
+// Status: the pinned tree is chosen as the job's root (`ImageAdmission::job_root`) and `authorized-images`
+//         and `fenced-volumes` are published only when the launcher mounts. The kernel mount is advisory
+//         until a grant-host run.
 
 use crate::conformance::foundation::{
     FoundationContract, FoundationRefusal, FoundationRun, NATIVE_FOUNDATION,
@@ -133,7 +137,9 @@ pub fn observe(server: &Server) -> Observation {
                 // principal it does not enroll.
                 Integration::AuthenticatedClient => wired(),
                 Integration::AuthorizedImages => {
-                    if cfg.images.is_some() {
+                    if cfg.images.is_some() && !server.launcher_mounts() {
+                        unwired("the launcher mounts no job root, so every admitted image is refused at prepare")
+                    } else if cfg.images.is_some() {
                         wired()
                     } else {
                         unwired("no image admission is configured, so prepare admits an image by form only")
@@ -175,7 +181,9 @@ pub fn observe(server: &Server) -> Observation {
                     }
                 }
                 Integration::FencedVolumes => {
-                    if cfg.volumes.is_some() {
+                    if cfg.volumes.is_some() && !server.launcher_mounts() {
+                        unwired("the launcher mounts no volume, so a spec that names one is refused at prepare")
+                    } else if cfg.volumes.is_some() {
                         wired()
                     } else {
                         unwired("no operator volumes are configured, so a spec that names one is refused")
@@ -354,6 +362,17 @@ impl<T: DescriptorTransport + Send + Sync> ImageAdmission for LiveImageAdmission
             None => Err("pin-lost: no image pin is held for this incarnation".to_owned()),
             Some(p) => self.cache.recheck(p).map_err(|e| e.name().to_owned()),
         }
+    }
+
+    fn job_root(&self, holder: &str, verify: bool) -> Result<Option<std::path::PathBuf>, String> {
+        let g = self.pins.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(p) = g.get(holder) else {
+            return Err("pin-lost: no image pin is held for this incarnation".to_owned());
+        };
+        if verify {
+            self.cache.recheck(p).map_err(|e| e.name().to_owned())?;
+        }
+        Ok(Some(p.tree().to_path_buf()))
     }
 
     fn release(&self, holder: &str) {
