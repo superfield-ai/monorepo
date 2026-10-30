@@ -539,7 +539,9 @@ impl QuicControllerClient {
                     r.get(k)
                         .and_then(Value::as_str)
                         .map(str::to_string)
-                        .ok_or_else(|| ApiError::Rejected(format!("scheduler.workers: missing {k}")))
+                        .ok_or_else(|| {
+                            ApiError::Rejected(format!("scheduler.workers: missing {k}"))
+                        })
                 };
                 let n = |k: &str| {
                     r.get(k).and_then(Value::as_u64).ok_or_else(|| {
@@ -645,7 +647,11 @@ fn map_status_error(status: u16, body: &[u8]) -> ApiError {
         .unwrap_or_else(|| format!("status {status}"));
     let unsupported_op = serde_json::from_slice::<Value>(body)
         .ok()
-        .and_then(|v| v.get("error").and_then(Value::as_str).map(|e| e == "unsupported_op"))
+        .and_then(|v| {
+            v.get("error")
+                .and_then(Value::as_str)
+                .map(|e| e == "unsupported_op")
+        })
         .unwrap_or(false);
     match status {
         501 => ApiError::Unsupported(msg),

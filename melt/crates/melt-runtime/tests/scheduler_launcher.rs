@@ -461,7 +461,11 @@ impl Env {
     }
 
     fn acquire(&self, session: &str) -> u64 {
-        self.auth.acquire_controller(&who(session)).unwrap().epoch.get()
+        self.auth
+            .acquire_controller(&who(session))
+            .unwrap()
+            .epoch
+            .get()
     }
 
     fn bind(&self, session: &str, epoch: u64, r: &Replica, inc: &IncarnationId) -> Replica {
@@ -531,7 +535,10 @@ fn an_unreserved_or_unobserved_name_is_not_proof_of_none() {
     // The provider answered and has nothing under the name: proof of none.
     assert_eq!(l.lookup(&r.id), Observed::Known(None));
     // A replica the authority does not hold is unknown.
-    assert!(matches!(l.lookup("replica/shop/render/99"), Observed::Unknown { .. }));
+    assert!(matches!(
+        l.lookup("replica/shop/render/99"),
+        Observed::Unknown { .. }
+    ));
     // A provider that cannot answer is unknown, never empty.
     e.dbl.g().fail_snapshot = true;
     assert!(matches!(l.lookup(&r.id), Observed::Unknown { .. }));
@@ -551,8 +558,18 @@ fn a_failed_prepare_is_failed_and_a_lost_activate_is_unknown_and_never_started_t
     assert!(matches!(l.start(&r), Err(LaunchError::Unknown(_))));
     // The retry finds the prepared incarnation under the name and starts nothing more.
     assert!(matches!(l.start(&r), Err(LaunchError::Unknown(_))));
-    let creates = e.dbl.log().iter().filter(|s| s.starts_with("create:")).count();
-    let prepares = e.dbl.log().iter().filter(|s| s.starts_with("prepare:")).count();
+    let creates = e
+        .dbl
+        .log()
+        .iter()
+        .filter(|s| s.starts_with("create:"))
+        .count();
+    let prepares = e
+        .dbl
+        .log()
+        .iter()
+        .filter(|s| s.starts_with("prepare:"))
+        .count();
     assert_eq!((creates, prepares), (1, 1));
     // Lookup adopts it by incarnation.
     assert!(matches!(l.lookup(&r.id), Observed::Known(Some(_))));
@@ -600,7 +617,9 @@ fn a_stale_epoch_starts_nothing_and_the_defeat_run_shows_it_would() {
     assert!(e.dbl.log().is_empty(), "a fenced start mutates nothing");
 
     l.set_defeat(LauncherDefeat::DropEpochFence);
-    let inc = l.start(&stale).expect("without the fence the stale authority starts a process");
+    let inc = l
+        .start(&stale)
+        .expect("without the fence the stale authority starts a process");
     assert_eq!(e.dbl.lifecycle_of(&inc), Some(Lifecycle::Running));
 }
 

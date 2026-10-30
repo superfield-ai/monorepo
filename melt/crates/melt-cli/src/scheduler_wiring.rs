@@ -398,10 +398,25 @@ mod tests {
             openssl(
                 p,
                 &[
-                    "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
-                    "-nodes", "-keyout", "ca.key", "-out", "ca.pem", "-days", "2", "-subj",
-                    "/CN=melt-sched-test-ca", "-addext", "basicConstraints=critical,CA:TRUE",
-                    "-addext", "keyUsage=critical,keyCertSign",
+                    "req",
+                    "-x509",
+                    "-newkey",
+                    "ec",
+                    "-pkeyopt",
+                    "ec_paramgen_curve:prime256v1",
+                    "-nodes",
+                    "-keyout",
+                    "ca.key",
+                    "-out",
+                    "ca.pem",
+                    "-days",
+                    "2",
+                    "-subj",
+                    "/CN=melt-sched-test-ca",
+                    "-addext",
+                    "basicConstraints=critical,CA:TRUE",
+                    "-addext",
+                    "keyUsage=critical,keyCertSign",
                 ],
             );
             std::fs::write(
@@ -425,19 +440,45 @@ mod tests {
             openssl(
                 p,
                 &[
-                    "req", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes",
-                    "-keyout", &key, "-out", &csr, "-subj", &format!("/CN={name}"),
+                    "req",
+                    "-newkey",
+                    "ec",
+                    "-pkeyopt",
+                    "ec_paramgen_curve:prime256v1",
+                    "-nodes",
+                    "-keyout",
+                    &key,
+                    "-out",
+                    &csr,
+                    "-subj",
+                    &format!("/CN={name}"),
                 ],
             );
             openssl(
                 p,
                 &[
-                    "x509", "-req", "-in", &csr, "-CA", "ca.pem", "-CAkey", "ca.key",
-                    "-CAcreateserial", "-out", &pem, "-days", "2", "-extfile", "ext.cnf",
+                    "x509",
+                    "-req",
+                    "-in",
+                    &csr,
+                    "-CA",
+                    "ca.pem",
+                    "-CAkey",
+                    "ca.key",
+                    "-CAcreateserial",
+                    "-out",
+                    &pem,
+                    "-days",
+                    "2",
+                    "-extfile",
+                    "ext.cnf",
                 ],
             );
-            Identity::from_pem(&std::fs::read(p.join(&pem)).unwrap(), &std::fs::read(p.join(&key)).unwrap())
-                .unwrap()
+            Identity::from_pem(
+                &std::fs::read(p.join(&pem)).unwrap(),
+                &std::fs::read(p.join(&key)).unwrap(),
+            )
+            .unwrap()
         }
     }
 
@@ -549,7 +590,10 @@ mod tests {
         {
             let mut g = f.stub.state.lock().unwrap();
             g.pending = 7;
-            g.workers = vec![worker_row("w1", "i1", "accepting", Some(3)), worker_row("w2", "i2", "starting", None)];
+            g.workers = vec![
+                worker_row("w1", "i1", "accepting", Some(3)),
+                worker_row("w2", "i2", "starting", None),
+            ];
         }
         match f.api.pending("render") {
             Observed::Known(v) => {
@@ -576,7 +620,9 @@ mod tests {
     fn idle_bounds_round_toward_fewer_idle_workers() {
         let f = fixture();
         f.stub.state.lock().unwrap().idle = vec!["w1".into()];
-        assert!(matches!(f.api.idle_workers("render", 1_500, 15_999), Observed::Known(ids) if ids == ["w1"]));
+        assert!(
+            matches!(f.api.idle_workers("render", 1_500, 15_999), Observed::Known(ids) if ids == ["w1"])
+        );
         let g = f.stub.state.lock().unwrap();
         let (op, body) = g.calls.last().unwrap();
         assert_eq!(op, "scheduler.idle");
@@ -588,7 +634,12 @@ mod tests {
     #[test]
     fn an_operation_the_server_does_not_offer_is_refused_by_name_and_never_an_answer() {
         let f = fixture();
-        f.stub.state.lock().unwrap().not_offered.insert("scheduler.idle".into());
+        f.stub
+            .state
+            .lock()
+            .unwrap()
+            .not_offered
+            .insert("scheduler.idle".into());
         match f.api.idle_workers("render", 1_000, 5_000) {
             Observed::Unknown { operation } => {
                 assert!(operation.contains("idle_workers"), "{operation}");
@@ -618,10 +669,14 @@ mod tests {
         .unwrap();
         let api = QuicQueueApi::new(client, "render");
         match api.pending("render") {
-            Observed::Unknown { operation } => assert!(operation.contains("forbidden_caller"), "{operation}"),
+            Observed::Unknown { operation } => {
+                assert!(operation.contains("forbidden_caller"), "{operation}")
+            }
             other => panic!("{other:?}"),
         }
-        assert!(matches!(api.begin_drain("w1", "i1"), Err(QueueRefusal::Unavailable(m)) if m.contains("forbidden_caller")));
+        assert!(
+            matches!(api.begin_drain("w1", "i1"), Err(QueueRefusal::Unavailable(m)) if m.contains("forbidden_caller"))
+        );
         let _ = &f.client_id;
     }
 
@@ -629,7 +684,9 @@ mod tests {
     fn another_agent_type_is_refused_by_name_without_a_call() {
         let f = fixture();
         let before = f.stub.state.lock().unwrap().calls.len();
-        assert!(matches!(f.api.pending("other"), Observed::Unknown { operation } if operation.contains("bound to type render")));
+        assert!(
+            matches!(f.api.pending("other"), Observed::Unknown { operation } if operation.contains("bound to type render"))
+        );
         assert!(matches!(f.api.workers("other"), Observed::Unknown { .. }));
         assert_eq!(f.stub.state.lock().unwrap().calls.len(), before);
     }
@@ -642,12 +699,23 @@ mod tests {
             g.workers = vec![worker_row("w1", "i1", "accepting", Some(0))];
             g.claims = vec!["t1".into()];
         }
-        assert_eq!(f.api.begin_drain("w1", "i1").unwrap(), vec!["t1".to_owned()]);
+        assert_eq!(
+            f.api.begin_drain("w1", "i1").unwrap(),
+            vec!["t1".to_owned()]
+        );
         // The wrong incarnation is refused by the server, and the adapter does not read it as drained.
-        assert!(matches!(f.api.begin_drain("w1", "other"), Err(QueueRefusal::Unavailable(m)) if m.contains("worker_binding_mismatch")));
+        assert!(
+            matches!(f.api.begin_drain("w1", "other"), Err(QueueRefusal::Unavailable(m)) if m.contains("worker_binding_mismatch"))
+        );
         // A live claim refuses the unforced finish, and the forced finish hands the claims over.
-        assert_eq!(f.api.finish_drain("w1", "i1", false), Err(QueueRefusal::NotAccepting));
-        assert_eq!(f.api.finish_drain("w1", "i1", true).unwrap(), vec!["t1".to_owned()]);
+        assert_eq!(
+            f.api.finish_drain("w1", "i1", false),
+            Err(QueueRefusal::NotAccepting)
+        );
+        assert_eq!(
+            f.api.finish_drain("w1", "i1", true).unwrap(),
+            vec!["t1".to_owned()]
+        );
     }
 
     // ---- the runnable loop ------------------------------------------------------------------------------
@@ -676,11 +744,19 @@ mod tests {
             Generation::new(1)
         }
         fn holds(&self, _: &str, _: &Scope, inc: &IncarnationId) -> bool {
-            self.0.lock().unwrap().values().any(|(_, v)| v.iter().any(|i| i.id.as_ref() == Some(inc)))
+            self.0
+                .lock()
+                .unwrap()
+                .values()
+                .any(|(_, v)| v.iter().any(|i| i.id.as_ref() == Some(inc)))
         }
         fn liveness(&self, _: &str, _: &Scope, inc: &IncarnationId) -> Liveness {
             let g = self.0.lock().unwrap();
-            match g.values().flat_map(|(_, v)| v.iter()).find(|i| i.id.as_ref() == Some(inc)) {
+            match g
+                .values()
+                .flat_map(|(_, v)| v.iter())
+                .find(|i| i.id.as_ref() == Some(inc))
+            {
                 Some(i) if i.lifecycle == Some(Lifecycle::Running) => Liveness::Live,
                 Some(_) => Liveness::Gone,
                 None => Liveness::Unknown,
@@ -696,7 +772,9 @@ mod tests {
                 tiers: vec!["grant".into()],
                 profiles: vec!["native-worker".into()],
                 credential_modes: vec!["none".into()],
-                operations: ["create", "prepare", "activate", "stop", "remove"].map(String::from).to_vec(),
+                operations: ["create", "prepare", "activate", "stop", "remove"]
+                    .map(String::from)
+                    .to_vec(),
                 egress_endpoints: vec![],
                 network_admission: NetworkAdmission::None,
                 ingress_endpoints: vec![],
@@ -715,38 +793,72 @@ mod tests {
             let mut g = self.0.lock().unwrap();
             let state = match &env.body {
                 Mutation::Create { spec } => {
-                    g.insert(name, (true, vec![Inc { env: spec.env.clone(), ..Inc::default() }]));
-                    OperationState::Succeeded { result: json!({"generation": 1}) }
+                    g.insert(
+                        name,
+                        (
+                            true,
+                            vec![Inc {
+                                env: spec.env.clone(),
+                                ..Inc::default()
+                            }],
+                        ),
+                    );
+                    OperationState::Succeeded {
+                        result: json!({"generation": 1}),
+                    }
                 }
                 Mutation::Prepare => {
                     let n = g.values().map(|(_, v)| v.len()).sum::<usize>() as u64 + 1;
-                    let id = IncarnationId::parse(&format!("22222222-0000-4000-8000-{n:012x}")).unwrap();
+                    let id =
+                        IncarnationId::parse(&format!("22222222-0000-4000-8000-{n:012x}")).unwrap();
                     let (_, incs) = g.get_mut(&name).unwrap();
                     let slot = incs.last_mut().unwrap();
                     slot.id = Some(id.clone());
                     slot.lifecycle = Some(Lifecycle::Prepared);
-                    OperationState::Succeeded { result: json!({"incarnation": id.to_string()}) }
+                    OperationState::Succeeded {
+                        result: json!({"incarnation": id.to_string()}),
+                    }
                 }
                 Mutation::Activate => {
                     let want = env.incarnation.clone().unwrap();
-                    for i in g.get_mut(&name).unwrap().1.iter_mut().filter(|i| i.id.as_ref() == Some(&want)) {
+                    for i in g
+                        .get_mut(&name)
+                        .unwrap()
+                        .1
+                        .iter_mut()
+                        .filter(|i| i.id.as_ref() == Some(&want))
+                    {
                         i.lifecycle = Some(Lifecycle::Running);
                     }
                     OperationState::Succeeded { result: json!({}) }
                 }
                 Mutation::Stop { .. } | Mutation::Remove => {
                     let want = env.incarnation.clone().unwrap();
-                    for i in g.get_mut(&name).unwrap().1.iter_mut().filter(|i| i.id.as_ref() == Some(&want)) {
+                    for i in g
+                        .get_mut(&name)
+                        .unwrap()
+                        .1
+                        .iter_mut()
+                        .filter(|i| i.id.as_ref() == Some(&want))
+                    {
                         i.lifecycle = Some(Lifecycle::Exited);
                     }
                     OperationState::Succeeded { result: json!({}) }
                 }
-                other => OperationState::Failed { reason: format!("no {}", other.op()) },
+                other => OperationState::Failed {
+                    reason: format!("no {}", other.op()),
+                },
             };
-            Ok(Operation { request: env.request.clone(), digest: env.body_digest(), state })
+            Ok(Operation {
+                request: env.request.clone(),
+                digest: env.body_digest(),
+                state,
+            })
         }
         fn operation(&self, _: &SessionId, _: &RequestId) -> Result<Operation, BackendError> {
-            Err(BackendError::Backend("double keeps no operation log".into()))
+            Err(BackendError::Backend(
+                "double keeps no operation log".into(),
+            ))
         }
         fn snapshot(&self, scope: &Scope) -> Result<Snapshot, BackendError> {
             let g = self.0.lock().unwrap();
@@ -762,7 +874,11 @@ mod tests {
                     note: None,
                 }
             });
-            Ok(Snapshot { revision: 0, cursor: Cursor(0), services: services.into_iter().collect() })
+            Ok(Snapshot {
+                revision: 0,
+                cursor: Cursor(0),
+                services: services.into_iter().collect(),
+            })
         }
         fn events(&self, _: &Scope, _: Cursor) -> Result<EventStream, BackendError> {
             Err(BackendError::Backend("none".into()))
@@ -808,14 +924,19 @@ mod tests {
             session: "aaaaaaaa-0000-4000-8000-000000000001".into(),
             generation: 1,
             template: ServiceSpec {
-                image: ImageRef { repository: "acme/worker".into(), digest: format!("sha256:{}", "a".repeat(64)) },
+                image: ImageRef {
+                    repository: "acme/worker".into(),
+                    digest: format!("sha256:{}", "a".repeat(64)),
+                },
                 command: vec!["/worker".into()],
                 env: BTreeMap::new(),
                 network: NetworkSpec::default(),
                 limits: Limits::default(),
                 tier: "grant".into(),
                 profile: "native-worker".into(),
-                credentials: Credentials { mode: "none".into() },
+                credentials: Credentials {
+                    mode: "none".into(),
+                },
                 volumes: vec![],
                 files: vec![],
                 readiness: None,
@@ -830,9 +951,15 @@ mod tests {
     }
 
     fn authority(dir: &Path, dbl: &Dbl) -> Arc<Reservations> {
-        let config = DomainConfig { capacity: resources(true), control_plane: resources(false), headroom: resources(false) };
+        let config = DomainConfig {
+            capacity: resources(true),
+            control_plane: resources(false),
+            headroom: resources(false),
+        };
         let ledger = Ledger::open(&dir.join("admission"), config).unwrap();
-        ledger.add_grant(DOMAIN, "grant-root", config.work_budget().unwrap()).unwrap();
+        ledger
+            .add_grant(DOMAIN, "grant-root", config.work_budget().unwrap())
+            .unwrap();
         let settings = Settings {
             grant_node: "grant-root".into(),
             grant_limits: resources(true),
@@ -857,7 +984,11 @@ mod tests {
         let dir = tmp("melt-sched-legacy");
         let dbl = Dbl::default();
         let client = QuicControllerClient::connect(
-            f.stub.server.local_addr(), "localhost", &f.client_id, &f._pki.trust(), "tenant_a",
+            f.stub.server.local_addr(),
+            "localhost",
+            &f.client_id,
+            &f._pki.trust(),
+            "tenant_a",
         )
         .unwrap();
         let err = wire(
@@ -870,8 +1001,14 @@ mod tests {
         .err()
         .expect("legacy is refused");
         assert!(err.contains("legacy launcher is the default"), "{err}");
-        assert!(dbl.0.lock().unwrap().is_empty(), "no provider call was made");
-        assert!(f.stub.state.lock().unwrap().calls.is_empty(), "no queue call was made");
+        assert!(
+            dbl.0.lock().unwrap().is_empty(),
+            "no provider call was made"
+        );
+        assert!(
+            f.stub.state.lock().unwrap().calls.is_empty(),
+            "no queue call was made"
+        );
     }
 
     #[test]
@@ -880,7 +1017,11 @@ mod tests {
         let dir = tmp("melt-sched-loop");
         let dbl = Dbl::default();
         let client = QuicControllerClient::connect(
-            f.stub.server.local_addr(), "localhost", &f.client_id, &f._pki.trust(), "tenant_a",
+            f.stub.server.local_addr(),
+            "localhost",
+            &f.client_id,
+            &f._pki.trust(),
+            "tenant_a",
         )
         .unwrap();
         let mut wired = wire(
@@ -919,11 +1060,21 @@ mod tests {
         let ticks = {
             let events = &mut events;
             run_loop(&mut wired, &stop, |r, _| {
-                for s in &r.started { events.push(format!("started {s}")); }
-                for s in &r.ready { events.push(format!("ready {s}")); }
-                for s in &r.draining { events.push(format!("draining {s}")); }
-                for s in &r.stopped { events.push(format!("stopped {s}")); }
-                for s in &r.released { events.push(format!("released {s}")); }
+                for s in &r.started {
+                    events.push(format!("started {s}"));
+                }
+                for s in &r.ready {
+                    events.push(format!("ready {s}"));
+                }
+                for s in &r.draining {
+                    events.push(format!("draining {s}"));
+                }
+                for s in &r.stopped {
+                    events.push(format!("stopped {s}"));
+                }
+                for s in &r.released {
+                    events.push(format!("released {s}"));
+                }
                 *seen2.lock().unwrap() = r.clone();
                 if events.iter().any(|e| e.starts_with("released")) {
                     stop3.store(true, Ordering::SeqCst);
@@ -933,15 +1084,38 @@ mod tests {
         stop.store(true, Ordering::SeqCst);
         worker.join().unwrap();
         assert!(ticks > 1);
-        let order: Vec<&str> = events.iter().map(|e| e.split(' ').next().unwrap()).collect();
-        let pos = |w: &str| order.iter().position(|e| *e == w).unwrap_or_else(|| panic!("{w} missing in {events:?}"));
-        assert!(pos("started") < pos("ready") && pos("ready") < pos("draining") && pos("draining") < pos("released"), "{events:?}");
+        let order: Vec<&str> = events
+            .iter()
+            .map(|e| e.split(' ').next().unwrap())
+            .collect();
+        let pos = |w: &str| {
+            order
+                .iter()
+                .position(|e| *e == w)
+                .unwrap_or_else(|| panic!("{w} missing in {events:?}"))
+        };
+        assert!(
+            pos("started") < pos("ready")
+                && pos("ready") < pos("draining")
+                && pos("draining") < pos("released"),
+            "{events:?}"
+        );
         // The idle drain went through the authenticated transport, naming the exact incarnation.
         let g = f.stub.state.lock().unwrap();
-        let drain = g.calls.iter().find(|(op, _)| op == "worker.drain").expect("drained over the transport");
-        assert!(drain.1["incarnation"].as_str().unwrap().starts_with("22222222-"));
+        let drain = g
+            .calls
+            .iter()
+            .find(|(op, _)| op == "worker.drain")
+            .expect("drained over the transport");
+        assert!(drain.1["incarnation"]
+            .as_str()
+            .unwrap()
+            .starts_with("22222222-"));
         // And the launcher stopped that incarnation. Nothing is left running.
-        assert!(dbl.running().is_empty(), "the exact incarnation was stopped");
+        assert!(
+            dbl.running().is_empty(),
+            "the exact incarnation was stopped"
+        );
     }
 }
 
@@ -952,7 +1126,6 @@ mod tests {
 #[cfg(test)]
 mod real_queue_tests {
     use super::tests::Pki;
-    use melt_quic::Identity;
     use super::*;
     use melt_core::Redacted;
     use melt_data::init::{default_roles_for, run, InitPlan};
@@ -960,6 +1133,7 @@ mod real_queue_tests {
     use melt_queue::api::{ControllerBinding, WorkerApiHandler, WorkerApiServer, WorkerBinding};
     use melt_queue::registry::{ActivityReport, Registration, ReportedState};
     use melt_queue::{apply, NewTask, Queue};
+    use melt_quic::Identity;
     use melt_runtime::testpg::{shared, Scope, DATABASE, USER};
 
     fn opts(pg: &Scope, user: &str, pw: &str, db: &str) -> ConnectOptions {
@@ -994,18 +1168,51 @@ mod real_queue_tests {
             .into_iter()
             .map(|r| (r, Redacted::new("pw".to_string())))
             .collect();
-        run(&InitPlan { admin: opts(&pg, USER, &pg.password, DATABASE), roles }).unwrap();
-        apply(&mut Connection::connect(&opts(&pg, USER, &pg.password, &pg.name("superfield_app"))).unwrap()).unwrap();
-        let queue = Arc::new(Queue::new(Pool::new(opts(&pg, &pg.name("app_rw"), "pw", &pg.name("superfield_app")), 8)));
+        run(&InitPlan {
+            admin: opts(&pg, USER, &pg.password, DATABASE),
+            roles,
+        })
+        .unwrap();
+        apply(
+            &mut Connection::connect(&opts(&pg, USER, &pg.password, &pg.name("superfield_app")))
+                .unwrap(),
+        )
+        .unwrap();
+        let queue = Arc::new(Queue::new(Pool::new(
+            opts(&pg, &pg.name("app_rw"), "pw", &pg.name("superfield_app")),
+            8,
+        )));
         let handler = WorkerApiHandler::new(Arc::clone(&queue));
 
         let pki = Pki::new();
-        let (server_id, ctrl_id, other_id) = (pki.issue("api"), pki.issue("controller"), pki.issue("stranger"));
-        let server = WorkerApiServer::bind("127.0.0.1:0".parse().unwrap(), &server_id, &pki.trust(), Arc::clone(&handler)).unwrap();
-        handler.enroll_controller(ctrl_id.fingerprint(), ControllerBinding { tenant: "tenant_a".into() });
+        let (server_id, ctrl_id, other_id) = (
+            pki.issue("api"),
+            pki.issue("controller"),
+            pki.issue("stranger"),
+        );
+        let server = WorkerApiServer::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            &server_id,
+            &pki.trust(),
+            Arc::clone(&handler),
+        )
+        .unwrap();
+        handler.enroll_controller(
+            ctrl_id.fingerprint(),
+            ControllerBinding {
+                tenant: "tenant_a".into(),
+            },
+        );
         let connect = |id: &Identity| {
             QuicQueueApi::new(
-                QuicControllerClient::connect(server.local_addr(), "localhost", id, &pki.trust(), "tenant_a").unwrap(),
+                QuicControllerClient::connect(
+                    server.local_addr(),
+                    "localhost",
+                    id,
+                    &pki.trust(),
+                    "tenant_a",
+                )
+                .unwrap(),
                 "render",
             )
         };
@@ -1013,25 +1220,63 @@ mod real_queue_tests {
 
         // A type with no registered view cannot be counted. The API refuses, and the adapter reads that as
         // unobserved, never as zero pending.
-        assert!(matches!(api.pending("render"), Observed::Unknown { operation } if operation.contains("no view")));
+        assert!(
+            matches!(api.pending("render"), Observed::Unknown { operation } if operation.contains("no view"))
+        );
         melt_queue::views::create_type_view(
-            &mut Connection::connect(&opts(&pg, USER, &pg.password, &pg.name("superfield_app"))).unwrap(),
+            &mut Connection::connect(&opts(&pg, USER, &pg.password, &pg.name("superfield_app")))
+                .unwrap(),
             "render",
             &pg.name("app_rw"),
         )
         .unwrap();
         // Empty registry, empty queue: the real API answers, and the answer is a known zero.
-        queue.enqueue(&NewTask::new("render", "run_step", &serde_json::json!({"item_id": "a"}), "k1")).unwrap();
-        queue.enqueue(&NewTask::new("render", "run_step", &serde_json::json!({"item_id": "b"}), "k2")).unwrap();
+        queue
+            .enqueue(&NewTask::new(
+                "render",
+                "run_step",
+                &serde_json::json!({"item_id": "a"}),
+                "k1",
+            ))
+            .unwrap();
+        queue
+            .enqueue(&NewTask::new(
+                "render",
+                "run_step",
+                &serde_json::json!({"item_id": "b"}),
+                "k2",
+            ))
+            .unwrap();
         assert!(matches!(api.pending("render"), Observed::Known(v) if v.pending == 2));
         assert!(matches!(api.workers("render"), Observed::Known(v) if v.is_empty()));
 
         // A worker registers under the replica ID and incarnation, then reports accepting and idle.
-        queue.register_worker(&Registration { agent_type: "render", worker_id: "replica/shop/render/1", incarnation: "inc-1", slots: 1 }).unwrap();
-        queue.report_activity(&ActivityReport { worker_id: "replica/shop/render/1", incarnation: "inc-1", seq: 1, state: ReportedState::Accepting, claim_ids: &[], free_slots: 1 }).unwrap();
+        queue
+            .register_worker(&Registration {
+                agent_type: "render",
+                worker_id: "replica/shop/render/1",
+                incarnation: "inc-1",
+                slots: 1,
+            })
+            .unwrap();
+        queue
+            .report_activity(&ActivityReport {
+                worker_id: "replica/shop/render/1",
+                incarnation: "inc-1",
+                seq: 1,
+                state: ReportedState::Accepting,
+                claim_ids: &[],
+                free_slots: 1,
+            })
+            .unwrap();
         handler.enroll_worker(
             "worker-fingerprint",
-            WorkerBinding { tenant: "tenant_a".into(), agent_type: "render".into(), worker_id: "replica/shop/render/1".into(), incarnation: "inc-1".into() },
+            WorkerBinding {
+                tenant: "tenant_a".into(),
+                agent_type: "render".into(),
+                worker_id: "replica/shop/render/1".into(),
+                incarnation: "inc-1".into(),
+            },
         );
         match api.workers("render") {
             Observed::Known(v) => {
@@ -1042,19 +1287,38 @@ mod real_queue_tests {
             }
             other => panic!("{other:?}"),
         }
-        assert!(matches!(api.idle_workers("render", 0, 60_000), Observed::Known(ids) if ids == ["replica/shop/render/1"]));
+        assert!(
+            matches!(api.idle_workers("render", 0, 60_000), Observed::Known(ids) if ids == ["replica/shop/render/1"])
+        );
 
         // A caller that is not an enrolled controller reads nothing and drains nothing.
         let stranger = connect(&other_id);
-        assert!(matches!(stranger.pending("render"), Observed::Unknown { operation } if operation.contains("forbidden_caller")));
-        assert!(stranger.begin_drain("replica/shop/render/1", "inc-1").is_err());
+        assert!(
+            matches!(stranger.pending("render"), Observed::Unknown { operation } if operation.contains("forbidden_caller"))
+        );
+        assert!(stranger
+            .begin_drain("replica/shop/render/1", "inc-1")
+            .is_err());
 
         // The wrong incarnation is refused by the real binding check, and the worker stays accepting.
-        assert!(api.begin_drain("replica/shop/render/1", "inc-wrong").is_err());
-        assert!(matches!(api.workers("render"), Observed::Known(v) if v[0].state == WorkerReg::Accepting));
+        assert!(api
+            .begin_drain("replica/shop/render/1", "inc-wrong")
+            .is_err());
+        assert!(
+            matches!(api.workers("render"), Observed::Known(v) if v[0].state == WorkerReg::Accepting)
+        );
         // The exact incarnation drains, and the unforced finish succeeds with no live claim.
-        assert_eq!(api.begin_drain("replica/shop/render/1", "inc-1").unwrap(), Vec::<String>::new());
-        assert!(matches!(api.workers("render"), Observed::Known(v) if v[0].state == WorkerReg::Draining));
-        assert_eq!(api.finish_drain("replica/shop/render/1", "inc-1", false).unwrap(), Vec::<String>::new());
+        assert_eq!(
+            api.begin_drain("replica/shop/render/1", "inc-1").unwrap(),
+            Vec::<String>::new()
+        );
+        assert!(
+            matches!(api.workers("render"), Observed::Known(v) if v[0].state == WorkerReg::Draining)
+        );
+        assert_eq!(
+            api.finish_drain("replica/shop/render/1", "inc-1", false)
+                .unwrap(),
+            Vec::<String>::new()
+        );
     }
 }

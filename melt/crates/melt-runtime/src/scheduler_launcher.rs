@@ -541,7 +541,14 @@ impl Launcher for NativeLauncher {
         }
 
         // 2. Prepare. The incarnation is allocated here.
-        let env = self.envelope(replica, &scope, "prepare", generation, None, Mutation::Prepare);
+        let env = self.envelope(
+            replica,
+            &scope,
+            "prepare",
+            generation,
+            None,
+            Mutation::Prepare,
+        );
         let inc = match self.run(&env) {
             Ok(OperationState::Succeeded { result }) => result
                 .get("incarnation")
@@ -589,7 +596,9 @@ impl Launcher for NativeLauncher {
             Ok(OperationState::Unknown { reason }) => {
                 Err(LaunchError::Unknown(format!("activate: {reason}")))
             }
-            Ok(OperationState::Pending) => Err(LaunchError::Unknown("activate still pending".into())),
+            Ok(OperationState::Pending) => {
+                Err(LaunchError::Unknown("activate still pending".into()))
+            }
             Err(e) => Err(unknown_or_failed(e)),
         }
     }
