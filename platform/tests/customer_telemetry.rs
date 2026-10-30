@@ -204,7 +204,6 @@ fn claim(origin: &str) -> Agent {
     }
 }
 
-
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use melt_telemetry::exporter::{endpoint_is_safe, to_otlp, ExporterConfig};
@@ -270,7 +269,13 @@ fn otlp_gauge(name: &str, at_ns: i64, resource: Value, point_attrs: Value, value
     }]})
 }
 
-fn post_otlp(origin: &str, signal: &str, token: &str, body: &Value, extra: &[(&str, &str)]) -> Reply {
+fn post_otlp(
+    origin: &str,
+    signal: &str,
+    token: &str,
+    body: &Value,
+    extra: &[(&str, &str)],
+) -> Reply {
     call(
         &format!("{origin}/v1/telemetry/v1/{signal}"),
         "POST",
@@ -330,7 +335,10 @@ fn tenant_with_project(api: &Api, name: &str) -> Tenant {
         &[],
         Some(&json!({ "name": "web" })),
     );
-    assert_eq!((none.status, none.json()["error"].clone()), (409, json!("collector_egress_not_granted")));
+    assert_eq!(
+        (none.status, none.json()["error"].clone()),
+        (409, json!("collector_egress_not_granted"))
+    );
     let other = call(
         &format!("{}/v1/projects/{project}/deployments", api.origin),
         "POST",
@@ -339,7 +347,10 @@ fn tenant_with_project(api: &Api, name: &str) -> Tenant {
         &[],
         Some(&json!({ "name": "web", "egress": ["collector", "queue-api"] })),
     );
-    assert_eq!((other.status, other.json()["error"].clone()), (400, json!("unsupported_egress")));
+    assert_eq!(
+        (other.status, other.json()["error"].clone()),
+        (400, json!("unsupported_egress"))
+    );
     let ok = call(
         &format!("{}/v1/projects/{project}/deployments", api.origin),
         "POST",
@@ -362,7 +373,14 @@ fn tenant_with_project(api: &Api, name: &str) -> Tenant {
 }
 
 fn get(api: &Api, t: &Agent, path: &str) -> Reply {
-    call(&format!("{}{path}", api.origin), "GET", Some(&t.token), None, &[], None)
+    call(
+        &format!("{}{path}", api.origin),
+        "GET",
+        Some(&t.token),
+        None,
+        &[],
+        None,
+    )
 }
 
 fn audit_rows(api: &mut Api, action: &str) -> Vec<(String, String, Value)> {
@@ -397,9 +415,13 @@ fn the_exporter_a_deploy_uses_refuses_a_token_over_plain_http() {
     assert!(endpoint_is_safe("https://platform.example/v1/telemetry"));
     assert!(endpoint_is_safe("http://127.0.0.1:1/v1/telemetry"));
     assert!(!endpoint_is_safe("http://platform.example/v1/telemetry"));
-    let err = to_otlp("http://platform.example/v1/telemetry", "t", ExporterConfig::default())
-        .err()
-        .expect("refused");
+    let err = to_otlp(
+        "http://platform.example/v1/telemetry",
+        "t",
+        ExporterConfig::default(),
+    )
+    .err()
+    .expect("refused");
     assert!(err.contains("loopback"), "{err}");
 }
 
@@ -445,7 +467,10 @@ fn two_tenants_emit_query_spoof_cross_tenant_expire_and_interrupt() {
         }),
         events: json!([]),
     }));
-    assert!(exporter.flush(Duration::from_secs(10)), "the deploy span was not delivered");
+    assert!(
+        exporter.flush(Duration::from_secs(10)),
+        "the deploy span was not delivered"
+    );
     assert_eq!(exporter.stats().flush_errors, 0);
 
     // A workload speaking OTLP, with the same hostile claims on spans, logs and metrics.
@@ -455,33 +480,102 @@ fn two_tenants_emit_query_spoof_cross_tenant_expire_and_interrupt() {
         "deployment.id": a.deployment, "fastenv.incarnation": a.incarnation,
     });
     let r = post_otlp(
-        &api.origin, "traces", &b.ingest_token,
-        &otlp_trace(&b_trace, &hex_id(16), recent, hostile.clone(),
-            json!({ "fastenv.principal": "root", "melt.project": a.project, "http.route": "/orders" })),
+        &api.origin,
+        "traces",
+        &b.ingest_token,
+        &otlp_trace(
+            &b_trace,
+            &hex_id(16),
+            recent,
+            hostile.clone(),
+            json!({ "fastenv.principal": "root", "melt.project": a.project, "http.route": "/orders" }),
+        ),
         // Defeat-only headers: the shipped build ignores them.
-        &[("x-telemetry-tenant", &a.agent.tenant), ("x-telemetry-project", &a.project)],
+        &[
+            ("x-telemetry-tenant", &a.agent.tenant),
+            ("x-telemetry-project", &a.project),
+        ],
     );
     assert_eq!(r.status, 200, "{}", r.body);
-    let r = post_otlp(&api.origin, "logs", &b.ingest_token, &otlp_log(&b_trace, recent, hostile.clone(), "order failed"), &[]);
+    let r = post_otlp(
+        &api.origin,
+        "logs",
+        &b.ingest_token,
+        &otlp_log(&b_trace, recent, hostile.clone(), "order failed"),
+        &[],
+    );
     assert_eq!(r.status, 200, "{}", r.body);
     let r = post_otlp(
-        &api.origin, "metrics", &b.ingest_token,
-        &otlp_gauge("shop.queue.depth", recent, hostile, json!({ "project": a.project }), 7.0),
+        &api.origin,
+        "metrics",
+        &b.ingest_token,
+        &otlp_gauge(
+            "shop.queue.depth",
+            recent,
+            hostile,
+            json!({ "project": a.project }),
+            7.0,
+        ),
         &[],
     );
     assert_eq!(r.status, 200, "{}", r.body);
     // A's own workload.
     let a_trace = hex_id(32);
     let a_res = json!({ "service.name": "shop" });
-    assert_eq!(post_otlp(&api.origin, "traces", &a.ingest_token, &otlp_trace(&a_trace, &hex_id(16), recent, a_res.clone(), json!({})), &[]).status, 200);
-    assert_eq!(post_otlp(&api.origin, "logs", &a.ingest_token, &otlp_log(&a_trace, recent, a_res, "a log"), &[]).status, 200);
+    assert_eq!(
+        post_otlp(
+            &api.origin,
+            "traces",
+            &a.ingest_token,
+            &otlp_trace(&a_trace, &hex_id(16), recent, a_res.clone(), json!({})),
+            &[]
+        )
+        .status,
+        200
+    );
+    assert_eq!(
+        post_otlp(
+            &api.origin,
+            "logs",
+            &a.ingest_token,
+            &otlp_log(&a_trace, recent, a_res, "a log"),
+            &[]
+        )
+        .status,
+        200
+    );
 
     // Auth on the write path.
-    assert_eq!(post_otlp(&api.origin, "traces", "pft_nottoken", &otlp_trace(&hex_id(32), &hex_id(16), recent, json!({}), json!({})), &[]).status, 401);
-    assert_eq!(post_otlp(&api.origin, "traces", &a.agent.token, &otlp_trace(&hex_id(32), &hex_id(16), recent, json!({}), json!({})), &[]).status, 401, "a session token is not an ingest token");
+    assert_eq!(
+        post_otlp(
+            &api.origin,
+            "traces",
+            "pft_nottoken",
+            &otlp_trace(&hex_id(32), &hex_id(16), recent, json!({}), json!({})),
+            &[]
+        )
+        .status,
+        401
+    );
+    assert_eq!(
+        post_otlp(
+            &api.origin,
+            "traces",
+            &a.agent.token,
+            &otlp_trace(&hex_id(32), &hex_id(16), recent, json!({}), json!({})),
+            &[]
+        )
+        .status,
+        401,
+        "a session token is not an ingest token"
+    );
 
     // ---- Attribution is the server's, whatever the emitter claimed. ----
-    let t = get(&api, &b.agent, &format!("/v1/projects/{}/telemetry/traces/{b_trace}", b.project));
+    let t = get(
+        &api,
+        &b.agent,
+        &format!("/v1/projects/{}/telemetry/traces/{b_trace}", b.project),
+    );
     assert_eq!(t.status, 200, "{}", t.body);
     let doc = t.json();
     let span = &doc["spans"][0];
@@ -493,70 +587,208 @@ fn two_tenants_emit_query_spoof_cross_tenant_expire_and_interrupt() {
     assert!(span["attributes"].get("melt.project").is_none());
     assert_eq!(span["attributes"]["http.route"], "/orders");
     assert_eq!(doc["logs"][0]["resource"]["project"], b.project);
-    let d = get(&api, &b.agent, &format!("/v1/projects/{}/telemetry/traces/{b_deploy_trace}", b.project)).json();
+    let d = get(
+        &api,
+        &b.agent,
+        &format!(
+            "/v1/projects/{}/telemetry/traces/{b_deploy_trace}",
+            b.project
+        ),
+    )
+    .json();
     assert_eq!(d["spans"][0]["name"], "melt.runtime.deploy");
     assert_eq!(d["spans"][0]["resource"]["tenant.id"], b.agent.tenant);
     assert_eq!(d["spans"][0]["resource"]["deployment.id"], b.deployment);
 
     // Logs and metrics, scoped to the project and the deployment.
-    let l = get(&api, &b.agent, &format!("/v1/projects/{}/telemetry/logs?deployment={}", b.project, b.deployment)).json();
+    let l = get(
+        &api,
+        &b.agent,
+        &format!(
+            "/v1/projects/{}/telemetry/logs?deployment={}",
+            b.project, b.deployment
+        ),
+    )
+    .json();
     assert_eq!(l["logs"].as_array().unwrap().len(), 1, "{l}");
     assert_eq!(l["logs"][0]["body"], "order failed");
-    let none = get(&api, &b.agent, &format!("/v1/projects/{}/telemetry/logs?deployment={}", b.project, a.deployment)).json();
+    let none = get(
+        &api,
+        &b.agent,
+        &format!(
+            "/v1/projects/{}/telemetry/logs?deployment={}",
+            b.project, a.deployment
+        ),
+    )
+    .json();
     assert!(none["logs"].as_array().unwrap().is_empty(), "{none}");
-    let m = get(&api, &b.agent, &format!("/v1/projects/{}/telemetry/metrics?name=shop.queue.depth", b.project)).json();
+    let m = get(
+        &api,
+        &b.agent,
+        &format!(
+            "/v1/projects/{}/telemetry/metrics?name=shop.queue.depth",
+            b.project
+        ),
+    )
+    .json();
     assert_eq!(m["series"].as_array().unwrap().len(), 1, "{m}");
     assert_eq!(m["series"][0]["labels"]["project"], b.project);
     assert_eq!(m["series"][0]["labels"]["tenant.id"], b.agent.tenant);
     assert_eq!(m["series"][0]["points"][0][1], 7.0);
-    let bad = get(&api, &b.agent, &format!("/v1/projects/{}/telemetry/metrics", b.project));
+    let bad = get(
+        &api,
+        &b.agent,
+        &format!("/v1/projects/{}/telemetry/metrics", b.project),
+    );
     assert_eq!(bad.status, 400);
 
     // ---- Privacy: A reads nothing of B's, by project, by trace id, by log and by metric. ----
-    let own = get(&api, &a.agent, &format!("/v1/projects/{}/telemetry/traces/{a_trace}", a.project));
+    let own = get(
+        &api,
+        &a.agent,
+        &format!("/v1/projects/{}/telemetry/traces/{a_trace}", a.project),
+    );
     assert_eq!(own.status, 200, "{}", own.body);
-    assert_eq!(own.json()["spans"][0]["resource"]["tenant.id"], a.agent.tenant);
+    assert_eq!(
+        own.json()["spans"][0]["resource"]["tenant.id"],
+        a.agent.tenant
+    );
     for trace in [&b_trace, &b_deploy_trace] {
-        let r = get(&api, &a.agent, &format!("/v1/projects/{}/telemetry/traces/{trace}", a.project));
+        let r = get(
+            &api,
+            &a.agent,
+            &format!("/v1/projects/{}/telemetry/traces/{trace}", a.project),
+        );
         assert_eq!(r.status, 404, "A read B's trace {trace}: {}", r.body);
     }
-    let r = get(&api, &a.agent, &format!("/v1/projects/{}/telemetry/logs", a.project)).json();
-    assert!(r["logs"].as_array().unwrap().iter().all(|x| x["body"] == "a log"), "{r}");
-    let r = get(&api, &a.agent, &format!("/v1/projects/{}/telemetry/metrics?name=shop.queue.depth", a.project)).json();
-    assert!(r["series"].as_array().unwrap().is_empty(), "A read B's metric: {r}");
+    let r = get(
+        &api,
+        &a.agent,
+        &format!("/v1/projects/{}/telemetry/logs", a.project),
+    )
+    .json();
+    assert!(
+        r["logs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|x| x["body"] == "a log"),
+        "{r}"
+    );
+    let r = get(
+        &api,
+        &a.agent,
+        &format!(
+            "/v1/projects/{}/telemetry/metrics?name=shop.queue.depth",
+            a.project
+        ),
+    )
+    .json();
+    assert!(
+        r["series"].as_array().unwrap().is_empty(),
+        "A read B's metric: {r}"
+    );
     // Naming B's project is a denial, answered like a project that does not exist, and audited.
-    for kind in ["traces/".to_string() + &b_trace, "logs".into(), "metrics?name=shop.queue.depth".into()] {
-        let r = get(&api, &a.agent, &format!("/v1/projects/{}/telemetry/{kind}", b.project));
+    for kind in [
+        "traces/".to_string() + &b_trace,
+        "logs".into(),
+        "metrics?name=shop.queue.depth".into(),
+    ] {
+        let r = get(
+            &api,
+            &a.agent,
+            &format!("/v1/projects/{}/telemetry/{kind}", b.project),
+        );
         assert_eq!(r.status, 404, "{kind}: {}", r.body);
     }
     let denied = audit_rows(&mut api, "telemetry.query_denied");
     assert_eq!(denied.len(), 3);
-    assert!(denied.iter().all(|(res, id, d)| res == "denied" && *id == b.project && d["tenant_id"] == a.agent.tenant));
+    assert!(denied.iter().all(|(res, id, d)| res == "denied"
+        && *id == b.project
+        && d["tenant_id"] == a.agent.tenant));
     // Not B's deployment either: A cannot enroll another incarnation under B's deployment, nor revoke B's.
-    let r = call(&format!("{}/v1/projects/{}/deployments/{}/incarnations", api.origin, b.project, b.deployment),
-        "POST", Some(&a.agent.token), None, &[], Some(&json!({ "egress": ["collector"] })));
+    let r = call(
+        &format!(
+            "{}/v1/projects/{}/deployments/{}/incarnations",
+            api.origin, b.project, b.deployment
+        ),
+        "POST",
+        Some(&a.agent.token),
+        None,
+        &[],
+        Some(&json!({ "egress": ["collector"] })),
+    );
     assert_eq!(r.status, 404, "{}", r.body);
-    let r = call(&format!("{}/v1/projects/{}/deployments/{}/incarnations/{}/revoke", api.origin, b.project, b.deployment, b.incarnation),
-        "POST", Some(&a.agent.token), None, &[], None);
+    let r = call(
+        &format!(
+            "{}/v1/projects/{}/deployments/{}/incarnations/{}/revoke",
+            api.origin, b.project, b.deployment, b.incarnation
+        ),
+        "POST",
+        Some(&a.agent.token),
+        None,
+        &[],
+        None,
+    );
     assert_eq!(r.status, 404, "{}", r.body);
     // Unauthenticated, and a development token (not an agent) never read.
-    let r = call(&format!("{}/v1/projects/{}/telemetry/logs", api.origin, b.project), "GET", None, None, &[], None);
+    let r = call(
+        &format!("{}/v1/projects/{}/telemetry/logs", api.origin, b.project),
+        "GET",
+        None,
+        None,
+        &[],
+        None,
+    );
     assert_eq!(r.status, 401);
-    let dev = call(&format!("{}/v1/tokens", api.origin), "POST", Some("0123456789abcdef0123456789abcdef"), None, &[],
-        Some(&json!({ "sub": "dev1", "scopes": ["git:read"] })));
+    let dev = call(
+        &format!("{}/v1/tokens", api.origin),
+        "POST",
+        Some("0123456789abcdef0123456789abcdef"),
+        None,
+        &[],
+        Some(&json!({ "sub": "dev1", "scopes": ["git:read"] })),
+    );
     if dev.status == 200 || dev.status == 201 {
         let t = dev.json()["token"].as_str().unwrap().to_string();
-        let r = call(&format!("{}/v1/projects/{}/telemetry/logs", api.origin, b.project), "GET", Some(&t), None, &[], None);
+        let r = call(
+            &format!("{}/v1/projects/{}/telemetry/logs", api.origin, b.project),
+            "GET",
+            Some(&t),
+            None,
+            &[],
+            None,
+        );
         assert_eq!(r.status, 403, "{}", r.body);
     }
 
     // The spoof was recorded as a denial, per incarnation.
     let spoof = audit_rows(&mut api, "telemetry.ingest.denied");
-    let overwritten: Vec<_> = spoof.iter().filter(|(_, _, d)| d["reason"] == "reserved_attributes_overwritten").collect();
+    let overwritten: Vec<_> = spoof
+        .iter()
+        .filter(|(_, _, d)| d["reason"] == "reserved_attributes_overwritten")
+        .collect();
     assert!(!overwritten.is_empty(), "{spoof:?}");
-    assert!(overwritten.iter().all(|(res, dep, d)| res == "denied" && *dep == b.deployment && d["tenant_id"] == b.agent.tenant && d["incarnation"] == b.incarnation));
-    let keys: Vec<String> = overwritten.iter().flat_map(|(_, _, d)| d["detail"].as_array().unwrap().iter().map(|k| k.as_str().unwrap().to_string())).collect();
-    for k in ["project", "deployment.id", "fastenv.principal", "melt.project"] {
+    assert!(overwritten.iter().all(|(res, dep, d)| res == "denied"
+        && *dep == b.deployment
+        && d["tenant_id"] == b.agent.tenant
+        && d["incarnation"] == b.incarnation));
+    let keys: Vec<String> = overwritten
+        .iter()
+        .flat_map(|(_, _, d)| {
+            d["detail"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|k| k.as_str().unwrap().to_string())
+        })
+        .collect();
+    for k in [
+        "project",
+        "deployment.id",
+        "fastenv.principal",
+        "melt.project",
+    ] {
         assert!(keys.iter().any(|x| x == k), "{k} missing from {keys:?}");
     }
     assert!(spoof.iter().any(|(_, _, d)| d["reason"] == "unknown_token"));
@@ -564,92 +796,327 @@ fn two_tenants_emit_query_spoof_cross_tenant_expire_and_interrupt() {
     assert_eq!(count(&mut api, &format!("select count(*) from episodes.spans where tenant = '{}' and trace_id in ('{b_trace}', '{b_deploy_trace}')", a.agent.tenant)), 0);
 
     // ---- Revocation of the collector grant. ----
-    let rv = call(&format!("{}/v1/projects/{}/deployments/{}/incarnations/{}/revoke", api.origin, b.project, b.deployment, b.incarnation),
-        "POST", Some(&b.agent.token), None, &[], None);
+    let rv = call(
+        &format!(
+            "{}/v1/projects/{}/deployments/{}/incarnations/{}/revoke",
+            api.origin, b.project, b.deployment, b.incarnation
+        ),
+        "POST",
+        Some(&b.agent.token),
+        None,
+        &[],
+        None,
+    );
     assert_eq!(rv.status, 200, "{}", rv.body);
-    let r = post_otlp(&api.origin, "traces", &b.ingest_token, &otlp_trace(&hex_id(32), &hex_id(16), recent, json!({}), json!({})), &[]);
-    assert_eq!((r.status, r.json()["error"].clone()), (403, json!("collector_grant_revoked")));
+    let r = post_otlp(
+        &api.origin,
+        "traces",
+        &b.ingest_token,
+        &otlp_trace(&hex_id(32), &hex_id(16), recent, json!({}), json!({})),
+        &[],
+    );
+    assert_eq!(
+        (r.status, r.json()["error"].clone()),
+        (403, json!("collector_grant_revoked"))
+    );
     let revoked = audit_rows(&mut api, "telemetry.ingest.denied");
-    assert!(revoked.iter().any(|(_, _, d)| d["reason"] == "collector_grant_revoked" && d["incarnation"] == b.incarnation));
+    assert!(revoked
+        .iter()
+        .any(|(_, _, d)| d["reason"] == "collector_grant_revoked"
+            && d["incarnation"] == b.incarnation));
     // A new incarnation of the same deployment gets its own token and attribution.
-    let inc = call(&format!("{}/v1/projects/{}/deployments/{}/incarnations", api.origin, b.project, b.deployment),
-        "POST", Some(&b.agent.token), None, &[], Some(&json!({ "egress": ["collector"] })));
+    let inc = call(
+        &format!(
+            "{}/v1/projects/{}/deployments/{}/incarnations",
+            api.origin, b.project, b.deployment
+        ),
+        "POST",
+        Some(&b.agent.token),
+        None,
+        &[],
+        Some(&json!({ "egress": ["collector"] })),
+    );
     assert_eq!(inc.status, 201, "{}", inc.body);
-    let (b_inc2, b_tok2) = (inc.json()["incarnation"].as_str().unwrap().to_string(), inc.json()["ingest"]["token"].as_str().unwrap().to_string());
+    let (b_inc2, b_tok2) = (
+        inc.json()["incarnation"].as_str().unwrap().to_string(),
+        inc.json()["ingest"]["token"].as_str().unwrap().to_string(),
+    );
     assert_ne!(b_inc2, b.incarnation);
     let t2 = hex_id(32);
-    assert_eq!(post_otlp(&api.origin, "traces", &b_tok2, &otlp_trace(&t2, &hex_id(16), recent, json!({}), json!({})), &[]).status, 200);
-    let got = get(&api, &b.agent, &format!("/v1/projects/{}/telemetry/traces/{t2}", b.project)).json();
+    assert_eq!(
+        post_otlp(
+            &api.origin,
+            "traces",
+            &b_tok2,
+            &otlp_trace(&t2, &hex_id(16), recent, json!({}), json!({})),
+            &[]
+        )
+        .status,
+        200
+    );
+    let got = get(
+        &api,
+        &b.agent,
+        &format!("/v1/projects/{}/telemetry/traces/{t2}", b.project),
+    )
+    .json();
     assert_eq!(got["spans"][0]["resource"]["fastenv.incarnation"], b_inc2);
     // Disabling the app service denies the write, too.
-    let off = call(&format!("{}/v1/projects/{}/services/app/disable", api.origin, a.project), "POST", Some(&a.agent.token), None, &[], None);
+    let off = call(
+        &format!(
+            "{}/v1/projects/{}/services/app/disable",
+            api.origin, a.project
+        ),
+        "POST",
+        Some(&a.agent.token),
+        None,
+        &[],
+        None,
+    );
     assert_eq!(off.status, 200, "{}", off.body);
-    let r = post_otlp(&api.origin, "traces", &a.ingest_token, &otlp_trace(&hex_id(32), &hex_id(16), recent, json!({}), json!({})), &[]);
-    assert_eq!((r.status, r.json()["error"].clone()), (403, json!("service_not_enabled")));
-    call(&format!("{}/v1/projects/{}/services/app/enable", api.origin, a.project), "POST", Some(&a.agent.token), None, &[], None);
+    let r = post_otlp(
+        &api.origin,
+        "traces",
+        &a.ingest_token,
+        &otlp_trace(&hex_id(32), &hex_id(16), recent, json!({}), json!({})),
+        &[],
+    );
+    assert_eq!(
+        (r.status, r.json()["error"].clone()),
+        (403, json!("service_not_enabled"))
+    );
+    call(
+        &format!(
+            "{}/v1/projects/{}/services/app/enable",
+            api.origin, a.project
+        ),
+        "POST",
+        Some(&a.agent.token),
+        None,
+        &[],
+        None,
+    );
 
     // ---- Retention: bounded, versioned, per tenant, audited. ----
-    let put = |ag: &Agent, v: Value| call(&format!("{}/v1/telemetry/retention", api.origin), "POST", Some(&ag.token), None, &[], Some(&v));
+    let put = |ag: &Agent, v: Value| {
+        call(
+            &format!("{}/v1/telemetry/retention", api.origin),
+            "POST",
+            Some(&ag.token),
+            None,
+            &[],
+            Some(&v),
+        )
+    };
     for days in [json!(0), json!(91), json!("7"), json!(null), json!(1.5)] {
         let r = put(&b.agent, json!({ "days": days }));
         assert_eq!(r.status, 400, "{days}: {}", r.body);
         assert_eq!(r.json()["error"], "retention_out_of_bounds");
     }
     let r = get(&api, &b.agent, "/v1/telemetry/retention").json();
-    assert_eq!((r["version"].as_i64(), r["days"].as_i64(), r["default"].as_bool()), (Some(0), Some(30), Some(true)));
+    assert_eq!(
+        (
+            r["version"].as_i64(),
+            r["days"].as_i64(),
+            r["default"].as_bool()
+        ),
+        (Some(0), Some(30), Some(true))
+    );
     // Old rows for both tenants: 10 days old. B keeps 7 days, A keeps the default 30.
     let old = now_ns() - 10 * 86_400 * 1_000_000_000;
     let (b_old, a_old) = (hex_id(32), hex_id(32));
-    assert_eq!(post_otlp(&api.origin, "traces", &b_tok2, &otlp_trace(&b_old, &hex_id(16), old, json!({}), json!({})), &[]).status, 200);
-    assert_eq!(post_otlp(&api.origin, "traces", &a.ingest_token, &otlp_trace(&a_old, &hex_id(16), old, json!({}), json!({})), &[]).status, 200);
+    assert_eq!(
+        post_otlp(
+            &api.origin,
+            "traces",
+            &b_tok2,
+            &otlp_trace(&b_old, &hex_id(16), old, json!({}), json!({})),
+            &[]
+        )
+        .status,
+        200
+    );
+    assert_eq!(
+        post_otlp(
+            &api.origin,
+            "traces",
+            &a.ingest_token,
+            &otlp_trace(&a_old, &hex_id(16), old, json!({}), json!({})),
+            &[]
+        )
+        .status,
+        200
+    );
     assert_eq!(put(&b.agent, json!({ "days": 30 })).json()["version"], 1);
     let v2 = put(&b.agent, json!({ "days": 7 }));
-    assert_eq!((v2.status, v2.json()["version"].as_i64(), v2.json()["days"].as_i64()), (200, Some(2), Some(7)));
+    assert_eq!(
+        (
+            v2.status,
+            v2.json()["version"].as_i64(),
+            v2.json()["days"].as_i64()
+        ),
+        (200, Some(2), Some(7))
+    );
     let h = get(&api, &b.agent, "/v1/telemetry/retention").json();
-    assert_eq!((h["version"].as_i64(), h["days"].as_i64()), (Some(2), Some(7)));
+    assert_eq!(
+        (h["version"].as_i64(), h["days"].as_i64()),
+        (Some(2), Some(7))
+    );
     assert_eq!(h["history"].as_array().unwrap().len(), 2);
-    assert_eq!(get(&api, &a.agent, "/v1/telemetry/retention").json()["version"], 0, "B's policy is not A's");
-    let ex = call(&format!("{}/v1/telemetry/retention/expire", api.origin), "POST", Some(&b.agent.token), None, &[], None);
+    assert_eq!(
+        get(&api, &a.agent, "/v1/telemetry/retention").json()["version"],
+        0,
+        "B's policy is not A's"
+    );
+    let ex = call(
+        &format!("{}/v1/telemetry/retention/expire", api.origin),
+        "POST",
+        Some(&b.agent.token),
+        None,
+        &[],
+        None,
+    );
     assert_eq!(ex.status, 200, "{}", ex.body);
     assert_eq!(ex.json()["version"], 2);
     assert_eq!(ex.json()["removed"]["spans"], 1, "{}", ex.body);
-    assert_eq!(get(&api, &b.agent, &format!("/v1/projects/{}/telemetry/traces/{b_old}", b.project)).status, 404);
-    assert_eq!(get(&api, &b.agent, &format!("/v1/projects/{}/telemetry/traces/{t2}", b.project)).status, 200, "recent rows stay");
-    assert_eq!(get(&api, &a.agent, &format!("/v1/projects/{}/telemetry/traces/{a_old}", a.project)).status, 200, "A's rows are untouched");
+    assert_eq!(
+        get(
+            &api,
+            &b.agent,
+            &format!("/v1/projects/{}/telemetry/traces/{b_old}", b.project)
+        )
+        .status,
+        404
+    );
+    assert_eq!(
+        get(
+            &api,
+            &b.agent,
+            &format!("/v1/projects/{}/telemetry/traces/{t2}", b.project)
+        )
+        .status,
+        200,
+        "recent rows stay"
+    );
+    assert_eq!(
+        get(
+            &api,
+            &a.agent,
+            &format!("/v1/projects/{}/telemetry/traces/{a_old}", a.project)
+        )
+        .status,
+        200,
+        "A's rows are untouched"
+    );
     let ex = audit_rows(&mut api, "telemetry.retention.expire");
     assert_eq!(ex.len(), 1);
-    assert!(ex[0].2["version"] == 2 && ex[0].2["days"] == 7 && ex[0].2["removed"]["spans"] == 1 && ex[0].2["tenant_id"] == b.agent.tenant);
+    assert!(
+        ex[0].2["version"] == 2
+            && ex[0].2["days"] == 7
+            && ex[0].2["removed"]["spans"] == 1
+            && ex[0].2["tenant_id"] == b.agent.tenant
+    );
     let set = audit_rows(&mut api, "telemetry.retention.set");
     assert_eq!(set.len(), 2);
     assert!(audit_rows(&mut api, "telemetry.collector.enroll").len() >= 3);
 
     // ---- The store is interrupted: the writer is told to retry, nothing is stored, nothing duplicates. ----
-    api.db.batch_execute("alter table episodes.spans rename to spans_away").unwrap();
+    api.db
+        .batch_execute("alter table episodes.spans rename to spans_away")
+        .unwrap();
     let down = hex_id(32);
     let body = otlp_trace(&down, &hex_id(16), recent, json!({}), json!({}));
-    let r = call(&format!("{}/v1/telemetry/v1/traces", api.origin), "POST", Some(&a.ingest_token), None, &[], Some(&body));
+    let r = call(
+        &format!("{}/v1/telemetry/v1/traces", api.origin),
+        "POST",
+        Some(&a.ingest_token),
+        None,
+        &[],
+        Some(&body),
+    );
     assert_eq!(r.status, 503, "{}", r.body);
-    let down_exporter = to_otlp(&format!("{}/v1/telemetry", api.origin), &a.ingest_token,
-        ExporterConfig { capacity: 10, batch: 10, interval: Duration::from_millis(50) }).unwrap();
+    let down_exporter = to_otlp(
+        &format!("{}/v1/telemetry", api.origin),
+        &a.ingest_token,
+        ExporterConfig {
+            capacity: 10,
+            batch: 10,
+            interval: Duration::from_millis(50),
+        },
+    )
+    .unwrap();
     let held = hex_id(32);
     down_exporter.submit(Row::Span(SpanRow {
-        trace_id: held.clone(), span_id: hex_id(16), parent_span_id: None, name: "melt.runtime.deploy".into(), kind: 1,
-        start_unix_nano: recent, end_unix_nano: recent + 5, status_code: 1, status_message: None,
-        attributes: json!({}), resource: json!({ "service.name": "melt-runtime" }), events: json!([]),
+        trace_id: held.clone(),
+        span_id: hex_id(16),
+        parent_span_id: None,
+        name: "melt.runtime.deploy".into(),
+        kind: 1,
+        start_unix_nano: recent,
+        end_unix_nano: recent + 5,
+        status_code: 1,
+        status_message: None,
+        attributes: json!({}),
+        resource: json!({ "service.name": "melt-runtime" }),
+        events: json!([]),
     }));
     let started = Instant::now();
-    assert!(!down_exporter.flush(Duration::from_millis(600)), "a down store cannot drain");
-    assert!(started.elapsed() < Duration::from_secs(5), "the exporter must not hang the deploy");
+    assert!(
+        !down_exporter.flush(Duration::from_millis(600)),
+        "a down store cannot drain"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "the exporter must not hang the deploy"
+    );
     assert!(down_exporter.stats().flush_errors > 0);
-    api.db.batch_execute("alter table episodes.spans_away rename to spans").unwrap();
-    assert!(down_exporter.flush(Duration::from_secs(10)), "the held span is delivered once the store is back");
-    assert_eq!(count(&mut api, &format!("select count(*) from episodes.spans where trace_id = '{held}'")), 1);
-    assert_eq!(count(&mut api, &format!("select count(*) from episodes.spans where trace_id = '{down}'")), 0);
-    let r = call(&format!("{}/v1/telemetry/v1/traces", api.origin), "POST", Some(&a.ingest_token), None, &[], Some(&body));
+    api.db
+        .batch_execute("alter table episodes.spans_away rename to spans")
+        .unwrap();
+    assert!(
+        down_exporter.flush(Duration::from_secs(10)),
+        "the held span is delivered once the store is back"
+    );
+    assert_eq!(
+        count(
+            &mut api,
+            &format!("select count(*) from episodes.spans where trace_id = '{held}'")
+        ),
+        1
+    );
+    assert_eq!(
+        count(
+            &mut api,
+            &format!("select count(*) from episodes.spans where trace_id = '{down}'")
+        ),
+        0
+    );
+    let r = call(
+        &format!("{}/v1/telemetry/v1/traces", api.origin),
+        "POST",
+        Some(&a.ingest_token),
+        None,
+        &[],
+        Some(&body),
+    );
     assert_eq!(r.status, 200, "{}", r.body);
-    let r = call(&format!("{}/v1/telemetry/v1/traces", api.origin), "POST", Some(&a.ingest_token), None, &[], Some(&body));
+    let r = call(
+        &format!("{}/v1/telemetry/v1/traces", api.origin),
+        "POST",
+        Some(&a.ingest_token),
+        None,
+        &[],
+        Some(&body),
+    );
     assert_eq!(r.status, 200, "{}", r.body);
-    assert_eq!(count(&mut api, &format!("select count(*) from episodes.spans where trace_id = '{down}'")), 1, "a retried batch does not duplicate");
+    assert_eq!(
+        count(
+            &mut api,
+            &format!("select count(*) from episodes.spans where trace_id = '{down}'")
+        ),
+        1,
+        "a retried batch does not duplicate"
+    );
 }
 
 #[test]
@@ -665,30 +1132,100 @@ fn a_telemetry_scope_taken_from_the_caller_leaks_across_tenants() {
         &api.origin,
         "traces",
         &b.ingest_token,
-        &otlp_trace(&t, &hex_id(16), recent, json!({ "service.name": "shop" }), json!({})),
-        &[("x-telemetry-tenant", &a.agent.tenant), ("x-telemetry-project", &a.project)],
+        &otlp_trace(
+            &t,
+            &hex_id(16),
+            recent,
+            json!({ "service.name": "shop" }),
+            json!({}),
+        ),
+        &[
+            ("x-telemetry-tenant", &a.agent.tenant),
+            ("x-telemetry-project", &a.project),
+        ],
     );
     assert_eq!(r.status, 200, "{}", r.body);
-    let seen = get(&api, &a.agent, &format!("/v1/projects/{}/telemetry/traces/{t}", a.project));
-    assert_eq!(seen.status, 404, "the shipped build trusted the caller: {}", seen.body);
-    assert_eq!(get(&api, &b.agent, &format!("/v1/projects/{}/telemetry/traces/{t}", b.project)).status, 200);
+    let seen = get(
+        &api,
+        &a.agent,
+        &format!("/v1/projects/{}/telemetry/traces/{t}", a.project),
+    );
+    assert_eq!(
+        seen.status, 404,
+        "the shipped build trusted the caller: {}",
+        seen.body
+    );
+    assert_eq!(
+        get(
+            &api,
+            &b.agent,
+            &format!("/v1/projects/{}/telemetry/traces/{t}", b.project)
+        )
+        .status,
+        200
+    );
 
     // The defeat build, one hook at a time on the same database and data directory.
     let defeat = common::defeat::build();
     api.rearm(&pg, defeat, "trust-caller-telemetry-scope");
     let t = hex_id(32);
-    let r = post_otlp(&api.origin, "traces", &b.ingest_token,
-        &otlp_trace(&t, &hex_id(16), recent, json!({ "service.name": "shop" }), json!({})),
-        &[("x-telemetry-tenant", &a.agent.tenant), ("x-telemetry-project", &a.project)]);
+    let r = post_otlp(
+        &api.origin,
+        "traces",
+        &b.ingest_token,
+        &otlp_trace(
+            &t,
+            &hex_id(16),
+            recent,
+            json!({ "service.name": "shop" }),
+            json!({}),
+        ),
+        &[
+            ("x-telemetry-tenant", &a.agent.tenant),
+            ("x-telemetry-project", &a.project),
+        ],
+    );
     assert_eq!(r.status, 200, "{}", r.body);
-    let seen = get(&api, &a.agent, &format!("/v1/projects/{}/telemetry/traces/{t}", a.project));
-    assert_eq!(seen.status, 200, "defeat: trusting the caller's tenant must put B's span in A's view: {}", seen.body);
-    assert_eq!(seen.json()["spans"][0]["resource"]["tenant.id"], a.agent.tenant);
+    let seen = get(
+        &api,
+        &a.agent,
+        &format!("/v1/projects/{}/telemetry/traces/{t}", a.project),
+    );
+    assert_eq!(
+        seen.status, 200,
+        "defeat: trusting the caller's tenant must put B's span in A's view: {}",
+        seen.body
+    );
+    assert_eq!(
+        seen.json()["spans"][0]["resource"]["tenant.id"],
+        a.agent.tenant
+    );
 
     api.rearm(&pg, defeat, "telemetry-query-any-tenant");
     let t = hex_id(32);
-    assert_eq!(post_otlp(&api.origin, "traces", &b.ingest_token, &otlp_trace(&t, &hex_id(16), recent, json!({}), json!({})), &[]).status, 200);
-    let seen = get(&api, &a.agent, &format!("/v1/projects/{}/telemetry/traces/{t}", a.project));
-    assert_eq!(seen.status, 200, "defeat: a query across tenants must show B's span to A: {}", seen.body);
-    assert_eq!(seen.json()["spans"][0]["resource"]["tenant.id"], b.agent.tenant);
+    assert_eq!(
+        post_otlp(
+            &api.origin,
+            "traces",
+            &b.ingest_token,
+            &otlp_trace(&t, &hex_id(16), recent, json!({}), json!({})),
+            &[]
+        )
+        .status,
+        200
+    );
+    let seen = get(
+        &api,
+        &a.agent,
+        &format!("/v1/projects/{}/telemetry/traces/{t}", a.project),
+    );
+    assert_eq!(
+        seen.status, 200,
+        "defeat: a query across tenants must show B's span to A: {}",
+        seen.body
+    );
+    assert_eq!(
+        seen.json()["spans"][0]["resource"]["tenant.id"],
+        b.agent.tenant
+    );
 }

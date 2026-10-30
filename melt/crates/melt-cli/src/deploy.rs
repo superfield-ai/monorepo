@@ -1213,8 +1213,12 @@ fn open_runtime(spec: &Spec, emit: bool) -> Result<Hold, String> {
         return Ok(Hold(Some(rt), None));
     };
     // The token is read now, so an unreadable file stops the run before any change.
-    let token = fs::read_to_string(&t.token_file)
-        .map_err(|e| format!("cannot read the telemetry token {}: {e}", t.token_file.display()))?;
+    let token = fs::read_to_string(&t.token_file).map_err(|e| {
+        format!(
+            "cannot read the telemetry token {}: {e}",
+            t.token_file.display()
+        )
+    })?;
     let exporter = std::sync::Arc::new(melt_telemetry::exporter::to_otlp(
         &t.collector,
         token.trim(),
@@ -1679,7 +1683,9 @@ mod tests {
         for field in ["tenant", "project", "deployment"] {
             let text = text.replace("token_file:", &format!("{field}: acme, token_file:"));
             assert!(
-                Spec::parse(&text).unwrap_err().contains(&format!("unknown field {field}")),
+                Spec::parse(&text)
+                    .unwrap_err()
+                    .contains(&format!("unknown field {field}")),
                 "{field}"
             );
         }
@@ -1690,13 +1696,18 @@ mod tests {
         let with = |collector: &str| {
             spec_text("").replace(
                 "release: r1\n",
-                &format!("release: r1\ntelemetry: {{collector: \"{collector}\", token_file: /srv/t}}\n"),
+                &format!(
+                    "release: r1\ntelemetry: {{collector: \"{collector}\", token_file: /srv/t}}\n"
+                ),
             )
         };
         assert!(Spec::parse(&with("http://127.0.0.1:4318/v1/telemetry")).is_ok());
         let e = Spec::parse(&with("http://platform.example/v1/telemetry")).unwrap_err();
         assert!(e.contains("loopback"), "{e}");
-        let text = spec_text("").replace("release: r1\n", "release: r1\ntelemetry: {collector: \"https://p.example\", token_file: t}\n");
+        let text = spec_text("").replace(
+            "release: r1\n",
+            "release: r1\ntelemetry: {collector: \"https://p.example\", token_file: t}\n",
+        );
         assert!(Spec::parse(&text).unwrap_err().contains("absolute"));
     }
 
@@ -1707,7 +1718,10 @@ mod tests {
             &format!("release: r1\nprovider: fastenv\ntier: grant\nfastenv: {{socket: /s, token_file: /t, deployment: d}}\n{TELEMETRY}"),
         );
         let e = Spec::parse(&text).unwrap_err();
-        assert!(e.contains("telemetry is not supported with provider: fastenv"), "{e}");
+        assert!(
+            e.contains("telemetry is not supported with provider: fastenv"),
+            "{e}"
+        );
     }
 
     #[test]

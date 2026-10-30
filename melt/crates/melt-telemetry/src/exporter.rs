@@ -75,11 +75,7 @@ impl anomaly::bridge::RowSink for Exporter {
 /// appended. The token goes in the `Authorization` header and nowhere else. A plain `http://` endpoint is accepted
 /// only for a loopback host, so a token never crosses a network in the clear. The exporter only queues, so a
 /// receiver that is down or slow never delays the caller. Its failures are counted in [`Stats`].
-pub fn to_otlp(
-    endpoint: &str,
-    token: &str,
-    cfg: ExporterConfig,
-) -> Result<OtlpExporter, String> {
+pub fn to_otlp(endpoint: &str, token: &str, cfg: ExporterConfig) -> Result<OtlpExporter, String> {
     if !endpoint_is_safe(endpoint) {
         return Err(format!(
             "{endpoint}: a plain http endpoint is accepted only for a loopback host, so a token never crosses a network in the clear"
@@ -103,9 +99,7 @@ pub fn endpoint_is_safe(endpoint: &str) -> bool {
         return false;
     };
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    let host = authority
-        .rsplit_once('@')
-        .map_or(authority, |(_, h)| h);
+    let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
     let host = if let Some(v6) = host.strip_prefix('[') {
         v6.split(']').next().unwrap_or("")
     } else {

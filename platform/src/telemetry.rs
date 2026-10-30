@@ -301,10 +301,8 @@ pub async fn ingest(api: Arc<Api>, req: Request) -> Response {
     let text = |name: &str| req.header(name).unwrap_or("").to_string();
     let (content_type, content_encoding) = (text("content-type"), text("content-encoding"));
     // Read only by the defeat build (`Hook::TrustCallerTelemetryScope`). The shipped worker never looks at them.
-    let (claimed_tenant, claimed_project) = (
-        text("x-telemetry-tenant"),
-        text("x-telemetry-project"),
-    );
+    let (claimed_tenant, claimed_project) =
+        (text("x-telemetry-tenant"), text("x-telemetry-project"));
     let trace = dave::trace_of(&req);
     let body: Bytes = match Limited::new(req.body, MAX_INGEST).collect().await {
         Ok(b) => b.to_bytes(),
@@ -864,7 +862,10 @@ fn ingest_op(pool: &Pool, audit: &Audit, input: &Value) -> Result<Answer, Answer
         .decode(input["body_b64"].as_str().unwrap_or(""))
         .map_err(|_| dave::fail(400, "bad_request"))?;
     let mut headers = vec![("authorization".to_string(), format!("Bearer {token}"))];
-    for (name, key) in [("content-type", "content_type"), ("content-encoding", "content_encoding")] {
+    for (name, key) in [
+        ("content-type", "content_type"),
+        ("content-encoding", "content_encoding"),
+    ] {
         if let Some(v) = input[key].as_str().filter(|v| !v.is_empty()) {
             headers.push((name.to_string(), v.to_string()));
         }
@@ -970,8 +971,12 @@ fn read_op(pool: &Pool, audit: &Audit, op: &str, input: &Value) -> Result<Answer
                 .map_err(query_error)?;
             let project_scoped = !defeat::on(Hook::TelemetryQueryAnyTenant);
             if project_scoped {
-                trace.spans.retain(|s| in_project(&s.resource, project, deployment));
-                trace.logs.retain(|l| in_project(&l.resource, project, deployment));
+                trace
+                    .spans
+                    .retain(|s| in_project(&s.resource, project, deployment));
+                trace
+                    .logs
+                    .retain(|l| in_project(&l.resource, project, deployment));
             }
             if trace.is_empty() {
                 return Err(dave::not_found());
@@ -1163,7 +1168,10 @@ fn retention_put_op(pool: &Pool, audit: &Audit, input: &Value) -> Result<Answer,
         AuditResult::Allowed,
         json!({ "tenant_id": tenant, "version": version, "days": days }),
     )?;
-    Ok((200, json!({ "version": version.parse::<i64>().unwrap_or(0), "days": days })))
+    Ok((
+        200,
+        json!({ "version": version.parse::<i64>().unwrap_or(0), "days": days }),
+    ))
 }
 
 /// Delete `tenant`'s telemetry older than its current policy and record it. `actor` is who asked.
@@ -1184,7 +1192,8 @@ fn expire(
             eprintln!("telemetry: expire: {e}");
             dave::fail(503, "telemetry_store_unavailable")
         })?;
-    let removed = json!({ "spans": written.spans, "logs": written.logs, "metrics": written.metrics });
+    let removed =
+        json!({ "spans": written.spans, "logs": written.logs, "metrics": written.metrics });
     if record_empty || written.spans + written.logs + written.metrics > 0 {
         audit.put(
             "telemetry.retention.expire",
@@ -1209,7 +1218,13 @@ fn retention_expire_op(pool: &Pool, audit: &Audit, input: &Value) -> Result<Answ
     let mut c = pool.get(Duration::from_secs(5)).map_err(dave::pg)?;
     let tenant = dave::tenant(&mut c, agent)?;
     drop(c);
-    expire(pool, audit, &tenant, (format!("agent:{agent}"), ActorKind::Agent), true)
+    expire(
+        pool,
+        audit,
+        &tenant,
+        (format!("agent:{agent}"), ActorKind::Agent),
+        true,
+    )
 }
 
 /// Expire every enrolled tenant once.
@@ -1246,7 +1261,9 @@ pub fn sweep_interval() -> Result<Duration, String> {
         Err(_) => Ok(Duration::from_secs(3600)),
         Ok(v) => match v.parse::<u64>() {
             Ok(n) if (1..=86_400).contains(&n) => Ok(Duration::from_secs(n)),
-            _ => Err(format!("{SWEEP_ENV} must be a whole number from 1 to 86400")),
+            _ => Err(format!(
+                "{SWEEP_ENV} must be a whole number from 1 to 86400"
+            )),
         },
     }
 }

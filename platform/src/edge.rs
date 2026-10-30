@@ -571,9 +571,10 @@ pub fn router(api: Arc<Api>) -> Router {
         .post("/v1/projects/:id/deployments", move |req| {
             crate::telemetry::enroll(tl1.clone(), req)
         })
-        .post("/v1/projects/:id/deployments/:dep/incarnations", move |req| {
-            crate::telemetry::enroll(tl2.clone(), req)
-        })
+        .post(
+            "/v1/projects/:id/deployments/:dep/incarnations",
+            move |req| crate::telemetry::enroll(tl2.clone(), req),
+        )
         .post(
             "/v1/projects/:id/deployments/:dep/incarnations/:inc/revoke",
             move |req| crate::telemetry::revoke(tl3.clone(), req),
