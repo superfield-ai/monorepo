@@ -40,3 +40,6 @@ ctl/
 # it, so the coverage guard in tests/doc-prettier-coverage-selftest.sh would
 # fail the next run of the same worktree on files no commit contains.
 .forge-tmp/
+
+# `cheap-loop` skill: an agent instruction file, not a published document.
+.claude/skills/

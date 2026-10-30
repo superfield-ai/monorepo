@@ -17,8 +17,8 @@ use std::time::Duration;
 use fastenv::backend::{
     stream, Backend, BackendError, Bounds, Capabilities, Cursor, DeploymentId, Envelope,
     EventStream, ExitView, HealthState, IncarnationId, Lifecycle, LogChunk, LogCursor, LogStream,
-    Mutation, Offer, Operation, OperationState, Refusal, RequestId, Scope, ServiceView, SessionId,
-    Snapshot, StreamItem, PROTOCOL_VERSION,
+    Mutation, NetworkAdmission, Offer, Operation, OperationState, Refusal, RequestId, Scope,
+    ServiceView, SessionId, Snapshot, StreamItem, PROTOCOL_VERSION,
 };
 use serde_json::json;
 use sha2::{Digest as _, Sha256};
@@ -152,6 +152,11 @@ impl Backend for LocalProvider {
             credential_modes: vec![],
             operations: vec!["stop".into()],
             egress_endpoints: vec![],
+            // This provider carries no relay, exposes no ingress and probes
+            // nothing, so both fields are refused by field.
+            network_admission: NetworkAdmission::None,
+            ingress_endpoints: vec![],
+            health_endpoints: vec![],
             disk: None,
             durable_operations: false,
             generations: false,

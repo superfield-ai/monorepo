@@ -161,6 +161,34 @@ pub trait HoldLauncher: Send + Sync {
     fn sentinel(&self, tag: &str) -> (String, PathBuf);
     /// Start `argv` held at the barrier whose read end is `barrier`. Returns once the job said "prepared".
     fn prepare(&self, argv: &[String], barrier: OwnedFd) -> io::Result<Held>;
+
+    /// Start `argv` held at the barrier, with the job's ends of the relay's
+    /// setup-time socketpairs installed at `relay::RELAY_FD_BASE..` and the
+    /// agent's table on the launcher's own argv
+    /// (`fastenv-network-relay`). `job_ends` is in the order
+    /// `relay::Setup::open` returned it, which is the order `agent` names.
+    ///
+    /// The default is the honest one for a launcher that installs no relay
+    /// descriptor: an empty table is the plain `prepare`, and a non-empty one
+    /// is refused rather than quietly launched with no network. A job that
+    /// asked for a relay never runs without it.
+    fn prepare_relayed(
+        &self,
+        argv: &[String],
+        barrier: OwnedFd,
+        job_ends: Vec<OwnedFd>,
+        agent: &crate::relay::AgentSpec,
+    ) -> io::Result<Held> {
+        if agent.is_empty() && job_ends.is_empty() {
+            return self.prepare(argv, barrier);
+        }
+        Err(io::Error::other(format!(
+            "launcher {} installs no relay descriptor, so it cannot start a job granted {} \
+             relay endpoints",
+            self.name(),
+            agent.endpoints.len()
+        )))
+    }
 }
 
 /// A started, held job.
@@ -177,6 +205,12 @@ pub struct Held {
     /// (`fastenv-runtime-log-pipeline`, `fastenv-wire-event-log-streams`).
     /// `None` is a launcher that leaves the job the descriptors it inherited.
     pub output: Option<File>,
+    /// The pid of the relay agent, when the launcher started one outside the
+    /// job's own PID namespace. The daemon kills it when the incarnation ends.
+    /// `None` is every launcher that starts no agent, and also the fastenv-ns
+    /// path, where the agent is a child of the job's PID 1 and the kernel
+    /// reaps it with the namespace (`ns::start_relay_agent`).
+    pub relay_agent: Option<u32>,
 }
 
 /// Read one line from `f` within `timeout`. `Ok(None)` is EOF.
@@ -689,6 +723,7 @@ pub mod conformance {
                 // This fixture leaves the job the descriptors it inherited, so
                 // there is no capture pipe to hand over.
                 output: None,
+                relay_agent: None,
             })
         }
     }

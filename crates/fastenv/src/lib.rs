@@ -65,6 +65,12 @@ pub mod quota;
 // recovery — daemon restart: adopt or kill by proven process identity.
 pub mod recovery;
 pub mod registry;
+// relay — the bounded TCP relay: setup-time socketpairs with immutable endpoint
+// ids that carry a job's queue, database and collector traffic and a declared
+// ingress, with destinations and DNS validated on connect, expiry and
+// revocation closing live pairs, and every pair and buffer charged
+// (service-seam.md, "The bounded TCP relay, as implemented").
+pub mod relay;
 // registry_source — the live authorized source of the layer cache: the
 // `ctl-registry-descriptor-transport` wire protocol and the verified
 // enrollment-to-registry grant mapping (service-seam.md, "Layer cache, as
