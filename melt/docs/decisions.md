@@ -580,3 +580,11 @@ Choice: feature `melt-runtime-fastenv-provider`. `melt deploy` gains `provider: 
 Alternatives: switch the default to native (refused: the consumer cutover evidence does not exist); fall back to the legacy launcher on refusal (refused by the contract: no provider falls back to a weaker one); stop by service name (refused: wrong-incarnation termination); claim a data rollback (refused: no provider proves it).
 Reason: the contract in `crates/fastenv/docs/service-seam.md` says Melt owns desired deployments and fastenv owns observed state, joined by the immutable incarnation id.
 Consequence: the changed-spec path needs a provider that serves `replace`, which the version 1 server does not yet, so it is refused by name there. Evidence is a stateful test double and `LocalProvider`, advisory only. `docs/design/deploy.md` ("Native deployment client, as implemented") holds the matrix and the runs not made.
+
+## 2026-10-30: credential orchestration is a fixture-proven library, not wired into deploy
+
+Choice: feature `melt-runtime-credential-orchestration`. `melt_runtime::credential_orchestration` composes prepare, bind and activate over two seams (a session authority and a process host), with a durable intent journal, bounded deny, drain and cleanup compensation, per-incarnation sessions, and renewal that needs fresh liveness. It is not called by `melt deploy`.
+Alternatives: wire it into `melt deploy` now (refused: `melt-cred` has no session client and fastenv's version 1 server serves no `attest`, so the wired path could only run against doubles and would suggest `ccsd-proxy` works); fall back to `file` when proxy is unsupported (refused by chapter 7 and the P10 rule); continue a half-started operation after an unknown outcome (refused: it could activate speculatively).
+Reason: an unobserved capability is unsupported, and fixture evidence is advisory. Intent is journaled before each step because the composition cannot make independent stores atomic.
+Consequence: `credentials.mode: ccsd-proxy` stays refused in `melt deploy`. The contract, the matrix and the open items are in `docs/design/runtime.md` ("Credential orchestration, as implemented"). Open for the owner: the receipt wire message number, a real session client in `melt-cred`, and the lifecycle watcher.
+
