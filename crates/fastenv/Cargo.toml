@@ -57,7 +57,7 @@ tracing-subscriber = { version = "0.3", features = ["json"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 anyhow = "1"
-rustix = { version = "1", features = ["fs", "mount"] }
+rustix = { version = "1", features = ["fs", "mount", "net"] }
 linux-raw-sys = { version = "0.12", features = ["general", "ioctl"] }
 tempfile = { workspace = true }
 thiserror = { workspace = true }
