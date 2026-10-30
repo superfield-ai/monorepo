@@ -146,7 +146,7 @@ Settled on 20 October 2026. The owner authorised settling this decision from can
 
 The optional `fastenv-ext-vm` tier is keyed per org (the tenant), the widest key this choice
 allows. Its design, with two open owner decisions, is [ext-vm-design.md](ext-vm-design.md). The
-per-project Firecracker smoke path described in this note is unchanged by that design.
+per-project Firecracker smoke path described in this note is unchanged by that design. `fastenv-ext-vm-per-org` added the org lifecycle and the guest control channel in `org_vm.rs` and `org_vm_guest.rs`, proven only against a stand-in VMM; `host_control_plane.rs` and `guest_harness.rs` are still unchanged (ext-vm-design.md, section 7).
 
 **Rests on:**
 
