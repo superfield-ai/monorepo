@@ -163,7 +163,7 @@ Concurrent writers are an ordinary, expected case, not something the two binarie
 ```
 
 `forge-core` contains four modules:
-- `model` — enums: `FeatureStatus`, `GateVerdict`, `FeatureKind`
+- `model` — enums: `FeatureStatus`, `FeatureKind`
 - `types` — structs: `Feature`, `Group` (recursive: children are `Feature`s or nested `Group`s, done-ness via a `CompletionRule`), `GroupChild`, `ParallelGroup`, flow types (`FlowStep`, `FlowBranch`, `RegisteredFlow`, `FlowVersion`, `FlowExecution`), governance types (`Budget`, `Spend`, `SpinCheckConfig`, `HaltReason`), `HumanFeedback`
 - `db` — `Database` struct, CRUD methods, persistence via the plan store (`crates/core/src/plan`), sync bridge methods
 - `dag` — graph algorithms: cycle detection, topological sort, ready features, merge readiness, audits
@@ -175,9 +175,6 @@ Concurrent writers are an ordinary, expected case, not something the two binarie
 FeatureStatus
   proposed -> specced -> in-progress -> coded -> qa -> merged
                                                   \-> wontfix
-
-GateVerdict
-  pass | advisory | fail | blocker | none
 
 FeatureKind
   feature | dev-scout | chore
@@ -218,8 +215,6 @@ Feature
   ci_tests_executed:      u32
 
   -- review/gate state --
-  review_verdict:         GateVerdict
-  review_head_sha:        Option<String>   // stale if != branch_sha
   spec_quality:           Option<String>
 
 GroupChild
@@ -533,7 +528,7 @@ Two deliberate asymmetries, both long-standing:
 
 **A refusal is not a crash, and a supervisor must not treat it as one.** `workctl run` makes exactly this split for a feature that refuses to merge or hits a transient infra failure: a refusal that retrying identically cannot fix (a missing capability grant, a real merge conflict) is needs-operator immediately, never retried with backoff — spending the retry budget on a condition re-running cannot change would just relabel a deterministic "no" as "failed N times in a row" — while an infra hiccup (the forge binary briefly unreachable) *is* retried, capped, exactly because it might resolve on its own. See [The continuous loop: `workctl run`](#the-continuous-loop-workctl-run). The retired process-supervision design (`forge-supervisor`, spawning `forgectl auto-loop` as a child) drew the identical line at the process-exit-code level: `EXIT_REFUSED` (6) ended the supervision without spending a restart, rather than backing off five times and reporting "Forge failed 6 times in a row" for a vendor that checked a precondition and correctly said no.
 
-**`sync-all` and `sync-all-features` report a gate that could not run**, the way their single-gate siblings (`sync-branch`, `run-ci`, `sync-review`) always have. A gate that *ran* and said no — CI red, a review fail, a branch that does not exist yet — is exit 0: that is the answer, and it is now on the feature. The difference is load-bearing rather than tidy: `workctl`'s loop shells out to `sync-all` and refuses to merge a feature whose refresh did not happen, since `check-merge-ready` would otherwise be answering from state the harness already knows is stale.
+**`sync-all` and `sync-all-features` report a gate that could not run**, the way their single-gate siblings (`sync-branch`, `run-ci`) always have. A gate that *ran* and said no — CI red, a branch that does not exist yet — is exit 0: that is the answer, and it is now on the feature. The difference is load-bearing rather than tidy: `workctl`'s loop shells out to `sync-all` and refuses to merge a feature whose refresh did not happen, since `check-merge-ready` would otherwise be answering from state the harness already knows is stale.
 
 Anything a command changed is saved **before** the process reports a failure, never instead of it: an operation can both fail and leave work worth keeping, and losing that work is the worse of the two outcomes. `forgectl shell` is the exception to reporting at all — a refusal inside the session is printed on the line that caused it, and the session's own exit code answers one question only, "is anything still in memory that never reached the disk?"
 
@@ -550,7 +545,7 @@ Three families — `spec`, `plan`, `replan` — come from the `FORGECTL_CAPS` en
 | `spec` | `$FORGECTL_CAPS` | `set-criteria`, `set-test-plan`, `set-handoff`, `set-problem`, `set-risk`, `set-kind`, `set-touchpoints`, `set-test-surfaces`, `set-spec-quality`, `add-checklist-group`, `add-checklist-item` |
 | `plan` | `$FORGECTL_CAPS` | `add-feature`, `add-group`, `group-add-feature`, `group-add-child`, `adhoc-start`, `capture`, `set-group-serialization-reason` |
 | `replan` | `$FORGECTL_CAPS` | `add-dependency`, `remove-dependency`, `group-remove-feature`, `group-remove-child`, `set-group-depends`, `remove-group-depends`, `set-parallel-safe`, `set-parallel-group`, `set-group-parallel`, `set-group-scout-feature`, `add-parallel-group`, `remove-parallel-group`, `bump`, `bump-now`, `clear-bump-now`, `reopen`, `adhoc-integrate`, `remove-feature` |
-| `gate` | flowd's `policy.yaml` | `set-ci`, `set-review`, `merge-feature`, `set-default-branch`, `import` |
+| `gate` | flowd's `policy.yaml` | `set-ci`, `merge-feature`, `set-default-branch`, `import` |
 
 The lists above are transcribed; `show-capabilities` and `show-plan`'s footer generate them from the gate's own declaration, so those are the ones to trust when this table falls behind. The boundary worth naming explicitly, because hand-written prose has repeatedly got it wrong: putting work *into* a group (`group-add-feature`, `group-add-child`) is `plan` and granted by default; taking it back out is `replan` and is not.
 
@@ -578,7 +573,7 @@ Never gated: every read-only query, and everything that records what git or CI a
 
 Before `flowd-gate-authority`, `gate` was a fourth `$FORGECTL_CAPS` token, exactly like the other three — which meant any process that could set its own environment could grant itself the power to merge, push, and gate its own work. That defeated the point of every other boundary this document describes: a compromised or careless agent process is, by definition, a process that can set `FORGECTL_CAPS=all` on itself.
 
-`set-ci`, `set-review`, `merge-feature`, `set-default-branch` and `import` now send a `gate` request to flowd over its unix socket (`docs/technical/daemon.md` §4, §7) instead. flowd checks the request against its own `~/.config/flowd/policy.yaml` — re-read from disk on every single request, so a revoked grant takes effect on the very next call, not at the next restart — and either performs the action itself under its own identity (`merge-feature`: the real merge and push, from flowd's own private clone under `~/.local/state/flowd/repos/<project>`, gated on flowd's own run-ledger match for the head sha and workflow hash, pushed with `git push --force-with-lease` using flowd's own key) or grants the caller permission to do the local write itself while flowd handles policy and audit (`set-ci`/`set-review`/`set-default-branch`/`import`, and `merge-feature --no-push`, which never advances shared trunk). Either path appends one line — time, caller uid and pid, command, feature id, outcome — to a flowd-owned audit log the caller's own uid cannot modify.
+`set-ci`, `merge-feature`, `set-default-branch` and `import` now send a `gate` request to flowd over its unix socket (`docs/technical/daemon.md` §4, §7) instead. flowd checks the request against its own `~/.config/flowd/policy.yaml` — re-read from disk on every single request, so a revoked grant takes effect on the very next call, not at the next restart — and either performs the action itself under its own identity (`merge-feature`: the real merge and push, from flowd's own private clone under `~/.local/state/flowd/repos/<project>`, gated on flowd's own run-ledger match for the head sha and workflow hash, pushed with `git push --force-with-lease` using flowd's own key) or grants the caller permission to do the local write itself while flowd handles policy and audit (`set-ci`/`set-default-branch`/`import`, and `merge-feature --no-push`, which never advances shared trunk). Either path appends one line — time, caller uid and pid, command, feature id, outcome — to a flowd-owned audit log the caller's own uid cannot modify.
 
 With no matching `~/.config/flowd/policy.yaml` entry, every gate-family command refuses with exit 3, naming the exact `policy.yaml` stanza an operator needs to add — `FORGECTL_CAPS=all` in the environment grants nothing here at all, and `FORGECTL_CAPS=gate` is a rejected, unknown token (exit 2) rather than a working substitute. An expired policy entry is named as *expired* in the refusal, not treated as absent — an operator debugging "why was this refused" sees the date. flowd not running refuses cleanly by name (the fixed `docs/technical/daemon.md` §4 message), with no fallback to any local check, ever. A push flowd rejects because trunk moved returns an error carrying git's own message, changes nothing in the caller's repo or plan store, and names `forgectl sync-all <id>` as the retry.
 
@@ -592,7 +587,7 @@ flowd is the one system-level daemon in this system — a per-node process, its 
 
 **Prevented** — the agent's uid cannot do these at all: read a secret's plaintext (sources live in `secrets/` beside flowd's `config.yaml`, `0600`, owned `flowd` on the system install of `docs/technical/daemon.md` §9.0); reach the docker socket on the CI/flow path (flowd is in the `docker` group, the agent's uid is removed from it — `docker inspect`'s `Config.Env`/`Mounts` leak `flowd.md` named is closed, not merely mitigated); advance shared trunk (the push credential is flowd's; `merge-feature` pushes only a sha flowd's own run ledger recorded as having passed CI); edit the gate audit log or the run ledger (both under flowd's `log_root`, owner `flowd`, append-only from flowd's side).
 
-**Made visible and deliberate, not prevented** — the agent's uid can still do these, but only through policy the operator wrote and with a record it cannot alter: perform any gate action `~/.config/flowd/policy.yaml` allows (an agent under a policy-covered uid that decides to merge will be allowed to, and the audit line says so); write `set-ci`/`set-review`/`set-default-branch`/`import --force` into its own local plan store (files the agent's uid already owns — flowd's role there is policy plus audit, and their fleet-level effect is bounded by trunk staying behind the run-ledger check above).
+**Made visible and deliberate, not prevented** — the agent's uid can still do these, but only through policy the operator wrote and with a record it cannot alter: perform any gate action `~/.config/flowd/policy.yaml` allows (an agent under a policy-covered uid that decides to merge will be allowed to, and the audit line says so); write `set-ci`/`set-default-branch`/`import --force` into its own local plan store (files the agent's uid already owns — flowd's role there is policy plus audit, and their fleet-level effect is bounded by trunk staying behind the run-ledger check above).
 
 **Unchanged**: `spec`/`plan`/`replan` stay on `$FORGECTL_CAPS`, local, as always — reshaping a plan the agent can already edit by hand is not what a boundary is for; the plan store, worktrees and the code repo stay the agent's files, flowd never writes into them.
 
@@ -608,7 +603,6 @@ flowd is the one system-level daemon in this system — a per-node process, its 
 | `reopen <id>` | yes | Take a `wontfix` feature back out of the archive and into the active set, at `proposed` (`merged` is refused — merged-ness is read back from git, so it would not stick). Needs `replan`: `set-status` can only ever remove work from the selectable set, and this is its inverse |
 | `set-branch <id> --sha <sha>` | yes | Link a feature branch (sets `draft` to false) |
 | `set-ci <id> [--green] [--collected N] [--executed N]` | yes | Update CI state (all args optional, omit keeps current). Needs `gate`: a green stamp is a claim, not a record of git/CI reality on its own |
-| `set-review <id> <verdict>` | yes | Record review gate result. Needs `gate`, for the same reason `set-ci` does |
 | `add-dependency <feature> --depends-on <dep>` | yes | Declare feature dependency (rejects cycles) |
 | `remove-dependency <feature> --depends-on <dep>` | yes | Remove a feature dependency |
 | `set-parallel-safe <id> --safe <true\|false>` | yes | Set parallel_safe flag (default: false) |
@@ -762,13 +756,6 @@ Work is supposed to reach trunk through a feature branch, never by accumulating 
 | `ci-report-missing` | `ci_tests_collected == 0` (unknown test-execution evidence), and only when `ci.require_test_evidence: true` in `.forgectl.yaml` — default `false`, so this never fires unconfigured (`ci-zero-tests-blocks-merge`). Not named on a red run, where the missing report only hides the failure |
 | `ci-stale` | `ci_head_sha != branch_sha` (only once CI has run at least once), and no docs-only trunk merge carries the green |
 | `docs-ci-needed` | `ci_head_sha != branch_sha`, but `sync-branch` recorded `ci_code_sha`: the head moved past a green only by clean trunk merges whose delta the `docs` profile takes (`ci-green-survives-docs-only-trunk-merge`). The code stays covered by that green, and `run-ci` runs the `docs` profile alone on the merged head |
-| `review-missing` | `review_verdict` is `none`: nobody has set a review. Alone, never with `review-fail` or `review-stale` (`merge-ready-reasons-agree`) |
-| `review-fail` | A verdict exists and is not `pass` or `advisory` |
-| `review-stale` | A verdict exists and `review_head_sha != branch_sha` |
-| `independent-review-missing` | Only when `ci.require_independent_review: true`: no verdict from an independent reviewer is stored. `workctl work` stores one with `forgectl set-review <id> <verdict> --verdict-file <file> --sha <sha>` |
-| `independent-review-stale` | The stored independent verdict's sha is not `branch_sha`: a later commit invalidates it |
-| `independent-review-malformed` | The stored reply is not `{"pass": bool, "findings": [...]}`, says `pass` with findings, says fail with none, or has a finding that cites nothing. Unknown, never a pass |
-| `independent-review-fail` | The stored reply reads as a failing verdict, every finding citing a criterion or a rule |
 | `no-branch` | `branch_sha` is None |
 | `branch-not-mergeable` | `mergeable == false` (only when branch is linked) |
 
@@ -1309,7 +1296,7 @@ The loop compares a feature's forge-observable state before and after an iterati
 
 | Tracked | Not tracked |
 |---|---|
-| `status`, `branch_sha`, `ci_checks_green`, `review_verdict` | Anything the agent said about itself |
+| `status`, `branch_sha`, `ci_checks_green` | Anything the agent said about itself |
 
 If nothing changed, that is a **stall**, not progress. After `--max-stalls` consecutive stalls the feature is skipped for the rest of the run, and the loop moves to the next candidate. Without this a feature the agent cannot move — a missing dependency, an impossible spec, a broken test harness — would be retried until the budget or the account ran out.
 
@@ -1343,9 +1330,6 @@ For the same reason `sync_all_feature` reports every gate's failure instead of d
 | `checks-not-green` | The CI command failed |
 | `tests-did-not-execute` | Tests were **collected but none ran** |
 | `ci-report-missing` | Test-execution evidence is **unknown** (`ci_tests_collected == 0`) — only when `ci.require_test_evidence: true` |
-| `review-missing` | No review verdict has been set; run `forgectl sync-review` or `set-review` |
-| `review-fail` / `review-stale` | The review verdict is unacceptable or predates the current SHA |
-| `independent-review-missing` / `-stale` / `-malformed` / `-fail` | `ci.require_independent_review: true` and the independent reviewer's stored verdict is absent, for an older SHA, unreadable, or failing; run `workctl work` again so the read-only review step stores a fresh one |
 | `branch-not-mergeable` | A dry-run merge conflicts |
 
 Two of these were previously unsatisfiable, so **no feature could ever merge**:

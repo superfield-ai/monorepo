@@ -101,15 +101,13 @@ fn merged_feature(name: &str, dirty: bool) -> (Fixture, Output) {
     git(&wt, &["add", "-A"]);
     git(&wt, &["commit", "-qm", "auth"]);
 
-    let (socket, _log_root) =
-        start_scratch_flowd_granting(&["set-ci", "set-review", "merge-feature"], None);
+    let (socket, _log_root) = start_scratch_flowd_granting(&["set-ci", "merge-feature"], None);
     let xdg = xdg_config_home_for(&socket);
     for args in [
         vec!["add-feature", "auth", "users cannot log in", "feature/auth"],
         vec!["set-criteria", "auth", "--criterion", "login works"],
         vec!["sync-branch", "auth"],
         vec!["set-ci", "auth", "--green", "true", "--executed", "1"],
-        vec!["set-review", "auth", "pass"],
     ] {
         let out = forgectl(&repo, &store, &xdg, &args);
         assert!(out.status.success(), "{:?} failed:\n{}", args, text(&out));

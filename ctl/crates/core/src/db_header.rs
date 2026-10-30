@@ -5,7 +5,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::barrier::Barrier;
 use crate::dag;
-use crate::model::{FeatureKind, FeatureStatus, GateVerdict};
+use crate::model::{FeatureKind, FeatureStatus};
 use crate::types::{
     Budget, Feature, FeedbackOutcome, FlowExecution, FlowStep, FlowVersion, Group, GroupChild,
     HaltReason, HumanFeedback, NewVersionMeta, PromptDelivery, RegisteredFlow, RegisteredVendor,

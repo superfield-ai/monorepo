@@ -5,8 +5,9 @@
 #               |
 #          fix-checks   (the fix returns to precheck)
 #
-# There is no review step. CI alone gates a merge (`ci.waive_review` in
-# `.forgectl.yaml`, owner decision 30 October 2026).
+# There is no review step. Review is not a forgectl type (owner decision,
+# 30 October 2026). A feature that wants a review writes it as an acceptance
+# criterion, and a process outside forgectl decides what to do with it.
 #
 # What a step hands the next one is read with `{{steps.<id>.output}}`, so no
 # step leaves a findings file behind:

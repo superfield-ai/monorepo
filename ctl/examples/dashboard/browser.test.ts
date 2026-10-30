@@ -152,8 +152,8 @@ describe("dashboard browser", () => {
           f.rank = null;
           f.ci = {
             ran: false, green: false, headSha: null, branchSha: null,
-            stale: false, behind: false, review: "None", mergeable: false,
-            draft: false, reviewSha: null, collected: 0, executed: 0,
+            stale: false, behind: false, mergeable: false,
+            draft: false, collected: 0, executed: 0,
             suites: 0, passed: 0, failed: 0, ignored: 0,
           };
           snap.features[id] = f;

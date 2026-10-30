@@ -1,5 +1,5 @@
     use super::*;
-    use forge_core::{Feature, FeatureKind, FeatureStatus, GateVerdict};
+    use forge_core::{Feature, FeatureKind, FeatureStatus};
 
     /// 2026-08-23T14:15:30Z, the day most of these tests write into.
     const AUG_23: u64 = 1_787_494_530;
@@ -103,9 +103,6 @@
             ci_run_started_at: None,
             ci_run_pid: None,
             ci_code_sha: None,
-            review_verdict: GateVerdict::None,
-            review_head_sha: None,
-            independent_review: None,
             spec_quality: None,
             ci_output: None,
             adopted_ci_evidence: None,

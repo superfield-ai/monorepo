@@ -1443,10 +1443,6 @@ pub enum GateAction {
         feature_id: String,
         config: serde_json::Value,
     },
-    SetReview {
-        feature_id: String,
-        verdict: String,
-    },
     MergeFeature {
         feature_id: String,
         args: serde_json::Value,

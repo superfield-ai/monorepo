@@ -87,7 +87,6 @@ fn make_ready_db(repo: &Path, id: &str) -> Database {
     let mut f = make_mergeable_feature(id);
     f.branch_sha = Some(sha.clone());
     f.ci_head_sha = Some(sha.clone());
-    f.review_head_sha = Some(sha);
     let mut db = Database::new();
     // configure arbiter = "arbiter"
     let cfg = forge_core::config::Config {
@@ -247,7 +246,6 @@ fn arbiter_unreachable_lands_the_merge_locally_and_other_work_proceeds() {
     let mut f = make_mergeable_feature("q");
     f.branch_sha = Some(sha.clone());
     f.ci_head_sha = Some(sha.clone());
-    f.review_head_sha = Some(sha.clone());
     let mut db = Database::new();
     let cfg = forge_core::config::Config {
         arbiter: forge_core::config::Resolved {
@@ -267,7 +265,6 @@ fn arbiter_unreachable_lands_the_merge_locally_and_other_work_proceeds() {
     let sha2 = in_dir(&repo, || forge_git::git_head_sha("feature/r")).unwrap();
     f2.branch_sha = Some(sha2.clone());
     f2.ci_head_sha = Some(sha2.clone());
-    f2.review_head_sha = Some(sha2);
     db.add_feature(f2);
 
     let (socket, log_root) = start_scratch_flowd_granting(&["merge-feature"], Some(push_config()));

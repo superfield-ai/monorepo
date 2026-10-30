@@ -82,7 +82,7 @@ RunStep  { request: BoundRequest, sandbox: SandboxConfig, repo: PathBuf,
                                        // exact config.yaml entry to add
   -> Ran     { exit_code, stdout, stderr, cost }   // stdout/stderr already
                                                     // scrubbed
-Gate     { command: set-ci|set-review|merge-feature|set-default-branch|import,
+Gate     { command: set-ci|merge-feature|set-default-branch|import,
            feature_id, args, repo: PathBuf }
   -> Refused { reason, fix }
   -> Done    { output }               // the action was performed by flowd

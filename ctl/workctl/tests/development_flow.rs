@@ -49,15 +49,8 @@ fn committed_flow() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../ci/workctl-flows/develop-feature.yaml")
 }
 
-/// The nested reviewer `develop-feature`'s review step runs, in the same
-/// directory (`develop-feature-flow-feedback-precheck-review`).
-fn committed_review_flow() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../ci/workctl-flows/develop-feature-review.yaml")
-}
-
 const FEATURE: &str = "demo-feat";
 const FLOW: &str = "develop-feature";
-const REVIEW_FLOW: &str = "develop-feature-review";
 const VENDOR: &str = "never-spawned";
 
 struct Fixture {
@@ -160,17 +153,6 @@ impl Fixture {
                 "false",
                 "--prompt-via",
                 "stdin",
-            ],
-        );
-        let review = committed_review_flow();
-        self.must(
-            workctl(),
-            &[
-                "flow",
-                "register",
-                REVIEW_FLOW,
-                "--file",
-                review.to_str().unwrap(),
             ],
         );
         let flow = committed_flow();
@@ -334,9 +316,8 @@ fn a_retry_after_failed_ci_renders_the_failure_into_the_prompt() {
 /// The route the flow takes, read back from the registered flow: the build
 /// step feeds a deterministic `run:` precheck, which falls to the fix step on
 /// `.success == false`; the precheck then reports; and the last step declares
-/// the `report` output the merge hold reads. There is no review step: the
-/// owner decided on 30 October 2026 that CI alone gates a merge
-/// (`ci.waive_review`). A step that lost its branch would let a red precheck
+/// the `report` output the merge hold reads. There is no review step: review is
+/// not a forgectl type (owner decision, 30 October 2026). A step that lost its branch would let a red precheck
 /// reach the report.
 #[test]
 fn the_registered_flow_prechecks_and_reports() {

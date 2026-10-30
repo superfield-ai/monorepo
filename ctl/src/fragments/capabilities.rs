@@ -43,7 +43,7 @@ impl Capability {
                 "re-wire, unplace, delete or revive planned work, and force execution order"
             }
             Capability::Gate => {
-                "declare test and review verdicts, merge a feature into trunk, change the \
+                "declare test results, merge a feature into trunk, change the \
                  default branch, or overwrite the whole plan from a file"
             }
         }
@@ -104,7 +104,7 @@ pub const EVERY_FAMILY: &[Capability] = &[
 /// that the word no longer parses.
 fn gate_token_retired_message() -> String {
     "FORGECTL_CAPS no longer recognizes 'gate' (exit 2): merge authority for set-ci, \
-     set-review, merge-feature, set-default-branch and import moved behind flowd \
+     merge-feature, set-default-branch and import moved behind flowd \
      (flowd-gate-authority). Ask the operator to add an entry to the policy.yaml beside \
      flowd's --config (`flowd --help` shows the default; docs/technical/daemon.md section 5.2) instead of setting this variable."
         .to_string()
@@ -297,8 +297,8 @@ capability_families! {
 
     // --- Declaring a verdict binding, and acting on it ---
     //
-    // A gate verdict is mutable, hand-settable state: `set-ci` and
-    // `set-review` stamp it, `merge-feature` merges on the strength of it, and
+    // A gate verdict is mutable, hand-settable state: `set-ci`
+    // stamps it, `merge-feature` merges on the strength of it, and
     // `set-default-branch` changes which branch that verdict is even about.
     // None of the four reshapes the plan's DAG — that is what `plan` and
     // `replan` already cover — but every one of them lets a caller declare a
@@ -312,7 +312,6 @@ capability_families! {
     // handed permission to declare something merge-safe, and the reverse.
     Some(Capability::Gate) => [
         SetCi,
-        SetReview,
         MergeFeature,
         // Declares a feature merged, the claim `merge-feature` makes, so
         // flowd's policy decides it the same way.
@@ -410,7 +409,6 @@ capability_families! {
         Shell,
         SyncBranch,
         RunCi,
-        SyncReview,
         SyncAll,
         SyncAllFeatures,
         EnsureWorktree,
@@ -443,7 +441,6 @@ capability_families! {
         IdleWork,
         AuditFeatures,
         AuditGroups,
-        AuditGates,
         AdhocStatus,
         SetCiCommand,
         BootstrapCi,

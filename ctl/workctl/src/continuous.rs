@@ -494,7 +494,7 @@ fn dispatch_one_unit(db_path: std::path::PathBuf, feature_id: String, cfg: Dispa
     } else {
         DispatchOutcome::NoProgress(match report_hold {
             Some(reason) => format!("held from merge: {}", reason),
-            None => "no observable progress (status/branch/CI/review unchanged)".to_string(),
+            None => "no observable progress (status/branch/CI unchanged)".to_string(),
         })
     }
 }

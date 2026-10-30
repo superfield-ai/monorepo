@@ -320,8 +320,6 @@ pub struct GateAction {
     pub feature_id: ::prost::alloc::string::String,
     #[prost(string, tag = "3")]
     pub config_json: ::prost::alloc::string::String,
-    #[prost(string, tag = "4")]
-    pub verdict: ::prost::alloc::string::String,
     #[prost(string, tag = "5")]
     pub branch: ::prost::alloc::string::String,
     #[prost(string, tag = "6")]
@@ -1029,7 +1027,6 @@ impl ProtocolErrorCode {
 pub enum GateActionType {
     GateActionUnspecified = 0,
     SetCi = 1,
-    SetReview = 2,
     MergeFeature = 3,
     SetDefaultBranch = 4,
     Import = 5,
@@ -1050,7 +1047,6 @@ impl GateActionType {
         match self {
             Self::GateActionUnspecified => "GATE_ACTION_UNSPECIFIED",
             Self::SetCi => "SET_CI",
-            Self::SetReview => "SET_REVIEW",
             Self::MergeFeature => "MERGE_FEATURE",
             Self::SetDefaultBranch => "SET_DEFAULT_BRANCH",
             Self::Import => "IMPORT",
@@ -1063,7 +1059,6 @@ impl GateActionType {
         match value {
             "GATE_ACTION_UNSPECIFIED" => Some(Self::GateActionUnspecified),
             "SET_CI" => Some(Self::SetCi),
-            "SET_REVIEW" => Some(Self::SetReview),
             "MERGE_FEATURE" => Some(Self::MergeFeature),
             "SET_DEFAULT_BRANCH" => Some(Self::SetDefaultBranch),
             "IMPORT" => Some(Self::Import),
