@@ -18,7 +18,7 @@ pub enum ProviderIntent {
     Native { profile: String },
     Docker { profile: String },
 }
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Observed<T> {
     Known(T),
     Pending,

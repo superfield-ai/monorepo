@@ -23,6 +23,9 @@ pub const OP_CLAIM: &str = "worker.claim";
 pub const OP_DRAIN: &str = "worker.drain";
 pub const OP_FINISH: &str = "worker.finish";
 pub const OP_WAKE: &str = "worker.wake";
+pub const OP_PENDING: &str = "scheduler.pending";
+pub const OP_WORKERS: &str = "scheduler.workers";
+pub const OP_IDLE: &str = "scheduler.idle";
 pub const OP_START: &str = "worker.start";
 pub const OP_HEARTBEAT: &str = "worker.heartbeat";
 pub const OP_SUBMITTING: &str = "worker.submitting";
@@ -48,6 +51,19 @@ pub struct DrainReply {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FinishDrainReply {
     pub abandoned: Vec<String>,
+}
+
+/// One registry row as the API server reports it to a controller.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkerRow {
+    pub worker_id: String,
+    pub incarnation: String,
+    pub state: String,
+    pub slots: u64,
+    pub free_slots: u64,
+    /// Whole seconds since the last authenticated report. `None` until the first.
+    pub report_age_secs: Option<u64>,
+    pub reported_claims: Vec<String>,
 }
 
 /// Worker-side mutual-TLS QUIC client implementing [`Api`].
@@ -502,6 +518,67 @@ impl QuicControllerClient {
         Ok(FinishDrainReply { abandoned })
     }
 
+    /// Tasks of the type that can be claimed now.
+    pub fn pending(&self, agent_type: &str) -> Result<u64, ApiError> {
+        let v = self.call_json(OP_PENDING, self.type_scope(agent_type))?;
+        v.get("pending")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| ApiError::Rejected("scheduler.pending: no count in the reply".into()))
+    }
+
+    /// Every registry row of the type.
+    pub fn workers(&self, agent_type: &str) -> Result<Vec<WorkerRow>, ApiError> {
+        let v = self.call_json(OP_WORKERS, self.type_scope(agent_type))?;
+        let rows = v
+            .get("workers")
+            .and_then(Value::as_array)
+            .ok_or_else(|| ApiError::Rejected("scheduler.workers: no rows in the reply".into()))?;
+        rows.iter()
+            .map(|r| {
+                let s = |k: &str| {
+                    r.get(k)
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                        .ok_or_else(|| {
+                            ApiError::Rejected(format!("scheduler.workers: missing {k}"))
+                        })
+                };
+                let n = |k: &str| {
+                    r.get(k).and_then(Value::as_u64).ok_or_else(|| {
+                        ApiError::Rejected(format!("scheduler.workers: missing {k}"))
+                    })
+                };
+                Ok(WorkerRow {
+                    worker_id: s("worker_id")?,
+                    incarnation: s("incarnation")?,
+                    state: s("state")?,
+                    slots: n("slots")?,
+                    free_slots: n("free_slots")?,
+                    report_age_secs: r.get("report_age_secs").and_then(Value::as_u64),
+                    reported_claims: string_array(r, "reported_claims"),
+                })
+            })
+            .collect()
+    }
+
+    /// Workers the API proves idle: accepting, fresh, no claims, idle long enough.
+    pub fn idle_workers(
+        &self,
+        agent_type: &str,
+        idle_after_secs: u32,
+        stale_after_secs: u32,
+    ) -> Result<Vec<String>, ApiError> {
+        let mut body = self.type_scope(agent_type);
+        body["idle_after_secs"] = json!(idle_after_secs);
+        body["stale_after_secs"] = json!(stale_after_secs);
+        let v = self.call_json(OP_IDLE, body)?;
+        Ok(string_array(&v, "workers"))
+    }
+
+    fn type_scope(&self, agent_type: &str) -> Value {
+        json!({ "tenant": self.tenant, "agent_type": agent_type })
+    }
+
     fn call_json(&self, op: &str, body: Value) -> Result<Value, ApiError> {
         let trace = TraceContext::new_root();
         let bytes = body.to_string().into_bytes();
@@ -568,8 +645,17 @@ fn map_status_error(status: u16, body: &[u8]) -> ApiError {
             format!("{code}: {m}")
         })
         .unwrap_or_else(|| format!("status {status}"));
+    let unsupported_op = serde_json::from_slice::<Value>(body)
+        .ok()
+        .and_then(|v| {
+            v.get("error")
+                .and_then(Value::as_str)
+                .map(|e| e == "unsupported_op")
+        })
+        .unwrap_or(false);
     match status {
         501 => ApiError::Unsupported(msg),
+        404 if unsupported_op => ApiError::Unsupported(msg),
         500..=599 => ApiError::Transient(msg),
         _ => ApiError::Rejected(msg),
     }
