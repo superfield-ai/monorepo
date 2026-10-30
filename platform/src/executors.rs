@@ -33,7 +33,8 @@ pub struct TaskExecutionIntent {
 //           Platform never links ctl implementation crates.
 // Status: the verifier and the binding are implemented in the binary's `ci_runs.rs` and `dispatch.rs`. This
 //         lib-side intent and trait remain the isolated example's seam only. The flowd adapter behind the
-//         HTTP executor contract, and a protected flowd install, do not exist yet.
+//         HTTP executor contract is `ctl/crates/ci/src/platform_executor.rs` (`platform-ci-protected-flowd-dispatch`).
+//         A protected flowd install is an operator step and does not exist on the development host yet.
 /// What a `ci` executor would bind a result to: the commit, the workflow and policy digests, and the receipt issuer (PRD P5).
 #[derive(Debug, Clone)]
 pub struct ProtectedCiIntent {

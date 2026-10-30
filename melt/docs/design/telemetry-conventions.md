@@ -69,6 +69,20 @@ A span whose resource has `melt.tier` of `client` carries `superfield.client.pag
 
 Every log line has a severity, a short stable `event` name, and `trace_id` with `span_id` whenever a span is active. `melt_telemetry::logline::LogLine` builds them: it takes the current `TraceContext` and fills both ids, and it adds the resource attributes. It replaced the free-form `log_line`. An ERROR line carries what an error span carries. `check_log` fails a span id with no trace id, a missing `event`, and a missing resource attribute.
 
+## FastEnv runtime signals
+
+`fastenv` (`crates/fastenv/src/runtime_telemetry.rs`) emits these for one incarnation. Every row carries `fastenv.principal`, `fastenv.incarnation`, `fastenv.tier` and `fastenv.service` from enrollment. A caller cannot set them, nor any resource key, nor a key that names a destination.
+
+| Signal | Kind | Meaning |
+| --- | --- | --- |
+| `runtime.started`, `runtime.stopped` | log | Lifecycle. `fastenv.stop.cause` is `requested`, `deadline`, `oom_kill`, `exit_<code>` or `unknown`. |
+| `admission.refused` | log (WARN) | `fastenv.refusal.field` and `fastenv.refusal.capability`. |
+| `fastenv.runtime.usage` | span | Cgroup usage. A file that was unreadable is named in `container.usage.missing`. |
+| `container.cpu.usage_usec`, `container.memory.peak_bytes`, `container.memory.oom_kills`, `container.io.read_bytes`, `container.io.write_bytes`, `container.pids.peak` | gauge | Only for a file that was readable. Never a zero for a missing file. |
+| `fastenv.start.duration` | gauge, `s` | The native launcher's clone to entrypoint exec only. Nothing else may use the name. |
+| `fastenv.docker.<stat>` | gauge | A Docker engine statistic, from a closed list. Never a start duration. |
+| `fastenv.telemetry.dropped` | gauge | Rows dropped by the bounded exporter: queue full, failed batch, or stop. |
+
 ## The checker
 
 `check_span(&SpanRow) -> Vec<Problem>` and `check_log(&LogRow) -> Vec<Problem>`. An empty list means the row conforms. A `Problem` names the attribute and says `missing` or why it is wrong. `report` joins them into one line for an assertion message.

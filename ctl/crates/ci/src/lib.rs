@@ -23,6 +23,7 @@ pub mod job_evidence_writer;
 pub mod lazy_spawn;
 pub mod log;
 pub mod manifest;
+pub mod platform_executor;
 pub mod prefetch;
 pub mod receipt_producer;
 pub mod run_measures;

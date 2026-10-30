@@ -31,7 +31,7 @@ thiserror = "1"
 sha2 = "0.10"
 forge-flowd-protocol = { path = "../flowd-protocol" }
 forge-flowd-client = { path = "../flowd-client" }
-tokio = { version = "1", features = ["rt-multi-thread"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "time", "macros"] }
 
 # The receipt key and `sign_ci_step`: the one signing path a CI result's
 # executor receipt is made with (`executor-trust-receipts-producer`).
@@ -45,3 +45,10 @@ forge-test-skip = { path = "../test-skip" }
 # `&[CapabilityGrant]` passed straight into a pure function. `crate::test_flowd`
 # (test-only) spins one up in-process against a scratch socket. No cycle: this
 # is a dev-only dependency, and `forge-flowd` depends on nothing in this crate.
+# `tests/platform_executor.rs` serves a real flowd v2 listener (an `AttemptEngine` behind `FlowdService` over TLS) on
+# loopback and puts the Platform executor adapter in front of it. Dev-only: no cycle, since none of these depends
+# on forge-ci.
+forge-flowd-proto-grpc = { path = "../flowd-proto-grpc" }
+tonic = { version = "0.12", features = ["tls"] }
+tokio-rustls = "0.26"
+tokio-stream = { version = "0.1", features = ["net"] }
