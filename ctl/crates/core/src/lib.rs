@@ -3,6 +3,7 @@ pub mod adopt;
 pub mod barrier;
 // Hero Pass synthesis proposal (inert; see docs/prototypes/hero-pass/coverage.md).
 pub mod batches;
+pub mod lanes;
 pub mod bound;
 pub mod build_cleanup;
 pub mod cache;
