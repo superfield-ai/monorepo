@@ -245,6 +245,12 @@ impl Backend for JournalFixture {
             credential_modes: vec!["none".into()],
             operations: MUTATION_OPS.iter().map(|s| s.to_string()).collect(),
             egress_endpoints: vec![],
+            // The fixture declares no relay and starts no process, so it
+            // exposes no ingress and probes nothing. Refusing both by field is
+            // the honest report.
+            network_admission: NetworkAdmission::None,
+            ingress_endpoints: vec![],
+            health_endpoints: vec![],
             disk: None,
             durable_operations: true,
             generations: true,

@@ -28,15 +28,12 @@ pub struct NetworkIntent {
 //         descriptor, host route, bridge or firewall change.
 // Approach: destinations and DNS are validated on connect; expiry and revocation close the pair; relay
 //           buffers and processes are charged to the workload's budget.
-// Status: proposed scaffold; no relay process or socketpair exists, nothing implements the trait.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RelayClass {
-    Queue,
-    Database,
-    Collector,
-    Ingress,
-    Health,
-}
+// Status: implemented. `relay.rs` owns the operator declaration, the setup-time socketpairs, the endpoint
+//         ids, the on-connect destination and DNS validation, expiry and revocation, the ledger charge and
+//         the in-job agent; `relay::Relay` implements `RelayAuthority` below. The class vocabulary is
+//         `relay::Class`, re-exported here so one name means one thing
+//         (service-seam.md, "The bounded TCP relay, as implemented").
+pub use crate::relay::Class as RelayClass;
 #[derive(Debug, Clone)]
 pub struct RelayEndpoint {
     pub endpoint_id: [u8; 32],

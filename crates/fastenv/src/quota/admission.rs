@@ -248,6 +248,10 @@ pub enum Kind {
     Stream,
     Log,
     State,
+    /// One incarnation's bounded TCP relay: its setup-time pairs, the buffer
+    /// each one holds in each direction, and the agent process inside the job
+    /// (`relay::Setup::open`).
+    Relay,
 }
 
 /// The lifecycle phase a workload reservation is held in. All three are charged.
