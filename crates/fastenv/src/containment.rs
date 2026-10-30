@@ -8,7 +8,7 @@ use std::num::NonZeroU64;
 // Approach: a descendant intent names the parent incarnation and controller epoch; the boundary list is
 //           the vocabulary the scout prototype must exercise before the feature implements it. The
 //           scout's own evidence contract is `conformance::acceptance::NATIVE_CONTAINMENT_PROTOTYPE`.
-// Status: proposed scaffold; no namespace, mount, cgroup or child process is created.
+// Status: the vocabulary is exercised by `ns::nest::runtime`; this type creates nothing itself.
 #[derive(Debug, Clone)]
 pub struct DescendantIntent {
     pub parent_incarnation: IncarnationId,
@@ -31,7 +31,8 @@ pub enum DescendantBoundary {
 //         emptiness, never an empty immediate cgroup.
 // Approach: the launch takes an independently verified parent; emptiness is an observation with an
 //           explicit unknown state.
-// Status: proposed scaffold; no implementation.
+// Status: implemented by `ns::nest::runtime::NestRuntime` (fixture-tier evidence in
+//         tests/recursive_containment.rs; grant-tier tests there run only on a grant host).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SubtreeState {
     RecursivelyEmpty,
@@ -41,11 +42,14 @@ pub enum SubtreeState {
 pub trait RecursiveContainment {
     type VerifiedParent;
     type ChildScope;
+    /// What the caller asks for. It names no parent and carries no authority.
+    type Request;
     type Error;
     fn launch_child(
         &self,
         parent: &Self::VerifiedParent,
         intent: &DescendantIntent,
+        request: Self::Request,
     ) -> Result<Self::ChildScope, Self::Error>;
     fn observe_subtree(&self, parent: &Self::VerifiedParent) -> Result<SubtreeState, Self::Error>;
 }
