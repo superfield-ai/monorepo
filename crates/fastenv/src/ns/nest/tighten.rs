@@ -750,7 +750,7 @@ impl Tightener {
             }
         }
         // Deepest first, the scope itself last.
-        narrow.sort_by(|a, b| b.2.depth.cmp(&a.2.depth));
+        narrow.sort_by_key(|a| std::cmp::Reverse(a.2.depth));
         Plan { narrow, terminate }
     }
 
