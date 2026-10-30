@@ -175,7 +175,7 @@ Neither file holds a secret.
 - A secret that rotates changes the fingerprint, so the service is redeployed. A rollback to an older release reads the current secret files.
 - A service the spec no longer names keeps running. `melt deploy stop` only stops services in the spec it is given.
 - One host. Two frontend instances on separate hosts (ENV-C-021) need more than this.
-- Scheduled jobs and a labeled snapshot before a migration (M9) are not built.
+- Scheduled jobs and a labeled snapshot before a migration (M9) are not built as deployment configuration. The schedule, webhook and database-event adapters exist as a library (`melt-runtime/src/event_sources.rs`, `docs/design/scheduler.md` "Event sources"). Nothing in `melt deploy` configures or runs them: their syntax, timer, listener and secret storage are owned here and are not built.
 
 ## Provider and profile selection
 
