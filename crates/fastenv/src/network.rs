@@ -70,35 +70,6 @@ pub struct DatagramFlowIntent {
 // Intent: record each real workload's protocol need and its probed disposition against the relay profile.
 // Approach: an inventory row per workload and protocol; a TCP reachability result never stands in for a
 //           required QUIC or datagram exchange.
-// Status: record shape only; no probe exists and no row is produced. `NotProbed` is the honest default.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Protocol {
-    Tcp,
-    Http,
-    Quic,
-    Udp,
-    Dns,
-    Unix,
-}
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Disposition {
-    NotProbed,
-    SupportedByRelay {
-        trace_digest: [u8; 32],
-    },
-    SupportedTopology {
-        description: String,
-        trace_digest: [u8; 32],
-    },
-    NeedsDatagramExtension,
-    Refused {
-        reason: String,
-    },
-}
-#[derive(Debug, Clone)]
-pub struct ProtocolRequirement {
-    pub workload: String,
-    pub image_digest: String,
-    pub protocol: Protocol,
-    pub disposition: Disposition,
-}
+// Status: implemented in `protocol_compat.rs` (service-seam.md, "Protocol compatibility, as implemented");
+//         re-exported here so one name means one thing.
+pub use crate::protocol_compat::{Disposition, Protocol, ProtocolRequirement};
