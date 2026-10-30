@@ -10,7 +10,8 @@ use std::num::NonZeroU64;
 //         with authenticated activity, atomic drain before stopping exact incarnations, and backoff.
 // Approach: queue hints, claimed effects and controller authority stay separate; stale is never idle.
 //           The reservation authority is `fastenv::reservations::ControllerReservations`; no second store.
-// Status: contract only; no scheduler, timer or controller client starts.
+// Status: the controller is `scheduler_controller.rs` (library, advisory evidence). This proposal type
+//         is not read by it and starts nothing.
 #[derive(Debug, Clone)]
 pub struct SchedulerIntent {
     pub reservation: ReservationIntent,
