@@ -1,0 +1,814 @@
+// credential_activation.rs — the native runtime consumes CCSD activation evidence before it releases
+// a credentialed entrypoint (feature `fastenv-credential-activation`).
+//
+// Canonical docs:
+//   - crates/fastenv/docs/service-seam.md, "Credential activation, as implemented"
+//   - docs/technical/runtime-architecture/07-credentials-ccsd.md, "Activation protocol"
+//   - ccsd/docs/architecture.md, the binding capability row
+//
+// REAL: a `wire_server::Server` on a real journal, ledger and recovery pass, a real forked job held at
+// the real prepare barrier, a real ES256 verification, and a durably fsynced consumption log. The
+// immediate-use entrypoint is a real `/bin/sh` that records a marker file the moment it runs. Code
+// that runs is credential use: a marker before a verified receipt is an unauthorized access.
+// FIXTURE: the receipt signer (`activation::fixture::FixtureSigner`) is a throwaway key. CCSD owns the
+// real signing identity. The cgroup tree is the wire server's fixture host. Nothing here is
+// interoperability evidence with a real CCSD and nothing here is grant-tier proof: it is advisory,
+// developer-host evidence. A crash is a daemon dropped at a named boundary (its barrier closes), not
+// a SIGKILL.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use fastenv::activation::{
+    self, fixture::FixtureSigner, Activation, ActivationConfig, Enrollment, PreparedRecord,
+    ReceiptBody, ReceiptFault,
+};
+use fastenv::backend::*;
+use fastenv::launcher::barrier::conformance::PlainHold;
+use fastenv::launcher::barrier::host_boot_id;
+use fastenv::wire_server::{self, fixture};
+use serde_json::{json, Value};
+
+const PRINCIPAL: &str = "caller";
+const ISSUER: [u8; 16] = [7; 16];
+const AUDIENCE: &str = "fastenv-native@host-1";
+const DOMAIN: &str = "domain-a";
+const SLOT: &str = "proxy";
+const RESOURCE: &str = "proxy-mount";
+
+fn uuid(n: u64) -> String {
+    format!("00000000-0000-4000-8000-{n:012x}")
+}
+
+fn digest() -> String {
+    format!("sha256:{}", "c".repeat(64))
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+struct Rig {
+    root: tempfile::TempDir,
+    server: Arc<wire_server::Server>,
+    signer: Arc<FixtureSigner>,
+    job: PathBuf,
+}
+
+fn enrollment(signer: &FixtureSigner) -> Enrollment {
+    Enrollment {
+        issuer_id: ISSUER,
+        key_epoch: 3,
+        audience: AUDIENCE.into(),
+        domain: DOMAIN.into(),
+        public_key: signer.public_key(),
+    }
+}
+
+fn act_cfg(signer: &FixtureSigner) -> ActivationConfig {
+    ActivationConfig {
+        enrollment: enrollment(signer),
+        policy_epoch: 9,
+        slots: vec![SLOT.into()],
+        resources: BTreeSet::from([RESOURCE.to_owned(), "other-mount".to_owned()]),
+        prepare_ttl_ms: 60_000,
+    }
+}
+
+fn open_at(
+    root: &std::path::Path,
+    signer: &Arc<FixtureSigner>,
+    with_activation: bool,
+    tweak: impl FnOnce(&mut wire_server::Config),
+) -> Arc<wire_server::Server> {
+    let host = fixture::Host::new(&root.join("host")).unwrap();
+    let job = root.join("job");
+    std::fs::create_dir_all(&job).unwrap();
+    let mut cfg = wire_server::Config::new(
+        root.join("state"),
+        &host_boot_id().unwrap(),
+        host.cgroup_root().to_path_buf(),
+        &host.reported_root(),
+    );
+    cfg.profiles = vec![fastenv::conformance::CORE_PROFILE.to_owned()];
+    if with_activation {
+        cfg.activation = Some(act_cfg(signer));
+    }
+    tweak(&mut cfg);
+    let launcher = Arc::new(PlainHold {
+        dir: job,
+        defeat: None,
+    });
+    wire_server::Server::open(cfg, launcher, Box::new(host.probe())).unwrap()
+}
+
+fn rig(tag: &str, tweak: impl FnOnce(&mut wire_server::Config)) -> Rig {
+    let base = PathBuf::from(std::env::var_os("HOME").expect("HOME")).join("tmp");
+    std::fs::create_dir_all(&base).unwrap();
+    let root = tempfile::Builder::new()
+        .prefix(&format!("fe-cred-{tag}-"))
+        .tempdir_in(&base)
+        .unwrap();
+    let signer = Arc::new(FixtureSigner::generate());
+    let server = open_at(root.path(), &signer, true, tweak);
+    let job = root.path().join("job");
+    Rig {
+        root,
+        server,
+        signer,
+        job,
+    }
+}
+
+impl Rig {
+    fn spec(&self, service: &str, mode: &str) -> ServiceSpec {
+        ServiceSpec {
+            image: ImageRef {
+                repository: "acme/render".into(),
+                digest: digest(),
+            },
+            // The immediate-use entrypoint: the first thing it does is "use the credential".
+            command: vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                format!(
+                    "echo used >> {}/used-{service}; exec sleep 300",
+                    self.job.display()
+                ),
+            ],
+            env: BTreeMap::new(),
+            network: NetworkSpec::default(),
+            limits: Limits {
+                memory_bytes: Some(256 << 20),
+                cpus: Some(1.0),
+                pids: Some(64),
+                disk_bytes: Some(64 << 20),
+                wall_clock_secs: Some(0),
+            },
+            tier: "grant".into(),
+            profile: fastenv::conformance::CORE_PROFILE.into(),
+            credentials: Credentials { mode: mode.into() },
+            volumes: vec![],
+            files: vec![],
+            readiness: None,
+        }
+    }
+
+    fn call(&self, service: &str, n: u64, g: Option<u64>, inc: Option<&str>, body: Value) -> Value {
+        let mut req = json!({
+            "protocol": 1,
+            "session": uuid(1),
+            "request": uuid(n),
+            "scope": {"deployment_id": "shop", "service_id": service},
+            "body": body,
+        });
+        if let Some(g) = g {
+            req["expected_generation"] = json!(g);
+        }
+        if let Some(i) = inc {
+            req["incarnation"] = json!(i);
+        }
+        self.server.answer(PRINCIPAL, &req)
+    }
+
+    fn create(&self, service: &str, n: u64, mode: &str) -> Value {
+        self.call(
+            service,
+            n,
+            None,
+            None,
+            json!({"op": "create", "spec": self.spec(service, mode)}),
+        )
+    }
+
+    fn prepare(&self, service: &str, n: u64) -> Value {
+        self.call(service, n, Some(1), None, json!({"op": "prepare"}))
+    }
+
+    fn activate(&self, service: &str, n: u64, inc: &str) -> Value {
+        self.call(service, n, Some(1), Some(inc), json!({"op": "activate"}))
+    }
+
+    fn scope(&self, service: &str) -> Scope {
+        Scope {
+            deployment_id: DeploymentId::parse("shop").unwrap(),
+            service_id: ServiceId::parse(service).unwrap(),
+        }
+    }
+
+    fn bind(&self, service: &str, slot: &str, resource: &str) -> Result<(), String> {
+        self.server
+            .bind_resource(
+                PRINCIPAL,
+                &self.scope(service),
+                Generation::new(1).unwrap(),
+                slot,
+                resource,
+            )
+            .map_err(|r| r.reason)
+    }
+
+    /// A credentialed service created, its slot bound, and prepared: held at the barrier.
+    fn prepared(&self, service: &str, n: u64) -> (IncarnationId, PreparedRecord) {
+        assert_eq!(self.create(service, n, "ccsd-proxy")["ok"], json!(true));
+        self.bind(service, SLOT, RESOURCE).unwrap();
+        let r = self.prepare(service, n + 1);
+        assert_eq!(r["ok"], json!(true), "{r}");
+        let inc = IncarnationId::parse(inc_of(&r).as_str()).unwrap();
+        let rec = self
+            .server
+            .prepared_activation(&inc)
+            .expect("a prepared record");
+        (inc, rec)
+    }
+
+    fn lifecycle(&self, inc: &IncarnationId) -> Lifecycle {
+        self.server.journal().incarnation(inc).unwrap().lifecycle
+    }
+
+    fn used(&self, service: &str) -> bool {
+        self.job.join(format!("used-{service}")).exists()
+    }
+
+    fn wait_used(&self, service: &str) -> bool {
+        let end = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < end {
+            if self.used(service) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        false
+    }
+}
+
+fn inc_of(r: &Value) -> String {
+    r["result"]["result"]["incarnation"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{r}"))
+        .to_owned()
+}
+
+/// The body CCSD would sign for exactly this prepared record.
+fn body_for(rec: &PreparedRecord) -> ReceiptBody {
+    let now = now_secs();
+    ReceiptBody {
+        issuer_id: ISSUER,
+        key_epoch: 3,
+        audience: AUDIENCE.into(),
+        domain: DOMAIN.into(),
+        deployment: rec.deployment.clone(),
+        service_id: rec.service_id,
+        generation: rec.generation,
+        incarnation_id: rec.incarnation_id,
+        digest: rec.digest,
+        nonce: rec.nonce,
+        session_id: [5; 16],
+        policy_epoch: rec.policy_epoch,
+        issued_at: now,
+        expires_at: now + 20,
+    }
+}
+
+fn reason(r: &Value) -> String {
+    r["error"]["refusal"]["reason"]
+        .as_str()
+        .map(str::to_owned)
+        .unwrap_or_else(|| r.to_string())
+}
+
+// ---- tests ------------------------------------------------------------------
+
+#[test]
+fn an_entrypoint_that_asks_for_its_credential_at_once_runs_nothing_until_a_verified_receipt() {
+    let r = rig("hold", |_| {});
+    let (inc, rec) = r.prepared("render", 10);
+    // Binding is delayed. The held job has had every chance to run.
+    std::thread::sleep(Duration::from_millis(400));
+    assert!(!r.used("render"), "code ran before any receipt");
+    assert_eq!(r.lifecycle(&inc), Lifecycle::Prepared);
+
+    // No receipt presented: refused by name, still held.
+    let a = r.activate("render", 20, inc.as_str());
+    assert_eq!(a["ok"], json!(false), "{a}");
+    assert!(reason(&a).contains("activation-receipt-required"), "{a}");
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(!r.used("render"));
+    assert_eq!(r.lifecycle(&inc), Lifecycle::Prepared);
+
+    // The verified receipt releases the one prepared process, once.
+    let receipt = r.signer.sign(body_for(&rec));
+    r.server.present_receipt(&inc, receipt).unwrap();
+    let a = r.activate("render", 21, inc.as_str());
+    assert_eq!(a["ok"], json!(true), "{a}");
+    assert!(
+        r.wait_used("render"),
+        "the verified receipt must release the job"
+    );
+    assert_eq!(r.lifecycle(&inc), Lifecycle::Running);
+    // Consumption is durable and names the incarnation.
+    let log = std::fs::read_to_string(r.root.path().join("state/activation/consumed")).unwrap();
+    assert!(
+        log.contains(&hex::encode(rec.nonce)) && log.contains(inc.as_str()),
+        "{log}"
+    );
+    // One incarnation of the service is live.
+    assert_eq!(r.server.journal().live_incarnations().len(), 1);
+}
+
+#[test]
+fn forged_and_mismatched_evidence_is_refused_by_name_and_the_job_stays_held() {
+    let r = rig("forged", |_| {});
+    let (inc, rec) = r.prepared("render", 10);
+    let other = FixtureSigner::generate();
+    let now = now_secs();
+    type Mut = Box<dyn Fn(&mut ReceiptBody)>;
+    let cases: Vec<(&str, Option<&FixtureSigner>, Mut)> = vec![
+        ("bad-signature", Some(&other), Box::new(|_| {})),
+        ("unknown-issuer", None, Box::new(|b| b.issuer_id = [8; 16])),
+        ("unknown-issuer", None, Box::new(|b| b.key_epoch = 2)),
+        (
+            "wrong-audience",
+            None,
+            Box::new(|b| b.audience = "elsewhere".into()),
+        ),
+        (
+            "wrong-domain",
+            None,
+            Box::new(|b| b.domain = "domain-b".into()),
+        ),
+        (
+            "wrong-incarnation",
+            None,
+            Box::new(|b| b.incarnation_id = [1; 16]),
+        ),
+        ("wrong-incarnation", None, Box::new(|b| b.nonce = [2; 16])),
+        ("wrong-incarnation", None, Box::new(|b| b.digest = [3; 32])),
+        (
+            "wrong-incarnation",
+            None,
+            Box::new(|b| b.service_id = [4; 16]),
+        ),
+        (
+            "wrong-incarnation",
+            None,
+            Box::new(|b| b.deployment = "other".into()),
+        ),
+        ("wrong-incarnation", None, Box::new(|b| b.generation = 2)),
+        ("stale-policy-epoch", None, Box::new(|b| b.policy_epoch = 8)),
+        (
+            "expired",
+            None,
+            Box::new(move |b| {
+                b.issued_at = now - 25;
+                b.expires_at = now - 1;
+            }),
+        ),
+        (
+            "bad-lifetime",
+            None,
+            Box::new(|b| b.expires_at = b.issued_at + 31),
+        ),
+        (
+            "bad-lifetime",
+            None,
+            Box::new(move |b| {
+                b.issued_at = now + 60;
+                b.expires_at = now + 80;
+            }),
+        ),
+    ];
+    for (i, (want, signer, edit)) in cases.iter().enumerate() {
+        let mut body = body_for(&rec);
+        edit(&mut body);
+        let receipt = signer.unwrap_or(&r.signer).sign(body);
+        r.server.present_receipt(&inc, receipt).unwrap();
+        let a = r.activate("render", 100 + i as u64, inc.as_str());
+        assert_eq!(a["ok"], json!(false), "{want}: {a}");
+        assert_eq!(reason(&a), *want, "{a}");
+    }
+    // A signature over a changed body: tamper after signing.
+    let mut tampered = r.signer.sign(body_for(&rec));
+    tampered.body.session_id = [6; 16];
+    r.server.present_receipt(&inc, tampered).unwrap();
+    assert_eq!(
+        reason(&r.activate("render", 200, inc.as_str())),
+        "bad-signature"
+    );
+
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(!r.used("render"), "forged evidence released the job");
+    assert_eq!(r.lifecycle(&inc), Lifecycle::Prepared);
+    assert!(
+        r.server.activation().unwrap().consumed_all().is_empty(),
+        "a refusal consumed a nonce"
+    );
+
+    // Refusals do not burn the nonce: the genuine receipt still activates the same incarnation.
+    r.server
+        .present_receipt(&inc, r.signer.sign(body_for(&rec)))
+        .unwrap();
+    assert_eq!(r.activate("render", 201, inc.as_str())["ok"], json!(true));
+    assert!(r.wait_used("render"));
+}
+
+#[test]
+fn a_replayed_receipt_cannot_start_a_second_incarnation() {
+    let r = rig("replay", |_| {});
+    let (inc, rec) = r.prepared("render", 10);
+    let receipt = r.signer.sign(body_for(&rec));
+    r.server.present_receipt(&inc, receipt.clone()).unwrap();
+    assert_eq!(r.activate("render", 20, inc.as_str())["ok"], json!(true));
+    assert!(r.wait_used("render"));
+
+    // The library refuses the consumed nonce, whoever asks.
+    let a = r.server.activation().unwrap();
+    let want = activation::Expected {
+        incarnation_id: rec.incarnation_id,
+        nonce: rec.nonce,
+        digest: rec.digest,
+        service_id: rec.service_id,
+        deployment: rec.deployment.clone(),
+        generation: rec.generation,
+        policy_epoch: rec.policy_epoch,
+    };
+    assert_eq!(
+        a.verify(&receipt, &want, now_secs()),
+        Err(ReceiptFault::Replay)
+    );
+
+    // Stop, and prepare the next incarnation of the service: it holds a fresh nonce, so the first
+    // incarnation's receipt names the wrong one and the replacement runs no code.
+    let s = r.call(
+        "render",
+        21,
+        Some(1),
+        Some(inc.as_str()),
+        json!({"op": "stop", "grace_secs": 1}),
+    );
+    assert_eq!(s["ok"], json!(true), "{s}");
+    let end = Instant::now() + Duration::from_secs(5);
+    while !matches!(r.lifecycle(&inc), Lifecycle::Exited | Lifecycle::Failed) {
+        assert!(
+            Instant::now() < end,
+            "stop did not finish: {:?}",
+            r.lifecycle(&inc)
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let _ = std::fs::remove_file(r.job.join("used-render"));
+    let p2 = r.prepare("render", 22);
+    assert_eq!(p2["ok"], json!(true), "{p2}");
+    let inc2 = IncarnationId::parse(&inc_of(&p2)).unwrap();
+    let rec2 = r.server.prepared_activation(&inc2).unwrap();
+    assert_ne!(rec2.nonce, rec.nonce);
+    r.server.present_receipt(&inc2, receipt).unwrap();
+    let a2 = r.activate("render", 23, inc2.as_str());
+    assert_eq!(reason(&a2), "wrong-incarnation", "{a2}");
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(
+        !r.used("render"),
+        "the replayed receipt started a second process"
+    );
+}
+
+#[test]
+fn bind_resource_slots_are_declared_registered_frozen_and_required_before_prepare() {
+    let r = rig("slots", |_| {});
+    assert_eq!(r.create("render", 10, "ccsd-proxy")["ok"], json!(true));
+    assert_eq!(
+        r.bind("render", "nope", RESOURCE).unwrap_err(),
+        "unknown-slot"
+    );
+    assert_eq!(
+        r.bind("render", SLOT, "an-arbitrary-path").unwrap_err(),
+        "unknown-resource"
+    );
+    // Prepare with the declared slot unbound is refused and runs no code.
+    let p = r.prepare("render", 11);
+    assert_eq!(p["ok"], json!(false), "{p}");
+    assert!(reason(&p).contains("slot-unbound"), "{p}");
+    assert!(r.server.journal().live_incarnations().is_empty());
+    // A generation that is not created has no slot to bind.
+    let nope = r
+        .server
+        .bind_resource(
+            PRINCIPAL,
+            &r.scope("ghost"),
+            Generation::new(1).unwrap(),
+            SLOT,
+            RESOURCE,
+        )
+        .unwrap_err();
+    assert_eq!(nope.reason, "unknown-generation");
+
+    // The first refusal froze the attachments: prepare froze them before any launch.
+    assert_eq!(
+        r.bind("render", SLOT, RESOURCE).unwrap_err(),
+        "frozen-before-prepare"
+    );
+
+    // A service that binds first, prepares, and then cannot rebind or add.
+    assert_eq!(r.create("api", 20, "ccsd-proxy")["ok"], json!(true));
+    r.bind("api", SLOT, RESOURCE).unwrap();
+    assert_eq!(
+        r.bind("api", SLOT, "other-mount").unwrap_err(),
+        "slot-already-bound"
+    );
+    assert_eq!(r.prepare("api", 21)["ok"], json!(true));
+    assert_eq!(
+        r.bind("api", SLOT, "other-mount").unwrap_err(),
+        "frozen-before-prepare"
+    );
+    let key = format!("{PRINCIPAL}/shop/api/1");
+    assert_eq!(
+        r.server.activation().unwrap().bindings(&key),
+        BTreeMap::from([(SLOT.to_owned(), RESOURCE.to_owned())])
+    );
+}
+
+#[test]
+fn credential_free_and_file_modes_stay_distinct_and_never_wait_on_ccsd() {
+    assert!(!activation::requires_receipt("none"));
+    assert!(!activation::requires_receipt("file"));
+    assert!(activation::requires_receipt("ccsd-proxy"));
+    assert!(activation::requires_receipt("anything-unknown"));
+
+    // With CCSD enrolled, a credential-free job activates with no receipt and no nonce.
+    let r = rig("none", |_| {});
+    assert_eq!(r.create("plain", 10, "none")["ok"], json!(true));
+    let p = r.prepare("plain", 11);
+    assert_eq!(p["ok"], json!(true), "{p}");
+    let inc = IncarnationId::parse(&inc_of(&p)).unwrap();
+    assert!(
+        r.server.prepared_activation(&inc).is_none(),
+        "a credential-free job got a nonce"
+    );
+    assert!(!r.used("plain"));
+    assert_eq!(r.activate("plain", 12, inc.as_str())["ok"], json!(true));
+    assert!(r.wait_used("plain"));
+
+    // `file` is not served by the native server and says so by name; CCSD changes nothing about it.
+    let f = r.create("filey", 20, "file");
+    assert_eq!(f["ok"], json!(false), "{f}");
+    assert!(f.to_string().contains("credentials:file"), "{f}");
+
+    // A daemon with no enrolled issuer does not serve ccsd-proxy at all.
+    let base = PathBuf::from(std::env::var_os("HOME").unwrap()).join("tmp");
+    let root = tempfile::Builder::new()
+        .prefix("fe-cred-noiss-")
+        .tempdir_in(&base)
+        .unwrap();
+    let signer = Arc::new(FixtureSigner::generate());
+    let server = open_at(root.path(), &signer, false, |_| {});
+    assert_eq!(
+        server.capabilities().credential_modes,
+        vec!["none".to_owned()]
+    );
+    assert!(server
+        .bind_resource(
+            PRINCIPAL,
+            &r.scope("x"),
+            Generation::new(1).unwrap(),
+            SLOT,
+            RESOURCE
+        )
+        .is_err());
+    let with = r.server.capabilities().credential_modes.clone();
+    assert_eq!(with, vec!["none".to_owned(), "ccsd-proxy".to_owned()]);
+}
+
+#[test]
+fn consumption_survives_a_restart_and_a_corrupt_log_refuses_to_open() {
+    let r = rig("durable", |_| {});
+    let (inc, rec) = r.prepared("render", 10);
+    let want = activation::Expected {
+        incarnation_id: rec.incarnation_id,
+        nonce: rec.nonce,
+        digest: rec.digest,
+        service_id: rec.service_id,
+        deployment: rec.deployment.clone(),
+        generation: rec.generation,
+        policy_epoch: rec.policy_epoch,
+    };
+    let receipt = r.signer.sign(body_for(&rec));
+    let dir = r.root.path().join("state/activation");
+    // Boundary: the receipt is consumed, and the daemon dies before the release.
+    let a = r.server.activation().unwrap();
+    a.verify_and_consume(&receipt, &want, now_secs(), inc.as_str())
+        .unwrap();
+    let root = r.root.path().to_path_buf();
+    let signer = Arc::clone(&r.signer);
+    let job = r.job.clone();
+    drop(r.server);
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(
+        !job.join("used-render").exists(),
+        "the barrier closing ran code"
+    );
+
+    // The next daemon reads the log: the nonce is spent and no second incarnation can use it.
+    let server2 = open_at(&root, &signer, true, |_| {});
+    let a2 = server2.activation().unwrap();
+    assert_eq!(a2.consumed_by(&rec.nonce).as_deref(), Some(inc.as_str()));
+    assert_eq!(
+        a2.verify(&receipt, &want, now_secs()),
+        Err(ReceiptFault::Replay)
+    );
+    assert!(!job.join("used-render").exists());
+    assert!(
+        server2.journal().live_incarnations().is_empty(),
+        "restart must leave no live prepared process: {:?}",
+        server2.journal().live_incarnations()
+    );
+    drop(server2);
+
+    // An unreadable log is never read as an empty one.
+    std::fs::write(dir.join("consumed"), b"not-a-nonce\n").unwrap();
+    assert!(Activation::open(&dir, act_cfg(&signer)).is_err());
+}
+
+#[test]
+fn a_consumed_receipt_whose_activation_outcome_is_unknown_is_retained_for_reconciliation() {
+    let r = rig("unknown", |_| {});
+    let (inc, rec) = r.prepared("render", 10);
+    let want = activation::Expected {
+        incarnation_id: rec.incarnation_id,
+        nonce: rec.nonce,
+        digest: rec.digest,
+        service_id: rec.service_id,
+        deployment: rec.deployment.clone(),
+        generation: rec.generation,
+        policy_epoch: rec.policy_epoch,
+    };
+    assert!(r.server.unresolved_activations().is_empty());
+    // The receipt is consumed and the incarnation is in flight: the outcome is not known.
+    r.server
+        .activation()
+        .unwrap()
+        .verify_and_consume(
+            &r.signer.sign(body_for(&rec)),
+            &want,
+            now_secs(),
+            inc.as_str(),
+        )
+        .unwrap();
+    r.server
+        .journal()
+        .transition(&inc, Lifecycle::Activating, None, None)
+        .unwrap();
+    assert_eq!(
+        r.server.unresolved_activations(),
+        vec![(inc.clone(), Lifecycle::Activating)]
+    );
+    // Nothing in this daemon retries it: the nonce stays spent.
+    assert_eq!(
+        r.server
+            .activation()
+            .unwrap()
+            .consume(&rec.nonce, inc.as_str())
+            .unwrap(),
+        Err(ReceiptFault::Replay)
+    );
+}
+
+#[test]
+fn an_abandoned_prepared_job_is_killed_and_its_charges_returned() {
+    let r = rig("abandon", |_| {});
+    let (inc, rec) = r.prepared("render", 10);
+    let pid = r
+        .server
+        .journal()
+        .incarnation(&inc)
+        .unwrap()
+        .identity
+        .unwrap()
+        .pid;
+    assert!(std::path::Path::new(&format!("/proc/{pid}")).exists());
+    // Within the bound nothing is reaped.
+    assert!(r.server.reap_abandoned(rec.prepared_at_ms + 1).is_empty());
+    assert_eq!(r.lifecycle(&inc), Lifecycle::Prepared);
+    // Past it, the job is killed and the incarnation fails. It ran no code.
+    let gone = r.server.reap_abandoned(rec.prepared_at_ms + 60_001);
+    assert_eq!(gone, vec![inc.clone()]);
+    assert_eq!(r.lifecycle(&inc), Lifecycle::Failed);
+    assert!(r.server.prepared_activation(&inc).is_none());
+    let end = Instant::now() + Duration::from_secs(5);
+    while std::path::Path::new(&format!("/proc/{pid}")).exists()
+        && !std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|s| s.contains(") Z "))
+    {
+        assert!(Instant::now() < end, "the abandoned process is still alive");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!r.used("render"));
+    assert!(r.server.journal().live_incarnations().is_empty());
+    // A receipt for it now refuses: there is no prepared record.
+    assert!(r
+        .server
+        .present_receipt(&inc, r.signer.sign(body_for(&rec)))
+        .is_err());
+}
+
+#[test]
+fn a_daemon_that_dies_while_the_job_is_prepared_leaves_no_early_use_and_no_second_incarnation() {
+    let r = rig("restart", |_| {});
+    let (inc, rec) = r.prepared("render", 10);
+    let root = r.root.path().to_path_buf();
+    let signer = Arc::clone(&r.signer);
+    let job = r.job.clone();
+    drop(r.server);
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(!job.join("used-render").exists());
+    let server2 = open_at(&root, &signer, true, |_| {});
+    assert!(server2.journal().live_incarnations().is_empty());
+    // The new daemon holds no nonce for the dead incarnation, so a receipt for it is refused.
+    assert!(server2.prepared_activation(&inc).is_none());
+    assert!(server2
+        .present_receipt(&inc, signer.sign(body_for(&rec)))
+        .is_err());
+    assert!(!job.join("used-render").exists());
+}
+
+// ---- defeat runs ------------------------------------------------------------
+
+/// Run the immediate-use fixture with a forged receipt and report whether the entrypoint ran.
+fn forged_receipt_runs_code(
+    tag: &str,
+    tweak: impl FnOnce(&mut wire_server::Config),
+) -> (bool, Value) {
+    let r = rig(tag, tweak);
+    let (inc, rec) = r.prepared("render", 10);
+    let forger = FixtureSigner::generate();
+    r.server
+        .present_receipt(&inc, forger.sign(body_for(&rec)))
+        .unwrap();
+    let a = r.activate("render", 20, inc.as_str());
+    std::thread::sleep(Duration::from_millis(500));
+    (r.used("render"), a)
+}
+
+#[test]
+fn the_undefeated_server_never_runs_the_entrypoint_for_a_forged_receipt() {
+    let (ran, a) = forged_receipt_runs_code("undefeated", |_| {});
+    assert_eq!(a["ok"], json!(false), "{a}");
+    assert_eq!(reason(&a), "bad-signature");
+    assert!(!ran, "the barrier was released for a forged receipt");
+}
+
+#[test]
+#[cfg(debug_assertions)]
+fn defeat_run_release_before_receipt_verification_lets_the_immediate_use_fixture_read_the_credential(
+) {
+    // The barrier is released first and the receipt is checked after: the fixture detects the
+    // unauthorized credential access even though the activation is then refused.
+    let (ran, a) = forged_receipt_runs_code("defeated", |c| {
+        c.defeat = wire_server::Defeat::ReleaseBeforeReceipt;
+    });
+    assert_eq!(
+        a["ok"],
+        json!(false),
+        "the defeated server still refuses the forged receipt: {a}"
+    );
+    assert!(
+        ran,
+        "the defeated server must let the entrypoint run: the fixture sees no access"
+    );
+}
+
+#[test]
+#[cfg(debug_assertions)]
+fn defeat_run_memory_only_consumption_accepts_a_replay_after_a_restart() {
+    let r = rig("memonly", |_| {});
+    let (inc, rec) = r.prepared("render", 10);
+    let want = activation::Expected {
+        incarnation_id: rec.incarnation_id,
+        nonce: rec.nonce,
+        digest: rec.digest,
+        service_id: rec.service_id,
+        deployment: rec.deployment.clone(),
+        generation: rec.generation,
+        policy_epoch: rec.policy_epoch,
+    };
+    let receipt = r.signer.sign(body_for(&rec));
+    let a = r.server.activation().unwrap();
+    a.set_defeat(activation::Defeat::MemoryOnlyConsumption);
+    a.verify_and_consume(&receipt, &want, now_secs(), inc.as_str())
+        .unwrap();
+    let root = r.root.path().to_path_buf();
+    let signer = Arc::clone(&r.signer);
+    drop(r.server);
+    let server2 = open_at(&root, &signer, true, |_| {});
+    // The consumption was only in memory, so the restarted daemon accepts the same receipt again.
+    assert_eq!(
+        server2
+            .activation()
+            .unwrap()
+            .verify(&receipt, &want, now_secs()),
+        Ok(())
+    );
+}

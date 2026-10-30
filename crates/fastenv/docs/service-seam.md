@@ -254,7 +254,7 @@ the profile is unsupported.
 | ------------------- | ---------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `tier`              | `grant`                                                                                              | The only native tier. `trusted` is rejected and never accepted                                                                                                                                                             |
 | `profile`           | `native-worker`, `native-agent-proxy`, `native-service`, `native-nested`, `local-app`, `ci-isolated` | `local-app` is Docker only. `native-agent-proxy` waits for CCSD and storage. `native-nested` requires recursive containment, aggregate cgroup accounting, parent-owned lifetime and independent non-escalation enforcement |
-| `credentials.mode`  | `none`, `file`, `ccsd-proxy`                                                                         | `ccsd-proxy` is refused until CCSD activation binding exists                                                                                                                                                               |
+| `credentials.mode`  | `none`, `file`, `ccsd-proxy`                                                                         | `ccsd-proxy` is served only by a daemon with an enrolled CCSD receipt issuer, as a fail-closed activation gate ("Credential activation, as implemented"). `file` is refused by the native server          |
 | `network.egress`    | Names of operator-declared endpoints, for example `queue-api`, `collector`                           | Empty unless explicitly granted. Collector egress is never automatic                                                                                                                                                       |
 | `limits.disk_bytes` | With a declared `hard` or `observed` capability                                                      | `observed` never claims a hard bound                                                                                                                                                                                       |
 
@@ -1205,7 +1205,7 @@ fails `root-image-is-refused` and `root-group-is-refused` by name.
 
 Not done here, each owned by a dependent feature: the server wiring of `prepare` and `activate` to the barrier,
 since landed by `fastenv-wire-lifecycle-server` ("The version 1 lifecycle server, as implemented"); the
-preparation timeout, still unimplemented; the CCSD side of the activation receipt (`ccsd-bind-session-to-container`, landed as a library against a fixture source: see `ccsd/docs/architecture.md`; fastenv's `attest` operation, receipt verification and durable consumption at the barrier are still unimplemented and owned by `fastenv-credential-activation`),
+preparation timeout, still unimplemented; the CCSD side of the activation receipt (`ccsd-bind-session-to-container`, landed as a library against a fixture source: see `ccsd/docs/architecture.md`; receipt verification and durable consumption at the barrier landed in `fastenv-credential-activation`, see "Credential activation, as implemented"; fastenv's `attest` operation and the receipt's wire message are still unimplemented),
 registry transport (`fastenv-registry-live-source`), log and event streams, since landed by
 `fastenv-wire-event-log-streams`, recursive containment
 (`ctl-nested-containers-via-fastenv`), named-user resolution from an image's own files, and any consumer
@@ -1377,8 +1377,8 @@ Defeat runs, both in `tests/wire_lifecycle.rs`:
 Not implemented by this feature, and not claimed:
 
 - `pull`, `replace`, `signal`, `exec`, `list`, `adopt`, `events`, `logs`, `gc`,
-  `bind_resource` and `attest` have no server. `Capabilities` does not list
-  them, and each is refused by field. The controller and replica operations
+  `bind_resource` and `attest` have no wire server. `Capabilities` does not list
+  them (`bind_resource` and the receipt are in-process seams: see "Credential activation, as implemented"), and each is refused by field. The controller and replica operations
   had no server either when this feature landed; they have one now, in
   "The controller and replica reservations, as implemented", and so do `events`
   and `logs`, in "The wire event and log streams, as implemented".
@@ -2251,8 +2251,8 @@ Not implemented by this feature, and not claimed:
   and `relay_of` reports none for it rather than pretending one exists. The
   reservation of a relay whose holder is gone is freed by the ledger reconcile
   `Server::open` already runs.
-- CCSD-brokered credentials over a relay. `credentials.mode` is still `none`
-  only, and nothing here delivers a secret.
+- CCSD-brokered credentials over a relay. Nothing here delivers a secret.
+  `fastenv-credential-activation` adds only the activation gate for `ccsd-proxy`.
 - Grant-tier proof of the relay as a whole.
   `crates/fastenv/tests/network_relay.rs` runs real processes, real sockets,
   real `AF_UNIX` socketpairs and a real admission ledger as an ordinary uid,
@@ -2381,6 +2381,73 @@ recorded. If the owner decides to build it, this feature's follow-on
 requirements (`DATAGRAM_FOLLOW_ONS`) are its acceptance criteria. Until then the
 supported topology is co-location and nothing else is claimed.
 
+### Credential activation, as implemented
+
+Feature `fastenv-credential-activation`. Code: `crates/fastenv/src/activation.rs` and the `Activation`
+wiring in `crates/fastenv/src/wire_server.rs`. Tests: `crates/fastenv/tests/credential_activation.rs`. It is
+the fastenv half of steps 3, 4 and 6 of the activation protocol (`docs/technical/runtime-architecture/07-credentials-ccsd.md`).
+It is a gate and a record. It issues nothing, fetches no secret and sends nothing to CCSD.
+
+| Piece                                  | Behavior                                                                                                                                                                                                                                                                  |
+| -------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `Config::activation`                   | The operator's enrollment: one receipt issuer id, key epoch, audience, domain and P-256 public key, the current policy epoch, the declared slots, the registered resources and the preparation bound. With none set, `ccsd-proxy` is refused as before and nothing changes   |
+| `Server::bind_resource`                | Attaches a registered resource to a declared slot of a created generation. Unknown slot, unregistered resource, a slot already bound and a frozen generation are each refused by name. Durable before it returns                                                           |
+| `prepare` of a `ccsd-proxy` job        | Refused `slot-unbound` unless every declared slot is bound. Freezes the generation's attachments before any launch. After the job is held it records a fresh nonce, the spec digest and the identities a receipt must name, on disk, before the incarnation is `Prepared` |
+| `Server::prepared_activation`          | The record CCSD's own lifecycle watcher reads. The seam a later `attest` serves                                                                                                                                                                                           |
+| `Server::present_receipt`              | Hands the daemon the receipt for the next `activate`. Verifies and consumes nothing                                                                                                                                                                                       |
+| `activate` of a `ccsd-proxy` job       | No receipt: `activation-receipt-required`. Otherwise the receipt is verified in full, the lifecycle moves to `Activating`, the receipt is consumed durably (fsynced), and only then is the barrier released. A refusal leaves the job `Prepared` and held, and consumes nothing |
+| `Server::reap_abandoned`               | Kills every credentialed job still `Prepared` past the preparation bound, returns its charges, fails the incarnation and drops its record. A restart already kills an unactivated prepared process (`recovery`)                                                            |
+| `Server::unresolved_activations`       | Lists consumed receipts whose incarnation is `Prepared`, `Activating` or `Uncertain`. They are retained for the operator. This daemon never retries them                                                                                                                  |
+| `credentials.mode` `none` and `file`   | Never wait on a receipt (`activation::requires_receipt`). `none` is credential free and gets no nonce. `file` is refused by the native server as before, because the version 1 launcher mounts no secret file. An unknown mode is gated, never skipped                      |
+
+Receipt checks, each a named refusal on field `activation.receipt` and capability `activation-receipt`:
+`unknown-issuer` (issuer id or key epoch), `bad-signature` (ES256 over `ccsd-activation-receipt-v1`, any
+changed byte), `wrong-audience`, `wrong-domain`, `wrong-incarnation` (incarnation, nonce, digest, service,
+deployment or generation), `stale-policy-epoch`, `expired`, `bad-lifetime` (issued in the future, or
+longer than 30 s) and `replay` (nonce already consumed). A log that cannot be written refuses with
+`consumption-not-durable`, and a log that cannot be read refuses `Server::open`.
+
+Evidence, all advisory developer-host evidence (fixture signer, fixture cgroup host, in-process
+daemon). `credential_activation.rs` runs a real forked job behind the real prepare barrier. Its
+immediate-use entrypoint writes a marker the moment it runs, so a marker before a verified receipt is
+an unauthorized access.
+
+- `an_entrypoint_that_asks_for_its_credential_at_once_runs_nothing_until_a_verified_receipt`: binding is
+  delayed, no code runs, a missing receipt is refused, the verified receipt releases the one process.
+- `forged_and_mismatched_evidence_is_refused_by_name_and_the_job_stays_held`: every check above, and
+  a tampered body. No code runs, no nonce is consumed, and the genuine receipt then still activates.
+- `a_replayed_receipt_cannot_start_a_second_incarnation`, `bind_resource_slots_are_declared_registered_frozen_and_required_before_prepare`,
+  `credential_free_and_file_modes_stay_distinct_and_never_wait_on_ccsd`,
+  `consumption_survives_a_restart_and_a_corrupt_log_refuses_to_open`,
+  `a_consumed_receipt_whose_activation_outcome_is_unknown_is_retained_for_reconciliation`,
+  `an_abandoned_prepared_job_is_killed_and_its_charges_returned`,
+  `a_daemon_that_dies_while_the_job_is_prepared_leaves_no_early_use_and_no_second_incarnation`.
+- Defeat runs. `Defeat::ReleaseBeforeReceipt` releases the barrier before the receipt is verified: the
+  immediate-use fixture records the access even though the activation is then refused, and the undefeated
+  server records none. `activation::Defeat::MemoryOnlyConsumption` keeps consumption in memory, as
+  CCSD's own verifier does: a restarted daemon accepts the same receipt again.
+
+Not claimed, and the reason:
+
+- A crash is a daemon dropped at a named boundary, so its barrier closes. It is not a SIGKILL of a
+  separate process. The boundary between the durable consumption and the release is covered by
+  consuming, then dropping the daemon, not by a crash hook in `do_activate`.
+- Interoperability with a real CCSD. The encoding is copied by hand from
+  `ccsd/crates/core/src/binding.rs`. No test links the two crates, and the signer is a fixture. Byte
+  compatibility is unproven.
+- A wire client. Fastenv serves no `attest`, `bind_resource` has no wire message and the receipt has no
+  wire message number. `ccsd-proxy` is advertised only by a daemon with an enrolled issuer, and over the
+  socket such a job can be created and prepared but never activated, because the receipt can arrive only
+  in process. No real workload has been bound by CCSD, so `native-agent-proxy` is not supported.
+- A durable denial on an observed exit, and the watcher's remote transport. Both stay CCSD's.
+- Recovery of a nonce. A restart kills every unactivated prepared process, so the prepared record is
+  written and never read back. A job that was `Activating` at restart is `Uncertain` and pinned, which is
+  the recorded default of "Owner decision state".
+- Mounting a bound resource into the job. `bind_resource` records the attachment and freezes it. The
+  launcher still takes only argv, a barrier and relay descriptors, so nothing is mounted or delivered.
+- Grant-tier proof. The entry barrier through `fastenv-ns` is `grant_host_the_prepare_barrier_holds_in_a_job`,
+  which has not run.
+
 ### Capability and refusal matrix
 
 `Capabilities::admit` runs first in every adapter, before any side effect.
@@ -2393,7 +2460,10 @@ supported topology is co-location and nothing else is claimed.
 | `expected_generation` | The provider keeps no generations                                                | `expected_generation` | `generations`                   |
 | `tier`                | `trusted` (always), or any tier the provider does not list                       | `tier`                | `tier:<name>`                   |
 | `profile`             | The provider does not list it                                                    | `profile`             | `profile:<name>`                |
-| `credentials.mode`    | The provider does not list it, including `ccsd-proxy` today                      | `credentials.mode`    | `credentials:<mode>`            |
+| `credentials.mode`    | The provider does not list it, including `ccsd-proxy` on a daemon with no enrolled issuer and `file` on the native server | `credentials.mode`    | `credentials:<mode>`            |
+| `bind_resource`       | Unknown slot, unregistered resource, slot already bound, generation frozen or not created | `bind_resource` | `bind_resource`                 |
+| `prepare`, `ccsd-proxy` | A declared slot is unbound                                                     | `credentials.slots`   | `bind_resource`                 |
+| `activate`, `ccsd-proxy` | No receipt presented, or the receipt fails any check (see "Credential activation") | `activation.receipt`  | `activation-receipt`            |
 | `network.egress`      | A name the provider has not declared. The collector is never added               | `network.egress`      | `egress:<name>`                 |
 | `network.ingress`     | `network_admission: none`: the provider exposes nothing at all                   | `network.ingress`     | `ingress`                       |
 | `readiness`           | `network_admission: none`: the provider probes nothing at all                    | `readiness`           | `readiness`                     |
@@ -2696,6 +2766,10 @@ from `ActivationGrant::authorize` and `Barrier::release`, and leave the barrier 
 | Sibling placement versus native nesting   | **Resolved.** Confirmed owner requirement of 23 October 2026 (`prd.md`, nesting paper; reconciled 27 October 2026): native nesting requires recursive hierarchical containment, parent-owned lifetime and independent non-escalation enforcement. Sibling placement (peer services started with parent labels) is explicitly distinct and cannot satisfy native nested acceptance. Engineering mechanism feasibility belongs to the bounded prototype without weakening RL-1 through RL-9 or payload I-5.                                                                                                                                                                                                                                                 |
 | Activation in flight at restart           | **Implementer default, accepted under the owner delegation of 25 October 2026 (most conservative option: never signal a process the journal cannot prove, so it stays pinned and the owner can resolve it).** An `Activating` incarnation becomes `Uncertain`, stays pinned and keeps running. Killing it instead is the alternative. Chapter 4 does not say                                                                                                                                                                                                                                                                                                                                                                                              |
 | Timed-job deadline origin and loss policy | **Implementer defaults, taken as the conservative options and not owner decisions.** Chapter 4 says a wall-clock deadline is enrolled "before job activation" and chapter 3 says "job policy can require termination", without fixing either. `fastenv-runtime-watchdog` measures the deadline from `prepare`, because the job runs no code until it activates so the bound can only fire early, never late; and at restart it terminates a timed job no live watchdog will acknowledge, rather than adopt it on a bound nobody holds. Adopting instead, and measuring from the barrier release, are the alternatives. Renewal is not implemented at all, so chapter 3's "misses renewal" is not a kill condition: deadlines are absolute from enrollment |
+| Receipt wire message and `attest`          | **Open owner decision, unsupported.** `07-credentials-ccsd.md` says the receipt is "a new typed credential-protocol message" and fixes no message number or frame. `fastenv-credential-activation` serves neither `attest` nor a receipt message. The receipt arrives in process (`Server::present_receipt`), and a wire client needs this decided first |
+| Slot declaration                           | **Implementer default, not an owner decision.** The version 1 spec has no slot field and `deny_unknown_fields` keeps it that way. Slots are declared by the operator in `Config::activation` and apply to every `ccsd-proxy` service. A per-service slot list needs a spec change and is not made here |
+| Service id in a receipt                   | **Implementer default, not an owner decision.** fastenv labels a service and CCSD names it with 16 bytes. The id is the first 16 bytes of SHA-256 over `fastenv-service-id-v1\0` and the label. CCSD must derive it the same way, which no test checks |
+| `file` credentials mode                   | **Unchanged, unsupported.** The native server refuses `credentials:file` because no secret file is mounted. It never waits on CCSD, and enrolling CCSD does not change it |
 | ctl agent runtime migration               | Decided 25 October 2026: allowed only after CI parity. Docker stays the default. It needs its own explicit operator switch, and a request before the conditions hold is refused by name (chapter 10)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
 
 This contract reflects the confirmed canonical owner requirements. Mechanism

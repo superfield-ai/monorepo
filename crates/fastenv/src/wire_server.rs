@@ -67,7 +67,7 @@
 //
 // Not implemented here, and not advertised: `pull`, `replace`, `signal`,
 // `exec`, `list`, `adopt`, `events`, `logs`, `gc`, `bind_resource` and
-// `attest`. Image admission, operator volumes and telemetry are served when
+// `attest` over the wire (`bind_resource` and the receipt are in-process seams: `activation.rs`). Image admission, operator volumes and telemetry are served when
 // the operator configures them (`Config::images`, `Config::volumes`,
 // `Config::telemetry`) and are refused or absent otherwise. The pinned image
 // tree and the attached volume are verified and fenced but the launcher does
