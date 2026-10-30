@@ -160,9 +160,9 @@ impl ConfigDrive {
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self, ChannelError> {
-        let text = bytes.strip_prefix(CONFIG_DRIVE_MAGIC.as_bytes()).ok_or_else(|| {
-            ChannelError::Malformed("not an org config drive: bad magic".into())
-        })?;
+        let text = bytes
+            .strip_prefix(CONFIG_DRIVE_MAGIC.as_bytes())
+            .ok_or_else(|| ChannelError::Malformed("not an org config drive: bad magic".into()))?;
         let end = text.iter().position(|&c| c == 0).unwrap_or(text.len());
         let doc: ConfigDriveDoc = serde_json::from_slice(&text[..end])
             .map_err(|e| ChannelError::Malformed(format!("config drive document: {e}")))?;
@@ -534,7 +534,16 @@ mod tests {
 
     fn frame(k: &ChannelKey, org: &str, generation: u64, counter: u64, body: &[u8]) -> Vec<u8> {
         let mut v = Vec::new();
-        write_frame(&mut v, k, org, generation, Direction::Request, counter, body).unwrap();
+        write_frame(
+            &mut v,
+            k,
+            org,
+            generation,
+            Direction::Request,
+            counter,
+            body,
+        )
+        .unwrap();
         v
     }
 
@@ -645,7 +654,10 @@ mod tests {
         assert_eq!(agent.handle(br#"{"op":"ping"}"#)["ok"], true);
         assert_eq!(agent.handle(br#"{"op":"identity"}"#)["org"], "acme");
         let r = agent.handle(br#"{"op":"run","argv":["sh"]}"#);
-        assert_eq!((r["ok"].clone(), r["error"].clone()), (false.into(), "unsupported".into()));
+        assert_eq!(
+            (r["ok"].clone(), r["error"].clone()),
+            (false.into(), "unsupported".into())
+        );
         assert_eq!(agent.handle(b"not json")["error"], "malformed-request");
     }
 }

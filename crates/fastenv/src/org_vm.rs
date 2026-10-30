@@ -1149,7 +1149,11 @@ impl OrgVmSupervisor {
             return;
         }
         match ConfigDrive::read(&resolved) {
-            Ok(d) if d.org == org.as_str() && d.generation == st.generation && d.canary == st.canary => {
+            Ok(d)
+                if d.org == org.as_str()
+                    && d.generation == st.generation
+                    && d.canary == st.canary =>
+            {
                 rep.entries.push(InventoryEntry {
                     role: "config".into(),
                     path: resolved,

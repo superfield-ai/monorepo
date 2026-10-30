@@ -70,7 +70,7 @@ fn run_standin(config: &Path) -> ! {
                 };
                 if ok {
                     if let Some(port) = line.trim().strip_prefix("CONNECT ") {
-                        let _ = write!(s, "OK {port}\n");
+                        let _ = writeln!(s, "OK {port}");
                         // An authentication failure ends the connection. The agent keeps running.
                         let _ = agent.serve(&mut s);
                     }
@@ -244,7 +244,10 @@ fn two_orgs_each_answer_only_on_their_own_authenticated_channel() {
             &json!({"op": "verify_volume", "path": volume(&t, "pa-b")}),
         )
         .unwrap();
-    assert_eq!((r["ok"].clone(), r["error"].clone()), (false.into(), "foreign-volume".into()));
+    assert_eq!(
+        (r["ok"].clone(), r["error"].clone()),
+        (false.into(), "foreign-volume".into())
+    );
     // A workload is not implemented: it is refused by name, never run.
     let r = sup
         .guest_call("pa-a", PORT, &json!({"op": "run", "argv": ["id"]}))
@@ -252,7 +255,10 @@ fn two_orgs_each_answer_only_on_their_own_authenticated_channel() {
     assert_eq!(r["error"], "unsupported");
     // An undeclared port is refused before any connection.
     assert!(matches!(
-        kind_of(&sup.guest_call("pa-a", 6000, &json!({"op": "ping"})).unwrap_err()),
+        kind_of(
+            &sup.guest_call("pa-a", 6000, &json!({"op": "ping"}))
+                .unwrap_err()
+        ),
         OrgVmError::IngressRefused { port: 6000, .. }
     ));
     for o in ["pa-a", "pa-b"] {
@@ -267,7 +273,9 @@ fn a_host_supervisor_restart_keeps_the_channel_and_a_replayed_frame_is_refused()
     let first = t.sup();
     first.provision("rs-a", limits()).unwrap();
     first.boot("rs-a").unwrap();
-    first.guest_call("rs-a", PORT, &json!({"op": "ping"})).unwrap();
+    first
+        .guest_call("rs-a", PORT, &json!({"op": "ping"}))
+        .unwrap();
     drop(first);
 
     // A new supervisor adopts the VMM and talks to it with the key from the org's own drive.
@@ -287,9 +295,12 @@ fn a_host_supervisor_restart_keeps_the_channel_and_a_replayed_frame_is_refused()
     ch.call(&json!({"op": "ping"})).unwrap();
     let mut raw = std::os::unix::net::UnixStream::connect(&sock).unwrap();
     raw.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-    raw.write_all(format!("CONNECT {PORT}\n").as_bytes()).unwrap();
+    raw.write_all(format!("CONNECT {PORT}\n").as_bytes())
+        .unwrap();
     let mut line = String::new();
-    BufReader::new(raw.try_clone().unwrap()).read_line(&mut line).unwrap();
+    BufReader::new(raw.try_clone().unwrap())
+        .read_line(&mut line)
+        .unwrap();
     assert!(line.starts_with("OK"));
     write_frame(
         &mut raw,
@@ -324,7 +335,10 @@ fn a_guest_crash_is_recorded_the_next_boot_rotates_the_key_and_the_other_org_is_
         matches!(sup.status("gc-a").unwrap(), OrgVmStatus::Dead { .. })
     });
     assert!(matches!(
-        kind_of(&sup.guest_call("gc-a", PORT, &json!({"op": "ping"})).unwrap_err()),
+        kind_of(
+            &sup.guest_call("gc-a", PORT, &json!({"op": "ping"}))
+                .unwrap_err()
+        ),
         OrgVmError::NotRunning { .. }
     ));
     assert!(sup.adopt("gc-a").unwrap().is_none());
@@ -334,7 +348,8 @@ fn a_guest_crash_is_recorded_the_next_boot_rotates_the_key_and_the_other_org_is_
     ));
     // B kept running and kept answering.
     assert_eq!(
-        sup.guest_call("gc-b", PORT, &json!({"op": "ping"})).unwrap()["ok"],
+        sup.guest_call("gc-b", PORT, &json!({"op": "ping"}))
+            .unwrap()["ok"],
         true
     );
 
@@ -342,9 +357,13 @@ fn a_guest_crash_is_recorded_the_next_boot_rotates_the_key_and_the_other_org_is_
     assert_eq!(st.generation, 2);
     let new_key_a = t.drive("gc-a");
     assert_ne!(new_key_a.key, old_key_a.key, "the key is per boot");
-    assert_eq!(new_key_a.canary, old_key_a.canary, "the volume keeps its identity");
     assert_eq!(
-        sup.guest_call("gc-a", PORT, &json!({"op": "identity"})).unwrap()["generation"],
+        new_key_a.canary, old_key_a.canary,
+        "the volume keeps its identity"
+    );
+    assert_eq!(
+        sup.guest_call("gc-a", PORT, &json!({"op": "identity"}))
+            .unwrap()["generation"],
         2
     );
     // The old boot's key is useless against the new guest.
@@ -358,7 +377,11 @@ fn a_guest_crash_is_recorded_the_next_boot_rotates_the_key_and_the_other_org_is_
         ch.call(&json!({"op": "ping"})).unwrap_err(),
         ChannelError::Closed | ChannelError::Io(_)
     ));
-    assert_eq!(sha(&volume(&t, "gc-b")), b_before, "org B's volume is unchanged");
+    assert_eq!(
+        sha(&volume(&t, "gc-b")),
+        b_before,
+        "org B's volume is unchanged"
+    );
     for o in ["gc-a", "gc-b"] {
         sup.stop(o, t.state(o).generation).unwrap();
     }
@@ -409,16 +432,27 @@ fn cleanup_is_refused_while_running_and_keeps_the_volume_and_the_other_org() {
 
     sup.stop("cl-a", 1).unwrap();
     let removed = sup.cleanup("cl-a").unwrap();
-    assert!(removed.iter().any(|p| p.ends_with("config.img")), "{removed:?}");
-    assert!(!t.org_dir("cl-a").join("config.img").exists(), "the key does not outlive its boot");
+    assert!(
+        removed.iter().any(|p| p.ends_with("config.img")),
+        "{removed:?}"
+    );
+    assert!(
+        !t.org_dir("cl-a").join("config.img").exists(),
+        "the key does not outlive its boot"
+    );
     assert!(!t.org_dir("cl-a").join("vm-config.json").exists());
-    assert_eq!(sha(&volume(&t, "cl-a")), a_vol, "no operation deletes a volume");
+    assert_eq!(
+        sha(&volume(&t, "cl-a")),
+        a_vol,
+        "no operation deletes a volume"
+    );
     assert!(t.org_dir("cl-a").join("state.json").exists());
     // B was not touched and still answers.
     assert_eq!(sha(&volume(&t, "cl-b")), b_vol);
     assert!(t.org_dir("cl-b").join("config.img").exists());
     assert_eq!(
-        sup.guest_call("cl-b", PORT, &json!({"op": "ping"})).unwrap()["ok"],
+        sup.guest_call("cl-b", PORT, &json!({"op": "ping"}))
+            .unwrap()["ok"],
         true
     );
     // A boots again on the same volume as the next generation.
@@ -456,7 +490,10 @@ fn defeat_another_orgs_identity_drive_or_key_is_caught_before_boot() {
     sup.provision("di-a", limits()).unwrap();
     sup.provision("di-b", limits()).unwrap();
     let (id, clean) = clean_config(&t, &sup, "di-a");
-    assert!(kinds(&sup, &id, &clean).is_empty(), "control: the clean config passes");
+    assert!(
+        kinds(&sup, &id, &clean).is_empty(),
+        "control: the clean config passes"
+    );
 
     // The org lookup is changed: A's config points its identity drive at B's.
     let mut leaky = clean.clone();
@@ -477,7 +514,10 @@ fn defeat_another_orgs_identity_drive_or_key_is_caught_before_boot() {
     // A boot writes the org's own drive afresh, so the copied identity cannot reach a running VMM.
     let st = sup.boot("di-a").unwrap();
     let own = t.drive("di-a");
-    assert_eq!((own.org.as_str(), own.canary.as_str()), ("di-a", st.canary.as_str()));
+    assert_eq!(
+        (own.org.as_str(), own.canary.as_str()),
+        ("di-a", st.canary.as_str())
+    );
     assert_ne!(own.key, t.drive("di-b").key);
     sup.stop("di-a", st.generation).unwrap();
 
@@ -500,7 +540,10 @@ fn defeat_a_channel_scoped_to_another_org_is_detected() {
         sup.boot(o).unwrap();
     }
     let (a, b) = (t.drive("ds-a"), t.drive("ds-b"));
-    let (sock_a, sock_b) = (t.org_dir("ds-a").join("v.sock"), t.org_dir("ds-b").join("v.sock"));
+    let (sock_a, sock_b) = (
+        t.org_dir("ds-a").join("v.sock"),
+        t.org_dir("ds-b").join("v.sock"),
+    );
 
     // Control: each org's own key on its own socket.
     for (sock, d) in [(&sock_a, &a), (&sock_b, &b)] {
@@ -518,7 +561,10 @@ fn defeat_a_channel_scoped_to_another_org_is_detected() {
         key: a.key.clone(),
     };
     let mut ch = GuestChannel::connect(&sock_b, PORT, &forged, Duration::from_secs(5)).unwrap();
-    assert!(ch.call(&json!({"op": "ping"})).is_err(), "B's guest refuses A's key");
+    assert!(
+        ch.call(&json!({"op": "ping"})).is_err(),
+        "B's guest refuses A's key"
+    );
     // Defeat 3: a frame signed with B's key but naming org A, sent to A's guest.
     let forged = ConfigDrive {
         org: "ds-a".into(),
@@ -527,10 +573,16 @@ fn defeat_a_channel_scoped_to_another_org_is_detected() {
         key: b.key.clone(),
     };
     let mut ch = GuestChannel::connect(&sock_a, PORT, &forged, Duration::from_secs(5)).unwrap();
-    assert!(ch.call(&json!({"op": "ping"})).is_err(), "A's guest refuses B's key");
+    assert!(
+        ch.call(&json!({"op": "ping"})).is_err(),
+        "A's guest refuses B's key"
+    );
     // Both guests are still fine afterwards.
     for o in ["ds-a", "ds-b"] {
-        assert_eq!(sup.guest_call(o, PORT, &json!({"op": "ping"})).unwrap()["ok"], true);
+        assert_eq!(
+            sup.guest_call(o, PORT, &json!({"op": "ping"})).unwrap()["ok"],
+            true
+        );
         sup.stop(o, 1).unwrap();
     }
 }
@@ -557,7 +609,9 @@ fn the_lifecycle_trait_refuses_before_side_effects_and_fences_generations() {
 
     // Only the org VM placement is this profile. Nothing falls back to another placement.
     assert!(sup
-        .preflight(&PlacementIntent::DockerLocal { image_digest: [0; 32] })
+        .preflight(&PlacementIntent::DockerLocal {
+            image_digest: [0; 32]
+        })
         .is_err());
     // An image that is not the pinned rootfs is refused by name.
     let bad = intent("lt-a", &"11".repeat(32));
@@ -588,7 +642,10 @@ fn the_lifecycle_trait_refuses_before_side_effects_and_fences_generations() {
     assert_eq!(vm.generation, 1);
     assert!(sup.adopt("lt-a").unwrap().is_some());
     // A stale handle cannot stop a newer boot.
-    let stale = OrgVmState { generation: 9, ..vm.clone() };
+    let stale = OrgVmState {
+        generation: 9,
+        ..vm.clone()
+    };
     assert!(matches!(
         kind_of(&sup.stop_and_clean(stale).unwrap_err()),
         OrgVmError::StaleGeneration { .. }

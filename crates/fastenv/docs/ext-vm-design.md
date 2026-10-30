@@ -389,6 +389,8 @@ the profile refuses with `OperatorConfiguration`, `Kvm` and `HostGuestTransport`
   sockets, the config document and the key but never a volume.
 - Defeat runs: another org's identity drive, key, org field or socket is caught, each beside a clean
   control.
+- Two mutations were run and each made the matching defeat tests fail: accepting any identity drive
+  (and its path), and skipping the HMAC tag check.
 
 **Not done, and still unsupported.**
 
