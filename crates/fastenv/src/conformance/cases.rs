@@ -110,14 +110,14 @@ pub static CATALOG: &[CaseSpec] = &[
     //         cache, so the case stays open for them. Reassigned from the merged
     //         `fastenv-registry-authorized-cache` to the open integrator `fastenv-seam-services`.
     gap!("image-admission-at-native-and-ci-backends", "Image admission", NATIVE_AND_CI, "fastenv-seam-services",
-        "authorized repository and digest admission, warm-cache refusal and tampered-blob refusal are not wired to any native or CI backend"),
+        "the native server admits and pins images (native_foundation::LiveImageAdmission, tests/native_seam_services.rs) but no Native provider run on a protected grant host executes this case, and no CI backend is wired to an authorized registry cache"),
     gap!("networking-declared-paths-and-denials", "Networking", NATIVE_AND_CI, "fastenv-seam-services",
         "the grant namespace is loopback-only and no relay exists, so worker, API, database, collector and ingress paths and their denials cannot be exercised"),
     // Plan: fastenv-native-foundation-conformance
     // Status: reassigned from the merged `fastenv-runtime-storage-quota` to the open integrator
     //         `fastenv-seam-services`. Every gap owner is held to `foundation::ACTIVE_OWNERS` by a test.
     gap!("storage-volumes-fencing-and-hard-quota", "Storage", NATIVE_AND_CI, "fastenv-seam-services",
-        "the version 1 spec has no volume object and no hard quota exists, so exclusive-writer fencing, unproven-quota refusal and full-disk inspection cannot be exercised"),
+        "the native server attaches and fences operator volumes (tests/native_seam_services.rs) but the job is not given the mount, no hard quota is proven, and no Native provider run on a protected grant host executes this case"),
     gap!("limits-oom-cpu-pids-and-observed-disk", "Limits", NATIVE_AND_CI, "fastenv-seam-services",
         "no version 1 server creates cgroups, so group OOM, CPU throttling, pid refusal and observed-disk overshoot are not observable"),
     // Plan: fastenv-runtime-watchdog

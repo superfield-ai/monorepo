@@ -56,6 +56,7 @@ pub mod layer_cache;
 pub mod manifest;
 pub mod mount_path;
 // ns — the fastenv-ns launcher: namespaces, mounts, Landlock, seccomp.
+pub mod native_foundation;
 pub mod ns;
 // org_vm — bounded prototype of the optional fastenv-ext-vm org VM profile (fastenv-ext-vm-design).
 // Core never calls it (N-8); docs/ext-vm-design.md states what it proves.
