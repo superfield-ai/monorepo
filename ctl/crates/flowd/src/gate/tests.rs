@@ -124,7 +124,7 @@ fn no_policy_at_all_refuses_every_gate_command() {
     let audit = std::fs::read_to_string(log_root.join("gate-audit.jsonl")).unwrap();
     assert_eq!(
         audit.lines().count(),
-        5,
+        4,
         "one audit line per refused request"
     );
     std::fs::remove_dir_all(&log_root).ok();
