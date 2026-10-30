@@ -6,10 +6,6 @@ arbiter: ''
 peers: []
 ci:
   command: 'bash scripts/ci-gates.sh ci'
-  # Owner decision 30 October 2026: CI alone gates a merge. `check_merge_ready`
-  # ignores the review verdict (`review-missing`, `review-fail`, `review-stale`).
-  # No other reason is waived. `develop-feature` has no review step.
-  waive_review: true
   # `ci-docs-only-profile`, `ctl-import-ci-lane`: when every path a branch
   # changes is covered by one profile's globs, forgectl runs that profile's
   # command instead of `command`, and records the profile's name on the result.
