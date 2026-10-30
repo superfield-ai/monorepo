@@ -297,16 +297,14 @@ impl StepExecutor for FlowdStepExecutor<'_> {
         let r = self
             .peer
             .submit_step(&begun.execution_id, &pin.step_id, &format!("{key}/step"));
-        match &r {
-            Ok(_) => self
-                .open
+        // On Refused or unknown the attempt may still be live, so it stays listed and cancel must clean it up.
+        if r.is_ok() {
+            self.open
                 .lock()
                 .unwrap()
                 .entry(req.execution.into())
                 .or_default()
-                .retain(|e| e != &begun.execution_id),
-            // Refused or unknown: the attempt may still be live. Keep it listed so cancel must clean it up.
-            Err(_) => {}
+                .retain(|e| e != &begun.execution_id);
         }
         match r {
             Ok(StepResult { exit_code: 0, .. }) => StepOutcome::Acknowledged,
