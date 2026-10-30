@@ -156,6 +156,7 @@ struct Audit<'a>(Option<&'a Arc<melt_data::audit::AuditLog>>);
 impl Audit<'_> {
     /// Record one entry. A lifecycle entry that cannot be written fails the request, so the act never happens
     /// without its record. A denial that cannot be written is logged.
+    #[allow(clippy::too_many_arguments)]
     fn put(
         &self,
         action: &str,
@@ -208,8 +209,8 @@ impl Audit<'_> {
 
 // ---- Edge handlers ----
 
-fn caller_or_refuse(req: &Request) -> Result<String, Response> {
-    let (agent, _) = dave::caller(req).map_err(|(s, c)| dave::refuse(s, c))?;
+fn caller_or_refuse(req: &Request) -> Result<String, Box<Response>> {
+    let (agent, _) = dave::caller(req).map_err(|(s, c)| Box::new(dave::refuse(s, c)))?;
     Ok(agent)
 }
 
@@ -234,7 +235,7 @@ fn query_param(req: &Request, name: &str) -> Option<String> {
 pub async fn enroll(api: Arc<Api>, req: Request) -> Response {
     let agent = match caller_or_refuse(&req) {
         Ok(c) => c,
-        Err(r) => return r,
+        Err(r) => return *r,
     };
     let Some(project) = project_param(&req) else {
         return dave::refuse(StatusCode::NOT_FOUND, "not_found");
@@ -262,7 +263,7 @@ pub async fn enroll(api: Arc<Api>, req: Request) -> Response {
 pub async fn revoke(api: Arc<Api>, req: Request) -> Response {
     let agent = match caller_or_refuse(&req) {
         Ok(c) => c,
-        Err(r) => return r,
+        Err(r) => return *r,
     };
     let (Some(project), Some(dep), Some(inc)) = (
         project_param(&req),
@@ -377,7 +378,7 @@ pub async fn metrics(api: Arc<Api>, req: Request) -> Response {
 async fn read(api: Arc<Api>, req: Request, op: &str) -> Response {
     let agent = match caller_or_refuse(&req) {
         Ok(c) => c,
-        Err(r) => return r,
+        Err(r) => return *r,
     };
     let Some(project) = project_param(&req) else {
         return dave::refuse(StatusCode::NOT_FOUND, "not_found");
@@ -414,7 +415,7 @@ pub async fn retention_expire(api: Arc<Api>, req: Request) -> Response {
 async fn retention(api: Arc<Api>, req: Request, op: &str) -> Response {
     let agent = match caller_or_refuse(&req) {
         Ok(c) => c,
-        Err(r) => return r,
+        Err(r) => return *r,
     };
     let trace = dave::trace_of(&req);
     let doc = if op == "telemetry.retention_put" {
