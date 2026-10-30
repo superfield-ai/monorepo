@@ -89,6 +89,13 @@ impl CgroupDriver for DirCgroups {
         std::fs::OpenOptions::new().write(true).open("/dev/null")
     }
     fn remove(&self, aggregate: &Path) -> io::Result<()> {
+        // The kernel refuses rmdir on a populated cgroup. The fixture refuses the same way.
+        if matches!(
+            fastenv::ns::nest::cgroups::observe_subtree(aggregate),
+            SubtreeState::Live { .. }
+        ) {
+            return Err(io::Error::from_raw_os_error(libc::EBUSY));
+        }
         std::fs::remove_dir_all(aggregate)
     }
     fn kernel(&self) -> bool {
@@ -283,8 +290,14 @@ fn limits(max_depth: u32, max_live_scopes: usize) -> NestLimits {
     }
 }
 
-fn start_root(d: &Dirs, rt: &NestRuntime, calls: &Arc<AtomicUsize>) -> VerifiedParent {
-    let policy = root_policy(d, 1, 4);
+fn start_root(
+    d: &Dirs,
+    rt: &NestRuntime,
+    calls: &Arc<AtomicUsize>,
+    max_depth: u32,
+    cg_name: &str,
+) -> VerifiedParent {
+    let policy = root_policy(d, 1, max_depth);
     let (host_end, scope_end) = wire::pair().unwrap();
     let authority = ParentAuthority::pin(policy.clone()).unwrap();
     let mut l = SleepLaunch {
@@ -292,15 +305,26 @@ fn start_root(d: &Dirs, rt: &NestRuntime, calls: &Arc<AtomicUsize>) -> VerifiedP
         markers: d.markers.clone(),
     };
     std::thread::spawn(move || serve(scope_end, authority, &mut l));
-    let (_, w) = std::io::pipe().unwrap();
-    let (_, status_w) = std::io::pipe().unwrap();
+    let (barrier_r, w) = std::io::pipe().unwrap();
+    let (status_r, status_w) = std::io::pipe().unwrap();
+    // The root is a stand-in with no process: keep the read ends open so the release is delivered.
+    std::mem::forget((barrier_r, status_r));
     let ends = ChildEnds {
         status: File::from(std::os::fd::OwnedFd::from(status_w)),
         barrier: File::from(std::os::fd::OwnedFd::from(w)),
         order: Some(Link::new(host_end)),
     };
-    let cg = DirCgroups.create(&d.cg, "root", &B1).unwrap();
-    rt.adopt_root("root", policy, cg, ends, None).unwrap()
+    let cg = DirCgroups.create(&d.cg, cg_name, &B1).unwrap();
+    // A real process stands in for the root's launcher so it has an identity to find again.
+    let process = Command::new("sleep")
+        .arg("300")
+        .process_group(0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    rt.adopt_root("root", policy, cg, ends, Some(process)).unwrap()
 }
 
 fn fixture_with(subtree: Box<dyn Subtree>, lim: NestLimits) -> Fx {
@@ -309,7 +333,7 @@ fn fixture_with(subtree: Box<dyn Subtree>, lim: NestLimits) -> Fx {
     let rt = NestRuntime::open(&d.journal, Box::new(DirCgroups), subtree, lim, EPOCH)
         .unwrap()
         .with_reply_pid_identity();
-    let root = start_root(&d, &rt, &calls);
+    let root = start_root(&d, &rt, &calls, lim.max_depth, "root");
     Fx { d, rt, root, calls }
 }
 
@@ -320,6 +344,19 @@ fn fixture() -> Fx {
 fn intent(parent: &VerifiedParent, inc: u32, max_depth: u32) -> fastenv::containment::DescendantIntent {
     let _ = parent;
     intent_for(incarnation(inc), EPOCH, max_depth)
+}
+
+/// End every recorded process whose identity still matches, for a test whose own subject left some.
+fn kill_recorded(rt: &NestRuntime) {
+    for n in rt.tree().snapshot() {
+        if let Some(i) = n.identity {
+            let still = fastenv::ns::nest::tree::Identity::observe(i.pid).ok().flatten();
+            if still.is_some_and(|now| now.start_time == i.start_time) {
+                // SAFETY: SIGKILL to a pid whose start time was just matched.
+                unsafe { libc::kill(i.pid as i32, libc::SIGKILL) };
+            }
+        }
+    }
 }
 
 fn state(rt: &NestRuntime, id: &str) -> Option<State> {
@@ -426,6 +463,7 @@ fn depth_is_refused_by_the_intent_the_limit_and_the_kernel_bound() {
         EPOCH,
     );
     assert!(matches!(r, Err(LaunchRefusal::DepthRefused { .. })), "the host is already one level deep");
+    fx.rt.cancel("root").unwrap();
 }
 
 #[test]
@@ -464,7 +502,7 @@ fn a_child_cannot_widen_what_its_parent_holds_at_any_depth() {
     // More memory than the parent has.
     let mut wide = launch(&fx.d, &work, "w1", 20, 0);
     wide.request.bounds = Bounds { memory_bytes: 1 << 40, pids: 1 };
-    assert_eq!(code(fx.rt.launch_child(&p2, &intent(&p2, 2, 4), wide)), "admission:resource-widening");
+    assert_eq!(code(fx.rt.launch_child(&p2, &intent(&p2, 2, 4), wide)), "admission:bound-exceeds-ancestor");
     // A source outside every grant the parent holds, for the child and for the grandchild.
     let mut outside = launch(&fx.d, &work, "w2", 21, 0);
     outside.request.binds[0] = bind("x", &fx.d.root.join("outside"), &fx.d.root.join("outside"), Access::ReadOnly, false);
@@ -521,7 +559,7 @@ fn closing_a_parent_serializes_with_activation_and_ends_the_subtree() {
         .unwrap();
     wait_marker(&fx.d, "l3");
     let before: Vec<_> = ["root", "l2", "l3"].iter().map(|i| process_alive(&fx.rt, i)).collect();
-    assert_eq!(before, [false, true, true], "the adopted root has no recorded process here");
+    assert_eq!(before, [true, true, true]);
     let report = fx.rt.cancel("l2").unwrap();
     assert!(report.complete(), "{report:?}");
     assert_eq!(report.outcomes.iter().map(|(i, _)| i.as_str()).collect::<Vec<_>>(), ["l3", "l2"], "children first");
@@ -646,7 +684,7 @@ fn defeat_a_forged_admitted_wider_request_is_still_refused_by_the_parents_own_sp
         .unwrap()
         .with_reply_pid_identity()
         .with_admission(forged_wide);
-    let root = start_root(d, &rt, &fx.calls);
+    let root = start_root(d, &rt, &fx.calls, 4, "root2");
     let before = fx.calls.load(Ordering::SeqCst);
     // Positive control: the real admission refuses this outside bind, so the refusal below is not
     // the request being malformed.
@@ -720,6 +758,7 @@ fn defeat_immediate_cgroup_procs_as_emptiness_is_caught_by_the_containment_inven
     let _ = CgroupSubtree { settle: Duration::from_millis(1) };
     // Clean up the fixture's stand-in so the test leaves nothing running.
     std::fs::write(l3.cgroup.leaf.join("cgroup.procs"), "").unwrap();
+    kill_recorded(&fx.rt);
 }
 
 #[test]
