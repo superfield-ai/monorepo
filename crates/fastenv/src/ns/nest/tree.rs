@@ -257,6 +257,13 @@ impl Subtree for CgroupSubtree {
         match &node.cgroup {
             Some(aggregate) if aggregate.exists() => cgroups::kill_subtree(aggregate),
             Some(_) => Ok(()),
+            // Reserved scopes get their cgroup before any process is launched, so one without a
+            // cgroup never held a process. Any other scope without one cannot be ended: failed.
+            None if matches!(node.state, State::Reserved | State::Cancelled)
+                && node.identity.is_none() =>
+            {
+                Ok(())
+            }
             None => Err(io::Error::other(
                 "no cgroup was recorded for this scope, so it cannot be killed as a subtree",
             )),
@@ -266,6 +273,11 @@ impl Subtree for CgroupSubtree {
     fn observe(&self, node: &NodeView) -> SubtreeState {
         match &node.cgroup {
             Some(aggregate) => cgroups::settle(aggregate, self.settle),
+            None if matches!(node.state, State::Reserved | State::Cancelled)
+                && node.identity.is_none() =>
+            {
+                SubtreeState::RecursivelyEmpty
+            }
             None => SubtreeState::Unknown("no cgroup was recorded for this scope".to_owned()),
         }
     }

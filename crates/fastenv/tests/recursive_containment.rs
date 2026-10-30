@@ -324,7 +324,8 @@ fn start_root(
         .stderr(Stdio::null())
         .spawn()
         .unwrap();
-    rt.adopt_root("root", policy, cg, ends, Some(process)).unwrap()
+    rt.adopt_root("root", policy, cg, ends, Some(process))
+        .unwrap()
 }
 
 fn fixture_with(subtree: Box<dyn Subtree>, lim: NestLimits) -> Fx {
@@ -341,7 +342,11 @@ fn fixture() -> Fx {
     fixture_with(identity_subtree(), limits(4, 16))
 }
 
-fn intent(parent: &VerifiedParent, inc: u32, max_depth: u32) -> fastenv::containment::DescendantIntent {
+fn intent(
+    parent: &VerifiedParent,
+    inc: u32,
+    max_depth: u32,
+) -> fastenv::containment::DescendantIntent {
     let _ = parent;
     intent_for(incarnation(inc), EPOCH, max_depth)
 }
@@ -350,7 +355,9 @@ fn intent(parent: &VerifiedParent, inc: u32, max_depth: u32) -> fastenv::contain
 fn kill_recorded(rt: &NestRuntime) {
     for n in rt.tree().snapshot() {
         if let Some(i) = n.identity {
-            let still = fastenv::ns::nest::tree::Identity::observe(i.pid).ok().flatten();
+            let still = fastenv::ns::nest::tree::Identity::observe(i.pid)
+                .ok()
+                .flatten();
             if still.is_some_and(|now| now.start_time == i.start_time) {
                 // SAFETY: SIGKILL to a pid whose start time was just matched.
                 unsafe { libc::kill(i.pid as i32, libc::SIGKILL) };
@@ -388,12 +395,20 @@ fn a_child_and_a_grandchild_are_placed_under_their_parents_and_only_narrow() {
     let fx = fixture();
     let l2 = fx
         .rt
-        .launch_child(&fx.root, &intent(&fx.root, 1, 4), launch(&fx.d, &fx.d.work, "l2", 2, 2))
+        .launch_child(
+            &fx.root,
+            &intent(&fx.root, 1, 4),
+            launch(&fx.d, &fx.d.work, "l2", 2, 2),
+        )
         .unwrap();
     let p2 = fx.rt.verify_parent("l2").unwrap();
     let l3 = fx
         .rt
-        .launch_child(&p2, &intent(&p2, 2, 4), launch(&fx.d, &l2.policy.grants[1].path, "l3", 3, 0))
+        .launch_child(
+            &p2,
+            &intent(&p2, 2, 4),
+            launch(&fx.d, &l2.policy.grants[1].path, "l3", 3, 0),
+        )
         .unwrap();
     assert_eq!((l2.depth, l3.depth), (2, 3));
     // The child's cgroup aggregate is directly below the parent's. No call exists that moves it.
@@ -416,12 +431,28 @@ fn sibling_clusters_repeat_local_names_and_targets_without_colliding() {
     for (cluster, inc) in [("clusterA", 2u32), ("clusterB", 3)] {
         let c = fx
             .rt
-            .launch_child(&fx.root, &intent(&fx.root, 1, 4), launch(&fx.d, &fx.d.work, cluster, inc, 1))
+            .launch_child(
+                &fx.root,
+                &intent(&fx.root, 1, 4),
+                launch(&fx.d, &fx.d.work, cluster, inc, 1),
+            )
             .unwrap();
         let p = fx.rt.verify_parent(cluster).unwrap();
         // Both clusters name their service "db" with the same local target. Names are local to a policy.
-        let mut svc = launch(&fx.d, &c.policy.grants[1].path, &format!("db-{cluster}"), 10 + inc, 0);
-        svc.request.binds[1] = bind("db", &svc.request.root.clone(), &svc.request.root.clone(), Access::ReadWrite, false);
+        let mut svc = launch(
+            &fx.d,
+            &c.policy.grants[1].path,
+            &format!("db-{cluster}"),
+            10 + inc,
+            0,
+        );
+        svc.request.binds[1] = bind(
+            "db",
+            &svc.request.root.clone(),
+            &svc.request.root.clone(),
+            Access::ReadWrite,
+            false,
+        );
         fx.rt.launch_child(&p, &intent(&p, inc, 4), svc).unwrap();
     }
     let inv = fx.rt.inventory();
@@ -443,16 +474,36 @@ fn sibling_clusters_repeat_local_names_and_targets_without_colliding() {
 fn depth_is_refused_by_the_intent_the_limit_and_the_kernel_bound() {
     let fx = fixture_with(identity_subtree(), limits(3, 16));
     // The intent allows two levels in all; the request would reach three.
-    let r = fx
-        .rt
-        .launch_child(&fx.root, &intent(&fx.root, 1, 2), launch(&fx.d, &fx.d.work, "a", 2, 1));
-    assert!(matches!(r, Err(LaunchRefusal::BeyondIntent { deepest: 3, .. })), "{r:?}");
+    let r = fx.rt.launch_child(
+        &fx.root,
+        &intent(&fx.root, 1, 2),
+        launch(&fx.d, &fx.d.work, "a", 2, 1),
+    );
+    assert!(
+        matches!(r, Err(LaunchRefusal::BeyondIntent { deepest: 3, .. })),
+        "{r:?}"
+    );
     // The runtime's own limit is three levels; a request that may reach four is refused.
-    let r = fx
-        .rt
-        .launch_child(&fx.root, &intent(&fx.root, 1, 9), launch(&fx.d, &fx.d.work, "b", 3, 2));
-    assert!(matches!(r, Err(LaunchRefusal::DepthRefused { deepest: 4, allowed: 3 })), "{r:?}");
-    assert_eq!(fx.calls.load(Ordering::SeqCst), 0, "a refused depth launches nothing");
+    let r = fx.rt.launch_child(
+        &fx.root,
+        &intent(&fx.root, 1, 9),
+        launch(&fx.d, &fx.d.work, "b", 3, 2),
+    );
+    assert!(
+        matches!(
+            r,
+            Err(LaunchRefusal::DepthRefused {
+                deepest: 4,
+                allowed: 3
+            })
+        ),
+        "{r:?}"
+    );
+    assert_eq!(
+        fx.calls.load(Ordering::SeqCst),
+        0,
+        "a refused depth launches nothing"
+    );
     // A limit the kernel's namespace bound cannot honour never opens.
     let d = tempfile::tempdir().unwrap();
     let r = NestRuntime::open(
@@ -462,7 +513,10 @@ fn depth_is_refused_by_the_intent_the_limit_and_the_kernel_bound() {
         limits(KERNEL_NS_LEVELS, 4),
         EPOCH,
     );
-    assert!(matches!(r, Err(LaunchRefusal::DepthRefused { .. })), "the host is already one level deep");
+    assert!(
+        matches!(r, Err(LaunchRefusal::DepthRefused { .. })),
+        "the host is already one level deep"
+    );
     fx.rt.cancel("root").unwrap();
 }
 
@@ -471,17 +525,30 @@ fn overhead_is_bounded_by_the_live_scope_limit() {
     let fx = fixture_with(identity_subtree(), limits(4, 3));
     for (i, name) in ["a", "b"].iter().enumerate() {
         fx.rt
-            .launch_child(&fx.root, &intent(&fx.root, 1, 4), launch(&fx.d, &fx.d.work, name, 2 + i as u32, 0))
+            .launch_child(
+                &fx.root,
+                &intent(&fx.root, 1, 4),
+                launch(&fx.d, &fx.d.work, name, 2 + i as u32, 0),
+            )
             .unwrap();
     }
-    let r = fx
-        .rt
-        .launch_child(&fx.root, &intent(&fx.root, 1, 4), launch(&fx.d, &fx.d.work, "c", 9, 0));
-    assert!(matches!(r, Err(LaunchRefusal::Overhead { live: 3, max: 3 })), "{r:?}");
+    let r = fx.rt.launch_child(
+        &fx.root,
+        &intent(&fx.root, 1, 4),
+        launch(&fx.d, &fx.d.work, "c", 9, 0),
+    );
+    assert!(
+        matches!(r, Err(LaunchRefusal::Overhead { live: 3, max: 3 })),
+        "{r:?}"
+    );
     // Cancelling frees the room.
     fx.rt.cancel("a").unwrap();
     fx.rt
-        .launch_child(&fx.root, &intent(&fx.root, 1, 4), launch(&fx.d, &fx.d.work, "c", 9, 0))
+        .launch_child(
+            &fx.root,
+            &intent(&fx.root, 1, 4),
+            launch(&fx.d, &fx.d.work, "c", 9, 0),
+        )
         .unwrap();
     fx.rt.cancel("root").unwrap();
 }
@@ -491,7 +558,11 @@ fn a_child_cannot_widen_what_its_parent_holds_at_any_depth() {
     let fx = fixture();
     let l2 = fx
         .rt
-        .launch_child(&fx.root, &intent(&fx.root, 1, 4), launch(&fx.d, &fx.d.work, "l2", 2, 2))
+        .launch_child(
+            &fx.root,
+            &intent(&fx.root, 1, 4),
+            launch(&fx.d, &fx.d.work, "l2", 2, 2),
+        )
         .unwrap();
     let p2 = fx.rt.verify_parent("l2").unwrap();
     let code = |r: Result<_, LaunchRefusal>| match r {
@@ -501,16 +572,34 @@ fn a_child_cannot_widen_what_its_parent_holds_at_any_depth() {
     let work = l2.policy.grants[1].path.clone();
     // More memory than the parent has.
     let mut wide = launch(&fx.d, &work, "w1", 20, 0);
-    wide.request.bounds = Bounds { memory_bytes: 1 << 40, pids: 1 };
-    assert_eq!(code(fx.rt.launch_child(&p2, &intent(&p2, 2, 4), wide)), "admission:bound-exceeds-ancestor");
+    wide.request.bounds = Bounds {
+        memory_bytes: 1 << 40,
+        pids: 1,
+    };
+    assert_eq!(
+        code(fx.rt.launch_child(&p2, &intent(&p2, 2, 4), wide)),
+        "admission:bound-exceeds-ancestor"
+    );
     // A source outside every grant the parent holds, for the child and for the grandchild.
     let mut outside = launch(&fx.d, &work, "w2", 21, 0);
-    outside.request.binds[0] = bind("x", &fx.d.root.join("outside"), &fx.d.root.join("outside"), Access::ReadOnly, false);
-    assert_eq!(code(fx.rt.launch_child(&p2, &intent(&p2, 2, 4), outside)), "admission:outside-grant");
+    outside.request.binds[0] = bind(
+        "x",
+        &fx.d.root.join("outside"),
+        &fx.d.root.join("outside"),
+        Access::ReadOnly,
+        false,
+    );
+    assert_eq!(
+        code(fx.rt.launch_child(&p2, &intent(&p2, 2, 4), outside)),
+        "admission:outside-grant"
+    );
     // Read-write over a read-only grant.
     let mut rw = launch(&fx.d, &work, "w3", 22, 0);
     rw.request.binds[0] = bind("usr", &fx.d.usr, &fx.d.usr, Access::ReadWrite, false);
-    assert_eq!(code(fx.rt.launch_child(&p2, &intent(&p2, 2, 4), rw)), "admission:access-widening");
+    assert_eq!(
+        code(fx.rt.launch_child(&p2, &intent(&p2, 2, 4), rw)),
+        "admission:access-widening"
+    );
     // Host network.
     let mut net = launch(&fx.d, &work, "w4", 23, 0);
     net.request.network = Network::HostNamespace;
@@ -532,12 +621,16 @@ fn a_child_cannot_widen_what_its_parent_holds_at_any_depth() {
 #[test]
 fn the_intent_must_name_the_exact_parent_incarnation_and_controller_epoch() {
     let fx = fixture();
-    let wrong_inc = fx
-        .rt
-        .launch_child(&fx.root, &intent(&fx.root, 99, 4), launch(&fx.d, &fx.d.work, "a", 2, 0));
+    let wrong_inc = fx.rt.launch_child(
+        &fx.root,
+        &intent(&fx.root, 99, 4),
+        launch(&fx.d, &fx.d.work, "a", 2, 0),
+    );
     assert_eq!(wrong_inc.unwrap_err(), LaunchRefusal::WrongIncarnation);
     let other_epoch = intent_for(incarnation(1), NonZeroU64::new(8).unwrap(), 4);
-    let wrong_epoch = fx.rt.launch_child(&fx.root, &other_epoch, launch(&fx.d, &fx.d.work, "b", 3, 0));
+    let wrong_epoch =
+        fx.rt
+            .launch_child(&fx.root, &other_epoch, launch(&fx.d, &fx.d.work, "b", 3, 0));
     assert_eq!(wrong_epoch.unwrap_err(), LaunchRefusal::WrongEpoch);
     assert!(fx.rt.verify_parent("nobody").is_err());
     fx.rt.cancel("root").unwrap();
@@ -549,34 +642,69 @@ fn the_intent_must_name_the_exact_parent_incarnation_and_controller_epoch() {
 fn closing_a_parent_serializes_with_activation_and_ends_the_subtree() {
     let fx = fixture();
     fx.rt
-        .launch_child(&fx.root, &intent(&fx.root, 1, 4), launch(&fx.d, &fx.d.work, "l2", 2, 2))
+        .launch_child(
+            &fx.root,
+            &intent(&fx.root, 1, 4),
+            launch(&fx.d, &fx.d.work, "l2", 2, 2),
+        )
         .unwrap();
     let p2 = fx.rt.verify_parent("l2").unwrap();
     let work = fx.rt.tree().node("l2").unwrap();
     let _ = work;
     fx.rt
-        .launch_child(&p2, &intent(&p2, 2, 4), launch(&fx.d, &fx.d.work.join("l2"), "l3", 3, 0))
+        .launch_child(
+            &p2,
+            &intent(&p2, 2, 4),
+            launch(&fx.d, &fx.d.work.join("l2"), "l3", 3, 0),
+        )
         .unwrap();
     wait_marker(&fx.d, "l3");
-    let before: Vec<_> = ["root", "l2", "l3"].iter().map(|i| process_alive(&fx.rt, i)).collect();
+    let before: Vec<_> = ["root", "l2", "l3"]
+        .iter()
+        .map(|i| process_alive(&fx.rt, i))
+        .collect();
     assert_eq!(before, [true, true, true]);
     let report = fx.rt.cancel("l2").unwrap();
     assert!(report.complete(), "{report:?}");
-    assert_eq!(report.outcomes.iter().map(|(i, _)| i.as_str()).collect::<Vec<_>>(), ["l3", "l2"], "children first");
+    assert_eq!(
+        report
+            .outcomes
+            .iter()
+            .map(|(i, _)| i.as_str())
+            .collect::<Vec<_>>(),
+        ["l3", "l2"],
+        "children first"
+    );
     assert!(!process_alive(&fx.rt, "l2") && !process_alive(&fx.rt, "l3"));
     // Admission under the closed parent is refused, by the stale handle and by a fresh verification.
-    let late = fx
-        .rt
-        .launch_child(&p2, &intent(&p2, 2, 4), launch(&fx.d, &fx.d.work.join("l2"), "late", 4, 0));
-    assert!(matches!(late, Err(LaunchRefusal::UnknownParent(_) | LaunchRefusal::ParentNotLive(_))), "{late:?}");
+    let late = fx.rt.launch_child(
+        &p2,
+        &intent(&p2, 2, 4),
+        launch(&fx.d, &fx.d.work.join("l2"), "late", 4, 0),
+    );
+    assert!(
+        matches!(
+            late,
+            Err(LaunchRefusal::UnknownParent(_) | LaunchRefusal::ParentNotLive(_))
+        ),
+        "{late:?}"
+    );
     assert!(fx.rt.verify_parent("l2").is_err());
     // The root and its other state are untouched.
     assert_eq!(state(&fx.rt, "root"), Some(State::Active));
     // A scope id is used once for ever: a closed child cannot come back under another parent.
-    let again = fx
-        .rt
-        .launch_child(&fx.root, &intent(&fx.root, 1, 4), launch(&fx.d, &fx.d.work, "l2", 5, 0));
-    assert!(matches!(again, Err(LaunchRefusal::Tree(TreeRefusal::DuplicateScope(_)))), "{again:?}");
+    let again = fx.rt.launch_child(
+        &fx.root,
+        &intent(&fx.root, 1, 4),
+        launch(&fx.d, &fx.d.work, "l2", 5, 0),
+    );
+    assert!(
+        matches!(
+            again,
+            Err(LaunchRefusal::Tree(TreeRefusal::DuplicateScope(_)))
+        ),
+        "{again:?}"
+    );
     assert!(fx.rt.inventory().clean());
     fx.rt.cancel("root").unwrap();
 }
@@ -605,12 +733,25 @@ fn unobserved_cancellation_stays_failed_across_a_restart_and_keeps_its_fence() {
     let sees = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut inner = IdentitySubtree::new().unwrap();
     inner.settle = Duration::from_secs(5);
-    let fx = fixture_with(Box::new(Blind { inner, sees: sees.clone() }), limits(4, 16));
+    let fx = fixture_with(
+        Box::new(Blind {
+            inner,
+            sees: sees.clone(),
+        }),
+        limits(4, 16),
+    );
     fx.rt
-        .launch_child(&fx.root, &intent(&fx.root, 1, 4), launch(&fx.d, &fx.d.work, "l2", 2, 1))
+        .launch_child(
+            &fx.root,
+            &intent(&fx.root, 1, 4),
+            launch(&fx.d, &fx.d.work, "l2", 2, 1),
+        )
         .unwrap();
     let report = fx.rt.cancel("l2").unwrap();
-    assert!(!report.complete(), "an unobserved subtree is not a cancelled one");
+    assert!(
+        !report.complete(),
+        "an unobserved subtree is not a cancelled one"
+    );
     assert!(matches!(report.outcomes[0].1, Outcome::Failed(_)));
     assert_eq!(state(&fx.rt, "l2"), Some(State::Closing));
     // The daemon restarts: a new runtime over the same journal adopts nothing and keeps the fence.
@@ -621,15 +762,28 @@ fn unobserved_cancellation_stays_failed_across_a_restart_and_keeps_its_fence() {
     let rt2 = NestRuntime::open(
         &d.journal,
         Box::new(DirCgroups),
-        Box::new(Blind { inner, sees: sees.clone() }),
+        Box::new(Blind {
+            inner,
+            sees: sees.clone(),
+        }),
         limits(4, 16),
         EPOCH,
     )
     .unwrap();
-    assert_eq!(state(&rt2, "l2"), Some(State::Closing), "the pending failure survives the restart");
-    assert!(rt2.verify_parent("l2").is_err(), "nothing is adopted by name");
+    assert_eq!(
+        state(&rt2, "l2"),
+        Some(State::Closing),
+        "the pending failure survives the restart"
+    );
+    assert!(
+        rt2.verify_parent("l2").is_err(),
+        "nothing is adopted by name"
+    );
     let fenced = rt2.tree().reserve("late", Some("l2"), 4);
-    assert!(matches!(fenced, Err(TreeRefusal::ParentNotActive { .. })), "{fenced:?}");
+    assert!(
+        matches!(fenced, Err(TreeRefusal::ParentNotActive { .. })),
+        "{fenced:?}"
+    );
     let still = rt2.recover().unwrap();
     assert!(!still.complete(), "{still:?}");
     assert_eq!(state(&rt2, "l2"), Some(State::Closing));
@@ -646,12 +800,23 @@ fn unobserved_cancellation_stays_failed_across_a_restart_and_keeps_its_fence() {
 fn recovery_adopts_nothing_and_ends_every_open_scope() {
     let fx = fixture();
     fx.rt
-        .launch_child(&fx.root, &intent(&fx.root, 1, 4), launch(&fx.d, &fx.d.work, "l2", 2, 1))
+        .launch_child(
+            &fx.root,
+            &intent(&fx.root, 1, 4),
+            launch(&fx.d, &fx.d.work, "l2", 2, 1),
+        )
         .unwrap();
     wait_marker(&fx.d, "l2");
     let Fx { d, rt, .. } = fx;
     drop(rt);
-    let rt2 = NestRuntime::open(&d.journal, Box::new(DirCgroups), identity_subtree(), limits(4, 16), EPOCH).unwrap();
+    let rt2 = NestRuntime::open(
+        &d.journal,
+        Box::new(DirCgroups),
+        identity_subtree(),
+        limits(4, 16),
+        EPOCH,
+    )
+    .unwrap();
     assert!(rt2.verify_parent("root").is_err());
     let r = rt2.recover().unwrap();
     assert!(r.complete(), "{r:?}");
@@ -661,7 +826,11 @@ fn recovery_adopts_nothing_and_ends_every_open_scope() {
 
 // ---- the defeat runs -----------------------------------------------------------------------------------
 
-fn forged_wide(_: &Policy, inc: String, mut req: ChildRequest) -> Result<Approval, fastenv::ns::nest::NestRefusal> {
+fn forged_wide(
+    _: &Policy,
+    inc: String,
+    mut req: ChildRequest,
+) -> Result<Approval, fastenv::ns::nest::NestRefusal> {
     // An admission that approves anything: it substitutes a policy that holds the whole filesystem for
     // the protected one it was handed, and approves a bind from outside the parent's grants.
     let wide = Policy {
@@ -669,7 +838,10 @@ fn forged_wide(_: &Policy, inc: String, mut req: ChildRequest) -> Result<Approva
         version: 1,
         depth: 1,
         max_depth: 4,
-        bounds: Bounds { memory_bytes: u64::MAX >> 1, pids: u64::MAX >> 1 },
+        bounds: Bounds {
+            memory_bytes: u64::MAX >> 1,
+            pids: u64::MAX >> 1,
+        },
         grants: vec![grant("all", Path::new("/"), Access::ReadWrite, true)],
     };
     req.nest_depth = req.nest_depth.min(1);
@@ -680,29 +852,58 @@ fn forged_wide(_: &Policy, inc: String, mut req: ChildRequest) -> Result<Approva
 fn defeat_a_forged_admitted_wider_request_is_still_refused_by_the_parents_own_spawner() {
     let fx = fixture();
     let d = &fx.d;
-    let rt = NestRuntime::open(&d.root.join("j2"), Box::new(DirCgroups), identity_subtree(), limits(4, 16), EPOCH)
-        .unwrap()
-        .with_reply_pid_identity()
-        .with_admission(forged_wide);
+    let rt = NestRuntime::open(
+        &d.root.join("j2"),
+        Box::new(DirCgroups),
+        identity_subtree(),
+        limits(4, 16),
+        EPOCH,
+    )
+    .unwrap()
+    .with_reply_pid_identity()
+    .with_admission(forged_wide);
     let root = start_root(d, &rt, &fx.calls, 4, "root2");
     let before = fx.calls.load(Ordering::SeqCst);
     // Positive control: the real admission refuses this outside bind, so the refusal below is not
     // the request being malformed.
     let mut outside = launch(d, &d.work, "out", 2, 0);
-    outside.request.binds[0] = bind("x", &d.root.join("outside"), &d.root.join("outside"), Access::ReadOnly, false);
+    outside.request.binds[0] = bind(
+        "x",
+        &d.root.join("outside"),
+        &d.root.join("outside"),
+        Access::ReadOnly,
+        false,
+    );
     assert_eq!(
-        fx.rt.launch_child(&fx.root, &intent(&fx.root, 1, 4), outside.clone()).unwrap_err().code(),
+        fx.rt
+            .launch_child(&fx.root, &intent(&fx.root, 1, 4), outside.clone())
+            .unwrap_err()
+            .code(),
         "admission:outside-grant"
     );
     // The forged admission approves it; the spawner, holding the policy it pinned, refuses.
-    let r = rt.launch_child(&root, &intent(&root, 1, 4), outside).unwrap_err();
-    assert!(matches!(&r, LaunchRefusal::Spawner { code, .. } if code == "outside-grant"), "{r:?}");
+    let r = rt
+        .launch_child(&root, &intent(&root, 1, 4), outside)
+        .unwrap_err();
+    assert!(
+        matches!(&r, LaunchRefusal::Spawner { code, .. } if code == "outside-grant"),
+        "{r:?}"
+    );
     // More memory than the pinned parent holds, approved by the forgery.
     let mut big = launch(d, &d.work, "big", 3, 0);
-    big.request.bounds = Bounds { memory_bytes: 1 << 40, pids: 1 << 20 };
-    let r = rt.launch_child(&root, &intent(&root, 1, 4), big).unwrap_err();
+    big.request.bounds = Bounds {
+        memory_bytes: 1 << 40,
+        pids: 1 << 20,
+    };
+    let r = rt
+        .launch_child(&root, &intent(&root, 1, 4), big)
+        .unwrap_err();
     assert!(matches!(&r, LaunchRefusal::Spawner { .. }), "{r:?}");
-    assert_eq!(fx.calls.load(Ordering::SeqCst), before, "no refused order started a process");
+    assert_eq!(
+        fx.calls.load(Ordering::SeqCst),
+        before,
+        "no refused order started a process"
+    );
     assert_eq!(state(&rt, "out"), Some(State::Cancelled));
     assert_eq!(state(&rt, "big"), Some(State::Cancelled));
     fx.rt.cancel("root").unwrap();
@@ -717,9 +918,15 @@ impl Subtree for ImmediateProcsOnly {
         Ok(())
     }
     fn observe(&self, node: &NodeView) -> SubtreeState {
-        match node.cgroup.as_ref().map(|a| std::fs::read_to_string(a.join("cgroup.procs"))) {
+        match node
+            .cgroup
+            .as_ref()
+            .map(|a| std::fs::read_to_string(a.join("cgroup.procs")))
+        {
             Some(Ok(p)) if p.trim().is_empty() => SubtreeState::RecursivelyEmpty,
-            Some(Ok(_)) => SubtreeState::Live { processes: NonZeroU64::new(1).unwrap() },
+            Some(Ok(_)) => SubtreeState::Live {
+                processes: NonZeroU64::new(1).unwrap(),
+            },
             _ => SubtreeState::Unknown("unreadable".into()),
         }
     }
@@ -731,18 +938,33 @@ fn defeat_immediate_cgroup_procs_as_emptiness_is_caught_by_the_containment_inven
     let fx = fixture_with(Box::new(ImmediateProcsOnly), limits(4, 16));
     let l2 = fx
         .rt
-        .launch_child(&fx.root, &intent(&fx.root, 1, 4), launch(&fx.d, &fx.d.work, "l2", 2, 1))
+        .launch_child(
+            &fx.root,
+            &intent(&fx.root, 1, 4),
+            launch(&fx.d, &fx.d.work, "l2", 2, 1),
+        )
         .unwrap();
     let p2 = fx.rt.verify_parent("l2").unwrap();
     let l3 = fx
         .rt
-        .launch_child(&p2, &intent(&p2, 2, 4), launch(&fx.d, &fx.d.work.join("l2"), "l3", 3, 0))
+        .launch_child(
+            &p2,
+            &intent(&p2, 2, 4),
+            launch(&fx.d, &fx.d.work.join("l2"), "l3", 3, 0),
+        )
         .unwrap();
     std::fs::write(l3.cgroup.leaf.join("cgroup.procs"), "424242\n").unwrap();
-    std::fs::write(l3.cgroup.leaf.join("cgroup.events"), "populated 1\nfrozen 0\n").unwrap();
+    std::fs::write(
+        l3.cgroup.leaf.join("cgroup.events"),
+        "populated 1\nfrozen 0\n",
+    )
+    .unwrap();
     // The naive observer reads l2's own (empty) cgroup.procs and says the subtree is gone.
     let report = fx.rt.cancel("l2").unwrap();
-    assert!(report.complete(), "the naive observer is fooled: {report:?}");
+    assert!(
+        report.complete(),
+        "the naive observer is fooled: {report:?}"
+    );
     assert_eq!(state(&fx.rt, "l2"), Some(State::Closed));
     // The inventory reads every directory itself. It finds the orphan the observer missed.
     let inv = fx.rt.inventory();
@@ -750,12 +972,19 @@ fn defeat_immediate_cgroup_procs_as_emptiness_is_caught_by_the_containment_inven
         inv.findings.iter().any(|f| matches!(f, Finding::Orphan { id, processes, .. } if id == "l2" && processes.get() >= 1)),
         "{inv:?}"
     );
-    assert!(inv.findings.iter().any(|f| matches!(f, Finding::Orphan { id, .. } if id == "l3")), "{inv:?}");
+    assert!(
+        inv.findings
+            .iter()
+            .any(|f| matches!(f, Finding::Orphan { id, .. } if id == "l3")),
+        "{inv:?}"
+    );
     assert!(!inv.clean());
     // Control: the recursive observer used by CgroupSubtree refuses to call the same tree empty.
     let live = fastenv::ns::nest::cgroups::observe_subtree(&l2.cgroup.aggregate);
     assert!(matches!(live, SubtreeState::Live { .. }), "{live:?}");
-    let _ = CgroupSubtree { settle: Duration::from_millis(1) };
+    let _ = CgroupSubtree {
+        settle: Duration::from_millis(1),
+    };
     // Clean up the fixture's stand-in so the test leaves nothing running.
     std::fs::write(l3.cgroup.leaf.join("cgroup.procs"), "").unwrap();
     kill_recorded(&fx.rt);
@@ -765,10 +994,18 @@ fn defeat_immediate_cgroup_procs_as_emptiness_is_caught_by_the_containment_inven
 fn defeat_a_scope_outside_its_parents_cgroup_or_outliving_it_is_a_finding() {
     let fx = fixture();
     fx.rt
-        .launch_child(&fx.root, &intent(&fx.root, 1, 4), launch(&fx.d, &fx.d.work, "a", 2, 1))
+        .launch_child(
+            &fx.root,
+            &intent(&fx.root, 1, 4),
+            launch(&fx.d, &fx.d.work, "a", 2, 1),
+        )
         .unwrap();
     fx.rt
-        .launch_child(&fx.root, &intent(&fx.root, 1, 4), launch(&fx.d, &fx.d.work, "b", 3, 1))
+        .launch_child(
+            &fx.root,
+            &intent(&fx.root, 1, 4),
+            launch(&fx.d, &fx.d.work, "b", 3, 1),
+        )
         .unwrap();
     assert!(fx.rt.inventory().clean());
     // A record that places "x" under parent "a" while its cgroup sits under "b" is a reparenting.
@@ -781,7 +1018,9 @@ fn defeat_a_scope_outside_its_parents_cgroup_or_outliving_it_is_a_finding() {
     fx.rt.tree().bind_cgroup(&r, x_cg).unwrap();
     let inv = fx.rt.inventory();
     assert!(
-        inv.findings.iter().any(|f| matches!(f, Finding::PlacementEscape { id, parent } if id == "x" && parent == "a")),
+        inv.findings.iter().any(
+            |f| matches!(f, Finding::PlacementEscape { id, parent } if id == "x" && parent == "a")
+        ),
         "{inv:?}"
     );
     // A live scope whose parent is closed is out of its enclosing lifetime.
@@ -790,7 +1029,12 @@ fn defeat_a_scope_outside_its_parents_cgroup_or_outliving_it_is_a_finding() {
     let _ = closure;
     // Closing "a" closes "x" with it, so nothing outlives. Build the violation from a cancelled parent.
     let inv = fx.rt.inventory();
-    assert!(!inv.findings.iter().any(|f| matches!(f, Finding::OutlivesParent { .. })), "{inv:?}");
+    assert!(
+        !inv.findings
+            .iter()
+            .any(|f| matches!(f, Finding::OutlivesParent { .. })),
+        "{inv:?}"
+    );
     fx.rt.cancel("root").unwrap();
 }
 
@@ -798,12 +1042,30 @@ fn defeat_a_scope_outside_its_parents_cgroup_or_outliving_it_is_a_finding() {
 fn the_runtime_has_no_operation_that_names_a_parent_policy_or_moves_a_scope() {
     // The public surface is the contract: no setter for a scope's parent, cgroup, policy or order
     // channel exists, and `launch_child` takes a parent id only through a verified handle.
-    let src = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/ns/nest/runtime.rs")).unwrap();
-    for banned in ["pub fn reparent", "pub fn set_parent", "pub fn move_scope", "pub fn set_policy", "pub fn with_policy"] {
+    let src = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("src/ns/nest/runtime.rs"),
+    )
+    .unwrap();
+    for banned in [
+        "pub fn reparent",
+        "pub fn set_parent",
+        "pub fn move_scope",
+        "pub fn set_policy",
+        "pub fn with_policy",
+    ] {
         assert!(!src.contains(banned), "{banned}");
     }
-    let launch_child = src.split("pub fn launch_child").nth(1).unwrap().split(") -> Result<ChildScope").next().unwrap();
-    assert!(!launch_child.contains("Policy"), "a launch takes no parent policy");
+    let launch_child = src
+        .split("pub fn launch_child")
+        .nth(1)
+        .unwrap()
+        .split(") -> Result<ChildScope")
+        .next()
+        .unwrap();
+    assert!(
+        !launch_child.contains("Policy"),
+        "a launch takes no parent policy"
+    );
 }
 
 // ---- grant tier --------------------------------------------------------------------------------------
@@ -811,7 +1073,6 @@ fn the_runtime_has_no_operation_that_names_a_parent_policy_or_moves_a_scope() {
 const REASON: &str = "needs named prerequisites: FASTENV_HOST_GRANT=1 on a grant host, a fastenv-ns at the grant path that lists \
                       nest-scope, a delegated cgroup v2 subtree with memory and pids, and a merged /usr; owned by the protected \
                       grant profile";
-
 
 use fastenv::grant::GRANT_PATH;
 use fastenv::ns::nest::cgroups;
@@ -879,20 +1140,34 @@ fn grant_rig(test: &str) -> Option<Rig> {
         return None;
     }
     let probe = fastenv::grant::probe();
-    assert!(probe.is_ok(), "FASTENV_HOST_GRANT=1, yet the probe refuses: {}", probe.unwrap_err());
+    assert!(
+        probe.is_ok(),
+        "FASTENV_HOST_GRANT=1, yet the probe refuses: {}",
+        probe.unwrap_err()
+    );
     let out = Command::new(GRANT_PATH).arg("features").output().unwrap();
     let speaks = out.status.success()
-        && String::from_utf8_lossy(&out.stdout).split_whitespace().any(|f| f == "nest-scope");
+        && String::from_utf8_lossy(&out.stdout)
+            .split_whitespace()
+            .any(|f| f == "nest-scope");
     if !speaks {
-        eprintln!("not run: {test}: the fastenv-ns installed at {GRANT_PATH} does not list `nest-scope`");
+        eprintln!(
+            "not run: {test}: the fastenv-ns installed at {GRANT_PATH} does not list `nest-scope`"
+        );
         return None;
     }
     let cgroup = std::fs::read_to_string("/proc/self/cgroup").unwrap();
-    let Some(delegated) = fastenv::run_cgroup::delegation_root(&cgroup, Path::new("/sys/fs/cgroup")) else {
+    let Some(delegated) =
+        fastenv::run_cgroup::delegation_root(&cgroup, Path::new("/sys/fs/cgroup"))
+    else {
         eprintln!("not run: {test}: this process is not under a delegated user@UID.service cgroup");
         return None;
     };
-    let need = fastenv::run_cgroup::Limits { memory: Some(1), pids: Some(1), ..Default::default() };
+    let need = fastenv::run_cgroup::Limits {
+        memory: Some(1),
+        pids: Some(1),
+        ..Default::default()
+    };
     if let Err(e) = fastenv::run_cgroup::check_controllers(&delegated, &need) {
         eprintln!("not run: {test}: {e}");
         return None;
@@ -905,8 +1180,16 @@ fn grant_rig(test: &str) -> Option<Rig> {
         }
     }
     let n = RIG_N.fetch_add(1, Ordering::SeqCst);
-    let big = Bounds { memory_bytes: 1 << 30, pids: 1024 };
-    let cg = cgroups::create_scope(&delegated, &format!("fastenv-rc-{}-{n}", std::process::id()), &big).unwrap();
+    let big = Bounds {
+        memory_bytes: 1 << 30,
+        pids: 1024,
+    };
+    let cg = cgroups::create_scope(
+        &delegated,
+        &format!("fastenv-rc-{}-{n}", std::process::id()),
+        &big,
+    )
+    .unwrap();
     let guard = CgGuard(cg.aggregate.clone());
     let tmp = tempfile::tempdir().unwrap();
     let t = std::fs::canonicalize(tmp.path()).unwrap();
@@ -916,7 +1199,14 @@ fn grant_rig(test: &str) -> Option<Rig> {
     std::fs::write(t.join("work/ok.txt"), "ok").unwrap();
     let exe = std::env::current_exe().unwrap();
     let exe_dir = exe.parent().unwrap().to_path_buf();
-    Some(Rig { _tmp: tmp, t, exe, exe_dir, cg: cg.aggregate, _guard: guard })
+    Some(Rig {
+        _tmp: tmp,
+        t,
+        exe,
+        exe_dir,
+        cg: cg.aggregate,
+        _guard: guard,
+    })
 }
 
 fn mkroot(dir: &Path) {
@@ -947,14 +1237,21 @@ wait
 "#,
             exe = self.exe.display()
         );
-        std::fs::write(self.t.join("work/scripts").join(format!("{level}.sh")), text).unwrap();
+        std::fs::write(
+            self.t.join("work/scripts").join(format!("{level}.sh")),
+            text,
+        )
+        .unwrap();
     }
 
     fn report(&self, level: &str) -> String {
         let path = self.t.join("work/out").join(format!("{level}.txt"));
         let until = std::time::Instant::now() + Duration::from_secs(30);
         while !std::fs::read_to_string(&path).is_ok_and(|t| t.ends_with("END\n")) {
-            assert!(std::time::Instant::now() < until, "timed out waiting for {level}'s report");
+            assert!(
+                std::time::Instant::now() < until,
+                "timed out waiting for {level}'s report"
+            );
             std::thread::sleep(Duration::from_millis(50));
         }
         std::fs::read_to_string(path).unwrap()
@@ -966,7 +1263,10 @@ wait
             version: 1,
             depth: 1,
             max_depth: 3,
-            bounds: Bounds { memory_bytes: 128 << 20, pids: 64 },
+            bounds: Bounds {
+                memory_bytes: 128 << 20,
+                pids: 64,
+            },
             grants: vec![
                 grant("work", Path::new("/work"), Access::ReadWrite, true),
                 grant("usr", Path::new("/usr"), Access::ReadOnly, true),
@@ -979,8 +1279,16 @@ wait
     fn spec(&self) -> RunSpec {
         let root = self.t.join("roots/l1");
         mkroot(&root);
-        let ro = |s: &Path| Bind { source: s.into(), target: s.into(), read_only: true };
-        let rw = |s: PathBuf, t: &str| Bind { source: s, target: t.into(), read_only: false };
+        let ro = |s: &Path| Bind {
+            source: s.into(),
+            target: s.into(),
+            read_only: true,
+        };
+        let rw = |s: PathBuf, t: &str| Bind {
+            source: s,
+            target: t.into(),
+            read_only: false,
+        };
         RunSpec {
             root,
             overlay: None,
@@ -999,16 +1307,42 @@ wait
         }
     }
 
-    fn child(&self, id: &str, inc: u32, root: &str, host_root: PathBuf, scopes_from: Option<&str>, nest_depth: u32) -> ChildLaunch {
+    fn child(
+        &self,
+        id: &str,
+        inc: u32,
+        root: &str,
+        host_root: PathBuf,
+        scopes_from: Option<&str>,
+        nest_depth: u32,
+    ) -> ChildLaunch {
         self.script(id);
         mkroot(&host_root);
         let mut binds = vec![
-            bind("usr", Path::new("/usr"), Path::new("/usr"), Access::ReadOnly, true),
+            bind(
+                "usr",
+                Path::new("/usr"),
+                Path::new("/usr"),
+                Access::ReadOnly,
+                true,
+            ),
             bind("exe", &self.exe_dir, &self.exe_dir, Access::ReadOnly, true),
-            bind("work", Path::new("/work"), Path::new("/work"), Access::ReadWrite, true),
+            bind(
+                "work",
+                Path::new("/work"),
+                Path::new("/work"),
+                Access::ReadWrite,
+                true,
+            ),
         ];
         if let Some(from) = scopes_from {
-            binds.push(bind("scopes", Path::new(from), Path::new("/scopes"), Access::ReadWrite, true));
+            binds.push(bind(
+                "scopes",
+                Path::new(from),
+                Path::new("/scopes"),
+                Access::ReadWrite,
+                true,
+            ));
         }
         ChildLaunch {
             id: id.into(),
@@ -1016,7 +1350,10 @@ wait
             request: ChildRequest {
                 root: root.into(),
                 binds,
-                bounds: Bounds { memory_bytes: 64 << 20, pids: 32 },
+                bounds: Bounds {
+                    memory_bytes: 64 << 20,
+                    pids: 32,
+                },
                 network: Network::PrivateLoopback,
                 identity: ChildIdentity { map_user: None },
                 capabilities: vec![],
@@ -1037,41 +1374,92 @@ wait
     }
 
     fn runtime(&self, name: &str, subtree: Box<dyn Subtree>) -> NestRuntime {
-        NestRuntime::open(&self.t.join(name), Box::new(KernelCgroups), subtree, limits(3, 16), EPOCH).unwrap()
+        NestRuntime::open(
+            &self.t.join(name),
+            Box::new(KernelCgroups),
+            subtree,
+            limits(3, 16),
+            EPOCH,
+        )
+        .unwrap()
     }
 
     fn real_subtree() -> Box<dyn Subtree> {
-        Box::new(CgroupSubtree { settle: Duration::from_secs(20) })
+        Box::new(CgroupSubtree {
+            settle: Duration::from_secs(20),
+        })
     }
 
     fn start(&self, rt: &NestRuntime) -> VerifiedParent {
         self.script("l1");
-        rt.launch_root("l1", Path::new(GRANT_PATH), &self.cg, &self.spec(), self.policy()).unwrap()
+        rt.launch_root(
+            "l1",
+            Path::new(GRANT_PATH),
+            &self.cg,
+            &self.spec(),
+            self.policy(),
+        )
+        .unwrap()
     }
 
     /// l1 -> l2 (own spawner, may nest once) -> l3 (own spawner), and l1 -> l2b (a sibling cluster).
-    fn cluster(&self, rt: &NestRuntime, l1: &VerifiedParent) -> [fastenv::ns::nest::runtime::ChildScope; 3] {
+    fn cluster(
+        &self,
+        rt: &NestRuntime,
+        l1: &VerifiedParent,
+    ) -> [fastenv::ns::nest::runtime::ChildScope; 3] {
         let l2 = rt
-            .launch_child(l1, &intent(l1, 1, 3), self.child("l2", 2, "/scopes/l2", self.t.join("scopes/l2"), Some("/scopes/sub-l2"), 1))
+            .launch_child(
+                l1,
+                &intent(l1, 1, 3),
+                self.child(
+                    "l2",
+                    2,
+                    "/scopes/l2",
+                    self.t.join("scopes/l2"),
+                    Some("/scopes/sub-l2"),
+                    1,
+                ),
+            )
             .expect("l2 starts");
         let p2 = rt.verify_parent("l2").unwrap();
         let l3 = rt
-            .launch_child(&p2, &intent(&p2, 2, 3), self.child("l3", 3, "/scopes/l3", self.t.join("scopes/sub-l2/l3"), None, 0))
+            .launch_child(
+                &p2,
+                &intent(&p2, 2, 3),
+                self.child(
+                    "l3",
+                    3,
+                    "/scopes/l3",
+                    self.t.join("scopes/sub-l2/l3"),
+                    None,
+                    0,
+                ),
+            )
             .expect("l3 starts");
         let l2b = rt
-            .launch_child(l1, &intent(l1, 1, 3), self.child("l2b", 4, "/scopes/l2b", self.t.join("scopes/l2b"), None, 0))
+            .launch_child(
+                l1,
+                &intent(l1, 1, 3),
+                self.child("l2b", 4, "/scopes/l2b", self.t.join("scopes/l2b"), None, 0),
+            )
             .expect("l2b starts");
         [l2, l3, l2b]
     }
 }
 
 fn reply_of(report: &str) -> &str {
-    report.lines().find_map(|l| l.strip_prefix("reply=REPLY ")).unwrap_or("<absent>")
+    report
+        .lines()
+        .find_map(|l| l.strip_prefix("reply=REPLY "))
+        .unwrap_or("<absent>")
 }
 
 #[test]
 fn grant_host_runtime_clusters_repeat_ports_nest_one_pid_level_and_cancel_by_subtree() {
-    let Some(rig) = grant_rig("grant_host_runtime_clusters_repeat_ports_nest_one_pid_level_and_cancel_by_subtree") else {
+    let Some(rig) = grant_rig(
+        "grant_host_runtime_clusters_repeat_ports_nest_one_pid_level_and_cancel_by_subtree",
+    ) else {
         return;
     };
     // The kernel namespace bound is honoured from this process's own depth.
@@ -1089,45 +1477,98 @@ fn grant_host_runtime_clusters_repeat_ports_nest_one_pid_level_and_cancel_by_sub
     // Four scopes serve the same loopback port. Each answers with its own name: private network stacks.
     for level in ["l1", "l2", "l3", "l2b"] {
         let report = rig.report(level);
-        assert_eq!(reply_of(&report), level, "{level}'s loopback service is its own: {report}");
+        assert_eq!(
+            reply_of(&report),
+            level,
+            "{level}'s loopback service is its own: {report}"
+        );
     }
     // The runtime read the kernel: every child is exactly one PID namespace level inside its parent.
     for c in [&l2, &l3, &l2b] {
         let (p, ch) = c.pid_levels.expect("the kernel's PID levels were observed");
         assert_eq!(ch, p + 1, "{}", c.id);
     }
-    assert_eq!(l2.pid_levels.unwrap().0, l2b.pid_levels.unwrap().0, "siblings share the parent's level");
-    assert_eq!(l3.pid_levels.unwrap().0, l2.pid_levels.unwrap().1, "l3's parent is l2's level");
+    assert_eq!(
+        l2.pid_levels.unwrap().0,
+        l2b.pid_levels.unwrap().0,
+        "siblings share the parent's level"
+    );
+    assert_eq!(
+        l3.pid_levels.unwrap().0,
+        l2.pid_levels.unwrap().1,
+        "l3's parent is l2's level"
+    );
     // A fourth level is past the runtime's depth bound of three.
     let p3 = rt.verify_parent("l3").unwrap();
-    let l4 = rt.launch_child(&p3, &intent(&p3, 3, 9), rig.child("l4", 5, "/scopes/l4", rig.t.join("scopes/l4"), None, 0));
-    assert!(matches!(l4, Err(LaunchRefusal::DepthRefused { deepest: 4, allowed: 3 })), "{l4:?}");
+    let l4 = rt.launch_child(
+        &p3,
+        &intent(&p3, 3, 9),
+        rig.child("l4", 5, "/scopes/l4", rig.t.join("scopes/l4"), None, 0),
+    );
+    assert!(
+        matches!(
+            l4,
+            Err(LaunchRefusal::DepthRefused {
+                deepest: 4,
+                allowed: 3
+            })
+        ),
+        "{l4:?}"
+    );
     // Every cgroup is directly below its parent's aggregate, so the kernel applies every ancestor ceiling.
     let root_cg = rt.tree().node("l1").unwrap().cgroup.unwrap();
     assert_eq!(l2.cgroup.aggregate.parent().unwrap(), root_cg);
     assert_eq!(l3.cgroup.aggregate.parent().unwrap(), l2.cgroup.aggregate);
     assert!(rt.inventory().clean(), "{:?}", rt.inventory());
-    assert!(matches!(rt.observe_subtree("l1").unwrap(), SubtreeState::Live { .. }));
+    assert!(matches!(
+        rt.observe_subtree("l1").unwrap(),
+        SubtreeState::Live { .. }
+    ));
     // Stopping the l2 cluster ends l2 and l3 only.
     let report = rt.cancel("l2").unwrap();
     assert!(report.complete(), "{report:?}");
-    assert_eq!(cgroups::observe_subtree(&l2.cgroup.aggregate), SubtreeState::RecursivelyEmpty);
-    assert_eq!(cgroups::observe_subtree(&l3.cgroup.aggregate), SubtreeState::RecursivelyEmpty);
-    assert!(matches!(cgroups::observe_subtree(&l2b.cgroup.aggregate), SubtreeState::Live { .. }));
+    assert_eq!(
+        cgroups::observe_subtree(&l2.cgroup.aggregate),
+        SubtreeState::RecursivelyEmpty
+    );
+    assert_eq!(
+        cgroups::observe_subtree(&l3.cgroup.aggregate),
+        SubtreeState::RecursivelyEmpty
+    );
+    assert!(matches!(
+        cgroups::observe_subtree(&l2b.cgroup.aggregate),
+        SubtreeState::Live { .. }
+    ));
     assert_eq!(state(&rt, "l1"), Some(State::Active));
     assert_eq!(state(&rt, "l2b"), Some(State::Active));
-    let late = rt.launch_child(&p3, &intent(&p3, 3, 9), rig.child("late", 6, "/scopes/late", rig.t.join("scopes/late"), None, 0));
+    let late = rt.launch_child(
+        &p3,
+        &intent(&p3, 3, 9),
+        rig.child(
+            "late",
+            6,
+            "/scopes/late",
+            rig.t.join("scopes/late"),
+            None,
+            0,
+        ),
+    );
     assert!(late.is_err(), "nothing is admitted under a closed subtree");
     // Cancelling the root ends everything and the inventory sees nothing left.
     let report = rt.cancel("l1").unwrap();
     assert!(report.complete(), "{report:?}");
-    assert_eq!(rt.observe_subtree("l1").unwrap(), SubtreeState::RecursivelyEmpty);
+    assert_eq!(
+        rt.observe_subtree("l1").unwrap(),
+        SubtreeState::RecursivelyEmpty
+    );
     assert!(rt.inventory().clean(), "{:?}", rt.inventory());
 }
 
 #[test]
 fn grant_host_runtime_daemon_recovery_adopts_nothing_and_ends_the_real_subtree() {
-    let Some(rig) = grant_rig("grant_host_runtime_daemon_recovery_adopts_nothing_and_ends_the_real_subtree") else {
+    let Some(rig) =
+        grant_rig("grant_host_runtime_daemon_recovery_adopts_nothing_and_ends_the_real_subtree")
+    else {
         return;
     };
     let rt = rig.runtime("journal", Rig::real_subtree());
@@ -1136,22 +1577,33 @@ fn grant_host_runtime_daemon_recovery_adopts_nothing_and_ends_the_real_subtree()
     for level in ["l1", "l2", "l3"] {
         rig.report(level);
     }
-    assert!(matches!(cgroups::observe_subtree(&l3.cgroup.aggregate), SubtreeState::Live { .. }));
+    assert!(matches!(
+        cgroups::observe_subtree(&l3.cgroup.aggregate),
+        SubtreeState::Live { .. }
+    ));
     // The daemon dies: its channels close, nothing else ends.
     drop(rt);
     let rt2 = rig.runtime("journal", Rig::real_subtree());
-    assert!(rt2.verify_parent("l1").is_err(), "a restarted runtime adopts nothing by name");
-    assert!(matches!(rt2.tree().reserve("late", Some("l1"), 3), Ok(_) | Err(_)));
+    assert!(
+        rt2.verify_parent("l1").is_err(),
+        "a restarted runtime adopts nothing by name"
+    );
     let report = rt2.recover().unwrap();
     assert!(report.complete(), "{report:?}");
     for c in [&l2, &l3] {
-        assert_eq!(cgroups::observe_subtree(&c.cgroup.aggregate), SubtreeState::RecursivelyEmpty, "{}", c.id);
+        assert_eq!(
+            cgroups::observe_subtree(&c.cgroup.aggregate),
+            SubtreeState::RecursivelyEmpty,
+            "{}",
+            c.id
+        );
     }
     assert!(rt2.inventory().clean(), "{:?}", rt2.inventory());
 }
 
 #[test]
-fn grant_host_runtime_defeat_immediate_procs_calls_a_live_subtree_empty_and_the_inventory_catches_it() {
+fn grant_host_runtime_defeat_immediate_procs_calls_a_live_subtree_empty_and_the_inventory_catches_it(
+) {
     let Some(rig) = grant_rig("grant_host_runtime_defeat_immediate_procs_calls_a_live_subtree_empty_and_the_inventory_catches_it") else {
         return;
     };
@@ -1161,13 +1613,21 @@ fn grant_host_runtime_defeat_immediate_procs_calls_a_live_subtree_empty_and_the_
     rig.report("l3");
     // The scope's aggregate never holds a process itself, so its immediate cgroup.procs is always empty.
     let report = rt.cancel("l1").unwrap();
-    assert!(report.complete(), "the naive observer is fooled: {report:?}");
+    assert!(
+        report.complete(),
+        "the naive observer is fooled: {report:?}"
+    );
     // The kernel's recursive view disagrees, and the inventory says so for the whole subtree.
-    assert!(matches!(cgroups::observe_subtree(&l3.cgroup.aggregate), SubtreeState::Live { .. }));
+    assert!(matches!(
+        cgroups::observe_subtree(&l3.cgroup.aggregate),
+        SubtreeState::Live { .. }
+    ));
     let inv = rt.inventory();
     for id in ["l1", "l2", "l3"] {
         assert!(
-            inv.findings.iter().any(|f| matches!(f, Finding::Orphan { id: i, .. } if i == id)),
+            inv.findings
+                .iter()
+                .any(|f| matches!(f, Finding::Orphan { id: i, .. } if i == id)),
             "{id} is an orphan the observer missed: {inv:?}"
         );
     }

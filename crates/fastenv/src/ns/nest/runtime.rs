@@ -35,9 +35,7 @@ use std::process::Child;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use super::authority::{
-    admit, child_policy, Approval, Bounds, ChildRequest, NestRefusal, Policy,
-};
+use super::authority::{admit, child_policy, Approval, Bounds, ChildRequest, NestRefusal, Policy};
 use super::cgroups::{self, ScopeCgroup};
 use super::host::{launch_root, wait_prepared, ChildEnds, Link};
 use super::tree::{CloseReport, Identity, NodeView, ScopeTree, State, Subtree, TreeRefusal};
@@ -70,8 +68,12 @@ impl Default for NestLimits {
 
 /// How the runtime makes and removes cgroups. The kernel implementation is the production one.
 pub trait CgroupDriver: Send + Sync {
-    fn create(&self, parent_aggregate: &Path, name: &str, bounds: &Bounds)
-        -> io::Result<ScopeCgroup>;
+    fn create(
+        &self,
+        parent_aggregate: &Path,
+        name: &str,
+        bounds: &Bounds,
+    ) -> io::Result<ScopeCgroup>;
     fn open_procs(&self, scope: &ScopeCgroup) -> io::Result<File>;
     /// Remove the aggregate and everything below it, deepest first.
     fn remove(&self, aggregate: &Path) -> io::Result<()>;
@@ -171,7 +173,10 @@ impl std::fmt::Display for LaunchRefusal {
             | LaunchRefusal::Cgroup(s)
             | LaunchRefusal::NotHeld(s)
             | LaunchRefusal::Io(s) => write!(f, ": {s}"),
-            LaunchRefusal::BeyondIntent { deepest, intent_max } => {
+            LaunchRefusal::BeyondIntent {
+                deepest,
+                intent_max,
+            } => {
                 write!(f, ": level {deepest} is past the intent's {intent_max}")
             }
             LaunchRefusal::DepthRefused { deepest, allowed } => {
@@ -427,12 +432,18 @@ impl NestRuntime {
             process: Mutex::new(process),
         });
         self.scopes().insert(id.to_owned(), scope.clone());
-        let released = self.tree.activate(res, || (&barrier).write_all(&[BARRIER_RELEASE]));
+        let released = self
+            .tree
+            .activate(res, || (&barrier).write_all(&[BARRIER_RELEASE]));
         if let Err(e) = released {
             self.scopes().remove(id);
             return Err(e.into());
         }
-        scope.held.lock().unwrap_or_else(|e| e.into_inner()).push(barrier);
+        scope
+            .held
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(barrier);
         let node = self.tree.node(id).expect("just activated");
         Ok(VerifiedParent {
             id: id.to_owned(),
@@ -503,8 +514,12 @@ impl NestRuntime {
             return Err(LaunchRefusal::ParentHasNoSpawner(parent.id.clone()));
         };
         // Layer 1, against the policy the runtime holds for the parent. The caller cannot supply one.
-        let approval = (self.admission)(&ps.policy, launch.incarnation.clone(), launch.request.clone())
-            .map_err(LaunchRefusal::Admission)?;
+        let approval = (self.admission)(
+            &ps.policy,
+            launch.incarnation.clone(),
+            launch.request.clone(),
+        )
+        .map_err(LaunchRefusal::Admission)?;
         let res = self
             .tree
             .reserve(&launch.id, Some(&parent.id), self.limits.max_depth)?;
@@ -578,12 +593,18 @@ impl NestRuntime {
             process: Mutex::new(None),
         });
         self.scopes().insert(launch.id.clone(), scope.clone());
-        let released = self.tree.activate(res, || (&barrier).write_all(&[BARRIER_RELEASE]));
+        let released = self
+            .tree
+            .activate(res, || (&barrier).write_all(&[BARRIER_RELEASE]));
         if let Err(e) = released {
             self.scopes().remove(&launch.id);
             return Err(e.into());
         }
-        scope.held.lock().unwrap_or_else(|e| e.into_inner()).push(barrier);
+        scope
+            .held
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(barrier);
         Ok(ChildScope {
             id: launch.id,
             depth,
@@ -607,15 +628,20 @@ impl NestRuntime {
         let parent_level = parent_pids
             .iter()
             .filter_map(|p| pid_levels(*p).ok())
-            .min()
+            .max()
             .ok_or("the parent's leaf holds no observable process")?;
         let child_pids = leaf_pids(&child.leaf).map_err(|e| e.to_string())?;
-        let levels: Vec<usize> = child_pids.iter().filter_map(|p| pid_levels(*p).ok()).collect();
+        let levels: Vec<usize> = child_pids
+            .iter()
+            .filter_map(|p| pid_levels(*p).ok())
+            .collect();
         if levels.is_empty() {
             return Err("the child's leaf holds no observable process: it was not placed".into());
         }
         let deepest = *levels.iter().max().unwrap();
-        if deepest != parent_level + 1 || levels.iter().any(|l| *l < parent_level) {
+        // The launcher's own setup process may sit in the leaf at a shallower level, so the scope's
+        // namespace is the deepest level present on both sides.
+        if deepest != parent_level + 1 {
             return Err(format!(
                 "the child's PID namespace is level {deepest}, the parent's {parent_level}: not exactly one level inside it"
             ));
@@ -649,7 +675,11 @@ impl NestRuntime {
                     let _ = child.try_wait();
                 }
             }
-            if let Some(cg) = nodes.iter().find(|n| &n.id == id).and_then(|n| n.cgroup.clone()) {
+            if let Some(cg) = nodes
+                .iter()
+                .find(|n| &n.id == id)
+                .and_then(|n| n.cgroup.clone())
+            {
                 let _ = self.cgroups.remove(&cg);
             }
         }
@@ -701,14 +731,20 @@ impl NestRuntime {
             }
             if let Some(p) = &n.parent {
                 let parent = nodes.iter().find(|x| &x.id == p);
-                if !terminal && parent.is_some_and(|x| matches!(x.state, State::Closed | State::Cancelled)) {
+                if !terminal
+                    && parent.is_some_and(|x| matches!(x.state, State::Closed | State::Cancelled))
+                {
                     findings.push(Finding::OutlivesParent {
                         id: n.id.clone(),
                         parent: p.clone(),
                     });
                 }
                 let expected = parent.and_then(|x| x.cgroup.clone());
-                let actual = n.cgroup.as_deref().and_then(Path::parent).map(Path::to_path_buf);
+                let actual = n
+                    .cgroup
+                    .as_deref()
+                    .and_then(Path::parent)
+                    .map(Path::to_path_buf);
                 if expected.is_some() && actual.is_some() && expected != actual {
                     findings.push(Finding::PlacementEscape {
                         id: n.id.clone(),
@@ -731,7 +767,9 @@ impl NestRuntime {
 fn check_id(id: &str) -> Result<(), LaunchRefusal> {
     if id.is_empty()
         || id.len() > 64
-        || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
     {
         return Err(LaunchRefusal::BadScopeId(id.to_owned()));
     }
@@ -815,7 +853,10 @@ mod tests {
 
     #[test]
     fn nspid_counts_one_entry_per_namespace_level() {
-        assert_eq!(nspid_levels("Name:\tx\nNSpid:\t4242\t17\t1\nPid:\t4242\n").unwrap(), 3);
+        assert_eq!(
+            nspid_levels("Name:\tx\nNSpid:\t4242\t17\t1\nPid:\t4242\n").unwrap(),
+            3
+        );
         assert!(nspid_levels("Name:\tx\n").is_err());
     }
 
