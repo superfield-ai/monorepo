@@ -48,6 +48,7 @@ mod users;
 pub mod compose_plan;
 pub mod credential_orchestration;
 pub mod credential_start;
+pub mod event_sources;
 pub mod launcher_retirement;
 pub mod native;
 pub mod provider_migration;

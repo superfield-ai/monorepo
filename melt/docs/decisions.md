@@ -596,3 +596,9 @@ Alternatives: wire it into `melt deploy` now (refused: `melt-cred` has no sessio
 Reason: an unobserved capability is unsupported, and fixture evidence is advisory. Intent is journaled before each step because the composition cannot make independent stores atomic.
 Consequence: `credentials.mode: ccsd-proxy` stays refused in `melt deploy`. The contract, the matrix and the open items are in `docs/design/runtime.md` ("Credential orchestration, as implemented"). Open for the owner: the receipt wire message number, a real session client in `melt-cred`, and the lifecycle watcher.
 
+
+## 2026-10-30: event sources enqueue through the application API and the controller never sees them
+
+Choice: schedule, webhook and database-event adapters (`melt-runtime/src/event_sources.rs`) enqueue one task per durable source key through an `EnqueueApi` and start nothing. The queue's `(agent_type, idempotency_key)` uniqueness is the dedupe authority. Cursors only bound work. Timezones are `UTC` and fixed offsets: a named zone is unsupported. Missed runs are `Skip` (latest only) or `CatchUp` of the most recent `max`, hard cap 1000. Webhooks are authenticated by HMAC-SHA256 with a timestamp tolerance and a burst bound. Database-event feeds are authenticated by peer identity and read from a durable cursor.
+Alternatives: a chrono-tz style timezone database (a new dependency for a case no consumer needs yet); the controller consuming events directly (a second trigger path next to the queue).
+Reason: one path to a worker keeps the claim, drain and epoch contracts unchanged. The legacy launcher default and the controller's refusal of `TriggerConfig::Event` are unchanged. Evidence is advisory. See `docs/design/scheduler.md`, "Event sources", for what is not built.
