@@ -1481,7 +1481,9 @@
         std::env::set_current_dir(&previous).unwrap();
 
         let msgs = &report.messages;
-        assert_eq!(msgs.len(), 3, "every gate should report: {:?}", msgs);
+        // Two gates remain (sync-branch, ci): reviews are not a gate any more
+        // (owner decision, 30 October 2026).
+        assert_eq!(msgs.len(), 2, "every gate should report: {:?}", msgs);
         assert!(
             msgs.iter()
                 .any(|m| m.contains("ci FAILED") && m.contains("no ci_command")),
@@ -1564,8 +1566,8 @@
             report
                 .messages
                 .iter()
-                .any(|m| m.contains("review skipped: no branch yet")),
-            "and the skip is still said out loud: {:?}",
+                .any(|m| m.contains("branch 'feature/never-created' does not exist")),
+            "and the missing branch is still said out loud: {:?}",
             report.messages
         );
 
