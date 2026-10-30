@@ -1,0 +1,710 @@
+//! The scheduler's `Launcher` over a `fastenv::backend::Backend` (the native provider).
+//!
+//! Canonical: `melt/docs/design/scheduler.md` ("The launcher and queue adapters, as implemented"),
+//! `melt/docs/design/deploy.md` ("Native deployment client, as implemented"), and
+//! `crates/fastenv/docs/service-seam.md` ("The controller and replica reservations, as implemented").
+//!
+//! Plan: melt-scheduler-launcher-and-queue-adapters.
+//!
+//! Rules this file keeps:
+//! - Every call after the start names an exact incarnation. An incarnation is resolved to its replica only
+//!   through the controller authority's record ([`Authority::replicas`]), never by looking a service name up in
+//!   the provider. An incarnation the authority does not bind is refused, not guessed.
+//! - A start is bound to the controller epoch and the reservation. It runs only while the authority still holds
+//!   the epoch the replica was reserved under ([`Authority::held_epoch`]). A stale epoch starts nothing. The
+//!   request IDs derive from the session, the replica, the epoch and the step, so a retry after a crash resends
+//!   the same request and the provider returns the stored operation.
+//! - One replica is one provider service, named from the replica ID ([`service_for`]). The reservation, not the
+//!   name, is the authority. A process under that name that the authority does not bind is an orphan:
+//!   [`NativeLauncher::reconcile_orphans`] adopts it (by incarnation, through `lookup`), stops it by its exact
+//!   incarnation, or reports it. It is never silently ignored.
+//! - An unobserved answer is `Unknown`, never `Known(None)`. A provider error that may have applied the request
+//!   is `LaunchError::Unknown` and the capacity stays held.
+//! - Not supported, and refused by name: a template that sets `MELT_WORKER_ID`, `MELT_AGENT_TYPE` or
+//!   `MELT_INCARNATION_ID` (the launcher owns the first two, and the incarnation is allocated by the provider
+//!   after the spec is fixed, so it cannot be delivered to the job). Image tree and volume data inside the job
+//!   are not mounted by the provider yet, so a template that needs them is refused by the provider.
+//!
+//! Evidence: `crates/melt-runtime/tests/scheduler_launcher.rs` runs the real `fastenv::reservations::Reservations`
+//! authority against a stateful provider double. That is advisory developer-host evidence. No real container ran.
+
+use crate::provider_migration::Observed;
+use crate::scheduler_controller::{LaunchError, Launcher};
+use fastenv::backend::{
+    Backend, BackendError, DeploymentId, Envelope, Generation, IncarnationId, Lifecycle, Mutation,
+    OperationState, RequestId, Scope, ServiceId, ServiceSpec, ServiceView, SessionId,
+    PROTOCOL_VERSION,
+};
+use fastenv::reservations::{Replica, ReplicaState, Reservations};
+use sha2::{Digest as _, Sha256};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// Environment names the launcher owns. A template that sets one is refused.
+pub const ENV_WORKER_ID: &str = "MELT_WORKER_ID";
+pub const ENV_AGENT_TYPE: &str = "MELT_AGENT_TYPE";
+pub const ENV_INCARNATION_ID: &str = "MELT_INCARNATION_ID";
+
+/// What the launcher needs from the controller authority. FastEnv owns the answers.
+pub trait Authority: Send + Sync {
+    /// The epoch the authority holds for this controller right now.
+    fn held_epoch(&self) -> Option<u64>;
+    /// Every replica reservation of the deployment, in every state.
+    fn replicas(&self) -> Result<Vec<Replica>, String>;
+}
+
+/// The authority over the real `fastenv::reservations::Reservations`.
+pub struct ReservationsAuthority {
+    pub reservations: Arc<Reservations>,
+    pub principal: String,
+    pub deployment: DeploymentId,
+}
+
+impl Authority for ReservationsAuthority {
+    fn held_epoch(&self) -> Option<u64> {
+        self.reservations
+            .held_epoch(&self.principal, &self.deployment)
+    }
+    fn replicas(&self) -> Result<Vec<Replica>, String> {
+        Ok(self
+            .reservations
+            .replicas_of(&self.principal, &self.deployment))
+    }
+}
+
+/// What to do with a process found under a bound replica's name that the authority does not bind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OrphanPolicy {
+    /// Report it. Nothing is stopped.
+    Report,
+    /// Stop it by its exact incarnation, then report that it was stopped.
+    Stop,
+}
+
+/// A deliberately broken launcher, for the defeat runs. Compiled in tests and debug builds only.
+#[cfg(any(test, debug_assertions))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LauncherDefeat {
+    #[default]
+    None,
+    /// `stop` acts on whatever incarnation holds the replica's service name, not on the incarnation named.
+    ActByServiceName,
+    /// `start` does not check the controller epoch.
+    DropEpochFence,
+}
+
+#[derive(Debug, Clone)]
+pub struct NativeLauncherConfig {
+    pub deployment: DeploymentId,
+    /// The worker type's service ID (the scope the replicas were reserved under).
+    pub service: ServiceId,
+    pub agent_type: String,
+    pub session: SessionId,
+    /// The worker type's service spec. `env` must not carry the names the launcher owns.
+    pub template: ServiceSpec,
+    pub orphans: OrphanPolicy,
+    pub stop_grace_secs: u64,
+    /// How long one provider operation may stay pending before the answer is `Unknown`.
+    pub op_wait: Duration,
+}
+
+/// One finding of [`NativeLauncher::reconcile_orphans`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OrphanFinding {
+    /// A process runs under the name of a reserved replica that has no incarnation bound yet. `lookup` adopts it
+    /// by incarnation on the next tick.
+    Adoptable {
+        replica: String,
+        incarnation: IncarnationId,
+    },
+    /// The name holds an incarnation other than the one the authority bound. It was stopped by its exact id.
+    Stopped {
+        replica: String,
+        incarnation: IncarnationId,
+    },
+    /// The name holds an incarnation other than the one the authority bound. It was reported and left running.
+    Reported {
+        replica: String,
+        bound: IncarnationId,
+        found: IncarnationId,
+    },
+    /// The provider could not say, or the stop failed. The replica stays held.
+    Unobserved { replica: String, why: String },
+}
+
+pub struct NativeLauncher {
+    backend: Arc<dyn Backend>,
+    authority: Arc<dyn Authority>,
+    cfg: NativeLauncherConfig,
+    /// What the last `reconcile_orphans` found. Kept so a caller can read it after a tick.
+    findings: Mutex<Vec<OrphanFinding>>,
+    #[cfg(any(test, debug_assertions))]
+    defeat: Mutex<LauncherDefeat>,
+}
+
+/// `replica/<deployment>/<service>/<seq>` becomes the provider service `<service>-r<seq>`.
+/// A replica of another deployment or worker type, or an ID of another shape, is refused.
+pub fn service_for(replica: &Replica) -> Result<ServiceId, String> {
+    let parts: Vec<&str> = replica.id.split('/').collect();
+    let [tag, dep, svc, seq] = parts.as_slice() else {
+        return Err(format!("replica id {:?} has an unknown shape", replica.id));
+    };
+    if *tag != "replica"
+        || *dep != replica.scope.deployment_id.as_str()
+        || *svc != replica.scope.service_id.as_str()
+        || seq.is_empty()
+        || !seq.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err(format!(
+            "replica id {:?} does not match its reservation scope",
+            replica.id
+        ));
+    }
+    ServiceId::parse(&format!("{svc}-r{seq}")).map_err(|e| e.to_string())
+}
+
+fn uuid_from(bytes: &[u8]) -> String {
+    let hex: String = bytes.iter().take(16).map(|b| format!("{b:02x}")).collect();
+    format!(
+        "{}-{}-{}-{}-{}",
+        &hex[0..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..32]
+    )
+}
+
+impl NativeLauncher {
+    pub fn new(
+        backend: Arc<dyn Backend>,
+        authority: Arc<dyn Authority>,
+        cfg: NativeLauncherConfig,
+    ) -> Result<NativeLauncher, String> {
+        for owned in [ENV_WORKER_ID, ENV_AGENT_TYPE, ENV_INCARNATION_ID] {
+            if cfg.template.env.contains_key(owned) {
+                return Err(format!(
+                    "template env {owned} is refused: the launcher owns it{}",
+                    if owned == ENV_INCARNATION_ID {
+                        " (the provider allocates the incarnation after the spec is fixed, so it cannot be delivered to the job: unsupported)"
+                    } else {
+                        ""
+                    }
+                ));
+            }
+        }
+        Ok(NativeLauncher {
+            backend,
+            authority,
+            cfg,
+            findings: Mutex::new(Vec::new()),
+            #[cfg(any(test, debug_assertions))]
+            defeat: Mutex::new(LauncherDefeat::None),
+        })
+    }
+
+    #[cfg(any(test, debug_assertions))]
+    pub fn set_defeat(&self, d: LauncherDefeat) {
+        *self.defeat.lock().unwrap_or_else(|p| p.into_inner()) = d;
+    }
+
+    fn defeat_is(&self, _which: u8) -> bool {
+        #[cfg(any(test, debug_assertions))]
+        {
+            let d = *self.defeat.lock().unwrap_or_else(|p| p.into_inner());
+            return match _which {
+                0 => d == LauncherDefeat::ActByServiceName,
+                _ => d == LauncherDefeat::DropEpochFence,
+            };
+        }
+        #[allow(unreachable_code)]
+        false
+    }
+
+    /// The configuration, for building a variant (tests and wiring).
+    pub fn cfg_clone(&self) -> NativeLauncherConfig {
+        self.cfg.clone()
+    }
+
+    pub fn cfg_template(&self) -> ServiceSpec {
+        self.cfg.template.clone()
+    }
+
+    /// The findings of the last [`NativeLauncher::reconcile_orphans`].
+    pub fn last_findings(&self) -> Vec<OrphanFinding> {
+        self.findings
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    fn scope_of(&self, replica: &Replica) -> Result<Scope, String> {
+        if replica.scope.deployment_id != self.cfg.deployment
+            || replica.scope.service_id != self.cfg.service
+        {
+            return Err(format!(
+                "replica {} is not of {}/{}",
+                replica.id, self.cfg.deployment, self.cfg.service
+            ));
+        }
+        Ok(Scope {
+            deployment_id: self.cfg.deployment.clone(),
+            service_id: service_for(replica)?,
+        })
+    }
+
+    fn request(&self, replica: &Replica, step: &str) -> RequestId {
+        let d = Sha256::digest(
+            format!(
+                "melt-sched-launch:{}:{}:{}:{step}",
+                self.cfg.session, replica.id, replica.epoch
+            )
+            .as_bytes(),
+        );
+        RequestId::parse(&uuid_from(&d)).expect("a formatted uuid parses")
+    }
+
+    fn envelope(
+        &self,
+        replica: &Replica,
+        scope: &Scope,
+        step: &str,
+        generation: Option<Generation>,
+        incarnation: Option<IncarnationId>,
+        body: Mutation,
+    ) -> Envelope {
+        Envelope {
+            protocol: PROTOCOL_VERSION,
+            session: self.cfg.session.clone(),
+            request: self.request(replica, step),
+            scope: scope.clone(),
+            expected_generation: generation,
+            incarnation,
+            body,
+        }
+    }
+
+    /// Submit and wait for a terminal answer within `op_wait`. A pending answer that does not settle is unknown.
+    fn run(&self, env: &Envelope) -> Result<OperationState, BackendError> {
+        let caps = self.backend.capabilities()?;
+        caps.admit(env).map_err(BackendError::Refused)?;
+        let op = self.backend.submit(env)?;
+        let deadline = Instant::now() + self.cfg.op_wait;
+        let mut state = op.state;
+        while matches!(state, OperationState::Pending) {
+            if Instant::now() >= deadline {
+                return Ok(OperationState::Unknown {
+                    reason: "operation still pending at the wait limit".into(),
+                });
+            }
+            std::thread::sleep(Duration::from_millis(10));
+            state = self.backend.operation(&env.session, &env.request)?.state;
+        }
+        Ok(state)
+    }
+
+    fn view(&self, scope: &Scope) -> Result<Option<ServiceView>, BackendError> {
+        Ok(self
+            .backend
+            .snapshot(scope)?
+            .services
+            .into_iter()
+            .find(|s| s.scope == *scope))
+    }
+
+    /// The replica the authority bound to this exact incarnation.
+    fn bound_replica(&self, inc: &IncarnationId) -> Result<Replica, String> {
+        self.authority
+            .replicas()?
+            .into_iter()
+            .find(|r| r.incarnation.as_ref() == Some(inc))
+            .ok_or_else(|| {
+                format!("the authority binds no replica to incarnation {inc}: refused, not guessed")
+            })
+    }
+
+    /// Whether this lifecycle means a process exists or may exist.
+    fn exists(l: Lifecycle) -> bool {
+        !matches!(l, Lifecycle::Removed)
+    }
+
+    fn dead(l: Lifecycle) -> bool {
+        matches!(
+            l,
+            Lifecycle::Exited | Lifecycle::Removed | Lifecycle::Failed
+        )
+    }
+
+    /// Find processes under bound replicas' names that the authority does not bind. Never silent: every
+    /// finding is returned, kept in [`NativeLauncher::last_findings`], and an unobserved name is a finding too.
+    pub fn reconcile_orphans(&self) -> Vec<OrphanFinding> {
+        let mut out = Vec::new();
+        match self.authority.replicas() {
+            Err(why) => out.push(OrphanFinding::Unobserved {
+                replica: "*".into(),
+                why: format!("authority unreadable: {why}"),
+            }),
+            Ok(replicas) => {
+                for r in replicas {
+                    let Ok(scope) = self.scope_of(&r) else {
+                        continue;
+                    };
+                    let seen = match self.view(&scope) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            out.push(OrphanFinding::Unobserved {
+                                replica: r.id.clone(),
+                                why: e.to_string(),
+                            });
+                            continue;
+                        }
+                    };
+                    let Some(v) = seen else { continue };
+                    let Some(found) = v.incarnation.clone() else {
+                        continue;
+                    };
+                    if Self::dead(v.lifecycle) {
+                        continue;
+                    }
+                    match &r.incarnation {
+                        Some(bound) if *bound == found => {}
+                        None if r.state == ReplicaState::Prepared => {
+                            out.push(OrphanFinding::Adoptable {
+                                replica: r.id.clone(),
+                                incarnation: found,
+                            })
+                        }
+                        Some(bound) => match self.cfg.orphans {
+                            OrphanPolicy::Report => out.push(OrphanFinding::Reported {
+                                replica: r.id.clone(),
+                                bound: bound.clone(),
+                                found,
+                            }),
+                            OrphanPolicy::Stop => match self.stop_exact(&r, &scope, &found) {
+                                Ok(()) => out.push(OrphanFinding::Stopped {
+                                    replica: r.id.clone(),
+                                    incarnation: found,
+                                }),
+                                Err(why) => out.push(OrphanFinding::Unobserved {
+                                    replica: r.id.clone(),
+                                    why,
+                                }),
+                            },
+                        },
+                        // Reserved past `prepared` with no incarnation, yet a process exists: report it.
+                        None => out.push(OrphanFinding::Unobserved {
+                            replica: r.id.clone(),
+                            why: format!(
+                                "state {} has no bound incarnation but the provider holds {found}",
+                                r.state.name()
+                            ),
+                        }),
+                    }
+                }
+            }
+        }
+        *self.findings.lock().unwrap_or_else(|p| p.into_inner()) = out.clone();
+        out
+    }
+
+    /// Stop one exact incarnation of a replica's service and wait for the provider to report it gone.
+    fn stop_exact(
+        &self,
+        replica: &Replica,
+        scope: &Scope,
+        inc: &IncarnationId,
+    ) -> Result<(), String> {
+        let generation = self
+            .view(scope)
+            .map_err(|e| e.to_string())?
+            .and_then(|v| v.generation);
+        let env = self.envelope(
+            replica,
+            scope,
+            &format!("stop:{inc}"),
+            generation,
+            Some(inc.clone()),
+            Mutation::Stop {
+                grace_secs: self.cfg.stop_grace_secs,
+            },
+        );
+        match self.run(&env) {
+            Ok(OperationState::Succeeded { .. }) => {}
+            Ok(OperationState::Failed { reason }) => return Err(format!("stop refused: {reason}")),
+            Ok(OperationState::Unknown { reason }) => {
+                return Err(format!("stop outcome unknown: {reason}"))
+            }
+            Ok(OperationState::Pending) => return Err("stop still pending".into()),
+            Err(e) => return Err(e.to_string()),
+        }
+        // Trust the provider's observation of the exact incarnation, not the operation alone.
+        let deadline = Instant::now() + self.cfg.op_wait;
+        loop {
+            match self.view(scope) {
+                Ok(Some(v)) if v.incarnation.as_ref() == Some(inc) && !Self::dead(v.lifecycle) => {
+                    if Instant::now() >= deadline {
+                        return Err(format!("{inc} is still {:?} after the stop", v.lifecycle));
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Ok(_) => return Ok(()),
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+    }
+}
+
+fn unknown_or_failed(e: BackendError) -> LaunchError {
+    match e {
+        // Refused before any side effect, or never written: nothing was started.
+        BackendError::Refused(_)
+        | BackendError::UnsupportedVersion { .. }
+        | BackendError::Frame(_)
+        | BackendError::NotSent(_)
+        | BackendError::SessionExpired => LaunchError::Failed(e.to_string()),
+        // The provider failed before it could say: the request may have applied.
+        BackendError::Backend(_) => LaunchError::Unknown(e.to_string()),
+    }
+}
+
+impl Launcher for NativeLauncher {
+    fn start(&self, replica: &Replica) -> Result<IncarnationId, LaunchError> {
+        let scope = self.scope_of(replica).map_err(LaunchError::Failed)?;
+        if replica.state != ReplicaState::Prepared || replica.incarnation.is_some() {
+            return Err(LaunchError::Failed(format!(
+                "replica {} is {} with incarnation {:?}: only a prepared, unbound replica starts",
+                replica.id,
+                replica.state.name(),
+                replica.incarnation
+            )));
+        }
+        // The epoch fence: a replica reserved under an epoch the authority no longer holds starts nothing.
+        if !self.defeat_is(1) {
+            match self.authority.held_epoch() {
+                Some(e) if e == replica.epoch => {}
+                other => {
+                    return Err(LaunchError::Failed(format!(
+                        "fenced: replica {} was reserved under epoch {}, the authority holds {:?}",
+                        replica.id, replica.epoch, other
+                    )))
+                }
+            }
+        }
+        // A process already under this name that the authority does not bind is never started over.
+        let existing = match self.view(&scope) {
+            Ok(v) => v,
+            Err(e) => return Err(LaunchError::Unknown(format!("snapshot: {e}"))),
+        };
+        if let Some(v) = &existing {
+            if v.incarnation.is_some() && Self::exists(v.lifecycle) && !Self::dead(v.lifecycle) {
+                return Err(LaunchError::Unknown(format!(
+                    "{} already holds incarnation {:?}: not started again, adopted by lookup",
+                    scope.service_id, v.incarnation
+                )));
+            }
+        }
+
+        let mut spec = self.cfg.template.clone();
+        spec.env.insert(ENV_WORKER_ID.into(), replica.id.clone());
+        spec.env
+            .insert(ENV_AGENT_TYPE.into(), self.cfg.agent_type.clone());
+
+        // 1. Create the service, unless a prior attempt already did.
+        let mut generation = existing.as_ref().and_then(|v| v.generation);
+        if existing.is_none() {
+            let env = self.envelope(
+                replica,
+                &scope,
+                "create",
+                None,
+                None,
+                Mutation::Create { spec },
+            );
+            match self.run(&env) {
+                Ok(OperationState::Succeeded { result }) => {
+                    generation = result
+                        .get("generation")
+                        .and_then(|g| g.as_u64())
+                        .and_then(Generation::new);
+                }
+                Ok(OperationState::Failed { reason }) => {
+                    return Err(LaunchError::Failed(format!("create refused: {reason}")))
+                }
+                Ok(OperationState::Unknown { reason }) => {
+                    return Err(LaunchError::Unknown(format!("create: {reason}")))
+                }
+                Ok(OperationState::Pending) => {
+                    return Err(LaunchError::Unknown("create still pending".into()))
+                }
+                Err(e) => return Err(unknown_or_failed(e)),
+            }
+        }
+
+        // 2. Prepare. The incarnation is allocated here.
+        let env = self.envelope(
+            replica,
+            &scope,
+            "prepare",
+            generation,
+            None,
+            Mutation::Prepare,
+        );
+        let inc = match self.run(&env) {
+            Ok(OperationState::Succeeded { result }) => result
+                .get("incarnation")
+                .and_then(|v| v.as_str())
+                .and_then(|s| IncarnationId::parse(s).ok())
+                .ok_or_else(|| {
+                    LaunchError::Unknown("prepare succeeded but named no incarnation".into())
+                })?,
+            Ok(OperationState::Failed { reason }) => {
+                return Err(LaunchError::Failed(format!("prepare refused: {reason}")))
+            }
+            Ok(OperationState::Unknown { reason }) => {
+                return Err(LaunchError::Unknown(format!("prepare: {reason}")))
+            }
+            Ok(OperationState::Pending) => {
+                return Err(LaunchError::Unknown("prepare still pending".into()))
+            }
+            Err(e) => return Err(unknown_or_failed(e)),
+        };
+
+        // 3. Activate that exact incarnation.
+        let env = self.envelope(
+            replica,
+            &scope,
+            "activate",
+            generation,
+            Some(inc.clone()),
+            Mutation::Activate,
+        );
+        match self.run(&env) {
+            Ok(OperationState::Succeeded { .. }) => Ok(inc),
+            Ok(OperationState::Failed { reason }) => {
+                // Prepared but not running: remove that exact incarnation, best effort.
+                let rm = self.envelope(
+                    replica,
+                    &scope,
+                    "remove",
+                    generation,
+                    Some(inc),
+                    Mutation::Remove,
+                );
+                let _ = self.run(&rm);
+                Err(LaunchError::Failed(format!("activate refused: {reason}")))
+            }
+            Ok(OperationState::Unknown { reason }) => {
+                Err(LaunchError::Unknown(format!("activate: {reason}")))
+            }
+            Ok(OperationState::Pending) => {
+                Err(LaunchError::Unknown("activate still pending".into()))
+            }
+            Err(e) => Err(unknown_or_failed(e)),
+        }
+    }
+
+    fn lookup(&self, replica_id: &str) -> Observed<Option<IncarnationId>> {
+        let replica = match self.authority.replicas() {
+            Ok(rs) => rs.into_iter().find(|r| r.id == replica_id),
+            Err(_) => {
+                return Observed::Unknown {
+                    operation: "lookup: authority unreadable".into(),
+                }
+            }
+        };
+        let Some(replica) = replica else {
+            return Observed::Unknown {
+                operation: format!("lookup: the authority holds no replica {replica_id}"),
+            };
+        };
+        let Ok(scope) = self.scope_of(&replica) else {
+            return Observed::Unknown {
+                operation: "lookup: replica scope refused".into(),
+            };
+        };
+        match self.view(&scope) {
+            Err(_) => Observed::Unknown {
+                operation: "lookup: snapshot".into(),
+            },
+            // The provider answered and holds no such service: proof of none.
+            Ok(None) => Observed::Known(None),
+            Ok(Some(v)) => match v.incarnation {
+                Some(inc) if Self::exists(v.lifecycle) => Observed::Known(Some(inc)),
+                _ => Observed::Known(None),
+            },
+        }
+    }
+
+    fn liveness(&self, incarnation: &IncarnationId) -> Observed<bool> {
+        let Ok(replica) = self.bound_replica(incarnation) else {
+            return Observed::Unknown {
+                operation: "liveness: incarnation not bound by the authority".into(),
+            };
+        };
+        let Ok(scope) = self.scope_of(&replica) else {
+            return Observed::Unknown {
+                operation: "liveness: replica scope refused".into(),
+            };
+        };
+        match self.view(&scope) {
+            Err(_) => Observed::Unknown {
+                operation: "liveness: snapshot".into(),
+            },
+            Ok(Some(v)) if v.incarnation.as_ref() == Some(incarnation) => match v.lifecycle {
+                Lifecycle::Uncertain => Observed::Unknown {
+                    operation: "liveness: provider reports uncertain".into(),
+                },
+                l => Observed::Known(!Self::dead(l)),
+            },
+            // The name now holds another incarnation or none: the one asked about is gone.
+            Ok(_) => Observed::Known(false),
+        }
+    }
+
+    fn stop(&self, incarnation: &IncarnationId) -> Result<(), String> {
+        let replica = self.bound_replica(incarnation)?;
+        let scope = self.scope_of(&replica)?;
+        let seen = self.view(&scope).map_err(|e| e.to_string())?;
+        let Some(v) = seen else {
+            return Err(format!("{} is not known to the provider", scope.service_id));
+        };
+        let mut target = incarnation.clone();
+        if v.incarnation.as_ref() != Some(incarnation) {
+            if self.defeat_is(0) {
+                // Defeat: act on whatever the service name currently holds.
+                if let Some(held) = v.incarnation.clone() {
+                    target = held;
+                }
+            } else {
+                // The name holds another incarnation. The one the authority bound is not what is there.
+                return match &v.incarnation {
+                    Some(held) => Err(format!(
+                        "{} holds {held}, not the bound {incarnation}: refused, nothing stopped",
+                        scope.service_id
+                    )),
+                    None => Ok(()),
+                };
+            }
+        } else if Self::dead(v.lifecycle) {
+            return Ok(());
+        }
+        self.stop_exact(&replica, &scope, &target)
+    }
+}
+
+/// The scheduler owns its launcher by value. A shared handle lets the wiring also call
+/// [`NativeLauncher::reconcile_orphans`] between ticks.
+impl Launcher for Arc<NativeLauncher> {
+    fn start(&self, replica: &Replica) -> Result<IncarnationId, LaunchError> {
+        (**self).start(replica)
+    }
+    fn lookup(&self, replica_id: &str) -> Observed<Option<IncarnationId>> {
+        (**self).lookup(replica_id)
+    }
+    fn liveness(&self, incarnation: &IncarnationId) -> Observed<bool> {
+        (**self).liveness(incarnation)
+    }
+    fn stop(&self, incarnation: &IncarnationId) -> Result<(), String> {
+        (**self).stop(incarnation)
+    }
+}
