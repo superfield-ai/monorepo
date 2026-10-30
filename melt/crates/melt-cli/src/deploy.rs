@@ -1664,6 +1664,52 @@ mod tests {
         assert!(w.secrets.is_empty() && w.volumes.is_empty());
     }
 
+    const TELEMETRY: &str =
+        "telemetry: {collector: \"https://platform.example/v1/telemetry\", token_file: /srv/telemetry.token}\n";
+
+    #[test]
+    fn a_telemetry_section_names_a_collector_and_a_token_file_and_no_attribution() {
+        let text = spec_text("").replace("release: r1\n", &format!("release: r1\n{TELEMETRY}"));
+        let s = Spec::parse(&text).unwrap();
+        let t = s.telemetry.unwrap();
+        assert_eq!(t.collector, "https://platform.example/v1/telemetry");
+        assert_eq!(t.token_file, PathBuf::from("/srv/telemetry.token"));
+        assert!(Spec::parse(&spec_text("")).unwrap().telemetry.is_none());
+        // A tenant, project or deployment in the spec would be a claim. The receiver decides them.
+        for field in ["tenant", "project", "deployment"] {
+            let text = text.replace("token_file:", &format!("{field}: acme, token_file:"));
+            assert!(
+                Spec::parse(&text).unwrap_err().contains(&format!("unknown field {field}")),
+                "{field}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_telemetry_token_never_goes_over_plain_http_to_another_host() {
+        let with = |collector: &str| {
+            spec_text("").replace(
+                "release: r1\n",
+                &format!("release: r1\ntelemetry: {{collector: \"{collector}\", token_file: /srv/t}}\n"),
+            )
+        };
+        assert!(Spec::parse(&with("http://127.0.0.1:4318/v1/telemetry")).is_ok());
+        let e = Spec::parse(&with("http://platform.example/v1/telemetry")).unwrap_err();
+        assert!(e.contains("loopback"), "{e}");
+        let text = spec_text("").replace("release: r1\n", "release: r1\ntelemetry: {collector: \"https://p.example\", token_file: t}\n");
+        assert!(Spec::parse(&text).unwrap_err().contains("absolute"));
+    }
+
+    #[test]
+    fn telemetry_with_the_native_provider_is_refused_and_not_ignored() {
+        let text = spec_text("").replace(
+            "release: r1\n",
+            &format!("release: r1\nprovider: fastenv\ntier: grant\nfastenv: {{socket: /s, token_file: /t, deployment: d}}\n{TELEMETRY}"),
+        );
+        let e = Spec::parse(&text).unwrap_err();
+        assert!(e.contains("telemetry is not supported with provider: fastenv"), "{e}");
+    }
+
     #[test]
     fn an_image_without_a_digest_is_refused() {
         let text = spec_text("").replace(&format!("@{DIGEST}"), "");
