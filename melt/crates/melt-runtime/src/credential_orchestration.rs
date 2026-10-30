@@ -395,6 +395,7 @@ pub trait ProcessHost {
         Evidence::Advisory
     }
     fn reserve(&mut self, operation: &str) -> CallResult<()>;
+    /// Idempotent: releasing an operation with no reservation succeeds.
     fn release_reservation(&mut self, operation: &str) -> CallResult<()>;
     fn bind_resources(
         &mut self,
@@ -887,8 +888,10 @@ impl<'a, H: ProcessHost, A: SessionAuthority> Orchestrator<'a, H, A> {
                 },
             );
         }
-        let mut reservation_released = !rec.reservation;
-        if clean && rec.reservation && self.host.release_reservation(&op).is_ok() {
+        // Release is idempotent per operation: a crash after `reserve` and before its journal write leaves
+        // `rec.reservation` false, so the release is always attempted once everything else is clean.
+        let mut reservation_released = false;
+        if clean && self.host.release_reservation(&op).is_ok() {
             rec.reservation = false;
             reservation_released = true;
         }
