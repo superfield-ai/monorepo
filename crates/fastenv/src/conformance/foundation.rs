@@ -357,11 +357,11 @@ impl FoundationContract {
                         recorded: result.kind,
                     });
                 }
-                let wrong = match (&result.outcome, spec.kind) {
-                    (Outcome::Asserted { .. }, CaseKind::Refusal) => true,
-                    (Outcome::RefusalVerified { .. }, CaseKind::Positive) => true,
-                    _ => false,
-                };
+                let wrong = matches!(
+                    (&result.outcome, spec.kind),
+                    (Outcome::Asserted { .. }, CaseKind::Refusal)
+                        | (Outcome::RefusalVerified { .. }, CaseKind::Positive)
+                );
                 if wrong {
                     out.push(R::OutcomeWrongForKind { case: req.case_id });
                 }
