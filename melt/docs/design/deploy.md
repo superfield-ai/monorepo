@@ -175,7 +175,7 @@ Neither file holds a secret.
 - A secret that rotates changes the fingerprint, so the service is redeployed. A rollback to an older release reads the current secret files.
 - A service the spec no longer names keeps running. `melt deploy stop` only stops services in the spec it is given.
 - One host. Two frontend instances on separate hosts (ENV-C-021) need more than this.
-- Scheduled jobs and a labeled snapshot before a migration (M9) are not built.
+- Scheduled jobs and a labeled snapshot before a migration (M9) are not built as deployment configuration. The schedule, webhook and database-event adapters exist as a library (`melt-runtime/src/event_sources.rs`, `docs/design/scheduler.md` "Event sources"). Nothing in `melt deploy` configures or runs them: their syntax, timer, listener and secret storage are owned here and are not built.
 
 ## Provider and profile selection
 
@@ -232,6 +232,9 @@ Capability and refusal outcomes of this client:
 | Image tree and volume data inside the job        | Still refused: the launcher holds and fences them but does not mount them (service-seam.md, "The integrated native foundation, as implemented")     | no run                                                                   |
 
 Not run, and why. No run used the real fastenv server. Its fixture is a helper daemon plus a cgroup fixture that only `crates/fastenv/tests` builds, and `fastenv` cannot depend on `melt-runtime`. No run was protected or grant-tier. The legacy consumers were not compared through their real path here: `melt/crates/melt-cli/tests/deploy.rs` needs a launched container, which the CI image cannot start. Nothing in the legacy path changed except the parse-time fields above. Open owner decision: whether the production default ever switches to the native provider. This feature does not make it, and no implicit switch exists.
+
+Credential orchestration (feature `melt-runtime-credential-orchestration`) is a library in `melt-runtime` and is not wired into `melt deploy`. `credentials: { mode: ccsd-proxy }` stays refused at preflight. Nothing here switches a mode or a provider: `file` and `ccsd-proxy` are never substituted for each other, and an unsupported request is reported `Unsupported`. The contract and the matrix are in [runtime.md](runtime.md), "Credential orchestration, as implemented".
+
 
 ## Compose ramp, as implemented
 
