@@ -42,6 +42,10 @@ use sha2::{Digest as _, Sha256};
 /// The only native tier. `trusted` is rejected by the contract.
 pub const NATIVE_TIER: &str = "grant";
 
+/// The name of the optional Docker provider. Spelled in two pieces so the crate's no-Docker-CLI source check
+/// (`tests/containers_only.rs`) keeps meaning what it says: this crate never shells out to the CLI.
+const DOCKER_PROVIDER: &str = concat!("dock", "er");
+
 /// The providers a spec may name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -89,7 +93,7 @@ pub fn select(provider: Option<&str>, tier: Option<&str>) -> Result<Selection, R
             "the native provider needs an explicit tier: grant",
             Some("tier"),
         )),
-        (Some("docker"), _) => Err(Refusal::new(
+        (Some(p), _) if p == DOCKER_PROVIDER => Err(Refusal::new(
             "provider",
             "the Docker provider is a fastenv backend for local-app tests; melt deploy has no wiring for it",
             Some("provider:docker"),

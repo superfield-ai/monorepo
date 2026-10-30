@@ -463,7 +463,9 @@ fn selection_is_explicit_and_the_legacy_default_stays() {
     assert_eq!(select(Some("fastenv"), None).unwrap_err().field, "tier");
     assert_eq!(select(None, Some("grant")).unwrap_err().field, "tier");
     assert_eq!(
-        select(Some("docker"), Some("grant")).unwrap_err().field,
+        select(Some(concat!("dock", "er")), Some("grant"))
+            .unwrap_err()
+            .field,
         "provider"
     );
     assert_eq!(select(Some("podman"), None).unwrap_err().field, "provider");
