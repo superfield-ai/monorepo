@@ -220,6 +220,8 @@ fn is_open(path: &str) -> bool {
         // Each surface route authenticates itself: a member's bearer, a browser's cookie, the owner's proof, or a
         // single-use proof token (`surfaces.rs`).
         || crate::surfaces::is_open_path(path)
+        // Each OTLP write authenticates with its incarnation token (`telemetry.rs`).
+        || crate::telemetry::is_open_path(path)
         || is_billing_path(path)
         || release::is_artifact_path(path)
 }
@@ -329,6 +331,9 @@ pub fn router(api: Arc<Api>) -> Router {
     let (sf1, sf2, sf3, sf4) = (l.clone(), l.clone(), l.clone(), l.clone());
     let (sf5, sf6, sf7, sf8) = (l.clone(), l.clone(), l.clone(), l.clone());
     let (sf9, sf10, sf11, sf12) = (l.clone(), l.clone(), l.clone(), l.clone());
+    let (tl1, tl2, tl3, tl4, tl5) = (l.clone(), l.clone(), l.clone(), l.clone(), l.clone());
+    let (tl6, tl7, tl8, tl9, tl10) = (l.clone(), l.clone(), l.clone(), l.clone(), l.clone());
+    let (tl11, tl12) = (l.clone(), l.clone());
     let (eu6, eu7, eu8, eu9) = (l.clone(), l.clone(), l.clone(), l);
     let (r1, r2, r3, r4) = (release.clone(), release.clone(), release.clone(), release);
     // The router takes the first match, so `/:address` comes after every fixed one-segment path.
@@ -562,6 +567,44 @@ pub fn router(api: Arc<Api>) -> Router {
         })
         .post("/v1/surfaces/:digest/actions/:name", move |req| {
             crate::surfaces::action(sf11.clone(), req)
+        })
+        .post("/v1/projects/:id/deployments", move |req| {
+            crate::telemetry::enroll(tl1.clone(), req)
+        })
+        .post(
+            "/v1/projects/:id/deployments/:dep/incarnations",
+            move |req| crate::telemetry::enroll(tl2.clone(), req),
+        )
+        .post(
+            "/v1/projects/:id/deployments/:dep/incarnations/:inc/revoke",
+            move |req| crate::telemetry::revoke(tl3.clone(), req),
+        )
+        .post("/v1/telemetry/v1/traces", move |req| {
+            crate::telemetry::ingest(tl4.clone(), req)
+        })
+        .post("/v1/telemetry/v1/logs", move |req| {
+            crate::telemetry::ingest(tl5.clone(), req)
+        })
+        .post("/v1/telemetry/v1/metrics", move |req| {
+            crate::telemetry::ingest(tl6.clone(), req)
+        })
+        .get("/v1/projects/:id/telemetry/traces/:trace_id", move |req| {
+            crate::telemetry::trace(tl7.clone(), req)
+        })
+        .get("/v1/projects/:id/telemetry/logs", move |req| {
+            crate::telemetry::logs(tl8.clone(), req)
+        })
+        .get("/v1/projects/:id/telemetry/metrics", move |req| {
+            crate::telemetry::metrics(tl9.clone(), req)
+        })
+        .get("/v1/telemetry/retention", move |req| {
+            crate::telemetry::retention_get(tl10.clone(), req)
+        })
+        .post("/v1/telemetry/retention", move |req| {
+            crate::telemetry::retention_put(tl11.clone(), req)
+        })
+        .post("/v1/telemetry/retention/expire", move |req| {
+            crate::telemetry::retention_expire(tl12.clone(), req)
         })
         .get("/billing/:id", move |req| billing_page(p1.clone(), req))
         .post("/billing/:id/checkout", move |req| {

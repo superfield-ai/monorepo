@@ -12,10 +12,10 @@
 //!    on the `episodes` store. Each tenant's caller reads its own deploy trace by id, with every lifecycle step.
 //!    The other tenant's caller reads none of it. A caller without the read role is refused.
 //!
-//! `melt deploy` does not yet wire a telemetry sink, so the third check drives the same runtime library in process,
-//! on the same tier, the way melt-telemetry's own `runtime_spans` test does. The runtime emits the spans, the
-//! exporter writes them to Postgres, and the query is anomaly's trace query. When `melt deploy` takes a sink, this
-//! check moves onto the deployed host.
+//! This third check keeps driving the runtime library in process, on the same tier, the way melt-telemetry's own
+//! `runtime_spans` test does. `melt deploy` now takes a `telemetry` section and exports to Platform's collector
+//! (`platform-customer-telemetry`, `tests/customer_telemetry.rs`), but no deployed run of it is observed here. The runtime emits the spans, the
+//! exporter writes them to Postgres, and the query is anomaly's trace query.
 //!
 //! The suite runs as an ordinary user and never skips. A host that cannot give the unprivileged tier fails by name.
 //! See `deploy.rs` for the tier and `common/deployed.rs` for how a run is built and torn down.

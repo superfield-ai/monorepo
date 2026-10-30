@@ -177,6 +177,15 @@ Neither file holds a secret.
 - One host. Two frontend instances on separate hosts (ENV-C-021) need more than this.
 - Scheduled jobs and a labeled snapshot before a migration (M9) are not built as deployment configuration. The schedule, webhook and database-event adapters exist as a library (`melt-runtime/src/event_sources.rs`, `docs/design/scheduler.md` "Event sources"). Nothing in `melt deploy` configures or runs them: their syntax, timer, listener and secret storage are owned here and are not built.
 
+## Exporting a deploy's telemetry
+
+Feature `platform-customer-telemetry`. A spec may carry `telemetry: { collector: <url>, token_file: <absolute path> }`. `melt deploy` and `melt deploy stop` then turn on `Runtime::with_telemetry` with an `anomaly` exporter that posts OTLP JSON to the collector (`melt_telemetry::exporter::to_otlp`), so the lifecycle spans and the usage metrics of `docs/design/telemetry.md` reach it. The token is read from the file at run time and goes only in the `Authorization` header. The collector must be `https`, or `http` on a loopback host, so a token never crosses a network in the clear. The receiver (Platform's `/v1/telemetry`) decides tenant, project, deployment and incarnation from the token, so nothing in the spec is attribution. The end of a run waits at most 5 seconds for the collector, and a collector that is down never fails the run.
+
+- `telemetry` with `provider: fastenv` is refused at parse time. The native provider builds no runtime telemetry for a deployment yet, so exporting would be a claim with nothing behind it.
+- `melt deploy export-compose` refuses a spec with `telemetry`.
+- Collector egress for a workload is not added by this section. A native workload names `collector` in its `egress`, as before.
+- Evidence: the unit tests of `deploy.rs` and `melt-telemetry/src/exporter.rs`, and `platform/tests/customer_telemetry.rs`, which posts the exporter's rows to a running Platform. Advisory: no Docker daemon, grant host or real collector host exists in the sandbox, so a `melt deploy` run that ships spans from a launched workload is not observed.
+
 ## Provider and profile selection
 
 Designed 25 October 2026 by feature `fastenv-general-runtime-design`. The Melt-side client is implemented by feature `melt-runtime-fastenv-provider` ("Native deployment client, as implemented" below). It is off unless a spec names `provider: fastenv`. A spec without `provider` runs on `melt-runtime`'s own launcher exactly as before, and that remains the default until a separate consumer cutover passes its evidence.

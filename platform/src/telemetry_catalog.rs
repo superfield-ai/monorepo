@@ -1,5 +1,6 @@
 //! Telemetry query seam, and the catalog shape a customer review binds to.
-//! No collector is enabled.
+//! The collector, the scoped queries and the retention policy are implemented in the binary (`telemetry.rs`). This
+//! library keeps only the intent shapes a customer review binds to.
 use std::num::NonZeroU64;
 use uuid::Uuid;
 
@@ -9,7 +10,8 @@ use crate::customer_work::RequestScope;
 // Intent: authorized trace/log/metric queries with immutable tenant/project/deployment/incarnation
 //         attribution and bounded versioned retention; caller tenant attributes are never trusted.
 // Approach: the scope comes from the authenticated caller; attribution comes from the enrolled collector.
-// Status: proposed scaffold; nothing implements the trait.
+// Status: delivered by `platform-customer-telemetry` in the binary (`src/telemetry.rs`, `tests/customer_telemetry.rs`).
+//         The library links neither. The trait stays as the shape a review binds a query to; nothing implements it.
 #[derive(Debug, Clone)]
 pub struct TelemetryQueryIntent {
     pub scope: RequestScope,
