@@ -37,12 +37,12 @@ steps:
       3. Read docs/engineering-strategy.md sections 3 and 7. Obey the contribution rule: no sibling crate links, and do not rewrite mature libraries.
       4. Implement only what the acceptance criteria require. A design, a stub, or a canned reply is not evidence.
       5. Write the tests the test plan names, including failure paths. Never delete, ignore, skip, or weaken a test to make a gate pass.
-      6. Run `bash ci/select-packages.sh` and then `cargo test -p <package>` on each package it selects, with a private CARGO_TARGET_DIR. Report which of them you could not run, and why.
+      6. Run only the tests you added or changed, by name, with a private CARGO_TARGET_DIR (`cargo test -p <package> <test name>`), and the defeat run the test plan names. Do not run a whole package or `bash ci/select-packages.sh`: forge CI runs every selected package after this flow, and a second full run here only repeats it. Report which named tests you could not run, and why.
       7. Run `bash scripts/ci-gates.sh fast`. Fix every failure you caused. The flow runs it again after you, so a failure you leave is found there.
       8. Commit on the current branch with a clear message. Do not push. Do not touch other features' files. Do not commit `.flow-*` files.
 
       If an owner decision is needed, or the work needs a ctl change, commit nothing.
-      Reply with JSON only: {"status": "DONE" | "BLOCKED", "commit": "<hash or empty>", "files": ["..."], "not_run": ["package: reason"], "reason": "<why BLOCKED, else empty>"}
+      Reply with JSON only: {"status": "DONE" | "BLOCKED", "commit": "<hash or empty>", "files": ["..."], "not_run": ["test name: reason"], "reason": "<why BLOCKED, else empty>"}
     expect: json
     branches:
       - condition: .status == BLOCKED
