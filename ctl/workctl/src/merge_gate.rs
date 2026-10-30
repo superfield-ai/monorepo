@@ -1,7 +1,7 @@
 //! The checks workctl makes before it asks forgectl to merge a feature.
 //!
-//! Forgectl decides readiness from recorded CI and review facts, and it never
-//! reads what an agent said. So a green CI and a passing review can close a
+//! Forgectl decides readiness from recorded CI facts, and it never
+//! reads what an agent said. So a green CI can close a
 //! feature whose agent reported the work unfinished. This gate holds the merge
 //! on two facts forgectl does not see: the open items of the feature's explicit
 //! checklist, and the verdict in the latest agent report. Both are read here,

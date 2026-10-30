@@ -47,9 +47,6 @@ pub fn make_feature(id: &str) -> Feature {
         ci_run_started_at: None,
         ci_run_pid: None,
         ci_code_sha: None,
-        review_verdict: GateVerdict::None,
-        review_head_sha: None,
-        independent_review: None,
         spec_quality: None,
         ci_output: None,
         adopted_ci_evidence: None,
@@ -67,8 +64,6 @@ pub fn make_mergeable_feature(id: &str) -> Feature {
     f.ci_checks_green = true;
     f.ci_tests_executed = 10;
     f.ci_head_sha = Some("abc".to_string());
-    f.review_verdict = GateVerdict::Pass;
-    f.review_head_sha = Some("abc".to_string());
     f
 }
 
@@ -237,7 +232,6 @@ pub fn repo_with_ready_feature(name: &str, id: &str) -> (PathBuf, Database) {
     let mut f = make_mergeable_feature(id);
     f.branch_sha = Some(real_sha.clone());
     f.ci_head_sha = Some(real_sha.clone());
-    f.review_head_sha = Some(real_sha);
     let mut db = Database::new();
     db.add_feature(f);
     (repo, db)
@@ -540,12 +534,6 @@ pub fn every_gated_command() -> Vec<Commands> {
             green: Some(true),
             collected: None,
             executed: None,
-        },
-        Commands::SetReview {
-            id: "a".into(),
-            verdict: GateVerdict::Pass,
-            verdict_file: None,
-            sha: None,
         },
         Commands::MergeFeature {
             id: "a".into(),

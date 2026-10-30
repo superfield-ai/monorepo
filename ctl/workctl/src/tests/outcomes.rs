@@ -334,8 +334,6 @@
             ci_tests_collected: 1,
             ci_tests_executed: 1,
             ci_head_sha: Some("a".repeat(40)),
-            review_verdict: forge_core::GateVerdict::Pass,
-            review_head_sha: Some("a".repeat(40)),
             ..work_feature()
         });
 

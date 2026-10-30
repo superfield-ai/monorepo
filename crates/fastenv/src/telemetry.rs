@@ -202,7 +202,7 @@ impl CgroupUsage {
         u
     }
 
-    fn put(&self, attrs: &mut Map<String, Value>) {
+    pub(crate) fn put(&self, attrs: &mut Map<String, Value>) {
         for (key, v) in [
             (conv::CONTAINER_CPU_USAGE_USEC, self.cpu_usec),
             (conv::CONTAINER_MEMORY_PEAK_BYTES, self.memory_peak_bytes),

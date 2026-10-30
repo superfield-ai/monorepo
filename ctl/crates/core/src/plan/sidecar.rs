@@ -13,7 +13,7 @@
 //!   the checkout contains no ignored files and no `.gitignore` at all.
 //! - Because nothing here is committed, a save whose *plan-file* diff is empty
 //!   writes these two files and returns without touching git. That is what
-//!   makes `sync-branch`, `run-ci`, `sync-review`, `sync-all`,
+//!   makes `sync-branch`, `run-ci`, `sync-all`,
 //!   `sync-all-features`, `tick`, `auto-loop`, both `--claim` arms and all
 //!   fifteen of workctl's saves produce zero commits while still persisting
 //!   durably.
@@ -78,7 +78,6 @@ use serde_json::{Map, Value};
 
 use crate::dag;
 use crate::db::Database;
-use crate::model::GateVerdict;
 use crate::plan::yaml::SaveOutcome;
 use crate::plan::{git, merge_driver, paths, schema, yaml};
 use crate::types::{
@@ -119,7 +118,7 @@ pub fn local_path(store: &Path) -> PathBuf {
 /// and the fields it does not mention default rather than failing the parse.
 /// A cache is disposable, but silently discarding a usable one is still worse
 /// than reading it.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct DerivedFeature {
     #[serde(default)]
     pub branch_sha: Option<String>,
@@ -161,13 +160,6 @@ pub struct DerivedFeature {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub superseded_merge_commits: Vec<String>,
 
-    #[serde(default = "no_verdict")]
-    pub review_verdict: GateVerdict,
-    #[serde(default)]
-    pub review_head_sha: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub independent_review: Option<crate::types::IndependentReview>,
-
     /// Who holds this feature, and since when — the lease that keeps two
     /// sessions from being handed the same work.
     ///
@@ -183,45 +175,6 @@ pub struct DerivedFeature {
     pub claimed_at: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claim_holder: Option<crate::types::ClaimHolder>,
-}
-
-/// `GateVerdict` has no `Default` of its own, and giving it one here rather
-/// than in `model.rs` keeps the model untouched — criterion 8.
-fn no_verdict() -> GateVerdict {
-    GateVerdict::None
-}
-
-impl Default for DerivedFeature {
-    fn default() -> Self {
-        Self {
-            branch_sha: None,
-            merge_commit: None,
-            draft: false,
-            mergeable: false,
-            branch_behind: false,
-            ci_checks_green: false,
-            ci_interrupted: false,
-            ci_infrastructure_class: None,
-            ci_tests_collected: 0,
-            ci_tests_executed: 0,
-            ci_tests_skipped: 0,
-            ci_head_sha: None,
-            ci_run_id: None,
-            ci_run_started_at: None,
-            ci_run_pid: None,
-            ci_code_sha: None,
-            ci_output: None,
-            adopted_ci_evidence: None,
-            superseded_merge_commits: Vec::new(),
-            review_verdict: GateVerdict::None,
-            review_head_sha: None,
-            independent_review: None,
-            claimed_by: None,
-            claim_override: None,
-            claimed_at: None,
-            claim_holder: None,
-        }
-    }
 }
 
 impl DerivedFeature {
@@ -247,9 +200,6 @@ impl DerivedFeature {
             ci_output: feature.ci_output.clone(),
             adopted_ci_evidence: feature.adopted_ci_evidence.clone(),
             superseded_merge_commits: feature.superseded_merge_commits.clone(),
-            review_verdict: feature.review_verdict,
-            review_head_sha: feature.review_head_sha.clone(),
-            independent_review: feature.independent_review.clone(),
             claimed_by: feature.claimed_by.clone(),
             claimed_at: feature.claimed_at,
             claim_holder: feature.claim_holder.clone(),
@@ -281,9 +231,6 @@ impl DerivedFeature {
         feature.ci_output = self.ci_output;
         feature.adopted_ci_evidence = self.adopted_ci_evidence;
         feature.superseded_merge_commits = self.superseded_merge_commits;
-        feature.review_verdict = self.review_verdict;
-        feature.review_head_sha = self.review_head_sha;
-        feature.independent_review = self.independent_review;
         feature.claimed_by = self.claimed_by;
         feature.claimed_at = self.claimed_at;
         feature.claim_holder = self.claim_holder;

@@ -17,7 +17,7 @@
 // before any test thread starts; see `forge_core::test_home`.
 forge_core::scratch_home_ctor!();
 
-use forge_core::{Database, Feature, FeatureKind, FeatureStatus, GateVerdict, LeaseOutcome};
+use forge_core::{Database, Feature, FeatureKind, FeatureStatus, LeaseOutcome};
 
 fn make_feature(id: &str) -> Feature {
     Feature {
@@ -61,9 +61,6 @@ fn make_feature(id: &str) -> Feature {
         ci_run_started_at: None,
         ci_run_pid: None,
         ci_code_sha: None,
-        review_verdict: GateVerdict::None,
-        review_head_sha: None,
-        independent_review: None,
         spec_quality: None,
         ci_output: None,
         adopted_ci_evidence: None,

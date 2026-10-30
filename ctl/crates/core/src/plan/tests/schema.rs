@@ -106,9 +106,6 @@
             ci_run_started_at: None,
             ci_run_pid: None,
             ci_code_sha: None,
-            review_verdict: GateVerdict::Pass,
-            review_head_sha: Some("cafebabe".to_string()),
-            independent_review: None,
             ci_output: Some("test result: ok. 149 passed".to_string()),
             adopted_ci_evidence: None,
             superseded_merge_commits: Vec::new(),
@@ -631,8 +628,6 @@
         assert_eq!(back.ci_tests_executed, 0);
         assert_eq!(back.ci_head_sha, None);
         assert_eq!(back.ci_run_id, None);
-        assert_eq!(back.review_verdict, GateVerdict::None);
-        assert_eq!(back.review_head_sha, None);
         assert_eq!(back.ci_output, None);
         assert_eq!(
             back.status,

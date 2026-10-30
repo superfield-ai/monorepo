@@ -70,9 +70,9 @@ fn stderr(out: &Output) -> String {
 }
 
 /// A repo with one ready-to-push feature branch, and its plan store set up
-/// (`add-feature`, `sync-branch`, `set-ci`, `set-review`) through a flowd
+/// (`add-feature`, `sync-branch`, `set-ci`) through a flowd
 /// that grants every gate command needed to build the fixture — `set-ci` and
-/// `set-review` are gate-family too (`flowd-gate-authority`), so building
+/// is gate-family too (`flowd-gate-authority`), so building
 /// the fixture at all needs a flowd of its own.
 fn ready_repo(name: &str) -> (PathBuf, PathBuf, PathBuf) {
     let root = scratch(name);
@@ -101,14 +101,13 @@ fn ready_repo(name: &str) -> (PathBuf, PathBuf, PathBuf) {
     );
     git(&repo, &["push", "-q", "origin", "main"]);
 
-    let (setup_socket, _log_root) = start_scratch_flowd_granting(&["set-ci", "set-review"], None);
+    let (setup_socket, _log_root) = start_scratch_flowd_granting(&["set-ci"], None);
     let setup_xdg = xdg_config_home_for(&setup_socket);
     for args in [
         vec!["add-feature", "auth", "users cannot log in", "feature/auth"],
         vec!["set-criteria", "auth", "--criterion", "login works"],
         vec!["sync-branch", "auth"],
         vec!["set-ci", "auth", "--green", "true", "--executed", "1"],
-        vec!["set-review", "auth", "pass"],
     ] {
         let out = forgectl(&repo, &store, Some(&setup_xdg), &args);
         assert!(
@@ -284,7 +283,7 @@ fn caps_all_with_policy_and_a_passing_run_pushes_a_real_merge() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// Test plan item: the refusal path for each of the five gate-family
+/// Test plan item: the refusal path for each gate-family
 /// commands, exercised once — a flowd is running, but its policy grants
 /// nothing.
 #[test]
@@ -295,7 +294,6 @@ fn the_refusal_path_is_exercised_once_for_each_gate_family_command() {
 
     let cases: Vec<Vec<&str>> = vec![
         vec!["set-ci", "auth", "--green", "true"],
-        vec!["set-review", "auth", "pass"],
         vec!["merge-feature", "auth"],
         vec!["set-default-branch", "trunkish"],
         vec!["import", "--force"],

@@ -9,6 +9,7 @@ pub mod cache;
 pub mod cache_budget;
 pub mod capability_names;
 pub mod ci_backend;
+pub mod lanes;
 // `{{steps.<id>.output}}` binding, shared with the parser and the harness.
 pub use forge_flow_model::bindings;
 pub mod ci_prefetch;
@@ -37,7 +38,6 @@ pub mod exit;
 pub mod flake_audit;
 pub mod flowd_layout;
 pub mod flowd_unit;
-pub mod independent_review;
 pub mod job_evidence_gate;
 mod lease_batch;
 pub mod measures;
@@ -54,6 +54,7 @@ pub mod revocation;
 pub mod revocation_net;
 pub mod roster;
 pub mod slot_custody;
+pub mod stacking;
 pub mod step;
 pub mod target_sweep;
 pub mod test_home;
@@ -68,6 +69,10 @@ pub use db::*;
 pub use lease_batch::*;
 pub use model::*;
 pub use rank::OrderingKey;
+pub use stacking::{
+    ci_failed_at_head, dependency_stackable, fast_gate_dir, fast_gate_sha, feature_deps_stackable,
+    open_dependencies, record_fast_gate, stack_depth, DEFAULT_STACK_DEPTH,
+};
 pub use step::{StepExecutor, StepRequest};
 pub use types::*;
 

@@ -1,5 +1,5 @@
 use super::*;
-use crate::model::{FeatureKind, GateVerdict};
+use crate::model::FeatureKind;
 use crate::types::{CompletionRule, Feature, Group, GroupChild};
 
 fn make_feature(id: &str) -> Feature {
@@ -44,9 +44,6 @@ fn make_feature(id: &str) -> Feature {
         ci_run_started_at: None,
         ci_run_pid: None,
         ci_code_sha: None,
-        review_verdict: GateVerdict::None,
-        review_head_sha: None,
-        independent_review: None,
         spec_quality: None,
         ci_output: None,
         adopted_ci_evidence: None,
@@ -173,8 +170,6 @@ fn reports_an_owned_feature_as_merge_ready() {
     owned.branch_sha = Some("sha1".to_string());
     owned.ci_checks_green = true;
     owned.ci_head_sha = Some("sha1".to_string());
-    owned.review_verdict = GateVerdict::Pass;
-    owned.review_head_sha = Some("sha1".to_string());
     db.features.insert("owned".to_string(), owned);
 
     let result = db.lease_batch("agent-1", 5_000, 0);

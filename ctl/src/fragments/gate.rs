@@ -1,6 +1,6 @@
 // --- Gate authority: flowd, not $FORGECTL_CAPS ---
 //
-// `flowd-gate-authority`: every gate-family command (`set-ci`, `set-review`,
+// `flowd-gate-authority`: every gate-family command (`set-ci`,
 // `merge-feature`, `set-default-branch`, `import`) sends a `gate` request to
 // flowd over its unix socket instead of checking `$FORGECTL_CAPS` locally
 // (`docs/technical/daemon.md` §4, §7). This module is the client side of
@@ -188,7 +188,6 @@ pub fn gate_project_name(config: &forge_core::config::Config) -> String {
 fn gate_command_name(command: &Commands) -> &'static str {
     match command {
         Commands::SetCi { .. } => "set-ci",
-        Commands::SetReview { .. } => "set-review",
         Commands::MergeFeature { .. } => "merge-feature",
         Commands::ReleaseTag { .. } => "release-tag",
         Commands::AdoptMerged { .. } => "adopt-merged",
@@ -208,7 +207,6 @@ fn gate_command_name(command: &Commands) -> &'static str {
 fn gate_feature_id(command: &Commands) -> String {
     match command {
         Commands::SetCi { id, .. } => id.clone(),
-        Commands::SetReview { id, .. } => id.clone(),
         Commands::MergeFeature { id, .. } => id.clone(),
         Commands::ReleaseTag { group, .. } => group.clone(),
         Commands::AdoptMerged { id, .. } => id.clone(),
@@ -383,18 +381,6 @@ pub fn send_gate_v2(
                 feature_id: feature_id.to_string(),
                 config: args.clone(),
             },
-            "set-review" => {
-                let verdict = args
-                    .get("verdict")
-                    .or_else(|| args.get("status"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("approved")
-                    .to_string();
-                GateAction::SetReview {
-                    feature_id: feature_id.to_string(),
-                    verdict,
-                }
-            }
             "merge-feature" => GateAction::MergeFeature {
                 feature_id: feature_id.to_string(),
                 args: args.clone(),
@@ -455,7 +441,7 @@ pub fn send_gate_v2(
 
 /// Resolve the flowd gate check for `command`, for the four gate-family
 /// commands that carry everything their request needs in their own CLI
-/// arguments — `set-ci`, `set-review`, `set-default-branch`, `import`.
+/// arguments — `set-ci`, `set-default-branch`, `import`.
 /// `Ok(())` also covers every non-gate command (nothing to do) and
 /// `merge-feature` (deliberately left to `cmd::completion`'s own arm — see
 /// this module's doc comment).

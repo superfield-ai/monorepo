@@ -32,6 +32,7 @@ mod execution_store;
 mod merge_gate;
 use merge_gate::MergeHold;
 mod tool_step;
+mod stacking;
 mod trunk_merge;
 use trunk_merge::{find_worktree, merge_trunk_before_sync, TrunkConflicts};
 use execution_store::{
@@ -322,6 +323,15 @@ enum Commands {
         /// before the run exits.
         #[arg(long, default_value = "1", value_parser = clap::value_parser!(u32).range(1..))]
         workers: u32,
+        /// How many stacked features may sit over a dependency that has not
+        /// merged. A feature whose dependency is coded, has passed its fast
+        /// gate and is in CI may start in a worktree on that dependency's
+        /// branch instead of waiting for the merge. It never merges first: if
+        /// the dependency's CI fails or its branch changes, it is marked stale
+        /// and rebased onto the new head before it syncs or merges. Zero
+        /// waits for every dependency to merge. Needs worktrees.
+        #[arg(long, default_value = "2")]
+        stack_depth: u32,
         /// Backoff before the first retry of a transient infra failure.
         #[arg(long, default_value = "5")]
         backoff_initial: u64,
@@ -719,6 +729,7 @@ fn execute_command(db: &mut Database, db_path: &Path, command: Commands) -> Comm
             limit,
             max_idle,
             workers,
+            stack_depth,
             backoff_initial,
             backoff_cap,
             backoff_max_attempts,
@@ -755,6 +766,7 @@ fn execute_command(db: &mut Database, db_path: &Path, command: Commands) -> Comm
                 cooldown: Duration::from_secs(cooldown),
                 park_probe: DEFAULT_PARK_PROBE,
                 workers: workers as usize,
+                stack_depth: stack_depth as usize,
             };
             if let Some(refusal) = workers_refusal(cfg.workers, cfg.worktree, std::env::var_os("CARGO_TARGET_DIR").as_deref()) {
                 eprintln!("Error: {}", refusal);
@@ -776,7 +788,7 @@ fn execute_command(db: &mut Database, db_path: &Path, command: Commands) -> Comm
                     cfg.work_timeout.as_secs(),
                     cfg.max_stalls
                 );
-                println!("workers: {}", cfg.workers);
+                println!("workers: {}   stack-depth: {}", cfg.workers, cfg.stack_depth);
                 println!(
                     "limit: {}   max-idle: {}",
                     cfg.limit.map(|n| n.to_string()).unwrap_or_else(|| "none (continuous)".to_string()),

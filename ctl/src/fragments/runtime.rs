@@ -569,7 +569,7 @@ pub fn run() {
     // `check_capability` at all — `$FORGECTL_CAPS` cannot grant `gate` any
     // more, so calling it here would always refuse before flowd is ever
     // asked. `gate_precheck` sends the flowd round trip instead, for the
-    // four commands (`set-ci`, `set-review`, `set-default-branch`, `import`)
+    // four commands (`set-ci`, `set-default-branch`, `import`)
     // whose request needs nothing the plan store would add; `merge-feature`
     // is deliberately left alone here (see `gate_precheck`'s own doc
     // comment) and resolved inside `cmd::completion`'s own arm, once the
