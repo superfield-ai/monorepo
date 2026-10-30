@@ -2249,6 +2249,43 @@ topology (edge and worker co-located) is the long-term answer or the datagram
 extension is built, and which vendor-CLI endpoints a job may reach, are open and
 stay with the owner.
 
+### Datagram disposition, as recorded
+
+Feature `fastenv-network-datagrams`. **No datagram extension is implemented, and
+none is required by the supported topology.** This is a recorded disposition, a
+docs and decision outcome. It runs no code and claims no runtime proof.
+
+**Why none is required.** The only QUIC/UDP workload the inventory found is
+`platform-edge-to-worker`. The worker binds `127.0.0.1:0` as the API process's
+child, so placed in one job both ends sit on that job's own loopback and the flow
+crosses no relay (`platform/src/worker.rs`, `platform/src/main.rs`). The
+`DATAGRAM_FOLLOW_ONS` requirements apply only to a datagram path that must cross
+the relay. Nothing in the supported topology is such a path, and no other
+workload in the inventory needs one.
+
+**What stays refused, by name.** `udp` and `quic` remain `protocol-unsupported`
+at declaration load with the `relay:protocol-unsupported` capability named. There
+is no datagram endpoint class, no flow, no packet bound, no resolver and no
+general UDP socket or route. Splitting the edge and the worker into separate jobs
+is not supported. A TCP reachability result is never recorded as a datagram
+result (`tcp-reachability-is-not-a-datagram-exchange`). The rootless host policy
+is unchanged and no host privilege is added.
+
+**Not run, and not claimed.** No real QUIC request/reply, packet loss or reorder,
+peer spoofing, amplification budget, endpoint generation replacement or grant
+expiry case was run, because no code exists to run them against. The Melt QUIC
+worker transport (`melt/crates/melt-quic`) was not exercised across a relay. The
+datagram defeat run (removing destination binding or a flow budget) does not
+exist for the same reason. The scout's
+`defeat_run_tcp_reachability_is_refused_as_a_quic_result` is the only defeat
+evidence and it covers the judge, not a datagram path.
+
+**Owner decision, still open.** Whether co-location is the long-term answer or a
+relay-crossing datagram extension is built stays with the owner, as the scout
+recorded. If the owner decides to build it, this feature's follow-on
+requirements (`DATAGRAM_FOLLOW_ONS`) are its acceptance criteria. Until then the
+supported topology is co-location and nothing else is claimed.
+
 ### Capability and refusal matrix
 
 `Capabilities::admit` runs first in every adapter, before any side effect.
@@ -2355,7 +2392,7 @@ destination substituted.
 
 | Reason                       | Refused when                                                                                                                                                                                                                                                                                                                     |
 | ---------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `protocol-unsupported`       | A declaration names any protocol but `tcp`. UDP and QUIC are `fastenv-network-datagrams`; a unix destination has no relay                                                                                                                                                                                                        |
+| `protocol-unsupported`       | A declaration names any protocol but `tcp`. UDP and QUIC stay refused by name: `fastenv-network-datagrams` recorded no extension (see "Datagram disposition, as recorded"); a unix destination has no relay                                                                                                                                                                                                        |
 | `host-unsupported`           | A destination is neither a literal address nor a plain DNS name, or its port is 0, or an egress or ingress endpoint names no loopback port, or two endpoints of one side share a port, or two health endpoints name one job port, or one job-side port is both an egress listener inside the job and another endpoint's job port |
 | `class-flow-mismatch`        | The class's direction does not take the declared target, a health endpoint declares a listener, a non-health endpoint scopes paths, or an open frame carries a path on a non-health slot                                                                                                                                         |
 | `name-invalid`               | An endpoint name is not 1 to 64 of `[A-Za-z0-9_-]`, is declared twice, or the table is unreadable                                                                                                                                                                                                                                |
