@@ -1058,7 +1058,7 @@ network_grants:
 gate:
   - uid: 1000
     project: ctl
-    commands: [merge-feature, set-ci, set-review]
+    commands: [merge-feature, set-ci]
     expires_at: 2026-09-05T18:00:00Z
     features: ["*"]
 "#;

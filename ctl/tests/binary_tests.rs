@@ -67,8 +67,6 @@ mod gh_compat;
 mod git_serve_forced_command;
 #[path = "import_export.rs"]
 mod import_export;
-#[path = "independent_review_verdict.rs"]
-mod independent_review_verdict;
 #[path = "job_evidence_policy_command.rs"]
 mod job_evidence_policy_command;
 #[path = "lease_batch.rs"]

@@ -6,8 +6,8 @@ forge_core::scratch_home_ctor!();
 // `workctl-round-outcomes-honest`: what a round earned, what CI said, and
 // every reply in full.
 mod ci_digest;
-mod independent_review;
 mod measures;
+mod read_only_flow;
 mod reply_store;
 mod round_outcome;
 include!("harness.rs");
@@ -15,12 +15,13 @@ include!("harness_flow.rs");
 include!("feature_flow.rs");
 include!("prompt_context.rs");
 include!("sandbox.rs");
-include!("review_sandbox.rs");
+include!("read_only_sandbox.rs");
 include!("forge_binary.rs");
 include!("governance.rs");
 include!("continuous.rs");
 include!("continuous_parking.rs");
 include!("continuous_abandon.rs");
+include!("continuous_stack.rs");
 include!("claim_holder.rs");
 include!("continuous_events.rs");
 include!("work_stop.rs");
@@ -109,7 +110,7 @@ mod tests {
     include!("tests/json_verdict.rs");
     include!("tests/agent_loop.rs");
     include!("tests/agent_sandbox.rs");
-    include!("tests/read_only_review.rs");
+    include!("tests/read_only_run.rs");
     include!("tests/credential_manager.rs");
     include!("tests/vendor_logins.rs");
     include!("tests/agent_egress.rs");
@@ -124,6 +125,7 @@ mod tests {
     include!("tests/status.rs");
     include!("tests/context_adapter.rs");
     include!("tests/trunk_merge.rs");
+    include!("tests/stacking.rs");
     include!("tests/unattended.rs");
     include!("tests/step_bindings.rs");
 }

@@ -52,7 +52,6 @@ fn inputs_revision(feature: &Feature) -> String {
         &feature.status.to_string(),
         feature.branch_sha.as_deref().unwrap_or(""),
         &feature.ci_checks_green.to_string(),
-        &feature.review_verdict.to_string(),
         &feature.mergeable.to_string(),
         &feature.branch_behind.to_string(),
     ])

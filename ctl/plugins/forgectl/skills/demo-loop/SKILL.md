@@ -136,7 +136,7 @@ Three families come from `$FORGECTL_CAPS` (comma- or space-separated; `all` gran
 | `plan` | `add-feature`, `add-group`, `group-add-feature`, `group-add-child`, `adhoc-start`, `capture`, `set-group-serialization-reason` | granted |
 | `replan` | `add-dependency`/`remove-dependency`, `group-remove-feature`/`group-remove-child`, `set-group-depends`/`remove-group-depends`, `set-parallel-safe`, `set-parallel-group`, `set-group-parallel`, `add-parallel-group`/`remove-parallel-group`, `set-group-scout-feature`, `bump`, `bump-now`, `clear-bump-now`, `reopen`, `adhoc-integrate`, `remove-feature` | **denied** |
 
-A fourth family, `gate` (`set-ci`, `set-review`, `merge-feature`, `set-default-branch`, `import`), is not on this list — `$FORGECTL_CAPS=all` does not include it, and `$FORGECTL_CAPS=gate` is a rejected, unknown token (exit 2). See "Gate authority: an operator-set flowd policy" below.
+A fourth family, `gate` (`set-ci`, `merge-feature`, `set-default-branch`, `import`), is not on this list — `$FORGECTL_CAPS=all` does not include it, and `$FORGECTL_CAPS=gate` is a rejected, unknown token (exit 2). See "Gate authority: an operator-set flowd policy" below.
 
 This table is written out by hand and `forgectl show-capabilities` generates the same lists from the gate itself, so where they disagree the command is right. Note where the line actually falls around groups: putting work *into* one is `plan` and granted, taking it back out is `replan` and denied. "Default" here is the forgectl binary's own unset-`$FORGECTL_CAPS` default.
 
@@ -146,13 +146,13 @@ Run `forgectl show-capabilities` to see what the current caller holds for `spec`
 
 ### Gate authority: an operator-set flowd policy
 
-`set-ci`, `set-review`, `merge-feature`, `set-default-branch` and `import` are checked against the node's own flowd daemon over its unix socket, not against `$FORGECTL_CAPS` — `docs/technical/daemon.md` §4/§7 is the full protocol. An operator grants this loop's caller the gate commands it needs **once, out of band, before starting the loop**, by adding an entry to the `policy.yaml` beside that node's flowd `--config` (`flowd --help` prints the default path):
+`set-ci`, `merge-feature`, `set-default-branch` and `import` are checked against the node's own flowd daemon over its unix socket, not against `$FORGECTL_CAPS` — `docs/technical/daemon.md` §4/§7 is the full protocol. An operator grants this loop's caller the gate commands it needs **once, out of band, before starting the loop**, by adding an entry to the `policy.yaml` beside that node's flowd `--config` (`flowd --help` prints the default path):
 
 ```yaml
 gate:
   - uid: 1000                          # the uid this loop's forgectl processes run as
     project: ctl                       # or "*" for every project on this node
-    commands: [merge-feature, set-ci, set-review, set-default-branch, import]
+    commands: [merge-feature, set-ci, set-default-branch, import]
     features: ["*"]                    # optional; restrict to specific feature ids
     # expires_at: 2026-12-31T00:00:00Z # optional; absent = never expires
 ```

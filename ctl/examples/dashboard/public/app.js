@@ -162,13 +162,12 @@ function renderRail(d) {
     let styleAttr = "";
     let extraClasses = "";
     if (st === "prog") {
-      let total = 5;
+      let total = 4;
       let satisfied = 0;
       if (f.criteria && f.criteria.length > 0) satisfied++;
       if (f.ci.branchSha && !f.ci.draft) satisfied++;
       if (!f.ci.behind && f.ci.mergeable) satisfied++;
       if (f.ci.green && !f.ci.stale && f.ci.ran) satisfied++;
-      if (f.ci.review === "Pass" && f.ci.reviewSha === f.ci.branchSha) satisfied++;
 
       let p = (satisfied / total) * 100;
       if (f.branchTime) {
@@ -263,7 +262,6 @@ function paintDetail() {
       ${cell("Branch", esc(f.branch))}
       ${cell("Depends on", codes(f.deps))}
       ${cell("CI", ciCell)}
-      ${cell("Review", esc(String(ci.review).toLowerCase()))}
       ${cell("Mergeable", ci.mergeable ? "yes" : "no")}
       ${cell("Claim", claimCell)}
       ${f.completion ? cell("Completed", completionAge(f)) : ""}
@@ -1086,11 +1084,10 @@ function renderCi(d) {
         <td><span class="pill st-${st}">${verdict}</span>${ci.behind ? ' <span class="pill st-block">behind trunk</span>' : ""}</td>
         <td class="mono" style="font-size:12px">${ci.suites}</td>
         <td class="mono" style="font-size:12px">${ci.passed}${ci.failed ? ` <span style="color:var(--s-block)">/ ${ci.failed} failed</span>` : ""}</td>
-        <td><span class="pill st-${ci.review === "Pass" ? "done" : "queue"}">${esc(String(ci.review).toLowerCase())}</span></td>
         <td><span class="pill st-${ci.mergeable ? "done" : "queue"}">${ci.mergeable ? "yes" : "no"}</span></td>
       </tr>`;
       }).join("")
-    : `<tr><td colspan="7" style="color:var(--ink-2)">No branch has a recorded CI run yet.</td></tr>`);
+    : `<tr><td colspan="6" style="color:var(--ink-2)">No branch has a recorded CI run yet.</td></tr>`);
 }
 
 /* ---------- feature rows ---------- */

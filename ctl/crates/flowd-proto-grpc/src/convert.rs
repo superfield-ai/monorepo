@@ -346,15 +346,6 @@ impl From<GateAction> for pb::GateAction {
                 config_json: config.to_string(),
                 ..Default::default()
             },
-            GateAction::SetReview {
-                feature_id,
-                verdict,
-            } => pb::GateAction {
-                r#type: pb::GateActionType::SetReview as i32,
-                feature_id,
-                verdict,
-                ..Default::default()
-            },
             GateAction::MergeFeature { feature_id, args } => pb::GateAction {
                 r#type: pb::GateActionType::MergeFeature as i32,
                 feature_id,
@@ -423,10 +414,6 @@ impl TryFrom<pb::GateAction> for GateAction {
             pb::GateActionType::SetCi => GateAction::SetCi {
                 feature_id: a.feature_id,
                 config: serde_json::from_str(&a.config_json).unwrap_or_default(),
-            },
-            pb::GateActionType::SetReview => GateAction::SetReview {
-                feature_id: a.feature_id,
-                verdict: a.verdict,
             },
             pb::GateActionType::MergeFeature => GateAction::MergeFeature {
                 feature_id: a.feature_id,

@@ -568,7 +568,7 @@ pub mod wire {
     };
 
     /// `docs/technical/daemon.md` §4's `gate` request — `flowd-gate-authority`.
-    /// One request per gate-family command (`set-ci`, `set-review`,
+    /// One request per gate-family command (`set-ci`,
     /// `merge-feature`, `set-default-branch`, `import`); `args` carries
     /// whatever that command needs flowd to see, command-specific (§7.1).
     #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1142,7 +1142,7 @@ pub fn dry_run(
 /// A caller's request to perform one gate-family action
 /// (`docs/technical/daemon.md` §4, §7 — `flowd-gate-authority`).
 pub struct GateArgs<'a> {
-    /// `set-ci` | `set-review` | `merge-feature` | `set-default-branch` |
+    /// `set-ci` | `merge-feature` | `set-default-branch` |
     /// `import`, spelled the way the command is typed.
     pub command: &'a str,
     pub project: &'a str,

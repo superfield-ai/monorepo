@@ -53,9 +53,7 @@ use serde::{Deserialize, Serialize, Serializer};
 use crate::barrier::{Barrier, BarrierCondition};
 use crate::dag;
 use crate::db::Database;
-use crate::model::{
-    ChecklistItemState, ChecklistOrdering, FeatureKind, FeatureStatus, GateVerdict,
-};
+use crate::model::{ChecklistItemState, ChecklistOrdering, FeatureKind, FeatureStatus};
 use crate::plan::yaml;
 use crate::plan::{git, Dormancy, StoreState};
 use crate::types::{
@@ -472,9 +470,6 @@ impl FeatureFileV1 {
             ci_run_started_at: None,
             ci_run_pid: None,
             ci_code_sha: None,
-            review_verdict: GateVerdict::None,
-            review_head_sha: None,
-            independent_review: None,
             ci_output: None,
             adopted_ci_evidence: None,
             superseded_merge_commits: Vec::new(),

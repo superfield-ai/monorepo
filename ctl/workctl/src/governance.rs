@@ -521,7 +521,6 @@ fn run_batch(
 
     let (mut syncable, mut no_progress) = (Vec::new(), Vec::new());
     for item in items.iter().filter(|i| !i.failed && !i.stopped) {
-        publish_independent_review(db, db_path, &args.forge, &item.feature.id, Some(&item.exec_id));
         let outcome = round_outcome::judge(db, &item.exec_id, item.cwd.as_deref(), &item.feature.branch_name, item.head_before.as_deref());
         println!("[batch] {} round: {}", item.feature.id, outcome.describe());
         crate::measures::note_first_commit(db_path, &item.feature.id, item.cwd.as_deref(), &outcome);
@@ -1100,7 +1099,7 @@ fn run_work(db: &mut Database, db_path: &Path, args: WorkArgs, caller: &str) -> 
     let prepared = vendor_policy::resolve_policy(db, &spec).and_then(|resolved| {
         sandboxes_for_policy(db, &resolved.policy.vendor_ids(), worktree.as_ref(), args.allow_unsandboxed)
     }).and_then(|(mut s, mut leases)| {
-        // The review flows this flow nests run read-only, under their own vendors.
+        // The read-only flows this flow nests run read-only, under their own vendors.
         add_read_only_sandboxes(db, &args.flow, &args.vendor, worktree.as_ref(), args.allow_unsandboxed, &mut s, &mut leases)?;
         Ok((s, leases))
     });
@@ -1142,7 +1141,6 @@ fn run_work(db: &mut Database, db_path: &Path, args: WorkArgs, caller: &str) -> 
     if stop.signalled {
         return stopped_by_sigterm(db, db_path, &execs, &feature.id, stop);
     }
-    publish_independent_review(db, db_path, &args.forge, &feature.id, started.borrow().as_deref());
     if args.sync && (completed.succeeded() || unanswered.get()) {
         let exec_id = started.borrow().clone().unwrap_or_default();
         let outcome = round_outcome::judge(db, &exec_id, worktree.as_deref(), &feature.branch_name, head_before.as_deref());
@@ -1180,47 +1178,6 @@ fn run_work(db: &mut Database, db_path: &Path, args: WorkArgs, caller: &str) -> 
     }
 
     completed
-}
-
-/// Hand the round's independent review to the forge, if the round ran one.
-///
-/// The review step's reply was kept beside the sha it was given when the step
-/// ran (`independent_review::record`). `forgectl set-review --verdict-file`
-/// stores it, and the merge gate judges it. A forge that refuses is reported,
-/// and the gate then reads the review as missing. The reload matters for the
-/// reason `forge_sync`'s does: the forge rewrote the store.
-fn publish_independent_review(db: &mut Database, db_path: &Path, forge: &str, feature_id: &str, exec_id: Option<&str>) {
-    let Some(exec_id) = exec_id.filter(|e| !e.is_empty()) else {
-        return;
-    };
-    match independent_review::publish(db_path, forge, feature_id, exec_id) {
-        Ok(None) => {}
-        Ok(Some(record)) => {
-            println!(
-                "independent review of {} at {}: {}{}",
-                feature_id,
-                &record.sha[..record.sha.len().min(12)],
-                forge_core::independent_review::describe(
-                    Some(&forge_core::IndependentReview {
-                        sha: record.sha.clone(),
-                        verdict: record.verdict.clone(),
-                        recorded_at: record.recorded_at,
-                    }),
-                    Some(&record.sha),
-                ),
-                if record.write_attempts.is_empty() {
-                    String::new()
-                } else {
-                    format!("; {} write attempt(s) recorded", record.write_attempts.len())
-                }
-            );
-            match Database::load(db_path) {
-                Ok(fresh) => *db = fresh,
-                Err(e) => eprintln!("Could not reload after storing the independent review: {e}"),
-            }
-        }
-        Err(e) => eprintln!("Independent review of {feature_id} not stored: {e}"),
-    }
 }
 
 /// Ask the forge to re-derive a feature's state from git and CI, then reload.
@@ -1318,7 +1275,6 @@ struct Progress {
     status: String,
     branch_sha: Option<String>,
     ci_green: bool,
-    review: String,
 }
 
 fn progress_of(db: &Database, id: &str) -> Option<Progress> {
@@ -1327,7 +1283,6 @@ fn progress_of(db: &Database, id: &str) -> Option<Progress> {
         status: f.status.to_string(),
         branch_sha: f.branch_sha.clone(),
         ci_green: f.ci_checks_green,
-        review: f.review_verdict.to_string(),
     })
 }
 

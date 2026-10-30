@@ -225,12 +225,6 @@ fn caps_gate_commands_are_never_granted_by_forgectl_caps() {
 
             executed: None,
         },
-        Commands::SetReview {
-            id: "a".into(),
-            verdict: GateVerdict::Pass,
-            verdict_file: None,
-            sha: None,
-        },
         Commands::MergeFeature {
             id: "a".into(),
 

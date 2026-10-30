@@ -62,6 +62,13 @@ The two reads of the section above are served over the version 1 socket (`crates
 
 Its evidence is developer-host (advisory) too: real daemon and caller processes, real unix sockets, real pipes and real fsynced files as an ordinary uid, over the same cgroup and launcher fixtures the version 1 lifecycle server's evidence uses. It supports no conformance profile either.
 
+### What is implemented, as of `fastenv-runtime-telemetry`
+
+The attribution, the explicit collector grant, the reserved-attribute and destination refusals, the injected program environment, the lifecycle, usage, admission and launch signals, and the bounded exporter with dropped-sample counters and bounded stop are a library in `crates/fastenv/src/runtime_telemetry.rs`. The implemented state, the refusals and the gaps are in `crates/fastenv/docs/service-seam.md`, "Runtime telemetry, as implemented". Two things that section records and this one should not be read as claiming:
+
+- **Nothing constructs it yet.** No wire operation, launcher or daemon reads `collector_id`, the grant record or the native clone-to-exec timer, so no deployment exports `fastenv.start.duration`.
+- **The evidence is developer-host (advisory).** It supports no conformance profile.
+
 ## Efficiency evidence
 
 Seven cgroup file reads describe one sample pass, not its total cost. Record sampler interval, threads/processes, relay and monitor costs, serialization, exporter queue memory, dropped samples, collector CPU/storage, and worker API traffic. Report per-workload and shared overhead separately. Benchmarks use an independent local clock as well as exported measurements so lost telemetry cannot make a slow or failed start disappear from the latency distribution.

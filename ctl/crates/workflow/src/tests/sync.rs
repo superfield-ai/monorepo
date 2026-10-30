@@ -1,5 +1,5 @@
     use super::*;
-    use forge_core::{Feature, FeatureKind, FeatureStatus, GateVerdict};
+    use forge_core::{Feature, FeatureKind, FeatureStatus};
     use std::path::{Path, PathBuf};
     use std::sync::Mutex;
 
@@ -170,9 +170,6 @@
             ci_run_started_at: None,
             ci_run_pid: None,
             ci_code_sha: None,
-            review_verdict: GateVerdict::None,
-            review_head_sha: None,
-            independent_review: None,
             spec_quality: None,
             ci_output: None,
             adopted_ci_evidence: None,
@@ -183,8 +180,7 @@
     /// `feature`, plus every field `check_merge_ready` checks that `run_ci`
     /// does not touch — so a test exercising the CI-derived reasons
     /// (`ci-report-missing`, `tests-did-not-execute`) does not also trip over
-    /// `draft`, `acceptance-criteria-empty`, `review-fail` or a `branch_sha`/
-    /// `review_head_sha` mismatch. `branch_sha` is a fictitious value rather
+    /// `draft`, `acceptance-criteria-empty` or a `branch_sha` mismatch. `branch_sha` is a fictitious value rather
     /// than one read out of git: `run_ci` only ever copies it into
     /// `ci_head_sha`, never validates it, and the point here is a feature
     /// that would be merge-ready but for whatever the test's `ci_command`
@@ -195,8 +191,6 @@
         f.branch_sha = Some("deadbeef".to_string());
         f.draft = false;
         f.mergeable = true;
-        f.review_verdict = GateVerdict::Pass;
-        f.review_head_sha = Some("deadbeef".to_string());
         f
     }
 
@@ -207,7 +201,6 @@
         let head = forge_git::git_head_sha(branch).unwrap();
         let f = db.features.get_mut(id).unwrap();
         f.branch_sha = Some(head.clone());
-        f.review_head_sha = Some(head);
     }
 
     /// Configure the CI command the way a committed `.forgectl.yaml` does.
@@ -1488,7 +1481,9 @@
         std::env::set_current_dir(&previous).unwrap();
 
         let msgs = &report.messages;
-        assert_eq!(msgs.len(), 3, "every gate should report: {:?}", msgs);
+        // Two gates remain (sync-branch, ci): reviews are not a gate any more
+        // (owner decision, 30 October 2026).
+        assert_eq!(msgs.len(), 2, "every gate should report: {:?}", msgs);
         assert!(
             msgs.iter()
                 .any(|m| m.contains("ci FAILED") && m.contains("no ci_command")),
@@ -1571,8 +1566,8 @@
             report
                 .messages
                 .iter()
-                .any(|m| m.contains("review skipped: no branch yet")),
-            "and the skip is still said out loud: {:?}",
+                .any(|m| m.contains("branch 'feature/never-created' does not exist")),
+            "and the missing branch is still said out loud: {:?}",
             report.messages
         );
 
@@ -1738,12 +1733,6 @@
         });
 
         sync_branch(&mut db, "x").unwrap();
-        // `sync_branch` reads the real branch tip from git, which is not the
-        // fictitious sha `merge_ready_feature` set; carry it onto
-        // `review_head_sha` too so this test's only variable is the CI gate,
-        // exactly as `run_ci_stamps_ci_head_sha_to_branch_sha` does above.
-        let branch_sha = db.features["x"].branch_sha.clone();
-        db.get_feature_mut("x").unwrap().review_head_sha = branch_sha;
         run_ci(&mut db, "x").unwrap();
         std::env::set_current_dir(&previous).unwrap();
 
@@ -1840,8 +1829,6 @@
         db.set_config(config);
 
         sync_branch(&mut db, "x").unwrap();
-        let branch_sha = db.features["x"].branch_sha.clone();
-        db.get_feature_mut("x").unwrap().review_head_sha = branch_sha;
         run_ci(&mut db, "x").unwrap();
         std::env::set_current_dir(&previous).unwrap();
 

@@ -1,10 +1,27 @@
 use crate::*;
 
+/// Features that are not ready but could start stacked on their one open
+/// dependency (`workctl run`'s default `--stack-depth`), apart from the ready
+/// ones. The gate evidence a dependency needs sits beside the plan store.
+fn stackable_candidates(db: &Database, caller: &str, now: u64) -> Vec<String> {
+    let store = forge_core::config::plan_store_path(db.config());
+    forge_core::stackable_ordered(
+        &db.features,
+        &db.gated(),
+        &db.select_history,
+        Some(caller),
+        now,
+        forge_core::DEFAULT_STACK_DEPTH,
+        &|id| forge_core::fast_gate_sha(&store, id),
+    )
+}
+
 fn show_plan_feature_json(
     db: &Database,
     id: &str,
     feature: &Feature,
     ready: bool,
+    stackable: bool,
     now: u64,
 ) -> serde_json::Value {
     let state = claim_state(feature, now);
@@ -17,6 +34,7 @@ fn show_plan_feature_json(
         "depends_on": feature.dependencies,
         "barriers": feature.barriers,
         "ready": ready,
+        "stackable": stackable,
         "claimed_by": feature.claimed_by,
         "claim_state": claim_state_label(&state),
         "claim_reclaimable": state.is_reclaimable(),
@@ -617,6 +635,7 @@ pub(super) fn execute(
             // Same normalization as `ShowReady` above, and for the same reason.
             let caller = caller_of(agent);
             let ready = db.ready_ordered(Some(caller), now);
+            let stackable = stackable_candidates(db, caller, now);
             let next = db.select_next(Some(caller), now);
             // Same call `select-batch` and `tick` make (max_speculative=2),
             // so the number printed here is what `select-batch` would
@@ -657,7 +676,14 @@ pub(super) fn execute(
                     .iter()
                     .filter(|(id, _)| !db.feature_archived(id))
                     .map(|(id, feature)| {
-                        show_plan_feature_json(db, id, feature, ready.contains(id), now)
+                        show_plan_feature_json(
+                            db,
+                            id,
+                            feature,
+                            ready.contains(id),
+                            stackable.contains(id),
+                            now,
+                        )
                     })
                     .collect();
                 let groups: Vec<serde_json::Value> = db
@@ -706,6 +732,7 @@ pub(super) fn execute(
                         "features_done": done,
                         "features_archived": archived,
                         "features_ready": ready.len(),
+                        "features_stackable": stackable.len(),
                         "wave_width": wave.len(),
                         "groups_total": groups_total,
                         "groups_complete": groups_done,
@@ -714,6 +741,7 @@ pub(super) fn execute(
                     },
                     "next": next,
                     "ready": ready,
+                    "stackable": stackable,
                     "root_group_order": roots,
                     "groups": groups,
                     "features": features,
@@ -848,6 +876,25 @@ pub(super) fn execute(
                     println!(
                         "  {} [{}] rank={} risk={}{}",
                         id, f.status, f.priority_rank, f.risk, mark
+                    );
+                }
+            }
+
+            if !stackable.is_empty() {
+                println!();
+                println!(
+                    "STACKABLE ({}), not ready: each can start on the branch of its one dependency that is in CI",
+                    stackable.len()
+                );
+                for id in &stackable {
+                    let f = &db.features[id];
+                    println!(
+                        "  {} [{}] rank={} risk={} on {}",
+                        id,
+                        f.status,
+                        f.priority_rank,
+                        f.risk,
+                        forge_core::open_dependencies(&db.features, id).join(", ")
                     );
                 }
             }

@@ -217,7 +217,7 @@ modal that opens for whatever you click: a feature row, a CI job row, or a card
 in the activity panel. The next task is the first one you tend to
 want, not a different kind of thing, so it gets a `next pick` pill inside the
 same view rather than a section of its own — and never while it is being worked. The modal carries the problem
-statement, group and pick position, branch, dependencies, CI verdict, review,
+statement, group and pick position, branch, dependencies, CI verdict,
 touchpoints, acceptance criteria, test plan and the agent handoff note — and
 for an unspecced task, it says why no agent can start it. It is a native
 `<dialog>`, so Escape, focus trapping and the backdrop come from the platform,

@@ -96,6 +96,9 @@ pub mod socket_grant;
 pub mod service;
 // telemetry — one OTLP span per job step (job contract, "Trace context").
 pub mod telemetry;
+// runtime_telemetry — attributed, bounded runtime signals to an explicitly granted collector
+// (service-seam.md, "Runtime telemetry, as implemented").
+pub mod runtime_telemetry;
 // watchdog — the independent domain watchdog: one rootless, locked,
 // epoch-fenced supervisor process per trust domain that holds every timed job's
 // wall-clock deadline in durable enrollment records pinned to the journal's

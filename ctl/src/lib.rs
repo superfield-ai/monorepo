@@ -15,8 +15,8 @@ pub use forge_core::exit;
 pub use forge_core::plan;
 pub use forge_core::{
     ChecklistError, ChecklistGroup, ChecklistItem, ChecklistItemState, ChecklistOrdering,
-    ClaimState, CompletionRule, Database, Feature, FeatureKind, FeatureStatus, GateVerdict, Group,
-    GroupChild, ParallelGroup, SCHEMA_VERSION,
+    ClaimState, CompletionRule, Database, Feature, FeatureKind, FeatureStatus, Group, GroupChild,
+    ParallelGroup, SCHEMA_VERSION,
 };
 pub use forge_git;
 
@@ -291,19 +291,6 @@ pub enum Commands {
         collected: Option<u32>,
         #[arg(long)]
         executed: Option<u32>,
-    },
-    SetReview {
-        id: String,
-        verdict: GateVerdict,
-        /// Store an independent reviewer's reply (a JSON file) beside the
-        /// sha it reviewed (`--sha`). The merge gate reads it when
-        /// `ci.require_independent_review` is set. A reply that cannot be
-        /// read is stored as it is: the gate reports it malformed, never pass.
-        #[arg(long, requires = "sha")]
-        verdict_file: Option<std::path::PathBuf>,
-        /// The branch head the reviewer's checkout was at.
-        #[arg(long, requires = "verdict_file")]
-        sha: Option<String>,
     },
     AddDependency {
         feature: String,
@@ -978,11 +965,7 @@ pub enum Commands {
         #[arg(long)]
         no_fail_fast: bool,
     },
-    /// Run review checks and record verdict
-    SyncReview {
-        id: String,
-    },
-    /// Full sync: branch + CI + review
+    /// Full sync: branch + CI
     SyncAll {
         id: String,
     },
@@ -1223,8 +1206,6 @@ pub enum Commands {
     AuditFeatures,
     /// Check all groups for compliance
     AuditGroups,
-    /// Check all gate verdicts are fresh
-    AuditGates,
 
     // --- Priority management ---
     /// Move feature to earliest phase where deps are satisfied

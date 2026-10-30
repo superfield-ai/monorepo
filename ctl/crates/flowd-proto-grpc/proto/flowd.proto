@@ -256,7 +256,9 @@ message CancelExecutionResponse {
 enum GateActionType {
   GATE_ACTION_UNSPECIFIED = 0;
   SET_CI = 1;
-  SET_REVIEW = 2;
+  // Value 2 was SET_REVIEW. Review is not a forgectl type (30 October 2026).
+  reserved 2;
+  reserved "SET_REVIEW";
   MERGE_FEATURE = 3;
   SET_DEFAULT_BRANCH = 4;
   IMPORT = 5;
@@ -273,7 +275,8 @@ message GateAction {
   GateActionType type = 1;
   string feature_id = 2;
   string config_json = 3;
-  string verdict = 4;
+  reserved 4;
+  reserved "verdict";
   string branch = 5;
   string data_json = 6;
 }
