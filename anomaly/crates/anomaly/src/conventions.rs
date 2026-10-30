@@ -39,6 +39,12 @@ pub const CONTAINER_IO_WRITE_BYTES: &str = "container.io.write_bytes";
 pub const CONTAINER_PIDS_PEAK: &str = "container.pids.peak";
 pub const CONTAINER_USAGE_MISSING: &str = "container.usage.missing";
 
+// FastEnv runtime signals (`fastenv-runtime-telemetry`). The native launcher alone emits `FASTENV_START_DURATION`,
+// and it means clone to entrypoint exec only. A Docker measurement uses `FASTENV_DOCKER_PREFIX` and never that name.
+pub const FASTENV_START_DURATION: &str = "fastenv.start.duration";
+pub const FASTENV_DOCKER_PREFIX: &str = "fastenv.docker.";
+pub const FASTENV_TELEMETRY_DROPPED: &str = "fastenv.telemetry.dropped";
+
 /// The only keys a metric series may carry as labels: tenant, project, service, host and container. Every other
 /// attribute stays off metrics, so the number of series is bounded by the fleet and never by a request or a user.
 /// Telemetry design: `melt/docs/design/telemetry.md`.
