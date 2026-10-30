@@ -2000,6 +2000,8 @@ fn nest_grant_host(test: &str) -> Option<Rig> {
         "work/out",
         "work/scripts",
         "scopes/sub-l2",
+        "scopes/inject",
+        "scopes/sub-l2/inject",
         "roots",
         "own",
         "outside",
@@ -2075,7 +2077,9 @@ fn find_pid(pattern: &str) -> Option<u32> {
         let Ok(cmd) = std::fs::read(format!("/proc/{pid}/cmdline")) else {
             continue;
         };
-        if String::from_utf8_lossy(&cmd).contains(pattern) {
+        let cmd = String::from_utf8_lossy(&cmd);
+        // The launcher's command line also names the script; the payload is the shell that runs it.
+        if cmd.contains(&format!("/work/{pattern}")) && !cmd.contains("fastenv-ns") {
             return Some(pid);
         }
     }
@@ -2090,7 +2094,9 @@ fn pids_matching(pattern: &str) -> Vec<u32> {
                 continue;
             };
             if let Ok(cmd) = std::fs::read(format!("/proc/{pid}/cmdline")) {
-                if String::from_utf8_lossy(&cmd).contains(pattern) {
+                // Only this rig's payloads: the host is shared and other processes name `scripts/` too.
+                let cmd = String::from_utf8_lossy(&cmd);
+                if cmd.contains(&format!("/work/{pattern}")) && !cmd.contains("fastenv-ns") {
                     out.push(pid);
                 }
             }
@@ -2799,7 +2805,10 @@ fn grant_host_nest_running_spawners_refuse_incorrectly_approved_requests() {
         let (reply, ends) = link.spawn(order, &null_procs(), T).unwrap();
         assert!(ends.is_none(), "{tag}: a refused order must launch nothing");
         match reply {
-            Reply::Refused { code, .. } => code,
+            Reply::Refused { code, detail, .. } => {
+                eprintln!("{tag}: refused {code}: {detail}");
+                code
+            }
             other => panic!("{tag}: expected a refusal, got {other:?}"),
         }
     };
@@ -2816,10 +2825,11 @@ fn grant_host_nest_running_spawners_refuse_incorrectly_approved_requests() {
             false,
         ))
     };
+    let code = send(l1, &c.p1, "i1", &outside, false);
     ok!(
         n,
-        send(l1, &c.p1, "i1", &outside, false) == "outside-grant",
-        "the first spawner refuses an outside mount"
+        code == "outside-grant",
+        "the first spawner refuses an outside mount, got {code}"
     );
     ok!(
         n,
@@ -3012,6 +3022,13 @@ fn grant_host_nest_running_spawners_refuse_incorrectly_approved_requests() {
         before == 3,
         "no child was created by any refused order: {before} payloads"
     );
+    for (level, live) in [("first", &c.l1), ("second", &c.l2)] {
+        ok!(
+            n,
+            cgroups::observe_subtree(&live.cg.aggregate) != SubtreeState::RecursivelyEmpty,
+            "the {level} level is still running after every refusal"
+        );
+    }
     let closure = tree.close("l1").unwrap();
     let report = tree.finish(
         &closure,
@@ -3117,10 +3134,22 @@ fn grant_host_nest_concurrent_spawn_and_cancel_leave_no_orphan() {
         cgroups::observe_subtree(&root.cg.aggregate) == SubtreeState::RecursivelyEmpty,
         "the cgroup subtree is observed empty"
     );
+    let survivors: Vec<String> = pids_matching("scripts/c")
+        .into_iter()
+        .map(|p| {
+            let cmd = std::fs::read(format!("/proc/{p}/cmdline")).unwrap_or_default();
+            let st = std::fs::read_to_string(format!("/proc/{p}/stat")).unwrap_or_default();
+            format!(
+                "{p}: {} :: {}",
+                String::from_utf8_lossy(&cmd).replace('\0', " "),
+                st.split(' ').nth(2).unwrap_or("?")
+            )
+        })
+        .collect();
     ok!(
         n,
-        pids_matching("scripts/c").is_empty(),
-        "no child payload survives"
+        survivors.is_empty(),
+        "no child payload survives: {survivors:?}"
     );
     ok!(
         n,
@@ -3250,7 +3279,13 @@ fn grant_host_nest_ancestor_ceiling_holds_for_an_oversized_child() {
     let mut child = cmd.spawn().unwrap();
     std::thread::sleep(Duration::from_secs(2));
     let live = std::fs::read_to_string(&procs).unwrap().lines().count();
-    let events = std::fs::read_to_string(parent.aggregate.join("pids.events")).unwrap();
+    // Which cgroup records the refused fork depends on the kernel (6.8 counts it in the forking cgroup),
+    // so read every cgroup in the chain.
+    let events = [&parent.aggregate, &big.aggregate, &big.leaf]
+        .iter()
+        .map(|d| std::fs::read_to_string(d.join("pids.events")).unwrap_or_default())
+        .collect::<Vec<_>>()
+        .join("\n");
     let _ = cgroups::kill_subtree(&parent.aggregate);
     let _ = child.wait();
     assert!(
