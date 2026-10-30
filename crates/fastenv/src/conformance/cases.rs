@@ -99,7 +99,7 @@ pub static CATALOG: &[CaseSpec] = &[
     //         at fixture tier by `ns::i5_run`, and the grant-tier run is `tests/grant_host.rs`. No
     //         Native provider and no protected grant run exists, so the row stays not covered: a
     //         fixture run proves the filter's behavior, never the grant tier.
-    gap!("grant-isolation", "Identity", NATIVE_AND_CI, "fastenv-defeat-run-i5",
+    gap!("grant-isolation", "Identity", NATIVE_AND_CI, "fastenv-seam-services",
         "no Native provider serves version 1, and grant isolation is proven only by the grant-host defeat runs on a protected grant host (crates/fastenv/tests/grant_host.rs); the fixture-tier I-5 run (ns::i5_run) executes the same cases and is advisory component evidence, and a fixture, Docker or local launcher run is never grant proof"),
     gap!("authorization-enrolled-principals", "Authorization", NATIVE_AND_CI, "fastenv-seam-services",
         "the socket grant gate (socket_grant.rs) is a library and no provider serves it, so enrolled, unknown, wider-child, expired and foreign-incarnation callers are tested only against the library"),
@@ -107,16 +107,16 @@ pub static CATALOG: &[CaseSpec] = &[
     // Plan: fastenv-native-foundation-conformance
     // Status: the Docker backend admits images by an exact repository and digest allow-list and this
     //         case runs for `local-app`. No native or CI backend is wired to an authorized registry
-    //         cache, so the case stays open for them. The owner string names a feature that is no
-    //         longer open and its reassignment belongs to that feature, so the value is unchanged.
-    gap!("image-admission-at-native-and-ci-backends", "Image admission", NATIVE_AND_CI, "fastenv-registry-authorized-cache",
+    //         cache, so the case stays open for them. Reassigned from the merged
+    //         `fastenv-registry-authorized-cache` to the open integrator `fastenv-seam-services`.
+    gap!("image-admission-at-native-and-ci-backends", "Image admission", NATIVE_AND_CI, "fastenv-seam-services",
         "authorized repository and digest admission, warm-cache refusal and tampered-blob refusal are not wired to any native or CI backend"),
-    gap!("networking-declared-paths-and-denials", "Networking", NATIVE_AND_CI, "fastenv-network-relay",
+    gap!("networking-declared-paths-and-denials", "Networking", NATIVE_AND_CI, "fastenv-seam-services",
         "the grant namespace is loopback-only and no relay exists, so worker, API, database, collector and ingress paths and their denials cannot be exercised"),
     // Plan: fastenv-native-foundation-conformance
-    // Status: the owner string names a feature that is no longer open, and the reassignment belongs
-    //         to that feature. The value is left unchanged.
-    gap!("storage-volumes-fencing-and-hard-quota", "Storage", NATIVE_AND_CI, "fastenv-runtime-storage-quota",
+    // Status: reassigned from the merged `fastenv-runtime-storage-quota` to the open integrator
+    //         `fastenv-seam-services`. Every gap owner is held to `foundation::ACTIVE_OWNERS` by a test.
+    gap!("storage-volumes-fencing-and-hard-quota", "Storage", NATIVE_AND_CI, "fastenv-seam-services",
         "the version 1 spec has no volume object and no hard quota exists, so exclusive-writer fencing, unproven-quota refusal and full-disk inspection cannot be exercised"),
     gap!("limits-oom-cpu-pids-and-observed-disk", "Limits", NATIVE_AND_CI, "fastenv-seam-services",
         "no version 1 server creates cgroups, so group OOM, CPU throttling, pid refusal and observed-disk overshoot are not observable"),
@@ -126,11 +126,11 @@ pub static CATALOG: &[CaseSpec] = &[
     //         the version 1 server under the cgroup fixture, not a conformance provider, so the row stays
     //         open: no Native provider serves version 1 through this harness, and the Docker backend
     //         refuses `limits.wall_clock_secs` outright.
-    gap!("deadline-survives-daemon-death", "Limits", &["native-worker", "ci-isolated"], "fastenv-runtime-watchdog",
+    gap!("deadline-survives-daemon-death", "Limits", &["native-worker", "ci-isolated"], "fastenv-seam-services",
         "the domain watchdog exists and is proven against real processes by crates/fastenv/tests/runtime_watchdog.rs, but no conformance provider enrolls a deadline with it: no Native provider serves version 1, and the Docker backend refuses limits.wall_clock_secs"),
     gap!("credentials-ccsd-activation-and-proxy-only", "Credentials", &["native-agent-proxy"], "fastenv-credential-activation",
         "credentials.mode ccsd-proxy is refused today and CCSD offers no workload lease, so activation binding and stale-liveness invalidation cannot be exercised"),
-    gap!("logs-monitoring-and-redaction-order", "Events/logs", &["native-agent-proxy"], "fastenv-runtime-log-pipeline",
+    gap!("logs-monitoring-and-redaction-order", "Events/logs", &["native-agent-proxy"], "fastenv-seam-services",
         "the line client has no streaming transport for logs and no raw-log monitor exists"),
     gap!("scheduling-fencing-reservations-and-drain", "Scheduling", &["native-worker"], "melt-scheduler",
         "controller fencing, capacity reservations and atomic worker drain are not implemented"),
