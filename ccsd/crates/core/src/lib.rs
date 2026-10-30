@@ -22,9 +22,13 @@
 //! [`monitor`], and the durable incident store, cursor and reports on the
 //! runtime. That is a library too: no wire message reaches it and the `ccsd`
 //! binary starts no monitor process. Hardened sealing, Tier 2 custody,
-//! approval, and any real provider adapter are not implemented.
+//! approval, and any real provider adapter are not implemented. Since 30
+//! October 2026 [`binding`] holds the lifecycle watcher, the activation
+//! receipt and the liveness reconciliation (`ccsd-bind-session-to-container`),
+//! against a source trait only: no fastenv wire client exists.
 
 pub mod audit;
+pub mod binding;
 pub mod broker;
 pub mod codec;
 pub mod daemon;

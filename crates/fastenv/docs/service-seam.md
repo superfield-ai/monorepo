@@ -1205,7 +1205,7 @@ fails `root-image-is-refused` and `root-group-is-refused` by name.
 
 Not done here, each owned by a dependent feature: the server wiring of `prepare` and `activate` to the barrier,
 since landed by `fastenv-wire-lifecycle-server` ("The version 1 lifecycle server, as implemented"); the
-preparation timeout, still unimplemented; the CCSD activation receipt (`ccsd-bind-session-to-container`),
+preparation timeout, still unimplemented; the CCSD side of the activation receipt (`ccsd-bind-session-to-container`, landed as a library against a fixture source: see `ccsd/docs/architecture.md`; fastenv's `attest` operation, receipt verification and durable consumption at the barrier are still unimplemented and owned by `fastenv-credential-activation`),
 registry transport (`fastenv-registry-live-source`), log and event streams, since landed by
 `fastenv-wire-event-log-streams`, recursive containment
 (`ctl-nested-containers-via-fastenv`), named-user resolution from an image's own files, and any consumer

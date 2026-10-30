@@ -5,7 +5,9 @@ use std::num::NonZeroU64;
 // Plan: ccsd-bind-session-to-container
 // Intent: bind credential use to directly observed immutable prepared state.
 // Approach: a read-only enrolled watcher supplies the observation; callers cannot attest.
-// Status: proposal only; no receipt issuer, verifier or lifecycle transport exists here.
+// Status: proposal only. The implemented watcher, receipt and verifier are in
+// `ccsd_core::binding` (30 October 2026), with core-shaped types (16-byte IDs, second
+// clock). No wire message or lifecycle transport exists; these types stay unassigned.
 #[derive(Debug, Clone)]
 pub struct BindingIntent {
     pub principal: String,
