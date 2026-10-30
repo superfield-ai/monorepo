@@ -7,7 +7,9 @@
 //! `store::trace_query` puts the `anomaly` cross-tier trace query on the same driver for `melt telemetry trace --raw`,
 //! and `store::agent` does the same for the agent commands (`top`, `findings`, `search`, `trace`, `explain`, `changes`, `metrics`).
 
-pub use anomaly::{agent, bridge, conventions, metrics, model, query, rollup, scrub, trace};
+pub use anomaly::{
+    agent, bridge, conventions, metrics, model, otlp, query, receiver, rollup, scrub, trace,
+};
 
 pub mod collector;
 pub mod exporter;

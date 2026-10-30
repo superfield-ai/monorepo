@@ -49,6 +49,11 @@ pub enum Hook {
     /// Take a CI success claim as green: a caller's result, or an executor's success with no verified protected
     /// receipt (`ci_runs.rs`).
     TrustCiSuccessClaim,
+    /// Take the tenant and project of a telemetry write from the caller's headers, and keep the caller's reserved
+    /// attributes, instead of the enrolled record (`telemetry.rs`).
+    TrustCallerTelemetryScope,
+    /// Answer a telemetry query across every tenant and project, not the caller's own (`telemetry.rs`).
+    TelemetryQueryAnyTenant,
 }
 
 /// Whether `hook` is armed. Always `false` in the shipped build.
@@ -80,7 +85,7 @@ mod armed {
 
     pub const WORKER_ENV: &[&str] = &[ENV];
 
-    const NAMES: [(&str, Hook); 15] = [
+    const NAMES: [(&str, Hook); 17] = [
         ("trust-body-tenant", Hook::TrustBodyTenant),
         ("skip-payment-gate", Hook::SkipPaymentGate),
         ("skip-service-enablement", Hook::SkipServiceEnablement),
@@ -105,6 +110,11 @@ mod armed {
         ),
         ("leak-family-across-splits", Hook::LeakFamilyAcrossSplits),
         ("trust-ci-success-claim", Hook::TrustCiSuccessClaim),
+        (
+            "trust-caller-telemetry-scope",
+            Hook::TrustCallerTelemetryScope,
+        ),
+        ("telemetry-query-any-tenant", Hook::TelemetryQueryAnyTenant),
     ];
 
     fn parse(value: &str) -> Result<Vec<Hook>, String> {

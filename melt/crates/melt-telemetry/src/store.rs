@@ -83,6 +83,12 @@ pub fn trace_query(pool: Pool) -> TraceQuery {
     TraceQuery::new(Box::new(PgDatabase(pool)))
 }
 
+/// The metric series query on `melt-pg`. `pool` connects as a role that may read `episodes`. The caller's tenant
+/// and the label filter bound what it returns, not this constructor.
+pub fn metric_query(pool: Pool) -> anomaly::metrics::MetricQuery {
+    anomaly::metrics::MetricQuery::new(Box::new(PgDatabase(pool)))
+}
+
 /// The agent reading surface (`melt telemetry top|findings|search|trace|explain|changes`) on `melt-pg`. `pool`
 /// connects as a role that may read `episodes`. `now_unix_nano` ends every window of the run.
 pub fn agent(pool: Pool, now_unix_nano: i64) -> anomaly::agent::Agent {
