@@ -251,8 +251,8 @@ impl NsHold {
                 if libc::dup2(hs, ns::STATUS_FD) < 0 || libc::dup2(hb, ns::BARRIER_FD) < 0 {
                     return Err(io::Error::last_os_error());
                 }
-                for i in 0..relay.len() {
-                    if libc::dup2(moved[i], RELAY_FD_BASE + i as i32) < 0 {
+                for (i, fd) in moved.iter().take(relay.len()).enumerate() {
+                    if libc::dup2(*fd, RELAY_FD_BASE + i as i32) < 0 {
                         return Err(io::Error::last_os_error());
                     }
                 }
