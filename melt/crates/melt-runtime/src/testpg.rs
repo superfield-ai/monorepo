@@ -16,6 +16,10 @@
 //! 127.0.0.1 port and no port is published (docs/design/runtime.md, "Host requirements").
 
 pub use crate::plain::Confinement;
+pub use crate::testrt::{
+    decide, native_refusals, HelperBackend, HelperProfile, NativeObserved, Refusal, BACKEND_VAR,
+    NATIVE_OBSERVED,
+};
 use std::fmt;
 use std::time::{Duration, Instant};
 
@@ -100,6 +104,9 @@ pub enum StartError {
     Unavailable(String),
     /// The container started but Postgres never became ready.
     NotReady(String),
+    /// A native backend was requested and a field of the helper's profile is not supported. Nothing was started and
+    /// the legacy launcher was not used instead.
+    Unsupported(String),
 }
 
 impl fmt::Display for StartError {
@@ -107,6 +114,7 @@ impl fmt::Display for StartError {
         match self {
             StartError::Unavailable(m) => write!(f, "launcher unavailable: {m}"),
             StartError::NotReady(m) => write!(f, "postgres not ready: {m}"),
+            StartError::Unsupported(m) => write!(f, "{m}"),
         }
     }
 }
@@ -228,6 +236,38 @@ impl TestPg {
 
     pub fn start() -> Result<TestPg, StartError> {
         Self::start_image(IMAGE)
+    }
+
+    /// The needs of the real Postgres image, for the native backend check: it starts as root and drops to
+    /// `postgres`, keeps `PGDATA` on a writable volume, is reached on a loopback port and is ready on a real login.
+    pub fn profile(image: &str) -> HelperProfile {
+        HelperProfile {
+            helper: "testpg",
+            image: image.to_string(),
+            startup_user: Some("root"),
+            needs_image_tree: true,
+            needs_data_volume: true,
+            loopback_ports: &[SERVER_PORT],
+            readiness: "postgres-login",
+        }
+    }
+
+    /// Start on an explicitly selected backend. [`HelperBackend::Legacy`] is [`TestPg::start_image`]. A native
+    /// request is refused by field when any need of [`TestPg::profile`] is unobserved, and never falls back.
+    pub fn start_on(backend: HelperBackend, image: &str) -> Result<TestPg, StartError> {
+        crate::testrt::decide(
+            backend,
+            &Self::profile(image),
+            &crate::testrt::NATIVE_OBSERVED,
+        )
+        .map_err(StartError::Unsupported)?;
+        Self::start_image(image)
+    }
+
+    /// [`TestPg::start_on`] with the backend named by `MELT_TEST_BACKEND`. Unset is the legacy launcher.
+    pub fn start_selected(image: &str) -> Result<TestPg, StartError> {
+        let backend = HelperBackend::from_env().map_err(StartError::Unsupported)?;
+        Self::start_on(backend, image)
     }
 
     /// [`TestPg::start`] from another pinned Postgres 16 image, such as [`PGVECTOR_IMAGE`]. A reference without a
