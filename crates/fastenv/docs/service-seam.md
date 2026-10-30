@@ -2132,8 +2132,9 @@ Not implemented by this feature, and not claimed:
 - Any protocol but TCP. UDP, QUIC and a unix destination are refused by name at
   declaration load. The datagram capability is `fastenv-network-datagrams` and
   the per-workload protocol inventory is
-  `fastenv-network-protocol-compat`; neither has a probe or a row here, and a
-  TCP reachability result is never recorded as one.
+  `fastenv-network-protocol-compat`. The inventory and the probes of the second
+  are in "Protocol compatibility, as implemented" below. The datagram extension
+  has no code, and a TCP reachability result is never recorded as one.
 - Name resolution inside the job. A job resolves nothing: it connects to a
   loopback port the operator declared, and the daemon resolves the destination.
   There is no DNS relay and no resolver endpoint class.
@@ -2169,6 +2170,84 @@ Not implemented by this feature, and not claimed:
   named host-grant prerequisites and reports itself not run without them. Until
   a protected grant runner executes it, the rest of the file is developer-host
   (advisory) evidence and no profile is supported because of this feature.
+
+### Protocol compatibility, as implemented
+
+Feature `fastenv-network-protocol-compat`. Code:
+`crates/fastenv/src/protocol_compat.rs` (the inventory, `probe_relay`, `judge`,
+`DATAGRAM_FOLLOW_ONS`), re-exported by `network.rs`. Evidence is
+`crates/fastenv/tests/network_protocol_compat.rs` (3 tests, one a defeat run) and
+a unit suite in the module (3 tests). This is a record and a judge. It enables no
+protocol, adds no endpoint class and changes no relay behaviour.
+
+**What the probes are.** `probe_relay` runs the relay's own
+`Declarations::load` on a declaration of one transport and records whether it
+accepted and the refusal it gave. The datagram probe is a real UDP exchange
+between two loopback sockets, six packets, with a digest of the bytes that
+crossed. The TCP probe is a real connect to a real listener. `judge` turns a need
+and the evidence into a `Disposition`, and evidence that measured another
+protocol than the one needed is never a pass.
+
+**The inventory.** Each row is read from the code or canon in its `source`.
+
+| Workload                  | Protocol | Disposition against the relay profile                                                                                                                                                                       |
+| ------------------------- | -------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `platform-edge-to-worker` | QUIC/UDP | The relay refuses `quic` as `protocol-unsupported`, so the relay does not carry it (`NeedsDatagramExtension`). The recorded supported topology is co-location, below. |
+| `platform-edge-ingress`   | HTTP     | `SupportedByRelay` as a declared `ingress` over TCP. The declaration loader accepts it.                                                                                                                       |
+| `testpg`                  | TCP      | `SupportedByRelay` as a declared `database` endpoint. The declaration loader accepts it.                                                                                                                      |
+| `testmail`                | TCP      | `SupportedByRelay` as declared TCP endpoints. The declaration loader accepts it.                                                                                                                              |
+| `ci-node-oci-registry`    | HTTP     | `SupportedByRelay` as a declared TCP endpoint. The declaration loader accepts it.                                                                                                                             |
+| `job-name-resolution`     | DNS      | `Refused` as `no-dns-relay`. A job resolves nothing, the daemon resolves a pinned destination on connect.                                                                                                   |
+| `unix-socket-peer`        | unix     | `Refused` as `no-unix-relay`.                                                                                                                                                                               |
+
+`SupportedByRelay` here means the relay profile accepts the declaration. It is
+not a run of the workload. The relay's own carrying of TCP bytes is proven by
+`network_relay.rs` and nothing in this feature repeats it.
+
+**The Platform edge and worker topology.** The worker is the API process's child,
+binds `127.0.0.1:0` (`platform/src/worker.rs`) and reports `READY <addr>` on its
+stdout, and the API connects to that address (`platform/src/main.rs`). Both ends of
+the QUIC flow are on one loopback. Placed in one job, the flow stays on that job's
+own loopback and crosses no relay, so no datagram extension is needed to keep
+today's startup and protocol behaviour. This is the supported topology, and it is
+recorded from the code. Splitting the edge and the worker into separate jobs would
+put the UDP flow across the relay boundary, which the relay refuses. That split is
+not supported and not claimed.
+
+**Not run, and not claimed.** The Platform binary and image were not started
+under this feature. No QUIC handshake was exercised. No CLI or vendor-CLI endpoint
+was probed: no vendor endpoint or protocol is recorded in canon, so no row exists
+and none is invented. Per-host HTTPS egress to a vendor is outside the relay
+(it needs a TLS-terminating or CONNECT-style destination the relay refuses by
+design) and is an open owner decision, not a result. The co-location row is
+recorded from code, and `platform/tests/git_roundtrip.sh` is the runtime proof a
+Platform change owes. A TCP result is never promoted: `judge` refuses a TCP
+connect for a QUIC or UDP need as `tcp-reachability-is-not-a-datagram-exchange`.
+
+**Follow-on acceptance requirements** for a datagram path that must cross the
+relay (`fastenv-network-datagrams`, not implemented, `DATAGRAM_FOLLOW_ONS`):
+
+- A named datagram endpoint class the operator declares, one flow per granted
+  endpoint and peer, never a caller-chosen address.
+- A bounded packet size, packet count and idle timeout per flow, charged to the
+  grant's admission ledger.
+- Flow and endpoint ids immutable and bound at setup, as a relay slot is.
+- Revocation and expiry end every live flow and the next packet is refused by name.
+- No descriptor for a flow reaches the job beyond the agent. No general UDP socket,
+  route or resolver is opened.
+- A real QUIC handshake (melt-quic, mutual TLS) crossing the extension, traced,
+  with a TCP-only run refused as its defeat run.
+
+**Defeat run**, `defeat_run_tcp_reachability_is_refused_as_a_quic_result`: a TCP
+listener is up on a port, nothing answers UDP there, and a datagram probe gets no
+reply. The TCP connect to the same port succeeds, and that TCP result offered for
+the QUIC need is refused by `judge`. A judge that accepted reachability would
+pass it, so the run fails on that judge.
+
+**Owner decisions left open.** None is decided here. Whether the supported
+topology (edge and worker co-located) is the long-term answer or the datagram
+extension is built, and which vendor-CLI endpoints a job may reach, are open and
+stay with the owner.
 
 ### Capability and refusal matrix
 
