@@ -726,8 +726,9 @@ mod tests {
         lifecycle: Option<Lifecycle>,
         env: BTreeMap<String, String>,
     }
+    type Services = BTreeMap<String, (bool, Vec<Inc>)>;
     #[derive(Clone, Default)]
-    struct Dbl(Arc<Mutex<BTreeMap<String, (bool, Vec<Inc>)>>>);
+    struct Dbl(Arc<Mutex<Services>>);
 
     impl Dbl {
         fn running(&self) -> Vec<(String, IncarnationId)> {
