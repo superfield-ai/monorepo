@@ -2301,6 +2301,40 @@ destination substituted.
 | `relay-budget`               | The grant chain cannot hold the pairs, their buffers and the agent process, or a setup-time socketpair or relay thread cannot be made. Nothing is created and nothing charged                                                                                                                                                    |
 | `agent-gone`                 | The relay agent in the job answered nothing. The job has no network, and no weaker path stands in                                                                                                                                                                                                                                |
 
+### Runtime telemetry, as implemented
+
+Feature `fastenv-runtime-telemetry` implements the fastenv half of chapter 8 of `docs/technical/runtime-architecture/08-telemetry-anomaly.md` as a library, `crates/fastenv/src/runtime_telemetry.rs`. Its evidence is `crates/fastenv/tests/runtime_telemetry.rs`.
+
+What it does:
+
+- **Attribution comes from enrollment.** `Attribution` carries principal, incarnation, tier, tenant, project, deployment and service. The service builds it from authenticated enrollment. The `trusted` tier is not an attribution. Every log, span and gauge carries `fastenv.principal`, `fastenv.incarnation`, `fastenv.tier` and `fastenv.service`, and the resource is the enrolled one.
+- **A caller cannot spoof them.** `check_caller_attributes` refuses more than 16 attributes, an over-long key or value, a key that is reserved (the registry resource keys, `fastenv.*`, `container.*`, `exception.*`), and a key that would name a destination (`endpoint`, `collector`, `otlp`, `destination`, `otel.*`, `url.*`, `server.*`). `attribute_program_span` replaces a program span's resource with the enrolled one, refuses the same keys, and keeps the program's trace id for correlation.
+- **Collector egress is explicitly granted.** `CollectorPolicy::resolve` returns a destination only when the deployment's egress lists `collector` and the `collector_id` is enrolled by the operator. A `collector_id` that is a URL is refused. There is no default and no fallback.
+- **The program environment is injected.** `program_env` adds `TRACEPARENT` and `OTEL_EXPORTER_OTLP_ENDPOINT` from verified state. A caller that sets `TRACEPARENT`, `TRACESTATE` or any `OTEL_*` variable is refused. The relay address must be loopback.
+- **Signals.** `lifecycle` (started, stopped with a cause, `unknown` stays `unknown`), `usage` (one span plus a gauge per readable cgroup file, an unreadable file is named in `container.usage.missing` and never a zero gauge), `admission_refused` (field and missing capability), `launch_native` and `docker_stat`.
+- **Docker never masquerades.** `fastenv.start.duration` is emitted only by `launch_native`. `docker_stat` accepts a closed list of five statistics, each under `fastenv.docker.`, and refuses anything else, including every start duration.
+- **Bounded export.** `BoundedExporter` has a fixed queue and one writer thread. `submit` takes a short lock and never touches the network. A full queue drops the oldest row and counts `dropped_full`. A failed batch is dropped and counted (`dropped_failed`, `failed_batches`). `stop(wait)` returns within about `wait`: a writer stuck in a network write is detached and its rows are counted in `dropped_on_stop`. `span_sink` hands the cgroup `Sampler` a sink that never blocks, so a sampler join cannot wait on the collector. `shutdown` reports the dropped counter as `fastenv.telemetry.dropped` first.
+
+What it does not do:
+
+- **It is not wired in.** No wire server operation, launcher or daemon constructs a `RuntimeTelemetry` yet. The `create` field `collector_id` and the incarnation grant record that holds the `collector` grant are not read by this module. A caller builds it from an `Attribution` and a `Request`.
+- **No native clone-to-exec timer exists here.** `launch_native` only carries a duration the launcher measures. The launcher does not call it. Until it does, no `fastenv.start.duration` is exported.
+- **No revocation hook.** Revoking the grant stops export only when the caller drops or shuts down the `RuntimeTelemetry`.
+- **Relay, wire stream and watchdog counters are not exported.** `Relay::stats`, the stream frame counts and the log pipeline counters stay where they are.
+- **No retry.** A failed batch is dropped, so a down collector cannot grow memory or hold a stop.
+- **No profile is supported because of it.** The evidence is developer-host (advisory): a real loopback collector, a real `/bin/sh` program and fixture cgroup files as an ordinary uid. The grant-tier run of a program emitting through the relay needs the native launcher and is not run.
+
+Refusals this module adds to the matrix below:
+
+| Request field            | Refused when                                                                          | Missing capability named |
+| ------------------------ | ------------------------------------------------------------------------------------- | ------------------------ |
+| `network.egress`         | Telemetry is enabled and `collector` is not listed                                    | `egress:collector`       |
+| `collector_id`           | The id is not enrolled, or is a URL or address                                        | none                     |
+| `telemetry.attributes`   | A key is reserved or names a destination, or a count or length bound is exceeded      | none                     |
+| `trace`                  | The `traceparent` is not a valid W3C header                                           | none                     |
+| `env`                    | The caller sets `TRACEPARENT`, `TRACESTATE` or `OTEL_*`, or the relay is not loopback | none                     |
+| `docker.stat`            | A Docker statistic is off the closed list, which includes any start duration          | none                     |
+
 ### Docker backend, as implemented
 
 Feature `fastenv-docker-backend`. Code: `crates/fastenv/src/docker/` (the adapter,
