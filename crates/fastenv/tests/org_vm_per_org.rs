@@ -178,11 +178,6 @@ fn kind_of(e: &anyhow::Error) -> &OrgVmError {
         .unwrap_or_else(|| panic!("not an OrgVmError: {e:#}"))
 }
 
-fn channel_error(e: &anyhow::Error) -> &ChannelError {
-    e.downcast_ref::<ChannelError>()
-        .unwrap_or_else(|| panic!("not a ChannelError: {e:#}"))
-}
-
 fn kill9(pid: u32) {
     let _ = Command::new("kill").args(["-9", &pid.to_string()]).status();
 }
@@ -638,12 +633,9 @@ fn this_host_never_reports_the_guest_transport_as_met_and_the_firecracker_probe_
         serde_json::from_slice(&fs::read(dir.path().join("org-vm/orgs/fc-a/state.json")).unwrap())
             .unwrap();
     assert_eq!(st.generation, 0, "no generation was spent");
-    assert!(
-        key_unused(&ChannelKey::generate().unwrap()),
+    assert_ne!(
+        ChannelKey::generate().unwrap(),
+        ChannelKey::generate().unwrap(),
         "keys come from the kernel and differ"
     );
-}
-
-fn key_unused(k: &ChannelKey) -> bool {
-    k != &ChannelKey::generate().unwrap()
 }

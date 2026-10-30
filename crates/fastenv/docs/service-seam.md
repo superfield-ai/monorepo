@@ -2411,8 +2411,11 @@ appears here for it
 (`ingress_and_readiness_are_admitted_only_in_the_model_the_provider_declares`).
 
 The optional org VM profile (`profile: org-vm`) is refused by the first rule for every provider
-today. Its own refusals, which the per-org feature must enforce, are in
-[ext-vm-design.md](ext-vm-design.md), section 4. None is wired into `Capabilities::admit`.
+today. Its own refusals are in [ext-vm-design.md](ext-vm-design.md), section 4. The host-side ones are
+enforced by `fastenv::org_vm` and `fastenv::org_vm_guest` against a stand-in VMM only (advisory). The
+`HostGuestTransport`, `Kvm` and `OperatorConfiguration` refusals stay in force on every host,
+because no guest has booted and both owner decisions are open ([ext-vm-design.md](ext-vm-design.md),
+section 7). None is wired into `Capabilities::admit`.
 
 An adapter reports the tiers, profiles and modes it has passed. An empty list is
 a valid report. `LocalProvider` reports empty lists because the launcher has a
