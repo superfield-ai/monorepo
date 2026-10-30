@@ -78,7 +78,6 @@ pub(super) fn supports(command: &Commands) -> bool {
         command,
         Commands::SyncBranch { .. }
             | Commands::RunCi { .. }
-            | Commands::SyncReview { .. }
             | Commands::SyncAll { .. }
             | Commands::SyncAllFeatures
             | Commands::EnsureWorktree { .. }
@@ -142,17 +141,6 @@ pub(super) fn execute(
                 }
             }
         }
-
-        Commands::SyncReview { id } => match forge_workflow::sync_review(db, &id) {
-            Ok(msg) => {
-                println!("{}", msg);
-                CommandOutcome::changed()
-            }
-            Err(e) => {
-                println!("Error: {}", e);
-                CommandOutcome::failed()
-            }
-        },
 
         // Both of these report a gate that could not run the way their
         // single-gate siblings above do. They used to flatten every `Err` into

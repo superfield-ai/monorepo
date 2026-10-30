@@ -1,5 +1,4 @@
 use crate::*;
-use forge_core::GateVerdict;
 
 pub(super) fn supports(command: &Commands) -> bool {
     matches!(command, Commands::Pr { .. })
@@ -45,14 +44,7 @@ pub(super) fn execute(
                     "failing"
                 };
 
-                let review_status = match feature.review_verdict {
-                    GateVerdict::Pass | GateVerdict::Advisory => "green",
-                    GateVerdict::Fail | GateVerdict::Blocker => "failing",
-                    GateVerdict::None => "unavailable",
-                };
-
                 println!("CI: {}", ci_status);
-                println!("Review: {}", review_status);
                 CommandOutcome::ok()
             } else {
                 println!("Feature not found");

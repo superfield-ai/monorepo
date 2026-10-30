@@ -13,7 +13,7 @@ Two things route through flowd rather than existing inside `forgectl` or `workct
 - **Container isolation.** The confined boundary that `docs/technical/universal-isolation.md` requires for every agent process and every CI step — image resolution, no ambient environment, no access to other files — is flowd's `SandboxConfig` and flowd's own `docker run`, under flowd's uid, never the caller's. Neither binary touches a docker socket directly.
 - **The flow DSL's `run` steps.** `workctl`'s flow engine (`docs/technical/statemachine-dsl-unification.md`) is the one state machine both binaries schedule work through, and a step that runs a deterministic command — a CI step, a `run:` step — is dispatched to flowd for grant resolution, secret delivery, and execution rather than run in the caller's own process.
 
-`forgectl`'s `gate` family (`set-ci`, `set-review`, `merge-feature`, `set-default-branch`, `import`) is checked against flowd's own policy the same way, so gate authority and the trunk-push credential live only in flowd, never in an environment variable a compromised agent process could set on itself. See `docs/technical/daemon.md` for the definitive spec of what flowd does and does not protect against, and `docs/technical/flowd.md` for the design rationale.
+`forgectl`'s `gate` family (`set-ci`, `merge-feature`, `set-default-branch`, `import`) is checked against flowd's own policy the same way, so gate authority and the trunk-push credential live only in flowd, never in an environment variable a compromised agent process could set on itself. See `docs/technical/daemon.md` for the definitive spec of what flowd does and does not protect against, and `docs/technical/flowd.md` for the design rationale.
 
 ## forgectl
 

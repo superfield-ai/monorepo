@@ -832,8 +832,6 @@
         f.ci_checks_green = true;
         f.ci_tests_executed = 10;
         f.ci_head_sha = Some("abc".to_string());
-        f.review_verdict = GateVerdict::Pass;
-        f.review_head_sha = Some("abc".to_string());
         f
     }
 
@@ -1245,19 +1243,6 @@
             f.status,
             crate::model::FeatureStatus::Coded,
             "stale-but-green CI must not be enough to reach qa"
-        );
-    }
-
-    #[test]
-    fn recompute_status_review_stale_stays_coded_not_qa() {
-        let mut f = make_merge_ready_feature("a");
-        f.status = crate::model::FeatureStatus::InProgress;
-        f.review_head_sha = Some("old-sha".to_string());
-        assert!(recompute_status(&mut f, 0));
-        assert_eq!(
-            f.status,
-            crate::model::FeatureStatus::Coded,
-            "a stale review verdict must not be enough to reach qa"
         );
     }
 

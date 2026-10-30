@@ -1,5 +1,5 @@
     use super::*;
-    use crate::model::{FeatureKind, FeatureStatus, GateVerdict};
+    use crate::model::{FeatureKind, FeatureStatus};
     use crate::plan::test_support::{lock_process_env, scratch_name};
 
     /// An empty commit in `repo`, author and committer both dated `date`.
@@ -849,9 +849,6 @@
             ci_run_started_at: None,
             ci_run_pid: None,
             ci_code_sha: None,
-            review_verdict: GateVerdict::None,
-            review_head_sha: None,
-            independent_review: None,
             ci_output: None,
             adopted_ci_evidence: None,
             superseded_merge_commits: Vec::new(),
@@ -1088,7 +1085,7 @@
 
     /// **The test this whole feature exists to keep green.**
     ///
-    /// Every sync arm — `sync-branch`, `run-ci`, `sync-review`, `sync-all`,
+    /// Every sync arm — `sync-branch`, `run-ci`, `sync-all`,
     /// `sync-all-features`, `tick`, `auto-loop` — and both claim arms return
     /// `dirty = true` today and call `save`. If any of that reached a plan
     /// file, a single `sync-all-features` would rewrite and commit over
@@ -1145,8 +1142,6 @@
             f.ci_tests_executed = 41;
             f.ci_head_sha = Some("cafebabe".to_string());
             f.ci_output = Some("1 failed".to_string());
-            f.review_verdict = GateVerdict::Pass;
-            f.review_head_sha = Some("cafebabe".to_string());
             f.claimed_by = Some("agent-1".to_string());
             f.claimed_at = Some(now_secs());
         }
@@ -1173,8 +1168,6 @@
         assert_eq!(f.ci_tests_executed, 41);
         assert_eq!(f.ci_head_sha.as_deref(), Some("cafebabe"));
         assert_eq!(f.ci_output.as_deref(), Some("1 failed"));
-        assert_eq!(f.review_verdict, GateVerdict::Pass);
-        assert_eq!(f.review_head_sha.as_deref(), Some("cafebabe"));
         assert_eq!(f.claimed_by.as_deref(), Some("agent-1"));
         assert!(f.claimed_at.is_some());
         assert_eq!(back.features["storage"].status, FeatureStatus::Merged);
@@ -1210,8 +1203,6 @@
         f.branch_behind = true;
         f.ci_checks_green = true;
         f.ci_head_sha = Some("cafebabe".to_string());
-        f.review_verdict = GateVerdict::Pass;
-        f.review_head_sha = Some("cafebabe".to_string());
         f.claimed_by = Some("agent-1".to_string());
         f.claimed_at = Some(now_secs());
         db.add_feature(f);

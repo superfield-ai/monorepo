@@ -31,7 +31,7 @@ pub struct PolicyEntry {
     /// choice in their own file.
     pub project: String,
     /// The subset of the gate family this entry grants: `set-ci`,
-    /// `set-review`, `merge-feature`, `set-default-branch`, `import`.
+    /// `merge-feature`, `set-default-branch`, `import`.
     pub commands: Vec<String>,
     /// RFC3339, e.g. `2026-09-05T18:00:00Z`. Absent means the grant never
     /// expires.

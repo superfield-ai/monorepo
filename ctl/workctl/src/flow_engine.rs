@@ -207,34 +207,32 @@ impl forge_flow::StepRunner for WorkctlPromptExecutor<'_> {
         }
         let flow_id = db.flow_executions.get(exec_id).map(|e| e.flow_id.clone()).unwrap_or_default();
         let spec = db.flow_get(&flow_id).and_then(|f| f.vendor.clone()).unwrap_or_else(|| self.cfg.vendor_id.clone());
-        // A flow that declares `worktree: read-only` is an independent review:
-        // each of its vendors runs under the read-only wrapper prepared for it,
-        // never under the author's writable one, and never unconfined.
-        let read_only = crate::independent_review::flow_is_read_only(db, &flow_id);
+        // A flow that declares `worktree: read-only`: each of its vendors runs
+        // under the read-only wrapper prepared for it, never under the author's
+        // writable one, and never unconfined.
+        let read_only = crate::read_only_flow::flow_is_read_only(db, &flow_id);
         let sandboxes = if read_only {
-            Some(crate::independent_review::read_only_view(self.cfg.sandbox.as_ref()))
+            Some(crate::read_only_flow::read_only_view(self.cfg.sandbox.as_ref()))
         } else {
             self.cfg.sandbox.clone()
         };
         let resolved = vendor_policy::resolve_policy(db, &spec)
             .map_err(|e| RunError::Other(format!("{} (flow {})", e, flow_id)))?
             .with_sandboxes(sandboxes);
-        let mut reviewed_sha = None;
         if read_only {
             let cwd = self.cfg.cwd.as_deref().ok_or_else(|| RunError::Other(format!(
-                "[{}] step {}: flow {} is read-only and needs the feature worktree to review; run it with `workctl work`", exec_id, step.id, flow_id
+                "[{}] step {}: flow {} is read-only and needs the feature worktree; run it with `workctl work`", exec_id, step.id, flow_id
             )))?;
             for vendor in resolved.policy.vendor_ids() {
                 let wrapper = vendor_policy::sandbox_of(resolved.sandboxes.as_ref(), vendor).map_err(|_| RunError::Other(format!(
-                    "[{}] step {}: flow {} is read-only, and vendor {} has no read-only sandbox prepared for this run. A review never runs under a writable or missing sandbox.", exec_id, step.id, flow_id, vendor
+                    "[{}] step {}: flow {} is read-only, and vendor {} has no read-only sandbox prepared for this run. A read-only flow never runs under a writable or missing sandbox.", exec_id, step.id, flow_id, vendor
                 )))?;
                 if !wrapper.as_deref().is_some_and(|argv| crate::mounts_worktree_read_only(argv, cwd)) {
                     return Err(RunError::Other(format!(
-                        "[{}] step {}: flow {} is read-only, but vendor {}'s sandbox does not mount the worktree read-only. Refusing to run the review.", exec_id, step.id, flow_id, vendor
+                        "[{}] step {}: flow {} is read-only, but vendor {}'s sandbox does not mount the worktree read-only. Refusing to run the flow.", exec_id, step.id, flow_id, vendor
                     )));
                 }
             }
-            reviewed_sha = Some(crate::independent_review::head_of(cwd).map_err(RunError::Other)?);
             crate::begin_read_only_run(cwd).map_err(|e| RunError::Other(format!("[{}] step {}: {}", exec_id, step.id, e)))?;
         }
         // Pinned before the agent runs. A pin or a continuation that cannot be
@@ -300,14 +298,13 @@ impl forge_flow::StepRunner for WorkctlPromptExecutor<'_> {
             }
         };
         let reply = redact_secrets(&reply, &db.sandbox.env);
-        if let (Some(sha), Some(cwd)) = (reviewed_sha.as_deref(), self.cfg.cwd.as_deref()) {
-            let attempts = crate::take_read_only_audit(cwd);
-            let kept = crate::independent_review::record(db_path, root_exec_id, &flow_id, &step.id, sha, &reply, attempts)
-                .map_err(|e| RunError::Other(format!("[{}] step {}: the review could not be recorded: {}", exec_id, step.id, e)))?;
-            println!(
-                "[{}] independent review of {} recorded ({} write attempt(s))",
-                exec_id, &sha[..sha.len().min(12)], kept.write_attempts.len()
-            );
+        if read_only {
+            if let Some(cwd) = self.cfg.cwd.as_deref() {
+                let attempts = crate::take_read_only_audit(cwd);
+                if !attempts.is_empty() {
+                    println!("[{}] read-only flow {}: {} write attempt(s) discarded", exec_id, flow_id, attempts.len());
+                }
+            }
         }
         // Captured after redaction, so a secret the vendor echoed never reaches
         // the context store.
