@@ -34,7 +34,7 @@ fn the_backend_is_explicit_and_the_default_is_the_legacy_launcher() {
         e.contains("MELT_TEST_BACKEND") && e.contains("fastnev"),
         "{e}"
     );
-    assert!(HelperBackend::parse(Some("docker")).is_err());
+    assert!(HelperBackend::parse(Some("podman")).is_err());
 }
 
 #[test]
