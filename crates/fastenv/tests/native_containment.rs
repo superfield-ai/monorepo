@@ -2227,6 +2227,7 @@ impl Rig {
             command: vec!["/bin/sh".into(), "/work/scripts/l1.sh".into()],
             map_user: None,
             barrier: true,
+            relay: None,
         }
     }
 

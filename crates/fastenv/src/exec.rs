@@ -454,6 +454,9 @@ fn run_spec(merged_path: &Path, command: &[String], opts: &ExecOptions) -> RunSp
         command: command.to_vec(),
         map_user: None,
         barrier: false,
+        // Version 0 `exec` grants no relay: a task started through it has
+        // loopback and nothing else (`relay.rs`).
+        relay: None,
     }
 }
 

@@ -1,0 +1,84 @@
+---
+name: cheap-loop
+description: Start or stop a cheap development loop. A cron fires every 5 minutes, fills N developer slots (default 3) with subagents, each takes one ready forgectl task, finishes all its acceptance criteria before running any test, then runs a test loop and reports green. The coordinator merges to main. Use only when the user explicitly asks for the cheap loop.
+argument-hint: "[slots=3 | status | stop]"
+---
+
+# cheap-loop
+
+A loop that uses forgectl as the planner only. It does not use `workctl`, `flowd`, or forgectl's CI, sync, or merge commands. See "Planner only, decided 30 October 2026" in [docs/engineering-strategy.md](../../../docs/engineering-strategy.md) section 4.
+
+Commands for worktrees, gates, and the CI image are in "The loop" in [AGENTS.md](../../../AGENTS.md). Follow them. Do not copy them here.
+
+Cheap means: no test runs until every acceptance criterion is implemented, and the cheapest test scope runs first.
+
+## Arguments
+
+- `/cheap-loop` or `/cheap-loop slots=N`: start the loop with N slots (default 3).
+- `/cheap-loop status`: print the slot table and stop.
+- `/cheap-loop stop`: cancel the cron and stop.
+
+## Start
+
+1. Check `forgectl tree-status` exits 0. If the main checkout is dirty, tell the user and stop.
+2. Check `forgectl show-plan` works from the repo root with `~/.local/bin` and `~/.bun/bin` on `PATH`.
+3. Schedule the cron with CronCreate: `*/5 * * * *`, recurring, prompt `Run the cheap-loop tick with slots=N (see the cheap-loop skill, section Tick).` Say the job id. Say it lives only in this session and expires after 7 days.
+4. Run one tick now.
+
+## Stop
+
+CronDelete the job. Leave running workers to finish. Do not kill them. List the features that still hold a claim.
+
+## Tick
+
+A tick is short and never blocks on a worker. Do these in order.
+
+1. **Reap.** List the features claimed by `cheap-loop-*` (`forgectl show-plan --json`, field `claimed_by`). A claimed feature with no live worker for two ticks in a row gets `forgectl release-claim <id>`. Its worktree stays so the next worker resumes from it.
+2. **Merge what is ready.** For each worker that reported GREEN, run "Merge" below. One merge at a time.
+3. **Count free slots.** `free = N - live workers`. If `free` is 0, report the slot table and stop.
+4. **Pick.** Run `forgectl select-batch` (read only). Take up to `free` features it lists. Skip any that already hold a claim. If nothing is ready, say so and stop.
+5. **Claim and start.** For each pick:
+   - `FORGECTL_AGENT=cheap-loop-<id> forgectl claim <id>`.
+   - `forgectl ensure-worktree <id>`. This puts the worktree under `~/tmp/superfield-worktrees/`. Do not use the Agent tool's own worktree isolation: it puts the worktree inside the repo.
+   - Start one background subagent (Agent tool, run in the background) with the worker prompt below.
+6. **Report** one line per slot: feature, phase, and age.
+
+Never start more than N workers. Never claim a feature that `forgectl show-plan` does not list as ready.
+
+## Worker prompt
+
+Give the worker this, with the feature id and worktree path filled in:
+
+> You are a developer slot in the cheap loop. Feature `<id>`, worktree `<path>`, branch `<branch>`. Work only in that worktree. Never touch the main checkout, never push, never merge to main. Read the repo `AGENTS.md`, then `forgectl show-feature <id>`.
+>
+> **Phase 1: implement.** Implement every acceptance criterion and write every test the test plan names, including the defeat run. Tick each checklist item with `forgectl complete-checklist-item` once its code exists. Commit as you go. Do not run any test, `cargo test`, or `scripts/ci-gates.sh` in this phase. You may run a compile or type check to catch typos. When every criterion has code and every named test exists, say so in one line and go to phase 2.
+>
+> **Phase 2: test loop.** Run the cheapest scope first, and move on only when it is green:
+>
+> 1. The tests the feature adds, by name, then the defeat run.
+> 2. `bash scripts/ci-gates.sh fast`.
+> 3. `bash ci/select-packages.sh`, then the mode that fits the change in the CI image, as `AGENTS.md` shows.
+>
+> On a failure, fix the cause and rerun from the failing step. Never delete, skip, ignore, or weaken a test to make it pass. At most 6 rounds. After that stop.
+>
+> **Phase 3: report.** Reply with JSON only: `{"status": "GREEN" | "BLOCKED", "commit": "<sha>", "branch": "<branch>", "ran": ["<each stage that passed>"], "not_run": ["<stage: why>"], "reason": "<why BLOCKED, else empty>"}`. Say GREEN only when every stage passed. Say BLOCKED when a criterion needs an owner decision, when a stage needs something the sandbox lacks (Docker, a network), or after 6 failed rounds. A BLOCKED worker commits nothing it is unsure of.
+
+## Merge
+
+The coordinator merges. Workers never do. Do this for one GREEN worker at a time.
+
+1. In the feature worktree, check the branch holds current `main` (`git merge-base --is-ancestor main <branch>`). If not, merge `main` into the branch there. If that changed any file the feature's packages depend on, rerun steps 2 and 3 of the test loop in that worktree. If it fails, send the worker back with the failure (SendMessage) and stop.
+2. From the main checkout: `git merge --no-ff <branch>` with a message `merge: <id>`. Run `forgectl tree-status` first to confirm the checkout is clean.
+3. `forgectl adopt-merged <id> --commit <merge sha>`.
+4. `git worktree remove <path>`. Delete the branch. `forgectl release-claim <id>` if the claim is still held.
+5. `git push origin main`. If the network refuses, say so and go on.
+
+A BLOCKED worker: leave the claim and worktree in place. Tell the user the feature, the reason, and the decision needed. Do not retry it until the user answers.
+
+## Rules
+
+- A worker that makes no commit in two ticks gets a status message (SendMessage). After four ticks, release its claim.
+- A login or quota error in a worker's reply is not a BLOCKED feature. Stop the loop and tell the user. Do not release claims for it.
+- Keep disk above 40 GB. A worker that builds with cargo uses a private `CARGO_TARGET_DIR` under `~/tmp` and deletes it when done.
+- Never use `pkill` or `pgrep -f`. Stop by exact PID.
+- Record an owner decision in the canonical document it changes, never in this file.

@@ -22,7 +22,14 @@
 //      declared mounts, mounts /proc, a minimal /dev, and a tmpfs
 //      /tmp, pivots into the root, remounts it read-only, sets the hostname,
 //      and brings loopback up.
-//   6. PID 1 forks the job. The job sets no_new_privs, drops every
+//   6. With `--relay`, PID 1 forks the relay agent first, inside the job's
+//      own network namespace, and then closes every relay descriptor itself,
+//      so only the agent holds one. The agent is `relay::agent::run`: it
+//      listens on the declared loopback ports inside the job and carries bytes
+//      over the setup-time socketpairs the daemon made. It never learns a host
+//      destination (`relay.rs`). The workload holds no relay descriptor
+//      either: step 7's `close_range` closes every one of them before execve.
+//   7. PID 1 forks the job. The job sets no_new_privs, drops every
 //      capability (bounding, ambient, effective, permitted, inheritable),
 //      installs the Landlock ruleset and the seccomp filter, and execs.
 //      With `--barrier` the job first holds at the prepare barrier: it
@@ -31,7 +38,7 @@
 //      closed or died) or any other byte ends it, and no image code runs
 //      (runtime-architecture chapter 7, the trusted static entry barrier).
 //      The job's pid does not change across the exec.
-//   7. PID 1 drops its own capabilities and reaps until the job exits, then
+//   8. PID 1 drops its own capabilities and reaps until the job exits, then
 //      exits with the job's code. The kernel kills every process left in the
 //      PID namespace (I-2, no orphan survives).
 //
@@ -76,7 +83,7 @@ pub const PREPARED_LINE: &str = "prepared";
 
 /// What `fastenv-ns features` prints: the launcher protocol this build speaks.
 /// A launcher installed before the barrier prints its usage instead.
-pub const FEATURES: &str = "barrier map-user nest-scope";
+pub const FEATURES: &str = "barrier map-user nest-scope relay";
 
 /// The last errno of the calling thread.
 pub fn errno() -> i32 {
@@ -157,6 +164,8 @@ pub enum Step {
     Barrier,
     Traced,
     NestSpawner,
+    RelayAgent,
+    RelayFd,
 }
 
 const ALL_STEPS: &[Step] = &[
@@ -196,6 +205,8 @@ const ALL_STEPS: &[Step] = &[
     Step::Barrier,
     Step::Traced,
     Step::NestSpawner,
+    Step::RelayAgent,
+    Step::RelayFd,
 ];
 
 impl Step {
@@ -237,6 +248,8 @@ impl Step {
             Step::Barrier => "prepare barrier",
             Step::Traced => "no ptrace tracer",
             Step::NestSpawner => "nested scope spawner",
+            Step::RelayAgent => "relay agent",
+            Step::RelayFd => "relay descriptor",
         }
     }
 
@@ -693,6 +706,11 @@ pub struct RunSpec {
     pub map_user: Option<(u32, u32)>,
     /// Hold the job at the prepare barrier on BARRIER_FD until released.
     pub barrier: bool,
+    /// The relay table the agent serves inside the job, when the daemon
+    /// installed the job's ends of its setup-time socketpairs at
+    /// `relay::RELAY_FD_BASE..`. `None` is a job with loopback and nothing
+    /// else.
+    pub relay: Option<crate::relay::AgentSpec>,
 }
 
 impl RunSpec {
@@ -727,6 +745,10 @@ impl RunSpec {
         if self.barrier {
             a.push("--barrier".into());
         }
+        if let Some(r) = &self.relay {
+            a.push("--relay".into());
+            a.push(r.to_arg().into());
+        }
         a.push("--cwd".into());
         a.push(self.cwd.clone().into());
         a.push("--".into());
@@ -745,6 +767,7 @@ impl RunSpec {
         let mut cwd = PathBuf::from("/");
         let mut map_user = None;
         let mut barrier = false;
+        let mut relay = None;
         let mut i = 0;
         let abs = |v: Option<&std::ffi::OsString>, what: &str| -> Result<PathBuf, String> {
             let p = PathBuf::from(v.ok_or_else(|| format!("{what} needs a value"))?);
@@ -804,6 +827,21 @@ impl RunSpec {
                     barrier = true;
                     i += 1;
                 }
+                Some("--relay") => {
+                    let v = args
+                        .get(i + 1)
+                        .and_then(|v| v.to_str())
+                        .ok_or("--relay needs a relay table")?;
+                    let spec = crate::relay::AgentSpec::parse(v)?;
+                    if spec.endpoints.len() > crate::relay::MAX_ENDPOINTS {
+                        return Err("--relay names more endpoints than the bound".to_owned());
+                    }
+                    if spec.fd_count() > crate::relay::MAX_SLOTS_PER_GRANT as usize {
+                        return Err("--relay names more pairs than the bound".to_owned());
+                    }
+                    relay = Some(spec);
+                    i += 2;
+                }
                 Some("--") => {
                     i += 1;
                     break;
@@ -850,6 +888,7 @@ impl RunSpec {
             command,
             map_user,
             barrier,
+            relay,
         })
     }
 }
@@ -1156,8 +1195,10 @@ fn set_hostname() -> Result<(), Failure> {
 }
 
 /// Bring up loopback in the job's own network namespace (I-3). Nothing else
-/// is configured, so the job has no route out.
-fn loopback_up() -> Result<(), Failure> {
+/// is configured, so the job has no route out: the only way across that line
+/// is the bounded TCP relay (`relay.rs`), which carries bytes over
+/// setup-time socketpairs and adds no route, bridge or firewall rule.
+pub fn loopback_up() -> Result<(), Failure> {
     // SAFETY: a plain datagram socket for the interface ioctls.
     let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
     if fd < 0 {
@@ -1353,6 +1394,21 @@ fn pid_one(spec: &RunSpec, status_fd: i32, ctx: &Ctx) -> i32 {
         if let Err(f) = start_spawner(policy, spec, status_fd, ctx.is_static) {
             report(status_fd, f);
             return SETUP_FAILED;
+        }
+    }
+    // The relay agent, before the job and inside the job's own network
+    // namespace. It holds the job's ends of the daemon's setup-time
+    // socketpairs and is the only process in here that does: PID 1 closes
+    // every one of them below, and the job's own close_range in `exec_job`
+    // closes them before execve. A relay that cannot be started is a setup
+    // failure, not a job that runs without its network.
+    if let Some(relay) = &spec.relay {
+        match start_relay_agent(relay) {
+            Ok(()) => {}
+            Err(f) => {
+                report(status_fd, f);
+                return SETUP_FAILED;
+            }
         }
     }
     let ruleset = job_ruleset(spec);
@@ -1554,6 +1610,8 @@ impl nest::spawner::Launch for NsLaunch {
             command: plan.command.clone(),
             map_user: c.map_user,
             barrier: true,
+            // A nested scope has no relay: its network is the private loopback the order allowed.
+            relay: None,
         };
         let policy = plan.own_order.as_ref().map(|_| c.child_policy.clone());
         // SAFETY: the spawner is single-threaded; the child runs the setup and exits.
@@ -1614,6 +1672,53 @@ fn nested_setup(
             SETUP_FAILED
         }
     }
+}
+
+/// Fork the relay agent and then close every relay descriptor in PID 1, so the
+/// agent is the only process in the job's namespaces that holds one. The agent
+/// keeps no other descriptor: it closes the status fd and the barrier fd before
+/// it serves anything.
+fn start_relay_agent(relay: &crate::relay::AgentSpec) -> Result<(), Failure> {
+    use crate::relay::RELAY_FD_BASE;
+    let count = relay.fd_count() as i32;
+    // Every descriptor the table names must actually be here. A table that
+    // names one the launcher did not install is a refusal, never a relay that
+    // half works.
+    for fd in RELAY_FD_BASE..RELAY_FD_BASE + count {
+        // SAFETY: fcntl on a descriptor number.
+        if unsafe { libc::fcntl(fd, libc::F_GETFD) } < 0 {
+            return Err((Step::RelayFd, libc::EBADF));
+        }
+    }
+    let spec = relay.clone();
+    // SAFETY: PID 1 is single-threaded, so the child may allocate and start
+    // threads of its own after the fork.
+    let pid = unsafe { libc::fork() };
+    if pid < 0 {
+        return Err((Step::RelayAgent, errno()));
+    }
+    if pid == 0 {
+        // SAFETY: plain prctl and close calls in a fresh single-threaded child.
+        unsafe {
+            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0);
+            libc::close(STATUS_FD);
+            libc::close(BARRIER_FD);
+            libc::close_range(RELAY_FD_BASE as u32 + count as u32, u32::MAX, 0);
+        }
+        // The agent carries bytes and nothing else: it needs no privilege and
+        // keeps none.
+        let _ = set_no_new_privs();
+        let _ = drop_all_capabilities();
+        let code = crate::relay::agent::run(&spec);
+        // SAFETY: the agent is done; nothing of PID 1 runs in this child.
+        unsafe { libc::_exit(code) };
+    }
+    // PID 1 keeps no relay descriptor, so a pair closes when the agent ends.
+    for fd in RELAY_FD_BASE..RELAY_FD_BASE + count {
+        // SAFETY: a close of a descriptor this process owns.
+        unsafe { libc::close(fd) };
+    }
+    Ok(())
 }
 
 /// `fastenv-ns run`: set up the namespaces and run the job. Returns the
@@ -1848,10 +1953,58 @@ mod tests {
             command: vec!["sh".into(), "-c".into(), "echo --root".into()],
             map_user: Some((1000, 1000)),
             barrier: true,
+            // The relay table travels on the argv, so a launcher and the
+            // agent inside the job read one value.
+            relay: Some(crate::relay::AgentSpec {
+                endpoints: vec![crate::relay::AgentEndpoint {
+                    endpoint: crate::relay::EndpointId::parse_hex(&"ab".repeat(32)).unwrap(),
+                    class: crate::relay::Class::Database,
+                    listen_port: Some(5432),
+                    job_port: None,
+                    first_fd: crate::relay::RELAY_FD_BASE,
+                    slots: 2,
+                    max_buffer_bytes: 64 << 10,
+                }],
+            }),
         };
         let args = spec.to_args();
         assert_eq!(args[0], "run");
         assert_eq!(RunSpec::parse(&args[1..]).unwrap(), spec);
+    }
+
+    /// A relay table past the bounds, or one that is not a table at all, is
+    /// refused at parse: a launcher never starts an agent it cannot bound.
+    #[test]
+    fn a_relay_table_is_bounded_at_parse() {
+        let a = |v: &[&str]| {
+            v.iter()
+                .map(Into::into)
+                .collect::<Vec<std::ffi::OsString>>()
+        };
+        assert!(RunSpec::parse(&a(&["--root", "/r", "--relay", "{}", "--", "x"])).is_err());
+        assert!(RunSpec::parse(&a(&["--root", "/r", "--relay", "nope", "--", "x"])).is_err());
+        let row = |slots: u32| crate::relay::AgentEndpoint {
+            endpoint: crate::relay::EndpointId::parse_hex(&"cd".repeat(32)).unwrap(),
+            class: crate::relay::Class::Queue,
+            listen_port: Some(5001),
+            job_port: None,
+            first_fd: crate::relay::RELAY_FD_BASE,
+            slots,
+            max_buffer_bytes: 4096,
+        };
+        let too_many = crate::relay::AgentSpec {
+            endpoints: vec![row(crate::relay::MAX_SLOTS_PER_GRANT + 1)],
+        };
+        let args = a(&["--root", "/r", "--relay", &too_many.to_arg(), "--", "x"]);
+        assert!(
+            RunSpec::parse(&args).is_err(),
+            "the pair bound holds at parse"
+        );
+        let ok = crate::relay::AgentSpec {
+            endpoints: vec![row(1)],
+        };
+        let args = a(&["--root", "/r", "--relay", &ok.to_arg(), "--", "x"]);
+        assert_eq!(RunSpec::parse(&args).unwrap().relay, Some(ok));
     }
 
     #[test]
@@ -1965,6 +2118,7 @@ mod tests {
             command: vec!["true".into()],
             map_user: None,
             barrier: false,
+            relay: None,
         };
         assert_eq!(
             setup_and_fork(&spec, -1, false).unwrap_err(),
@@ -1997,6 +2151,7 @@ mod tests {
             command: vec!["true".into()],
             map_user: Some((0, 1000)),
             barrier: false,
+            relay: None,
         };
         assert_eq!(
             setup_and_fork(&spec, -1, true).unwrap_err(),

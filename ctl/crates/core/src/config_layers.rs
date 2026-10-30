@@ -176,6 +176,12 @@ pub(crate) fn apply_project(config: &mut Config, project: &ProjectConfig, root: 
             layer: Layer::Project,
         };
     }
+    if project.ci.waive_review {
+        config.ci_waive_review = Resolved {
+            value: true,
+            layer: Layer::Project,
+        };
+    }
     if project.ci.require_independent_review {
         config.ci_require_independent_review = Resolved {
             value: true,

@@ -1,6 +1,6 @@
 [package]
 name = "forge-oci"
-version = "0.16.0"
+version = "0.16.1"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 description = "A pull-only, digest-only OCI registry over a content-addressed store, and the fill that stocks it from pinned digests"

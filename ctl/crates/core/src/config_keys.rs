@@ -95,6 +95,7 @@ pub(crate) const PROJECT_SECTIONS: &[(&str, &[&str])] = &[
             "required_checks",
             "rustc_cache",
             "sandbox",
+            "waive_review",
             "workflow",
         ],
     ),

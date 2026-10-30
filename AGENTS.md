@@ -12,24 +12,20 @@ Search the canonical documents before you ask the owner anything. Ask only when 
 
 ## The loop
 
-Run every command from the repository root. The loop runs `forgectl`, `workctl`, and `flowd` from `PATH`. ctl's code is at `ctl/`. ctl's own install script installs the binaries, never a build in this checkout.
+forgectl is the planner only. Do not run `workctl` or `flowd`. Do not use `forgectl run-ci`, `sync-all`, `check-merge-ready`, or `merge-feature`. See "Planner only, decided 30 October 2026" in [docs/engineering-strategy.md](docs/engineering-strategy.md) section 4.
+
+Run every command from the repository root. Build a feature in a git worktree under `~/tmp/superfield-worktrees/monorepo/<name>`, never in the main checkout.
 
 ```sh
 export PATH=~/.local/bin:~/.bun/bin:$PATH
 forgectl show-plan                   # what is ready, in pick order
 forgectl show-feature <id>           # criteria, test plan, handoff
-workctl work --feature <id> --vendor claude --flow develop-feature --sync --timeout 3600
-forgectl check-merge-ready <id>
-forgectl merge-feature <id> --no-push
-git push origin main                 # when the network allows
+git worktree add ~/tmp/superfield-worktrees/monorepo/<name> -b feature/<id> main
+bash scripts/ci-gates.sh fast        # before every commit, from the worktree
 ```
 
-- Agents always run in the plan's workctl sandbox. Never pass `--no-sandbox`. Set the sandbox with the command in "Running the loop unattended" in section 5, which records the image, egress list, and limits.
-- Read the agent's reply before you merge. `DONE` names the commit and the files. `BLOCKED` names an owner decision or a ctl change.
-- Never merge a blocked feature. Record the decision in the canonical document, or file the ctl feature. Then run `workctl work` again.
-- Run `forgectl sync-all` only from the main checkout, never from a worktree.
-- Run `bash scripts/ci-gates.sh fast` before you commit.
-- When you change tests or CI, run the gates in the CI image as your own user, never as root and never `--privileged`. The image refuses uid 0. Which modes pass by hand is in "What CI evidence covers" in section 4.
+- Implement only what the acceptance criteria require. Write the tests the test plan names, including the defeat run.
+- Run `bash ci/select-packages.sh`, then run the selected packages' tests and the mode that fits the change (`ci`, `ctl`, `platform`, `blueprint`) in the CI image, as your own user, never as root and never `--privileged`. The image refuses uid 0. Which modes pass by hand is in "What CI evidence covers" in section 4.
 
 ```sh
 docker build -t monorepo-ci -f ci/Dockerfile .
@@ -38,23 +34,26 @@ g=$(git rev-parse --path-format=absolute --git-common-dir)
 docker run --rm --network none --user "$(id -u):$(id -g)" -v "$PWD:$PWD" -w "$PWD" -v "$g:$g:ro" \
   -v "$d:$d" -e HOME="$d/home" -e CARGO_TARGET_DIR="$d/target" \
   -v ~/.cargo/registry:/usr/local/cargo/registry:ro -v ~/.cargo/git:/usr/local/cargo/git:ro \
-  monorepo-ci bash scripts/ci-gates.sh fast
+  monorepo-ci bash scripts/ci-gates.sh <mode>
 ```
 
-- Run up to three CI runs at once, and merge each one in turn. A run counts only if its base is current trunk at merge time. Rerun a lost run with `forgectl run-ci <id>`. See "What CI evidence covers" in section 4.
-- Keep disk above 40 GB. Delete a merged branch's cache partition and worktree `target/` through a container. Give a parallel worker a private `CARGO_TARGET_DIR`. See "Running the loop unattended" in section 5.
-- Never run ctl binaries from a build of `ctl/`. ctl's install script installs them. See "The ctl import" in section 3 and "Running the loop unattended" in section 5 of [docs/engineering-strategy.md](docs/engineering-strategy.md).
+- Merge into `main` with git from the main checkout, only after the gates pass. Then record it: `forgectl adopt-merged <id> --commit <sha>`.
+- Push `main` to origin when the network allows.
+- Remove the worktree with `git worktree remove` once the branch is merged.
+- Keep disk above 40 GB. Give a parallel worker a private `CARGO_TARGET_DIR` and delete it when done.
 - Plan edits run with `FORGECTL_CAPS=spec,plan,replan`. Run `forgectl show-capabilities` to see what you hold.
 
 ## Harness defects
 
 File any forgectl, workctl, or flowd defect as a feature in this plan, in the `consumer-findings` group. ctl's plan joined this one on 22 October 2026 (`ctl-import-plan-store`). Pin the root cause in ctl's code under `ctl/` first. See "The ctl import" in [docs/engineering-strategy.md](docs/engineering-strategy.md) section 3. Give the feature criteria, a test plan with a defeat run, and a handoff that names files and lines.
 
-Until the fix lands, note the workaround in the feature's handoff in this plan. Remove the note once the ctl build on `PATH` contains the fix.
+Until the fix lands, note the workaround in the feature's handoff in this plan. Remove the note once the ctl build on `PATH` contains the fix. The loop is paused, so file a defect only when the planner itself hits it.
 
 ## Where the rules are
 
 All in [docs/engineering-strategy.md](docs/engineering-strategy.md) unless noted.
+
+The rows about flowd, the agent sandbox, and who merges describe the paused loop. "Planner only, decided 30 October 2026" in section 4 wins where they conflict.
 
 | Topic                                                          | Canonical section                                      |
 | -------------------------------------------------------------- | ------------------------------------------------------ |

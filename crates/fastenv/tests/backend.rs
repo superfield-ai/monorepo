@@ -19,6 +19,13 @@ fn caps() -> Capabilities {
         credential_modes: vec!["none".into(), "file".into()],
         operations: ["create", "exec", "stop"].map(String::from).to_vec(),
         egress_endpoints: vec!["queue-api".into()],
+        network_admission: NetworkAdmission::Relay,
+        ingress_endpoints: vec!["web".into()],
+        health_endpoints: vec![fastenv::relay::HealthEndpoint {
+            name: "web-health".into(),
+            port: 8080,
+            paths: vec!["/healthz".into()],
+        }],
         disk: None,
         durable_operations: false,
         generations: true,
@@ -388,6 +395,168 @@ fn a_declared_egress_endpoint_and_a_supported_profile_are_admitted() {
     env.incarnation = None;
     env.body = Mutation::Stop { grace_secs: 5 };
     assert_eq!(c.admit(&env).unwrap_err().field, "incarnation");
+}
+
+/// A create envelope whose spec carries `network.ingress` and `readiness`
+/// exactly as `change` leaves them.
+fn exposure_env(change: &dyn Fn(&mut ServiceSpec)) -> Envelope {
+    let mut env: Envelope = serde_json::from_value(json!({
+        "protocol": 1,
+        "session": "5b2f4c1e-0000-4000-8000-000000000001",
+        "request": "66666666-6666-4666-8666-666666666666",
+        "scope": {"deployment_id": "shop", "service_id": "render"},
+        "body": {"op": "create", "spec": {
+            "image": {"repository": "acme/render", "digest": format!("sha256:{}", "d".repeat(64))},
+            "command": ["/bin/render"],
+            "tier": "grant", "profile": "native-worker", "credentials": {"mode": "none"}
+        }}
+    }))
+    .unwrap();
+    match &mut env.body {
+        Mutation::Create { spec } => change(spec),
+        other => panic!("{other:?}"),
+    }
+    env
+}
+
+/// `network.ingress` and `readiness` are admitted in the vocabulary the
+/// provider declared, and in no other. The three models are kept apart: an
+/// absent declaration never becomes a silent allow, and a provider that owns
+/// both fields never has its own refusal renamed here.
+#[test]
+fn ingress_and_readiness_are_admitted_only_in_the_model_the_provider_declares() {
+    let relay = caps();
+    assert_eq!(relay.network_admission, NetworkAdmission::Relay);
+
+    // Relay: the declared endpoint and a scoped path are admitted.
+    let ok = exposure_env(&|s| {
+        s.network.ingress = vec!["web".into()];
+        s.readiness = Some(ReadinessProbe::Http {
+            port: 8080,
+            path: "/healthz".into(),
+        });
+    });
+    assert_eq!(relay.admit(&ok), Ok(()));
+    // A TCP probe on the declared port takes the endpoint's first scoped path.
+    let tcp = exposure_env(&|s| s.readiness = Some(ReadinessProbe::Tcp { port: 8080 }));
+    assert_eq!(relay.admit(&tcp), Ok(()));
+
+    // Relay: an undeclared ingress name is refused by name, not by position.
+    let r = relay
+        .admit(&exposure_env(&|s| {
+            s.network.ingress = vec!["web".into(), "admin".into()]
+        }))
+        .unwrap_err();
+    assert_eq!(
+        (r.field.as_str(), r.missing_capability.as_deref()),
+        ("network.ingress", Some("ingress:admin"))
+    );
+    // Relay: a port with no declared health endpoint, and a path the declared
+    // one does not scope, are each refused.
+    let r = relay
+        .admit(&exposure_env(&|s| {
+            s.readiness = Some(ReadinessProbe::Tcp { port: 9999 })
+        }))
+        .unwrap_err();
+    assert_eq!(
+        (r.field.as_str(), r.missing_capability.as_deref()),
+        ("readiness", Some("health:9999"))
+    );
+    let r = relay
+        .admit(&exposure_env(&|s| {
+            s.readiness = Some(ReadinessProbe::Http {
+                port: 8080,
+                path: "/metrics".into(),
+            })
+        }))
+        .unwrap_err();
+    assert_eq!(r.field, "readiness");
+    assert_eq!(
+        r.missing_capability.as_deref(),
+        Some("health:health-path-not-scoped")
+    );
+    // Relay: an exec probe has no server to reach and is refused, never run.
+    let r = relay
+        .admit(&exposure_env(&|s| {
+            s.readiness = Some(ReadinessProbe::Exec {
+                command: vec!["/bin/true".into()],
+            })
+        }))
+        .unwrap_err();
+    assert_eq!(
+        (r.field.as_str(), r.missing_capability.as_deref()),
+        ("readiness", Some("readiness:exec"))
+    );
+
+    // None: neither field has a list to consult, and neither is allowed
+    // through for want of one.
+    let mut none = caps();
+    none.network_admission = NetworkAdmission::None;
+    let r = none
+        .admit(&exposure_env(&|s| s.network.ingress = vec!["web".into()]))
+        .unwrap_err();
+    assert_eq!(
+        (r.field.as_str(), r.missing_capability.as_deref()),
+        ("network.ingress", Some("ingress"))
+    );
+    let r = none
+        .admit(&exposure_env(&|s| {
+            s.readiness = Some(ReadinessProbe::Tcp { port: 8080 })
+        }))
+        .unwrap_err();
+    assert_eq!(
+        (r.field.as_str(), r.missing_capability.as_deref()),
+        ("readiness", Some("readiness"))
+    );
+    // The declared lists are not read at all under `None`: the same spec the
+    // relay admits is still refused.
+    assert!(none.admit(&ok).is_err());
+
+    // Provider: both fields are the provider's own, so the shared admit says
+    // nothing about them -- including about a spelling no relay would take.
+    let mut own = caps();
+    own.network_admission = NetworkAdmission::Provider;
+    own.ingress_endpoints.clear();
+    own.health_endpoints.clear();
+    assert_eq!(
+        own.admit(&exposure_env(&|s| {
+            s.network.ingress = vec!["127.0.0.1:19090:9090".into()];
+            s.readiness = Some(ReadinessProbe::Exec {
+                command: vec!["/bin/true".into()],
+            });
+        })),
+        Ok(())
+    );
+    // Everything else it does not own is still refused at this seam.
+    let r = own
+        .admit(&exposure_env(&|s| {
+            s.network.egress = vec!["collector".into()]
+        }))
+        .unwrap_err();
+    assert_eq!(r.missing_capability.as_deref(), Some("egress:collector"));
+}
+
+/// `network_admission` is absent from a version 1 capabilities line a peer
+/// wrote before this field existed. It decodes as `None`, the model that
+/// carries nothing, so an old peer is never read as exposing a job.
+#[test]
+fn capabilities_without_a_network_model_decode_as_carrying_nothing() {
+    let mut v = serde_json::to_value(caps()).unwrap();
+    assert!(v
+        .as_object_mut()
+        .unwrap()
+        .remove("network_admission")
+        .is_some());
+    v.as_object_mut().unwrap().remove("ingress_endpoints");
+    v.as_object_mut().unwrap().remove("health_endpoints");
+    let c: Capabilities = serde_json::from_value(v).unwrap();
+    assert_eq!(c.network_admission, NetworkAdmission::None);
+    assert!(c.ingress_endpoints.is_empty());
+    assert!(c.health_endpoints.is_empty());
+    let r = c
+        .admit(&exposure_env(&|s| s.network.ingress = vec!["web".into()]))
+        .unwrap_err();
+    assert_eq!(r.missing_capability.as_deref(), Some("ingress"));
 }
 
 #[test]

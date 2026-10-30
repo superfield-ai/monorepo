@@ -671,6 +671,9 @@ pub struct Config {
     /// independent reviewer; see [`CiSection::require_independent_review`].
     /// Project-only, like `require_test_evidence`.
     pub ci_require_independent_review: Resolved<bool>,
+    /// Whether the merge gate ignores the review verdict; see
+    /// [`CiSection::waive_review`]. Project-only.
+    pub ci_waive_review: Resolved<bool>,
     pub ci_rustc_cache: Resolved<bool>,
     /// See [`CiSection::oci_registry`].
     pub ci_oci_images: Resolved<Vec<String>>,
@@ -766,6 +769,7 @@ impl Default for Config {
             ci_docker_args: Resolved::default_of(Vec::new()),
             ci_require_test_evidence: Resolved::default_of(false),
             ci_require_independent_review: Resolved::default_of(false),
+            ci_waive_review: Resolved::default_of(false),
             ci_rustc_cache: Resolved::default_of(false),
             ci_oci_images: Resolved::default_of(Vec::new()),
             rustc_cache_bin_dir: None,
