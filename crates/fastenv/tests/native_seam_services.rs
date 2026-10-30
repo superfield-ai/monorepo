@@ -33,6 +33,7 @@ use fastenv::conformance::foundation::*;
 use fastenv::conformance::*;
 use fastenv::launcher::barrier::conformance::PlainHold;
 use fastenv::launcher::barrier::host_boot_id;
+use fastenv::launcher::barrier::JobMounts;
 use fastenv::native_foundation::*;
 use fastenv::wire_server::{self, fixture};
 
@@ -349,21 +350,30 @@ impl Sink for Capture {
 }
 
 /// `PlainHold` that accepts a relayed launch and drops the job's relay ends. No relay agent runs.
-struct NoAgentHold(PlainHold);
+///
+/// It also accepts a mounted launch: it RECORDS the `JobMounts` the server decided and starts the job in
+/// the host's own root. It unshares nothing and mounts nothing, so it observes the server's decisions
+/// (which tree, which binds, which mode, and that nothing ran before them) and never the kernel mount.
+/// That is advisory evidence only. `mounts` switches the `mounts_job_root_and_volumes` claim off.
+struct NoAgentHold {
+    inner: PlainHold,
+    mounts: Arc<std::sync::atomic::AtomicBool>,
+    seen: Arc<Mutex<Vec<JobMounts>>>,
+}
 
 impl fastenv::launcher::barrier::HoldLauncher for NoAgentHold {
     fn name(&self) -> String {
         "no-agent-hold".into()
     }
     fn sentinel(&self, tag: &str) -> (String, PathBuf) {
-        self.0.sentinel(tag)
+        self.inner.sentinel(tag)
     }
     fn prepare(
         &self,
         argv: &[String],
         barrier: std::os::fd::OwnedFd,
     ) -> io::Result<fastenv::launcher::barrier::Held> {
-        self.0.prepare(argv, barrier)
+        self.inner.prepare(argv, barrier)
     }
     fn prepare_relayed(
         &self,
@@ -373,7 +383,26 @@ impl fastenv::launcher::barrier::HoldLauncher for NoAgentHold {
         _agent: &fastenv::relay::AgentSpec,
     ) -> io::Result<fastenv::launcher::barrier::Held> {
         drop(job_ends);
-        self.0.prepare(argv, barrier)
+        self.inner.prepare(argv, barrier)
+    }
+    fn mounts_job_root_and_volumes(&self) -> bool {
+        self.mounts.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    fn prepare_mounted(
+        &self,
+        argv: &[String],
+        barrier: std::os::fd::OwnedFd,
+        job_ends: Vec<std::os::fd::OwnedFd>,
+        agent: &fastenv::relay::AgentSpec,
+        mounts: &JobMounts,
+    ) -> io::Result<fastenv::launcher::barrier::Held> {
+        if !mounts.is_empty() {
+            if !self.mounts_job_root_and_volumes() {
+                return Err(io::Error::other("this launcher mounts nothing"));
+            }
+            self.seen.lock().unwrap().push(mounts.clone());
+        }
+        self.prepare_relayed(argv, barrier, job_ends, agent)
     }
 }
 
@@ -387,6 +416,8 @@ struct Rig {
     cache_root: PathBuf,
     volumes: Arc<Volumes>,
     sink: Capture,
+    launcher_mounts: Arc<std::sync::atomic::AtomicBool>,
+    mounts_seen: Arc<Mutex<Vec<JobMounts>>>,
 }
 
 struct Want {
@@ -396,6 +427,12 @@ struct Want {
 }
 
 fn rig(tag: &str, want: Want) -> Rig {
+    rig_with(tag, want, |_, _| {})
+}
+
+type Images = Arc<fastenv::native_foundation::LiveImageAdmission<Registry>>;
+
+fn rig_with(tag: &str, want: Want, tweak: impl FnOnce(&mut wire_server::Config, &Images)) -> Rig {
     let base = PathBuf::from(std::env::var_os("HOME").expect("HOME")).join("tmp");
     std::fs::create_dir_all(&base).unwrap();
     let tmp = tempfile::Builder::new()
@@ -481,10 +518,17 @@ fn rig(tag: &str, want: Want) -> Rig {
             sink: Some(Arc::new(move |_| Ok(Box::new(s.clone()) as Box<dyn Sink>))),
         });
     }
-    let launcher = Arc::new(NoAgentHold(PlainHold {
-        dir: job.clone(),
-        defeat: None,
-    }));
+    tweak(&mut cfg, &images);
+    let launcher_mounts = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let mounts_seen = Arc::new(Mutex::new(Vec::new()));
+    let launcher = Arc::new(NoAgentHold {
+        inner: PlainHold {
+            dir: job.clone(),
+            defeat: None,
+        },
+        mounts: launcher_mounts.clone(),
+        seen: mounts_seen.clone(),
+    });
     let server = wire_server::Server::open(cfg, launcher, Box::new(host.probe())).unwrap();
     Rig {
         _tmp: tmp,
@@ -496,6 +540,8 @@ fn rig(tag: &str, want: Want) -> Rig {
         cache_root,
         volumes,
         sink,
+        launcher_mounts,
+        mounts_seen,
     }
 }
 
@@ -1005,4 +1051,388 @@ fn a_fully_configured_server_observes_every_integration_wired_and_still_never_pa
     // Defeat run: take the configuration away again and the integration is refused.
     let bare = rig_without_volumes();
     assert!(!wiring(&observe(&bare.server), Integration::FencedVolumes).is_wired());
+}
+
+// ---- the job's root and volume mounts (fastenv-launcher-job-root-and-volume-mounts) ------------------
+//
+// ADVISORY. The launcher here is `NoAgentHold`: it records the `JobMounts` the real server decided and
+// does not mount. Observed: which tree, which binds, which mode, and that every refusal happens before
+// the entrypoint can run. NOT observed: the kernel mount, the pivot into the tree, a write through a
+// read-only bind. Those need the unshared user namespace and the installed fastenv-ns on a grant host
+// (`tests/grant_host.rs`, `grant_host_the_pinned_tree_is_the_root_and_a_volume_is_bound`).
+
+fn mount_at(name: &str, path: &str, read_only: bool) -> VolumeMount {
+    VolumeMount {
+        name: name.into(),
+        path: path.into(),
+        read_only,
+    }
+}
+
+fn data_volume(rig: &Rig) {
+    rig.volumes
+        .create(
+            new_volume("data"),
+            rig.server.ledger(),
+            "grant-root",
+            fastenv::quota::admission::StorageCapability::PROVEN_TODAY,
+        )
+        .unwrap();
+}
+
+const BOTH: Want = Want {
+    images: true,
+    volumes: true,
+    telemetry: false,
+};
+
+/// Replace the pinned tree's `run.sh` the way an attacker with the daemon's uid could.
+fn tamper(cache_root: &Path) {
+    let run_sh = walk(cache_root, "run.sh").expect("the unpacked tree holds run.sh");
+    let dir = run_sh.parent().unwrap();
+    let mut perms = std::fs::metadata(dir).unwrap().permissions();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
+    std::fs::set_permissions(dir, perms).unwrap();
+    std::fs::remove_file(&run_sh).unwrap();
+    std::fs::write(&run_sh, b"evil\n").unwrap();
+}
+
+fn activate(rig: &Rig, who: &AdmittedAuthority, service: &str, n: u64, inc: &str) -> Value {
+    rig.call(
+        Some(who),
+        service,
+        n,
+        Some(1),
+        Some(inc),
+        json!({"op": "activate"}),
+    )
+}
+
+#[test]
+fn the_pinned_tree_is_the_jobs_root_and_a_volume_is_bound_with_its_fence() {
+    let rig = rig("jr-root", BOTH);
+    data_volume(&rig);
+    std::fs::write(rig.volumes.data_dir("data").join("keep"), b"data").unwrap();
+    let who = rig.who(&[&rig.digest]);
+    rig.create(
+        &who,
+        "render",
+        60,
+        &rig.spec("render", &[], vec![mount_at("data", "/app", false)]),
+    );
+    let r = rig.prepare(Some(&who), "render", 61, 1);
+    assert_eq!(r["result"]["state"], json!("succeeded"), "{r}");
+    let inc = inc_of(&r);
+    let seen = rig.mounts_seen.lock().unwrap().clone();
+    assert_eq!(
+        seen.len(),
+        1,
+        "the launcher was asked for one mounted launch"
+    );
+    let root = seen[0].root.clone().expect("the pinned tree is the root");
+    assert!(
+        root.starts_with(&rig.cache_root) && root.join("app/run.sh").is_file(),
+        "the root is the cache's pinned tree: {root:?}"
+    );
+    assert_eq!(
+        seen[0].binds,
+        vec![fastenv::ns::Bind {
+            source: rig.volumes.data_dir("data"),
+            target: PathBuf::from("/app"),
+            read_only: false,
+        }],
+        "one writable bind of the operator's data directory"
+    );
+    let rec = rig.volumes.get("data").unwrap();
+    assert_eq!(rec.attachments.len(), 1);
+    assert_eq!(rec.attachments[0].access, Access::ExclusiveWrite);
+    assert!(!rig.job.join("ran-render").exists(), "prepare ran no code");
+
+    let a = activate(&rig, &who, "render", 62, &inc);
+    assert_eq!(a["ok"], json!(true), "{a}");
+    let st = rig.call(
+        Some(&who),
+        "render",
+        63,
+        Some(1),
+        Some(&inc),
+        json!({"op": "stop", "grace_secs": 1}),
+    );
+    assert_eq!(st["ok"], json!(true), "{st}");
+    assert!(rig.images.holders().is_empty(), "stop releases the pin");
+    assert!(
+        rig.volumes.get("data").unwrap().attachments.is_empty(),
+        "stop detaches the volume"
+    );
+    let rm = rig.call(
+        Some(&who),
+        "render",
+        64,
+        Some(1),
+        Some(&inc),
+        json!({"op": "remove"}),
+    );
+    assert_eq!(rm["ok"], json!(true), "{rm}");
+    assert_eq!(
+        std::fs::read(rig.volumes.data_dir("data").join("keep")).unwrap(),
+        b"data",
+        "data is never deleted"
+    );
+}
+
+#[test]
+fn a_read_only_volume_is_bound_read_only_as_a_reader() {
+    let rig = rig("jr-ro", BOTH);
+    data_volume(&rig);
+    let who = rig.who(&[&rig.digest]);
+    rig.create(
+        &who,
+        "render",
+        65,
+        &rig.spec("render", &[], vec![mount_at("data", "/app", true)]),
+    );
+    let r = rig.prepare(Some(&who), "render", 66, 1);
+    assert_eq!(r["result"]["state"], json!("succeeded"), "{r}");
+    let seen = rig.mounts_seen.lock().unwrap().clone();
+    assert!(seen[0].binds[0].read_only, "{seen:?}");
+    assert_eq!(
+        rig.volumes.get("data").unwrap().attachments[0].access,
+        Access::ReadOnly
+    );
+    assert_eq!(rig.volumes.get("data").unwrap().generation, 0);
+}
+
+#[test]
+fn a_mount_point_missing_from_the_image_is_refused_and_nothing_is_held() {
+    let rig = rig("jr-nopoint", BOTH);
+    data_volume(&rig);
+    let who = rig.who(&[&rig.digest]);
+    rig.create(
+        &who,
+        "render",
+        67,
+        &rig.spec("render", &[], vec![mount_at("data", "/nope", false)]),
+    );
+    let r = rig.prepare(Some(&who), "render", 68, 1);
+    assert!(refused_text(&r).contains("mount-refused"), "{r}");
+    assert!(rig.mounts_seen.lock().unwrap().is_empty());
+    assert!(rig.images.holders().is_empty(), "the pin is given back");
+    assert!(rig.volumes.get("data").unwrap().attachments.is_empty());
+    assert!(!rig.job.join("ran-render").exists());
+}
+
+#[test]
+fn an_unfenced_volume_is_refused_after_the_hold_and_abandon_releases_pin_and_attachment() {
+    let rig = rig("jr-foreign", BOTH);
+    data_volume(&rig);
+    let who = rig.who(&[&rig.digest]);
+    // The volume belongs to scope shop/render. Another service may not write it.
+    rig.create(
+        &who,
+        "intruder",
+        69,
+        &rig.spec("intruder", &[], vec![mount_at("data", "/app", false)]),
+    );
+    let r = rig.prepare(Some(&who), "intruder", 70, 1);
+    assert_eq!(r["ok"], json!(false), "{r}");
+    assert!(refused_text(&r).contains("volumes"), "{r}");
+    assert!(!rig.job.join("ran-intruder").exists(), "no code ran");
+    assert!(rig.images.holders().is_empty(), "abandon released the pin");
+    assert!(
+        rig.volumes.get("data").unwrap().attachments.is_empty(),
+        "nothing stays attached"
+    );
+}
+
+#[test]
+fn a_revoked_writer_grant_refuses_activation_and_runs_no_code() {
+    struct Proven;
+    impl fastenv::quota::volume::Liveness for Proven {
+        fn life(&self, _: &str) -> fastenv::quota::volume::Life {
+            fastenv::quota::volume::Life::Terminated
+        }
+    }
+    let rig = rig("jr-revoked", BOTH);
+    data_volume(&rig);
+    let who = rig.who(&[&rig.digest]);
+    rig.create(
+        &who,
+        "render",
+        71,
+        &rig.spec("render", &[], vec![mount_at("data", "/app", false)]),
+    );
+    let r = rig.prepare(Some(&who), "render", 72, 1);
+    let inc = inc_of(&r);
+    // An operator hand-over with proof that the old writer is over: its grant is revoked.
+    rig.volumes
+        .attach(
+            PRINCIPAL,
+            "shop/render",
+            "data",
+            "successor",
+            Access::ExclusiveWrite,
+            1,
+            &Proven,
+        )
+        .unwrap();
+    let a = activate(&rig, &who, "render", 73, &inc);
+    assert!(refused_text(&a).contains("grant-revoked"), "{a}");
+    assert!(!rig.job.join("ran-render").exists(), "no image code ran");
+}
+
+#[test]
+fn a_revoked_reader_grant_refuses_activation() {
+    let rig = rig("jr-revoked-ro", BOTH);
+    data_volume(&rig);
+    let who = rig.who(&[&rig.digest]);
+    rig.create(
+        &who,
+        "render",
+        74,
+        &rig.spec("render", &[], vec![mount_at("data", "/app", true)]),
+    );
+    let inc = inc_of(&rig.prepare(Some(&who), "render", 75, 1));
+    let life = JournalLiveness(rig.server.journal());
+    assert!(rig.volumes.detach(PRINCIPAL, "data", &inc, &life).unwrap());
+    let a = activate(&rig, &who, "render", 76, &inc);
+    assert!(refused_text(&a).contains("grant-revoked"), "{a}");
+    assert!(!rig.job.join("ran-render").exists());
+}
+
+#[test]
+fn a_launcher_that_mounts_nothing_is_refused_as_unsupported_before_any_launch() {
+    let rig = rig("jr-nomount", BOTH);
+    data_volume(&rig);
+    rig.launcher_mounts
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    // The foundation no longer publishes the integrations the server cannot serve.
+    let o = observe(&rig.server);
+    assert!(!wiring(&o, Integration::AuthorizedImages).is_wired());
+    assert!(!wiring(&o, Integration::FencedVolumes).is_wired());
+    let who = rig.who(&[&rig.digest]);
+    rig.create(&who, "render", 77, &rig.spec("render", &[], vec![]));
+    let r = rig.prepare(Some(&who), "render", 78, 1);
+    assert_eq!(r["ok"], json!(false), "{r}");
+    assert!(
+        refused_text(&r).contains("job-root-and-volume-mounts"),
+        "{r}"
+    );
+    assert!(rig.images.holders().is_empty());
+    assert!(!rig.job.join("ran-render").exists());
+    // Control: the same server with a mounting launcher is wired.
+    rig.launcher_mounts
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let o = observe(&rig.server);
+    assert!(wiring(&o, Integration::AuthorizedImages).is_wired());
+    assert!(wiring(&o, Integration::FencedVolumes).is_wired());
+}
+
+/// Admits through the real cache, then edits the pinned tree before the server asks for the root:
+/// the window `job_root` verification exists to close.
+struct TamperAfterAdmit {
+    inner: Images,
+    cache_root: PathBuf,
+}
+
+impl wire_server::ImageAdmission for TamperAfterAdmit {
+    fn admit(
+        &self,
+        who: &AdmittedAuthority,
+        image: &ImageRef,
+        holder: &str,
+        now_secs: u64,
+    ) -> Result<(), String> {
+        self.inner.admit(who, image, holder, now_secs)?;
+        tamper(&self.cache_root);
+        Ok(())
+    }
+    fn recheck(&self, holder: &str) -> Result<(), String> {
+        self.inner.recheck(holder)
+    }
+    fn release(&self, holder: &str) {
+        self.inner.release(holder)
+    }
+    fn job_root(&self, holder: &str, verify: bool) -> Result<Option<PathBuf>, String> {
+        wire_server::ImageAdmission::job_root(&*self.inner, holder, verify)
+    }
+}
+
+fn tampering_rig(tag: &str, defeat: bool) -> Rig {
+    rig_with(tag, BOTH, |cfg, images| {
+        let root = images.cache.root().to_path_buf();
+        cfg.images = Some(Arc::new(TamperAfterAdmit {
+            inner: images.clone(),
+            cache_root: root,
+        }));
+        if defeat {
+            cfg.defeat = wire_server::Defeat::NoMountVerification;
+        }
+    })
+}
+
+#[test]
+fn a_tampered_tree_is_refused_before_the_mount_and_runs_no_code() {
+    let rig = tampering_rig("jr-tamper", false);
+    let who = rig.who(&[&rig.digest]);
+    rig.create(&who, "render", 80, &rig.spec("render", &[], vec![]));
+    let r = rig.prepare(Some(&who), "render", 81, 1);
+    assert_eq!(r["ok"], json!(false), "{r}");
+    assert!(refused_text(&r).contains("image"), "{r}");
+    assert!(
+        rig.mounts_seen.lock().unwrap().is_empty(),
+        "no mount was asked for"
+    );
+    assert!(rig.images.holders().is_empty(), "the pin is given back");
+    assert!(!rig.job.join("ran-render").exists());
+}
+
+#[test]
+fn defeat_run_without_tree_verification_a_tampered_image_becomes_the_root() {
+    let rig = tampering_rig("jr-tamper-defeat", true);
+    let who = rig.who(&[&rig.digest]);
+    rig.create(&who, "render", 82, &rig.spec("render", &[], vec![]));
+    let r = rig.prepare(Some(&who), "render", 83, 1);
+    // The mutation accepts the tampered tree and hands it to the launcher as the job's root. The
+    // implementation (the test above) refuses the identical sequence.
+    assert_eq!(r["result"]["state"], json!("succeeded"), "{r}");
+    let seen = rig.mounts_seen.lock().unwrap().clone();
+    let root = seen[0].root.clone().unwrap();
+    assert_eq!(
+        std::fs::read(root.join("app/run.sh")).unwrap(),
+        b"evil\n",
+        "the tampered file is what the job would run"
+    );
+}
+
+#[test]
+fn defeat_run_without_the_writer_fence_a_second_writer_is_accepted() {
+    let rig = rig("jr-fence-defeat", BOTH);
+    data_volume(&rig);
+    let who = rig.who(&[&rig.digest]);
+    rig.create(
+        &who,
+        "render",
+        84,
+        &rig.spec("render", &[], vec![mount_at("data", "/app", false)]),
+    );
+    let _inc = inc_of(&rig.prepare(Some(&who), "render", 85, 1));
+    let life = JournalLiveness(rig.server.journal());
+    let attempt = |who: &str| {
+        rig.volumes.attach(
+            PRINCIPAL,
+            "shop/render",
+            "data",
+            who,
+            Access::ExclusiveWrite,
+            1,
+            &life,
+        )
+    };
+    assert!(
+        matches!(attempt("second"), Err(VolumeError::WriterAttached { .. })),
+        "the implementation refuses a second live writer"
+    );
+    rig.volumes.set_defeat(VolumeDefeat::NoFencing);
+    assert!(attempt("second").is_ok(), "the mutation accepts it");
+    rig.volumes.set_defeat(VolumeDefeat::None);
 }

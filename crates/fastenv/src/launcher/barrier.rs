@@ -189,6 +189,95 @@ pub trait HoldLauncher: Send + Sync {
             agent.endpoints.len()
         )))
     }
+
+    /// True only for a launcher that makes `JobMounts::root` the job's root and binds
+    /// `JobMounts::binds` into it (`fastenv-launcher-job-root-and-volume-mounts`). The default is
+    /// `false`: a launcher that mounts nothing says so, and the server refuses a job that needs a
+    /// mount before it charges or launches anything.
+    fn mounts_job_root_and_volumes(&self) -> bool {
+        false
+    }
+
+    /// Start `argv` held at the barrier, as `prepare_relayed`, with `mounts` applied: the verified
+    /// image tree is the job's root and each volume is bound into it. Empty mounts are the plain
+    /// relayed launch. The default refuses non-empty mounts rather than start the job in the
+    /// launcher's own root or without its volume: a job that asked for a mount never runs without it.
+    fn prepare_mounted(
+        &self,
+        argv: &[String],
+        barrier: OwnedFd,
+        job_ends: Vec<OwnedFd>,
+        agent: &crate::relay::AgentSpec,
+        mounts: &JobMounts,
+    ) -> io::Result<Held> {
+        if mounts.is_empty() {
+            return self.prepare_relayed(argv, barrier, job_ends, agent);
+        }
+        Err(io::Error::other(format!(
+            "launcher {} mounts no job root or volume, so it cannot start a job granted one",
+            self.name()
+        )))
+    }
+}
+
+/// What the server asks a launcher to mount, decided and verified by the server before the launch.
+/// Nothing here widens a privilege: a launcher binds these inside the job's own mount namespace
+/// (`ns::RunSpec`, `build_root`), never on the host, and the rootless policy is unchanged.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct JobMounts {
+    /// The job's root: the pinned, verified, immutable image tree. `None` is a job whose image the
+    /// daemon did not admit (no `Config::images`), which keeps the launcher's own root.
+    pub root: Option<PathBuf>,
+    /// Volumes bound into the root. A read-only bind is read-only inside the job. A writable bind is
+    /// granted only to the one exclusive writer the journal's liveness proof admits.
+    pub binds: Vec<crate::ns::Bind>,
+}
+
+impl JobMounts {
+    pub fn is_empty(&self) -> bool {
+        self.root.is_none() && self.binds.is_empty()
+    }
+
+    /// Set this on a `ns::RunSpec`, for a launcher that runs fastenv-ns. The root and binds replace
+    /// the spec's own, so a spec cannot keep a root the daemon did not verify.
+    pub fn apply(&self, spec: &mut crate::ns::RunSpec) {
+        if let Some(r) = &self.root {
+            spec.root = r.clone();
+        }
+        spec.binds = self.binds.clone();
+    }
+
+    /// The structural checks every launcher relies on. A mount path that is relative, climbs with
+    /// `..`, names the root itself, or repeats is refused.
+    pub fn check_shape(&self) -> Result<(), String> {
+        let clean = |p: &Path| {
+            p.is_absolute()
+                && p.components()
+                    .all(|c| !matches!(c, std::path::Component::ParentDir))
+        };
+        if let Some(r) = &self.root {
+            if !clean(r) {
+                return Err(format!("root {} is not a clean absolute path", r.display()));
+            }
+        }
+        let mut seen: Vec<&Path> = Vec::new();
+        for b in &self.binds {
+            if !clean(&b.source) || !clean(&b.target) {
+                return Err(format!(
+                    "bind {} is not a clean absolute path",
+                    b.target.display()
+                ));
+            }
+            if b.target == Path::new("/") {
+                return Err("a bind cannot replace the job root".to_owned());
+            }
+            if seen.contains(&b.target.as_path()) {
+                return Err(format!("{} is bound twice", b.target.display()));
+            }
+            seen.push(&b.target);
+        }
+        Ok(())
+    }
 }
 
 /// A started, held job.
@@ -770,5 +859,123 @@ pub mod conformance {
                 Some((ns::Step::Barrier, libc::ECANCELED))
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod mount_tests {
+    use super::*;
+    use crate::ns::Bind;
+
+    fn bind(target: &str, ro: bool) -> Bind {
+        Bind {
+            source: PathBuf::from("/vol/data"),
+            target: PathBuf::from(target),
+            read_only: ro,
+        }
+    }
+
+    struct Bare;
+    impl HoldLauncher for Bare {
+        fn name(&self) -> String {
+            "bare".into()
+        }
+        fn sentinel(&self, _: &str) -> (String, PathBuf) {
+            (String::new(), PathBuf::new())
+        }
+        fn prepare(&self, _: &[String], _: OwnedFd) -> io::Result<Held> {
+            Err(io::Error::other("plain prepare reached"))
+        }
+    }
+
+    fn fd() -> OwnedFd {
+        Barrier::new(IncarnationId::parse("inc-00000000-0000-4000-8000-000000000001").unwrap())
+            .unwrap()
+            .1
+    }
+
+    #[test]
+    fn a_launcher_that_mounts_nothing_refuses_a_mounted_job_and_says_so() {
+        assert!(!Bare.mounts_job_root_and_volumes());
+        let m = JobMounts {
+            root: Some(PathBuf::from("/cache/trees/abc")),
+            binds: vec![],
+        };
+        let e = Bare
+            .prepare_mounted(&[], fd(), vec![], &Default::default(), &m)
+            .err()
+            .unwrap();
+        assert!(
+            e.to_string().contains("mounts no job root or volume"),
+            "{e}"
+        );
+        // Empty mounts are the plain launch: the default reaches `prepare`.
+        let e = Bare
+            .prepare_mounted(
+                &[],
+                fd(),
+                vec![],
+                &Default::default(),
+                &JobMounts::default(),
+            )
+            .err()
+            .unwrap();
+        assert!(e.to_string().contains("plain prepare reached"), "{e}");
+    }
+
+    #[test]
+    fn mount_shapes_that_could_escape_or_collide_are_refused() {
+        let ok = JobMounts {
+            root: Some(PathBuf::from("/cache/trees/abc")),
+            binds: vec![bind("/data", false), bind("/ro", true)],
+        };
+        assert_eq!(ok.check_shape(), Ok(()));
+        for bad in [
+            JobMounts {
+                root: Some(PathBuf::from("relative")),
+                binds: vec![],
+            },
+            JobMounts {
+                root: None,
+                binds: vec![bind("/a/../etc", false)],
+            },
+            JobMounts {
+                root: None,
+                binds: vec![bind("/", false)],
+            },
+            JobMounts {
+                root: None,
+                binds: vec![bind("/data", false), bind("/data", true)],
+            },
+        ] {
+            assert!(bad.check_shape().is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn apply_replaces_the_spec_root_and_binds_so_the_daemon_decides_both() {
+        let mut spec = crate::ns::RunSpec::parse(
+            &[
+                "--root",
+                "/somewhere/else",
+                "--bind",
+                "/x",
+                "/y",
+                "rw",
+                "--",
+                "/bin/true",
+            ]
+            .map(std::ffi::OsString::from),
+        )
+        .unwrap();
+        let m = JobMounts {
+            root: Some(PathBuf::from("/cache/trees/abc")),
+            binds: vec![bind("/data", true)],
+        };
+        m.apply(&mut spec);
+        assert_eq!(spec.root, PathBuf::from("/cache/trees/abc"));
+        assert_eq!(spec.binds, vec![bind("/data", true)]);
+        let args = spec.to_args();
+        assert!(args.windows(4).any(|w| w[0] == "--bind" && w[3] == "ro"));
     }
 }

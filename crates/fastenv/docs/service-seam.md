@@ -704,12 +704,12 @@ result is advisory wiring evidence: it launches nothing and is never grant-tier 
 | Integration               | Observed wired when                                                    | Wired in                                                                                          |
 | ------------------------- | ---------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------- |
 | `authenticated-client`    | always: `Server::open` builds the socket grant authority               | `serve_connection`                                                                                |
-| `authorized-images`       | `Config::images` is set                                                | `do_prepare` admits and pins, `do_activate` rechecks, `release_held` releases                     |
+| `authorized-images`       | `Config::images` is set and the launcher mounts a job root             | `do_prepare` admits and pins, `do_activate` rechecks, `release_held` releases                     |
 | `lifecycle-journal`       | every served mutation is advertised on a durable journal, generations  | `mutate`                                                                                          |
 | `streams`                 | `events` is advertised                                                 | `wire_streams` (`logs` only where a capture spool is configured)                                  |
 | `controller-reservations` | an operator replica ceiling exists in `worker_max`                     | `reservations`                                                                                    |
 | `network-and-health`      | a relay table declares an ingress or health endpoint                   | `relay`                                                                                           |
-| `fenced-volumes`          | `Config::volumes` is set                                               | `attach_volumes` in `do_prepare`, `detach_volumes` in `do_remove` and `abandon_prepared`          |
+| `fenced-volumes`          | `Config::volumes` is set and the launcher mounts volumes               | `attach_volumes` in `do_prepare`, `detach_volumes` in `do_remove` and `abandon_prepared`          |
 | `telemetry`               | `Config::telemetry` is set                                             | `enable_telemetry` in `do_prepare`, `Started` in `do_activate`, `Stopped` and shutdown in release |
 | `cleanup`                 | always: `Server::open` reconciles and enrolls deadlines before serving | `recovery::reconcile`                                                                             |
 
@@ -742,11 +742,9 @@ A per-service collector choice needs a spec change and is not made here.
 
 Not claimed, and the reason:
 
-- The pinned image tree is verified and held but is not the job's root. `HoldLauncher::prepare_relayed`
-  takes only argv, a barrier and relay descriptors, so the launcher still runs the spec command in its own
-  root. No open feature in `ACTIVE_OWNERS` owns running from the pinned tree, and no canon section I searched (`service-seam.md` "Layer cache" and "Live registry source", `prd.md`) assigns it. It needs a plan feature before any claim.
-- A volume's data directory is attached and fenced but is not mounted into the job, for the same launcher
-  reason. `check_write` is therefore not called on a write path: the fence is at attach.
+- The pinned image tree as the job's root and the volume mounts are now implemented as a contract and are
+  recorded in "The job's root and volume mounts, as implemented". The kernel mount itself is not observed
+  without a grant host.
 - The image admission policy revision is an input (`LiveImageAdmission::policy_revision`), as in
   `registry_source`. The registry enrollment is in memory and does not survive a restart.
 - The telemetry run drives a launcher that drops the job's relay ends, so no collector connection was
@@ -769,6 +767,60 @@ The six catalog rows moved to this feature (`grant-isolation`,
 grant host, and none exists. `Server::open` still defaults `profiles` to `native-worker`, which `accept`
 refuses as forged completeness until the profile's own feature passes. A server serving the
 `contract-v1-core` profile only is what the integration tests use.
+
+### The job's root and volume mounts, as implemented
+
+Feature `fastenv-launcher-job-root-and-volume-mounts` (`crates/fastenv/src/launcher/barrier.rs`,
+`wire_server.rs`, `native_foundation.rs`). Evidence is advisory unless stated: see "Not observed".
+
+Contract. `HoldLauncher::prepare_mounted(argv, barrier, job_ends, agent, &JobMounts)` is the one launch the
+server calls. `JobMounts { root, binds }` holds the pinned, verified image tree as `root` and each volume as a
+`ns::Bind`. A launcher that mounts them says so with `mounts_job_root_and_volumes() -> true`. The default says
+`false`, and the default `prepare_mounted` refuses non-empty mounts instead of starting the job in the
+launcher's own root or without its volume. `JobMounts::apply` sets a `ns::RunSpec`'s root and binds for a
+launcher that runs fastenv-ns, so the daemon decides both and a spec cannot keep an unverified root.
+fastenv-ns already binds inside the job's own mount namespace (`build_root`), so no host privilege is added
+and the rootless policy is unchanged.
+
+Server behaviour, in `do_prepare` order:
+
+1. `admit_image` pins and verifies the tree. `check_volumes_named` refuses a daemon with no volumes.
+2. `plan_mounts` runs before anything is charged or launched. The root is `ImageAdmission::job_root(holder,
+   verify = true)`, which rechecks the pin and the tree against its manifest again, so an edit between the
+   pin and the launch refuses (field `image`, capability `image-admission`). Each spec volume becomes a bind
+   of `Volumes::data_dir` at the spec's `path`, read-only exactly when the spec says so. The mount point must
+   already be a real directory of the verified tree, reached without a symlink: making one would change the
+   immutable tree, so a missing one is refused `mount-refused`. A launcher that does not mount is refused
+   with field `launcher` and capability `job-root-and-volume-mounts` before any cgroup exists.
+3. The launcher holds the job. `attach_volumes` then takes the fence: a reader, or the one exclusive writer
+   the journal's liveness proof admits. The grants are kept per incarnation. A refusal abandons the held job,
+   releases the pin and detaches. No code has run.
+4. `do_activate` proves every grant is still current (`recheck_volumes`) beside the image recheck. A writer
+   whose token was superseded, or a reader whose attachment is gone, refuses with `grant-revoked` and the job
+   stays held and runs nothing.
+5. `stop`, `remove` and abandon release the pin and detach the volume. `stop` previously did not detach a
+   volume. It now does, with the killed and reaped cgroup as proof. Data is never deleted.
+
+`native_foundation::observe` publishes `authorized-images` and `fenced-volumes` as wired only when the
+launcher mounts. With a launcher that does not, they are refused as unsupported with that reason.
+
+Implementer defaults, not owner decisions: the mount point must pre-exist in the image (no overlay is added
+to create one), and the rw bind is requested at launch while the fence is taken right after the hold and
+re-proven at activation. Both are the conservative options. Neither changes a canon document.
+
+Defeat runs (`tests/native_seam_services.rs`): `defeat_run_without_tree_verification_a_tampered_image_becomes_the_root`
+(`Defeat::NoMountVerification` hands the launcher a tampered tree that
+`a_tampered_tree_is_refused_before_the_mount_and_runs_no_code` refuses) and
+`defeat_run_without_the_writer_fence_a_second_writer_is_accepted` (`VolumeDefeat::NoFencing`).
+
+Not observed here, and so not claimed: the sandbox has no grant host and the test launcher
+(`NoAgentHold`) records the `JobMounts` and mounts nothing. No kernel mount, no pivot into a pinned tree and
+no write through a read-only bind was observed with a pinned tree. The grant-host test
+`grant_host_job_mounts_bind_a_volume_writable_and_another_read_only` (`tests/grant_host.rs`) drives the
+installed fastenv-ns with `JobMounts::apply` and has not run, and it uses the harness's stand-in root, not a
+cache tree. No production launcher implements `mounts_job_root_and_volumes` yet (the only `HoldLauncher`s
+are test fixtures and the grant-host harness), and `fastenv serve` does not open this server. A job with an
+admitted image or a volume is therefore refused as unsupported until one does.
 
 ### Layer cache, as implemented
 
@@ -2473,6 +2525,10 @@ Not claimed, and the reason:
 | `readiness`              | `relay`: the path is not one the declared endpoint scopes                                                                 | `readiness`           | `health:health-path-not-scoped` |
 | `limits.disk_bytes`      | The provider declares neither `hard` nor `observed`                                                                       | `limits.disk_bytes`   | `disk`                          |
 | `image.digest`           | Not `sha256:` and 64 hex characters                                                                                       | `image.digest`        | none                            |
+| `image` (native server)  | The pinned tree no longer matches its manifest when the root is chosen, or the pin is lost                                | `image`               | `image-admission`               |
+| `volumes` (native server) | A mount point is not a plain directory of the image, the data directory is missing, or a path is not clean              | `volumes`             | `volumes`                       |
+| `launcher` (native server) | The launcher mounts no job root or volume and the job has an admitted image or a volume                                 | `launcher`            | `job-root-and-volume-mounts`    |
+| `activate` (native server) | A volume grant was superseded or revoked since `prepare` (`grant-revoked`)                                              | `volumes`             | `volumes`                       |
 
 `network.ingress` and `readiness` are the only two fields whose rule depends on
 `Capabilities::network_admission`. Under `provider` the shared `admit` reads
