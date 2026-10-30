@@ -106,7 +106,12 @@ struct World {
 }
 
 /// A flowd of `profile` whose project runs one step `command`, the adapter in front of it, and its listener.
-async fn world(name: &str, profile: InstallProfile, command: &str, state: Option<PathBuf>) -> World {
+async fn world(
+    name: &str,
+    profile: InstallProfile,
+    command: &str,
+    state: Option<PathBuf>,
+) -> World {
     let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
     let root = scratch(name);
     let repo = root.join("repo");
@@ -164,7 +169,7 @@ async fn world(name: &str, profile: InstallProfile, command: &str, state: Option
         )
         .unwrap(),
     );
-    let key = Arc::new(ReceiptKey::generate("rk-platform", "node-platform").unwrap());
+    let key = Arc::new(ReceiptKey::generate("rk-0a1b2c3d4e5f6071", "node-platform").unwrap());
     let runs = Arc::new(AtomicUsize::new(0));
     let engine = Arc::new(
         AttemptEngine::new(projects, durable, root.join("repos"), root.join("runs"))
@@ -355,7 +360,10 @@ async fn a_protected_flowd_signs_a_receipt_the_adapter_returns_untouched() {
 
     let op = operation("op-aaaa-0001", &w.sha, &digest);
     let (status, doc) = call(&w.http, "POST", "/operations", Some(&op)).await;
-    assert_eq!((status, doc["operation_id"].as_str()), (202, Some("op-aaaa-0001")));
+    assert_eq!(
+        (status, doc["operation_id"].as_str()),
+        (202, Some("op-aaaa-0001"))
+    );
     // A retry of the same ID is held already and starts nothing.
     let (status, _) = call(&w.http, "POST", "/operations", Some(&op)).await;
     assert_eq!(status, 409);
@@ -381,7 +389,10 @@ async fn a_protected_flowd_signs_a_receipt_the_adapter_returns_untouched() {
     assert_eq!(p["cleanup_confirmed"], true);
     assert!(report["receipt"]["signature"].as_str().unwrap().len() == 128);
     // Nothing of the attempt is alive.
-    assert_eq!(report["inventory"], json!({ "children": [], "credential_grants": [] }));
+    assert_eq!(
+        report["inventory"],
+        json!({ "children": [], "credential_grants": [] })
+    );
     // The artifacts carry their own digests, and the receipt artifact is the receipt.
     let artifacts = report["artifacts"].as_array().unwrap();
     for a in artifacts {
@@ -392,11 +403,14 @@ async fn a_protected_flowd_signs_a_receipt_the_adapter_returns_untouched() {
         .iter()
         .find(|a| a["name"] == "flowd-receipt.json")
         .expect("a receipt artifact");
-    let stored: Value = serde_json::from_slice(&decode_b64(r["content_base64"].as_str().unwrap()))
-        .unwrap();
+    let stored: Value =
+        serde_json::from_slice(&decode_b64(r["content_base64"].as_str().unwrap())).unwrap();
     assert_eq!(stored, report["receipt"]);
     assert!(artifacts.iter().any(|a| a["name"] == "attempt.json"));
-    assert!(report["logs"].as_str().unwrap().contains("== ci == exit Some(0)"));
+    assert!(report["logs"]
+        .as_str()
+        .unwrap()
+        .contains("== ci == exit Some(0)"));
 
     let (status, _) = call(&w.http, "GET", "/operations/op-never-held", None).await;
     assert_eq!(status, 404);
@@ -462,7 +476,10 @@ async fn a_cancel_stops_the_attempt_and_reports_it_gone() {
     let report = settled(&w.http, "op-dddd-0001").await;
     assert_eq!(report["status"], "canceled", "{report}");
     assert!(report.get("receipt").is_none(), "{report}");
-    assert_eq!(report["inventory"], json!({ "children": [], "credential_grants": [] }));
+    assert_eq!(
+        report["inventory"],
+        json!({ "children": [], "credential_grants": [] })
+    );
     let (status, _) = call(&w.http, "POST", "/operations/op-never-held/cancel", None).await;
     assert_eq!(status, 404);
     let _ = std::fs::remove_dir_all(&w.root);
@@ -504,7 +521,13 @@ async fn a_request_that_is_not_a_pinned_docker_ci_run_is_refused_and_starts_noth
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_restarted_adapter_still_holds_a_finished_operation() {
     let state = scratch("state");
-    let w = world("restart", InstallProfile::Protected, "exit 0", Some(state.clone())).await;
+    let w = world(
+        "restart",
+        InstallProfile::Protected,
+        "exit 0",
+        Some(state.clone()),
+    )
+    .await;
     let digest = manifest_digest(&w).await;
     let op = operation("op-aaab-0001", &w.sha, &digest);
     assert_eq!(call(&w.http, "POST", "/operations", Some(&op)).await.0, 202);
@@ -512,7 +535,10 @@ async fn a_restarted_adapter_still_holds_a_finished_operation() {
     assert_eq!(first["status"], "succeeded", "{first}");
 
     // A second adapter over the same state directory answers the same report and holds the ID.
-    let again = Adapter::new(w.client.clone() as Arc<dyn FlowdClient>, Some(state.clone()));
+    let again = Adapter::new(
+        w.client.clone() as Arc<dyn FlowdClient>,
+        Some(state.clone()),
+    );
     assert_eq!(again.resume().unwrap(), 0);
     assert_eq!(again.report("op-aaab-0001").unwrap(), first);
     assert_eq!(again.submit(op.to_string().as_bytes()).0, 409);

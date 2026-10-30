@@ -12,9 +12,9 @@
 //! - `POST /operations/<id>/cancel` asks flowd to cancel that exact attempt. A repeat is harmless.
 //!
 //! **What flowd decides, and what this adapter never does.** The adapter holds no policy and signs nothing. It
-//! begins an attempt on the project Platform named (`project_id`), at the commit Platform pinned, expecting the
-//! workflow digest Platform pinned (`ExecutionSpec.workflow_digest`, which flowd compares with the manifest it
-//! resolved). flowd resolves the steps, runs them under its own uid, and signs the receipt only for a whole
+//! begins an attempt on the project Platform named (`project_id`), at the commit Platform pinned. It refuses to
+//! run a step when the manifest digest flowd resolved is not the `workflow_digest` Platform pinned (the authority
+//! refuses a caller-sent `spec.workflow_digest` until it registers a resolved digest, so the check is here). flowd resolves the steps, runs them under its own uid, and signs the receipt only for a whole
 //! successful attempt. The adapter returns that receipt untouched, exactly as `GetExecution` reported it.
 //! Whether the receipt makes a request green is Platform's check, never this adapter's: a same-uid developer
 //! flowd signs a developer-profile receipt, this adapter relays it, and Platform ends the request
@@ -249,8 +249,8 @@ impl Adapter {
         let spec = ExecutionSpec {
             project_id: pin.project_id.clone(),
             source_oid: pin.commit_sha.clone(),
-            // flowd compares this with the manifest it resolved and refuses a mismatch.
-            workflow_digest: pin.workflow_digest.clone(),
+            // The expected digest is checked here against the manifest flowd resolved, not sent: the
+            // authority refuses any `spec.workflow_digest` until it registers a resolved digest for the project.
             ..ExecutionSpec::default()
         };
 
@@ -284,6 +284,24 @@ impl Adapter {
                 }
             }
         };
+        if manifest_digest != pin.workflow_digest {
+            // The manifest flowd resolved is not the workflow Platform pinned. Nothing runs, and the attempt
+            // is cancelled so it does not hold flowd's one slot for the project.
+            let _ = self.client.cancel_execution(execution_id).await;
+            self.finish(
+                &shared,
+                "failed",
+                Some(format!(
+                    "workflow_digest_mismatch: pinned {}, flowd resolved {manifest_digest}",
+                    pin.workflow_digest
+                )),
+                None,
+                None,
+                None,
+                false,
+            );
+            return;
+        }
         self.update(&shared, |e| {
             e.execution_id = Some(execution_id.to_string());
             e.logs.push_str(&format!(
@@ -297,9 +315,7 @@ impl Adapter {
             Ok(s) => s
                 .steps
                 .iter()
-                .filter(|st| {
-                    st.status == forge_flowd_protocol::OperationStatus::Succeeded
-                })
+                .filter(|st| st.status == forge_flowd_protocol::OperationStatus::Succeeded)
                 .map(|st| st.step_id.clone())
                 .collect(),
             Err(_) => Vec::new(),
@@ -467,7 +483,12 @@ fn is_terminal(status: &str) -> bool {
 }
 
 fn pin_of(doc: &Value) -> Result<Pin, &'static str> {
-    let text = |k: &str| doc[k].as_str().filter(|s| !s.is_empty()).map(str::to_string);
+    let text = |k: &str| {
+        doc[k]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
     let operation_id = text("operation_id").ok_or("missing_operation_id")?;
     if !operation_id
         .bytes()
@@ -523,8 +544,16 @@ fn base64_standard(bytes: &[u8]) -> String {
             | u32::from(*c.get(2).unwrap_or(&0));
         out.push(A[(n >> 18) as usize & 63] as char);
         out.push(A[(n >> 12) as usize & 63] as char);
-        out.push(if c.len() > 1 { A[(n >> 6) as usize & 63] as char } else { '=' });
-        out.push(if c.len() > 2 { A[n as usize & 63] as char } else { '=' });
+        out.push(if c.len() > 1 {
+            A[(n >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        out.push(if c.len() > 2 {
+            A[n as usize & 63] as char
+        } else {
+            '='
+        });
     }
     out
 }
@@ -686,9 +715,7 @@ async fn respond(
 
 /// Parse `--listen` into a loopback address.
 pub fn parse_listen(text: &str) -> Result<SocketAddr, String> {
-    let addr: SocketAddr = text
-        .parse()
-        .map_err(|e| format!("--listen {text}: {e}"))?;
+    let addr: SocketAddr = text.parse().map_err(|e| format!("--listen {text}: {e}"))?;
     require_loopback(&addr)?;
     Ok(addr)
 }

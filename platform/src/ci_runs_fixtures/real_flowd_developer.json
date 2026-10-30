@@ -1,0 +1,80 @@
+{
+ "public_key": "fafa7d8df5b783207827b7aceb84ef287ad5665b60803801b1e826774b57d9f2",
+ "receipt": {
+  "manifest": {
+   "allowed_parameters": [],
+   "build": null,
+   "candidate": null,
+   "defaults": {
+    "lease_seconds": 120,
+    "max_attempt_duration_seconds": 3600,
+    "max_runtime_seconds": 600
+   },
+   "environment": [],
+   "execution_profile": "ci-unprivileged",
+   "format": 1,
+   "gate_eligible": true,
+   "mounts": [],
+   "network_rules": [],
+   "object_format": "sha1",
+   "policy_version": "ci-policy/1",
+   "project_id": "platform-proj",
+   "repository": "/drive2/home/lucas/tmp/platform-executor-3211820-developer-1793332470689285584/repo",
+   "required_step_ids": [
+    "ci"
+   ],
+   "runtime_limits": {
+    "cpu_millicores": null,
+    "disk_bytes": null,
+    "memory_bytes": null
+   },
+   "schema": "flowd.execution-manifest.v1",
+   "source_oid": "4a3ef6c4e5c5b1f243d4eeee7bedd1aaaa6f098f",
+   "steps": [
+    {
+     "command": "exit 0",
+     "id": "ci",
+     "timeout_seconds": null
+    }
+   ],
+   "workflow": "gate"
+  },
+  "payload": {
+   "algorithm": "ed25519",
+   "attempt_id": "e4d58d82-fa93-41b1-b566-7f1c30f24083",
+   "build": null,
+   "canon_version": 1,
+   "cleanup_confirmed": true,
+   "created_at": 1793332470,
+   "execution_id": "e4d58d82-fa93-41b1-b566-7f1c30f24083",
+   "execution_profile": "ci-unprivileged",
+   "expected_trunk_oid": "",
+   "finished_at": 1793332470,
+   "install_profile": "developer",
+   "issuer": "node-platform",
+   "key_id": "rk-0a1b2c3d4e5f6071",
+   "manifest_digest": "sha256:22eca47d32e3f14419348861691ae2f001f8808ea654210a503af9514f3c9162",
+   "manifest_format": 1,
+   "manifest_schema": "flowd.execution-manifest.v1",
+   "object_format": "sha1",
+   "outcome": "succeeded",
+   "platform": "linux/amd64",
+   "policy_version": "ci-policy/1",
+   "project_id": "platform-proj",
+   "required_step_results": [
+    {
+     "exit_code": 0,
+     "finished_at": 1793332470,
+     "started_at": 1793332470,
+     "status": "succeeded",
+     "step_id": "ci"
+    }
+   ],
+   "schema": "flowd.execution-receipt.v2",
+   "source_oid": "4a3ef6c4e5c5b1f243d4eeee7bedd1aaaa6f098f",
+   "started_at": 1793332470
+  },
+  "signature": "71d88d5fe08058823b27f83837c321baec2c87f9cc59a1666b86c141c60b836fb2b6ceb19e277ad2b9ea0e6daeccaa8bfd68d3504f52669471102b9614ea6205"
+ },
+ "workflow_digest": "sha256:22eca47d32e3f14419348861691ae2f001f8808ea654210a503af9514f3c9162"
+}

@@ -42,12 +42,14 @@ fn run() -> Result<(), String> {
         .build()
         .map_err(|e| format!("tokio runtime: {e}"))?;
     rt.block_on(async move {
-        let client = GrpcFlowdClient::connect(&client_config).await.map_err(|e| {
-            format!(
-                "flowd v2 listener {} is unreachable: {e}",
-                client_config.endpoint.address
-            )
-        })?;
+        let client = GrpcFlowdClient::connect(&client_config)
+            .await
+            .map_err(|e| {
+                format!(
+                    "flowd v2 listener {} is unreachable: {e}",
+                    client_config.endpoint.address
+                )
+            })?;
         let adapter = Adapter::new(Arc::new(client), Some(state_dir));
         let resumed = adapter.resume()?;
         let listener = tokio::net::TcpListener::bind(addr)

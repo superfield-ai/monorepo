@@ -23,6 +23,7 @@ pub mod job_evidence_writer;
 pub mod lazy_spawn;
 pub mod log;
 pub mod manifest;
+pub mod platform_executor;
 pub mod prefetch;
 pub mod receipt_producer;
 pub mod run_measures;
@@ -31,7 +32,6 @@ pub mod selection;
 pub mod slots;
 #[cfg(test)]
 pub(crate) mod test_flowd;
-pub mod platform_executor;
 pub mod v2_attempt;
 pub use forge_core::ci_trigger as trigger;
 pub mod watch;
