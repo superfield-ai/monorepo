@@ -391,6 +391,8 @@ pub struct SessionView {
     pub local_expires_at: u64,
     /// Later than the session's policy epoch: every use is refused.
     pub stale_policy: bool,
+    /// The policy epoch the session was prepared under.
+    pub policy_epoch: u64,
     pub provider: ProviderStatus,
 }
 
@@ -1209,6 +1211,7 @@ impl Runtime {
             local,
             local_expires_at: s.rec.expiry,
             stale_policy: g.policy.as_ref().map(|p| p.policy_epoch) != Some(s.rec.policy_epoch),
+            policy_epoch: s.rec.policy_epoch,
             provider: g.provider_status(&id, now),
         })
     }

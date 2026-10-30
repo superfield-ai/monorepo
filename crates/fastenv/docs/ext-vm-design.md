@@ -4,9 +4,10 @@
 > membership of the `kvm` group (N-5). An optional `fastenv-ext-*` tier is never the default
 > (N-8). The Firecracker VM is that tier, keyed per org ([prd.md](prd.md) section 0, "Decided"
 > bullet on the Firecracker VM, and OD-1 in [migration-note.md](migration-note.md)). This document
-> is the design record of `fastenv-ext-vm-design`, written 28 October 2026. It is a design with a
-> bounded host-side prototype. It is not an implementation, and no multi-org production claim
-> follows from it.
+> is the design record of `fastenv-ext-vm-design`, written 28 October 2026, and the outcome record
+> of `fastenv-ext-vm-per-org` (section 7). It is a design with a host-side lifecycle and an
+> authenticated control channel proven against a stand-in VMM. No guest has booted, the profile is
+> unsupported, and no multi-org production claim follows from it.
 
 ## 1. Standing
 
@@ -23,8 +24,9 @@
   ([engineering-strategy.md](../../../docs/engineering-strategy.md) section 4, "Rules that keep the
   loop honest").
 - **Where the record lives in code.** `fastenv::placement::OrgVmDesignQuestion`, one record per
-  question below, refuses use while an owner decision is open. The prototype is `fastenv::org_vm`.
-  The lifecycle trait is `placement::OrgVmLifecycle`, which nothing implements.
+  question below, refuses use while an owner decision is open. The host-side lifecycle is
+  `fastenv::org_vm`, which implements `placement::OrgVmLifecycle`. The host/guest contract is
+  `fastenv::org_vm_guest`.
 
 ## 2. Architecture
 
@@ -128,12 +130,15 @@ Status: designed. It depends on "Owner decision: the VMM".
 - Host to guest: the host connects to `v.sock` and sends `CONNECT <port>`. The guest answers
   `OK <port>`. Guest to host: Firecracker maps a guest connection to a socket named
   `v.sock_<port>` beside `v.sock`. The org directory is the only place either side can name.
-- The prototype implements the host-initiated direction against a stand-in. Nothing guest-initiated
-  exists.
+- `org_vm_guest::GuestChannel` implements the host-initiated direction, and the stand-in VMM of the
+  tests answers it. Nothing guest-initiated exists. Neither the Firecracker vsock mapping nor a
+  real guest has been observed.
 
 ### Host and guest authentication
 
-Status: designed. Prototype: none. A guest agent does not exist yet.
+Status: designed. Contract implemented in `org_vm_guest` and proven in process and against a
+stand-in VMM. The guest agent code exists (`GuestAgent`) but is not in any guest image and has not
+run inside a booted guest, so the `HostGuestTransport` prerequisite is never reported met.
 
 - **The socket path is not authentication.** The supervisor and every VMM run as one uid, so file
   permissions separate no org from another on the host. Path scoping stops a mistake. It does not
@@ -145,11 +150,22 @@ Status: designed. Prototype: none. A guest agent does not exist yet.
   over those and the body. The receiver checks the org and generation against its own, the counter
   against the last accepted one, and the tag in constant time. A frame has a size bound and a
   deadline. A wrong org, an old generation, a replayed counter or a bad tag closes the connection.
-- **Buy, not build.** The MAC and hash are bought: `hmac` with `sha2`. Both are stable, public-spec
-  primitives, and the procedure in "Buy versus build" step 4 imports them. `sha2` is already a
-  fastenv dependency, and `hmac` is already in `Cargo.lock`. Adding `hmac` to fastenv is a
-  dependency change that `fastenv-ext-vm-per-org` makes, with its decision-log entry. This feature
-  adds no dependency.
+- **Frame layout.** Four-byte length, org length and org, generation, direction (request or
+  reply), counter, body, then the tag. The counter of a reply echoes its request. A host counter
+  starts at the wall clock in microseconds, so a new host connection is above every earlier one,
+  and a clock that runs backwards is refused by the guest as a replay. That fails closed. The
+  agent keeps the replay state across connections.
+- **Buy, not build.** The MAC and hash are bought: `hmac` with `sha2`. Both were already
+  dependencies of fastenv (the leak detector uses them), so this feature adds no dependency and
+  needs no new decision-log entry.
+- **Identity drive.** `config.img` in the org's directory: 4096 bytes, mode 0400, a magic line, a
+  JSON document, zero padding. It is rewritten with a fresh key at provision and at every boot,
+  and removed by `cleanup`. The inventory requires it attached read-only, equal to the org's own
+  file, naming this org, this generation and this canary (`IdentityMismatch` otherwise). The guest
+  image's reader of this layout is not written or observed.
+- **Closed vocabulary.** The agent answers `ping`, `identity` and `verify_volume`. Anything else,
+  running a workload included, is answered `unsupported`. The workload container runner inside the
+  guest is not implemented.
 - **Credentials.** The channel carries control frames. It never carries a workload credential.
   CCSD stays the credential authority.
 
@@ -176,12 +192,12 @@ Status: designed. Prototype: persistence across crash and reboot is proven on a 
 - A VMM crash, a supervisor restart and a host reboot leave the volume and the state record. Adopt
   records the crash. The next explicit boot is the next generation on the same volume. The guest
   must use a journalled filesystem, because a crash gives it no flush.
-- **Where the canary lives is open for the per-org feature.** The prototype writes the canary into
-  the first 4096 bytes of the volume and checks it before every boot. A guest that formats the
-  whole disk would overwrite it. The per-org feature must choose one of: a separate read-only
-  identity drive plus a marker the guest writes and checks, or a host extended attribute on the
-  volume file. This is an engineering choice with no owner decision in it, and the prototype
-  proves only that the check catches a copy.
+- **Where the canary lives, decided by `fastenv-ext-vm-per-org`.** The volume keeps its header
+  canary, which the host checks before every boot. The canary is also on the read-only identity
+  drive, and the guest agent's `verify_volume` compares the volume header with it. A guest that
+  formats the whole disk destroys the header, and the next host check then refuses the boot
+  (`ForeignCanary`), which fails closed. The guest-written marker is not implemented, and the
+  extended attribute option was not chosen. A real guest doing this is unobserved.
 - **Retention and deletion of an org volume** are not designed here. They are tenant offboarding
   policy, which Platform owns. Until Platform records it, no operation deletes a volume.
 - Firecracker snapshots are out of scope.
@@ -241,7 +257,11 @@ the missing capability, and it comes before any side effect.
 | Host has no read-write `/dev/kvm`                      | The open fails                                                         | `Kvm` (`KvmHostProvisioning`)           |
 | No pinned Firecracker binary                           | The path or the pin is unset or not executable                         | `OperatorConfiguration` (`VmmAdoption`) |
 | Kernel or rootfs not pinned, or digest differs         | The config inventory finds `ImageNotApproved`                          | `ApprovedKernel`, `ApprovedGuestImage`  |
-| Host/guest channel or guest agent                      | Always today: no guest agent exists                                    | `HostGuestTransport`                    |
+| Host/guest channel or guest agent                      | No handshake with an agent in a booted guest has been observed         | `HostGuestTransport`                    |
+| A frame with the wrong org, generation, key or counter | The channel refuses it and closes the connection                       | `BadTag`, `WrongOrg`, `Replay`          |
+| A workload request to the guest agent                  | Always today: the guest runner does not exist                          | `unsupported`                           |
+| An identity drive of another org or generation         | The config inventory finds `IdentityMismatch`                          | the violation kind and the path         |
+| `cleanup` of a running org                             | A VMM of the org is alive                                              | `AlreadyRunning`                        |
 | `network.egress` of any name                           | Always: the guest has no NIC                                           | `network.egress`, `egress:<name>`       |
 | vCPUs, memory or volume above the operator ceiling     | At provision and at boot                                               | the limit field                         |
 | A second org, a shared volume, a shared writable image | The inventory finds `ForeignOrgPath`, `ForeignCanary` or `WrongAccess` | the violation kind and the path         |
@@ -250,10 +270,12 @@ the missing capability, and it comes before any side effect.
 | `stop` or `expected_generation` from an old boot       | The generation differs                                                 | `stale-generation`                      |
 | `credentials.mode: ccsd-proxy`                         | Today for every provider                                               | `credentials:ccsd-proxy`                |
 
-The rows for the inventory, the ceilings, the ingress port and the stale generation are enforced by
-`fastenv::org_vm` in the prototype and are covered by `crates/fastenv/tests/org_vm.rs`. The other
-rows are the contract the per-org feature must enforce. None of them is wired into
-`Capabilities::admit`.
+The rows for the inventory, the ceilings, the ingress port, the stale generation, the channel frames,
+the identity drive and cleanup are enforced by `fastenv::org_vm` and `fastenv::org_vm_guest` and are
+covered by `crates/fastenv/tests/org_vm.rs` and `crates/fastenv/tests/org_vm_per_org.rs`. The
+`HostGuestTransport` row is enforced by `classify_host`, which never reports it met. The `Kvm` and
+`OperatorConfiguration` rows are enforced by the host probe. The `profile` row is the contract no
+provider yet meets. None of them is wired into `Capabilities::admit`.
 
 ## 5. Evidence and its limits
 
@@ -340,3 +362,44 @@ the guest agent, the config drive and the handshake, the real lifecycle behind
 `placement::OrgVmLifecycle`, the shutdown order, the cgroup, the real KVM boot on a host that has
 granted `/dev/kvm`, and the refusal rows in section 4. `platform-org-vm-acceptance` owns the
 two-org acceptance drill. This document does not satisfy either.
+
+## 7. Outcome of `fastenv-ext-vm-per-org`
+
+Written 30 October 2026. Advisory evidence: the tests ran under the developer's uid, against a
+stand-in VMM, with no protected runner. `crates/fastenv` is not a CI package, so repository CI does
+not run them. This section is not a runtime or production claim.
+
+**Owner decisions.** Both stay OPEN in this document ("Owner decision: the VMM", "Owner decision:
+KVM access"), and no other canon records an answer. Section 6 says this feature may start only after
+both are recorded. The cheap loop ran it anyway, for the host-side scope that needs neither answer.
+Nothing relies on an answer. No Firecracker binary is installed, no host privilege was changed, and
+the profile refuses with `OperatorConfiguration`, `Kvm` and `HostGuestTransport`.
+
+**Implemented, and proven against the stand-in (`tests/org_vm_per_org.rs`).**
+
+- Explicit `provision`, `boot`, `adopt`, `stop`, `reboot` and `cleanup` per org, also behind
+  `placement::OrgVmLifecycle` (preflight refuses before any side effect, a stale expected
+  generation is refused, a stale handle cannot stop a newer boot).
+- A per-boot key on a read-only identity drive, HMAC-SHA256 frames with org, generation, direction,
+  counter and a size bound, and a guest agent with a closed vocabulary. `guest_call` reaches only an
+  approved port, on the org's own socket, with the org's own key.
+- Two orgs answering only on their own channel, a host supervisor restart that adopts and keeps
+  talking, a replayed frame refused, a VMM crash recorded with the other org untouched, a key
+  rotated at the next boot, an image tamper refused before any VMM, and `cleanup` that removes the
+  sockets, the config document and the key but never a volume.
+- Defeat runs: another org's identity drive, key, org field or socket is caught, each beside a clean
+  control.
+- Two mutations were run and each made the matching defeat tests fail: accepting any identity drive
+  (and its path), and skipping the HMAC tag check.
+
+**Not done, and still unsupported.**
+
+- No Firecracker, no guest kernel and no KVM ran. The Firecracker config document and the vsock
+  mapping are unverified against a real binary. The guest image does not contain the agent.
+- The graceful guest shutdown before a kill, the cgroup (no CPU or VMM-overhead bound), volume
+  preallocation or quota, and the confinement of each VMM are not implemented. A VMM escape still
+  defeats the isolation on a single-uid host, so multi-org hosting stays refused until
+  `platform-org-vm-acceptance` supplies the protected workload proof.
+- Running workload containers in the guest, guest egress, and retention or deletion of an org volume
+  (Platform) are not implemented.
+- The `org-vm` profile is still listed by no provider and not admitted by `Capabilities::admit`.

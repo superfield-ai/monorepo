@@ -1205,7 +1205,7 @@ fails `root-image-is-refused` and `root-group-is-refused` by name.
 
 Not done here, each owned by a dependent feature: the server wiring of `prepare` and `activate` to the barrier,
 since landed by `fastenv-wire-lifecycle-server` ("The version 1 lifecycle server, as implemented"); the
-preparation timeout, still unimplemented; the CCSD activation receipt (`ccsd-bind-session-to-container`),
+preparation timeout, still unimplemented; the CCSD side of the activation receipt (`ccsd-bind-session-to-container`, landed as a library against a fixture source: see `ccsd/docs/architecture.md`; fastenv's `attest` operation, receipt verification and durable consumption at the barrier are still unimplemented and owned by `fastenv-credential-activation`),
 registry transport (`fastenv-registry-live-source`), log and event streams, since landed by
 `fastenv-wire-event-log-streams`, recursive containment
 (`ctl-nested-containers-via-fastenv`), named-user resolution from an image's own files, and any consumer
@@ -2411,8 +2411,11 @@ appears here for it
 (`ingress_and_readiness_are_admitted_only_in_the_model_the_provider_declares`).
 
 The optional org VM profile (`profile: org-vm`) is refused by the first rule for every provider
-today. Its own refusals, which the per-org feature must enforce, are in
-[ext-vm-design.md](ext-vm-design.md), section 4. None is wired into `Capabilities::admit`.
+today. Its own refusals are in [ext-vm-design.md](ext-vm-design.md), section 4. The host-side ones are
+enforced by `fastenv::org_vm` and `fastenv::org_vm_guest` against a stand-in VMM only (advisory). The
+`HostGuestTransport`, `Kvm` and `OperatorConfiguration` refusals stay in force on every host,
+because no guest has booted and both owner decisions are open ([ext-vm-design.md](ext-vm-design.md),
+section 7). None is wired into `Capabilities::admit`.
 
 An adapter reports the tiers, profiles and modes it has passed. An empty list is
 a valid report. `LocalProvider` reports empty lists because the launcher has a

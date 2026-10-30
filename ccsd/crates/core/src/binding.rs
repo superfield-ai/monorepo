@@ -1,0 +1,638 @@
+//! Session binding to a prepared container incarnation (chapter 7 steps 5 and
+//! 6, "Liveness, expiry, and denial"). Feature `ccsd-bind-session-to-container`.
+//!
+//! Three pieces:
+//!
+//! * [`Watcher`]: an enrolled, read-only lifecycle watcher. It reads the
+//!   prepared incarnation record itself, through a [`LifecycleSource`] whose
+//!   peer identity is pinned by the [`Enrollment`], directly before it binds
+//!   the session. A caller supplies an *intent* (what it expects), never the
+//!   evidence. A caller-forwarded `started` event is not attestation.
+//! * [`ActivationReceipt`]: a typed, short-lived, one-use receipt signed by a
+//!   CCSD receipt key, naming issuer, key epoch, audience, domain, deployment,
+//!   service, generation, incarnation, workload digest, activation nonce,
+//!   policy epoch and expiry. [`ReceiptVerifier`] is the checking side.
+//! * Liveness: [`Watcher::reconcile`] takes an independent snapshot. Proxy use
+//!   needs a reconciliation no older than [`LIVENESS_MAX_AGE_SECS`] and no
+//!   event gap since. A stale source or a gap denies local proxy use.
+//!
+//! Honest scope. There is no fastenv wire client here: the source is a trait
+//! and the tests drive a fixture, so this is development-host, advisory
+//! evidence. The `attest` operation is not served by fastenv's version 1 wire
+//! server, so no real workload has been bound. The receipt has no wire message
+//! number, and fastenv's durable consumption of a receipt is not implemented:
+//! [`ReceiptVerifier`] keeps consumption in memory only. A definitive exit
+//! observation stops proxy authority but does not write a durable denial,
+//! because the watcher is not a responder. All of this is recorded in
+//! `ccsd/docs/architecture.md`.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Mutex;
+
+use p256::ecdsa::signature::{Signer, Verifier};
+use p256::ecdsa::{Signature, SigningKey, VerifyingKey};
+
+use crate::keys::{public_key, random_signing_key};
+use crate::runtime::{
+    Authorization, Clock, Evidence, Liveness, Presence, Refusal, Renewal, Runtime,
+    LIVENESS_MAX_AGE_SECS,
+};
+
+/// Longest an activation receipt lives.
+pub const RECEIPT_MAX_TTL_SECS: u64 = 30;
+/// Reconciliation interval while sessions exist (chapter 7).
+pub const RECONCILE_INTERVAL_SECS: u64 = 5;
+/// Domain separation for the receipt signature.
+pub const RECEIPT_DOMAIN: &[u8] = b"ccsd-activation-receipt-v1\0";
+
+/// What the operator enrolled in fastenv's domain policy for this watcher.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Enrollment {
+    pub domain: String,
+    /// Audience of every receipt: the fastenv service that verifies it.
+    pub audience: String,
+    pub issuer_id: [u8; 16],
+    /// Accepted receipt key epoch. Rotation raises it.
+    pub key_epoch: u64,
+    /// The one source peer the watcher trusts (pinned local service identity).
+    pub pinned_peer: String,
+}
+
+/// Lifecycle state of an incarnation as fastenv reports it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IncarnationState {
+    Prepared,
+    Running,
+    Exited,
+}
+
+/// The immutable prepared-incarnation record fastenv holds (chapter 7 step 4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreparedRecord {
+    pub boot_id: [u8; 16],
+    pub pid: u32,
+    pub start_time: u64,
+    /// Cgroup identity, ending in `inc-<incarnation>` per the seam doc.
+    pub cgroup: String,
+    pub domain: String,
+    pub deployment: String,
+    pub service_id: [u8; 16],
+    pub generation: u64,
+    pub incarnation_id: [u8; 16],
+    pub digest: [u8; 32],
+    pub nonce: [u8; 16],
+    pub state: IncarnationState,
+    /// When the source read it, on the source's clock (seconds).
+    pub observed_at: u64,
+}
+
+/// A point-in-time snapshot of every incarnation the source knows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Snapshot {
+    /// Event sequence the snapshot is current through. Never decreases.
+    pub seq: u64,
+    pub observed_at: u64,
+    pub incarnations: BTreeMap<[u8; 16], IncarnationState>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SourceError {
+    Unavailable,
+    NotFound,
+}
+
+/// The read-only connection to fastenv. It has no launch, secret or exec
+/// authority (`attest` in the fastenv operation table).
+pub trait LifecycleSource {
+    /// Authenticated identity of the peer behind this connection.
+    fn peer(&self) -> String;
+    fn attest(&self, incarnation: &[u8; 16]) -> Result<PreparedRecord, SourceError>;
+    fn snapshot(&self) -> Result<Snapshot, SourceError>;
+}
+
+/// What a caller expects of the workload. It is never evidence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BindingIntent {
+    pub uid: u32,
+    pub session_id: [u8; 16],
+    pub domain: String,
+    pub deployment: String,
+    pub service_id: [u8; 16],
+    pub generation: u64,
+    pub incarnation_id: [u8; 16],
+    pub digest: [u8; 32],
+    pub nonce: [u8; 16],
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BindFault {
+    /// The source peer is not the enrolled one.
+    NotEnrolled,
+    /// The source could not be read now.
+    SourceUnavailable,
+    /// The source does not know the incarnation.
+    UnknownIncarnation,
+    /// The incarnation is not in the prepared state.
+    NotPrepared,
+    /// The observation is older than [`LIVENESS_MAX_AGE_SECS`] or from the future.
+    StaleObservation,
+    /// Domain, deployment, service, generation, incarnation, digest or nonce
+    /// differ between intent and the directly read record.
+    Mismatch,
+    /// The prepared record lacks a boot ID, PID, start time or cgroup identity
+    /// ending in this incarnation.
+    IncompleteIdentity,
+    /// Core refused the bind.
+    Runtime(Refusal),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UseFault {
+    /// The session was not bound by this watcher.
+    NotBound,
+    /// The last reconciliation is older than five seconds, or never happened.
+    Stale,
+    /// An event gap is open: only a fresh snapshot closes it.
+    Gap,
+    /// The source reports the incarnation exited or absent.
+    Gone,
+    Runtime(Refusal),
+}
+
+// ---- receipt ----------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReceiptBody {
+    pub issuer_id: [u8; 16],
+    pub key_epoch: u64,
+    pub audience: String,
+    pub domain: String,
+    pub deployment: String,
+    pub service_id: [u8; 16],
+    pub generation: u64,
+    pub incarnation_id: [u8; 16],
+    pub digest: [u8; 32],
+    pub nonce: [u8; 16],
+    pub session_id: [u8; 16],
+    pub policy_epoch: u64,
+    pub issued_at: u64,
+    pub expires_at: u64,
+}
+
+fn put(v: &mut Vec<u8>, b: &[u8]) {
+    v.extend_from_slice(&(b.len() as u32).to_be_bytes());
+    v.extend_from_slice(b);
+}
+
+impl ReceiptBody {
+    /// Deterministic length-prefixed encoding. Signed after [`RECEIPT_DOMAIN`].
+    pub fn encode(&self) -> Vec<u8> {
+        let mut v = Vec::new();
+        put(&mut v, &self.issuer_id);
+        put(&mut v, &self.key_epoch.to_be_bytes());
+        put(&mut v, self.audience.as_bytes());
+        put(&mut v, self.domain.as_bytes());
+        put(&mut v, self.deployment.as_bytes());
+        put(&mut v, &self.service_id);
+        put(&mut v, &self.generation.to_be_bytes());
+        put(&mut v, &self.incarnation_id);
+        put(&mut v, &self.digest);
+        put(&mut v, &self.nonce);
+        put(&mut v, &self.session_id);
+        put(&mut v, &self.policy_epoch.to_be_bytes());
+        put(&mut v, &self.issued_at.to_be_bytes());
+        put(&mut v, &self.expires_at.to_be_bytes());
+        v
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActivationReceipt {
+    pub body: ReceiptBody,
+    /// ES256, `r || s`, low S.
+    pub signature: [u8; 64],
+}
+
+/// The CCSD-controlled receipt signing identity.
+pub struct ReceiptSigner {
+    key: SigningKey,
+}
+
+impl ReceiptSigner {
+    pub fn generate() -> Result<Self, Refusal> {
+        let key = random_signing_key().map_err(|_| Refusal::Unavailable)?;
+        Ok(Self { key })
+    }
+
+    pub fn public_key(&self) -> [u8; 65] {
+        public_key(&self.key)
+    }
+
+    fn sign(&self, body: ReceiptBody) -> ActivationReceipt {
+        let mut input = RECEIPT_DOMAIN.to_vec();
+        input.extend_from_slice(&body.encode());
+        let sig: Signature = self.key.sign(&input);
+        let mut signature = [0u8; 64];
+        signature.copy_from_slice(&sig.normalize_s().to_bytes());
+        ActivationReceipt { body, signature }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReceiptFault {
+    UnknownIssuer,
+    BadSignature,
+    WrongAudience,
+    WrongDomain,
+    /// Incarnation, nonce, digest or service differ from the one releasing.
+    WrongIncarnation,
+    StalePolicyEpoch,
+    Expired,
+    /// Issued in the future, or lives longer than [`RECEIPT_MAX_TTL_SECS`].
+    BadLifetime,
+    /// Already consumed.
+    Replay,
+}
+
+/// What the verifying side (fastenv's barrier release) expects.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Expected {
+    pub incarnation_id: [u8; 16],
+    pub nonce: [u8; 16],
+    pub digest: [u8; 32],
+    pub service_id: [u8; 16],
+    pub policy_epoch: u64,
+}
+
+/// Checks and consumes receipts. Consumption is in memory only here: fastenv's
+/// durable consumption is not implemented (see the module doc).
+pub struct ReceiptVerifier {
+    issuer_id: [u8; 16],
+    key_epoch: u64,
+    key: VerifyingKey,
+    audience: String,
+    domain: String,
+    consumed: Mutex<BTreeSet<[u8; 16]>>,
+}
+
+impl ReceiptVerifier {
+    pub fn new(enrollment: &Enrollment, public: &[u8; 65]) -> Option<Self> {
+        Some(Self {
+            issuer_id: enrollment.issuer_id,
+            key_epoch: enrollment.key_epoch,
+            key: crate::audit::verifying_key(public)?,
+            audience: enrollment.audience.clone(),
+            domain: enrollment.domain.clone(),
+            consumed: Mutex::new(BTreeSet::new()),
+        })
+    }
+
+    pub fn verify_and_consume(
+        &self,
+        r: &ActivationReceipt,
+        want: &Expected,
+        now: u64,
+    ) -> Result<(), ReceiptFault> {
+        let b = &r.body;
+        if b.issuer_id != self.issuer_id || b.key_epoch != self.key_epoch {
+            return Err(ReceiptFault::UnknownIssuer);
+        }
+        let mut input = RECEIPT_DOMAIN.to_vec();
+        input.extend_from_slice(&b.encode());
+        let sig = Signature::from_slice(&r.signature).map_err(|_| ReceiptFault::BadSignature)?;
+        if self.key.verify(&input, &sig).is_err() {
+            return Err(ReceiptFault::BadSignature);
+        }
+        if b.audience != self.audience {
+            return Err(ReceiptFault::WrongAudience);
+        }
+        if b.domain != self.domain {
+            return Err(ReceiptFault::WrongDomain);
+        }
+        if b.incarnation_id != want.incarnation_id
+            || b.nonce != want.nonce
+            || b.digest != want.digest
+            || b.service_id != want.service_id
+        {
+            return Err(ReceiptFault::WrongIncarnation);
+        }
+        if b.policy_epoch != want.policy_epoch {
+            return Err(ReceiptFault::StalePolicyEpoch);
+        }
+        if b.issued_at > now
+            || b.expires_at <= b.issued_at
+            || b.expires_at - b.issued_at > RECEIPT_MAX_TTL_SECS
+        {
+            return Err(ReceiptFault::BadLifetime);
+        }
+        if now >= b.expires_at {
+            return Err(ReceiptFault::Expired);
+        }
+        if !self.consumed.lock().unwrap().insert(b.nonce) {
+            return Err(ReceiptFault::Replay);
+        }
+        Ok(())
+    }
+}
+
+// ---- watcher ----------------------------------------------------------------
+
+struct Bound {
+    uid: u32,
+    incarnation_id: [u8; 16],
+    service_id: [u8; 16],
+    digest: [u8; 32],
+}
+
+#[derive(Default)]
+struct WatchState {
+    /// Highest sequence seen on events or a snapshot.
+    last_seq: Option<u64>,
+    last_reconcile: Option<u64>,
+    gap: bool,
+    live: BTreeMap<[u8; 16], IncarnationState>,
+    bound: BTreeMap<[u8; 16], Bound>,
+}
+
+/// Test-only switches that skip a safeguard, to show what it prevents.
+#[cfg(test)]
+#[derive(Default, Clone, Copy)]
+pub(crate) struct Defeat {
+    /// Trust the caller's intent as evidence and skip the freshness check.
+    pub skip_direct_verification: bool,
+}
+
+pub struct Watcher<S: LifecycleSource> {
+    source: S,
+    enrollment: Enrollment,
+    signer: ReceiptSigner,
+    clock: Clock,
+    receipt_ttl_secs: u64,
+    state: Mutex<WatchState>,
+    #[cfg(test)]
+    pub(crate) defeat: Defeat,
+}
+
+impl<S: LifecycleSource> Watcher<S> {
+    pub fn new(
+        source: S,
+        enrollment: Enrollment,
+        signer: ReceiptSigner,
+        clock: Clock,
+        receipt_ttl_secs: u64,
+    ) -> Self {
+        Self {
+            source,
+            enrollment,
+            signer,
+            clock,
+            receipt_ttl_secs: receipt_ttl_secs.clamp(1, RECEIPT_MAX_TTL_SECS),
+            state: Mutex::new(WatchState::default()),
+            #[cfg(test)]
+            defeat: Defeat::default(),
+        }
+    }
+
+    fn enrolled(&self) -> bool {
+        self.source.peer() == self.enrollment.pinned_peer
+    }
+
+    /// Reads the prepared record itself, verifies it against the intent, binds
+    /// the session in core (which audits) and issues the receipt.
+    pub fn bind(
+        &self,
+        rt: &Runtime,
+        intent: &BindingIntent,
+    ) -> Result<ActivationReceipt, BindFault> {
+        #[cfg(test)]
+        let weak = self.defeat.skip_direct_verification;
+        #[cfg(not(test))]
+        let weak = false;
+        if !weak && !self.enrolled() {
+            return Err(BindFault::NotEnrolled);
+        }
+        let now = (self.clock)();
+        let rec = if weak {
+            // Unsafe fixture: believe the caller.
+            PreparedRecord {
+                boot_id: [1; 16],
+                pid: 1,
+                start_time: 1,
+                cgroup: String::new(),
+                domain: intent.domain.clone(),
+                deployment: intent.deployment.clone(),
+                service_id: intent.service_id,
+                generation: intent.generation,
+                incarnation_id: intent.incarnation_id,
+                digest: intent.digest,
+                nonce: intent.nonce,
+                state: IncarnationState::Prepared,
+                observed_at: now,
+            }
+        } else {
+            self.source
+                .attest(&intent.incarnation_id)
+                .map_err(|e| match e {
+                    SourceError::NotFound => BindFault::UnknownIncarnation,
+                    SourceError::Unavailable => BindFault::SourceUnavailable,
+                })?
+        };
+        if !weak {
+            check_record(&rec, intent, &self.enrollment, now)?;
+        }
+        let ev = Evidence {
+            incarnation_id: rec.incarnation_id,
+            nonce: rec.nonce,
+            service_id: rec.service_id,
+            digest: rec.digest,
+            observed_at: rec.observed_at,
+        };
+        rt.bind_session(intent.uid, intent.session_id, ev)
+            .map_err(BindFault::Runtime)?;
+        let view = rt
+            .session_view(intent.uid, intent.session_id)
+            .map_err(BindFault::Runtime)?;
+        let body = ReceiptBody {
+            issuer_id: self.enrollment.issuer_id,
+            key_epoch: self.enrollment.key_epoch,
+            audience: self.enrollment.audience.clone(),
+            domain: rec.domain.clone(),
+            deployment: rec.deployment.clone(),
+            service_id: rec.service_id,
+            generation: rec.generation,
+            incarnation_id: rec.incarnation_id,
+            digest: rec.digest,
+            nonce: rec.nonce,
+            session_id: intent.session_id,
+            policy_epoch: view.policy_epoch,
+            issued_at: now,
+            expires_at: now + self.receipt_ttl_secs,
+        };
+        let mut st = self.state.lock().unwrap();
+        st.live.insert(rec.incarnation_id, rec.state);
+        st.bound.insert(
+            intent.session_id,
+            Bound {
+                uid: intent.uid,
+                incarnation_id: rec.incarnation_id,
+                service_id: rec.service_id,
+                digest: rec.digest,
+            },
+        );
+        drop(st);
+        Ok(self.signer.sign(body))
+    }
+
+    /// Records one event from the stream. Events never bind anything. A
+    /// sequence that is not exactly the next one opens a gap that only
+    /// [`Self::reconcile`] closes. An exit event stops the incarnation's use.
+    pub fn observe_event(&self, seq: u64, incarnation: [u8; 16], state: IncarnationState) {
+        let mut st = self.state.lock().unwrap();
+        match st.last_seq {
+            Some(l) if seq == l + 1 => {}
+            _ => st.gap = true,
+        }
+        st.last_seq = Some(st.last_seq.map_or(seq, |l| l.max(seq)));
+        st.live.insert(incarnation, state);
+    }
+
+    /// Whether a reconciliation is due (never done, or at least the interval).
+    pub fn reconcile_due(&self) -> bool {
+        let now = (self.clock)();
+        let st = self.state.lock().unwrap();
+        st.gap
+            || st
+                .last_reconcile
+                .is_none_or(|t| now.saturating_sub(t) >= RECONCILE_INTERVAL_SECS)
+    }
+
+    /// Takes an independent snapshot. A failure, an unenrolled peer, a stale
+    /// snapshot or a sequence that went backwards leaves the watcher stale.
+    pub fn reconcile(&self) -> Result<(), UseFault> {
+        if !self.enrolled() {
+            return Err(UseFault::Stale);
+        }
+        let snap = self.source.snapshot().map_err(|_| UseFault::Stale)?;
+        let now = (self.clock)();
+        if snap.observed_at > now || now - snap.observed_at > LIVENESS_MAX_AGE_SECS {
+            return Err(UseFault::Stale);
+        }
+        let mut st = self.state.lock().unwrap();
+        if st.last_seq.is_some_and(|l| snap.seq < l) {
+            return Err(UseFault::Stale);
+        }
+        st.last_seq = Some(snap.seq);
+        st.live = snap.incarnations;
+        st.last_reconcile = Some(snap.observed_at);
+        st.gap = false;
+        Ok(())
+    }
+
+    fn check(&self, uid: u32, id: &[u8; 16]) -> Result<(Liveness, Bound), UseFault> {
+        let now = (self.clock)();
+        let st = self.state.lock().unwrap();
+        let b = match st.bound.get(id) {
+            Some(b) if b.uid == uid => b,
+            _ => return Err(UseFault::NotBound),
+        };
+        if st.gap {
+            return Err(UseFault::Gap);
+        }
+        let Some(t) = st.last_reconcile else {
+            return Err(UseFault::Stale);
+        };
+        if now < t || now - t > LIVENESS_MAX_AGE_SECS {
+            return Err(UseFault::Stale);
+        }
+        match st.live.get(&b.incarnation_id) {
+            Some(IncarnationState::Prepared | IncarnationState::Running) => {}
+            _ => return Err(UseFault::Gone),
+        }
+        Ok((
+            Liveness {
+                incarnation_id: b.incarnation_id,
+                observed_at: t,
+            },
+            Bound {
+                uid: b.uid,
+                incarnation_id: b.incarnation_id,
+                service_id: b.service_id,
+                digest: b.digest,
+            },
+        ))
+    }
+
+    /// Authorizes one local proxy use, only on a fresh reconciliation.
+    pub fn authorize_use(
+        &self,
+        rt: &Runtime,
+        uid: u32,
+        id: [u8; 16],
+    ) -> Result<Authorization, UseFault> {
+        let (live, _) = self.check(uid, &id)?;
+        rt.authorize_use(uid, id, live).map_err(UseFault::Runtime)
+    }
+
+    /// Renews a bound session on the same fresh observation.
+    pub fn renew(&self, rt: &Runtime, uid: u32, id: [u8; 16]) -> Result<Renewal, UseFault> {
+        let (live, b) = self.check(uid, &id)?;
+        let seen = Presence {
+            incarnation_id: b.incarnation_id,
+            service_id: b.service_id,
+            digest: b.digest,
+            observed_at: live.observed_at,
+        };
+        rt.renew_session(uid, id, seen).map_err(UseFault::Runtime)
+    }
+}
+
+fn check_record(
+    rec: &PreparedRecord,
+    intent: &BindingIntent,
+    enr: &Enrollment,
+    now: u64,
+) -> Result<(), BindFault> {
+    if rec.state != IncarnationState::Prepared {
+        return Err(BindFault::NotPrepared);
+    }
+    if rec.observed_at > now || now - rec.observed_at > LIVENESS_MAX_AGE_SECS {
+        return Err(BindFault::StaleObservation);
+    }
+    if rec.domain != intent.domain
+        || rec.domain != enr.domain
+        || rec.deployment != intent.deployment
+        || rec.service_id != intent.service_id
+        || rec.generation != intent.generation
+        || rec.incarnation_id != intent.incarnation_id
+        || rec.digest != intent.digest
+        || rec.nonce != intent.nonce
+    {
+        return Err(BindFault::Mismatch);
+    }
+    let suffix = format!("inc-{}", uuid_text(&rec.incarnation_id));
+    if rec.boot_id == [0; 16]
+        || rec.pid == 0
+        || rec.start_time == 0
+        || !rec.cgroup.ends_with(&suffix)
+    {
+        return Err(BindFault::IncompleteIdentity);
+    }
+    Ok(())
+}
+
+/// Hyphenated UUID text (8-4-4-4-12), the form fastenv names incarnations in.
+pub(crate) fn uuid_text(b: &[u8; 16]) -> String {
+    let h: String = b.iter().map(|x| format!("{x:02x}")).collect();
+    format!(
+        "{}-{}-{}-{}-{}",
+        &h[0..8],
+        &h[8..12],
+        &h[12..16],
+        &h[16..20],
+        &h[20..32]
+    )
+}
+
+#[cfg(test)]
+#[path = "binding_tests.rs"]
+mod binding_tests;
