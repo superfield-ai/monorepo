@@ -191,7 +191,7 @@ fn memory_mb(v: &Value) -> Result<u64, String> {
         }
         _ => return Err("must be a number or text".into()),
     };
-    if bytes == 0 || bytes % (1 << 20) != 0 {
+    if bytes == 0 || !bytes.is_multiple_of(1 << 20) {
         return Err(format!(
             "{bytes} bytes is not a whole, non-zero number of MiB, the unit Melt records"
         ));
