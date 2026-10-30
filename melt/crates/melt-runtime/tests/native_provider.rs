@@ -516,13 +516,14 @@ fn preflight_refuses_unsupported_credential_egress_and_trusted_tier_by_name() {
     let f = Fake::new(true);
     let mut s = wire_spec('a', false);
     s.credentials.mode = "ccsd-proxy".into();
-    s.network.egress = vec!["collector".into()];
+    let mut t = wire_spec('a', false);
+    t.network.egress = vec!["collector".into()];
     let e = deployer(&f, &dir, opts())
-        .reconcile(&desired(vec![svc("a", s)]))
+        .reconcile(&desired(vec![svc("a", s), svc("b", t)]))
         .unwrap_err();
     let fields = refused_fields(&e);
     assert!(fields.contains(&"services.a.credentials.mode".to_string()), "{fields:?}");
-    assert!(fields.contains(&"services.a.network.egress".to_string()), "{fields:?}");
+    assert!(fields.contains(&"services.b.network.egress".to_string()), "{fields:?}");
     assert_eq!(f.mutations(), 0);
 
     let mut d = desired(vec![svc("a", wire_spec('a', false))]);
