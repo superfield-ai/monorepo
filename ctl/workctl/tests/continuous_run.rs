@@ -1021,8 +1021,6 @@ impl StackScene {
             b.ci_head_sha = Some(head.clone());
             b.ci_tests_collected = 1;
             b.ci_tests_executed = 1;
-            b.review_verdict = forge_core::GateVerdict::Pass;
-            b.review_head_sha = Some(head);
         });
     }
 
