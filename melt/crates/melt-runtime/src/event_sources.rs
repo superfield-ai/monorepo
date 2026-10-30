@@ -159,7 +159,9 @@ pub fn parse_timezone(tz: &str) -> Result<i64, Refused> {
     }
     refuse(
         "schedule",
-        format!("timezone {tz:?} unsupported: only UTC and fixed offsets (no daylight saving rules)"),
+        format!(
+            "timezone {tz:?} unsupported: only UTC and fixed offsets (no daylight saving rules)"
+        ),
     )
 }
 
@@ -189,7 +191,9 @@ pub fn parse_spec(s: &str) -> Result<ScheduleSpec, Refused> {
     }
     refuse(
         "schedule",
-        format!("schedule {s:?} unsupported: use `every <n>s` or `daily HH:MM` (no cron expressions)"),
+        format!(
+            "schedule {s:?} unsupported: use `every <n>s` or `daily HH:MM` (no cron expressions)"
+        ),
     )
 }
 
@@ -298,10 +302,12 @@ impl Cursor {
             return Err(SourceError::State("injected write failure".into()));
         }
         let tmp = self.path.with_extension("tmp");
-        let bytes = serde_json::to_vec(&self.state).map_err(|e| SourceError::State(e.to_string()))?;
+        let bytes =
+            serde_json::to_vec(&self.state).map_err(|e| SourceError::State(e.to_string()))?;
         {
             use std::io::Write;
-            let mut f = std::fs::File::create(&tmp).map_err(|e| SourceError::State(e.to_string()))?;
+            let mut f =
+                std::fs::File::create(&tmp).map_err(|e| SourceError::State(e.to_string()))?;
             f.write_all(&bytes)
                 .and_then(|_| f.sync_all())
                 .map_err(|e| SourceError::State(e.to_string()))?;
@@ -399,7 +405,9 @@ impl ScheduleSource {
     /// never back-fills instants from before it was registered.
     pub fn open(dir: &Path, cfg: ScheduleConfig, now: u64) -> Result<ScheduleSource, SourceError> {
         if !valid_source_id(&cfg.source_id) {
-            return Err(refuse::<()>("schedule", "invalid source_id").unwrap_err().into());
+            return Err(refuse::<()>("schedule", "invalid source_id")
+                .unwrap_err()
+                .into());
         }
         let offset = parse_timezone(&cfg.timezone)?;
         let spec = parse_spec(&cfg.spec)?;
@@ -591,10 +599,16 @@ impl WebhookSource {
             return refuse("webhook", "invalid source_id");
         }
         if cfg.secret.len() < 16 {
-            return refuse("webhook", "an unauthenticated or weak-secret webhook source is refused");
+            return refuse(
+                "webhook",
+                "an unauthenticated or weak-secret webhook source is refused",
+            );
         }
         if cfg.max_burst == 0 || cfg.window_secs == 0 || cfg.max_body_bytes == 0 {
-            return refuse("webhook", "max_burst, window_secs and max_body_bytes must be nonzero");
+            return refuse(
+                "webhook",
+                "max_burst, window_secs and max_body_bytes must be nonzero",
+            );
         }
         Ok(WebhookSource {
             cfg,
@@ -717,14 +731,18 @@ impl DatabaseEventSource {
                 .into());
         }
         if cfg.expected_identity.is_empty() {
-            return Err(refuse::<()>("database_event", "an unauthenticated feed is refused")
-                .unwrap_err()
-                .into());
+            return Err(
+                refuse::<()>("database_event", "an unauthenticated feed is refused")
+                    .unwrap_err()
+                    .into(),
+            );
         }
         if cfg.batch_limit == 0 || cfg.batch_limit > 10_000 {
-            return Err(refuse::<()>("database_event", "batch_limit must be 1 to 10000")
-                .unwrap_err()
-                .into());
+            return Err(
+                refuse::<()>("database_event", "batch_limit must be 1 to 10000")
+                    .unwrap_err()
+                    .into(),
+            );
         }
         let cursor = Cursor::open(dir, &cfg.source_id, "database_event", cfg.initial_cursor)?;
         Ok(DatabaseEventSource {

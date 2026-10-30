@@ -39,22 +39,35 @@ impl Env {
             roles,
         })
         .unwrap();
-        apply(&mut Connection::connect(&opts(&pg, USER, &pg.password, &pg.name("superfield_app"))).unwrap())
-            .unwrap();
+        apply(
+            &mut Connection::connect(&opts(&pg, USER, &pg.password, &pg.name("superfield_app")))
+                .unwrap(),
+        )
+        .unwrap();
         Env { pg }
     }
     fn queue(&self) -> Queue {
         Queue::new(Pool::new(
-            opts(&self.pg, &self.pg.name("app_rw"), "pw", &self.pg.name("superfield_app")),
+            opts(
+                &self.pg,
+                &self.pg.name("app_rw"),
+                "pw",
+                &self.pg.name("superfield_app"),
+            ),
             4,
         ))
     }
     fn count(&self) -> usize {
-        Connection::connect(&opts(&self.pg, USER, &self.pg.password, &self.pg.name("superfield_app")))
-            .unwrap()
-            .query("select count(*)::text from task_queue", &[])
-            .unwrap()
-            .rows[0][0]
+        Connection::connect(&opts(
+            &self.pg,
+            USER,
+            &self.pg.password,
+            &self.pg.name("superfield_app"),
+        ))
+        .unwrap()
+        .query("select count(*)::text from task_queue", &[])
+        .unwrap()
+        .rows[0][0]
             .clone()
             .unwrap()
             .parse()
@@ -88,7 +101,13 @@ impl EventFeed for Feed {
     fn poll(&mut self, after: u64, limit: usize) -> Result<Vec<DbEvent>, SourceError> {
         // Replays two events before the cursor, as a reconnected feed may.
         let from = after.saturating_sub(self.1);
-        Ok(self.0.iter().filter(|e| e.seq > from).take(limit).cloned().collect())
+        Ok(self
+            .0
+            .iter()
+            .filter(|e| e.seq > from)
+            .take(limit)
+            .cloned()
+            .collect())
     }
 }
 
@@ -113,15 +132,28 @@ fn one_queued_task_per_source_key_on_the_real_queue() {
     })
     .unwrap();
     let sig = sign_webhook(&secret, 1000, "d-1", b"{}");
-    let req = WebhookRequest { delivery_id: "d-1", timestamp: 1000, signature_hex: &sig, body: b"{}" };
+    let req = WebhookRequest {
+        delivery_id: "d-1",
+        timestamp: 1000,
+        signature_hex: &sig,
+        body: b"{}",
+    };
     assert!(h.handle(1000, &req, &api).unwrap().created);
     assert!(!h.handle(1001, &req, &api).unwrap().created);
     assert!(!h.handle(1002, &req, &api).unwrap().created);
     assert_eq!(env.count(), 1);
     // A forged delivery queues nothing.
     let forged = sign_webhook(b"some-other-secret-xyz", 1000, "d-2", b"{}");
-    let bad = WebhookRequest { delivery_id: "d-2", timestamp: 1000, signature_hex: &forged, body: b"{}" };
-    assert_eq!(h.handle(1000, &bad, &api), Err(WebhookError::Unauthenticated));
+    let bad = WebhookRequest {
+        delivery_id: "d-2",
+        timestamp: 1000,
+        signature_hex: &forged,
+        body: b"{}",
+    };
+    assert_eq!(
+        h.handle(1000, &bad, &api),
+        Err(WebhookError::Unauthenticated)
+    );
     assert_eq!(env.count(), 1);
 
     // Schedule: a crash after the enqueue and before the cursor write, then a restart.
@@ -142,7 +174,12 @@ fn one_queued_task_per_source_key_on_the_real_queue() {
     assert_eq!(env.count(), 2);
 
     // Database events: replay after reconnect.
-    let log: Vec<DbEvent> = (1..=5).map(|seq| DbEvent { seq, payload_id: format!("row-{seq}") }).collect();
+    let log: Vec<DbEvent> = (1..=5)
+        .map(|seq| DbEvent {
+            seq,
+            payload_id: format!("row-{seq}"),
+        })
+        .collect();
     let dcfg = DatabaseEventConfig {
         source_id: "db".into(),
         agent_type: "render".into(),

@@ -47,11 +47,11 @@ mod users;
 // types: none is registered with Runtime, LocalProvider or melt deploy.
 pub mod compose_plan;
 pub mod credential_start;
+pub mod event_sources;
 pub mod launcher_retirement;
 pub mod native;
 pub mod provider_migration;
 pub mod runtime_review;
-pub mod event_sources;
 pub mod scheduler;
 pub mod scheduler_controller;
 

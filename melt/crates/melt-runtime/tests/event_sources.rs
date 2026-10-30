@@ -120,24 +120,58 @@ fn unsupported_triggers_timezones_and_specs_are_refused_before_any_state() {
     assert_eq!(parse_timezone("UTC"), Ok(0));
     assert_eq!(parse_timezone("+05:30"), Ok(19_800));
     assert_eq!(parse_timezone("-08:00"), Ok(-28_800));
-    for tz in ["America/New_York", "EST", "+15:00", "+14:30", "+5:30", "+05:60", ""] {
+    for tz in [
+        "America/New_York",
+        "EST",
+        "+15:00",
+        "+14:30",
+        "+5:30",
+        "+05:60",
+        "",
+    ] {
         assert!(parse_timezone(tz).is_err(), "{tz}");
     }
-    assert_eq!(parse_spec("every 300s"), Ok(ScheduleSpec::Every { secs: 300 }));
+    assert_eq!(
+        parse_spec("every 300s"),
+        Ok(ScheduleSpec::Every { secs: 300 })
+    );
     assert_eq!(
         parse_spec("daily 03:30"),
-        Ok(ScheduleSpec::DailyAt { hour: 3, minute: 30 })
+        Ok(ScheduleSpec::DailyAt {
+            hour: 3,
+            minute: 30
+        })
     );
-    for s in ["*/5 * * * *", "every 0s", "every 5m", "daily 24:00", "daily 3:30", "weekly"] {
+    for s in [
+        "*/5 * * * *",
+        "every 0s",
+        "every 5m",
+        "daily 24:00",
+        "daily 3:30",
+        "weekly",
+    ] {
         assert!(parse_spec(s).is_err(), "{s}");
     }
     // Nothing is created for a refused schedule.
     let d = dir();
-    let e = ScheduleSource::open(&d, sched("s1", "Europe/Paris", "every 60s", MissedPolicy::Skip), 0);
+    let e = ScheduleSource::open(
+        &d,
+        sched("s1", "Europe/Paris", "every 60s", MissedPolicy::Skip),
+        0,
+    );
     assert!(matches!(e, Err(SourceError::Refused(_))));
     let e = ScheduleSource::open(&d, sched("s1", "UTC", "0 * * * *", MissedPolicy::Skip), 0);
     assert!(matches!(e, Err(SourceError::Refused(_))));
-    let e = ScheduleSource::open(&d, sched("s1", "UTC", "every 60s", MissedPolicy::CatchUp { max: 1001 }), 0);
+    let e = ScheduleSource::open(
+        &d,
+        sched(
+            "s1",
+            "UTC",
+            "every 60s",
+            MissedPolicy::CatchUp { max: 1001 },
+        ),
+        0,
+    );
     assert!(matches!(e, Err(SourceError::Refused(_))));
     assert_eq!(std::fs::read_dir(&d).unwrap().count(), 0);
 }
@@ -168,9 +202,14 @@ fn intents_are_checked_as_a_set_before_publication() {
     assert!(check_intent(&no_auth).is_err());
     assert!(check_intent(&bad_cursor).is_err());
     assert!(check_intents(&[ok.clone(), bad_tz]).is_err());
-    assert!(MissedPolicy::from_intent(&MissedRuns::CatchUp { max: NonZeroU64::new(5000).unwrap() }).is_err());
+    assert!(MissedPolicy::from_intent(&MissedRuns::CatchUp {
+        max: NonZeroU64::new(5000).unwrap()
+    })
+    .is_err());
     assert_eq!(
-        MissedPolicy::from_intent(&MissedRuns::CatchUp { max: NonZeroU64::new(3).unwrap() }),
+        MissedPolicy::from_intent(&MissedRuns::CatchUp {
+            max: NonZeroU64::new(3).unwrap()
+        }),
         Ok(MissedPolicy::CatchUp { max: 3 })
     );
 }
@@ -181,7 +220,12 @@ fn intents_are_checked_as_a_set_before_publication() {
 fn schedule_fires_on_the_boundary_second_and_not_before() {
     let d = dir();
     let q = Fixture::default();
-    let mut s = ScheduleSource::open(&d, sched("every5", "UTC", "every 300s", MissedPolicy::Skip), 1000).unwrap();
+    let mut s = ScheduleSource::open(
+        &d,
+        sched("every5", "UTC", "every 300s", MissedPolicy::Skip),
+        1000,
+    )
+    .unwrap();
     assert_eq!(s.cursor(), 1000);
     // 1199: the next boundary is 1200.
     assert!(s.run(1199, &q).unwrap().fired.is_empty());
@@ -198,7 +242,17 @@ fn schedule_fires_on_the_boundary_second_and_not_before() {
 fn a_new_source_does_not_back_fill_before_its_registration() {
     let d = dir();
     let q = Fixture::default();
-    let mut s = ScheduleSource::open(&d, sched("fresh", "UTC", "every 60s", MissedPolicy::CatchUp { max: 50 }), 10_000).unwrap();
+    let mut s = ScheduleSource::open(
+        &d,
+        sched(
+            "fresh",
+            "UTC",
+            "every 60s",
+            MissedPolicy::CatchUp { max: 50 },
+        ),
+        10_000,
+    )
+    .unwrap();
     let r = s.run(10_000, &q).unwrap();
     assert!(r.fired.is_empty());
     assert_eq!(q.count(), 0);
@@ -229,7 +283,12 @@ fn missed_interval_across_restart_skip_policy_queues_one_task() {
 fn missed_interval_catch_up_is_bounded_and_oldest_first() {
     let d = dir();
     let q = Fixture::default();
-    let cfg = sched("catch", "UTC", "every 100s", MissedPolicy::CatchUp { max: 3 });
+    let cfg = sched(
+        "catch",
+        "UTC",
+        "every 100s",
+        MissedPolicy::CatchUp { max: 3 },
+    );
     ScheduleSource::open(&d, cfg.clone(), 1000).unwrap();
     let mut s = ScheduleSource::open(&d, cfg, 0).unwrap();
     let r = s.run(1750, &q).unwrap(); // missed 1100..=1700, seven of them
@@ -244,14 +303,27 @@ fn daily_schedule_uses_the_fixed_offset() {
     let q = Fixture::default();
     // 03:30 at +02:00 is 01:30 UTC. Day 0 = 1970-01-01. Start just before it on day 1.
     let start = 86_400 + 5_400 - 10;
-    let mut s = ScheduleSource::open(&d, sched("daily", "+02:00", "daily 03:30", MissedPolicy::Skip), start).unwrap();
+    let mut s = ScheduleSource::open(
+        &d,
+        sched("daily", "+02:00", "daily 03:30", MissedPolicy::Skip),
+        start,
+    )
+    .unwrap();
     assert!(s.run(start + 9, &q).unwrap().fired.is_empty());
     assert_eq!(s.run(start + 10, &q).unwrap().fired, vec![86_400 + 5_400]);
     // The next one is a day later, not an hour later.
     assert!(s.run(86_400 + 5_400 + 86_399, &q).unwrap().fired.is_empty());
-    assert_eq!(s.run(2 * 86_400 + 5_400, &q).unwrap().fired, vec![2 * 86_400 + 5_400]);
+    assert_eq!(
+        s.run(2 * 86_400 + 5_400, &q).unwrap().fired,
+        vec![2 * 86_400 + 5_400]
+    );
     // A negative offset, with the instant before the epoch's first local day boundary.
-    let mut n = ScheduleSource::open(&d, sched("dailyw", "-08:00", "daily 00:00", MissedPolicy::Skip), 0).unwrap();
+    let mut n = ScheduleSource::open(
+        &d,
+        sched("dailyw", "-08:00", "daily 00:00", MissedPolicy::Skip),
+        0,
+    )
+    .unwrap();
     assert_eq!(n.run(28_800, &q).unwrap().fired, vec![28_800]);
 }
 
@@ -259,7 +331,12 @@ fn daily_schedule_uses_the_fixed_offset() {
 fn failed_enqueue_keeps_the_cursor_and_the_retry_queues_once() {
     let d = dir();
     let q = Fixture::default();
-    let mut s = ScheduleSource::open(&d, sched("flaky", "UTC", "every 10s", MissedPolicy::Skip), 0).unwrap();
+    let mut s = ScheduleSource::open(
+        &d,
+        sched("flaky", "UTC", "every 10s", MissedPolicy::Skip),
+        0,
+    )
+    .unwrap();
     *q.fail.borrow_mut() = true;
     assert!(matches!(s.run(10, &q), Err(SourceError::Enqueue(_))));
     assert_eq!(s.cursor(), 0);
@@ -276,7 +353,11 @@ fn crash_between_enqueue_and_cursor_write_queues_one_task() {
     let mut s = ScheduleSource::open(&d, cfg.clone(), 0).unwrap();
     s.cursor_mut().set_write_failure(true);
     assert!(matches!(s.run(10, &q), Err(SourceError::State(_))));
-    assert_eq!(q.count(), 1, "the task was enqueued before the cursor write failed");
+    assert_eq!(
+        q.count(),
+        1,
+        "the task was enqueued before the cursor write failed"
+    );
     drop(s);
     let mut s = ScheduleSource::open(&d, cfg, 0).unwrap();
     assert_eq!(s.cursor(), 0);
@@ -291,9 +372,17 @@ fn unreadable_or_foreign_cursor_state_is_an_error_never_reset() {
     std::fs::write(d.join("source-bad.json"), b"not json").unwrap();
     let e = ScheduleSource::open(&d, sched("bad", "UTC", "every 10s", MissedPolicy::Skip), 0);
     assert!(matches!(e, Err(SourceError::State(_))));
-    assert_eq!(std::fs::read(d.join("source-bad.json")).unwrap(), b"not json");
+    assert_eq!(
+        std::fs::read(d.join("source-bad.json")).unwrap(),
+        b"not json"
+    );
     // A schedule cursor is not reusable as a database-event cursor.
-    ScheduleSource::open(&d, sched("shared", "UTC", "every 10s", MissedPolicy::Skip), 0).unwrap();
+    ScheduleSource::open(
+        &d,
+        sched("shared", "UTC", "every 10s", MissedPolicy::Skip),
+        0,
+    )
+    .unwrap();
     let e = DatabaseEventSource::open(&d, dbcfg("shared", 10));
     assert!(matches!(e, Err(SourceError::State(_))));
 }
@@ -339,7 +428,11 @@ fn duplicate_webhook_delivery_queues_one_task() {
     assert_eq!(q.count(), 1);
     // A restart of the process (a fresh source) changes nothing: the queue is the dedupe authority.
     let mut h2 = hook(100);
-    assert!(!h2.handle(1002, &req("d-1", 1000, &sig, body), &q).unwrap().created);
+    assert!(
+        !h2.handle(1002, &req("d-1", 1000, &sig, body), &q)
+            .unwrap()
+            .created
+    );
     assert_eq!(q.count(), 1);
     // The body is never copied into the payload.
     let t = q.tasks.borrow();
@@ -354,15 +447,34 @@ fn unauthenticated_webhooks_start_nothing_and_use_no_budget() {
     let body = b"{}";
     let good = sign_webhook(SECRET, 1000, "d-1", body);
     let other = sign_webhook(b"a-different-secret-xx", 1000, "d-1", body);
-    assert_eq!(h.handle(1000, &req("d-1", 1000, &other, body), &q), Err(WebhookError::Unauthenticated));
-    assert_eq!(h.handle(1000, &req("d-1", 1000, "", body), &q), Err(WebhookError::Unauthenticated));
+    assert_eq!(
+        h.handle(1000, &req("d-1", 1000, &other, body), &q),
+        Err(WebhookError::Unauthenticated)
+    );
+    assert_eq!(
+        h.handle(1000, &req("d-1", 1000, "", body), &q),
+        Err(WebhookError::Unauthenticated)
+    );
     // Signature over a different body, delivery id, or timestamp does not carry over.
-    assert_eq!(h.handle(1000, &req("d-1", 1000, &good, b"{ }"), &q), Err(WebhookError::Unauthenticated));
-    assert_eq!(h.handle(1000, &req("d-2", 1000, &good, body), &q), Err(WebhookError::Unauthenticated));
-    assert_eq!(h.handle(1000, &req("d-1", 1001, &good, body), &q), Err(WebhookError::Unauthenticated));
+    assert_eq!(
+        h.handle(1000, &req("d-1", 1000, &good, b"{ }"), &q),
+        Err(WebhookError::Unauthenticated)
+    );
+    assert_eq!(
+        h.handle(1000, &req("d-2", 1000, &good, body), &q),
+        Err(WebhookError::Unauthenticated)
+    );
+    assert_eq!(
+        h.handle(1000, &req("d-1", 1001, &good, body), &q),
+        Err(WebhookError::Unauthenticated)
+    );
     assert_eq!(q.count(), 0);
     // The flood spent no budget: the one real delivery (burst 1) still goes through.
-    assert!(h.handle(1000, &req("d-1", 1000, &good, body), &q).unwrap().created);
+    assert!(
+        h.handle(1000, &req("d-1", 1000, &good, body), &q)
+            .unwrap()
+            .created
+    );
 }
 
 #[test]
@@ -371,14 +483,26 @@ fn stale_future_oversized_and_malformed_deliveries_are_refused() {
     let mut h = hook(100);
     let body = b"{}";
     let old = sign_webhook(SECRET, 100, "d-1", body);
-    assert_eq!(h.handle(1000, &req("d-1", 100, &old, body), &q), Err(WebhookError::OutsideTolerance));
+    assert_eq!(
+        h.handle(1000, &req("d-1", 100, &old, body), &q),
+        Err(WebhookError::OutsideTolerance)
+    );
     let fut = sign_webhook(SECRET, 5000, "d-2", body);
-    assert_eq!(h.handle(1000, &req("d-2", 5000, &fut, body), &q), Err(WebhookError::OutsideTolerance));
+    assert_eq!(
+        h.handle(1000, &req("d-2", 5000, &fut, body), &q),
+        Err(WebhookError::OutsideTolerance)
+    );
     let big = vec![b'x'; 2048];
     let sig = sign_webhook(SECRET, 1000, "d-3", &big);
-    assert_eq!(h.handle(1000, &req("d-3", 1000, &sig, &big), &q), Err(WebhookError::TooLarge));
+    assert_eq!(
+        h.handle(1000, &req("d-3", 1000, &sig, &big), &q),
+        Err(WebhookError::TooLarge)
+    );
     let sig = sign_webhook(SECRET, 1000, "bad id!", body);
-    assert_eq!(h.handle(1000, &req("bad id!", 1000, &sig, body), &q), Err(WebhookError::BadDelivery));
+    assert_eq!(
+        h.handle(1000, &req("bad id!", 1000, &sig, body), &q),
+        Err(WebhookError::BadDelivery)
+    );
     assert_eq!(q.count(), 0);
     assert!(WebhookSource::new(WebhookConfig {
         source_id: "w".into(),
@@ -403,15 +527,30 @@ fn webhook_burst_is_bounded_per_window_and_a_retry_still_deduplicates() {
     for i in 0..3 {
         let id = format!("d-{i}");
         let sig = sign_webhook(SECRET, 1000, &id, body);
-        assert!(h.handle(1000, &req(&id, 1000, &sig, body), &q).unwrap().created);
+        assert!(
+            h.handle(1000, &req(&id, 1000, &sig, body), &q)
+                .unwrap()
+                .created
+        );
     }
     let sig = sign_webhook(SECRET, 1000, "d-3", body);
-    assert_eq!(h.handle(1010, &req("d-3", 1000, &sig, body), &q), Err(WebhookError::RateLimited));
+    assert_eq!(
+        h.handle(1010, &req("d-3", 1000, &sig, body), &q),
+        Err(WebhookError::RateLimited)
+    );
     assert_eq!(q.count(), 3);
     // After the window the sender retries and gets in. A repeat of an accepted delivery is not a new task.
-    assert!(h.handle(1061, &req("d-3", 1000, &sig, body), &q).unwrap().created);
+    assert!(
+        h.handle(1061, &req("d-3", 1000, &sig, body), &q)
+            .unwrap()
+            .created
+    );
     let sig0 = sign_webhook(SECRET, 1000, "d-0", body);
-    assert!(!h.handle(1062, &req("d-0", 1000, &sig0, body), &q).unwrap().created);
+    assert!(
+        !h.handle(1062, &req("d-0", 1000, &sig0, body), &q)
+            .unwrap()
+            .created
+    );
     assert_eq!(q.count(), 4);
 }
 
@@ -422,9 +561,16 @@ fn webhook_queue_outage_is_an_error_and_uses_no_budget() {
     let body = b"{}";
     let sig = sign_webhook(SECRET, 1000, "d-1", body);
     *q.fail.borrow_mut() = true;
-    assert!(matches!(h.handle(1000, &req("d-1", 1000, &sig, body), &q), Err(WebhookError::Enqueue(_))));
+    assert!(matches!(
+        h.handle(1000, &req("d-1", 1000, &sig, body), &q),
+        Err(WebhookError::Enqueue(_))
+    ));
     *q.fail.borrow_mut() = false;
-    assert!(h.handle(1000, &req("d-1", 1000, &sig, body), &q).unwrap().created);
+    assert!(
+        h.handle(1000, &req("d-1", 1000, &sig, body), &q)
+            .unwrap()
+            .created
+    );
 }
 
 // ---- database event --------------------------------------------------------------------------------
@@ -455,7 +601,12 @@ impl Feed {
     fn new(n: u64) -> Feed {
         Feed {
             identity: "fp-app-db".into(),
-            log: (1..=n).map(|seq| DbEvent { seq, payload_id: format!("row-{seq}") }).collect(),
+            log: (1..=n)
+                .map(|seq| DbEvent {
+                    seq,
+                    payload_id: format!("row-{seq}"),
+                })
+                .collect(),
             drop_on: None,
             polls: 0,
             replay_back: 0,
@@ -475,7 +626,13 @@ impl EventFeed for Feed {
             return Err(SourceError::Disconnected("reset".into()));
         }
         let from = after.saturating_sub(self.replay_back);
-        Ok(self.log.iter().filter(|e| e.seq > from).take(limit).cloned().collect())
+        Ok(self
+            .log
+            .iter()
+            .filter(|e| e.seq > from)
+            .take(limit)
+            .cloned()
+            .collect())
     }
 }
 
@@ -505,13 +662,18 @@ fn database_event_disconnect_and_replay_queue_one_task_per_event() {
     let mut f = Feed::new(8);
     assert_eq!(s.pump(&mut f, &q).unwrap().enqueued.len(), 5);
     f.drop_on = Some(2);
-    assert!(matches!(s.pump(&mut f, &q), Err(SourceError::Disconnected(_))));
+    assert!(matches!(
+        s.pump(&mut f, &q),
+        Err(SourceError::Disconnected(_))
+    ));
     assert_eq!(s.cursor(), 5, "a dropped feed leaves the cursor alone");
     // The reconnected feed replays three events from before the cursor.
     f.replay_back = 3;
     let r = s.pump(&mut f, &q).unwrap();
     assert_eq!(r.replayed_ignored, 3); // seqs 3,4,5 come back below or at the cursor
-    assert_eq!(r.enqueued, vec![6, 7, 8]);
+                                       // The replay used part of the bounded batch (3, 4, 5, 6, 7 of limit 5).
+    assert_eq!(r.enqueued, vec![6, 7]);
+    assert_eq!(s.pump(&mut f, &q).unwrap().enqueued, vec![8]);
     assert_eq!(q.count(), 8, "one queued logical task per event");
     // A source that lost its cursor (reset to 0) and re-reads everything still queues nothing new.
     let d2 = dir();
@@ -549,7 +711,10 @@ fn out_of_order_feed_is_refused_and_a_write_failure_stops_the_pump() {
     let q = Fixture::default();
     let mut s = DatabaseEventSource::open(&d, dbcfg("wf", 5)).unwrap();
     s.cursor_mut().set_write_failure(true);
-    assert!(matches!(s.pump(&mut Feed::new(3), &q), Err(SourceError::State(_))));
+    assert!(matches!(
+        s.pump(&mut Feed::new(3), &q),
+        Err(SourceError::State(_))
+    ));
     assert_eq!(q.count(), 1, "nothing after the first failed cursor write");
 }
 
@@ -564,7 +729,8 @@ fn defeat_without_durable_idempotency_every_source_duplicates_work() {
     let sig = sign_webhook(SECRET, 1000, "dup", body);
     let mut h = hook(100);
     for _ in 0..3 {
-        h.handle(1000, &req("dup", 1000, &sig, body), &good).unwrap();
+        h.handle(1000, &req("dup", 1000, &sig, body), &good)
+            .unwrap();
     }
     assert_eq!(good.count(), 1);
     // With the dedupe removed (a queue that treats every enqueue as new): duplicates.
@@ -600,21 +766,35 @@ fn defeat_without_authentication_an_unauthorized_event_starts_work() {
     let forged = sign_webhook(b"attacker-chosen-secret", 1000, "x", body);
     // Real check: refused.
     let q = Fixture::default();
-    assert_eq!(hook(10).handle(1000, &req("x", 1000, &forged, body), &q), Err(WebhookError::Unauthenticated));
+    assert_eq!(
+        hook(10).handle(1000, &req("x", 1000, &forged, body), &q),
+        Err(WebhookError::Unauthenticated)
+    );
     assert_eq!(q.count(), 0);
     // Check removed: the forged delivery queues a task.
     let mut weak = hook(10);
     weak.defeat_authentication_for_test();
-    assert!(weak.handle(1000, &req("x", 1000, &forged, body), &q).unwrap().created);
+    assert!(
+        weak.handle(1000, &req("x", 1000, &forged, body), &q)
+            .unwrap()
+            .created
+    );
     assert_eq!(q.count(), 1, "defeat run: unauthorized event started work");
 
     let q = Fixture::default();
     let mut f = Feed::new(2);
     f.identity = "fp-intruder".into();
-    assert!(DatabaseEventSource::open(&dir(), dbcfg("a1", 5)).unwrap().pump(&mut f, &q).is_err());
+    assert!(DatabaseEventSource::open(&dir(), dbcfg("a1", 5))
+        .unwrap()
+        .pump(&mut f, &q)
+        .is_err());
     assert_eq!(q.count(), 0);
     let mut weak = DatabaseEventSource::open(&dir(), dbcfg("a2", 5)).unwrap();
     weak.defeat_authentication_for_test();
     weak.pump(&mut f, &q).unwrap();
-    assert_eq!(q.count(), 2, "defeat run: an unauthenticated feed started work");
+    assert_eq!(
+        q.count(),
+        2,
+        "defeat run: an unauthenticated feed started work"
+    );
 }
