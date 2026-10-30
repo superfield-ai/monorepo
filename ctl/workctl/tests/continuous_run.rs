@@ -201,7 +201,23 @@ impl Fixture {
     /// beside others.
     fn add_ready_feature(&self, id: &str) {
         let mut db = forge_core::Database::load(&self.db).unwrap_or_default();
-        db.add_feature(forge_core::Feature {
+        db.add_feature(ready_record(id));
+        db.save(&self.db).expect("seed the ready feature");
+    }
+
+    fn claimed(&self, id: &str) -> Option<String> {
+        forge_core::Database::load(&self.db)
+            .expect("load plan store")
+            .features[id]
+            .claimed_by
+            .clone()
+    }
+}
+
+/// A specced feature declaring `src/<id>.rs`, safe to run beside others.
+fn ready_record(id: &str) -> forge_core::Feature {
+    {
+        forge_core::Feature {
             id: id.to_string(),
             problem: "a feature for a real-process test".to_string(),
             branch_name: format!("feature/{id}"),
@@ -246,16 +262,7 @@ impl Fixture {
             ci_output: None,
             adopted_ci_evidence: None,
             superseded_merge_commits: Vec::new(),
-        });
-        db.save(&self.db).expect("seed the ready feature");
-    }
-
-    fn claimed(&self, id: &str) -> Option<String> {
-        forge_core::Database::load(&self.db)
-            .expect("load plan store")
-            .features[id]
-            .claimed_by
-            .clone()
+        }
     }
 }
 
@@ -818,4 +825,396 @@ fn the_same_run_sandboxed_starts() {
         stdout.contains("no ready work"),
         "the sandboxed run must have reached its loop:\n{stdout}"
     );
+}
+
+// --- A feature stacked on a dependency that is still in CI ---
+//
+// `a` is coded, committed and its fast gate has passed; its CI is running
+// (a live pid stands for the executor), and another agent's claim keeps this
+// run's hands off it. `b` depends on `a`. The forge is a shell script that
+// makes worktrees with real git, logs every call, and holds `sync-all b`
+// until the test releases it, which is the minutes CI takes. The test plays
+// the forge and CI between those calls, while the unit that owns `b` is
+// blocked in the forge and writes nothing to the plan.
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+struct StackScene {
+    fx: Fixture,
+    forge: PathBuf,
+    forge_log: PathBuf,
+    hold_sync: PathBuf,
+    out: PathBuf,
+    a_sha: String,
+    ci: Child,
+}
+
+impl Drop for StackScene {
+    fn drop(&mut self) {
+        let _ = self.ci.kill();
+        let _ = self.ci.wait();
+    }
+}
+
+impl StackScene {
+    fn new(name: &str) -> StackScene {
+        let fx = Fixture::new(name);
+        fx.register_vendor_and_flow();
+        fx.register_script_vendor(
+            "coder",
+            "echo b > b-work.txt\ngit add b-work.txt\ngit commit -qm 'b work'\necho '{\"done\": true, \"unmet\": []}'",
+        );
+        fx.sh("git checkout -qb feature/a && echo a > a-work.txt && git add a-work.txt && git commit -qm 'a work' && git checkout -q main");
+        let a_sha = git_out(&fx.repo, &["rev-parse", "feature/a"]);
+
+        let worktrees = fx.root.join("worktrees");
+        let forge_log = fx.root.join("forge-calls");
+        let hold_sync = fx.root.join("hold-sync-b");
+        std::fs::write(&hold_sync, "").unwrap();
+        let forge = fx.script(
+            "stack-forge",
+            &format!(
+                "#!/bin/sh\n\
+                 printf '%s\\n' \"$*\" >> '{log}'\n\
+                 case \"$1\" in\n\
+                 ensure-worktree)\n\
+                   [ -d '{wt}'/\"$2\" ] || git -C '{repo}' worktree add -q -b \"feature/$2\" '{wt}'/\"$2\" main || exit 1\n\
+                   exit 0 ;;\n\
+                 find-worktree)\n\
+                   if [ -d '{wt}'/\"$2\" ]; then echo \"$2: {wt}/$2\"; else echo \"$2: no worktree found\"; fi ;;\n\
+                 sync-all)\n\
+                   while [ \"$2\" = b ] && [ -e '{hold}' ]; do sleep 0.1; done\n\
+                   exit 0 ;;\n\
+                 merge-feature) echo \"Merged $2 (feature/$2) into main.\" ;;\n\
+                 *) exit 0 ;;\n\
+                 esac\n",
+                log = forge_log.display(),
+                wt = worktrees.display(),
+                repo = fx.repo.display(),
+                hold = hold_sync.display(),
+            ),
+        );
+
+        let ci = Command::new("sleep")
+            .arg("600")
+            .spawn()
+            .expect("a stand-in CI process");
+        let mut db = forge_core::Database::load(&fx.db).unwrap_or_default();
+        let mut a = ready_record("a");
+        a.status = forge_core::FeatureStatus::Coded;
+        a.draft = false;
+        a.branch_sha = Some(a_sha.clone());
+        a.claimed_by = Some("another-agent".to_string());
+        a.claimed_at = Some(unix_now());
+        a.ci_run_started_at = Some(unix_now());
+        a.ci_run_pid = Some(ci.id());
+        let mut b = ready_record("b");
+        b.dependencies = vec!["a".to_string()];
+        db.add_feature(a);
+        db.add_feature(b);
+        db.save(&fx.db).expect("seed a and b");
+        forge_core::record_fast_gate(&fx.db, "a", &a_sha).expect("a's fast gate passed");
+
+        StackScene {
+            out: fx.root.join("run.out"),
+            fx,
+            forge,
+            forge_log,
+            hold_sync,
+            a_sha,
+            ci,
+        }
+    }
+
+    /// `workctl run` with two workers and merging on, output kept in a file
+    /// the test can read while the run is alive.
+    fn start(&self, extra: &[&str]) -> Child {
+        use std::os::unix::process::CommandExt;
+        let out = std::fs::File::create(&self.out).unwrap();
+        Command::new(workctl())
+            .process_group(0)
+            .arg("--db")
+            .arg(&self.fx.db)
+            .arg("run")
+            .args([
+                "--vendor",
+                "coder",
+                "--flow",
+                "noop",
+                "--forge",
+                self.forge.to_str().unwrap(),
+                "--debug-no-sandbox",
+                "--idle-timeout",
+                "1",
+                "--work-timeout",
+                "60",
+                "--max-stalls",
+                "1",
+                "--workers",
+                "2",
+                "--merge",
+            ])
+            .args(extra)
+            .env("WORKCTL_DEBUG_UNATTENDED_NO_SANDBOX", "1")
+            .env_remove("CARGO_TARGET_DIR")
+            .current_dir(&self.fx.repo)
+            .stdout(out.try_clone().unwrap())
+            .stderr(out)
+            .spawn()
+            .expect("workctl run must be spawnable")
+    }
+
+    fn calls(&self) -> Vec<String> {
+        std::fs::read_to_string(&self.forge_log)
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+
+    fn called(&self, prefix: &str) -> usize {
+        self.calls()
+            .iter()
+            .filter(|l| l.starts_with(prefix))
+            .count()
+    }
+
+    fn said(&self) -> String {
+        std::fs::read_to_string(&self.out).unwrap_or_default()
+    }
+
+    fn worktree_b(&self) -> PathBuf {
+        self.fx.root.join("worktrees").join("b")
+    }
+
+    /// Wait for `cond`, and say what the run and the forge did if it never holds.
+    fn wait_for(&self, what: &str, mut cond: impl FnMut() -> bool) {
+        let started = Instant::now();
+        while !cond() {
+            assert!(
+                started.elapsed() <= Duration::from_secs(60),
+                "never observed: {what}\nforge calls: {:#?}\nrun output:\n{}",
+                self.calls(),
+                self.said()
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn release_sync(&self) {
+        std::fs::remove_file(&self.hold_sync).unwrap();
+    }
+
+    fn update(&self, id: &str, edit: impl FnOnce(&mut forge_core::Feature)) {
+        let mut db = forge_core::Database::load(&self.fx.db).unwrap();
+        edit(db.features.get_mut(id).expect("the feature is in the plan"));
+        db.save(&self.fx.db).unwrap();
+    }
+
+    /// `b` as the forge would record it after CI went green on its head.
+    fn make_b_ready_to_merge(&self) {
+        let head = git_out(&self.worktree_b(), &["rev-parse", "HEAD"]);
+        self.update("b", |b| {
+            b.draft = false;
+            b.mergeable = true;
+            b.branch_sha = Some(head.clone());
+            b.ci_checks_green = true;
+            b.ci_head_sha = Some(head.clone());
+            b.ci_tests_collected = 1;
+            b.ci_tests_executed = 1;
+        });
+    }
+
+    fn stack_record(&self, id: &str) -> serde_json::Value {
+        let mut path = self.fx.db.as_os_str().to_os_string();
+        path.push(".stack-store.json");
+        let text =
+            std::fs::read_to_string(PathBuf::from(path)).unwrap_or_else(|_| "{}".to_string());
+        let store: serde_json::Value = serde_json::from_str(&text).unwrap();
+        store["records"][id].clone()
+    }
+
+    fn finish(&self, child: Child) -> String {
+        let out = wait_for_exit(child, Duration::from_secs(60));
+        format!("{}\n{}", self.said(), String::from_utf8_lossy(&out.stderr))
+    }
+}
+
+fn git_out(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .expect("git must be runnable");
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+fn is_ancestor(dir: &Path, older: &str, newer: &str) -> bool {
+    Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["merge-base", "--is-ancestor", older, newer])
+        .status()
+        .unwrap()
+        .success()
+}
+
+/// With `a` coded and in CI, `b` starts in a worktree on `a`'s branch before
+/// `a` merges, and merges after it, not before.
+#[test]
+fn a_feature_starts_on_a_dependency_in_ci_and_merges_only_after_it() {
+    let scene = StackScene::new("stack-merge-order");
+    let child = scene.start(&["--limit", "2"]);
+
+    // b's agent round has run and b is in its sync, while a is still in CI.
+    scene.wait_for("b's sync", || scene.called("sync-all b") == 1);
+    let wt = scene.worktree_b();
+    assert!(
+        is_ancestor(&wt, &scene.a_sha, "HEAD"),
+        "b's worktree stands on a's branch"
+    );
+    assert!(wt.join("a-work.txt").is_file() && wt.join("b-work.txt").is_file());
+    let db = forge_core::Database::load(&scene.fx.db).unwrap();
+    assert!(!db.features["a"].status.is_done(), "a has not merged");
+    assert_eq!(scene.called("merge-feature"), 0);
+    assert_eq!(scene.stack_record("b")["base_sha"], scene.a_sha.as_str());
+    assert!(
+        forge_core::fast_gate_sha(&scene.fx.db, "b").is_some(),
+        "b's own fast gate was noted before its sync, for whatever stacks on b"
+    );
+
+    // CI goes green for b while a is still open: b is ready and must wait.
+    scene.make_b_ready_to_merge();
+    scene.release_sync();
+    scene.wait_for("b waiting for a", || {
+        scene.said().contains("b waits: waiting for a to merge")
+    });
+    assert_eq!(
+        scene.called("merge-feature"),
+        0,
+        "b never merges before its dependency:\n{}",
+        scene.said()
+    );
+
+    // a merges. Only now may b, and b is first checked against trunk.
+    scene.fx.sh("git merge --no-ff -q -m 'merge: a' feature/a");
+    let merge_commit = git_out(&scene.fx.repo, &["rev-parse", "HEAD"]);
+    scene.update("a", |a| {
+        a.status = forge_core::FeatureStatus::Merged;
+        a.merge_commit = Some(merge_commit);
+        a.claimed_by = None;
+        a.claimed_at = None;
+    });
+    let said = scene.finish(child);
+
+    let calls = scene.calls();
+    let merged_b = calls
+        .iter()
+        .position(|l| l.starts_with("merge-feature b"))
+        .unwrap_or_else(|| panic!("b merged once a had:\n{calls:?}\n{said}"));
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|l| l.starts_with("merge-feature"))
+            .count(),
+        1,
+        "{calls:?}"
+    );
+    assert!(
+        calls[..merged_b]
+            .iter()
+            .any(|l| l.starts_with("sync-all b")),
+        "b's merge came after its sync: {calls:?}"
+    );
+    assert!(said.contains("[stack] b: its dependency merged"), "{said}");
+    assert_eq!(scene.stack_record("b"), serde_json::Value::Null);
+}
+
+/// A failed CI on `a` marks `b` stale and holds it; a new head on `a` has `b`
+/// rebased onto it before `b` syncs again.
+#[test]
+fn a_failed_ci_on_the_dependency_marks_the_feature_stale_and_a_new_head_rebases_it() {
+    let scene = StackScene::new("stack-stale");
+    let child = scene.start(&["--limit", "2"]);
+    scene.wait_for("b's sync", || scene.called("sync-all b") == 1);
+    assert_eq!(scene.stack_record("b")["stale"], serde_json::Value::Null);
+
+    // a's CI fails. b moved too, so its unit counts as progress.
+    let b_head = git_out(&scene.worktree_b(), &["rev-parse", "HEAD"]);
+    scene.update("b", |b| {
+        b.draft = false;
+        b.branch_sha = Some(b_head);
+    });
+    let a_sha = scene.a_sha.clone();
+    scene.update("a", |a| {
+        a.ci_run_started_at = None;
+        a.ci_run_pid = None;
+        a.ci_head_sha = Some(a_sha);
+        a.ci_checks_green = false;
+    });
+    scene.wait_for("b marked stale", || {
+        scene.stack_record("b")["stale"]
+            .as_str()
+            .is_some_and(|why| why.contains("failed CI"))
+    });
+    assert!(
+        scene.said().contains("[run] b is stale:"),
+        "{}",
+        scene.said()
+    );
+    scene.release_sync();
+    scene.wait_for("b's unit to end", || {
+        scene.said().contains("[run] b progressed") || scene.said().contains("b waits")
+    });
+    assert_eq!(
+        scene.called("merge-feature"),
+        0,
+        "a stale feature is not merged"
+    );
+    assert_eq!(
+        scene.called("sync-all b"),
+        1,
+        "b is held, not synced again, while a's CI is red:\n{}",
+        scene.said()
+    );
+
+    // a is fixed: a new commit, its gate passes, its CI runs again.
+    scene.fx.sh("git checkout -q feature/a && echo a2 > a2-work.txt && git add a2-work.txt && git commit -qm 'a fix' && git checkout -q main");
+    let a2 = git_out(&scene.fx.repo, &["rev-parse", "feature/a"]);
+    let ci_pid = scene.ci.id();
+    scene.update("a", |a| {
+        a.branch_sha = Some(a2.clone());
+        a.ci_head_sha = None;
+        a.ci_run_started_at = Some(unix_now());
+        a.ci_run_pid = Some(ci_pid);
+    });
+    forge_core::record_fast_gate(&scene.fx.db, "a", &a2).unwrap();
+
+    let said = scene.finish(child);
+    let wt = scene.worktree_b();
+    assert_eq!(
+        git_out(&wt, &["rev-parse", "HEAD~1"]),
+        a2,
+        "b's own commit was rebased onto a's new head:\n{said}"
+    );
+    assert!(wt.join("a2-work.txt").is_file() && wt.join("b-work.txt").is_file());
+    assert_eq!(scene.stack_record("b")["base_sha"], a2.as_str());
+    assert_eq!(scene.stack_record("b")["stale"], serde_json::Value::Null);
+    assert_eq!(
+        scene.called("sync-all b"),
+        2,
+        "b synced again, after the rebase:\n{said}"
+    );
+    assert!(said.contains("[stack] b: rebased onto"), "{said}");
 }

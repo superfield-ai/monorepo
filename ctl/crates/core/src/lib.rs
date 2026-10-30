@@ -53,6 +53,7 @@ pub mod revocation;
 pub mod revocation_net;
 pub mod roster;
 pub mod slot_custody;
+pub mod stacking;
 pub mod step;
 pub mod target_sweep;
 pub mod test_home;
@@ -67,6 +68,10 @@ pub use db::*;
 pub use lease_batch::*;
 pub use model::*;
 pub use rank::OrderingKey;
+pub use stacking::{
+    ci_failed_at_head, dependency_stackable, fast_gate_dir, fast_gate_sha, feature_deps_stackable,
+    open_dependencies, record_fast_gate, stack_depth, DEFAULT_STACK_DEPTH,
+};
 pub use step::{StepExecutor, StepRequest};
 pub use types::*;
 
