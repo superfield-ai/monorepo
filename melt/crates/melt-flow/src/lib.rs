@@ -10,6 +10,8 @@
 // Status: runner, durable journal and fixture adapters built. The flowd wire adapter and the melt-runtime provider
 // adapter are not built (see melt/docs/architecture.md, "melt-flow").
 pub mod fixture;
+pub mod flowd;
 pub mod graph;
 pub mod journal;
 pub mod runner;
+pub mod runtime;
