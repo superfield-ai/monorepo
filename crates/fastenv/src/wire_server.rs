@@ -46,8 +46,13 @@
 //   - Only implemented operations are advertised. `capabilities` reports the
 //     five mutations below and nothing else, and `Capabilities::admit` refuses
 //     every other operation by name before any side effect.
-//   - `credentials.mode` is `none` only. `file` and `ccsd-proxy` are refused
-//     by name, so nothing here depends on CCSD.
+//   - `credentials.mode` is `none` unless the operator enrolls a CCSD receipt issuer
+//     (`Config::activation`). Then `ccsd-proxy` is served as a gate only: `prepare`
+//     records an activation nonce, `activate` verifies a presented receipt in full and
+//     consumes it durably before the barrier is released, and a job with no verified
+//     receipt runs no code (`activation.rs`). `file` stays refused by name. The wire
+//     message that carries a receipt has no number, so the receipt arrives in process
+//     (`Server::present_receipt`), never over the socket.
 //   - A process is only ever signalled through a pidfd whose observed start
 //     time and cgroup equal the ones the journal recorded for the incarnation
 //     the request named. A PID that fails any part is never signalled.
@@ -62,7 +67,7 @@
 //
 // Not implemented here, and not advertised: `pull`, `replace`, `signal`,
 // `exec`, `list`, `adopt`, `events`, `logs`, `gc`, `bind_resource` and
-// `attest`. Image admission, operator volumes and telemetry are served when
+// `attest` over the wire (`bind_resource` and the receipt are in-process seams: `activation.rs`). Image admission, operator volumes and telemetry are served when
 // the operator configures them (`Config::images`, `Config::volumes`,
 // `Config::telemetry`) and are refused or absent otherwise. The pinned image
 // tree and the attached volume are verified and fenced but the launcher does
@@ -87,6 +92,8 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 
+use crate::activation::{self, Activation};
+use crate::backend::Scope;
 use crate::backend::{
     decode_envelope, negotiate, Bounds, Capabilities, DiskBound, Envelope, ExitView, Generation,
     IncarnationId, Lifecycle, Mutation, NetworkAdmission, Refusal, ServiceSpec, Snapshot,
@@ -119,6 +126,10 @@ pub const SERVED_MUTATIONS: [&str; 5] = ["create", "prepare", "activate", "stop"
 /// secret this feature does not place, and `ccsd-proxy` is refused until CCSD
 /// activation binding exists (`service-seam.md`, "CCSD baseline").
 pub const SERVED_CREDENTIAL_MODES: [&str; 1] = ["none"];
+
+/// What a daemon with an enrolled CCSD receipt issuer serves in addition. Fail closed: with no
+/// receipt presented, a job of this mode is prepared and held and never released.
+pub const ACTIVATION_CREDENTIAL_MODES: [&str; 1] = [activation::MODE_CCSD_PROXY];
 
 /// The controller and replica operations this server serves. They are a
 /// separate request family, so they are not in [`SERVED_MUTATIONS`] and not in
@@ -192,6 +203,10 @@ pub enum Defeat {
     /// sequence instead of the caller's own scope, the way a shared tail of
     /// one journal does. Another principal's events then reach this caller.
     NoStreamScope,
+    /// Release the entry barrier before the activation receipt is verified
+    /// (`do_activate`): the job runs its code, then the receipt is checked and refused. A
+    /// credentialed entrypoint that asks for its credential at once gets it.
+    ReleaseBeforeReceipt,
     /// Honour a destination the job named in its relay open frame instead of
     /// the immutable endpoint id's declared one
     /// (`relay::Defeat::CallerDestination`), the way a SOCKS or an HTTP
@@ -275,6 +290,10 @@ pub struct Config {
     pub volumes: Option<Arc<Volumes>>,
     /// Runtime telemetry. `None` exports nothing.
     pub telemetry: Option<TelemetryConfig>,
+    /// CCSD activation: the enrolled receipt issuer, the declared slots and the registered
+    /// resources. With none, `ccsd-proxy` is refused and a daemon needs no CCSD
+    /// (`activation.rs`, `fastenv-credential-activation`).
+    pub activation: Option<activation::ActivationConfig>,
     /// The daemon's state root. The journal is `<dir>/journal`, the admission
     /// ledger `<dir>/admission`, and the immutable generation specs
     /// `<dir>/specs`.
@@ -409,6 +428,7 @@ impl Config {
             images: None,
             volumes: None,
             telemetry: None,
+            activation: None,
             dir,
             boot_id: boot_id.to_owned(),
             cgroup_root,
@@ -486,6 +506,8 @@ pub struct Server {
     resolver: Arc<dyn relay::Resolve>,
     caps: Capabilities,
     cfg: Config,
+    /// Slots, prepared records and durable receipt consumption. `None` serves no `ccsd-proxy` job.
+    activation: Option<Arc<Activation>>,
     jobs: Mutex<BTreeMap<String, Job>>,
     /// One exporter per incarnation whose spec granted `collector`.
     telemetry: Mutex<BTreeMap<String, Arc<RuntimeTelemetry>>>,
@@ -641,6 +663,7 @@ impl Server {
                 | Defeat::NoIndependentDeadline
                 | Defeat::NoStreamRecheck
                 | Defeat::NoStreamScope
+                | Defeat::ReleaseBeforeReceipt
                 | Defeat::RelayCallerDestination
                 | Defeat::RelayLeakControlDescriptor
                 | Defeat::RelayNoEndpointBinding
@@ -799,7 +822,17 @@ impl Server {
             protocol_versions: vec![PROTOCOL_VERSION],
             tiers: vec![TIER.to_owned()],
             profiles: cfg.profiles.clone(),
-            credential_modes: SERVED_CREDENTIAL_MODES.map(String::from).to_vec(),
+            credential_modes: SERVED_CREDENTIAL_MODES
+                .iter()
+                .chain(
+                    cfg.activation
+                        .is_some()
+                        .then_some(ACTIVATION_CREDENTIAL_MODES.iter())
+                        .into_iter()
+                        .flatten(),
+                )
+                .map(|m| m.to_string())
+                .collect(),
             operations: SERVED_MUTATIONS.map(String::from).to_vec(),
             // Only what something can carry is advertised. With no relay
             // table configured the ingress and readiness lists are empty, and
@@ -838,6 +871,13 @@ impl Server {
             bounds: Bounds::default(),
         };
 
+        let activation = match &cfg.activation {
+            None => None,
+            Some(a) => Some(Arc::new(
+                Activation::open(&cfg.dir.join("activation"), a.clone())
+                    .map_err(|e| OpenError::Io(io::Error::other(e.to_string())))?,
+            )),
+        };
         let streams = Streams::new(Arc::clone(&ledger), &cfg.grant_node, cfg.streams);
         let resolver = cfg.relay_resolver.clone();
         let log_source = logs
@@ -857,6 +897,7 @@ impl Server {
             resolver: resolver.unwrap_or_else(|| Arc::new(relay::SystemResolver)),
             caps,
             cfg,
+            activation,
             jobs: Mutex::new(BTreeMap::new()),
             telemetry: Mutex::new(BTreeMap::new()),
             recovery: view,
@@ -1573,6 +1614,17 @@ impl Server {
             });
         }
 
+        // A credentialed job needs every declared slot bound. The attachments freeze here, before any
+        // launch, so nothing can be attached once a process exists.
+        if let Err(refusal) = self.admit_slots(ticket, env, generation, &spec) {
+            self.telemetry_refused(&incarnation, &refusal);
+            self.release_held(&incarnation);
+            return Err(StepError::RefusedWithLifecycle {
+                refusal,
+                lifecycle: (incarnation.clone(), Lifecycle::Failed, None),
+            });
+        }
+
         // Admission before any launch: memory, CPU, pids, disk and one
         // container slot, charged to the grant and every ancestor in one step.
         // Nothing is charged by a refusal.
@@ -1610,6 +1662,16 @@ impl Server {
         // Volumes attach once the job is held, so an attach refused here abandons a job that ran
         // no code. An exclusive writer is fenced: a live or unknown old writer refuses.
         if let Err(refusal) = self.attach_volumes(ticket, &incarnation, &spec) {
+            self.telemetry_refused(&incarnation, &refusal);
+            self.abandon_prepared(&incarnation);
+            return Err(StepError::RefusedWithLifecycle {
+                refusal,
+                lifecycle: (incarnation.clone(), Lifecycle::Failed, None),
+            });
+        }
+        // A credentialed job gets its activation nonce before it is `Prepared`. The job is held at
+        // its barrier and runs no code until a receipt that names this nonce is verified.
+        if let Err(refusal) = self.record_activation(env, &incarnation, generation, &spec) {
             self.telemetry_refused(&incarnation, &refusal);
             self.abandon_prepared(&incarnation);
             return Err(StepError::RefusedWithLifecycle {
@@ -2182,6 +2244,9 @@ impl Server {
                 return Err(StepError::Refused(r));
             }
         }
+        // A credentialed job needs a presented receipt that verifies in full. This runs before any
+        // lifecycle move, so a forged or missing receipt leaves the job prepared and held.
+        let gate = self.receipt_gate(ticket, env, &inc)?;
         // `Activating` needs the durable identity, so the journal refuses the
         // move before any release can be authorized.
         self.journal
@@ -2226,11 +2291,41 @@ impl Server {
         let barrier = job.barrier.as_mut().ok_or_else(|| {
             StepError::Refused(Refusal::new("incarnation", "barrier-closed", None))
         })?;
+        // The receipt is consumed durably before the release and never after. A crash between the
+        // two leaves a consumed receipt and a closed barrier: no code ran and the nonce cannot be
+        // used again.
+        let mut late: Option<ReceiptGate> = None;
+        match gate {
+            Some(g) if g.verify_after_release => late = Some(g),
+            Some(g) => {
+                if let Err(r) = self.consume_receipt(&inc, &g) {
+                    drop(jobs);
+                    self.abandon_prepared(&inc);
+                    return Err(StepError::RefusedWithLifecycle {
+                        refusal: r,
+                        lifecycle: (inc, Lifecycle::Failed, None),
+                    });
+                }
+            }
+            None => {}
+        }
         // The release is the only external effect of `activate`. A crash after
         // it and before the result leaves the operation `unknown`, which is
         // what the contract says for an effect that cannot be re-run.
         barrier.release(&grant).map_err(StepError::Refused)?;
         drop(jobs);
+        // Only the defeated server reaches here with a receipt unchecked: the job has already run.
+        if let Some(g) = late {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            if let Some(a) = &self.activation {
+                if let Err(f) = a.verify(&g.receipt, &g.want, now) {
+                    return Err(StepError::Refused(receipt_refusal(f)));
+                }
+            }
+        }
         let _ = self.ledger.set_phase(inc.as_str(), Phase::Running);
         // Readiness, through the declared health endpoint and its scoped
         // paths, once the entrypoint is running. A spec with no readiness
@@ -2609,6 +2704,320 @@ impl Server {
         }
     }
 
+    // ---- credential activation ------------------------------------------------
+
+    fn generation_key(&self, principal: &str, scope: &Scope, g: Generation) -> String {
+        format!(
+            "{principal}/{}/{}/{}",
+            scope.deployment_id,
+            scope.service_id,
+            g.get()
+        )
+    }
+
+    fn now_ms(&self) -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0)
+    }
+
+    /// Every declared slot bound, then the generation's attachments frozen. A mode that needs no
+    /// receipt passes with nothing to do. A mode that needs one on a daemon with no activation is
+    /// refused, never defaulted on.
+    fn admit_slots(
+        &self,
+        ticket: &Ticket,
+        env: &Envelope,
+        g: Generation,
+        spec: &ServiceSpec,
+    ) -> Result<(), Refusal> {
+        if !activation::requires_receipt(&spec.credentials.mode) {
+            return Ok(());
+        }
+        let Some(a) = &self.activation else {
+            return Err(Refusal::new(
+                "credentials.mode",
+                "no CCSD receipt issuer is enrolled",
+                Some(&format!("credentials:{}", spec.credentials.mode)),
+            ));
+        };
+        let key = self.generation_key(&ticket.principal, &env.scope, g);
+        if let Some(slot) = a.unbound(&key).first() {
+            return Err(Refusal::new(
+                "credentials.slots",
+                &format!("slot-unbound: {slot}"),
+                Some("bind_resource"),
+            ));
+        }
+        a.freeze(&key).map_err(|e| {
+            Refusal::new(
+                "credentials.slots",
+                &format!("the attachments cannot be frozen durably: {e}"),
+                Some("bind_resource"),
+            )
+        })
+    }
+
+    /// Record the prepare of a credentialed job: the nonce, the digest and the identities a receipt
+    /// must name. On disk before the incarnation is `Prepared`.
+    fn record_activation(
+        &self,
+        env: &Envelope,
+        inc: &IncarnationId,
+        g: Generation,
+        spec: &ServiceSpec,
+    ) -> Result<(), Refusal> {
+        if !activation::requires_receipt(&spec.credentials.mode) {
+            return Ok(());
+        }
+        let a = self.activation.as_ref().ok_or_else(|| {
+            Refusal::new(
+                "credentials.mode",
+                "no CCSD receipt issuer is enrolled",
+                Some(&format!("credentials:{}", spec.credentials.mode)),
+            )
+        })?;
+        let digest = activation::digest_bytes(&crate::journal::spec_digest(spec))
+            .ok_or_else(|| Refusal::new("activation", "the spec digest is not a sha256", None))?;
+        a.record_prepared(
+            inc.as_str(),
+            digest,
+            env.scope.service_id.as_str(),
+            env.scope.deployment_id.as_str(),
+            g.get(),
+            self.now_ms(),
+        )
+        .map(|_| ())
+        .map_err(|e| {
+            Refusal::new(
+                "activation",
+                &format!("the prepared record cannot be stored: {e}"),
+                Some("activation-receipt"),
+            )
+        })
+    }
+
+    /// Check the presented receipt for an incarnation. `None` is a job that needs none.
+    fn receipt_gate(
+        &self,
+        ticket: &Ticket,
+        env: &Envelope,
+        inc: &IncarnationId,
+    ) -> Result<Option<ReceiptGate>, StepError> {
+        let refuse = |field: &str, reason: &str, cap: &str| {
+            StepError::Refused(Refusal::new(field, reason, Some(cap)))
+        };
+        let Some(view) = self.journal.incarnation(inc) else {
+            return Ok(None);
+        };
+        let spec = self
+            .read_spec(&ticket.principal, env, view.generation)
+            .map_err(|e| StepError::Failed {
+                reason: format!("the generation spec cannot be read: {e}"),
+                lifecycle: None,
+            })?;
+        if !activation::requires_receipt(&spec.credentials.mode) {
+            return Ok(None);
+        }
+        let a = self.activation.as_ref().ok_or_else(|| {
+            refuse(
+                "credentials.mode",
+                "no CCSD receipt issuer is enrolled",
+                &format!("credentials:{}", spec.credentials.mode),
+            )
+        })?;
+        let rec = a.prepared(inc.as_str()).ok_or_else(|| {
+            refuse(
+                "activation.receipt",
+                "no-prepared-record: this daemon holds no activation nonce for the incarnation",
+                "activation-receipt",
+            )
+        })?;
+        let receipt = a.presented(inc.as_str()).ok_or_else(|| {
+            refuse(
+                "activation.receipt",
+                "activation-receipt-required: no receipt was presented",
+                "activation-receipt",
+            )
+        })?;
+        let want = activation::Expected {
+            incarnation_id: rec.incarnation_id,
+            nonce: rec.nonce,
+            digest: rec.digest,
+            service_id: rec.service_id,
+            deployment: rec.deployment.clone(),
+            generation: rec.generation,
+            policy_epoch: rec.policy_epoch,
+        };
+        #[cfg(debug_assertions)]
+        if self.cfg.defeat == Defeat::ReleaseBeforeReceipt {
+            return Ok(Some(ReceiptGate {
+                receipt,
+                want,
+                verify_after_release: true,
+            }));
+        }
+        let now = self.now_ms() / 1_000;
+        a.verify(&receipt, &want, now)
+            .map_err(|f| StepError::Refused(receipt_refusal(f)))?;
+        Ok(Some(ReceiptGate {
+            receipt,
+            want,
+            verify_after_release: false,
+        }))
+    }
+
+    fn consume_receipt(&self, inc: &IncarnationId, g: &ReceiptGate) -> Result<(), Refusal> {
+        let a = self.activation.as_ref().ok_or_else(|| {
+            Refusal::new(
+                "credentials.mode",
+                "no CCSD receipt issuer is enrolled",
+                None,
+            )
+        })?;
+        match a.consume(&g.want.nonce, inc.as_str()) {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(f)) => Err(receipt_refusal(f)),
+            Err(e) => Err(Refusal::new(
+                "activation.receipt",
+                &format!("consumption-not-durable: {e}"),
+                Some("activation-receipt"),
+            )),
+        }
+    }
+
+    /// The activation authority, when the operator enrolled one.
+    pub fn activation(&self) -> Option<&Arc<Activation>> {
+        self.activation.as_ref()
+    }
+
+    /// `bind_resource`, in process: attach a registered resource to a declared slot of a created
+    /// generation. It is not on the wire: the operation has no wire message number
+    /// (`service-seam.md`, "Credential activation, as implemented").
+    pub fn bind_resource(
+        &self,
+        principal: &str,
+        scope: &Scope,
+        generation: Generation,
+        slot: &str,
+        resource: &str,
+    ) -> Result<(), Refusal> {
+        let a = self.activation.as_ref().ok_or_else(|| {
+            Refusal::new(
+                "op",
+                "bind_resource is not served: no CCSD receipt issuer is enrolled",
+                Some("op:bind_resource"),
+            )
+        })?;
+        if self
+            .journal
+            .spec_digest_of(principal, scope, generation)
+            .is_none()
+        {
+            return Err(Refusal::new("generation", "unknown-generation", None));
+        }
+        let key = self.generation_key(principal, scope, generation);
+        match a.bind_resource(&key, slot, resource) {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(f)) => Err(Refusal::new(
+                "bind_resource",
+                f.name(),
+                Some("bind_resource"),
+            )),
+            Err(e) => Err(Refusal::new(
+                "bind_resource",
+                &format!("the attachment cannot be stored durably: {e}"),
+                Some("bind_resource"),
+            )),
+        }
+    }
+
+    /// The prepared record CCSD's lifecycle watcher reads for a credentialed incarnation. It is
+    /// the seam a later `attest` serves. Nothing here sends it anywhere.
+    pub fn prepared_activation(&self, inc: &IncarnationId) -> Option<activation::PreparedRecord> {
+        self.activation.as_ref()?.prepared(inc.as_str())
+    }
+
+    /// Hand the daemon a receipt for the next `activate` of this incarnation. Nothing is verified
+    /// or consumed here: `activate` does both, before the barrier is released.
+    pub fn present_receipt(
+        &self,
+        inc: &IncarnationId,
+        receipt: activation::ActivationReceipt,
+    ) -> Result<(), Refusal> {
+        let a = self.activation.as_ref().ok_or_else(|| {
+            Refusal::new(
+                "activation.receipt",
+                "no CCSD receipt issuer is enrolled",
+                Some("activation-receipt"),
+            )
+        })?;
+        if a.prepared(inc.as_str()).is_none() {
+            return Err(Refusal::new(
+                "activation.receipt",
+                "no-prepared-record",
+                Some("activation-receipt"),
+            ));
+        }
+        a.present(inc.as_str(), receipt);
+        Ok(())
+    }
+
+    /// Abandon every credentialed job still held at its barrier after the operator's prepare
+    /// bound. Its process is killed through its cgroup, its charges are returned, and the
+    /// incarnation fails. A consumed receipt stays consumed. Returns what it abandoned.
+    pub fn reap_abandoned(&self, now_ms: u64) -> Vec<IncarnationId> {
+        let Some(a) = &self.activation else {
+            return Vec::new();
+        };
+        let ttl = a.config().prepare_ttl_ms;
+        let mut out = Vec::new();
+        for rec in a.prepared_all() {
+            let Ok(inc) = IncarnationId::parse(&rec.incarnation) else {
+                continue;
+            };
+            let held = self
+                .journal
+                .incarnation(&inc)
+                .is_some_and(|v| v.lifecycle == Lifecycle::Prepared);
+            if !held || now_ms < rec.prepared_at_ms.saturating_add(ttl) {
+                continue;
+            }
+            self.abandon_prepared(&inc);
+            let _ = self.journal.transition(
+                &inc,
+                Lifecycle::Failed,
+                None,
+                Some("no verified activation receipt before the preparation bound".into()),
+            );
+            a.forget(inc.as_str());
+            out.push(inc);
+        }
+        out
+    }
+
+    /// Consumed receipts whose incarnation did not reach `Running`: the activation outcome is
+    /// unknown, or the release never happened. They are retained for the operator to reconcile and
+    /// are never retried by this daemon.
+    pub fn unresolved_activations(&self) -> Vec<(IncarnationId, Lifecycle)> {
+        let Some(a) = &self.activation else {
+            return Vec::new();
+        };
+        a.consumed_all()
+            .into_values()
+            .filter_map(|i| IncarnationId::parse(&i).ok())
+            .filter_map(|i| {
+                let l = self.journal.incarnation(&i)?.lifecycle;
+                matches!(
+                    l,
+                    Lifecycle::Prepared | Lifecycle::Activating | Lifecycle::Uncertain
+                )
+                .then_some((i, l))
+            })
+            .collect()
+    }
+
     /// Give back the pins and the exporter of a finished or abandoned incarnation.
     fn release_held(&self, inc: &IncarnationId) {
         if let Some(images) = &self.cfg.images {
@@ -2705,6 +3114,18 @@ impl Server {
             ))),
         }
     }
+}
+
+/// A presented receipt and what it must say, once checked.
+struct ReceiptGate {
+    receipt: activation::ActivationReceipt,
+    want: activation::Expected,
+    /// Set only by `Defeat::ReleaseBeforeReceipt`: the check runs after the release.
+    verify_after_release: bool,
+}
+
+fn receipt_refusal(f: activation::ReceiptFault) -> Refusal {
+    Refusal::new("activation.receipt", f.name(), Some("activation-receipt"))
 }
 
 /// What one operation's effect produced.

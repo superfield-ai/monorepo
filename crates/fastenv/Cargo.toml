@@ -82,6 +82,12 @@ hmac = "0.12"
 # Compiles the launcher's default seccomp allow list (src/launcher/seccomp.rs). Moved with the
 # launcher from melt-runtime (fastenv-launcher-from-melt); the same version and features melt used.
 seccompiler = { version = "0.5", default-features = false }
+# The activation receipt (src/activation.rs) is ES256 over the typed encoding CCSD signs
+# (ccsd/crates/core/src/binding.rs). Signature verification and the activation nonce come from
+# the same crates and versions ccsd-core pins; nothing cryptographic is written here
+# ("Buy versus build", step 5). fastenv does not depend on a ccsd crate.
+p256 = { version = "0.14.0", features = ["ecdsa"] }
+getrandom = "0.4.3"
 
 [dev-dependencies]
 criterion = { version = "0.5", features = ["html_reports"] }
