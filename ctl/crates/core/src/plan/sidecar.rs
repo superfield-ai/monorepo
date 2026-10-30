@@ -118,7 +118,7 @@ pub fn local_path(store: &Path) -> PathBuf {
 /// and the fields it does not mention default rather than failing the parse.
 /// A cache is disposable, but silently discarding a usable one is still worse
 /// than reading it.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct DerivedFeature {
     #[serde(default)]
     pub branch_sha: Option<String>,
@@ -175,36 +175,6 @@ pub struct DerivedFeature {
     pub claimed_at: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claim_holder: Option<crate::types::ClaimHolder>,
-}
-
-impl Default for DerivedFeature {
-    fn default() -> Self {
-        Self {
-            branch_sha: None,
-            merge_commit: None,
-            draft: false,
-            mergeable: false,
-            branch_behind: false,
-            ci_checks_green: false,
-            ci_interrupted: false,
-            ci_infrastructure_class: None,
-            ci_tests_collected: 0,
-            ci_tests_executed: 0,
-            ci_tests_skipped: 0,
-            ci_head_sha: None,
-            ci_run_id: None,
-            ci_run_started_at: None,
-            ci_run_pid: None,
-            ci_code_sha: None,
-            ci_output: None,
-            adopted_ci_evidence: None,
-            superseded_merge_commits: Vec::new(),
-            claimed_by: None,
-            claim_override: None,
-            claimed_at: None,
-            claim_holder: None,
-        }
-    }
 }
 
 impl DerivedFeature {
