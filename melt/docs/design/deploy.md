@@ -9,6 +9,7 @@ Status: built by `melt-manifests-deploy`. Step ordering (`after`) built by `melt
 - `melt deploy <spec.yaml>` rolls the release out and exits. The containers keep running, so the next command adopts them.
 - `melt deploy status <spec.yaml>` prints the recorded release, and each service's health, process, current digest, and previous digest.
 - `melt deploy stop <spec.yaml>` stops every service the spec names. Volumes, secrets, and records stay.
+- `melt deploy import-compose <compose.yaml>` and `melt deploy export-compose <spec.yaml>` convert between Compose and a spec, and print a mapping report ("Compose ramp, as implemented"). They touch no host.
 
 Exit codes: 0 when the release runs or nothing needed to change, 1 when the release failed and the last good release was restored, 2 when the spec or the host was refused before anything changed.
 
@@ -233,3 +234,42 @@ Not run, and why. No run used the real fastenv server. Its fixture is a helper d
 
 Credential orchestration (feature `melt-runtime-credential-orchestration`) is a library in `melt-runtime` and is not wired into `melt deploy`. `credentials: { mode: ccsd-proxy }` stays refused at preflight. Nothing here switches a mode or a provider: `file` and `ccsd-proxy` are never substituted for each other, and an unsupported request is reported `Unsupported`. The contract and the matrix are in [runtime.md](runtime.md), "Credential orchestration, as implemented".
 
+
+## Compose ramp, as implemented
+
+Feature `melt-deploy-compose-ramp`. Owner decision of 23 October 2026 (`docs/decisions.md`): Docker and Compose are an on-ramp and an off-ramp, never the production path. Code: `melt/crates/melt-cli/src/compose.rs`. Tests: its unit tests, `melt/crates/melt-cli/tests/compose.rs` (the real binary, files only) and `melt/crates/melt-runtime/tests/compose_ramp.rs` (the Docker adapter over the in-memory engine). Fixture: `melt/crates/melt-runtime/tests/fixtures/compose/supported.yaml`.
+
+```sh
+melt deploy import-compose compose.yaml [--release NAME] [--root DIR] [--cgroup DIR] [--out spec.yaml]
+melt deploy export-compose spec.yaml [--out compose.yaml]
+```
+
+Both print a mapping report and exit 0 (mapped) or 2 (refused). The report has one line per field, sorted by path, as `mapped`, `note` or `refused`, so the same input gives the same text. Without `--out` the run is a dry run and writes nothing. A refused run writes nothing: the file is published only by an atomic rename after every check passes. The conversion never starts a container and the result is never started by it.
+
+Import (Compose to spec). A published spec has no refusal and passes `Spec::parse`, the same admission `melt deploy` runs. The output names no provider, so it runs on the legacy launcher, the default. It keeps no implicit native selection.
+
+| Compose field                                                            | Spec field or outcome                                                                                              |
+| ------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------ |
+| `image` with a digest                                                    | `image`. A tag alone is refused, since a tag can move                                                              |
+| `command`, `entrypoint` (list form)                                      | `args`, `entrypoint`. The string form and an empty list are refused                                                |
+| `environment`                                                            | `env`. A secret-looking name, a value taken from the host, and `$VAR` interpolation are refused. `$$` is one `$`    |
+| `user`                                                                   | `user`                                                                                                             |
+| `network_mode: host` or `none`                                           | `network: host` (note: no confinement claim) or `private`. Any other value, or none stated, is refused             |
+| `read_only`                                                              | `read_only_root`. Absent is written as `false` with a note, because Compose's default is writable                  |
+| `stop_grace_period`, `mem_limit`, `pids_limit`, `cpus`                   | `stop_grace_secs`, `limits`. A value Melt cannot record exactly is refused                                         |
+| named volumes, short or long form                                        | `volumes`. Bind mounts, options (`ro`), anonymous volumes, drivers and a volume used by two services are refused   |
+| top-level secrets with `file`, listed on a service                       | `secrets`. `environment`, `external`, `content`, `uid`, `gid` and `mode` are refused                               |
+| `depends_on` with `condition: service_healthy`                           | `after`. The list form, `service_started` and `service_completed_successfully` are refused                          |
+| `x-melt-health`, `x-melt-ports`                                          | `health`, `ports`. A service with no `x-melt-health` is refused, because Melt needs a probe                        |
+| `build`, `privileged`, `cap_add`, `security_opt`, `devices`, `pid`, `ipc`, `userns_mode`, `post_start`, `pre_stop`, `healthcheck`, `ports`, `env_file`, `restart`, `tmpfs`, `networks`, any other field or `x-` extension | Refused by name with a reason. Nothing is dropped silently |
+
+Export (spec to Compose). It refuses jobs, `layout`, a native provider selection and the native service fields, an `after` that names a job, a `bridge` network, a release that is not a Compose project name, and a volume or secret name that two services would share in Compose's project-wide namespace. Then it checks itself: it imports the file it made and compares each workload field by field. A field lost, changed or added on the way out (a dropped secret, a swapped network, an added `privileged`) is refused as a false equivalent and no file is written.
+
+Semantic loss that is reported, not hidden:
+
+- Health. Compose's `healthcheck` runs a command in the container. Melt probes from outside. The probe travels in `x-melt-health`, which Docker does not evaluate. A Compose run has no health gate unless one is added by hand.
+- Ports. `x-melt-ports` is carried and not enforced by Docker.
+- Volume data. Only the declaration moves. The data in a Docker volume or under `<root>/volumes` is not copied.
+- Host networking. `network_mode: host` shares the host network namespace on both sides. The Docker adapter's spec has no host network at all (`compose_ramp.rs`).
+
+Not run, and why. No Docker engine, no registry and no launcher ran. The round trip is exact on the spec fields above and is proof of the conversion only. `compose_ramp.rs` runs the Docker adapter over the in-memory engine, so it is advisory and compares limits, volumes, network and privilege, not environment values (the engine state does not expose them) and not health. A real `docker compose up` of an exported file was not run. Open owner decisions, unchanged: whether the production default ever moves to the native provider, and whether `x-melt-health` should become a Compose `healthcheck` the engine can run. Neither is made here. Jobs have no Compose form, and a Compose service that is a one-shot job is imported as a service that needs a probe.
