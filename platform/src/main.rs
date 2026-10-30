@@ -334,6 +334,7 @@ async fn run_api() -> BoxResult<()> {
     pairing::ttl_from_env()?;
     // The worker reads the size caps. Check them here too, so a bad setting stops the API at startup.
     quota::SizeCaps::from_env()?;
+    telemetry::sweep_interval()?;
     let push_rate = quota::PushRate::from_env()?;
     // A release directory is checked whole before the server starts: a bad one is never served.
     let cli_release = release::Release::from_env()?.map(Arc::new);
