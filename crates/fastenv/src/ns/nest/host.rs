@@ -135,6 +135,25 @@ impl Link {
         )
     }
 
+    /// Order the scope's spawner to pin a narrower policy at a higher version. Returns the version the
+    /// spawner now pins, or its refusal. A spawner that predates `nest-narrow` cannot decode the order
+    /// and closes its channel: the caller must know the launcher lists `nest-narrow` before sending.
+    pub fn narrow(&self, policy: Policy, timeout: Duration) -> io::Result<Result<u64, String>> {
+        let reply = self.request(
+            &Order::Narrow {
+                policy: Box::new(policy),
+            },
+            &[],
+            |r| matches!(r, Reply::Narrowed { .. } | Reply::Refused { .. }),
+            timeout,
+        )?;
+        Ok(match reply {
+            Reply::Narrowed { version } => Ok(version),
+            Reply::Refused { code, detail, .. } => Err(format!("{code}: {detail}")),
+            other => Err(format!("unexpected reply {other:?}")),
+        })
+    }
+
     /// Order a child scope. `procs` is the child's `cgroup.procs`, opened for writing. Returns the
     /// spawner's reply and, if it launched the child, the host's ends of it.
     pub fn spawn(

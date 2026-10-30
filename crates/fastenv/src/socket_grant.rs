@@ -58,6 +58,8 @@ pub const PEER_UNVERIFIABLE: &str = "peer-unverifiable";
 pub const OPERATION_NOT_GRANTED: &str = "operation-not-granted";
 pub const SCOPE_DENIED: &str = "scope-denied";
 pub const SCOPE_REQUIRED: &str = "scope-required";
+/// A policy-tightening transaction fences the job: no issue, delegation or mediated operation proceeds.
+pub const POLICY_FENCED: &str = "policy-fenced";
 pub const NOT_GRANTED: &str = "not-granted";
 pub const GRANT_WIDER_THAN_PARENT: &str = "grant-wider-than-parent";
 pub const DELEGATION_NOT_GRANTED: &str = "delegation-not-granted";
@@ -428,6 +430,8 @@ struct Inner {
     next_conn: u64,
     /// fork name -> owning principal (v0 operations).
     owners: BTreeMap<String, String>,
+    /// transaction -> the jobs it fences. Memory only: the transaction's own journal re-fences.
+    policy_fences: BTreeMap<String, BTreeSet<String>>,
 }
 
 /// The daemon's token authority. One per service generation: its key dies with
@@ -472,6 +476,47 @@ impl Authority {
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn job_fenced(&self, job: &str) -> bool {
+        self.lock()
+            .policy_fences
+            .values()
+            .any(|jobs| jobs.contains(job))
+    }
+
+    /// Fence jobs for a policy-tightening transaction. Idempotent.
+    pub fn fence_jobs(&self, txn: &str, jobs: &[String]) {
+        self.lock()
+            .policy_fences
+            .entry(txn.to_owned())
+            .or_default()
+            .extend(jobs.iter().cloned());
+    }
+
+    pub fn release_job_fence(&self, txn: &str) {
+        self.lock().policy_fences.remove(txn);
+    }
+
+    /// The tokens of a job that are still usable: not revoked, not through an ancestor, not expired.
+    /// `(token id, grant, expires_ms)`.
+    pub fn usable_tokens_of_job(&self, job: &str) -> Vec<(String, Grant, u64)> {
+        let now = self.clock.now_ms();
+        let g = self.lock();
+        g.tokens
+            .iter()
+            .filter(|(_, t)| t.claims.job == job)
+            .filter(|(id, t)| {
+                !self.journal.is_revoked(id)
+                    && !t
+                        .claims
+                        .ancestors
+                        .iter()
+                        .any(|a| self.journal.is_revoked(a))
+                    && now < t.claims.exp_ms
+            })
+            .map(|(id, t)| (id.clone(), t.claims.grant.clone(), t.claims.exp_ms))
+            .collect()
     }
 
     /// Restart recovery is complete. Until now every token is refused.
@@ -552,6 +597,9 @@ impl Authority {
     ) -> Result<Issued, Refusal> {
         if !valid_label(job) || !valid_label(principal) {
             return Err(refuse("job", TOKEN_INVALID));
+        }
+        if self.job_fenced(job) {
+            return Err(refuse("job", POLICY_FENCED));
         }
         let now = self.clock.now_ms();
         // The default lifetime is clamped to the cap. An explicit one is not.
@@ -804,6 +852,11 @@ impl Authority {
             || claims.ancestors.iter().any(|a| self.journal.is_revoked(a))
         {
             return Err(refuse("token", GRANT_REVOKED));
+        }
+        // A job a policy-tightening transaction fences admits nothing: every mediated operation under
+        // the retiring policy version is refused until the transaction commits.
+        if self.job_fenced(&claims.job) {
+            return Err(refuse("job", POLICY_FENCED));
         }
         // A retired incarnation ends its tokens, whether or not anyone said so.
         if !claims.incarnation.is_empty() {

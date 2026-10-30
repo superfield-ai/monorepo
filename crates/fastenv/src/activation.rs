@@ -127,6 +127,8 @@ pub enum ReceiptFault {
     BadLifetime,
     /// The nonce was already consumed.
     Replay,
+    /// A policy-tightening transaction fences this incarnation: nothing is verified or consumed.
+    PolicyFenced,
 }
 
 impl ReceiptFault {
@@ -141,6 +143,7 @@ impl ReceiptFault {
             ReceiptFault::Expired => "expired",
             ReceiptFault::BadLifetime => "bad-lifetime",
             ReceiptFault::Replay => "replay",
+            ReceiptFault::PolicyFenced => "policy-fenced",
         }
     }
 }
@@ -295,6 +298,9 @@ struct State {
     frozen: BTreeSet<String>,
     prepared: BTreeMap<String, PreparedRecord>,
     pending: BTreeMap<String, ActivationReceipt>,
+    /// Incarnation ids (16 bytes) a policy-tightening transaction fences. Memory only: the
+    /// transaction's journal re-fences on recovery.
+    fenced: BTreeSet<[u8; 16]>,
 }
 
 /// The activation authority of one daemon: slots, prepared records and durable consumption.
@@ -516,6 +522,22 @@ impl Activation {
         let _ = std::fs::remove_file(self.dir.join("prepared").join(incarnation));
     }
 
+    /// Fence an incarnation for a policy-tightening transaction: no receipt for it is verified or
+    /// consumed until `unfence_incarnation`. False when `incarnation` is not a uuid.
+    pub fn fence_incarnation(&self, incarnation: &str) -> bool {
+        let Some(b) = uuid_bytes(incarnation) else {
+            return false;
+        };
+        self.lock().fenced.insert(b);
+        true
+    }
+
+    pub fn unfence_incarnation(&self, incarnation: &str) {
+        if let Some(b) = uuid_bytes(incarnation) {
+            self.lock().fenced.remove(&b);
+        }
+    }
+
     /// Hold a presented receipt for the incarnation. Nothing is verified or consumed here.
     pub fn present(&self, incarnation: &str, receipt: ActivationReceipt) {
         self.lock().pending.insert(incarnation.to_owned(), receipt);
@@ -537,6 +559,9 @@ impl Activation {
     ) -> Result<(), ReceiptFault> {
         let b = &r.body;
         let e = &self.cfg.enrollment;
+        if self.lock().fenced.contains(&want.incarnation_id) {
+            return Err(ReceiptFault::PolicyFenced);
+        }
         if b.issuer_id != e.issuer_id || b.key_epoch != e.key_epoch {
             return Err(ReceiptFault::UnknownIssuer);
         }
@@ -589,6 +614,9 @@ impl Activation {
     ) -> Result<Result<(), ReceiptFault>, ActivationError> {
         let key = hex::encode(nonce);
         let mut st = self.lock();
+        if uuid_bytes(incarnation).is_some_and(|b| st.fenced.contains(&b)) {
+            return Ok(Err(ReceiptFault::PolicyFenced));
+        }
         if st.consumed.contains_key(&key) {
             return Ok(Err(ReceiptFault::Replay));
         }

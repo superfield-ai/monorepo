@@ -35,6 +35,7 @@ pub mod cgroups;
 pub mod host;
 pub mod runtime;
 pub mod spawner;
+pub mod tighten;
 pub mod tree;
 pub mod wire;
 

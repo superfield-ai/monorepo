@@ -217,6 +217,12 @@ The [nesting paper](../../../docs/technical/fastenv-nesting.md) develops the
 enforcement and acceptance requirements. They are required future behavior,
 not claims about the current implementation.
 
+Implementation state of the tightening transaction (30 October 2026): the
+transaction, its durable fence, in-place narrowing and the four mediated planes
+are implemented and tested at fixture tier (advisory). See "Policy tightening,
+as implemented" in [service-seam.md](service-seam.md) for what is claimed, what
+is not, and what the one grant-tier run did and did not exercise.
+
 **Decided: recursive containment confirmed and sibling branch retired, 27 October 2026.**
 Reconciled per owner requirement (23 October 2026):
 

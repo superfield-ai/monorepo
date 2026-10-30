@@ -32,6 +32,7 @@ use std::io::{self, Write};
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::process::Child;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -43,6 +44,7 @@ use super::wire::{Reply, SpawnOrder};
 use crate::backend::IncarnationId;
 use crate::containment::{DescendantIntent, RecursiveContainment, SubtreeState};
 use crate::ns::{RunSpec, BARRIER_RELEASE};
+use std::collections::BTreeSet;
 
 /// The kernel's limit on nested PID (and user) namespaces. See pid_namespaces(7).
 pub const KERNEL_NS_LEVELS: u32 = 32;
@@ -77,6 +79,28 @@ pub trait CgroupDriver: Send + Sync {
     fn open_procs(&self, scope: &ScopeCgroup) -> io::Result<File>;
     /// Remove the aggregate and everything below it, deepest first.
     fn remove(&self, aggregate: &Path) -> io::Result<()>;
+    /// Lower an existing aggregate's ceilings in place. The default is `Unsupported`: a driver that
+    /// cannot do it makes a ceiling reduction unsupported, never silently done.
+    fn set_limits(&self, _aggregate: &Path, _bounds: &Bounds) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "this cgroup driver cannot change an aggregate's ceilings",
+        ))
+    }
+    /// The ceilings the aggregate holds now, read back. The default is `Unsupported`.
+    fn read_limits(&self, _aggregate: &Path) -> io::Result<Bounds> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "this cgroup driver cannot read an aggregate's ceilings",
+        ))
+    }
+    /// What the aggregate's whole subtree uses now. The default is `Unsupported`.
+    fn read_usage(&self, _aggregate: &Path) -> io::Result<Bounds> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "this cgroup driver cannot read an aggregate's usage",
+        ))
+    }
     /// True when the driver is the kernel's cgroup filesystem, so PID-namespace placement can be read
     /// from `/proc`. A fixture driver says false and the placement check is reported as not observed.
     fn kernel(&self) -> bool;
@@ -94,6 +118,15 @@ impl CgroupDriver for KernelCgroups {
     fn remove(&self, aggregate: &Path) -> io::Result<()> {
         cgroups::remove_subtree(aggregate)
     }
+    fn set_limits(&self, aggregate: &Path, bounds: &Bounds) -> io::Result<()> {
+        cgroups::set_limits(aggregate, bounds)
+    }
+    fn read_limits(&self, aggregate: &Path) -> io::Result<Bounds> {
+        cgroups::read_limits(aggregate)
+    }
+    fn read_usage(&self, aggregate: &Path) -> io::Result<Bounds> {
+        cgroups::read_usage(aggregate)
+    }
     fn kernel(&self) -> bool {
         true
     }
@@ -110,6 +143,11 @@ pub enum LaunchRefusal {
     UnknownParent(String),
     /// The parent is not `Active` at the generation it was verified at: admission is closed.
     ParentNotLive(String),
+    /// A policy-tightening transaction fences the parent: no launch or delegation proceeds under it.
+    PolicyFenced {
+        scope: String,
+        txn: String,
+    },
     WrongIncarnation,
     WrongEpoch,
     /// The intent's `max_depth` is shallower than the deepest level this request may reach.
@@ -146,6 +184,7 @@ impl LaunchRefusal {
             LaunchRefusal::BadScopeId(_) => "bad-scope-id".into(),
             LaunchRefusal::UnknownParent(_) => "unknown-parent".into(),
             LaunchRefusal::ParentNotLive(_) => "parent-not-live".into(),
+            LaunchRefusal::PolicyFenced { .. } => "policy-fenced".into(),
             LaunchRefusal::WrongIncarnation => "wrong-incarnation".into(),
             LaunchRefusal::WrongEpoch => "wrong-epoch".into(),
             LaunchRefusal::BeyondIntent { .. } => "beyond-intent".into(),
@@ -184,6 +223,12 @@ impl std::fmt::Display for LaunchRefusal {
             }
             LaunchRefusal::Overhead { live, max } => {
                 write!(f, ": {live} scopes are live, the bound is {max}")
+            }
+            LaunchRefusal::PolicyFenced { scope, txn } => {
+                write!(
+                    f,
+                    ": {scope} is fenced by policy-tightening transaction {txn}"
+                )
             }
             LaunchRefusal::Admission(r) => write!(f, ": {r}"),
             LaunchRefusal::Tree(r) => write!(f, ": {r}"),
@@ -241,8 +286,22 @@ pub struct ChildScope {
     pub pid_levels: Option<(usize, usize)>,
 }
 
+impl LiveScope {
+    fn policy(&self) -> Policy {
+        self.policy
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+}
+
 struct LiveScope {
-    policy: Policy,
+    /// The scope's committed effective policy. A policy-tightening commit replaces it.
+    policy: Mutex<Policy>,
+    /// Child grant name -> the grant of the parent it was resolved beneath. Empty for a root.
+    lineage: Vec<(String, String)>,
+    /// The scope's spawner understands `Order::Narrow` (launcher feature `nest-narrow`).
+    narrowable: AtomicBool,
     cg: ScopeCgroup,
     link: Option<Link>,
     /// The host's ends that must outlive the launch: the status pipe and the released barrier.
@@ -259,7 +318,43 @@ pub struct NestRuntime {
     admission: Admission,
     timeout: Duration,
     reply_pid_identity: bool,
+    narrow_capable: bool,
     scopes: Mutex<BTreeMap<String, Arc<LiveScope>>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NarrowError {
+    UnknownScope(String),
+    Cgroup(String),
+    /// The scope has a spawner that does not serve `nest-narrow`: its pinned policy cannot be narrowed.
+    SpawnerCannotNarrow(String),
+    Spawner(String),
+}
+
+impl std::fmt::Display for NarrowError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            NarrowError::UnknownScope(s) => write!(f, "no live scope {s}"),
+            NarrowError::Cgroup(e) => write!(f, "the ceilings were not lowered: {e}"),
+            NarrowError::SpawnerCannotNarrow(s) => write!(
+                f,
+                "scope {s}'s spawner does not list nest-narrow: its pinned policy cannot be narrowed in place"
+            ),
+            NarrowError::Spawner(e) => write!(f, "the spawner did not narrow: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for NarrowError {}
+
+/// A scope read back from what enforces it. See `NestRuntime::observe_scope`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScopeObservation {
+    pub host_policy: Policy,
+    /// `None` when the scope has no spawner. `Some(Err)` when the ping failed.
+    pub spawner_version: Option<Result<u64, String>>,
+    pub limits: Result<Bounds, String>,
+    pub usage: Result<Bounds, String>,
 }
 
 /// The number of PID namespace levels `pid` is in, from its `NSpid` line.
@@ -316,6 +411,7 @@ impl NestRuntime {
             admission: admit,
             timeout: Duration::from_secs(10),
             reply_pid_identity: false,
+            narrow_capable: false,
             scopes: Mutex::new(BTreeMap::new()),
         })
     }
@@ -330,6 +426,13 @@ impl NestRuntime {
     /// namespace separates the spawner from the host, so it is a fixture-tier setting.
     pub fn with_reply_pid_identity(mut self) -> NestRuntime {
         self.reply_pid_identity = true;
+        self
+    }
+
+    /// Say that root scopes adopted through `adopt_root` serve `Order::Narrow`. A fixture-tier setting:
+    /// scopes through `launch_root` read the launcher's `features` instead.
+    pub fn with_spawner_narrowing(mut self) -> NestRuntime {
+        self.narrow_capable = true;
         self
     }
 
@@ -366,7 +469,7 @@ impl NestRuntime {
         Ok(VerifiedParent {
             id: id.to_owned(),
             generation: node.generation,
-            incarnation: scope.policy.incarnation.clone(),
+            incarnation: scope.policy().incarnation.clone(),
         })
     }
 
@@ -395,7 +498,20 @@ impl NestRuntime {
         spec.cgroup = Some(cg.leaf.clone());
         let (child, ends) = launch_root(launcher, &spec, &policy, self.timeout)
             .map_err(|e| LaunchRefusal::NotHeld(e.to_string()))?;
-        self.adopt_root(id, policy, cg, ends, Some(child))
+        let v = self.adopt_root(id, policy, cg, ends, Some(child))?;
+        let narrow = std::process::Command::new(launcher)
+            .arg("features")
+            .output()
+            .is_ok_and(|o| {
+                o.status.success()
+                    && String::from_utf8_lossy(&o.stdout)
+                        .split_whitespace()
+                        .any(|f| f == "nest-narrow")
+            });
+        if let Some(s) = self.scopes().get(id) {
+            s.narrowable.store(narrow, Ordering::SeqCst);
+        }
+        Ok(v)
     }
 
     /// Register a root scope someone already launched and hold at its barrier, then activate it. The
@@ -425,7 +541,9 @@ impl NestRuntime {
         let incarnation = policy.incarnation.clone();
         let barrier = std::mem::replace(&mut ends.barrier, File::open("/dev/null").unwrap());
         let scope = Arc::new(LiveScope {
-            policy,
+            policy: Mutex::new(policy),
+            lineage: Vec::new(),
+            narrowable: AtomicBool::new(self.narrow_capable),
             cg,
             link: ends.order.take(),
             held: Mutex::new(vec![ends.status]),
@@ -477,8 +595,15 @@ impl NestRuntime {
             .get(&parent.id)
             .cloned()
             .ok_or_else(|| LaunchRefusal::UnknownParent(parent.id.clone()))?;
-        if intent.parent_incarnation.as_str() != ps.policy.incarnation
-            || parent.incarnation != ps.policy.incarnation
+        let parent_policy = ps.policy();
+        if let Some(txn) = self.tree.policy_fence_of(&parent.id) {
+            return Err(LaunchRefusal::PolicyFenced {
+                scope: parent.id.clone(),
+                txn,
+            });
+        }
+        if intent.parent_incarnation.as_str() != parent_policy.incarnation
+            || parent.incarnation != parent_policy.incarnation
         {
             return Err(LaunchRefusal::WrongIncarnation);
         }
@@ -495,7 +620,7 @@ impl NestRuntime {
                 parent.id, node.state, node.generation, parent.generation
             )));
         }
-        let depth = ps.policy.depth + 1;
+        let depth = parent_policy.depth + 1;
         let deepest = depth.saturating_add(launch.request.nest_depth);
         if u64::from(deepest) > intent.max_depth.get() {
             return Err(LaunchRefusal::BeyondIntent {
@@ -515,7 +640,7 @@ impl NestRuntime {
         };
         // Layer 1, against the policy the runtime holds for the parent. The caller cannot supply one.
         let approval = (self.admission)(
-            &ps.policy,
+            &parent_policy,
             launch.incarnation.clone(),
             launch.request.clone(),
         )
@@ -545,7 +670,8 @@ impl NestRuntime {
                 return Err(LaunchRefusal::Cgroup(e.to_string()));
             }
         };
-        let policy = child_policy(&ps.policy, &approval);
+        let policy = child_policy(&parent_policy, &approval);
+        let lineage = super::authority::source_grants(&parent_policy, &approval.request);
         let order = SpawnOrder {
             scope: launch.id.clone(),
             approval,
@@ -586,7 +712,9 @@ impl NestRuntime {
         };
         let barrier = std::mem::replace(&mut ends.barrier, File::open("/dev/null").unwrap());
         let scope = Arc::new(LiveScope {
-            policy: policy.clone(),
+            policy: Mutex::new(policy.clone()),
+            lineage,
+            narrowable: AtomicBool::new(ps.narrowable.load(Ordering::SeqCst)),
             cg: cg.clone(),
             link: ends.order.take(),
             held: Mutex::new(vec![ends.status]),
@@ -647,6 +775,114 @@ impl NestRuntime {
             ));
         }
         Ok(Some((parent_level, deepest)))
+    }
+
+    // ---- what the policy-tightening transaction (`tighten`) reads and changes -----------------------
+
+    /// The committed effective policy the runtime holds for a live scope.
+    pub fn policy_of(&self, id: &str) -> Option<Policy> {
+        self.scopes().get(id).map(|s| s.policy())
+    }
+
+    /// Child grant name -> the parent grant it was resolved beneath, for a live scope.
+    pub fn lineage_of(&self, id: &str) -> Option<Vec<(String, String)>> {
+        self.scopes().get(id).map(|s| s.lineage.clone())
+    }
+
+    /// The scope ids the runtime holds live, in id order.
+    pub fn live_scope_ids(&self) -> Vec<String> {
+        self.scopes().keys().cloned().collect()
+    }
+
+    /// Whether a live scope has a spawner, and whether that spawner can be narrowed in place.
+    pub fn spawner_of(&self, id: &str) -> Option<(bool, bool)> {
+        self.scopes()
+            .get(id)
+            .map(|s| (s.link.is_some(), s.narrowable.load(Ordering::SeqCst)))
+    }
+
+    /// Narrow a live scope in place: its cgroup ceilings, then its spawner's pinned policy, then the
+    /// host's committed policy. Any step that cannot be done is an error and the later steps are not
+    /// taken. `next` must be strictly narrower (the spawner and `Policy` checks refuse otherwise).
+    pub fn narrow_scope(&self, id: &str, next: Policy) -> Result<(), NarrowError> {
+        let scope = self
+            .scopes()
+            .get(id)
+            .cloned()
+            .ok_or_else(|| NarrowError::UnknownScope(id.to_owned()))?;
+        let cur = scope.policy();
+        if next.bounds != cur.bounds {
+            self.cgroups
+                .set_limits(&scope.cg.aggregate, &next.bounds)
+                .map_err(|e| NarrowError::Cgroup(e.to_string()))?;
+        }
+        if let Some(link) = scope.link.as_ref() {
+            if !scope.narrowable.load(Ordering::SeqCst) {
+                return Err(NarrowError::SpawnerCannotNarrow(id.to_owned()));
+            }
+            match link
+                .narrow(next.clone(), self.timeout)
+                .map_err(|e| NarrowError::Spawner(e.to_string()))?
+            {
+                Ok(v) if v == next.version => {}
+                Ok(v) => {
+                    return Err(NarrowError::Spawner(format!(
+                        "the spawner pins version {v}, expected {}",
+                        next.version
+                    )))
+                }
+                Err(why) => return Err(NarrowError::Spawner(why)),
+            }
+        }
+        *scope.policy.lock().unwrap_or_else(|e| e.into_inner()) = next;
+        Ok(())
+    }
+
+    /// Read a scope back from the places that enforce it, independently of what `narrow_scope` said:
+    /// the version the spawner reports for what it pinned (a ping, not the reply to the narrowing), and
+    /// the cgroup ceilings and usage the kernel reports. A part that cannot be read is an `Err` string,
+    /// which the transaction treats as not observed.
+    pub fn observe_scope(&self, id: &str) -> Option<ScopeObservation> {
+        let scope = self.scopes().get(id).cloned()?;
+        let spawner_version = scope.link.as_ref().map(|l| {
+            l.ping(0x7167_6874, self.timeout)
+                .map_err(|e| e.to_string())
+                .and_then(|r| match r {
+                    Reply::Pong { version, .. } => Ok(version),
+                    other => Err(format!("unexpected reply {other:?}")),
+                })
+        });
+        Some(ScopeObservation {
+            host_policy: scope.policy(),
+            spawner_version,
+            limits: self
+                .cgroups
+                .read_limits(&scope.cg.aggregate)
+                .map_err(|e| e.to_string()),
+            usage: self
+                .cgroups
+                .read_usage(&scope.cg.aggregate)
+                .map_err(|e| e.to_string()),
+        })
+    }
+
+    /// Scope ids that are the scope or lie below it, from the tree, live or not.
+    pub fn subtree_ids(&self, root: &str) -> Vec<String> {
+        let snap = self.tree.snapshot();
+        let mut out: BTreeSet<String> = BTreeSet::new();
+        out.insert(root.to_owned());
+        loop {
+            let before = out.len();
+            for n in &snap {
+                if n.parent.as_ref().is_some_and(|p| out.contains(p)) {
+                    out.insert(n.id.clone());
+                }
+            }
+            if out.len() == before {
+                break;
+            }
+        }
+        out.into_iter().collect()
     }
 
     /// Close admission for `id` and everything below it, end the subtree, and report each scope as

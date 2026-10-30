@@ -79,7 +79,7 @@ fn exit_code(status: i32) -> i32 {
 }
 
 /// Serve orders on `sock` until the host closes it. Returns the exit code for the spawner process.
-pub fn serve(sock: OwnedFd, authority: ParentAuthority, launcher: &mut dyn Launch) -> i32 {
+pub fn serve(sock: OwnedFd, mut authority: ParentAuthority, launcher: &mut dyn Launch) -> i32 {
     let mut live: Vec<Live> = Vec::new();
     let mut ever: BTreeSet<String> = BTreeSet::new();
     loop {
@@ -159,6 +159,12 @@ pub fn serve(sock: OwnedFd, authority: ParentAuthority, launcher: &mut dyn Launc
             Order::Spawn(spawn) => {
                 handle_spawn(&authority, launcher, &mut live, &mut ever, *spawn, fds)
             }
+            Order::Narrow { policy } => match authority.narrow(*policy) {
+                Ok(()) => Reply::Narrowed {
+                    version: authority.policy().version,
+                },
+                Err(r) => refused("", &r),
+            },
         };
         if wire::send(&sock, &reply, &[]).is_err() {
             return 1;
