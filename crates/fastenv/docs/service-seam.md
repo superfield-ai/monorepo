@@ -695,6 +695,33 @@ No Native provider serves version 1, so no run satisfies the contract. The journ
 for real and the contract refuses it (`crates/fastenv/tests/native_foundation.rs`). That refusal is the
 evidence today.
 
+### Release-profile evidence gate, as implemented
+
+`conformance::release::RELEASE_GATE` (version 1, `RELEASE_EVIDENCE_VERSION`, `crates/fastenv/src/conformance/release.rs`)
+validates a `ReleaseRecord` against a `ReleaseExpectation` (the exact head and base the consumer cuts over from).
+The record carries the commit and base, the classification, the protected runner receipt (install profile, flowd
+uid, caller uid, kernel, candidate head, trunk base), the coverage receipt (the foundation contract version it
+cites and the profiles it claims) and the `FoundationRun` (provider, tier, host, kernel, per-case outcomes).
+
+`ReleaseGate::refusals` returns only reasons to refuse. It wraps every `FoundationContract::refusals` result and adds:
+a wrong head, a stale base (also when the runner receipt names another head or trunk, or the inner run differs from
+the record), a Docker, trusted or advisory classification, a tier label that does not match the tier, a missing
+provider, a runner receipt signed by a non-`protected` install profile, a caller that shares the flowd uid, a kernel
+the runner and the run disagree on, a foundation contract version other than the current one, a skipped
+prerequisite, a self-granted gate and any claim of `native-worker`, `native-agent-proxy`, `native-service` or
+`ci-isolated`. An empty list is not acceptance. Acceptance is the protected runner's own receipt plus the plan.
+
+This is foundation evidence only. Downstream application, CI and credential profiles supply their own workload
+evidence and are validated at their own consumer cutover head.
+
+State, 30 October 2026: implemented and tested with positive control and defeat runs
+(`crates/fastenv/tests/release_evidence.rs`, synthetic records only). No real record satisfies the gate: no Native
+provider serves version 1 and the protected flowd install is absent on this host. The journal fixture's real run
+submitted as protected native evidence is refused. The release profile has not been run through workctl or flowd:
+the loop is planner-only (`docs/engineering-strategy.md` section 4), so no protected run is claimed. The operator
+setup that is still needed is in `ctl/docs/technical/ci-sandbox-backends.md`, "Protected runner path and operator
+setup".
+
 ### The integrated native foundation, as implemented
 
 `native_foundation` (`crates/fastenv/src/native_foundation.rs`, feature `fastenv-seam-services`) observes a
@@ -2504,31 +2531,32 @@ Not claimed, and the reason:
 
 `Capabilities::admit` runs first in every adapter, before any side effect.
 
-| Request field              | Refused when                                                                                                              | Field named           | Missing capability named        |
-| -------------------------- | ------------------------------------------------------------------------------------------------------------------------- | --------------------- | ------------------------------- |
-| `protocol`                 | The version is not in `protocol_versions`                                                                                 | `protocol`            | `protocol-version`              |
-| `op`                       | The provider does not list the mutation                                                                                   | `op`                  | `op:<name>`                     |
-| `incarnation`              | `activate`, `stop`, `signal`, `exec` or `remove` names none                                                               | `incarnation`         | none                            |
-| `expected_generation`      | The provider keeps no generations                                                                                         | `expected_generation` | `generations`                   |
-| `tier`                     | `trusted` (always), or any tier the provider does not list                                                                | `tier`                | `tier:<name>`                   |
-| `profile`                  | The provider does not list it                                                                                             | `profile`             | `profile:<name>`                |
-| `credentials.mode`         | The provider does not list it, including `ccsd-proxy` on a daemon with no enrolled issuer and `file` on the native server | `credentials.mode`    | `credentials:<mode>`            |
-| `bind_resource`            | Unknown slot, unregistered resource, slot already bound, generation frozen or not created                                 | `bind_resource`       | `bind_resource`                 |
-| `prepare`, `ccsd-proxy`    | A declared slot is unbound                                                                                                | `credentials.slots`   | `bind_resource`                 |
-| `activate`, `ccsd-proxy`   | No receipt presented, or the receipt fails any check (see "Credential activation")                                        | `activation.receipt`  | `activation-receipt`            |
-| `network.egress`           | A name the provider has not declared. The collector is never added                                                        | `network.egress`      | `egress:<name>`                 |
-| `network.ingress`          | `network_admission: none`: the provider exposes nothing at all                                                            | `network.ingress`     | `ingress`                       |
-| `readiness`                | `network_admission: none`: the provider probes nothing at all                                                             | `readiness`           | `readiness`                     |
-| `network.ingress`          | `relay`: a name the provider has not declared. Exposing a job is never automatic                                          | `network.ingress`     | `ingress:<name>`                |
-| `readiness`                | `relay`: `kind: exec` always: running a command inside the job has no server                                              | `readiness`           | `readiness:exec`                |
-| `readiness`                | `relay`: no readiness endpoint is declared for the port                                                                   | `readiness`           | `health:<port>`                 |
-| `readiness`                | `relay`: the path is not one the declared endpoint scopes                                                                 | `readiness`           | `health:health-path-not-scoped` |
-| `limits.disk_bytes`        | The provider declares neither `hard` nor `observed`                                                                       | `limits.disk_bytes`   | `disk`                          |
-| `image.digest`             | Not `sha256:` and 64 hex characters                                                                                       | `image.digest`        | none                            |
-| `image` (native server)    | The pinned tree no longer matches its manifest when the root is chosen, or the pin is lost                                | `image`               | `image-admission`               |
-| `volumes` (native server)  | A mount point is not a plain directory of the image, the data directory is missing, or a path is not clean                | `volumes`             | `volumes`                       |
-| `launcher` (native server) | The launcher mounts no job root or volume and the job has an admitted image or a volume                                   | `launcher`            | `job-root-and-volume-mounts`    |
-| `activate` (native server) | A volume grant was superseded or revoked since `prepare` (`grant-revoked`)                                                | `volumes`             | `volumes`                       |
+| Request field                           | Refused when                                                                                                                                                      | Field named              | Missing capability named             |
+| --------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------ | ------------------------------------ |
+| `protocol`                              | The version is not in `protocol_versions`                                                                                                                         | `protocol`               | `protocol-version`                   |
+| `op`                                    | The provider does not list the mutation                                                                                                                           | `op`                     | `op:<name>`                          |
+| `incarnation`                           | `activate`, `stop`, `signal`, `exec` or `remove` names none                                                                                                       | `incarnation`            | none                                 |
+| `expected_generation`                   | The provider keeps no generations                                                                                                                                 | `expected_generation`    | `generations`                        |
+| `tier`                                  | `trusted` (always), or any tier the provider does not list                                                                                                        | `tier`                   | `tier:<name>`                        |
+| `profile`                               | The provider does not list it                                                                                                                                     | `profile`                | `profile:<name>`                     |
+| `credentials.mode`                      | The provider does not list it, including `ccsd-proxy` on a daemon with no enrolled issuer and `file` on the native server                                         | `credentials.mode`       | `credentials:<mode>`                 |
+| `bind_resource`                         | Unknown slot, unregistered resource, slot already bound, generation frozen or not created                                                                         | `bind_resource`          | `bind_resource`                      |
+| `prepare`, `ccsd-proxy`                 | A declared slot is unbound                                                                                                                                        | `credentials.slots`      | `bind_resource`                      |
+| `activate`, `ccsd-proxy`                | No receipt presented, or the receipt fails any check (see "Credential activation")                                                                                | `activation.receipt`     | `activation-receipt`                 |
+| `network.egress`                        | A name the provider has not declared. The collector is never added                                                                                                | `network.egress`         | `egress:<name>`                      |
+| `network.ingress`                       | `network_admission: none`: the provider exposes nothing at all                                                                                                    | `network.ingress`        | `ingress`                            |
+| `readiness`                             | `network_admission: none`: the provider probes nothing at all                                                                                                     | `readiness`              | `readiness`                          |
+| `network.ingress`                       | `relay`: a name the provider has not declared. Exposing a job is never automatic                                                                                  | `network.ingress`        | `ingress:<name>`                     |
+| `readiness`                             | `relay`: `kind: exec` always: running a command inside the job has no server                                                                                      | `readiness`              | `readiness:exec`                     |
+| `readiness`                             | `relay`: no readiness endpoint is declared for the port                                                                                                           | `readiness`              | `health:<port>`                      |
+| `readiness`                             | `relay`: the path is not one the declared endpoint scopes                                                                                                         | `readiness`              | `health:health-path-not-scoped`      |
+| `limits.disk_bytes`                     | The provider declares neither `hard` nor `observed`                                                                                                               | `limits.disk_bytes`      | `disk`                               |
+| `image.digest`                          | Not `sha256:` and 64 hex characters                                                                                                                               | `image.digest`           | none                                 |
+| `image` (native server)                 | The pinned tree no longer matches its manifest when the root is chosen, or the pin is lost                                                                        | `image`                  | `image-admission`                    |
+| `volumes` (native server)               | A mount point is not a plain directory of the image, the data directory is missing, or a path is not clean                                                        | `volumes`                | `volumes`                            |
+| `launcher` (native server)              | The launcher mounts no job root or volume and the job has an admitted image or a volume                                                                           | `launcher`               | `job-root-and-volume-mounts`         |
+| release record (`conformance::release`) | Wrong head, stale base, non-protected classification or install profile, shared service uid, skipped prerequisite, self-granted gate, or a complete-support claim | `ReleaseRefusal` variant | none (a record check, not a request) |
+| `activate` (native server)              | A volume grant was superseded or revoked since `prepare` (`grant-revoked`)                                                                                        | `volumes`                | `volumes`                            |
 
 `network.ingress` and `readiness` are the only two fields whose rule depends on
 `Capabilities::network_admission`. Under `provider` the shared `admit` reads

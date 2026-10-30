@@ -216,6 +216,43 @@ Evidence qualification uses `scripts/verify-runner-grant-profile.sh` to inventor
 - Defeat run: Presenting same-uid/developer receipt evidence to the protected canary produces rejection (`InstallProfileNotProtected`); candidate head mismatch produces `SourceMismatch`; wrong trunk produces `TrunkMismatch`; user-owned launcher produces `fastenv-ns ownership: EPERM`.
 - Privilege boundary: The verification utility configures authorized user-level settings only. Absent privileged prerequisites return `BLOCKED` with exact operator setup instructions rather than attempting self-grant or running sudo.
 
+### Protected runner path and operator setup
+
+State, 30 October 2026. On the development host `bash scripts/verify-runner-grant-profile.sh` reports user-level
+prerequisites met (grant host probe passes with the root-installed `fastenv-ns`, cgroup v2 delegation, `$HOME/tmp`
+scratch, 492 GB free, `forgectl`/`workctl`/`flowd` 0.16.0 on `PATH`). The protected flowd install, the
+`flowd-clients` membership and the removal from `docker` are missing, so the runner is BLOCKED and the protected
+receipt canary is rejected with `InstallProfileNotProtected`. The host `fastenv-ns` was built before the launcher
+mount and relay merges, so it also needs a rebuild and reinstall before a grant-host run counts for those features.
+
+The evidence path, once the runner is admitted:
+
+1. The release profile runs through `workctl` and `flowd` on the protected install and writes a receipt that binds
+   the candidate head, the trunk base, the policy version and the install profile.
+2. The Native foundation run is recorded as a `ReleaseRecord` and checked with `RELEASE_GATE.refusals`
+   (`crates/fastenv/src/conformance/release.rs`, "Release-profile evidence gate" in
+   `crates/fastenv/docs/service-seam.md`) against the exact head and base of the consumer cutover.
+3. Merge readiness reads the receipt, not the record: a record the gate does not refuse is still only a candidate.
+
+Not done: step 1. The loop is planner-only (`docs/engineering-strategy.md` section 4), so `workctl` and `flowd`
+are not run here, and no Native provider serves the version 1 foundation contract yet. No protected release run
+exists and none is claimed.
+
+The operator runs, as root, from a checkout of the exact promoted release (the script never runs sudo itself):
+
+```sh
+sudo scripts/install-flowd.sh --profile protected --reason "native release evidence protected runner"
+sudo flowd bootstrap operator --config /etc/flowd/config.yaml --out /etc/flowd/bootstrap.token
+sudo systemctl enable --now flowd
+sudo usermod -aG flowd-clients <ci-user>
+sudo gpasswd -d <ci-user> docker
+```
+
+Then the CI user (never root) verifies with `bash scripts/verify-runner-grant-profile.sh --strict`, which must
+exit 0. Files the operator owns: `/etc/flowd/config.yaml`, `/etc/flowd/bootstrap.token`, the `/run/flowd` socket
+directory and `/usr/local/libexec/fastenv/fastenv-ns` (root:root, 0755, no setuid). A rebuilt `fastenv-ns` is a
+separate operator step under the existing grant, with no new host privilege. No host privilege is widened here.
+
 ## What removing `nested_containers` costs ctl's own CI
 
 `.forgectl.yaml` declares `capabilities: ['network', 'nested_containers']`.

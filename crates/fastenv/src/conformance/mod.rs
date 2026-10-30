@@ -32,6 +32,7 @@ pub mod fixture;
 // Hero Pass proposals (inert record shapes; see docs/prototypes/hero-pass/coverage.md).
 pub mod acceptance;
 pub mod foundation;
+pub mod release;
 
 use std::cell::Cell;
 use std::collections::BTreeMap;
