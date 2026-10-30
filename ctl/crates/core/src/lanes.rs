@@ -424,7 +424,7 @@ where
             faults.push(Fault::Individual { member: culprit });
         } else {
             // Does the culprit fail on its own against trunk?
-            match try_run(&[culprit.clone()], &mut runs, &mut exhausted) {
+            match try_run(std::slice::from_ref(&culprit), &mut runs, &mut exhausted) {
                 Some(Verdict::Pass) => faults.push(Fault::Interaction {
                     member: culprit,
                     with: admit.clone(),
