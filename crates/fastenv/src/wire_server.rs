@@ -2704,7 +2704,6 @@ impl Server {
         }
     }
 
-    /// Give back the pins and the exporter of a finished or abandoned incarnation.
     // ---- credential activation ------------------------------------------------
 
     fn generation_key(&self, principal: &str, scope: &Scope, g: Generation) -> String {
@@ -3019,6 +3018,7 @@ impl Server {
             .collect()
     }
 
+    /// Give back the pins and the exporter of a finished or abandoned incarnation.
     fn release_held(&self, inc: &IncarnationId) {
         if let Some(images) = &self.cfg.images {
             images.release(inc.as_str());
