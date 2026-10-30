@@ -7,6 +7,7 @@
 //   - docs/prd.md
 //   - crates/fastenv/docs/architecture.md
 
+pub mod activation;
 pub mod backend;
 pub mod bench;
 pub mod boundary;
