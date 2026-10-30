@@ -167,15 +167,13 @@ fn defeat_run_tcp_reachability_is_refused_as_a_quic_result() {
     let _c = TcpStream::connect(("127.0.0.1", port)).expect("tcp reachable");
     let substitute = Evidence::TcpConnect { port };
 
-    for w in ["platform-edge-to-worker"] {
-        assert_eq!(
-            judge(&need(w), &substitute),
-            Disposition::Refused {
-                reason: TCP_IS_NOT_DATAGRAM.to_owned()
-            },
-            "{w}: tcp reachability must not pass as a quic exchange"
-        );
-    }
+    assert_eq!(
+        judge(&need("platform-edge-to-worker"), &substitute),
+        Disposition::Refused {
+            reason: TCP_IS_NOT_DATAGRAM.to_owned()
+        },
+        "tcp reachability must not pass as a quic exchange"
+    );
     // And the judge still passes a TCP need on TCP evidence, so the refusal is not a blanket one.
     assert!(real_tcp_connect() != Evidence::TcpConnect { port: 0 });
     assert!(matches!(
