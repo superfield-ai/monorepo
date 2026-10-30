@@ -46,7 +46,8 @@ pub trait SchedulerAuthority {
 //         idempotent enqueue through the application API.
 // Approach: authenticate the source first, then enqueue once per durable source key; timezone and
 //           missed-run policy are explicit. Unsupported triggers refuse before publication.
-// Status: contract only; no timer, webhook listener or database listener exists.
+// Status: built as a library in `event_sources.rs` (advisory evidence). No timer, webhook listener or
+//         database listener process exists, and `TriggerIntent` here is only the validated input shape.
 #[derive(Debug, Clone)]
 pub enum TriggerIntent {
     Schedule {
