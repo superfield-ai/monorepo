@@ -900,7 +900,10 @@ impl StackScene {
             ),
         );
 
-        let ci = Command::new("sleep").arg("600").spawn().expect("a stand-in CI process");
+        let ci = Command::new("sleep")
+            .arg("600")
+            .spawn()
+            .expect("a stand-in CI process");
         let mut db = forge_core::Database::load(&fx.db).unwrap_or_default();
         let mut a = ready_record("a");
         a.status = forge_core::FeatureStatus::Coded;
@@ -975,7 +978,10 @@ impl StackScene {
     }
 
     fn called(&self, prefix: &str) -> usize {
-        self.calls().iter().filter(|l| l.starts_with(prefix)).count()
+        self.calls()
+            .iter()
+            .filter(|l| l.starts_with(prefix))
+            .count()
     }
 
     fn said(&self) -> String {
@@ -1027,7 +1033,8 @@ impl StackScene {
     fn stack_record(&self, id: &str) -> serde_json::Value {
         let mut path = self.fx.db.as_os_str().to_os_string();
         path.push(".stack-store.json");
-        let text = std::fs::read_to_string(PathBuf::from(path)).unwrap_or_else(|_| "{}".to_string());
+        let text =
+            std::fs::read_to_string(PathBuf::from(path)).unwrap_or_else(|_| "{}".to_string());
         let store: serde_json::Value = serde_json::from_str(&text).unwrap();
         store["records"][id].clone()
     }
@@ -1117,12 +1124,17 @@ fn a_feature_starts_on_a_dependency_in_ci_and_merges_only_after_it() {
         .position(|l| l.starts_with("merge-feature b"))
         .unwrap_or_else(|| panic!("b merged once a had:\n{calls:?}\n{said}"));
     assert_eq!(
-        calls.iter().filter(|l| l.starts_with("merge-feature")).count(),
+        calls
+            .iter()
+            .filter(|l| l.starts_with("merge-feature"))
+            .count(),
         1,
         "{calls:?}"
     );
     assert!(
-        calls[..merged_b].iter().any(|l| l.starts_with("sync-all b")),
+        calls[..merged_b]
+            .iter()
+            .any(|l| l.starts_with("sync-all b")),
         "b's merge came after its sync: {calls:?}"
     );
     assert!(said.contains("[stack] b: its dependency merged"), "{said}");
@@ -1156,10 +1168,20 @@ fn a_failed_ci_on_the_dependency_marks_the_feature_stale_and_a_new_head_rebases_
             .as_str()
             .is_some_and(|why| why.contains("failed CI"))
     });
-    assert!(scene.said().contains("[run] b is stale:"), "{}", scene.said());
+    assert!(
+        scene.said().contains("[run] b is stale:"),
+        "{}",
+        scene.said()
+    );
     scene.release_sync();
-    scene.wait_for("b's unit to end", || scene.said().contains("[run] b progressed") || scene.said().contains("b waits"));
-    assert_eq!(scene.called("merge-feature"), 0, "a stale feature is not merged");
+    scene.wait_for("b's unit to end", || {
+        scene.said().contains("[run] b progressed") || scene.said().contains("b waits")
+    });
+    assert_eq!(
+        scene.called("merge-feature"),
+        0,
+        "a stale feature is not merged"
+    );
     assert_eq!(
         scene.called("sync-all b"),
         1,
@@ -1189,6 +1211,10 @@ fn a_failed_ci_on_the_dependency_marks_the_feature_stale_and_a_new_head_rebases_
     assert!(wt.join("a2-work.txt").is_file() && wt.join("b-work.txt").is_file());
     assert_eq!(scene.stack_record("b")["base_sha"], a2.as_str());
     assert_eq!(scene.stack_record("b")["stale"], serde_json::Value::Null);
-    assert_eq!(scene.called("sync-all b"), 2, "b synced again, after the rebase:\n{said}");
+    assert_eq!(
+        scene.called("sync-all b"),
+        2,
+        "b synced again, after the rebase:\n{said}"
+    );
     assert!(said.contains("[stack] b: rebased onto"), "{said}");
 }
