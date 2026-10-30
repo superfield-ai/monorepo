@@ -3,13 +3,13 @@ pub mod adopt;
 pub mod barrier;
 // Hero Pass synthesis proposal (inert; see docs/prototypes/hero-pass/coverage.md).
 pub mod batches;
-pub mod lanes;
 pub mod bound;
 pub mod build_cleanup;
 pub mod cache;
 pub mod cache_budget;
 pub mod capability_names;
 pub mod ci_backend;
+pub mod lanes;
 // `{{steps.<id>.output}}` binding, shared with the parser and the harness.
 pub use forge_flow_model::bindings;
 pub mod ci_prefetch;
