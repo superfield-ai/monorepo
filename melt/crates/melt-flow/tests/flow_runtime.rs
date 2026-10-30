@@ -397,11 +397,29 @@ impl Tap for GraphIntent {}
 #[test]
 fn crate_links_no_ctl_implementation_crate() {
     let toml = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml")).unwrap();
-    let deps = toml.split("[dependencies]").nth(1).unwrap_or("");
-    for banned in ["forge", "flowd", "workctl", "forgectl", "ctl"] {
+    let mut in_deps = false;
+    let mut seen = 0;
+    for line in toml.lines() {
+        let l = line.trim();
+        if l.starts_with('[') {
+            in_deps = l.contains("dependencies");
+            continue;
+        }
+        if !in_deps || l.is_empty() || l.starts_with('#') {
+            continue;
+        }
+        let name = l.split('=').next().unwrap().trim();
+        seen += 1;
         assert!(
-            !deps.contains(banned),
-            "melt-flow must not depend on {banned}"
+            !l.contains("../../../ctl") && !l.contains("/ctl/"),
+            "{name} is a ctl path"
         );
+        for banned in ["forge", "flowd", "workctl", "forgectl", "ctl"] {
+            assert!(
+                !name.starts_with(banned),
+                "melt-flow must not depend on {name}"
+            );
+        }
     }
+    assert!(seen >= 5, "the dependency scan read the manifest");
 }

@@ -12,6 +12,11 @@
 pub mod fixture;
 pub mod flowd;
 pub mod graph;
+#[allow(clippy::all, unused_qualifications, missing_docs)]
+#[rustfmt::skip]
+pub mod pb {
+    include!("pb/flowd.v2.rs");
+}
 pub mod journal;
 pub mod runner;
 pub mod runtime;

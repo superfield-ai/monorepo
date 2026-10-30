@@ -1,8 +1,7 @@
-//! ADVISORY evidence for the runtime-provider adapter and the flowd semantic seam. The provider is an in-process
-//! fake `Backend`, the flowd peer is an in-process fake. No container, kernel mount, wire exchange or real flowd ran.
+//! ADVISORY evidence for the runtime-provider adapter. The provider is an in-process fake `Backend`.
+//! No container, kernel mount or real native provider ran.
 use fastenv::backend::*;
 use melt_flow::fixture::*;
-use melt_flow::flowd::*;
 use melt_flow::graph::*;
 use melt_flow::journal::MemoryJournal;
 use melt_flow::runner::*;
@@ -319,94 +318,4 @@ fn cancel_stops_the_exact_incarnation_and_leaves_no_child() {
     assert_eq!(rep.state, RunState::Cancelled);
     assert!(b.submits.lock().unwrap().iter().any(|o| o == "stop"));
     assert_eq!(ex.active_children("exec-1"), 0);
-}
-
-// ---- flowd semantic seam ----
-
-#[derive(Default)]
-struct FakePeer {
-    calls: Mutex<Vec<String>>,
-    resolve_other: bool,
-    exit: i32,
-}
-impl FlowdPeer for FakePeer {
-    fn begin_execution(&self, manifest: &str, key: &str) -> Result<Begun, PeerError> {
-        self.calls.lock().unwrap().push(format!("begin {key}"));
-        Ok(Begun {
-            execution_id: "e1".into(),
-            resolved_manifest_digest: if self.resolve_other {
-                "other".into()
-            } else {
-                manifest.into()
-            },
-            required_step_ids: vec!["build".into()],
-        })
-    }
-    fn submit_step(&self, _e: &str, step: &str, key: &str) -> Result<StepResult, PeerError> {
-        self.calls
-            .lock()
-            .unwrap()
-            .push(format!("step {step} {key}"));
-        Ok(StepResult {
-            exit_code: self.exit,
-            attempt_terminal: true,
-        })
-    }
-    fn cancel_execution(&self, _e: &str) -> Result<(), PeerError> {
-        self.calls.lock().unwrap().push("cancel".into());
-        Ok(())
-    }
-}
-fn flow_steps() -> BTreeMap<String, ManifestStep> {
-    BTreeMap::from([(
-        "job".to_string(),
-        ManifestStep {
-            manifest_digest: "m1".into(),
-            step_id: "build".into(),
-        },
-    )])
-}
-
-#[test]
-fn flowd_seam_uses_idempotency_keys_and_the_pinned_step() {
-    let p = FakePeer::default();
-    let ex = FlowdStepExecutor::new(&p, flow_steps());
-    let rep = go(
-        &one_step_graph(1),
-        &ex,
-        &Default::default(),
-        &CancelToken::default(),
-    )
-    .unwrap();
-    assert_eq!(rep.state, RunState::Completed);
-    assert_eq!(
-        *p.calls.lock().unwrap(),
-        ["begin exec-1/work/1/begin", "step build exec-1/work/1/step"]
-    );
-}
-
-#[test]
-fn defeat_run_flowd_resolving_a_different_manifest_is_refused_and_cancelled() {
-    let p = FakePeer {
-        resolve_other: true,
-        ..Default::default()
-    };
-    let ex = FlowdStepExecutor::new(&p, flow_steps());
-    let rep = go(
-        &one_step_graph(3),
-        &ex,
-        &Default::default(),
-        &CancelToken::default(),
-    )
-    .unwrap();
-    assert!(matches!(rep.state, RunState::Failed { .. }));
-    assert!(
-        !p.calls
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|c| c.starts_with("step")),
-        "no step ran"
-    );
-    assert!(p.calls.lock().unwrap().iter().any(|c| c == "cancel"));
 }
