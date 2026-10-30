@@ -204,6 +204,14 @@ pub struct CiSection {
     /// project opts in once it has registered a second vendor to review with.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub require_independent_review: bool,
+    /// Whether `check_merge_ready` ignores the review verdict altogether: a
+    /// feature with no verdict, a failing one, or one for an older sha is not
+    /// blocked by `review-missing`, `review-fail` or `review-stale`. See
+    /// [`crate::Config::ci_waive_review`]. Default `false`: review stays
+    /// required, as it was before this key. A project that decides it wants
+    /// CI alone to gate a merge sets it, and records the owner decision.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub waive_review: bool,
     /// Per-check evidence carry-forward (`ci-per-check-evidence-carry-forward`,
     /// [`crate::evidence_reuse`]). forgectl reads it from trunk only. Absent
     /// is `off`; `enforce` acts as `shadow` in this build.

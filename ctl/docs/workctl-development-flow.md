@@ -58,6 +58,9 @@ build -> precheck -> review -> report
   `max_visits: 4`, see below.
 - `fix-checks` is a prompt that reads `{{steps.precheck.output}}`. It commits
   the fix and returns to `precheck`.
+- The monorepo's own `develop-feature` has no `review`, `fix-review` or
+  `inventory` step since 30 October 2026 (`ci.waive_review: true`). The bullets
+  for those steps below describe the flow a project gets when it keeps review.
 - `fix-review` is a prompt that reads `{{steps.review.output}}`, the reviewer's
   verdict. It commits the fix and returns to `precheck`.
 - `review` runs the nested flow `develop-feature-review` with
