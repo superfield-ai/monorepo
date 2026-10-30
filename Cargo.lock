@@ -4563,6 +4563,8 @@ dependencies = [
  "melt-cred",
  "melt-data",
  "melt-pg",
+ "melt-queue",
+ "melt-quic",
  "melt-runbook",
  "melt-runtime",
  "melt-telemetry",

@@ -32,6 +32,11 @@ pub const OP_CLAIM: &str = "worker.claim";
 pub const OP_DRAIN: &str = "worker.drain";
 pub const OP_FINISH: &str = "worker.finish";
 pub const OP_WAKE: &str = "worker.wake";
+/// Controller reads for the scheduler (`melt-scheduler-launcher-and-queue-adapters`). The scheduler holds no
+/// database credentials, so it reads the queue and the registry through the API server.
+pub const OP_PENDING: &str = "scheduler.pending";
+pub const OP_WORKERS: &str = "scheduler.workers";
+pub const OP_IDLE: &str = "scheduler.idle";
 pub const OP_START: &str = "worker.start";
 pub const OP_HEARTBEAT: &str = "worker.heartbeat";
 pub const OP_SUBMITTING: &str = "worker.submitting";
@@ -417,6 +422,9 @@ impl WorkerApiHandler {
             OP_REGISTER => self.handle_register(&peer, &scope, &req),
             OP_ACTIVITY => self.handle_activity(&peer, &scope, &req),
             OP_CLAIM => self.handle_claim(&peer, &scope, &req),
+            OP_PENDING => self.handle_pending(&peer, &scope),
+            OP_WORKERS => self.handle_workers(&peer, &scope),
+            OP_IDLE => self.handle_idle(&peer, &scope, &req),
             OP_DRAIN => self.handle_drain(&peer, &scope),
             OP_FINISH => self.handle_finish(&peer, &scope, &req),
             OP_WAKE => self.handle_wake(&peer, &scope, &req),
@@ -612,6 +620,95 @@ impl WorkerApiHandler {
                 }),
             ),
             Ok(None) => json_response(200, json!({ "task": null })),
+            Err(e) => map_queue_error(e),
+        }
+    }
+
+    /// A controller read names a tenant and an agent type and no worker. The certificate must be an enrolled
+    /// controller of that tenant.
+    fn authorize_controller_scope(
+        &self,
+        peer: &Peer,
+        scope: &WorkerBinding,
+    ) -> Result<(), (u16, Vec<u8>)> {
+        if !valid_tenant(&scope.tenant) {
+            return Err(self.reject(400, "invalid_tenant", "bad tenant identifier"));
+        }
+        if !valid_agent_type(&scope.agent_type) {
+            return Err(self.reject(400, "invalid_agent_type", "bad agent type"));
+        }
+        if !self.enforce_caller_binding.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        let ctrl = self
+            .controllers_by_peer
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&peer.fingerprint)
+            .cloned();
+        match ctrl {
+            None => Err(self.reject(
+                403,
+                "forbidden_caller",
+                "peer certificate is not enrolled as a scheduler controller",
+            )),
+            Some(c) if c.tenant != scope.tenant => Err(self.reject(
+                403,
+                "tenant_mismatch",
+                "controller certificate is not bound to this tenant",
+            )),
+            Some(_) => Ok(()),
+        }
+    }
+
+    fn handle_pending(&self, peer: &Peer, scope: &WorkerBinding) -> (u16, Vec<u8>) {
+        if let Err(resp) = self.authorize_controller_scope(peer, scope) {
+            return resp;
+        }
+        match self.queue.pending_count(&scope.agent_type) {
+            Ok(n) => json_response(200, json!({ "pending": n })),
+            Err(e) => map_queue_error(e),
+        }
+    }
+
+    fn handle_workers(&self, peer: &Peer, scope: &WorkerBinding) -> (u16, Vec<u8>) {
+        if let Err(resp) = self.authorize_controller_scope(peer, scope) {
+            return resp;
+        }
+        match self.queue.list_workers(&scope.agent_type) {
+            Ok(rows) => json_response(
+                200,
+                json!({ "workers": rows.iter().map(|w| json!({
+                    "worker_id": w.worker_id,
+                    "incarnation": w.incarnation,
+                    "state": w.state.as_str(),
+                    "slots": w.slots,
+                    "free_slots": w.free_slots,
+                    "report_age_secs": w.report_age_secs,
+                    "reported_claims": w.reported_claims,
+                })).collect::<Vec<_>>() }),
+            ),
+            Err(e) => map_queue_error(e),
+        }
+    }
+
+    fn handle_idle(&self, peer: &Peer, scope: &WorkerBinding, req: &Value) -> (u16, Vec<u8>) {
+        if let Err(resp) = self.authorize_controller_scope(peer, scope) {
+            return resp;
+        }
+        let secs = |k: &str| {
+            req.get(k)
+                .and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok())
+        };
+        let (Some(idle), Some(stale)) = (secs("idle_after_secs"), secs("stale_after_secs")) else {
+            return json_response(
+                400,
+                json!({ "error": "invalid", "message": "idle_after_secs and stale_after_secs must be u32" }),
+            );
+        };
+        match self.queue.idle_workers(&scope.agent_type, idle, stale) {
+            Ok(ids) => json_response(200, json!({ "workers": ids })),
             Err(e) => map_queue_error(e),
         }
     }

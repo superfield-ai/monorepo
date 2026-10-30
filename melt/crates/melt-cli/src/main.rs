@@ -13,6 +13,7 @@ mod new;
 mod prune_cmd;
 mod runbook;
 mod runbook_run;
+mod scheduler_wiring;
 mod telemetry_cmd;
 
 use ledger::{counts, parse, problems, Status};

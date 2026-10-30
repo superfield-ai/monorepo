@@ -221,6 +221,15 @@ impl NativeLauncher {
         false
     }
 
+    /// The configuration, for building a variant (tests and wiring).
+    pub fn cfg_clone(&self) -> NativeLauncherConfig {
+        self.cfg.clone()
+    }
+
+    pub fn cfg_template(&self) -> ServiceSpec {
+        self.cfg.template.clone()
+    }
+
     /// The findings of the last [`NativeLauncher::reconcile_orphans`].
     pub fn last_findings(&self) -> Vec<OrphanFinding> {
         self.findings
@@ -671,5 +680,22 @@ impl Launcher for NativeLauncher {
             return Ok(());
         }
         self.stop_exact(&replica, &scope, &target)
+    }
+}
+
+/// The scheduler owns its launcher by value. A shared handle lets the wiring also call
+/// [`NativeLauncher::reconcile_orphans`] between ticks.
+impl Launcher for Arc<NativeLauncher> {
+    fn start(&self, replica: &Replica) -> Result<IncarnationId, LaunchError> {
+        (**self).start(replica)
+    }
+    fn lookup(&self, replica_id: &str) -> Observed<Option<IncarnationId>> {
+        (**self).lookup(replica_id)
+    }
+    fn liveness(&self, incarnation: &IncarnationId) -> Observed<bool> {
+        (**self).liveness(incarnation)
+    }
+    fn stop(&self, incarnation: &IncarnationId) -> Result<(), String> {
+        (**self).stop(incarnation)
     }
 }
