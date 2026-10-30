@@ -223,7 +223,7 @@ impl<'a> Fields<'a> {
     }
 }
 
-fn scalar_text(v: &Value) -> Option<String> {
+pub(crate) fn scalar_text(v: &Value) -> Option<String> {
     match v {
         Value::String(s) => Some(s.clone()),
         Value::Number(n) => Some(n.to_string()),
@@ -232,13 +232,13 @@ fn scalar_text(v: &Value) -> Option<String> {
     }
 }
 
-fn valid_service_name(n: &str) -> bool {
+pub(crate) fn valid_service_name(n: &str) -> bool {
     (1..=63).contains(&n.len())
         && n.bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
-fn valid_file_name(n: &str) -> bool {
+pub(crate) fn valid_file_name(n: &str) -> bool {
     (1..=128).contains(&n.len())
         && n != "."
         && n != ".."
@@ -248,7 +248,7 @@ fn valid_file_name(n: &str) -> bool {
 
 /// An environment name that stands for a secret. Such a value belongs in a mounted file, so the spec refuses it
 /// (the `_FILE` form names a path and is fine).
-fn looks_secret(name: &str) -> bool {
+pub(crate) fn looks_secret(name: &str) -> bool {
     let upper = name.to_ascii_uppercase();
     [
         "PASSWORD",
@@ -1537,6 +1537,12 @@ pub fn stop(spec: &Spec) -> Result<Vec<String>, String> {
 
 /// The command line after `melt deploy`. Returns the exit code and what to print.
 pub fn cli(args: &[String]) -> Result<(i32, String), String> {
+    if matches!(
+        args.first().map(String::as_str),
+        Some("import-compose" | "export-compose")
+    ) {
+        return crate::compose::cli(args);
+    }
     let (sub, file) = match args {
         [file] => ("deploy", file),
         [sub, file] if matches!(sub.as_str(), "status" | "stop") => (sub.as_str(), file),
