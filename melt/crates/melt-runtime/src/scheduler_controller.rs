@@ -18,7 +18,8 @@
 //! - A queue that cannot be read is unknown, never empty: it scales nothing up beyond `min`.
 //! - A drain is atomic in the queue API (`begin_drain`) before the exact incarnation is stopped. The stop
 //!   names the incarnation the authority bound, never a service name.
-//! - A fenced epoch ends the tick. The scheduler mutates nothing after it, and re-acquires on a later tick.
+//! - A lost epoch is never acted on. The scheduler tries one fresh acquisition: a successor's live lease makes it standby
+//!   and mutates nothing. An epoch refused in the middle of a tick ends that tick.
 //! - A wake only hastens the next tick. Polling at `reconcile_interval_ms` is independent of wakes, so a lost
 //!   notification delays work by at most that interval.
 //! - Event-source triggers (schedule, webhook, database event) are not built here. [`TriggerConfig::check`]
@@ -35,7 +36,7 @@ use fastenv::backend::{
 };
 use fastenv::journal::Clock;
 use fastenv::reservations::{
-    ControllerIdentity, ReservationError, ReservationIntent, Reservations, Replica, ReplicaState,
+    ControllerIdentity, Replica, ReplicaState, ReservationError, ReservationIntent, Reservations,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -345,8 +346,9 @@ fn map_err(e: ReservationError) -> CtlError {
         | ReservationError::LeaseExpired { .. }
         | ReservationError::NoController => CtlError::Fenced(format!("{e:?}")),
         ReservationError::ControllerHeld { .. } => CtlError::Held,
-        ReservationError::CleanupNotReconciled { .. }
-        | ReservationError::CleanupUnknown { .. } => CtlError::CleanupPending(format!("{e:?}")),
+        ReservationError::CleanupNotReconciled { .. } | ReservationError::CleanupUnknown { .. } => {
+            CtlError::CleanupPending(format!("{e:?}"))
+        }
         ReservationError::PersistenceFailed(_) | ReservationError::Corrupt(_) => {
             CtlError::Unavailable(format!("{e:?}"))
         }
@@ -505,7 +507,9 @@ pub fn backoff_ms(failures: u32, seed: u64) -> u64 {
         return 0;
     }
     let exp = (failures - 1).min(20);
-    let base = BACKOFF_BASE_MS.saturating_mul(1u64 << exp).min(BACKOFF_CAP_MS);
+    let base = BACKOFF_BASE_MS
+        .saturating_mul(1u64 << exp)
+        .min(BACKOFF_CAP_MS);
     // splitmix64 on the seed and the count: deterministic for a test, spread for a fleet.
     let mut z = seed.wrapping_add(u64::from(failures).wrapping_mul(0x9e37_79b9_7f4a_7c15));
     z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
@@ -722,8 +726,25 @@ impl<C: ControllerClient, Q: QueueApi, L: Launcher> Scheduler<C, Q, L> {
                     true
                 }
                 Err(CtlError::Fenced(why)) => {
+                    // The epoch is lost. Nothing is done under it. One fresh acquisition decides whether
+                    // this controller is still the one: a successor's live lease makes it standby.
                     self.fence(r, &why);
-                    false
+                    match self.ctl.acquire() {
+                        Ok(e) => {
+                            self.epoch = Some(e);
+                            self.renewed_ms = now;
+                            true
+                        }
+                        Err(CtlError::Held) => {
+                            r.standby = true;
+                            false
+                        }
+                        Err(other) => {
+                            r.observations
+                                .push(format!("controller lease not re-acquired: {other:?}"));
+                            false
+                        }
+                    }
                 }
                 Err(CtlError::Held) => {
                     self.epoch = None;
@@ -758,7 +779,8 @@ impl<C: ControllerClient, Q: QueueApi, L: Launcher> Scheduler<C, Q, L> {
     fn fence(&mut self, r: &mut TickReport, why: &str) {
         self.epoch = None;
         r.fenced = true;
-        r.observations.push(format!("fenced, no further mutation: {why}"));
+        r.observations
+            .push(format!("fenced, no further mutation: {why}"));
     }
 
     fn record_failure(&mut self, now: u64, r: &mut TickReport) {
@@ -792,8 +814,9 @@ impl<C: ControllerClient, Q: QueueApi, L: Launcher> Scheduler<C, Q, L> {
             Ok(v) => v,
             Err(e) => {
                 // Capacity that cannot be read is unknown, never free.
-                r.observations
-                    .push(format!("replica snapshot unavailable, nothing mutated: {e:?}"));
+                r.observations.push(format!(
+                    "replica snapshot unavailable, nothing mutated: {e:?}"
+                ));
                 return r;
             }
         };
@@ -808,8 +831,9 @@ impl<C: ControllerClient, Q: QueueApi, L: Launcher> Scheduler<C, Q, L> {
                 Some(v.pending)
             }
             other => {
-                r.observations
-                    .push(format!("queue depth not observed ({other:?}): not read as empty"));
+                r.observations.push(format!(
+                    "queue depth not observed ({other:?}): not read as empty"
+                ));
                 None
             }
         };
@@ -825,9 +849,18 @@ impl<C: ControllerClient, Q: QueueApi, L: Launcher> Scheduler<C, Q, L> {
 
         // Forget bookkeeping for replicas the authority no longer holds.
         let held_ids: BTreeSet<&str> = replicas.iter().map(|x| x.id.as_str()).collect();
-        self.store.state.first_seen_ms.retain(|k, _| held_ids.contains(k.as_str()));
-        self.store.state.drain_started_ms.retain(|k, _| held_ids.contains(k.as_str()));
-        self.store.state.cleanup.retain(|k, _| held_ids.contains(k.as_str()));
+        self.store
+            .state
+            .first_seen_ms
+            .retain(|k, _| held_ids.contains(k.as_str()));
+        self.store
+            .state
+            .drain_started_ms
+            .retain(|k, _| held_ids.contains(k.as_str()));
+        self.store
+            .state
+            .cleanup
+            .retain(|k, _| held_ids.contains(k.as_str()));
 
         let find = |rep: &Replica| -> Option<WorkerView> {
             let inc = rep.incarnation.as_ref()?;
@@ -859,13 +892,22 @@ impl<C: ControllerClient, Q: QueueApi, L: Launcher> Scheduler<C, Q, L> {
                     // No incarnation bound. Only the provider can say whether a process exists.
                     match self.launcher.lookup(&rep.id) {
                         Observed::Known(Some(inc)) => {
-                            match self.ctl.set_state(epoch, &rep.id, ReplicaState::Starting, Some(&inc)) {
-                                Ok(_) => r.observations.push(format!("adopted {} by incarnation {inc}", rep.id)),
+                            match self.ctl.set_state(
+                                epoch,
+                                &rep.id,
+                                ReplicaState::Starting,
+                                Some(&inc),
+                            ) {
+                                Ok(_) => r
+                                    .observations
+                                    .push(format!("adopted {} by incarnation {inc}", rep.id)),
                                 Err(CtlError::Fenced(w)) => {
                                     self.fence(&mut r, &w);
                                     return r;
                                 }
-                                Err(e) => r.observations.push(format!("adopt {} refused: {e:?}", rep.id)),
+                                Err(e) => r
+                                    .observations
+                                    .push(format!("adopt {} refused: {e:?}", rep.id)),
                             }
                             free_supply += self.cfg.slots_per_replica;
                         }
@@ -877,15 +919,19 @@ impl<C: ControllerClient, Q: QueueApi, L: Launcher> Scheduler<C, Q, L> {
                                     self.fence(&mut r, &w);
                                     return r;
                                 }
-                                Err(e) => r.observations.push(format!("release {} refused: {e:?}", rep.id)),
+                                Err(e) => r
+                                    .observations
+                                    .push(format!("release {} refused: {e:?}", rep.id)),
                             }
                         }
                         Observed::Known(None) => free_supply += self.cfg.slots_per_replica,
                         other => {
+                            // It may be a live worker: it counts as supply so the start is not repeated.
                             r.observations.push(format!(
                                 "{} reserved with no incarnation, start outcome unknown ({other:?}): capacity held",
                                 rep.id
                             ));
+                            free_supply += self.cfg.slots_per_replica;
                         }
                     }
                 }
@@ -899,7 +945,12 @@ impl<C: ControllerClient, Q: QueueApi, L: Launcher> Scheduler<C, Q, L> {
                             self.record_failure(now, &mut r);
                         }
                         (_, Some(w)) if w.state == WorkerReg::Accepting && fresh(w) => {
-                            match self.ctl.set_state(epoch, &rep.id, ReplicaState::Running, inc.as_ref()) {
+                            match self.ctl.set_state(
+                                epoch,
+                                &rep.id,
+                                ReplicaState::Running,
+                                inc.as_ref(),
+                            ) {
                                 Ok(_) => {
                                     r.ready.push(rep.id.clone());
                                     r.budgets.ready_ms.push(age);
@@ -918,7 +969,9 @@ impl<C: ControllerClient, Q: QueueApi, L: Launcher> Scheduler<C, Q, L> {
                                     self.fence(&mut r, &w);
                                     return r;
                                 }
-                                Err(e) => r.observations.push(format!("mark {} running refused: {e:?}", rep.id)),
+                                Err(e) => r
+                                    .observations
+                                    .push(format!("mark {} running refused: {e:?}", rep.id)),
                             }
                         }
                         _ if age > self.cfg.budgets.ready_ms => {
@@ -934,10 +987,7 @@ impl<C: ControllerClient, Q: QueueApi, L: Launcher> Scheduler<C, Q, L> {
                     }
                 }
                 ReplicaState::Running => {
-                    let gone = rep
-                        .incarnation
-                        .as_ref()
-                        .map(|i| self.launcher.liveness(i));
+                    let gone = rep.incarnation.as_ref().map(|i| self.launcher.liveness(i));
                     if let Some(Observed::Known(false)) = gone {
                         // Crash: the exact incarnation is gone and we did not drain it.
                         self.store.state.cleanup.insert(rep.id.clone(), true);
@@ -982,7 +1032,11 @@ impl<C: ControllerClient, Q: QueueApi, L: Launcher> Scheduler<C, Q, L> {
                     }
                 }
                 ReplicaState::Draining => {
-                    self.store.state.drain_started_ms.entry(rep.id.clone()).or_insert(now);
+                    self.store
+                        .state
+                        .drain_started_ms
+                        .entry(rep.id.clone())
+                        .or_insert(now);
                 }
                 ReplicaState::Uncertain => {
                     match rep.incarnation.as_ref().map(|i| self.launcher.liveness(i)) {
@@ -1010,10 +1064,18 @@ impl<C: ControllerClient, Q: QueueApi, L: Launcher> Scheduler<C, Q, L> {
                 continue;
             }
             let Some(inc) = rep.incarnation.clone() else {
-                r.observations.push(format!("{} is draining with no incarnation bound: held", rep.id));
+                r.observations.push(format!(
+                    "{} is draining with no incarnation bound: held",
+                    rep.id
+                ));
                 continue;
             };
-            let started = *self.store.state.drain_started_ms.get(&rep.id).unwrap_or(&now);
+            let started = *self
+                .store
+                .state
+                .drain_started_ms
+                .get(&rep.id)
+                .unwrap_or(&now);
             let expired = now.saturating_sub(started) >= self.cfg.drain_grace_ms;
             match self.queue.finish_drain(&rep.id, inc.as_str(), false) {
                 Ok(_) | Err(QueueRefusal::UnknownWorker) => {
@@ -1026,13 +1088,17 @@ impl<C: ControllerClient, Q: QueueApi, L: Launcher> Scheduler<C, Q, L> {
                             r.forced.push((rep.id.clone(), abandoned));
                             self.store.state.cleanup.insert(rep.id.clone(), false);
                         }
-                        Err(e) => r.observations.push(format!("forced drain of {} refused: {e:?}", rep.id)),
+                        Err(e) => r
+                            .observations
+                            .push(format!("forced drain of {} refused: {e:?}", rep.id)),
                     }
                 }
                 Err(QueueRefusal::NotAccepting) => {
                     // Live claims remain and the grace has not expired: wait. Never stop under a claim.
                 }
-                Err(e) => r.observations.push(format!("drain of {} not finished: {e:?}", rep.id)),
+                Err(e) => r
+                    .observations
+                    .push(format!("drain of {} not finished: {e:?}", rep.id)),
             }
         }
 
@@ -1040,8 +1106,10 @@ impl<C: ControllerClient, Q: QueueApi, L: Launcher> Scheduler<C, Q, L> {
         let non_draining_ids: Vec<&Replica> = replicas
             .iter()
             .filter(|x| {
-                matches!(x.state, ReplicaState::Prepared | ReplicaState::Starting | ReplicaState::Running)
-                    && !self.store.state.cleanup.contains_key(&x.id)
+                matches!(
+                    x.state,
+                    ReplicaState::Prepared | ReplicaState::Starting | ReplicaState::Running
+                ) && !self.store.state.cleanup.contains_key(&x.id)
             })
             .collect();
         let mut non_draining = non_draining_ids.len() as u64;
@@ -1059,12 +1127,22 @@ impl<C: ControllerClient, Q: QueueApi, L: Launcher> Scheduler<C, Q, L> {
                         if rep.state != ReplicaState::Running || !idle.contains(&rep.id) {
                             continue;
                         }
-                        let Some(inc) = rep.incarnation.as_ref() else { continue };
+                        let Some(inc) = rep.incarnation.as_ref() else {
+                            continue;
+                        };
                         match self.queue.begin_drain(&rep.id, inc.as_str()) {
                             Ok(_owned) => {
-                                match self.ctl.set_state(epoch, &rep.id, ReplicaState::Draining, Some(inc)) {
+                                match self.ctl.set_state(
+                                    epoch,
+                                    &rep.id,
+                                    ReplicaState::Draining,
+                                    Some(inc),
+                                ) {
                                     Ok(_) => {
-                                        self.store.state.drain_started_ms.insert(rep.id.clone(), now);
+                                        self.store
+                                            .state
+                                            .drain_started_ms
+                                            .insert(rep.id.clone(), now);
                                         r.draining.push(rep.id.clone());
                                         non_draining -= 1;
                                     }
@@ -1073,28 +1151,41 @@ impl<C: ControllerClient, Q: QueueApi, L: Launcher> Scheduler<C, Q, L> {
                                         return r;
                                     }
                                     Err(e) => r.observations.push(format!(
-                                        "{} drained in the queue but not recorded: {e:?}", rep.id
+                                        "{} drained in the queue but not recorded: {e:?}",
+                                        rep.id
                                     )),
                                 }
                             }
-                            Err(e) => r.observations.push(format!("begin_drain {} refused: {e:?}", rep.id)),
+                            Err(e) => r
+                                .observations
+                                .push(format!("begin_drain {} refused: {e:?}", rep.id)),
                         }
                     }
                 }
-                other => r.observations.push(format!("idle workers not observed ({other:?}): none drained")),
+                other => r.observations.push(format!(
+                    "idle workers not observed ({other:?}): none drained"
+                )),
             }
         }
 
         // 4. Cleanup: stop the exact incarnation, then release once the authority reconciles.
-        let cleaning: Vec<(String, bool)> =
-            self.store.state.cleanup.iter().map(|(k, v)| (k.clone(), *v)).collect();
+        let cleaning: Vec<(String, bool)> = self
+            .store
+            .state
+            .cleanup
+            .iter()
+            .map(|(k, v)| (k.clone(), *v))
+            .collect();
         for (id, _crash) in cleaning {
-            let Some(rep) = replicas.iter().find(|x| x.id == id) else { continue };
+            let Some(rep) = replicas.iter().find(|x| x.id == id) else {
+                continue;
+            };
             if let Some(inc) = rep.incarnation.as_ref() {
                 match self.launcher.stop(inc) {
                     Ok(()) => r.stopped.push(id.clone()),
                     Err(e) => {
-                        r.observations.push(format!("stop of {inc} for {id} failed: {e}: capacity held"));
+                        r.observations
+                            .push(format!("stop of {inc} for {id} failed: {e}: capacity held"));
                         continue;
                     }
                 }
@@ -1117,7 +1208,9 @@ impl<C: ControllerClient, Q: QueueApi, L: Launcher> Scheduler<C, Q, L> {
         let snapshot_after: Vec<Replica> = match self.ctl.replicas() {
             Ok(v) => v,
             Err(e) => {
-                r.observations.push(format!("replica snapshot unavailable before scale-up: {e:?}"));
+                r.observations.push(format!(
+                    "replica snapshot unavailable before scale-up: {e:?}"
+                ));
                 r.degraded = self.store.state.degraded;
                 return r;
             }
@@ -1135,8 +1228,10 @@ impl<C: ControllerClient, Q: QueueApi, L: Launcher> Scheduler<C, Q, L> {
         let supply_non_draining = snapshot_after
             .iter()
             .filter(|x| {
-                matches!(x.state, ReplicaState::Prepared | ReplicaState::Starting | ReplicaState::Running)
-                    && !self.store.state.cleanup.contains_key(&x.id)
+                matches!(
+                    x.state,
+                    ReplicaState::Prepared | ReplicaState::Starting | ReplicaState::Running
+                ) && !self.store.state.cleanup.contains_key(&x.id)
             })
             .count() as u64;
         let room = self.cfg.max.saturating_sub(counted);
@@ -1192,9 +1287,12 @@ impl<C: ControllerClient, Q: QueueApi, L: Launcher> Scheduler<C, Q, L> {
                         // Nothing started: the reservation is released and the failure counts.
                         match self.ctl.release(epoch, &rep.id) {
                             Ok(()) => r.released.push(rep.id.clone()),
-                            Err(e) => r.observations.push(format!("release after failed start waits: {e:?}")),
+                            Err(e) => r
+                                .observations
+                                .push(format!("release after failed start waits: {e:?}")),
                         }
-                        r.observations.push(format!("start of {} failed: {why}", rep.id));
+                        r.observations
+                            .push(format!("start of {} failed: {why}", rep.id));
                         self.record_failure(now, &mut r);
                         break;
                     }

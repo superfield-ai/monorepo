@@ -325,17 +325,13 @@ impl Env {
         c
     }
 
-    fn client(&self, auth: &Arc<Reservations>, session: u64, cfg: &ScaleConfig) -> FastenvController {
-        FastenvController::new(
-            Arc::clone(auth),
-            P,
-            "shop",
-            AGENT,
-            &uuid(session),
-            1,
-            cfg,
-        )
-        .unwrap()
+    fn client(
+        &self,
+        auth: &Arc<Reservations>,
+        session: u64,
+        cfg: &ScaleConfig,
+    ) -> FastenvController {
+        FastenvController::new(Arc::clone(auth), P, "shop", AGENT, &uuid(session), 1, cfg).unwrap()
     }
 
     fn sched(
@@ -394,8 +390,14 @@ fn backoff_doubles_from_one_second_to_a_five_minute_cap_with_bounded_jitter() {
     for n in 1..=12u32 {
         let d = backoff_ms(n, 7);
         let base = (1_000u64 << (n - 1).min(20)).min(300_000);
-        assert!(d >= base.min(300_000) && d <= (base + base / 4).min(300_000), "n={n} d={d}");
-        assert!(d >= prev || d == 300_000 || prev >= 300_000 - 1, "monotone enough");
+        assert!(
+            d >= base.min(300_000) && d <= (base + base / 4).min(300_000),
+            "n={n} d={d}"
+        );
+        assert!(
+            d >= prev || d == 300_000 || prev >= 300_000 - 1,
+            "monotone enough"
+        );
         prev = d;
     }
     assert_eq!(backoff_ms(0, 7), 0);
@@ -459,7 +461,9 @@ fn min_zero_starts_nothing_until_work_arrives_then_scales_and_becomes_ready() {
     let r = s.tick();
     assert_eq!(r.started.len(), 3, "{r:?}");
     assert_eq!(replicas(&auth).len(), 3);
-    assert!(replicas(&auth).iter().all(|x| x.state == ReplicaState::Starting && x.incarnation.is_some()));
+    assert!(replicas(&auth)
+        .iter()
+        .all(|x| x.state == ReplicaState::Starting && x.incarnation.is_some()));
 
     // The workers register and report accepting: they become ready and are counted usable.
     register_all(&env, &auth);
@@ -467,7 +471,9 @@ fn min_zero_starts_nothing_until_work_arrives_then_scales_and_becomes_ready() {
     let r = s.tick();
     assert_eq!(r.ready.len(), 3, "{r:?}");
     assert_eq!(r.budgets.ready_ms.len(), 3);
-    assert!(replicas(&auth).iter().all(|x| x.state == ReplicaState::Running));
+    assert!(replicas(&auth)
+        .iter()
+        .all(|x| x.state == ReplicaState::Running));
     assert!(r.started.is_empty(), "no double start: {r:?}");
 }
 
@@ -494,7 +500,12 @@ fn unobserved_queue_is_unknown_not_empty() {
     // The queue cannot be read: min (1) is honoured, nothing more, and the observation is explicit.
     let r = s.tick();
     assert_eq!(r.started.len(), 1, "{r:?}");
-    assert!(r.observations.iter().any(|o| o.contains("queue depth not observed")), "{r:?}");
+    assert!(
+        r.observations
+            .iter()
+            .any(|o| o.contains("queue depth not observed")),
+        "{r:?}"
+    );
 
     let env2 = Env::new();
     let auth2 = env2.authority(4);
@@ -512,7 +523,10 @@ fn lost_notifications_recover_within_the_independent_poll_bound() {
     s.tick();
     // Work arrives and no wake is ever delivered.
     env.cl.set_pending(1);
-    assert!(!s.due(), "no tick is due before the interval and without a wake");
+    assert!(
+        !s.due(),
+        "no tick is due before the interval and without a wake"
+    );
     let deadline = s.poll_deadline_ms();
     env.clock.advance(500);
     assert!(s.due());
@@ -542,13 +556,19 @@ fn a_slow_start_is_not_started_twice_and_times_out_into_persisted_backoff_a_wake
     assert_eq!(r.failed.len(), 1, "{r:?}");
     assert!(r.budgets.ready_exceeded);
     assert_eq!(env.cl.g().stopped, vec![inc.to_string()]);
-    assert!(replicas(&auth).is_empty(), "released after reconciled cleanup");
+    assert!(
+        replicas(&auth).is_empty(),
+        "released after reconciled cleanup"
+    );
     assert_eq!(s.restart_state().failures, 1);
     // Work is still pending, but the backoff holds and a wake cannot bypass it.
     s.wake();
     assert!(s.due());
     let r = s.tick();
-    assert!(r.started.is_empty() && r.backed_off_until_ms.is_some(), "{r:?}");
+    assert!(
+        r.started.is_empty() && r.backed_off_until_ms.is_some(),
+        "{r:?}"
+    );
     env.clock.advance(1_300);
     let r = s.tick();
     assert_eq!(r.started.len(), 1, "{r:?}");
@@ -588,7 +608,10 @@ fn worker_crashes_back_off_exponentially_mark_degraded_at_three_and_survive_a_sc
     assert_eq!(s2.restart_state().failures, 3);
     assert!(s2.restart_state().degraded);
     let r = s2.tick();
-    assert!(r.started.is_empty() && r.backed_off_until_ms.is_some() && r.degraded, "{r:?}");
+    assert!(
+        r.started.is_empty() && r.backed_off_until_ms.is_some() && r.degraded,
+        "{r:?}"
+    );
 }
 
 #[test]
@@ -628,7 +651,10 @@ fn a_failed_launch_releases_the_reservation_and_an_unknown_one_holds_capacity() 
     env.cl.g().launch_fails = true;
     let r = s.tick();
     assert!(r.started.is_empty() && r.failed.len() == 1, "{r:?}");
-    assert!(replicas(&auth).is_empty(), "a refused start frees its reservation");
+    assert!(
+        replicas(&auth).is_empty(),
+        "a refused start frees its reservation"
+    );
 
     let env2 = Env::new();
     let auth2 = env2.authority(2);
@@ -637,7 +663,10 @@ fn a_failed_launch_releases_the_reservation_and_an_unknown_one_holds_capacity() 
     env2.cl.g().launch_unknown = true;
     env2.cl.g().lookup_unknown = true;
     let r = s2.tick();
-    assert!(r.observations.iter().any(|o| o.contains("unknown outcome")), "{r:?}");
+    assert!(
+        r.observations.iter().any(|o| o.contains("unknown outcome")),
+        "{r:?}"
+    );
     assert_eq!(replicas(&auth2).len(), 1, "capacity held, not freed");
     env2.clock.advance(5_000);
     let r = s2.tick();
@@ -659,7 +688,11 @@ fn restart_state_that_cannot_be_written_adds_no_capacity() {
 
 // ---- idle drain -----------------------------------------------------------------------------------
 
-fn running_pair(env: &Env, auth: &Arc<Reservations>, s: &mut Scheduler<FastenvController, Cl, Cl>) -> Vec<Replica> {
+fn running_pair(
+    env: &Env,
+    auth: &Arc<Reservations>,
+    s: &mut Scheduler<FastenvController, Cl, Cl>,
+) -> Vec<Replica> {
     env.cl.set_pending(2);
     s.tick();
     register_all(env, auth);
@@ -682,7 +715,10 @@ fn idle_drain_waits_for_claims_then_stops_exactly_one_incarnation_and_never_belo
     env.cl.g().idle = None;
     let r = s.tick();
     assert!(r.draining.is_empty(), "{r:?}");
-    assert!(r.observations.iter().any(|o| o.contains("idle workers not observed")));
+    assert!(r
+        .observations
+        .iter()
+        .any(|o| o.contains("idle workers not observed")));
 
     // w1 is idle in authenticated activity, but a claim races the drain request.
     env.cl.g().idle = Some(vec![w1.id.clone()]);
@@ -696,17 +732,34 @@ fn idle_drain_waits_for_claims_then_stops_exactly_one_incarnation_and_never_belo
     let r = s.tick();
     assert!(r.stopped.is_empty(), "{r:?}");
     assert_eq!(replicas(&auth).len(), 2);
-    assert!(replicas(&auth).iter().any(|x| x.id == w1.id && x.state == ReplicaState::Draining));
+    assert!(replicas(&auth)
+        .iter()
+        .any(|x| x.id == w1.id && x.state == ReplicaState::Draining));
 
     // The claim finishes: the exact incarnation is stopped, capacity released, no crash counted.
     env.cl.g().claims.clear();
     env.clock.advance(300);
     let r = s.tick();
     assert_eq!(r.stopped, vec![w1.id.clone()], "{r:?}");
-    assert_eq!(env.cl.g().stopped, vec![w1.incarnation.clone().unwrap().to_string()]);
+    assert_eq!(
+        env.cl.g().stopped,
+        vec![w1.incarnation.clone().unwrap().to_string()]
+    );
     assert_eq!(replicas(&auth).len(), 1);
-    assert_eq!(s.restart_state().failures, 0, "intentional scale-down is not a crash");
-    assert!(env.cl.g().incs.get(w2.incarnation.as_ref().unwrap().as_str()).unwrap().1, "w2 untouched");
+    assert_eq!(
+        s.restart_state().failures,
+        0,
+        "intentional scale-down is not a crash"
+    );
+    assert!(
+        env.cl
+            .g()
+            .incs
+            .get(w2.incarnation.as_ref().unwrap().as_str())
+            .unwrap()
+            .1,
+        "w2 untouched"
+    );
 
     // min = 1 forbids draining the last worker even though it is idle.
     let env2 = Env::new();
@@ -738,7 +791,11 @@ fn an_expired_drain_grace_forces_the_drain_and_reports_the_abandoned_claims() {
     assert_eq!(s.tick().draining.len(), 1);
     env.clock.advance(4_500);
     let r = s.tick();
-    assert_eq!(r.forced, vec![(w1.id.clone(), vec!["c9".to_owned()])], "{r:?}");
+    assert_eq!(
+        r.forced,
+        vec![(w1.id.clone(), vec!["c9".to_owned()])],
+        "{r:?}"
+    );
     assert_eq!(r.stopped, vec![w1.id.clone()]);
 }
 
@@ -778,7 +835,10 @@ fn a_restarted_scheduler_adopts_the_snapshot_and_does_not_start_twice() {
     let mut s = env.sched(&auth, 2, env.cfg(0, 4), "b");
     let r = s.tick();
     assert_eq!(r.epoch, Some(2), "{r:?}");
-    assert!(r.started.is_empty(), "preserved starts count as capacity: {r:?}");
+    assert!(
+        r.started.is_empty(),
+        "preserved starts count as capacity: {r:?}"
+    );
     assert_eq!(replicas(&auth).len(), 2);
     assert_eq!(env.cl.live(), 2);
 }
@@ -800,7 +860,10 @@ fn overlapping_controllers_one_acts_and_the_predecessor_is_fenced() {
     // A resumes: its renewal is refused and it mutates nothing.
     let before = env.cl.live();
     let ra = a.tick();
-    assert!(ra.fenced && ra.started.is_empty() && ra.released.is_empty(), "{ra:?}");
+    assert!(
+        ra.fenced && ra.started.is_empty() && ra.released.is_empty(),
+        "{ra:?}"
+    );
     assert_eq!(env.cl.live(), before);
     assert!(replicas(&auth).len() <= 2);
 }
@@ -825,7 +888,10 @@ fn launch_ready_and_queue_to_work_budgets_are_reported_separately() {
     assert!(r.budgets.launch_exceeded);
     assert!(!r.budgets.ready_exceeded, "readiness is its own budget");
     // The oldest pending task is older than the queue-to-work budget.
-    env.cl.g().pending = Some(QueueView { pending: 1, oldest_pending_age_ms: Some(80) });
+    env.cl.g().pending = Some(QueueView {
+        pending: 1,
+        oldest_pending_age_ms: Some(80),
+    });
     env.clock.advance(500);
     let r = s.tick();
     assert!(r.budgets.queue_to_work_exceeded);
@@ -858,7 +924,11 @@ mod defeat {
                 let _ = s.tick();
             }
             if defeated {
-                assert!(env.cl.live() > 2, "defeated: duplicate capacity, live {}", env.cl.live());
+                assert!(
+                    env.cl.live() > 2,
+                    "defeated: duplicate capacity, live {}",
+                    env.cl.live()
+                );
             } else {
                 assert!(env.cl.live() <= 2, "live {}", env.cl.live());
                 assert_eq!(replicas(&auth).len(), 2);
