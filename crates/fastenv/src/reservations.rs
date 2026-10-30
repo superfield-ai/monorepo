@@ -912,7 +912,10 @@ impl Reservations {
         if self.defeat() == Defeat::NoEpochFence {
             return Ok(());
         }
-        self.check_policy_fence(&controller_key(&who.principal, &who.deployment), &who.deployment)?;
+        self.check_policy_fence(
+            &controller_key(&who.principal, &who.deployment),
+            &who.deployment,
+        )?;
         let rec = g
             .controllers
             .get(&controller_key(&who.principal, &who.deployment))

@@ -508,7 +508,11 @@ impl Authority {
             .filter(|(_, t)| t.claims.job == job)
             .filter(|(id, t)| {
                 !self.journal.is_revoked(id)
-                    && !t.claims.ancestors.iter().any(|a| self.journal.is_revoked(a))
+                    && !t
+                        .claims
+                        .ancestors
+                        .iter()
+                        .any(|a| self.journal.is_revoked(a))
                     && now < t.claims.exp_ms
             })
             .map(|(id, t)| (id.clone(), t.claims.grant.clone(), t.claims.exp_ms))

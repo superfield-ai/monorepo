@@ -39,7 +39,9 @@ pub enum Order {
     Spawn(Box<SpawnOrder>),
     /// Replace the pinned policy with a narrower one at a higher version (launcher feature
     /// `nest-narrow`). A policy that is not strictly narrower is refused and nothing changes.
-    Narrow { policy: Box<super::authority::Policy> },
+    Narrow {
+        policy: Box<super::authority::Policy>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -86,7 +88,9 @@ pub enum Reply {
         code: i32,
     },
     /// The spawner now pins this version. It refuses approvals made against any other.
-    Narrowed { version: u64 },
+    Narrowed {
+        version: u64,
+    },
 }
 
 /// A connected pair; both ends close on exec here, so a launch hands one on by `dup2` explicitly.

@@ -143,7 +143,9 @@ pub enum TightenRefusal {
     /// The requested policy is not narrower: the transaction never widens.
     Widens(String),
     /// Another unresolved transaction covers this scope or something below or above it.
-    Conflict { txn: String },
+    Conflict {
+        txn: String,
+    },
     DuplicateTxn(String),
     PlaneUnsupported(String),
     Journal(String),
@@ -156,11 +158,17 @@ impl std::fmt::Display for TightenRefusal {
             TightenRefusal::UnknownScope(s) => write!(f, "no live scope {s}"),
             TightenRefusal::Widens(w) => write!(f, "a tightening never widens: {w}"),
             TightenRefusal::Conflict { txn } => {
-                write!(f, "transaction {txn} is unresolved over an overlapping subtree")
+                write!(
+                    f,
+                    "transaction {txn} is unresolved over an overlapping subtree"
+                )
             }
             TightenRefusal::DuplicateTxn(t) => write!(f, "transaction {t} already exists"),
             TightenRefusal::PlaneUnsupported(p) => {
-                write!(f, "plane {p} is required and not wired: unsupported, not passed")
+                write!(
+                    f,
+                    "plane {p} is required and not wired: unsupported, not passed"
+                )
             }
             TightenRefusal::Journal(e) => write!(f, "the tightening journal refused: {e}"),
             TightenRefusal::Tree(e) => write!(f, "{e}"),
@@ -344,8 +352,7 @@ impl Inner {
                 to,
             } => {
                 if let Some(t) = self.txns.get_mut(txn) {
-                    t.narrowed
-                        .retain(|(s, _, _)| s != scope);
+                    t.narrowed.retain(|(s, _, _)| s != scope);
                     t.narrowed.push((scope.clone(), from.clone(), to.clone()));
                 }
             }
@@ -407,12 +414,12 @@ struct Plan {
 }
 
 fn grant_loses_authority(cur: &Policy, next: &Policy) -> bool {
-    cur.grants.iter().any(|g| {
-        match next.grants.iter().find(|n| n.name == g.name) {
+    cur.grants
+        .iter()
+        .any(|g| match next.grants.iter().find(|n| n.name == g.name) {
             None => true,
             Some(n) => n.access != g.access,
-        }
-    })
+        })
 }
 
 /// True when `next` asks for nothing `cur` does not already hold.
@@ -448,7 +455,10 @@ fn check_narrower(cur: &Policy, next: &Policy) -> Result<(), String> {
     Ok(())
 }
 
-fn min_bounds(a: super::authority::Bounds, b: super::authority::Bounds) -> super::authority::Bounds {
+fn min_bounds(
+    a: super::authority::Bounds,
+    b: super::authority::Bounds,
+) -> super::authority::Bounds {
     super::authority::Bounds {
         memory_bytes: a.memory_bytes.min(b.memory_bytes),
         pids: a.pids.min(b.pids),
@@ -654,10 +664,17 @@ impl Tightener {
                 if !t.resolved() {
                     pending_txn.get_or_insert(t.id.clone());
                     phase.get_or_insert(t.phase);
-                    residual.extend(t.residual.iter().filter(|r| match r {
-                        Residual::Scope { id, .. } | Residual::NotNarrowed { id, .. } => id == scope,
-                        Residual::Plane { .. } => false,
-                    }).cloned());
+                    residual.extend(
+                        t.residual
+                            .iter()
+                            .filter(|r| match r {
+                                Residual::Scope { id, .. } | Residual::NotNarrowed { id, .. } => {
+                                    id == scope
+                                }
+                                Residual::Plane { .. } => false,
+                            })
+                            .cloned(),
+                    );
                 }
             }
         }
@@ -713,7 +730,9 @@ impl Tightener {
                         };
                         match parent_to.grants.iter().find(|g| &g.name == pname) {
                             None => true,
-                            Some(pg) => !pg.access.allows(dg.access) || (dg.delegable && !pg.delegable),
+                            Some(pg) => {
+                                !pg.access.allows(dg.access) || (dg.delegable && !pg.delegable)
+                            }
                         }
                     });
                 if violates {
@@ -902,7 +921,9 @@ impl Tightener {
         let root_to = if ended.contains(&t.scope) || terminate.contains(&t.scope) {
             None
         } else {
-            root_step.first().map(|(_, from, to)| (from.clone(), to.clone()))
+            root_step
+                .first()
+                .map(|(_, from, to)| (from.clone(), to.clone()))
         };
         let _ = &root_step;
         if let Some((from, to)) = &root_to {
@@ -995,7 +1016,10 @@ impl Tightener {
             }
             match &obs.limits {
                 Ok(l) if l.memory_bytes <= to.bounds.memory_bytes && l.pids <= to.bounds.pids => {}
-                Ok(l) => why.push(format!("the cgroup holds ceilings {l:?}, the policy {:?}", to.bounds)),
+                Ok(l) => why.push(format!(
+                    "the cgroup holds ceilings {l:?}, the policy {:?}",
+                    to.bounds
+                )),
                 Err(e) => why.push(format!("the cgroup ceilings were not read: {e}")),
             }
             match &obs.usage {
@@ -1036,13 +1060,19 @@ impl Tightener {
             if narrowed_ok.iter().any(|(s, _)| s == sid) && rt.policy_of(sid).is_some() {
                 continue;
             }
-            if rt.policy_of(sid).is_some() && !terminate.contains(sid) && !report.terminated.contains(sid) {
+            if rt.policy_of(sid).is_some()
+                && !terminate.contains(sid)
+                && !report.terminated.contains(sid)
+            {
                 // A live scope the plan left alone: it must be within the committed boundary already,
                 // which the plan established. Nothing to read here.
                 continue;
             }
             // A scope that should be gone.
-            if residual.iter().any(|r| matches!(r, Residual::Scope { id, .. } if id == sid)) {
+            if residual
+                .iter()
+                .any(|r| matches!(r, Residual::Scope { id, .. } if id == sid))
+            {
                 continue;
             }
             match rt.tree().state(sid) {
@@ -1092,7 +1122,12 @@ impl Tightener {
         Ok(report)
     }
 
-    fn release(&self, rt: &NestRuntime, planes: &[&dyn Plane], t: &Txn) -> Result<(), TightenRefusal> {
+    fn release(
+        &self,
+        rt: &NestRuntime,
+        planes: &[&dyn Plane],
+        t: &Txn,
+    ) -> Result<(), TightenRefusal> {
         let n = Narrowing {
             txn: t.id.clone(),
             scope: t.scope.clone(),

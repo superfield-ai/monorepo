@@ -622,11 +622,15 @@ fn tightening_a_delegation_ends_the_descendants_that_hold_it_and_nothing_else() 
     );
     // c1 and its sibling are untouched, and c1 now pins the narrower policy.
     assert!(alive(&t.rt, "c1") && alive(&t.rt, "c2"));
-    assert_eq!(t.rt.observe_scope("c1").unwrap().spawner_version, Some(Ok(2)));
+    assert_eq!(
+        t.rt.observe_scope("c1").unwrap().spawner_version,
+        Some(Ok(2))
+    );
     assert_eq!(tn.view(&t.rt, "c1").effective.unwrap().version, 2);
     // Admission and the spawner now refuse a delegable bind of `work`.
     let p1 = t.rt.verify_parent("c1").unwrap();
-    let again = t.rt.launch_child(&p1, &intent(2), launch(&t.d, &t.c1_work, "g2", 9, 0));
+    let again =
+        t.rt.launch_child(&p1, &intent(2), launch(&t.d, &t.c1_work, "g2", 9, 0));
     assert_eq!(again.unwrap_err().code(), "admission:not-delegable");
     t.rt.cancel("root").unwrap();
 }
@@ -782,7 +786,11 @@ fn unobserved_enforcement_stays_pending_with_the_fence_up_and_the_old_policy_in_
     assert_eq!(r.not_claimed, ["stuck: nothing already done is withdrawn"]);
     // Requested, effective and pending are three different things the caller can read.
     let v = tn.view(&t.rt, "c1");
-    assert_eq!(v.effective.as_ref().unwrap().version, 1, "the old policy is still in force");
+    assert_eq!(
+        v.effective.as_ref().unwrap().version,
+        1,
+        "the old policy is still in force"
+    );
     assert_eq!(v.requested.as_ref().unwrap().version, 2);
     assert_eq!(v.pending_txn.as_deref(), Some("t1"));
     assert_ne!(v.phase, Some(Phase::Committed));
@@ -790,10 +798,14 @@ fn unobserved_enforcement_stays_pending_with_the_fence_up_and_the_old_policy_in_
     assert!(!v.residual.is_empty() || v.phase.is_some());
     // The fence refuses delegation and activation under c1 until the transaction commits.
     let p1 = t.rt.verify_parent("c1").unwrap();
-    let late = t.rt.launch_child(&p1, &intent(2), launch(&t.d, &t.c1_work, "late", 9, 0));
+    let late =
+        t.rt.launch_child(&p1, &intent(2), launch(&t.d, &t.c1_work, "late", 9, 0));
     assert_eq!(late.unwrap_err().code(), "policy-fenced");
     let held = t.rt.tree().reserve("held", Some("c1"), 4);
-    assert!(matches!(held, Err(TreeRefusal::PolicyFenced { .. })), "{held:?}");
+    assert!(
+        matches!(held, Err(TreeRefusal::PolicyFenced { .. })),
+        "{held:?}"
+    );
     // Retrying while it is still stuck reports the same, and a plane that clears lets it commit.
     let again = tn.retry(&t.rt, &[&plane]).unwrap();
     assert!(matches!(again[0].outcome, Completion::Pending { .. }));
@@ -837,7 +849,11 @@ fn a_termination_that_is_not_observed_is_pending_with_the_scope_named_and_commit
         "{residual:?}"
     );
     let v = tn.view(&t.rt, "c1");
-    assert_eq!(v.effective.unwrap().grants[1].access, Access::ReadWrite, "the old policy holds");
+    assert_eq!(
+        v.effective.unwrap().grants[1].access,
+        Access::ReadWrite,
+        "the old policy holds"
+    );
     assert!(v.fenced);
     assert_eq!(t.rt.tree().state("c1"), Some(State::Closing));
     sees.store(true, Ordering::SeqCst);
@@ -882,10 +898,9 @@ mod defeat {
         let next = with_grant(cur, "work", |g| g.delegable = false);
         let r = tn.tighten(&t.rt, &[], req("t1", "c1", next)).unwrap();
         let g1_alive = alive(&t.rt, "g1");
-        let g1_delegable = t
-            .rt
-            .policy_of("g1")
-            .is_some_and(|p| p.grants.iter().any(|g| g.name == "work" && g.delegable));
+        let g1_delegable =
+            t.rt.policy_of("g1")
+                .is_some_and(|p| p.grants.iter().any(|g| g.name == "work" && g.delegable));
         let effective = tn.view(&t.rt, "c1").effective.unwrap().version;
         kill_recorded(&t.rt);
         (g1_alive, g1_delegable, r.outcome, effective)
@@ -902,7 +917,11 @@ mod defeat {
         // Defeated: the policy is acknowledged as committed, and the descendant still runs holding a
         // delegable grant the committed parent policy forbids.
         let (alive_g1, delegable, outcome, version) = delegation_run(Defeat::AckBeforeEnforcement);
-        assert_eq!(outcome, Completion::Committed, "the defeated run acknowledges");
+        assert_eq!(
+            outcome,
+            Completion::Committed,
+            "the defeated run acknowledges"
+        );
         assert_eq!(version, 2, "and advertises the narrower policy");
         assert!(alive_g1, "yet g1 still runs");
         assert!(delegable, "holding the delegation c1 no longer has");
@@ -960,7 +979,8 @@ mod defeat {
     }
 
     #[test]
-    fn defeat_dropping_the_fence_lets_a_scope_be_admitted_mid_transaction_that_the_transaction_never_sees() {
+    fn defeat_dropping_the_fence_lets_a_scope_be_admitted_mid_transaction_that_the_transaction_never_sees(
+    ) {
         for (defeat, admitted) in [(Defeat::None, false), (Defeat::DropFence, true)] {
             let t = tree();
             let tn = Tightener::open(&t.d.tightening).unwrap();
@@ -983,7 +1003,10 @@ mod defeat {
                 assert!(r.committed(), "and the transaction still acknowledges");
             } else {
                 assert!(got.unwrap_err().contains("fenced"), "{r:?}");
-                assert!(t.rt.tree().node("late").is_none() || t.rt.tree().state("late") != Some(State::Active));
+                assert!(
+                    t.rt.tree().node("late").is_none()
+                        || t.rt.tree().state("late") != Some(State::Active)
+                );
             }
             kill_recorded(&t.rt);
         }
@@ -1037,10 +1060,20 @@ fn tighten_helper() {
     std::fs::write(base.join("outcome.txt"), format!("{:?}", r.outcome)).unwrap();
 }
 
-fn run_helper(base: &Path, scenario: &str, kill_at: &str, defeat: &str) -> std::process::ExitStatus {
+fn run_helper(
+    base: &Path,
+    scenario: &str,
+    kill_at: &str,
+    defeat: &str,
+) -> std::process::ExitStatus {
     let exe = std::env::current_exe().unwrap();
     Command::new(exe)
-        .args(["--exact", "tighten_helper", "--nocapture", "--test-threads=1"])
+        .args([
+            "--exact",
+            "tighten_helper",
+            "--nocapture",
+            "--test-threads=1",
+        ])
         .env("FASTENV_TIGHTEN_DIR", base)
         .env("FASTENV_TIGHTEN_SCENARIO", scenario)
         .env("FASTENV_TIGHTEN_KILL_AT", kill_at)
@@ -1109,7 +1142,11 @@ fn kill_at_every_boundary(scenario: &str) {
                 Some(1),
                 "{kill_at}: no narrower policy is advertised before it is committed"
             );
-            assert_eq!(v.requested.as_ref().map(|p| p.version), Some(2), "{kill_at}");
+            assert_eq!(
+                v.requested.as_ref().map(|p| p.version),
+                Some(2),
+                "{kill_at}"
+            );
             assert_eq!(v.pending_txn.as_deref(), Some("t1"), "{kill_at}");
         }
         // The fence is the tree's, durable: it is up from the boundary that wrote it until `released`.
@@ -1123,7 +1160,10 @@ fn kill_at_every_boundary(scenario: &str) {
         if fence_written && !fence_lifted {
             let late = rt.tree().reserve("late", Some("c1"), 4);
             assert!(
-                matches!(late, Err(TreeRefusal::PolicyFenced { .. } | TreeRefusal::ParentNotActive { .. })),
+                matches!(
+                    late,
+                    Err(TreeRefusal::PolicyFenced { .. } | TreeRefusal::ParentNotActive { .. })
+                ),
                 "{kill_at}: nothing is admitted under the fenced subtree: {late:?}"
             );
         }
@@ -1166,12 +1206,14 @@ fn kill_at_every_boundary(scenario: &str) {
 }
 
 #[test]
-fn killing_the_controller_at_every_durable_boundary_of_a_resource_tightening_keeps_the_fence_and_never_overstates() {
+fn killing_the_controller_at_every_durable_boundary_of_a_resource_tightening_keeps_the_fence_and_never_overstates(
+) {
     kill_at_every_boundary("resource");
 }
 
 #[test]
-fn killing_the_controller_at_every_durable_boundary_of_a_delegation_tightening_keeps_the_fence_and_never_overstates() {
+fn killing_the_controller_at_every_durable_boundary_of_a_delegation_tightening_keeps_the_fence_and_never_overstates(
+) {
     kill_at_every_boundary("delegation");
 }
 
@@ -1202,10 +1244,18 @@ fn a_restart_with_a_scope_that_cannot_be_observed_ended_keeps_the_fence_and_name
     };
     assert!(!residual.is_empty());
     let v = tn.view(&rt, "root");
-    assert_eq!(v.effective.unwrap().version, 1, "the narrower policy is not committed");
+    assert_eq!(
+        v.effective.unwrap().version,
+        1,
+        "the narrower policy is not committed"
+    );
     assert!(v.fenced, "the fence survives the restart");
     assert_eq!(v.pending_txn.as_deref(), Some("t1"));
-    assert!(!v.residual.is_empty(), "the residual authority is exposed: {:?}", v.residual);
+    assert!(
+        !v.residual.is_empty(),
+        "the residual authority is exposed: {:?}",
+        v.residual
+    );
     // The observer comes back: the same journal finishes the same transaction.
     sees.store(true, Ordering::SeqCst);
     let done = tn.recover(&rt, &[]).unwrap();
@@ -1222,10 +1272,17 @@ fn defeat_a_dropped_fence_leaves_admission_open_after_a_crash() {
         let base = std::fs::canonicalize(dir.path()).unwrap();
         run_helper(&base, "delegation", "fenced", defeat);
         let (_d, rt, tn) = reopen(&base);
-        assert_eq!(tn.unresolved(), ["t1"], "the transaction is pending either way");
+        assert_eq!(
+            tn.unresolved(),
+            ["t1"],
+            "the transaction is pending either way"
+        );
         let late = rt.tree().reserve("late", Some("c1"), 4);
         if fenced {
-            assert!(matches!(late, Err(TreeRefusal::PolicyFenced { .. })), "{late:?}");
+            assert!(
+                matches!(late, Err(TreeRefusal::PolicyFenced { .. })),
+                "{late:?}"
+            );
         } else {
             // The persisted fence is gone: a descendant can be reserved under the scope being
             // tightened while its transaction is pending.
@@ -1238,7 +1295,8 @@ fn defeat_a_dropped_fence_leaves_admission_open_after_a_crash() {
 // ---- grant tier -----------------------------------------------------------------------------------------------
 
 const GRANT_PATH: &str = "/usr/local/libexec/fastenv/fastenv-ns";
-const GRANT_REASON: &str = "FASTENV_HOST_GRANT=1 and a root-installed fastenv-ns that lists nest-scope are required";
+const GRANT_REASON: &str =
+    "FASTENV_HOST_GRANT=1 and a root-installed fastenv-ns that lists nest-scope are required";
 
 struct CgGuard(PathBuf);
 
@@ -1261,7 +1319,11 @@ fn grant_host_tightening_a_real_scope_ends_in_narrowed_or_observed_empty() {
         return;
     }
     let probe = fastenv::grant::probe();
-    assert!(probe.is_ok(), "FASTENV_HOST_GRANT=1, yet the probe refuses: {}", probe.unwrap_err());
+    assert!(
+        probe.is_ok(),
+        "FASTENV_HOST_GRANT=1, yet the probe refuses: {}",
+        probe.unwrap_err()
+    );
     let out = Command::new(GRANT_PATH).arg("features").output().unwrap();
     let features = String::from_utf8_lossy(&out.stdout).to_string();
     if !out.status.success() || !features.split_whitespace().any(|f| f == "nest-scope") {
@@ -1271,13 +1333,21 @@ fn grant_host_tightening_a_real_scope_ends_in_narrowed_or_observed_empty() {
     let narrow = features.split_whitespace().any(|f| f == "nest-narrow");
     eprintln!("installed launcher features: {features}(nest-narrow: {narrow})");
     let cgroup = std::fs::read_to_string("/proc/self/cgroup").unwrap();
-    let Some(delegated) = fastenv::run_cgroup::delegation_root(&cgroup, Path::new("/sys/fs/cgroup")) else {
+    let Some(delegated) =
+        fastenv::run_cgroup::delegation_root(&cgroup, Path::new("/sys/fs/cgroup"))
+    else {
         eprintln!("not run: grant_host_tightening_a_real_scope_ends_in_narrowed_or_observed_empty: this process is not under a delegated user@UID.service cgroup");
         return;
     };
-    let need = fastenv::run_cgroup::Limits { memory: Some(1), pids: Some(1), ..Default::default() };
+    let need = fastenv::run_cgroup::Limits {
+        memory: Some(1),
+        pids: Some(1),
+        ..Default::default()
+    };
     if let Err(e) = fastenv::run_cgroup::check_controllers(&delegated, &need) {
-        eprintln!("not run: grant_host_tightening_a_real_scope_ends_in_narrowed_or_observed_empty: {e}");
+        eprintln!(
+            "not run: grant_host_tightening_a_real_scope_ends_in_narrowed_or_observed_empty: {e}"
+        );
         return;
     }
     for top in ["bin", "sbin", "lib", "lib64"] {
@@ -1287,8 +1357,16 @@ fn grant_host_tightening_a_real_scope_ends_in_narrowed_or_observed_empty() {
             return;
         }
     }
-    let big = Bounds { memory_bytes: 1 << 30, pids: 1024 };
-    let cg = cgroups::create_scope(&delegated, &format!("fastenv-pt-{}", std::process::id()), &big).unwrap();
+    let big = Bounds {
+        memory_bytes: 1 << 30,
+        pids: 1024,
+    };
+    let cg = cgroups::create_scope(
+        &delegated,
+        &format!("fastenv-pt-{}", std::process::id()),
+        &big,
+    )
+    .unwrap();
     let _guard = CgGuard(cg.aggregate.clone());
     let tmp = tempfile::tempdir().unwrap();
     let t = std::fs::canonicalize(tmp.path()).unwrap();
@@ -1310,21 +1388,36 @@ fn grant_host_tightening_a_real_scope_ends_in_narrowed_or_observed_empty() {
         version: 1,
         depth: 1,
         max_depth: 3,
-        bounds: Bounds { memory_bytes: 128 << 20, pids: 64 },
+        bounds: Bounds {
+            memory_bytes: 128 << 20,
+            pids: 64,
+        },
         grants: vec![
             grant("work", Path::new("/work"), Access::ReadWrite, true),
             grant("usr", Path::new("/usr"), Access::ReadOnly, true),
             grant("scopes", Path::new("/scopes"), Access::ReadWrite, true),
         ],
     };
-    let ro = |s: &Path| Bind { source: s.into(), target: s.into(), read_only: true };
+    let ro = |s: &Path| Bind {
+        source: s.into(),
+        target: s.into(),
+        read_only: true,
+    };
     let spec = RunSpec {
         root,
         overlay: None,
         binds: vec![
             ro(Path::new("/usr")),
-            Bind { source: t.join("work"), target: "/work".into(), read_only: false },
-            Bind { source: t.join("scopes"), target: "/scopes".into(), read_only: false },
+            Bind {
+                source: t.join("work"),
+                target: "/work".into(),
+                read_only: false,
+            },
+            Bind {
+                source: t.join("scopes"),
+                target: "/scopes".into(),
+                read_only: false,
+            },
         ],
         cgroup: None,
         cwd: "/work".into(),
@@ -1336,12 +1429,25 @@ fn grant_host_tightening_a_real_scope_ends_in_narrowed_or_observed_empty() {
     let rt = NestRuntime::open(
         &t.join("journal"),
         Box::new(KernelCgroups),
-        Box::new(fastenv::ns::nest::tree::CgroupSubtree { settle: Duration::from_secs(20) }),
-        NestLimits { max_depth: 3, max_live_scopes: 16 },
+        Box::new(fastenv::ns::nest::tree::CgroupSubtree {
+            settle: Duration::from_secs(20),
+        }),
+        NestLimits {
+            max_depth: 3,
+            max_live_scopes: 16,
+        },
         EPOCH,
     )
     .unwrap();
-    let l1 = rt.launch_root("l1", Path::new(GRANT_PATH), &cg.aggregate, &spec, policy.clone()).unwrap();
+    let l1 = rt
+        .launch_root(
+            "l1",
+            Path::new(GRANT_PATH),
+            &cg.aggregate,
+            &spec,
+            policy.clone(),
+        )
+        .unwrap();
     mkroot(&t.join("scopes/l2"));
     let child = ChildLaunch {
         id: "l2".into(),
@@ -1349,10 +1455,25 @@ fn grant_host_tightening_a_real_scope_ends_in_narrowed_or_observed_empty() {
         request: ChildRequest {
             root: "/scopes/l2".into(),
             binds: vec![
-                bind("usr", Path::new("/usr"), Path::new("/usr"), Access::ReadOnly, true),
-                bind("work", Path::new("/work"), Path::new("/work"), Access::ReadWrite, true),
+                bind(
+                    "usr",
+                    Path::new("/usr"),
+                    Path::new("/usr"),
+                    Access::ReadOnly,
+                    true,
+                ),
+                bind(
+                    "work",
+                    Path::new("/work"),
+                    Path::new("/work"),
+                    Access::ReadWrite,
+                    true,
+                ),
             ],
-            bounds: Bounds { memory_bytes: 64 << 20, pids: 32 },
+            bounds: Bounds {
+                memory_bytes: 64 << 20,
+                pids: 32,
+            },
             network: Network::PrivateLoopback,
             identity: ChildIdentity { map_user: None },
             capabilities: vec![],
@@ -1373,11 +1494,28 @@ fn grant_host_tightening_a_real_scope_ends_in_narrowed_or_observed_empty() {
     let l2 = rt.launch_child(&l1, &intent(1), child).expect("l2 starts");
     let tn = Tightener::open(&t.join("tightening")).unwrap();
     let r = tn
-        .tighten(&rt, &[], req("t1", "l1", with_bounds(policy, Bounds { memory_bytes: 96 << 20, pids: 48 })))
+        .tighten(
+            &rt,
+            &[],
+            req(
+                "t1",
+                "l1",
+                with_bounds(
+                    policy,
+                    Bounds {
+                        memory_bytes: 96 << 20,
+                        pids: 48,
+                    },
+                ),
+            ),
+        )
         .unwrap();
     assert!(r.committed(), "{r:?}");
     // Every scope is either narrowed and read back from the kernel, or ended and observed empty.
-    for (id, cgdir) in [("l1", cg.aggregate.join("l1")), ("l2", l2.cgroup.aggregate.clone())] {
+    for (id, cgdir) in [
+        ("l1", cg.aggregate.join("l1")),
+        ("l2", l2.cgroup.aggregate.clone()),
+    ] {
         match rt.tree().state(id) {
             Some(State::Closed) => assert_eq!(
                 cgroups::observe_subtree(&cgdir),
@@ -1396,5 +1534,9 @@ fn grant_host_tightening_a_real_scope_ends_in_narrowed_or_observed_empty() {
         eprintln!("the installed launcher does not list nest-narrow: the transaction ended the scopes (escalation path), in-place narrowing was not exercised");
         assert_eq!(rt.tree().state("l1"), Some(State::Closed));
     }
-    assert!(matches!(rt.cancel("l1").map(|r| r.outcomes.iter().all(|(_, o)| *o == Outcome::Closed)), Ok(true)));
+    assert!(matches!(
+        rt.cancel("l1")
+            .map(|r| r.outcomes.iter().all(|(_, o)| *o == Outcome::Closed)),
+        Ok(true)
+    ));
 }

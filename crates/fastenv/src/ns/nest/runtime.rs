@@ -37,7 +37,6 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use super::authority::{admit, child_policy, Approval, Bounds, ChildRequest, NestRefusal, Policy};
-use std::collections::BTreeSet;
 use super::cgroups::{self, ScopeCgroup};
 use super::host::{launch_root, wait_prepared, ChildEnds, Link};
 use super::tree::{CloseReport, Identity, NodeView, ScopeTree, State, Subtree, TreeRefusal};
@@ -45,6 +44,7 @@ use super::wire::{Reply, SpawnOrder};
 use crate::backend::IncarnationId;
 use crate::containment::{DescendantIntent, RecursiveContainment, SubtreeState};
 use crate::ns::{RunSpec, BARRIER_RELEASE};
+use std::collections::BTreeSet;
 
 /// The kernel's limit on nested PID (and user) namespaces. See pid_namespaces(7).
 pub const KERNEL_NS_LEVELS: u32 = 32;
@@ -144,7 +144,10 @@ pub enum LaunchRefusal {
     /// The parent is not `Active` at the generation it was verified at: admission is closed.
     ParentNotLive(String),
     /// A policy-tightening transaction fences the parent: no launch or delegation proceeds under it.
-    PolicyFenced { scope: String, txn: String },
+    PolicyFenced {
+        scope: String,
+        txn: String,
+    },
     WrongIncarnation,
     WrongEpoch,
     /// The intent's `max_depth` is shallower than the deepest level this request may reach.
@@ -222,7 +225,10 @@ impl std::fmt::Display for LaunchRefusal {
                 write!(f, ": {live} scopes are live, the bound is {max}")
             }
             LaunchRefusal::PolicyFenced { scope, txn } => {
-                write!(f, ": {scope} is fenced by policy-tightening transaction {txn}")
+                write!(
+                    f,
+                    ": {scope} is fenced by policy-tightening transaction {txn}"
+                )
             }
             LaunchRefusal::Admission(r) => write!(f, ": {r}"),
             LaunchRefusal::Tree(r) => write!(f, ": {r}"),
@@ -282,7 +288,10 @@ pub struct ChildScope {
 
 impl LiveScope {
     fn policy(&self) -> Policy {
-        self.policy.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        self.policy
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 }
 

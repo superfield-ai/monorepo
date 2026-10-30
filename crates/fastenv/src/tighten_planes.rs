@@ -28,10 +28,7 @@ use crate::relay::Relay;
 use crate::reservations::Reservations;
 use crate::socket_grant::Authority;
 
-fn pick<'a, T>(
-    pairs: &'a [(String, T)],
-    scopes: &'a [String],
-) -> impl Iterator<Item = &'a T> + 'a {
+fn pick<'a, T>(pairs: &'a [(String, T)], scopes: &'a [String]) -> impl Iterator<Item = &'a T> + 'a {
     let set: BTreeSet<&String> = scopes.iter().collect();
     pairs
         .iter()

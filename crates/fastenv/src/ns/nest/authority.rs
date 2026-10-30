@@ -676,9 +676,7 @@ impl ParentAuthority {
             let Some(old) = cur.grants.iter().find(|o| o.name == g.name) else {
                 return widens(format!("grant {} is not pinned", g.name));
             };
-            if old.path != g.path
-                || !old.access.allows(g.access)
-                || (g.delegable && !old.delegable)
+            if old.path != g.path || !old.access.allows(g.access) || (g.delegable && !old.delegable)
             {
                 return widens(format!("grant {} is wider than the pinned one", g.name));
             }

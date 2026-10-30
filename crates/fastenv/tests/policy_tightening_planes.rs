@@ -18,13 +18,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use fastenv::activation::fixture::FixtureSigner;
-use fastenv::activation::{Activation, ActivationConfig, Enrollment as ActEnrollment, ReceiptFault};
+use fastenv::activation::{
+    Activation, ActivationConfig, Enrollment as ActEnrollment, ReceiptFault,
+};
 use fastenv::journal::{Clock, Journal, Options, SystemClock};
 use fastenv::ns::nest::tighten::{Narrowing, Plane};
 use fastenv::relay::{Declarations, Setup, SystemResolver};
-use fastenv::socket_grant::{
-    Authority, Enrollment, Grant, Peer, PeerProof, POLICY_FENCED,
-};
+use fastenv::socket_grant::{Authority, Enrollment, Grant, Peer, PeerProof, POLICY_FENCED};
 use fastenv::tighten_planes::{CredentialPlane, RelayPlane, TokenPlane};
 
 fn narrowing(txn: &str, scopes: &[&str], revoke: &[&str]) -> Narrowing {
@@ -101,7 +101,10 @@ fn the_token_plane_fences_revokes_and_reads_back_the_authority_left() {
     // not for the fence).
     let before = a.recheck_read(t1.token.expose(), &fake, &req);
     assert!(
-        before.as_ref().err().is_none_or(|r| !r.to_string().contains(POLICY_FENCED)),
+        before
+            .as_ref()
+            .err()
+            .is_none_or(|r| !r.to_string().contains(POLICY_FENCED)),
         "{before:?}"
     );
     plane.fence(&n).unwrap();
@@ -117,17 +120,28 @@ fn the_token_plane_fences_revokes_and_reads_back_the_authority_left() {
         .to_string()
         .contains(POLICY_FENCED));
     // Enforcement revokes only the affected scope's job, and the read-back is from the authority.
-    assert_eq!(plane.residual(&n).unwrap().len(), 1, "usable before enforcement");
+    assert_eq!(
+        plane.residual(&n).unwrap().len(),
+        1,
+        "usable before enforcement"
+    );
     plane.enforce(&n).unwrap();
     assert!(plane.residual(&n).unwrap().is_empty());
     assert!(a.usable_tokens_of_job("job-c1").is_empty());
-    assert_eq!(a.usable_tokens_of_job("job-c2").len(), 1, "c2 was not affected");
+    assert_eq!(
+        a.usable_tokens_of_job("job-c2").len(),
+        1,
+        "c2 was not affected"
+    );
     assert!(!plane.not_claimed(&n).is_empty());
     // Release lifts the fence for the job that survived.
     plane.release(&n).unwrap();
     let after = a.recheck_read(t2.token.expose(), &fake, &req);
     assert!(
-        after.as_ref().err().is_none_or(|r| !r.to_string().contains(POLICY_FENCED)),
+        after
+            .as_ref()
+            .err()
+            .is_none_or(|r| !r.to_string().contains(POLICY_FENCED)),
         "{after:?}"
     );
     // And the revoked token is revoked, not fenced.

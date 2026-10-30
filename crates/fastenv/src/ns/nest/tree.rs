@@ -96,15 +96,29 @@ pub struct NodeView {
 pub enum TreeRefusal {
     DuplicateScope(String),
     UnknownScope(String),
-    ParentNotActive { parent: String, state: State },
-    DepthExceeded { depth: u32, max_depth: u32 },
-    NotReserved { scope: String, state: State },
-    ParentGenerationChanged { parent: String },
+    ParentNotActive {
+        parent: String,
+        state: State,
+    },
+    DepthExceeded {
+        depth: u32,
+        max_depth: u32,
+    },
+    NotReserved {
+        scope: String,
+        state: State,
+    },
+    ParentGenerationChanged {
+        parent: String,
+    },
     ReleaseFailed(String),
     Journal(String),
     /// A policy-tightening transaction has fenced this scope: no launch, delegation or activation
     /// proceeds under it until the transaction commits or is released.
-    PolicyFenced { scope: String, txn: String },
+    PolicyFenced {
+        scope: String,
+        txn: String,
+    },
 }
 
 impl std::fmt::Display for TreeRefusal {
@@ -820,10 +834,7 @@ impl ScopeTree {
                 ids: new,
             })?;
         }
-        Ok(ids
-            .iter()
-            .map(|i| view(i, &g.nodes[i.as_str()]))
-            .collect())
+        Ok(ids.iter().map(|i| view(i, &g.nodes[i.as_str()])).collect())
     }
 
     /// Lift a transaction's fence, durably. Only the transaction commit (or an explicit abandon) calls it.
