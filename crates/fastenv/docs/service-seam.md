@@ -701,17 +701,17 @@ evidence today.
 live `wire_server::Server` and records, for nine integrations, whether the server serves each one. The
 result is advisory wiring evidence: it launches nothing and is never grant-tier proof.
 
-| Integration              | Observed wired when                                                  | Today                                                                 |
-| ------------------------ | -------------------------------------------------------------------- | --------------------------------------------------------------------- |
-| `authenticated-client`   | always: `Server::open` builds the socket grant authority              | wired                                                                 |
-| `authorized-images`      | never: `prepare` does not call `layer_cache` or `registry_source`     | refused as unsupported                                                |
-| `lifecycle-journal`      | every served mutation is advertised on a durable journal, generations | wired                                                                 |
-| `streams`                | `events` is advertised                                               | wired (`logs` only where a capture spool is configured)              |
-| `controller-reservations`| an operator replica ceiling exists in `worker_max`                    | wired only when a ceiling is configured                               |
-| `network-and-health`     | a relay table declares an ingress or health endpoint                  | wired only when a relay table is configured                           |
-| `fenced-volumes`         | never: the version 1 spec has no volume object                        | refused as unsupported                                                |
-| `telemetry`              | never: `runtime_telemetry` is not called by the server                | refused as unsupported                                                |
-| `cleanup`                | always: `Server::open` reconciles and enrolls deadlines before serving| wired                                                                 |
+| Integration               | Observed wired when                                                    | Today                                                   |
+| ------------------------- | ---------------------------------------------------------------------- | ------------------------------------------------------- |
+| `authenticated-client`    | always: `Server::open` builds the socket grant authority               | wired                                                   |
+| `authorized-images`       | never: `prepare` does not call `layer_cache` or `registry_source`      | refused as unsupported                                  |
+| `lifecycle-journal`       | every served mutation is advertised on a durable journal, generations  | wired                                                   |
+| `streams`                 | `events` is advertised                                                 | wired (`logs` only where a capture spool is configured) |
+| `controller-reservations` | an operator replica ceiling exists in `worker_max`                     | wired only when a ceiling is configured                 |
+| `network-and-health`      | a relay table declares an ingress or health endpoint                   | wired only when a relay table is configured             |
+| `fenced-volumes`          | never: the version 1 spec has no volume object                         | refused as unsupported                                  |
+| `telemetry`               | never: `runtime_telemetry` is not called by the server                 | refused as unsupported                                  |
+| `cleanup`                 | always: `Server::open` reconciles and enrolls deadlines before serving | wired                                                   |
 
 `publish` lists the wired integrations (labeled `advisory`) and the refused ones with reasons. It always
 refuses `native-worker`, `native-agent-proxy`, `native-service` and `ci-isolated` by name: their own
