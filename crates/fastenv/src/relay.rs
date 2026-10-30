@@ -2072,6 +2072,10 @@ impl Relay {
         self.inner.fenced.store(false, Ordering::SeqCst);
     }
 
+    pub fn is_fenced(&self) -> bool {
+        self.inner.fenced.load(Ordering::SeqCst)
+    }
+
     pub fn is_revoked(&self) -> bool {
         self.inner.revoked.load(Ordering::SeqCst)
     }

@@ -1710,6 +1710,56 @@ mod tests {
     }
 
     #[test]
+    fn the_controller_plane_fences_expires_and_releases_a_policy_tightening() {
+        use crate::ns::nest::tighten::{Narrowing, Plane};
+        use crate::tighten_planes::ControllerPlane;
+        let f = Fx::new();
+        let (r, _) = f.open(4);
+        let r = Arc::new(r);
+        let lease = r.acquire_controller(&who(1)).unwrap();
+        let plane = ControllerPlane {
+            reservations: r.clone(),
+            controllers: vec![(
+                "c1".to_owned(),
+                (P.to_owned(), DeploymentId::parse("shop").unwrap()),
+            )],
+        };
+        let n = Narrowing {
+            txn: "t1".into(),
+            scope: "c1".into(),
+            subtree: vec!["c1".into()],
+            revoke_scopes: vec!["c1".into()],
+        };
+        plane.fence(&n).unwrap();
+        // Fenced: the live controller can neither renew nor mutate, and no other session acquires.
+        assert!(matches!(
+            r.renew_controller(&who(1), lease.epoch),
+            Err(ReservationError::PolicyFenced { .. })
+        ));
+        assert!(matches!(
+            r.reserve_replica(&who(1), &intent(1, lease.epoch.get(), 4)),
+            Err(ReservationError::PolicyFenced { .. })
+        ));
+        assert!(matches!(
+            r.acquire_controller(&who(2)),
+            Err(ReservationError::PolicyFenced { .. })
+        ));
+        // The lease itself is still live until the transaction enforces.
+        assert_eq!(plane.residual(&n).unwrap().len(), 1);
+        plane.enforce(&n).unwrap();
+        assert!(plane.residual(&n).unwrap().is_empty());
+        assert!(!r.controller_live(P, &DeploymentId::parse("shop").unwrap()));
+        plane.release(&n).unwrap();
+        // The ended epoch can never act again. A successor acquires a strictly greater one.
+        assert!(matches!(
+            r.renew_controller(&who(1), lease.epoch),
+            Err(ReservationError::LeaseExpired { .. })
+        ));
+        assert_eq!(r.acquire_controller(&who(2)).unwrap().epoch.get(), 2);
+        assert!(!plane.not_claimed(&n).is_empty());
+    }
+
+    #[test]
     fn one_live_lease_per_deployment_and_a_second_session_is_refused() {
         let f = Fx::new();
         let (r, _) = f.open(4);
