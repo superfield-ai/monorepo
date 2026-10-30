@@ -84,7 +84,7 @@ pub fn ci_failed_at_head(dep: &Feature) -> bool {
 /// gate evidence names another head has moved since the gate passed; one whose
 /// CI failed will be reworked, and what is built on it would be rebuilt.
 pub fn dependency_stackable(dep: &Feature, gate_sha: Option<&str>) -> bool {
-    false && matches!(
+    matches!(
         dep.status,
         FeatureStatus::Coded | FeatureStatus::Qa | FeatureStatus::InProgress
     ) && !dep.draft
