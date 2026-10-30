@@ -695,6 +695,40 @@ No Native provider serves version 1, so no run satisfies the contract. The journ
 for real and the contract refuses it (`crates/fastenv/tests/native_foundation.rs`). That refusal is the
 evidence today.
 
+### The integrated native foundation, as implemented
+
+`native_foundation` (`crates/fastenv/src/native_foundation.rs`, feature `fastenv-seam-services`) observes a
+live `wire_server::Server` and records, for nine integrations, whether the server serves each one. The
+result is advisory wiring evidence: it launches nothing and is never grant-tier proof.
+
+| Integration              | Observed wired when                                                  | Today                                                                 |
+| ------------------------ | -------------------------------------------------------------------- | --------------------------------------------------------------------- |
+| `authenticated-client`   | always: `Server::open` builds the socket grant authority              | wired                                                                 |
+| `authorized-images`      | never: `prepare` does not call `layer_cache` or `registry_source`     | refused as unsupported                                                |
+| `lifecycle-journal`      | every served mutation is advertised on a durable journal, generations | wired                                                                 |
+| `streams`                | `events` is advertised                                               | wired (`logs` only where a capture spool is configured)              |
+| `controller-reservations`| an operator replica ceiling exists in `worker_max`                    | wired only when a ceiling is configured                               |
+| `network-and-health`     | a relay table declares an ingress or health endpoint                  | wired only when a relay table is configured                           |
+| `fenced-volumes`         | never: the version 1 spec has no volume object                        | refused as unsupported                                                |
+| `telemetry`              | never: `runtime_telemetry` is not called by the server                | refused as unsupported                                                |
+| `cleanup`                | always: `Server::open` reconciles and enrolls deadlines before serving| wired                                                                 |
+
+`publish` lists the wired integrations (labeled `advisory`) and the refused ones with reasons. It always
+refuses `native-worker`, `native-agent-proxy`, `native-service` and `ci-isolated` by name: their own
+features gate them. `accept` returns every reason a foundation cannot be accepted: an integration absent
+from the observation, an integration observed unwired, a server that advertises a profile the foundation
+never claims, and every refusal of `FoundationContract::refusals` for the recorded run. It never returns
+an accepted state. The defeat runs omit one integration at a time and forge profile completeness, and
+each fails acceptance (`crates/fastenv/tests/native_seam_services.rs`).
+
+Owner decision state: none is open. The six catalog rows moved to this feature
+(`grant-isolation`, `image-admission-at-native-and-ci-backends`, `networking-declared-paths-and-denials`,
+`storage-volumes-fencing-and-hard-quota`, `deadline-survives-daemon-death`,
+`logs-monitoring-and-redaction-order`) stay `not covered`. Each needs a Native provider run on a protected
+grant host, and none exists. Wiring authorized images, volumes and telemetry into the server is the
+remaining scope of this feature and is not claimed here. `Server::open` still defaults `profiles` to
+`native-worker`, which `accept` refuses as forged completeness until the profile's own feature passes.
+
 ### Layer cache, as implemented
 
 `crates/fastenv/src/layer_cache.rs` implements the "Registry and cache" and

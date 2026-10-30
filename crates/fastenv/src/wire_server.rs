@@ -810,6 +810,12 @@ impl Server {
         &self.caps
     }
 
+    /// The configuration this daemon opened with. Read-only: the integrated foundation
+    /// (`native_foundation`) observes wiring from it and never changes it.
+    pub fn config(&self) -> &Config {
+        &self.cfg
+    }
+
     /// What `recovery::reconcile` decided when this daemon opened.
     pub fn recovery(&self) -> &RecoveryView {
         &self.recovery
