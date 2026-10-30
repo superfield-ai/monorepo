@@ -662,7 +662,6 @@ impl WebhookSource {
             return Err(WebhookError::RateLimited);
         }
         let key = format!("webhook:{}:{}", self.cfg.source_id, req.delivery_id);
-        let body_sha = hex(Sha256::digest(req.body).as_slice());
         let r = send(
             api,
             &self.cfg.agent_type,
@@ -670,7 +669,7 @@ impl WebhookSource {
             "webhook",
             &self.cfg.source_id,
             key,
-            json!({ "delivery_id": req.delivery_id, "body_sha256": body_sha }),
+            json!({ "delivery_id": req.delivery_id }),
         )
         .map_err(WebhookError::Enqueue)?;
         self.recent.push_back(now);
