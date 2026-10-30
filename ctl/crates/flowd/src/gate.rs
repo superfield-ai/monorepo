@@ -1,6 +1,6 @@
 //! The `gate` request kind (`docs/technical/daemon.md` §4, §7) —
 //! `flowd-gate-authority`: the one path a gate-family forgectl command
-//! (`set-ci`, `set-review`, `merge-feature`, `set-default-branch`, `import`)
+//! (`set-ci`, `merge-feature`, `set-default-branch`, `import`)
 //! reaches flowd through. `resolve_gate` is §7.1 in full: peer check (done by
 //! the caller, `server::handle_connection`, before this module is reached),
 //! policy match, then either "policy plus audit only" (the four
@@ -113,7 +113,7 @@ pub fn resolve_gate(
     // protect exactly the push this request never makes. So a `no_push`
     // request gets the same "policy plus audit only, caller performs the
     // local write" shape §7.1 already specifies for
-    // `set-ci`/`set-review`/`set-default-branch`/`import` — a deliberate
+    // `set-ci`/`set-default-branch`/`import` — a deliberate
     // reading of a corner daemon.md's own table does not spell out, flagged
     // in this feature's report for the coordinator to confirm.
     let is_no_push_merge = request.command == "merge-feature"
@@ -140,7 +140,7 @@ pub fn resolve_gate(
     } else {
         // §7.1's table, second row: "Policy + audit only; returns `done`.
         // The caller performs the local write." — nothing else for flowd
-        // to do for `set-ci`/`set-review`/`set-default-branch`/`import`,
+        // to do for `set-ci`/`set-default-branch`/`import`,
         // and (per this arm's own comment above) `merge-feature --no-push`.
         let detail = format!("{} permitted for uid {uid}", request.command);
         audit(
@@ -940,19 +940,6 @@ impl forge_flowd_protocol::GateBackend for GateEngine {
                 feature_id: feature_id.clone(),
                 repo: "".to_string(),
                 args: config.clone(),
-                session_token: None,
-            },
-            GateAction::SetReview {
-                feature_id,
-                verdict,
-            } => GateRequest {
-                protocol: 1,
-                kind: "gate".to_string(),
-                command: "set-review".to_string(),
-                project: "ctl".to_string(),
-                feature_id: feature_id.clone(),
-                repo: "".to_string(),
-                args: serde_json::json!({ "verdict": verdict }),
                 session_token: None,
             },
             GateAction::MergeFeature { feature_id, args } => GateRequest {

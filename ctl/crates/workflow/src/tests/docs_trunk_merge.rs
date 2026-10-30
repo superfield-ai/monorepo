@@ -66,9 +66,6 @@ fn green_then_trunk_merge(name: &str, trunk_files: &[&str]) -> (Database, PathBu
     assert_ne!(head, green);
     sync_branch(&mut db, "x").unwrap();
     assert_eq!(db.features["x"].branch_sha.as_deref(), Some(head.as_str()));
-    let f = db.features.get_mut("x").unwrap();
-    f.review_verdict = GateVerdict::Pass;
-    f.review_head_sha = Some(head.clone());
     (db, repo, green, head)
 }
 

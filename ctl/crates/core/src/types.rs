@@ -1,8 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::model::{
-    ChecklistItemState, ChecklistOrdering, FeatureKind, FeatureStatus, GateVerdict,
-};
+use crate::model::{ChecklistItemState, ChecklistOrdering, FeatureKind, FeatureStatus};
 
 // The flow data model lives in `forge-flow-model`, shared with `forge-flow`;
 // re-exported here so every `forge_core::FlowStep` style path keeps resolving.
@@ -238,15 +236,6 @@ pub struct Feature {
     #[serde(default)]
     pub ci_run_pid: Option<u32>,
 
-    pub review_verdict: GateVerdict,
-    pub review_head_sha: Option<String>,
-    /// The verdict of an independent reviewer, bound to the sha it reviewed
-    /// (`workctl-independent-reviewer-readonly-verdict`). Separate from
-    /// `review_verdict` on purpose: `sync-all` re-derives that one from CI
-    /// facts on every run, and a verdict an independent session gave must
-    /// survive that. Read by `independent_review::reasons`.
-    #[serde(default)]
-    pub independent_review: Option<IndependentReview>,
     pub spec_quality: Option<String>,
     /// What the CI command last printed, truncated.
     ///
@@ -283,22 +272,6 @@ pub struct QueueEntry {
     pub speculative_entries: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_trunk_parent: Option<String>,
-}
-
-/// What `forgectl set-review --verdict-file` stored: the independent
-/// reviewer's reply, verbatim, and the commit it was given to review.
-///
-/// The text is kept as it arrived because "malformed" is a state the merge
-/// gate reports, so the gate has to be able to read what was malformed.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct IndependentReview {
-    /// The branch head the reviewer's read-only checkout was at.
-    pub sha: String,
-    /// The reviewer's reply, verbatim. Judged by `independent_review::judge`.
-    pub verdict: String,
-    /// Unix seconds at which it was stored.
-    #[serde(default)]
-    pub recorded_at: u64,
 }
 
 /// Advisory CI evidence for a feature merged outside forgectl.
@@ -467,9 +440,6 @@ impl Feature {
             ci_run_started_at: None,
             ci_run_pid: None,
             ci_code_sha: None,
-            review_verdict: GateVerdict::None,
-            review_head_sha: None,
-            independent_review: None,
             spec_quality: None,
             ci_output: None,
             adopted_ci_evidence: None,

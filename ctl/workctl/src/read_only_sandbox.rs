@@ -1,17 +1,16 @@
-// --- The read-only sandbox of an independent review ---
+// --- The read-only sandbox of a `worktree: read-only` flow ---
 //
-// `workctl-independent-reviewer-readonly-verdict`. Included into the same
-// module as `sandbox.rs`, which owns the layout and the import these build on;
-// split out only to keep that file below the navigation ceiling
-// (`tests/source_layout.rs`). The flow side is `independent_review.rs`.
+// Included into the same module as `sandbox.rs`, which owns the layout and the
+// import these build on; split out only to keep that file below the navigation
+// ceiling (`tests/source_layout.rs`). The flow side is `read_only_flow.rs`.
 
-/// The sandbox argv for a read-only review run: the same wrapper as
+/// The sandbox argv for a read-only run: the same wrapper as
 /// [`docker_wrapper_prepared`], with the worktree mounted `:ro`.
 ///
-/// Unlike that one it builds no shadow git directory. A review is a separate
+/// Unlike that one it builds no shadow git directory. A read-only run is a separate
 /// session on the same worktree at a head that moves between rounds, so the
 /// shadow is built by [`begin_read_only_run`] immediately before each run and
-/// removed by [`audit_read_only_run`] immediately after. Nothing a reviewer
+/// removed by [`audit_read_only_run`] immediately after. Nothing a read-only run
 /// writes there is ever imported.
 fn docker_wrapper_read_only(
     config: &forge_core::SandboxConfig,
@@ -55,7 +54,7 @@ static READ_ONLY_AUDITS: std::sync::OnceLock<
 > = std::sync::OnceLock::new();
 
 /// What the last read-only run on `workdir` audited, taken once. Each line is
-/// a thing the reviewer did that a reviewer may not: a recorded write attempt.
+/// a thing the run did that a read-only run may not: a recorded write attempt.
 pub(crate) fn take_read_only_audit(workdir: &Path) -> Vec<String> {
     let key = workdir
         .canonicalize()
@@ -79,7 +78,7 @@ fn tree_state(worktree: &str) -> Result<String, String> {
 }
 
 /// Build the scratch git directory for one read-only run, fresh, and record
-/// what the host tree looks like before the reviewer starts.
+/// what the host tree looks like before the run starts.
 pub(crate) fn begin_read_only_run(workdir: &Path) -> Result<(), String> {
     let iso = GitIsolation::plan_in(workdir, true)?;
     iso.materialise()?;
@@ -88,7 +87,7 @@ pub(crate) fn begin_read_only_run(workdir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// After a read-only run: say what the reviewer tried, and discard it.
+/// After a read-only run: say what the run tried, and discard it.
 ///
 /// The worktree mount was read-only, so a file write or delete failed in the
 /// container and left no trace here. What can leave one is git: the scratch
@@ -100,7 +99,7 @@ pub(crate) fn begin_read_only_run(workdir: &Path) -> Result<(), String> {
 fn audit_read_only_run(workdir: &Path) -> Result<Vec<String>, String> {
     let Some(iso) = prepared_isolation_in(workdir, true) else {
         return Err(format!(
-            "no read-only layout was prepared for {}, so its review run cannot be audited",
+            "no read-only layout was prepared for {}, so its run cannot be audited",
             workdir.display()
         ));
     };
@@ -115,7 +114,7 @@ fn audit_read_only_run(workdir: &Path) -> Result<Vec<String>, String> {
         let head = git_rev_in_gitdir(&shadow, &format!("refs/heads/{branch}")).unwrap_or_default();
         if !head.is_empty() && head != pre {
             lines.push(format!(
-                "write attempt: the reviewer committed {} on {} in its scratch git directory; discarded, never imported",
+                "write attempt: the run committed {} on {} in its scratch git directory; discarded, never imported",
                 &head[..head.len().min(12)],
                 branch
             ));
@@ -124,7 +123,7 @@ fn audit_read_only_run(workdir: &Path) -> Result<Vec<String>, String> {
     for (location, sha) in stray_heads(&iso, &shadow) {
         if sha != pre {
             lines.push(format!(
-                "write attempt: the reviewer left {} on {} in its scratch git directory; discarded, never imported",
+                "write attempt: the run left {} on {} in its scratch git directory; discarded, never imported",
                 &sha[..sha.len().min(12)],
                 location
             ));
@@ -137,14 +136,14 @@ fn audit_read_only_run(workdir: &Path) -> Result<Vec<String>, String> {
     let _ = std::fs::remove_dir_all(&iso.scratch);
     if breached {
         return Err(format!(
-            "the read-only worktree {} changed during the review (before: {:?}, after: {:?}); the review is void",
+            "the read-only worktree {} changed during the read-only run (before: {:?}, after: {:?}); the run is void",
             iso.worktree,
             before.lines().next().unwrap_or_default(),
             after.lines().next().unwrap_or_default()
         ));
     }
     for line in &lines {
-        println!("sandbox review: {line}");
+        println!("sandbox read-only audit: {line}");
     }
     READ_ONLY_AUDITS
         .get_or_init(Default::default)
@@ -160,7 +159,7 @@ pub(crate) fn read_only_key(vendor_id: &str) -> String {
     format!("{vendor_id}{}", crate::vendor_policy::READ_ONLY_SANDBOX_SUFFIX)
 }
 
-/// Add the read-only sandboxes the flow's review steps need.
+/// Add the read-only sandboxes the flow's read-only steps need.
 ///
 /// A flow reached through `@skill:` that declares `worktree: read-only` runs
 /// under its own vendor, which is usually not a vendor the root flow names.
@@ -176,7 +175,7 @@ pub(crate) fn add_read_only_sandboxes(
     sandboxes: &mut crate::vendor_policy::VendorSandboxes,
     leases: &mut Vec<forge_agent::credentials::FetchedLogin>,
 ) -> Result<(), String> {
-    for flow_id in crate::independent_review::read_only_flows(db, root_flow) {
+    for flow_id in crate::read_only_flow::read_only_flows(db, root_flow) {
         let spec = crate::vendor_policy::effective_spec(db, &flow_id, cli_spec);
         let resolved = crate::vendor_policy::resolve_policy(db, &spec)
             .map_err(|e| format!("{e} (read-only flow {flow_id})"))?;

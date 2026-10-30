@@ -5,7 +5,7 @@ forge_core::scratch_home_ctor!();
 
 use std::path::{Path, PathBuf};
 
-use forge_core::{CacheMount, GateVerdict, SandboxConfig};
+use forge_core::{CacheMount, SandboxConfig};
 
 pub mod capacity;
 // Hero Pass synthesis proposals (inert; see docs/prototypes/hero-pass/coverage.md).
@@ -43,7 +43,7 @@ pub use capacity::{current_capacity_announce, current_capacity_announce_in};
 /// The environment variable naming where a `ci_command` may write its
 /// evidence report — the structured contract this feature adds in place of
 /// sniffing test counts out of stdout/stderr (see [`CiEvidence`] and the doc
-/// comment on [`run_review`]). `forge_workflow::run_ci` and
+/// comment on `check_merge_ready`). `forge_workflow::run_ci` and
 /// [`run_ci_script_in`] are the only things that read this name; a
 /// `ci_command` need only know it exists.
 pub const CI_REPORT_ENV: &str = "FORGECTL_CI_REPORT";
@@ -56,8 +56,7 @@ pub const CI_REPORT_ENV: &str = "FORGECTL_CI_REPORT";
 /// else writes this JSON object itself — `{"collected": N, "executed": M,
 /// "skipped": [{"test": "...", "reason": "..."}]}` —
 /// which is what keeps parsing out of forgectl's business the way
-/// `crates/ci/src/lib.rs`'s original `run_review` doc comment (still true,
-/// see below) says it has to stay.
+/// it has always had to stay.
 #[derive(Debug, Clone, PartialEq, Eq, Default, serde::Deserialize)]
 pub struct CiEvidence {
     #[serde(default)]
@@ -188,7 +187,7 @@ pub struct CiResult {
     pub stderr: String,
     /// From the report the `ci_command` wrote at [`CI_REPORT_ENV`], or `0` if
     /// it wrote none — `0` collected already means "unknown" throughout this
-    /// crate ([`run_review`]) and in `check_merge_ready`, so no separate
+    /// crate and in `check_merge_ready`, so no separate
     /// `Option` is needed here to say the same thing twice.
     pub tests_collected: u32,
     pub tests_executed: u32,
@@ -586,8 +585,8 @@ pub fn run_ci_script_in_with_grants_env(
 /// crosses — see `exec::run_confined`), and whatever the command leaves there
 /// is read back as [`CiEvidence`] once it exits. A command that writes
 /// nothing — every `ci_command` today — leaves `tests_collected`/
-/// `tests_executed` at `0`, exactly the "unknown" reading `run_review` and
-/// `check_merge_ready` already give that value.
+/// `tests_executed` at `0`, exactly the "unknown" reading
+/// `check_merge_ready` already gives that value.
 ///
 /// Takes no `ci.capabilities`, no capability grants, no `ci.cache` and no
 /// cache root — this signature predates all four and every existing caller
@@ -601,38 +600,6 @@ pub fn run_ci_script_in(
     sandbox: Option<&SandboxConfig>,
 ) -> CiResult {
     run_ci_script_in_with_grants(command, dir, sandbox, &[], Path::new(""), None, &[], None)
-}
-
-/// Judge a feature's test signal.
-///
-/// Zero executed tests means **unknown**, not failed. The CI command is an
-/// arbitrary user shell command, so nothing populates these counts unless
-/// someone sets them explicitly with `set-ci --executed/--collected`; treating
-/// absence as failure made the review gate permanently `fail` for every
-/// feature. Parsing counts out of arbitrary CI output would mean re-hardcoding
-/// assumptions about pytest/cargo formats, which is exactly what making CI a
-/// user command was meant to avoid.
-///
-/// When counts *are* supplied they still matter: too few executed against those
-/// collected downgrades the verdict.
-pub fn run_review(
-    tests_executed: u32,
-    tests_collected: u32,
-    _status: forge_core::FeatureStatus,
-) -> GateVerdict {
-    if tests_collected == 0 {
-        // No coverage signal at all — nothing to judge against.
-        return GateVerdict::Pass;
-    }
-    if tests_executed == 0 {
-        // Tests were collected but none ran: a real signal, and a bad one.
-        return GateVerdict::Fail;
-    }
-    if tests_executed as f64 / tests_collected as f64 >= 0.8 {
-        GateVerdict::Pass
-    } else {
-        GateVerdict::Advisory
-    }
 }
 
 #[allow(dead_code)]
@@ -1275,32 +1242,6 @@ mod tests {
         assert_eq!((r.tests_collected, r.tests_executed), (0, 0));
     }
 
-    /// Criterion 5's other half, one layer below `check_merge_ready`: a
-    /// report claiming more collected than executed downgrades the verdict
-    /// through the path `run_review` already documents, driven by a real run
-    /// rather than by calling `run_review` directly with hand-picked numbers.
-    #[test]
-    fn a_report_with_more_collected_than_executed_downgrades_through_run_review() {
-        let r = run_ci_script(
-            &format!(
-                "echo '{{\"collected\": 10, \"executed\": 1}}' > \"${}\"",
-                CI_REPORT_ENV
-            ),
-            None,
-        );
-        assert!(r.green, "{:?}", r.stderr);
-        assert_eq!(
-            run_review(
-                r.tests_executed,
-                r.tests_collected,
-                forge_core::FeatureStatus::Proposed
-            ),
-            GateVerdict::Advisory,
-            "1 of 10 collected executed is a real signal, just not a hard failure \
-             (that path is reserved for 0 executed against a nonzero collected)"
-        );
-    }
-
     /// The report path is unique per call: two runs sharing `dir: None` (this
     /// process's own cwd) must not see each other's report, which is exactly
     /// the race a fixed filename would create under `cargo test`'s parallel
@@ -1413,38 +1354,6 @@ mod tests {
         assert!(
             exec::spawned::take().is_empty(),
             "an unconfigured ci_command must not spawn a shell"
-        );
-    }
-
-    #[test]
-    fn review_zero_collected_is_an_unknown_signal_not_a_failure() {
-        assert_eq!(
-            run_review(0, 0, forge_core::FeatureStatus::Proposed),
-            GateVerdict::Pass
-        );
-    }
-
-    #[test]
-    fn review_collected_but_none_executed_fails() {
-        assert_eq!(
-            run_review(0, 10, forge_core::FeatureStatus::Proposed),
-            GateVerdict::Fail
-        );
-    }
-
-    #[test]
-    fn review_high_execution_ratio_passes() {
-        assert_eq!(
-            run_review(9, 10, forge_core::FeatureStatus::Proposed),
-            GateVerdict::Pass
-        );
-    }
-
-    #[test]
-    fn review_low_execution_ratio_is_advisory_not_a_hard_fail() {
-        assert_eq!(
-            run_review(1, 10, forge_core::FeatureStatus::Proposed),
-            GateVerdict::Advisory
         );
     }
 }

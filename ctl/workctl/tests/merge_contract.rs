@@ -183,7 +183,7 @@ fn announces_a_merge(stdout: &str, feature_id: &str) -> bool {
 /// the repository this test built rather than the one it is running inside.
 ///
 /// `spec,plan` rather than the unset default: this fixture also runs
-/// `set-criteria` (needs `spec`). `set-ci`/`set-review`/`merge-feature` are
+/// `set-criteria` (needs `spec`). `set-ci`/`merge-feature` are
 /// gate-family and no longer take anything from `$FORGECTL_CAPS` at all
 /// (`flowd-gate-authority`) — `flowd` (when `flowd_xdg` names one) is what
 /// grants those.
@@ -259,7 +259,7 @@ fn the_forge_announces_a_real_merge_in_the_shape_the_harness_looks_for() {
     );
     git(&repo, &["push", "-q", "origin", "main"]);
 
-    let flowd = ScratchFlowd::start("real-merge", &["set-ci", "set-review", "merge-feature"]);
+    let flowd = ScratchFlowd::start("real-merge", &["set-ci", "merge-feature"]);
     let xdg = flowd.xdg_config_home();
 
     for args in [
@@ -269,7 +269,6 @@ fn the_forge_announces_a_real_merge_in_the_shape_the_harness_looks_for() {
         // that it merges cleanly.
         vec!["sync-branch", "auth"],
         vec!["set-ci", "auth", "--green", "true", "--executed", "1"],
-        vec!["set-review", "auth", "pass"],
     ] {
         let out = forgectl_in(&repo, &store, Some(&xdg), &args);
         assert!(

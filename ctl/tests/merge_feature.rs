@@ -479,7 +479,6 @@ fn merge_feature_refuses_a_verdict_that_lacks_trunk_then_merges_after_rebase() {
         let f = db.features.get_mut("a").unwrap();
         f.branch_sha = Some(rebased.clone());
         f.ci_head_sha = Some(rebased.clone());
-        f.review_head_sha = Some(rebased);
     }
 
     let merged = in_dir(&repo, || {

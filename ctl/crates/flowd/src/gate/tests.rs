@@ -111,13 +111,7 @@ fn a_refusal_names_the_policy_file_beside_the_daemons_config() {
 fn no_policy_at_all_refuses_every_gate_command() {
     let log_root = scratch_dir("no-policy");
     let ctx = GateContext::default();
-    for command in [
-        "set-ci",
-        "set-review",
-        "merge-feature",
-        "set-default-branch",
-        "import",
-    ] {
+    for command in ["set-ci", "merge-feature", "set-default-branch", "import"] {
         let response = resolve_gate(base_request(command), &ctx, &log_root, 1000, 1, 0);
         match response {
             forge_core::bound::wire::GateResponse::Refused { reason, fix } => {

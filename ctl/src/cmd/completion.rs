@@ -340,7 +340,7 @@ pub(super) fn execute(
         // whether or not a push follows it. Since nothing about a `--no-push`
         // merge ever reaches shared trunk, flowd's role for it is the same
         // "policy plus audit only" shape §7.1 already specifies for
-        // `set-ci`/`set-review`/`set-default-branch`/`import`: no run-ledger
+        // `set-ci`/`set-default-branch`/`import`: no run-ledger
         // match required, no private clone touched, and the caller performs
         // the merge itself, in its own worktree, exactly as this arm always
         // has. This is a deliberate reading of an underspecified corner, not
@@ -1178,12 +1178,6 @@ pub(super) fn execute(
                             println!("    {}", msg);
                         }
                     }
-                    "review-missing" | "review-stale" | "review-fail" => {
-                        println!("  re-running review...");
-                        if let Ok(msg) = forge_workflow::sync_review(db, &id) {
-                            println!("    {}", msg);
-                        }
-                    }
                     "branch-not-mergeable" | "branch-behind" => {
                         println!("  attempting rebase...");
                         let f = match db.features.get(&id) {
@@ -1275,18 +1269,6 @@ pub(super) fn execute(
             let issues = db.audit_groups();
             if issues.is_empty() {
                 println!("All groups OK.");
-            } else {
-                for i in &issues {
-                    println!("  {}", i);
-                }
-            }
-            CommandOutcome::ok()
-        }
-
-        Commands::AuditGates => {
-            let issues = db.audit_gates();
-            if issues.is_empty() {
-                println!("All gates fresh.");
             } else {
                 for i in &issues {
                     println!("  {}", i);

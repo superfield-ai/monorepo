@@ -307,8 +307,6 @@
             ci_tests_collected: 1,
             ci_tests_executed: 1,
             ci_head_sha: Some("a".repeat(40)),
-            review_verdict: forge_core::GateVerdict::Pass,
-            review_head_sha: Some("a".repeat(40)),
             // `parallel_safe: true` and a distinct touchpoint from
             // "healthy"'s below: `select_batch`'s speculative slots require
             // both (`parallel_safe`, and no shared touchpoint with an
@@ -476,8 +474,6 @@
             ci_tests_collected: 1,
             ci_tests_executed: 1,
             ci_head_sha: Some("a".repeat(40)),
-            review_verdict: forge_core::GateVerdict::Pass,
-            review_head_sha: Some("a".repeat(40)),
             // See the matching comment in
             // `a_permanent_refusal_is_isolated_and_healthy_work_still_runs`:
             // both `parallel_safe` and a distinct touchpoint from
@@ -795,8 +791,6 @@
             ci_tests_collected: 1,
             ci_tests_executed: 1,
             ci_head_sha: Some("a".repeat(40)),
-            review_verdict: forge_core::GateVerdict::Pass,
-            review_head_sha: Some("a".repeat(40)),
             ..work_feature()
         });
         db.save(&db_path).unwrap();
@@ -1231,8 +1225,6 @@ steps:
             ci_tests_collected: 1,
             ci_tests_executed: 1,
             ci_head_sha: Some("a".repeat(40)),
-            review_verdict: forge_core::GateVerdict::Pass,
-            review_head_sha: Some("a".repeat(40)),
             ..work_feature()
         }
     }

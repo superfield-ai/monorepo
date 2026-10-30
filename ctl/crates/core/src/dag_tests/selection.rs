@@ -1,5 +1,4 @@
     use super::*;
-    use crate::model::GateVerdict;
 
     /// Declare a feature's files. `make_feature` leaves
     /// `expected_touchpoints` empty on purpose — that is what `add-feature`
@@ -53,9 +52,6 @@
             ci_run_started_at: None,
             ci_run_pid: None,
             ci_code_sha: None,
-            review_verdict: GateVerdict::None,
-            review_head_sha: None,
-            independent_review: None,
             spec_quality: None,
             ci_output: None,
             adopted_ci_evidence: None,
@@ -865,8 +861,6 @@
         f.ci_checks_green = true;
         f.ci_tests_executed = 10;
         f.ci_head_sha = Some("abc".to_string());
-        f.review_verdict = GateVerdict::Pass;
-        f.review_head_sha = Some("abc".to_string());
         features.insert("a".to_string(), f);
         assert!(check_merge_ready(&features, "a", false, &[], &[]).is_empty());
     }
@@ -882,14 +876,12 @@
         f.ci_checks_green = true;
         f.ci_tests_executed = 10;
         f.ci_head_sha = Some("abc".to_string());
-        f.review_verdict = GateVerdict::Pass;
-        f.review_head_sha = Some("abc".to_string());
         features.insert("a".to_string(), f);
         let reasons = check_merge_ready(&features, "a", false, &[], &[]);
         assert!(reasons.contains(&"acceptance-criteria-empty"));
     }
 
-    /// **Defeat test.** Merge-readiness must come only from real git/CI/review
+    /// **Defeat test.** Merge-readiness must come only from real git/CI
     /// facts, never from checklist completion — criterion 7 of
     /// `structured-feature-checklists`, and the one invariant every mutation
     /// in `crate::types`'s checklist model has to respect. This test proves
@@ -901,14 +893,14 @@
     /// item does nothing" property — e.g. by having `check_merge_ready` (or
     /// `dag::recompute_status`) short-circuit on `Feature::checklist` being
     /// fully complete — and this test starts failing, because `reasons` would
-    /// come back empty despite `draft`/`ci_checks_green`/`review_verdict`
+    /// come back empty despite `draft`/`ci_checks_green`
     /// still being exactly as unready as they started. Nothing here is a
     /// no-op assertion: every reason asserted below is a fact this feature
     /// genuinely has not established.
     #[test]
     fn defeat_checklist_completion_does_not_grant_merge_readiness() {
         let mut features = HashMap::new();
-        let mut f = make_feature("a"); // draft, no branch, no CI, no review.
+        let mut f = make_feature("a"); // draft, no branch, no CI.
         f.add_checklist_group("ship", "Ship checklist", crate::model::ChecklistOrdering::Ordered)
             .unwrap();
         f.add_checklist_item("ship", "write-tests", "write the tests")
@@ -928,7 +920,7 @@
         let reasons = check_merge_ready(&features, "a", false, &[], &[]);
         assert!(
             !reasons.is_empty(),
-            "a feature with a fully complete checklist and no real git/CI/review facts \
+            "a feature with a fully complete checklist and no real git/CI facts \
              must still be refused merge-readiness, but check_merge_ready returned no reasons"
         );
         // Named explicitly, not just "non-empty": these are the real facts
@@ -936,9 +928,6 @@
         // checklist got completed.
         assert!(reasons.contains(&"branch-has-no-commits"));
         assert!(reasons.contains(&"checks-not-green"));
-        assert!(reasons.contains(&"review-missing"));
-        assert!(!reasons.contains(&"review-fail"));
-        assert!(!reasons.contains(&"review-stale"));
         assert!(reasons.contains(&"no-branch"));
     }
 
@@ -1118,29 +1107,20 @@
         assert!(reasons.contains(&"ci-report-missing"), "got: {:?}", reasons);
     }
 
-    /// `merge-ready-reasons-agree`: no review verdict is one reason, and it
-    /// is not `review-fail` or `review-stale`.
+    /// A review is not a CI primitive: a mergeable feature with no review
+    /// data has no review reason, and a red CI still blocks it.
     #[test]
-    fn missing_review_is_one_reason() {
+    fn mergeable_feature_without_review_data_has_no_review_reason() {
         let mut features = HashMap::new();
-        let mut f = make_merge_ready_feature("a");
-        f.review_verdict = GateVerdict::None;
-        f.review_head_sha = None;
+        let f = make_merge_ready_feature("a");
         features.insert("a".to_string(), f);
         let reasons = check_merge_ready(&features, "a", false, &[], &[]);
-        assert_eq!(reasons, vec!["review-missing"]);
-    }
+        assert!(reasons.is_empty(), "got: {:?}", reasons);
 
-    /// A verdict that exists keeps its own reasons.
-    #[test]
-    fn recorded_review_keeps_fail_and_stale() {
-        let mut features = HashMap::new();
-        let mut f = make_merge_ready_feature("a");
-        f.review_verdict = GateVerdict::Fail;
-        f.review_head_sha = Some("old".to_string());
-        features.insert("a".to_string(), f);
+        features.get_mut("a").unwrap().ci_checks_green = false;
         let reasons = check_merge_ready(&features, "a", false, &[], &[]);
-        assert_eq!(reasons, vec!["review-fail", "review-stale"]);
+        assert!(!reasons.iter().any(|r| r.contains("review")), "got: {:?}", reasons);
+        assert!(reasons.contains(&"checks-not-green"), "got: {:?}", reasons);
     }
 
     /// A red run is named by its failure, not by the report it left out.

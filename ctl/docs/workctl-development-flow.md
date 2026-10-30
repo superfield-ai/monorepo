@@ -27,18 +27,18 @@ touchpoints, implement only what the criteria require with the tests the test
 plan names, run `scripts/ci-gates.sh fast`, and commit on the feature branch.
 It is told not to push, not to touch another feature's files, and to reply
 BLOCKED rather than commit when the work needs an owner decision. Selecting,
-claiming, syncing, CI and review verdicts and the merge are workctl's and
+claiming, syncing, CI evidence and the merge are workctl's and
 forgectl's, not the worker's.
 
 ## The steps
 
 The flow is routed, so every step names the next with `branches:` or
-`default:`. Do not add `needs:` to it. It has six steps:
+`default:`. Do not add `needs:` to it. It has four steps:
 
 ```text
-build -> precheck -> review -> report
-             |           |
-        fix-checks   fix-review      (each fix returns to precheck)
+build -> precheck -> report
+             |
+        fix-checks      (the fix returns to precheck)
 ```
 
 - `build` is the prompt above. It also carries `{{feature.ci_status}}`,
@@ -51,79 +51,39 @@ build -> precheck -> review -> report
 - `precheck` is a `run:` step that runs `bash scripts/ci-gates.sh fast` and
   writes its full output to `.flow-precheck.log`. On failure it prints the last
   80 lines to stdout, which is what `{{steps.precheck.output}}` carries.
-  `.success == false` goes to `fix-checks`. A pass goes to `review`. Cheap
+  `.success == false` goes to `fix-checks`. A pass goes to `report`. Cheap
   file-gate failures are found here, not in a lane run. A `run:` step with no
   `container:` runs on the host in the worktree, not in the agent sandbox.
   `workctl work` executes it itself (`workctl/src/tool_step.rs`). It carries
   `max_visits: 4`, see below.
 - `fix-checks` is a prompt that reads `{{steps.precheck.output}}`. It commits
   the fix and returns to `precheck`.
-- The monorepo's own `develop-feature` has no `review`, `fix-review` or
-  `inventory` step since 30 October 2026 (`ci.waive_review: true`). The bullets
-  for those steps below describe the flow a project gets when it keeps review.
-- `fix-review` is a prompt that reads `{{steps.review.output}}`, the reviewer's
-  verdict. It commits the fix and returns to `precheck`.
-- `review` runs the nested flow `develop-feature-review` with
-  `@skill:develop-feature-review`. That flow names its own `vendor:`
-  (`claude-sd`), so the author does not review its own work. Register the
-  vendor first, as `docs/technical/credential-sources.md` shows. The reviewer
-  judges each criterion from `git diff origin/main...HEAD`, cites a criterion or
-  rule on every finding, and flags deleted, ignored, skipped, or weakened tests.
-  The parent step echoes the reviewer's JSON, and `.pass == false` goes to
-  `fix-review`. The echo is only the fix round's input. The verdict the merge
-  gate reads is the reviewer's own reply, which workctl keeps (below).
+- `develop-feature` has no `review`, `fix-review` or `inventory` step. Reviews
+  are retired (`forgectl-remove-review-primitive`, 30 October 2026). A review a
+  feature wants is an acceptance criterion or a checklist item the flow
+  completes.
 - `report` replies `{"done": true|false, "unmet": [...]}` and declares
   `output: report`, which is the variable the merge hold in
   `workctl/src/merge_gate.rs` reads. Without it the hold never fires.
 
-### The reviewer is read-only, and its verdict is bound to a sha
+### Read-only flows
 
-`develop-feature-review` declares `worktree: read-only`
-(`workctl-independent-reviewer-readonly-verdict`). The key is a mount, not a
-request. It is read from the flow's registered source, which the agent cannot
-reach.
-
-- **The sandbox.** `workctl work` prepares, beside each vendor's ordinary
-  wrapper, a second one for every vendor of a read-only flow it nests, with the
-  worktree mounted `:ro` and the vendor's own login. The flow engine runs a
-  read-only flow only under that wrapper. A vendor without one, a wrapper that
-  does not mount the worktree read-only, and a run with no sandbox are each
-  refused by name. A review has no unconfined form.
-- **The scratch git directory.** Each review run gets its own, rebuilt from the
-  current head and removed after. It stays writable, because git needs an index
-  and refs there. So `git rm --cached` and a commit can succeed in it. After the
-  run, workctl compares it with what it started from. A commit or stray ref is
-  recorded as a `write attempt` and dropped. Nothing is fetched into the
-  repository, and the author's scratch directory is never touched. If the host
-  worktree itself changed, the review is void and the run fails.
-- **The record.** The reply is kept in `<store>.independent-reviews/<exec>.json`
-  with the head the reviewer was given and its write attempts. After the flow,
-  `workctl work` runs
-  `forgectl set-review <id> <pass|fail|none> --verdict-file <file> --sha <sha>`.
-  The ledger word is derived from the reply, and an unreadable reply is `none`.
-  A refusal from the forge is printed, and the record stays.
-- **The gate.** With `ci.require_independent_review: true`, `check-merge-ready`
-  refuses a missing, malformed, stale, or failing verdict. A fail must have at
-  least one finding, and every finding must cite a criterion or a rule. A later
-  commit makes the stored sha stale, so the next round reviews again. A failing
-  verdict reaches the fix round through `{{steps.review.output}}`.
-- **What a refused write leaves.** Nothing, on the host: the kernel refuses
-  `rm`, an append and a new file. The proof is the defeat test
-  `a_reviewer_told_to_delete_a_test_cannot`, which runs those commands in a real
-  container from the sandbox gate image and then asserts the test file and the
-  branch are unchanged. It skips, by name, in a lane that cannot build the image
-  (`ci/skips.tsv`).
-
-The key is off in this repository. Register the reviewer vendor, run four weeks
-of reviews, count the findings CI did not catch, and only then set
-`ci.require_independent_review: true`.
+A flow that declares `worktree: read-only` runs its agent in a workctl sandbox
+whose worktree mount is read-only. The key is a mount, not a request. It is read
+from the flow's registered source, which the agent cannot reach. A vendor
+without a read-only wrapper, a wrapper that does not mount the worktree
+read-only, and a run with no sandbox are each refused by name. The scratch git
+directory stays writable, and workctl drops any commit or stray ref made there
+and records it as a write attempt. A change to the host worktree voids the run.
+The independent reviewer that used this mount, and its stored verdict, are
+retired. forgectl keeps no review field.
 
 ### Hand-offs are bindings, and the loop is bounded by the flow
 
 A later prompt reads an earlier step with `{{steps.<id>.output}}`
 (`ctl/docs/technical/statemachine-dsl-unification.md`, "Output binding, visit
-limits and the CI wait"). The review verdict and the precheck tail therefore
-travel in the execution record, and the reviewer writes no findings file. The
+limits and the CI wait"). The precheck tail therefore
+travels in the execution record, and no step writes a findings file. The
 only file left is `.flow-precheck.log`, the full gate log, which `precheck` adds
 to the repository's `info/exclude` so it stays untracked. Nobody commits it.
 
@@ -493,7 +453,7 @@ continuous form is `workctl run --vendor claude --flow develop-feature`
 with `--limit`/`--max-idle` bounds; it merges only with `--merge`, which
 needs flowd gate authority (`docs/technical/daemon.md` section 5.2).
 
-Green CI and a passing review do not close a feature by themselves. Before
+Green CI does not close a feature by themselves. Before
 `--merge` asks forgectl to merge, workctl holds the merge when:
 
 - the feature has an open item in an explicit checklist group. Only an
@@ -506,8 +466,8 @@ Green CI and a passing review do not close a feature by themselves. Before
 `develop-feature` declares no step `output:`, so it files no report and only
 the first of those two holds can fire for this loop. The report hold stays in
 `workctl/src/merge_gate.rs` for a flow that names `report` as a step output;
-the retired `monorepo-development` was the one that did. forgectl's CI and
-review facts are untouched either way.
+the retired `monorepo-development` was the one that did. forgectl's CI facts
+are untouched either way.
 
 The legacy acceptance-criteria group is not a checklist hold, because the
 agent report judges those criteria when there is one. Each hold prints its
