@@ -889,7 +889,7 @@ mod mount_tests {
     }
 
     fn fd() -> OwnedFd {
-        Barrier::new(IncarnationId::parse("inc-00000000-0000-4000-8000-000000000001").unwrap())
+        Barrier::new(IncarnationId::parse("00000000-0000-4000-8000-000000000001").unwrap())
             .unwrap()
             .1
     }

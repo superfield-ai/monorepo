@@ -1235,7 +1235,7 @@ fn an_unfenced_volume_is_refused_after_the_hold_and_abandon_releases_pin_and_att
     );
     let r = rig.prepare(Some(&who), "intruder", 70, 1);
     assert_eq!(r["ok"], json!(false), "{r}");
-    assert!(refused_text(&r).contains("volumes"), "{r}");
+    assert!(refused_text(&r).contains("foreign"), "{r}");
     assert!(!rig.job.join("ran-intruder").exists(), "no code ran");
     assert!(rig.images.holders().is_empty(), "abandon released the pin");
     assert!(
