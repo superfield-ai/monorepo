@@ -8,8 +8,9 @@
 //! Direction since the owner decision of 23 October 2026 (`melt/docs/decisions.md`): fastenv is the one container
 //! launcher in the monorepo, and this launcher moves into it. [`LocalProvider`] wraps a [`Runtime`] behind
 //! `fastenv::backend::Backend` as the migration shim (`stop`, `snapshot`, and a bounded `logs` only). The `Native`
-//! and `Docker` providers, the scheduler, and the deploy integration are designs with no code yet
-//! (`docs/design/runtime.md`, "Provider contract"). `melt-runtime` keeps deploys, health checks, rollback, and
+//! and `Docker` providers and the scheduler are designs with no code yet. The Melt-side client of the native
+//! service, [`native`], is implemented and opt-in (`docs/design/deploy.md`, "Native deployment client, as
+//! implemented"). `docs/design/runtime.md` ("Provider contract") has the rest. `melt-runtime` keeps deploys, health checks, rollback, and
 //! service records.
 //!
 //! `testpg` and `testmail` are test helpers that start Postgres and Greenmail through this launcher, with a
@@ -47,6 +48,7 @@ mod users;
 pub mod compose_plan;
 pub mod credential_start;
 pub mod launcher_retirement;
+pub mod native;
 pub mod provider_migration;
 pub mod runtime_review;
 pub mod scheduler;
