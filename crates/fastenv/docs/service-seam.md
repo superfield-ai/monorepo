@@ -813,14 +813,90 @@ Defeat runs (`tests/native_seam_services.rs`): `defeat_run_without_tree_verifica
 `a_tampered_tree_is_refused_before_the_mount_and_runs_no_code` refuses) and
 `defeat_run_without_the_writer_fence_a_second_writer_is_accepted` (`VolumeDefeat::NoFencing`).
 
-Not observed here, and so not claimed: the sandbox has no grant host and the test launcher
-(`NoAgentHold`) records the `JobMounts` and mounts nothing. No kernel mount, no pivot into a pinned tree and
-no write through a read-only bind was observed with a pinned tree. The grant-host test
-`grant_host_job_mounts_bind_a_volume_writable_and_another_read_only` (`tests/grant_host.rs`) drives the
-installed fastenv-ns with `JobMounts::apply` and has not run, and it uses the harness's stand-in root, not a
-cache tree. No production launcher implements `mounts_job_root_and_volumes` yet (the only `HoldLauncher`s
-are test fixtures and the grant-host harness), and `fastenv serve` does not open this server. A job with an
-admitted image or a volume is therefore refused as unsupported until one does.
+Not observed by that feature, and so not claimed there: the test launcher (`NoAgentHold`) records the
+`JobMounts` and mounts nothing. The production launcher and `fastenv serve` came with
+`fastenv-hold-launcher-mounts-implementation`: see "The production launcher, as implemented".
+
+### The production launcher, as implemented
+
+Feature `fastenv-hold-launcher-mounts-implementation` (`crates/fastenv/src/launcher/ns_hold.rs`,
+`wire_serve.rs`, `main.rs`, `ns/mod.rs`). Evidence tiers are stated per item. A fixture or developer-host run is
+advisory. Only a run on the grant host against a fastenv-ns built from the exact commit is grant-tier.
+
+**The launcher.** `launcher::ns_hold::NsHold` is the first production `HoldLauncher`. It runs the installed
+`fastenv-ns run --barrier`, installs the status and barrier descriptors and the relay ends, reads "prepared" and
+finds the held job's host pid. It spawns the one binary the grant covers as the daemon's own user. It makes no
+namespace and no mount itself, and no privilege or rootless policy rule changes.
+
+- With `JobMounts::root` set, the root is the pinned image tree and the launcher passes the new `--pinned-root`
+  flag (`RunSpec::pinned_root`). fastenv-ns then makes the root bind read-only before any other mount, binds each
+  volume where the daemon said (read-only exactly when it said), and mounts `/proc`, `/dev` and `/tmp` only on
+  directories the tree already holds (`ns::require_under`, which creates nothing and refuses a symlink). A
+  missing mount point fails the setup with `ENOENT` before the barrier. The tree is never written. A
+  `--pinned-root` run cannot also carry an overlay.
+- With no admitted image, the job gets a fresh empty scratch root, the operator's read-only `host_binds` and a
+  read-write `/workspace`. That is the previous harness behaviour, now in production code.
+- The capability is observed, never assumed. `NsHold::observe` runs `<launcher> features`. `mounts_job_root_and_volumes()`
+  is true only when the output lists `barrier` and `pinned-root` (`REQUIRED_FEATURES`). A launcher that predates
+  them, or cannot be run, claims no mount. The server then refuses a job with an admitted image or a volume with
+  field `launcher` and capability `job-root-and-volume-mounts`, and `native_foundation::observe` publishes
+  `authorized-images` and `fenced-volumes` as unsupported. A job that asks for a relay is refused by name when the
+  launcher does not list `relay`.
+- `ns::FEATURES` now lists `pinned-root`. That is the launcher feature this build needs, so a stale installed
+  launcher is detected and the grant-host test reports "not run" naming it.
+
+**`fastenv serve`.** `fastenv serve --wire-socket PATH --wire-config FILE` also opens the version 1 server
+(`service::bind`, `Server::serve`) on `PATH` (mode 0600), beside the existing fork and exec seam. Without both
+flags nothing changes. `FILE` is the operator's JSON (`wire_serve::OperatorConfig`, unknown fields refused):
+`state_dir`, optional `launcher`, `workspace`, read-only `host_binds`, `worker_max`, and the two integrations:
+
+- `images`: `cache_dir`, `registry_socket` (the authorized descriptor socket, never guessed), `policy_revision`,
+  `principals` (the host controllers and the repositories each may pull) and the expansion bounds. It builds
+  `LiveImageAdmission` over `LayerCache` and `LiveRegistrySource`. A tampered tree, a lost pin or a withdrawn
+  repository is refused before any code runs (the unchanged server paths in "The job's root and volume mounts").
+- `volumes`: `dir`, the operator's volume registry (`Volumes::open`). The fence, the exclusive writer and the
+  `grant-revoked` check at `activate` are unchanged.
+
+A section the operator did not write is an integration the server refuses as unsupported. `host_binds` has no
+write flag. The daemon refuses to run as host root and refuses to open without a delegated cgroup v2 subtree.
+`serve` prints a line when the installed launcher lacks a required feature. It still serves, and refuses the
+affected jobs by name.
+
+Implementer defaults, not owner decisions: a pinned tree must hold `/proc`, `/dev` and `/tmp` (an OCI base layer
+does) because creating them would change the verified tree. The held job is found as the child of the job's PID 1
+that still holds the barrier descriptor, because PID 1 also parents the relay agent. The launcher gives the job no
+capture pipe (`Held::output` is `None`), so the log capture sees no output from a fastenv-ns job yet.
+
+What `serve` does not do, and so is not claimed: it enrolls no caller. `Server::authority` enrollment is bound to a
+process identity (uid, pid, start time, cgroup), and no operator command makes one, so a client other than an
+in-process one cannot be admitted by `fastenv serve` alone. It creates no volume: volumes are created with the
+admission ledger the server owns, and the registry in `volumes.dir` must already hold them. Both are open work, not
+decisions.
+
+**What ran, on host `6.8.0-146-generic`, installed launcher listing `barrier map-user nest-scope`** (built before
+the relay, mount and nest-narrow changes).
+
+| Case                                                                              | Result                                                               |
+| --------------------------------------------------------------------------------- | -------------------------------------------------------------------- |
+| `grant_host_job_mounts_bind_a_volume_writable_and_another_read_only`              | ran for real on the installed launcher. Grant-tier for the bind only |
+| `grant_host_the_production_launcher_pivots_into_a_pinned_tree_and_mounts_volumes` | not run: the installed launcher predates `pinned-root`               |
+| `grant_host_the_prepare_barrier_holds_in_a_job`                                   | ran for real on the installed launcher                               |
+| `ns_hold` and `wire_serve` unit tests, `tests/hold_launcher_mounts.rs`            | ran, advisory (no job started)                                       |
+| `tests/native_seam_services.rs`, including both defeat runs                       | ran, advisory (fixture launcher)                                     |
+
+`grant_host_job_mounts_bind_a_volume_writable_and_another_read_only` had never run before. Its first real run failed
+its own assertion: the read-only bind did refuse the write (`Read-only file system`), and the assertion expected
+status 1 where dash reports 2. The assertion now accepts any non-zero status. That observation is the first
+write-through-a-read-only-bind seen on a kernel. It used the harness's stand-in root, not a pinned tree.
+
+Still unobserved, so unsupported: the pivot into a read-only pinned tree, a refused write into the tree, the
+`pinned-root` defeat run (a tree that lacks a mount point is refused with the flag and written to without it), and
+`NsHold` starting a held job. All four are in
+`grant_host_the_production_launcher_pivots_into_a_pinned_tree_and_mounts_volumes`. It needs the operator to reinstall
+fastenv-ns from this commit (`scripts/build-fastenv-ns.sh`, then `scripts/fastenv-host-grant.sh`, which needs sudo),
+then to run `FASTENV_HOST_GRANT=1 cargo test -p fastenv --test grant_host` and record the head, the kernel and the
+launcher build here. Until then the criterion's grant-host run is open. Even then the tree is a harness stand-in,
+not a layer-cache tree that `LiveImageAdmission` expanded.
 
 ### Layer cache, as implemented
 
@@ -2548,31 +2624,31 @@ Tests (all fixture tier and advisory except the last):
 
 `Capabilities::admit` runs first in every adapter, before any side effect.
 
-| Request field              | Refused when                                                                                                              | Field named           | Missing capability named        |
-| -------------------------- | ------------------------------------------------------------------------------------------------------------------------- | --------------------- | ------------------------------- |
-| `protocol`                 | The version is not in `protocol_versions`                                                                                 | `protocol`            | `protocol-version`              |
-| `op`                       | The provider does not list the mutation                                                                                   | `op`                  | `op:<name>`                     |
-| `incarnation`              | `activate`, `stop`, `signal`, `exec` or `remove` names none                                                               | `incarnation`         | none                            |
-| `expected_generation`      | The provider keeps no generations                                                                                         | `expected_generation` | `generations`                   |
-| `tier`                     | `trusted` (always), or any tier the provider does not list                                                                | `tier`                | `tier:<name>`                   |
-| `profile`                  | The provider does not list it                                                                                             | `profile`             | `profile:<name>`                |
-| `credentials.mode`         | The provider does not list it, including `ccsd-proxy` on a daemon with no enrolled issuer and `file` on the native server | `credentials.mode`    | `credentials:<mode>`            |
-| `bind_resource`            | Unknown slot, unregistered resource, slot already bound, generation frozen or not created                                 | `bind_resource`       | `bind_resource`                 |
-| `prepare`, `ccsd-proxy`    | A declared slot is unbound                                                                                                | `credentials.slots`   | `bind_resource`                 |
-| `activate`, `ccsd-proxy`   | No receipt presented, or the receipt fails any check (see "Credential activation")                                        | `activation.receipt`  | `activation-receipt`            |
-| `network.egress`           | A name the provider has not declared. The collector is never added                                                        | `network.egress`      | `egress:<name>`                 |
-| `network.ingress`          | `network_admission: none`: the provider exposes nothing at all                                                            | `network.ingress`     | `ingress`                       |
-| `readiness`                | `network_admission: none`: the provider probes nothing at all                                                             | `readiness`           | `readiness`                     |
-| `network.ingress`          | `relay`: a name the provider has not declared. Exposing a job is never automatic                                          | `network.ingress`     | `ingress:<name>`                |
-| `readiness`                | `relay`: `kind: exec` always: running a command inside the job has no server                                              | `readiness`           | `readiness:exec`                |
-| `readiness`                | `relay`: no readiness endpoint is declared for the port                                                                   | `readiness`           | `health:<port>`                 |
-| `readiness`                | `relay`: the path is not one the declared endpoint scopes                                                                 | `readiness`           | `health:health-path-not-scoped` |
-| `limits.disk_bytes`        | The provider declares neither `hard` nor `observed`                                                                       | `limits.disk_bytes`   | `disk`                          |
-| `image.digest`             | Not `sha256:` and 64 hex characters                                                                                       | `image.digest`        | none                            |
-| `image` (native server)    | The pinned tree no longer matches its manifest when the root is chosen, or the pin is lost                                | `image`               | `image-admission`               |
-| `volumes` (native server)  | A mount point is not a plain directory of the image, the data directory is missing, or a path is not clean                | `volumes`             | `volumes`                       |
-| `launcher` (native server) | The launcher mounts no job root or volume and the job has an admitted image or a volume                                   | `launcher`            | `job-root-and-volume-mounts`    |
-| `activate` (native server) | A volume grant was superseded or revoked since `prepare` (`grant-revoked`)                                                | `volumes`             | `volumes`                       |
+| Request field              | Refused when                                                                                                                                     | Field named           | Missing capability named        |
+| -------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ | --------------------- | ------------------------------- |
+| `protocol`                 | The version is not in `protocol_versions`                                                                                                        | `protocol`            | `protocol-version`              |
+| `op`                       | The provider does not list the mutation                                                                                                          | `op`                  | `op:<name>`                     |
+| `incarnation`              | `activate`, `stop`, `signal`, `exec` or `remove` names none                                                                                      | `incarnation`         | none                            |
+| `expected_generation`      | The provider keeps no generations                                                                                                                | `expected_generation` | `generations`                   |
+| `tier`                     | `trusted` (always), or any tier the provider does not list                                                                                       | `tier`                | `tier:<name>`                   |
+| `profile`                  | The provider does not list it                                                                                                                    | `profile`             | `profile:<name>`                |
+| `credentials.mode`         | The provider does not list it, including `ccsd-proxy` on a daemon with no enrolled issuer and `file` on the native server                        | `credentials.mode`    | `credentials:<mode>`            |
+| `bind_resource`            | Unknown slot, unregistered resource, slot already bound, generation frozen or not created                                                        | `bind_resource`       | `bind_resource`                 |
+| `prepare`, `ccsd-proxy`    | A declared slot is unbound                                                                                                                       | `credentials.slots`   | `bind_resource`                 |
+| `activate`, `ccsd-proxy`   | No receipt presented, or the receipt fails any check (see "Credential activation")                                                               | `activation.receipt`  | `activation-receipt`            |
+| `network.egress`           | A name the provider has not declared. The collector is never added                                                                               | `network.egress`      | `egress:<name>`                 |
+| `network.ingress`          | `network_admission: none`: the provider exposes nothing at all                                                                                   | `network.ingress`     | `ingress`                       |
+| `readiness`                | `network_admission: none`: the provider probes nothing at all                                                                                    | `readiness`           | `readiness`                     |
+| `network.ingress`          | `relay`: a name the provider has not declared. Exposing a job is never automatic                                                                 | `network.ingress`     | `ingress:<name>`                |
+| `readiness`                | `relay`: `kind: exec` always: running a command inside the job has no server                                                                     | `readiness`           | `readiness:exec`                |
+| `readiness`                | `relay`: no readiness endpoint is declared for the port                                                                                          | `readiness`           | `health:<port>`                 |
+| `readiness`                | `relay`: the path is not one the declared endpoint scopes                                                                                        | `readiness`           | `health:health-path-not-scoped` |
+| `limits.disk_bytes`        | The provider declares neither `hard` nor `observed`                                                                                              | `limits.disk_bytes`   | `disk`                          |
+| `image.digest`             | Not `sha256:` and 64 hex characters                                                                                                              | `image.digest`        | none                            |
+| `image` (native server)    | The pinned tree no longer matches its manifest when the root is chosen, or the pin is lost                                                       | `image`               | `image-admission`               |
+| `volumes` (native server)  | A mount point is not a plain directory of the image, the data directory is missing, or a path is not clean                                       | `volumes`             | `volumes`                       |
+| `launcher` (native server) | The launcher mounts no job root or volume (an installed fastenv-ns without `pinned-root` included) and the job has an admitted image or a volume | `launcher`            | `job-root-and-volume-mounts`    |
+| `activate` (native server) | A volume grant was superseded or revoked since `prepare` (`grant-revoked`)                                                                       | `volumes`             | `volumes`                       |
 
 `network.ingress` and `readiness` are the only two fields whose rule depends on
 `Capabilities::network_admission`. Under `provider` the shared `admit` reads

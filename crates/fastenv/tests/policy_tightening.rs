@@ -1425,6 +1425,7 @@ fn grant_host_tightening_a_real_scope_ends_in_narrowed_or_observed_empty() {
         map_user: None,
         barrier: true,
         relay: None,
+        pinned_root: false,
     };
     let rt = NestRuntime::open(
         &t.join("journal"),

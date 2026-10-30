@@ -1,0 +1,511 @@
+//! The production `HoldLauncher`: fastenv-ns under the host grant
+//! (feature `fastenv-hold-launcher-mounts-implementation`).
+//!
+//! Canonical docs: "The job's root and volume mounts, as implemented" and "The production launcher, as
+//! implemented" in `crates/fastenv/docs/service-seam.md`, and `redesign-architecture.md` (rootless policy).
+//!
+//! [`NsHold`] starts a job by running the installed `fastenv-ns run --barrier`. fastenv-ns installs every
+//! layer, holds the job at the barrier and says "prepared". This module adds no privilege: it spawns the
+//! one binary the grant covers, as the daemon's own user, and never makes a namespace or a mount itself.
+//!
+//! What it mounts. `JobMounts::root` is the job's root: the pinned, verified image tree. The launcher passes
+//! `--pinned-root`, so fastenv-ns makes the root bind read-only before any other mount and mounts only onto
+//! directories the tree already holds (`ns::require_under`). `JobMounts::binds` are the volumes, bound
+//! inside the job's own mount namespace, read-only exactly where the daemon said so. A job with no admitted
+//! image keeps a fresh empty scratch root plus the operator's `host_binds`.
+//!
+//! What it claims. [`NsHold::mounts_job_root_and_volumes`] is true only when the launcher binary at
+//! `launcher` printed every name in [`REQUIRED_FEATURES`] from `fastenv-ns features`. A launcher installed
+//! before those features is observed as lacking them, and the server then refuses a job that needs a mount
+//! as unsupported instead of starting it in the wrong root. Nothing here is claimed from a build constant.
+
+use std::fs::File;
+use std::io;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use super::barrier::{read_line, Held, HoldLauncher, JobMounts};
+use crate::ns::{self, Bind, RunSpec};
+use crate::relay::{AgentSpec, RELAY_FD_BASE};
+
+/// The launcher features this production launcher needs to mount a job's root and volumes.
+pub const REQUIRED_FEATURES: [&str; 2] = ["barrier", "pinned-root"];
+
+/// fastenv-ns as a `HoldLauncher`.
+#[derive(Debug)]
+pub struct NsHold {
+    /// The installed launcher, normally `grant::GRANT_PATH`.
+    pub launcher: PathBuf,
+    /// A host directory bound read-write at `/workspace` in a job with no admitted image.
+    pub workspace: PathBuf,
+    /// Where a job with no admitted image gets its empty scratch root.
+    pub scratch: PathBuf,
+    /// Read-only host binds for a job with no admitted image (the operator's choice, empty by default).
+    pub host_binds: Vec<Bind>,
+    /// What the installed launcher printed for `features`, or why it could not be asked.
+    features: Result<Vec<String>, String>,
+    next: AtomicU64,
+}
+
+impl NsHold {
+    /// Ask the launcher at `launcher` which protocol it speaks. The answer is observed, never assumed.
+    pub fn observe(launcher: impl Into<PathBuf>, workspace: PathBuf, scratch: PathBuf) -> NsHold {
+        let launcher = launcher.into();
+        let features = ask_features(&launcher);
+        NsHold {
+            launcher,
+            workspace,
+            scratch,
+            host_binds: Vec::new(),
+            features,
+            next: AtomicU64::new(0),
+        }
+    }
+
+    /// A launcher with a stated feature list, for tests that cannot run the installed binary.
+    pub fn with_features(
+        launcher: impl Into<PathBuf>,
+        workspace: PathBuf,
+        scratch: PathBuf,
+        features: &str,
+    ) -> NsHold {
+        NsHold {
+            launcher: launcher.into(),
+            workspace,
+            scratch,
+            host_binds: Vec::new(),
+            features: Ok(features.split_whitespace().map(str::to_owned).collect()),
+            next: AtomicU64::new(0),
+        }
+    }
+
+    /// The features observed, or the reason none could be.
+    pub fn features(&self) -> Result<&[String], &str> {
+        self.features
+            .as_ref()
+            .map(Vec::as_slice)
+            .map_err(String::as_str)
+    }
+
+    /// The required features this launcher does not list. Empty means it can mount.
+    pub fn missing_features(&self) -> Vec<&'static str> {
+        match &self.features {
+            Ok(f) => REQUIRED_FEATURES
+                .iter()
+                .copied()
+                .filter(|r| !f.iter().any(|x| x == r))
+                .collect(),
+            Err(_) => REQUIRED_FEATURES.to_vec(),
+        }
+    }
+
+    /// The `RunSpec` for a launch. Pure: it starts nothing. `root` is the pinned image tree when the
+    /// daemon verified one, else `scratch_root` (a fresh empty directory) with the operator's binds.
+    pub fn spec(
+        &self,
+        argv: &[String],
+        mounts: &JobMounts,
+        agent: &AgentSpec,
+        scratch_root: &Path,
+    ) -> RunSpec {
+        let mut spec = RunSpec {
+            root: scratch_root.to_path_buf(),
+            overlay: None,
+            binds: Vec::new(),
+            cgroup: None,
+            cwd: "/".into(),
+            command: argv.to_vec(),
+            map_user: None,
+            barrier: true,
+            relay: if agent.is_empty() {
+                None
+            } else {
+                Some(agent.clone())
+            },
+            pinned_root: false,
+        };
+        match &mounts.root {
+            Some(_) => {
+                mounts.apply(&mut spec);
+                spec.pinned_root = true;
+            }
+            None => {
+                spec.binds = self.host_binds.clone();
+                spec.binds.push(Bind {
+                    source: self.workspace.clone(),
+                    target: "/workspace".into(),
+                    read_only: false,
+                });
+                spec.binds.extend(mounts.binds.iter().cloned());
+                spec.cwd = "/workspace".into();
+            }
+        }
+        spec
+    }
+
+    fn start(
+        &self,
+        argv: &[String],
+        barrier: OwnedFd,
+        job_ends: Vec<OwnedFd>,
+        agent: &AgentSpec,
+        mounts: &JobMounts,
+    ) -> io::Result<Held> {
+        mounts
+            .check_shape()
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        let missing = self.missing_features();
+        let needs_relay = !agent.is_empty() || !job_ends.is_empty();
+        if !mounts.is_empty() && !self.mounts_job_root_and_volumes() {
+            return Err(io::Error::other(format!(
+                "the launcher at {} does not list {:?}: reinstall it from this commit",
+                self.launcher.display(),
+                missing
+            )));
+        }
+        if needs_relay && missing.contains(&"relay") {
+            return Err(io::Error::other(format!(
+                "the launcher at {} does not list relay: reinstall it from this commit",
+                self.launcher.display()
+            )));
+        }
+        // A job with no admitted image runs in a fresh empty root the launcher fills with binds.
+        let scratch_root = if mounts.root.is_some() {
+            None
+        } else {
+            let n = self.next.fetch_add(1, Ordering::SeqCst);
+            let dir = self
+                .scratch
+                .join(format!("root-{}-{n}", std::process::id()));
+            std::fs::create_dir_all(&dir)?;
+            Some(dir)
+        };
+        let spec = self.spec(
+            argv,
+            mounts,
+            agent,
+            scratch_root.as_deref().unwrap_or_else(|| Path::new("/")),
+        );
+        match self.spawn(spec, barrier, job_ends) {
+            Ok(mut held) => {
+                if let Some(dir) = scratch_root {
+                    let inner = std::mem::replace(&mut held.wait, Box::new(|| -1));
+                    held.wait = Box::new(move || {
+                        let code = inner();
+                        let _ = std::fs::remove_dir_all(dir);
+                        code
+                    });
+                }
+                Ok(held)
+            }
+            Err(e) => {
+                if let Some(d) = scratch_root {
+                    let _ = std::fs::remove_dir_all(d);
+                }
+                Err(e)
+            }
+        }
+    }
+
+    fn spawn(&self, spec: RunSpec, barrier: OwnedFd, job_ends: Vec<OwnedFd>) -> io::Result<Held> {
+        let mut fds = [0i32; 2];
+        // SAFETY: fds is a valid two-int buffer.
+        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: pipe2 returned two descriptors nobody else owns.
+        let (mut status, status_w) =
+            unsafe { (File::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+        let (b, s) = (barrier.as_raw_fd(), status_w.as_raw_fd());
+        let relay: Vec<i32> = job_ends.iter().map(AsRawFd::as_raw_fd).collect();
+        if relay.len() > 64 {
+            return Err(io::Error::other("more relay descriptors than the bound"));
+        }
+        let mut cmd = Command::new(&self.launcher);
+        cmd.args(spec.to_args())
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", "/nonexistent")
+            .stdin(Stdio::null());
+        // SAFETY: only fcntl, dup2 and close_range between fork and exec, on numbers prepared above.
+        unsafe {
+            cmd.pre_exec(move || {
+                // Move every source above the destinations first, so a dup2 never overwrites one.
+                let high = 200;
+                let hb = libc::fcntl(b, libc::F_DUPFD, high);
+                let hs = libc::fcntl(s, libc::F_DUPFD, high);
+                if hb < 0 || hs < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                let mut moved = [0i32; 64];
+                for (i, fd) in relay.iter().enumerate() {
+                    moved[i] = libc::fcntl(*fd, libc::F_DUPFD, high);
+                    if moved[i] < 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                }
+                if libc::dup2(hs, ns::STATUS_FD) < 0 || libc::dup2(hb, ns::BARRIER_FD) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                for i in 0..relay.len() {
+                    if libc::dup2(moved[i], RELAY_FD_BASE + i as i32) < 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                }
+                // Everything else closes on exec. The destinations stay open: dup2 clears
+                // close-on-exec, and this range starts past them.
+                libc::close_range(
+                    (RELAY_FD_BASE as u32) + relay.len() as u32,
+                    u32::MAX,
+                    libc::CLOSE_RANGE_CLOEXEC as i32,
+                );
+                Ok(())
+            });
+        }
+        let mut child = cmd.spawn()?;
+        drop(status_w);
+        drop(barrier);
+        // The launcher has the job's ends. The daemon holds none, so only the agent does.
+        drop(job_ends);
+        match read_line(&mut status, Duration::from_secs(20)) {
+            Ok(Some(l)) if l == ns::PREPARED_LINE => {}
+            other => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(io::Error::other(format!(
+                    "the job did not say prepared: {other:?}"
+                )));
+            }
+        }
+        let job = match job_pid(child.id()) {
+            Some(p) => p,
+            None => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(io::Error::other("the held job has no host pid"));
+            }
+        };
+        Ok(Held {
+            pid: job,
+            status,
+            wait: Box::new(move || child.wait().map(|s| s.code().unwrap_or(-1)).unwrap_or(-1)),
+            // fastenv-ns leaves the job the descriptors it inherited, so there is no capture pipe.
+            output: None,
+            // The relay agent is a child of the job's own PID 1, which the kernel reaps with the
+            // namespace (`ns::start_relay_agent`).
+            relay_agent: None,
+        })
+    }
+}
+
+impl HoldLauncher for NsHold {
+    fn name(&self) -> String {
+        "fastenv-ns".into()
+    }
+
+    fn sentinel(&self, tag: &str) -> (String, PathBuf) {
+        (
+            format!("/workspace/sentinel-{tag}"),
+            self.workspace.join(format!("sentinel-{tag}")),
+        )
+    }
+
+    fn prepare(&self, argv: &[String], barrier: OwnedFd) -> io::Result<Held> {
+        self.start(
+            argv,
+            barrier,
+            Vec::new(),
+            &AgentSpec::default(),
+            &JobMounts::default(),
+        )
+    }
+
+    fn prepare_relayed(
+        &self,
+        argv: &[String],
+        barrier: OwnedFd,
+        job_ends: Vec<OwnedFd>,
+        agent: &AgentSpec,
+    ) -> io::Result<Held> {
+        self.start(argv, barrier, job_ends, agent, &JobMounts::default())
+    }
+
+    fn mounts_job_root_and_volumes(&self) -> bool {
+        self.missing_features().is_empty()
+    }
+
+    fn prepare_mounted(
+        &self,
+        argv: &[String],
+        barrier: OwnedFd,
+        job_ends: Vec<OwnedFd>,
+        agent: &AgentSpec,
+        mounts: &JobMounts,
+    ) -> io::Result<Held> {
+        self.start(argv, barrier, job_ends, agent, mounts)
+    }
+}
+
+/// What `<launcher> features` prints, split. A launcher that predates the command prints its usage and
+/// exits non-zero, which is an error here and so lists no feature.
+fn ask_features(launcher: &Path) -> Result<Vec<String>, String> {
+    let out = Command::new(launcher)
+        .arg("features")
+        .env_clear()
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("cannot run {}: {e}", launcher.display()))?;
+    if !out.status.success() {
+        return Err(format!(
+            "{} does not answer `features` (it predates the barrier protocol)",
+            launcher.display()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout)
+        .split_whitespace()
+        .map(str::to_owned)
+        .collect())
+}
+
+/// The children of `pid`, from /proc.
+fn children(pid: u32) -> Vec<u32> {
+    std::fs::read_to_string(format!("/proc/{pid}/task/{pid}/children"))
+        .unwrap_or_default()
+        .split_whitespace()
+        .filter_map(|p| p.parse().ok())
+        .collect()
+}
+
+/// The host pid of the held job: fastenv-ns, then PID 1 of the job's namespace, then the job. PID 1 also
+/// parents the relay agent, which closed the barrier descriptor, so the held job is the child that still
+/// has it. Where that cannot be read, the later child is the job (the agent is forked first).
+fn job_pid(launcher: u32) -> Option<u32> {
+    let pid1 = *children(launcher).first()?;
+    let kids = children(pid1);
+    let holds_barrier =
+        |p: &u32| std::fs::symlink_metadata(format!("/proc/{p}/fd/{}", ns::BARRIER_FD)).is_ok();
+    kids.iter()
+        .copied()
+        .find(holds_barrier)
+        .or_else(|| kids.iter().copied().max())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hold(features: &str) -> NsHold {
+        NsHold::with_features(
+            "/nonexistent/fastenv-ns",
+            "/ws".into(),
+            "/scratch".into(),
+            features,
+        )
+    }
+
+    #[test]
+    fn a_launcher_claims_mounts_only_when_it_lists_the_features() {
+        assert!(hold("barrier relay pinned-root").mounts_job_root_and_volumes());
+        let stale = hold("barrier map-user nest-scope nest-narrow relay");
+        assert!(!stale.mounts_job_root_and_volumes());
+        assert_eq!(stale.missing_features(), vec!["pinned-root"]);
+        let none = NsHold::observe("/nonexistent/fastenv-ns", "/ws".into(), "/s".into());
+        assert!(!none.mounts_job_root_and_volumes());
+        assert!(none.features().is_err());
+    }
+
+    #[test]
+    fn this_build_of_the_launcher_lists_what_the_production_launcher_requires() {
+        for f in REQUIRED_FEATURES {
+            assert!(
+                ns::FEATURES.split_whitespace().any(|x| x == f),
+                "{f} missing from ns::FEATURES"
+            );
+        }
+    }
+
+    #[test]
+    fn a_pinned_root_job_gets_the_tree_as_its_read_only_root_and_the_volumes_as_binds() {
+        let h = hold("barrier relay pinned-root");
+        let mounts = JobMounts {
+            root: Some("/cache/trees/abc".into()),
+            binds: vec![
+                Bind {
+                    source: "/vols/data".into(),
+                    target: "/data".into(),
+                    read_only: false,
+                },
+                Bind {
+                    source: "/vols/ref".into(),
+                    target: "/ref".into(),
+                    read_only: true,
+                },
+            ],
+        };
+        let argv = vec!["/bin/app".to_owned()];
+        let s = h.spec(&argv, &mounts, &AgentSpec::default(), Path::new("/unused"));
+        assert_eq!(s.root, Path::new("/cache/trees/abc"));
+        assert!(s.pinned_root && s.barrier);
+        assert_eq!(
+            s.binds, mounts.binds,
+            "no operator bind joins a pinned tree"
+        );
+        let args = s.to_args();
+        assert!(args.iter().any(|a| a == "--pinned-root"));
+        let back = RunSpec::parse(&args[1..]).unwrap();
+        assert_eq!(back.root, s.root);
+        assert!(back.pinned_root);
+        assert_eq!(back.binds, s.binds);
+    }
+
+    #[test]
+    fn a_job_with_no_image_keeps_a_scratch_root_and_is_never_marked_pinned() {
+        let mut h = hold("barrier relay pinned-root");
+        h.host_binds = vec![Bind {
+            source: "/usr".into(),
+            target: "/usr".into(),
+            read_only: true,
+        }];
+        let s = h.spec(
+            &["/bin/sh".to_owned()],
+            &JobMounts::default(),
+            &AgentSpec::default(),
+            Path::new("/scratch/root-1"),
+        );
+        assert_eq!(s.root, Path::new("/scratch/root-1"));
+        assert!(!s.pinned_root);
+        assert_eq!(s.binds.len(), 2);
+    }
+
+    #[test]
+    fn a_stale_launcher_refuses_a_mounted_job_by_name_and_starts_nothing() {
+        let h = hold("barrier map-user nest-scope nest-narrow relay");
+        let (_b, read) = crate::launcher::barrier::Barrier::new(
+            crate::backend::IncarnationId::parse("00000000-0000-4000-8000-000000000001").unwrap(),
+        )
+        .unwrap();
+        let mounts = JobMounts {
+            root: Some("/cache/trees/abc".into()),
+            binds: vec![],
+        };
+        let err = h
+            .prepare_mounted(
+                &["/bin/app".to_owned()],
+                read,
+                Vec::new(),
+                &AgentSpec::default(),
+                &mounts,
+            )
+            .err()
+            .expect("a stale launcher must refuse");
+        let text = err.to_string();
+        assert!(
+            text.contains("pinned-root") && text.contains("reinstall"),
+            "{text}"
+        );
+    }
+}

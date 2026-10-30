@@ -457,6 +457,7 @@ fn run_spec(merged_path: &Path, command: &[String], opts: &ExecOptions) -> RunSp
         // Version 0 `exec` grants no relay: a task started through it has
         // loopback and nothing else (`relay.rs`).
         relay: None,
+        pinned_root: false,
     }
 }
 
