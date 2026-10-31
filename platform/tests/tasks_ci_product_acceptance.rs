@@ -27,7 +27,7 @@ struct Component {
     case: &'static str,
     /// The cargo package.
     package: &'static str,
-    /// An integration test target, or `lib` for the library's unit tests.
+    /// An integration test target, or `bin` for the Platform binary's unit tests (`ci_runs` is a module of `main.rs`).
     target: &'static str,
     test: &'static str,
     /// What this component really starts, beyond the Platform binary and Postgres.
@@ -46,7 +46,7 @@ const COMPONENTS: &[Component] = &[
     Component { case: "tasksci-ci-signed-receipt-binding", package: P, target: "ci_runs",
         test: "canceled_and_lost_ci_runs_end_without_green_or_a_bill", processes: CI_EX },
     // The real flowd receipt fixture verifies against its commit, workflow, project and policy.
-    Component { case: "tasksci-ci-signed-receipt-binding", package: P, target: "lib",
+    Component { case: "tasksci-ci-signed-receipt-binding", package: P, target: "bin",
         test: "ci_runs::tests::a_receipt_the_real_flowd_signed_verifies_and_every_replay_of_it_is_refused", processes: &[] },
     // The flowd adapter over a real flowd v2 service: submit, retry, cancel, a real receipt and artifact.
     Component { case: "tasksci-ci-signed-receipt-binding", package: "forge-ci", target: "platform_executor",
@@ -58,7 +58,7 @@ const COMPONENTS: &[Component] = &[
     // Stale, replayed, developer, untrusted and missing receipts and a caller success string never go green.
     Component { case: "tasksci-stale-replayed-developer-receipt", package: P, target: "ci_runs",
         test: "developer_stale_untrusted_and_missing_receipts_and_a_caller_success_string_never_turn_green", processes: CI_EX },
-    Component { case: "tasksci-stale-replayed-developer-receipt", package: P, target: "lib",
+    Component { case: "tasksci-stale-replayed-developer-receipt", package: P, target: "bin",
         test: "ci_runs::tests::a_developer_flowd_receipt_is_refused_never_green", processes: &[] },
     Component { case: "tasksci-stale-replayed-developer-receipt", package: "forge-ci", target: "platform_executor",
         test: "a_developer_flowd_receipt_is_relayed_as_developer_never_upgraded", processes: &["flowd"] },
@@ -130,8 +130,8 @@ fn target_dir() -> PathBuf {
 /// Run one merged test by exact name. Returns the number of tests that ran and passed, or why it did not.
 fn run_component(c: &Component) -> Result<u32, String> {
     let mut args: Vec<&str> = vec!["test", "-p", c.package];
-    if c.target == "lib" {
-        args.push("--lib");
+    if c.target == "bin" {
+        args.push("--bins");
     } else {
         args.extend(["--test", c.target]);
     }
