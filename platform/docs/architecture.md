@@ -477,6 +477,20 @@ Feature `platform-runtime-vision-acceptance`. Code and evidence: `platform/tests
 - No protected runner, `flowd`, `workctl` or root-installed launcher was used, and none is required.
 - Controller, service and worker failures are injected by killing a process or by the fixture. No kernel-level fault, network partition or disk failure was injected.
 
+## Hosting and interface product acceptance
+
+Feature `platform-hosting-ui-product-acceptance`. Code: the contract `acceptance::HOSTING_UI_PRODUCT_ACCEPTANCE` in `platform/src/acceptance.rs` (version 1, `EvidencePolicy::AdvisoryAccepted`). Evidence: `platform/tests/hosting_ui_product_acceptance.rs`. It adds no product behaviour. It assembles the merged journeys, runs each by exact test name through `cargo test`, and judges the record against the contract. A component that fails or executes no test fails its case and the acceptance.
+
+**What the journey covers, through public APIs.** Five cases. (1) Deploy, restart and rollback with a retained project volume, and a refusal of a different commit or an unapproved production promotion (`deploy_requests.rs`). (2) Tenant-scoped telemetry and its retention (`customer_telemetry.rs`). (3) Generated surface publication, operation and revocation, with a real headless Chromium at phone and desktop widths (`surface_publication.rs`). (4) Billing and prepaid admission, work quotas, the Git size quota and owner key-loss recovery (`billable_service_admission.rs`, `git_quotas.rs`, `key_loss_recovery.rs`). (5) The defeat case. The browser journey is observed: the repository's own Chromium test tooling (`tests/common/chromium.rs`) ran it.
+
+**Defeat runs.** The component defeats arm one hook in the defeat build and assert the acceptance fails: Platform self-deployment as the only fixture, a cross-tenant telemetry read, and a telemetry scope taken from the caller. The contract defeats record each forbidden substitute (self-hosting fixture, direct library call, caller success string, cross-wired tenant binding, stale receipt, developer-profile claim) against an otherwise full run and assert the contract refuses it. They also refuse a case that skipped, ran no test, bypassed the public API, or lacked a process the case names.
+
+**Evidence class: advisory.** Developer uid, fixture tier, host tier. The owner decision of 31 October 2026 ("Protected proof is not required", `docs/engineering-strategy.md` section 4) makes that enough to accept. Nothing is labelled protected. The run writes `$CARGO_TARGET_TMPDIR/hosting-ui-acceptance-evidence.json` and prints it. The record carries the class, the commit and base, the cases with their test counts, the processes observed, and `not_run`. `executed_assertions` in the contract record is the count of tests that passed, not a count of assertions.
+
+**Single-org evidence only.** The optional multi-org VM release gate (`ORG_VM_ACCEPTANCE`, `platform-org-vm-acceptance`) stays a proposal that requires protected evidence. A test asserts the single-org run does not satisfy it.
+
+**Recorded limits. What was not observed.** A real fastenv container for a customer app and a real route carrying traffic to it (the deploy journeys use the stateful native provider fixture and Platform's own route record). A database credential delivered to a deployed app (`platform-deploy-database-and-volumes`): the retained data is a project volume. A real task container run on the native server (`platform-task-native-real-run`). OCI artifacts pulled from a registry: artifacts are pinned digests with signed provenance. An out-of-process OTLP collector beside a real workload: the collector is Platform's own endpoint fed by test emitters. A second device or a real phone for the surface. The multi-org VM gate. Each is unsupported here, not passed.
+
 ## Integration contracts
 
 | Capability | Platform sends | System returns |
