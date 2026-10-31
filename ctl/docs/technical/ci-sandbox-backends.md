@@ -208,7 +208,8 @@ required, honesty rules stay).
 `run_native_ci_job` is the native `confine_ci`. A docker job is an argv. A native job is a request to a provider,
 so it submits one job and observes the exact incarnation it was given. The provider interface is ctl's own trait,
 `NativeCiHost` (capabilities, start, observe, receipt, stop). ctl links neither fastenv nor melt-runtime, because
-`scripts/product-deps.toml` allows neither link. An adapter from that trait to the real wire client is not built.
+`scripts/product-deps.toml` allows neither link. The adapter from that trait to fastenv's wire protocol is
+`native_wire.rs` (`ctl-native-ci-wire-adapter`, next section).
 
 - **Admission, before any side effect.** The request must carry an authenticated principal and domain, a mapped
   non-root uid and gid, an image pinned by digest, bounds for memory, hard storage and wall clock, and a profile the
@@ -234,9 +235,7 @@ so it submits one job and observes the exact incarnation it was given. The provi
 - **Run record.** `NativeCiOutcome::tier` names backend `fastenv` and the mapped uid and gid. A refusal records no
   tier.
 
-The backend stays unselectable. `backend_available(CiBackend::Fastenv)` is still false and the missing-service
-refusal is unchanged. Promotion order: merge, cut the ctl release, install it on `PATH`, build the adapter to the
-real provider, and only then change the probe. No consumer selects `fastenv` before that.
+`backend_available(CiBackend::Fastenv)` is no longer a constant. See "The wire adapter" below.
 
 Defeat runs (`native_ci_tests.rs`): `defeat_run_inferring_green_from_a_missing_exit_is_caught` makes a missing exit
 green and shows the false green. `defeat_run_relaxing_the_mount_and_endpoint_scope_lets_the_access_canaries_through`
@@ -244,15 +243,66 @@ relaxes the scope and shows the unapproved mount and endpoint reach the provider
 
 Not observed, so unsupported until a follow-on supplies it:
 
-- a real toolchain job on the native server (no grant host, no registry, no Docker daemon in the development sandbox)
-- the adapter from `NativeCiHost` to the fastenv wire client, and the installed ctl promotion
-- a real kill of the controller and of the service, and real process inventories before and after a cancel
-- provider-signed receipts: the binding detects a replayed or mismatched receipt but does not authenticate the
-  provider
+- a real toolchain job on the native server (see "The wire adapter" for what ran instead)
+- the installed ctl promotion
 - authenticated grants against a real socket grant authority, real mounts of the approved cache, a real mapped user,
   real network and storage enforcement
 - the installed `fastenv-ns` lacks pinned-root, relay and nest-narrow, so those grant cases report "not run:
   reinstall"
+
+## The wire adapter
+
+Feature `ctl-native-ci-wire-adapter`, `crates/sandbox/src/native_wire.rs`. Evidence is advisory (owner decision, 31
+October 2026: protected proof is not required, honesty rules stay). The tier is a fixture server on a real unix
+socket that speaks the documented frames and runs the job's command as a real child process on the host.
+
+- **Frames, not a link.** `WireHost` implements `NativeCiHost` by speaking `crates/fastenv/docs/service-seam.md`
+  version 1 itself: a `capabilities` line with `hello.versions` and the job token, then envelopes
+  (`protocol`, `session`, `request`, `scope`, `incarnation`, `body`) for `create`, `prepare`, `activate` and `stop`,
+  and the `snapshot` query. ctl links neither fastenv nor melt-runtime. `ctl_manifests_do_not_link_fastenv_or_melt`
+  reads every manifest under `ctl/`, and its defeat run shows the checker flags a manifest that does. No library was
+  added (`decisions.md`).
+- **Restart safe.** Every request id and the session id derive from the job id, so a restarted controller sends the
+  same ids and the server answers from its record. A reply that does not carry the request id and the body digest
+  that were sent is `Unknown`. The digest is the server's canonical form, checked against a hand-computed vector.
+- **Receipts are authenticated.** A `NativeReceipt` carries `key_id` and an ES256 signature over a context string and
+  the binding. The verifier key is `NativeApproval::provider_key`, enrolled by the operator, never taken from the
+  provider's reply. No enrolled key, another key id, an unsigned receipt and a forged signature are `Unknown`. Defeat
+  run: `defeat_run_accepting_a_forged_provider_signature_is_caught` (and the same over the wire) turns the forged
+  receipt green when the check is removed.
+- **The attest frame is ctl's proposal.** fastenv serves no `attest` and has no receipt wire message (seam document,
+  "Owner decision state": open). The adapter asks `{"query":"attest","incarnation":...}` only when the server lists
+  `attest` among its operations, and a server without it makes every run `Unknown`. The frame is exercised only
+  against the fixture.
+- **When `backend_available(Fastenv)` is true.** `native_wire::readiness` is the only authority. It returns true only
+  when the adapter is compiled in, the installed launcher at `/usr/local/libexec/fastenv/fastenv-ns` lists `barrier`
+  and `map-user`, a grant token is provided (`FASTENV_GRANT_TOKEN_FILE`), and a server on `FASTENV_SOCKET` (default
+  `/var/lib/fastenv/service/fastenv.sock`) negotiates version 1 and lists `create`, `prepare`, `activate`, `stop`,
+  `remove`, the profile `native-worker`, the tier `grant`, a hard disk bound, volume mounts and `attest`. Otherwise
+  the refusal text of `missing_message` names the first missing piece. On the development host the answer is false:
+  the installed server serves version 0 only and no operator command issues a token.
+- **A ready backend is still not an argv.** `confine_ci` answers a selected `fastenv` with
+  `native_is_not_an_argv_message`: a native job runs through `run_native_ci_job`, and the `ci-exec` call sites have no
+  native path yet. Nothing falls back to docker or the host.
+- **Process inventories.** `process_inventory(marker)` reads `/proc`. `cancel_stops_the_real_process_and_the_inventory_shows_it_gone`
+  and `the_deadline_stops_a_real_process` show the job's process absent before, present while the job lives and
+  absent after the wire `stop`. `a_service_killed_from_outside_is_killed_never_green` kills a real service with
+  SIGKILL and gets `Killed`, never green.
+
+Grant host: `grant_host_the_installed_launcher_lists_what_the_adapter_needs` runs the installed `fastenv-ns` as the
+invoking user under `FASTENV_HOST_GRANT=1`. It asserts `barrier` and `map-user`. The installed launcher lists
+`barrier map-user nest-scope`, so the `pinned-root`, `relay` and `nest-narrow` cases print
+`not run: grant_host_launcher_<feature>: ...: reinstall`. Without the variable the test records a skip by name.
+
+Not observed, so unsupported until a follow-on supplies it:
+
+- a real toolchain job (cargo, a pinned image) on the native fastenv server: no version 1 server is installed or
+  serving, no token issuer exists, and the server's capabilities report neither volumes nor `attest`
+- a real kill of the controller process: the restart case drops the connection and reconnects, and the controller is
+  not a separate process
+- the child processes of the fixture run without a namespace, cgroup, mapped user, mount or network limit, so no
+  containment is claimed
+- the frame of `attest` against the real server, and any result from `ci-exec` using the native path
 
 ## Native nested service fixtures
 
