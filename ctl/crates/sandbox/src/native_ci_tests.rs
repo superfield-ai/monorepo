@@ -65,6 +65,7 @@ impl Fake {
                     mounts: true,
                     storage_limit: true,
                     user_mapping: true,
+                    nested: NestedSupport::default(),
                 },
                 starts: 0,
                 started_mounts: Vec::new(),

@@ -1435,6 +1435,7 @@ pub mod identity;
 pub mod images;
 pub mod native_ci;
 pub mod native_execution;
+pub mod native_nest_wire;
 pub mod native_nested;
 pub mod native_wire;
 pub mod protected_runner;
