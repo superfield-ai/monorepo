@@ -105,6 +105,28 @@ Refusal before publication. `check_kind`, `check_intent`, `check_intents`, `pars
 
 Owner decisions open and recorded: (1) named timezones and daylight saving are unsupported until a timezone-database dependency is chosen by the buy-versus-build procedure. (2) The wiring of sources into `melt deploy` (config syntax, who owns the listener, timer and secret storage) belongs to `deploy.md` and is not built. (3) A real database-event feed over Postgres (`LISTEN` plus a durable events table) and a QUIC webhook ingress are not built. The `EventFeed` trait is the seam. (4) Real-process acceptance of these sources belongs to no feature yet.
 
+## Recovery acceptance
+
+Feature `melt-scheduler-recovery-acceptance`. Code: `crates/melt-runtime/tests/scheduler_recovery.rs`. Evidence class: advisory, fixture tier. The controller authority is the real `fastenv::reservations::Reservations` over a real ledger on disk. The launcher, the queue API, the queue state machine (`QueueModel`: claim token, rising fence, lease expiry and sweep, drain gate) and the effect destination (`Dest`: unique key, fence compare) are in-process fixtures. `Dest` is given the idempotency key and the fence. It is never given a queue token.
+
+What the tests show:
+
+- Reconciliation after controller or service death: a successor adopts the incarnation the provider launched for a dead controller's reservation and does not start a second one. A reservation nothing launched is released after the launch budget and replaced once. Replicas whose bound incarnations died while no controller ran are cleaned up by exact incarnation, and a process that came up under the same name is neither counted ready nor stopped. An unobserved queue, registry and idle list after the API dies change nothing. A predecessor's epoch is refused after the authority restarts, and capacity stays at `max`.
+- Queue to effect: a lost completion after a durable effect, a resumed stale worker, a slow-ready worker (claims nothing, times out, a late old incarnation is refused), a persisted restart backoff that survives a controller and authority restart, a claim after the drain gate, and a forced drain that abandons a live claim. The destination applies the effect once and refuses the older fence in each case.
+- Defeat runs. `removing_destination_deduplication_repeats_the_effect_and_the_repeat_is_detected` and the fence case in `a_resumed_stale_worker_cannot_overwrite_a_newer_claim_when_the_destination_compares_fences` run the same scenario with the destination guards off: the effect repeats or the stale write wins, and `Dest::violations` reports it, while the queue token still refuses the old claim. `adopting_by_service_name_controls_the_wrong_incarnation_and_the_exact_binding_does_not` shows a by-name adopter treating the replacement process as ready and stopping it, where the exact-incarnation binding does neither.
+
+NOT observed, so unsupported and not passed:
+
+- Real native containers. No container, cgroup or provider ran.
+- A real Postgres queue. `QueueModel` is a model. The Postgres queue-library tier of the effect cases is `crates/melt-worker/tests/effects.rs`, which does not run the `Worker` loop.
+- The scheduler, API and `Worker` loops as real processes, and a controller or service restart on real processes. Restarts here drop and reopen in-process objects over the on-disk ledger.
+- `QueueApi` over `melt-queue` and a `Launcher` over the fastenv provider now exist (feature `melt-scheduler-launcher-and-queue-adapters`, see "The launcher and queue adapters, as implemented"). A recovery run through those adapters against real native containers was not observed, so it stays unsupported here.
+
+Findings:
+
+- A process the provider starts under a bound replica's name, outside the authority, is not adopted and not stopped, and the scheduler does not report it as an orphan. Orphan reconciliation belongs to the `Launcher` over the provider (`melt-runtime-fastenv-provider`).
+- Both acceptance criteria of the feature stay open. The test plan requires the real-container run above.
+
 ## Authenticated API transport and caller binding
 
 Workers and scheduler controllers talk to the API server over mutual-TLS QUIC (`melt-quic`, `docs/decisions.md`, 2026-10-01). Workers never receive database credentials or open Postgres connections (`WorkerConfig::from_config` refuses any database key in the environment).
@@ -170,6 +192,7 @@ Fixture: `crates/melt-worker/tests/effects.rs`, on Postgres. It commits an effec
 | Source idempotency and authentication       | Library built, advisory                  | One queued task per source key. Bad HMAC or wrong feed identity enqueues nothing        |
 | Stable idempotency key and fence on `Task`  | Built, tested on Postgres                | Same key on every attempt, fence rises per claim. Only a destination that uses them is protected |
 | Destination dedupe and stale-writer refusal | Fixture only (`tests/effects.rs`)        | The application owns it. A destination without key or fence compare repeats effects   |
+| Recovery after controller or service death  | Fixture tier, advisory (`tests/scheduler_recovery.rs`) | Real containers, real Postgres queue and real-process restarts not observed: unsupported, not passed |
 | Exactly-once effects                        | Not offered                              | Tokens and heartbeats fence queue state only. Handlers may repeat and an old handler may keep running |
 
 ## Open decisions
