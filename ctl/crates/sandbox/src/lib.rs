@@ -1433,6 +1433,7 @@ pub mod egress_proxy;
 pub mod identity;
 // Hero Pass synthesis proposals (inert; see docs/prototypes/hero-pass/coverage.md).
 pub mod images;
+pub mod native_ci;
 pub mod native_execution;
 pub mod protected_runner;
 // Hero Pass proposal (inert; see docs/prototypes/hero-pass/coverage.md).
