@@ -664,7 +664,7 @@ fn expiry_cancel_and_unsupported_requests_leave_no_child() {
     assert_eq!(settle(&api, &a, &id, &["running"], 30), "running");
     assert_eq!(
         provider.fixture.live(),
-        [op.clone()],
+        vec![op.clone()],
         "the child runs on the provider"
     );
     std::thread::sleep(Duration::from_secs(2));
@@ -771,7 +771,7 @@ fn defeat_run_a_child_left_after_cancel_keeps_the_request_open_and_the_child_lis
         status != "interrupted" && status != "canceled",
         "a surviving child must keep the cancel open, got {status}"
     );
-    assert_eq!(provider.fixture.live(), [op.clone()]);
+    assert_eq!(provider.fixture.live(), vec![op.clone()]);
     assert_eq!(billed(&mut api, &usage), 0);
     // Once the provider really ends the child, the cancel closes.
     provider.fixture.ignore_stop(false);
