@@ -2568,7 +2568,6 @@ fn defeat_run_no_rollback_leaves_the_failed_version_serving() {
         .as_str()
         .unwrap()
         .to_string();
-    rollback_acceptance(&api, DOMAIN_A, &svc2).unwrap();
     provider
         .fixture
         .set_health(&svc2, melt_runtime::native_app::AppHealth::Unhealthy);
