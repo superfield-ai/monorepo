@@ -179,7 +179,12 @@ impl FixtureProvider {
             AppHealth::Unhealthy => HealthState::Unhealthy,
             AppHealth::Unobserved => HealthState::Unobserved,
         };
-        if let Some(i) = self.g().svcs.get_mut(service).and_then(|s| s.incs.last_mut()) {
+        if let Some(i) = self
+            .g()
+            .svcs
+            .get_mut(service)
+            .and_then(|s| s.incs.last_mut())
+        {
             i.health = health;
         }
     }

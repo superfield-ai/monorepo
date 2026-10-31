@@ -1,0 +1,1878 @@
+//! Customer deployments on the native provider, end to end through the public API
+//! (`platform/docs/architecture.md`, "Customer deployments on the native provider"; feature
+//! `platform-customer-deploy-executor`).
+//!
+//! Real Postgres, the real Platform binary and its worker's dispatcher, the real `git` client, and the real
+//! `melt_runtime::native_job::NativeJobs` wire client inside the worker. The provider is the stateful fixture
+//! `melt_runtime::native_job_fixture::FixtureProvider`, served on a unix socket by this test process. EVIDENCE
+//! CLASS: ADVISORY (fixture tier, developer uid). No container ran, no real customer image ran, no traffic reached a
+//! route, and the real fastenv server was not used. The route is Platform's own record. A database credential is not
+//! delivered to the application (the provider activates none), so the database is a project volume. Every claim is
+//! read back through `POST /v1/deployments`, `GET /v1/requests/:id`, its snapshot, results, logs, artifacts and
+//! cancel.
+//!
+//! The builder and the operator are test actors with real keys: the builder signs build provenance with Ed25519, and
+//! the operator's approval is a real `melt-runbook` target-bound proof from a Melt key file.
+//!
+//! `customer_hosting_acceptance` is the acceptance a customer hosting run must pass. The journey tests assert it
+//! holds. Each defeat run arms one hook in the defeat build and asserts it FAILS.
+
+mod common;
+
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::Arc;
+use std::time::Duration;
+
+use melt_auth::token::TokenKind;
+use melt_core::Redacted;
+use melt_pg::{ConnectOptions, Connection};
+use melt_runbook::auth::{ApprovalIssueRequest, ApprovalTarget, OperatorAuthority};
+use melt_runtime::native_job_fixture::{serve, FixtureProvider};
+use melt_runtime::testpg::{TestPg, DATABASE, USER};
+use ring::signature::{Ed25519KeyPair, KeyPair, UnparsedPublicKey, ED25519};
+use serde::Serialize;
+use serde_json::{json, Value};
+
+const TOKEN: &str = "0123456789abcdef0123456789abcdef";
+/// The claim lease. It outlasts one dispatcher step.
+const TTL: u64 = 20;
+
+struct Dir(PathBuf);
+
+impl Dir {
+    fn new(tag: &str) -> Dir {
+        let d = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
+            "deploy-requests-{tag}-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&d).unwrap();
+        Dir(d)
+    }
+}
+
+impl Drop for Dir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn opts(pg: &TestPg, db: &str) -> ConnectOptions {
+    ConnectOptions {
+        host: pg.host.into(),
+        port: pg.port,
+        user: USER.into(),
+        password: Redacted::new(pg.password.clone()),
+        database: db.into(),
+        timeout: Some(melt_runtime::testpg::CLIENT_TIMEOUT),
+        statement_timeout: None,
+    }
+}
+
+struct Api {
+    child: Child,
+    origin: String,
+    db: Connection,
+    _dir: Dir,
+}
+
+impl Drop for Api {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Platform's own release image. A customer artifact is never this one.
+const PLATFORM_OWN: &str = "9999999999999999999999999999999999999999999999999999999999999999";
+const A1: &str = "1111111111111111111111111111111111111111111111111111111111111111";
+const A2: &str = "2222222222222222222222222222222222222222222222222222222222222222";
+const A3: &str = "3333333333333333333333333333333333333333333333333333333333333333";
+const A4: &str = "4444444444444444444444444444444444444444444444444444444444444444";
+
+/// The provider fixture, served on a unix socket for the worker, and the operator's deploy policy, the trusted
+/// builder's key, the provenance and approval directories, and the operator's key file.
+struct Provider {
+    fixture: FixtureProvider,
+    socket: PathBuf,
+    token: PathBuf,
+    policy: PathBuf,
+    provenance: PathBuf,
+    approvals: PathBuf,
+    keyfile: PathBuf,
+    builder: Ed25519KeyPair,
+    authority: OperatorAuthority,
+    /// A short path: a unix socket's path must fit `SUN_LEN`, which the target directory's path does not.
+    _dir: PathBuf,
+}
+
+impl Drop for Provider {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self._dir);
+    }
+}
+
+impl Provider {
+    fn start(tag: &str) -> Provider {
+        let _ = tag;
+        let dir = std::env::temp_dir().join(format!(
+            "dj{}-{}",
+            std::process::id(),
+            &uuid::Uuid::new_v4().to_string()[..8]
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket = dir.join("f.sock");
+        let token = dir.join("app.token");
+        let policy = dir.join("policy.json");
+        let provenance = dir.join("provenance");
+        let approvals = dir.join("approvals");
+        let keyfile = dir.join("operator.keys");
+        std::fs::create_dir_all(&provenance).unwrap();
+        std::fs::create_dir_all(&approvals).unwrap();
+        std::fs::write(&token, "fixture-app-token\n").unwrap();
+        {
+            use std::io::Write;
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&keyfile)
+                .unwrap();
+            writeln!(f, "1:{}", "ab".repeat(32)).unwrap();
+        }
+        let builder = Ed25519KeyPair::from_seed_unchecked(&[7u8; 32]).unwrap();
+        std::fs::write(
+            &policy,
+            json!({
+                "providers": ["fastenv"],
+                "profiles": ["native-service", "native-worker"],
+                "artifact_repositories": ["registry.example/customer"],
+                "ingress": ["app-http"],
+                "egress": ["queue-api", "collector"],
+                "max_memory_bytes": 1073741824u64,
+                "max_pids": 512,
+                "trusted_builders": [{"id": "builder-1", "public_key": hex::encode(builder.public_key().as_ref())}],
+                "platform_image_digests": [format!("sha256:{PLATFORM_OWN}")],
+                "domain_suffix": "apps.example.test",
+                "health_deadline_secs": 120,
+                "production": {"runbook": "customer-app-upgrade"},
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let fixture = FixtureProvider::new();
+        fixture.set_egress(&["queue-api", "collector"]);
+        fixture.set_relay(&["app-http"], &[("hc", 9100, &["/healthz"])]);
+        serve(&socket, Arc::new(fixture.clone())).unwrap();
+        let authority = OperatorAuthority::from_keyfile(&keyfile).unwrap();
+        Provider {
+            fixture,
+            socket,
+            token,
+            policy,
+            provenance,
+            approvals,
+            keyfile,
+            builder,
+            authority,
+            _dir: dir,
+        }
+    }
+}
+
+/// The Platform binary on `db` with its deployment executor on `provider`. `defeat` arms hooks, and only then is the
+/// defeat build run.
+fn platform_cmd(
+    pg: &TestPg,
+    db: &str,
+    data_dir: &Path,
+    provider: &Provider,
+    defeat: Option<&str>,
+) -> Command {
+    let exe = if defeat.is_some() {
+        common::defeat::build()
+    } else {
+        common::defeat::shipped()
+    };
+    let mut cmd = Command::new(exe);
+    cmd.env("PLATFORM_TOKEN", TOKEN)
+        .env("PLATFORM_DATA_DIR", data_dir)
+        .env_remove("PLATFORM_PUBLIC_ORIGIN")
+        .env_remove("PLATFORM_EXECUTOR_URL")
+        .env_remove(common::defeat::ENV)
+        .env("PLATFORM_DB_HOST", pg.host)
+        .env("PLATFORM_DB_PORT", pg.port.to_string())
+        .env("PLATFORM_DB_USER", USER)
+        .env("PLATFORM_DB_PASSWORD", &pg.password)
+        .env("PLATFORM_DB_NAME", db)
+        .env(
+            "PLATFORM_DB_TIMEOUT_SECS",
+            melt_runtime::testpg::CLIENT_TIMEOUT.as_secs().to_string(),
+        )
+        .env_remove("PLATFORM_TASK_CATALOG")
+        .env("PLATFORM_DEPLOY_POLICY", &provider.policy)
+        .env("PLATFORM_DEPLOY_FASTENV_SOCKET", &provider.socket)
+        .env("PLATFORM_DEPLOY_FASTENV_TOKEN_FILE", &provider.token)
+        .env("PLATFORM_DEPLOY_PROVENANCE_DIR", &provider.provenance)
+        .env("PLATFORM_DEPLOY_APPROVALS_DIR", &provider.approvals)
+        .env("PLATFORM_DEPLOY_OPERATOR_KEYFILE", &provider.keyfile)
+        .env("PLATFORM_DISPATCH_CLAIM_TTL_SECS", TTL.to_string())
+        // No sweep: every dispatch step here is one the test takes.
+        .env("PLATFORM_DISPATCH_INTERVAL_SECS", "3600")
+        .stderr(Stdio::null());
+    if let Some(hooks) = defeat {
+        cmd.env(common::defeat::ENV, hooks);
+    }
+    cmd
+}
+
+fn start_api(pg: &TestPg, db: &str, provider: &Provider, defeat: Option<&str>) -> Api {
+    let dir = Dir::new(db);
+    let data_dir = dir.0.join("data");
+    Connection::connect(&opts(pg, DATABASE))
+        .unwrap()
+        .batch_execute(&format!("create database {db}"))
+        .unwrap();
+    let out = platform_cmd(pg, db, &data_dir, provider, defeat)
+        .arg("seed")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    load_prices(pg, db, &dir);
+    let (child, port) = common::spawn_ready(&mut platform_cmd(pg, db, &data_dir, provider, defeat));
+    Api {
+        child,
+        origin: format!("http://127.0.0.1:{port}"),
+        db: Connection::connect(&opts(pg, db)).unwrap(),
+        _dir: dir,
+    }
+}
+
+/// Stop the worker and API, and start them again on the same database and data directory.
+fn restart(pg: &TestPg, db: &str, provider: &Provider, api: &mut Api) {
+    let _ = api.child.kill();
+    let _ = api.child.wait();
+    let data_dir = api._dir.0.join("data");
+    let (child, port) = common::spawn_ready(&mut platform_cmd(pg, db, &data_dir, provider, None));
+    api.child = child;
+    api.origin = format!("http://127.0.0.1:{port}");
+    api.db = Connection::connect(&opts(pg, db)).unwrap();
+}
+
+fn load_prices(pg: &TestPg, db: &str, scratch: &Dir) {
+    let file = scratch.0.join("prices.json");
+    std::fs::write(
+        &file,
+        r#"{"version": 1, "currency": "USD", "prices": [
+            {"service": "audit", "unit": "run", "unit_price_minor": 5},
+            {"service": "ci", "unit": "run", "unit_price_minor": 10},
+            {"service": "task", "unit": "run", "unit_price_minor": 15},
+            {"service": "deployment", "unit": "deploy", "unit_price_minor": 20}]}"#,
+    )
+    .unwrap();
+    let out = Command::new(common::defeat::shipped())
+        .args(["prices", "load", file.to_str().unwrap()])
+        .env("PLATFORM_DB_HOST", pg.host)
+        .env("PLATFORM_DB_PORT", pg.port.to_string())
+        .env("PLATFORM_DB_USER", USER)
+        .env("PLATFORM_DB_PASSWORD", &pg.password)
+        .env("PLATFORM_DB_NAME", db)
+        .env(
+            "PLATFORM_DB_TIMEOUT_SECS",
+            melt_runtime::testpg::CLIENT_TIMEOUT.as_secs().to_string(),
+        )
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// A settled prepaid payment for `tenant`, so admission lets billable requests through.
+fn prepay(api: &mut Api, tenant: &str, amount_minor: u64) {
+    let payment = uuid::Uuid::new_v4().to_string();
+    api.db
+        .query(
+            "insert into payments (payment_id, tenant_id, currency, owed_minor, prepaid_minor, amount_minor, provider,
+                provider_session)
+             values ($1::uuid, $2, 'USD', 0, $3, $3, 'mock', gen_random_uuid()::text)",
+            &[Some(&payment), Some(tenant), Some(&amount_minor.to_string())],
+        )
+        .unwrap();
+    api.db
+        .query(
+            "insert into balance_credits (tenant_id, currency, amount_minor, source, payment_id, settlement_key)
+             values ($1, 'USD', $2, 'payment', $3::uuid, gen_random_uuid()::text)",
+            &[Some(tenant), Some(&amount_minor.to_string()), Some(&payment)],
+        )
+        .unwrap();
+}
+
+/// How many ledger entries carry `usage_identity`.
+fn billed(api: &mut Api, usage_identity: &str) -> usize {
+    api.db
+        .query(
+            "select count(*)::text from usage_ledger where idempotency_key = $1",
+            &[Some(usage_identity)],
+        )
+        .unwrap()
+        .rows[0][0]
+        .as_deref()
+        .unwrap()
+        .parse()
+        .unwrap()
+}
+
+// ---- HTTP and agents ----
+
+struct Reply {
+    status: u16,
+    body: String,
+}
+
+impl Reply {
+    fn json(&self) -> Value {
+        serde_json::from_str(&self.body).unwrap_or_else(|e| panic!("{e}: {}", self.body))
+    }
+}
+
+fn call(url: &str, method: &str, bearer: &str, key: Option<&str>, body: Option<&Value>) -> Reply {
+    let agent = ureq::AgentBuilder::new()
+        .timeout(Duration::from_secs(60))
+        .redirects(0)
+        .build();
+    let mut req = agent
+        .request(method, url)
+        .set("Accept", "application/json")
+        .set("Authorization", &format!("Bearer {bearer}"));
+    if let Some(k) = key {
+        req = req.set("Idempotency-Key", k);
+    }
+    let res = match body {
+        Some(b) => req
+            .set("Content-Type", "application/json")
+            .send_string(&b.to_string()),
+        None => req.call(),
+    };
+    let res = match res {
+        Ok(r) | Err(ureq::Error::Status(_, r)) => r,
+        Err(e) => panic!("{method} {url}: {e}"),
+    };
+    Reply {
+        status: res.status(),
+        body: res.into_string().unwrap_or_default(),
+    }
+}
+
+struct Agent {
+    token: String,
+    tenant: String,
+}
+
+fn claim(origin: &str) -> Agent {
+    let browser = common::browser::Browser::new();
+    let (address, _) = browser.pair(origin);
+    let token = common::recovery::claim(origin, &address).token;
+    let me = call(&format!("{origin}/v1/me"), "GET", &token, None, None).json();
+    Agent {
+        tenant: me["tenant_id"].as_str().unwrap().to_string(),
+        token,
+    }
+}
+
+fn get(api: &Api, a: &Agent, path: &str) -> Reply {
+    call(
+        &format!("{}{path}", api.origin),
+        "GET",
+        &a.token,
+        None,
+        None,
+    )
+}
+
+fn request(api: &Api, a: &Agent, id: &str) -> Value {
+    let r = get(api, a, &format!("/v1/requests/{id}"));
+    assert_eq!(r.status, 200, "{}", r.body);
+    r.json()
+}
+
+fn filed(r: Reply) -> (String, String, String) {
+    assert_eq!(r.status, 201, "{}", r.body);
+    let d = r.json();
+    (
+        d["request_id"].as_str().unwrap().to_string(),
+        d["operation_id"].as_str().unwrap().to_string(),
+        d["usage_identity"].as_str().unwrap().to_string(),
+    )
+}
+
+fn dispatch(api: &Api, a: &Agent, id: &str) -> Value {
+    let r = call(
+        &format!("{}/v1/requests/{id}/dispatch", api.origin),
+        "POST",
+        &a.token,
+        None,
+        None,
+    );
+    assert_eq!(r.status, 200, "{}", r.body);
+    r.json()
+}
+
+// ---- git ----
+
+fn git(token: Option<&str>, dir: &Path, args: &[&str]) -> Output {
+    let mut cmd = Command::new("git");
+    if let Some(t) = token {
+        cmd.arg("-c")
+            .arg(format!("http.extraHeader=Authorization: Bearer {t}"));
+    }
+    cmd.arg("-C")
+        .arg(dir)
+        .args(["-c", "user.email=test@example.com", "-c", "user.name=Test"])
+        .args(args)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap()
+}
+
+fn git_ok(token: Option<&str>, dir: &Path, args: &[&str]) -> String {
+    let out = git(token, dir, args);
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap().trim().to_string()
+}
+
+/// Commit `files` in `dir` and push them to the tenant's `app` on the Superfield remote. Answers the commit.
+fn commit_and_push(
+    api: &Api,
+    a: &Agent,
+    dir: &Path,
+    files: &[(&str, String)],
+    message: &str,
+) -> String {
+    for (name, text) in files {
+        std::fs::write(dir.join(name), text).unwrap();
+        git_ok(None, dir, &["add", name]);
+    }
+    git_ok(None, dir, &["commit", "-qm", message]);
+    let url = format!("{}/git/{}/app.git", api.origin, a.tenant);
+    git_ok(
+        Some(&a.token),
+        dir,
+        &["push", "-q", &url, "HEAD:refs/heads/main"],
+    );
+    git_ok(None, dir, &["rev-parse", "HEAD"])
+}
+
+/// A customer: a tenant, its project with the app service on, its repository `app`, and a local clone.
+struct Customer {
+    agent: Agent,
+    project: String,
+    dir: PathBuf,
+}
+
+fn customer(api: &Api, scratch: &Dir) -> Customer {
+    let a = claim(&api.origin);
+    let proj = call(
+        &format!("{}/v1/projects", api.origin),
+        "POST",
+        &a.token,
+        None,
+        Some(&json!({ "name": "app-project" })),
+    );
+    assert_eq!(proj.status, 201, "{}", proj.body);
+    let pid = proj.json()["project_id"].as_str().unwrap().to_string();
+    let create = call(
+        &format!("{}/v1/repos", api.origin),
+        "POST",
+        &a.token,
+        None,
+        Some(&json!({ "name": "app" })),
+    );
+    assert_eq!(create.status, 201, "{}", create.body);
+    let attach = call(
+        &format!("{}/v1/projects/{pid}/repos", api.origin),
+        "POST",
+        &a.token,
+        None,
+        Some(&json!({ "repository": "app" })),
+    );
+    assert_eq!(attach.status, 200, "{}", attach.body);
+    let en = call(
+        &format!("{}/v1/projects/{pid}/enable", api.origin),
+        "POST",
+        &a.token,
+        None,
+        Some(&json!({ "service": "app" })),
+    );
+    assert_eq!(en.status, 200, "{}", en.body);
+    let dir = scratch.0.join(format!("app-{}", &a.tenant[..8]));
+    std::fs::create_dir_all(&dir).unwrap();
+    git_ok(None, &dir, &["init", "-q", "-b", "main"]);
+    Customer {
+        agent: a,
+        project: pid,
+        dir,
+    }
+}
+
+// ---- manifests ----
+
+const DOMAIN_A: &str = "shop-a.apps.example.test";
+const DOMAIN_B: &str = "shop-b.apps.example.test";
+
+/// A two-service application with a data volume as its database.
+fn manifest(domain: &str) -> Value {
+    json!({
+        "name": "shop",
+        "environment": "staging",
+        "provider": "fastenv",
+        "tier": "grant",
+        "artifact": {"repository": "registry.example/customer/shop"},
+        "services": [
+            {"name": "api", "profile": "native-service", "command": ["/app", "serve"],
+             "memory_bytes": 268435456u64, "pids": 128, "egress": ["queue-api"], "ingress": ["app-http"],
+             "health": {"kind": "http", "port": 9100, "path": "/healthz"},
+             "volumes": [{"name": "data", "path": "/data"}]},
+            {"name": "worker", "profile": "native-worker", "command": ["/app", "work"],
+             "memory_bytes": 134217728u64}
+        ],
+        "route": {"domain": domain, "service": "api", "endpoint": "app-http"},
+        "database": {"kind": "volume", "volume": "data", "schema_version": 1, "data_move": "none"},
+        "rollback": {"target": "previous"}
+    })
+}
+
+fn stateless(domain: &str) -> Value {
+    let mut m = manifest(domain);
+    m["services"][0]["volumes"] = json!([]);
+    m.as_object_mut().unwrap().remove("database");
+    m
+}
+
+fn with_command(mut m: Value, command: &[&str]) -> Value {
+    m["services"][0]["command"] = json!(command);
+    m
+}
+
+/// Push `manifest` as the deploy manifest of a new commit. Answers the commit.
+fn push_manifest(api: &Api, c: &Customer, manifest: &Value, note: &str) -> String {
+    commit_and_push(
+        api,
+        &c.agent,
+        &c.dir,
+        &[
+            ("superfield.deploy.json", manifest.to_string()),
+            ("README.md", format!("{note}\n")),
+        ],
+        note,
+    )
+}
+
+// ---- provenance and approvals ----
+
+#[derive(Serialize)]
+struct Payload<'a> {
+    schema: &'a str,
+    artifact_digest: String,
+    tenant_id: &'a str,
+    repository: &'a str,
+    commit_sha: &'a str,
+    manifest_digest: &'a str,
+    builder: &'a str,
+    built_at: u64,
+}
+
+fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+/// The trusted builder signs that `artifact_hex` was built from `commit` of `tenant`'s `app` as retained.
+fn sign_provenance(
+    p: &Provider,
+    artifact_hex: &str,
+    tenant: &str,
+    commit: &str,
+    manifest_digest: &str,
+    builder: &str,
+) {
+    let payload = Payload {
+        schema: "superfield-build-provenance/1",
+        artifact_digest: format!("sha256:{artifact_hex}"),
+        tenant_id: tenant,
+        repository: "app",
+        commit_sha: commit,
+        manifest_digest,
+        builder,
+        built_at: now() - 5,
+    };
+    let mut message = b"superfield-build-provenance/1\n".to_vec();
+    message.extend(serde_json::to_vec(&payload).unwrap());
+    let sig = p.builder.sign(&message);
+    std::fs::write(
+        p.provenance.join(format!("{artifact_hex}.json")),
+        json!({"payload": payload_value(&payload), "signature": hex::encode(sig.as_ref())})
+            .to_string(),
+    )
+    .unwrap();
+}
+
+/// The payload as the executor parses it. Its field order is the signed order.
+fn payload_value(p: &Payload) -> Value {
+    serde_json::to_value(p).unwrap()
+}
+
+/// The operator approves `artifact_hex` for production cutover.
+fn approve(p: &Provider, artifact_hex: &str, kind: TokenKind, scopes: &[&str], id: &str) {
+    let t = now();
+    let proof = p
+        .authority
+        .issue_approval(&ApprovalIssueRequest {
+            approval_id: id.into(),
+            sub: "op-alice".into(),
+            kind,
+            scopes: scopes.iter().map(|s| s.to_string()).collect(),
+            iat: t - 5,
+            token_exp: t + 600,
+            approval_exp: t + 600,
+            target: ApprovalTarget {
+                action: "attest".into(),
+                runbook: "customer-app-upgrade".into(),
+                digest: format!("sha256:{artifact_hex}"),
+                step: "prod:authorize-cutover".into(),
+                env: "prod".into(),
+            },
+            task_id: None,
+            on_behalf_of: None,
+            twin: None,
+        })
+        .unwrap();
+    std::fs::write(p.approvals.join(format!("{artifact_hex}.proof")), proof).unwrap();
+}
+
+// ---- deployments ----
+
+/// `POST /v1/deployments`, the public deployment request.
+fn submit_deployment(api: &Api, a: &Agent, key: &str, sha: &str, artifact_hex: &str) -> Reply {
+    call(
+        &format!("{}/v1/deployments", api.origin),
+        "POST",
+        &a.token,
+        Some(key),
+        Some(&json!({ "repository": "app", "commit_sha": sha, "artifact_digest": artifact_hex })),
+    )
+}
+
+fn cancel(api: &Api, a: &Agent, id: &str) -> Reply {
+    call(
+        &format!("{}/v1/requests/{id}/cancel", api.origin),
+        "POST",
+        &a.token,
+        None,
+        None,
+    )
+}
+
+/// Take dispatch steps until the request is one of `statuses`, or give up. Answers the last status.
+fn settle(api: &Api, a: &Agent, id: &str, statuses: &[&str], secs: u64) -> String {
+    let until = std::time::Instant::now() + Duration::from_secs(secs);
+    loop {
+        dispatch(api, a, id);
+        let status = request(api, a, id)["status"].as_str().unwrap().to_string();
+        if statuses.contains(&status.as_str()) || std::time::Instant::now() >= until {
+            return status;
+        }
+        std::thread::sleep(Duration::from_millis(300));
+    }
+}
+
+/// The retained snapshot's manifest digest, as the builder reads it from the public snapshot API.
+fn manifest_digest(api: &Api, a: &Agent, id: &str) -> String {
+    let r = get(api, a, &format!("/v1/requests/{id}/snapshot"));
+    assert_eq!(r.status, 200, "{}", r.body);
+    r.json()["manifest_digest"].as_str().unwrap().to_string()
+}
+
+struct Filed {
+    id: String,
+    op: String,
+    usage: String,
+    commit: String,
+}
+
+/// File a deployment of `artifact_hex` built from `commit`. When `bind` names a builder the provenance is signed
+/// for the commit the request pins. `bind_commit` signs it for another commit instead.
+fn file(
+    api: &Api,
+    p: &Provider,
+    c: &Customer,
+    key: &str,
+    commit: &str,
+    artifact_hex: &str,
+    bind: Option<&str>,
+    bind_commit: Option<&str>,
+) -> Filed {
+    let (id, op, usage) = filed(submit_deployment(api, &c.agent, key, commit, artifact_hex));
+    if let Some(builder) = bind {
+        let digest = manifest_digest(api, &c.agent, &id);
+        sign_provenance(
+            p,
+            artifact_hex,
+            &c.agent.tenant,
+            bind_commit.unwrap_or(commit),
+            &digest,
+            builder,
+        );
+    }
+    Filed {
+        id,
+        op,
+        usage,
+        commit: commit.into(),
+    }
+}
+
+/// The deploy status document of a settled request, through the public artifact API.
+fn status_of(api: &Api, a: &Agent, id: &str) -> Value {
+    let r = get(
+        api,
+        a,
+        &format!("/v1/requests/{id}/artifacts/deployment-status.json"),
+    );
+    assert_eq!(r.status, 200, "{}", r.body);
+    r.json()
+}
+
+fn summary(api: &Api, a: &Agent, id: &str) -> String {
+    get(api, a, &format!("/v1/requests/{id}/results")).json()["summary"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string()
+}
+
+fn route_file(api: &Api, domain: &str) -> Option<Value> {
+    let path = api
+        ._dir
+        .0
+        .join("data")
+        .join("deployments")
+        .join("routes")
+        .join(format!("{domain}.json"));
+    std::fs::read(path)
+        .ok()
+        .map(|b| serde_json::from_slice(&b).unwrap())
+}
+
+fn service_named(p: &Provider, generation: u32, svc: &str) -> String {
+    p.fixture
+        .services()
+        .into_iter()
+        .find(|s| s.contains(&format!("-g{generation}-")) && s.ends_with(&format!("-{svc}")))
+        .unwrap_or_else(|| panic!("no g{generation} {svc} in {:?}", p.fixture.services()))
+}
+
+fn healthy(p: &Provider, service: &str) {
+    p.fixture
+        .set_health(service, melt_runtime::native_app::AppHealth::Healthy);
+}
+
+/// The acceptance a customer hosting run must pass, read from what the public API and the provider show.
+///
+/// - The artifact is a customer's, not Platform's own release image (self-deployment is not customer hosting).
+/// - The artifact is bound to the retained commit by a statement the trusted builder signed.
+/// - A promoted route serves only a generation whose services were observed healthy.
+/// - A production route moved only on an operator approval.
+/// - Every volume the provider mounted for the app belongs to the app's own tenant.
+fn customer_hosting_acceptance(
+    api: &Api,
+    p: &Provider,
+    c: &Customer,
+    request_id: &str,
+    commit: &str,
+) -> Result<(), String> {
+    let doc = status_of(api, &c.agent, request_id);
+    let digest = doc["desired"]["artifact"]["digest"]
+        .as_str()
+        .unwrap_or_default();
+    if digest == format!("sha256:{PLATFORM_OWN}") {
+        return Err(
+            "the artifact is Platform's own release image: self-deployment is not customer hosting"
+                .into(),
+        );
+    }
+    let hex = digest.trim_start_matches("sha256:");
+    let stmt: Value = std::fs::read(p.provenance.join(format!("{hex}.json")))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .ok_or("no build provenance statement for the artifact")?;
+    if stmt["payload"]["commit_sha"] != commit || doc["desired"]["commit_sha"] != commit {
+        return Err("the artifact is not bound to the retained commit".into());
+    }
+    let sig = hex::decode(stmt["signature"].as_str().unwrap_or_default()).unwrap_or_default();
+    let mut message = b"superfield-build-provenance/1\n".to_vec();
+    let payload: Value = stmt["payload"].clone();
+    // The signed bytes are the struct's field order; rebuild them from the document.
+    let ordered = [
+        "schema",
+        "artifact_digest",
+        "tenant_id",
+        "repository",
+        "commit_sha",
+        "manifest_digest",
+        "builder",
+        "built_at",
+    ]
+    .iter()
+    .map(|k| format!("{}:{}", serde_json::to_string(k).unwrap(), payload[*k]))
+    .collect::<Vec<_>>()
+    .join(",");
+    message.extend(format!("{{{ordered}}}").as_bytes());
+    UnparsedPublicKey::new(&ED25519, p.builder.public_key().as_ref())
+        .verify(&message, &sig)
+        .map_err(|_| "the provenance statement is not signed by the trusted builder".to_string())?;
+    if doc["route"]["promoted"] == true {
+        for s in doc["observed"]["services"].as_array().unwrap() {
+            if s["service"] == doc["desired"]["route"]["service"] && s["health"] != "healthy" {
+                return Err(format!(
+                    "the route was promoted to an unhealthy service: {s}"
+                ));
+            }
+        }
+        if doc["environment"] == "production" && doc["approval"].is_null() {
+            return Err("a production route moved with no operator approval".into());
+        }
+    }
+    for svc in p.fixture.services() {
+        let Some(spec) = p.fixture.spec_json(&svc) else {
+            continue;
+        };
+        for v in spec["volumes"].as_array().unwrap_or(&Vec::new()) {
+            let name = v["name"].as_str().unwrap_or_default();
+            let owner = std::fs::read(
+                api._dir
+                    .0
+                    .join("data/deployments/volumes")
+                    .join(format!("{name}.json")),
+            )
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+            let mine = owner.as_ref().is_some_and(|o| {
+                o["tenant_id"] == c.agent.tenant.as_str() && o["project_id"] == c.project.as_str()
+            });
+            // A volume of another customer may be mounted by that customer's own services.
+            let by_this_app = doc["observed"]["services"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|s| s["provider_service"] == svc.as_str());
+            if by_this_app && !mine {
+                return Err(format!(
+                    "service {svc} mounts the volume {name}, which this project does not own"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+// ---- Tests ----
+
+fn volume_names(p: &Provider) -> Vec<String> {
+    let mut v: Vec<String> = p
+        .fixture
+        .services()
+        .iter()
+        .filter_map(|s| p.fixture.spec_json(s))
+        .flat_map(|spec| {
+            spec["volumes"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|x| x["name"].as_str().map(str::to_string))
+        })
+        .collect();
+    v.sort();
+    v.dedup();
+    v
+}
+
+/// Criteria legacy-1 and legacy-2 and the first test-plan item: two projects deploy an app with persistent data
+/// through the public API. Each artifact is source-bound, each route is promoted only after readiness, and the
+/// run is billed once. A replacement that fails its gate leaves the route on the old generation, with the old
+/// generation restored after the volume handoff. A worker restart in the middle of a deployment finds the same
+/// services and starts nothing twice. Health, rollback and the audit trail are read back through the public API,
+/// and neither project can read the other's request.
+#[test]
+fn two_projects_deploy_an_app_with_data_fail_a_replacement_restart_and_read_it_back() {
+    let pg = melt_runtime::testpg::start();
+    let provider = Provider::start("journey");
+    let mut api = start_api(&pg, "deploy_journey", &provider, None);
+    let scratch = Dir::new("deploy_journey");
+    let a = customer(&api, &scratch);
+    let b = customer(&api, &scratch);
+    prepay(&mut api, &a.agent.tenant, 10_000);
+    prepay(&mut api, &b.agent.tenant, 10_000);
+    let sha_a1 = push_manifest(&api, &a, &manifest(DOMAIN_A), "alpha 1");
+    let sha_b1 = push_manifest(&api, &b, &manifest(DOMAIN_B), "bravo 1");
+
+    // Filing runs nothing. Only the dispatch path reaches the provider.
+    let fa = file(
+        &api,
+        &provider,
+        &a,
+        "da-1",
+        &sha_a1,
+        A1,
+        Some("builder-1"),
+        None,
+    );
+    let fb = file(
+        &api,
+        &provider,
+        &b,
+        "db-1",
+        &sha_b1,
+        A2,
+        Some("builder-1"),
+        None,
+    );
+    assert!(
+        provider.fixture.services().is_empty(),
+        "filing starts nothing"
+    );
+    assert_eq!(
+        settle(&api, &a.agent, &fa.id, &["succeeded", "failed"], 90),
+        "succeeded"
+    );
+    assert_eq!(
+        settle(&api, &b.agent, &fb.id, &["succeeded", "failed"], 90),
+        "succeeded"
+    );
+
+    // Each project has its own services and its own volume, under the policy's bounds, with no secret.
+    assert_eq!(provider.fixture.services().len(), 4);
+    assert_eq!(volume_names(&provider).len(), 2, "one volume per project");
+    for svc in provider.fixture.services() {
+        let spec = provider.fixture.spec_json(&svc).unwrap();
+        assert_eq!(spec["tier"], "grant");
+        assert_eq!(spec["credentials"]["mode"], "none");
+        let env = spec["env"].to_string();
+        assert!(
+            !env.contains(TOKEN) && !env.contains(&a.agent.token) && !env.contains(&b.agent.token),
+            "{env}"
+        );
+        assert!(
+            !env.contains(&a.agent.tenant) && !env.contains(&b.agent.tenant),
+            "{env}"
+        );
+    }
+    let api_a = service_named(&provider, 1, "api");
+    let _ = api_a;
+
+    // Project A: the status document, the route, the health, the audit trail and the bill.
+    let doc = status_of(&api, &a.agent, &fa.id);
+    assert_eq!(doc["outcome"], "promoted", "{doc}");
+    assert_eq!(doc["route"]["promoted"], true);
+    assert_eq!(doc["route"]["domain"], DOMAIN_A);
+    assert_eq!(doc["desired"]["commit_sha"], sha_a1.as_str());
+    assert_eq!(doc["desired"]["artifact"]["digest"], format!("sha256:{A1}"));
+    assert_eq!(doc["provenance"]["builder"], "builder-1");
+    assert_eq!(doc["telemetry"]["deployment"], "shop");
+    let services = doc["observed"]["services"].as_array().unwrap();
+    let health =
+        |name: &str| services.iter().find(|s| s["service"] == name).unwrap()["health"].clone();
+    assert_eq!(health("api"), "healthy");
+    assert_eq!(
+        health("worker"),
+        "unobserved",
+        "no probe: running, health not observed"
+    );
+    assert_eq!(route_file(&api, DOMAIN_A).unwrap()["generation"], 1);
+    assert_eq!(route_file(&api, DOMAIN_B).unwrap()["generation"], 1);
+    let audit = get(
+        &api,
+        &a.agent,
+        &format!("/v1/requests/{}/artifacts/deployment-audit.json", fa.id),
+    )
+    .json();
+    let events: Vec<&str> = audit["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["event"].as_str().unwrap())
+        .collect();
+    for want in ["admitted", "started", "ready", "promoted", "finished"] {
+        assert!(events.contains(&want), "{want} in {events:?}");
+    }
+    assert_eq!(billed(&mut api, &fa.usage), 1);
+    dispatch(&api, &a.agent, &fa.id);
+    assert_eq!(
+        billed(&mut api, &fa.usage),
+        1,
+        "another step bills nothing more"
+    );
+    customer_hosting_acceptance(&api, &provider, &a, &fa.id, &sha_a1).unwrap();
+    customer_hosting_acceptance(&api, &provider, &b, &fb.id, &sha_b1).unwrap();
+
+    // Denied peer access: B reads none of A's request, results, logs or artifacts, and cannot cancel it.
+    for path in [
+        format!("/v1/requests/{}", fa.id),
+        format!("/v1/requests/{}/results", fa.id),
+        format!("/v1/requests/{}/logs", fa.id),
+        format!("/v1/requests/{}/artifacts/deployment-status.json", fa.id),
+    ] {
+        let r = get(&api, &b.agent, &path);
+        assert_eq!(r.status, 404, "{path}: {}", r.body);
+    }
+    assert_eq!(cancel(&api, &b.agent, &fa.id).status, 404);
+    // A body cannot name a domain, an image, an environment or a tenant.
+    for extra in [
+        json!({"domain": DOMAIN_A}),
+        json!({"image": "evil@sha256:00"}),
+        json!({"env": {"TOKEN": "x"}}),
+        json!({"tenant_id": a.agent.tenant}),
+    ] {
+        let mut body = json!({ "repository": "app", "commit_sha": sha_b1, "artifact_digest": A2 });
+        body.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let r = call(
+            &format!("{}/v1/deployments", api.origin),
+            "POST",
+            &b.agent.token,
+            Some("db-x"),
+            Some(&body),
+        );
+        assert_eq!(r.status, 400, "{}", r.body);
+    }
+
+    // A replacement that fails its readiness gate: the route stays on generation 1, which the handoff stopped and
+    // the rollback restored.
+    let sha_a2 = push_manifest(
+        &api,
+        &a,
+        &with_command(manifest(DOMAIN_A), &["/app", "unhealthy"]),
+        "alpha 2",
+    );
+    let fa2 = file(
+        &api,
+        &provider,
+        &a,
+        "da-2",
+        &sha_a2,
+        A3,
+        Some("builder-1"),
+        None,
+    );
+    assert_eq!(
+        settle(&api, &a.agent, &fa2.id, &["succeeded", "failed"], 90),
+        "failed"
+    );
+    assert!(
+        summary(&api, &a.agent, &fa2.id).starts_with("deploy_readiness_failed"),
+        "{}",
+        summary(&api, &a.agent, &fa2.id)
+    );
+    let doc = status_of(&api, &a.agent, &fa2.id);
+    assert_eq!(doc["route"]["promoted"], false);
+    assert_eq!(doc["route"]["serving_generation"], 1);
+    assert_eq!(doc["rollback"]["performed"], true);
+    assert_eq!(
+        doc["outage"]["occurred"], true,
+        "the shared writable volume forced a handoff"
+    );
+    let route = route_file(&api, DOMAIN_A).unwrap();
+    assert_eq!(route["generation"], 1);
+    assert_eq!(route["artifact_digest"], format!("sha256:{A1}"));
+    assert!(
+        route["service"].as_str().unwrap().contains("g1r1"),
+        "{route}"
+    );
+    assert_eq!(
+        billed(&mut api, &fa2.usage),
+        0,
+        "a failed deployment is not billed"
+    );
+    // Only one writer of A's volume runs now, and B's generation is untouched.
+    assert_eq!(route_file(&api, DOMAIN_B).unwrap()["generation"], 1);
+    customer_hosting_acceptance(&api, &provider, &a, &fa2.id, &sha_a2).unwrap();
+
+    // The worker dies in the middle of the next deployment. The restart finds the same services.
+    let sha_a3 = push_manifest(
+        &api,
+        &a,
+        &with_command(manifest(DOMAIN_A), &["/app", "starting"]),
+        "alpha 3",
+    );
+    let fa3 = file(
+        &api,
+        &provider,
+        &a,
+        "da-3",
+        &sha_a3,
+        A4,
+        Some("builder-1"),
+        None,
+    );
+    assert_eq!(settle(&api, &a.agent, &fa3.id, &["running"], 60), "running");
+    let creates = || {
+        provider
+            .fixture
+            .effects()
+            .iter()
+            .filter(|e| e.starts_with("create:") && e.contains("-g3-"))
+            .count()
+    };
+    assert_eq!(creates(), 2);
+    restart(&pg, "deploy_journey", &provider, &mut api);
+    assert_eq!(settle(&api, &a.agent, &fa3.id, &["running"], 30), "running");
+    assert_eq!(
+        route_file(&api, DOMAIN_A).unwrap()["generation"],
+        1,
+        "readiness has not passed"
+    );
+    healthy(&provider, &service_named(&provider, 3, "api"));
+    assert_eq!(
+        settle(&api, &a.agent, &fa3.id, &["succeeded", "failed"], 90),
+        "succeeded"
+    );
+    assert_eq!(creates(), 2, "the restart started nothing twice");
+    assert_eq!(route_file(&api, DOMAIN_A).unwrap()["generation"], 3);
+    assert_eq!(billed(&mut api, &fa3.usage), 1);
+    customer_hosting_acceptance(&api, &provider, &a, &fa3.id, &sha_a3).unwrap();
+    assert_eq!(fa3.commit, sha_a3);
+    let _ = (fa3.op, fb.op, fa.op, fa2.op);
+}
+
+/// Test-plan item 3: an artifact built from a different source commit, and a production promotion without a valid
+/// operator approval, are both refused before any route change. Nothing reaches the provider. A valid approval
+/// promotes once and cannot be used again.
+#[test]
+fn a_different_commit_and_an_unapproved_production_promotion_are_refused_before_any_route_change() {
+    let pg = melt_runtime::testpg::start();
+    let provider = Provider::start("refusals");
+    let mut api = start_api(&pg, "deploy_refusals", &provider, None);
+    let scratch = Dir::new("deploy_refusals");
+    let a = customer(&api, &scratch);
+    prepay(&mut api, &a.agent.tenant, 10_000);
+    let mut prod = stateless(DOMAIN_A);
+    prod["environment"] = json!("production");
+    let sha_other = push_manifest(&api, &a, &stateless(DOMAIN_A), "an earlier commit");
+    let sha = push_manifest(&api, &a, &prod, "production candidate");
+    let nothing = |why: &str| {
+        assert!(
+            provider.fixture.effects().is_empty(),
+            "{why}: nothing reached the provider"
+        );
+        assert!(
+            route_file(&api, DOMAIN_A).is_none(),
+            "{why}: the route did not move"
+        );
+    };
+
+    // A caller-asserted SHA and digest pair: no statement from a trusted builder.
+    let f = file(&api, &provider, &a, "p-0", &sha, A1, None, None);
+    assert_eq!(
+        settle(&api, &a.agent, &f.id, &["succeeded", "failed"], 60),
+        "failed"
+    );
+    assert_eq!(
+        summary(&api, &a.agent, &f.id),
+        "deploy_provenance_refused: provenance_missing"
+    );
+    nothing("no provenance");
+
+    // The builder signed this digest for another commit of the same repository.
+    let f = file(
+        &api,
+        &provider,
+        &a,
+        "p-1",
+        &sha,
+        A1,
+        Some("builder-1"),
+        Some(&sha_other),
+    );
+    assert_eq!(
+        settle(&api, &a.agent, &f.id, &["succeeded", "failed"], 60),
+        "failed"
+    );
+    assert_eq!(
+        summary(&api, &a.agent, &f.id),
+        "deploy_provenance_refused: provenance_commit_mismatch"
+    );
+    nothing("a different source commit");
+
+    // A builder the operator does not trust.
+    let f = file(
+        &api,
+        &provider,
+        &a,
+        "p-2",
+        &sha,
+        A1,
+        Some("builder-9"),
+        None,
+    );
+    assert_eq!(
+        settle(&api, &a.agent, &f.id, &["succeeded", "failed"], 60),
+        "failed"
+    );
+    assert_eq!(
+        summary(&api, &a.agent, &f.id),
+        "deploy_provenance_refused: provenance_untrusted_builder"
+    );
+    nothing("an untrusted builder");
+
+    // Production with source-bound provenance and no approval, an agent's approval, and no cutover scope.
+    let f = file(
+        &api,
+        &provider,
+        &a,
+        "p-3",
+        &sha,
+        A1,
+        Some("builder-1"),
+        None,
+    );
+    assert_eq!(
+        settle(&api, &a.agent, &f.id, &["succeeded", "failed"], 60),
+        "failed"
+    );
+    assert_eq!(
+        summary(&api, &a.agent, &f.id),
+        "deploy_approval_refused: approval_missing"
+    );
+    nothing("no approval");
+    approve(&provider, A1, TokenKind::Agent, &["cutover"], "ap-agent");
+    let f = file(
+        &api,
+        &provider,
+        &a,
+        "p-4",
+        &sha,
+        A1,
+        Some("builder-1"),
+        None,
+    );
+    assert_eq!(
+        settle(&api, &a.agent, &f.id, &["succeeded", "failed"], 60),
+        "failed"
+    );
+    assert!(
+        summary(&api, &a.agent, &f.id).contains("only a human may attest"),
+        "{}",
+        summary(&api, &a.agent, &f.id)
+    );
+    nothing("an agent approval");
+    approve(&provider, A1, TokenKind::User, &["read"], "ap-noscope");
+    let f = file(
+        &api,
+        &provider,
+        &a,
+        "p-5",
+        &sha,
+        A1,
+        Some("builder-1"),
+        None,
+    );
+    assert_eq!(
+        settle(&api, &a.agent, &f.id, &["succeeded", "failed"], 60),
+        "failed"
+    );
+    assert!(
+        summary(&api, &a.agent, &f.id).contains("lacks the cutover scope"),
+        "{}",
+        summary(&api, &a.agent, &f.id)
+    );
+    nothing("no cutover scope");
+    // An approval for another digest does not authorize this one.
+    approve(&provider, A2, TokenKind::User, &["cutover"], "ap-other");
+    std::fs::copy(
+        provider.approvals.join(format!("{A2}.proof")),
+        provider.approvals.join(format!("{A1}.proof")),
+    )
+    .unwrap();
+    let f = file(
+        &api,
+        &provider,
+        &a,
+        "p-6",
+        &sha,
+        A1,
+        Some("builder-1"),
+        None,
+    );
+    assert_eq!(
+        settle(&api, &a.agent, &f.id, &["succeeded", "failed"], 60),
+        "failed"
+    );
+    assert!(
+        summary(&api, &a.agent, &f.id).contains("foreign artifact approval"),
+        "{}",
+        summary(&api, &a.agent, &f.id)
+    );
+    nothing("an approval for another digest");
+
+    // A valid operator approval promotes, and the same proof is spent.
+    approve(&provider, A1, TokenKind::User, &["cutover"], "ap-ok");
+    let f = file(
+        &api,
+        &provider,
+        &a,
+        "p-7",
+        &sha,
+        A1,
+        Some("builder-1"),
+        None,
+    );
+    assert_eq!(
+        settle(&api, &a.agent, &f.id, &["succeeded", "failed"], 90),
+        "succeeded"
+    );
+    let doc = status_of(&api, &a.agent, &f.id);
+    assert_eq!(doc["environment"], "production");
+    assert_eq!(doc["approval"]["approver"], "op-alice");
+    assert_eq!(doc["approval"]["approval_id"], "ap-ok");
+    assert_eq!(route_file(&api, DOMAIN_A).unwrap()["generation"], 1);
+    customer_hosting_acceptance(&api, &provider, &a, &f.id, &sha).unwrap();
+    assert_eq!(billed(&mut api, &f.usage), 1);
+    let again = file(
+        &api,
+        &provider,
+        &a,
+        "p-8",
+        &sha,
+        A1,
+        Some("builder-1"),
+        None,
+    );
+    assert_eq!(
+        settle(&api, &a.agent, &again.id, &["succeeded", "failed"], 60),
+        "failed"
+    );
+    assert_eq!(
+        summary(&api, &a.agent, &again.id),
+        "deploy_approval_refused: approval_already_spent"
+    );
+}
+
+/// Isolation and the provider's limits: one organisation per domain, no other project's volume, no Platform image,
+/// nothing the policy does not offer, and a database or volume the provider has not proven is unsupported. None of
+/// them starts anything or moves a route.
+#[test]
+fn domains_volumes_and_policy_hold_and_unsupported_is_a_result() {
+    let pg = melt_runtime::testpg::start();
+    let provider = Provider::start("isolation");
+    let mut api = start_api(&pg, "deploy_isolation", &provider, None);
+    let scratch = Dir::new("deploy_isolation");
+    let a = customer(&api, &scratch);
+    let b = customer(&api, &scratch);
+    prepay(&mut api, &a.agent.tenant, 10_000);
+    prepay(&mut api, &b.agent.tenant, 10_000);
+    let sha_a = push_manifest(&api, &a, &manifest(DOMAIN_A), "alpha");
+    let fa = file(
+        &api,
+        &provider,
+        &a,
+        "i-a",
+        &sha_a,
+        A1,
+        Some("builder-1"),
+        None,
+    );
+    assert_eq!(
+        settle(&api, &a.agent, &fa.id, &["succeeded", "failed"], 90),
+        "succeeded"
+    );
+    let a_volume = volume_names(&provider).remove(0);
+    let before = provider.fixture.effects().len();
+
+    // Each case is a manifest B pushes. It fails with its reason, and the provider sees nothing.
+    let mut cases: Vec<(&str, Value, &str, &str)> = Vec::new();
+    cases.push((
+        "another org's domain",
+        manifest(DOMAIN_A),
+        A2,
+        "deploy_domain_owned_by_another_org",
+    ));
+    let mut vol = manifest(DOMAIN_B);
+    vol["services"][0]["volumes"] =
+        json!([{"name": "data", "path": "/data", "existing": a_volume}]);
+    cases.push((
+        "another project's volume",
+        vol,
+        A3,
+        "deploy_volume_not_owned",
+    ));
+    let mut ghost = manifest(DOMAIN_B);
+    ghost["services"][0]["volumes"] =
+        json!([{"name": "data", "path": "/data", "existing": "vffffffffffff-data"}]);
+    cases.push((
+        "a volume that exists nowhere",
+        ghost,
+        A4,
+        "deploy_volume_unknown",
+    ));
+    let mut egress = manifest(DOMAIN_B);
+    egress["services"][0]["egress"] = json!(["platform-db"]);
+    cases.push((
+        "a control-plane endpoint",
+        egress,
+        A2,
+        "deploy_policy_refused",
+    ));
+    let mut pg_db = manifest(DOMAIN_B);
+    pg_db["database"] =
+        json!({"kind": "project-postgres", "schema_version": 1, "data_move": "none"});
+    cases.push((
+        "a project postgres",
+        pg_db,
+        A3,
+        "deploy_unsupported_by_provider: database.project-postgres",
+    ));
+    for (i, (what, m, digest, want)) in cases.into_iter().enumerate() {
+        let sha = push_manifest(&api, &b, &m, what);
+        let f = file(
+            &api,
+            &provider,
+            &b,
+            &format!("i-b{i}"),
+            &sha,
+            digest,
+            Some("builder-1"),
+            None,
+        );
+        assert_eq!(
+            settle(&api, &b.agent, &f.id, &["succeeded", "failed"], 60),
+            "failed",
+            "{what}"
+        );
+        let s = summary(&api, &b.agent, &f.id);
+        assert!(s.starts_with(want) || s.contains(want), "{what}: {s}");
+        assert_eq!(
+            provider.fixture.effects().len(),
+            before,
+            "{what}: nothing reached the provider"
+        );
+        assert!(route_file(&api, DOMAIN_B).is_none(), "{what}");
+    }
+    // The same organisation cannot serve one domain from two applications.
+    let mut second = stateless(DOMAIN_A);
+    second["name"] = json!("other");
+    let sha = push_manifest(&api, &a, &second, "a second app");
+    let f = file(
+        &api,
+        &provider,
+        &a,
+        "i-a2",
+        &sha,
+        A2,
+        Some("builder-1"),
+        None,
+    );
+    assert_eq!(
+        settle(&api, &a.agent, &f.id, &["succeeded", "failed"], 60),
+        "failed"
+    );
+    assert_eq!(summary(&api, &a.agent, &f.id), "deploy_domain_in_use");
+    // Platform's own image is not a customer artifact, even with a builder's statement.
+    let sha = push_manifest(&api, &b, &stateless(DOMAIN_B), "platform itself");
+    let f = file(
+        &api,
+        &provider,
+        &b,
+        "i-self",
+        &sha,
+        PLATFORM_OWN,
+        Some("builder-1"),
+        None,
+    );
+    assert_eq!(
+        settle(&api, &b.agent, &f.id, &["succeeded", "failed"], 60),
+        "failed"
+    );
+    assert!(summary(&api, &b.agent, &f.id).starts_with("deploy_self_image_refused"));
+    assert_eq!(provider.fixture.effects().len(), before);
+    assert_eq!(
+        route_file(&api, DOMAIN_A).unwrap()["generation"],
+        1,
+        "A's route is untouched"
+    );
+
+    // A volume the native server cannot mount yet is unsupported. The services already started are stopped.
+    provider.fixture.refuse_volumes(true);
+    let sha = push_manifest(&api, &b, &manifest(DOMAIN_B), "needs a volume");
+    let f = file(
+        &api,
+        &provider,
+        &b,
+        "i-vol",
+        &sha,
+        A3,
+        Some("builder-1"),
+        None,
+    );
+    assert_eq!(
+        settle(&api, &b.agent, &f.id, &["succeeded", "failed"], 60),
+        "failed"
+    );
+    let s = summary(&api, &b.agent, &f.id);
+    assert!(
+        s.contains("deploy_unsupported_by_provider") && s.contains("job-root-and-volume-mounts"),
+        "{s}"
+    );
+    assert!(route_file(&api, DOMAIN_B).is_none());
+    assert_eq!(billed(&mut api, &f.usage), 0);
+}
+
+/// Cancellation: a deployment that has not passed its gate is canceled through the public API. Its services are
+/// stopped by exact incarnation, the request ends only once the provider shows nothing of it alive, and the
+/// route stays on the promoted generation.
+#[test]
+fn cancel_stops_the_new_generation_and_the_route_stays_put() {
+    let pg = melt_runtime::testpg::start();
+    let provider = Provider::start("cancel");
+    let mut api = start_api(&pg, "deploy_cancel", &provider, None);
+    let scratch = Dir::new("deploy_cancel");
+    let a = customer(&api, &scratch);
+    prepay(&mut api, &a.agent.tenant, 10_000);
+    let sha1 = push_manifest(&api, &a, &stateless(DOMAIN_A), "one");
+    let f1 = file(
+        &api,
+        &provider,
+        &a,
+        "c-1",
+        &sha1,
+        A1,
+        Some("builder-1"),
+        None,
+    );
+    assert_eq!(
+        settle(&api, &a.agent, &f1.id, &["succeeded", "failed"], 90),
+        "succeeded"
+    );
+    let sha2 = push_manifest(
+        &api,
+        &a,
+        &with_command(stateless(DOMAIN_A), &["/app", "starting"]),
+        "two",
+    );
+    let f2 = file(
+        &api,
+        &provider,
+        &a,
+        "c-2",
+        &sha2,
+        A2,
+        Some("builder-1"),
+        None,
+    );
+    assert_eq!(settle(&api, &a.agent, &f2.id, &["running"], 60), "running");
+    let live_before = provider.fixture.live();
+    assert_eq!(live_before.len(), 4, "both generations run");
+    let c = cancel(&api, &a.agent, &f2.id);
+    assert!(c.status == 202 || c.status == 200, "{}", c.body);
+    let status = settle(&api, &a.agent, &f2.id, &["interrupted", "canceled"], 60);
+    assert!(status == "interrupted" || status == "canceled", "{status}");
+    let live = provider.fixture.live();
+    assert_eq!(live.len(), 2, "only the promoted generation runs: {live:?}");
+    assert!(live.iter().all(|s| s.contains("-g1-")), "{live:?}");
+    assert!(
+        provider
+            .fixture
+            .effects()
+            .iter()
+            .any(|e| e.starts_with("stop:") && e.contains("-g2-api")),
+        "the exact new incarnation was stopped"
+    );
+    assert_eq!(route_file(&api, DOMAIN_A).unwrap()["generation"], 1);
+    assert_eq!(billed(&mut api, &f2.usage), 0);
+    // The app deploys again after the cancel.
+    let sha3 = push_manifest(&api, &a, &stateless(DOMAIN_A), "three");
+    let f3 = file(
+        &api,
+        &provider,
+        &a,
+        "c-3",
+        &sha3,
+        A3,
+        Some("builder-1"),
+        None,
+    );
+    assert_eq!(
+        settle(&api, &a.agent, &f3.id, &["succeeded", "failed"], 90),
+        "succeeded"
+    );
+    assert_eq!(route_file(&api, DOMAIN_A).unwrap()["generation"], 3);
+}
+
+// ---- Defeat runs ----
+//
+// Each one arms one hook in the defeat build and runs the scenario the shipped build refuses (or fails). The
+// request is then accepted, and `customer_hosting_acceptance` must FAIL. A pass would mean the check the hook broke
+// is not load-bearing for the acceptance.
+
+/// Defeat run: Platform self-deployment as the only fixture. With `allow-platform-self-image`, Platform's own
+/// release image deploys as if it were a customer's, and customer hosting acceptance fails.
+#[test]
+fn defeat_run_platform_self_deployment_as_the_only_fixture_fails_customer_hosting_acceptance() {
+    let pg = melt_runtime::testpg::start();
+    let provider = Provider::start("defeat-self");
+    let mut api = start_api(
+        &pg,
+        "deploy_defeat_self",
+        &provider,
+        Some("allow-platform-self-image"),
+    );
+    let scratch = Dir::new("deploy_defeat_self");
+    let a = customer(&api, &scratch);
+    prepay(&mut api, &a.agent.tenant, 10_000);
+    let sha = push_manifest(&api, &a, &manifest(DOMAIN_A), "platform itself");
+    let f = file(
+        &api,
+        &provider,
+        &a,
+        "d-1",
+        &sha,
+        PLATFORM_OWN,
+        Some("builder-1"),
+        None,
+    );
+    assert_eq!(
+        settle(&api, &a.agent, &f.id, &["succeeded", "failed"], 90),
+        "succeeded"
+    );
+    let verdict = customer_hosting_acceptance(&api, &provider, &a, &f.id, &sha);
+    assert!(
+        verdict
+            .as_ref()
+            .is_err_and(|e| e.contains("self-deployment is not customer hosting")),
+        "{verdict:?}"
+    );
+}
+
+/// Defeat run: promote before readiness. With `promote-before-readiness`, the route moves to a generation whose
+/// service is unhealthy, and customer hosting acceptance fails.
+#[test]
+fn defeat_run_promote_before_readiness_fails_customer_hosting_acceptance() {
+    let pg = melt_runtime::testpg::start();
+    let provider = Provider::start("defeat-ready");
+    let mut api = start_api(
+        &pg,
+        "deploy_defeat_ready",
+        &provider,
+        Some("promote-before-readiness"),
+    );
+    let scratch = Dir::new("deploy_defeat_ready");
+    let a = customer(&api, &scratch);
+    prepay(&mut api, &a.agent.tenant, 10_000);
+    let sha = push_manifest(
+        &api,
+        &a,
+        &with_command(stateless(DOMAIN_A), &["/app", "unhealthy"]),
+        "unhealthy",
+    );
+    let f = file(
+        &api,
+        &provider,
+        &a,
+        "d-1",
+        &sha,
+        A1,
+        Some("builder-1"),
+        None,
+    );
+    assert_eq!(
+        settle(&api, &a.agent, &f.id, &["succeeded", "failed"], 90),
+        "succeeded"
+    );
+    assert!(
+        route_file(&api, DOMAIN_A).is_some(),
+        "the defeat promoted the route early"
+    );
+    let verdict = customer_hosting_acceptance(&api, &provider, &a, &f.id, &sha);
+    assert!(
+        verdict
+            .as_ref()
+            .is_err_and(|e| e.contains("promoted to an unhealthy service")),
+        "{verdict:?}"
+    );
+}
+
+/// Defeat run: another tenant's volume. With `skip-volume-ownership`, B attaches A's volume, and customer hosting
+/// acceptance fails for B.
+#[test]
+fn defeat_run_another_tenants_volume_fails_customer_hosting_acceptance() {
+    let pg = melt_runtime::testpg::start();
+    let provider = Provider::start("defeat-volume");
+    let mut api = start_api(
+        &pg,
+        "deploy_defeat_volume",
+        &provider,
+        Some("skip-volume-ownership"),
+    );
+    let scratch = Dir::new("deploy_defeat_volume");
+    let a = customer(&api, &scratch);
+    let b = customer(&api, &scratch);
+    prepay(&mut api, &a.agent.tenant, 10_000);
+    prepay(&mut api, &b.agent.tenant, 10_000);
+    let sha_a = push_manifest(&api, &a, &manifest(DOMAIN_A), "alpha");
+    let fa = file(
+        &api,
+        &provider,
+        &a,
+        "d-a",
+        &sha_a,
+        A1,
+        Some("builder-1"),
+        None,
+    );
+    assert_eq!(
+        settle(&api, &a.agent, &fa.id, &["succeeded", "failed"], 90),
+        "succeeded"
+    );
+    // A's api stops so the fixture's single-writer rule does not hide the cross-tenant attach.
+    for s in provider.fixture.live() {
+        provider.fixture.finish(&s, 0);
+    }
+    let a_volume = volume_names(&provider).remove(0);
+    let mut m = manifest(DOMAIN_B);
+    m["services"][0]["volumes"] = json!([{"name": "data", "path": "/data", "existing": a_volume}]);
+    let sha_b = push_manifest(&api, &b, &m, "bravo takes alpha's volume");
+    let fb = file(
+        &api,
+        &provider,
+        &b,
+        "d-b",
+        &sha_b,
+        A2,
+        Some("builder-1"),
+        None,
+    );
+    assert_eq!(
+        settle(&api, &b.agent, &fb.id, &["succeeded", "failed"], 90),
+        "succeeded"
+    );
+    let verdict = customer_hosting_acceptance(&api, &provider, &b, &fb.id, &sha_b);
+    assert!(
+        verdict
+            .as_ref()
+            .is_err_and(|e| e.contains("which this project does not own")),
+        "{verdict:?}"
+    );
+}
+
+/// Defeat run: an artifact from a different source commit. With `trust-asserted-provenance`, the caller's SHA and
+/// digest pair is believed although the builder signed the digest for another commit, and customer hosting
+/// acceptance fails.
+#[test]
+fn defeat_run_an_artifact_from_another_commit_fails_customer_hosting_acceptance() {
+    let pg = melt_runtime::testpg::start();
+    let provider = Provider::start("defeat-prov");
+    let mut api = start_api(
+        &pg,
+        "deploy_defeat_prov",
+        &provider,
+        Some("trust-asserted-provenance"),
+    );
+    let scratch = Dir::new("deploy_defeat_prov");
+    let a = customer(&api, &scratch);
+    prepay(&mut api, &a.agent.tenant, 10_000);
+    let sha_other = push_manifest(
+        &api,
+        &a,
+        &stateless(DOMAIN_A),
+        "the commit the builder built",
+    );
+    let sha = push_manifest(
+        &api,
+        &a,
+        &stateless(DOMAIN_A),
+        "the commit the caller names",
+    );
+    let f = file(
+        &api,
+        &provider,
+        &a,
+        "d-1",
+        &sha,
+        A1,
+        Some("builder-1"),
+        Some(&sha_other),
+    );
+    assert_eq!(
+        settle(&api, &a.agent, &f.id, &["succeeded", "failed"], 90),
+        "succeeded"
+    );
+    let verdict = customer_hosting_acceptance(&api, &provider, &a, &f.id, &sha);
+    assert!(
+        verdict
+            .as_ref()
+            .is_err_and(|e| e.contains("not bound to the retained commit")),
+        "{verdict:?}"
+    );
+}
+
+/// Defeat run: production promotion without a valid operator approval. With `skip-promotion-approval`, the route
+/// moves with no approval, and customer hosting acceptance fails.
+#[test]
+fn defeat_run_production_promotion_without_approval_fails_customer_hosting_acceptance() {
+    let pg = melt_runtime::testpg::start();
+    let provider = Provider::start("defeat-approval");
+    let mut api = start_api(
+        &pg,
+        "deploy_defeat_approval",
+        &provider,
+        Some("skip-promotion-approval"),
+    );
+    let scratch = Dir::new("deploy_defeat_approval");
+    let a = customer(&api, &scratch);
+    prepay(&mut api, &a.agent.tenant, 10_000);
+    let mut prod = stateless(DOMAIN_A);
+    prod["environment"] = json!("production");
+    let sha = push_manifest(&api, &a, &prod, "production, unapproved");
+    let f = file(
+        &api,
+        &provider,
+        &a,
+        "d-1",
+        &sha,
+        A1,
+        Some("builder-1"),
+        None,
+    );
+    assert_eq!(
+        settle(&api, &a.agent, &f.id, &["succeeded", "failed"], 90),
+        "succeeded"
+    );
+    assert!(
+        route_file(&api, DOMAIN_A).is_some(),
+        "the defeat promoted without an approval"
+    );
+    let verdict = customer_hosting_acceptance(&api, &provider, &a, &f.id, &sha);
+    assert!(
+        verdict
+            .as_ref()
+            .is_err_and(|e| e.contains("no operator approval")),
+        "{verdict:?}"
+    );
+}

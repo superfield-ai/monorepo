@@ -74,14 +74,9 @@ fn exec_on(
     let jobs = Arc::new(NativeJobs::new(Arc::new(provider.clone()), "apps", SESSION).unwrap());
     let c = clock.clone();
     let policy = Policy::parse(&policy_json(&builder(), true)).unwrap();
-    DeployExecutor::new(
-        jobs,
-        root.to_path_buf(),
-        policy,
-        Some(authority.verifier()),
-    )
-    .unwrap()
-    .with_clock(Arc::new(move || c.load(Ordering::SeqCst)))
+    DeployExecutor::new(jobs, root.to_path_buf(), policy, Some(authority.verifier()))
+        .unwrap()
+        .with_clock(Arc::new(move || c.load(Ordering::SeqCst)))
 }
 
 fn h(tag: &str) -> H {
@@ -196,7 +191,14 @@ fn snapshot(root: &Path, tenant: &str, commit: &str, manifest: &Value) -> Source
 }
 
 /// Write a provenance statement the trusted builder signed.
-fn provenance(h: &H, artifact_hex: &str, tenant: &str, commit: &str, src: &Source, builder_id: &str) {
+fn provenance(
+    h: &H,
+    artifact_hex: &str,
+    tenant: &str,
+    commit: &str,
+    src: &Source,
+    builder_id: &str,
+) {
     let payload = json!({
         "schema": PROVENANCE_SCHEMA,
         "artifact_digest": format!("sha256:{artifact_hex}"),
@@ -291,7 +293,15 @@ fn live(h: &H) -> Vec<String> {
 }
 
 /// An operator approval proof for `artifact_hex`, written where the executor looks for it.
-fn approve(h: &H, artifact_hex: &str, kind: TokenKind, scopes: &[&str], id: &str, iat: u64, exp: u64) {
+fn approve(
+    h: &H,
+    artifact_hex: &str,
+    kind: TokenKind,
+    scopes: &[&str],
+    id: &str,
+    iat: u64,
+    exp: u64,
+) {
     let proof = h
         .authority
         .issue_approval(&ApprovalIssueRequest {
@@ -368,9 +378,17 @@ fn a_source_bound_artifact_deploys_passes_its_gate_and_promotes_the_route() {
     assert_eq!(spec["image"]["digest"], format!("sha256:{A1}"));
     assert_eq!(spec["volumes"][0]["read_only"], false);
     // The audit trail is the tenant's, and the report carries it.
-    let audit = fs::read_to_string(h.root.join("deployments/audit").join(format!("{TENANT}.jsonl"))).unwrap();
+    let audit = fs::read_to_string(
+        h.root
+            .join("deployments/audit")
+            .join(format!("{TENANT}.jsonl")),
+    )
+    .unwrap();
     assert!(audit.contains("\"event\":\"promoted\""), "{audit}");
-    assert!(r.artifacts.iter().any(|a| a.name == "deployment-audit.json"));
+    assert!(r
+        .artifacts
+        .iter()
+        .any(|a| a.name == "deployment-audit.json"));
     // A repeat of the lookup changes nothing.
     let before = h.provider.effects().len();
     assert_eq!(report(&h, "op-1").status, "succeeded");
@@ -391,11 +409,23 @@ fn a_restart_of_the_executor_resumes_the_deployment_without_starting_anything_tw
     h.exec = exec_on(&h.root, &h.provider, &h.clock, &h.authority);
     assert_eq!(report(&h, "op-r").status, "running");
     assert_eq!(h.provider.effects(), effects, "nothing started twice");
-    let api = h.provider.services().into_iter().find(|s| s.ends_with("-api")).unwrap();
+    let api = h
+        .provider
+        .services()
+        .into_iter()
+        .find(|s| s.ends_with("-api"))
+        .unwrap();
     h.provider.set_health(&api, AppHealth::Healthy);
     let r = settle(&h, "op-r");
     assert_eq!(r.status, "succeeded", "{r:?}");
-    assert_eq!(h.provider.effects().iter().filter(|e| e.starts_with("create:")).count(), 2);
+    assert_eq!(
+        h.provider
+            .effects()
+            .iter()
+            .filter(|e| e.starts_with("create:"))
+            .count(),
+        2
+    );
 }
 
 #[test]
@@ -411,7 +441,13 @@ fn a_replacement_that_fails_its_gate_leaves_the_route_and_the_old_generation_alo
     assert_eq!(h.exec.submit(&o2), Submit::Accepted);
     let r = settle(&h, "op-2");
     assert_eq!(r.status, "failed", "{r:?}");
-    assert!(r.error.as_deref().unwrap().starts_with("deploy_readiness_failed"), "{r:?}");
+    assert!(
+        r.error
+            .as_deref()
+            .unwrap()
+            .starts_with("deploy_readiness_failed"),
+        "{r:?}"
+    );
     assert!(clean(&r), "the failed generation's services are stopped");
     let doc = status_doc(&r);
     assert_eq!(doc["route"]["promoted"], false);
@@ -428,17 +464,26 @@ fn a_replacement_that_fails_its_gate_leaves_the_route_and_the_old_generation_alo
 #[test]
 fn a_good_replacement_promotes_then_retires_the_old_generation() {
     let h = h("upgrade");
-    assert_eq!(h.exec.submit(&good(&h, "op-1", &stateless(), A1)), Submit::Accepted);
+    assert_eq!(
+        h.exec.submit(&good(&h, "op-1", &stateless(), A1)),
+        Submit::Accepted
+    );
     assert_eq!(settle(&h, "op-1").status, "succeeded");
     let old = live(&h);
-    assert_eq!(h.exec.submit(&good(&h, "op-2", &stateless(), A2)), Submit::Accepted);
+    assert_eq!(
+        h.exec.submit(&good(&h, "op-2", &stateless(), A2)),
+        Submit::Accepted
+    );
     let r = settle(&h, "op-2");
     assert_eq!(r.status, "succeeded", "{r:?}");
     let route = h.exec.route("shop.apps.example.test").unwrap().unwrap();
     assert_eq!(route["generation"], 2);
     let now_live = live(&h);
     assert_eq!(now_live.len(), 2);
-    assert!(old.iter().all(|s| !now_live.contains(s)), "the old generation stopped");
+    assert!(
+        old.iter().all(|s| !now_live.contains(s)),
+        "the old generation stopped"
+    );
 }
 
 #[test]
@@ -457,27 +502,49 @@ fn a_second_deployment_of_the_same_app_is_refused_while_one_is_in_flight() {
 #[test]
 fn a_shared_writable_volume_stops_the_old_generation_first_and_records_the_outage() {
     let h = h("handoff");
-    assert_eq!(h.exec.submit(&good(&h, "op-1", &manifest(), A1)), Submit::Accepted);
+    assert_eq!(
+        h.exec.submit(&good(&h, "op-1", &manifest(), A1)),
+        Submit::Accepted
+    );
     assert_eq!(settle(&h, "op-1").status, "succeeded");
     let vol = format!("v{}-data", &sha_hex(&[TENANT, PROJECT])[..12]);
     assert_eq!(h.provider.volume_users(&vol).len(), 1);
     h.clock.fetch_add(5, Ordering::SeqCst);
-    assert_eq!(h.exec.submit(&good(&h, "op-2", &manifest(), A2)), Submit::Accepted);
+    assert_eq!(
+        h.exec.submit(&good(&h, "op-2", &manifest(), A2)),
+        Submit::Accepted
+    );
     let r = settle(&h, "op-2");
     assert_eq!(r.status, "succeeded", "{r:?}");
     let doc = status_doc(&r);
     assert_eq!(doc["outage"]["occurred"], true);
-    assert_eq!(h.provider.volume_users(&vol).len(), 1, "one writer at a time");
+    assert_eq!(
+        h.provider.volume_users(&vol).len(),
+        1,
+        "one writer at a time"
+    );
     let effects = h.provider.effects();
-    let stop = effects.iter().position(|e| e.starts_with("stop:") && e.contains("-g1-api")).unwrap();
-    let start = effects.iter().position(|e| e.starts_with("activate:") && e.contains("-g2-api")).unwrap();
-    assert!(stop < start, "the old writer stopped before the new one started: {effects:?}");
+    let stop = effects
+        .iter()
+        .position(|e| e.starts_with("stop:") && e.contains("-g1-api"))
+        .unwrap();
+    let start = effects
+        .iter()
+        .position(|e| e.starts_with("activate:") && e.contains("-g2-api"))
+        .unwrap();
+    assert!(
+        stop < start,
+        "the old writer stopped before the new one started: {effects:?}"
+    );
 }
 
 #[test]
 fn a_failed_gate_after_a_handoff_restores_the_previous_generation() {
     let h = h("restore");
-    assert_eq!(h.exec.submit(&good(&h, "op-1", &manifest(), A1)), Submit::Accepted);
+    assert_eq!(
+        h.exec.submit(&good(&h, "op-1", &manifest(), A1)),
+        Submit::Accepted
+    );
     assert_eq!(settle(&h, "op-1").status, "succeeded");
     let mut bad = manifest();
     bad["services"][0]["command"] = json!(["/app", "unhealthy"]);
@@ -491,7 +558,10 @@ fn a_failed_gate_after_a_handoff_restores_the_previous_generation() {
     // Generation 1 runs again under a restore copy, and the route follows it.
     let route = h.exec.route("shop.apps.example.test").unwrap().unwrap();
     assert_eq!(route["generation"], 1);
-    assert!(route["service"].as_str().unwrap().contains("g1r1"), "{route}");
+    assert!(
+        route["service"].as_str().unwrap().contains("g1r1"),
+        "{route}"
+    );
     let vol = format!("v{}-data", &sha_hex(&[TENANT, PROJECT])[..12]);
     assert_eq!(h.provider.volume_users(&vol).len(), 1);
     assert!(clean(&r));
@@ -500,12 +570,18 @@ fn a_failed_gate_after_a_handoff_restores_the_previous_generation() {
 #[test]
 fn a_handoff_needs_the_previous_generation_kept_as_the_rollback_target() {
     let h = h("norollback");
-    assert_eq!(h.exec.submit(&good(&h, "op-1", &manifest(), A1)), Submit::Accepted);
+    assert_eq!(
+        h.exec.submit(&good(&h, "op-1", &manifest(), A1)),
+        Submit::Accepted
+    );
     assert_eq!(settle(&h, "op-1").status, "succeeded");
     let mut m = manifest();
     m["rollback"]["target"] = json!("none");
     let (_, detail) = refused(h.exec.submit(&good(&h, "op-2", &m, A2)));
-    assert!(detail.starts_with("deploy_rollback_target_required"), "{detail}");
+    assert!(
+        detail.starts_with("deploy_rollback_target_required"),
+        "{detail}"
+    );
     assert_eq!(live(&h).len(), 2, "generation 1 is untouched");
 }
 
@@ -531,7 +607,10 @@ fn an_artifact_built_from_a_different_commit_is_refused_before_any_route_change(
     // The builder signed this digest for another commit of the same repository.
     provenance(&h, A1, TENANT, OTHER_COMMIT, &src, "builder-1");
     let (_, detail) = refused(h.exec.submit(&op("op-1", TENANT, COMMIT, &src, A1)));
-    assert_eq!(detail, "deploy_provenance_refused: provenance_commit_mismatch");
+    assert_eq!(
+        detail,
+        "deploy_provenance_refused: provenance_commit_mismatch"
+    );
     assert!(h.provider.effects().is_empty());
     assert!(h.exec.route("shop.apps.example.test").unwrap().is_none());
 }
@@ -547,8 +626,12 @@ fn provenance_for_another_tenant_another_artifact_or_another_source_is_refused()
     // A statement for A1 laid at A2's name.
     provenance(&h, A1, TENANT, COMMIT, &src, "builder-1");
     fs::copy(
-        h.root.join("deployments/provenance").join(format!("{A1}.json")),
-        h.root.join("deployments/provenance").join(format!("{A2}.json")),
+        h.root
+            .join("deployments/provenance")
+            .join(format!("{A1}.json")),
+        h.root
+            .join("deployments/provenance")
+            .join(format!("{A2}.json")),
     )
     .unwrap();
     let (_, d) = refused(h.exec.submit(&op("op-2", TENANT, COMMIT, &src, A2)));
@@ -569,7 +652,10 @@ fn an_untrusted_builder_and_a_forged_signature_are_refused() {
     let (_, d) = refused(h.exec.submit(&op("op-1", TENANT, COMMIT, &src, A1)));
     assert_eq!(d, "deploy_provenance_refused: provenance_untrusted_builder");
     provenance(&h, A1, TENANT, COMMIT, &src, "builder-1");
-    let path = h.root.join("deployments/provenance").join(format!("{A1}.json"));
+    let path = h
+        .root
+        .join("deployments/provenance")
+        .join(format!("{A1}.json"));
     let mut doc: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     doc["payload"]["built_at"] = json!(NOW - 11);
     fs::write(&path, doc.to_string()).unwrap();
@@ -598,24 +684,60 @@ fn a_production_promotion_without_a_valid_operator_approval_is_refused_before_an
     let (_, d) = refused(h.exec.submit(&o));
     assert_eq!(d, "deploy_approval_refused: approval_missing");
     // A proof for another digest.
-    approve(&h, A2, TokenKind::User, &["cutover"], "ap-2", NOW - 5, NOW + 600);
+    approve(
+        &h,
+        A2,
+        TokenKind::User,
+        &["cutover"],
+        "ap-2",
+        NOW - 5,
+        NOW + 600,
+    );
     fs::copy(
-        h.root.join("deployments/approvals").join(format!("{A2}.proof")),
-        h.root.join("deployments/approvals").join(format!("{A1}.proof")),
+        h.root
+            .join("deployments/approvals")
+            .join(format!("{A2}.proof")),
+        h.root
+            .join("deployments/approvals")
+            .join(format!("{A1}.proof")),
     )
     .unwrap();
     let (_, d) = refused(h.exec.submit(&o));
     assert!(d.contains("foreign artifact approval"), "{d}");
     // An agent's proof.
-    approve(&h, A1, TokenKind::Agent, &["cutover"], "ap-3", NOW - 5, NOW + 600);
+    approve(
+        &h,
+        A1,
+        TokenKind::Agent,
+        &["cutover"],
+        "ap-3",
+        NOW - 5,
+        NOW + 600,
+    );
     let (_, d) = refused(h.exec.submit(&o));
     assert!(d.contains("only a human may attest"), "{d}");
     // A human without the cutover scope.
-    approve(&h, A1, TokenKind::User, &["read"], "ap-4", NOW - 5, NOW + 600);
+    approve(
+        &h,
+        A1,
+        TokenKind::User,
+        &["read"],
+        "ap-4",
+        NOW - 5,
+        NOW + 600,
+    );
     let (_, d) = refused(h.exec.submit(&o));
     assert!(d.contains("lacks the cutover scope"), "{d}");
     // An expired proof.
-    approve(&h, A1, TokenKind::User, &["cutover"], "ap-5", NOW - 700, NOW - 100);
+    approve(
+        &h,
+        A1,
+        TokenKind::User,
+        &["cutover"],
+        "ap-5",
+        NOW - 700,
+        NOW - 100,
+    );
     let (_, d) = refused(h.exec.submit(&o));
     assert!(d.contains("expired"), "{d}");
     assert!(h.provider.effects().is_empty());
@@ -625,7 +747,15 @@ fn a_production_promotion_without_a_valid_operator_approval_is_refused_before_an
 #[test]
 fn a_production_deployment_with_a_valid_approval_promotes_and_the_approval_is_spent_once() {
     let h = h("approved");
-    approve(&h, A1, TokenKind::User, &["cutover"], "ap-1", NOW - 5, NOW + 600);
+    approve(
+        &h,
+        A1,
+        TokenKind::User,
+        &["cutover"],
+        "ap-1",
+        NOW - 5,
+        NOW + 600,
+    );
     let o = good(&h, "op-1", &production(), A1);
     assert_eq!(h.exec.submit(&o), Submit::Accepted);
     let r = settle(&h, "op-1");
@@ -642,18 +772,37 @@ fn a_production_deployment_with_a_valid_approval_promotes_and_the_approval_is_sp
 #[test]
 fn an_approval_that_lapses_before_promotion_stops_the_deployment_and_leaves_the_route() {
     let h = h("lapse");
-    approve(&h, A1, TokenKind::User, &["cutover"], "ap-1", NOW - 5, NOW + 20);
+    approve(
+        &h,
+        A1,
+        TokenKind::User,
+        &["cutover"],
+        "ap-1",
+        NOW - 5,
+        NOW + 20,
+    );
     let mut m = production();
     m["services"][0]["command"] = json!(["/app", "starting"]);
     let o = good(&h, "op-1", &m, A1);
     assert_eq!(h.exec.submit(&o), Submit::Accepted);
     assert_eq!(report(&h, "op-1").status, "running");
-    let api = h.provider.services().into_iter().find(|s| s.ends_with("-api")).unwrap();
+    let api = h
+        .provider
+        .services()
+        .into_iter()
+        .find(|s| s.ends_with("-api"))
+        .unwrap();
     h.provider.set_health(&api, AppHealth::Healthy);
     h.clock.fetch_add(100, Ordering::SeqCst);
     let r = settle(&h, "op-1");
     assert_eq!(r.status, "failed", "{r:?}");
-    assert!(r.error.as_deref().unwrap().starts_with("deploy_approval_refused"), "{r:?}");
+    assert!(
+        r.error
+            .as_deref()
+            .unwrap()
+            .starts_with("deploy_approval_refused"),
+        "{r:?}"
+    );
     assert!(h.exec.route("shop.apps.example.test").unwrap().is_none());
     assert!(clean(&r));
 }
@@ -663,8 +812,17 @@ fn the_master_seed_and_data_move_policy_holds_for_production() {
     let h = h("seed");
     let mut m = production();
     m["services"][0]["volumes"] = json!([{"name": "data", "path": "/data"}]);
-    m["database"] = json!({"kind": "volume", "volume": "data", "schema_version": 2, "data_move": "none"});
-    approve(&h, A1, TokenKind::User, &["cutover"], "ap-1", NOW - 5, NOW + 600);
+    m["database"] =
+        json!({"kind": "volume", "volume": "data", "schema_version": 2, "data_move": "none"});
+    approve(
+        &h,
+        A1,
+        TokenKind::User,
+        &["cutover"],
+        "ap-1",
+        NOW - 5,
+        NOW + 600,
+    );
     // A schema without the master seed is refused.
     let (_, d) = refused(h.exec.submit(&good(&h, "op-0", &m, A1)));
     assert!(d.starts_with("deploy_seed_missing"), "{d}");
@@ -681,12 +839,26 @@ fn the_master_seed_and_data_move_policy_holds_for_production() {
     let r = settle(&h, "op-1");
     assert_eq!(r.status, "succeeded", "{r:?}");
     let effects = h.provider.effects();
-    let seed_at = effects.iter().position(|e| e.contains("-seed") && e.starts_with("activate:")).unwrap();
-    let api_at = effects.iter().position(|e| e.contains("-g1-api") && e.starts_with("activate:")).unwrap();
+    let seed_at = effects
+        .iter()
+        .position(|e| e.contains("-seed") && e.starts_with("activate:"))
+        .unwrap();
+    let api_at = effects
+        .iter()
+        .position(|e| e.contains("-g1-api") && e.starts_with("activate:"))
+        .unwrap();
     assert!(seed_at < api_at, "{effects:?}");
     assert_eq!(status_doc(&r)["desired"]["database"]["schema_version"], 2);
     // A lower schema version never goes back.
-    approve(&h, A2, TokenKind::User, &["cutover"], "ap-2", NOW - 5, NOW + 600);
+    approve(
+        &h,
+        A2,
+        TokenKind::User,
+        &["cutover"],
+        "ap-2",
+        NOW - 5,
+        NOW + 600,
+    );
     let mut down = m.clone();
     down["database"]["schema_version"] = json!(1);
     let (_, d) = refused(h.exec.submit(&good(&h, "op-2", &down, A2)));
@@ -700,11 +872,25 @@ fn a_failed_seed_stops_the_rollout_before_any_service_starts() {
     m["services"][0]["volumes"] = json!([{"name": "data", "path": "/data"}]);
     m["database"] = json!({"kind": "volume", "volume": "data", "schema_version": 1, "data_move": "none",
                            "seed_command": ["/app", "exit", "1"]});
-    approve(&h, A1, TokenKind::User, &["cutover"], "ap-1", NOW - 5, NOW + 600);
+    approve(
+        &h,
+        A1,
+        TokenKind::User,
+        &["cutover"],
+        "ap-1",
+        NOW - 5,
+        NOW + 600,
+    );
     assert_eq!(h.exec.submit(&good(&h, "op-1", &m, A1)), Submit::Accepted);
     let r = settle(&h, "op-1");
     assert_eq!(r.status, "failed", "{r:?}");
-    assert!(r.error.as_deref().unwrap().starts_with("deploy_seed_failed"), "{r:?}");
+    assert!(
+        r.error
+            .as_deref()
+            .unwrap()
+            .starts_with("deploy_seed_failed"),
+        "{r:?}"
+    );
     assert!(!h.provider.effects().iter().any(|e| e.contains("-g1-api")));
     assert!(h.exec.route("shop.apps.example.test").unwrap().is_none());
 }
@@ -714,7 +900,10 @@ fn a_failed_seed_stops_the_rollout_before_any_service_starts() {
 #[test]
 fn another_projects_volume_cannot_be_attached() {
     let h = h("volumes");
-    assert_eq!(h.exec.submit(&good(&h, "op-1", &manifest(), A1)), Submit::Accepted);
+    assert_eq!(
+        h.exec.submit(&good(&h, "op-1", &manifest(), A1)),
+        Submit::Accepted
+    );
     assert_eq!(settle(&h, "op-1").status, "succeeded");
     let vol = format!("v{}-data", &sha_hex(&[TENANT, PROJECT])[..12]);
     // Another organisation names the first one's volume by its provider name.
@@ -727,7 +916,8 @@ fn another_projects_volume_cannot_be_attached() {
     let (_, d) = refused(h.exec.submit(&op("op-9", OTHER_TENANT, COMMIT, &src, A2)));
     assert_eq!(d, "deploy_volume_not_owned");
     // A volume that exists nowhere is not adopted either.
-    m["services"][0]["volumes"] = json!([{"name": "data", "path": "/data", "existing": "vzzzzzzzzzzzz-data"}]);
+    m["services"][0]["volumes"] =
+        json!([{"name": "data", "path": "/data", "existing": "vzzzzzzzzzzzz-data"}]);
     let src = snapshot(&h.root, OTHER_TENANT, COMMIT, &m);
     provenance(&h, A3, OTHER_TENANT, COMMIT, &src, "builder-1");
     let (_, d) = refused(h.exec.submit(&op("op-10", OTHER_TENANT, COMMIT, &src, A3)));
@@ -738,7 +928,10 @@ fn another_projects_volume_cannot_be_attached() {
 #[test]
 fn one_organisation_owns_a_domain() {
     let h = h("domains");
-    assert_eq!(h.exec.submit(&good(&h, "op-1", &stateless(), A1)), Submit::Accepted);
+    assert_eq!(
+        h.exec.submit(&good(&h, "op-1", &stateless(), A1)),
+        Submit::Accepted
+    );
     assert_eq!(settle(&h, "op-1").status, "succeeded");
     // Another organisation asks for the same domain.
     let m = stateless();
@@ -752,7 +945,10 @@ fn one_organisation_owns_a_domain() {
     let o = good(&h, "op-3", &second, A3);
     let (_, d) = refused(h.exec.submit(&o));
     assert_eq!(d, "deploy_domain_in_use");
-    assert_eq!(h.exec.route("shop.apps.example.test").unwrap().unwrap()["generation"], 1);
+    assert_eq!(
+        h.exec.route("shop.apps.example.test").unwrap().unwrap()["generation"],
+        1
+    );
 }
 
 // ---- policy and the provider ----
@@ -761,20 +957,61 @@ fn one_organisation_owns_a_domain() {
 fn a_manifest_that_asks_for_more_than_the_policy_offers_is_refused() {
     let h = h("policy");
     let cases: Vec<(&str, Box<dyn Fn(&mut Value)>)> = vec![
-        ("egress", Box::new(|m| m["services"][0]["egress"] = json!(["platform-db"]))),
-        ("ingress", Box::new(|m| m["services"][0]["ingress"] = json!(["admin-http"]))),
-        ("memory", Box::new(|m| m["services"][0]["memory_bytes"] = json!(1u64 << 40))),
-        ("profile", Box::new(|m| m["services"][0]["profile"] = json!("local-app"))),
+        (
+            "egress",
+            Box::new(|m| m["services"][0]["egress"] = json!(["platform-db"])),
+        ),
+        (
+            "ingress",
+            Box::new(|m| m["services"][0]["ingress"] = json!(["admin-http"])),
+        ),
+        (
+            "memory",
+            Box::new(|m| m["services"][0]["memory_bytes"] = json!(1u64 << 40)),
+        ),
+        (
+            "profile",
+            Box::new(|m| m["services"][0]["profile"] = json!("local-app")),
+        ),
         ("tier", Box::new(|m| m["tier"] = json!("trusted"))),
         ("provider", Box::new(|m| m["provider"] = json!("docker"))),
-        ("registry", Box::new(|m| m["artifact"]["repository"] = json!("evil.example/shop"))),
-        ("tagged", Box::new(|m| m["artifact"]["repository"] = json!("registry.example/customer/shop:latest"))),
-        ("secret env", Box::new(|m| m["services"][0]["env"] = json!({"DB_PASSWORD": "x"}))),
-        ("platform env", Box::new(|m| m["services"][0]["env"] = json!({"PLATFORM_TOKEN_FILE": "/x"}))),
-        ("domain", Box::new(|m| m["route"]["domain"] = json!("shop.evil.example"))),
-        ("no probe on the route", Box::new(|m| m["services"][0]["health"] = Value::Null)),
-        ("route endpoint", Box::new(|m| m["route"]["endpoint"] = json!("other"))),
-        ("postgres", Box::new(|m| m["database"] = json!({"kind": "project-postgres", "schema_version": 1, "data_move": "none"}))),
+        (
+            "registry",
+            Box::new(|m| m["artifact"]["repository"] = json!("evil.example/shop")),
+        ),
+        (
+            "tagged",
+            Box::new(|m| {
+                m["artifact"]["repository"] = json!("registry.example/customer/shop:latest")
+            }),
+        ),
+        (
+            "secret env",
+            Box::new(|m| m["services"][0]["env"] = json!({"DB_PASSWORD": "x"})),
+        ),
+        (
+            "platform env",
+            Box::new(|m| m["services"][0]["env"] = json!({"PLATFORM_TOKEN_FILE": "/x"})),
+        ),
+        (
+            "domain",
+            Box::new(|m| m["route"]["domain"] = json!("shop.evil.example")),
+        ),
+        (
+            "no probe on the route",
+            Box::new(|m| m["services"][0]["health"] = Value::Null),
+        ),
+        (
+            "route endpoint",
+            Box::new(|m| m["route"]["endpoint"] = json!("other")),
+        ),
+        (
+            "postgres",
+            Box::new(|m| {
+                m["database"] =
+                    json!({"kind": "project-postgres", "schema_version": 1, "data_move": "none"})
+            }),
+        ),
     ];
     for (i, (what, edit)) in cases.iter().enumerate() {
         let mut m = manifest();
@@ -788,7 +1025,10 @@ fn a_manifest_that_asks_for_more_than_the_policy_offers_is_refused() {
             "{what}: {detail}"
         );
     }
-    assert!(h.provider.effects().is_empty(), "no refused manifest reached the provider");
+    assert!(
+        h.provider.effects().is_empty(),
+        "no refused manifest reached the provider"
+    );
 }
 
 #[test]
@@ -820,7 +1060,10 @@ fn what_the_provider_has_not_proven_is_unsupported_and_nothing_starts() {
     };
     assert_eq!(r.status, "failed", "{r:?}");
     assert!(
-        r.error.as_deref().unwrap().starts_with("deploy_unsupported_by_provider: network.ingress"),
+        r.error
+            .as_deref()
+            .unwrap()
+            .starts_with("deploy_unsupported_by_provider: network.ingress"),
         "{r:?}"
     );
     assert!(bare.effects().is_empty(), "nothing started");
@@ -836,7 +1079,13 @@ fn a_volume_the_native_server_cannot_mount_is_reported_unsupported_and_the_start
     assert_eq!(h.exec.submit(&o), Submit::Accepted);
     let r = settle(&h, "op-1");
     assert_eq!(r.status, "failed", "{r:?}");
-    assert!(r.error.as_deref().unwrap().contains("deploy_unsupported_by_provider"), "{r:?}");
+    assert!(
+        r.error
+            .as_deref()
+            .unwrap()
+            .contains("deploy_unsupported_by_provider"),
+        "{r:?}"
+    );
     assert!(live(&h).is_empty());
     assert!(clean(&r));
 }
@@ -846,14 +1095,20 @@ fn a_volume_the_native_server_cannot_mount_is_reported_unsupported_and_the_start
 #[test]
 fn cancel_stops_the_new_generation_by_exact_incarnation_and_leaves_the_route() {
     let h = h("cancel");
-    assert_eq!(h.exec.submit(&good(&h, "op-1", &stateless(), A1)), Submit::Accepted);
+    assert_eq!(
+        h.exec.submit(&good(&h, "op-1", &stateless(), A1)),
+        Submit::Accepted
+    );
     assert_eq!(settle(&h, "op-1").status, "succeeded");
     let mut m = stateless();
     m["services"][0]["command"] = json!(["/app", "starting"]);
     assert_eq!(h.exec.submit(&good(&h, "op-2", &m, A2)), Submit::Accepted);
     let r = report(&h, "op-2");
     assert_eq!(r.status, "running");
-    assert!(!clean(&r), "the new generation's services are listed as children");
+    assert!(
+        !clean(&r),
+        "the new generation's services are listed as children"
+    );
     h.exec.cancel("op-2").unwrap();
     let r = settle(&h, "op-2");
     assert_eq!(r.status, "canceled", "{r:?}");
@@ -861,17 +1116,26 @@ fn cancel_stops_the_new_generation_by_exact_incarnation_and_leaves_the_route() {
     let doc = status_doc(&r);
     assert_eq!(doc["cancel"]["requested"], true);
     assert_eq!(doc["route"]["serving_generation"], 1);
-    assert_eq!(h.exec.route("shop.apps.example.test").unwrap().unwrap()["generation"], 1);
+    assert_eq!(
+        h.exec.route("shop.apps.example.test").unwrap().unwrap()["generation"],
+        1
+    );
     assert_eq!(live(&h).len(), 2, "generation 1 still runs");
     // The app can deploy again.
-    assert_eq!(h.exec.submit(&good(&h, "op-3", &stateless(), A3)), Submit::Accepted);
+    assert_eq!(
+        h.exec.submit(&good(&h, "op-3", &stateless(), A3)),
+        Submit::Accepted
+    );
     assert_eq!(settle(&h, "op-3").status, "succeeded");
 }
 
 #[test]
 fn a_cancel_before_anything_started_ends_with_nothing_to_clean() {
     let h = h("cancelearly");
-    assert_eq!(h.exec.submit(&good(&h, "op-1", &stateless(), A1)), Submit::Accepted);
+    assert_eq!(
+        h.exec.submit(&good(&h, "op-1", &stateless(), A1)),
+        Submit::Accepted
+    );
     h.exec.cancel("op-1").unwrap();
     let r = settle(&h, "op-1");
     assert_eq!(r.status, "canceled", "{r:?}");
@@ -882,7 +1146,10 @@ fn a_cancel_before_anything_started_ends_with_nothing_to_clean() {
 #[test]
 fn a_cancel_after_the_route_moved_changes_nothing() {
     let h = h("cancellate");
-    assert_eq!(h.exec.submit(&good(&h, "op-1", &stateless(), A1)), Submit::Accepted);
+    assert_eq!(
+        h.exec.submit(&good(&h, "op-1", &stateless(), A1)),
+        Submit::Accepted
+    );
     assert_eq!(settle(&h, "op-1").status, "succeeded");
     h.exec.cancel("op-1").unwrap();
     assert_eq!(report(&h, "op-1").status, "succeeded");
@@ -899,7 +1166,10 @@ fn a_gate_that_never_passes_fails_at_the_deadline_and_the_route_stays_unset() {
     h.clock.fetch_add(31, Ordering::SeqCst);
     let r = settle(&h, "op-1");
     assert_eq!(r.status, "failed", "{r:?}");
-    assert_eq!(r.error.as_deref(), Some("deploy_readiness_deadline_exceeded"));
+    assert_eq!(
+        r.error.as_deref(),
+        Some("deploy_readiness_deadline_exceeded")
+    );
     assert!(h.exec.route("shop.apps.example.test").unwrap().is_none());
     assert!(live(&h).is_empty());
 }
@@ -928,13 +1198,19 @@ fn the_requests_the_executor_does_not_own_are_refused_or_routed_on() {
     let h = h("kinds");
     let mut o = good(&h, "op-1", &stateless(), A1);
     o.kind = "task".into();
-    assert_eq!(refused(h.exec.submit(&o)).1, "deploy_executor_runs_deployment_requests_only");
+    assert_eq!(
+        refused(h.exec.submit(&o)).1,
+        "deploy_executor_runs_deployment_requests_only"
+    );
     let mut o = good(&h, "op-2", &stateless(), A1);
     o.params = json!({"artifact_digest": A1, "image": "evil"});
     assert_eq!(refused(h.exec.submit(&o)).1, "deploy_params_unknown");
     let mut o = good(&h, "op-3", &stateless(), A1);
     o.params = json!({"artifact_digest": "sha256:abc"});
-    assert_eq!(refused(h.exec.submit(&o)).1, "deploy_artifact_digest_missing");
+    assert_eq!(
+        refused(h.exec.submit(&o)).1,
+        "deploy_artifact_digest_missing"
+    );
     let mut o = good(&h, "op-4", &stateless(), A1);
     o.project_id = None;
     assert_eq!(refused(h.exec.submit(&o)).1, "deploy_needs_a_project");

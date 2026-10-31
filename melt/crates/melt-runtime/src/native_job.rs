@@ -389,7 +389,9 @@ impl NativeJobs {
         if credentials_mode != "none" {
             return Err(JobError::Unsupported {
                 field: "credentials.activation".into(),
-                reason: format!("mode {credentials_mode:?} needs an activation this client does not run"),
+                reason: format!(
+                    "mode {credentials_mode:?} needs an activation this client does not run"
+                ),
                 missing: Some(format!("credentials:{credentials_mode}")),
             });
         }

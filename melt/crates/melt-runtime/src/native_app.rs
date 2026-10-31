@@ -21,7 +21,9 @@
 //!
 //! Evidence: `tests/native_app.rs` runs it against the stateful provider fixture (advisory). No container ran.
 
-use crate::native_job::{JobCapabilities, JobError, JobExit, JobHost, JobPhase, JobStart, NativeJobs};
+use crate::native_job::{
+    JobCapabilities, JobError, JobExit, JobHost, JobPhase, JobStart, NativeJobs,
+};
 use fastenv::backend::{
     Credentials, ExitView, HealthState, ImageRef, Lifecycle, Limits, NetworkSpec, ReadinessProbe,
     ServiceSpec, VolumeMount,

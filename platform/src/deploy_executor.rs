@@ -40,9 +40,7 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use melt_runbook::auth::{ApprovalTarget, OperatorVerifier};
-use melt_runtime::native_app::{
-    AppHealth, AppHost, AppObservation, AppProbe, AppSpec, AppVolume,
-};
+use melt_runtime::native_app::{AppHealth, AppHost, AppObservation, AppProbe, AppSpec, AppVolume};
 use melt_runtime::native_job::{JobError, JobExit, JobPhase, NativeJobs};
 use ring::signature::{UnparsedPublicKey, ED25519};
 use serde::{Deserialize, Serialize};
@@ -210,7 +208,9 @@ impl Policy {
         }
         for d in &p.platform_image_digests {
             if !d.strip_prefix("sha256:").is_some_and(|h| is_hex(h, 64)) {
-                return Err(at("platform_image_digests are sha256: and 64 hex characters"));
+                return Err(at(
+                    "platform_image_digests are sha256: and 64 hex characters",
+                ));
             }
         }
         if p.domain_suffix.is_empty()
@@ -359,7 +359,10 @@ impl Manifest {
             return bad(format!("provider {:?} is not offered", self.provider));
         }
         if self.tier != "grant" {
-            return bad(format!("tier {:?} is not offered; only grant is", self.tier));
+            return bad(format!(
+                "tier {:?} is not offered; only grant is",
+                self.tier
+            ));
         }
         let repo = &self.artifact.repository;
         let under = policy
@@ -372,9 +375,14 @@ impl Manifest {
             ));
         }
         if !crate::defeat::on(crate::defeat::Hook::AllowPlatformSelfImage)
-            && policy.platform_image_digests.iter().any(|d| d == artifact_digest)
+            && policy
+                .platform_image_digests
+                .iter()
+                .any(|d| d == artifact_digest)
         {
-            return Err("deploy_self_image_refused: Platform's own image is not a customer artifact".into());
+            return Err(
+                "deploy_self_image_refused: Platform's own image is not a customer artifact".into(),
+            );
         }
         if self.services.is_empty() || self.services.len() > policy.max_services {
             return bad(format!("services must number 1 to {}", policy.max_services));
@@ -423,7 +431,11 @@ impl Manifest {
                 match (h.kind.as_str(), &h.path) {
                     ("tcp", None) => {}
                     ("http", Some(p)) if p.starts_with('/') => {}
-                    _ => return bad(at("health is tcp with no path, or http with an absolute path")),
+                    _ => {
+                        return bad(at(
+                            "health is tcp with no path, or http with an absolute path",
+                        ))
+                    }
                 }
             }
             let mut paths = BTreeSet::new();
@@ -439,14 +451,19 @@ impl Manifest {
             }
         }
         if volumes.len() > policy.max_volumes {
-            return bad(format!("volumes must number at most {}", policy.max_volumes));
+            return bad(format!(
+                "volumes must number at most {}",
+                policy.max_volumes
+            ));
         }
         // The route.
         let Some(routed) = self.services.iter().find(|s| s.name == self.route.service) else {
             return bad("route.service names no service".into());
         };
         if routed.health.is_none() {
-            return bad("the routed service needs a health probe; a route is promoted on readiness".into());
+            return bad(
+                "the routed service needs a health probe; a route is promoted on readiness".into(),
+            );
         }
         if !routed.ingress.contains(&self.route.endpoint) {
             return bad("route.endpoint is not an ingress endpoint of the routed service".into());
@@ -489,7 +506,10 @@ impl Manifest {
 
     /// The writable volume names the manifest declares, with the services that mount each.
     fn volume_decls(&self) -> Vec<&VolumeDecl> {
-        self.services.iter().flat_map(|s| s.volumes.iter()).collect()
+        self.services
+            .iter()
+            .flat_map(|s| s.volumes.iter())
+            .collect()
     }
 }
 
@@ -915,11 +935,7 @@ impl DeployExecutor {
     }
 
     /// Verify the operator approval for `artifact_hex`. It does not spend the approval.
-    fn verify_approval(
-        &self,
-        artifact_hex: &str,
-        now: u64,
-    ) -> Result<(String, String), String> {
+    fn verify_approval(&self, artifact_hex: &str, now: u64) -> Result<(String, String), String> {
         let (Some(prod), Some(verifier)) = (&self.policy.production, &self.verifier) else {
             return Err("approval_unavailable".into());
         };
@@ -936,7 +952,10 @@ impl DeployExecutor {
             .verify(Some(&proof), now, &target)
             .map_err(|e| format!("approval_refused: {}", e.reason))?;
         if !v.scopes.iter().any(|s| *s == prod.scope) {
-            return Err(format!("approval_refused: the approver lacks the {} scope", prod.scope));
+            return Err(format!(
+                "approval_refused: the approver lacks the {} scope",
+                prod.scope
+            ));
         }
         Ok((v.approver, v.approval_id))
     }
@@ -956,8 +975,13 @@ impl DeployExecutor {
     fn spend(&self, approval_id: &str, operation_id: &str) -> Result<(), String> {
         use std::io::Write as _;
         let path = self.spent_path(approval_id);
-        fs::create_dir_all(path.parent().ok_or("no store")?).map_err(|e| format!("deploy_store: {e}"))?;
-        match fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+        fs::create_dir_all(path.parent().ok_or("no store")?)
+            .map_err(|e| format!("deploy_store: {e}"))?;
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
             Ok(mut f) => f
                 .write_all(operation_id.as_bytes())
                 .and_then(|()| f.sync_all())
@@ -974,12 +998,23 @@ impl DeployExecutor {
     }
 
     /// One organisation owns a domain, and one application serves it.
-    fn claim_domain(&self, tenant: &str, project: &str, app: &str, domain: &str) -> Result<(), String> {
+    fn claim_domain(
+        &self,
+        tenant: &str,
+        project: &str,
+        app: &str,
+        domain: &str,
+    ) -> Result<(), String> {
         use std::io::Write as _;
         let path = self.base().join("domains").join(format!("{domain}.json"));
-        fs::create_dir_all(path.parent().ok_or("no store")?).map_err(|e| format!("deploy_store: {e}"))?;
+        fs::create_dir_all(path.parent().ok_or("no store")?)
+            .map_err(|e| format!("deploy_store: {e}"))?;
         let claim = json!({"tenant_id": tenant, "project_id": project, "app": app});
-        match fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
             Ok(mut f) => f
                 .write_all(claim.to_string().as_bytes())
                 .and_then(|()| f.sync_all())
@@ -1003,10 +1038,17 @@ impl DeployExecutor {
 
     /// A volume belongs to one project. `existing` attaches a volume by its provider name, which must be the
     /// caller project's own.
-    fn claim_volume(&self, tenant: &str, project: &str, name: &str, adopt: bool) -> Result<(), String> {
+    fn claim_volume(
+        &self,
+        tenant: &str,
+        project: &str,
+        name: &str,
+        adopt: bool,
+    ) -> Result<(), String> {
         use std::io::Write as _;
         let path = self.base().join("volumes").join(format!("{name}.json"));
-        fs::create_dir_all(path.parent().ok_or("no store")?).map_err(|e| format!("deploy_store: {e}"))?;
+        fs::create_dir_all(path.parent().ok_or("no store")?)
+            .map_err(|e| format!("deploy_store: {e}"))?;
         let owner = json!({"tenant_id": tenant, "project_id": project});
         let held: Option<Value> = fs::read(&path)
             .ok()
@@ -1020,7 +1062,11 @@ impl DeployExecutor {
                 Err("deploy_volume_unknown".into())
             }
             None if adopt => Ok(()),
-            None => match fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+            None => match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+            {
                 Ok(mut f) => f
                     .write_all(owner.to_string().as_bytes())
                     .and_then(|()| f.sync_all())
@@ -1060,7 +1106,10 @@ impl DeployExecutor {
                 let mut env = s.env.clone();
                 env.insert("PLATFORM_COMMIT_SHA".into(), commit_sha.into());
                 env.insert("PLATFORM_ARTIFACT_DIGEST".into(), artifact_digest.into());
-                env.insert("PLATFORM_DEPLOYMENT_GENERATION".into(), generation.to_string());
+                env.insert(
+                    "PLATFORM_DEPLOYMENT_GENERATION".into(),
+                    generation.to_string(),
+                );
                 env.insert("PLATFORM_SERVICE".into(), s.name.clone());
                 let spec = AppSpec {
                     id: provider_id.clone(),
@@ -1115,7 +1164,10 @@ impl DeployExecutor {
             .find(|v| &v.name == vol_name)?;
         let mut env = BTreeMap::new();
         env.insert("PLATFORM_COMMIT_SHA".into(), r.commit_sha.clone());
-        env.insert("PLATFORM_SCHEMA_VERSION".into(), db.schema_version.to_string());
+        env.insert(
+            "PLATFORM_SCHEMA_VERSION".into(),
+            db.schema_version.to_string(),
+        );
         let profile = r.manifest.services.first()?.profile.clone();
         Some(AppSpec {
             id: format!("{}-g{}-seed", r.appkey, r.generation),
@@ -1202,7 +1254,9 @@ impl DeployExecutor {
                     // The provider may have applied the start. Only an observation of the service can say, and
                     // the incarnation it names is the exact one. The same request is never sent as a new one.
                     match self.observe(&spec.id)? {
-                        o if o.alive() && o.incarnation.is_some() => svc.incarnation = o.incarnation,
+                        o if o.alive() && o.incarnation.is_some() => {
+                            svc.incarnation = o.incarnation
+                        }
                         _ => return Ok(Some(StartFailure::Wait)),
                     }
                 }
@@ -1217,7 +1271,9 @@ impl DeployExecutor {
                     ))))
                 }
                 Err(JobError::Failed(m)) => {
-                    return Ok(Some(StartFailure::Fail(format!("deploy_start_failed: {m}"))))
+                    return Ok(Some(StartFailure::Fail(format!(
+                        "deploy_start_failed: {m}"
+                    ))))
                 }
             }
         }
@@ -1260,7 +1316,10 @@ impl DeployExecutor {
                 _ => {}
             }
             if obs.health == AppHealth::Unhealthy {
-                return Ok(Gate::Failed(format!("deploy_readiness_failed: {} is unhealthy", s.name)));
+                return Ok(Gate::Failed(format!(
+                    "deploy_readiness_failed: {} is unhealthy",
+                    s.name
+                )));
             }
             let ok = match (probe, obs.phase == JobPhase::Running, obs.health) {
                 (true, true, AppHealth::Healthy) => true,
@@ -1296,7 +1355,11 @@ impl DeployExecutor {
             if r.cancel_requested
                 && matches!(
                     r.phase,
-                    Phase::Admitted | Phase::Handoff | Phase::Seeding | Phase::Starting | Phase::Promoting
+                    Phase::Admitted
+                        | Phase::Handoff
+                        | Phase::Seeding
+                        | Phase::Starting
+                        | Phase::Promoting
                 )
             {
                 self.event(r, "cancel", "canceled before the route moved");
@@ -1322,17 +1385,29 @@ impl DeployExecutor {
                     let live: Vec<Svc> = prev.map(|g| g.live().to_vec()).unwrap_or_default();
                     if r.outage_unix.is_none() {
                         r.outage_unix = Some(self.now());
-                        self.event(r, "outage", "the previous generation is stopped to free its writable volume");
+                        self.event(
+                            r,
+                            "outage",
+                            "the previous generation is stopped to free its writable volume",
+                        );
                         self.save(r)?;
                     }
                     if !self.stop_all(&live)? {
                         return Ok(false);
                     }
-                    r.phase = if r.needs_seed { Phase::Seeding } else { Phase::Starting };
+                    r.phase = if r.needs_seed {
+                        Phase::Seeding
+                    } else {
+                        Phase::Starting
+                    };
                 }
                 Phase::Seeding => {
                     let Some(spec) = self.seed_spec(r) else {
-                        self.fail(r, "deploy_seed_missing: a schema change needs database.seed_command".into());
+                        self.fail(
+                            r,
+                            "deploy_seed_missing: a schema change needs database.seed_command"
+                                .into(),
+                        );
                         continue;
                     };
                     if r.seed.is_none() {
@@ -1359,7 +1434,11 @@ impl DeployExecutor {
                                 }
                                 return Ok(false);
                             }
-                            Err(JobError::Unsupported { field, reason, missing }) => {
+                            Err(JobError::Unsupported {
+                                field,
+                                reason,
+                                missing,
+                            }) => {
                                 self.fail(r, unsupported_text(&field, &reason, &missing));
                                 continue;
                             }
@@ -1378,7 +1457,10 @@ impl DeployExecutor {
                             self.event(r, "seed", "the master seed job exited 0");
                             r.phase = Phase::Starting;
                         }
-                        _ => self.fail(r, format!("deploy_seed_failed: {:?} {:?}", obs.phase, obs.exit)),
+                        _ => self.fail(
+                            r,
+                            format!("deploy_seed_failed: {:?} {:?}", obs.phase, obs.exit),
+                        ),
                     }
                 }
                 Phase::Starting => {
@@ -1391,7 +1473,11 @@ impl DeployExecutor {
                         for (_, spec) in &plan {
                             match self.host.admit(spec) {
                                 Ok(()) => {}
-                                Err(JobError::Unsupported { field, reason, missing }) => {
+                                Err(JobError::Unsupported {
+                                    field,
+                                    reason,
+                                    missing,
+                                }) => {
                                     self.fail(r, unsupported_text(&field, &reason, &missing));
                                     break;
                                 }
@@ -1408,7 +1494,9 @@ impl DeployExecutor {
                     }
                     let outcome = self.start_all(&mut plan)?;
                     r.services = plan.iter().map(|(s, _)| s.clone()).collect();
-                    if r.started_unix.is_none() && r.services.iter().any(|s| s.incarnation.is_some()) {
+                    if r.started_unix.is_none()
+                        && r.services.iter().any(|s| s.incarnation.is_some())
+                    {
                         r.started_unix = Some(self.now());
                         self.event(r, "started", "the new generation's services started");
                     }
@@ -1488,7 +1576,11 @@ impl DeployExecutor {
                         "promoted",
                         &format!("{} now serves generation {}", route.domain, r.generation),
                     );
-                    if let Some(g) = app.generations.iter_mut().find(|g| g.generation == r.generation) {
+                    if let Some(g) = app
+                        .generations
+                        .iter_mut()
+                        .find(|g| g.generation == r.generation)
+                    {
                         g.status = "promoted".into();
                         g.services = r.services.clone();
                     }
@@ -1510,10 +1602,18 @@ impl DeployExecutor {
                         if !self.stop_all(prev.live())? {
                             return Ok(false);
                         }
-                        if let Some(g) = app.generations.iter_mut().find(|g| g.generation == prev.generation) {
+                        if let Some(g) = app
+                            .generations
+                            .iter_mut()
+                            .find(|g| g.generation == prev.generation)
+                        {
                             g.status = "retired".into();
                         }
-                        self.event(r, "retired", &format!("generation {} stopped", prev.generation));
+                        self.event(
+                            r,
+                            "retired",
+                            &format!("generation {} stopped", prev.generation),
+                        );
                     }
                     if r.manifest.rollback.target == "none" {
                         app.generations.retain(|g| g.status == "promoted");
@@ -1548,7 +1648,11 @@ impl DeployExecutor {
                                     &prev.commit_sha,
                                 );
                                 r.restore = plan.into_iter().map(|(s, _)| s).collect();
-                                self.event(r, "restore", &format!("restoring generation {}", prev.generation));
+                                self.event(
+                                    r,
+                                    "restore",
+                                    &format!("restoring generation {}", prev.generation),
+                                );
                                 self.save(r)?;
                             }
                             let mut plan = self.specs(
@@ -1602,19 +1706,26 @@ impl DeployExecutor {
                                         g.restored_as = r.restore.clone();
                                     }
                                     // The route follows the restored services.
-                                    if let Ok(Some(mut route)) = self
-                                        .read_json::<RouteRecord>(&self.route_path(&prev.manifest.route.domain))
-                                    {
+                                    if let Ok(Some(mut route)) = self.read_json::<RouteRecord>(
+                                        &self.route_path(&prev.manifest.route.domain),
+                                    ) {
                                         if let Some(s) = r
                                             .restore
                                             .iter()
                                             .find(|s| s.name == prev.manifest.route.service)
                                         {
                                             route.service = s.provider_id.clone();
-                                            self.write_json(&self.route_path(&route.domain), &route)?;
+                                            self.write_json(
+                                                &self.route_path(&route.domain),
+                                                &route,
+                                            )?;
                                         }
                                     }
-                                    self.event(r, "rolled_back", &format!("generation {} restored", prev.generation));
+                                    self.event(
+                                        r,
+                                        "rolled_back",
+                                        &format!("generation {} restored", prev.generation),
+                                    );
                                 }
                             }
                         }
@@ -1622,8 +1733,17 @@ impl DeployExecutor {
                         // The promoted generation was never touched, and it is the rollback target.
                         r.rolled_back_to = r.previous_generation;
                     }
-                    if let Some(g) = app.generations.iter_mut().find(|g| g.generation == r.generation) {
-                        g.status = if r.cancel_requested { "canceled" } else { "failed" }.into();
+                    if let Some(g) = app
+                        .generations
+                        .iter_mut()
+                        .find(|g| g.generation == r.generation)
+                    {
+                        g.status = if r.cancel_requested {
+                            "canceled"
+                        } else {
+                            "failed"
+                        }
+                        .into();
                     }
                     r.phase = Phase::Done;
                 }
@@ -1755,7 +1875,10 @@ impl DeployExecutor {
         let (status, error) = if r.route_promoted && r.failure.is_none() {
             ("succeeded", None)
         } else if canceled {
-            ("canceled", Some(r.failure.clone().unwrap_or_else(|| "canceled".into())))
+            (
+                "canceled",
+                Some(r.failure.clone().unwrap_or_else(|| "canceled".into())),
+            )
         } else {
             (
                 "failed",
@@ -1810,10 +1933,16 @@ impl DeployExecutor {
                 ),
                 artifact("deployment.log", logs.into_bytes(), "text/plain"),
             ],
-            inventory: self.children(r).map(|c| Inventory {
-                children: Some(c),
-                credential_grants: Some(Vec::new()),
-            }),
+            // A promoted generation runs on purpose: the application record owns it, not this operation. Any other
+            // end lists what of the new generation still lives.
+            inventory: if status == "succeeded" {
+                Some(Inventory::empty())
+            } else {
+                self.children(r).map(|c| Inventory {
+                    children: Some(c),
+                    credential_grants: Some(Vec::new()),
+                })
+            },
             receipt: None,
         };
         r.finished = Some(report.clone());
@@ -1993,7 +2122,10 @@ impl Executor for DeployExecutor {
             Err(e) => return Submit::Unknown { detail: e },
         };
         if app.domain != manifest.route.domain {
-            return refuse(422, "deploy_domain_change_refused: an application keeps its domain");
+            return refuse(
+                422,
+                "deploy_domain_change_refused: an application keeps its domain",
+            );
         }
         if app.active_operation.is_some() {
             return refuse(409, "deploy_in_progress");
@@ -2028,9 +2160,9 @@ impl Executor for DeployExecutor {
             }
         }
         // The previous generation, and whether a writable volume forces a handoff.
-        let previous = app.route_generation.and_then(|g| {
-            app.generations.iter().find(|x| x.generation == g).cloned()
-        });
+        let previous = app
+            .route_generation
+            .and_then(|g| app.generations.iter().find(|x| x.generation == g).cloned());
         let mut outage = false;
         if let Some(prev) = &previous {
             let mine: BTreeSet<String> = manifest
@@ -2051,12 +2183,18 @@ impl Executor for DeployExecutor {
             }
         }
         // Tenant isolation: the domain and the volumes.
-        if let Err(e) = self.claim_domain(&op.tenant_id, &project, &manifest.name, &manifest.route.domain) {
+        if let Err(e) = self.claim_domain(
+            &op.tenant_id,
+            &project,
+            &manifest.name,
+            &manifest.route.domain,
+        ) {
             return refuse(422, &e);
         }
         for v in manifest.volume_decls() {
             let name = Self::volume_name(&op.tenant_id, &project, v);
-            if let Err(e) = self.claim_volume(&op.tenant_id, &project, &name, v.existing.is_some()) {
+            if let Err(e) = self.claim_volume(&op.tenant_id, &project, &name, v.existing.is_some())
+            {
                 return refuse(422, &e);
             }
         }
@@ -2099,7 +2237,11 @@ impl Executor for DeployExecutor {
             finished: None,
         };
         rec.services = self.all_specs(&rec).into_iter().map(|(s, _)| s).collect();
-        self.event(&mut rec, "admitted_request", "provenance verified, policy admitted");
+        self.event(
+            &mut rec,
+            "admitted_request",
+            "provenance verified, policy admitted",
+        );
         // The intent is durable before the provider hears of it.
         if let Err(e) = self.save(&rec) {
             return Submit::Unknown { detail: e };
@@ -2132,7 +2274,11 @@ impl Executor for DeployExecutor {
         if rec.route_promoted {
             // The route moved already. A cancel cannot undo a promotion.
             rec.cancel_after_promotion = true;
-            self.event(&mut rec, "cancel_ignored", "the route was promoted before the cancel");
+            self.event(
+                &mut rec,
+                "cancel_ignored",
+                "the route was promoted before the cancel",
+            );
             return self.save(&rec);
         }
         rec.cancel_requested = true;
@@ -2216,22 +2362,30 @@ pub fn from_env(root: &Path) -> Result<Option<Arc<DeployExecutor>>, String> {
         .unwrap_or_else(|_| "platform-apps".into());
     let session = session(root)?;
     let host = NativeJobs::connect(Path::new(&socket), Path::new(&token), &deployment, &session)?;
-    let verifier = match (&policy.production, std::env::var("PLATFORM_DEPLOY_OPERATOR_KEYFILE")) {
-        (Some(_), Ok(keyfile)) => Some(OperatorVerifier::from_keyfile(Path::new(&keyfile))?),
-        (Some(_), Err(_)) => {
-            return Err(
-                "PLATFORM_DEPLOY_OPERATOR_KEYFILE is required when the policy offers production".into(),
-            )
-        }
-        (None, _) => None,
-    };
+    let verifier =
+        match (
+            &policy.production,
+            std::env::var("PLATFORM_DEPLOY_OPERATOR_KEYFILE"),
+        ) {
+            (Some(_), Ok(keyfile)) => Some(OperatorVerifier::from_keyfile(Path::new(&keyfile))?),
+            (Some(_), Err(_)) => return Err(
+                "PLATFORM_DEPLOY_OPERATOR_KEYFILE is required when the policy offers production"
+                    .into(),
+            ),
+            (None, _) => None,
+        };
     let mut exec = DeployExecutor::new(Arc::new(host), root.to_path_buf(), policy, verifier)?;
-    let dir = |name: &str, default: PathBuf| {
-        std::env::var(name).map(PathBuf::from).unwrap_or(default)
-    };
+    let dir =
+        |name: &str, default: PathBuf| std::env::var(name).map(PathBuf::from).unwrap_or(default);
     exec = exec.with_dirs(
-        dir("PLATFORM_DEPLOY_PROVENANCE_DIR", root.join("deployments").join("provenance")),
-        dir("PLATFORM_DEPLOY_APPROVALS_DIR", root.join("deployments").join("approvals")),
+        dir(
+            "PLATFORM_DEPLOY_PROVENANCE_DIR",
+            root.join("deployments").join("provenance"),
+        ),
+        dir(
+            "PLATFORM_DEPLOY_APPROVALS_DIR",
+            root.join("deployments").join("approvals"),
+        ),
     );
     Ok(Some(Arc::new(exec)))
 }
