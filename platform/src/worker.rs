@@ -155,6 +155,9 @@ async fn handle(config: Arc<Config>, call: Call) {
         "deploy.list" | "deploy.health" | "deploy.remove" => {
             crate::live_traffic::worker_op(&config, call).await
         }
+        "deploy.operator_provenance" | "deploy.operator_approval" => {
+            crate::deploy_operator::worker_op(&config, call).await
+        }
         "catalog.member" | "catalog.browser" | "catalog.owner" => {
             crate::api_catalog::worker_op(&config, call).await
         }

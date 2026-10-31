@@ -16,6 +16,7 @@ mod credit;
 mod dave;
 mod defeat;
 mod deploy_executor;
+mod deploy_operator;
 mod discovery;
 mod dispatch;
 mod edge;
