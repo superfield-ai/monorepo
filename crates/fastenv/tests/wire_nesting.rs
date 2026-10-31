@@ -232,6 +232,7 @@ fn wire_bind(name: &str, source: &Path, target: &Path, access: &str, delegable: 
 }
 
 /// `Approval::to_wire` of ctl's `native_nested.rs`, written out.
+#[allow(clippy::too_many_arguments)]
 fn ctl_approval(
     parent_inc: &str,
     policy_version: u64,
