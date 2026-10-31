@@ -386,7 +386,7 @@ fn handle(fx: &mut NFx, line: &str) -> Value {
     }
     let body = &v["body"];
     let op = body["op"].as_str().unwrap_or("").to_string();
-    if !fx.ops.iter().any(|o| *o == op) {
+    if !fx.ops.contains(&op) {
         return refused("op", &format!("fixture serves no {op}"));
     }
     let id = body["scope"].as_str().unwrap_or("").to_string();
