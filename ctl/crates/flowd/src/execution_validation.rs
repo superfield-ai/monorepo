@@ -235,3 +235,24 @@ fn admit_application_begin(
     }
     Ok(())
 }
+
+/// Extend the request policy with the application graph projects: for them
+/// the engine, not a fixed per-project digest, compares the caller's
+/// expected workflow digest with the manifest it resolves
+/// (`resolve_manifest`). Projects that are gates are untouched and keep the
+/// deny-by-default digest rule.
+pub fn application_request_policy(
+    projects: &HashMap<String, RegisteredProject>,
+    mut policy: forge_flowd_proto_grpc::RequestPolicy,
+) -> forge_flowd_proto_grpc::RequestPolicy {
+    let mut ids: Vec<&String> = projects
+        .iter()
+        .filter(|(_, p)| p.application.is_some())
+        .map(|(id, _)| id)
+        .collect();
+    ids.sort();
+    for id in ids {
+        policy = policy.defer_workflow_digest_to_engine(id);
+    }
+    policy
+}

@@ -57,6 +57,7 @@ async fn app_harness(name: &str) -> AppHarness {
         "melt-agent-graph".to_string(),
         app_project(&repo, &root, &[&oid]),
     );
+    let projects_for_policy = projects.clone();
     let store = Arc::new(
         DurableStore::new_in_memory(
             "app-graph",
@@ -80,11 +81,19 @@ async fn app_harness(name: &str) -> AppHarness {
         .with_docker_probe(Arc::new(|| true))
         .with_receipt_key(Arc::new(key)),
     );
+    store.set_request_policy(application_request_policy(
+        &projects_for_policy,
+        store.request_policy(),
+    ));
     let sessions = SessionStore::with_durable(Arc::clone(&store));
     sessions.register_simple_session(
         APP_TOKEN,
         "s-app",
-        vec!["run.submit".to_string(), "run.read".to_string()],
+        vec![
+            "run.submit".to_string(),
+            "operation.read".to_string(),
+            "operation.cancel".to_string(),
+        ],
         u64::MAX,
     );
     let svc = FlowdService::new_with_session_store("app-graph", sessions)
@@ -273,6 +282,13 @@ async fn unregistered_workflow_source_or_different_manifest_is_refused() {
         .begin_execution(authed(melt_begin("melt-unknown", &pin, &h.oid, "u1")))
         .await
         .expect_err("unregistered project");
+    assert_eq!(err.code(), tonic::Code::PermissionDenied, "{err:?}");
+    assert!(err.message().contains("no resolved workflow digest"), "{err:?}");
+    let err = h
+        .client
+        .begin_execution(authed(melt_begin("melt-unknown", "", &h.oid, "u1b")))
+        .await
+        .expect_err("unregistered project, no digest");
     assert!(err.message().contains("project not registered"), "{err:?}");
 
     // A real commit in the registered repository that was not registered.
@@ -360,10 +376,31 @@ projects:
     assert_eq!(app.application, "melt");
     assert_eq!(app.source_oids, vec!["a".repeat(40)]);
 
-    let none = yaml("").replace(&"a".repeat(40), "");
+    let none = yaml("").replace(&"a".repeat(40), "zz");
     assert!(parse(none).unwrap_err().contains("not a full git object id"));
     let empty = yaml("").replace(&format!("[{}]", "a".repeat(40)), "[]");
     assert!(parse(empty).unwrap_err().contains("registers no source objects"));
     let adopt = yaml("    policy_adoption:\n      adopt_source_workflow: true\n");
     assert!(parse(adopt).unwrap_err().contains("cannot adopt steps"));
+}
+
+#[test]
+fn only_application_projects_defer_the_digest_check_to_the_engine() {
+    let root = scratch_root("app-policy");
+    let (repo, oid) = init_repo(&root, "melt-app");
+    let mut projects = HashMap::new();
+    projects.insert(
+        "melt-agent-graph".to_string(),
+        app_project(&repo, &root, &[&oid]),
+    );
+    projects.insert(
+        "a-gate".to_string(),
+        project("a-gate", repo.to_str().unwrap(), vec![manifest_step("t", "true")]),
+    );
+    let policy = application_request_policy(&projects, Default::default());
+    assert!(policy.engine_resolved_digests.contains("melt-agent-graph"));
+    assert!(
+        !policy.engine_resolved_digests.contains("a-gate"),
+        "a gate keeps the deny-by-default digest rule"
+    );
 }
