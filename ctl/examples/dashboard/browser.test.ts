@@ -260,6 +260,39 @@ describe("dashboard browser", () => {
     expect(pageErrors).toEqual([]);
     await page.close();
   });
+
+  test("recorded runs: ten per page, newest first", async () => {
+    const res = await fetch(`${BASE}/api/plan`);
+    const base = await res.json();
+    const page = await openPage();
+    const out = await page.evaluate((baseSnap: any) => {
+      const snap = JSON.parse(JSON.stringify(baseSnap));
+      const template = snap.features[Object.keys(snap.features)[0]];
+      snap.features = {};
+      for (let i = 0; i < 25; i++) {
+        const id = `run${String(i).padStart(2, "0")}`;
+        snap.features[id] = { ...template, id, branchTime: 1000 + i, ci: { ...template.ci, ran: true, green: true, stale: false, behind: false, headSha: "abcdef0", passed: 1, failed: 0, suites: 1 } };
+      }
+      snap.generatedAt = Date.now();
+      (window as any).render(snap);
+      const rows = () => [...document.querySelectorAll("#ci-jobs tr")].map((r) => r.querySelector(".fid")?.textContent);
+      const next = document.getElementById("ci-next") as HTMLButtonElement;
+      const first = rows();
+      next.click();
+      const second = rows();
+      next.click();
+      const third = rows();
+      return { first, second, third, nextDisabled: next.disabled, info: document.getElementById("ci-page-info")!.textContent };
+    }, base);
+    expect(out.first.length).toBe(10);
+    expect(out.first[0]).toBe("run24");
+    expect(out.second.length).toBe(10);
+    expect(out.third).toEqual(["run04", "run03", "run02", "run01", "run00"]);
+    expect(out.nextDisabled).toBe(true);
+    expect(out.info).toContain("21–25 of 25");
+    expect(pageErrors).toEqual([]);
+    await page.close();
+  });
 });
 
 /**

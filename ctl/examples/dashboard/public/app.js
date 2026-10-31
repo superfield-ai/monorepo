@@ -81,6 +81,8 @@ function svgPill(st, x, y, anchor = "start") {
 let data = null, prev = null;
 let filter = "all";
 let filterExplicit = false;
+let ciPage = 0;        // zero-based page of the recorded runs table
+const CI_PAGE_SIZE = 10;
 let groupFocus = "";   // group id picked in the dependency graph dropdown; "" is none
 
 /* Default filter: prog if something in progress, wait if ready, all otherwise */
@@ -581,7 +583,7 @@ function ciState(ci) {
 
 function renderCi(d) {
   const c = d.ciSummary;
-  setText($("ci-note"), `last recorded run per branch · forgectl keeps no run history`);
+  setText($("ci-note"), `last recorded run per branch · forgectl keeps no run history · ten per page`);
 
   setHTML($("ci-stats"), [
     `command <b>${esc(c.command)}</b>`,
@@ -611,8 +613,18 @@ function renderCi(d) {
       </tr>`).join("")}</tbody></table></div>`);
   }
 
-  const jobs = Object.values(d.features).filter((x) => x.ci.ran)
-    .sort((a, b) => Number(ciState(a.ci) === "done") - Number(ciState(b.ci) === "done") || a.id.localeCompare(b.id));
+  // forgectl records no run time, so "latest" is the newest commit on the
+  // branch the run was recorded against. Branches git no longer has sort last.
+  const all = Object.values(d.features).filter((x) => x.ci.ran)
+    .sort((a, b) => (b.branchTime ?? 0) - (a.branchTime ?? 0) || a.id.localeCompare(b.id));
+  const pages = Math.max(1, Math.ceil(all.length / CI_PAGE_SIZE));
+  ciPage = Math.min(ciPage, pages - 1);
+  const jobs = all.slice(ciPage * CI_PAGE_SIZE, (ciPage + 1) * CI_PAGE_SIZE);
+  const first = all.length ? ciPage * CI_PAGE_SIZE + 1 : 0;
+  setText($("ci-page-info"), all.length ? `${first}–${first + jobs.length - 1} of ${all.length} · newest first` : "");
+  $("ci-prev").disabled = ciPage === 0;
+  $("ci-next").disabled = ciPage >= pages - 1;
+  $("ci-pager").hidden = pages === 1;
   setHTML($("ci-jobs"), jobs.length
     ? jobs.map((x) => {
         const ci = x.ci, st = ciState(ci);
@@ -837,6 +849,12 @@ function wireOpeners(root) {
 wireOpeners($("rail"));
 wireOpeners($("groups"));
 wireOpeners($("ci-jobs"));
+$("ci-pager").addEventListener("click", (e) => {
+  const b = e.target.closest("button");
+  if (!b || b.disabled) return;
+  ciPage += b.id === "ci-next" ? 1 : -1;
+  if (data) renderCi(data);
+});
 wireOpeners($("act-list"));
 wireOpeners($("upnext-list"));
 wireOpeners($("recent-list"));

@@ -249,6 +249,9 @@ td.prob{color:var(--ink-2); font-size:13px; min-width:260px}
 .filters button[aria-pressed="true"]{background:var(--ink); color:var(--bg); border-color:var(--ink)}
 .dag-pick{font-family:"IBM Plex Mono",monospace; font-size:11.5px; color:var(--ink-2); display:flex; gap:8px; align-items:center}
 .dag-pick select{font:inherit; padding:5px 8px; border:1px solid var(--rule-2); border-radius:4px; background:var(--bg); color:var(--ink); max-width:360px}
+.pager{margin-top:8px; align-items:center}
+.pager[hidden]{display:none}
+.filters button:disabled{opacity:.4; cursor:default}
 .filters button:focus-visible{outline:2px solid var(--accent); outline-offset:2px}
 
 .grp{border:1px solid var(--rule); border-radius:5px; background:var(--surface); margin-bottom:14px; overflow:hidden}
@@ -475,6 +478,11 @@ footer{margin-top:56px; padding-top:18px; border-top:1px solid var(--rule);
       <thead><tr><th>Feature</th><th>Commit</th><th>Result</th><th>Suites</th><th>Tests</th><th>Mergeable</th></tr></thead>
       <tbody id="ci-jobs"></tbody>
     </table>
+  </div>
+  <div class="filters pager" id="ci-pager" hidden>
+    <button id="ci-prev">previous</button>
+    <button id="ci-next">next</button>
+    <span class="note" id="ci-page-info"></span>
   </div>
 </section>
 
