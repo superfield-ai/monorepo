@@ -137,7 +137,7 @@ fn group_has_rows(
     };
     g.children.iter().any(|c| match c {
         GroupChild::Feature(f) => rows.contains_key(f.as_str()),
-        GroupChild::Group(sub) => !db.group_archived(sub) && group_has_rows(db, sub, rows, seen),
+        GroupChild::Group(sub) => group_has_rows(db, sub, rows, seen),
     })
 }
 
@@ -146,8 +146,14 @@ fn print_show_tree(
     gid: &str,
     depth: usize,
     rows: &HashMap<&str, &forge_core::FeatureRow>,
+    printed: &mut HashSet<String>,
 ) {
-    if db.group_archived(gid) || !group_has_rows(db, gid, rows, &mut HashSet::new()) {
+    if (db.group_archived(gid)
+        && !rows
+            .values()
+            .any(|r| r.state == forge_core::ReadyState::Done))
+        || !group_has_rows(db, gid, rows, &mut HashSet::new())
+    {
         return;
     }
     let Some(group) = db.groups.get(gid) else {
@@ -177,9 +183,10 @@ fn print_show_tree(
             GroupChild::Feature(fid) => {
                 if let Some(row) = rows.get(fid.as_str()) {
                     println!("{}  {}", indent, show_row_line(row));
+                    printed.insert(fid.clone());
                 }
             }
-            GroupChild::Group(sub) => print_show_tree(db, sub, depth + 1, rows),
+            GroupChild::Group(sub) => print_show_tree(db, sub, depth + 1, rows, printed),
         }
     }
 }
@@ -776,7 +783,17 @@ pub(super) fn execute(
             let release_due_now = crate::release_due_groups(db, &trunk_name);
             // Archived records are stubs: the plan's path-derived tree has
             // them, `show` does not list them.
-            let view = match db.show_view(Some(caller), now, &filter) {
+            // Done work is archived, and an archived record is a stub until
+            // its file is read. A view that lists done work reads them all;
+            // the default view never does.
+            let wants_done = all || completed || filter.status.is_some_and(|s| s.is_done());
+            if wants_done {
+                if let Err(why) = db.thaw_all() {
+                    println!("{why}");
+                    return CommandOutcome::failed();
+                }
+            }
+            let view = match db.show_view(Some(caller), now, &filter, wants_done) {
                 Ok(v) => v,
                 Err(e) => {
                     println!("{e}");
@@ -802,7 +819,10 @@ pub(super) fn execute(
                         let f = &db.features[&row.id];
                         let mut v = serde_json::to_value(row).expect("row is JSON");
                         let o = v.as_object_mut().expect("row is an object");
-                        o.insert("ready".into(), (row.state == forge_core::ReadyState::Ready).into());
+                        o.insert(
+                            "ready".into(),
+                            (row.state == forge_core::ReadyState::Ready).into(),
+                        );
                         o.insert("depends_on".into(), serde_json::json!(f.dependencies));
                         o.insert("barriers".into(), serde_json::json!(f.barriers));
                         // The raw holder, expired or not, as `show-plan --json`
@@ -945,7 +965,10 @@ pub(super) fn execute(
                 .collect();
             if !held.is_empty() {
                 println!();
-                println!("UNBLOCKED BUT CLAIMED ({}), held by someone else", held.len());
+                println!(
+                    "UNBLOCKED BUT CLAIMED ({}), held by someone else",
+                    held.len()
+                );
                 for r in held {
                     println!("  {}", show_row_line(r));
                 }
@@ -959,14 +982,29 @@ pub(super) fn execute(
             };
             println!();
             println!("THE PLAN");
+            let mut printed: HashSet<String> = HashSet::new();
             for gid in &roots {
-                print_show_tree(db, gid, 1, &by_id);
+                print_show_tree(db, gid, 1, &by_id, &mut printed);
             }
+            // Roots leave out archived groups, and a done feature lives in
+            // one. Whatever the tree did not reach is printed here, so the
+            // rows listed are exactly the rows counted.
             let loose: Vec<&forge_core::FeatureRow> = view
                 .rows
                 .iter()
-                .filter(|r| r.group.is_none())
+                .filter(|r| r.group.is_none() && !printed.contains(&r.id))
                 .collect();
+            let archived_rows: Vec<&forge_core::FeatureRow> = view
+                .rows
+                .iter()
+                .filter(|r| r.group.is_some() && !printed.contains(&r.id))
+                .collect();
+            if !archived_rows.is_empty() {
+                println!("  IN COMPLETED GROUPS ({})", archived_rows.len());
+                for r in archived_rows {
+                    println!("    {}", show_row_line(r));
+                }
+            }
             if !loose.is_empty() {
                 println!("  UNGROUPED ({})", loose.len());
                 for r in loose {

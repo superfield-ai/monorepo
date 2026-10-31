@@ -31,7 +31,7 @@ use crate::model::FeatureStatus;
 use crate::types::{Feature, SelectRecord};
 
 /// Where a live feature stands. Exactly one per feature.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ReadyState {
     /// Merged or wontfix.
@@ -175,11 +175,7 @@ fn unblocked(features: &HashMap<String, Feature>, gates: &impl Gates, id: &str) 
 }
 
 /// Everything a feature is waiting on, for display and for `next`'s skips.
-pub fn waits_on(
-    features: &HashMap<String, Feature>,
-    gates: &impl Gates,
-    id: &str,
-) -> Vec<String> {
+pub fn waits_on(features: &HashMap<String, Feature>, gates: &impl Gates, id: &str) -> Vec<String> {
     let Some(f) = features.get(id) else {
         return Vec::new();
     };
@@ -261,7 +257,10 @@ pub fn all_rows(
             }
         }
     }
-    let mut rest: Vec<&String> = features.keys().filter(|id| !seen.contains(id.as_str())).collect();
+    let mut rest: Vec<&String> = features
+        .keys()
+        .filter(|id| !seen.contains(id.as_str()))
+        .collect();
     rest.sort();
     for id in rest {
         if skip(id) {
@@ -355,6 +354,9 @@ pub struct NextSelection {
     pub skipped: Vec<NextSkip>,
     /// Open features that are blocked, with what each waits on.
     pub blocked: Vec<(String, Vec<String>)>,
+    /// Ready features not named in `skipped` because the wave already holds
+    /// `n`: `n` was the reason, so a line each would only be noise.
+    pub beyond: usize,
 }
 
 /// `next -n N`: the next N non-conflicting parallelizable features. The wave
@@ -397,6 +399,16 @@ pub fn next_n(
             reason,
         });
     }
+    // A full wave needs no per-feature account of why the rest are not in
+    // it; claimed and conflicting features are still named.
+    let mut beyond = 0;
+    if picks.len() >= n {
+        skipped.retain(|s| {
+            let noise = matches!(s.reason, NextSkipReason::Other(_));
+            beyond += usize::from(noise);
+            !noise
+        });
+    }
     let mut blocked: Vec<(String, Vec<String>)> = features
         .iter()
         .filter(|(id, f)| !f.status.is_done() && !unblocked(features, gates, id) && !skip(id))
@@ -407,5 +419,6 @@ pub fn next_n(
         picks,
         skipped,
         blocked,
+        beyond,
     }
 }

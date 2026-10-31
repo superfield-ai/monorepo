@@ -961,12 +961,14 @@ impl Database {
     }
 
     /// `forgectl show`: classified, filtered rows and the counts of those
-    /// rows. Archived stubs are not live and are left out.
+    /// rows. Archived stubs are not live and are left out unless
+    /// `include_archived`, which the caller sets after `thaw_all`.
     pub fn show_view(
         &self,
         caller: Option<&str>,
         now: u64,
         filter: &crate::view::ShowFilter,
+        include_archived: bool,
     ) -> Result<crate::view::ShowView, String> {
         crate::view::show_view(
             &self.features,
@@ -975,7 +977,7 @@ impl Database {
             caller,
             now,
             filter,
-            &|id| self.feature_archived(id),
+            &|id| !include_archived && self.feature_archived(id),
         )
     }
 

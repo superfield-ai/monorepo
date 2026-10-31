@@ -69,7 +69,10 @@ pub fn feature_deps_closed(features: &HashMap<String, Feature>, feature_id: &str
 /// left alone here: what multi-membership *ought* to mean is
 /// `docs/technical/grouping-vs-scheduling.md`'s open question, and answering
 /// it replaces membership rather than picking a winner among today's.
-pub(crate) fn direct_parent<'a>(groups: &'a HashMap<String, Group>, feature_id: &str) -> Option<&'a Group> {
+pub(crate) fn direct_parent<'a>(
+    groups: &'a HashMap<String, Group>,
+    feature_id: &str,
+) -> Option<&'a Group> {
     let target = GroupChild::Feature(feature_id.to_string());
     groups.values().find(|g| g.children.contains(&target))
 }
@@ -236,7 +239,11 @@ fn group_deps_clear(
 /// whole of what sits between a dependency-closed feature and eligibility.
 /// A bare group map carries no barriers and this is `group_deps_clear`
 /// exactly; `Database` passes a [`crate::barrier::Gated`] and both apply.
-pub(crate) fn gates_clear(features: &HashMap<String, Feature>, gates: &impl Gates, feature_id: &str) -> bool {
+pub(crate) fn gates_clear(
+    features: &HashMap<String, Feature>,
+    gates: &impl Gates,
+    feature_id: &str,
+) -> bool {
     group_deps_clear(features, gates.groups(), feature_id)
         && barrier::barriers_clear(features, gates, feature_id)
 }

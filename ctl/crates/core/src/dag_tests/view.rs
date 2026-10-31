@@ -142,6 +142,40 @@
             bad
         }
 
+        /// The properties above are vacuous on plans that never reach the
+        /// interesting states, so say the generator reaches all of them.
+        #[test]
+        fn generated_plans_reach_every_state_and_a_conflict() {
+            let mut seen = HashSet::new();
+            let mut conflicts = 0;
+            for seed in 0..300 {
+                let (features, groups) = generated(seed);
+                let view = show_view(
+                    &features,
+                    &groups,
+                    &[],
+                    Some(ME),
+                    NOW,
+                    &ShowFilter { all: true, ..Default::default() },
+                    &none,
+                )
+                .unwrap();
+                for r in &view.rows {
+                    seen.insert(r.state);
+                }
+                let picked = next_n(&features, &groups, &[], Some(ME), NOW, 1000, &none);
+                conflicts += picked
+                    .skipped
+                    .iter()
+                    .filter(|s| matches!(s.reason, NextSkipReason::Conflict(_)))
+                    .count();
+            }
+            for state in [ReadyState::Done, ReadyState::Ready, ReadyState::Claimed, ReadyState::Blocked] {
+                assert!(seen.contains(&state), "no generated plan reached {state:?}");
+            }
+            assert!(conflicts > 20, "only {conflicts} touchpoint conflicts across 300 plans");
+        }
+
         #[test]
         fn coherence_next_is_a_subset_of_show_ready() {
             for seed in 0..300 {

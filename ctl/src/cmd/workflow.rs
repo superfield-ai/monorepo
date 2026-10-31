@@ -487,6 +487,7 @@ pub(super) fn execute(
                     "skipped": sel.skipped.iter().map(|s| serde_json::json!({
                         "id": s.id, "kind": s.reason.kind(), "reason": s.reason.explain(),
                     })).collect::<Vec<_>>(),
+                    "beyond_n": sel.beyond,
                     "blocked": sel.blocked.iter().map(|(id, w)| serde_json::json!({
                         "id": id, "waits_on": w,
                     })).collect::<Vec<_>>(),
@@ -519,7 +520,18 @@ pub(super) fn execute(
                     );
                 }
                 for s in &sel.skipped {
-                    println!("  SKIP ({}) {}: {}", s.reason.kind(), s.id, s.reason.explain());
+                    println!(
+                        "  SKIP ({}) {}: {}",
+                        s.reason.kind(),
+                        s.id,
+                        s.reason.explain()
+                    );
+                }
+                if sel.beyond > 0 {
+                    println!(
+                        "  {} more ready beyond -n {} (forgectl show --ready)",
+                        sel.beyond, n
+                    );
                 }
                 for (id, waits) in sel.blocked.iter().take(5) {
                     println!("  SKIP (blocked) {}: waits on {}", id, waits.join(", "));
