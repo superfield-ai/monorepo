@@ -518,6 +518,21 @@ impl Launcher {
     }
 }
 
+/// A freshly written executable can be briefly busy (ETXTBSY) when another thread forks while
+/// the copy's write fd is open. The retry time stays inside the attempt's clock.
+fn retry_busy<T>(mut f: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    let mut tries = 0;
+    loop {
+        match f() {
+            Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) && tries < 50 => {
+                tries += 1;
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            r => return r,
+        }
+    }
+}
+
 fn copy_program(src: &str, dst: &Path) -> io::Result<()> {
     let _ = std::fs::remove_file(dst);
     std::fs::copy(src, dst)?;
@@ -537,6 +552,7 @@ struct App {
     child: Child,
     stdin: Option<ChildStdin>,
     out: OwnedFd,
+    cleanup: Option<PathBuf>,
 }
 
 impl App {
@@ -546,15 +562,16 @@ impl App {
             "-c".into(),
             "while read l; do echo \"$l\"; done".into(),
         ];
-        let mut child = l
-            .command(&argv)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()?;
+        let mut child = retry_busy(|| {
+            l.command(&argv)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+        })?;
         let stdin = child.stdin.take();
         let out: OwnedFd = child.stdout.take().ok_or_else(|| io::Error::other("no stdout"))?.into();
-        Ok(App { child, stdin, out })
+        Ok(App { child, stdin, out, cleanup: None })
     }
 
     fn roundtrip(&mut self, line: &str, deadline: Instant) -> Result<(), Rt> {
@@ -595,6 +612,9 @@ impl App {
     fn stop(mut self) {
         self.stdin.take();
         let _ = self.child.wait();
+        if let Some(p) = self.cleanup.take() {
+            let _ = std::fs::remove_file(p);
+        }
     }
 }
 
@@ -720,14 +740,16 @@ fn prepare(
         return Err(failed(&format!("program copy: {e}")));
     }
     let spawned = App::spawn(ctx.launcher, view.to_str().unwrap());
-    let _ = std::fs::remove_file(&host);
     let (spawn_us, mut app) = match spawned {
-        Ok(a) => {
+        Ok(mut a) => {
+            // The launcher execs later than spawn returns, so the copy goes away after the app stops.
+            a.cleanup = Some(host.clone());
             let s = us(t);
             stages.push(("spawn", s));
             (Some(s), a)
         }
         Err(e) => {
+            let _ = std::fs::remove_file(&host);
             ctx.admission.release();
             return Err(failed(&format!("spawn: {e}")));
         }
@@ -830,7 +852,14 @@ fn launch_attempt(ctx: &Ctx, run: u32, cond: Condition, id: u64) -> AttemptRecor
     };
     let argv = vec![prog.as_ref().map(|p| p.1.clone()).unwrap_or_else(|| "/usr/bin/true".into())];
     let t = Instant::now();
-    let r = ctx.launcher.command(&argv).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
+    let r = retry_busy(|| {
+        ctx.launcher
+            .command(&argv)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+    });
     let took = us(t);
     if let Some((host, _)) = prog {
         let _ = std::fs::remove_file(host);
