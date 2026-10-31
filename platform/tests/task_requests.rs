@@ -92,7 +92,11 @@ impl Drop for Provider {
 impl Provider {
     fn start(tag: &str) -> Provider {
         let _ = tag;
-        let dir = std::env::temp_dir().join(format!("tj{}-{}", std::process::id(), &uuid::Uuid::new_v4().to_string()[..8]));
+        let dir = std::env::temp_dir().join(format!(
+            "tj{}-{}",
+            std::process::id(),
+            &uuid::Uuid::new_v4().to_string()[..8]
+        ));
         std::fs::create_dir_all(&dir).unwrap();
         let socket = dir.join("f.sock");
         let token = dir.join("job.token");
@@ -131,7 +135,13 @@ impl Provider {
 
 /// The Platform binary on `db` with its task executor on `provider`. `defeat` arms hooks, and only then is the
 /// defeat build run.
-fn platform_cmd(pg: &TestPg, db: &str, data_dir: &Path, provider: &Provider, defeat: Option<&str>) -> Command {
+fn platform_cmd(
+    pg: &TestPg,
+    db: &str,
+    data_dir: &Path,
+    provider: &Provider,
+    defeat: Option<&str>,
+) -> Command {
     let exe = if defeat.is_some() {
         common::defeat::build()
     } else {
@@ -177,7 +187,11 @@ fn start_api(pg: &TestPg, db: &str, provider: &Provider, defeat: Option<&str>) -
         .arg("seed")
         .output()
         .unwrap();
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     load_prices(pg, db, &dir);
     let (child, port) = common::spawn_ready(&mut platform_cmd(pg, db, &data_dir, provider, defeat));
     Api {
@@ -447,7 +461,6 @@ fn tenant_with_app(api: &Api, a: &Agent, scratch: &Dir, readme: &str) -> (PathBu
     (dir, sha)
 }
 
-
 // ---- Tasks ----
 
 /// `POST /v1/tasks`, the public task request.
@@ -507,10 +520,19 @@ fn two_projects_run_tasks_through_the_public_api_and_cannot_read_each_other() {
 
     // Filing a task runs nothing. Only the dispatch path reaches the provider.
     let (ida, opa, usage_a) = filed(submit_task(&api, &a, "ta-1", &sha_a, "ok"));
-    assert!(provider.fixture.services().is_empty(), "filing starts no job");
+    assert!(
+        provider.fixture.services().is_empty(),
+        "filing starts no job"
+    );
     let (idb, opb, usage_b) = filed(submit_task(&api, &b, "tb-1", &sha_b, "bad"));
-    assert_eq!(settle(&api, &a, &ida, &["succeeded", "failed"], 60), "succeeded");
-    assert_eq!(settle(&api, &b, &idb, &["succeeded", "failed"], 60), "failed");
+    assert_eq!(
+        settle(&api, &a, &ida, &["succeeded", "failed"], 60),
+        "succeeded"
+    );
+    assert_eq!(
+        settle(&api, &b, &idb, &["succeeded", "failed"], 60),
+        "failed"
+    );
 
     // The provider ran two separate jobs, each under the catalog's bounds, with no tenant secret.
     assert_eq!(provider.fixture.services().len(), 2);
@@ -523,8 +545,14 @@ fn two_projects_run_tasks_through_the_public_api_and_cannot_read_each_other() {
         assert_eq!(spec["network"]["ingress"], json!([]));
         assert_eq!(spec["limits"]["wall_clock_secs"], 30);
         let env = spec["env"].to_string();
-        assert!(!env.contains(TOKEN) && !env.contains(&a.token) && !env.contains(&b.token), "{env}");
-        assert!(!env.contains(&a.tenant) && !env.contains(&b.tenant), "{env}");
+        assert!(
+            !env.contains(TOKEN) && !env.contains(&a.token) && !env.contains(&b.token),
+            "{env}"
+        );
+        assert!(
+            !env.contains(&a.tenant) && !env.contains(&b.tenant),
+            "{env}"
+        );
     }
     assert_ne!(
         provider.fixture.spec_json(&opa).unwrap()["env"]["PLATFORM_COMMIT_SHA"],
@@ -537,8 +565,16 @@ fn two_projects_run_tasks_through_the_public_api_and_cannot_read_each_other() {
     assert_eq!(res["incarnation"], opa.as_str());
     let logs = get(&api, &a, &format!("/v1/requests/{ida}/logs"));
     assert_eq!(logs.status, 200, "{}", logs.body);
-    assert!(logs.body.contains(&format!("task {opa} exit 0")), "{}", logs.body);
-    let out = get(&api, &a, &format!("/v1/requests/{ida}/artifacts/task-result.json"));
+    assert!(
+        logs.body.contains(&format!("task {opa} exit 0")),
+        "{}",
+        logs.body
+    );
+    let out = get(
+        &api,
+        &a,
+        &format!("/v1/requests/{ida}/artifacts/task-result.json"),
+    );
     assert_eq!(out.status, 200, "{}", out.body);
     let out = out.json();
     assert_eq!(out["exit"]["code"], 0);
@@ -546,7 +582,11 @@ fn two_projects_run_tasks_through_the_public_api_and_cannot_read_each_other() {
     assert_eq!(out["output_files"], "unsupported");
     assert_eq!(billed(&mut api, &usage_a), 1);
     dispatch(&api, &a, &ida);
-    assert_eq!(billed(&mut api, &usage_a), 1, "another step bills nothing more");
+    assert_eq!(
+        billed(&mut api, &usage_a),
+        1,
+        "another step bills nothing more"
+    );
 
     // Project B's failed task names the observed exit, publishes its log, and is not billed.
     let res = get(&api, &b, &format!("/v1/requests/{idb}/results")).json();
@@ -575,16 +615,36 @@ fn two_projects_run_tasks_through_the_public_api_and_cannot_read_each_other() {
         json!({"tenant_id": a.tenant}),
     ] {
         let mut body = json!({ "repository": "app", "commit_sha": sha_b, "operation": "ok" });
-        body.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
-        let r = call(&format!("{}/v1/tasks", api.origin), "POST", &b.token, Some("tb-x"), Some(&body));
+        body.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let r = call(
+            &format!("{}/v1/tasks", api.origin),
+            "POST",
+            &b.token,
+            Some("tb-x"),
+            Some(&body),
+        );
         assert_eq!(r.status, 400, "{}", r.body);
     }
     // An operation the catalog lacks fails at the executor, and nothing starts for it.
     let before = provider.fixture.services().len();
-    let (idu, _, _) = filed(submit_task(&api, &b, "tb-unknown", &sha_b, "not-in-the-catalog"));
+    let (idu, _, _) = filed(submit_task(
+        &api,
+        &b,
+        "tb-unknown",
+        &sha_b,
+        "not-in-the-catalog",
+    ));
     assert_eq!(settle(&api, &b, &idu, &["failed"], 30), "failed");
     let res = get(&api, &b, &format!("/v1/requests/{idu}/results")).json();
-    assert!(res["summary"].as_str().unwrap().contains("unknown_task_operation"), "{res}");
+    assert!(
+        res["summary"]
+            .as_str()
+            .unwrap()
+            .contains("unknown_task_operation"),
+        "{res}"
+    );
     assert_eq!(provider.fixture.services().len(), before);
 }
 
@@ -602,7 +662,11 @@ fn expiry_cancel_and_unsupported_requests_leave_no_child() {
     // The deadline: the provider's own kill after the task's wall-clock bound.
     let (id, op, usage) = filed(submit_task(&api, &a, "t-deadline", &sha, "hang-short"));
     assert_eq!(settle(&api, &a, &id, &["running"], 30), "running");
-    assert_eq!(provider.fixture.live(), [op.clone()], "the child runs on the provider");
+    assert_eq!(
+        provider.fixture.live(),
+        [op.clone()],
+        "the child runs on the provider"
+    );
     std::thread::sleep(Duration::from_secs(2));
     provider.fixture.expire_deadline(&op);
     assert_eq!(settle(&api, &a, &id, &["failed"], 30), "failed");
@@ -617,7 +681,10 @@ fn expiry_cancel_and_unsupported_requests_leave_no_child() {
     assert_eq!(settle(&api, &a, &id, &["failed"], 60), "failed");
     let res = get(&api, &a, &format!("/v1/requests/{id}/results")).json();
     assert_eq!(res["summary"], "task_deadline_exceeded", "{res}");
-    assert!(!provider.fixture.live().contains(&op), "the timed-out child is gone");
+    assert!(
+        !provider.fixture.live().contains(&op),
+        "the timed-out child is gone"
+    );
 
     // Cancel: the exact child is stopped, and the request ends only once the provider shows nothing alive.
     let (id, op, usage) = filed(submit_task(&api, &a, "t-cancel", &sha, "hang"));
@@ -626,7 +693,10 @@ fn expiry_cancel_and_unsupported_requests_leave_no_child() {
     assert!(c.status == 202 || c.status == 200, "{}", c.body);
     let status = settle(&api, &a, &id, &["interrupted", "canceled"], 60);
     assert!(status == "interrupted" || status == "canceled", "{status}");
-    assert!(provider.fixture.live().is_empty(), "no child survives a cancel");
+    assert!(
+        provider.fixture.live().is_empty(),
+        "no child survives a cancel"
+    );
     assert!(provider.fixture.effects().contains(&format!("stop:{op}")));
     assert_eq!(billed(&mut api, &usage), 0);
 
@@ -642,7 +712,10 @@ fn expiry_cancel_and_unsupported_requests_leave_no_child() {
         assert_eq!(settle(&api, &a, &id, &["failed"], 30), "failed");
         let res = get(&api, &a, &format!("/v1/requests/{id}/results")).json();
         let summary = res["summary"].as_str().unwrap();
-        assert!(summary.contains("task_unsupported_by_provider") && summary.contains(needle), "{res}");
+        assert!(
+            summary.contains("task_unsupported_by_provider") && summary.contains(needle),
+            "{res}"
+        );
     }
     assert_eq!(provider.fixture.services().len(), before);
 }
@@ -714,13 +787,24 @@ fn defeat_run_a_child_left_after_cancel_keeps_the_request_open_and_the_child_lis
 fn defeat_run_a_weakened_task_profile_reaches_the_provider() {
     let pg = melt_runtime::testpg::start();
     let provider = Provider::start("defeat-profile");
-    let mut api = start_api(&pg, "task_defeat_profile", &provider, Some("weaken-task-profile"));
+    let mut api = start_api(
+        &pg,
+        "task_defeat_profile",
+        &provider,
+        Some("weaken-task-profile"),
+    );
     let scratch = Dir::new("task_defeat_profile");
     let (a, sha) = tenant_with_task_project(&api, &scratch, "alpha\n");
     prepay(&mut api, &a.tenant, 10_000);
     let (id, op, _) = filed(submit_task(&api, &a, "t-weak", &sha, "ok"));
-    assert_eq!(settle(&api, &a, &id, &["succeeded", "failed"], 60), "succeeded");
+    assert_eq!(
+        settle(&api, &a, &id, &["succeeded", "failed"], 60),
+        "succeeded"
+    );
     let spec = provider.fixture.spec_json(&op).unwrap();
-    assert_ne!(spec["profile"], "native-worker", "the defeat weakened the profile");
+    assert_ne!(
+        spec["profile"], "native-worker",
+        "the defeat weakened the profile"
+    );
     assert_eq!(spec["profile"], "native-service");
 }

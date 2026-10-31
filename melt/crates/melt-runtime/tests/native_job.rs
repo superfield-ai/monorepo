@@ -40,13 +40,15 @@ fn jobs(d: &Dbl) -> NativeJobs {
     NativeJobs::new(Arc::new(d.clone()), "tasks", SESSION).unwrap()
 }
 
-
 #[test]
 fn a_job_starts_once_runs_to_exit_and_its_log_is_read() {
     let d = Dbl::new();
     let j = jobs(&d);
     let start = j.start(&job("op-1")).unwrap();
-    assert_eq!(d.effects(), ["create:op-1", "prepare:op-1", "activate:op-1"]);
+    assert_eq!(
+        d.effects(),
+        ["create:op-1", "prepare:op-1", "activate:op-1"]
+    );
     // A retry after a lost reply resends the same requests and starts nothing.
     let again = j.start(&job("op-1")).unwrap();
     assert_eq!(again, start);
@@ -54,7 +56,10 @@ fn a_job_starts_once_runs_to_exit_and_its_log_is_read() {
     let seen = j.observe("op-1").unwrap();
     assert_eq!(seen.phase, JobPhase::Running);
     assert!(seen.alive());
-    assert_eq!(seen.incarnation.as_deref(), Some(start.incarnation.as_str()));
+    assert_eq!(
+        seen.incarnation.as_deref(),
+        Some(start.incarnation.as_str())
+    );
     d.finish("op-1", 0);
     let seen = j.observe("op-1").unwrap();
     assert_eq!(seen.phase, JobPhase::Exited);
@@ -193,7 +198,8 @@ fn defeat_run_a_weakened_profile_is_visible_in_the_provider_spec() {
 
 #[test]
 fn the_real_wire_client_runs_a_job_against_the_fixture_server() {
-    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("nj-{}", std::process::id()));
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("nj-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let sock = dir.join("fastenv.sock");
     let token = dir.join("token");
@@ -217,6 +223,12 @@ fn the_real_wire_client_runs_a_job_against_the_fixture_server() {
     assert!(!d.services().contains(&"op-w2".to_string()));
     // A retry resends the same requests and starts nothing twice.
     assert_eq!(j.start(&spec).unwrap(), s);
-    assert_eq!(d.effects().iter().filter(|e| e.starts_with("create")).count(), 1);
+    assert_eq!(
+        d.effects()
+            .iter()
+            .filter(|e| e.starts_with("create"))
+            .count(),
+        1
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }

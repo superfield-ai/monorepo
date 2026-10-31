@@ -27,8 +27,8 @@
 use fastenv::backend::{
     Backend, BackendError, Credentials, DeploymentId, Envelope, ExitView, ImageRef, Lifecycle,
     Limits, LogCursor, Mutation, NetworkSpec, Next, Operation, OperationState, RequestId, Scope,
-    ServiceId, ServiceSpec, SessionId, StreamItem, UnixStreamDialer, UnixTransport, VolumeMount, WireBackend,
-    PROTOCOL_VERSION,
+    ServiceId, ServiceSpec, SessionId, StreamItem, UnixStreamDialer, UnixTransport, VolumeMount,
+    WireBackend, PROTOCOL_VERSION,
 };
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
@@ -256,7 +256,10 @@ impl NativeJobs {
         let token = std::fs::read_to_string(token_file)
             .map_err(|e| format!("cannot read the job token {}: {e}", token_file.display()))?;
         let t = UnixTransport::connect(socket).map_err(|e| {
-            format!("cannot reach the fastenv service at {}: {e}", socket.display())
+            format!(
+                "cannot reach the fastenv service at {}: {e}",
+                socket.display()
+            )
         })?;
         let backend = WireBackend::connect_with_token(t, &[PROTOCOL_VERSION], token.trim())
             .map_err(|e| format!("the fastenv service refused the connection: {e}"))?
@@ -482,7 +485,13 @@ impl JobHost for NativeJobs {
             .map_err(|e| JobError::Failed(e.to_string()))?;
         let stream = self
             .backend
-            .logs(&inc, LogCursor { segment: 0, offset: 0 })
+            .logs(
+                &inc,
+                LogCursor {
+                    segment: 0,
+                    offset: 0,
+                },
+            )
             .map_err(from_backend)?;
         let mut out = String::new();
         let until = Instant::now() + self.op_wait.min(Duration::from_secs(5));

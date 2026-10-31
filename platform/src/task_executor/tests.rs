@@ -46,7 +46,11 @@ struct Env {
     exec: TaskExecutor,
 }
 
-fn executor(root: &Path, provider: &FixtureProvider, clock: &Arc<AtomicU64>) -> (TaskExecutor, Arc<NativeJobs>) {
+fn executor(
+    root: &Path,
+    provider: &FixtureProvider,
+    clock: &Arc<AtomicU64>,
+) -> (TaskExecutor, Arc<NativeJobs>) {
     let jobs = Arc::new(NativeJobs::new(Arc::new(provider.clone()), "tasks", SESSION).unwrap());
     let c = clock.clone();
     let exec = TaskExecutor::new(jobs.clone(), root.to_path_buf(), catalog())
@@ -93,7 +97,10 @@ fn write_snapshot(root: &Path) -> String {
     let tree = "9".repeat(40);
     let mut h = Sha256::new();
     h.update(format!("tree:{tree}\n"));
-    h.update(format!("{}:{}:{}\n", file.path, file.size_bytes, file.sha256));
+    h.update(format!(
+        "{}:{}:{}\n",
+        file.path, file.size_bytes, file.sha256
+    ));
     let digest = hex::encode(h.finalize());
     let dir = root.join("snapshots").join(TENANT).join(SNAP);
     fs::create_dir_all(dir.join("files")).unwrap();
@@ -116,7 +123,14 @@ fn write_snapshot(root: &Path) -> String {
 
 fn op(e: &Env, id: &str, operation: &str) -> Operation {
     let m: SnapshotManifest = serde_json::from_slice(
-        &fs::read(e.root.join("snapshots").join(TENANT).join(SNAP).join("manifest.json")).unwrap(),
+        &fs::read(
+            e.root
+                .join("snapshots")
+                .join(TENANT)
+                .join(SNAP)
+                .join("manifest.json"),
+        )
+        .unwrap(),
     )
     .unwrap();
     Operation {
@@ -161,13 +175,19 @@ fn a_task_that_exits_zero_succeeds_with_its_log_and_a_clean_inventory() {
     assert_eq!(e.exec.submit(&o), Submit::Accepted);
     // A repeat of the operation id is accepted and starts nothing.
     assert_eq!(e.exec.submit(&o), Submit::Accepted);
-    assert_eq!(e.provider.effects(), ["create:op-1", "prepare:op-1", "activate:op-1"]);
+    assert_eq!(
+        e.provider.effects(),
+        ["create:op-1", "prepare:op-1", "activate:op-1"]
+    );
     let r = report(&e, "op-1");
     assert_eq!(r.status, "succeeded");
     assert_eq!(r.tool_version.as_deref(), Some("task-tool/1"));
     assert_eq!(r.policy_version.as_deref(), Some("task-policy/1"));
     assert_eq!(r.commit_sha.as_deref(), Some(COMMIT));
-    assert_eq!(r.manifest_digest.as_deref(), Some(o.manifest_digest.as_str()));
+    assert_eq!(
+        r.manifest_digest.as_deref(),
+        Some(o.manifest_digest.as_str())
+    );
     assert!(r.logs.contains("task op-1 exit 0"));
     assert!(clean(&r));
     let names: Vec<_> = r.artifacts.iter().map(|a| a.name.as_str()).collect();
@@ -210,7 +230,9 @@ fn the_provider_receives_the_catalog_profile_bounds_and_endpoints_and_nothing_se
     let env = w["env"].as_object().unwrap();
     assert_eq!(env["PLATFORM_COMMIT_SHA"], COMMIT);
     assert!(
-        env.keys().all(|k| k.starts_with("PLATFORM_TASK_") || k == "PLATFORM_COMMIT_SHA" || k == "PLATFORM_MANIFEST_DIGEST"),
+        env.keys().all(|k| k.starts_with("PLATFORM_TASK_")
+            || k == "PLATFORM_COMMIT_SHA"
+            || k == "PLATFORM_MANIFEST_DIGEST"),
         "no tenant, token or secret reaches the job: {env:?}"
     );
 }
@@ -223,11 +245,13 @@ fn a_task_past_its_deadline_is_stopped_by_its_exact_incarnation_and_fails() {
     assert_eq!(r.status, "running");
     assert!(!clean(&r), "a live child is listed");
     // Within the deadline and its grace nothing is stopped.
-    e.clock.store(1_000 + 30 + DEADLINE_GRACE_SECS, Ordering::SeqCst);
+    e.clock
+        .store(1_000 + 30 + DEADLINE_GRACE_SECS, Ordering::SeqCst);
     assert_eq!(report(&e, "op-4").status, "running");
     assert!(!e.provider.effects().iter().any(|x| x.starts_with("stop:")));
     // Past it, the executor stops the exact incarnation and records the deadline.
-    e.clock.store(1_000 + 30 + DEADLINE_GRACE_SECS + 1, Ordering::SeqCst);
+    e.clock
+        .store(1_000 + 30 + DEADLINE_GRACE_SECS + 1, Ordering::SeqCst);
     let r = report(&e, "op-4");
     assert_eq!(r.status, "failed");
     assert_eq!(r.error.as_deref(), Some("task_deadline_exceeded"));
@@ -280,13 +304,17 @@ fn defeat_run_a_stop_that_leaves_the_child_is_never_reported_clean() {
     e.exec.cancel("op-8").unwrap();
     let r = report(&e, "op-8");
     assert_eq!(r.status, "canceling");
-    assert!(!clean(&r), "a child that survived the stop is listed, so Platform will not end the cancel");
+    assert!(
+        !clean(&r),
+        "a child that survived the stop is listed, so Platform will not end the cancel"
+    );
     assert_eq!(e.provider.live(), ["op-8"]);
     // The same through a timeout: the deadline backstop cannot end a child the provider keeps alive.
     let (e, jobs) = env("defeat-timeout");
     e.exec.submit(&op(&e, "op-9", "hang"));
     jobs.set_defeat(JobDefeat::SkipStop);
-    e.clock.store(1_000 + 30 + DEADLINE_GRACE_SECS + 1, Ordering::SeqCst);
+    e.clock
+        .store(1_000 + 30 + DEADLINE_GRACE_SECS + 1, Ordering::SeqCst);
     let r = report(&e, "op-9");
     assert_eq!(r.status, "running");
     assert!(!clean(&r));
@@ -314,7 +342,10 @@ fn an_unknown_operation_a_foreign_param_and_a_wrong_version_are_definite_refusal
     assert_eq!(refused(e.exec.submit(&o)).1, "task_params_unknown");
     let mut o = op(&e, "op-13", "ok");
     o.kind = "ci".into();
-    assert_eq!(refused(e.exec.submit(&o)).1, "task_executor_runs_task_requests_only");
+    assert_eq!(
+        refused(e.exec.submit(&o)).1,
+        "task_executor_runs_task_requests_only"
+    );
     let mut o = op(&e, "op-14", "ok");
     o.tool_version = "task-tool/2".into();
     assert_eq!(refused(e.exec.submit(&o)).1, "task_version_not_supported");
@@ -326,7 +357,11 @@ fn an_unknown_operation_a_foreign_param_and_a_wrong_version_are_definite_refusal
 fn a_tampered_retained_source_starts_nothing() {
     let (e, _) = env("tamper");
     fs::write(
-        e.root.join("snapshots").join(TENANT).join(SNAP).join("files/a.txt"),
+        e.root
+            .join("snapshots")
+            .join(TENANT)
+            .join(SNAP)
+            .join("files/a.txt"),
         b"changed\n",
     )
     .unwrap();
@@ -343,7 +378,10 @@ fn what_the_provider_has_not_proven_is_unsupported_and_nothing_starts() {
     e.provider.refuse_volumes(true);
     let (s, d) = refused(e.exec.submit(&op(&e, "op-16", "src")));
     assert_eq!(s, 422);
-    assert!(d.contains("task_unsupported_by_provider") && d.contains("job-root-and-volume-mounts"), "{d}");
+    assert!(
+        d.contains("task_unsupported_by_provider") && d.contains("job-root-and-volume-mounts"),
+        "{d}"
+    );
     // A credential mode that needs activation.
     let (_, d) = refused(e.exec.submit(&op(&e, "op-17", "cred")));
     assert!(d.contains("credentials.activation"), "{d}");
@@ -363,13 +401,20 @@ fn a_lost_reply_keeps_the_record_and_a_restart_asks_again_without_starting_twice
     e.provider.lose_reply_on("activate");
     let o = op(&e, "op-19", "hang");
     assert!(matches!(e.exec.submit(&o), Submit::Unknown { .. }));
-    assert!(e.exec.holds("op-19"), "the intent was durable before the provider was called");
+    assert!(
+        e.exec.holds("op-19"),
+        "the intent was durable before the provider was called"
+    );
     // The dispatcher's next step asks about the same id and gets a queued, unclean answer, never Absent.
     let r = report(&e, "op-19");
     assert_eq!(r.status, "queued");
     assert!(r.inventory.is_none());
     assert_eq!(
-        e.provider.effects().iter().filter(|x| x.starts_with("create")).count(),
+        e.provider
+            .effects()
+            .iter()
+            .filter(|x| x.starts_with("create"))
+            .count(),
         1
     );
 }
@@ -387,7 +432,11 @@ fn a_running_task_survives_a_restart_of_the_executor() {
     };
     assert_eq!(r.status, "running");
     assert_eq!(
-        e.provider.effects().iter().filter(|x| x.starts_with("create")).count(),
+        e.provider
+            .effects()
+            .iter()
+            .filter(|x| x.starts_with("create"))
+            .count(),
         1
     );
     e.provider.finish("op-20", 0);
@@ -405,7 +454,11 @@ fn two_tasks_run_as_separate_provider_services() {
     e.exec.submit(&op(&e, "op-22", "hang"));
     assert_eq!(e.provider.live(), ["op-21", "op-22"]);
     e.exec.cancel("op-21").unwrap();
-    assert_eq!(e.provider.live(), ["op-22"], "a cancel reaches its own child only");
+    assert_eq!(
+        e.provider.live(),
+        ["op-22"],
+        "a cancel reaches its own child only"
+    );
 }
 
 #[test]
@@ -420,9 +473,17 @@ fn the_catalog_refuses_a_tag_an_unknown_field_and_a_missing_bound() {
     assert!(Catalog::parse(&base("", &format!("sha256:{d}"))).is_ok());
     assert!(Catalog::parse(&base("", "r:latest")).is_err());
     assert!(Catalog::parse(&base(r#","privileged":true"#, &format!("sha256:{d}"))).is_err());
-    assert!(Catalog::parse(&base(r#","credentials_mode":"root""#, &format!("sha256:{d}"))).is_err());
+    assert!(Catalog::parse(&base(
+        r#","credentials_mode":"root""#,
+        &format!("sha256:{d}")
+    ))
+    .is_err());
     assert!(Catalog::parse(&base(r#","egress":["a b"]"#, &format!("sha256:{d}"))).is_err());
-    assert!(Catalog::parse(&base(r#","source_mount":"workspace""#, &format!("sha256:{d}"))).is_err());
+    assert!(Catalog::parse(&base(
+        r#","source_mount":"workspace""#,
+        &format!("sha256:{d}")
+    ))
+    .is_err());
 }
 
 #[test]
@@ -461,7 +522,13 @@ fn a_task_request_unrouted_to_other_kinds_keeps_the_old_executor() {
 
 fn op_for_route(root: &Path, id: &str, operation: &str) -> Operation {
     let m: SnapshotManifest = serde_json::from_slice(
-        &fs::read(root.join("snapshots").join(TENANT).join(SNAP).join("manifest.json")).unwrap(),
+        &fs::read(
+            root.join("snapshots")
+                .join(TENANT)
+                .join(SNAP)
+                .join("manifest.json"),
+        )
+        .unwrap(),
     )
     .unwrap();
     Operation {

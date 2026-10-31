@@ -181,9 +181,7 @@ pub struct TaskExecutor {
 }
 
 fn safe_id(id: &str) -> bool {
-    !id.is_empty()
-        && id.len() <= 64
-        && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    !id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
 impl TaskExecutor {
@@ -280,7 +278,10 @@ impl TaskExecutor {
             pids: def.pids,
             wall_clock_secs: def.deadline_secs,
             source_mount: def.source_mount.as_ref().map(|p| SourceMount {
-                volume: format!("src-{}", &r.manifest_digest[..16.min(r.manifest_digest.len())]),
+                volume: format!(
+                    "src-{}",
+                    &r.manifest_digest[..16.min(r.manifest_digest.len())]
+                ),
                 path: p.clone(),
             }),
         }
@@ -298,7 +299,14 @@ impl TaskExecutor {
 
     // ---- finishing ----
 
-    fn artifacts(&self, r: &Record, status: &str, reason: Option<&str>, exit: Option<JobExit>, logs: &str) -> Vec<Artifact> {
+    fn artifacts(
+        &self,
+        r: &Record,
+        status: &str,
+        reason: Option<&str>,
+        exit: Option<JobExit>,
+        logs: &str,
+    ) -> Vec<Artifact> {
         let result = json!({
             "operation": r.operation,
             "status": status,
@@ -365,7 +373,13 @@ impl TaskExecutor {
         Ok(report)
     }
 
-    fn running(&self, r: &Record, status: &str, children: Option<Vec<Value>>, error: Option<String>) -> Report {
+    fn running(
+        &self,
+        r: &Record,
+        status: &str,
+        children: Option<Vec<Value>>,
+        error: Option<String>,
+    ) -> Report {
         Report {
             operation_id: r.operation_id.clone(),
             status: status.into(),
@@ -418,7 +432,11 @@ impl TaskExecutor {
                     return Ok(self.running(r, "queued", None, None));
                 }
                 Err(e) => {
-                    let status = if r.cancel_requested { "canceled" } else { "failed" };
+                    let status = if r.cancel_requested {
+                        "canceled"
+                    } else {
+                        "failed"
+                    };
                     return self.finish(
                         r,
                         status,
@@ -450,13 +468,18 @@ impl TaskExecutor {
                     self.save(r)?;
                 }
                 // The stop names the exact incarnation. The next lookup shows whether it ended.
-                self.stop_exact(r).map_err(|e| format!("provider_stop: {e}"))?;
+                self.stop_exact(r)
+                    .map_err(|e| format!("provider_stop: {e}"))?;
                 let after = self
                     .host
                     .observe(&r.operation_id)
                     .map_err(|e| format!("provider_observation: {e}"))?;
                 if after.alive() {
-                    let status = if r.cancel_requested { "canceling" } else { "running" };
+                    let status = if r.cancel_requested {
+                        "canceling"
+                    } else {
+                        "running"
+                    };
                     return Ok(self.running(r, status, Some(self.child(r)), None));
                 }
                 return self.apply(r, after);
@@ -472,7 +495,14 @@ impl TaskExecutor {
             JobPhase::Exited => {
                 let exit = obs.exit.unwrap_or(JobExit::Unobserved);
                 if r.cancel_requested {
-                    return self.finish(r, "canceled", Some("canceled".into()), Some(exit), logs, none);
+                    return self.finish(
+                        r,
+                        "canceled",
+                        Some("canceled".into()),
+                        Some(exit),
+                        logs,
+                        none,
+                    );
                 }
                 match exit {
                     JobExit::Code(0) => self.finish(r, "succeeded", None, Some(exit), logs, none),
@@ -486,8 +516,8 @@ impl TaskExecutor {
                     ),
                     JobExit::Signal(s) => {
                         // A signal after the deadline is the deadline: the provider's timer or this module's.
-                        let past = r.deadline_stopped
-                            || self.now() >= r.deadline_unix().saturating_sub(1);
+                        let past =
+                            r.deadline_stopped || self.now() >= r.deadline_unix().saturating_sub(1);
                         let why = if past {
                             "task_deadline_exceeded".to_string()
                         } else {
@@ -506,11 +536,22 @@ impl TaskExecutor {
                 }
             }
             JobPhase::Failed | JobPhase::Removed => {
-                let status = if r.cancel_requested { "canceled" } else { "failed" };
+                let status = if r.cancel_requested {
+                    "canceled"
+                } else {
+                    "failed"
+                };
                 self.finish(
                     r,
                     status,
-                    Some(format!("task_provider_{}", if obs.phase == JobPhase::Failed { "failed" } else { "removed" })),
+                    Some(format!(
+                        "task_provider_{}",
+                        if obs.phase == JobPhase::Failed {
+                            "failed"
+                        } else {
+                            "removed"
+                        }
+                    )),
                     obs.exit,
                     logs,
                     none,
@@ -615,13 +656,19 @@ impl Executor for TaskExecutor {
         match self.start(&mut rec) {
             Ok(()) => Submit::Accepted,
             // Nothing was sent, or the provider refused before any effect: nothing is held.
-            Err(JobError::Unsupported { field, reason, missing }) => {
+            Err(JobError::Unsupported {
+                field,
+                reason,
+                missing,
+            }) => {
                 self.remove(&op.operation_id);
                 refuse(
                     422,
                     &format!(
                         "task_unsupported_by_provider: {field}: {reason}{}",
-                        missing.map(|m| format!(" (missing {m})")).unwrap_or_default()
+                        missing
+                            .map(|m| format!(" (missing {m})"))
+                            .unwrap_or_default()
                     ),
                 )
             }
@@ -666,7 +713,8 @@ impl Executor for TaskExecutor {
         rec.cancel_requested = true;
         self.save(&rec)?;
         // Stop the exact incarnation now. Platform learns the result from a later lookup only.
-        self.stop_exact(&rec).map_err(|e| format!("provider_stop: {e}"))
+        self.stop_exact(&rec)
+            .map_err(|e| format!("provider_stop: {e}"))
     }
 }
 
@@ -719,7 +767,6 @@ impl Executor for RoutedTasks {
     }
 }
 
-
 /// The task executor from the environment, or `None` when `PLATFORM_TASK_CATALOG` is unset. A catalog without
 /// a socket and a token, or any bad setting, is an error: the worker refuses to start rather than leave task
 /// requests to a fallback.
@@ -735,8 +782,8 @@ pub fn from_env(root: &Path) -> Result<Option<Arc<TaskExecutor>>, String> {
     };
     let socket = need("PLATFORM_TASK_FASTENV_SOCKET")?;
     let token = need("PLATFORM_TASK_FASTENV_TOKEN_FILE")?;
-    let deployment =
-        std::env::var("PLATFORM_TASK_FASTENV_DEPLOYMENT").unwrap_or_else(|_| "platform-tasks".into());
+    let deployment = std::env::var("PLATFORM_TASK_FASTENV_DEPLOYMENT")
+        .unwrap_or_else(|_| "platform-tasks".into());
     let session = session(root)?;
     let host = NativeJobs::connect(Path::new(&socket), Path::new(&token), &deployment, &session)?;
     let grace = match std::env::var("PLATFORM_TASK_DEADLINE_GRACE_SECS") {

@@ -441,7 +441,11 @@ fn answer(b: &dyn Backend, line: &str) -> String {
 
 fn serve_log_stream(b: &dyn Backend, v: &Value, w: &mut UnixStream) {
     let Ok(inc) = serde_json::from_value::<IncarnationId>(v["incarnation"].clone()) else {
-        let _ = writeln!(w, "{}", err_line(&BackendError::Frame("bad incarnation".into())));
+        let _ = writeln!(
+            w,
+            "{}",
+            err_line(&BackendError::Frame("bad incarnation".into()))
+        );
         return;
     };
     let stream = match b.logs(
@@ -471,7 +475,9 @@ fn serve_log_stream(b: &dyn Backend, v: &Value, w: &mut UnixStream) {
 }
 
 fn serve_connection(b: Arc<dyn Backend>, stream: UnixStream) {
-    let Ok(mut w) = stream.try_clone() else { return };
+    let Ok(mut w) = stream.try_clone() else {
+        return;
+    };
     for line in BufReader::new(stream).lines() {
         let Ok(line) = line else { return };
         let v: Value = serde_json::from_str(&line).unwrap_or(Value::Null);
