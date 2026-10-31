@@ -159,6 +159,7 @@ async fn world(
         receipt_freshness_seconds: None,
         ancestry_rule: None,
         pinned_policy: None,
+        application: None,
     };
     let mut projects = HashMap::new();
     projects.insert(PROJECT.to_string(), registered);

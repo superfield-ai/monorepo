@@ -104,6 +104,7 @@ fn project(project_id: &str, repository: &str, steps: Vec<ManifestStep>) -> Regi
         receipt_freshness_seconds: None,
         ancestry_rule: None,
         pinned_policy: None,
+        application: None,
     }
 }
 
@@ -1767,6 +1768,7 @@ fn validate_registered_projects_refuses_invalid_registry_entries() {
         receipt_freshness_seconds: None,
         ancestry_rule: None,
         pinned_policy: None,
+        application: None,
     };
     let ok = validate_registered_projects(std::slice::from_ref(&entry)).expect("valid entry");
     assert_eq!(ok.len(), 1);

@@ -627,6 +627,7 @@ fn merge_feature_for_project_requiring_receipt_refuses_when_no_receipt_found() {
             receipt_freshness_seconds: Some(86400),
             ancestry_rule: Some(forge_flowd_protocol::AncestryRule::FastForwardOrMerge),
             pinned_policy: None,
+            application: None,
         },
     );
 
@@ -817,6 +818,7 @@ fn merge_feature_with_valid_and_revoked_receipt_lifecycle() {
         receipt_freshness_seconds: Some(86400),
         ancestry_rule: Some(forge_flowd_protocol::AncestryRule::FastForwardOrMerge),
         pinned_policy: None,
+        application: None,
     };
     reg_projects.insert("ctl".to_string(), reg_project.clone());
 

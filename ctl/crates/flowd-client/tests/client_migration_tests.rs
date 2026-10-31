@@ -187,6 +187,7 @@ fn registered_project(project_id: &str, repository: &str) -> RegisteredProject {
         receipt_freshness_seconds: None,
         ancestry_rule: None,
         pinned_policy: None,
+        application: None,
     }
 }
 
