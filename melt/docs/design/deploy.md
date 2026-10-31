@@ -175,7 +175,16 @@ Neither file holds a secret.
 - A secret that rotates changes the fingerprint, so the service is redeployed. A rollback to an older release reads the current secret files.
 - A service the spec no longer names keeps running. `melt deploy stop` only stops services in the spec it is given.
 - One host. Two frontend instances on separate hosts (ENV-C-021) need more than this.
-- Scheduled jobs and a labeled snapshot before a migration (M9) are not built.
+- Scheduled jobs and a labeled snapshot before a migration (M9) are not built as deployment configuration. The schedule, webhook and database-event adapters exist as a library (`melt-runtime/src/event_sources.rs`, `docs/design/scheduler.md` "Event sources"). Nothing in `melt deploy` configures or runs them: their syntax, timer, listener and secret storage are owned here and are not built.
+
+## Exporting a deploy's telemetry
+
+Feature `platform-customer-telemetry`. A spec may carry `telemetry: { collector: <url>, token_file: <absolute path> }`. `melt deploy` and `melt deploy stop` then turn on `Runtime::with_telemetry` with an `anomaly` exporter that posts OTLP JSON to the collector (`melt_telemetry::exporter::to_otlp`), so the lifecycle spans and the usage metrics of `docs/design/telemetry.md` reach it. The token is read from the file at run time and goes only in the `Authorization` header. The collector must be `https`, or `http` on a loopback host, so a token never crosses a network in the clear. The receiver (Platform's `/v1/telemetry`) decides tenant, project, deployment and incarnation from the token, so nothing in the spec is attribution. The end of a run waits at most 5 seconds for the collector, and a collector that is down never fails the run.
+
+- `telemetry` with `provider: fastenv` is refused at parse time. The native provider builds no runtime telemetry for a deployment yet, so exporting would be a claim with nothing behind it.
+- `melt deploy export-compose` refuses a spec with `telemetry`.
+- Collector egress for a workload is not added by this section. A native workload names `collector` in its `egress`, as before.
+- Evidence: the unit tests of `deploy.rs` and `melt-telemetry/src/exporter.rs`, and `platform/tests/customer_telemetry.rs`, which posts the exporter's rows to a running Platform. Advisory: no Docker daemon, grant host or real collector host exists in the sandbox, so a `melt deploy` run that ships spans from a launched workload is not observed.
 
 ## Provider and profile selection
 
@@ -228,9 +237,13 @@ Capability and refusal outcomes of this client:
 | Provider or tier drift, `trusted`, `docker`      | Refused                                                                                                                                             | `selection_is_explicit_and_the_legacy_default_stays`, drift test         |
 | Data rollback claim                              | Refused (`data-rollback`)                                                                                                                           | `a_data_rollback_claim_is_refused`                                       |
 | `ccsd-proxy`, undeclared egress, unmapped fields | Refused by the shared `admit` or by the mapping, before any side effect                                                                             | preflight tests                                                          |
+| Scheduler launcher over the native provider      | Built as `NativeLauncher` (`melt-runtime/src/scheduler_launcher.rs`), advisory against a double. Selected only by `scheduler_wiring::wire` for an explicit native selection. Legacy is refused there, never a fallback. `MELT_INCARNATION_ID` cannot be delivered to a native job: unsupported (scheduler.md) | `melt-runtime/tests/scheduler_launcher.rs` |
 | Image tree and volume data inside the job        | Still refused: the launcher holds and fences them but does not mount them (service-seam.md, "The integrated native foundation, as implemented")     | no run                                                                   |
 
 Not run, and why. No run used the real fastenv server. Its fixture is a helper daemon plus a cgroup fixture that only `crates/fastenv/tests` builds, and `fastenv` cannot depend on `melt-runtime`. No run was protected or grant-tier. The legacy consumers were not compared through their real path here: `melt/crates/melt-cli/tests/deploy.rs` needs a launched container, which the CI image cannot start. Nothing in the legacy path changed except the parse-time fields above. Open owner decision: whether the production default ever switches to the native provider. This feature does not make it, and no implicit switch exists.
+
+Credential orchestration (feature `melt-runtime-credential-orchestration`) is a library in `melt-runtime` and is not wired into `melt deploy`. `credentials: { mode: ccsd-proxy }` stays refused at preflight. Nothing here switches a mode or a provider: `file` and `ccsd-proxy` are never substituted for each other, and an unsupported request is reported `Unsupported`. The contract and the matrix are in [runtime.md](runtime.md), "Credential orchestration, as implemented".
+
 
 ## Compose ramp, as implemented
 

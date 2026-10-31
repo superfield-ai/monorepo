@@ -102,7 +102,7 @@ use crate::backend::{
 use crate::journal::{
     cgroup_name, Begin, Completed, Journal, JournalError, Options, Outcome, ProcessIdentity, Ticket,
 };
-use crate::launcher::barrier::{ActivationGrant, Barrier, Held, HoldLauncher};
+use crate::launcher::barrier::{ActivationGrant, Barrier, Held, HoldLauncher, JobMounts};
 use crate::log_pipeline::{self, Monitoring, Pipeline, PipelineError};
 use crate::quota::admission::{DiskGuarantee, DomainConfig, Ledger, Phase, StorageCapability};
 use crate::quota::volume::{Access, JournalLiveness, Life, Liveness, Volumes};
@@ -231,6 +231,11 @@ pub enum Defeat {
     /// answered with whatever public bytes sit at that number instead of being
     /// refused by name.
     SharedLogOffsets,
+    /// Mount the pinned image tree as the job's root without verifying it against its manifest
+    /// (`ImageAdmission::job_root(.., verify = false)`), so a tree edited after the pin becomes the
+    /// root of a job that is then launched. The writer-fence half of the defeat run is
+    /// `quota::volume::VolumeDefeat::NoFencing` on the operator's `Volumes`.
+    NoMountVerification,
 }
 
 /// Image admission as the server needs it: authorize, pin and verify an image for one incarnation.
@@ -249,6 +254,14 @@ pub trait ImageAdmission: Send + Sync {
     fn recheck(&self, holder: &str) -> Result<(), String>;
     /// Release every pin `holder` holds.
     fn release(&self, holder: &str);
+    /// The pinned, immutable tree to make the job's root, verified against its manifest now.
+    /// `Ok(None)` is an admission that supplies no tree: the job keeps the launcher's own root and
+    /// the server publishes no root mount. `verify == false` exists only for the
+    /// `Defeat::NoMountVerification` run and returns the tree unchecked.
+    fn job_root(&self, holder: &str, verify: bool) -> Result<Option<PathBuf>, String> {
+        let _ = (holder, verify);
+        Ok(None)
+    }
 }
 
 /// Builds the sink one incarnation's telemetry is exported through, from the resolved destination.
@@ -464,6 +477,13 @@ impl Config {
 /// One prepared or running incarnation, as this daemon instance holds it. None
 /// of it survives a restart: `recovery::reconcile` decides from the journal and
 /// the host, never from memory.
+/// One volume attachment the fence granted to an incarnation.
+struct VolumeGrant {
+    volume: String,
+    access: Access,
+    token: crate::quota::volume::WriteToken,
+}
+
 struct Job {
     /// The only write end of the job's barrier pipe. Dropping it closes the
     /// barrier, and the held job exits without running any image code.
@@ -511,6 +531,10 @@ pub struct Server {
     jobs: Mutex<BTreeMap<String, Job>>,
     /// One exporter per incarnation whose spec granted `collector`.
     telemetry: Mutex<BTreeMap<String, Arc<RuntimeTelemetry>>>,
+    /// The volume grants each live incarnation holds, as the fence returned them at `prepare`.
+    /// `activate` proves each is still current before the entrypoint is released. In memory: an
+    /// incarnation prepared by an earlier daemon has no barrier here either.
+    volume_grants: Mutex<BTreeMap<String, Vec<VolumeGrant>>>,
     /// What `recovery::reconcile` decided when this daemon opened.
     recovery: RecoveryView,
     /// The pidfd of every incarnation this daemon adopted at restart. Holding
@@ -668,6 +692,7 @@ impl Server {
                 | Defeat::RelayLeakControlDescriptor
                 | Defeat::RelayNoEndpointBinding
                 | Defeat::RelayNoExpiryCheck
+                | Defeat::NoMountVerification
                 | Defeat::SharedLogOffsets => crate::journal::Defeat::None,
             };
         }
@@ -900,6 +925,7 @@ impl Server {
             activation,
             jobs: Mutex::new(BTreeMap::new()),
             telemetry: Mutex::new(BTreeMap::new()),
+            volume_grants: Mutex::new(BTreeMap::new()),
             recovery: view,
             adopted: Mutex::new(report.adopted),
         }))
@@ -921,6 +947,13 @@ impl Server {
     /// (`native_foundation`) observes wiring from it and never changes it.
     pub fn config(&self) -> &Config {
         &self.cfg
+    }
+
+    /// True when this daemon's launcher mounts a job root and volumes. Without it the server refuses
+    /// every job that has an admitted image or a volume (`plan_mounts`), so the foundation does not
+    /// publish those integrations as served.
+    pub fn launcher_mounts(&self) -> bool {
+        self.launcher.mounts_job_root_and_volumes()
     }
 
     /// What `recovery::reconcile` decided when this daemon opened.
@@ -1625,6 +1658,21 @@ impl Server {
             });
         }
 
+        // The job's root and volume binds are decided and verified before anything is charged or
+        // launched. A tampered tree, a missing mount point or a launcher that cannot mount refuses
+        // here, so no code of the image runs.
+        let mounts = match self.plan_mounts(&incarnation, &spec) {
+            Ok(m) => m,
+            Err(refusal) => {
+                self.telemetry_refused(&incarnation, &refusal);
+                self.release_held(&incarnation);
+                return Err(StepError::RefusedWithLifecycle {
+                    refusal,
+                    lifecycle: (incarnation.clone(), Lifecycle::Failed, None),
+                });
+            }
+        };
+
         // Admission before any launch: memory, CPU, pids, disk and one
         // container slot, charged to the grant and every ancestor in one step.
         // Nothing is charged by a refusal.
@@ -1650,7 +1698,7 @@ impl Server {
                 }
             })?;
 
-        let step = self.launch(&incarnation, &spec);
+        let step = self.launch(&incarnation, &spec, &mounts);
         if step.is_err() {
             let _ = self.ledger.release(incarnation.as_str());
             self.release_held(&incarnation);
@@ -2031,7 +2079,12 @@ impl Server {
     /// Make the cgroup, start the job held at the barrier, place it in the
     /// cgroup, then journal the identity the host reports for it. No image code
     /// has run when this returns.
-    fn launch(&self, inc: &IncarnationId, spec: &ServiceSpec) -> Result<(), StepError> {
+    fn launch(
+        &self,
+        inc: &IncarnationId,
+        spec: &ServiceSpec,
+        mounts: &JobMounts,
+    ) -> Result<(), StepError> {
         let name = cgroup_name(inc);
         let limits = run_cgroup::Limits {
             memory: spec.limits.memory_bytes,
@@ -2076,7 +2129,7 @@ impl Server {
         };
         let held: Held = self
             .launcher
-            .prepare_relayed(&spec.command, read, job_ends, &agent_spec)
+            .prepare_mounted(&spec.command, read, job_ends, &agent_spec, mounts)
             .map_err(|e| {
                 if let Some(r) = relay.take() {
                     r.close();
@@ -2244,6 +2297,12 @@ impl Server {
                 return Err(StepError::Refused(r));
             }
         }
+        // The volume grants are proven current again: a writer superseded since `prepare`, or an
+        // attachment that was revoked, refuses the activation and the held job runs no code.
+        if let Err(r) = self.recheck_volumes(&inc) {
+            self.telemetry_refused(&inc, &r);
+            return Err(StepError::Refused(r));
+        }
         // A credentialed job needs a presented receipt that verifies in full. This runs before any
         // lifecycle move, so a forged or missing receipt leaves the job prepared and held.
         let gate = self.receipt_gate(ticket, env, &inc)?;
@@ -2410,6 +2469,9 @@ impl Server {
         // reservation outlives the pairs it paid for.
         self.close_relay(&target);
         let _ = self.ledger.release(target.as_str());
+        // The cgroup was killed and reaped, so the writer is proven over and its volumes detach.
+        // The data stays.
+        self.detach_volumes(&target, &Proven);
         // The job is over, so its deadline is given back. Any terminal record
         // the watchdog already wrote for it stays readable.
         let _ = self.deadlines.release(&target);
@@ -2671,18 +2733,124 @@ impl Server {
                     Some("volumes"),
                 ));
             };
-            vols.attach(
-                &ticket.principal,
-                &scope,
-                &m.name,
-                inc.as_str(),
-                access,
-                rec.generation,
-                &life,
-            )
-            .map_err(|e| e.refusal())?;
+            let token = vols
+                .attach(
+                    &ticket.principal,
+                    &scope,
+                    &m.name,
+                    inc.as_str(),
+                    access,
+                    rec.generation,
+                    &life,
+                )
+                .map_err(|e| e.refusal())?;
+            self.volume_grants
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .entry(inc.to_string())
+                .or_default()
+                .push(VolumeGrant {
+                    volume: m.name.clone(),
+                    access,
+                    token,
+                });
         }
         Ok(())
+    }
+
+    /// Prove every grant `prepare` took is still the current one. A writer is current only while
+    /// its token is the volume's one exclusive writer (`check_write`). A reader is current only
+    /// while its attachment exists. Anything else is a revoked grant.
+    fn recheck_volumes(&self, inc: &IncarnationId) -> Result<(), Refusal> {
+        let Some(vols) = &self.cfg.volumes else {
+            return Ok(());
+        };
+        let grants = self.volume_grants.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(held) = grants.get(inc.as_str()) else {
+            return Ok(());
+        };
+        for g in held {
+            let current = match g.access {
+                Access::ExclusiveWrite => vols.check_write(&g.token).is_ok(),
+                Access::ReadOnly => vols
+                    .get(&g.volume)
+                    .is_some_and(|r| r.attachments.iter().any(|a| a.incarnation == inc.as_str())),
+            };
+            if !current {
+                return Err(Refusal::new(
+                    "volumes",
+                    &format!(
+                        "grant-revoked: {} is no longer attached to this incarnation",
+                        g.volume
+                    ),
+                    Some("volumes"),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Decide what the launcher mounts, before anything is charged. The root is the pinned image
+    /// tree, verified now. Each spec volume is a bind of the operator's data directory at the
+    /// spec's path, read-only exactly when the spec says so. A job needing any mount on a launcher
+    /// that mounts nothing is refused as unsupported: it is never started in the launcher's own
+    /// root or without its volume.
+    fn plan_mounts(&self, inc: &IncarnationId, spec: &ServiceSpec) -> Result<JobMounts, Refusal> {
+        let refuse =
+            |field: &str, reason: String, cap: &str| Refusal::new(field, &reason, Some(cap));
+        let mut mounts = JobMounts::default();
+        if let Some(images) = &self.cfg.images {
+            #[cfg(debug_assertions)]
+            let verify = self.cfg.defeat != Defeat::NoMountVerification;
+            #[cfg(not(debug_assertions))]
+            let verify = true;
+            mounts.root = images
+                .job_root(inc.as_str(), verify)
+                .map_err(|e| refuse("image", e, "image-admission"))?;
+        }
+        if let Some(vols) = &self.cfg.volumes {
+            for m in &spec.volumes {
+                let bad = |why: &str| {
+                    refuse(
+                        "volumes",
+                        format!("mount-refused: {}: {why}", m.name),
+                        "volumes",
+                    )
+                };
+                if vols.get(&m.name).is_none() {
+                    return Err(bad("unknown-volume"));
+                }
+                let target = PathBuf::from(&m.path);
+                let source = vols.data_dir(&m.name);
+                if !source.is_dir() {
+                    return Err(bad("the data directory is missing"));
+                }
+                // The mount point must already be a real directory of the verified tree. Making
+                // it would change the immutable tree, so a missing one is refused.
+                if let Some(root) = &mounts.root {
+                    check_mount_point(root, &target).map_err(|w| bad(&w))?;
+                }
+                mounts.binds.push(crate::ns::Bind {
+                    source,
+                    target,
+                    read_only: m.read_only,
+                });
+            }
+        }
+        mounts
+            .check_shape()
+            .map_err(|e| refuse("volumes", format!("mount-refused: {e}"), "volumes"))?;
+        if !mounts.is_empty() && !self.launcher.mounts_job_root_and_volumes() {
+            return Err(refuse(
+                "launcher",
+                format!(
+                    "launcher {} mounts no job root or volume",
+                    self.launcher.name()
+                ),
+                "job-root-and-volume-mounts",
+            ));
+        }
+        Ok(mounts)
     }
 
     /// Detach `inc` from every volume it is attached to. Best effort: a writer that cannot be proven
@@ -2691,6 +2859,10 @@ impl Server {
         let Some(vols) = &self.cfg.volumes else {
             return;
         };
+        self.volume_grants
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(inc.as_str());
         for id in vols.ids() {
             if let Some(rec) = vols.get(&id) {
                 if rec
@@ -3117,6 +3289,32 @@ impl Server {
 }
 
 /// A presented receipt and what it must say, once checked.
+/// `target` must name a real directory under `root`, reached without a symlink, so a bind
+/// cannot be steered outside the tree and the tree is never written to make a mount point.
+fn check_mount_point(root: &Path, target: &Path) -> Result<(), String> {
+    use std::path::Component;
+    let mut at = root.to_path_buf();
+    for c in target.components() {
+        match c {
+            Component::RootDir => {}
+            Component::Normal(n) => {
+                at.push(n);
+                let md = std::fs::symlink_metadata(&at).map_err(|_| {
+                    format!("the mount point {} is not in the image", target.display())
+                })?;
+                if md.file_type().is_symlink() || !md.is_dir() {
+                    return Err(format!(
+                        "the mount point {} is not a plain directory of the image",
+                        target.display()
+                    ));
+                }
+            }
+            _ => return Err(format!("the mount path {} is not clean", target.display())),
+        }
+    }
+    Ok(())
+}
+
 struct ReceiptGate {
     receipt: activation::ActivationReceipt,
     want: activation::Expected,

@@ -1060,6 +1060,12 @@ pub fn export_with(spec: &Spec, tamper: impl Fn(&mut Value)) -> Exported {
             "a native provider selection. Compose has no provider, tier or fastenv section, so exporting would drop the confinement it names",
         );
     }
+    if spec.telemetry.is_some() {
+        rep.refuse(
+            "telemetry",
+            "a telemetry export. Compose has no runtime that emits deploy spans, so exporting would drop it",
+        );
+    }
     let name_ok = !spec.release.is_empty()
         && spec
             .release

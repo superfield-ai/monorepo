@@ -46,13 +46,19 @@ mod users;
 // Hero Pass synthesis proposals (see docs/prototypes/hero-pass/coverage.md). Inert, review-only
 // types: none is registered with Runtime, LocalProvider or melt deploy.
 pub mod compose_plan;
+pub mod credential_orchestration;
 pub mod credential_start;
+pub mod event_sources;
 pub mod launcher_retirement;
 pub mod native;
+pub mod native_app;
+pub mod native_job;
+pub mod native_job_fixture;
 pub mod provider_migration;
 pub mod runtime_review;
 pub mod scheduler;
 pub mod scheduler_controller;
+pub mod scheduler_launcher;
 
 pub mod testchild;
 pub mod testmail;

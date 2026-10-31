@@ -83,7 +83,7 @@ pub const PREPARED_LINE: &str = "prepared";
 
 /// What `fastenv-ns features` prints: the launcher protocol this build speaks.
 /// A launcher installed before the barrier prints its usage instead.
-pub const FEATURES: &str = "barrier map-user nest-scope relay";
+pub const FEATURES: &str = "barrier map-user nest-scope nest-narrow relay pinned-root";
 
 /// The last errno of the calling thread.
 pub fn errno() -> i32 {
@@ -711,6 +711,12 @@ pub struct RunSpec {
     /// `relay::RELAY_FD_BASE..`. `None` is a job with loopback and nothing
     /// else.
     pub relay: Option<crate::relay::AgentSpec>,
+    /// `root` is a pinned, verified, immutable image tree (launcher feature `pinned-root`,
+    /// `fastenv-hold-launcher-mounts-implementation`). The launcher never writes into it: it makes the
+    /// root bind read-only before any other mount and mounts only onto directories the tree already
+    /// holds. A bind, `/proc`, `/dev` or `/tmp` that the tree lacks fails the setup with `ENOENT`
+    /// instead of being created, because making one would change the tree the daemon verified.
+    pub pinned_root: bool,
 }
 
 impl RunSpec {
@@ -745,6 +751,9 @@ impl RunSpec {
         if self.barrier {
             a.push("--barrier".into());
         }
+        if self.pinned_root {
+            a.push("--pinned-root".into());
+        }
         if let Some(r) = &self.relay {
             a.push("--relay".into());
             a.push(r.to_arg().into());
@@ -767,6 +776,7 @@ impl RunSpec {
         let mut cwd = PathBuf::from("/");
         let mut map_user = None;
         let mut barrier = false;
+        let mut pinned_root = false;
         let mut relay = None;
         let mut i = 0;
         let abs = |v: Option<&std::ffi::OsString>, what: &str| -> Result<PathBuf, String> {
@@ -827,6 +837,10 @@ impl RunSpec {
                     barrier = true;
                     i += 1;
                 }
+                Some("--pinned-root") => {
+                    pinned_root = true;
+                    i += 1;
+                }
                 Some("--relay") => {
                     let v = args
                         .get(i + 1)
@@ -870,6 +884,9 @@ impl RunSpec {
                 )
             }
         };
+        if pinned_root && overlay.is_some() {
+            return Err("--pinned-root cannot be combined with an overlay".to_owned());
+        }
         if let Some(o) = &overlay {
             let all = o.lowers.iter().chain([&o.upper, &o.work]);
             if let Some(bad) = all.into_iter().find(|p| !overlay_path_ok(p)) {
@@ -889,6 +906,7 @@ impl RunSpec {
             map_user,
             barrier,
             relay,
+            pinned_root,
         })
     }
 }
@@ -1070,6 +1088,32 @@ fn ensure_under(root: &Path, rel: &Path, file: bool) -> Result<PathBuf, Failure>
     Ok(at)
 }
 
+/// As [`ensure_under`], but creates nothing: the path must already exist under `root` as a real
+/// (non-symlink) directory, or as a file when `file`. A pinned image tree is immutable, so a missing
+/// mount point is `ENOENT`, never a new directory.
+fn require_under(root: &Path, rel: &Path, file: bool) -> Result<PathBuf, Failure> {
+    let mut at = root.to_path_buf();
+    if rel.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err((Step::BindMount, libc::EINVAL));
+    }
+    let parts: Vec<_> = rel
+        .components()
+        .filter(|c| matches!(c, Component::Normal(_)))
+        .collect();
+    for (n, part) in parts.iter().enumerate() {
+        at.push(part);
+        let last = n + 1 == parts.len();
+        let m = std::fs::symlink_metadata(&at).map_err(|e| (Step::BindMount, os_errno(&e)))?;
+        if m.file_type().is_symlink() {
+            return Err((Step::BindMount, libc::ELOOP));
+        }
+        if (!last || !file) && !m.is_dir() {
+            return Err((Step::BindMount, libc::ENOTDIR));
+        }
+    }
+    Ok(at)
+}
+
 fn os_errno(e: &std::io::Error) -> i32 {
     e.raw_os_error().unwrap_or(libc::EIO)
 }
@@ -1096,14 +1140,24 @@ fn build_root(spec: &RunSpec) -> Result<(), Failure> {
                 Step::OverlayMount,
             )?;
         }
-        None => bind(&root, &root, false, Step::BindMount)?,
+        // A pinned image tree is read-only from its first mount: nothing below can write into it,
+        // and a mount point the tree lacks is refused instead of created.
+        None => bind(&root, &root, spec.pinned_root, Step::BindMount)?,
     }
+    // Where this job's mount points come from: made under the root, or required to exist in it.
+    let under = |rel: &Path, file: bool| {
+        if spec.pinned_root {
+            require_under(&spec.root, rel, file)
+        } else {
+            ensure_under(&spec.root, rel, file)
+        }
+    };
 
     for b in &spec.binds {
         let file = std::fs::metadata(&b.source)
             .map(|m| !m.is_dir())
             .unwrap_or(false);
-        let target = ensure_under(&spec.root, &b.target, file)?;
+        let target = under(&b.target, file)?;
         bind(
             &cstr(&b.source),
             &cstr(&target),
@@ -1112,7 +1166,7 @@ fn build_root(spec: &RunSpec) -> Result<(), Failure> {
         )?;
     }
 
-    let proc_dir = cstr(&ensure_under(&spec.root, Path::new("proc"), false)?);
+    let proc_dir = cstr(&under(Path::new("proc"), false)?);
     mount(
         Some(c"proc"),
         &proc_dir,
@@ -1122,7 +1176,7 @@ fn build_root(spec: &RunSpec) -> Result<(), Failure> {
         Step::ProcMount,
     )?;
 
-    let dev = ensure_under(&spec.root, Path::new("dev"), false)?;
+    let dev = under(Path::new("dev"), false)?;
     mount(
         Some(c"tmpfs"),
         &cstr(&dev),
@@ -1150,7 +1204,7 @@ fn build_root(spec: &RunSpec) -> Result<(), Failure> {
             .map_err(|e| (Step::DevMount, os_errno(&e)))?;
     }
 
-    let tmp = cstr(&ensure_under(&spec.root, Path::new("tmp"), false)?);
+    let tmp = cstr(&under(Path::new("tmp"), false)?);
     mount(
         Some(c"tmpfs"),
         &tmp,
@@ -1612,6 +1666,7 @@ impl nest::spawner::Launch for NsLaunch {
             barrier: true,
             // A nested scope has no relay: its network is the private loopback the order allowed.
             relay: None,
+            pinned_root: false,
         };
         let policy = plan.own_order.as_ref().map(|_| c.child_policy.clone());
         // SAFETY: the spawner is single-threaded; the child runs the setup and exits.
@@ -1966,6 +2021,7 @@ mod tests {
                     max_buffer_bytes: 64 << 10,
                 }],
             }),
+            pinned_root: false,
         };
         let args = spec.to_args();
         assert_eq!(args[0], "run");
@@ -2096,6 +2152,69 @@ mod tests {
     }
 
     #[test]
+    fn require_under_creates_nothing_and_refuses_a_missing_or_linked_mount_point() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("have")).unwrap();
+        std::os::unix::fs::symlink("/usr", root.path().join("escape")).unwrap();
+        std::fs::write(root.path().join("afile"), b"x").unwrap();
+        assert!(require_under(root.path(), Path::new("/have"), false).is_ok());
+        assert_eq!(
+            require_under(root.path(), Path::new("/missing"), false).unwrap_err(),
+            (Step::BindMount, libc::ENOENT)
+        );
+        assert!(
+            !root.path().join("missing").exists(),
+            "a pinned tree is never written"
+        );
+        assert_eq!(
+            require_under(root.path(), Path::new("/escape/x"), false).unwrap_err(),
+            (Step::BindMount, libc::ELOOP)
+        );
+        assert_eq!(
+            require_under(root.path(), Path::new("/afile"), false).unwrap_err(),
+            (Step::BindMount, libc::ENOTDIR)
+        );
+        assert!(require_under(root.path(), Path::new("/afile"), true).is_ok());
+        assert_eq!(
+            require_under(root.path(), Path::new("/a/../b"), false)
+                .unwrap_err()
+                .1,
+            libc::EINVAL
+        );
+    }
+
+    #[test]
+    fn a_pinned_root_round_trips_through_the_argv_and_the_build_lists_the_feature() {
+        let a = |v: &[&str]| {
+            v.iter()
+                .map(Into::into)
+                .collect::<Vec<std::ffi::OsString>>()
+        };
+        let spec = RunSpec::parse(&a(&["--root", "/r", "--pinned-root", "--", "true"])).unwrap();
+        assert!(spec.pinned_root);
+        let again = RunSpec::parse(&spec.to_args()[1..]).unwrap();
+        assert!(again.pinned_root);
+        let plain = RunSpec::parse(&a(&["--root", "/r", "--", "true"])).unwrap();
+        assert!(!plain.pinned_root);
+        assert!(!plain.to_args().iter().any(|x| x == "--pinned-root"));
+        assert!(FEATURES.split_whitespace().any(|f| f == "pinned-root"));
+        let both = RunSpec::parse(&a(&[
+            "--root",
+            "/r",
+            "--pinned-root",
+            "--overlay-lower",
+            "/l",
+            "--overlay-upper",
+            "/u",
+            "--overlay-work",
+            "/w",
+            "--",
+            "true",
+        ]));
+        assert!(both.unwrap_err().contains("overlay"));
+    }
+
+    #[test]
     fn ensure_under_refuses_a_symlink_out_of_the_root() {
         let root = tempfile::tempdir().unwrap();
         std::os::unix::fs::symlink("/etc", root.path().join("escape")).unwrap();
@@ -2119,6 +2238,7 @@ mod tests {
             map_user: None,
             barrier: false,
             relay: None,
+            pinned_root: false,
         };
         assert_eq!(
             setup_and_fork(&spec, -1, false).unwrap_err(),
@@ -2152,6 +2272,7 @@ mod tests {
             map_user: Some((0, 1000)),
             barrier: false,
             relay: None,
+            pinned_root: false,
         };
         assert_eq!(
             setup_and_fork(&spec, -1, true).unwrap_err(),

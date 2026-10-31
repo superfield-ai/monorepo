@@ -695,6 +695,38 @@ No Native provider serves version 1, so no run satisfies the contract. The journ
 for real and the contract refuses it (`crates/fastenv/tests/native_foundation.rs`). That refusal is the
 evidence today.
 
+### Release-profile evidence gate, as implemented
+
+Owner decision, 31 October 2026: protected proof is not required (`docs/engineering-strategy.md` section 4).
+Advisory evidence is enough to accept this feature and the consumer cutovers that wait on it. Protected evidence is
+optional. A record must still name its true tier.
+
+`conformance::release::RELEASE_GATE` (version 1, `RELEASE_EVIDENCE_VERSION`, `crates/fastenv/src/conformance/release.rs`)
+assesses a `ReleaseRecord` against a `ReleaseExpectation` (the exact head and base the consumer cuts over from).
+The record carries the commit and base, the label (`Protected`, `Advisory`, `DockerTrusted`), the
+`FoundationRun` (provider, tier, host, kernel, per-case outcomes), the coverage receipt (the foundation contract
+version it cites and the profiles it claims) and an optional protected runner receipt. `assess` returns a
+`ReleaseAssessment`: the true `tier`, a `protected` flag that is true only when a protected label is fully backed,
+the required cases the provider did not execute (`unsupported`, never passed) and the `refusals`.
+
+The gate accepts advisory-or-better evidence: a fixture, local launcher, Docker or developer-host record is accepted
+at its true tier and is never reported protected. It refuses: a wrong head, a stale base (also when the runner
+receipt or the inner run names another commit), a skipped prerequisite, a missing, repeated, failed or relabeled
+case, a tier label that does not match the tier, a tier above the provider's ceiling, a protected label that the
+evidence does not back (not a Native provider, not grant tier, not a protected run, no grant host, no runner
+receipt, a non-`protected` install profile, or a caller sharing the flowd uid), a foundation contract version other
+than the current one, a self-granted gate, and any claim of `native-worker`, `native-agent-proxy`, `native-service`
+or `ci-isolated`. An empty refusal list is not proof of a workload: it means the record is a truthful record of what
+ran.
+
+This is foundation evidence only. Downstream application, CI and credential profiles supply their own workload
+evidence and are validated at their own consumer cutover head.
+
+State, 31 October 2026: implemented and tested with a positive control, a real advisory record produced on the
+development host (the journal fixture run, accepted at tier fixture, not protected) and defeat runs
+(`crates/fastenv/tests/release_evidence.rs`). No Native provider serves version 1, so no record has grant tier. The
+optional protected path is in `ctl/docs/technical/ci-sandbox-backends.md`, "Protected runner path (optional)".
+
 ### The integrated native foundation, as implemented
 
 `native_foundation` (`crates/fastenv/src/native_foundation.rs`, feature `fastenv-seam-services`) observes a
@@ -704,12 +736,12 @@ result is advisory wiring evidence: it launches nothing and is never grant-tier 
 | Integration               | Observed wired when                                                    | Wired in                                                                                          |
 | ------------------------- | ---------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------- |
 | `authenticated-client`    | always: `Server::open` builds the socket grant authority               | `serve_connection`                                                                                |
-| `authorized-images`       | `Config::images` is set                                                | `do_prepare` admits and pins, `do_activate` rechecks, `release_held` releases                     |
+| `authorized-images`       | `Config::images` is set and the launcher mounts a job root             | `do_prepare` admits and pins, `do_activate` rechecks, `release_held` releases                     |
 | `lifecycle-journal`       | every served mutation is advertised on a durable journal, generations  | `mutate`                                                                                          |
 | `streams`                 | `events` is advertised                                                 | `wire_streams` (`logs` only where a capture spool is configured)                                  |
 | `controller-reservations` | an operator replica ceiling exists in `worker_max`                     | `reservations`                                                                                    |
 | `network-and-health`      | a relay table declares an ingress or health endpoint                   | `relay`                                                                                           |
-| `fenced-volumes`          | `Config::volumes` is set                                               | `attach_volumes` in `do_prepare`, `detach_volumes` in `do_remove` and `abandon_prepared`          |
+| `fenced-volumes`          | `Config::volumes` is set and the launcher mounts volumes               | `attach_volumes` in `do_prepare`, `detach_volumes` in `do_remove` and `abandon_prepared`          |
 | `telemetry`               | `Config::telemetry` is set                                             | `enable_telemetry` in `do_prepare`, `Started` in `do_activate`, `Stopped` and shutdown in release |
 | `cleanup`                 | always: `Server::open` reconciles and enrolls deadlines before serving | `recovery::reconcile`                                                                             |
 
@@ -742,11 +774,9 @@ A per-service collector choice needs a spec change and is not made here.
 
 Not claimed, and the reason:
 
-- The pinned image tree is verified and held but is not the job's root. `HoldLauncher::prepare_relayed`
-  takes only argv, a barrier and relay descriptors, so the launcher still runs the spec command in its own
-  root. No open feature in `ACTIVE_OWNERS` owns running from the pinned tree, and no canon section I searched (`service-seam.md` "Layer cache" and "Live registry source", `prd.md`) assigns it. It needs a plan feature before any claim.
-- A volume's data directory is attached and fenced but is not mounted into the job, for the same launcher
-  reason. `check_write` is therefore not called on a write path: the fence is at attach.
+- The pinned image tree as the job's root and the volume mounts are now implemented as a contract and are
+  recorded in "The job's root and volume mounts, as implemented". The kernel mount itself is not observed
+  without a grant host.
 - The image admission policy revision is an input (`LiveImageAdmission::policy_revision`), as in
   `registry_source`. The registry enrollment is in memory and does not survive a restart.
 - The telemetry run drives a launcher that drops the job's relay ends, so no collector connection was
@@ -769,6 +799,136 @@ The six catalog rows moved to this feature (`grant-isolation`,
 grant host, and none exists. `Server::open` still defaults `profiles` to `native-worker`, which `accept`
 refuses as forged completeness until the profile's own feature passes. A server serving the
 `contract-v1-core` profile only is what the integration tests use.
+
+### The job's root and volume mounts, as implemented
+
+Feature `fastenv-launcher-job-root-and-volume-mounts` (`crates/fastenv/src/launcher/barrier.rs`,
+`wire_server.rs`, `native_foundation.rs`). Evidence is advisory unless stated: see "Not observed".
+
+Contract. `HoldLauncher::prepare_mounted(argv, barrier, job_ends, agent, &JobMounts)` is the one launch the
+server calls. `JobMounts { root, binds }` holds the pinned, verified image tree as `root` and each volume as a
+`ns::Bind`. A launcher that mounts them says so with `mounts_job_root_and_volumes() -> true`. The default says
+`false`, and the default `prepare_mounted` refuses non-empty mounts instead of starting the job in the
+launcher's own root or without its volume. `JobMounts::apply` sets a `ns::RunSpec`'s root and binds for a
+launcher that runs fastenv-ns, so the daemon decides both and a spec cannot keep an unverified root.
+fastenv-ns already binds inside the job's own mount namespace (`build_root`), so no host privilege is added
+and the rootless policy is unchanged.
+
+Server behaviour, in `do_prepare` order:
+
+1. `admit_image` pins and verifies the tree. `check_volumes_named` refuses a daemon with no volumes.
+2. `plan_mounts` runs before anything is charged or launched. The root is `ImageAdmission::job_root(holder,
+verify = true)`, which rechecks the pin and the tree against its manifest again, so an edit between the
+   pin and the launch refuses (field `image`, capability `image-admission`). Each spec volume becomes a bind
+   of `Volumes::data_dir` at the spec's `path`, read-only exactly when the spec says so. The mount point must
+   already be a real directory of the verified tree, reached without a symlink: making one would change the
+   immutable tree, so a missing one is refused `mount-refused`. A launcher that does not mount is refused
+   with field `launcher` and capability `job-root-and-volume-mounts` before any cgroup exists.
+3. The launcher holds the job. `attach_volumes` then takes the fence: a reader, or the one exclusive writer
+   the journal's liveness proof admits. The grants are kept per incarnation. A refusal abandons the held job,
+   releases the pin and detaches. No code has run.
+4. `do_activate` proves every grant is still current (`recheck_volumes`) beside the image recheck. A writer
+   whose token was superseded, or a reader whose attachment is gone, refuses with `grant-revoked` and the job
+   stays held and runs nothing.
+5. `stop`, `remove` and abandon release the pin and detach the volume. `stop` previously did not detach a
+   volume. It now does, with the killed and reaped cgroup as proof. Data is never deleted.
+
+`native_foundation::observe` publishes `authorized-images` and `fenced-volumes` as wired only when the
+launcher mounts. With a launcher that does not, they are refused as unsupported with that reason.
+
+Implementer defaults, not owner decisions: the mount point must pre-exist in the image (no overlay is added
+to create one), and the rw bind is requested at launch while the fence is taken right after the hold and
+re-proven at activation. Both are the conservative options. Neither changes a canon document.
+
+Defeat runs (`tests/native_seam_services.rs`): `defeat_run_without_tree_verification_a_tampered_image_becomes_the_root`
+(`Defeat::NoMountVerification` hands the launcher a tampered tree that
+`a_tampered_tree_is_refused_before_the_mount_and_runs_no_code` refuses) and
+`defeat_run_without_the_writer_fence_a_second_writer_is_accepted` (`VolumeDefeat::NoFencing`).
+
+Not observed by that feature, and so not claimed there: the test launcher (`NoAgentHold`) records the
+`JobMounts` and mounts nothing. The production launcher and `fastenv serve` came with
+`fastenv-hold-launcher-mounts-implementation`: see "The production launcher, as implemented".
+
+### The production launcher, as implemented
+
+Feature `fastenv-hold-launcher-mounts-implementation` (`crates/fastenv/src/launcher/ns_hold.rs`,
+`wire_serve.rs`, `main.rs`, `ns/mod.rs`). Evidence tiers are stated per item. A fixture or developer-host run is
+advisory. Only a run on the grant host against a fastenv-ns built from the exact commit is grant-tier.
+
+**The launcher.** `launcher::ns_hold::NsHold` is the first production `HoldLauncher`. It runs the installed
+`fastenv-ns run --barrier`, installs the status and barrier descriptors and the relay ends, reads "prepared" and
+finds the held job's host pid. It spawns the one binary the grant covers as the daemon's own user. It makes no
+namespace and no mount itself, and no privilege or rootless policy rule changes.
+
+- With `JobMounts::root` set, the root is the pinned image tree and the launcher passes the new `--pinned-root`
+  flag (`RunSpec::pinned_root`). fastenv-ns then makes the root bind read-only before any other mount, binds each
+  volume where the daemon said (read-only exactly when it said), and mounts `/proc`, `/dev` and `/tmp` only on
+  directories the tree already holds (`ns::require_under`, which creates nothing and refuses a symlink). A
+  missing mount point fails the setup with `ENOENT` before the barrier. The tree is never written. A
+  `--pinned-root` run cannot also carry an overlay.
+- With no admitted image, the job gets a fresh empty scratch root, the operator's read-only `host_binds` and a
+  read-write `/workspace`. That is the previous harness behaviour, now in production code.
+- The capability is observed, never assumed. `NsHold::observe` runs `<launcher> features`. `mounts_job_root_and_volumes()`
+  is true only when the output lists `barrier` and `pinned-root` (`REQUIRED_FEATURES`). A launcher that predates
+  them, or cannot be run, claims no mount. The server then refuses a job with an admitted image or a volume with
+  field `launcher` and capability `job-root-and-volume-mounts`, and `native_foundation::observe` publishes
+  `authorized-images` and `fenced-volumes` as unsupported. A job that asks for a relay is refused by name when the
+  launcher does not list `relay`.
+- `ns::FEATURES` now lists `pinned-root`. That is the launcher feature this build needs, so a stale installed
+  launcher is detected and the grant-host test reports "not run" naming it.
+
+**`fastenv serve`.** `fastenv serve --wire-socket PATH --wire-config FILE` also opens the version 1 server
+(`service::bind`, `Server::serve`) on `PATH` (mode 0600), beside the existing fork and exec seam. Without both
+flags nothing changes. `FILE` is the operator's JSON (`wire_serve::OperatorConfig`, unknown fields refused):
+`state_dir`, optional `launcher`, `workspace`, read-only `host_binds`, `worker_max`, and the two integrations:
+
+- `images`: `cache_dir`, `registry_socket` (the authorized descriptor socket, never guessed), `policy_revision`,
+  `principals` (the host controllers and the repositories each may pull) and the expansion bounds. It builds
+  `LiveImageAdmission` over `LayerCache` and `LiveRegistrySource`. A tampered tree, a lost pin or a withdrawn
+  repository is refused before any code runs (the unchanged server paths in "The job's root and volume mounts").
+- `volumes`: `dir`, the operator's volume registry (`Volumes::open`). The fence, the exclusive writer and the
+  `grant-revoked` check at `activate` are unchanged.
+
+A section the operator did not write is an integration the server refuses as unsupported. `host_binds` has no
+write flag. The daemon refuses to run as host root and refuses to open without a delegated cgroup v2 subtree.
+`serve` prints a line when the installed launcher lacks a required feature. It still serves, and refuses the
+affected jobs by name.
+
+Implementer defaults, not owner decisions: a pinned tree must hold `/proc`, `/dev` and `/tmp` (an OCI base layer
+does) because creating them would change the verified tree. The held job is found as the child of the job's PID 1
+that still holds the barrier descriptor, because PID 1 also parents the relay agent. The launcher gives the job no
+capture pipe (`Held::output` is `None`), so the log capture sees no output from a fastenv-ns job yet.
+
+What `serve` does not do, and so is not claimed: it enrolls no caller. `Server::authority` enrollment is bound to a
+process identity (uid, pid, start time, cgroup), and no operator command makes one, so a client other than an
+in-process one cannot be admitted by `fastenv serve` alone. It creates no volume: volumes are created with the
+admission ledger the server owns, and the registry in `volumes.dir` must already hold them. Both are open work, not
+decisions.
+
+**What ran, on host `6.8.0-146-generic`, installed launcher listing `barrier map-user nest-scope`** (built before
+the relay, mount and nest-narrow changes).
+
+| Case                                                                              | Result                                                               |
+| --------------------------------------------------------------------------------- | -------------------------------------------------------------------- |
+| `grant_host_job_mounts_bind_a_volume_writable_and_another_read_only`              | ran for real on the installed launcher. Grant-tier for the bind only |
+| `grant_host_the_production_launcher_pivots_into_a_pinned_tree_and_mounts_volumes` | not run: the installed launcher predates `pinned-root`               |
+| `grant_host_the_prepare_barrier_holds_in_a_job`                                   | ran for real on the installed launcher                               |
+| `ns_hold` and `wire_serve` unit tests, `tests/hold_launcher_mounts.rs`            | ran, advisory (no job started)                                       |
+| `tests/native_seam_services.rs`, including both defeat runs                       | ran, advisory (fixture launcher)                                     |
+
+`grant_host_job_mounts_bind_a_volume_writable_and_another_read_only` had never run before. Its first real run failed
+its own assertion: the read-only bind did refuse the write (`Read-only file system`), and the assertion expected
+status 1 where dash reports 2. The assertion now accepts any non-zero status. That observation is the first
+write-through-a-read-only-bind seen on a kernel. It used the harness's stand-in root, not a pinned tree.
+
+Still unobserved, so unsupported: the pivot into a read-only pinned tree, a refused write into the tree, the
+`pinned-root` defeat run (a tree that lacks a mount point is refused with the flag and written to without it), and
+`NsHold` starting a held job. All four are in
+`grant_host_the_production_launcher_pivots_into_a_pinned_tree_and_mounts_volumes`. It needs the operator to reinstall
+fastenv-ns from this commit (`scripts/build-fastenv-ns.sh`, then `scripts/fastenv-host-grant.sh`, which needs sudo),
+then to run `FASTENV_HOST_GRANT=1 cargo test -p fastenv --test grant_host` and record the head, the kernel and the
+launcher build here. Until then the criterion's grant-host run is open. Even then the tree is a harness stand-in,
+not a layer-cache tree that `LiveImageAdmission` expanded.
 
 ### Layer cache, as implemented
 
@@ -2448,31 +2608,80 @@ Not claimed, and the reason:
 - Grant-tier proof. The entry barrier through `fastenv-ns` is `grant_host_the_prepare_barrier_holds_in_a_job`,
   which has not run.
 
+### Policy tightening, as implemented
+
+Feature `fastenv-policy-tightening-transaction` implements the versioned transaction of prd.md section 4.6 ("Policy tightening is a versioned transaction") over the native nested scopes. The code is `crates/fastenv/src/ns/nest/tighten.rs` with the mediated adapters in `crates/fastenv/src/tighten_planes.rs`. Its evidence is `crates/fastenv/tests/policy_tightening.rs`, `crates/fastenv/tests/policy_tightening_planes.rs` and one test in `crates/fastenv/src/reservations.rs`.
+
+What it does:
+
+- **Requested, effective and pending are three states.** A request names the scope's whole narrower policy. A request that widens anything is refused (`Widens`) and journals nothing. Its version is the committed one plus one. `Tightener::view` returns the committed `effective` policy (still the previous one until the commit is durable), the `requested` policy, the pending transaction and phase, the residual authority, and whether the scope tree holds a fence.
+- **The fence is durable and in the scope tree.** `ScopeTree::fence_policy` writes the fence to the tree's journal before it returns. A fenced scope admits no `reserve`, and a prepared child under it is refused at `activate` and cancelled, so a held child is never released while a transaction is open. `NestRuntime::launch_child` refuses with `policy-fenced`. Each plane fences its own mediated operations: the socket-grant authority refuses any issue, delegation or request for a fenced job (`policy-fenced`), a relay refuses opens (`relay-policy-fenced`), the activation authority refuses to verify or consume a receipt (`PolicyFenced`), and the reservation store refuses acquire, renew and every reservation mutation for a fenced deployment.
+- **Descendants are narrowed in place where that is possible, deepest first.** Cgroup ceilings are lowered and the scope's spawner replaces its pinned policy with `Order::Narrow` (launcher feature `nest-narrow`; `ParentAuthority::narrow`). Approvals made against the old version are then stale at the spawner (`stale-policy`), and a wider request is refused at the spawner on the narrower pinned ceilings, so layer 2 is narrowed too, not only the host's layer 1.
+- **What cannot be narrowed in place is ended.** A scope that holds a grant whose access the new boundary removes or lowers, a delegable bind its parent grant no longer allows, or a depth past the new maximum, is ended with its subtree and observed empty by the kernel's recursive view. A narrowing the runtime cannot do is escalated to the same ending and never skipped: a cgroup driver that cannot lower a ceiling, or a spawner whose launcher does not list `nest-narrow`. Usage already above a new ceiling is not a narrowing: that scope is ended and observed.
+- **Mediated authority that cannot be narrowed in place is revoked for the scopes whose policy changed.** A signed token, a relay grant, a prepared credential record and a controller lease are withdrawn for the narrowed, the ended and the tightened scope, and the owner issues new ones under the new version. Each plane then reads the authority back. The four planes are named `child-tokens`, `relays`, `credentials` and `controller-expiry`. A request that requires a plane which is not wired is refused as unsupported (`PlaneUnsupported`), and a transaction that recorded a plane stays pending if a restart no longer wires it.
+- **Verification reads the enforcing parts, not the enforcing call.** The spawner's pinned version comes from a ping, the ceilings and usage come from the cgroup files, a scope that was ended must be `Closed` in the tree and recursively empty in the kernel's view, and each plane reports the authority it still sees. Anything not observed is pending with the residual named, the fence up and the previous policy in force. A retry (`Tightener::retry`) runs the same transaction again.
+- **A restart keeps the fence and says what is left.** `Tightener::recover` re-fences every unresolved transaction first, then ends every open scope (the runtime adopts nothing), then commits only what it observes. A scope that cannot be observed ended leaves the transaction pending with that scope in the residual list. The commit and the release of the fence are separate durable records, so a crash between them leaves a committed policy with the fence still up until recovery releases it.
+
+What is not claimed:
+
+- Data a descendant already copied out and effects it already completed are not revoked. Each plane reports what it does not withdraw (`TightenReport::not_claimed`).
+- A credential receipt already consumed released a credential to the workload. Revoking it at the destination needs destination-side evidence this transaction does not have, so it is listed, not claimed.
+- Replica reservations the ended controller epoch made stay until the next controller reconciles them.
+- The mount narrowing is not kernel evidence at fixture tier. The fixture scopes are not in mount or PID namespaces. The grant-tier test `grant_host_tightening_a_real_scope_ends_in_narrowed_or_observed_empty` ran against the installed launcher on 30 October 2026. That launcher lists `barrier map-user nest-scope` and not `nest-narrow` or `relay`, so only the ending path ran there for real. In-place narrowing of a real spawner has not executed anywhere: it needs a root reinstall of the launcher built from this branch.
+- Mediated operations are fenced per job, not per operation: every mediated request of a fenced job is refused for the length of the transaction, which is stricter than the retiring policy version strictly needs.
+
+Tests (all fixture tier and advisory except the last):
+
+| Test                                                                                                               | What it shows                                                                                                                                                                                                                                                   |
+| ------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `tightening_resource_ceilings_narrows_every_descendant_in_place_and_commits_after_observation`                     | Ceilings on disk and each spawner's reported version are the new ones, no scope is ended, the effective policy is version 2                                                                                                                                     |
+| `a_tightened_parent_refuses_what_its_old_policy_allowed_at_both_layers`                                            | Admission refuses a wider child, a stale approval is refused by the spawner (`stale-policy`), and a right-version wider approval is refused on the spawner's narrowed ceilings                                                                                  |
+| `tightening_a_delegation_ends_the_descendants_that_hold_it_and_nothing_else`                                       | The holder is ended and observed empty, a sibling is untouched                                                                                                                                                                                                  |
+| `tightening_a_mount_ends_the_scope_that_holds_it_with_its_subtree_and_commits`                                     | A lowered grant ends the scope and its subtree                                                                                                                                                                                                                  |
+| `usage_above_the_new_ceiling_is_not_enforcement_the_scope_is_ended_and_observed`                                   | A ceiling write over live usage is not a success                                                                                                                                                                                                                |
+| `a_driver_that_cannot_lower_ceilings_ends_the_workload_instead_of_skipping_it`                                     | An unsupported narrowing escalates to ending the workload                                                                                                                                                                                                       |
+| `unobserved_enforcement_stays_pending_with_the_fence_up_and_the_old_policy_in_force`                               | Requested, effective and pending are separate, the fence refuses a launch and a reservation, a retry commits once the plane clears                                                                                                                              |
+| `a_termination_that_is_not_observed_is_pending_with_the_scope_named_and_commits_once_observed`                     | An ending the observer cannot confirm is pending with that scope named                                                                                                                                                                                          |
+| `killing_the_controller_at_every_durable_boundary_of_a_resource_tightening_keeps_the_fence_and_never_overstates`   | A real SIGKILL at every boundary the run names. After each, the journals show the fence and the previous policy until the commit, no narrower policy is advertised while a live scope exceeds it, and recovery commits only after every scope is observed ended |
+| `killing_the_controller_at_every_durable_boundary_of_a_delegation_tightening_keeps_the_fence_and_never_overstates` | The same for a tightening that must end descendants                                                                                                                                                                                                             |
+| `a_restart_with_a_scope_that_cannot_be_observed_ended_keeps_the_fence_and_names_the_residual`                      | A restart with a blind observer keeps the fence and the old policy and exposes the residual                                                                                                                                                                     |
+| `defeat_acknowledging_the_new_policy_before_enforcement_leaves_a_descendant_with_forbidden_authority`              | Defeat run: with `Defeat::AckBeforeEnforcement` the transaction commits and a descendant still runs holding the delegation, and with it off the holder is gone                                                                                                  |
+| `defeat_acknowledging_before_enforcement_leaves_ceilings_wider_than_the_committed_parent`                          | Defeat run: the ceilings stay at the old value                                                                                                                                                                                                                  |
+| `defeat_dropping_the_fence_lets_a_scope_be_admitted_mid_transaction_that_the_transaction_never_sees`               | Defeat run: with `Defeat::DropFence` a scope is admitted under the scope being tightened and sits Active after the commit                                                                                                                                       |
+| `defeat_a_dropped_fence_leaves_admission_open_after_a_crash`                                                       | Defeat run across a real crash: without the persisted fence a reservation under the pending scope is admitted                                                                                                                                                   |
+| `the_token_plane_fences_revokes_and_reads_back_the_authority_left` and the credential, relay and controller tests  | Each plane over its real authority: fence, revoke, read back, release, and the not-claimed list                                                                                                                                                                 |
+| `grant_host_tightening_a_real_scope_ends_in_narrowed_or_observed_empty`                                            | Grant tier. Needs `FASTENV_HOST_GRANT=1` and an installed launcher that lists `nest-scope`. Listed in `ci/not-run-in-ci.tsv`                                                                                                                                    |
+
 ### Capability and refusal matrix
 
 `Capabilities::admit` runs first in every adapter, before any side effect.
 
-| Request field            | Refused when                                                                                                              | Field named           | Missing capability named        |
-| ------------------------ | ------------------------------------------------------------------------------------------------------------------------- | --------------------- | ------------------------------- |
-| `protocol`               | The version is not in `protocol_versions`                                                                                 | `protocol`            | `protocol-version`              |
-| `op`                     | The provider does not list the mutation                                                                                   | `op`                  | `op:<name>`                     |
-| `incarnation`            | `activate`, `stop`, `signal`, `exec` or `remove` names none                                                               | `incarnation`         | none                            |
-| `expected_generation`    | The provider keeps no generations                                                                                         | `expected_generation` | `generations`                   |
-| `tier`                   | `trusted` (always), or any tier the provider does not list                                                                | `tier`                | `tier:<name>`                   |
-| `profile`                | The provider does not list it                                                                                             | `profile`             | `profile:<name>`                |
-| `credentials.mode`       | The provider does not list it, including `ccsd-proxy` on a daemon with no enrolled issuer and `file` on the native server | `credentials.mode`    | `credentials:<mode>`            |
-| `bind_resource`          | Unknown slot, unregistered resource, slot already bound, generation frozen or not created                                 | `bind_resource`       | `bind_resource`                 |
-| `prepare`, `ccsd-proxy`  | A declared slot is unbound                                                                                                | `credentials.slots`   | `bind_resource`                 |
-| `activate`, `ccsd-proxy` | No receipt presented, or the receipt fails any check (see "Credential activation")                                        | `activation.receipt`  | `activation-receipt`            |
-| `network.egress`         | A name the provider has not declared. The collector is never added                                                        | `network.egress`      | `egress:<name>`                 |
-| `network.ingress`        | `network_admission: none`: the provider exposes nothing at all                                                            | `network.ingress`     | `ingress`                       |
-| `readiness`              | `network_admission: none`: the provider probes nothing at all                                                             | `readiness`           | `readiness`                     |
-| `network.ingress`        | `relay`: a name the provider has not declared. Exposing a job is never automatic                                          | `network.ingress`     | `ingress:<name>`                |
-| `readiness`              | `relay`: `kind: exec` always: running a command inside the job has no server                                              | `readiness`           | `readiness:exec`                |
-| `readiness`              | `relay`: no readiness endpoint is declared for the port                                                                   | `readiness`           | `health:<port>`                 |
-| `readiness`              | `relay`: the path is not one the declared endpoint scopes                                                                 | `readiness`           | `health:health-path-not-scoped` |
-| `limits.disk_bytes`      | The provider declares neither `hard` nor `observed`                                                                       | `limits.disk_bytes`   | `disk`                          |
-| `image.digest`           | Not `sha256:` and 64 hex characters                                                                                       | `image.digest`        | none                            |
+| Request field                           | Refused when                                                                                                                                                                                                                                 | Field named              | Missing capability named             |
+| --------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------ | ------------------------------------ |
+| `protocol`                              | The version is not in `protocol_versions`                                                                                                                                                                                                    | `protocol`               | `protocol-version`                   |
+| `op`                                    | The provider does not list the mutation                                                                                                                                                                                                      | `op`                     | `op:<name>`                          |
+| `incarnation`                           | `activate`, `stop`, `signal`, `exec` or `remove` names none                                                                                                                                                                                  | `incarnation`            | none                                 |
+| `expected_generation`                   | The provider keeps no generations                                                                                                                                                                                                            | `expected_generation`    | `generations`                        |
+| `tier`                                  | `trusted` (always), or any tier the provider does not list                                                                                                                                                                                   | `tier`                   | `tier:<name>`                        |
+| `profile`                               | The provider does not list it                                                                                                                                                                                                                | `profile`                | `profile:<name>`                     |
+| `credentials.mode`                      | The provider does not list it, including `ccsd-proxy` on a daemon with no enrolled issuer and `file` on the native server                                                                                                                    | `credentials.mode`       | `credentials:<mode>`                 |
+| `bind_resource`                         | Unknown slot, unregistered resource, slot already bound, generation frozen or not created                                                                                                                                                    | `bind_resource`          | `bind_resource`                      |
+| `prepare`, `ccsd-proxy`                 | A declared slot is unbound                                                                                                                                                                                                                   | `credentials.slots`      | `bind_resource`                      |
+| `activate`, `ccsd-proxy`                | No receipt presented, or the receipt fails any check (see "Credential activation")                                                                                                                                                           | `activation.receipt`     | `activation-receipt`                 |
+| `network.egress`                        | A name the provider has not declared. The collector is never added                                                                                                                                                                           | `network.egress`         | `egress:<name>`                      |
+| `network.ingress`                       | `network_admission: none`: the provider exposes nothing at all                                                                                                                                                                               | `network.ingress`        | `ingress`                            |
+| `readiness`                             | `network_admission: none`: the provider probes nothing at all                                                                                                                                                                                | `readiness`              | `readiness`                          |
+| `network.ingress`                       | `relay`: a name the provider has not declared. Exposing a job is never automatic                                                                                                                                                             | `network.ingress`        | `ingress:<name>`                     |
+| `readiness`                             | `relay`: `kind: exec` always: running a command inside the job has no server                                                                                                                                                                 | `readiness`              | `readiness:exec`                     |
+| `readiness`                             | `relay`: no readiness endpoint is declared for the port                                                                                                                                                                                      | `readiness`              | `health:<port>`                      |
+| `readiness`                             | `relay`: the path is not one the declared endpoint scopes                                                                                                                                                                                    | `readiness`              | `health:health-path-not-scoped`      |
+| `limits.disk_bytes`                     | The provider declares neither `hard` nor `observed`                                                                                                                                                                                          | `limits.disk_bytes`      | `disk`                               |
+| `image.digest`                          | Not `sha256:` and 64 hex characters                                                                                                                                                                                                          | `image.digest`           | none                                 |
+| `image` (native server)                 | The pinned tree no longer matches its manifest when the root is chosen, or the pin is lost                                                                                                                                                   | `image`                  | `image-admission`                    |
+| `volumes` (native server)               | A mount point is not a plain directory of the image, the data directory is missing, or a path is not clean                                                                                                                                   | `volumes`                | `volumes`                            |
+| `launcher` (native server)              | The launcher mounts no job root or volume (an installed fastenv-ns without `pinned-root` included) and the job has an admitted image or a volume                                                                                             | `launcher`               | `job-root-and-volume-mounts`         |
+| release record (`conformance::release`) | Wrong head, stale base, skipped prerequisite, failed or relabeled case, tier label above the evidence, an unbacked protected label, self-granted gate, or a complete-support claim. Advisory-or-better evidence is accepted at its true tier | `ReleaseRefusal` variant | none (a record check, not a request) |
+| `activate` (native server)              | A volume grant was superseded or revoked since `prepare` (`grant-revoked`)                                                                                                                                                                   | `volumes`                | `volumes`                            |
 
 `network.ingress` and `readiness` are the only two fields whose rule depends on
 `Capabilities::network_admission`. Under `provider` the shared `admit` reads

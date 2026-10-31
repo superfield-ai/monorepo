@@ -612,10 +612,21 @@ pub enum Commands {
     },
 
     // --- Query commands ---
+    /// The plan, as a tree of the groups and features that are not done.
+    ///
+    /// The one read subcommand (owner decision, 31 October 2026). Filters
+    /// compose by intersection. See [`ShowArgs`].
+    Show(ShowArgs),
+    /// The next N features to work: touchpoint-safe and parallel-safe, by the
+    /// rule `select-batch` always used. Read-only unless `--claim`. See
+    /// [`NextArgs`].
+    Next(NextArgs),
+    /// Deprecated alias of `show --ready`; prefer `show`.
     ShowReady,
+    /// Deprecated alias of `show`; prefer `show`.
     ShowWaterfall,
-    /// The whole plan in one call: counts, what is ready, the group/feature
-    /// DAG, and the loop to work it.
+    /// Deprecated: prefer `show` (and `next`). The whole plan in one call:
+    /// counts, what is ready, the group/feature DAG, and the loop to work it.
     ///
     /// Deliberately self-teaching. An agent handed only this output should be
     /// able to act correctly with no skill installed and no other context —
@@ -1009,7 +1020,7 @@ pub enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Pick the best feature to develop next
+    /// Deprecated: prefer `next`. Pick the best feature to develop next
     SelectNext {
         /// Hand out work even though trunk has uncommitted changes.
         #[arg(long)]
@@ -1022,7 +1033,7 @@ pub enum Commands {
         #[arg(long)]
         allow_stale_release: bool,
     },
-    /// Pick primary + speculative features
+    /// Deprecated: prefer `next -n N`. Pick primary + speculative features
     SelectBatch {
         #[arg(long, default_value = "2")]
         max_speculative: usize,
@@ -1131,7 +1142,7 @@ pub enum Commands {
         #[arg(long)]
         force: bool,
     },
-    /// Show where a feature sits in the execution queue
+    /// Deprecated: prefer `show`. Show where a feature sits in the execution queue
     PlanPosition {
         id: String,
     },
@@ -1141,7 +1152,7 @@ pub enum Commands {
     },
     /// Reconcile crashes across the speculative merge queue
     QueueReconcile,
-    /// Dashboard: counts by status, group completion
+    /// Deprecated: prefer `show`. Dashboard: counts by status, group completion
     StatusSummary,
 
     // --- Tier 3: Mutation workflows ---
@@ -1198,7 +1209,8 @@ pub enum Commands {
     Remediate {
         id: String,
     },
-    /// Suggest what to unblock when nothing is ready
+    /// Deprecated: prefer `show --blocked`. Suggest what to unblock when
+    /// nothing is ready
     IdleWork,
 
     // --- Tier 5: Audit ---
@@ -1972,6 +1984,7 @@ include!("fragments/revoke_support.rs");
 include!("fragments/workflow_lint.rs");
 include!("fragments/workflow_convert.rs");
 include!("fragments/view_support.rs");
+include!("fragments/view_args.rs");
 include!("fragments/release_support.rs");
 include!("fragments/triggered_runs.rs");
 include!("fragments/release_gate.rs");

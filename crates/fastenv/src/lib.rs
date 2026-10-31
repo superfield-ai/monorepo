@@ -95,6 +95,7 @@ pub mod run_cgroup;
 pub mod security_regression;
 // socket_grant — job-scoped signed tokens for the service socket (09-security.md).
 pub mod socket_grant;
+pub mod tighten_planes;
 // service — the service seam Platform calls (docs/service-seam.md).
 pub mod service;
 // telemetry — one OTLP span per job step (job contract, "Trace context").
@@ -112,6 +113,7 @@ pub mod watchdog;
 // activate, status, operation, stop and remove over the real unix socket, behind
 // the socket grant, on the journal, the admission ledger and the launcher
 // barrier (service-seam.md, "The version 1 lifecycle server, as implemented").
+pub mod wire_serve;
 pub mod wire_server;
 pub mod wire_streams;
 

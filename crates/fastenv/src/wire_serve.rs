@@ -1,0 +1,390 @@
+//! `fastenv serve` opening the version 1 wire server from the operator's configuration
+//! (feature `fastenv-hold-launcher-mounts-implementation`).
+//!
+//! Canonical docs: "The production launcher, as implemented" in `crates/fastenv/docs/service-seam.md`.
+//!
+//! The operator writes one JSON file. Each integration is present only when the operator wrote it:
+//! `images` opens the authorized layer cache over the registry descriptor socket, `volumes` opens the
+//! operator's volume registry. An absent section is an integration the server refuses as unsupported,
+//! never defaulted on. The file never names a secret and never widens the rootless policy: `host_binds`
+//! must be read-only, and the launcher is the one binary the grant covers.
+//!
+//! What opens here is advisory until a grant-host run. Which callers may use the socket is the server's
+//! own authority (`Server::authority`), which this module does not populate.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde::Deserialize;
+
+use crate::launcher::barrier::HoldLauncher;
+use crate::launcher::ns_hold::NsHold;
+use crate::layer_cache::{ExpansionLimits, LayerCache};
+use crate::native_foundation::LiveImageAdmission;
+use crate::ns::Bind;
+use crate::quota::volume::Volumes;
+use crate::recovery::ProcessProbe;
+use crate::registry_source::{
+    LiveRegistrySource, RegistryAuthority, RegistryEnrollment, UnixDescriptorTransport,
+};
+use crate::wire_server::{Config, ImageAdmission, Server};
+
+/// The operator's file. Unknown fields are refused so a typo cannot silently disable an integration.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct OperatorConfig {
+    /// The daemon's state root: the journal, the admission ledger and the generation specs.
+    pub state_dir: PathBuf,
+    /// The installed launcher. Default: `grant::GRANT_PATH`.
+    #[serde(default)]
+    pub launcher: Option<PathBuf>,
+    /// A directory bound read-write at `/workspace` in a job with no admitted image.
+    /// Default: `<state_dir>/workspace`.
+    #[serde(default)]
+    pub workspace: Option<PathBuf>,
+    /// Read-only host paths a job with no admitted image sees. Default: none.
+    #[serde(default)]
+    pub host_binds: Vec<HostBind>,
+    #[serde(default)]
+    pub images: Option<ImagesConfig>,
+    #[serde(default)]
+    pub volumes: Option<VolumesConfig>,
+    /// The replica ceiling per worker type.
+    #[serde(default)]
+    pub worker_max: BTreeMap<String, u64>,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct HostBind {
+    pub source: PathBuf,
+    pub target: PathBuf,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ImagesConfig {
+    /// The layer cache root. Expanded trees are pinned and immutable here.
+    pub cache_dir: PathBuf,
+    /// The authorized registry's descriptor socket. The path is configuration, never guessed.
+    pub registry_socket: PathBuf,
+    /// The policy revision callers are authorized under.
+    pub policy_revision: u64,
+    /// Host controllers and the repositories each may pull. An image outside them is refused.
+    pub principals: BTreeMap<String, Vec<String>>,
+    pub max_bytes: u64,
+    pub max_files: u64,
+    pub max_secs: u64,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct VolumesConfig {
+    /// The volume registry directory. A name that is not in it is refused `unknown-volume`.
+    pub dir: PathBuf,
+}
+
+/// Why the wire server did not open. Each names the field or prerequisite.
+#[derive(Debug)]
+pub struct OpenRefusal(pub String);
+
+impl std::fmt::Display for OpenRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for OpenRefusal {}
+
+fn refuse<T>(s: impl Into<String>) -> Result<T, OpenRefusal> {
+    Err(OpenRefusal(s.into()))
+}
+
+impl OperatorConfig {
+    pub fn parse(text: &str) -> Result<OperatorConfig, OpenRefusal> {
+        let c: OperatorConfig =
+            serde_json::from_str(text).map_err(|e| OpenRefusal(format!("operator config: {e}")))?;
+        c.check()?;
+        Ok(c)
+    }
+
+    /// Structural checks that need no host: absolute paths, and nothing that widens the policy.
+    pub fn check(&self) -> Result<(), OpenRefusal> {
+        let abs = |what: &str, p: &Path| {
+            if p.is_absolute() {
+                Ok(())
+            } else {
+                refuse(format!("operator config: {what} must be an absolute path"))
+            }
+        };
+        abs("state_dir", &self.state_dir)?;
+        if let Some(p) = &self.launcher {
+            abs("launcher", p)?;
+        }
+        if let Some(p) = &self.workspace {
+            abs("workspace", p)?;
+        }
+        for b in &self.host_binds {
+            abs("host_binds.source", &b.source)?;
+            abs("host_binds.target", &b.target)?;
+            if b.target
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+            {
+                return refuse("operator config: host_binds.target climbs with ..");
+            }
+            if b.target == Path::new("/") || b.target == Path::new("/workspace") {
+                return refuse("operator config: host_binds.target cannot be / or /workspace");
+            }
+        }
+        if let Some(i) = &self.images {
+            abs("images.cache_dir", &i.cache_dir)?;
+            abs("images.registry_socket", &i.registry_socket)?;
+            if i.principals.values().any(|r| r.is_empty()) {
+                return refuse(
+                    "operator config: images.principals names a principal with no repository",
+                );
+            }
+            if i.max_bytes == 0 || i.max_files == 0 || i.max_secs == 0 {
+                return refuse(
+                    "operator config: images needs max_bytes, max_files and max_secs above zero",
+                );
+            }
+        }
+        if let Some(v) = &self.volumes {
+            abs("volumes.dir", &v.dir)?;
+        }
+        Ok(())
+    }
+
+    pub fn workspace(&self) -> PathBuf {
+        self.workspace
+            .clone()
+            .unwrap_or_else(|| self.state_dir.join("workspace"))
+    }
+}
+
+/// The production launcher this config describes. Observes the installed launcher's features.
+pub fn launcher_for(cfg: &OperatorConfig) -> NsHold {
+    let path = cfg
+        .launcher
+        .clone()
+        .unwrap_or_else(|| PathBuf::from(crate::grant::GRANT_PATH));
+    let mut h = NsHold::observe(path, cfg.workspace(), cfg.state_dir.join("scratch"));
+    // Every operator bind is read-only: nothing here can hand a job a writable host path.
+    h.host_binds = cfg
+        .host_binds
+        .iter()
+        .map(|b| Bind {
+            source: b.source.clone(),
+            target: b.target.clone(),
+            read_only: true,
+        })
+        .collect();
+    h
+}
+
+/// Where the daemon's run cgroups live: the reserved root under the delegated subtree.
+#[derive(Debug, Clone)]
+pub struct CgroupPlacement {
+    pub root: PathBuf,
+    /// The same root as a member of it reports in `/proc/<pid>/cgroup`.
+    pub reported: String,
+}
+
+/// Make the daemon's reserved cgroup root under this user's delegated subtree. Refused, by name, on a
+/// host with no delegation: there is no fallback that runs jobs outside a cgroup.
+pub fn delegated_placement() -> Result<CgroupPlacement, OpenRefusal> {
+    let mine = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
+    let Some(delegated) = crate::run_cgroup::delegation_root(&mine, Path::new("/sys/fs/cgroup"))
+    else {
+        return refuse(
+            "needs a cgroup v2 subtree delegated to this uid (user@UID.service) with the cpu, memory \
+             and pids controllers",
+        );
+    };
+    let name = "fastenv-wire";
+    let root = delegated.join(name);
+    if let Err(e) = std::fs::create_dir(&root) {
+        if e.kind() != std::io::ErrorKind::AlreadyExists {
+            return refuse(format!(
+                "cannot make the reserved cgroup {}: {e}",
+                root.display()
+            ));
+        }
+    }
+    for c in ["cpu", "memory", "pids"] {
+        let _ = std::fs::write(root.join("cgroup.subtree_control"), format!("+{c}"));
+    }
+    let reported_delegated = delegated
+        .strip_prefix("/sys/fs/cgroup")
+        .map(|p| format!("/{}", p.display()))
+        .unwrap_or_else(|_| "/".to_owned());
+    Ok(CgroupPlacement {
+        root,
+        reported: format!("{}/{name}", reported_delegated.trim_end_matches('/')),
+    })
+}
+
+/// The `Config` the operator's file describes, with the integrations it names and no others.
+pub fn server_config(
+    cfg: &OperatorConfig,
+    boot_id: &str,
+    placement: &CgroupPlacement,
+) -> Result<Config, OpenRefusal> {
+    cfg.check()?;
+    let mut c = Config::new(
+        cfg.state_dir.join("state"),
+        boot_id,
+        placement.root.clone(),
+        &placement.reported,
+    );
+    c.worker_max = cfg.worker_max.clone();
+    if let Some(i) = &cfg.images {
+        let authority = RegistryAuthority::new();
+        for (principal, repos) in &i.principals {
+            let repos: Vec<&str> = repos.iter().map(String::as_str).collect();
+            authority
+                .enroll(RegistryEnrollment::controller(principal, &repos))
+                .map_err(|e| OpenRefusal(format!("images.principals {principal}: {e}")))?;
+        }
+        let cache = LayerCache::open(&i.cache_dir)
+            .map_err(|e| OpenRefusal(format!("images.cache_dir: {}", e.name())))?;
+        let images: Arc<dyn ImageAdmission> = Arc::new(LiveImageAdmission::new(
+            cache,
+            LiveRegistrySource::new(UnixDescriptorTransport::at(&i.registry_socket)),
+            authority,
+            i.policy_revision,
+            ExpansionLimits {
+                max_bytes: i.max_bytes,
+                max_files: i.max_files,
+                max_time: Duration::from_secs(i.max_secs),
+            },
+        ));
+        c.images = Some(images);
+    }
+    if let Some(v) = &cfg.volumes {
+        let volumes =
+            Volumes::open(&v.dir).map_err(|e| OpenRefusal(format!("volumes.dir: {e}")))?;
+        c.volumes = Some(Arc::new(volumes));
+    }
+    Ok(c)
+}
+
+/// Open the wire server for `cfg` with `launcher` and `probe`. The launcher and probe are arguments so
+/// a test can open the same server with a fixture host.
+pub fn open_server(
+    cfg: &OperatorConfig,
+    boot_id: &str,
+    placement: &CgroupPlacement,
+    launcher: Arc<dyn HoldLauncher>,
+    probe: Box<dyn ProcessProbe + Send + Sync>,
+) -> Result<Arc<Server>, OpenRefusal> {
+    let config = server_config(cfg, boot_id, placement)?;
+    std::fs::create_dir_all(cfg.workspace()).map_err(|e| OpenRefusal(format!("workspace: {e}")))?;
+    std::fs::create_dir_all(cfg.state_dir.join("scratch"))
+        .map_err(|e| OpenRefusal(format!("scratch: {e}")))?;
+    Server::open(config, launcher, probe).map_err(|e| OpenRefusal(format!("open: {e}")))
+}
+
+/// Open the wire server on this host: the observed launcher, the delegated cgroup, the Linux probe.
+/// Returns the server and a line per launcher shortfall the operator must know about.
+pub fn open_on_host(cfg: &OperatorConfig) -> Result<(Arc<Server>, Vec<String>), OpenRefusal> {
+    // SAFETY: getuid cannot fail.
+    if unsafe { libc::getuid() } == 0 {
+        return refuse("the wire server never runs as host root");
+    }
+    let placement = delegated_placement()?;
+    let boot = crate::launcher::barrier::host_boot_id()
+        .map_err(|e| OpenRefusal(format!("boot id: {e}")))?;
+    let launcher = launcher_for(cfg);
+    let mut notes = Vec::new();
+    match launcher.features() {
+        Err(why) => notes.push(format!(
+            "launcher: {why}: every job is refused until the launcher is installed"
+        )),
+        Ok(_) => {
+            let missing = launcher.missing_features();
+            if !missing.is_empty() {
+                notes.push(format!(
+                    "launcher {} does not list {missing:?}: a job that needs an image root, a \
+                     volume or a relay is refused as unsupported until it is reinstalled from this \
+                     commit (scripts/fastenv-host-grant.sh)",
+                    launcher.launcher.display()
+                ));
+            }
+        }
+    }
+    let probe = Box::new(crate::recovery::LinuxProbe::new(
+        Path::new("/sys/fs/cgroup"),
+        &placement.reported,
+    ));
+    let server = open_server(cfg, &boot, &placement, Arc::new(launcher), probe)?;
+    Ok((server, notes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn base() -> String {
+        r#"{"state_dir":"/var/lib/fastenv"}"#.to_owned()
+    }
+
+    #[test]
+    fn a_config_with_no_integration_section_wires_none() {
+        let c = OperatorConfig::parse(&base()).unwrap();
+        assert!(c.images.is_none() && c.volumes.is_none());
+        let p = CgroupPlacement {
+            root: "/cg".into(),
+            reported: "/r".into(),
+        };
+        let s = server_config(&c, "boot", &p).unwrap();
+        assert!(s.images.is_none() && s.volumes.is_none());
+    }
+
+    #[test]
+    fn a_typo_or_a_relative_path_is_refused_by_name() {
+        let e = OperatorConfig::parse(r#"{"state_dir":"/s","imagez":{}}"#).unwrap_err();
+        assert!(e.0.contains("imagez"), "{e}");
+        let e = OperatorConfig::parse(r#"{"state_dir":"s"}"#).unwrap_err();
+        assert!(e.0.contains("state_dir"), "{e}");
+        let e = OperatorConfig::parse(
+            r#"{"state_dir":"/s","host_binds":[{"source":"/usr","target":"/"}]}"#,
+        )
+        .unwrap_err();
+        assert!(e.0.contains("host_binds.target"), "{e}");
+    }
+
+    #[test]
+    fn a_host_bind_cannot_ask_for_write_access() {
+        let e = OperatorConfig::parse(
+            r#"{"state_dir":"/s","host_binds":[{"source":"/usr","target":"/usr","read_only":false}]}"#,
+        )
+        .unwrap_err();
+        assert!(e.0.contains("read_only"), "{e}");
+        let c = OperatorConfig::parse(
+            r#"{"state_dir":"/s","host_binds":[{"source":"/usr","target":"/usr"}]}"#,
+        )
+        .unwrap();
+        let h = launcher_for(&c);
+        assert!(h.host_binds.iter().all(|b| b.read_only));
+    }
+
+    #[test]
+    fn images_need_a_registry_a_principal_with_a_repository_and_bounds() {
+        let e = OperatorConfig::parse(
+            r#"{"state_dir":"/s","images":{"cache_dir":"/c","registry_socket":"/r","policy_revision":1,
+                "principals":{"p":[]},"max_bytes":1,"max_files":1,"max_secs":1}}"#,
+        )
+        .unwrap_err();
+        assert!(e.0.contains("no repository"), "{e}");
+        let e = OperatorConfig::parse(
+            r#"{"state_dir":"/s","images":{"cache_dir":"/c","registry_socket":"/r","policy_revision":1,
+                "principals":{"p":["a/b"]},"max_bytes":0,"max_files":1,"max_secs":1}}"#,
+        )
+        .unwrap_err();
+        assert!(e.0.contains("above zero"), "{e}");
+    }
+}

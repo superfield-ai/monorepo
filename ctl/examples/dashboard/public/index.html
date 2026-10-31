@@ -20,6 +20,7 @@
   --s-prog:#1F5C9E;  --s-prog-soft:#E3EDF8;
   --s-wait-fill:#FFFFFF; --s-wait-line:#798494; --s-wait-ink:#39414F;
   --s-block:#8A93A3; --s-block-soft:#EDF0F5; --s-orange:#B4540C;
+  --s-hl:#7A3FB5; --s-hl-soft:#EFE4F8;
   /* queued behind the DAG: correct, expected, needs nobody — so no colour */
   --s-queue-line:#C9D0DB; --s-queue-ink:#8A93A3;
   --accent:#1F5C9E;
@@ -34,6 +35,7 @@
     --s-prog:#6FA8E8;  --s-prog-soft:#132132;
     --s-wait-fill:#242B36; --s-wait-line:#98A3B3; --s-wait-ink:#E6EAF1;
     --s-block:#6A7382; --s-block-soft:#282E38; --s-orange:#F0A05A;
+    --s-hl:#C49BF0; --s-hl-soft:#2A1E3A;
     --s-queue-line:#39414D; --s-queue-ink:#6A7382;
     --accent:#6FA8E8;
     --shadow:0 1px 2px rgba(0,0,0,.4);
@@ -47,6 +49,7 @@
   --s-prog:#6FA8E8;  --s-prog-soft:#132132;
   --s-wait-fill:#242B36; --s-wait-line:#98A3B3; --s-wait-ink:#E6EAF1;
   --s-block:#6A7382; --s-block-soft:#282E38; --s-orange:#F0A05A;
+  --s-hl:#C49BF0; --s-hl-soft:#2A1E3A;
   --s-queue-line:#39414D; --s-queue-ink:#6A7382;
   --accent:#6FA8E8;
   --shadow:0 1px 2px rgba(0,0,0,.4);
@@ -244,6 +247,11 @@ td.prob{color:var(--ink-2); font-size:13px; min-width:260px}
   border-radius:3px; cursor:pointer; transition:background .12s, color .12s, border-color .12s}
 .filters button:hover{border-color:var(--ink-3); color:var(--ink)}
 .filters button[aria-pressed="true"]{background:var(--ink); color:var(--bg); border-color:var(--ink)}
+.dag-pick{font-family:"IBM Plex Mono",monospace; font-size:11.5px; color:var(--ink-2); display:flex; gap:8px; align-items:center}
+.dag-pick select{font:inherit; padding:5px 8px; border:1px solid var(--rule-2); border-radius:4px; background:var(--bg); color:var(--ink); max-width:360px}
+.pager{margin-top:8px; align-items:center}
+.pager[hidden]{display:none}
+.filters button:disabled{opacity:.4; cursor:default}
 .filters button:focus-visible{outline:2px solid var(--accent); outline-offset:2px}
 
 .grp{border:1px solid var(--rule); border-radius:5px; background:var(--surface); margin-bottom:14px; overflow:hidden}
@@ -286,21 +294,6 @@ td.prob{color:var(--ink-2); font-size:13px; min-width:260px}
 .fprob{font-size:13px; color:var(--ink-2); margin-top:3px; overflow:hidden;
   display:-webkit-box; -webkit-line-clamp:1; line-clamp:1; -webkit-box-orient:vertical}
 .fside{display:flex; align-items:center; gap:10px; padding-top:2px}
-
-/* ---------- loop ---------- */
-.loop{border:1px solid var(--rule); border-radius:5px; background:var(--surface); padding:22px}
-.loop ol{margin:0; padding:0; list-style:none; counter-reset:step}
-.loop li{counter-increment:step; display:grid; grid-template-columns:26px minmax(0,240px) 1fr;
-  gap:14px; align-items:baseline; padding:8px 0; border-bottom:1px solid var(--rule)}
-.loop li:last-child{border-bottom:0}
-.loop li::before{content:counter(step); font-family:"IBM Plex Mono",monospace; font-size:11px;
-  color:var(--ink-3); font-variant-numeric:tabular-nums}
-.loop code{color:var(--ink); font-weight:500; font-size:12.5px}
-.loop .why{font-size:13px; color:var(--ink-2)}
-.rules{margin-top:18px; padding-top:16px; border-top:1px solid var(--rule); font-size:13.5px; color:var(--ink-2)}
-.rules p{margin:0 0 7px; max-width:80ch}
-.rules p:last-child{margin-bottom:0}
-.rules b{color:var(--ink); font-weight:600}
 
 .act-list{display:flex; flex-direction:column; gap:9px}
 .recent-note{margin:-4px 0 15px; font-size:13px; color:var(--ink-2); max-width:78ch}
@@ -370,8 +363,6 @@ footer{margin-top:56px; padding-top:18px; border-top:1px solid var(--rule);
   .stats{grid-template-columns:repeat(2,1fr)}
   .brand{font-size:24px}
   .live{margin-left:0}
-  .loop li{grid-template-columns:20px 1fr}
-  .loop li .why{grid-column:2}
 }
 @media (prefers-reduced-motion:reduce){*{transition:none !important; animation:none !important}}
 </style>
@@ -443,11 +434,9 @@ footer{margin-top:56px; padding-top:18px; border-top:1px solid var(--rule);
 <section>
   <div class="shead">
     <h2>Dependency graph</h2>
-    <div class="filters" id="dag-toggle">
-      <button data-v="groups" aria-pressed="true">groups</button>
-      <button data-v="features" aria-pressed="false">features</button>
-      <button id="nested-btn" aria-pressed="false">nested groups</button>
-    </div>
+    <label class="dag-pick">Highlight group
+      <select id="dag-group"><option value="">all groups</option></select>
+    </label>
   </div>
   <figure>
     <svg id="dag" viewBox="0 0 1224 400" role="img" aria-label="Dependency graph, coloured by completion state."></svg>
@@ -473,6 +462,11 @@ footer{margin-top:56px; padding-top:18px; border-top:1px solid var(--rule);
       <tbody id="ci-jobs"></tbody>
     </table>
   </div>
+  <div class="filters pager" id="ci-pager" hidden>
+    <button id="ci-prev">previous</button>
+    <button id="ci-next">next</button>
+    <span class="note" id="ci-page-info"></span>
+  </div>
 </section>
 
 <section>
@@ -486,37 +480,6 @@ footer{margin-top:56px; padding-top:18px; border-top:1px solid var(--rule);
     acceptance criteria and test plan.
   </p>
   <div id="groups"></div>
-</section>
-
-<section>
-  <div class="shead">
-    <h2>How the loop runs</h2>
-    <span class="note">status is derived from git and CI — never hand-set</span>
-  </div>
-  <div class="loop">
-    <ol>
-      <li><code>forgectl select-next --claim</code><span class="why">Pick and claim the next feature from the DAG.</span></li>
-      <li><code>forgectl show-feature &lt;id&gt;</code><span class="why">Read its criteria, test plan and handoff note.</span></li>
-      <li><code>forgectl ensure-worktree &lt;id&gt;</code><span class="why">Get a worktree on its branch, cut from trunk.</span></li>
-      <li><code>…implement, with tests…</code><span class="why">Criteria met and covered, not merely compiling.</span></li>
-      <li><code>forgectl sync-all &lt;id&gt;</code><span class="why">Record what git and CI actually say.</span></li>
-      <li><code>forgectl check-merge-ready &lt;id&gt;</code><span class="why">List anything still blocking the merge.</span></li>
-      <li><code>forgectl merge-feature &lt;id&gt;</code><span class="why">Merge — it pushes trunk itself.</span></li>
-    </ol>
-    <div class="rules">
-      <p><b>Three gates, all clean, before a merge:</b> <code>cargo test --workspace</code> ·
-      <code>cargo clippy --workspace --all-targets -- -D warnings</code> ·
-      <code>cargo fmt --all -- --check</code>.</p>
-      <p><b>Re-wiring the DAG</b> — dependencies, parallelism, bump, taking work back out of a
-      group — needs <code>FORGECTL_CAPS=replan</code>, withheld by default: write the commands up
-      and hand them over rather than self-granting. Putting new work <i>into</i> a group needs only
-      <code>plan</code>, which is granted by default. <code>forgectl show-capabilities</code> prints the
-      split command by command, generated from the gate.</p>
-      <p><b>The plan is a sibling git repo</b>, <code>../ctl.plan</code>, one YAML file per feature and
-      per group. Every mutating command makes exactly one commit, so a bad edit is a
-      <code>git show</code> away rather than gone.</p>
-    </div>
-  </div>
 </section>
 
 <footer>

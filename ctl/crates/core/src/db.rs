@@ -2,6 +2,7 @@ include!("db_header.rs");
 mod barriers;
 mod completion;
 mod triggers;
+mod view;
 
 impl Database {
     pub fn new() -> Self {

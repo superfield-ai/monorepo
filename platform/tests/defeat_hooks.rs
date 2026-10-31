@@ -42,6 +42,12 @@ fn the_shipped_build_has_no_defeat_switch_and_the_defeat_build_has_one() {
             "accept-cancel-with-survivors",
             "leak-family-across-splits",
             "trust-ci-success-claim",
+            "weaken-task-profile",
+            "trust-asserted-provenance",
+            "skip-promotion-approval",
+            "promote-before-readiness",
+            "skip-volume-ownership",
+            "allow-platform-self-image",
         ]);
     for name in hook_names {
         assert!(

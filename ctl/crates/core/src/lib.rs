@@ -60,6 +60,7 @@ pub mod target_sweep;
 pub mod test_home;
 pub mod trace_context;
 mod types;
+pub mod view;
 
 pub use barrier::{Barrier, BarrierCondition, Gated, Gates};
 pub use cache::CacheMount;
@@ -75,6 +76,7 @@ pub use stacking::{
 };
 pub use step::{StepExecutor, StepRequest};
 pub use types::*;
+pub use view::*;
 
 // --- Build identity ---
 

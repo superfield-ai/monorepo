@@ -1207,6 +1207,7 @@ async fn peer_receipt(
         receipt_freshness_seconds: None,
         ancestry_rule: None,
         pinned_policy: None,
+        application: None,
     };
     let mut projects = std::collections::HashMap::new();
     projects.insert("ctl".to_string(), project);

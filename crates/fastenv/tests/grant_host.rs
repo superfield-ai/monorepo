@@ -129,6 +129,7 @@ impl Job {
             map_user: None,
             barrier: false,
             relay: None,
+            pinned_root: false,
         }
     }
 
@@ -1258,6 +1259,7 @@ fn grant_host_an_overlay_fork_runs_rootless_and_discards_clean() {
         map_user: None,
         barrier: false,
         relay: None,
+        pinned_root: false,
     };
     let out = Command::new(GRANT_PATH)
         .args(spec.to_args())
@@ -1436,6 +1438,267 @@ impl fastenv::launcher::barrier::conformance::HoldLauncher for GrantHold {
             relay_agent: None,
         })
     }
+}
+
+/// `JobMounts::apply` (fastenv-launcher-job-root-and-volume-mounts) on the installed fastenv-ns: the
+/// daemon's root and binds replace the spec's, a writable volume bind accepts a write that lands in the
+/// operator's directory, and a read-only bind refuses one. The root here is the harness's stand-in job
+/// root, not a pinned layer-cache tree: pivoting into a real pinned tree is not observed by this test.
+#[test]
+fn grant_host_job_mounts_bind_a_volume_writable_and_another_read_only() {
+    let name = "grant_host_job_mounts_bind_a_volume_writable_and_another_read_only";
+    if !grant_host(name) {
+        return;
+    }
+    let job = Job::new();
+    let vol = tempfile::tempdir().unwrap();
+    let rw = vol.path().join("rw");
+    let ro = vol.path().join("ro");
+    std::fs::create_dir(&rw).unwrap();
+    std::fs::create_dir(&ro).unwrap();
+    let mut binds: Vec<Bind> = job
+        .binds
+        .iter()
+        .filter(|b| b.target != Path::new("/workspace"))
+        .cloned()
+        .collect();
+    binds.push(Bind {
+        source: rw.clone(),
+        target: "/vol-rw".into(),
+        read_only: false,
+    });
+    binds.push(Bind {
+        source: ro.clone(),
+        target: "/vol-ro".into(),
+        read_only: true,
+    });
+    let mounts = fastenv::launcher::barrier::JobMounts {
+        root: Some(job.root.clone()),
+        binds,
+    };
+    assert_eq!(mounts.check_shape(), Ok(()));
+    let mut spec = job.spec(&[
+        "/bin/sh",
+        "-c",
+        "echo w > /vol-rw/f; echo r > /vol-ro/f 2>/dev/null; echo ro-write=$?",
+    ]);
+    mounts.apply(&mut spec);
+    spec.cwd = "/".into();
+    let mut cmd = Command::new(GRANT_PATH);
+    cmd.args(spec.to_args())
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .stdin(Stdio::null());
+    let out = cmd.output().unwrap();
+    assert_ne!(out.status.code(), Some(ns::SETUP_FAILED), "{out:?}");
+    assert_eq!(std::fs::read(rw.join("f")).unwrap(), b"w\n");
+    assert!(!ro.join("f").exists(), "the read-only bind took a write");
+    assert!(
+        // dash reports a failed redirection as status 2, bash as 1: any non-zero status is a refusal.
+        String::from_utf8_lossy(&out.stdout).contains("ro-write=")
+            && !String::from_utf8_lossy(&out.stdout).contains("ro-write=0"),
+        "{out:?}"
+    );
+}
+
+/// A stand-in for a pinned image tree: the mount points a job needs, the host's merged-usr links and
+/// nothing writable-by-policy. Its directories are mode 0755 and owned by the test's user on purpose, so
+/// that a refused write is the launcher's read-only root and not file permissions.
+fn stand_in_pinned_tree(with_volume_points: bool) -> tempfile::TempDir {
+    let tree = tempfile::tempdir().unwrap();
+    let mut dirs = vec!["usr", "proc", "dev", "tmp"];
+    if with_volume_points {
+        dirs.extend(["vol-rw", "vol-ro"]);
+    }
+    for d in dirs {
+        std::fs::create_dir(tree.path().join(d)).unwrap();
+    }
+    for top in ["bin", "sbin", "lib", "lib32", "lib64"] {
+        if let Ok(to) = std::fs::read_link(Path::new("/").join(top)) {
+            std::os::unix::fs::symlink(to, tree.path().join(top)).unwrap();
+        }
+    }
+    tree
+}
+
+fn tree_listing(tree: &Path) -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir(tree)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    v.sort();
+    v
+}
+
+/// The production launcher (`launcher::ns_hold::NsHold`) pivots into a pinned tree and mounts a writable
+/// volume and a read-only volume, on the installed fastenv-ns. A write into the tree and a write through the
+/// read-only bind are both refused, and the tree on the host is unchanged. Needs the launcher feature
+/// `pinned-root`: a launcher installed before this commit reports "not run" by name.
+///
+/// Defeat run: the same mount point missing from the tree is refused with the pinned flag and created in
+/// the tree without it, which is the write the flag exists to stop.
+///
+/// The tree is a harness stand-in (a directory laid out by this test), not a layer-cache tree that
+/// `LiveImageAdmission` expanded and pinned: the pin and the manifest recheck are
+/// `tests/native_seam_services.rs`. The pivot into a real expanded image is not observed here.
+#[test]
+fn grant_host_the_production_launcher_pivots_into_a_pinned_tree_and_mounts_volumes() {
+    use fastenv::launcher::barrier::{HoldLauncher, JobMounts};
+    use std::io::Write;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+    let name = "grant_host_the_production_launcher_pivots_into_a_pinned_tree_and_mounts_volumes";
+    if !grant_host(name) || !installed_launcher_speaks(name, "pinned-root") {
+        return;
+    }
+    let work = tempfile::tempdir().unwrap();
+    let launcher = fastenv::launcher::ns_hold::NsHold::observe(
+        GRANT_PATH,
+        work.path().join("ws"),
+        work.path().join("scratch"),
+    );
+    std::fs::create_dir_all(work.path().join("ws")).unwrap();
+    std::fs::create_dir_all(work.path().join("scratch")).unwrap();
+    assert!(
+        launcher.mounts_job_root_and_volumes(),
+        "the installed launcher lists pinned-root yet the production launcher claims no mount: {:?}",
+        launcher.features()
+    );
+
+    let tree = stand_in_pinned_tree(true);
+    let before = tree_listing(tree.path());
+    let rw = work.path().join("rw");
+    let ro = work.path().join("ro");
+    std::fs::create_dir(&rw).unwrap();
+    std::fs::create_dir(&ro).unwrap();
+    let mounts = JobMounts {
+        root: Some(tree.path().to_path_buf()),
+        binds: vec![
+            Bind {
+                source: "/usr".into(),
+                target: "/usr".into(),
+                read_only: true,
+            },
+            Bind {
+                source: rw.clone(),
+                target: "/vol-rw".into(),
+                read_only: false,
+            },
+            Bind {
+                source: ro.clone(),
+                target: "/vol-ro".into(),
+                read_only: true,
+            },
+        ],
+    };
+    assert_eq!(mounts.check_shape(), Ok(()));
+    let script = "echo w > /vol-rw/f; \
+                  (echo r > /vol-ro/f) 2>/dev/null; echo ro=$? > /vol-rw/ro; \
+                  (echo t > /tree-file) 2>/dev/null; echo tree-write=$? > /vol-rw/tree; \
+                  (mkdir /tree-dir) 2>/dev/null; echo tree-mkdir=$? >> /vol-rw/tree; \
+                  ls / > /vol-rw/root";
+    let argv: Vec<String> = ["/bin/sh", "-c", script].map(String::from).to_vec();
+
+    let mut fds = [0i32; 2];
+    assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
+    let (read, mut write) = unsafe {
+        (
+            OwnedFd::from_raw_fd(fds[0]),
+            std::fs::File::from_raw_fd(fds[1]),
+        )
+    };
+    let _ = read.as_raw_fd();
+    let held = launcher
+        .prepare_mounted(
+            &argv,
+            read,
+            Vec::new(),
+            &fastenv::relay::AgentSpec::default(),
+            &mounts,
+        )
+        .expect("the production launcher holds a job in a pinned tree");
+    // Held: no workload code has run yet.
+    assert!(
+        !rw.join("f").exists(),
+        "the workload ran before the barrier was released"
+    );
+    write.write_all(&[ns::BARRIER_RELEASE]).unwrap();
+    drop(write);
+    let code = (held.wait)();
+    assert_ne!(code, ns::SETUP_FAILED, "the job did not start");
+
+    assert_eq!(
+        std::fs::read(rw.join("f")).unwrap(),
+        b"w\n",
+        "the writable volume took no write"
+    );
+    assert!(!ro.join("f").exists(), "the read-only bind took a write");
+    let tree_report = std::fs::read_to_string(rw.join("tree")).unwrap();
+    assert!(
+        tree_report.contains("tree-write=")
+            && tree_report.contains("tree-mkdir=")
+            && !tree_report.contains("=0"),
+        "the pinned root accepted a write: {tree_report}"
+    );
+    assert!(std::fs::read_to_string(rw.join("ro"))
+        .unwrap()
+        .contains("ro=1"));
+    let root_listing = std::fs::read_to_string(rw.join("root")).unwrap();
+    assert!(
+        root_listing.contains("vol-rw") && root_listing.contains("usr"),
+        "{root_listing}"
+    );
+    assert!(
+        !root_listing
+            .split_whitespace()
+            .any(|e| e == "home" || e == "etc"),
+        "the job sees the host root, not the pinned tree: {root_listing}"
+    );
+    assert_eq!(
+        tree_listing(tree.path()),
+        before,
+        "the pinned tree on the host changed"
+    );
+
+    // Defeat run: a tree that lacks a mount point.
+    let run_direct = |pinned: bool, tree: &Path| {
+        let mut spec = RunSpec {
+            root: tree.to_path_buf(),
+            overlay: None,
+            binds: vec![Bind {
+                source: rw.clone(),
+                target: "/vol-rw".into(),
+                read_only: false,
+            }],
+            cgroup: None,
+            cwd: "/".into(),
+            command: vec!["/nonexistent".into()],
+            map_user: None,
+            barrier: false,
+            relay: None,
+            pinned_root: pinned,
+        };
+        spec.pinned_root = pinned;
+        Command::new(GRANT_PATH)
+            .args(spec.to_args())
+            .env_clear()
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    };
+    let bare = stand_in_pinned_tree(false);
+    let refused = run_direct(true, bare.path());
+    assert_eq!(refused.status.code(), Some(ns::SETUP_FAILED), "{refused:?}");
+    assert!(
+        !bare.path().join("vol-rw").exists(),
+        "a pinned tree was given a mount point"
+    );
+    let defeated_tree = stand_in_pinned_tree(false);
+    let _ = run_direct(false, defeated_tree.path());
+    assert!(
+        defeated_tree.path().join("vol-rw").exists(),
+        "defeat run: without the pinned flag the launcher writes into the tree (the mutation is accepted)"
+    );
 }
 
 /// The prepare barrier holds a job inside its installed sandbox until a journal-authorized release, the

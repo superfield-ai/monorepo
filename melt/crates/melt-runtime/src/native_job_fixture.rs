@@ -1,0 +1,599 @@
+//! A stateful native-provider fixture for bounded jobs, and a unix-socket server that speaks fastenv's version 1
+//! lines over it. Test support, like `testpg`: no production path uses it.
+//!
+//! Evidence class: ADVISORY (fixture). It models create, prepare, activate, exact-incarnation stop, a log stream,
+//! and the refusals the native server gives (an unproven profile, mode or endpoint, and a volume the launcher
+//! does not mount). No process starts, no cgroup exists and no image is read. Nothing here is the fastenv
+//! server, and nothing run against it is protected evidence.
+//!
+//! A job's program is its command. `["/task", "exit", "<n>"]` exits with code `n` as soon as it is activated.
+//! Any other command keeps running until the control handle finishes it, a stop reaches it, or the control
+//! handle expires its deadline (the provider's wall-clock kill, signal 9).
+
+use fastenv::backend::*;
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, HashMap};
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+struct Inc {
+    id: IncarnationId,
+    lifecycle: Lifecycle,
+    exit: Option<ExitView>,
+    log: String,
+    health: HealthState,
+}
+
+#[derive(Default)]
+struct Svc {
+    spec: Option<ServiceSpec>,
+    incs: Vec<Inc>,
+}
+
+struct Inner {
+    svcs: BTreeMap<String, Svc>,
+    ops: HashMap<String, (String, Operation)>,
+    /// `op:service` for every mutation that took effect, in order.
+    log: Vec<String>,
+    next: u64,
+    unknown_on: Option<String>,
+    refuse_volumes: bool,
+    ignore_stop: bool,
+    profiles: Vec<String>,
+    modes: Vec<String>,
+    egress: Vec<String>,
+    /// Ingress endpoints and health endpoints the fixture declares. Empty means the fixture exposes no ingress
+    /// and serves no readiness probe, as before.
+    ingress: Vec<String>,
+    health_endpoints: Vec<fastenv::relay::HealthEndpoint>,
+}
+
+impl Default for Inner {
+    fn default() -> Inner {
+        Inner {
+            svcs: BTreeMap::new(),
+            ops: HashMap::new(),
+            log: Vec::new(),
+            next: 0,
+            unknown_on: None,
+            refuse_volumes: false,
+            ignore_stop: false,
+            profiles: vec!["native-worker".into(), "native-service".into()],
+            modes: vec!["none".into()],
+            egress: vec!["queue-api".into()],
+            ingress: Vec::new(),
+            health_endpoints: Vec::new(),
+        }
+    }
+}
+
+/// The provider fixture. Cloning shares the state.
+#[derive(Clone, Default)]
+pub struct FixtureProvider(Arc<Mutex<Inner>>);
+
+impl FixtureProvider {
+    pub fn new() -> FixtureProvider {
+        FixtureProvider::default()
+    }
+
+    fn g(&self) -> std::sync::MutexGuard<'_, Inner> {
+        self.0.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Every mutation that took effect, as `op:service`.
+    pub fn effects(&self) -> Vec<String> {
+        self.g().log.clone()
+    }
+
+    /// The services whose latest incarnation is not exited.
+    pub fn live(&self) -> Vec<String> {
+        self.g()
+            .svcs
+            .iter()
+            .filter(|(_, s)| {
+                s.incs
+                    .last()
+                    .is_some_and(|i| !matches!(i.lifecycle, Lifecycle::Exited | Lifecycle::Removed))
+            })
+            .map(|(n, _)| n.clone())
+            .collect()
+    }
+
+    /// The service spec the provider received, as JSON.
+    pub fn spec_json(&self, service: &str) -> Option<Value> {
+        self.g()
+            .svcs
+            .get(service)
+            .and_then(|s| s.spec.as_ref())
+            .and_then(|s| serde_json::to_value(s).ok())
+    }
+
+    pub fn services(&self) -> Vec<String> {
+        self.g().svcs.keys().cloned().collect()
+    }
+
+    /// End the service's latest incarnation as the job itself would.
+    pub fn finish(&self, service: &str, code: i32) {
+        self.end(service, ExitView::Code(code));
+    }
+
+    /// The provider's wall-clock kill: signal 9.
+    pub fn expire_deadline(&self, service: &str) {
+        self.end(service, ExitView::Signal(9));
+    }
+
+    fn end(&self, service: &str, exit: ExitView) {
+        let mut g = self.g();
+        if let Some(i) = g.svcs.get_mut(service).and_then(|s| s.incs.last_mut()) {
+            i.lifecycle = Lifecycle::Exited;
+            i.exit = Some(exit);
+        }
+    }
+
+    /// A lying provider: a stop is acknowledged and the child keeps running.
+    pub fn ignore_stop(&self, on: bool) {
+        self.g().ignore_stop = on;
+    }
+
+    /// Refuse a spec with a volume the way the native server does while the launcher mounts none.
+    pub fn refuse_volumes(&self, on: bool) {
+        self.g().refuse_volumes = on;
+    }
+
+    pub fn set_profiles(&self, profiles: &[&str]) {
+        self.g().profiles = profiles.iter().map(|s| s.to_string()).collect();
+    }
+
+    pub fn set_credential_modes(&self, modes: &[&str]) {
+        self.g().modes = modes.iter().map(|s| s.to_string()).collect();
+    }
+
+    /// Declare the egress endpoints the fixture admits (default `queue-api`).
+    pub fn set_egress(&self, endpoints: &[&str]) {
+        self.g().egress = endpoints.iter().map(|s| s.to_string()).collect();
+    }
+
+    /// Declare ingress endpoints and readiness endpoints (`name`, `port`, scoped paths), as the relay model does.
+    /// Until this is called the fixture exposes no ingress and serves no probe.
+    pub fn set_relay(&self, ingress: &[&str], health: &[(&str, u16, &[&str])]) {
+        let mut g = self.g();
+        g.ingress = ingress.iter().map(|s| s.to_string()).collect();
+        g.health_endpoints = health
+            .iter()
+            .map(|(name, port, paths)| fastenv::relay::HealthEndpoint {
+                name: name.to_string(),
+                port: *port,
+                paths: paths.iter().map(|p| p.to_string()).collect(),
+            })
+            .collect();
+    }
+
+    /// Set the health the provider reports for the service's latest incarnation.
+    pub fn set_health(&self, service: &str, health: crate::native_app::AppHealth) {
+        use crate::native_app::AppHealth;
+        let health = match health {
+            AppHealth::Starting => HealthState::Starting,
+            AppHealth::Healthy => HealthState::Healthy,
+            AppHealth::Unhealthy => HealthState::Unhealthy,
+            AppHealth::Unobserved => HealthState::Unobserved,
+        };
+        if let Some(i) = self
+            .g()
+            .svcs
+            .get_mut(service)
+            .and_then(|s| s.incs.last_mut())
+        {
+            i.health = health;
+        }
+    }
+
+    /// The services whose latest incarnation is not exited and that mount the writable volume `name`.
+    pub fn volume_users(&self, name: &str) -> Vec<String> {
+        let g = self.g();
+        users_of(&g, name, None)
+    }
+
+    /// The next `op` is answered `unknown` and recorded: the reply was lost.
+    pub fn lose_reply_on(&self, op: &str) {
+        self.g().unknown_on = Some(op.to_string());
+    }
+}
+
+fn users_of(g: &Inner, volume: &str, except: Option<&str>) -> Vec<String> {
+    g.svcs
+        .iter()
+        .filter(|(n, s)| {
+            Some(n.as_str()) != except
+                && s.incs
+                    .last()
+                    .is_some_and(|i| !matches!(i.lifecycle, Lifecycle::Exited | Lifecycle::Removed))
+                && s.spec
+                    .as_ref()
+                    .is_some_and(|sp| sp.volumes.iter().any(|v| !v.read_only && v.name == volume))
+        })
+        .map(|(n, _)| n.clone())
+        .collect()
+}
+
+fn caps_of(g: &Inner) -> Capabilities {
+    Capabilities {
+        provider: "melt-job-fixture".into(),
+        backend_version: 1,
+        protocol_versions: vec![PROTOCOL_VERSION],
+        tiers: vec!["grant".into()],
+        profiles: g.profiles.clone(),
+        credential_modes: g.modes.clone(),
+        operations: ["create", "prepare", "activate", "stop", "remove"]
+            .map(String::from)
+            .to_vec(),
+        egress_endpoints: g.egress.clone(),
+        network_admission: if g.ingress.is_empty() && g.health_endpoints.is_empty() {
+            NetworkAdmission::None
+        } else {
+            NetworkAdmission::Relay
+        },
+        ingress_endpoints: g.ingress.clone(),
+        health_endpoints: g.health_endpoints.clone(),
+        disk: None,
+        durable_operations: true,
+        generations: true,
+        events: false,
+        logs: true,
+        bounds: Bounds::default(),
+    }
+}
+
+fn fail(req: &Envelope, why: &str) -> Operation {
+    Operation {
+        request: req.request.clone(),
+        digest: req.body_digest(),
+        state: OperationState::Failed { reason: why.into() },
+    }
+}
+
+impl Backend for FixtureProvider {
+    fn capabilities(&self) -> Result<Capabilities, BackendError> {
+        Ok(caps_of(&self.g()))
+    }
+
+    fn submit(&self, env: &Envelope) -> Result<Operation, BackendError> {
+        let mut g = self.g();
+        caps_of(&g).admit(env)?;
+        let key = env.request.to_string();
+        let digest = env.body_digest();
+        if let Some((d, op)) = g.ops.get(&key) {
+            if *d != digest {
+                return Err(BackendError::Refused(Refusal::new(
+                    "request",
+                    "changed-body",
+                    None,
+                )));
+            }
+            return Ok(op.clone());
+        }
+        let name = env.scope.service_id.to_string();
+        let ok = |result: Value| Operation {
+            request: env.request.clone(),
+            digest: digest.clone(),
+            state: OperationState::Succeeded { result },
+        };
+        if g.unknown_on.as_deref() == Some(env.body.op()) {
+            g.unknown_on = None;
+            let op = Operation {
+                request: env.request.clone(),
+                digest: digest.clone(),
+                state: OperationState::Unknown {
+                    reason: "the fixture lost the reply".into(),
+                },
+            };
+            g.ops.insert(key, (digest, op.clone()));
+            return Ok(op);
+        }
+        let op = match &env.body {
+            Mutation::Create { spec } => {
+                if g.refuse_volumes && !spec.volumes.is_empty() {
+                    return Err(BackendError::Refused(Refusal::new(
+                        "launcher",
+                        "the launcher mounts no job root or volume and the job has a volume",
+                        Some("job-root-and-volume-mounts"),
+                    )));
+                }
+                if g.svcs.get(&name).is_some_and(|s| s.spec.is_some()) {
+                    fail(env, "already-exists")
+                } else {
+                    g.log.push(format!("create:{name}"));
+                    g.svcs.entry(name).or_default().spec = Some(spec.clone());
+                    ok(json!({"generation": 1}))
+                }
+            }
+            Mutation::Prepare => {
+                if !g.svcs.contains_key(&name) {
+                    return Ok(fail(env, "unknown-scope"));
+                }
+                g.next += 1;
+                let id = IncarnationId::parse(&format!("11111111-0000-4000-8000-{:012x}", g.next))
+                    .map_err(|e| BackendError::Backend(e.to_string()))?;
+                g.log.push(format!("prepare:{name}"));
+                g.svcs.get_mut(&name).unwrap().incs.push(Inc {
+                    id: id.clone(),
+                    lifecycle: Lifecycle::Prepared,
+                    exit: None,
+                    log: String::new(),
+                    health: HealthState::Unobserved,
+                });
+                ok(json!({"incarnation": id.to_string(), "generation": 1}))
+            }
+            Mutation::Activate => {
+                let want = env.incarnation.clone().unwrap();
+                let svc = g.svcs.get_mut(&name);
+                let spec = svc.as_ref().and_then(|s| s.spec.clone());
+                let program = spec.as_ref().map(|s| s.command.clone()).unwrap_or_default();
+                // A writable volume has one writer at a time: a second live service is refused.
+                let busy = spec.as_ref().is_some_and(|sp| {
+                    sp.volumes
+                        .iter()
+                        .any(|v| !v.read_only && !users_of(&g, &v.name, Some(&name)).is_empty())
+                });
+                if busy {
+                    return Ok(fail(env, "volume-in-use"));
+                }
+                let svc = g.svcs.get_mut(&name);
+                let health = match &spec {
+                    Some(_) if program.iter().any(|a| a == "unhealthy") => HealthState::Unhealthy,
+                    // Never becomes healthy until the control handle says so (`set_health`).
+                    Some(_) if program.iter().any(|a| a == "starting") => HealthState::Starting,
+                    Some(sp) if sp.readiness.is_some() => HealthState::Healthy,
+                    _ => HealthState::Unobserved,
+                };
+                match svc.and_then(|s| s.incs.iter_mut().find(|i| i.id == want)) {
+                    Some(i) if i.lifecycle == Lifecycle::Prepared => {
+                        i.health = health;
+                        if program.get(1).map(String::as_str) == Some("exit") {
+                            let code = program
+                                .get(2)
+                                .and_then(|c| c.parse::<i32>().ok())
+                                .unwrap_or(0);
+                            i.lifecycle = Lifecycle::Exited;
+                            i.exit = Some(ExitView::Code(code));
+                            i.log = format!("task {name} exit {code}\n");
+                        } else {
+                            i.lifecycle = Lifecycle::Running;
+                            i.log = format!("task {name} running\n");
+                        }
+                        g.log.push(format!("activate:{name}"));
+                        ok(json!({"incarnation": want.to_string()}))
+                    }
+                    _ => fail(env, "not prepared"),
+                }
+            }
+            Mutation::Stop { .. } => {
+                let want = env.incarnation.clone().unwrap();
+                let ignore = g.ignore_stop;
+                match g
+                    .svcs
+                    .get_mut(&name)
+                    .and_then(|s| s.incs.iter_mut().find(|i| i.id == want))
+                {
+                    Some(i) if i.lifecycle == Lifecycle::Running => {
+                        if !ignore {
+                            i.lifecycle = Lifecycle::Exited;
+                            i.exit = Some(ExitView::Signal(15));
+                        }
+                        g.log.push(format!("stop:{name}"));
+                        ok(json!({"incarnation": want.to_string()}))
+                    }
+                    _ => fail(env, "wrong-incarnation or not running"),
+                }
+            }
+            other => fail(env, &format!("the fixture does not run {}", other.op())),
+        };
+        g.ops.insert(key, (digest, op.clone()));
+        Ok(op)
+    }
+
+    fn operation(&self, _: &SessionId, r: &RequestId) -> Result<Operation, BackendError> {
+        self.g()
+            .ops
+            .get(&r.to_string())
+            .map(|(_, o)| o.clone())
+            .ok_or_else(|| BackendError::Refused(Refusal::new("request", "no record", None)))
+    }
+
+    fn snapshot(&self, scope: &Scope) -> Result<Snapshot, BackendError> {
+        let g = self.g();
+        let mut services = Vec::new();
+        if let Some(i) = g
+            .svcs
+            .get(scope.service_id.as_str())
+            .and_then(|s| s.incs.last())
+        {
+            services.push(ServiceView {
+                scope: scope.clone(),
+                generation: Generation::new(1),
+                incarnation: Some(i.id.clone()),
+                lifecycle: i.lifecycle,
+                health: i.health,
+                exit: i.exit,
+                note: None,
+            });
+        }
+        Ok(Snapshot {
+            revision: 0,
+            cursor: Cursor(0),
+            services,
+        })
+    }
+
+    fn events(&self, _: &Scope, _: Cursor) -> Result<EventStream, BackendError> {
+        Err(BackendError::Refused(Refusal::new(
+            "events",
+            "the fixture serves no event stream",
+            Some("events"),
+        )))
+    }
+
+    fn logs(&self, inc: &IncarnationId, _: LogCursor) -> Result<LogStream, BackendError> {
+        let text = self
+            .g()
+            .svcs
+            .values()
+            .flat_map(|s| s.incs.iter())
+            .find(|i| i.id == *inc)
+            .map(|i| i.log.clone())
+            .ok_or_else(|| BackendError::Refused(Refusal::new("incarnation", "unknown", None)))?;
+        let (tx, rx) = stream(8, None);
+        let gap = StreamItem::Gap {
+            snapshot_revision: 0,
+            earliest_cursor: Cursor(0),
+        };
+        tx.offer(
+            LogChunk {
+                incarnation: inc.clone(),
+                at: LogCursor {
+                    segment: 0,
+                    offset: 0,
+                },
+                text,
+            },
+            gap,
+        );
+        tx.end_with_reason(StreamEnd::Closed);
+        Ok(rx)
+    }
+}
+
+// ---- the wire ---------------------------------------------------------------
+
+fn ok_line(result: Value) -> String {
+    json!({"ok": true, "result": result}).to_string()
+}
+
+fn err_line(e: &BackendError) -> String {
+    match e {
+        BackendError::Refused(r) => json!({"ok": false, "error": {
+            "kind": "refused", "message": r.reason, "refusal": r }})
+        .to_string(),
+        other => json!({"ok": false, "error": {"kind": "failed", "message": other.to_string()}})
+            .to_string(),
+    }
+}
+
+fn answer(b: &dyn Backend, line: &str) -> String {
+    let Ok(mut v) = serde_json::from_str::<Value>(line) else {
+        return json!({"ok": false, "error": {"kind": "bad_request", "message": "not json"}})
+            .to_string();
+    };
+    // The client presents its job token on every line. The fixture has no authority to check it against.
+    if let Some(o) = v.as_object_mut() {
+        o.remove("token");
+    }
+    if v.get("hello").is_some() {
+        return match b.capabilities() {
+            Ok(c) => ok_line(json!({"version": PROTOCOL_VERSION, "capabilities": c})),
+            Err(e) => err_line(&e),
+        };
+    }
+    match v.get("query").and_then(Value::as_str) {
+        Some("snapshot") => {
+            let Ok(scope) = serde_json::from_value::<Scope>(v["scope"].clone()) else {
+                return err_line(&BackendError::Frame("bad scope".into()));
+            };
+            return match b.snapshot(&scope) {
+                Ok(s) => ok_line(serde_json::to_value(s).unwrap_or(Value::Null)),
+                Err(e) => err_line(&e),
+            };
+        }
+        Some("operation") => {
+            let (Ok(s), Ok(r)) = (
+                serde_json::from_value::<SessionId>(v["session"].clone()),
+                serde_json::from_value::<RequestId>(v["request"].clone()),
+            ) else {
+                return err_line(&BackendError::Frame("bad ids".into()));
+            };
+            return match b.operation(&s, &r) {
+                Ok(o) => ok_line(serde_json::to_value(o).unwrap_or(Value::Null)),
+                Err(e) => err_line(&e),
+            };
+        }
+        Some(_) => return err_line(&BackendError::Frame("unknown query".into())),
+        None => {}
+    }
+    match serde_json::from_value::<Envelope>(v) {
+        Ok(env) => match b.submit(&env) {
+            Ok(o) => ok_line(serde_json::to_value(o).unwrap_or(Value::Null)),
+            Err(e) => err_line(&e),
+        },
+        Err(e) => err_line(&BackendError::Frame(e.to_string())),
+    }
+}
+
+fn serve_log_stream(b: &dyn Backend, v: &Value, w: &mut UnixStream) {
+    let Ok(inc) = serde_json::from_value::<IncarnationId>(v["incarnation"].clone()) else {
+        let _ = writeln!(
+            w,
+            "{}",
+            err_line(&BackendError::Frame("bad incarnation".into()))
+        );
+        return;
+    };
+    let stream = match b.logs(
+        &inc,
+        LogCursor {
+            segment: 0,
+            offset: 0,
+        },
+    ) {
+        Ok(s) => s,
+        Err(e) => {
+            let _ = writeln!(w, "{}", err_line(&e));
+            return;
+        }
+    };
+    let _ = writeln!(w, "{}", ok_line(json!({"stream": {"buffer": 8}})));
+    loop {
+        match stream.next(std::time::Duration::from_millis(100)) {
+            Next::Item(StreamItem::Item(c)) => {
+                let _ = writeln!(w, "{}", json!({"item": c, "through": c.at}));
+            }
+            Next::Item(_) | Next::Idle => {}
+            Next::End(_) => break,
+        }
+    }
+    let _ = writeln!(w, "{}", json!({"end": {"reason": "closed", "note": ""}}));
+}
+
+fn serve_connection(b: Arc<dyn Backend>, stream: UnixStream) {
+    let Ok(mut w) = stream.try_clone() else {
+        return;
+    };
+    for line in BufReader::new(stream).lines() {
+        let Ok(line) = line else { return };
+        let v: Value = serde_json::from_str(&line).unwrap_or(Value::Null);
+        if v.get("query").and_then(Value::as_str) == Some("logs") {
+            serve_log_stream(b.as_ref(), &v, &mut w);
+            return;
+        }
+        if writeln!(w, "{}", answer(b.as_ref(), &line)).is_err() {
+            return;
+        }
+    }
+}
+
+/// Serve `backend` on a unix socket in a background thread. Each connection is served on a thread of its own.
+/// The token a client presents is not checked: the fixture has no authority.
+pub fn serve(socket: &Path, backend: Arc<dyn Backend>) -> std::io::Result<()> {
+    let _ = std::fs::remove_file(socket);
+    let listener = UnixListener::bind(socket)?;
+    std::thread::Builder::new()
+        .name("melt-job-fixture".into())
+        .spawn(move || {
+            for conn in listener.incoming() {
+                let Ok(conn) = conn else { continue };
+                let b = backend.clone();
+                std::thread::spawn(move || serve_connection(b, conn));
+            }
+        })?;
+    Ok(())
+}

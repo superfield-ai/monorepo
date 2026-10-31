@@ -138,6 +138,17 @@ pub struct HealthSpec {
     pub deadline_secs: u64,
 }
 
+/// Where a deploy sends its own lifecycle spans and usage metrics (`telemetry:` in the spec). The receiver is an
+/// OTLP/HTTP endpoint, such as Platform's `/v1/telemetry`. The receiver decides tenant, project, deployment and
+/// incarnation from the token. Nothing here is attribution.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TelemetrySpec {
+    /// The receiver's base URL. https, or http to a loopback host.
+    pub collector: String,
+    /// A file holding the bearer token. Absolute. Read at deploy time, never stored in the spec or a record.
+    pub token_file: PathBuf,
+}
+
 /// One step of a run: a job or a service, by index in the spec.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Step {
@@ -156,6 +167,8 @@ pub struct Spec {
     pub provider: Option<String>,
     pub tier: Option<String>,
     pub fastenv: Option<FastenvConn>,
+    /// Export this deploy's spans and usage metrics to a collector. Legacy launcher only.
+    pub telemetry: Option<TelemetrySpec>,
 }
 
 /// Reads one YAML mapping and refuses any key nobody asked for.
@@ -642,6 +655,27 @@ impl Spec {
                 Some(c)
             }
         };
+        let telemetry = match f.get("telemetry") {
+            None => None,
+            Some(v) => {
+                let mut tf = Fields::new("telemetry", v)?;
+                let t = TelemetrySpec {
+                    collector: tf.required("collector")?,
+                    token_file: PathBuf::from(tf.required("token_file")?),
+                };
+                tf.done()?;
+                if !melt_telemetry::exporter::endpoint_is_safe(&t.collector) {
+                    return Err(format!("telemetry: collector {} must be an https URL, or an http URL on a loopback host, so the token never crosses a network in the clear", t.collector));
+                }
+                if !t.token_file.is_absolute() {
+                    return Err("telemetry: token_file must be an absolute path".into());
+                }
+                Some(t)
+            }
+        };
+        if telemetry.is_some() && provider.is_some() {
+            return Err("deploy spec: telemetry is not supported with provider: fastenv. The native provider builds no runtime telemetry for a deployment yet (fastenv-runtime-telemetry is a library nothing constructs), so the request is refused instead of exporting nothing".into());
+        }
         let selection = melt_runtime::native::select(provider.as_deref(), tier.as_deref())
             .map_err(|r| format!("deploy spec: {r}"))?;
         if matches!(selection, melt_runtime::native::Selection::Native { .. }) && fastenv.is_none()
@@ -703,6 +737,7 @@ impl Spec {
             provider,
             tier,
             fastenv,
+            telemetry,
         };
         spec.order()?;
         Ok(spec)
@@ -1140,7 +1175,11 @@ pub fn needs_deploy(
 // ---------------------------------------------------------------------------------------------------------------
 
 /// Leaves the containers running when it goes out of scope. A dropped `Runtime` would stop them all.
-struct Hold(Option<Runtime>);
+struct Hold(
+    Option<Runtime>,
+    /// The deploy's telemetry exporter, flushed when the hold goes out of scope.
+    Option<std::sync::Arc<melt_telemetry::exporter::OtlpExporter>>,
+);
 
 impl Hold {
     fn rt(&self) -> &Runtime {
@@ -1153,16 +1192,43 @@ impl Drop for Hold {
         if let Some(rt) = self.0.take() {
             rt.detach();
         }
+        // Telemetry never fails a deploy: a collector that is down only costs this bounded wait, and the loss is
+        // counted in the exporter's stats.
+        if let Some(exporter) = self.1.take() {
+            exporter.flush(TELEMETRY_FLUSH);
+        }
     }
 }
 
-fn open_runtime(spec: &Spec) -> Result<Hold, String> {
-    Runtime::open(RuntimeConfig {
+/// The longest the end of a run waits for the collector.
+const TELEMETRY_FLUSH: std::time::Duration = std::time::Duration::from_secs(5);
+
+fn open_runtime(spec: &Spec, emit: bool) -> Result<Hold, String> {
+    let rt = Runtime::open(RuntimeConfig {
         root: spec.root.clone(),
         cgroup_root: spec.cgroup.clone(),
     })
-    .map(|rt| Hold(Some(rt)))
-    .map_err(|e| format!("cannot open the runtime at {}: {e}", spec.root.display()))
+    .map_err(|e| format!("cannot open the runtime at {}: {e}", spec.root.display()))?;
+    let (Some(t), true) = (&spec.telemetry, emit) else {
+        return Ok(Hold(Some(rt), None));
+    };
+    // The token is read now, so an unreadable file stops the run before any change.
+    let token = fs::read_to_string(&t.token_file).map_err(|e| {
+        format!(
+            "cannot read the telemetry token {}: {e}",
+            t.token_file.display()
+        )
+    })?;
+    let exporter = std::sync::Arc::new(melt_telemetry::exporter::to_otlp(
+        &t.collector,
+        token.trim(),
+        melt_telemetry::exporter::ExporterConfig::default(),
+    )?);
+    // The receiver stamps tenant, project, deployment and incarnation from the token. The labels here are only
+    // what the runtime needs to build a resource, and they are overwritten there.
+    let cfg = melt_runtime::TelemetryConfig::new(exporter.clone(), "unknown", "unknown")
+        .with_deployment(&spec.release);
+    Ok(Hold(Some(rt.with_telemetry(cfg)), Some(exporter)))
 }
 
 fn system_roots() -> Result<Vec<u8>, String> {
@@ -1302,7 +1368,7 @@ pub fn deploy(spec: &Spec) -> Result<Report, String> {
         return crate::native_deploy::deploy(spec);
     }
     let mut lines: Vec<String> = Vec::new();
-    let hold = open_runtime(spec)?;
+    let hold = open_runtime(spec, true)?;
     let rt = hold.rt();
     lines.push(format!("launcher tier: {}", rt.tier()));
     lines.extend(rt.warning());
@@ -1485,7 +1551,7 @@ pub fn status(spec: &Spec) -> Result<Vec<String>, String> {
     if spec.provider.is_some() {
         return crate::native_deploy::status(spec);
     }
-    let hold = open_runtime(spec)?;
+    let hold = open_runtime(spec, false)?;
     let rt = hold.rt();
     let recorded = read_recorded(spec)?;
     let mut lines = vec![format!(
@@ -1523,7 +1589,7 @@ pub fn stop(spec: &Spec) -> Result<Vec<String>, String> {
     if spec.provider.is_some() {
         return Err("melt deploy stop is not implemented for the native provider: it would stop by service name, and the native provider stops only an exact incarnation".into());
     }
-    let hold = open_runtime(spec)?;
+    let hold = open_runtime(spec, true)?;
     let rt = hold.rt();
     let mut lines = Vec::new();
     for w in spec.services.iter().rev() {
@@ -1600,6 +1666,62 @@ mod tests {
             }
         );
         assert!(w.secrets.is_empty() && w.volumes.is_empty());
+    }
+
+    const TELEMETRY: &str =
+        "telemetry: {collector: \"https://platform.example/v1/telemetry\", token_file: /srv/telemetry.token}\n";
+
+    #[test]
+    fn a_telemetry_section_names_a_collector_and_a_token_file_and_no_attribution() {
+        let text = spec_text("").replace("release: r1\n", &format!("release: r1\n{TELEMETRY}"));
+        let s = Spec::parse(&text).unwrap();
+        let t = s.telemetry.unwrap();
+        assert_eq!(t.collector, "https://platform.example/v1/telemetry");
+        assert_eq!(t.token_file, PathBuf::from("/srv/telemetry.token"));
+        assert!(Spec::parse(&spec_text("")).unwrap().telemetry.is_none());
+        // A tenant, project or deployment in the spec would be a claim. The receiver decides them.
+        for field in ["tenant", "project", "deployment"] {
+            let text = text.replace("token_file:", &format!("{field}: acme, token_file:"));
+            assert!(
+                Spec::parse(&text)
+                    .unwrap_err()
+                    .contains(&format!("unknown field {field}")),
+                "{field}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_telemetry_token_never_goes_over_plain_http_to_another_host() {
+        let with = |collector: &str| {
+            spec_text("").replace(
+                "release: r1\n",
+                &format!(
+                    "release: r1\ntelemetry: {{collector: \"{collector}\", token_file: /srv/t}}\n"
+                ),
+            )
+        };
+        assert!(Spec::parse(&with("http://127.0.0.1:4318/v1/telemetry")).is_ok());
+        let e = Spec::parse(&with("http://platform.example/v1/telemetry")).unwrap_err();
+        assert!(e.contains("loopback"), "{e}");
+        let text = spec_text("").replace(
+            "release: r1\n",
+            "release: r1\ntelemetry: {collector: \"https://p.example\", token_file: t}\n",
+        );
+        assert!(Spec::parse(&text).unwrap_err().contains("absolute"));
+    }
+
+    #[test]
+    fn telemetry_with_the_native_provider_is_refused_and_not_ignored() {
+        let text = spec_text("").replace(
+            "release: r1\n",
+            &format!("release: r1\nprovider: fastenv\ntier: grant\nfastenv: {{socket: /s, token_file: /t, deployment: d}}\n{TELEMETRY}"),
+        );
+        let e = Spec::parse(&text).unwrap_err();
+        assert!(
+            e.contains("telemetry is not supported with provider: fastenv"),
+            "{e}"
+        );
     }
 
     #[test]

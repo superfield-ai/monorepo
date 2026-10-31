@@ -15,6 +15,7 @@ mod claims;
 mod credit;
 mod dave;
 mod defeat;
+mod deploy_executor;
 mod discovery;
 mod dispatch;
 mod edge;
@@ -36,6 +37,8 @@ mod requests;
 mod reviewed_dataset;
 mod seed;
 mod surfaces;
+mod task_executor;
+mod telemetry;
 mod wire;
 mod worker;
 
@@ -219,6 +222,12 @@ async fn run_worker() -> BoxResult<()> {
         blueprint_release.clone(),
         executor::from_env()?,
     );
+    // Task requests run on the native provider when the operator configured a task catalog (`task_executor.rs`).
+    let executor = task_executor::executor(task_executor::from_env(&data_root().await?)?, executor);
+    // Customer deployments run on the native provider when the operator configured a deploy policy
+    // (`deploy_executor.rs`).
+    let executor =
+        deploy_executor::executor(deploy_executor::from_env(&data_root().await?)?, executor);
     let dispatch_every = dispatch::interval_from_env()?;
     let ci_keys = Arc::new(
         ci_runs::TrustedKeys::from_env().map_err(|e| format!("worker refuses to start: {e}"))?,
@@ -255,6 +264,16 @@ async fn run_worker() -> BoxResult<()> {
                 let drainer = ledger.clone();
                 let sweep_audit = audit.clone();
                 std::thread::spawn(move || drain_usage(&drainer, &sweep_audit, sweep_every));
+                // Each enrolled tenant's telemetry is expired under its retention policy, audited (`telemetry.rs`).
+                telemetry::spawn_sweep(
+                    melt_pg::Pool::new(
+                        registry::options_from_env().ok_or("PLATFORM_DB_* changed")?,
+                        2,
+                    ),
+                    audit.clone(),
+                    telemetry::sweep_interval()
+                        .map_err(|e| format!("worker refuses to start: {e}"))?,
+                );
                 // The service request dispatcher runs only when an executor is configured. Without one, admitted
                 // requests stay queued, as they did before dispatch existed.
                 let dispatcher = match executor {
@@ -323,6 +342,7 @@ async fn run_api() -> BoxResult<()> {
     pairing::ttl_from_env()?;
     // The worker reads the size caps. Check them here too, so a bad setting stops the API at startup.
     quota::SizeCaps::from_env()?;
+    telemetry::sweep_interval()?;
     let push_rate = quota::PushRate::from_env()?;
     // A release directory is checked whole before the server starts: a bad one is never served.
     let cli_release = release::Release::from_env()?.map(Arc::new);
@@ -380,11 +400,28 @@ async fn run_api() -> BoxResult<()> {
         "PLATFORM_EXECUTOR_TIMEOUT_SECS",
         "PLATFORM_DISPATCH_CLAIM_TTL_SECS",
         "PLATFORM_DISPATCH_INTERVAL_SECS",
+        // The task catalog and the fastenv socket the task executor runs jobs on (`task_executor.rs`).
+        "PLATFORM_TASK_CATALOG",
+        "PLATFORM_TASK_FASTENV_SOCKET",
+        "PLATFORM_TASK_FASTENV_TOKEN_FILE",
+        "PLATFORM_TASK_FASTENV_DEPLOYMENT",
+        "PLATFORM_TASK_DEADLINE_GRACE_SECS",
+        // The deploy policy, the fastenv socket the deployment executor runs services on, the build provenance and
+        // approval directories, and the operator key file that verifies approvals (`deploy_executor.rs`).
+        "PLATFORM_DEPLOY_POLICY",
+        "PLATFORM_DEPLOY_FASTENV_SOCKET",
+        "PLATFORM_DEPLOY_FASTENV_TOKEN_FILE",
+        "PLATFORM_DEPLOY_FASTENV_DEPLOYMENT",
+        "PLATFORM_DEPLOY_PROVENANCE_DIR",
+        "PLATFORM_DEPLOY_APPROVALS_DIR",
+        "PLATFORM_DEPLOY_OPERATOR_KEYFILE",
         // The pinned Blueprint release the dispatcher runs audits from (`blueprint.rs`).
         "PLATFORM_BLUEPRINT_RELEASE_DIR",
         "PLATFORM_BLUEPRINT_RELEASE_DIGEST",
         "PLATFORM_BLUEPRINT_BUN",
         "PLATFORM_BLUEPRINT_TIMEOUT_SECS",
+        // How often the worker expires each enrolled tenant's telemetry (`telemetry.rs`).
+        telemetry::SWEEP_ENV,
     ]
     .into_iter()
     .chain(quota::WORKER_ENV)

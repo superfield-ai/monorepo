@@ -199,6 +199,104 @@ Until then `fastenv` is a valid config name whose probe always fails, with
 the refusal above. The schema is stable for when the service lands (the
 monorepo `fastenv-design` group).
 
+## The native fastenv backend
+
+Feature `ctl-ci-fastenv-backend`, `crates/sandbox/src/native_ci.rs`. Evidence is advisory: a stateful provider
+double, no real fastenv, container or toolchain image (owner decision, 31 October 2026: protected proof is not
+required, honesty rules stay).
+
+`run_native_ci_job` is the native `confine_ci`. A docker job is an argv. A native job is a request to a provider,
+so it submits one job and observes the exact incarnation it was given. The provider interface is ctl's own trait,
+`NativeCiHost` (capabilities, start, observe, receipt, stop). ctl links neither fastenv nor melt-runtime, because
+`scripts/product-deps.toml` allows neither link. An adapter from that trait to the real wire client is not built.
+
+- **Admission, before any side effect.** The request must carry an authenticated principal and domain, a mapped
+  non-root uid and gid, an image pinned by digest, bounds for memory, hard storage and wall clock, and a profile the
+  provider serves. Every mount must be on the operator's approved list, at no wider access than approved (a
+  read-only approval never allows read-write), at a clean absolute path. Every egress endpoint must be approved and
+  offered by the provider. `nested_containers` is refused: sibling services belong to
+  `ctl-nested-containers-via-fastenv`. A provider that does not prove user mapping, storage limits or mounts
+  refuses the request. A refusal names the field, is unsupported and never green, and nothing falls back to docker or
+  the host.
+- **Green needs three facts.** The provider observed the exact incarnation exited with code 0, and a
+  `NativeReceipt` binds that exit to the request's SHA, incarnation, profile, image digest and controller epoch
+  (a SHA-256 over those fields and the exit code). A missing or unobserved exit, a missing, unparsable or tampered
+  receipt, a receipt for another candidate, incarnation, profile or epoch, a stale incarnation and an uncertain
+  provider are all `Unknown`. A non-zero exit is `Failed` only with a binding receipt.
+- **Outcomes.** `Passed`, `Failed`, `Killed` (signal), `Interrupted` (the provider ended or lost the job before an
+  exit), `Refused`, `Unknown`, `DeadlineExceeded { stopped }` and `Cancelled { started, stopped }`. Only `Passed`
+  maps to a success conclusion. `Cancelled` maps to the cancelled conclusion and everything else to failure.
+- **Deadline and cancel** stop the exact incarnation and then check the provider shows it ended. `stopped` is true
+  only on that observation. An exit observed before or while stopping is reported as it happened. Cancel before the
+  start sends nothing. A provider that dies mid-run ends at the deadline as `DeadlineExceeded { stopped: false }`.
+- **Restart.** The job id derives from the SHA, image digest, command and controller epoch, so a restarted
+  controller resends the same request and the provider starts nothing twice. A new epoch is a new job.
+- **Run record.** `NativeCiOutcome::tier` names backend `fastenv` and the mapped uid and gid. A refusal records no
+  tier.
+
+The backend stays unselectable. `backend_available(CiBackend::Fastenv)` is still false and the missing-service
+refusal is unchanged. Promotion order: merge, cut the ctl release, install it on `PATH`, build the adapter to the
+real provider, and only then change the probe. No consumer selects `fastenv` before that.
+
+Defeat runs (`native_ci_tests.rs`): `defeat_run_inferring_green_from_a_missing_exit_is_caught` makes a missing exit
+green and shows the false green. `defeat_run_relaxing_the_mount_and_endpoint_scope_lets_the_access_canaries_through`
+relaxes the scope and shows the unapproved mount and endpoint reach the provider.
+
+Not observed, so unsupported until a follow-on supplies it:
+
+- a real toolchain job on the native server (no grant host, no registry, no Docker daemon in the development sandbox)
+- the adapter from `NativeCiHost` to the fastenv wire client, and the installed ctl promotion
+- a real kill of the controller and of the service, and real process inventories before and after a cancel
+- provider-signed receipts: the binding detects a replayed or mismatched receipt but does not authenticate the
+  provider
+- authenticated grants against a real socket grant authority, real mounts of the approved cache, a real mapped user,
+  real network and storage enforcement
+- the installed `fastenv-ns` lacks pinned-root, relay and nest-narrow, so those grant cases report "not run:
+  reinstall"
+
+## Native nested service fixtures
+
+Feature `ctl-nested-containers-via-fastenv`, `crates/sandbox/src/native_nested.rs`. Evidence is advisory: a stateful
+provider double, no real fastenv spawner, namespace, cgroup, Postgres or mail process (owner decision, 31 October
+2026: protected proof is not required, honesty rules stay). ctl links neither fastenv nor melt-runtime, so the types
+mirror the wire shapes of `crates/fastenv/src/ns/nest/{authority,wire}.rs` (`Approval::to_wire`) and the provider is
+the `NestHost` trait.
+
+- **Translation.** `translate` turns a `ServiceDecl` (Postgres or mail kind) into a child request for a private
+  loopback scope with empty capabilities and credentials. `nest_depth` defaults to 0, so a fixture has no further
+  delegation unless its declaration asks and the parent policy allows. A Docker socket, `privileged`, host network,
+  egress, capabilities, devices and sibling (parent-label) placement are refused by field as unsupported.
+- **Two independent checks.** `admit` is the controller's check against the parent's committed policy. `confine` is
+  the provider spawner's check against the policy it pinned. They share no code. A wider approval, a stale version and
+  a wrong parent are refused at the second even when the first approved.
+- **Every ancestor pays.** `Ledger::charge` reserves the child against its parent and every ancestor in one step or not
+  at all, so a descendant that fits its parent but not the job is refused. The charge is conservative: a descendant is
+  charged in addition to its ancestors' own limits. It is returned only after cleanup is observed.
+- **Fences.** `fence` (a policy transaction) and `cancel` cover a scope and its descendants. A prepared child is
+  re-checked at `activate` against its whole lineage and is cancelled, never released. `tighten` narrows descendants in
+  place deepest first or ends them, narrows the scope's own pin, and commits the next version only when all of that is
+  observed. A provider that cannot narrow leaves the fence up at the old version.
+- **Cleanup is observed.** `close` completes a scope only when the provider's recursive inventory of that scope and all
+  its descendants is empty. An empty immediate cgroup is not enough. `run_with_services` is green only when the job
+  exits 0 and every fixture's teardown is observed complete.
+- **Restart.** The scope table is journaled. `Controller::recover` stops every journaled scope deepest first and adopts
+  none.
+
+Defeat runs (`native_nested_tests.rs`):
+`defeat_run_a_wider_child_approval_is_rejected_by_independent_confinement` (the controller approves anything, the
+spawner check refuses), `defeat_run_acknowledging_cleanup_on_an_empty_immediate_cgroup_is_rejected_by_the_subtree_inventory`
+and `defeat_run_charging_only_the_immediate_parent_admits_the_over_budget_descendant`.
+
+Not observed, so unsupported until a follow-on supplies it:
+
+- real Postgres and mail child processes on the native server, and readiness of a real service
+- the adapter from `NestHost` to the fastenv wire client, and ctl's use of it from `ci-exec`; `native_ci::admit` still
+  refuses `nested_containers`
+- the full monorepo CI profile through installed ctl/native
+- a three-level hostile launch on a grant host with the installed launcher, and a real SIGKILL of the supervisor
+  mid-spawn (the journal is exercised only by dropping the controller)
+- in-place narrowing by a real spawner (the installed launcher lacks `nest-narrow`)
+
 ## System install: protected grant runner configuration and evidence qualification
 
 Native release evidence requires a verified protected grant-capable runner configuration (`runtime-grant-runner-provisioning`). Discovering runner unreadiness late at default cutover would block the entire migration.
@@ -215,6 +313,41 @@ Evidence qualification uses `scripts/verify-runner-grant-profile.sh` to inventor
 - Positive control: The host grant probe verifies launcher execution and kernel AppArmor profile status; receipt canary validates candidate OID, trunk OID, policy version, and install profile bindings.
 - Defeat run: Presenting same-uid/developer receipt evidence to the protected canary produces rejection (`InstallProfileNotProtected`); candidate head mismatch produces `SourceMismatch`; wrong trunk produces `TrunkMismatch`; user-owned launcher produces `fastenv-ns ownership: EPERM`.
 - Privilege boundary: The verification utility configures authorized user-level settings only. Absent privileged prerequisites return `BLOCKED` with exact operator setup instructions rather than attempting self-grant or running sudo.
+
+### Protected runner path (optional)
+
+Owner decision, 31 October 2026: protected proof is not required. Advisory evidence is enough to accept native
+runtime features and the cutovers that wait on them. Nothing here blocks a merge, and no `workctl` or `flowd` run is
+required. A record never calls advisory evidence protected, and a capability that was not observed stays
+unsupported.
+
+Without this path, release evidence is advisory: developer uid, fixture, local launcher, Docker or host tier. The
+release gate (`conformance::release`, "Release-profile evidence gate, as implemented" in
+`crates/fastenv/docs/service-seam.md`) accepts it at its true tier.
+
+State, 31 October 2026. On the development host `bash scripts/verify-runner-grant-profile.sh` reports the user-level
+prerequisites met (grant host probe passes with the root-installed `fastenv-ns`, cgroup v2 delegation, `$HOME/tmp`
+scratch, more than 40 GB free, `forgectl`, `workctl` and `flowd` 0.16.0 on `PATH`). The protected flowd install, the
+`flowd-clients` membership and the removal from `docker` are absent, so the receipt canary is rejected with
+`InstallProfileNotProtected` and records from this host are advisory. The installed `fastenv-ns` predates the
+launcher mount and relay merges.
+
+To make records protected, an operator may add the following. It is optional and widens nothing beyond the existing
+grant. As root, from a checkout of the exact promoted release (the script never runs sudo itself):
+
+```sh
+sudo scripts/install-flowd.sh --profile protected --reason "native release evidence protected runner"
+sudo flowd bootstrap operator --config /etc/flowd/config.yaml --out /etc/flowd/bootstrap.token
+sudo systemctl enable --now flowd
+sudo usermod -aG flowd-clients <ci-user>
+sudo gpasswd -d <ci-user> docker
+```
+
+The CI user, never root, then runs `bash scripts/verify-runner-grant-profile.sh --strict`, which must exit 0.
+Operator-owned files: `/etc/flowd/config.yaml`, `/etc/flowd/bootstrap.token`, the `/run/flowd` socket directory and
+`/usr/local/libexec/fastenv/fastenv-ns` (root:root, 0755, no setuid). Rebuilding `fastenv-ns` is a separate operator
+step. A protected record also needs a Native provider that serves the foundation contract, which
+`fastenv-seam-services` owns. Until both exist, no record is protected.
 
 ## What removing `nested_containers` costs ctl's own CI
 

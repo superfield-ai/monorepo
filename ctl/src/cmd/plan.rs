@@ -62,6 +62,495 @@ fn show_plan_feature_json(
     exported
 }
 
+/// The deprecation note the old read subcommands print on stderr, so stdout
+/// (and `--json`) stay machine-readable. Owner decision, 31 October 2026.
+pub(crate) fn deprecated(old: &str, new: &str) {
+    eprintln!(
+        "note: `forgectl {old}` is deprecated (owner decision, 31 October 2026); use `forgectl {new}`."
+    );
+}
+
+/// Every live group with its children and blockers, as `show-plan --json` and
+/// `show --json` both print them.
+fn groups_json(db: &Database) -> Vec<serde_json::Value> {
+    let mut live: Vec<(&String, &Group)> = db
+        .groups
+        .iter()
+        .filter(|(id, _)| !db.group_archived(id))
+        .collect();
+    live.sort_by(|a, b| a.0.cmp(b.0));
+    live.into_iter()
+        .map(|(id, g)| {
+            serde_json::json!({
+                "id": id,
+                "name": g.name,
+                "goal": g.goal,
+                "paths": g.paths,
+                "complete": db.group_complete(id),
+                "blocked_by": db.group_blocked(id),
+                "children": g.children.iter().map(|c| match c {
+                    GroupChild::Feature(f) => serde_json::json!({"feature": f}),
+                    GroupChild::Group(gg) => serde_json::json!({"group": gg}),
+                }).collect::<Vec<_>>(),
+            })
+        })
+        .collect()
+}
+
+/// `forgectl show`'s mark for a row: one character per [`ReadyState`].
+fn state_mark(state: forge_core::ReadyState) -> &'static str {
+    match state {
+        forge_core::ReadyState::Done => "+",
+        forge_core::ReadyState::Ready => ">",
+        forge_core::ReadyState::Claimed => "=",
+        forge_core::ReadyState::Spinning => "~",
+        forge_core::ReadyState::Blocked => ".",
+    }
+}
+
+fn show_row_line(row: &forge_core::FeatureRow) -> String {
+    let mut line = format!(
+        "{} {} [{}] risk={} \u{2014} {}",
+        state_mark(row.state),
+        row.id,
+        row.status,
+        row.risk,
+        truncate_problem(&row.problem, 72)
+    );
+    if !row.waits_on.is_empty() {
+        line.push_str(&format!("  waits on: {}", row.waits_on.join(", ")));
+    }
+    if let Some(by) = &row.claimed_by {
+        line.push_str(&format!("  claimed by {by}"));
+    }
+    line
+}
+
+/// Whether `gid` or any group under it holds a row `show` kept.
+fn group_has_rows(
+    db: &Database,
+    gid: &str,
+    rows: &HashMap<&str, &forge_core::FeatureRow>,
+    seen: &mut HashSet<String>,
+) -> bool {
+    if !seen.insert(gid.to_string()) {
+        return false;
+    }
+    let Some(g) = db.groups.get(gid) else {
+        return false;
+    };
+    g.children.iter().any(|c| match c {
+        GroupChild::Feature(f) => rows.contains_key(f.as_str()),
+        GroupChild::Group(sub) => group_has_rows(db, sub, rows, seen),
+    })
+}
+
+fn print_show_tree(
+    db: &Database,
+    gid: &str,
+    depth: usize,
+    rows: &HashMap<&str, &forge_core::FeatureRow>,
+    printed: &mut HashSet<String>,
+) {
+    if (db.group_archived(gid)
+        && !rows
+            .values()
+            .any(|r| r.state == forge_core::ReadyState::Done))
+        || !group_has_rows(db, gid, rows, &mut HashSet::new())
+    {
+        return;
+    }
+    let Some(group) = db.groups.get(gid) else {
+        return;
+    };
+    let indent = "  ".repeat(depth);
+    let blocked = db.group_blocked(gid);
+    let status = if db.group_complete(gid) {
+        "DONE"
+    } else if !blocked.is_empty() {
+        "BLOCKED"
+    } else {
+        "OPEN"
+    };
+    println!(
+        "{}{} [{}] {}",
+        indent,
+        group.name,
+        status,
+        truncate_problem(&group.goal, 110)
+    );
+    if !blocked.is_empty() {
+        println!("{}  blocked by: {}", indent, blocked.join(", "));
+    }
+    for child in &group.children {
+        match child {
+            GroupChild::Feature(fid) => {
+                if let Some(row) = rows.get(fid.as_str()) {
+                    println!("{}  {}", indent, show_row_line(row));
+                    printed.insert(fid.clone());
+                }
+            }
+            GroupChild::Group(sub) => print_show_tree(db, sub, depth + 1, rows, printed),
+        }
+    }
+}
+
+fn parse_show_status(text: &str) -> Result<FeatureStatus, String> {
+    text.parse::<FeatureStatus>().map_err(|_| {
+        format!("Unknown --status '{text}' (expected proposed, specced, in-progress, coded, qa, wontfix or merged)")
+    })
+}
+
+/// `forgectl show --full`, and byte for byte what the deprecated `show-plan`
+/// prints: the whole report. The ready set, the NEXT line and the wave all
+/// come from the same `forge_core::view` functions `show` and `next` call, so
+/// this cannot disagree with them. Kept in the shape `show-plan` always had
+/// because tests and older scripts parse its `READY NOW` and tree lines.
+fn full_report(db: &mut Database, agent: Option<&str>, now: u64, json: bool) -> CommandOutcome {
+    // Same normalization as `ShowReady` above, and for the same reason.
+    let caller = caller_of(agent);
+    let ready = db.ready_ids(Some(caller), now, false);
+    let held: Vec<String> = db
+        .ready_ids(Some(caller), now, true)
+        .into_iter()
+        .filter(|id| !ready.contains(id))
+        .collect();
+    let stackable = stackable_candidates(db, caller, now);
+    let next = ready.first().cloned();
+    // Same call `select-batch` and `tick` make (max_speculative=2),
+    // so the number printed here is what `select-batch` would
+    // actually return right now, not an estimate of it — see
+    // `wave-width-invisible`: READY NOW used to be read as if it were
+    // dispatch width, and the two can differ by an order of
+    // magnitude once `parallel_safe`/group/touchpoints are accounted
+    // for.
+    let wave = db.next_n(Some(caller), now, 3).picks;
+    let trunk = db.effective_default_branch().to_string();
+    let dirty = trunk_dirt(db).unwrap_or_default();
+
+    // Counted over the whole map, archived records included, and that
+    // costs nothing: an archived record is a stub the load built out
+    // of a directory name, so `done` and `total` are the real numbers
+    // without a file having been opened for any of them.
+    let total = db.features.len();
+    let done = db.features.values().filter(|f| f.status.is_done()).count();
+    let archived = db
+        .features
+        .keys()
+        .filter(|id| db.feature_archived(id))
+        .count();
+    let groups_total = db.groups.len();
+    let groups_done = db.groups.keys().filter(|g| db.group_complete(g)).count();
+
+    let roots = match ordered_root_groups(db) {
+        Ok(r) => r,
+        Err(e) => {
+            println!("Error: {}", e);
+            return CommandOutcome::failed();
+        }
+    };
+
+    if json {
+        // Sorted by id: a `HashMap` order differs between two processes, and
+        // `show-plan` has to equal `show --full` byte for byte.
+        let mut live: Vec<(&String, &Feature)> = db
+            .features
+            .iter()
+            .filter(|(id, _)| !db.feature_archived(id))
+            .collect();
+        live.sort_by(|a, b| a.0.cmp(b.0));
+        let features: Vec<serde_json::Value> = live
+            .into_iter()
+            .map(|(id, feature)| {
+                show_plan_feature_json(
+                    db,
+                    id,
+                    feature,
+                    ready.contains(id),
+                    stackable.contains(id),
+                    now,
+                )
+            })
+            .collect();
+        let groups = groups_json(db);
+        let release_due: Vec<serde_json::Value> = crate::release_due_groups(db, &trunk)
+            .into_iter()
+            .map(|g| {
+                serde_json::json!({
+                    "group": g,
+                    "sha": crate::release_sha_for(db, &g),
+                    "command": format!(
+                        "forgectl release-tag {g} {}{}",
+                        crate::release_calver(now),
+                        crate::release_sha_for(db, &g)
+                            .map(|s| format!(" --sha {s}"))
+                            .unwrap_or_default()
+                    ),
+                })
+            })
+            .collect();
+        let mut open_audits: Vec<&forge_core::flake_audit::FlakeAudit> =
+            db.flake_audits.values().filter(|a| a.is_open()).collect();
+        open_audits.sort_by(|a, b| a.id.cmp(&b.id));
+        let out = serde_json::json!({
+            "release_due": release_due,
+            "flake_audits": open_audits,
+            "summary": {
+                "features_total": total,
+                "features_done": done,
+                "features_archived": archived,
+                "features_ready": ready.len(),
+                "features_stackable": stackable.len(),
+                "wave_width": wave.len(),
+                "groups_total": groups_total,
+                "groups_complete": groups_done,
+                "trunk": trunk,
+                "trunk_dirty_paths": dirty,
+            },
+            "next": next,
+            "ready": ready,
+            "claimed_unblocked": held,
+            "stackable": stackable,
+            "root_group_order": roots,
+            "groups": groups,
+            "features": features,
+        });
+        match serde_json::to_string_pretty(&out) {
+            Ok(j) => println!("{}", j),
+            Err(e) => {
+                eprintln!("Error: {}", e);
+                return CommandOutcome::failed();
+            }
+        }
+        return CommandOutcome::ok();
+    }
+
+    println!("PLAN — {} features, {} groups", total, groups_total);
+    println!(
+        "  {}/{} features done, {} ready now; {}/{} groups complete",
+        done,
+        total,
+        ready.len(),
+        groups_done,
+        groups_total
+    );
+    if archived > 0 {
+        println!(
+            "  {} of those are archived (fully completed groups are hidden from this view) \
+             — forgectl archive-status",
+            archived
+        );
+    }
+    if dirty.is_empty() {
+        println!("  trunk: {} (clean)", trunk);
+    } else {
+        println!(
+            "  trunk: {} — {} uncommitted path(s); capture them before starting work",
+            trunk,
+            dirty.len()
+        );
+    }
+
+    // `release-tag-cadence`: a complete group with no `<group>/v*`
+    // tag on trunk is a release nobody cut. One line here, because a
+    // list of every due group buried the plan
+    // (`ctl-release-due-not-a-claim-gate`); `show-plan --json` lists
+    // each with its command. Never cut here.
+    let release_due = crate::release_due_groups(db, &trunk);
+    if !release_due.is_empty() {
+        println!();
+        println!(
+            "RELEASE DUE: {} complete group(s) without a release tag on {} (forgectl show-plan --json lists them)",
+            release_due.len(),
+            trunk
+        );
+    }
+
+    // `ci-flake-audit-and-recheck-log`: every open flake audit, with
+    // its age, owner, expiry and recheck-log length.
+    let audit_lines = forge_core::flake_audit::open_audit_lines(&db.flake_audits, now);
+    if !audit_lines.is_empty() {
+        println!();
+        for line in audit_lines {
+            println!("{line}");
+        }
+    }
+
+    // `ci-scheduled-and-tag-triggered-runs`: what flowd's scheduler
+    // fired for this project, with every failed or missed run named.
+    if let Some(lines) = crate::triggered_runs_section(db) {
+        println!();
+        for line in lines {
+            println!("{line}");
+        }
+    }
+
+    println!();
+    match &next {
+        Some(id) => {
+            let f = &db.features[id];
+            println!("NEXT");
+            println!("  {} (risk {})", id, f.risk);
+            println!("  {}", truncate_problem(&f.problem, 300));
+            if let Some(pos) = db.group_position(id) {
+                println!("  {}", pos);
+            }
+        }
+        None => {
+            println!("NEXT");
+            println!(
+                "  Nothing is ready. Run `forgectl idle-work` to see what would unblock the plan."
+            );
+        }
+    }
+
+    if !ready.is_empty() {
+        println!();
+        // "wave of M" is `select-batch`'s actual return length right
+        // now (`Database::select_batch`, same max_speculative=2), not
+        // an estimate — ready-count and dispatch-width are different
+        // facts, and reporting only the first is what let an operator
+        // read "10 ready now" as ten-wide parallelism when
+        // `select-batch` could return exactly one.
+        println!(
+            "READY NOW ({} ready, wave of {}), in pick order",
+            ready.len(),
+            wave.len()
+        );
+        // When the wave narrows to one despite more being ready, name
+        // the dominant cause here too — this is the view an operator
+        // reads first, and it should not need a second command
+        // (`select-batch --explain`) just to learn why.
+        if wave.len() == 1 && ready.len() > 1 {
+            let explanation = db.select_batch_explain(Some(caller), now, 2);
+            let ready_set: HashSet<&str> = ready.iter().map(|s| s.as_str()).collect();
+            let relevant: Vec<ExplainedSkip> = explanation
+                .skipped
+                .into_iter()
+                .filter(|s| ready_set.contains(s.feature_id.as_str()))
+                .collect();
+            if let Some((cause, count)) = dominant_skip_cause(&relevant) {
+                println!(
+                    "  most ({}) are {} — see `forgectl select-batch --explain`",
+                    count, cause
+                );
+            }
+        }
+        // The forge's own ordering, not a re-derivation of it. Walking
+        // the group tree looked equivalent and was not: it knew nothing
+        // about bumps, so the instant anything was bumped this list
+        // disagreed with what select-next would hand out — the exact
+        // failure it exists to prevent.
+        for id in &ready {
+            let f = &db.features[id];
+            let mark = if f.bumped_now { "  (bumped)" } else { "" };
+            println!(
+                "  {} [{}] rank={} risk={}{}",
+                id, f.status, f.priority_rank, f.risk, mark
+            );
+        }
+    }
+
+    if !held.is_empty() {
+        println!();
+        println!(
+            "UNBLOCKED BUT CLAIMED ({}), held by someone else (forgectl show --claimed)",
+            held.len()
+        );
+        for id in &held {
+            let f = &db.features[id];
+            println!(
+                "  {} [{}] risk={} claimed by {}",
+                id,
+                f.status,
+                f.risk,
+                f.claimed_by.as_deref().unwrap_or("?")
+            );
+        }
+    }
+
+    if !stackable.is_empty() {
+        println!();
+        println!(
+            "STACKABLE ({}), not ready: each can start on the branch of its one dependency that is in CI",
+            stackable.len()
+        );
+        for id in &stackable {
+            let f = &db.features[id];
+            println!(
+                "  {} [{}] rank={} risk={} on {}",
+                id,
+                f.status,
+                f.priority_rank,
+                f.risk,
+                forge_core::open_dependencies(&db.features, id).join(", ")
+            );
+        }
+    }
+
+    println!();
+    println!("THE PLAN");
+    for (i, gid) in roots.iter().enumerate() {
+        if i > 0 {
+            println!();
+        }
+        print_group_tree(db, gid, 1, now);
+    }
+    // Printed as part of the plan rather than left out of it. These
+    // features are otherwise nameable in this view only through READY
+    // NOW, which filters out anything another caller holds — so a
+    // claimed ungrouped feature appeared in no section at all, and the
+    // one view an agent is told to read first could not tell it that
+    // somebody was already working the feature it was about to start.
+    let loose = ungrouped_features(db);
+    if !loose.is_empty() {
+        println!();
+        println!(
+            "  UNGROUPED ({}) \u{2014} in no group, so they sort after everything planned",
+            loose.len()
+        );
+        for fid in &loose {
+            let f = &db.features[*fid];
+            println!("    {}", plan_feature_line(db, fid, f, true, now));
+        }
+    }
+    println!();
+    println!("  \u{2713}=done  \u{2192}=ready  \u{b7}=waiting");
+
+    println!();
+    println!("HOW TO WORK THIS");
+    println!("  1. forgectl select-next --claim      pick and claim the next feature");
+    println!("     forgectl claim <id>               ...or claim one you picked yourself; forgectl release-claim <id> gives it back");
+    println!("  2. forgectl show-feature <id>        read its criteria, test plan and handoff");
+    println!("  3. forgectl ensure-worktree <id>     get a worktree on its branch");
+    println!("  4. ...implement, with tests...");
+    println!("  5. forgectl sync-all <id>            record what git and CI actually say");
+    println!("  6. forgectl check-merge-ready <id>   list anything still blocking");
+    println!("  7. forgectl merge-feature <id>       merge (it pushes trunk itself)");
+    println!();
+    println!("  A feature is done when its acceptance criteria are met and its test plan passes.");
+    println!(
+        "  Status is derived from git and CI — never hand-set it; set-status takes only wontfix."
+    );
+    println!(
+        "  There are no pull requests and no GitHub issues here; this plan is the source of truth."
+    );
+    println!();
+    // Every command name in this block, and the family it is filed
+    // under, comes off the gate's own declaration; only the sentences
+    // around them are written by hand. The two lines this replaced
+    // were written out here in full, and they said reshaping the DAG
+    // "(dependencies, groups, bump)" needed `replan` — while
+    // `group-add-feature` was, and is, gated on `plan`. AGENTS.md
+    // opens by telling every agent to run show-plan before anything
+    // else, which makes this the most-read description of the
+    // boundary in the tool.
+    for line in capability_footer() {
+        println!("{}", line);
+    }
+    CommandOutcome::ok()
+}
+
 /// Parse and validate a group's completion rule from `--completion`/
 /// `--n-of-m`, the one place this logic lives so `add-group` and
 /// `set-group-completion` cannot drift apart on what counts as valid.
@@ -105,6 +594,7 @@ pub(super) fn supports(command: &Commands) -> bool {
             | Commands::RemoveParallelGroup { .. }
             | Commands::ListGroups
             | Commands::ShowGroup { .. }
+            | Commands::Show(_)
             | Commands::ShowReady
             | Commands::ShowPlan { .. }
             | Commands::ShowWaterfall
@@ -608,12 +1098,289 @@ pub(super) fn execute(
             }
         }
 
+        Commands::Show(ShowArgs {
+            ready,
+            include_claimed,
+            completed,
+            claimed,
+            unclaimed,
+            blocked,
+            group,
+            status,
+            all,
+            json,
+            full,
+        }) => {
+            if full {
+                return full_report(db, agent, now, json);
+            }
+            let status = match status.as_deref().map(parse_show_status).transpose() {
+                Ok(s) => s,
+                Err(e) => {
+                    println!("{e}");
+                    return CommandOutcome::refused();
+                }
+            };
+            if include_claimed && !ready {
+                println!("--include-claimed widens --ready; pass both.");
+                return CommandOutcome::refused();
+            }
+            let filter = forge_core::ShowFilter {
+                ready,
+                include_claimed,
+                completed,
+                claimed,
+                unclaimed,
+                blocked,
+                group,
+                status,
+                all,
+            };
+            let caller = caller_of(agent);
+            let trunk_name = db.effective_default_branch().to_string();
+            let release_due_now = crate::release_due_groups(db, &trunk_name);
+            // Archived records are stubs: the plan's path-derived tree has
+            // them, `show` does not list them.
+            // Done work is archived, and an archived record is a stub until
+            // its file is read. A view that lists done work reads them all;
+            // the default view never does.
+            let wants_done = all || completed || filter.status.is_some_and(|s| s.is_done());
+            if wants_done {
+                if let Err(why) = db.thaw_all() {
+                    println!("{why}");
+                    return CommandOutcome::failed();
+                }
+            }
+            let view = match db.show_view(Some(caller), now, &filter, wants_done) {
+                Ok(v) => v,
+                Err(e) => {
+                    println!("{e}");
+                    return CommandOutcome::refused();
+                }
+            };
+            let archived = db
+                .features
+                .keys()
+                .filter(|id| db.feature_archived(id))
+                .count();
+            let ready_ids: Vec<&str> = view
+                .rows
+                .iter()
+                .filter(|r| r.state == forge_core::ReadyState::Ready)
+                .map(|r| r.id.as_str())
+                .collect();
+            if json {
+                let features: Vec<serde_json::Value> = view
+                    .rows
+                    .iter()
+                    .map(|row| {
+                        let f = &db.features[&row.id];
+                        let mut v = serde_json::to_value(row).expect("row is JSON");
+                        let o = v.as_object_mut().expect("row is an object");
+                        o.insert(
+                            "ready".into(),
+                            (row.state == forge_core::ReadyState::Ready).into(),
+                        );
+                        o.insert("depends_on".into(), serde_json::json!(f.dependencies));
+                        o.insert("barriers".into(), serde_json::json!(f.barriers));
+                        // The raw holder, expired or not, as `show-plan --json`
+                        // printed it: the cheap loop reaps on it.
+                        o.insert("claimed_by".into(), serde_json::json!(f.claimed_by));
+                        let cs = claim_state(f, now);
+                        o.insert("claim_state".into(), claim_state_label(&cs).into());
+                        o.insert("claim_reclaimable".into(), cs.is_reclaimable().into());
+                        v
+                    })
+                    .collect();
+                let out = serde_json::json!({
+                    "filter": {
+                        "ready": ready, "include_claimed": include_claimed,
+                        "completed": completed, "claimed": claimed,
+                        "unclaimed": unclaimed, "blocked": blocked,
+                        "group": filter.group, "status": filter.status.map(|s| s.to_string()),
+                        "all": all,
+                    },
+                    "caller": caller,
+                    "release_due": release_due_now
+                        .iter()
+                        .map(|g| serde_json::json!({
+                            "group": g,
+                            "sha": crate::release_sha_for(db, g),
+                            "command": format!(
+                                "forgectl release-tag {g} {}{}",
+                                crate::release_calver(now),
+                                crate::release_sha_for(db, g)
+                                    .map(|s| format!(" --sha {s}"))
+                                    .unwrap_or_default()
+                            ),
+                        }))
+                        .collect::<Vec<_>>(),
+                    "summary": {
+                        "features_shown": view.counts.total,
+                        "features_ready": view.counts.ready,
+                        "features_claimed_unblocked": view.counts.claimed,
+                        "features_spinning": view.counts.spinning,
+                        "features_blocked": view.counts.blocked,
+                        "features_done": view.counts.done,
+                        "features_total": db.features.len(),
+                        "features_archived": archived,
+                        "groups_total": db.groups.len(),
+                        "groups_complete": db.groups.keys().filter(|g| db.group_complete(g)).count(),
+                    },
+                    "trunk": {
+                        "name": db.effective_default_branch(),
+                        "dirty_paths": trunk_dirt(db).unwrap_or_default(),
+                    },
+                    // The head of the ready set `next` draws from.
+                    "next": ready_ids.first().map(|id| serde_json::json!({
+                        "id": id,
+                        "risk": db.features[*id].risk,
+                        "position": db.group_position(id),
+                    })),
+                    "ready": ready_ids,
+                    "claimed_unblocked": view.rows.iter()
+                        .filter(|r| r.state == forge_core::ReadyState::Claimed)
+                        .map(|r| r.id.as_str()).collect::<Vec<_>>(),
+                    "groups": groups_json(db),
+                    "features": features,
+                });
+                return match serde_json::to_string_pretty(&out) {
+                    Ok(j) => {
+                        println!("{j}");
+                        CommandOutcome::ok()
+                    }
+                    Err(e) => {
+                        eprintln!("Error: {e}");
+                        CommandOutcome::failed()
+                    }
+                };
+            }
+
+            let c = &view.counts;
+            println!(
+                "SHOW \u{2014} {} feature(s): {} ready, {} unblocked but claimed, {} blocked, {} spinning, {} done",
+                c.total, c.ready, c.claimed, c.blocked, c.spinning, c.done
+            );
+            let mut active: Vec<String> = Vec::new();
+            for (on, name) in [
+                (ready, "ready"),
+                (include_claimed, "include-claimed"),
+                (completed, "completed"),
+                (claimed, "claimed"),
+                (unclaimed, "unclaimed"),
+                (blocked, "blocked"),
+                (all, "all"),
+            ] {
+                if on {
+                    active.push(name.to_string());
+                }
+            }
+            if let Some(g) = &filter.group {
+                active.push(format!("group={g}"));
+            }
+            if let Some(s) = filter.status {
+                active.push(format!("status={s}"));
+            }
+            println!(
+                "  filter: {}; {} of {} features in the plan{}",
+                if active.is_empty() {
+                    "incomplete work".to_string()
+                } else {
+                    active.join(", ")
+                },
+                c.total,
+                db.features.len(),
+                if archived > 0 {
+                    format!(" ({archived} archived)")
+                } else {
+                    String::new()
+                }
+            );
+            if !release_due_now.is_empty() {
+                println!(
+                    "RELEASE DUE: {} complete group(s) without a release tag on {} (forgectl show --json lists them)",
+                    release_due_now.len(),
+                    trunk_name
+                );
+            }
+            if view.rows.is_empty() {
+                println!("  Nothing matches.");
+                return CommandOutcome::ok();
+            }
+            let by_id: HashMap<&str, &forge_core::FeatureRow> =
+                view.rows.iter().map(|r| (r.id.as_str(), r)).collect();
+            if !ready_ids.is_empty() {
+                println!();
+                println!("READY, in pick order");
+                for id in &ready_ids {
+                    println!("  {}", show_row_line(by_id[id]));
+                }
+            }
+            let held: Vec<&forge_core::FeatureRow> = view
+                .rows
+                .iter()
+                .filter(|r| r.state == forge_core::ReadyState::Claimed)
+                .collect();
+            if !held.is_empty() {
+                println!();
+                println!(
+                    "UNBLOCKED BUT CLAIMED ({}), held by someone else",
+                    held.len()
+                );
+                for r in held {
+                    println!("  {}", show_row_line(r));
+                }
+            }
+            let roots = match ordered_root_groups(db) {
+                Ok(r) => r,
+                Err(e) => {
+                    println!("Error: {}", e);
+                    return CommandOutcome::failed();
+                }
+            };
+            println!();
+            println!("THE PLAN");
+            let mut printed: HashSet<String> = HashSet::new();
+            for gid in &roots {
+                print_show_tree(db, gid, 1, &by_id, &mut printed);
+            }
+            // Roots leave out archived groups, and a done feature lives in
+            // one. Whatever the tree did not reach is printed here, so the
+            // rows listed are exactly the rows counted.
+            let loose: Vec<&forge_core::FeatureRow> = view
+                .rows
+                .iter()
+                .filter(|r| r.group.is_none() && !printed.contains(&r.id))
+                .collect();
+            let archived_rows: Vec<&forge_core::FeatureRow> = view
+                .rows
+                .iter()
+                .filter(|r| r.group.is_some() && !printed.contains(&r.id))
+                .collect();
+            if !archived_rows.is_empty() {
+                println!("  IN COMPLETED GROUPS ({})", archived_rows.len());
+                for r in archived_rows {
+                    println!("    {}", show_row_line(r));
+                }
+            }
+            if !loose.is_empty() {
+                println!("  UNGROUPED ({})", loose.len());
+                for r in loose {
+                    println!("    {}", show_row_line(r));
+                }
+            }
+            println!();
+            println!("  +=done  >=ready  =unblocked but claimed  ~=spinning  .=blocked");
+            CommandOutcome::ok()
+        }
+
         Commands::ShowReady => {
+            deprecated("show-ready", "show --ready");
             // Normalized through `caller_of`, as on trunk before this feature:
             // the arm takes an `Option`, and a caller that supplied none must
             // read its own claim the same way `tick` and `claim` do rather than
             // seeing every live claim as somebody else's.
-            let ready = db.ready_features_for(Some(caller_of(agent)), now);
+            let ready = db.ready_ids(Some(caller_of(agent)), now, false);
             if ready.is_empty() {
                 println!("No features ready to develop.");
             } else {
@@ -632,335 +1399,12 @@ pub(super) fn execute(
         }
 
         Commands::ShowPlan { json } => {
-            // Same normalization as `ShowReady` above, and for the same reason.
-            let caller = caller_of(agent);
-            let ready = db.ready_ordered(Some(caller), now);
-            let stackable = stackable_candidates(db, caller, now);
-            let next = db.select_next(Some(caller), now);
-            // Same call `select-batch` and `tick` make (max_speculative=2),
-            // so the number printed here is what `select-batch` would
-            // actually return right now, not an estimate of it — see
-            // `wave-width-invisible`: READY NOW used to be read as if it were
-            // dispatch width, and the two can differ by an order of
-            // magnitude once `parallel_safe`/group/touchpoints are accounted
-            // for.
-            let wave = db.select_batch(Some(caller), now, 2);
-            let trunk = db.effective_default_branch().to_string();
-            let dirty = trunk_dirt(db).unwrap_or_default();
-
-            // Counted over the whole map, archived records included, and that
-            // costs nothing: an archived record is a stub the load built out
-            // of a directory name, so `done` and `total` are the real numbers
-            // without a file having been opened for any of them.
-            let total = db.features.len();
-            let done = db.features.values().filter(|f| f.status.is_done()).count();
-            let archived = db
-                .features
-                .keys()
-                .filter(|id| db.feature_archived(id))
-                .count();
-            let groups_total = db.groups.len();
-            let groups_done = db.groups.keys().filter(|g| db.group_complete(g)).count();
-
-            let roots = match ordered_root_groups(db) {
-                Ok(r) => r,
-                Err(e) => {
-                    println!("Error: {}", e);
-                    return CommandOutcome::failed();
-                }
-            };
-
-            if json {
-                let features: Vec<serde_json::Value> = db
-                    .features
-                    .iter()
-                    .filter(|(id, _)| !db.feature_archived(id))
-                    .map(|(id, feature)| {
-                        show_plan_feature_json(
-                            db,
-                            id,
-                            feature,
-                            ready.contains(id),
-                            stackable.contains(id),
-                            now,
-                        )
-                    })
-                    .collect();
-                let groups: Vec<serde_json::Value> = db
-                    .groups
-                    .iter()
-                    .filter(|(id, _)| !db.group_archived(id))
-                    .map(|(id, g)| {
-                        serde_json::json!({
-                            "id": id,
-                            "name": g.name,
-                            "goal": g.goal,
-                            "paths": g.paths,
-                            "complete": db.group_complete(id),
-                            "blocked_by": db.group_blocked(id),
-                            "children": g.children.iter().map(|c| match c {
-                                GroupChild::Feature(f) => serde_json::json!({"feature": f}),
-                                GroupChild::Group(gg) => serde_json::json!({"group": gg}),
-                            }).collect::<Vec<_>>(),
-                        })
-                    })
-                    .collect();
-                let release_due: Vec<serde_json::Value> = crate::release_due_groups(db, &trunk)
-                    .into_iter()
-                    .map(|g| {
-                        serde_json::json!({
-                            "group": g,
-                            "sha": crate::release_sha_for(db, &g),
-                            "command": format!(
-                                "forgectl release-tag {g} {}{}",
-                                crate::release_calver(now),
-                                crate::release_sha_for(db, &g)
-                                    .map(|s| format!(" --sha {s}"))
-                                    .unwrap_or_default()
-                            ),
-                        })
-                    })
-                    .collect();
-                let mut open_audits: Vec<&forge_core::flake_audit::FlakeAudit> =
-                    db.flake_audits.values().filter(|a| a.is_open()).collect();
-                open_audits.sort_by(|a, b| a.id.cmp(&b.id));
-                let out = serde_json::json!({
-                    "release_due": release_due,
-                    "flake_audits": open_audits,
-                    "summary": {
-                        "features_total": total,
-                        "features_done": done,
-                        "features_archived": archived,
-                        "features_ready": ready.len(),
-                        "features_stackable": stackable.len(),
-                        "wave_width": wave.len(),
-                        "groups_total": groups_total,
-                        "groups_complete": groups_done,
-                        "trunk": trunk,
-                        "trunk_dirty_paths": dirty,
-                    },
-                    "next": next,
-                    "ready": ready,
-                    "stackable": stackable,
-                    "root_group_order": roots,
-                    "groups": groups,
-                    "features": features,
-                });
-                match serde_json::to_string_pretty(&out) {
-                    Ok(j) => println!("{}", j),
-                    Err(e) => {
-                        eprintln!("Error: {}", e);
-                        return CommandOutcome::failed();
-                    }
-                }
-                return CommandOutcome::ok();
-            }
-
-            println!("PLAN — {} features, {} groups", total, groups_total);
-            println!(
-                "  {}/{} features done, {} ready now; {}/{} groups complete",
-                done,
-                total,
-                ready.len(),
-                groups_done,
-                groups_total
-            );
-            if archived > 0 {
-                println!(
-                    "  {} of those are archived (fully completed groups are hidden from this view) \
-                     — forgectl archive-status",
-                    archived
-                );
-            }
-            if dirty.is_empty() {
-                println!("  trunk: {} (clean)", trunk);
-            } else {
-                println!(
-                    "  trunk: {} — {} uncommitted path(s); capture them before starting work",
-                    trunk,
-                    dirty.len()
-                );
-            }
-
-            // `release-tag-cadence`: a complete group with no `<group>/v*`
-            // tag on trunk is a release nobody cut. One line here, because a
-            // list of every due group buried the plan
-            // (`ctl-release-due-not-a-claim-gate`); `show-plan --json` lists
-            // each with its command. Never cut here.
-            let release_due = crate::release_due_groups(db, &trunk);
-            if !release_due.is_empty() {
-                println!();
-                println!(
-                    "RELEASE DUE: {} complete group(s) without a release tag on {} (forgectl show-plan --json lists them)",
-                    release_due.len(),
-                    trunk
-                );
-            }
-
-            // `ci-flake-audit-and-recheck-log`: every open flake audit, with
-            // its age, owner, expiry and recheck-log length.
-            let audit_lines = forge_core::flake_audit::open_audit_lines(&db.flake_audits, now);
-            if !audit_lines.is_empty() {
-                println!();
-                for line in audit_lines {
-                    println!("{line}");
-                }
-            }
-
-            // `ci-scheduled-and-tag-triggered-runs`: what flowd's scheduler
-            // fired for this project, with every failed or missed run named.
-            if let Some(lines) = crate::triggered_runs_section(db) {
-                println!();
-                for line in lines {
-                    println!("{line}");
-                }
-            }
-
-            println!();
-            match &next {
-                Some(id) => {
-                    let f = &db.features[id];
-                    println!("NEXT");
-                    println!("  {} (risk {})", id, f.risk);
-                    println!("  {}", truncate_problem(&f.problem, 300));
-                    if let Some(pos) = db.group_position(id) {
-                        println!("  {}", pos);
-                    }
-                }
-                None => {
-                    println!("NEXT");
-                    println!("  Nothing is ready. Run `forgectl idle-work` to see what would unblock the plan.");
-                }
-            }
-
-            if !ready.is_empty() {
-                println!();
-                // "wave of M" is `select-batch`'s actual return length right
-                // now (`Database::select_batch`, same max_speculative=2), not
-                // an estimate — ready-count and dispatch-width are different
-                // facts, and reporting only the first is what let an operator
-                // read "10 ready now" as ten-wide parallelism when
-                // `select-batch` could return exactly one.
-                println!(
-                    "READY NOW ({} ready, wave of {}), in pick order",
-                    ready.len(),
-                    wave.len()
-                );
-                // When the wave narrows to one despite more being ready, name
-                // the dominant cause here too — this is the view an operator
-                // reads first, and it should not need a second command
-                // (`select-batch --explain`) just to learn why.
-                if wave.len() == 1 && ready.len() > 1 {
-                    let explanation = db.select_batch_explain(Some(caller), now, 2);
-                    let ready_set: HashSet<&str> = ready.iter().map(|s| s.as_str()).collect();
-                    let relevant: Vec<ExplainedSkip> = explanation
-                        .skipped
-                        .into_iter()
-                        .filter(|s| ready_set.contains(s.feature_id.as_str()))
-                        .collect();
-                    if let Some((cause, count)) = dominant_skip_cause(&relevant) {
-                        println!(
-                            "  most ({}) are {} — see `forgectl select-batch --explain`",
-                            count, cause
-                        );
-                    }
-                }
-                // The forge's own ordering, not a re-derivation of it. Walking
-                // the group tree looked equivalent and was not: it knew nothing
-                // about bumps, so the instant anything was bumped this list
-                // disagreed with what select-next would hand out — the exact
-                // failure it exists to prevent.
-                for id in &ready {
-                    let f = &db.features[id];
-                    let mark = if f.bumped_now { "  (bumped)" } else { "" };
-                    println!(
-                        "  {} [{}] rank={} risk={}{}",
-                        id, f.status, f.priority_rank, f.risk, mark
-                    );
-                }
-            }
-
-            if !stackable.is_empty() {
-                println!();
-                println!(
-                    "STACKABLE ({}), not ready: each can start on the branch of its one dependency that is in CI",
-                    stackable.len()
-                );
-                for id in &stackable {
-                    let f = &db.features[id];
-                    println!(
-                        "  {} [{}] rank={} risk={} on {}",
-                        id,
-                        f.status,
-                        f.priority_rank,
-                        f.risk,
-                        forge_core::open_dependencies(&db.features, id).join(", ")
-                    );
-                }
-            }
-
-            println!();
-            println!("THE PLAN");
-            for (i, gid) in roots.iter().enumerate() {
-                if i > 0 {
-                    println!();
-                }
-                print_group_tree(db, gid, 1, now);
-            }
-            // Printed as part of the plan rather than left out of it. These
-            // features are otherwise nameable in this view only through READY
-            // NOW, which filters out anything another caller holds — so a
-            // claimed ungrouped feature appeared in no section at all, and the
-            // one view an agent is told to read first could not tell it that
-            // somebody was already working the feature it was about to start.
-            let loose = ungrouped_features(db);
-            if !loose.is_empty() {
-                println!();
-                println!(
-                    "  UNGROUPED ({}) \u{2014} in no group, so they sort after everything planned",
-                    loose.len()
-                );
-                for fid in &loose {
-                    let f = &db.features[*fid];
-                    println!("    {}", plan_feature_line(db, fid, f, true, now));
-                }
-            }
-            println!();
-            println!("  \u{2713}=done  \u{2192}=ready  \u{b7}=waiting");
-
-            println!();
-            println!("HOW TO WORK THIS");
-            println!("  1. forgectl select-next --claim      pick and claim the next feature");
-            println!("     forgectl claim <id>               ...or claim one you picked yourself; forgectl release-claim <id> gives it back");
-            println!(
-                "  2. forgectl show-feature <id>        read its criteria, test plan and handoff"
-            );
-            println!("  3. forgectl ensure-worktree <id>     get a worktree on its branch");
-            println!("  4. ...implement, with tests...");
-            println!("  5. forgectl sync-all <id>            record what git and CI actually say");
-            println!("  6. forgectl check-merge-ready <id>   list anything still blocking");
-            println!("  7. forgectl merge-feature <id>       merge (it pushes trunk itself)");
-            println!();
-            println!("  A feature is done when its acceptance criteria are met and its test plan passes.");
-            println!("  Status is derived from git and CI — never hand-set it; set-status takes only wontfix.");
-            println!("  There are no pull requests and no GitHub issues here; this plan is the source of truth.");
-            println!();
-            // Every command name in this block, and the family it is filed
-            // under, comes off the gate's own declaration; only the sentences
-            // around them are written by hand. The two lines this replaced
-            // were written out here in full, and they said reshaping the DAG
-            // "(dependencies, groups, bump)" needed `replan` — while
-            // `group-add-feature` was, and is, gated on `plan`. AGENTS.md
-            // opens by telling every agent to run show-plan before anything
-            // else, which makes this the most-read description of the
-            // boundary in the tool.
-            for line in capability_footer() {
-                println!("{}", line);
-            }
-            CommandOutcome::ok()
+            deprecated("show-plan", "show --full");
+            full_report(db, agent, now, json)
         }
 
         Commands::ShowWaterfall => {
+            deprecated("show-waterfall", "show");
             let roots = match ordered_root_groups(db) {
                 Ok(r) => r,
                 Err(e) => {

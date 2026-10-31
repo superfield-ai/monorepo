@@ -88,6 +88,52 @@ pub fn create_scope(
     Ok(ScopeCgroup { aggregate, leaf })
 }
 
+/// Lower (or set) an existing aggregate's ceilings in place. The kernel applies them hierarchically at
+/// once. A write below current usage is a request, not a result: read it back with `read_limits` and
+/// compare `read_usage` before calling a reduction complete.
+pub fn set_limits(aggregate: &Path, bounds: &Bounds) -> io::Result<()> {
+    let limits = Limits {
+        memory: Some(bounds.memory_bytes),
+        pids: Some(bounds.pids),
+        ..Limits::default()
+    };
+    for (file, value) in limits.files() {
+        let path = aggregate.join(file);
+        std::fs::write(&path, &value).map_err(|e| ctx("write the ceiling", &path, e))?;
+    }
+    Ok(())
+}
+
+fn read_number(path: &Path) -> io::Result<u64> {
+    let text = std::fs::read_to_string(path).map_err(|e| ctx("read", path, e))?;
+    let t = text.trim();
+    if t == "max" {
+        return Ok(u64::MAX);
+    }
+    t.parse::<u64>().map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{} holds {t:?}: {e}", path.display()),
+        )
+    })
+}
+
+/// The ceilings an aggregate holds now. `max` reads as `u64::MAX`.
+pub fn read_limits(aggregate: &Path) -> io::Result<Bounds> {
+    Ok(Bounds {
+        memory_bytes: read_number(&aggregate.join("memory.max"))?,
+        pids: read_number(&aggregate.join("pids.max"))?,
+    })
+}
+
+/// What the aggregate's whole subtree uses now (`memory.current`, `pids.current`).
+pub fn read_usage(aggregate: &Path) -> io::Result<Bounds> {
+    Ok(Bounds {
+        memory_bytes: read_number(&aggregate.join("memory.current"))?,
+        pids: read_number(&aggregate.join("pids.current"))?,
+    })
+}
+
 /// `cgroup.procs` of the leaf, open for writing: the descriptor a child's setup process writes `0` to,
 /// which moves that process and nothing else into the leaf.
 pub fn open_procs(scope: &ScopeCgroup) -> io::Result<File> {

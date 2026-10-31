@@ -40,6 +40,7 @@ pub mod barrier;
 pub mod health;
 pub mod landlock;
 pub mod mapping;
+pub mod ns_hold;
 pub mod sampler;
 pub mod seccomp;
 mod seccomp_profile;

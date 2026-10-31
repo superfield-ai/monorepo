@@ -2228,6 +2228,7 @@ impl Rig {
             map_user: None,
             barrier: true,
             relay: None,
+            pinned_root: false,
         }
     }
 

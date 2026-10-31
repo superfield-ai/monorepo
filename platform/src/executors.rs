@@ -15,7 +15,8 @@ use crate::customer_work::DispatchRef;
 //         bounded resources and endpoints, and the declared CCSD mode; observed exit/deadline outcome.
 // Approach: an implementation of main's `executor::Executor` for the `task` kind over the Melt provider
 //           seam; its terminal `Report` goes back through `dispatch.rs` verification and publication.
-// Status: proposed scaffold; no adapter exists and no task runs.
+// Status: implemented in the binary's `task_executor.rs` (`platform-task-request-executor`) over
+//         `melt_runtime::native_job`. This lib-side intent stays the isolated example's seam only.
 /// What a `task` executor would carry: the image, the profile, the credential mode, the allowed endpoints, and the deadline (PRD P6).
 #[derive(Debug, Clone)]
 pub struct TaskExecutionIntent {
@@ -62,7 +63,10 @@ pub trait ProtectedReceiptVerifier {
 //         readiness and the runbook approval chain.
 // Approach: build provenance binding artifact digest to the retained commit is verified, not asserted;
 //           an unverified pair refuses before any route change.
-// Status: proposed scaffold; no verifier, approval check, route or rollback exists.
+// Status: implemented in the binary's `deploy_executor.rs` (`platform-customer-deploy-executor`) over
+//         `melt_runtime::native_app`: provenance verified against a trusted builder's signature, the runbook
+//         approval verified and spent at promotion, a route moved only after readiness. This lib-side intent
+//         and trait stay the isolated example's seam only.
 /// What a `deployment` executor would carry: the artifact digest, its build provenance, an approval, and a rollback target (PRD P7).
 #[derive(Debug, Clone)]
 pub struct DeploymentExecutionIntent {

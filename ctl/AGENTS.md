@@ -11,9 +11,11 @@ repeated here.
 
 ## Start here
 
-- Run `forgectl show-plan` from the repository root before anything else. ctl's
-  work is in the monorepo's plan. It prints the DAG, the next feature, what is
-  ready now, and the command loop.
+- Run `forgectl show` from the repository root before anything else. ctl's
+  work is in the monorepo's plan. It prints the tree of unfinished work, what
+  is ready now, and what is unblocked but claimed. `forgectl next` names the
+  next feature. A build installed before the unified read commands of 31
+  October 2026 lacks both: use `forgectl show-plan` until the release installs.
 - `forgectl` is the source of truth for what to work on and what is done.
 - There are no GitHub Issues, no pull requests, no code-review gate. Do not
   propose a PR-based workflow.
@@ -115,7 +117,7 @@ for a commit the sandboxed end-to-end gate has not passed on
 (`release-tag`), a CI run against a flowd
 older than the client (`sync-all`/`run-ci`, since
 `flowd-stale-executor-refused`), and — since `release-hygiene-gate` — the
-start of the next feature. `claim`, `select-next --claim` and
+start of the next feature. `claim`, `next --claim`, `select-next --claim` and
 `select-batch --claim` refuse by name, with the command to run, while the
 running flowd is older than the client. A due release tag does not refuse
 a claim (`ctl-release-due-not-a-claim-gate`, owner decision 23 October

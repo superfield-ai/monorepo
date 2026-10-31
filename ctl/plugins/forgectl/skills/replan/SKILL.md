@@ -22,7 +22,7 @@ Reorganization is the highest-blast-radius thing forgectl can do — it changes 
 
 - `<bin> show-waterfall` — the current execution order
 - `<bin> list-groups` and `<bin> show-group <id>` — the group tree, dependencies, parallel groups
-- `<bin> show-ready` — what is unblocked right now
+- `<bin> show --ready` — what is unblocked and unclaimed right now (`--include-claimed` adds what others hold)
 - `<bin> plan-position <id>` — where a specific feature sits
 - `<bin> audit-groups` and `<bin> validate-feature <id>` — existing cycles or missing metadata
 
@@ -39,8 +39,8 @@ The commands this command runs (every one is `replan` unless marked):
 | Group tree | `group-add-child <parent> <child>` (needs only `plan`) / `group-remove-child` |
 | Group ordering | `set-group-depends <group> --depends-on <dep>` / `remove-group-depends` |
 | Parallelism | `set-parallel-safe <id> --safe <bool>`, `set-parallel-group <id> --group <name>`, `set-group-parallel <group> --parallel <bool>`, `add-parallel-group` / `remove-parallel-group` |
-| Force ordering | `bump <id>` (earliest group whose deps are closed), `bump-now <id>` (bypass ordering entirely), `clear-bump-now <id>`, `set-priority-rank <id> --rank <n>` (explicit rank among eligible work: lower first, default 0, never bypasses a dependency or a group gate; `select-batch --explain` prints each candidate's bump, rank and tie-break) |
-| Milestone barriers | `add-barrier <id> --name <n> --from-group <group>` (snapshots that group's descendant features as a frozen prerequisite set) or `--prerequisite <feature>` repeated, `set-feature-barrier <feature> --barrier <id>` / `remove-feature-barrier`; `show-barrier <id>` and `list-barriers` are read-only. A barrier is a scheduling object: later group edits never change it, and `select-batch --explain` names an unsatisfied barrier as the reason a feature is not ready |
+| Force ordering | `bump <id>` (earliest group whose deps are closed), `bump-now <id>` (bypass ordering entirely), `clear-bump-now <id>`, `set-priority-rank <id> --rank <n>` (explicit rank among eligible work: lower first, default 0, never bypasses a dependency or a group gate; `next -n N` prints each candidate's bump, rank and tie-break) |
+| Milestone barriers | `add-barrier <id> --name <n> --from-group <group>` (snapshots that group's descendant features as a frozen prerequisite set) or `--prerequisite <feature>` repeated, `set-feature-barrier <feature> --barrier <id>` / `remove-feature-barrier`; `show-barrier <id>` and `list-barriers` are read-only. A barrier is a scheduling object: later group edits never change it, and `next -n N` names an unsatisfied barrier as the reason a feature is not ready |
 | Land exploration | `adhoc-integrate <id> --group <group>` |
 | Scout | `set-group-scout-feature <group> <id>` |
 | Put dropped work back | `reopen <id>` (a `wontfix` decision undone) |

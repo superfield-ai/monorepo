@@ -11,7 +11,7 @@ pub mod worker;
 
 pub use config::WorkerConfig;
 pub use transport::{
-    DrainReply, FinishDrainReply, QuicControllerClient, QuicWorkerApi, WorkerScope,
+    DrainReply, FinishDrainReply, QuicControllerClient, QuicWorkerApi, WorkerRow, WorkerScope,
 };
 pub use worker::{
     ActivityAck, ActivityReport, Api, ApiError, AuditRecord, Cancel, FailureDisposition, Handler,
