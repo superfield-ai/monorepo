@@ -452,6 +452,7 @@ function makePatch(from: any, to: any) {
     generatedAt: to.generatedAt,
     meta: to.meta,          // ~15 scalars
     readyOrder: to.readyOrder,
+    claimedUnblockedOrder: to.claimedUnblockedOrder,
     next: to.next,
     ciSummary: to.ciSummary,
     doneUnknownTime: to.doneUnknownTime,

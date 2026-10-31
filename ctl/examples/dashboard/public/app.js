@@ -247,6 +247,7 @@ function paintDetail() {
     `<span class="pill st-${st}${f.status === "Wontfix" ? " wontfix" : ""}">${statusLabel}</span>`,
     claimPill,
     isNext ? '<span class="pill st-wait">next pick</span>' : "",
+    f.unblockedClaimed ? '<span class="pill st-wait">unblocked, claimed</span>' : "",
     f.bumped ? '<span class="pill bump">bumped</span>' : "",
     f.kind !== "Feature" ? `<span class="pill">${esc(f.kind.toLowerCase())}</span>` : "",
   ].filter(Boolean).join(" "));
@@ -683,6 +684,7 @@ function featureRow(d, id) {
         ${f.rank !== null && f.rank !== undefined ? `<span class="rank-badge" title="position in forgectl's pick order">#${f.rank + 1}</span>` : ""}
         <span class="pill st-${st}${f.status === "Wontfix" ? " wontfix" : ""}">${statusLabel}</span>
         ${claimPill}
+        ${f.unblockedClaimed ? '<span class="pill st-wait" title="nothing blocks it, but another caller holds the claim">unblocked, claimed</span>' : ""}
         ${f.bumped ? '<span class="pill bump">bumped</span>' : ""}
         ${f.kind !== "Feature" ? `<span class="pill">${esc(f.kind.toLowerCase())}</span>` : ""}
       </div>
@@ -1004,6 +1006,7 @@ function applyPatch(p) {
     generatedAt: p.generatedAt,
     meta: p.meta,
     readyOrder: p.readyOrder,
+    claimedUnblockedOrder: p.claimedUnblockedOrder ?? data.claimedUnblockedOrder,
     next: p.next,
     groups: p.groups ?? data.groups,
     ciSummary: p.ciSummary ?? data.ciSummary,
