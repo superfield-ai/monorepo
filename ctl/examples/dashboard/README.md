@@ -28,7 +28,7 @@ lockstep with the tool. It runs two commands and reads what comes back:
 
 ```
 forgectl export      → JSON on stdout: every feature and group, fully specced
-forgectl show-plan   → text on stdout: readiness, pick order, what is blocked
+forgectl show --json → readiness, pick order, what is unblocked but claimed, what is blocked
 ```
 
 That is the whole integration surface. It works because forgectl keeps its
@@ -63,7 +63,7 @@ Roughly what produced this directory, if you want to reproduce or fork it:
 > Build a live web dashboard for my forgectl plan, as a Bun script in
 > `examples/dashboard` with no npm dependencies. Every five seconds run
 > `forgectl export` (structured JSON of every feature and group) and
-> `forgectl show-plan` (the readiness verdict and pick order — note its version
+> `forgectl show --json` (the readiness verdict and pick order — note its version
 > banner goes to stderr, and the trunk line has both a `(clean)` and an
 > `— <what is dirty>` form), merge them into one snapshot, and push it to the
 > browser over SSE only when the plan actually changed, so an idle dashboard is
@@ -79,7 +79,7 @@ Roughly what produced this directory, if you want to reproduce or fork it:
 
 ## How it works
 
-`export` carries the structured plan. `show-plan` carries the readiness verdict
+`export` carries the structured plan. `show --json` carries the readiness verdict
 and pick order — that is the tool's own judgement about what may be worked on
 next, so the dashboard reports it rather than re-deriving it from the export
 and risking a second, disagreeing answer.
@@ -165,7 +165,7 @@ colour; the fifth is the absence of one, and that is the important part.
 |---|---|---|---|
 | 🟢 green | complete | done, or deliberately not doing | `Merged`, `Wontfix` |
 | 🔵 blue | in progress | claimed, being worked right now | `InProgress` |
-| ⬜ filled neutral | ready for an agent | unblocked and fully specced — startable today | in `show-plan`'s ready list, and has criteria + a test plan |
+| ⬜ filled neutral | ready for an agent | unblocked and fully specced — startable today | in `show`'s ready list, and has criteria + a test plan |
 | ⬚ no colour | queued | correctly waiting its turn behind the DAG | everything else that is specced |
 | 🟠 orange | needs a human | an agent cannot start it, and upstream progress will never change that | no acceptance criteria and no test plan |
 
@@ -187,7 +187,7 @@ needing a human — every feature in exactly one state, and 3 of 14 groups orang
 rather than 7. The nine are all `Proposed` with zero criteria.
 
 One of them is worth calling out because it contradicts the tool: `capture-work`
-appears in `show-plan`'s **ready** list, but has no criteria and no test plan.
+appears in `show`'s **ready** list, but has no criteria and no test plan.
 It is also the head of a chain — `trunk-guard` and `plugin-trunk-hygiene` depend
 on it, and the whole `fctl-defects` group sits behind its group. So the single
 highest-leverage human action on this plan is to spec it, and a dashboard that
@@ -203,13 +203,13 @@ everything when the plan has neither. Picking a filter by hand overrides that
 for the session. There is no separate "ready" table — the one thing it carried that the listing
 did not was `forgectl`'s pick order, which is now a `#n` badge on the row.
 
-**What is in flight, not what is "next".** `forgectl show-plan` names a single NEXT,
+**What is in flight, not what is "next".** `forgectl next` names a single NEXT,
 which reads as "one thing is up next" on a plan where five workers are already
 running — and on this plan its pick is itself already claimed. So the panel above the dependency graph lists everything actually in progress —
 one full-width row each, labelled with its claimant — and falls back to a single
 next pick only when nothing is running at all. The rows are neutral: six tinted
 cards read as six alerts, and the state pill already says what they are. When
-`select-next` returns a task somebody already holds, it says so rather than
+`next` returns a task somebody already holds, it says so rather than
 presenting it as available.
 
 **One detail view, for any task.** What used to be a fixed "Next up" card is a
@@ -351,3 +351,12 @@ placed and routed from the dependency graph with no layout edits.
 
 Only features that carry a dependency edge are drawn in the features view,
 and the caption says how many were left out.
+
+### Unblocked but claimed
+
+`forgectl show --json` marks each feature `ready`, `claimed` (unblocked, but
+another caller holds it), `spinning`, `blocked` or `done`. "Up next" lists the
+ready picks first and the unblocked-but-claimed features after them, labelled
+`claimed`, so the list is never empty while unblocked work exists. A forgectl
+older than `show` (owner decision, 31 October 2026) is read through
+`show-plan` text, which cannot name claimed work, so that list stays empty.

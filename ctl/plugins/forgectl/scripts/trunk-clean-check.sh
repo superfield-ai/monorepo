@@ -5,8 +5,8 @@
 #   1. Work stranded in the trunk working tree — uncommitted, tracked by no
 #      feature, so `merge-feature` never runs and nothing ever pushes it. That
 #      is how 612 uncommitted lines came to sit on trunk.
-#   2. Work committed on a feature branch that no live claim covers. Only three
-#      commands write a claim — `select-next --claim`, `select-batch --claim`
+#   2. Work committed on a feature branch that no live claim covers. Four
+#      commands write a claim — `next --claim` (and its old spellings `select-next --claim`, `select-batch --claim`)
 #      and `claim <id>` — and of those only `claim` takes an id. `tick` picks a
 #      feature and prints it as PRIMARY without claiming it, and
 #      `ensure-worktree <id>`, the command the workflow calls "before editing

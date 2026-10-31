@@ -247,6 +247,7 @@ function paintDetail() {
     `<span class="pill st-${st}${f.status === "Wontfix" ? " wontfix" : ""}">${statusLabel}</span>`,
     claimPill,
     isNext ? '<span class="pill st-wait">next pick</span>' : "",
+    f.unblockedClaimed ? '<span class="pill st-wait">unblocked, claimed</span>' : "",
     f.bumped ? '<span class="pill bump">bumped</span>' : "",
     f.kind !== "Feature" ? `<span class="pill">${esc(f.kind.toLowerCase())}</span>` : "",
   ].filter(Boolean).join(" "));
@@ -354,21 +355,36 @@ document.addEventListener("click", async (e) => {
 /* ---------- up next ---------- */
 const UP_NEXT_COUNT = 10;
 
-/* The first ten ready features in show-plan pick order. Always rendered, even
+/* The first ten ready features in `forgectl show` pick order, then the unblocked-but-claimed ones. Always rendered, even
    when nothing is ready, so the section never disappears under the reader. */
 function renderUpNext(d) {
   const order = d.readyOrder ?? [];
   const picks = order.slice(0, UP_NEXT_COUNT).map((id) => d.features[id]).filter(Boolean);
+  // Unblocked work that somebody already holds. Shown apart from the picks:
+  // "up next" is never empty while unblocked work exists, and a held feature
+  // is not a pick.
+  const held = (d.claimedUnblockedOrder ?? []).map((id) => d.features[id]).filter(Boolean);
+  const heldNote = held.length
+    ? `${held.length} more unblocked but claimed`
+    : "";
   setText($("upnext-note"), order.length
-    ? `${picks.length} of ${order.length} ready, in pick order`
-    : "nothing is ready to pick");
-  setHTML($("upnext-list"), picks.map((f) => {
+    ? `${picks.length} of ${order.length} ready, in pick order${heldNote ? ` · ${heldNote}` : ""}`
+    : held.length
+      ? `nothing unclaimed is ready · ${heldNote}`
+      : "nothing is ready to pick");
+  const pickRows = picks.map((f) => {
     const claim = getClaimState(f);
     const right = claim.held
       ? `claimed by ${shortAgentId(claim.holder || f.claimed || "claimed")} · risk ${f.risk} — open detail`
       : `risk ${f.risk} — open detail`;
     return taskRow(f, `pick #${f.rank + 1}`, right);
-  }).join(""));
+  });
+  const heldRows = held.map((f) => {
+    const claim = getClaimState(f);
+    const who = shortAgentId(claim.holder || f.claimed || "claimed");
+    return taskRow(f, "claimed", `unblocked, held by ${who} · risk ${f.risk} — open detail`);
+  });
+  setHTML($("upnext-list"), pickRows.concat(heldRows).join(""));
 }
 
 function renderActivity(d) {
@@ -383,7 +399,7 @@ function renderActivity(d) {
     setText($("act-title"), `In progress · ${running.length}`);
     const clash = next && stateOf(next) === "prog";
     setHTML($("act-note"), clash
-      ? `forgectl select-next returns ${esc(next.id)}, which is already claimed`
+      ? `forgectl next returns ${esc(next.id)}, which is already claimed`
       : next
         ? `next unclaimed pick is ${esc(next.id)}`
         : "");
@@ -668,6 +684,7 @@ function featureRow(d, id) {
         ${f.rank !== null && f.rank !== undefined ? `<span class="rank-badge" title="position in forgectl's pick order">#${f.rank + 1}</span>` : ""}
         <span class="pill st-${st}${f.status === "Wontfix" ? " wontfix" : ""}">${statusLabel}</span>
         ${claimPill}
+        ${f.unblockedClaimed ? '<span class="pill st-wait" title="nothing blocks it, but another caller holds the claim">unblocked, claimed</span>' : ""}
         ${f.bumped ? '<span class="pill bump">bumped</span>' : ""}
         ${f.kind !== "Feature" ? `<span class="pill">${esc(f.kind.toLowerCase())}</span>` : ""}
       </div>
@@ -989,6 +1006,7 @@ function applyPatch(p) {
     generatedAt: p.generatedAt,
     meta: p.meta,
     readyOrder: p.readyOrder,
+    claimedUnblockedOrder: p.claimedUnblockedOrder ?? data.claimedUnblockedOrder,
     next: p.next,
     groups: p.groups ?? data.groups,
     ciSummary: p.ciSummary ?? data.ciSummary,

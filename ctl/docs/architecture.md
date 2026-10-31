@@ -686,8 +686,10 @@ What used to be separate `phase-*`/`release-*` command trees is one `group-*` tr
 
 | Command | Mutates | Description |
 |---|---|---|
-| `show-ready` | no | Show features ready to develop (deps closed, group unblocked, not claimed by someone else) |
-| `show-waterfall` | no | Show root groups in topological order, recursing into children, with feature readiness |
+| `show [--ready [--include-claimed]] [--completed] [--claimed] [--unclaimed] [--blocked] [--group <id>] [--status <s>] [--all] [--json]` or `show --full [--json]` | no | The plan as a tree of the groups and features that are not done; filters compose by intersection; the header counts are those of the rows printed. See [The unified read commands](#the-unified-read-commands-show-and-next) |
+| `show-ready` | no | Deprecated alias of `show --ready`. Prints a deprecation note on stderr |
+| `show-plan [--json]` | no | Deprecated alias of `show --full [--json]`. Prints a deprecation note on stderr |
+| `show-waterfall` | no | Deprecated alias of `show`. Prints a deprecation note on stderr |
 | `check-merge-ready <id>` | no | Evaluate if a feature is mergeable (all gate checks) |
 | `check-group-complete <id>` | no | Check if a group is done per its `CompletionRule` |
 | `archive-status [--month YYYY-MM] [--json]` | no | Report what is archived per completion month, and how much is still active; `--month` lists one month by id |
@@ -707,19 +709,36 @@ What used to be separate `phase-*`/`release-*` command trees is one `group-*` tr
 | `cleanup-worktrees` | yes | Remove worktrees for merged/wontfix features |
 | `worktree-status` | no | Show dirty/detached status for all feature worktrees, each with its feature's claim state |
 
+### The unified read commands: `show` and `next`
+
+Owner decision, 31 October 2026 (`forgectl-unified-show-and-next`): "we should just have a subcommand called show and then have various filters we can apply. The default shows a full tree view of INCOMPLETE tasks. Then we can have filters like --ready --completed etc. Plus, the next task should have an (n) variable which would pick the next N non-conflicting parallelizable tasks. The next task command should call the same internal functions as show and they should always be coherent with one another."
+
+The reason: ten read subcommands disagreed about what was ready. `status-summary` counted with `Database::ready_features`, which ignores claims, while `show-plan` and `show-ready` used claim-aware orderings. On 31 October 2026 one plan read three ready and zero ready in the same minute, and the dashboard's "up next" was empty while three unblocked features sat claimed.
+
+- **One definition of ready.** `forge_core::view` (`crates/core/src/view.rs`) owns it: not done, dependencies closed, group dependencies clear, barriers complete, no live claim held by another caller, not spinning (the spin guard). Every unblocked feature is in exactly one `ReadyState`: `ready`, `claimed` (unblocked, held by someone else), `spinning`, or `blocked`; or `done`. `show --ready --include-claimed` is the explicit wider variant, and it is a superset by construction.
+- **`show` and `next` call the same functions.** `show` calls `view::show_view`, `next` calls `view::next_n`, and both draw their ready set from `view::ready_ids`. `next` is `dag::select_batch_with_skips` with `max_speculative = N - 1`, the rule `select-batch` always used. The header counts of `show` are computed from the rows it prints (`ViewCounts::of`). The coherence tests in `crates/core/src/dag_tests/view.rs` prove, over generated plans, that `next` is a subset of `show --ready`, that counts equal rows, and that the include-claimed set is a superset.
+- **Filters compose by intersection.** `--ready --unclaimed`, `--claimed --blocked`. With none set, `show` lists the incomplete work. `--completed`, `--all` or a done `--status` lift the done filter.
+- **`show --full` is the whole report, and `show-plan` is exactly that.** `show --full` (no filters, `--json` allowed) prints what `show-plan` always printed: counts, `NEXT`, `READY NOW` with the wave width, the new `UNBLOCKED BUT CLAIMED` list, `STACKABLE`, the tree with group paths and archive markers, open flake audits, scheduled and tag-triggered runs, `RELEASE DUE` and the command loop. `show-plan` prints the deprecation note on stderr and then calls the same function (`full_report` in `src/cmd/plan.rs`), so the two are byte-identical (`show_plan_is_show_full_plus_the_alias_note`). The shape of the `READY NOW`, `NEXT` and tree lines is kept because tests and older scripts parse it. Their content comes from `view::ready_ids` and `view::next_n`: `NEXT` is the first row of `next -n 1` (`the_next_line_of_show_plan_is_the_first_row_of_next`). JSON features and groups are now sorted by id so two runs print the same bytes.
+- **The other old read subcommands route to the shared functions.** `show-ready` and `status-summary` use `view::ready_ids`. `idle-work` uses `view::ready_ids` and the blocked list of `view::next_n`. `show-waterfall` and the tree markers use `view::unblocked`. `select-next` is the head of `ready_ordered`, which `view::ready_ids` returns. `select-batch` and `lease-batch` call `dag::select_batch_with_skips`, as `next` does. `plan-position` prints a group position, which is not a readiness claim. Each prints a one-line deprecation note on stderr, so stdout and `--json` stay machine-readable.
+- **No shell-completion list exists.** `forgectl` generates no completion script and holds no list of subcommand names (`src/cmd/completion.rs` is a dispatcher for unrelated commands), so there was nothing to update.
+- **Removal of the aliases is a later release.** They stay across the ctl release gap so the cheap-loop skill, the forgectl plugin and older dashboards keep working.
+
+Final read and selection subcommand list: `show`, `next`, `show-feature`, `list-features`, `list-groups`, `show-group`, `show-barrier`, `list-barriers`, `check-merge-ready`, `check-group-complete`, `check-clean`, `tree-status`, `worktree-status`, `archive-status`. Selection that writes: `claim`, `release-claim`, `lease-batch` (unchanged), and `next --claim`. Deprecated aliases (removal pending): `show-plan`, `show-waterfall`, `show-ready`, `status-summary`, `idle-work`, `plan-position`, `select-next`, `select-batch`.
+
 ### Selection
 
 Selection and [merge readiness](#merge-readiness-checks) are the two halves of one queue — see [The DAG is a merge queue, extended backwards](#the-dag-is-a-merge-queue-extended-backwards) for how the pieces map onto a conventional merge queue.
 
 | Command | Mutates | Description |
 |---|---|---|
-| `select-next [--allow-dirty] [--claim]` | with `--claim` | Pick the best feature (bumped first, then plan-order, deps-closed), excluding anything claimed by someone else |
-| `select-batch [--max-spec N] [--allow-dirty] [--claim]` | with `--claim` | Pick primary + N speculative features (parallel_safe, cross-group); `--claim` claims only the primary |
+| `next [-n N] [--claim] [--allow-dirty] [--json]` | with `--claim` | Pick the next N touchpoint-safe, parallel-safe features (default 1) from the same ready set `show --ready` lists; `--claim` claims every pick; prints why a feature was left out (claimed, conflict, blocked) |
+| `select-next [--allow-dirty] [--claim]` | with `--claim` | Deprecated: prefer `next`. Pick the best feature (bumped first, then plan-order, deps-closed), excluding anything claimed by someone else |
+| `select-batch [--max-spec N] [--allow-dirty] [--claim]` | with `--claim` | Deprecated: prefer `next -n N`. Pick primary + N speculative features (parallel_safe, cross-group); `--claim` claims only the primary |
 | `lease-batch [--capacity N] [--allow-dirty] [--json]` | yes, unless nothing was owned and nothing was claimed | Atomically reconcile the caller's existing claims, renew whatever leases it still owns, select a `select-batch`-equivalent wave, and claim every feature the wave returns (primary and speculative alike); `--json` reports assignments/merge-ready/renewed/blockers and one overall outcome (`dispatch`/`merge-ready`/`wait`/`needs-operator`), the last two carrying retry timing where a live claim explains the wait |
 | `claim <id>` | yes | Claim the feature named, rather than the one the selectors would pick; refuses a live claim held by anyone else |
 | `release-claim <id> [--force]` | yes | Give up a claim without merging or waiting out the lease; `--force` is needed for any live claim whose agent id is not the caller's, which for an unnamed caller includes its own |
-| `plan-position <id>` | no | Show where a feature sits in the execution queue |
-| `status-summary` | no | Dashboard: counts by status, group completion, uncommitted trunk paths |
+| `plan-position <id>` | no | Deprecated: prefer `show --group`. Show where a feature sits in the execution queue |
+| `status-summary` | no | Deprecated: prefer `show`; its ready count is now `show --ready`'s. Dashboard: counts by status, group completion, uncommitted trunk paths |
 | `check-clean` | no | List uncommitted trunk paths and who claims them; exits non-zero when dirty |
 
 Plan order is `group_index * 10 + risk`, where `group_index` is the position of the feature's group in the sorted list of leaf group ids — so **group ids are load-bearing**: renaming a group reorders the queue. A feature in no group sorts after every grouped one.

@@ -2,9 +2,9 @@
 /**
  * forgectl plan dashboard — a live view of the plan DAG.
  *
- * Polls `forgectl export` and `forgectl show-plan` on an interval, and pushes a new
+ * Polls `forgectl export` and `forgectl show --json` on an interval, and pushes a new
  * snapshot to every connected browser over SSE whenever the plan actually
- * changed. `export` carries the structured plan; `show-plan` carries the
+ * changed. `export` carries the structured plan; `show` carries the
  * readiness verdict and pick order, which are the tool's own judgement rather
  * than something this server should re-derive.
  *
@@ -14,6 +14,7 @@
 
 import { resolve, join, basename } from "node:path";
 import { existsSync, statSync } from "node:fs";
+import { parseShowJson, parseShowPlan, type PlanRead } from "./show";
 import {
   parseTestTotals,
   dedupeCiFailures,
@@ -181,76 +182,33 @@ async function forgectlFor(project: Project, ...args: string[]): Promise<{ out: 
   return { out, err };
 }
 
-// ---------------------------------------------------------------- show-plan
-
-type Ready = { id: string; risk: number; bumped: boolean };
-
-/** show-plan is the authority on what is ready and in which order. */
-function parseShowPlan(text: string) {
-  const version = /^forgectl (\S+) \(([0-9a-f]+)\)/m.exec(text);
-  const trunk = /^\s*trunk: (\S+)(?:\s+\((.+?)\)|\s+—\s+(.+?))?\s*$/m.exec(text);
-  const trunkState = trunk ? (trunk[2] ?? trunk[3] ?? null) : null;
-
-  // Walk lines rather than regex-slicing blocks: with the `m` flag a `$`
-  // alternative would end the capture at the first line break, not the block.
-  const lines = text.split("\n");
-  const ready: Ready[] = [];
-  // forgectl 0.11 prints `READY NOW (21 ready, wave of 1), in pick order` and
-  // puts `rank=N` between the state and the risk on each row.
-  const readyAt = lines.findIndex((l) => /^READY NOW \(\d+/.test(l));
-  if (readyAt >= 0) {
-    for (const line of lines.slice(readyAt + 1)) {
-      if (!line.trim()) break;
-      // A note such as "most (20) are not parallel-safe" sits under the header.
-      // Skip it; the block ends at the first blank line.
-      const m = /^\s+(\S+)\s+\[([^\]]+)\](?:\s+rank=-?\d+)?\s+risk=(\d+)(\s+\(bumped\))?/.exec(line);
-      if (!m) continue;
-      ready.push({ id: m[1], risk: Number(m[3]), bumped: Boolean(m[4]) });
-    }
-  }
-
-  let next = null;
-  const nextAt = lines.findIndex((l) => l.trim() === "NEXT");
-  if (nextAt >= 0) {
-    const head = /^\s+(\S+) \(risk (\d+)\)/.exec(lines[nextAt + 1] ?? "");
-    const groupLine = lines
-      .slice(nextAt + 1, nextAt + 8)
-      .find((l) => /^\s+group \S+ '/.test(l)) ?? "";
-    const g = /^\s+group (\S+) '(.*)' \(#(\d+)\/(\d+)\), pos (\d+)\/(\d+), deps_closed=(\w+), blocked=\[([^\]]*)\]/.exec(groupLine);
-    if (head) {
-      next = {
-        id: head[1],
-        risk: Number(head[2]),
-        groupId: g?.[1] ?? null,
-        groupIndex: g ? Number(g[3]) : null,
-        groupCount: g ? Number(g[4]) : null,
-        pos: g ? Number(g[5]) : null,
-        posOf: g ? Number(g[6]) : null,
-        depsClosed: g ? g[7] === "true" : null,
-        blocked: g && g[8].trim() ? g[8].split(",").map((x) => x.trim()) : [],
-      };
-    }
-  }
-
-  return {
-    version: version?.[1] ?? null,
-    commit: version?.[2] ?? null,
-    trunk: trunk?.[1] ?? null,
-    trunkState,
-    trunkClean: trunkState === "clean",
-    ready,
-    next,
-  };
-}
+// ---------------------------------------------------------------- show
 
 // ------------------------------------------------------------------ payload
 
 const DONE = new Set(["Merged", "Wontfix"]);
 
+/**
+ * `forgectl show --json` is the authority on what is ready and what is
+ * unblocked but claimed. A forgectl older than `show` refuses the subcommand
+ * (exit 2), and the dashboard reads `show-plan` text from it instead, which
+ * cannot name claimed work.
+ */
+async function readPlan(project: Project): Promise<PlanRead> {
+  try {
+    const r = await forgectlFor(project, "show", "--json");
+    return parseShowJson(r.out, r.err);
+  } catch (e) {
+    if (!/exited 2\b/.test(String((e as Error).message))) throw e;
+    const r = await forgectlFor(project, "show-plan");
+    return parseShowPlan(`${r.err}\n${r.out}`);
+  }
+}
+
 async function snapshot(project: Project) {
   const [exported, shown, gitRefsText] = await Promise.all([
     forgectlFor(project, "export"),
-    forgectlFor(project, "show-plan"),
+    readPlan(project),
     (async () => {
       const proc = Bun.spawn(["git", "for-each-ref", "--format=%(refname:short) %(committerdate:unix)", "refs/heads/"], { cwd: project.root, stdout: "pipe" });
       const [out, code] = await Promise.all([new Response(proc.stdout).text(), proc.exited]);
@@ -264,10 +222,11 @@ async function snapshot(project: Project) {
   const parsed = JSON.parse(exported.out);
   // Envelope is {schema_version, db}; older exports were just {db:…}.
   const db = parsed.db ?? parsed;
-  // The version banner goes to stderr; the plan body to stdout.
-  const plan = parseShowPlan(`${shown.err}\n${shown.out}`);
+  const plan = shown;
 
   const readyRank = new Map(plan.ready.map((r, i) => [r.id, i]));
+  // Unblocked and barrier-complete, but another caller holds the claim.
+  const claimedUnblocked = new Map(plan.claimedUnblocked.map((r) => [r.id, r]));
   const bumped = new Set(plan.ready.filter((r) => r.bumped).map((r) => r.id));
   const takenAt = parsed.taken_at ?? null;
   const leaseLength = parsed.lease_length ?? null;
@@ -389,8 +348,10 @@ async function snapshot(project: Project) {
       parallelSafe: f.parallel_safe ?? f.parallelSafe ?? false,
       touch: f.expected_touchpoints ?? f.touchpoints ?? f.touch ?? [],
       ready: readyRank.has(id),
+      // Distinct from `ready`: nothing blocks it, somebody already has it.
+      unblockedClaimed: claimedUnblocked.has(id),
       rank: readyRank.get(id) ?? null,
-      // `bumped` is reported via show-plan's "(bumped)" suffix, but the
+      // `bumped` is reported via show's `bumped` field, but the
       // feature's own `bumped_now` is the direct source — honour either.
       bumped: bumped.has(id) || Boolean(f.bumped_now ?? f.bumpedNow),
     };
@@ -460,6 +421,7 @@ async function snapshot(project: Project) {
     groups,
     features,
     readyOrder: plan.ready.map((r) => r.id),
+    claimedUnblockedOrder: plan.claimedUnblocked.map((r) => r.id),
     next: plan.next,
     ciSummary,
     ciFailures,
@@ -490,6 +452,7 @@ function makePatch(from: any, to: any) {
     generatedAt: to.generatedAt,
     meta: to.meta,          // ~15 scalars
     readyOrder: to.readyOrder,
+    claimedUnblockedOrder: to.claimedUnblockedOrder,
     next: to.next,
     ciSummary: to.ciSummary,
     doneUnknownTime: to.doneUnknownTime,

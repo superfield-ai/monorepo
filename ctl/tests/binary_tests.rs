@@ -131,6 +131,8 @@ mod set_group_field_commands;
 mod set_problem_command;
 #[path = "show_feature_sandbox.rs"]
 mod show_feature_sandbox;
+#[path = "show_next.rs"]
+mod show_next;
 #[path = "source_layout.rs"]
 mod source_layout;
 #[path = "unclaimed_worktree_hook.rs"]
