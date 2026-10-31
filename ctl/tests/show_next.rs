@@ -444,13 +444,54 @@ fn the_old_read_commands_agree_with_show_and_say_they_are_deprecated() {
     let _ = std::fs::remove_dir_all(root);
 }
 
+/// Claim ages are wall-clock: `(0s ago)` in one run is `(1s ago)` in the next
+/// when two commands straddle a second. Replace exactly that token, in both
+/// strings, and keep every other byte compared.
+fn without_claim_age(text: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(i) = rest.find(" (") {
+        out.push_str(&rest[..i]);
+        let tail = &rest[i + 2..];
+        match tail.find(" ago)") {
+            Some(j)
+                if !tail[..j].is_empty()
+                    && tail[..j]
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == ' ') =>
+            {
+                out.push_str(" (<age> ago)");
+                rest = &tail[j + " ago)".len()..];
+            }
+            _ => {
+                out.push_str(" (");
+                rest = tail;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+#[test]
+fn the_claim_age_token_is_the_only_thing_normalised() {
+    assert_eq!(
+        without_claim_age("x claimed by worker (0s ago) y (kept) z (2m 3s ago)"),
+        "x claimed by worker (<age> ago) y (kept) z (<age> ago)"
+    );
+}
+
 #[test]
 fn show_plan_is_show_full_plus_the_alias_note() {
     let (root, repo, store) = fixture("full");
     let plan = run(&repo, &store, Some("coordinator"), &["show-plan"]);
     let full = run(&repo, &store, Some("coordinator"), &["show", "--full"]);
     assert!(plan.status.success() && full.status.success());
-    assert_eq!(out(&plan), out(&full), "show-plan is exactly show --full");
+    assert_eq!(
+        without_claim_age(&out(&plan)),
+        without_claim_age(&out(&full)),
+        "show-plan is exactly show --full"
+    );
     let note = String::from_utf8_lossy(&plan.stderr);
     assert!(
         note.contains("`forgectl show-plan` is deprecated")
