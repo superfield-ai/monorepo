@@ -501,6 +501,21 @@ impl Backend for FixtureProvider {
                     _ => fail(env, "wrong-incarnation or not running"),
                 }
             }
+            Mutation::Remove => {
+                let want = env.incarnation.clone().unwrap();
+                let ended = g
+                    .svcs
+                    .get(&name)
+                    .and_then(|s| s.incs.iter().find(|i| i.id == want))
+                    .is_some_and(|i| matches!(i.lifecycle, Lifecycle::Exited | Lifecycle::Failed));
+                if ended {
+                    g.svcs.remove(&name);
+                    g.log.push(format!("remove:{name}"));
+                    ok(json!({"incarnation": want.to_string()}))
+                } else {
+                    fail(env, "wrong-incarnation or not ended")
+                }
+            }
             other => fail(env, &format!("the fixture does not run {}", other.op())),
         };
         g.ops.insert(key, (digest, op.clone()));

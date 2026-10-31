@@ -437,6 +437,7 @@ async fn run_api() -> BoxResult<()> {
         "PLATFORM_TASK_FASTENV_TOKEN_FILE",
         "PLATFORM_TASK_FASTENV_DEPLOYMENT",
         "PLATFORM_TASK_DEADLINE_GRACE_SECS",
+        "PLATFORM_TASK_VOLUME_ROOT",
         // The deploy policy, the fastenv socket the deployment executor runs services on, the build provenance and
         // approval directories, and the operator key file that verifies approvals (`deploy_executor.rs`).
         "PLATFORM_DEPLOY_POLICY",

@@ -164,6 +164,8 @@ impl Provider {
         .unwrap();
         let fixture = FixtureProvider::new();
         fixture.set_volume_root(&volumes);
+        // The worker reads the capabilities once, when it connects, so the modes are declared here.
+        fixture.set_credential_modes(&["none", "file", "ccsd-proxy"]);
         let control = serve_controlled(&socket, Arc::new(fixture.clone())).unwrap();
         Provider {
             fixture,
@@ -858,6 +860,13 @@ fn defeat_run_a_weakened_task_profile_reaches_the_provider() {
 // ---- Native real run: volumes, credentials, reconnect ----
 
 /// The volume directories the native server holds right now (staged sources and output volumes).
+/// Settle the request and assert it is `want`, showing the result when it is not.
+fn settle_is(api: &Api, a: &Agent, id: &str, want: &str) {
+    let got = settle(api, a, id, &["succeeded", "failed"], 60);
+    let res = get(api, a, &format!("/v1/requests/{id}/results")).body;
+    assert_eq!(got, want, "{res}");
+}
+
 fn volume_dirs(provider: &Provider) -> Vec<String> {
     std::fs::read_dir(&provider.volumes)
         .unwrap()
@@ -882,14 +891,8 @@ fn source_is_delivered_and_output_files_are_collected_for_two_projects() {
     // Source delivery: each job reads its own tenant's pinned README from the read-only volume.
     let (ida, opa, _) = filed(submit_task(&api, &a, "va-1", &sha_a, "srcok"));
     let (idb, opb, _) = filed(submit_task(&api, &b, "vb-1", &sha_b, "srcok"));
-    assert_eq!(
-        settle(&api, &a, &ida, &["succeeded", "failed"], 60),
-        "succeeded"
-    );
-    assert_eq!(
-        settle(&api, &b, &idb, &["succeeded", "failed"], 60),
-        "succeeded"
-    );
+    settle_is(&api, &a, &ida, "succeeded");
+    settle_is(&api, &b, &idb, "succeeded");
     let la = get(&api, &a, &format!("/v1/requests/{ida}/logs")).body;
     let lb = get(&api, &b, &format!("/v1/requests/{idb}/logs")).body;
     assert!(la.contains("source README.md: alpha"), "{la}");
@@ -907,10 +910,7 @@ fn source_is_delivered_and_output_files_are_collected_for_two_projects() {
 
     // Output collection: the file the task wrote is an artifact of its own request.
     let (ido, opo, usage) = filed(submit_task(&api, &a, "va-out", &sha_a, "outok"));
-    assert_eq!(
-        settle(&api, &a, &ido, &["succeeded", "failed"], 60),
-        "succeeded"
-    );
+    settle_is(&api, &a, &ido, "succeeded");
     let vols = provider.fixture.spec_json(&opo).unwrap()["volumes"].clone();
     assert_eq!(vols[0]["read_only"], false, "{vols}");
     assert_eq!(vols[0]["path"], "/out");
@@ -950,10 +950,7 @@ fn source_is_delivered_and_output_files_are_collected_for_two_projects() {
 
     // The fence: a symlink to a host file is refused, and the file is published nowhere.
     let (idl, _, usage) = filed(submit_task(&api, &a, "va-link", &sha_a, "outlink"));
-    assert_eq!(
-        settle(&api, &a, &idl, &["succeeded", "failed"], 60),
-        "failed"
-    );
+    settle_is(&api, &a, &idl, "failed");
     let res = get(&api, &a, &format!("/v1/requests/{idl}/results")).json();
     assert!(
         res["summary"]
@@ -1097,10 +1094,7 @@ fn a_dropped_native_socket_is_dialed_again_and_the_task_finishes_once() {
     assert_eq!(settle(&api, &a, &id, &["running"], 30), "running");
     provider.control.drop_connections();
     provider.fixture.finish(&op, 0);
-    assert_eq!(
-        settle(&api, &a, &id, &["succeeded", "failed"], 60),
-        "succeeded"
-    );
+    settle_is(&api, &a, &id, "succeeded");
     let creates = provider
         .fixture
         .effects()
@@ -1113,10 +1107,7 @@ fn a_dropped_native_socket_is_dialed_again_and_the_task_finishes_once() {
     // A start after a drop is sent on the new connection, once.
     provider.control.drop_connections();
     let (id2, _, _) = filed(submit_task(&api, &a, "r-2", &sha, "ok"));
-    assert_eq!(
-        settle(&api, &a, &id2, &["succeeded", "failed"], 60),
-        "succeeded"
-    );
+    settle_is(&api, &a, &id2, "succeeded");
 }
 
 /// Defeat run: with `follow-output-symlinks` the collector follows a link and publishes a host file. The fence
@@ -1135,10 +1126,7 @@ fn defeat_run_following_output_symlinks_publishes_a_host_file() {
     let (a, sha) = tenant_with_task_project(&api, &scratch, "alpha\n");
     prepay(&mut api, &a.tenant, 10_000);
     let (id, _, _) = filed(submit_task(&api, &a, "df-1", &sha, "outlink"));
-    assert_eq!(
-        settle(&api, &a, &id, &["succeeded", "failed"], 60),
-        "succeeded"
-    );
+    settle_is(&api, &a, &id, "succeeded");
     let leak = get(
         &api,
         &a,
@@ -1172,10 +1160,7 @@ fn defeat_run_a_skipped_receipt_check_runs_a_task_with_no_credential() {
         .set_credential_modes(&["none", "ccsd-proxy"]);
     provider.fixture.set_receipts(Receipts::Lie);
     let (id, _, _) = filed(submit_task(&api, &a, "dr-1", &sha, "credok"));
-    assert_eq!(
-        settle(&api, &a, &id, &["succeeded", "failed"], 60),
-        "failed"
-    );
+    settle_is(&api, &a, &id, "failed");
     let res = get(&api, &a, &format!("/v1/requests/{id}/results")).json();
     assert_eq!(
         res["summary"], "task_exit_nonzero: 13",

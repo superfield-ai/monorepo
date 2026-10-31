@@ -496,6 +496,7 @@ impl NativeJobs {
         };
         // Nothing may run without its credential. Stop the exact incarnation, then report what is missing.
         let _ = self.stop_wire(id, &inc.to_string(), 0);
+        let _ = self.remove_wire(id, &inc);
         Err(no_activation(credentials_mode, &why))
     }
 
@@ -552,6 +553,19 @@ impl NativeJobs {
             Err(JobError::Failed(_)) => Ok(()),
             Err(e) => Err(e),
         }
+    }
+
+    /// Remove an incarnation that ended, so an abandoned start leaves nothing behind. The provider refuses a
+    /// remove of one still alive, which is the state wanted: the caller ignores the answer.
+    fn remove_wire(&self, id: &str, inc: &fastenv::backend::IncarnationId) -> Result<(), JobError> {
+        let env = self.envelope(
+            id,
+            &format!("remove:{inc}"),
+            None,
+            Some(inc.clone()),
+            Mutation::Remove,
+        )?;
+        self.send(&env).map(|_| ())
     }
 
     fn wire_spec(&self, job: &JobSpec) -> ServiceSpec {
