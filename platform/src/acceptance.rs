@@ -228,7 +228,7 @@ impl AcceptanceContract {
     }
 }
 
-const EDGE_WORKER_DB: &[&str] = &["platform-edge", "platform-worker", "postgres"];
+const EDGE_WORKER_DB: &[&str] = &["platform-server", "postgres"];
 
 // Plan: platform-hosting-ui-product-acceptance
 // Intent: the Stage 5 customer journey (deploy, restart, rollback with retained data, tenant-scoped
@@ -392,39 +392,67 @@ pub const RUNTIME_VISION_ACCEPTANCE: AcceptanceContract = AcceptanceContract {
 };
 
 // Plan: platform-tasks-ci-acceptance
-// Intent: the deployed Stage 4 public CI and task journey: a CI request whose signed protected flowd
-//         receipt binds source SHA, workflow, policy and tenant; a real isolated task with retrievable
-//         artifacts and logs; quotas, 402 admission and idempotent usage under dispatcher failure.
-// Approach: checked against this contract. Receipt verification is the binary's `ci_runs::verify`
-//           (platform-ci-request-executor).
-// Status: proposed scaffold. No protected flowd install, flowd adapter, or task exists.
-const PROTECTED_CI: &[&str] = &["platform-edge", "platform-worker", "postgres", "flowd"];
+// Intent: the Stage 4 public CI and task journey: a CI request whose flowd receipt binds source SHA,
+//         workflow, policy and tenant; an isolated task with retrievable artifacts and logs; quotas, 402
+//         admission and idempotent usage under dispatcher failure.
+// Approach: `tests/tasks_ci_product_acceptance.rs` runs the merged component tests by exact name and judges
+//           the record against this contract. Receipt verification is the binary's `ci_runs::verify`
+//           (platform-ci-request-executor); the flowd adapter is proved over a real flowd v2 service by
+//           ctl's `forge-ci` test `platform_executor` (platform-ci-protected-flowd-dispatch).
+//           Advisory evidence is accepted (owner decision 31 October 2026, `docs/engineering-strategy.md`
+//           section 4, "Protected proof is not required"). It is never labelled protected: the receipts in
+//           these runs are signed by a test key or by a developer-uid flowd. A real task container, source
+//           delivery and output files belong to `platform-task-native-real-run` and are recorded as not
+//           observed, never as passed.
+// Status: version 1. Accepted at the advisory tier only.
+pub const TASKS_CI_ACCEPTED_VERSION: u32 = 1;
+const CI_JOURNEY: &[&str] = &[
+    "platform-server",
+    "postgres",
+    "ci-executor-fixture",
+    "flowd",
+];
 const NATIVE_TASK: &[&str] = &[
-    "platform-edge",
-    "platform-worker",
+    "platform-server",
     "postgres",
     "melt-runtime",
-    "fastenv",
+    "native-provider-fixture",
+    "git",
 ];
 pub const TASKS_CI_ACCEPTANCE: AcceptanceContract = AcceptanceContract {
     feature: "platform-tasks-ci-acceptance",
-    version: PROPOSED_VERSION,
-    evidence: EvidencePolicy::ProtectedRequired,
+    version: TASKS_CI_ACCEPTED_VERSION,
+    evidence: EvidencePolicy::AdvisoryAccepted,
     cases: &[
         RequiredCase { id: "tasksci-ci-signed-receipt-binding", role: CaseRole::Positive, public_api: true,
-            claim: "submit, retry and cancel CI; the protected receipt binds SHA, workflow, policy and tenant", real_processes: PROTECTED_CI },
+            claim: "submit, retry and cancel CI; a flowd receipt binds SHA, workflow, policy and tenant", real_processes: CI_JOURNEY },
         RequiredCase { id: "tasksci-stale-replayed-developer-receipt", role: CaseRole::Refusal, public_api: true,
-            claim: "stale, replayed and developer-profile receipts fail", real_processes: PROTECTED_CI },
+            claim: "stale, replayed and developer-profile receipts never turn a request green", real_processes: CI_JOURNEY },
         RequiredCase { id: "tasksci-isolated-task-artifacts", role: CaseRole::Positive, public_api: true,
-            claim: "a real isolated task returns its artifacts and logs; expiry and cancellation hold", real_processes: NATIVE_TASK },
+            claim: "a task on the native provider interface returns its artifacts and logs; expiry and cancellation hold", real_processes: NATIVE_TASK },
         RequiredCase { id: "tasksci-cross-project-secret-denied", role: CaseRole::Refusal, public_api: true,
-            claim: "cross-project and secret access is denied on the admitted profile", real_processes: NATIVE_TASK },
+            claim: "cross-project and secret access is denied", real_processes: NATIVE_TASK },
         RequiredCase { id: "tasksci-quota-402-idempotent-usage", role: CaseRole::Positive, public_api: true,
-            claim: "pre-work quotas and 402 admission hold and usage stays idempotent across failures", real_processes: EDGE_WORKER_DB },
+            claim: "pre-work quotas and 402 admission hold and usage stays idempotent across dispatcher failures", real_processes: EDGE_WORKER_DB },
         RequiredCase { id: "tasksci-defeat-substitutes", role: CaseRole::DefeatRun, public_api: true,
-            claim: "direct-library execution, a caller success string, a stale receipt or an orphan task fails", real_processes: PROTECTED_CI },
+            claim: "direct-library execution, a caller success string, a stale receipt or an orphan task fails", real_processes: EDGE_WORKER_DB },
     ],
 };
+
+/// The evidence class of a flowd receipt. Protected only when the signer is an installed protected flowd that
+/// this run observed. A receipt's own `install_profile` field is a claim by whoever signed it, so a test key
+/// that writes `protected` is still advisory. Owner decision 31 October 2026: advisory is accepted, never
+/// labelled protected.
+pub fn receipt_evidence_class(
+    install_profile: &str,
+    protected_install_observed: bool,
+) -> EvidenceClass {
+    if install_profile == "protected" && protected_install_observed {
+        EvidenceClass::Protected
+    } else {
+        EvidenceClass::Advisory
+    }
+}
 
 /// Throwaway list for the synthesis example.
 pub const PRODUCT_ACCEPTANCE: [AcceptanceContract; 4] = [
