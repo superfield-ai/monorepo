@@ -168,7 +168,11 @@ impl Providers {
                 entry(r#"["/task","exit","0"]"#, 30, ""),
                 entry(r#"["/task","hang"]"#, 600, ""),
                 entry(r#"["/task","hang"]"#, 1, ""),
-                entry(r#"["/task","hang"]"#, 30, r#","credentials_mode":"ccsd-proxy""#),
+                entry(
+                    r#"["/task","hang"]"#,
+                    30,
+                    r#","credentials_mode":"ccsd-proxy""#
+                ),
             ),
         )
         .unwrap();
@@ -284,9 +288,8 @@ fn start_api(pg: &TestPg, db: &str, p: &Providers, defeat: Option<&str>, interva
         String::from_utf8_lossy(&out.stderr)
     );
     load_prices(pg, db, &dir);
-    let (child, port) = common::spawn_ready(&mut platform_cmd(
-        pg, db, &data_dir, p, defeat, interval,
-    ));
+    let (child, port) =
+        common::spawn_ready(&mut platform_cmd(pg, db, &data_dir, p, defeat, interval));
     Api {
         child,
         origin: format!("http://127.0.0.1:{port}"),
@@ -297,13 +300,19 @@ fn start_api(pg: &TestPg, db: &str, p: &Providers, defeat: Option<&str>, interva
 
 /// The controller fails: the API and its worker die, and a new pair starts on the same database and data
 /// directory. `defeat` re-arms the same hooks.
-fn restart(pg: &TestPg, db: &str, p: &Providers, api: &mut Api, defeat: Option<&str>, interval: u64) {
+fn restart(
+    pg: &TestPg,
+    db: &str,
+    p: &Providers,
+    api: &mut Api,
+    defeat: Option<&str>,
+    interval: u64,
+) {
     let _ = api.child.kill();
     let _ = api.child.wait();
     let data_dir = api.dir.0.join("data");
-    let (child, port) = common::spawn_ready(&mut platform_cmd(
-        pg, db, &data_dir, p, defeat, interval,
-    ));
+    let (child, port) =
+        common::spawn_ready(&mut platform_cmd(pg, db, &data_dir, p, defeat, interval));
     api.child = child;
     api.origin = format!("http://127.0.0.1:{port}");
     api.db = Connection::connect(&opts(pg, db)).unwrap();
@@ -435,11 +444,23 @@ fn claim(origin: &str) -> Agent {
 }
 
 fn get(api: &Api, a: &Agent, path: &str) -> Reply {
-    call(&format!("{}{path}", api.origin), "GET", &a.token, None, None)
+    call(
+        &format!("{}{path}", api.origin),
+        "GET",
+        &a.token,
+        None,
+        None,
+    )
 }
 
 fn post(api: &Api, a: &Agent, path: &str, body: Option<&Value>) -> Reply {
-    call(&format!("{}{path}", api.origin), "POST", &a.token, None, body)
+    call(
+        &format!("{}{path}", api.origin),
+        "POST",
+        &a.token,
+        None,
+        body,
+    )
 }
 
 fn request(api: &Api, a: &Agent, id: &str) -> Value {
@@ -562,7 +583,12 @@ fn commit_and_push(api: &Api, c: &Customer, files: &[(&str, String)], message: &
 /// A claimed tenant, its project with the task, app and deployment services on, and its repository `app`.
 fn customer(api: &Api, scratch: &Dir) -> Customer {
     let a = claim(&api.origin);
-    let proj = post(api, &a, "/v1/projects", Some(&json!({ "name": "app-project" })));
+    let proj = post(
+        api,
+        &a,
+        "/v1/projects",
+        Some(&json!({ "name": "app-project" })),
+    );
     assert_eq!(proj.status, 201, "{}", proj.body);
     let pid = proj.json()["project_id"].as_str().unwrap().to_string();
     let create = post(api, &a, "/v1/repos", Some(&json!({ "name": "app" })));
@@ -710,7 +736,9 @@ fn file_deployment(
         "POST",
         &c.agent.token,
         Some(key),
-        Some(&json!({ "repository": "app", "commit_sha": commit, "artifact_digest": artifact_hex })),
+        Some(
+            &json!({ "repository": "app", "commit_sha": commit, "artifact_digest": artifact_hex }),
+        ),
     ));
     let snap = get(api, &c.agent, &format!("/v1/requests/{id}/snapshot"));
     assert_eq!(snap.status, 200, "{}", snap.body);
@@ -756,7 +784,10 @@ fn children_of(pid: u32) -> Vec<u32> {
     if let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) {
         for task in tasks.flatten() {
             if let Ok(text) = std::fs::read_to_string(task.path().join("children")) {
-                out.extend(text.split_whitespace().filter_map(|p| p.parse::<u32>().ok()));
+                out.extend(
+                    text.split_whitespace()
+                        .filter_map(|p| p.parse::<u32>().ok()),
+                );
             }
         }
     }
@@ -1187,7 +1218,11 @@ fn the_runtime_vision_journey_runs_through_the_public_api_on_real_postgres() {
     assert_eq!(creates(&p.task, &op1), 1);
     assert_eq!(billed(&mut api, &usage1), 1);
     dispatch(&api, &a.agent, &id1);
-    assert_eq!(billed(&mut api, &usage1), 1, "another step bills nothing more");
+    assert_eq!(
+        billed(&mut api, &usage1),
+        1,
+        "another step bills nothing more"
+    );
     let res = get(&api, &a.agent, &format!("/v1/requests/{id1}/results")).json();
     assert_eq!(res["incarnation"], op1.as_str());
     let digest = res["artifacts"]
@@ -1222,7 +1257,8 @@ fn the_runtime_vision_journey_runs_through_the_public_api_on_real_postgres() {
     let res = get(&api, &a.agent, &format!("/v1/requests/{idc}/results")).json();
     let summary = res["summary"].as_str().unwrap();
     assert!(
-        summary.contains("task_unsupported_by_provider") && summary.contains("credentials.activation"),
+        summary.contains("task_unsupported_by_provider")
+            && summary.contains("credentials.activation"),
         "{res}"
     );
     assert_eq!(p.task.services().len(), 1, "the denied task started no job");
@@ -1253,9 +1289,8 @@ fn the_runtime_vision_journey_runs_through_the_public_api_on_real_postgres() {
     reconcile(&inventory(&mut api, &p), &[], None, 1).unwrap();
 
     // ---- Worker failure and controller failure: a lost completion after the effect keeps one effect. ----
-    let effect = lose_completion_after_effect(
-        &pg, db, &p, &mut api, &a.agent, &sha_a, "vision-lost", None,
-    );
+    let effect =
+        lose_completion_after_effect(&pg, db, &p, &mut api, &a.agent, &sha_a, "vision-lost", None);
     one_business_effect(&effect).unwrap();
     assert_eq!(effect.creates, 1, "the restart started nothing twice");
     let topo_after = topology(&api);
@@ -1266,7 +1301,10 @@ fn the_runtime_vision_journey_runs_through_the_public_api_on_real_postgres() {
     // ---- A source-bound deployment, a bad release rolled back, a restart in the middle of a deployment. ----
     let sha_d1 = push_manifest(&api, &a, &manifest(DOMAIN_A), "release 1");
     let (d1, d1_usage) = file_deployment(&api, &p, &a, "vision-d1", &sha_d1, A1);
-    assert!(p.app.services().is_empty(), "filing a deployment starts nothing");
+    assert!(
+        p.app.services().is_empty(),
+        "filing a deployment starts nothing"
+    );
     let t1 = Instant::now();
     assert_eq!(
         settle(&api, &a.agent, &d1, &["succeeded", "failed"], 90),
@@ -1301,7 +1339,11 @@ fn the_runtime_vision_journey_runs_through_the_public_api_on_real_postgres() {
     let route = route_file(&api, DOMAIN_A).unwrap();
     assert_eq!(route["generation"], 1);
     assert_eq!(route["artifact_digest"], format!("sha256:{A1}"));
-    assert_eq!(billed(&mut api, &d2_usage), 0, "a failed release is not billed");
+    assert_eq!(
+        billed(&mut api, &d2_usage),
+        0,
+        "a failed release is not billed"
+    );
     let serving = route["service"].as_str().unwrap().to_string();
     let prefix = serving.strip_suffix("-api").unwrap().to_string();
     assert!(
@@ -1337,7 +1379,11 @@ fn the_runtime_vision_journey_runs_through_the_public_api_on_real_postgres() {
         settle(&api, &a.agent, &d3, &["succeeded", "failed"], 90),
         "succeeded"
     );
-    assert_eq!(creates(&p.app, "-g3-"), 2, "the restart started nothing twice");
+    assert_eq!(
+        creates(&p.app, "-g3-"),
+        2,
+        "the restart started nothing twice"
+    );
     assert_eq!(route_file(&api, DOMAIN_A).unwrap()["generation"], 3);
     assert_eq!(billed(&mut api, &d3_usage), 1);
     let serving = route_file(&api, DOMAIN_A).unwrap()["service"]
@@ -1377,7 +1423,11 @@ fn the_runtime_vision_journey_runs_through_the_public_api_on_real_postgres() {
         None,
         Some(&otlp_log(&trace, &marker)),
     );
-    assert!(sent.status == 200 || sent.status == 201 || sent.status == 202, "{}", sent.body);
+    assert!(
+        sent.status == 200 || sent.status == 201 || sent.status == 202,
+        "{}",
+        sent.body
+    );
     let denied = call(
         &format!("{}/v1/telemetry/v1/logs", api.origin),
         "POST",
@@ -1385,7 +1435,11 @@ fn the_runtime_vision_journey_runs_through_the_public_api_on_real_postgres() {
         None,
         Some(&otlp_log(&trace, "forged")),
     );
-    assert!(denied.status == 401 || denied.status == 403, "{}", denied.body);
+    assert!(
+        denied.status == 401 || denied.status == 403,
+        "{}",
+        denied.body
+    );
     let logs = get(
         &api,
         &a.agent,
@@ -1551,5 +1605,8 @@ fn another_principal_cannot_reach_the_owners_artifact_endpoint_or_secret() {
         "succeeded"
     );
     let env = p.task.spec_json(&opb).unwrap()["env"].to_string();
-    assert!(!env.contains(&a.agent.tenant) && !env.contains(&a.agent.token), "{env}");
+    assert!(
+        !env.contains(&a.agent.tenant) && !env.contains(&a.agent.token),
+        "{env}"
+    );
 }
