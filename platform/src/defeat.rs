@@ -54,6 +54,8 @@ pub enum Hook {
     TrustCallerTelemetryScope,
     /// Answer a telemetry query across every tenant and project, not the caller's own (`telemetry.rs`).
     TelemetryQueryAnyTenant,
+    /// Start a task under a weaker profile than the catalog entry names (`task_executor.rs`).
+    WeakenTaskProfile,
 }
 
 /// Whether `hook` is armed. Always `false` in the shipped build.
@@ -85,7 +87,7 @@ mod armed {
 
     pub const WORKER_ENV: &[&str] = &[ENV];
 
-    const NAMES: [(&str, Hook); 17] = [
+    const NAMES: [(&str, Hook); 18] = [
         ("trust-body-tenant", Hook::TrustBodyTenant),
         ("skip-payment-gate", Hook::SkipPaymentGate),
         ("skip-service-enablement", Hook::SkipServiceEnablement),
@@ -115,6 +117,7 @@ mod armed {
             Hook::TrustCallerTelemetryScope,
         ),
         ("telemetry-query-any-tenant", Hook::TelemetryQueryAnyTenant),
+        ("weaken-task-profile", Hook::WeakenTaskProfile),
     ];
 
     fn parse(value: &str) -> Result<Vec<Hook>, String> {

@@ -271,6 +271,14 @@ The root tier needs root with `CAP_SYS_ADMIN`, cgroup v2, and the `memory`, `pid
 
 Root mode needs root. Rootless mode needs none, and it never writes outside the user's own files, the user's delegated cgroup subtree, and the id maps that `newuidmap` and `newgidmap` agree to. Inside the container, PID 1 is root of its user namespace. Its capabilities cover only ids the namespace maps, so it cannot change host files, devices, or the host network. The default capability set, `no_new_privs`, and the seccomp filter apply in both modes.
 
+## Bounded jobs on the native provider, as implemented
+
+Feature `platform-task-request-executor`. Code: `melt-runtime/src/native_job.rs`. Fixture: `melt-runtime/src/native_job_fixture.rs`. Tests: `melt-runtime/tests/native_job.rs`.
+
+`JobHost` is Melt's seam for a job that runs to completion: `capabilities`, `start`, `observe`, `logs` and `stop`. Its types name no fastenv type, so a caller links `melt-runtime` only (Platform's task executor is the first). `NativeJobs` implements it over a `fastenv::backend::Backend`, and `NativeJobs::connect` builds the real wire client from a socket and a job-token file. A job is one provider service. `start` admits the whole plan (`Capabilities::admit`) before any side effect, then sends create, prepare and activate with request IDs derived from the session, the job and the step, so a retry resends the same requests. An unproven field is `JobError::Unsupported` naming the field and the missing capability. An `unknown` outcome is `JobError::Unknown` and is never retried as new work. Every stop names the exact incarnation. A credential mode other than `none` is refused (`credentials.activation`) because this client runs no activation. A source mount is a read-only volume, which the native server does not mount yet.
+
+Evidence is advisory. `native_job_fixture::FixtureProvider` is a stateful `Backend` double and `serve` speaks version 1 lines over a unix socket, so one test drives the real `WireBackend` against it. Defeat runs in `native_job.rs`: a skipped stop leaves the child running, and a weakened profile shows in what the provider received. No container ran and the real fastenv server was not used.
+
 ## What was reused from fastenv, what was written, and why
 
 The owner decided on 9 October 2026 that melt may link Superfield libraries listed in `scripts/product-deps.toml` (`docs/decisions.md`). fastenv was read in full for this design. No library piece of it fit at the time, so this feature added no link. The owner's decision of 23 October 2026 supersedes that outcome: the launcher moves into fastenv and `melt-runtime` links fastenv's library. The `product-deps.toml` entry lands with the feature `fastenv-backend-trait`. The table below records the original comparison.

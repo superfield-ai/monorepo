@@ -15,7 +15,8 @@ use crate::customer_work::DispatchRef;
 //         bounded resources and endpoints, and the declared CCSD mode; observed exit/deadline outcome.
 // Approach: an implementation of main's `executor::Executor` for the `task` kind over the Melt provider
 //           seam; its terminal `Report` goes back through `dispatch.rs` verification and publication.
-// Status: proposed scaffold; no adapter exists and no task runs.
+// Status: implemented in the binary's `task_executor.rs` (`platform-task-request-executor`) over
+//         `melt_runtime::native_job`. This lib-side intent stays the isolated example's seam only.
 /// What a `task` executor would carry: the image, the profile, the credential mode, the allowed endpoints, and the deadline (PRD P6).
 #[derive(Debug, Clone)]
 pub struct TaskExecutionIntent {
