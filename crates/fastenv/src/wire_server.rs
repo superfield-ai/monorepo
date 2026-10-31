@@ -44,8 +44,11 @@
 //
 // Rules this file keeps:
 //   - Only implemented operations are advertised. `capabilities` reports the
-//     five mutations below and nothing else, and `Capabilities::admit` refuses
-//     every other operation by name before any side effect.
+//     five mutations below, plus the nesting operations of `nest_wire` when
+//     the daemon is configured with a nesting service (`Config::nest`) and
+//     nothing else. `Capabilities::admit` refuses every other operation by name
+//     before any side effect, and a nesting frame to a daemon without the
+//     service is refused by name the same way.
 //   - `credentials.mode` is `none` unless the operator enrolls a CCSD receipt issuer
 //     (`Config::activation`). Then `ccsd-proxy` is served as a gate only: `prepare`
 //     records an activation nonce, `activate` verifies a presented receipt in full and
@@ -376,6 +379,9 @@ pub struct Config {
     /// How the storage bound of this host was proven. `Observed` never claims
     /// a hard bound, and refuses a hostile-writer profile.
     pub storage: StorageCapability,
+    /// The nesting frames (`nest_wire`). `None` serves none of them and lists none of them in its
+    /// capabilities: a client sees nesting as unsupported by name.
+    pub nest: Option<Arc<crate::nest_wire::NestService>>,
     /// A test hook. `None` in every served configuration.
     pub crash_at: Option<CrashPoint>,
     /// Which operation `crash_at` fires for. `None` is every operation.
@@ -464,6 +470,7 @@ impl Config {
             relay_resolver: None,
             readiness_wait_ms: 10_000,
             storage: StorageCapability::PROVEN_TODAY,
+            nest: None,
             crash_at: None,
             crash_op: None,
             #[cfg(debug_assertions)]
@@ -858,7 +865,11 @@ impl Server {
                 )
                 .map(|m| m.to_string())
                 .collect(),
-            operations: SERVED_MUTATIONS.map(String::from).to_vec(),
+            operations: SERVED_MUTATIONS
+                .map(String::from)
+                .into_iter()
+                .chain(cfg.nest.iter().flat_map(|n| n.operations()))
+                .collect(),
             // Only what something can carry is advertised. With no relay
             // table configured the ingress and readiness lists are empty, and
             // a spec that names one is refused by field.
@@ -1118,6 +1129,9 @@ impl Server {
         match req.get("query").and_then(Value::as_str) {
             Some("operation") => return self.query_operation(principal, req),
             Some("snapshot") => return self.query_snapshot(principal, req),
+            Some(q) if crate::nest_wire::is_nest_query(q) => {
+                return self.nest_query(principal, q, req)
+            }
             // A stream is not a request with a reply. `serve_connection`
             // dispatches the two stream opens before they reach here, so a
             // caller that sent one down a request connection is told what it
@@ -1150,6 +1164,11 @@ impl Server {
         {
             if crate::reservations::is_controller_op(op) {
                 return self.controller(principal, req);
+            }
+            // The nesting frames are their own request family on the same connection. They carry
+            // no `Mutation`, so they are dispatched before the envelope is decoded.
+            if crate::nest_wire::is_nest_mutation(op) {
+                return self.nest_mutation(principal, op, req);
             }
         }
         let line = req.to_string();
@@ -1427,6 +1446,132 @@ impl Server {
                 .collect(),
         };
         json!({"ok": true, "result": snap})
+    }
+
+    // ---- the nesting frames -----------------------------------------------------
+
+    fn nest_fail(f: crate::nest_wire::NestFail) -> Value {
+        use crate::nest_wire::NestFail;
+        match f {
+            NestFail::Refused(r) => refusal_reply(&r),
+            NestFail::Failed(m) if m == "no such scope" => {
+                json!({"ok": false, "error": {"kind": "not_found", "message": m}})
+            }
+            NestFail::Failed(m) => json!({"ok": false, "error": {"kind": "failed", "message": m}}),
+        }
+    }
+
+    fn nest_unlisted(&self, op: &str) -> Value {
+        refusal_reply(&Refusal::new(
+            "op",
+            &format!("{} does not implement {op}", self.caps.provider),
+            Some(&format!("op:{op}")),
+        ))
+    }
+
+    fn nest_mutation(&self, principal: &str, op: &str, req: &Value) -> Value {
+        let Some(nest) = self.cfg.nest.as_ref() else {
+            return self.nest_unlisted(op);
+        };
+        let protocol = req.get("protocol").and_then(Value::as_u64).unwrap_or(0);
+        if !self
+            .caps
+            .protocol_versions
+            .iter()
+            .any(|v| u64::from(*v) == protocol)
+        {
+            return refusal_reply(&Refusal::new(
+                "protocol",
+                &format!(
+                    "version {protocol} is not supported (supported {:?})",
+                    self.caps.protocol_versions
+                ),
+                Some("protocol-version"),
+            ));
+        }
+        let text = |k: &str| req.get(k).and_then(Value::as_str).map(str::to_owned);
+        let (Some(session), Some(request)) = (text("session"), text("request")) else {
+            return refusal_reply(&Refusal::new(
+                "request",
+                "a nesting frame names its session and request",
+                None,
+            ));
+        };
+        let Ok(session_id) = crate::backend::SessionId::parse(&session) else {
+            return refusal_reply(&Refusal::new("session", "not a session id", None));
+        };
+        let Ok(request_id) = crate::backend::RequestId::parse(&request) else {
+            return refusal_reply(&Refusal::new("request", "not a request id", None));
+        };
+        let _ = request_id;
+        let scope =
+            match serde_json::from_value::<Scope>(req.get("scope").cloned().unwrap_or(Value::Null))
+            {
+                Ok(s) => s,
+                Err(e) => return refusal_reply(&Refusal::new("scope", &e.to_string(), None)),
+            };
+        if !req.get("incarnation").is_none_or(Value::is_null)
+            || !req.get("expected_generation").is_none_or(Value::is_null)
+        {
+            return refusal_reply(&Refusal::new(
+                "request",
+                "a nesting frame names no incarnation and no generation",
+                None,
+            ));
+        }
+        if let Err(e) = self.journal.open_session(principal, &session_id) {
+            return journal_error_reply(&e);
+        }
+        let mut shape = serde_json::Map::new();
+        shape.insert("scope".into(), json!(scope));
+        shape.insert("expected_generation".into(), Value::Null);
+        shape.insert("incarnation".into(), Value::Null);
+        shape.insert(
+            "body".into(),
+            req.get("body").cloned().unwrap_or(Value::Null),
+        );
+        let mut canon = String::new();
+        crate::backend::canonical_json(&Value::Object(shape), &mut canon);
+        let digest = {
+            use sha2::{Digest, Sha256};
+            let mut h = Sha256::new();
+            h.update(canon.as_bytes());
+            format!("sha256:{}", hex::encode(h.finalize()))
+        };
+        let body = req.get("body").cloned().unwrap_or(Value::Null);
+        match nest.mutate(
+            &self.caps.provider,
+            principal,
+            &session,
+            &request,
+            &scope,
+            &digest,
+            &body,
+        ) {
+            Ok(op_view) => json!({"ok": true, "result": op_view}),
+            Err(f) => Self::nest_fail(f),
+        }
+    }
+
+    fn nest_query(&self, principal: &str, query: &str, req: &Value) -> Value {
+        let Some(nest) = self.cfg.nest.as_ref() else {
+            return refusal_reply(&Refusal::new(
+                "query",
+                &format!("{query:?} is not a query this server serves"),
+                Some(&format!("query:{query}")),
+            ));
+        };
+        let Some(name) = req.get("name").and_then(Value::as_str) else {
+            return refusal_reply(&Refusal::new(
+                "name",
+                "a nesting query names its scope",
+                None,
+            ));
+        };
+        match nest.query(principal, query, name) {
+            Ok(v) => json!({"ok": true, "result": v}),
+            Err(f) => Self::nest_fail(f),
+        }
     }
 
     // ---- the controller and replica family ----------------------------------
