@@ -453,7 +453,7 @@ pub fn admit(
     if request.wall_clock_secs == 0 {
         return Some(refuse("wall_clock", "a wall clock bound is required"));
     }
-    if !caps.profiles.iter().any(|p| *p == request.profile) {
+    if !caps.profiles.contains(&request.profile) {
         return Some(refuse(
             "profile",
             format!("the provider does not serve profile {}", request.profile),
