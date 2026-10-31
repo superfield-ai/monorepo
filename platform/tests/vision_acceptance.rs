@@ -155,19 +155,20 @@ impl Providers {
                 .unwrap();
             writeln!(f, "1:{}", "ab".repeat(32)).unwrap();
         }
-        let entry = |command: &str, extra: &str| {
+        let entry = |command: &str, deadline: u32, extra: &str| {
             format!(
                 r#"{{"image_repository":"registry.example/task","image_digest":"sha256:{DIGEST}","profile":"native-worker",
-                    "command":{command},"memory_bytes":268435456,"pids":64,"deadline_secs":600,"egress":["queue-api"]{extra}}}"#
+                    "command":{command},"memory_bytes":268435456,"pids":64,"deadline_secs":{deadline},"egress":["queue-api"]{extra}}}"#
             )
         };
         std::fs::write(
             &catalog,
             format!(
-                r#"{{"operations":{{"ok":{},"hang":{},"cred":{}}}}}"#,
-                entry(r#"["/task","exit","0"]"#, ""),
-                entry(r#"["/task","hang"]"#, ""),
-                entry(r#"["/task","hang"]"#, r#","credentials_mode":"ccsd-proxy""#),
+                r#"{{"operations":{{"ok":{},"hang":{},"short":{},"cred":{}}}}}"#,
+                entry(r#"["/task","exit","0"]"#, 30, ""),
+                entry(r#"["/task","hang"]"#, 600, ""),
+                entry(r#"["/task","hang"]"#, 1, ""),
+                entry(r#"["/task","hang"]"#, 30, r#","credentials_mode":"ccsd-proxy""#),
             ),
         )
         .unwrap();
@@ -943,6 +944,7 @@ fn reconcile(
 
 /// What one lost-completion run showed.
 struct Effect {
+    request_id: String,
     final_status: String,
     creates: usize,
     billed: usize,
@@ -961,6 +963,7 @@ fn lose_completion_after_effect(
     key: &str,
     defeat: Option<&str>,
 ) -> Effect {
+    let before = creates(&p.task, "");
     let (id, op, usage) = filed(submit_task(api, a, key, sha, "hang"));
     let _ = settle(api, a, &id, &["running"], 30);
     // The effect: the job ran to its exit on the provider.
@@ -973,10 +976,53 @@ fn lose_completion_after_effect(
     let final_status = settle(api, a, &id, &["succeeded", "failed"], 12);
     dispatch(api, a, &id);
     Effect {
+        request_id: id,
         final_status,
-        creates: creates(&p.task, ""),
+        creates: creates(&p.task, "") - before,
         billed: billed(api, &usage),
     }
+}
+
+/// The reply to the provider's start is lost after the job exists. The lease runs out, and the next step must ask
+/// about the operation it holds (exact-incarnation adoption) and never submit fresh work. `before` is the number of
+/// creates the provider had seen.
+fn lose_start_reply(
+    p: &Providers,
+    api: &mut Api,
+    a: &Agent,
+    sha: &str,
+    key: &str,
+    before: usize,
+) -> Effect {
+    p.task.lose_reply_on("activate");
+    let (id, op, usage) = filed(submit_task(api, a, key, sha, "ok"));
+    let _ = op;
+    dispatch(api, a, &id);
+    std::thread::sleep(Duration::from_secs(TTL + 1));
+    let final_status = settle(api, a, &id, &["succeeded", "failed"], 8);
+    dispatch(api, a, &id);
+    Effect {
+        request_id: id,
+        final_status,
+        creates: creates(&p.task, "") - before,
+        billed: billed(api, &usage),
+    }
+}
+
+/// A lost start reply must never duplicate the effect: the provider saw one create and the ledger holds at most
+/// one row. The fixture holds a lost activation unresolved (it replays the stored `unknown` answer), so this run
+/// does not require the request to finish. It requires that no second job was started and nothing failed.
+fn no_duplicate_effect(e: &Effect) -> Result<(), String> {
+    if e.final_status == "failed" {
+        return Err("the request failed".into());
+    }
+    if e.creates != 1 {
+        return Err(format!("the provider started the job {} times", e.creates));
+    }
+    if e.billed > 1 {
+        return Err(format!("the run was billed {} times", e.billed));
+    }
+    Ok(())
 }
 
 /// The lost completion must leave one business effect: the job started once and was billed once.
@@ -1196,8 +1242,9 @@ fn the_runtime_vision_journey_runs_through_the_public_api_on_real_postgres() {
     assert_eq!(billed(&mut api, &usagex), 0);
 
     // ---- Service failure: the provider kills a task past its deadline. ----
-    let (idf, opf, usagef) = filed(submit_task(&api, &a.agent, "vision-fail", &sha_a, "hang"));
+    let (idf, opf, usagef) = filed(submit_task(&api, &a.agent, "vision-fail", &sha_a, "short"));
     assert_eq!(settle(&api, &a.agent, &idf, &["running"], 30), "running");
+    std::thread::sleep(Duration::from_secs(2));
     p.task.expire_deadline(&opf);
     assert_eq!(settle(&api, &a.agent, &idf, &["failed"], 30), "failed");
     let res = get(&api, &a.agent, &format!("/v1/requests/{idf}/results")).json();
@@ -1206,16 +1253,11 @@ fn the_runtime_vision_journey_runs_through_the_public_api_on_real_postgres() {
     reconcile(&inventory(&mut api, &p), &[], None, 1).unwrap();
 
     // ---- Worker failure and controller failure: a lost completion after the effect keeps one effect. ----
-    let before = creates(&p.task, "");
     let effect = lose_completion_after_effect(
         &pg, db, &p, &mut api, &a.agent, &sha_a, "vision-lost", None,
     );
     one_business_effect(&effect).unwrap();
-    assert_eq!(
-        effect.creates,
-        before + 1,
-        "the restart started nothing twice"
-    );
+    assert_eq!(effect.creates, 1, "the restart started nothing twice");
     let topo_after = topology(&api);
     assert_ne!(topo_after["worker_pid"], topo["worker_pid"], "a new worker");
     assert_eq!(topo_after["worker_udp_socket"], true);
@@ -1404,24 +1446,23 @@ fn the_runtime_vision_journey_runs_through_the_public_api_on_real_postgres() {
     );
 }
 
-/// Defeat run: lose a task's completion after its effect, with the retry gate broken on purpose. A retry then
+/// Defeat run: lose the reply to a task's start after its effect, with the retry gate broken on purpose. A retry then
 /// submits fresh work, and the one-business-effect acceptance fails.
 #[test]
-fn defeat_run_losing_completion_after_the_effect_with_a_fresh_retry_fails_one_business_effect() {
+fn defeat_run_losing_the_start_reply_with_a_fresh_retry_fails_one_business_effect() {
     let pg = melt_runtime::testpg::start();
     let p = Providers::start();
     let db = "vision_defeat_effect";
-    let hooks = "fresh-operation-id-on-retry";
-    let mut api = start_api(&pg, db, &p, Some(hooks), 3600);
+    let mut api = start_api(&pg, db, &p, Some("fresh-operation-id-on-retry"), 3600);
     let scratch = Dir::new(db);
     let a = customer(&api, &scratch);
     prepay(&mut api, &a.agent.tenant, 100_000);
     let sha = commit_and_push(&api, &a, &[("README.md", "alpha\n".into())], "alpha");
 
     // The shipped path passes the same function (see the journey). Here the broken gate must fail it.
-    let effect =
-        lose_completion_after_effect(&pg, db, &p, &mut api, &a.agent, &sha, "defeat-lost", Some(hooks));
-    let verdict = one_business_effect(&effect);
+    let before = creates(&p.task, "");
+    let effect = lose_start_reply(&p, &mut api, &a.agent, &sha, "defeat-lost", before);
+    let verdict = no_duplicate_effect(&effect);
     assert!(
         verdict.is_err(),
         "the defeat build kept one business effect: {} creates, {} billed, {}",
@@ -1429,6 +1470,27 @@ fn defeat_run_losing_completion_after_the_effect_with_a_fresh_retry_fails_one_bu
         effect.billed,
         effect.final_status
     );
+}
+
+/// The shipped build with the same lost start reply: the retry asks about the operation it holds and starts nothing
+/// new. The provider saw one create. The fixture keeps the lost activation unresolved, so the request stays open
+/// and unbilled. That is a recorded limit of the fixture, not a pass of a finished run.
+#[test]
+fn a_lost_start_reply_is_adopted_by_the_retry_and_starts_no_second_job() {
+    let pg = melt_runtime::testpg::start();
+    let p = Providers::start();
+    let db = "vision_adopt";
+    let mut api = start_api(&pg, db, &p, None, 3600);
+    let scratch = Dir::new(db);
+    let a = customer(&api, &scratch);
+    prepay(&mut api, &a.agent.tenant, 100_000);
+    let sha = commit_and_push(&api, &a, &[("README.md", "alpha\n".into())], "alpha");
+    let before = creates(&p.task, "");
+    let effect = lose_start_reply(&p, &mut api, &a.agent, &sha, "adopt-1", before);
+    no_duplicate_effect(&effect).unwrap();
+    assert_eq!(effect.billed, 0, "an unresolved start is not billed");
+    assert_eq!(effect.creates, 1);
+    assert!(!effect.request_id.is_empty());
 }
 
 /// Defeat run: another principal reaches the owner's artifact by its digest, with the digest gate broken on
