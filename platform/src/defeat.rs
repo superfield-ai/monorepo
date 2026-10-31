@@ -71,6 +71,13 @@ pub enum Hook {
     SkipPostPromotionRollback,
     /// Keep an application's domain claim after the application is removed (`deploy_executor/live.rs`).
     KeepDomainClaim,
+    /// Collect a task's output files by following symlinks, so a job can publish a file outside its volume
+    /// (`task_executor.rs`).
+    FollowOutputSymlinks,
+    /// Run a credentialed task on an activation that consumed no receipt (`task_executor.rs`, `native_job.rs`).
+    SkipCredentialReceiptCheck,
+    /// Never dial the native server again after its socket drops (`task_executor.rs`, `native_job.rs`).
+    SkipReconnect,
 }
 
 /// Whether `hook` is armed. Always `false` in the shipped build.
@@ -102,7 +109,7 @@ mod armed {
 
     pub const WORKER_ENV: &[&str] = &[ENV];
 
-    const NAMES: [(&str, Hook); 25] = [
+    const NAMES: [(&str, Hook); 28] = [
         ("trust-body-tenant", Hook::TrustBodyTenant),
         ("skip-payment-gate", Hook::SkipPaymentGate),
         ("skip-service-enablement", Hook::SkipServiceEnablement),
@@ -143,6 +150,12 @@ mod armed {
             Hook::SkipPostPromotionRollback,
         ),
         ("keep-domain-claim", Hook::KeepDomainClaim),
+        ("follow-output-symlinks", Hook::FollowOutputSymlinks),
+        (
+            "skip-credential-receipt-check",
+            Hook::SkipCredentialReceiptCheck,
+        ),
+        ("skip-reconnect", Hook::SkipReconnect),
     ];
 
     fn parse(value: &str) -> Result<Vec<Hook>, String> {

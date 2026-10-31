@@ -12,9 +12,15 @@
 //! - **Where customer code runs.** In the provider's job, never in this process. This module only talks to
 //!   `melt_runtime::native_job::JobHost`. The API process never reaches it: the dispatcher runs in the worker.
 //! - **The pinned source.** The retained snapshot is verified whole before anything starts. The job receives the
-//!   commit and the manifest digest in its environment. The snapshot's files reach the job only through a
-//!   read-only volume mount, which the native server does not provide yet, so a catalog entry with `source_mount`
-//!   is refused by the provider as unsupported. That refusal is the report, not a fallback.
+//!   commit and the manifest digest in its environment. A catalog entry with `source_mount` also gets the
+//!   snapshot's files, staged under `PLATFORM_TASK_VOLUME_ROOT` as a read-only volume that only this tenant,
+//!   project and source name. A provider whose launcher mounts no volume refuses the job by name: that refusal is
+//!   the report, not a fallback.
+//! - **Output files.** A catalog entry with `output_mount` gets a fresh writable volume. After the provider shows
+//!   the job ended, the files in it are collected as artifacts behind a fence (regular files only, bounded, no
+//!   symlink, nothing read while an incarnation may still write), then the volume is removed.
+//! - **Credentials.** A mode other than `none` runs only if the provider activated the job with a consumed receipt
+//!   (`native_job`). The inventory lists the grant while the job is alive.
 //! - **What is observed.** The exit (code or signal), the deadline, and the provider's log. A job that is still
 //!   alive past its deadline plus a short grace is stopped by its exact incarnation and fails
 //!   `deadline_exceeded`. Nothing is invented: an exit the provider did not observe is `exit_unobserved`.
@@ -26,8 +32,8 @@
 //!   resends the same requests and the provider starts nothing twice. A record that has no incarnation yet
 //!   re-asks the provider on the next lookup.
 //!
-//! What was not observed: a real container, the real fastenv server, a real task image, and any file the job
-//! writes (output volumes are not mounted). See the architecture document for the recorded limits.
+//! What was not observed: a real container, the real fastenv server and a real task image. See the architecture
+//! document for the recorded limits.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -77,6 +83,9 @@ pub struct TaskDef {
     /// Mount the retained snapshot read-only at this path.
     #[serde(default)]
     pub source_mount: Option<String>,
+    /// Mount a fresh writable volume at this path and collect the files the task leaves in it.
+    #[serde(default)]
+    pub output_mount: Option<String>,
 }
 
 fn none_mode() -> String {
@@ -129,6 +138,12 @@ impl Catalog {
             if d.source_mount.as_ref().is_some_and(|p| !p.starts_with('/')) {
                 return Err(at("source_mount must be an absolute path"));
             }
+            if d.output_mount.as_ref().is_some_and(|p| !p.starts_with('/')) {
+                return Err(at("output_mount must be an absolute path"));
+            }
+            if d.output_mount.is_some() && d.output_mount == d.source_mount {
+                return Err(at("source_mount and output_mount must differ"));
+            }
         }
         Ok(c)
     }
@@ -159,6 +174,11 @@ struct Record {
     cancel_requested: bool,
     /// This module stopped the job because it passed its deadline.
     deadline_stopped: bool,
+    /// The volumes staged for this operation (provider names), removed when the operation ends.
+    #[serde(default)]
+    source_volume: Option<String>,
+    #[serde(default)]
+    output_volume: Option<String>,
     /// The terminal report. Once set, the record never changes.
     finished: Option<Report>,
 }
@@ -178,7 +198,15 @@ pub struct TaskExecutor {
     grace: u64,
     /// One record changes at a time.
     lock: Mutex<()>,
+    /// Where the native server keeps its operator volumes (`<root>/<volume>`). Set when a catalog entry mounts one.
+    volume_root: Option<PathBuf>,
 }
+
+/// The most files, bytes per file and total bytes one task's output may publish.
+const MAX_OUTPUT_FILES: usize = 32;
+const MAX_OUTPUT_FILE_BYTES: u64 = 4 << 20;
+const MAX_OUTPUT_BYTES: u64 = 8 << 20;
+const MAX_OUTPUT_DEPTH: usize = 4;
 
 fn safe_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
@@ -193,7 +221,14 @@ impl TaskExecutor {
             clock: Arc::new(crate::ci_runs::now_secs),
             grace: DEADLINE_GRACE_SECS,
             lock: Mutex::new(()),
+            volume_root: None,
         }
+    }
+
+    /// The directory the native server keeps its volumes in. Without it a catalog entry with a mount is refused.
+    pub fn with_volume_root(mut self, root: PathBuf) -> TaskExecutor {
+        self.volume_root = Some(root);
+        self
     }
 
     /// The seconds past the deadline before the backstop stop (default [`DEADLINE_GRACE_SECS`]).
@@ -277,13 +312,20 @@ impl TaskExecutor {
             cpus: def.cpus,
             pids: def.pids,
             wall_clock_secs: def.deadline_secs,
-            source_mount: def.source_mount.as_ref().map(|p| SourceMount {
-                volume: format!(
-                    "src-{}",
-                    &r.manifest_digest[..16.min(r.manifest_digest.len())]
-                ),
-                path: p.clone(),
-            }),
+            source_mount: match (&def.source_mount, &r.source_volume) {
+                (Some(p), Some(v)) => Some(SourceMount {
+                    volume: v.clone(),
+                    path: p.clone(),
+                }),
+                _ => None,
+            },
+            output_mount: match (&def.output_mount, &r.output_volume) {
+                (Some(p), Some(v)) => Some(SourceMount {
+                    volume: v.clone(),
+                    path: p.clone(),
+                }),
+                _ => None,
+            },
         }
     }
 
@@ -306,6 +348,7 @@ impl TaskExecutor {
         reason: Option<&str>,
         exit: Option<JobExit>,
         logs: &str,
+        output: &Output,
     ) -> Vec<Artifact> {
         let result = json!({
             "operation": r.operation,
@@ -326,14 +369,21 @@ impl TaskExecutor {
             "commit_sha": r.commit_sha,
             "manifest_digest": r.manifest_digest,
             "incarnation": r.incarnation,
-            // The task's own output files are not collected: the native server mounts no output volume yet.
-            "output_files": "unsupported",
+            "credential_receipt_consumed": r.credentials_mode != "none" && r.incarnation.is_some(),
+            "output_files": output.describe(),
         });
         let result = serde_json::to_vec_pretty(&result).unwrap_or_default();
-        vec![
+        let mut all = vec![
             artifact("task-result.json", result, "application/json"),
             artifact("task.log", logs.as_bytes().to_vec(), "text/plain"),
-        ]
+        ];
+        all.extend(
+            output
+                .files
+                .iter()
+                .map(|(name, bytes)| artifact(name, bytes.clone(), "application/octet-stream")),
+        );
+        all
     }
 
     /// Record the terminal report. `alive` is whether any process of the job may still run.
@@ -346,6 +396,23 @@ impl TaskExecutor {
         logs: String,
         children: Option<Vec<Value>>,
     ) -> Result<Report, String> {
+        // Output files are read only once the provider shows the incarnation ended, and only for a task that ran.
+        let mut output = Output::default();
+        let (status, error) = match (status, exit, &r.output_volume) {
+            ("succeeded" | "failed", Some(JobExit::Code(_)), Some(vol)) => {
+                match self.collect_output(vol) {
+                    Ok(o) => {
+                        output = o;
+                        (status, error)
+                    }
+                    Err(e) => {
+                        output.refused = Some(e.clone());
+                        ("failed", Some(format!("task_output_refused: {e}")))
+                    }
+                }
+            }
+            _ => (status, error),
+        };
         let summary = match (&error, status) {
             (None, "succeeded") => Some(format!("task {} exited 0", r.operation)),
             (Some(e), _) => Some(e.clone()),
@@ -361,7 +428,7 @@ impl TaskExecutor {
             summary,
             error: error.clone(),
             logs: logs.clone(),
-            artifacts: self.artifacts(r, status, error.as_deref(), exit, &logs),
+            artifacts: self.artifacts(r, status, error.as_deref(), exit, &logs, &output),
             inventory: children.map(|c| Inventory {
                 children: Some(c),
                 credential_grants: Some(Vec::new()),
@@ -370,7 +437,131 @@ impl TaskExecutor {
         };
         r.finished = Some(report.clone());
         self.save(r)?;
+        self.release_volumes(r);
         Ok(report)
+    }
+
+    /// Remove the volumes staged for this operation. The job has ended, so nothing holds them.
+    fn release_volumes(&self, r: &Record) {
+        if let Some(root) = &self.volume_root {
+            for v in [&r.source_volume, &r.output_volume].into_iter().flatten() {
+                if !v.contains('/') && !v.starts_with('.') {
+                    let _ = fs::remove_dir_all(root.join(v));
+                }
+            }
+        }
+    }
+
+    /// Read the output volume. The fence: only regular files (a symlink, device or socket is refused), bounded in
+    /// count, depth and size, each named safely. A file is read without following a link.
+    fn collect_output(&self, volume: &str) -> Result<Output, String> {
+        let Some(root) = &self.volume_root else {
+            return Err("no volume root".into());
+        };
+        let base = root.join(volume);
+        let follow = crate::defeat::on(crate::defeat::Hook::FollowOutputSymlinks);
+        let mut out = Output::default();
+        let mut total = 0u64;
+        let mut stack = vec![(base.clone(), 0usize)];
+        let mut found: Vec<(String, PathBuf, u64)> = Vec::new();
+        while let Some((dir, depth)) = stack.pop() {
+            let entries = fs::read_dir(&dir).map_err(|e| format!("cannot read the volume: {e}"))?;
+            for entry in entries {
+                let entry = entry.map_err(|e| format!("cannot read the volume: {e}"))?;
+                let path = entry.path();
+                let rel = path
+                    .strip_prefix(&base)
+                    .map_err(|_| "path outside the volume".to_string())?
+                    .to_string_lossy()
+                    .to_string();
+                // DEFEAT HOOK (test build only, `defeat.rs`): follow links as `metadata` does.
+                let meta = if follow {
+                    fs::metadata(&path)
+                } else {
+                    fs::symlink_metadata(&path)
+                }
+                .map_err(|e| format!("{rel}: {e}"))?;
+                if meta.is_dir() {
+                    if depth + 1 > MAX_OUTPUT_DEPTH {
+                        return Err(format!("{rel}: too deep"));
+                    }
+                    stack.push((path, depth + 1));
+                } else if meta.is_file() {
+                    if meta.len() > MAX_OUTPUT_FILE_BYTES {
+                        return Err(format!("{rel}: over {MAX_OUTPUT_FILE_BYTES} bytes"));
+                    }
+                    total += meta.len();
+                    if total > MAX_OUTPUT_BYTES || found.len() >= MAX_OUTPUT_FILES {
+                        return Err("too much output".into());
+                    }
+                    found.push((rel, path, meta.len()));
+                } else {
+                    return Err(format!("{rel}: not a regular file"));
+                }
+            }
+        }
+        found.sort();
+        for (rel, path, _) in found {
+            let name = format!("output.{}", rel.replace('/', "__"));
+            if !crate::requests::valid_artifact_name(&name) {
+                return Err(format!("{rel}: not a publishable file name"));
+            }
+            let bytes = fs::read(&path).map_err(|e| format!("{rel}: {e}"))?;
+            out.files.push((name, bytes));
+        }
+        Ok(out)
+    }
+
+    /// Stage the pinned source as a read-only volume and make the empty output volume, before the provider hears
+    /// of the job. Content-addressed by tenant, project and manifest, so no volume is another tenant's.
+    fn stage(
+        &self,
+        r: &mut Record,
+        def: &TaskDef,
+        files_dir: &Path,
+        files: &[crate::requests::SnapshotFile],
+    ) -> Result<(), String> {
+        if def.source_mount.is_none() && def.output_mount.is_none() {
+            return Ok(());
+        }
+        let Some(root) = &self.volume_root else {
+            return Err("PLATFORM_TASK_VOLUME_ROOT is not set".into());
+        };
+        if def.source_mount.is_some() {
+            let tag = hex::encode(Sha256::digest(
+                format!("{}:{}:{}", r.tenant_id, r.project_id, r.manifest_digest).as_bytes(),
+            ));
+            let name = format!("src-{}", &tag[..24]);
+            let dest = root.join(&name);
+            if !dest.is_dir() {
+                let tmp = root.join(format!(".{name}.{}", r.operation_id));
+                let _ = fs::remove_dir_all(&tmp);
+                for f in files {
+                    if f.path.starts_with('/')
+                        || f.path.split('/').any(|c| c == ".." || c.is_empty())
+                    {
+                        let _ = fs::remove_dir_all(&tmp);
+                        return Err(format!("unsafe snapshot path {:?}", f.path));
+                    }
+                    let to = tmp.join(&f.path);
+                    if let Some(parent) = to.parent() {
+                        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                    }
+                    fs::copy(files_dir.join(&f.path), &to).map_err(|e| e.to_string())?;
+                }
+                fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
+                fs::rename(&tmp, &dest).map_err(|e| e.to_string())?;
+            }
+            r.source_volume = Some(name);
+        }
+        if def.output_mount.is_some() {
+            let name = format!("out-{}", r.operation_id);
+            let dest = root.join(&name);
+            let _ = fs::remove_dir_all(&dest);
+            fs::create_dir_all(&dest).map_err(|e| e.to_string())?;
+            r.output_volume = Some(name);
+        }
+        Ok(())
     }
 
     fn running(
@@ -390,7 +581,12 @@ impl TaskExecutor {
             error,
             inventory: children.map(|c| Inventory {
                 children: Some(c),
-                credential_grants: Some(Vec::new()),
+                // A credentialed job holds its grant while it is alive. A receipt is spent once at activation.
+                credential_grants: Some(if r.credentials_mode != "none" {
+                    vec![json!({"mode": r.credentials_mode, "incarnation": r.incarnation})]
+                } else {
+                    Vec::new()
+                }),
             }),
             ..Report::default()
         }
@@ -572,6 +768,27 @@ impl TaskExecutor {
     }
 }
 
+/// The files collected from the output volume.
+#[derive(Default)]
+struct Output {
+    files: Vec<(String, Vec<u8>)>,
+    refused: Option<String>,
+}
+
+impl Output {
+    fn describe(&self) -> Value {
+        if let Some(why) = &self.refused {
+            return json!({"refused": why});
+        }
+        if self.files.is_empty() {
+            return json!("unsupported");
+        }
+        json!({"collected": self.files.iter().map(|(n, b)| json!({
+            "name": n, "bytes": b.len(), "sha256": hex::encode(Sha256::digest(b)),
+        })).collect::<Vec<_>>()})
+    }
+}
+
 fn artifact(name: &str, bytes: Vec<u8>, mime: &str) -> Artifact {
     Artifact {
         name: name.into(),
@@ -624,9 +841,10 @@ impl Executor for TaskExecutor {
             return refuse(422, "unknown_task_operation");
         };
         // The pinned source is verified whole before anything starts.
-        if let Err(e) = crate::blueprint::verify_snapshot(&self.root, op) {
-            return refuse(422, &format!("retained_source_mismatch: {e}"));
-        }
+        let (manifest, files_dir) = match crate::blueprint::verify_snapshot(&self.root, op) {
+            Ok(v) => v,
+            Err(e) => return refuse(422, &format!("retained_source_mismatch: {e}")),
+        };
         let mut rec = Record {
             operation_id: op.operation_id.clone(),
             request_id: op.request_id.clone(),
@@ -647,8 +865,17 @@ impl Executor for TaskExecutor {
             started_unix: None,
             cancel_requested: false,
             deadline_stopped: false,
+            source_volume: None,
+            output_volume: None,
             finished: None,
         };
+        if let Err(e) = self.stage(&mut rec, def, &files_dir, &manifest.files) {
+            self.release_volumes(&rec);
+            return refuse(
+                422,
+                &format!("task_unsupported_by_provider: volumes: {e} (missing job-root-and-volume-mounts)"),
+            );
+        }
         // The intent is durable before the provider hears of it.
         if let Err(e) = self.save(&rec) {
             return Submit::Unknown { detail: e };
@@ -662,6 +889,7 @@ impl Executor for TaskExecutor {
                 missing,
             }) => {
                 self.remove(&op.operation_id);
+                self.release_volumes(&rec);
                 refuse(
                     422,
                     &format!(
@@ -674,6 +902,7 @@ impl Executor for TaskExecutor {
             }
             Err(JobError::Unavailable(m)) => {
                 self.remove(&op.operation_id);
+                self.release_volumes(&rec);
                 Submit::Unknown {
                     detail: format!("provider_unavailable: {m}"),
                 }
@@ -797,9 +1026,26 @@ pub fn from_env(root: &Path) -> Result<Option<Arc<TaskExecutor>>, String> {
             }
         },
     };
-    Ok(Some(Arc::new(
-        TaskExecutor::new(Arc::new(host), root.to_path_buf(), catalog).with_grace(grace),
-    )))
+    #[cfg(debug_assertions)]
+    {
+        use melt_runtime::native_job::JobDefeat;
+        // DEFEAT HOOKS (test build only, `defeat.rs`).
+        if crate::defeat::on(crate::defeat::Hook::SkipCredentialReceiptCheck) {
+            host.set_defeat(JobDefeat::SkipReceiptCheck);
+        }
+        if crate::defeat::on(crate::defeat::Hook::SkipReconnect) {
+            host.set_defeat(JobDefeat::NoReconnect);
+        }
+    }
+    let mut exec = TaskExecutor::new(Arc::new(host), root.to_path_buf(), catalog).with_grace(grace);
+    if let Ok(v) = std::env::var("PLATFORM_TASK_VOLUME_ROOT") {
+        let v = PathBuf::from(v);
+        if !v.is_absolute() || !v.is_dir() {
+            return Err("PLATFORM_TASK_VOLUME_ROOT must be an existing absolute directory".into());
+        }
+        exec = exec.with_volume_root(v);
+    }
+    Ok(Some(Arc::new(exec)))
 }
 
 /// The session ID that request IDs derive from. It is made once and kept, so a restart resends the same

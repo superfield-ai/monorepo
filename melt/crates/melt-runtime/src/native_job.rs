@@ -16,11 +16,16 @@
 //! - An outcome the provider reports `unknown` is [`JobError::Unknown`]. It is never retried as a new request.
 //! - Every call after the start names the exact incarnation the provider allocated. A job's name never stands in
 //!   for it.
-//! - A source mount is a read-only volume. The native server does not mount a volume into a job yet, so it
-//!   refuses such a job by name (`volumes` or `launcher`). That refusal is surfaced as unsupported.
-//! - `ccsd-proxy` and `file` credentials are admitted or refused by the provider's capabilities alone. This
-//!   module runs no activation, so a provider that lists `ccsd-proxy` still has nothing activated here: the job
-//!   is refused as unsupported (`credentials.activation`) instead of started without its credential.
+//! - A source mount is a read-only volume and an output mount is a writable one. A provider whose launcher
+//!   mounts no volume refuses such a job by name (`volumes` or `launcher`). That refusal is surfaced as
+//!   unsupported, never worked around.
+//! - A credential mode other than `none` starts only if the provider lists the mode, activates the prepared job,
+//!   and says the activation consumed a receipt (`receipt_consumed: true`). Anything else (the mode is not
+//!   offered, the activation is refused, or it succeeds with no consumed receipt) stops the exact incarnation
+//!   and is `Unsupported` (`credentials.activation`), so a job never runs without its credential.
+//! - A dropped connection is dialed again (`connect` knows the socket and the token). A read that was never
+//!   written is repeated. A mutation whose reply was lost is reconciled by asking the provider for the stored
+//!   operation under the same request ID, and is resent with that same ID only if the provider holds none.
 //!
 //! Evidence: `tests/native_job.rs` runs it against a stateful provider double (advisory). No real container ran.
 
@@ -33,7 +38,8 @@ use fastenv::backend::{
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::path::PathBuf;
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 /// The most log bytes one read returns.
@@ -61,6 +67,8 @@ pub struct JobSpec {
     pub wall_clock_secs: u64,
     /// A read-only volume of the pinned source, mounted at this path.
     pub source_mount: Option<SourceMount>,
+    /// A writable volume the job writes its output files to, mounted at this path.
+    pub output_mount: Option<SourceMount>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -187,10 +195,20 @@ pub enum JobDefeat {
     SkipStop,
     /// Weaken the profile: start under `native-service` whatever the job asked for.
     WeakenProfile,
+    /// Take an activation for a credentialed job as good without checking that it consumed a receipt.
+    SkipReceiptCheck,
+    /// Never dial a dropped connection again.
+    NoReconnect,
+}
+
+struct Dial {
+    socket: PathBuf,
+    token_file: PathBuf,
 }
 
 pub struct NativeJobs {
-    backend: Arc<dyn Backend>,
+    backend: RwLock<Arc<dyn Backend>>,
+    dial: Option<Dial>,
     deployment: DeploymentId,
     session: SessionId,
     op_wait: Duration,
@@ -225,6 +243,34 @@ fn unsupported(r: fastenv::backend::Refusal) -> JobError {
     }
 }
 
+fn no_activation(mode: &str, why: &str) -> JobError {
+    JobError::Unsupported {
+        field: "credentials.activation".into(),
+        reason: format!("mode {mode:?} needs an activation with a consumed receipt: {why}; the job is not run without it"),
+        missing: Some(format!("credentials:{mode}")),
+    }
+}
+
+/// Dial the operator's fastenv service socket with a job token.
+fn dial(
+    socket: &std::path::Path,
+    token_file: &std::path::Path,
+) -> Result<WireBackend<UnixTransport>, String> {
+    let token = std::fs::read_to_string(token_file)
+        .map_err(|e| format!("cannot read the job token {}: {e}", token_file.display()))?;
+    let t = UnixTransport::connect(socket).map_err(|e| {
+        format!(
+            "cannot reach the fastenv service at {}: {e}",
+            socket.display()
+        )
+    })?;
+    Ok(
+        WireBackend::connect_with_token(t, &[PROTOCOL_VERSION], token.trim())
+            .map_err(|e| format!("the fastenv service refused the connection: {e}"))?
+            .with_stream_dialer(Arc::new(UnixStreamDialer::new(socket))),
+    )
+}
+
 fn from_backend(e: BackendError) -> JobError {
     match e {
         BackendError::Refused(r) => unsupported(r),
@@ -236,7 +282,8 @@ fn from_backend(e: BackendError) -> JobError {
 impl NativeJobs {
     pub fn new(backend: Arc<dyn Backend>, deployment: &str, session: &str) -> Result<Self, String> {
         Ok(NativeJobs {
-            backend,
+            backend: RwLock::new(backend),
+            dial: None,
             deployment: DeploymentId::parse(deployment).map_err(|e| e.to_string())?,
             session: SessionId::parse(session).map_err(|e| e.to_string())?,
             op_wait: Duration::from_secs(10),
@@ -253,18 +300,50 @@ impl NativeJobs {
         deployment: &str,
         session: &str,
     ) -> Result<Self, String> {
-        let token = std::fs::read_to_string(token_file)
-            .map_err(|e| format!("cannot read the job token {}: {e}", token_file.display()))?;
-        let t = UnixTransport::connect(socket).map_err(|e| {
-            format!(
-                "cannot reach the fastenv service at {}: {e}",
-                socket.display()
-            )
-        })?;
-        let backend = WireBackend::connect_with_token(t, &[PROTOCOL_VERSION], token.trim())
-            .map_err(|e| format!("the fastenv service refused the connection: {e}"))?
-            .with_stream_dialer(Arc::new(UnixStreamDialer::new(socket)));
-        Self::new(Arc::new(backend), deployment, session)
+        let backend = dial(socket, token_file)?;
+        let mut jobs = Self::new(Arc::new(backend), deployment, session)?;
+        jobs.dial = Some(Dial {
+            socket: socket.to_path_buf(),
+            token_file: token_file.to_path_buf(),
+        });
+        Ok(jobs)
+    }
+
+    fn be(&self) -> Arc<dyn Backend> {
+        self.backend
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    /// Dial the socket again after the connection dropped. False when this client cannot (it was built over a
+    /// given backend, the socket is gone, or the token cannot be read): the caller then keeps its error.
+    fn reconnect(&self) -> bool {
+        #[cfg(any(test, debug_assertions))]
+        if self.defeat() == JobDefeat::NoReconnect {
+            return false;
+        }
+        let Some(d) = &self.dial else {
+            return false;
+        };
+        match dial(&d.socket, &d.token_file) {
+            Ok(b) => {
+                *self.backend.write().unwrap_or_else(|p| p.into_inner()) = Arc::new(b);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// A read-only call. One that was never written (or whose session ran out) is repeated once on a new
+    /// connection. A read has no effect, so a repeat is always safe.
+    fn read<T>(&self, f: impl Fn(&dyn Backend) -> Result<T, BackendError>) -> Result<T, JobError> {
+        match f(self.be().as_ref()) {
+            Err(BackendError::NotSent(_) | BackendError::SessionExpired) if self.reconnect() => {
+                f(self.be().as_ref()).map_err(from_backend)
+            }
+            other => other.map_err(from_backend),
+        }
     }
 
     pub fn with_op_wait(mut self, wait: Duration) -> Self {
@@ -309,9 +388,34 @@ impl NativeJobs {
         })
     }
 
+    /// Submit once. A request never written is sent again on a new connection. A request written whose reply was
+    /// lost is reconciled: on a new connection the provider is asked for the stored operation under the same
+    /// request ID, and the request is resent with that same ID only if the provider holds none.
+    fn submit_reconciled(&self, env: &Envelope) -> Result<Operation, JobError> {
+        let first = match self.be().submit(env) {
+            Err(BackendError::NotSent(_) | BackendError::SessionExpired) if self.reconnect() => {
+                self.be().submit(env)
+            }
+            other => other,
+        }
+        .map_err(from_backend)?;
+        if let OperationState::Unknown { reason } = &first.state {
+            if reason.starts_with("no reply after the request was sent") && self.reconnect() {
+                match self.be().operation(&self.session, &env.request) {
+                    Ok(op) => return Ok(op),
+                    Err(BackendError::Refused(_)) => {
+                        return self.be().submit(env).map_err(from_backend)
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
+        Ok(first)
+    }
+
     /// Submit and wait for a settled answer. `Pending` past the wait is `Unknown`.
     fn send(&self, env: &Envelope) -> Result<Value, JobError> {
-        let first = self.backend.submit(env).map_err(from_backend)?;
+        let first = self.submit_reconciled(env)?;
         let started = Instant::now();
         let mut op: Operation = first;
         loop {
@@ -324,10 +428,7 @@ impl NativeJobs {
                         return Err(JobError::Unknown("still pending at the deadline".into()));
                     }
                     std::thread::sleep(Duration::from_millis(20));
-                    op = self
-                        .backend
-                        .operation(&self.session, &env.request)
-                        .map_err(from_backend)?;
+                    op = self.read(|b| b.operation(&self.session, &env.request))?;
                 }
             }
         }
@@ -341,17 +442,14 @@ impl NativeJobs {
         credentials_mode: &str,
         spec: ServiceSpec,
     ) -> Result<JobStart, JobError> {
-        if credentials_mode != "none" {
-            // Activation is not wired to jobs. A mode that needs it would start the job without its credential.
-            return Err(JobError::Unsupported {
-                field: "credentials.activation".into(),
-                reason: format!(
-                    "mode {credentials_mode:?} needs an activation this client does not run; the job is not started without it"
-                ),
-                missing: Some(format!("credentials:{credentials_mode}")),
-            });
+        let caps = self.read(|b| b.capabilities())?;
+        let credentialed = credentials_mode != "none";
+        if credentialed && !caps.credential_modes.iter().any(|m| m == credentials_mode) {
+            return Err(no_activation(
+                credentials_mode,
+                "the provider does not offer this mode",
+            ));
         }
-        let caps = self.backend.capabilities().map_err(from_backend)?;
         let create = self.envelope(id, "create", None, None, Mutation::Create { spec })?;
         // Admit the whole plan before any side effect.
         caps.admit(&create).map_err(unsupported)?;
@@ -372,10 +470,34 @@ impl NativeJobs {
             Mutation::Activate,
         )?;
         caps.admit(&activate).map_err(unsupported)?;
-        self.send(&activate)?;
-        Ok(JobStart {
-            incarnation: inc.to_string(),
-        })
+        let activated = self.send(&activate);
+        if !credentialed {
+            activated?;
+            return Ok(JobStart {
+                incarnation: inc.to_string(),
+            });
+        }
+        // The receipt check: a credentialed job runs only if the provider says the activation consumed a receipt.
+        let consumed =
+            matches!(&activated, Ok(v) if v.get("receipt_consumed") == Some(&Value::Bool(true)));
+        #[cfg(any(test, debug_assertions))]
+        let consumed =
+            consumed || (activated.is_ok() && self.defeat() == JobDefeat::SkipReceiptCheck);
+        if consumed {
+            return Ok(JobStart {
+                incarnation: inc.to_string(),
+            });
+        }
+        let why = match activated {
+            // The outcome is not known: it is never retried as a new request, and the job is not stopped on a guess.
+            Err(e @ (JobError::Unknown(_) | JobError::Unavailable(_))) => return Err(e),
+            Err(e) => format!("the provider did not activate the job: {e}"),
+            Ok(_) => "the activation succeeded and reported no consumed receipt".to_string(),
+        };
+        // Nothing may run without its credential. Stop the exact incarnation, then report what is missing.
+        let _ = self.stop_wire(id, &inc.to_string(), 0);
+        let _ = self.remove_wire(id, &inc);
+        Err(no_activation(credentials_mode, &why))
     }
 
     /// Admit a create against the provider's capabilities without sending anything. A refusal names the field and the
@@ -395,7 +517,7 @@ impl NativeJobs {
                 missing: Some(format!("credentials:{credentials_mode}")),
             });
         }
-        let caps = self.backend.capabilities().map_err(from_backend)?;
+        let caps = self.read(|b| b.capabilities())?;
         let create = self.envelope(id, "create", None, None, Mutation::Create { spec })?;
         caps.admit(&create).map_err(unsupported)
     }
@@ -406,7 +528,7 @@ impl NativeJobs {
         id: &str,
     ) -> Result<Option<fastenv::backend::ServiceView>, JobError> {
         let scope = self.scope(id)?;
-        let snap = self.backend.snapshot(&scope).map_err(from_backend)?;
+        let snap = self.read(|b| b.snapshot(&scope))?;
         Ok(snap.services.into_iter().find(|s| s.scope == scope))
     }
 
@@ -431,6 +553,19 @@ impl NativeJobs {
             Err(JobError::Failed(_)) => Ok(()),
             Err(e) => Err(e),
         }
+    }
+
+    /// Remove an incarnation that ended, so an abandoned start leaves nothing behind. The provider refuses a
+    /// remove of one still alive, which is the state wanted: the caller ignores the answer.
+    fn remove_wire(&self, id: &str, inc: &fastenv::backend::IncarnationId) -> Result<(), JobError> {
+        let env = self.envelope(
+            id,
+            &format!("remove:{inc}"),
+            None,
+            Some(inc.clone()),
+            Mutation::Remove,
+        )?;
+        self.send(&env).map(|_| ())
     }
 
     fn wire_spec(&self, job: &JobSpec) -> ServiceSpec {
@@ -471,6 +606,11 @@ impl NativeJobs {
                     path: m.path.clone(),
                     read_only: true,
                 })
+                .chain(job.output_mount.iter().map(|m| VolumeMount {
+                    name: m.volume.clone(),
+                    path: m.path.clone(),
+                    read_only: false,
+                }))
                 .collect(),
             files: Vec::new(),
             readiness: None,
@@ -489,7 +629,7 @@ fn incarnation_of(v: &Value) -> Result<fastenv::backend::IncarnationId, JobError
 
 impl JobHost for NativeJobs {
     fn capabilities(&self) -> Result<JobCapabilities, JobError> {
-        let c = self.backend.capabilities().map_err(from_backend)?;
+        let c = self.read(|b| b.capabilities())?;
         Ok(JobCapabilities {
             provider: c.provider,
             profiles: c.profiles,
@@ -504,7 +644,7 @@ impl JobHost for NativeJobs {
 
     fn observe(&self, id: &str) -> Result<JobObservation, JobError> {
         let scope = self.scope(id)?;
-        let snap = self.backend.snapshot(&scope).map_err(from_backend)?;
+        let snap = self.read(|b| b.snapshot(&scope))?;
         let Some(v) = snap.services.iter().find(|s| s.scope == scope) else {
             return Ok(JobObservation {
                 phase: JobPhase::Absent,
@@ -540,16 +680,15 @@ impl JobHost for NativeJobs {
     fn logs(&self, incarnation: &str) -> Result<String, JobError> {
         let inc = fastenv::backend::IncarnationId::parse(incarnation)
             .map_err(|e| JobError::Failed(e.to_string()))?;
-        let stream = self
-            .backend
-            .logs(
+        let stream = self.read(|b| {
+            b.logs(
                 &inc,
                 LogCursor {
                     segment: 0,
                     offset: 0,
                 },
             )
-            .map_err(from_backend)?;
+        })?;
         let mut out = String::new();
         let until = Instant::now() + self.op_wait.min(Duration::from_secs(5));
         loop {
