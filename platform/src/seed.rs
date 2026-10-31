@@ -26,7 +26,7 @@ use melt_data::seed::{Seed, SeedError, Stmt};
 use melt_pg::{Connection, PgError};
 
 /// Bump on every schema change.
-pub const SCHEMA_VERSION: i32 = 30;
+pub const SCHEMA_VERSION: i32 = 31;
 
 /// Repositories, pairings, agents, claims, and recoveries.
 const PLATFORM_DDL: &[&str] = &[
@@ -325,12 +325,18 @@ pub fn seed() -> &'static Seed {
             .chain(crate::eula::EULA_DDL)
             // Stored company surfaces, their evidence, publications and browser proofs (`surfaces.rs`).
             .chain(crate::surfaces::DDL)
+            // Enrolled collectors (deployment and incarnation attribution) and the versioned retention policy
+            // (`telemetry.rs`). The `episodes` store itself follows the audit roles, whose `platform_app` it grants.
+            .chain(crate::telemetry::DDL)
             // melt-queue's task table: usage events wait here until the ledger records them.
             .chain(melt_queue::QUEUE_DDL)
             // melt-data's audit log, which melt-queue's sweep writes before it resets a claim, and which
             // records every Git push and fetch (`git_audit`). It lives in the app database for now. Its owner is
             // a role the application cannot assume, and the application holds INSERT and SELECT only.
             .chain(AUDIT_ROLES_DDL)
+            // The telemetry store melt-telemetry owns, and the application's grants on it (`telemetry.rs`).
+            .chain(melt_telemetry::store::EPISODES_DDL)
+            .chain(crate::telemetry::EPISODES_GRANTS)
             .chain(melt_data::audit::AUDIT_DDL)
             .chain(AUDIT_APPEND_ONLY_DDL)
             .chain(AUDIT_OWNERSHIP_DDL)

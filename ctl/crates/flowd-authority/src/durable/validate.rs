@@ -61,6 +61,13 @@ pub struct RequestPolicy {
     /// The workflow (manifest) digest the authority resolved from policy,
     /// by project id.
     pub resolved_workflow_digests: HashMap<String, String>,
+    /// Projects whose expected workflow digest the execution backend
+    /// compares against the manifest it resolves at admission, because the
+    /// digest depends on the source object and cannot be fixed per project
+    /// (`ctl/docs/flowd-transports.md` 7.1.1). The backend refuses a
+    /// difference before anything runs. Every other project keeps the
+    /// deny-by-default rule above.
+    pub engine_resolved_digests: HashSet<String>,
 }
 
 impl RequestPolicy {
@@ -82,6 +89,11 @@ impl RequestPolicy {
 
     pub fn issue_workspace(mut self, workspace: &str) -> Self {
         self.issued_workspaces.insert(workspace.to_string());
+        self
+    }
+
+    pub fn defer_workflow_digest_to_engine(mut self, project_id: &str) -> Self {
+        self.engine_resolved_digests.insert(project_id.to_string());
         self
     }
 
@@ -342,6 +354,13 @@ fn check_env(policy: &RequestPolicy, spec: &ExecutionSpec) -> Result<(), Refusal
 
 fn check_digest(policy: &RequestPolicy, spec: &ExecutionSpec) -> Result<(), Refusal> {
     if spec.workflow_digest.is_empty() {
+        return Ok(());
+    }
+    if policy.engine_resolved_digests.contains(&spec.project_id)
+        && !policy
+            .resolved_workflow_digests
+            .contains_key(&spec.project_id)
+    {
         return Ok(());
     }
     match policy.resolved_workflow_digests.get(&spec.project_id) {

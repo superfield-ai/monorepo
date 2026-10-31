@@ -1,0 +1,1325 @@
+//! Wires the scheduler to a deployment: the `QueueApi` over `melt-queue`'s registry and the authenticated QUIC
+//! transport, the `Launcher` over the fastenv native provider, and one runnable loop.
+//!
+//! Canonical: `melt/docs/design/scheduler.md` ("The launcher and queue adapters, as implemented") and
+//! `melt/docs/design/deploy.md`. Plan: melt-scheduler-launcher-and-queue-adapters.
+//!
+//! Why this crate. `melt-runtime` owns the `Scheduler`, `QueueApi` and `Launcher` and cannot depend on
+//! `melt-queue`, which dev-depends on `melt-runtime`. `melt-worker` must stay free of the launcher and a
+//! database. `melt-cli` already links `melt-runtime`, `melt-worker` and `fastenv` and owns the deployment
+//! wiring (`native_deploy`), so the adapter lives here. This adds no crate (`melt/docs/decisions.md` rejected a
+//! new crate for the scheduler) and `melt-queue` is only a dev-dependency, used by the tests that run the
+//! real registry. The scheduler process holds no database credentials: it reaches the registry through the API
+//! server (`scheduler.pending`, `scheduler.workers`, `scheduler.idle`, `worker.drain`, `worker.finish`).
+//!
+//! Rules this file keeps:
+//! - The legacy launcher stays the default. [`wire`] refuses anything but an explicit native selection, and a
+//!   refusal never falls back to the legacy launcher.
+//! - An operation the API server does not offer is refused by name and read as unobserved, never as an answer.
+//!   The oldest pending task's age is not offered, so the queue-to-work budget is not observed (`None`).
+//! - A transport failure is `Unavailable`, which the scheduler reads as unknown, never as empty or idle.
+//! - Report ages arrive in whole seconds. The adapter reports the upper bound of the second, so a worker is
+//!   never judged fresher than it is.
+//!
+//! The module is library wiring with no `melt` command yet, so nothing in the binary calls it. The allowance
+//! below is for that, and goes when a command wires it.
+#![allow(dead_code)]
+
+use fastenv::backend::{Backend, DeploymentId, ServiceId, ServiceSpec, SessionId};
+use fastenv::journal::Clock;
+use fastenv::reservations::Reservations;
+use melt_runtime::native::Selection;
+use melt_runtime::provider_migration::Observed;
+use melt_runtime::scheduler_controller::{
+    FastenvController, QueueApi, QueueRefusal, QueueView, ScaleConfig, Scheduler, TickReport,
+    TriggerConfig, WorkerReg, WorkerView,
+};
+use melt_runtime::scheduler_launcher::{
+    NativeLauncher, NativeLauncherConfig, OrphanFinding, OrphanPolicy, ReservationsAuthority,
+};
+use melt_worker::transport::{QuicControllerClient, WorkerRow, WorkerScope};
+use melt_worker::ApiError;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+/// The queue operations this adapter implements over the transport, by name.
+pub const SUPPORTED: [&str; 5] = [
+    "pending",
+    "workers",
+    "idle_workers",
+    "begin_drain",
+    "finish_drain",
+];
+
+/// The queue facts the API server does not offer, and why. Each is read as unobserved.
+pub const UNSUPPORTED: [(&str, &str); 1] = [(
+    "oldest_pending_age",
+    "scheduler.pending returns a count only: the queue-to-work budget is not observed",
+)];
+
+/// `QueueApi` over the authenticated QUIC transport. One adapter serves one agent type of one tenant.
+pub struct QuicQueueApi {
+    client: QuicControllerClient,
+    agent_type: String,
+}
+
+impl QuicQueueApi {
+    pub fn new(client: QuicControllerClient, agent_type: &str) -> QuicQueueApi {
+        QuicQueueApi {
+            client,
+            agent_type: agent_type.to_owned(),
+        }
+    }
+
+    fn scope(&self, worker_id: &str, incarnation: &str) -> WorkerScope {
+        WorkerScope {
+            tenant: self.client.tenant().to_owned(),
+            agent_type: self.agent_type.clone(),
+            worker_id: worker_id.to_owned(),
+            incarnation: incarnation.to_owned(),
+        }
+    }
+
+    /// A call for another agent type is refused by name. The adapter is bound to one.
+    fn bound<T>(&self, op: &str, agent_type: &str) -> Result<(), Observed<T>> {
+        if agent_type == self.agent_type {
+            Ok(())
+        } else {
+            Err(Observed::Unknown {
+                operation: format!(
+                    "{op}: adapter is bound to type {}, refused {agent_type}",
+                    self.agent_type
+                ),
+            })
+        }
+    }
+}
+
+/// How an API error reads to the scheduler: the server said no for a reason it named, or it did not answer.
+fn observed<T>(op: &str, e: ApiError) -> Observed<T> {
+    match e {
+        ApiError::Transient(_) => Observed::Unavailable,
+        ApiError::Unsupported(m) => Observed::Unknown {
+            operation: format!("{op}: unsupported operation: {m}"),
+        },
+        ApiError::Rejected(m) => Observed::Unknown {
+            operation: format!("{op}: refused: {m}"),
+        },
+    }
+}
+
+fn refusal(e: ApiError) -> QueueRefusal {
+    match e {
+        ApiError::Rejected(m) if m.starts_with("not_accepting") => QueueRefusal::NotAccepting,
+        ApiError::Rejected(m) if m.contains("unknown worker") => QueueRefusal::UnknownWorker,
+        ApiError::Rejected(m) | ApiError::Unsupported(m) | ApiError::Transient(m) => {
+            QueueRefusal::Unavailable(m)
+        }
+    }
+}
+
+fn reg_of(state: &str) -> Option<WorkerReg> {
+    match state {
+        "starting" => Some(WorkerReg::Starting),
+        "accepting" => Some(WorkerReg::Accepting),
+        "draining" => Some(WorkerReg::Draining),
+        "stopped" => Some(WorkerReg::Stopped),
+        _ => None,
+    }
+}
+
+fn view_of(r: WorkerRow) -> Result<WorkerView, String> {
+    let state = reg_of(&r.state).ok_or_else(|| format!("unknown worker state {:?}", r.state))?;
+    Ok(WorkerView {
+        worker_id: r.worker_id,
+        incarnation: r.incarnation,
+        state,
+        slots: r.slots,
+        free_slots: r.free_slots,
+        // Whole seconds floor the age, so the upper bound of the second is the safe reading.
+        report_age_ms: r.report_age_secs.map(|s| s.saturating_mul(1000) + 999),
+        reported_claims: r.reported_claims,
+    })
+}
+
+/// Seconds, rounded the way that never makes a worker look idler or fresher than the scheduler's ms bound.
+fn ceil_secs(ms: u64) -> u32 {
+    u32::try_from(ms.div_ceil(1000)).unwrap_or(u32::MAX)
+}
+
+fn floor_secs(ms: u64) -> u32 {
+    u32::try_from(ms / 1000).unwrap_or(u32::MAX)
+}
+
+impl QueueApi for QuicQueueApi {
+    fn pending(&self, agent_type: &str) -> Observed<QueueView> {
+        if let Err(o) = self.bound("pending", agent_type) {
+            return o;
+        }
+        match self.client.pending(agent_type) {
+            Ok(pending) => Observed::Known(QueueView {
+                pending,
+                oldest_pending_age_ms: None,
+            }),
+            Err(e) => observed("pending", e),
+        }
+    }
+
+    fn workers(&self, agent_type: &str) -> Observed<Vec<WorkerView>> {
+        if let Err(o) = self.bound("workers", agent_type) {
+            return o;
+        }
+        match self.client.workers(agent_type) {
+            Ok(rows) => {
+                let mut out = Vec::new();
+                for r in rows {
+                    match view_of(r) {
+                        Ok(v) => out.push(v),
+                        // A row this adapter cannot read makes the whole list unobserved.
+                        Err(why) => {
+                            return Observed::Unknown {
+                                operation: format!("workers: {why}"),
+                            }
+                        }
+                    }
+                }
+                Observed::Known(out)
+            }
+            Err(e) => observed("workers", e),
+        }
+    }
+
+    fn idle_workers(
+        &self,
+        agent_type: &str,
+        idle_after_ms: u64,
+        stale_after_ms: u64,
+    ) -> Observed<Vec<String>> {
+        if let Err(o) = self.bound("idle_workers", agent_type) {
+            return o;
+        }
+        // Idle rounds up and the stale bound rounds down: both can only list fewer workers.
+        match self.client.idle_workers(
+            agent_type,
+            ceil_secs(idle_after_ms),
+            floor_secs(stale_after_ms),
+        ) {
+            Ok(ids) => Observed::Known(ids),
+            Err(e) => observed("idle_workers", e),
+        }
+    }
+
+    fn begin_drain(&self, worker_id: &str, incarnation: &str) -> Result<Vec<String>, QueueRefusal> {
+        self.client
+            .begin_drain(&self.scope(worker_id, incarnation))
+            .map(|r| r.owned_claims)
+            .map_err(refusal)
+    }
+
+    fn finish_drain(
+        &self,
+        worker_id: &str,
+        incarnation: &str,
+        forced: bool,
+    ) -> Result<Vec<String>, QueueRefusal> {
+        self.client
+            .finish_drain(&self.scope(worker_id, incarnation), forced)
+            .map(|r| r.abandoned)
+            .map_err(refusal)
+    }
+}
+
+/// Everything one deployment's scheduler needs.
+pub struct WireConfig {
+    pub selection: Selection,
+    pub scale: ScaleConfig,
+    pub deployment: String,
+    pub service: String,
+    pub principal: String,
+    pub session: String,
+    pub generation: u64,
+    pub template: ServiceSpec,
+    pub orphans: OrphanPolicy,
+    pub state_dir: std::path::PathBuf,
+}
+
+pub type NativeScheduler = Scheduler<FastenvController, QuicQueueApi, Arc<NativeLauncher>>;
+
+pub struct Wired {
+    pub scheduler: NativeScheduler,
+    pub launcher: Arc<NativeLauncher>,
+}
+
+/// Build the scheduler over the FastEnv authority, the QUIC queue adapter and the native launcher. Only an
+/// explicit native selection builds. The legacy default is never a fallback.
+pub fn wire(
+    cfg: WireConfig,
+    authority: Arc<Reservations>,
+    backend: Arc<dyn Backend>,
+    queue: QuicControllerClient,
+    clock: Arc<dyn Clock>,
+) -> Result<Wired, String> {
+    match &cfg.selection {
+        Selection::Native { .. } => {}
+        Selection::Legacy => {
+            return Err(
+                "the scheduler runs only for an explicit native selection (provider: fastenv, tier: grant): the legacy launcher is the default and is not switched implicitly"
+                    .into(),
+            )
+        }
+    }
+    let deployment = DeploymentId::parse(&cfg.deployment).map_err(|e| e.to_string())?;
+    let service = ServiceId::parse(&cfg.service).map_err(|e| e.to_string())?;
+    let launcher = Arc::new(NativeLauncher::new(
+        backend,
+        Arc::new(ReservationsAuthority {
+            reservations: Arc::clone(&authority),
+            principal: cfg.principal.clone(),
+            deployment: deployment.clone(),
+        }),
+        NativeLauncherConfig {
+            deployment,
+            service,
+            agent_type: cfg.scale.agent_type.clone(),
+            session: SessionId::parse(&cfg.session).map_err(|e| e.to_string())?,
+            template: cfg.template,
+            orphans: cfg.orphans,
+            stop_grace_secs: (cfg.scale.drain_grace_ms / 1000).max(1),
+            op_wait: Duration::from_millis(cfg.scale.budgets.ready_ms.max(1_000)),
+        },
+    )?);
+    let controller = FastenvController::new(
+        authority,
+        &cfg.principal,
+        &cfg.deployment,
+        &cfg.service,
+        &cfg.session,
+        cfg.generation,
+        &cfg.scale,
+    )?;
+    let api = QuicQueueApi::new(queue, &cfg.scale.agent_type);
+    let scheduler = Scheduler::new(
+        cfg.scale,
+        &TriggerConfig::Queue,
+        controller,
+        api,
+        Arc::clone(&launcher),
+        clock,
+        &cfg.state_dir,
+    )?;
+    Ok(Wired {
+        scheduler,
+        launcher,
+    })
+}
+
+/// Run reconcile passes until `stop`. Each pass first reports the processes found under a bound replica's name
+/// that the authority does not bind, then ticks. Returns the number of ticks. The caller owns the thread.
+pub fn run_loop(
+    w: &mut Wired,
+    stop: &AtomicBool,
+    mut observe: impl FnMut(&TickReport, &[OrphanFinding]),
+) -> u64 {
+    let mut ticks = 0;
+    while !stop.load(Ordering::SeqCst) {
+        if w.scheduler.due() {
+            let findings = w.launcher.reconcile_orphans();
+            let report = w.scheduler.tick();
+            ticks += 1;
+            observe(&report, &findings);
+        } else {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    ticks
+}
+
+// Evidence class: ADVISORY. These tests run the real adapter, the real QUIC client and server (mutual TLS), the
+// real `fastenv::reservations::Reservations` authority and the real `NativeLauncher`. The API server is a stub
+// (`Stub`) that answers the operations of `melt-queue`'s `WorkerApiHandler` from a table and checks the caller's
+// certificate fingerprint. The provider is a small stateful double. The real registry on Postgres is covered by
+// `real_queue_tests` below, which needs the Postgres harness.
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fastenv::backend::*;
+    use fastenv::quota::admission::{DomainConfig, Ledger, Resources, DOMAIN};
+    use fastenv::reservations::{DurableRecord, Liveness, Settings};
+    use melt_quic::{BlockingServer, Identity, Trust};
+    use serde_json::{json, Value};
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+    use std::sync::atomic::AtomicU64;
+    use std::sync::Mutex;
+
+    pub(super) struct Dir(pub PathBuf);
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    static N: AtomicU64 = AtomicU64::new(0);
+
+    pub(super) fn tmp(prefix: &str) -> Dir {
+        let p = std::env::temp_dir().join(format!(
+            "{prefix}-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::SeqCst)
+        ));
+        std::fs::create_dir_all(&p).unwrap();
+        Dir(p)
+    }
+
+    fn openssl(dir: &Path, args: &[&str]) {
+        let out = Command::new("openssl")
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .expect("openssl runs");
+        assert!(
+            out.status.success(),
+            "openssl {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    pub(super) struct Pki {
+        pub dir: Dir,
+        pub ca: Vec<u8>,
+    }
+
+    impl Pki {
+        pub fn new() -> Pki {
+            let dir = tmp("melt-sched-pki");
+            let p = &dir.0;
+            openssl(
+                p,
+                &[
+                    "req",
+                    "-x509",
+                    "-newkey",
+                    "ec",
+                    "-pkeyopt",
+                    "ec_paramgen_curve:prime256v1",
+                    "-nodes",
+                    "-keyout",
+                    "ca.key",
+                    "-out",
+                    "ca.pem",
+                    "-days",
+                    "2",
+                    "-subj",
+                    "/CN=melt-sched-test-ca",
+                    "-addext",
+                    "basicConstraints=critical,CA:TRUE",
+                    "-addext",
+                    "keyUsage=critical,keyCertSign",
+                ],
+            );
+            std::fs::write(
+                p.join("ext.cnf"),
+                "subjectAltName=IP:127.0.0.1,DNS:localhost\nbasicConstraints=CA:FALSE\n",
+            )
+            .unwrap();
+            let ca = std::fs::read(p.join("ca.pem")).unwrap();
+            Pki { dir, ca }
+        }
+        pub fn trust(&self) -> Trust {
+            Trust::from_ca_pem(&self.ca).unwrap()
+        }
+        pub fn issue(&self, name: &str) -> Identity {
+            let p = &self.dir.0;
+            let (key, csr, pem) = (
+                format!("{name}.key"),
+                format!("{name}.csr"),
+                format!("{name}.pem"),
+            );
+            openssl(
+                p,
+                &[
+                    "req",
+                    "-newkey",
+                    "ec",
+                    "-pkeyopt",
+                    "ec_paramgen_curve:prime256v1",
+                    "-nodes",
+                    "-keyout",
+                    &key,
+                    "-out",
+                    &csr,
+                    "-subj",
+                    &format!("/CN={name}"),
+                ],
+            );
+            openssl(
+                p,
+                &[
+                    "x509",
+                    "-req",
+                    "-in",
+                    &csr,
+                    "-CA",
+                    "ca.pem",
+                    "-CAkey",
+                    "ca.key",
+                    "-CAcreateserial",
+                    "-out",
+                    &pem,
+                    "-days",
+                    "2",
+                    "-extfile",
+                    "ext.cnf",
+                ],
+            );
+            Identity::from_pem(
+                &std::fs::read(p.join(&pem)).unwrap(),
+                &std::fs::read(p.join(&key)).unwrap(),
+            )
+            .unwrap()
+        }
+    }
+
+    #[derive(Default)]
+    pub(super) struct StubState {
+        pub pending: u64,
+        pub workers: Vec<Value>,
+        pub idle: Vec<String>,
+        pub claims: Vec<String>,
+        /// Operations the server does not offer.
+        pub not_offered: BTreeSet<String>,
+        pub fail_status: Option<u16>,
+        pub calls: Vec<(String, Value)>,
+    }
+
+    pub(super) struct Stub {
+        pub state: Arc<Mutex<StubState>>,
+        pub server: BlockingServer,
+    }
+
+    pub(super) fn stub(pki: &Pki, controller: &Identity, server_id: &Identity) -> Stub {
+        let state = Arc::new(Mutex::new(StubState::default()));
+        let st = Arc::clone(&state);
+        let ctrl_fp = controller.fingerprint();
+        let server = BlockingServer::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            server_id,
+            &pki.trust(),
+            move |peer, head, body| {
+                let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                let mut g = st.lock().unwrap();
+                g.calls.push((head.op.clone(), req.clone()));
+                let reply = |s: u16, v: Value| (s, v.to_string().into_bytes());
+                if let Some(s) = g.fail_status {
+                    return reply(s, json!({"error": "transient", "message": "down"}));
+                }
+                if g.not_offered.contains(&head.op) {
+                    return reply(404, json!({"error": "unsupported_op", "message": "unknown worker API operation"}));
+                }
+                if peer.fingerprint != ctrl_fp {
+                    return reply(403, json!({"error": "forbidden_caller", "message": "not a controller"}));
+                }
+                match head.op.as_str() {
+                    "scheduler.pending" => reply(200, json!({"pending": g.pending})),
+                    "scheduler.workers" => reply(200, json!({"workers": g.workers})),
+                    "scheduler.idle" => reply(200, json!({"workers": g.idle})),
+                    "worker.drain" => {
+                        let known = g.workers.iter().any(|w| {
+                            w["worker_id"] == req["worker_id"] && w["incarnation"] == req["incarnation"]
+                        });
+                        if !known {
+                            return reply(403, json!({"error": "worker_binding_mismatch", "message": "not enrolled under this incarnation"}));
+                        }
+                        for w in g.workers.iter_mut().filter(|w| w["worker_id"] == req["worker_id"]) {
+                            w["state"] = json!("draining");
+                        }
+                        reply(200, json!({"state": "draining", "owned_claims": g.claims}))
+                    }
+                    "worker.finish" => {
+                        if !g.claims.is_empty() && req["forced"] != json!(true) {
+                            return reply(409, json!({"error": "not_accepting", "message": "live claims"}));
+                        }
+                        reply(200, json!({"abandoned": g.claims}))
+                    }
+                    _ => reply(404, json!({"error": "unsupported_op", "message": "unknown worker API operation"})),
+                }
+            },
+        )
+        .unwrap();
+        Stub { state, server }
+    }
+
+    struct Fixture {
+        _pki: Pki,
+        stub: Stub,
+        api: QuicQueueApi,
+        client_id: Identity,
+    }
+
+    fn worker_row(id: &str, inc: &str, state: &str, age: Option<u64>) -> Value {
+        json!({"worker_id": id, "incarnation": inc, "state": state, "slots": 2, "free_slots": 1,
+               "report_age_secs": age, "reported_claims": ["t1"]})
+    }
+
+    fn fixture() -> Fixture {
+        let pki = Pki::new();
+        let server_id = pki.issue("server");
+        let client_id = pki.issue("controller");
+        let stub = stub(&pki, &client_id, &server_id);
+        let client = QuicControllerClient::connect(
+            stub.server.local_addr(),
+            "localhost",
+            &client_id,
+            &pki.trust(),
+            "tenant_a",
+        )
+        .unwrap();
+        Fixture {
+            api: QuicQueueApi::new(client, "render"),
+            _pki: pki,
+            stub,
+            client_id,
+        }
+    }
+
+    #[test]
+    fn reads_map_through_the_transport_and_unobserved_facts_stay_unobserved() {
+        let f = fixture();
+        {
+            let mut g = f.stub.state.lock().unwrap();
+            g.pending = 7;
+            g.workers = vec![
+                worker_row("w1", "i1", "accepting", Some(3)),
+                worker_row("w2", "i2", "starting", None),
+            ];
+        }
+        match f.api.pending("render") {
+            Observed::Known(v) => {
+                assert_eq!(v.pending, 7);
+                assert_eq!(v.oldest_pending_age_ms, None, "the API offers a count only");
+            }
+            other => panic!("{other:?}"),
+        }
+        match f.api.workers("render") {
+            Observed::Known(ws) => {
+                assert_eq!(ws.len(), 2);
+                assert_eq!(ws[0].state, WorkerReg::Accepting);
+                // 3 whole seconds is read as the upper bound of the second.
+                assert_eq!(ws[0].report_age_ms, Some(3_999));
+                assert_eq!(ws[0].reported_claims, vec!["t1".to_owned()]);
+                assert_eq!(ws[1].report_age_ms, None);
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(UNSUPPORTED[0].0, "oldest_pending_age");
+    }
+
+    #[test]
+    fn idle_bounds_round_toward_fewer_idle_workers() {
+        let f = fixture();
+        f.stub.state.lock().unwrap().idle = vec!["w1".into()];
+        assert!(
+            matches!(f.api.idle_workers("render", 1_500, 15_999), Observed::Known(ids) if ids == ["w1"])
+        );
+        let g = f.stub.state.lock().unwrap();
+        let (op, body) = g.calls.last().unwrap();
+        assert_eq!(op, "scheduler.idle");
+        assert_eq!(body["idle_after_secs"], 2, "idle rounds up");
+        assert_eq!(body["stale_after_secs"], 15, "stale rounds down");
+        assert_eq!(body["tenant"], "tenant_a");
+    }
+
+    #[test]
+    fn an_operation_the_server_does_not_offer_is_refused_by_name_and_never_an_answer() {
+        let f = fixture();
+        f.stub
+            .state
+            .lock()
+            .unwrap()
+            .not_offered
+            .insert("scheduler.idle".into());
+        match f.api.idle_workers("render", 1_000, 5_000) {
+            Observed::Unknown { operation } => {
+                assert!(operation.contains("idle_workers"), "{operation}");
+                assert!(operation.contains("unsupported operation"), "{operation}");
+            }
+            other => panic!("an unsupported operation must be unobserved, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_down_server_is_unavailable_and_an_unenrolled_caller_is_refused() {
+        let f = fixture();
+        f.stub.state.lock().unwrap().fail_status = Some(503);
+        assert!(matches!(f.api.pending("render"), Observed::Unavailable));
+        f.stub.state.lock().unwrap().fail_status = None;
+
+        // A client whose certificate the server does not enroll gets the server's refusal by name.
+        let pki2 = &f._pki;
+        let other = pki2.issue("not-a-controller");
+        let client = QuicControllerClient::connect(
+            f.stub.server.local_addr(),
+            "localhost",
+            &other,
+            &pki2.trust(),
+            "tenant_a",
+        )
+        .unwrap();
+        let api = QuicQueueApi::new(client, "render");
+        match api.pending("render") {
+            Observed::Unknown { operation } => {
+                assert!(operation.contains("forbidden_caller"), "{operation}")
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(
+            matches!(api.begin_drain("w1", "i1"), Err(QueueRefusal::Unavailable(m)) if m.contains("forbidden_caller"))
+        );
+        let _ = &f.client_id;
+    }
+
+    #[test]
+    fn another_agent_type_is_refused_by_name_without_a_call() {
+        let f = fixture();
+        let before = f.stub.state.lock().unwrap().calls.len();
+        assert!(
+            matches!(f.api.pending("other"), Observed::Unknown { operation } if operation.contains("bound to type render"))
+        );
+        assert!(matches!(f.api.workers("other"), Observed::Unknown { .. }));
+        assert_eq!(f.stub.state.lock().unwrap().calls.len(), before);
+    }
+
+    #[test]
+    fn drain_names_the_exact_incarnation_and_a_wrong_one_is_refused() {
+        let f = fixture();
+        {
+            let mut g = f.stub.state.lock().unwrap();
+            g.workers = vec![worker_row("w1", "i1", "accepting", Some(0))];
+            g.claims = vec!["t1".into()];
+        }
+        assert_eq!(
+            f.api.begin_drain("w1", "i1").unwrap(),
+            vec!["t1".to_owned()]
+        );
+        // The wrong incarnation is refused by the server, and the adapter does not read it as drained.
+        assert!(
+            matches!(f.api.begin_drain("w1", "other"), Err(QueueRefusal::Unavailable(m)) if m.contains("worker_binding_mismatch"))
+        );
+        // A live claim refuses the unforced finish, and the forced finish hands the claims over.
+        assert_eq!(
+            f.api.finish_drain("w1", "i1", false),
+            Err(QueueRefusal::NotAccepting)
+        );
+        assert_eq!(
+            f.api.finish_drain("w1", "i1", true).unwrap(),
+            vec!["t1".to_owned()]
+        );
+    }
+
+    // ---- the runnable loop ------------------------------------------------------------------------------
+
+    #[derive(Default)]
+    struct Inc {
+        id: Option<IncarnationId>,
+        lifecycle: Option<Lifecycle>,
+        env: BTreeMap<String, String>,
+    }
+    type Services = BTreeMap<String, (bool, Vec<Inc>)>;
+    #[derive(Clone, Default)]
+    struct Dbl(Arc<Mutex<Services>>);
+
+    impl Dbl {
+        fn running(&self) -> Vec<(String, IncarnationId)> {
+            let g = self.0.lock().unwrap();
+            g.values()
+                .flat_map(|(_, incs)| incs.iter())
+                .filter(|i| i.lifecycle == Some(Lifecycle::Running))
+                .map(|i| (i.env["MELT_WORKER_ID"].clone(), i.id.clone().unwrap()))
+                .collect()
+        }
+    }
+    impl DurableRecord for Dbl {
+        fn current_generation(&self, _: &str, _: &Scope) -> Option<Generation> {
+            Generation::new(1)
+        }
+        fn holds(&self, _: &str, _: &Scope, inc: &IncarnationId) -> bool {
+            self.0
+                .lock()
+                .unwrap()
+                .values()
+                .any(|(_, v)| v.iter().any(|i| i.id.as_ref() == Some(inc)))
+        }
+        fn liveness(&self, _: &str, _: &Scope, inc: &IncarnationId) -> Liveness {
+            let g = self.0.lock().unwrap();
+            match g
+                .values()
+                .flat_map(|(_, v)| v.iter())
+                .find(|i| i.id.as_ref() == Some(inc))
+            {
+                Some(i) if i.lifecycle == Some(Lifecycle::Running) => Liveness::Live,
+                Some(_) => Liveness::Gone,
+                None => Liveness::Unknown,
+            }
+        }
+    }
+    impl Backend for Dbl {
+        fn capabilities(&self) -> Result<Capabilities, BackendError> {
+            Ok(Capabilities {
+                provider: "test-double".into(),
+                backend_version: 1,
+                protocol_versions: vec![PROTOCOL_VERSION],
+                tiers: vec!["grant".into()],
+                profiles: vec!["native-worker".into()],
+                credential_modes: vec!["none".into()],
+                operations: ["create", "prepare", "activate", "stop", "remove"]
+                    .map(String::from)
+                    .to_vec(),
+                egress_endpoints: vec![],
+                network_admission: NetworkAdmission::None,
+                ingress_endpoints: vec![],
+                health_endpoints: vec![],
+                disk: None,
+                durable_operations: true,
+                generations: true,
+                events: false,
+                logs: false,
+                bounds: Bounds::default(),
+            })
+        }
+        fn submit(&self, env: &Envelope) -> Result<Operation, BackendError> {
+            self.capabilities()?.admit(env)?;
+            let name = env.scope.service_id.to_string();
+            let mut g = self.0.lock().unwrap();
+            let state = match &env.body {
+                Mutation::Create { spec } => {
+                    g.insert(
+                        name,
+                        (
+                            true,
+                            vec![Inc {
+                                env: spec.env.clone(),
+                                ..Inc::default()
+                            }],
+                        ),
+                    );
+                    OperationState::Succeeded {
+                        result: json!({"generation": 1}),
+                    }
+                }
+                Mutation::Prepare => {
+                    let n = g.values().map(|(_, v)| v.len()).sum::<usize>() as u64 + 1;
+                    let id =
+                        IncarnationId::parse(&format!("22222222-0000-4000-8000-{n:012x}")).unwrap();
+                    let (_, incs) = g.get_mut(&name).unwrap();
+                    let slot = incs.last_mut().unwrap();
+                    slot.id = Some(id.clone());
+                    slot.lifecycle = Some(Lifecycle::Prepared);
+                    OperationState::Succeeded {
+                        result: json!({"incarnation": id.to_string()}),
+                    }
+                }
+                Mutation::Activate => {
+                    let want = env.incarnation.clone().unwrap();
+                    for i in g
+                        .get_mut(&name)
+                        .unwrap()
+                        .1
+                        .iter_mut()
+                        .filter(|i| i.id.as_ref() == Some(&want))
+                    {
+                        i.lifecycle = Some(Lifecycle::Running);
+                    }
+                    OperationState::Succeeded { result: json!({}) }
+                }
+                Mutation::Stop { .. } | Mutation::Remove => {
+                    let want = env.incarnation.clone().unwrap();
+                    for i in g
+                        .get_mut(&name)
+                        .unwrap()
+                        .1
+                        .iter_mut()
+                        .filter(|i| i.id.as_ref() == Some(&want))
+                    {
+                        i.lifecycle = Some(Lifecycle::Exited);
+                    }
+                    OperationState::Succeeded { result: json!({}) }
+                }
+                other => OperationState::Failed {
+                    reason: format!("no {}", other.op()),
+                },
+            };
+            Ok(Operation {
+                request: env.request.clone(),
+                digest: env.body_digest(),
+                state,
+            })
+        }
+        fn operation(&self, _: &SessionId, _: &RequestId) -> Result<Operation, BackendError> {
+            Err(BackendError::Backend(
+                "double keeps no operation log".into(),
+            ))
+        }
+        fn snapshot(&self, scope: &Scope) -> Result<Snapshot, BackendError> {
+            let g = self.0.lock().unwrap();
+            let services = g.get(scope.service_id.as_str()).map(|(_, incs)| {
+                let i = incs.last().unwrap();
+                ServiceView {
+                    scope: scope.clone(),
+                    generation: Generation::new(1),
+                    incarnation: i.id.clone(),
+                    lifecycle: i.lifecycle.unwrap_or(Lifecycle::Created),
+                    health: HealthState::Unobserved,
+                    exit: None,
+                    note: None,
+                }
+            });
+            Ok(Snapshot {
+                revision: 0,
+                cursor: Cursor(0),
+                services: services.into_iter().collect(),
+            })
+        }
+        fn events(&self, _: &Scope, _: Cursor) -> Result<EventStream, BackendError> {
+            Err(BackendError::Backend("none".into()))
+        }
+        fn logs(&self, _: &IncarnationId, _: LogCursor) -> Result<LogStream, BackendError> {
+            Err(BackendError::Backend("none".into()))
+        }
+    }
+
+    fn resources(big: bool) -> Resources {
+        let d = if big { 1 } else { 0 };
+        Resources {
+            memory_bytes: if big { 8 << 30 } else { 1 << 28 },
+            cpu_millis: if big { 8_000 } else { 500 },
+            pids: if big { 4_096 } else { 64 },
+            containers: if big { 32 } else { 1 },
+            pulls: 1 + 3 * d,
+            expanded_bytes: if big { 1 << 34 } else { 1 << 28 },
+            writable_bytes: if big { 1 << 34 } else { 1 << 28 },
+            log_bytes: if big { 1 << 24 } else { 1 << 16 },
+            records: if big { 1 << 16 } else { 256 },
+            streams: if big { 16 } else { 2 },
+            connections: if big { 64 } else { 4 },
+            network_buffer_bytes: if big { 1 << 24 } else { 1 << 16 },
+        }
+    }
+
+    pub(super) fn wire_config(selection: Selection, dir: &Path) -> WireConfig {
+        let mut scale = ScaleConfig::new("render", 0, 2);
+        scale.reconcile_interval_ms = 50;
+        scale.renew_every_ms = 100;
+        scale.idle_after_ms = 1_000;
+        scale.stale_after_ms = 10_000;
+        scale.drain_grace_ms = 5_000;
+        scale.budgets.launch_ms = 1_000;
+        scale.budgets.ready_ms = 5_000;
+        WireConfig {
+            selection,
+            scale,
+            deployment: "shop".into(),
+            service: "render".into(),
+            principal: "scheduler".into(),
+            session: "aaaaaaaa-0000-4000-8000-000000000001".into(),
+            generation: 1,
+            template: ServiceSpec {
+                image: ImageRef {
+                    repository: "acme/worker".into(),
+                    digest: format!("sha256:{}", "a".repeat(64)),
+                },
+                command: vec!["/worker".into()],
+                env: BTreeMap::new(),
+                network: NetworkSpec::default(),
+                limits: Limits::default(),
+                tier: "grant".into(),
+                profile: "native-worker".into(),
+                credentials: Credentials {
+                    mode: "none".into(),
+                },
+                volumes: vec![],
+                files: vec![],
+                readiness: None,
+            },
+            orphans: OrphanPolicy::Report,
+            state_dir: dir.join("state"),
+        }
+    }
+
+    fn native() -> Selection {
+        melt_runtime::native::select(Some("fastenv"), Some("grant")).unwrap()
+    }
+
+    fn authority(dir: &Path, dbl: &Dbl) -> Arc<Reservations> {
+        let config = DomainConfig {
+            capacity: resources(true),
+            control_plane: resources(false),
+            headroom: resources(false),
+        };
+        let ledger = Ledger::open(&dir.join("admission"), config).unwrap();
+        ledger
+            .add_grant(DOMAIN, "grant-root", config.work_budget().unwrap())
+            .unwrap();
+        let settings = Settings {
+            grant_node: "grant-root".into(),
+            grant_limits: resources(true),
+            lease_ms: 2_000,
+            renew_ms: 500,
+            worker_max: [("render".to_owned(), 2)].into_iter().collect(),
+        };
+        let (r, _) = Reservations::open(
+            &dir.join("controllers"),
+            Arc::new(ledger),
+            Arc::new(dbl.clone()) as Arc<dyn DurableRecord>,
+            Arc::new(fastenv::journal::SystemClock),
+            settings,
+        )
+        .unwrap();
+        Arc::new(r)
+    }
+
+    #[test]
+    fn the_legacy_selection_is_refused_and_nothing_falls_back() {
+        let f = fixture();
+        let dir = tmp("melt-sched-legacy");
+        let dbl = Dbl::default();
+        let client = QuicControllerClient::connect(
+            f.stub.server.local_addr(),
+            "localhost",
+            &f.client_id,
+            &f._pki.trust(),
+            "tenant_a",
+        )
+        .unwrap();
+        let err = wire(
+            wire_config(Selection::Legacy, &dir.0),
+            authority(&dir.0, &dbl),
+            Arc::new(dbl.clone()),
+            client,
+            Arc::new(fastenv::journal::SystemClock),
+        )
+        .err()
+        .expect("legacy is refused");
+        assert!(err.contains("legacy launcher is the default"), "{err}");
+        assert!(
+            dbl.0.lock().unwrap().is_empty(),
+            "no provider call was made"
+        );
+        assert!(
+            f.stub.state.lock().unwrap().calls.is_empty(),
+            "no queue call was made"
+        );
+    }
+
+    #[test]
+    fn one_loop_scales_up_from_zero_becomes_ready_drains_idle_and_stops_the_exact_incarnation() {
+        let f = fixture();
+        let dir = tmp("melt-sched-loop");
+        let dbl = Dbl::default();
+        let client = QuicControllerClient::connect(
+            f.stub.server.local_addr(),
+            "localhost",
+            &f.client_id,
+            &f._pki.trust(),
+            "tenant_a",
+        )
+        .unwrap();
+        let mut wired = wire(
+            wire_config(native(), &dir.0),
+            authority(&dir.0, &dbl),
+            Arc::new(dbl.clone()),
+            client,
+            Arc::new(fastenv::journal::SystemClock),
+        )
+        .unwrap();
+        f.stub.state.lock().unwrap().pending = 1;
+        let stop = Arc::new(AtomicBool::new(false));
+
+        // The "worker": registers under the replica ID and incarnation the launcher started, then reports idle.
+        let (st, d2, stop2) = (Arc::clone(&f.stub.state), dbl.clone(), Arc::clone(&stop));
+        let worker = std::thread::spawn(move || {
+            let mut registered = false;
+            while !stop2.load(Ordering::SeqCst) {
+                if !registered {
+                    if let Some((replica, inc)) = d2.running().first().cloned() {
+                        let mut g = st.lock().unwrap();
+                        g.workers = vec![worker_row(&replica, inc.as_str(), "accepting", Some(0))];
+                        g.pending = 0;
+                        g.idle = vec![replica];
+                        registered = true;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
+
+        let seen = Arc::new(Mutex::new(TickReport::default()));
+        let seen2 = Arc::clone(&seen);
+        let stop3 = Arc::clone(&stop);
+        let mut events: Vec<String> = Vec::new();
+        let ticks = {
+            let events = &mut events;
+            run_loop(&mut wired, &stop, |r, _| {
+                for s in &r.started {
+                    events.push(format!("started {s}"));
+                }
+                for s in &r.ready {
+                    events.push(format!("ready {s}"));
+                }
+                for s in &r.draining {
+                    events.push(format!("draining {s}"));
+                }
+                for s in &r.stopped {
+                    events.push(format!("stopped {s}"));
+                }
+                for s in &r.released {
+                    events.push(format!("released {s}"));
+                }
+                *seen2.lock().unwrap() = r.clone();
+                if events.iter().any(|e| e.starts_with("released")) {
+                    stop3.store(true, Ordering::SeqCst);
+                }
+            })
+        };
+        stop.store(true, Ordering::SeqCst);
+        worker.join().unwrap();
+        assert!(ticks > 1);
+        let order: Vec<&str> = events
+            .iter()
+            .map(|e| e.split(' ').next().unwrap())
+            .collect();
+        let pos = |w: &str| {
+            order
+                .iter()
+                .position(|e| *e == w)
+                .unwrap_or_else(|| panic!("{w} missing in {events:?}"))
+        };
+        assert!(
+            pos("started") < pos("ready")
+                && pos("ready") < pos("draining")
+                && pos("draining") < pos("released"),
+            "{events:?}"
+        );
+        // The idle drain went through the authenticated transport, naming the exact incarnation.
+        let g = f.stub.state.lock().unwrap();
+        let drain = g
+            .calls
+            .iter()
+            .find(|(op, _)| op == "worker.drain")
+            .expect("drained over the transport");
+        assert!(drain.1["incarnation"]
+            .as_str()
+            .unwrap()
+            .starts_with("22222222-"));
+        // And the launcher stopped that incarnation. Nothing is left running.
+        assert!(
+            dbl.running().is_empty(),
+            "the exact incarnation was stopped"
+        );
+    }
+}
+
+/// The adapter against the real `melt-queue` registry on Postgres, over a real `WorkerApiServer` and mutual-TLS
+/// QUIC. The Postgres harness starts a container. Where it cannot start, the test prints an explicit
+/// `PREREQUISITE SKIPPED` line and passes, which is a skip and not evidence. Set `MELT_REQUIRE_REAL_QUEUE=1` to
+/// make a missing prerequisite a failure.
+#[cfg(test)]
+mod real_queue_tests {
+    use super::tests::Pki;
+    use super::*;
+    use melt_core::Redacted;
+    use melt_data::init::{default_roles_for, run, InitPlan};
+    use melt_pg::{ConnectOptions, Connection, Pool};
+    use melt_queue::api::{ControllerBinding, WorkerApiHandler, WorkerApiServer, WorkerBinding};
+    use melt_queue::registry::{ActivityReport, Registration, ReportedState};
+    use melt_queue::{apply, NewTask, Queue};
+    use melt_quic::Identity;
+    use melt_runtime::testpg::{shared, Scope, DATABASE, USER};
+
+    fn opts(pg: &Scope, user: &str, pw: &str, db: &str) -> ConnectOptions {
+        ConnectOptions {
+            host: pg.host.into(),
+            port: pg.port,
+            user: user.into(),
+            password: Redacted::new(pw.into()),
+            database: db.into(),
+            timeout: Some(melt_runtime::testpg::CLIENT_TIMEOUT),
+            statement_timeout: None,
+        }
+    }
+
+    fn real_pg() -> Option<Scope> {
+        match std::panic::catch_unwind(|| shared().scope()) {
+            Ok(s) => Some(s),
+            Err(_) if std::env::var("MELT_REQUIRE_REAL_QUEUE").as_deref() == Ok("1") => {
+                panic!("the Postgres harness is required and not usable")
+            }
+            Err(_) => {
+                eprintln!("PREREQUISITE SKIPPED: the Postgres harness cannot start here, so the real registry was not exercised");
+                None
+            }
+        }
+    }
+
+    #[test]
+    fn the_adapter_reads_and_drains_the_real_registry_over_authenticated_quic() {
+        let Some(pg) = real_pg() else { return };
+        let roles = default_roles_for(&pg.suffix)
+            .into_iter()
+            .map(|r| (r, Redacted::new("pw".to_string())))
+            .collect();
+        run(&InitPlan {
+            admin: opts(&pg, USER, &pg.password, DATABASE),
+            roles,
+        })
+        .unwrap();
+        apply(
+            &mut Connection::connect(&opts(&pg, USER, &pg.password, &pg.name("superfield_app")))
+                .unwrap(),
+        )
+        .unwrap();
+        let queue = Arc::new(Queue::new(Pool::new(
+            opts(&pg, &pg.name("app_rw"), "pw", &pg.name("superfield_app")),
+            8,
+        )));
+        let handler = WorkerApiHandler::new(Arc::clone(&queue));
+
+        let pki = Pki::new();
+        let (server_id, ctrl_id, other_id) = (
+            pki.issue("api"),
+            pki.issue("controller"),
+            pki.issue("stranger"),
+        );
+        let server = WorkerApiServer::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            &server_id,
+            &pki.trust(),
+            Arc::clone(&handler),
+        )
+        .unwrap();
+        handler.enroll_controller(
+            ctrl_id.fingerprint(),
+            ControllerBinding {
+                tenant: "tenant_a".into(),
+            },
+        );
+        let connect = |id: &Identity| {
+            QuicQueueApi::new(
+                QuicControllerClient::connect(
+                    server.local_addr(),
+                    "localhost",
+                    id,
+                    &pki.trust(),
+                    "tenant_a",
+                )
+                .unwrap(),
+                "render",
+            )
+        };
+        let api = connect(&ctrl_id);
+
+        // A type with no registered view cannot be counted. The API refuses, and the adapter reads that as
+        // unobserved, never as zero pending.
+        assert!(
+            matches!(api.pending("render"), Observed::Unknown { operation } if operation.contains("no view"))
+        );
+        melt_queue::views::create_type_view(
+            &mut Connection::connect(&opts(&pg, USER, &pg.password, &pg.name("superfield_app")))
+                .unwrap(),
+            "render",
+            &pg.name("app_rw"),
+        )
+        .unwrap();
+        // Empty registry, empty queue: the real API answers, and the answer is a known zero.
+        queue
+            .enqueue(&NewTask::new(
+                "render",
+                "run_step",
+                &serde_json::json!({"item_id": "a"}),
+                "k1",
+            ))
+            .unwrap();
+        queue
+            .enqueue(&NewTask::new(
+                "render",
+                "run_step",
+                &serde_json::json!({"item_id": "b"}),
+                "k2",
+            ))
+            .unwrap();
+        assert!(matches!(api.pending("render"), Observed::Known(v) if v.pending == 2));
+        assert!(matches!(api.workers("render"), Observed::Known(v) if v.is_empty()));
+
+        // A worker registers under the replica ID and incarnation, then reports accepting and idle.
+        queue
+            .register_worker(&Registration {
+                agent_type: "render",
+                worker_id: "replica/shop/render/1",
+                incarnation: "inc-1",
+                slots: 1,
+            })
+            .unwrap();
+        queue
+            .report_activity(&ActivityReport {
+                worker_id: "replica/shop/render/1",
+                incarnation: "inc-1",
+                seq: 1,
+                state: ReportedState::Accepting,
+                claim_ids: &[],
+                free_slots: 1,
+            })
+            .unwrap();
+        handler.enroll_worker(
+            "worker-fingerprint",
+            WorkerBinding {
+                tenant: "tenant_a".into(),
+                agent_type: "render".into(),
+                worker_id: "replica/shop/render/1".into(),
+                incarnation: "inc-1".into(),
+            },
+        );
+        match api.workers("render") {
+            Observed::Known(v) => {
+                assert_eq!(v.len(), 1);
+                assert_eq!(v[0].worker_id, "replica/shop/render/1");
+                assert_eq!(v[0].state, WorkerReg::Accepting);
+                assert!(v[0].report_age_ms.is_some());
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(
+            matches!(api.idle_workers("render", 0, 60_000), Observed::Known(ids) if ids == ["replica/shop/render/1"])
+        );
+
+        // A caller that is not an enrolled controller reads nothing and drains nothing.
+        let stranger = connect(&other_id);
+        assert!(
+            matches!(stranger.pending("render"), Observed::Unknown { operation } if operation.contains("forbidden_caller"))
+        );
+        assert!(stranger
+            .begin_drain("replica/shop/render/1", "inc-1")
+            .is_err());
+
+        // The wrong incarnation is refused by the real binding check, and the worker stays accepting.
+        assert!(api
+            .begin_drain("replica/shop/render/1", "inc-wrong")
+            .is_err());
+        assert!(
+            matches!(api.workers("render"), Observed::Known(v) if v[0].state == WorkerReg::Accepting)
+        );
+        // The exact incarnation drains, and the unforced finish succeeds with no live claim.
+        assert_eq!(
+            api.begin_drain("replica/shop/render/1", "inc-1").unwrap(),
+            Vec::<String>::new()
+        );
+        assert!(
+            matches!(api.workers("render"), Observed::Known(v) if v[0].state == WorkerReg::Draining)
+        );
+        assert_eq!(
+            api.finish_drain("replica/shop/render/1", "inc-1", false)
+                .unwrap(),
+            Vec::<String>::new()
+        );
+    }
+}

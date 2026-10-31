@@ -83,7 +83,7 @@ pub const PREPARED_LINE: &str = "prepared";
 
 /// What `fastenv-ns features` prints: the launcher protocol this build speaks.
 /// A launcher installed before the barrier prints its usage instead.
-pub const FEATURES: &str = "barrier map-user nest-scope relay";
+pub const FEATURES: &str = "barrier map-user nest-scope nest-narrow relay";
 
 /// The last errno of the calling thread.
 pub fn errno() -> i32 {

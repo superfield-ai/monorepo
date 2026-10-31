@@ -725,6 +725,22 @@ pub struct ExecutionManifest {
     /// does not cover when no confined build ran). Empty is not serialized.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub image: String,
+    /// The application that owns the workflow when the project is an
+    /// application graph registration ([`ApplicationWorkflowRegistration`]).
+    /// Authority-resolved, never caller input. Empty (not serialized) for
+    /// gate projects, so their manifests keep their bytes and digests.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub application: String,
+}
+
+impl ExecutionManifest {
+    /// Whether flowd created (and so must clean up) this attempt's
+    /// workspace. A developer mutable workspace belongs to the caller. An
+    /// application graph attempt is never gate eligible, yet its workspace
+    /// is flowd's own.
+    pub fn authority_owned_workspace(&self) -> bool {
+        self.gate_eligible || !self.application.is_empty()
+    }
 }
 
 impl Default for ExecutionManifest {
@@ -756,6 +772,7 @@ impl Default for ExecutionManifest {
             candidate: None,
             policy_revision: String::new(),
             image: String::new(),
+            application: String::new(),
         }
     }
 }
@@ -1211,6 +1228,25 @@ pub struct RegisteredProject {
     /// not match it ([`policy_pin::PinnedPolicy::check_manifest`]).
     #[serde(default)]
     pub pinned_policy: Option<policy_pin::PinnedPolicy>,
+    /// Present when this project registers an application-owned graph
+    /// workflow instead of a gate (`ctl/docs/flowd-transports.md` 7.1.1).
+    #[serde(default)]
+    pub application: Option<ApplicationWorkflowRegistration>,
+}
+
+/// Registration of a workflow an application (for example Melt's graph
+/// runner) owns. The operator writes it into policy.yaml. The caller names
+/// only a registered project, an expected digest and a registered source
+/// object. Steps, profile, limits, network and secrets all come from the
+/// project record, so the manifest flowd resolves is authority-owned.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApplicationWorkflowRegistration {
+    /// The owning application's name, stamped into the manifest.
+    pub application: String,
+    /// The only source objects (full git object ids) a caller may name for
+    /// this project. A source object not listed is refused.
+    pub source_oids: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

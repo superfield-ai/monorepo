@@ -217,6 +217,12 @@ The [nesting paper](../../../docs/technical/fastenv-nesting.md) develops the
 enforcement and acceptance requirements. They are required future behavior,
 not claims about the current implementation.
 
+Implementation state of the tightening transaction (30 October 2026): the
+transaction, its durable fence, in-place narrowing and the four mediated planes
+are implemented and tested at fixture tier (advisory). See "Policy tightening,
+as implemented" in [service-seam.md](service-seam.md) for what is claimed, what
+is not, and what the one grant-tier run did and did not exercise.
+
 **Decided: recursive containment confirmed and sibling branch retired, 27 October 2026.**
 Reconciled per owner requirement (23 October 2026):
 
@@ -240,6 +246,27 @@ Reconciled per owner requirement (23 October 2026):
   requirements), weakened isolation, and carried an old checklist with zero CI
   execution evidence (collected=0 executed=0). It cannot satisfy this revised
   specification and is rejected and retired.
+
+**Recursive containment operation (`fastenv-recursive-containment`).**
+`ns::nest::runtime::NestRuntime` is the host operation that launches a bounded
+child scope inside a live parent. The caller names the parent by id only. The
+runtime supplies the parent's committed policy, order channel and cgroup
+aggregate from its own registry, so a request cannot substitute them. Layer 1
+(`admit`), the parent's spawner (layer 2) and the kernel's ancestor cgroup
+ceilings (layer 3) each stay independent. Bounds are explicit: `NestLimits`
+caps depth (and is refused at open when it exceeds the kernel's 32 namespace
+levels less the host process's own depth) and caps live scopes, the overhead
+a scope costs while idle. With the kernel's cgroups a launch also reads the
+child's processes from `/proc` and refuses unless they sit exactly one PID
+namespace level below the parent's. Cancellation closes admission, ends the
+subtree and reports `Closed` only when every cgroup directory below the scope
+is observed empty. Anything unobserved stays pending or failed across a
+restart. `NestRuntime::inventory` re-reads the kernel independently of the
+observer and reports orphans, placement escapes and live scopes below a closed
+parent. Evidence status: fixture-tier tests ran; the grant-tier tests in
+`tests/recursive_containment.rs` are listed in `ci/not-run-in-ci.tsv` and are
+recorded in the plan with the run that executed them. No host privilege or
+rootless policy change is made. Sibling placement stays distinct.
 
 **Image source.** fastenv pulls OCI images by digest from the node registry
 that flowd optionally hosts, through its loopback host listener

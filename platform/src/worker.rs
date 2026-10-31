@@ -141,6 +141,15 @@ async fn handle(config: Arc<Config>, call: Call) {
         | "request.dispatch_get" => crate::requests::worker_op(&config, call).await,
         "project.create" | "project.get" | "project.list" | "project.attach" | "project.enable"
         | "project.disable" => crate::projects::worker_op(&config, call).await,
+        "telemetry.enroll"
+        | "telemetry.revoke"
+        | "telemetry.ingest"
+        | "telemetry.trace"
+        | "telemetry.logs"
+        | "telemetry.metrics"
+        | "telemetry.retention_get"
+        | "telemetry.retention_put"
+        | "telemetry.retention_expire" => crate::telemetry::worker_op(&config, call).await,
         "catalog.member" | "catalog.browser" | "catalog.owner" => {
             crate::api_catalog::worker_op(&config, call).await
         }

@@ -5,3 +5,17 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+
+[dependencies]
+fastenv = { version = "0.1.0", path = "../../../crates/fastenv" }
+serde_json = "1"
+sha2 = "0.10"
+# gRPC carrier for the flowd execution-attempt protocol. Bought under step 5 of "Buy versus build"
+# (melt/docs/decisions.md, "melt-flow buys tonic and prost"). The messages in src/pb are generated from proto/flowd.proto
+# with tonic-build outside the build (no build script, no protoc at build time). No ctl crate is linked.
+tonic = { version = "0.12", default-features = false, features = ["transport", "codegen", "prost", "tls"] }
+prost = "0.13"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time"] }
+
+[dev-dependencies]
+tokio-stream = { version = "0.1", features = ["net"] }

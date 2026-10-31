@@ -108,6 +108,7 @@ pub const SLOTS_EXHAUSTED: &str = "slots-exhausted";
 pub const RELAY_EXPIRED: &str = "relay-expired";
 pub const RELAY_REVOKED: &str = "relay-revoked";
 pub const RELAY_CLOSED: &str = "relay-closed";
+pub const RELAY_POLICY_FENCED: &str = "relay-policy-fenced";
 pub const DNS_NOT_DECLARED: &str = "dns-not-declared";
 pub const DNS_UNRESOLVED: &str = "dns-unresolved";
 pub const DNS_NOT_PINNED: &str = "dns-not-pinned";
@@ -1175,6 +1176,8 @@ struct Inner {
     resolver: Arc<dyn Resolve>,
     ledger: Option<(Arc<Ledger>, String)>,
     revoked: AtomicBool,
+    /// A policy-tightening transaction fences opens until it commits. Not a revocation.
+    fenced: AtomicBool,
     closed: AtomicBool,
     stats: Mutex<Stats>,
     threads: Mutex<Vec<std::thread::JoinHandle<()>>>,
@@ -1411,6 +1414,7 @@ impl Setup {
                     resolver,
                     ledger,
                     revoked: AtomicBool::new(false),
+                    fenced: AtomicBool::new(false),
                     closed: AtomicBool::new(false),
                     stats: Mutex::new(Stats::default()),
                     threads: Mutex::new(Vec::new()),
@@ -1563,6 +1567,12 @@ impl Relay {
             return Err(refuse(
                 RELAY_REVOKED,
                 "the relay grant was revoked; no pair opens and every live pair is closed",
+            ));
+        }
+        if self.inner.fenced.load(Ordering::SeqCst) {
+            return Err(refuse(
+                RELAY_POLICY_FENCED,
+                "a policy-tightening transaction fences this relay; no pair opens until it commits",
             ));
         }
         let now = self.inner.clock.now_ms();
@@ -2050,6 +2060,34 @@ impl Relay {
             return;
         }
         self.shutdown_pairs(true);
+    }
+
+    /// Fence new opens for a policy-tightening transaction. Pairs already carrying bytes go on until
+    /// the transaction enforces. Idempotent.
+    pub fn fence(&self) {
+        self.inner.fenced.store(true, Ordering::SeqCst);
+    }
+
+    pub fn unfence(&self) {
+        self.inner.fenced.store(false, Ordering::SeqCst);
+    }
+
+    pub fn is_fenced(&self) -> bool {
+        self.inner.fenced.load(Ordering::SeqCst)
+    }
+
+    pub fn is_revoked(&self) -> bool {
+        self.inner.revoked.load(Ordering::SeqCst)
+    }
+
+    /// True while any daemon-side end of this relay is still carrying a pair that has been opened.
+    pub fn live_pairs(&self) -> u64 {
+        self.inner
+            .endpoints
+            .iter()
+            .flat_map(|e| e.slots.iter())
+            .filter(|s| s.live.load(Ordering::SeqCst))
+            .count() as u64
     }
 
     /// Close the relay and give back everything it was charged. Every pair

@@ -71,6 +71,7 @@ fn sample_project(key_id: &str, pk_hex: &str) -> RegisteredProject {
         receipt_freshness_seconds: Some(86400),
         ancestry_rule: Some(AncestryRule::FastForwardOrMerge),
         pinned_policy: None,
+        application: None,
     }
 }
 
