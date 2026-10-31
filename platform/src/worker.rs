@@ -53,6 +53,8 @@ pub struct Config {
     /// The pinned Blueprint release, from `PLATFORM_BLUEPRINT_RELEASE_DIR` (`blueprint.rs`). Audit admission pins
     /// it for a Blueprint profile.
     pub blueprint: Option<Arc<crate::blueprint::Release>>,
+    /// The customer deployment executor, for the application list, health and removal calls (`live_traffic.rs`).
+    pub deploys: Option<Arc<crate::deploy_executor::DeployExecutor>>,
 }
 
 /// The pieces the API sends over the worker's stdin, split by a line holding `====`.
@@ -150,6 +152,9 @@ async fn handle(config: Arc<Config>, call: Call) {
         | "telemetry.retention_get"
         | "telemetry.retention_put"
         | "telemetry.retention_expire" => crate::telemetry::worker_op(&config, call).await,
+        "deploy.list" | "deploy.health" | "deploy.remove" => {
+            crate::live_traffic::worker_op(&config, call).await
+        }
         "catalog.member" | "catalog.browser" | "catalog.owner" => {
             crate::api_catalog::worker_op(&config, call).await
         }

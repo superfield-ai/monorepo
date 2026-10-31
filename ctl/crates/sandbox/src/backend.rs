@@ -27,12 +27,57 @@ pub fn missing_message(backend: CiBackend) -> String {
              install Docker Engine, start the daemon, and add the flowd user to the 'docker' \
              group. There is no fallback to another backend or to the host."
             .to_string(),
-        CiBackend::Fastenv => "CI sandbox 'fastenv' is required by ci.sandbox in \
-             .forgectl.yaml, and no fastenv service answered. fastenv forks need \
-             CAP_SYS_ADMIN for the overlay mount (monorepo crates/fastenv/src/fork.rs:69), \
-             so an admin must install the fastenv host service once. That service does not \
-             exist yet. There is no fallback to another backend or to the host."
-            .to_string(),
+        CiBackend::Fastenv => {
+            let piece = match crate::native_wire::readiness(&crate::native_wire::Probe::from_env())
+            {
+                Ok(_) => "none".to_string(),
+                Err(e) => e,
+            };
+            format!(
+                "CI sandbox 'fastenv' is required by ci.sandbox in \
+                 .forgectl.yaml, and no fastenv service answered. fastenv forks need \
+                 CAP_SYS_ADMIN for the overlay mount (monorepo crates/fastenv/src/fork.rs:69), \
+                 so an admin must install the fastenv host service once. The native backend is \
+                 selectable only when ctl's wire adapter, the installed server and the launcher \
+                 features are all present ({piece}). There is no fallback to another backend \
+                 or to the host."
+            )
+        }
+    }
+}
+
+/// The refusal for a call site that asks `confine_ci` for an argv from a native backend. A native job is a
+/// request to a provider (`native_ci::run_native_ci_job`), not an argv, so this path has nothing to return.
+pub fn native_is_not_an_argv_message() -> String {
+    "CI sandbox 'fastenv' is ready, and a native job is a request to the provider, not an argv: it runs \
+     through forge_sandbox::native_ci::run_native_ci_job. This call site has no native path yet, so the \
+     job was not run. There is no fallback to another backend or to the host."
+        .to_string()
+}
+
+/// What `ci-exec` answers for a selected native backend (`ctl-native-nested-real-run`). A job that asks for
+/// `nested_containers` is decided by `native_nest_wire::nested_decision`: it is admitted only when the NestHost
+/// adapter, the launcher's `nest-scope` feature and the server's nested operations are all present, and otherwise
+/// the refusal names the first missing piece. Nested scopes are recursive children of the job, never a docker
+/// socket or a sibling. Nothing falls back to docker or the host.
+pub fn native_refusal_message(
+    nested_containers: bool,
+    probe: &crate::native_wire::Probe,
+) -> String {
+    if !nested_containers {
+        return native_is_not_an_argv_message();
+    }
+    match crate::native_nest_wire::nested_decision(probe) {
+        Err(piece) => format!(
+            "CI sandbox 'fastenv' cannot run nested_containers: {piece}. A native job gets recursive child \
+             scopes from the provider, never a docker socket or a sibling launch, so the job was not run. \
+             There is no fallback to another backend or to the host."
+        ),
+        Ok(()) => format!(
+            "{} Nested scopes are proven: the job's service fixtures start as child scopes through \
+             forge_sandbox::native_nested::run_with_services.",
+            native_is_not_an_argv_message()
+        ),
     }
 }
 
@@ -51,11 +96,15 @@ pub fn select_backend(
     }
 }
 
-/// The real host probe. fastenv has no host service yet, so it never answers.
+/// The real host probe. fastenv answers only when ctl's wire adapter, the installed launcher features, a grant
+/// token and a version 1 server with the operations, profile, hard disk bound, volumes and `attest` the adapter
+/// needs are all present (`native_wire::readiness` names the first missing piece).
 pub fn backend_available(backend: CiBackend) -> bool {
     match backend {
         CiBackend::Docker => crate::docker_available(),
-        CiBackend::Fastenv => false,
+        CiBackend::Fastenv => {
+            crate::native_wire::readiness(&crate::native_wire::Probe::from_env()).is_ok()
+        }
     }
 }
 
@@ -226,6 +275,12 @@ pub fn confine_ci(
 ) -> Result<((String, Vec<String>), SandboxTier), String> {
     if forge_core::ci_backend::is_declared(&cfg.ci_sandbox, &cfg.ci_require) {
         let backend = select_backend(&cfg.ci_sandbox, &cfg.ci_require, available)?;
+        if backend == CiBackend::Fastenv {
+            return Err(native_refusal_message(
+                cfg.nested_containers,
+                &crate::native_wire::Probe::from_env(),
+            ));
+        }
         if backend != CiBackend::Docker {
             return Err(missing_message(backend));
         }
@@ -300,9 +355,16 @@ mod tests {
         );
     }
 
+    /// Hermetic: the probe is pointed at nothing, so the answer is false and the missing piece is named.
     #[test]
-    fn fastenv_probe_never_answers_until_its_service_exists() {
-        assert!(!backend_available(CiBackend::Fastenv));
+    fn fastenv_probe_names_the_missing_piece_when_nothing_is_installed() {
+        let nothing = crate::native_wire::Probe {
+            socket: "/nonexistent/fastenv.sock".into(),
+            launcher: "/nonexistent/fastenv-ns".into(),
+            token: None,
+        };
+        let why = crate::native_wire::readiness(&nothing).unwrap_err();
+        assert!(why.contains("missing piece: installed launcher"), "{why}");
     }
 
     #[test]

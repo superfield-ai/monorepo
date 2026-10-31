@@ -33,7 +33,12 @@ use std::collections::HashMap;
 /// executable to 7,872,594 bytes of `.debug_info`, 0.1% over 7.5 MiB, from
 /// workspace growth with the profile unchanged. At `576af6a2`, one commit
 /// earlier, it was under the bound.
-const DEBUG_INFO_BUDGET_BYTES: u64 = 7 * 1024 * 1024 + 768 * 1024;
+/// Raised to 8 MiB on 2026-10-31 (`ctl-native-nested-real-run`): the NestHost
+/// wire adapter and its real-process tests brought the trimmed `library`
+/// executable to 8,133,773 bytes, 0.1% over 7.75 MiB, from workspace growth
+/// with the profile unchanged. Dependency line tables and `debug = 2` still
+/// measure far above 8 MiB.
+const DEBUG_INFO_BUDGET_BYTES: u64 = 8 * 1024 * 1024;
 
 fn u16_at(b: &[u8], at: usize) -> u16 {
     u16::from_le_bytes([b[at], b[at + 1]])

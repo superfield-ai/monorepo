@@ -328,6 +328,7 @@ pub fn router(api: Arc<Api>) -> Router {
     let (pr5, pr6, pr7, pr8, pr9) = (l.clone(), l.clone(), l.clone(), l.clone(), l.clone());
     let (eu1, eu2, eu3, eu4, eu5) = (l.clone(), l.clone(), l.clone(), l.clone(), l.clone());
     let (ct1, ct2, ct3) = (l.clone(), l.clone(), l.clone());
+    let lt = l.clone();
     let (sf1, sf2, sf3, sf4) = (l.clone(), l.clone(), l.clone(), l.clone());
     let (sf5, sf6, sf7, sf8) = (l.clone(), l.clone(), l.clone(), l.clone());
     let (sf9, sf10, sf11, sf12) = (l.clone(), l.clone(), l.clone(), l.clone());
@@ -337,7 +338,7 @@ pub fn router(api: Arc<Api>) -> Router {
     let (eu6, eu7, eu8, eu9) = (l.clone(), l.clone(), l.clone(), l);
     let (r1, r2, r3, r4) = (release.clone(), release.clone(), release.clone(), release);
     // The router takes the first match, so `/:address` comes after every fixed one-segment path.
-    Router::new()
+    let router = Router::new()
         .get("/", |_| async {
             html(StatusCode::OK, pairing::BOOTSTRAP_PAGE.to_string())
         })
@@ -652,7 +653,8 @@ pub fn router(api: Arc<Api>) -> Router {
         })
         .get("/git/*path", move |req| git(b.clone(), req))
         .post("/git/*path", move |req| git(c.clone(), req))
-        .get("/:address", move |req| pairing_page(f.clone(), req))
+        .get("/:address", move |req| pairing_page(f.clone(), req));
+    crate::live_traffic::routes(router, &lt)
 }
 
 fn bytes_response(status: StatusCode, body: Vec<u8>, content_type: &'static str) -> Response {
