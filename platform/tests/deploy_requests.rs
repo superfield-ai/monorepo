@@ -703,6 +703,16 @@ fn settle(api: &Api, a: &Agent, id: &str, statuses: &[&str], secs: u64) -> Strin
     }
 }
 
+/// Take dispatch steps until `cond` holds, or give up and panic. The first steps of a deployment only submit it.
+fn step_until(api: &Api, a: &Agent, id: &str, what: &str, cond: impl Fn() -> bool) {
+    let until = std::time::Instant::now() + Duration::from_secs(60);
+    while !cond() {
+        assert!(std::time::Instant::now() < until, "timed out waiting for {what}");
+        dispatch(api, a, id);
+        std::thread::sleep(Duration::from_millis(300));
+    }
+}
+
 /// The retained snapshot's manifest digest, as the builder reads it from the public snapshot API.
 fn manifest_digest(api: &Api, a: &Agent, id: &str) -> String {
     let r = get(api, a, &format!("/v1/requests/{id}/snapshot"));
@@ -1141,7 +1151,7 @@ fn two_projects_deploy_an_app_with_data_fail_a_replacement_restart_and_read_it_b
             .filter(|e| e.starts_with("create:") && e.contains("-g3-"))
             .count()
     };
-    assert_eq!(creates(), 2);
+    step_until(&api, &a.agent, &fa3.id, "the new generation to start", || creates() == 2);
     restart(&pg, "deploy_journey", &provider, &mut api);
     assert_eq!(settle(&api, &a.agent, &fa3.id, &["running"], 30), "running");
     assert_eq!(
@@ -1196,7 +1206,7 @@ fn a_different_commit_and_an_unapproved_production_promotion_are_refused_before_
     );
     assert_eq!(
         summary(&api, &a.agent, &f.id),
-        "deploy_provenance_refused: provenance_missing"
+        "executor_refused_422: deploy_provenance_refused: provenance_missing"
     );
     nothing("no provenance");
 
@@ -1217,7 +1227,7 @@ fn a_different_commit_and_an_unapproved_production_promotion_are_refused_before_
     );
     assert_eq!(
         summary(&api, &a.agent, &f.id),
-        "deploy_provenance_refused: provenance_commit_mismatch"
+        "executor_refused_422: deploy_provenance_refused: provenance_commit_mismatch"
     );
     nothing("a different source commit");
 
@@ -1238,7 +1248,7 @@ fn a_different_commit_and_an_unapproved_production_promotion_are_refused_before_
     );
     assert_eq!(
         summary(&api, &a.agent, &f.id),
-        "deploy_provenance_refused: provenance_untrusted_builder"
+        "executor_refused_422: deploy_provenance_refused: provenance_untrusted_builder"
     );
     nothing("an untrusted builder");
 
@@ -1259,7 +1269,7 @@ fn a_different_commit_and_an_unapproved_production_promotion_are_refused_before_
     );
     assert_eq!(
         summary(&api, &a.agent, &f.id),
-        "deploy_approval_refused: approval_missing"
+        "executor_refused_422: deploy_approval_refused: approval_missing"
     );
     nothing("no approval");
     approve(&provider, A1, TokenKind::Agent, &["cutover"], "ap-agent");
@@ -1371,7 +1381,7 @@ fn a_different_commit_and_an_unapproved_production_promotion_are_refused_before_
     );
     assert_eq!(
         summary(&api, &a.agent, &again.id),
-        "deploy_approval_refused: approval_already_spent"
+        "executor_refused_422: deploy_approval_refused: approval_already_spent"
     );
 }
 
@@ -1493,7 +1503,7 @@ fn domains_volumes_and_policy_hold_and_unsupported_is_a_result() {
         settle(&api, &a.agent, &f.id, &["succeeded", "failed"], 60),
         "failed"
     );
-    assert_eq!(summary(&api, &a.agent, &f.id), "deploy_domain_in_use");
+    assert_eq!(summary(&api, &a.agent, &f.id), "executor_refused_422: deploy_domain_in_use");
     // Platform's own image is not a customer artifact, even with a builder's statement.
     let sha = push_manifest(&api, &b, &stateless(DOMAIN_B), "platform itself");
     let f = file(
@@ -1510,7 +1520,7 @@ fn domains_volumes_and_policy_hold_and_unsupported_is_a_result() {
         settle(&api, &b.agent, &f.id, &["succeeded", "failed"], 60),
         "failed"
     );
-    assert!(summary(&api, &b.agent, &f.id).starts_with("deploy_self_image_refused"));
+    assert!(summary(&api, &b.agent, &f.id).starts_with("executor_refused_422: deploy_self_image_refused"));
     assert_eq!(provider.fixture.effects().len(), before);
     assert_eq!(
         route_file(&api, DOMAIN_A).unwrap()["generation"],
@@ -1587,8 +1597,10 @@ fn cancel_stops_the_new_generation_and_the_route_stays_put() {
         None,
     );
     assert_eq!(settle(&api, &a.agent, &f2.id, &["running"], 60), "running");
-    let live_before = provider.fixture.live();
-    assert_eq!(live_before.len(), 4, "both generations run");
+    step_until(&api, &a.agent, &f2.id, "the new generation to start", || {
+        provider.fixture.live().len() == 4
+    });
+    assert_eq!(provider.fixture.live().len(), 4, "both generations run");
     let c = cancel(&api, &a.agent, &f2.id);
     assert!(c.status == 202 || c.status == 200, "{}", c.body);
     let status = settle(&api, &a.agent, &f2.id, &["interrupted", "canceled"], 60);
