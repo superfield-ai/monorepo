@@ -5,8 +5,9 @@
 //! provider, so the entry point submits one job, observes the exact incarnation it was given and returns a
 //! [`NativeCiOutcome`]. Rules this file keeps:
 //!
-//! - **No sibling-launch authority.** A request with `nested_containers` is refused. Sibling services belong to
-//!   `ctl-nested-containers-via-fastenv`.
+//! - **No sibling-launch authority.** A request with `nested_containers` is admitted only on recursive nested
+//!   scopes: when `HostCapabilities::nested` is `Supported` (the NestHost adapter, the launcher's `nest-scope` and
+//!   the server's nested operations, `native_nest_wire`). Otherwise it is refused naming the missing piece.
 //! - **Everything is admitted before a side effect.** The job runs as a mapped non-root uid. Every mount is on
 //!   the approved list and no wider than approved. Every egress endpoint is approved and offered by the provider.
 //!   Memory, storage, pids and the wall clock are bounded. A refusal names the field. Nothing falls back to
