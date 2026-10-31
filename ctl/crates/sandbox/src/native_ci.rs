@@ -20,10 +20,13 @@
 //! - **Restart safe.** The request id derives from the candidate and the epoch, so a restarted controller
 //!   resends the same request and the provider starts nothing twice.
 //!
-//! What this file does not claim: the host trait here is ctl's seam. The adapter to the real fastenv wire
-//! client, a real toolchain image, a real kill of controller and service, and provider-signed receipts are
-//! not observed. The receipt binding detects a replayed or mismatched receipt. It does not authenticate the
-//! provider. See the design document, "Not observed".
+//! The receipt is authenticated twice. The binding detects a replayed or mismatched receipt. An ES256 signature
+//! under the operator-enrolled provider key ([`ProviderKey`], carried by [`NativeApproval`]) authenticates the
+//! provider. No enrolled key, a key id that differs, and a forged signature are never green.
+//!
+//! The adapter to fastenv's version 1 wire protocol is `native_wire.rs`. What this file does not claim: a real
+//! toolchain image on the native server and a real kill of the controller process. See the design document,
+//! "Not observed".
 
 use crate::backend::{CiBackend, SandboxTier};
 use crate::native_execution::ExecutionObservation;
@@ -47,12 +50,26 @@ pub struct NativeMount {
     pub read_only: bool,
 }
 
+/// The provider's receipt-signing key, as the operator enrolled it. The key comes from enrollment, never from
+/// the provider's own reply, so a receipt is authenticated against a key the provider cannot choose.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderKey {
+    pub key_id: String,
+    /// An uncompressed P-256 point (65 bytes, leading 0x04). The signature is ES256 (fixed-size r||s).
+    pub public_key: Vec<u8>,
+}
+
 /// The operator-approved mounts and endpoints. A request outside them is refused.
 #[derive(Debug, Clone, Default)]
 pub struct NativeApproval {
     pub mounts: Vec<NativeMount>,
     pub endpoints: Vec<String>,
+    /// The enrolled receipt key. Without one no receipt can be authenticated, so no run is green.
+    pub provider_key: Option<ProviderKey>,
 }
+
+/// Domain separation for the receipt signature.
+pub const RECEIPT_SIGNATURE_CONTEXT: &[u8] = b"ctl-native-receipt-v1\0";
 
 /// The authenticated caller the grant names.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -165,6 +182,10 @@ pub struct NativeReceipt {
     pub controller_epoch: u64,
     pub exit_code: i32,
     pub binding: String,
+    /// The enrolled key that signed `binding`.
+    pub key_id: String,
+    /// ES256 over [`RECEIPT_SIGNATURE_CONTEXT`] and `binding`, lowercase hex. Empty on an unsigned receipt.
+    pub signature: String,
 }
 
 impl NativeReceipt {
@@ -202,6 +223,8 @@ impl NativeReceipt {
             controller_epoch,
             exit_code,
             binding: String::new(),
+            key_id: String::new(),
+            signature: String::new(),
         };
         r.binding = r.compute_binding();
         r
@@ -212,7 +235,7 @@ impl NativeReceipt {
             "version": self.version, "sha": self.sha, "incarnation": self.incarnation,
             "profile": self.profile, "image_digest": self.image_digest,
             "controller_epoch": self.controller_epoch, "exit_code": self.exit_code,
-            "binding": self.binding,
+            "binding": self.binding, "key_id": self.key_id, "signature": self.signature,
         })
         .to_string()
         .into_bytes()
@@ -241,7 +264,52 @@ impl NativeReceipt {
             controller_epoch: n("controller_epoch")? as u64,
             exit_code: n("exit_code")? as i32,
             binding: s("binding")?,
+            key_id: s("key_id").unwrap_or_default(),
+            signature: s("signature").unwrap_or_default(),
         })
+    }
+
+    /// The bytes the provider signs.
+    pub fn signed_message(&self) -> Vec<u8> {
+        let mut m = RECEIPT_SIGNATURE_CONTEXT.to_vec();
+        m.extend_from_slice(self.binding.as_bytes());
+        m
+    }
+
+    /// Sign with the provider's key. Test builds only: ctl verifies receipts and never issues them.
+    #[cfg(test)]
+    pub(crate) fn signed_by(mut self, key_id: &str, pair: &ring::signature::EcdsaKeyPair) -> Self {
+        let rng = ring::rand::SystemRandom::new();
+        self.key_id = key_id.into();
+        let sig = pair
+            .sign(&rng, &self.signed_message())
+            .expect("a test key signs");
+        self.signature = hex(sig.as_ref());
+        self
+    }
+
+    /// Why this receipt was not signed by the enrolled provider key. `None` means it was.
+    pub fn authenticate(&self, key: &ProviderKey) -> Option<String> {
+        #[cfg(test)]
+        if defeat() == Defeat::AcceptAnySignature {
+            return None;
+        }
+        if self.key_id != key.key_id {
+            return Some(format!(
+                "receipt is signed by key {:?}, not the enrolled provider key {:?}",
+                self.key_id, key.key_id
+            ));
+        }
+        let Some(sig) = unhex(&self.signature) else {
+            return Some("receipt carries no usable signature".into());
+        };
+        let pk = ring::signature::UnparsedPublicKey::new(
+            &ring::signature::ECDSA_P256_SHA256_FIXED,
+            &key.public_key,
+        );
+        pk.verify(&self.signed_message(), &sig)
+            .err()
+            .map(|_| "receipt signature does not verify under the enrolled provider key".into())
     }
 
     /// Why this receipt does not belong to `request`'s job and `incarnation` exit `code`. `None` means it binds.
@@ -369,6 +437,8 @@ pub(crate) enum Defeat {
     None,
     /// An exit that was never observed counts as success.
     GreenFromMissingExit,
+    /// Skip the provider signature check, so a forged signature authenticates.
+    AcceptAnySignature,
     /// Skip the approved mount and endpoint check.
     RelaxScope,
 }
@@ -547,7 +617,7 @@ pub fn run_native_ci_job(
     loop {
         let observed = host.observe(&id);
         if let Ok(o) = &observed {
-            if let Some(done) = settled(host, request, &incarnation, o) {
+            if let Some(done) = settled(host, request, approval, &incarnation, o) {
                 return done;
             }
         }
@@ -558,10 +628,12 @@ pub fn run_native_ci_job(
         }
         if cancel_seen || over {
             let stopped = stop_confirmed(host, &id, &incarnation, request, env);
-            // An exit observed while stopping is a fact and wins over the cancel.
+            // An exit observed while stopping is a fact and wins over the cancel or the deadline. After a
+            // cancel, a signal exit is the stop's own effect, so it stays a cancel.
             if let Ok(o) = host.observe(&id) {
-                if o.phase == HostPhase::Exited {
-                    if let Some(done) = settled(host, request, &incarnation, &o) {
+                let ours = cancel_seen && matches!(o.exit, Some(HostExit::Signal(_)));
+                if o.phase == HostPhase::Exited && !ours {
+                    if let Some(done) = settled(host, request, approval, &incarnation, &o) {
                         return done;
                     }
                 }
@@ -606,6 +678,7 @@ fn stop_confirmed(
 fn settled(
     host: &dyn NativeCiHost,
     request: &NativeCiRequest,
+    approval: &NativeApproval,
     incarnation: &str,
     o: &HostObservation,
 ) -> Option<NativeCiOutcome> {
@@ -628,7 +701,7 @@ fn settled(
             )))
         }
         HostPhase::Exited => Some(match o.exit {
-            Some(HostExit::Code(code)) => bound_exit(host, request, incarnation, code),
+            Some(HostExit::Code(code)) => bound_exit(host, request, approval, incarnation, code),
             Some(HostExit::Signal(signal)) => NativeCiOutcome::Killed { signal },
             Some(HostExit::Unobserved) | None => {
                 #[cfg(test)]
@@ -657,6 +730,7 @@ fn evidence(request: &NativeCiRequest, incarnation: &str, code: i32) -> NativeCi
 fn bound_exit(
     host: &dyn NativeCiHost,
     request: &NativeCiRequest,
+    approval: &NativeApproval,
     incarnation: &str,
     code: i32,
 ) -> NativeCiOutcome {
@@ -672,6 +746,15 @@ fn bound_exit(
     if let Some(why) = receipt.mismatch(request, incarnation, code) {
         return NativeCiOutcome::Unknown(why);
     }
+    // The binding detects a replay. Only the enrolled provider key authenticates who made the receipt.
+    let Some(key) = &approval.provider_key else {
+        return NativeCiOutcome::Unknown(
+            "no provider receipt key is enrolled, so the receipt is not authenticated".into(),
+        );
+    };
+    if let Some(why) = receipt.authenticate(key) {
+        return NativeCiOutcome::Unknown(why);
+    }
     let evidence = evidence(request, incarnation, code);
     if code == 0 {
         NativeCiOutcome::Passed(evidence)
@@ -680,7 +763,21 @@ fn bound_exit(
     }
 }
 
-fn sha256_hex(parts: &[&str]) -> String {
+pub(crate) fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+pub(crate) fn unhex(s: &str) -> Option<Vec<u8>> {
+    if s.is_empty() || !s.len().is_multiple_of(2) || !s.is_ascii() {
+        return None;
+    }
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok())
+        .collect()
+}
+
+pub(crate) fn sha256_hex(parts: &[&str]) -> String {
     let mut ctx = digest::Context::new(&digest::SHA256);
     for p in parts {
         ctx.update(&(p.len() as u64).to_le_bytes());
@@ -691,6 +788,44 @@ fn sha256_hex(parts: &[&str]) -> String {
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect()
+}
+
+/// Provider keys for tests: the enrolled one and a stranger's.
+#[cfg(test)]
+pub(crate) mod test_keys {
+    use super::ProviderKey;
+    use ring::rand::SystemRandom;
+    use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_FIXED_SIGNING};
+    use std::sync::OnceLock;
+
+    pub(crate) const KEY_ID: &str = "provider-key-1";
+
+    fn pair(cell: &'static OnceLock<EcdsaKeyPair>) -> &'static EcdsaKeyPair {
+        cell.get_or_init(|| {
+            let rng = SystemRandom::new();
+            let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng)
+                .expect("a test key generates");
+            EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref(), &rng)
+                .expect("a test key loads")
+        })
+    }
+
+    pub(crate) fn provider_pair() -> &'static EcdsaKeyPair {
+        static P: OnceLock<EcdsaKeyPair> = OnceLock::new();
+        pair(&P)
+    }
+
+    pub(crate) fn stranger_pair() -> &'static EcdsaKeyPair {
+        static P: OnceLock<EcdsaKeyPair> = OnceLock::new();
+        pair(&P)
+    }
+
+    pub(crate) fn provider_key() -> ProviderKey {
+        ProviderKey {
+            key_id: KEY_ID.into(),
+            public_key: provider_pair().public_key().as_ref().to_vec(),
+        }
+    }
 }
 
 #[cfg(test)]

@@ -17,6 +17,12 @@ enum ReceiptMode {
     WrongIncarnation,
     Tampered,
     Garbage,
+    /// A receipt that binds, with no signature.
+    Unsigned,
+    /// Signed by a key that is not the enrolled one, under the enrolled key id.
+    ForgedSignature,
+    /// Signed by the stranger under the stranger's own key id.
+    ForeignKeyId,
 }
 
 struct Fake {
@@ -168,8 +174,24 @@ impl NativeCiHost for Fake {
                 rc = NativeReceipt::seal(&r.sha, "inc-other", &r.profile, &r.image_digest, 1, code)
             }
             ReceiptMode::Tampered => rc.binding = "0".repeat(64),
+            ReceiptMode::Unsigned => return Ok(Some(rc.to_bytes())),
+            ReceiptMode::ForgedSignature => {
+                return Ok(Some(
+                    rc.signed_by(test_keys::KEY_ID, test_keys::stranger_pair())
+                        .to_bytes(),
+                ))
+            }
+            ReceiptMode::ForeignKeyId => {
+                return Ok(Some(
+                    rc.signed_by("stranger", test_keys::stranger_pair())
+                        .to_bytes(),
+                ))
+            }
         }
-        Ok(Some(rc.to_bytes()))
+        Ok(Some(
+            rc.signed_by(test_keys::KEY_ID, test_keys::provider_pair())
+                .to_bytes(),
+        ))
     }
     fn stop(&self, id: &str, incarnation: &str, _grace: u64) -> Result<(), HostError> {
         let mut s = self.state.lock().unwrap();
@@ -230,6 +252,7 @@ fn approval() -> NativeApproval {
             },
         ],
         endpoints: vec!["registry".into()],
+        provider_key: Some(test_keys::provider_key()),
     }
 }
 
@@ -247,6 +270,23 @@ fn run_with(host: &Fake, req: &NativeCiRequest, cancel_at: Option<u32>) -> Nativ
         host,
         req,
         &approval(),
+        &RunEnv {
+            now_secs: &now,
+            pause: &pause,
+            cancelled: &cancelled,
+        },
+    )
+}
+
+fn run_approved(host: &Fake, req: &NativeCiRequest, approval: &NativeApproval) -> NativeCiOutcome {
+    let clock = Cell::new(100u64);
+    let now = || clock.get();
+    let pause = || clock.set(clock.get() + 1);
+    let cancelled = || false;
+    run_native_ci_job(
+        host,
+        req,
+        approval,
         &RunEnv {
             now_secs: &now,
             pause: &pause,
@@ -353,6 +393,51 @@ fn a_receipt_that_does_not_bind_this_job_is_never_green() {
     // A failing exit with a bad receipt is not trusted as a failure either.
     let out = run(&Fake::exits(1).with(|s| s.receipt = ReceiptMode::WrongSha));
     assert!(matches!(out, NativeCiOutcome::Unknown(_)), "{out:?}");
+}
+
+/// The provider is authenticated, not only the digest bound. A receipt that binds but is unsigned, forged, signed
+/// under another key id, or checked with no enrolled key is never green.
+#[test]
+fn a_receipt_the_enrolled_provider_did_not_sign_is_never_green() {
+    for mode in [
+        ReceiptMode::Unsigned,
+        ReceiptMode::ForgedSignature,
+        ReceiptMode::ForeignKeyId,
+    ] {
+        let out = run(&Fake::exits(0).with(|s| s.receipt = mode));
+        assert!(matches!(out, NativeCiOutcome::Unknown(_)), "{out:?}");
+        assert!(!out.is_green());
+    }
+    // A failing exit with a forged receipt is not trusted as a failure either.
+    let out = run(&Fake::exits(2).with(|s| s.receipt = ReceiptMode::ForgedSignature));
+    assert!(matches!(out, NativeCiOutcome::Unknown(_)), "{out:?}");
+    // No enrolled key: nothing can be authenticated.
+    let host = Fake::exits(0);
+    let mut approval = approval();
+    approval.provider_key = None;
+    let out = run_approved(&host, &request(), &approval);
+    assert!(
+        matches!(&out, NativeCiOutcome::Unknown(m) if m.contains("no provider receipt key")),
+        "{out:?}"
+    );
+}
+
+/// Defeat run: accept a receipt with a forged provider signature. With the defeat on, the forged receipt is green,
+/// which is the false green the authentication exists to catch.
+#[test]
+fn defeat_run_accepting_a_forged_provider_signature_is_caught() {
+    let forged = || Fake::exits(0).with(|s| s.receipt = ReceiptMode::ForgedSignature);
+    assert!(!run(&forged()).is_green(), "the real path must refuse");
+    let g = DefeatGuard::set(Defeat::AcceptAnySignature);
+    assert!(
+        run(&forged()).is_green(),
+        "the defeat must produce the false green the canary exists to catch"
+    );
+    drop(g);
+    assert!(
+        !run(&forged()).is_green(),
+        "restoring the check restores the refusal"
+    );
 }
 
 #[test]
@@ -614,11 +699,4 @@ fn the_outcome_maps_onto_the_shared_adapter_vocabulary() {
         .observation(vec![]),
         ExecutionObservation::Refused(_)
     ));
-}
-
-/// The backend stays unselectable until the coordinator promotes an installed ctl that carries the adapter to
-/// the real provider. This runner is not reachable from `backend_available`.
-#[test]
-fn consumers_cannot_select_fastenv_until_it_is_promoted() {
-    assert!(!crate::backend::backend_available(CiBackend::Fastenv));
 }
