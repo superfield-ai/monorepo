@@ -101,6 +101,8 @@ struct Provider {
     provenance: PathBuf,
     approvals: PathBuf,
     keyfile: PathBuf,
+    /// The addresses behind promoted services, one file per provider service (the customer edge reads them).
+    upstreams: PathBuf,
     builder: Ed25519KeyPair,
     authority: OperatorAuthority,
     /// A short path: a unix socket's path must fit `SUN_LEN`, which the target directory's path does not.
@@ -128,6 +130,8 @@ impl Provider {
         let provenance = dir.join("provenance");
         let approvals = dir.join("approvals");
         let keyfile = dir.join("operator.keys");
+        let upstreams = dir.join("upstreams");
+        std::fs::create_dir_all(&upstreams).unwrap();
         std::fs::create_dir_all(&provenance).unwrap();
         std::fs::create_dir_all(&approvals).unwrap();
         std::fs::write(&token, "fixture-app-token\n").unwrap();
@@ -175,6 +179,7 @@ impl Provider {
             provenance,
             approvals,
             keyfile,
+            upstreams,
             builder,
             authority,
             _dir: dir,
@@ -229,6 +234,28 @@ fn platform_cmd(
 }
 
 fn start_api(pg: &TestPg, db: &str, provider: &Provider, defeat: Option<&str>) -> Api {
+    start_api_with(pg, db, provider, defeat, false)
+}
+
+/// A free loopback port. The API must know its own origin before it starts, because deployed services are told
+/// where to send telemetry.
+fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+/// As [`start_api`]. With `live`, the customer edge listens, the monitor runs every second, and deployed services
+/// are enrolled to send telemetry to this API.
+fn start_api_with(
+    pg: &TestPg,
+    db: &str,
+    provider: &Provider,
+    defeat: Option<&str>,
+    live: bool,
+) -> Api {
     let dir = Dir::new(db);
     let data_dir = dir.0.join("data");
     Connection::connect(&opts(pg, DATABASE))
@@ -245,7 +272,20 @@ fn start_api(pg: &TestPg, db: &str, provider: &Provider, defeat: Option<&str>) -
         String::from_utf8_lossy(&out.stderr)
     );
     load_prices(pg, db, &dir);
-    let (child, port) = common::spawn_ready(&mut platform_cmd(pg, db, &data_dir, provider, defeat));
+    let mut cmd = platform_cmd(pg, db, &data_dir, provider, defeat);
+    let (child, port) = if live {
+        let want = free_port();
+        cmd.env("PLATFORM_CUSTOMER_BIND", "127.0.0.1:0")
+            .env("PLATFORM_DEPLOY_UPSTREAMS_DIR", &provider.upstreams)
+            .env("PLATFORM_DEPLOY_MONITOR_SECS", "1")
+            .env(
+                "PLATFORM_DEPLOY_TELEMETRY_ENDPOINT",
+                format!("http://127.0.0.1:{want}"),
+            );
+        common::spawn_ready_on(&mut cmd, &format!("127.0.0.1:{want}"))
+    } else {
+        common::spawn_ready(&mut cmd)
+    };
     Api {
         child,
         origin: format!("http://127.0.0.1:{port}"),
@@ -1903,6 +1943,735 @@ fn defeat_run_production_promotion_without_approval_fails_customer_hosting_accep
         verdict
             .as_ref()
             .is_err_and(|e| e.contains("no operator approval")),
+        "{verdict:?}"
+    );
+}
+
+// ---- Live traffic, telemetry, health and rollback (feature `platform-deploy-live-traffic-and-health`) ----
+//
+// EVIDENCE CLASS: ADVISORY (fixture tier, developer uid). The Platform binary, its customer edge, its worker's
+// monitor and Postgres are real. The provider is the fixture. The "customer application" behind a route is a thread of
+// this test process that answers HTTP on a loopback port. The test writes that address to the upstream directory,
+// which stands in for the relay the native server would supply. No real container, no real customer image, no
+// real network and no native server were involved.
+
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+
+/// A customer application stand-in: every request is answered `label|host|target`.
+struct Workload {
+    addr: SocketAddr,
+}
+
+fn workload(label: &str) -> Workload {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let label = label.to_string();
+    std::thread::spawn(move || {
+        for conn in listener.incoming() {
+            let Ok(mut conn) = conn else { continue };
+            let label = label.clone();
+            std::thread::spawn(move || {
+                let mut head = Vec::new();
+                let mut buf = [0u8; 1024];
+                while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match conn.read(&mut buf) {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => head.extend_from_slice(&buf[..n]),
+                    }
+                }
+                let text = String::from_utf8_lossy(&head).to_string();
+                let target = text
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split(' ').nth(1))
+                    .unwrap_or("?")
+                    .to_string();
+                let host = text
+                    .lines()
+                    .find_map(|l| {
+                        l.to_ascii_lowercase()
+                            .strip_prefix("host:")
+                            .map(|h| h.trim().to_string())
+                    })
+                    .unwrap_or_default();
+                let body = format!("{label}|{host}|{target}");
+                let _ = write!(
+                    conn,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            });
+        }
+    });
+    Workload { addr }
+}
+
+/// The operator's relay: the address behind a provider service.
+fn publish_upstream(p: &Provider, service: &str, w: &Workload) {
+    std::fs::write(p.upstreams.join(service), w.addr.to_string()).unwrap();
+}
+
+fn edge_addr(api: &Api) -> SocketAddr {
+    std::fs::read_to_string(api._dir.0.join("data/deployments/edge.addr"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap()
+}
+
+/// `GET target` from the customer edge with `Host: host`. Answers the status and the body.
+fn edge_get(api: &Api, host: &str, target: &str) -> (u16, String) {
+    let mut s = TcpStream::connect(edge_addr(api)).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+    write!(
+        s,
+        "GET {target} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut raw = String::new();
+    let _ = s.read_to_string(&mut raw);
+    let status = raw
+        .split(' ')
+        .nth(1)
+        .and_then(|c| c.parse().ok())
+        .unwrap_or(0);
+    let body = raw.split("\r\n\r\n").nth(1).unwrap_or_default().to_string();
+    (status, body)
+}
+
+fn live_manifest(domain: &str) -> Value {
+    let mut m = stateless(domain);
+    m["services"][0]["egress"] = json!(["queue-api", "collector"]);
+    m
+}
+
+/// Push `manifest`, file the deployment, and settle it. Answers the commit.
+#[allow(clippy::too_many_arguments)]
+fn deploy(
+    api: &Api,
+    p: &Provider,
+    c: &Customer,
+    key: &str,
+    manifest: &Value,
+    note: &str,
+    artifact: &str,
+) -> String {
+    let sha = push_manifest(api, c, manifest, note);
+    let f = file(api, p, c, key, &sha, artifact, Some("builder-1"), None);
+    assert_eq!(
+        settle(api, &c.agent, &f.id, &["succeeded", "failed"], 90),
+        "succeeded",
+        "{}",
+        summary(api, &c.agent, &f.id)
+    );
+    sha
+}
+
+fn spec_env(p: &Provider, service: &str) -> Value {
+    p.fixture.spec_json(service).unwrap()["env"].clone()
+}
+
+/// The ingest token and the OTLP endpoint a deployed service was told, from the provider's own spec.
+fn telemetry_of(p: &Provider, service: &str) -> (String, String) {
+    let env = spec_env(p, service);
+    let headers = env["OTEL_EXPORTER_OTLP_HEADERS"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{service} was told no telemetry endpoint: {env}"));
+    let token = headers.split("Bearer%20").nth(1).unwrap().to_string();
+    (
+        env["OTEL_EXPORTER_OTLP_ENDPOINT"]
+            .as_str()
+            .unwrap()
+            .to_string(),
+        token,
+    )
+}
+
+fn hex_id(len: usize) -> String {
+    let mut s = String::new();
+    while s.len() < len {
+        s.push_str(&uuid::Uuid::new_v4().simple().to_string());
+    }
+    s.truncate(len);
+    s
+}
+
+fn now_ns() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos() as i64
+}
+
+/// One OTLP/HTTP JSON export holding one span, posted as the deployed service with its own token.
+fn emit_span(endpoint: &str, token: &str, trace: &str) -> Reply {
+    let body = json!({ "resourceSpans": [{
+        "resource": { "attributes": [] },
+        "scopeSpans": [{ "scope": { "name": "test" }, "spans": [{
+            "traceId": trace, "spanId": hex_id(16), "name": "shop.request", "kind": 2,
+            "startTimeUnixNano": now_ns().to_string(), "endTimeUnixNano": (now_ns() + 1000).to_string(),
+            "attributes": [],
+        }]}]
+    }]});
+    call(
+        &format!("{endpoint}/v1/traces"),
+        "POST",
+        token,
+        None,
+        Some(&body),
+    )
+}
+
+fn app_health(api: &Api, a: &Customer, name: &str) -> Reply {
+    get(
+        api,
+        &a.agent,
+        &format!("/v1/projects/{}/applications/{name}/health", a.project),
+    )
+}
+
+fn wait_health(api: &Api, a: &Customer, name: &str, want: &str, secs: u64) -> Value {
+    let until = std::time::Instant::now() + Duration::from_secs(secs);
+    loop {
+        let r = app_health(api, a, name);
+        if r.status == 200 && r.json()["status"] == want {
+            return r.json();
+        }
+        assert!(
+            std::time::Instant::now() < until,
+            "timed out waiting for health {want}: {} {}",
+            r.status,
+            r.body
+        );
+        std::thread::sleep(Duration::from_millis(300));
+    }
+}
+
+fn claim_file(api: &Api, domain: &str) -> Option<Value> {
+    std::fs::read(
+        api._dir
+            .0
+            .join("data/deployments/domains")
+            .join(format!("{domain}.json")),
+    )
+    .ok()
+    .map(|b| serde_json::from_slice(&b).unwrap())
+}
+
+fn route_suspended(route: &Value) -> bool {
+    route.get("suspended").is_some_and(|v| !v.is_null())
+}
+
+/// Acceptance: a failed health check never leaves the new version serving.
+fn rollback_acceptance(api: &Api, domain: &str, failed_service: &str) -> Result<(), String> {
+    let route = route_file(api, domain).ok_or("the route is gone")?;
+    if route["service"] == failed_service && !route_suspended(&route) {
+        return Err(format!(
+            "a failed health check left the new version serving: {route}"
+        ));
+    }
+    Ok(())
+}
+
+/// Acceptance: a domain claim is released with its application.
+fn release_acceptance(api: &Api, domain: &str) -> Result<(), String> {
+    match claim_file(api, domain) {
+        Some(c) => Err(format!(
+            "the domain claim outlived its application and is still held: {c}"
+        )),
+        None => Ok(()),
+    }
+}
+
+/// Acceptance: a tenant cannot read another tenant's telemetry.
+fn telemetry_acceptance(api: &Api, reader: &Customer, trace: &str) -> Result<(), String> {
+    let r = get(
+        api,
+        &reader.agent,
+        &format!("/v1/projects/{}/telemetry/traces/{trace}", reader.project),
+    );
+    if r.status == 200 {
+        return Err(format!("read another tenant's telemetry: {}", r.body));
+    }
+    Ok(())
+}
+
+/// Customer journey through the real Platform binary on real Postgres, two projects: deploy, carry traffic to the
+/// route, enroll telemetry, read health, fail health and observe the rollback, remove an application and release
+/// its domain, then remove a project. Advisory, fixture tier.
+#[test]
+fn live_traffic_telemetry_health_rollback_and_release_for_two_projects() {
+    let pg = melt_runtime::testpg::start();
+    let provider = Provider::start("live");
+    let mut api = start_api_with(&pg, "deploy_live", &provider, None, true);
+    let scratch = Dir::new("deploy_live");
+    let a = customer(&api, &scratch);
+    let b = customer(&api, &scratch);
+    prepay(&mut api, &a.agent.tenant, 10_000);
+    prepay(&mut api, &b.agent.tenant, 10_000);
+    deploy(
+        &api,
+        &provider,
+        &a,
+        "la-1",
+        &live_manifest(DOMAIN_A),
+        "alpha 1",
+        A1,
+    );
+    deploy(
+        &api,
+        &provider,
+        &b,
+        "lb-1",
+        &live_manifest(DOMAIN_B),
+        "bravo 1",
+        A2,
+    );
+    let svc_a1 = route_file(&api, DOMAIN_A).unwrap()["service"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let svc_b1 = route_file(&api, DOMAIN_B).unwrap()["service"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // ---- Traffic reaches each route, and only its own. ----
+    let (wa1, wb1) = (workload("a-v1"), workload("b-v1"));
+    assert_eq!(
+        edge_get(&api, DOMAIN_A, "/hello").0,
+        502,
+        "a promoted route with no upstream is a 502, not a guess"
+    );
+    publish_upstream(&provider, &svc_a1, &wa1);
+    publish_upstream(&provider, &svc_b1, &wb1);
+    assert_eq!(
+        edge_get(&api, DOMAIN_A, "/hello?x=1"),
+        (200, format!("a-v1|{DOMAIN_A}|/hello?x=1"))
+    );
+    assert_eq!(
+        edge_get(&api, &format!("{DOMAIN_B}:8443"), "/orders"),
+        (200, format!("b-v1|{DOMAIN_B}:8443|/orders"))
+    );
+    assert_eq!(edge_get(&api, "unknown.apps.example.test", "/").0, 404);
+    assert_eq!(
+        edge_get(&api, "127.0.0.1", "/").0,
+        404,
+        "an IP is no customer domain"
+    );
+    assert_eq!(
+        edge_get(&api, "evil.example.test/../x", "/").0,
+        400,
+        "a bad Host is refused"
+    );
+
+    // ---- Telemetry: enrolled at start, scoped on the server, never across tenants. ----
+    let (endpoint_a, token_a1) = telemetry_of(&provider, &svc_a1);
+    assert!(endpoint_a.ends_with("/v1/telemetry"), "{endpoint_a}");
+    let worker_a1 = svc_a1.replace("-api", "-worker");
+    assert!(
+        spec_env(&provider, &worker_a1)
+            .get("OTEL_EXPORTER_OTLP_HEADERS")
+            .is_none(),
+        "a service that declared no collector egress gets no grant"
+    );
+    let rows = api
+        .db
+        .query(
+            "select count(*)::text, min(token_hash) from telemetry_collectors
+             where project_id = $1::uuid and revoked_at is null",
+            &[Some(&a.project)],
+        )
+        .unwrap();
+    assert_eq!(rows.rows[0][0].as_deref(), Some("1"));
+    assert_ne!(
+        rows.rows[0][1].as_deref(),
+        Some(token_a1.as_str()),
+        "only a hash is stored"
+    );
+    let (endpoint_b, token_b1) = telemetry_of(&provider, &svc_b1);
+    let (trace_a, trace_b) = (hex_id(32), hex_id(32));
+    assert_eq!(emit_span(&endpoint_a, &token_a1, &trace_a).status, 200);
+    assert_eq!(emit_span(&endpoint_b, &token_b1, &trace_b).status, 200);
+    let own = get(
+        &api,
+        &a.agent,
+        &format!("/v1/projects/{}/telemetry/traces/{trace_a}", a.project),
+    );
+    assert_eq!(own.status, 200, "{}", own.body);
+    let span = &own.json()["spans"][0];
+    assert_eq!(span["resource"]["tenant.id"], a.agent.tenant);
+    assert_eq!(span["resource"]["project"], a.project);
+    assert!(span["resource"]["fastenv.incarnation"].is_string());
+    // B cannot read A's trace, by A's project or by its own, and A cannot read B's.
+    for (reader, project, trace) in [
+        (&b, &a.project, &trace_a),
+        (&b, &b.project, &trace_a),
+        (&a, &b.project, &trace_b),
+        (&a, &a.project, &trace_b),
+    ] {
+        let r = get(
+            &api,
+            &reader.agent,
+            &format!("/v1/projects/{project}/telemetry/traces/{trace}"),
+        );
+        assert_eq!(r.status, 404, "{}", r.body);
+    }
+    telemetry_acceptance(&api, &a, &trace_b).unwrap();
+    telemetry_acceptance(&api, &b, &trace_a).unwrap();
+
+    // ---- Health through the public API. ----
+    let h = wait_health(&api, &a, "shop", "healthy", 30);
+    assert_eq!(h["serving"]["generation"], 1);
+    assert_eq!(h["domain"], DOMAIN_A);
+    assert!(h["evidence"].as_str().unwrap().starts_with("advisory"));
+    let listed = get(
+        &api,
+        &a.agent,
+        &format!("/v1/projects/{}/applications", a.project),
+    );
+    assert_eq!(listed.status, 200, "{}", listed.body);
+    assert_eq!(listed.json()["applications"][0]["application"], "shop");
+    assert_eq!(
+        get(
+            &api,
+            &b.agent,
+            &format!("/v1/projects/{}/applications/shop/health", a.project)
+        )
+        .status,
+        404
+    );
+    assert_eq!(
+        get(
+            &api,
+            &b.agent,
+            &format!("/v1/projects/{}/applications", a.project)
+        )
+        .status,
+        404
+    );
+
+    // ---- A second version, then it fails its health check. ----
+    deploy(
+        &api,
+        &provider,
+        &a,
+        "la-2",
+        &with_command(live_manifest(DOMAIN_A), &["/app", "serve", "v2"]),
+        "alpha 2",
+        A3,
+    );
+    let svc_a2 = route_file(&api, DOMAIN_A).unwrap()["service"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_ne!(svc_a2, svc_a1);
+    let wa2 = workload("a-v2");
+    publish_upstream(&provider, &svc_a2, &wa2);
+    assert_eq!(
+        edge_get(&api, DOMAIN_A, "/").1,
+        format!("a-v2|{DOMAIN_A}|/")
+    );
+    assert_ne!(
+        emit_span(&endpoint_a, &token_a1, &hex_id(32)).status,
+        200,
+        "the retired version's grant is revoked"
+    );
+    let (_, token_a2) = telemetry_of(&provider, &svc_a2);
+    assert_eq!(emit_span(&endpoint_a, &token_a2, &hex_id(32)).status, 200);
+    wait_health(&api, &a, "shop", "healthy", 30);
+
+    provider
+        .fixture
+        .set_health(&svc_a2, melt_runtime::native_app::AppHealth::Unhealthy);
+    let until = std::time::Instant::now() + Duration::from_secs(60);
+    let rolled = loop {
+        let route = route_file(&api, DOMAIN_A).unwrap();
+        let barred = route_suspended(&route) || route["generation"] != 2;
+        let (_, body) = edge_get(&api, DOMAIN_A, "/");
+        if barred {
+            assert!(
+                !body.starts_with("a-v2"),
+                "the failed version served after the route was suspended: {route}"
+            );
+        }
+        // The restored copy has a new service name, so the relay learns its address once the route names it.
+        if route["generation"] == 1 {
+            publish_upstream(&provider, route["service"].as_str().unwrap(), &wa1);
+        }
+        let h = app_health(&api, &a, "shop");
+        if h.status == 200 && h.json()["status"] == "rolled_back" {
+            break h.json();
+        }
+        assert!(std::time::Instant::now() < until, "no rollback: {}", h.body);
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    assert_eq!(rolled["rollback"]["performed"], true);
+    assert_eq!(rolled["rollback"]["from_generation"], 2);
+    assert_eq!(rolled["rollback"]["to_generation"], 1);
+    let route = route_file(&api, DOMAIN_A).unwrap();
+    assert_eq!(route["generation"], 1);
+    assert!(!route_suspended(&route));
+    let restored = route["service"].as_str().unwrap().to_string();
+    assert!(restored.contains("-g1r"), "{restored}");
+    rollback_acceptance(&api, DOMAIN_A, &svc_a2).unwrap();
+    assert_eq!(
+        edge_get(&api, DOMAIN_A, "/").1,
+        format!("a-v1|{DOMAIN_A}|/")
+    );
+    assert!(
+        !provider.fixture.live().contains(&svc_a2),
+        "the failed version was stopped: {:?}",
+        provider.fixture.live()
+    );
+    assert_ne!(
+        emit_span(&endpoint_a, &token_a2, &hex_id(32)).status,
+        200,
+        "the failed version's grant is revoked"
+    );
+    let (_, token_restored) = telemetry_of(&provider, &restored);
+    assert_eq!(
+        emit_span(&endpoint_a, &token_restored, &hex_id(32)).status,
+        200
+    );
+    // The other project is untouched.
+    assert_eq!(
+        edge_get(&api, DOMAIN_B, "/").1,
+        format!("b-v1|{DOMAIN_B}|/")
+    );
+    wait_health(&api, &b, "shop", "healthy", 30);
+
+    // ---- Removing an application releases its domain. ----
+    let del = |who: &Customer, project: &str, name: &str| {
+        call(
+            &format!("{}/v1/projects/{project}/applications/{name}", api.origin),
+            "DELETE",
+            &who.agent.token,
+            None,
+            None,
+        )
+    };
+    assert_eq!(
+        del(&b, &a.project, "shop").status,
+        404,
+        "another tenant cannot remove it"
+    );
+    assert!(claim_file(&api, DOMAIN_A).is_some());
+    let removed = del(&a, &a.project, "shop");
+    assert_eq!(removed.status, 200, "{}", removed.body);
+    assert_eq!(removed.json()["removed"], true);
+    assert_eq!(removed.json()["domain_released"], true);
+    release_acceptance(&api, DOMAIN_A).unwrap();
+    assert!(route_file(&api, DOMAIN_A).is_none());
+    assert_eq!(edge_get(&api, DOMAIN_A, "/").0, 404);
+    let live = provider.fixture.live();
+    for s in [&svc_a1, &svc_a2, &restored] {
+        assert!(!live.contains(s), "{s} still runs: {live:?}");
+    }
+    assert_ne!(
+        emit_span(&endpoint_a, &token_restored, &hex_id(32)).status,
+        200,
+        "a removed application's grant is revoked"
+    );
+    assert_eq!(app_health(&api, &a, "shop").json()["status"], "removed");
+    assert_eq!(
+        del(&a, &a.project, "shop").status,
+        200,
+        "removal is idempotent"
+    );
+    assert_eq!(
+        edge_get(&api, DOMAIN_B, "/").1,
+        format!("b-v1|{DOMAIN_B}|/")
+    );
+    // The released domain can be claimed by another organisation.
+    let mut other = live_manifest(DOMAIN_A);
+    other["name"] = json!("other");
+    deploy(&api, &provider, &b, "lb-2", &other, "bravo other", A4);
+    assert_eq!(
+        claim_file(&api, DOMAIN_A).unwrap()["tenant_id"],
+        b.agent.tenant.as_str()
+    );
+
+    // ---- Removing a project releases its applications' domains. ----
+    for table in [
+        "repos",
+        "service_requests",
+        "source_snapshots",
+        "service_request_results",
+        "service_request_artifacts",
+    ] {
+        api.db
+            .query(
+                &format!("update {table} set project_id = null where project_id = $1::uuid"),
+                &[Some(&b.project)],
+            )
+            .unwrap();
+    }
+    api.db
+        .query(
+            "delete from projects where project_id = $1::uuid",
+            &[Some(&b.project)],
+        )
+        .unwrap();
+    let until = std::time::Instant::now() + Duration::from_secs(30);
+    while claim_file(&api, DOMAIN_B).is_some() || claim_file(&api, DOMAIN_A).is_some() {
+        assert!(
+            std::time::Instant::now() < until,
+            "the removed project's claims were not released"
+        );
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    assert!(route_file(&api, DOMAIN_B).is_none());
+    assert_eq!(edge_get(&api, DOMAIN_B, "/").0, 404);
+    assert!(
+        !provider.fixture.live().contains(&svc_b1),
+        "the removed project's services were stopped"
+    );
+}
+
+/// Defeat run: with `skip-post-promotion-rollback`, a version that fails its health checks keeps serving, and the
+/// rollback acceptance fails.
+#[test]
+fn defeat_run_no_rollback_leaves_the_failed_version_serving() {
+    let pg = melt_runtime::testpg::start();
+    let provider = Provider::start("live-defeat-rb");
+    let mut api = start_api_with(
+        &pg,
+        "deploy_live_defeat_rb",
+        &provider,
+        Some("skip-post-promotion-rollback"),
+        true,
+    );
+    let scratch = Dir::new("deploy_live_defeat_rb");
+    let a = customer(&api, &scratch);
+    prepay(&mut api, &a.agent.tenant, 10_000);
+    deploy(
+        &api,
+        &provider,
+        &a,
+        "la-1",
+        &live_manifest(DOMAIN_A),
+        "alpha 1",
+        A1,
+    );
+    deploy(
+        &api,
+        &provider,
+        &a,
+        "la-2",
+        &with_command(live_manifest(DOMAIN_A), &["/app", "serve", "v2"]),
+        "alpha 2",
+        A3,
+    );
+    let svc2 = route_file(&api, DOMAIN_A).unwrap()["service"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    rollback_acceptance(&api, DOMAIN_A, &svc2).unwrap();
+    provider
+        .fixture
+        .set_health(&svc2, melt_runtime::native_app::AppHealth::Unhealthy);
+    let h = wait_health(&api, &a, "shop", "unhealthy", 60);
+    assert!(h["consecutive_failures"].as_u64().unwrap() >= 2, "{h}");
+    let verdict = rollback_acceptance(&api, DOMAIN_A, &svc2);
+    assert!(
+        verdict
+            .as_ref()
+            .is_err_and(|e| e.contains("left the new version serving")),
+        "{verdict:?}"
+    );
+}
+
+/// Defeat run: with `keep-domain-claim`, removing an application leaves its claim, and the release acceptance fails.
+#[test]
+fn defeat_run_a_kept_domain_claim_fails_release_acceptance() {
+    let pg = melt_runtime::testpg::start();
+    let provider = Provider::start("live-defeat-claim");
+    let mut api = start_api_with(
+        &pg,
+        "deploy_live_defeat_claim",
+        &provider,
+        Some("keep-domain-claim"),
+        true,
+    );
+    let scratch = Dir::new("deploy_live_defeat_claim");
+    let a = customer(&api, &scratch);
+    prepay(&mut api, &a.agent.tenant, 10_000);
+    deploy(
+        &api,
+        &provider,
+        &a,
+        "la-1",
+        &live_manifest(DOMAIN_A),
+        "alpha 1",
+        A1,
+    );
+    let del = call(
+        &format!("{}/v1/projects/{}/applications/shop", api.origin, a.project),
+        "DELETE",
+        &a.agent.token,
+        None,
+        None,
+    );
+    assert_eq!(del.status, 200, "{}", del.body);
+    let verdict = release_acceptance(&api, DOMAIN_A);
+    assert!(
+        verdict
+            .as_ref()
+            .is_err_and(|e| e.contains("outlived its application")),
+        "{verdict:?}"
+    );
+}
+
+/// Defeat run: with `telemetry-query-any-tenant`, a tenant reads another tenant's span, and the telemetry
+/// acceptance fails.
+#[test]
+fn defeat_run_a_cross_tenant_telemetry_read_fails_telemetry_acceptance() {
+    let pg = melt_runtime::testpg::start();
+    let provider = Provider::start("live-defeat-tel");
+    let mut api = start_api_with(
+        &pg,
+        "deploy_live_defeat_tel",
+        &provider,
+        Some("telemetry-query-any-tenant"),
+        true,
+    );
+    let scratch = Dir::new("deploy_live_defeat_tel");
+    let a = customer(&api, &scratch);
+    let b = customer(&api, &scratch);
+    prepay(&mut api, &a.agent.tenant, 10_000);
+    prepay(&mut api, &b.agent.tenant, 10_000);
+    deploy(
+        &api,
+        &provider,
+        &a,
+        "la-1",
+        &live_manifest(DOMAIN_A),
+        "alpha 1",
+        A1,
+    );
+    deploy(
+        &api,
+        &provider,
+        &b,
+        "lb-1",
+        &live_manifest(DOMAIN_B),
+        "bravo 1",
+        A2,
+    );
+    let svc_b = route_file(&api, DOMAIN_B).unwrap()["service"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (endpoint, token) = telemetry_of(&provider, &svc_b);
+    let trace = hex_id(32);
+    assert_eq!(emit_span(&endpoint, &token, &trace).status, 200);
+    let verdict = telemetry_acceptance(&api, &a, &trace);
+    assert!(
+        verdict
+            .as_ref()
+            .is_err_and(|e| e.contains("read another tenant's telemetry")),
         "{verdict:?}"
     );
 }
