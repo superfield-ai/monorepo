@@ -254,6 +254,49 @@ Not observed, so unsupported until a follow-on supplies it:
 - the installed `fastenv-ns` lacks pinned-root, relay and nest-narrow, so those grant cases report "not run:
   reinstall"
 
+## Native nested service fixtures
+
+Feature `ctl-nested-containers-via-fastenv`, `crates/sandbox/src/native_nested.rs`. Evidence is advisory: a stateful
+provider double, no real fastenv spawner, namespace, cgroup, Postgres or mail process (owner decision, 31 October
+2026: protected proof is not required, honesty rules stay). ctl links neither fastenv nor melt-runtime, so the types
+mirror the wire shapes of `crates/fastenv/src/ns/nest/{authority,wire}.rs` (`Approval::to_wire`) and the provider is
+the `NestHost` trait.
+
+- **Translation.** `translate` turns a `ServiceDecl` (Postgres or mail kind) into a child request for a private
+  loopback scope with empty capabilities and credentials. `nest_depth` defaults to 0, so a fixture has no further
+  delegation unless its declaration asks and the parent policy allows. A Docker socket, `privileged`, host network,
+  egress, capabilities, devices and sibling (parent-label) placement are refused by field as unsupported.
+- **Two independent checks.** `admit` is the controller's check against the parent's committed policy. `confine` is
+  the provider spawner's check against the policy it pinned. They share no code. A wider approval, a stale version and
+  a wrong parent are refused at the second even when the first approved.
+- **Every ancestor pays.** `Ledger::charge` reserves the child against its parent and every ancestor in one step or not
+  at all, so a descendant that fits its parent but not the job is refused. The charge is conservative: a descendant is
+  charged in addition to its ancestors' own limits. It is returned only after cleanup is observed.
+- **Fences.** `fence` (a policy transaction) and `cancel` cover a scope and its descendants. A prepared child is
+  re-checked at `activate` against its whole lineage and is cancelled, never released. `tighten` narrows descendants in
+  place deepest first or ends them, narrows the scope's own pin, and commits the next version only when all of that is
+  observed. A provider that cannot narrow leaves the fence up at the old version.
+- **Cleanup is observed.** `close` completes a scope only when the provider's recursive inventory of that scope and all
+  its descendants is empty. An empty immediate cgroup is not enough. `run_with_services` is green only when the job
+  exits 0 and every fixture's teardown is observed complete.
+- **Restart.** The scope table is journaled. `Controller::recover` stops every journaled scope deepest first and adopts
+  none.
+
+Defeat runs (`native_nested_tests.rs`):
+`defeat_run_a_wider_child_approval_is_rejected_by_independent_confinement` (the controller approves anything, the
+spawner check refuses), `defeat_run_acknowledging_cleanup_on_an_empty_immediate_cgroup_is_rejected_by_the_subtree_inventory`
+and `defeat_run_charging_only_the_immediate_parent_admits_the_over_budget_descendant`.
+
+Not observed, so unsupported until a follow-on supplies it:
+
+- real Postgres and mail child processes on the native server, and readiness of a real service
+- the adapter from `NestHost` to the fastenv wire client, and ctl's use of it from `ci-exec`; `native_ci::admit` still
+  refuses `nested_containers`
+- the full monorepo CI profile through installed ctl/native
+- a three-level hostile launch on a grant host with the installed launcher, and a real SIGKILL of the supervisor
+  mid-spawn (the journal is exercised only by dropping the controller)
+- in-place narrowing by a real spawner (the installed launcher lacks `nest-narrow`)
+
 ## System install: protected grant runner configuration and evidence qualification
 
 Native release evidence requires a verified protected grant-capable runner configuration (`runtime-grant-runner-provisioning`). Discovering runner unreadiness late at default cutover would block the entire migration.
