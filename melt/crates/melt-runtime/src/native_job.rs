@@ -310,7 +310,10 @@ impl NativeJobs {
     }
 
     fn be(&self) -> Arc<dyn Backend> {
-        self.backend.read().unwrap_or_else(|p| p.into_inner()).clone()
+        self.backend
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
     }
 
     /// Dial the socket again after the connection dropped. False when this client cannot (it was built over a
@@ -334,10 +337,7 @@ impl NativeJobs {
 
     /// A read-only call. One that was never written (or whose session ran out) is repeated once on a new
     /// connection. A read has no effect, so a repeat is always safe.
-    fn read<T>(
-        &self,
-        f: impl Fn(&dyn Backend) -> Result<T, BackendError>,
-    ) -> Result<T, JobError> {
+    fn read<T>(&self, f: impl Fn(&dyn Backend) -> Result<T, BackendError>) -> Result<T, JobError> {
         match f(self.be().as_ref()) {
             Err(BackendError::NotSent(_) | BackendError::SessionExpired) if self.reconnect() => {
                 f(self.be().as_ref()).map_err(from_backend)
@@ -478,10 +478,11 @@ impl NativeJobs {
             });
         }
         // The receipt check: a credentialed job runs only if the provider says the activation consumed a receipt.
-        let consumed = matches!(&activated, Ok(v) if v.get("receipt_consumed") == Some(&Value::Bool(true)));
+        let consumed =
+            matches!(&activated, Ok(v) if v.get("receipt_consumed") == Some(&Value::Bool(true)));
         #[cfg(any(test, debug_assertions))]
-        let consumed = consumed
-            || (activated.is_ok() && self.defeat() == JobDefeat::SkipReceiptCheck);
+        let consumed =
+            consumed || (activated.is_ok() && self.defeat() == JobDefeat::SkipReceiptCheck);
         if consumed {
             return Ok(JobStart {
                 incarnation: inc.to_string(),

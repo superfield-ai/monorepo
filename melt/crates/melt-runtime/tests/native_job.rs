@@ -247,7 +247,10 @@ fn a_dropped_connection_is_dialed_again_and_the_job_is_observed() {
     spec.command = vec!["/task".into(), "hang".into()];
     j.start(&spec).unwrap();
     assert_eq!(
-        d.effects().iter().filter(|e| e.starts_with("create:rc-2")).count(),
+        d.effects()
+            .iter()
+            .filter(|e| e.starts_with("create:rc-2"))
+            .count(),
         1
     );
     let _ = std::fs::remove_dir_all(&dir);

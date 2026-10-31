@@ -18,7 +18,9 @@ use std::time::Duration;
 
 use melt_core::Redacted;
 use melt_pg::{ConnectOptions, Connection};
-use melt_runtime::native_job_fixture::{serve, FixtureProvider};
+use melt_runtime::native_job_fixture::{
+    serve_controlled, FixtureProvider, Receipts, ServerControl,
+};
 use melt_runtime::testpg::{TestPg, DATABASE, USER};
 use serde_json::{json, Value};
 
@@ -79,6 +81,11 @@ struct Provider {
     socket: PathBuf,
     token: PathBuf,
     catalog: PathBuf,
+    /// The native server's volume directory, and a host file no job may publish.
+    volumes: PathBuf,
+    secret: PathBuf,
+    /// Drops the open connections, as a restarted server would.
+    control: ServerControl,
     /// A short path: a unix socket's path must fit `SUN_LEN`, which the target directory's path does not.
     _dir: PathBuf,
 }
@@ -101,6 +108,10 @@ impl Provider {
         let socket = dir.join("f.sock");
         let token = dir.join("job.token");
         let catalog = dir.join("catalog.json");
+        let volumes = dir.join("vols");
+        std::fs::create_dir_all(&volumes).unwrap();
+        let secret = dir.join("host-secret.txt");
+        std::fs::write(&secret, "TOP-SECRET-HOST\n").unwrap();
         std::fs::write(&token, "fixture-job-token\n").unwrap();
         let entry = |command: &str, deadline: u64, extra: &str| {
             format!(
@@ -111,23 +122,57 @@ impl Provider {
         std::fs::write(
             &catalog,
             format!(
-                r#"{{"operations":{{"ok":{},"bad":{},"hang":{},"hang-short":{},"src":{},"cred":{}}}}}"#,
+                r#"{{"operations":{{"ok":{},"bad":{},"hang":{},"hang-short":{},"src":{},"cred":{},"srcok":{},"outok":{},"outlink":{},"credok":{},"filemode":{},"credhang":{}}}}}"#,
                 entry(r#"["/task","exit","0"]"#, 30, ""),
                 entry(r#"["/task","exit","3"]"#, 30, ""),
                 entry(r#"["/task","hang"]"#, 600, ""),
                 entry(r#"["/task","hang"]"#, 1, ""),
                 entry(r#"["/task","hang"]"#, 30, r#","source_mount":"/workspace""#),
                 entry(r#"["/task","hang"]"#, 30, r#","credentials_mode":"ccsd-proxy""#),
+                entry(
+                    r#"["/task","verify-source","README.md"]"#,
+                    30,
+                    r#","source_mount":"/workspace""#
+                ),
+                entry(
+                    r#"["/task","write","result.txt","hello-out"]"#,
+                    30,
+                    r#","output_mount":"/out""#
+                ),
+                entry(
+                    &format!(r#"["/task","link","leak.txt","{}"]"#, secret.display()),
+                    30,
+                    r#","output_mount":"/out""#
+                ),
+                entry(
+                    r#"["/task","use-credential"]"#,
+                    30,
+                    r#","credentials_mode":"ccsd-proxy""#
+                ),
+                entry(
+                    r#"["/task","use-credential"]"#,
+                    30,
+                    r#","credentials_mode":"file""#
+                ),
+                entry(
+                    r#"["/task","hang"]"#,
+                    600,
+                    r#","credentials_mode":"ccsd-proxy""#
+                ),
             ),
         )
         .unwrap();
         let fixture = FixtureProvider::new();
-        serve(&socket, Arc::new(fixture.clone())).unwrap();
+        fixture.set_volume_root(&volumes);
+        let control = serve_controlled(&socket, Arc::new(fixture.clone())).unwrap();
         Provider {
             fixture,
             socket,
             token,
             catalog,
+            volumes,
+            secret,
+            control,
             _dir: dir,
         }
     }
@@ -165,6 +210,7 @@ fn platform_cmd(
         .env("PLATFORM_TASK_CATALOG", &provider.catalog)
         .env("PLATFORM_TASK_FASTENV_SOCKET", &provider.socket)
         .env("PLATFORM_TASK_FASTENV_TOKEN_FILE", &provider.token)
+        .env("PLATFORM_TASK_VOLUME_ROOT", &provider.volumes)
         .env("PLATFORM_TASK_DEADLINE_GRACE_SECS", "3")
         .env("PLATFORM_DISPATCH_CLAIM_TTL_SECS", TTL.to_string())
         // No sweep: every dispatch step here is one the test takes.
@@ -807,4 +853,355 @@ fn defeat_run_a_weakened_task_profile_reaches_the_provider() {
         "the defeat weakened the profile"
     );
     assert_eq!(spec["profile"], "native-service");
+}
+
+// ---- Native real run: volumes, credentials, reconnect ----
+
+/// The volume directories the native server holds right now (staged sources and output volumes).
+fn volume_dirs(provider: &Provider) -> Vec<String> {
+    std::fs::read_dir(&provider.volumes)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+        .collect()
+}
+
+/// Criterion legacy-1, the fixture tier (advisory): the pinned source reaches the job through a read-only volume,
+/// a file the task writes comes back as an artifact of its own request only, the volumes are gone afterwards, and
+/// a launcher that mounts no volume is refused by name. The output fence refuses a symlink to a host file.
+#[test]
+fn source_is_delivered_and_output_files_are_collected_for_two_projects() {
+    let pg = melt_runtime::testpg::start();
+    let provider = Provider::start("volumes");
+    let mut api = start_api(&pg, "task_volumes", &provider, None);
+    let scratch = Dir::new("task_volumes");
+    let (a, sha_a) = tenant_with_task_project(&api, &scratch, "alpha\n");
+    let (b, sha_b) = tenant_with_task_project(&api, &scratch, "bravo\n");
+    prepay(&mut api, &a.tenant, 10_000);
+    prepay(&mut api, &b.tenant, 10_000);
+
+    // Source delivery: each job reads its own tenant's pinned README from the read-only volume.
+    let (ida, opa, _) = filed(submit_task(&api, &a, "va-1", &sha_a, "srcok"));
+    let (idb, opb, _) = filed(submit_task(&api, &b, "vb-1", &sha_b, "srcok"));
+    assert_eq!(
+        settle(&api, &a, &ida, &["succeeded", "failed"], 60),
+        "succeeded"
+    );
+    assert_eq!(
+        settle(&api, &b, &idb, &["succeeded", "failed"], 60),
+        "succeeded"
+    );
+    let la = get(&api, &a, &format!("/v1/requests/{ida}/logs")).body;
+    let lb = get(&api, &b, &format!("/v1/requests/{idb}/logs")).body;
+    assert!(la.contains("source README.md: alpha"), "{la}");
+    assert!(lb.contains("source README.md: bravo"), "{lb}");
+    assert!(!la.contains("bravo") && !lb.contains("alpha"));
+    for op in [&opa, &opb] {
+        let vols = provider.fixture.spec_json(op).unwrap()["volumes"].clone();
+        assert_eq!(vols.as_array().unwrap().len(), 1, "{vols}");
+        assert_eq!(vols[0]["read_only"], true);
+        assert_eq!(vols[0]["path"], "/workspace");
+    }
+    let src_a = provider.fixture.spec_json(&opa).unwrap()["volumes"][0]["name"].clone();
+    let src_b = provider.fixture.spec_json(&opb).unwrap()["volumes"][0]["name"].clone();
+    assert_ne!(src_a, src_b, "no volume is shared across tenants");
+
+    // Output collection: the file the task wrote is an artifact of its own request.
+    let (ido, opo, usage) = filed(submit_task(&api, &a, "va-out", &sha_a, "outok"));
+    assert_eq!(
+        settle(&api, &a, &ido, &["succeeded", "failed"], 60),
+        "succeeded"
+    );
+    let vols = provider.fixture.spec_json(&opo).unwrap()["volumes"].clone();
+    assert_eq!(vols[0]["read_only"], false, "{vols}");
+    assert_eq!(vols[0]["path"], "/out");
+    let out = get(
+        &api,
+        &a,
+        &format!("/v1/requests/{ido}/artifacts/output.result.txt"),
+    );
+    assert_eq!(out.status, 200, "{}", out.body);
+    assert_eq!(out.body, "hello-out");
+    let res = get(
+        &api,
+        &a,
+        &format!("/v1/requests/{ido}/artifacts/task-result.json"),
+    )
+    .json();
+    assert_eq!(
+        res["output_files"]["collected"][0]["name"], "output.result.txt",
+        "{res}"
+    );
+    assert_eq!(
+        get(
+            &api,
+            &b,
+            &format!("/v1/requests/{ido}/artifacts/output.result.txt")
+        )
+        .status,
+        404,
+        "another project reads none of the output"
+    );
+    assert_eq!(billed(&mut api, &usage), 1);
+    assert!(
+        volume_dirs(&provider).is_empty(),
+        "staged and output volumes are removed: {:?}",
+        volume_dirs(&provider)
+    );
+
+    // The fence: a symlink to a host file is refused, and the file is published nowhere.
+    let (idl, _, usage) = filed(submit_task(&api, &a, "va-link", &sha_a, "outlink"));
+    assert_eq!(
+        settle(&api, &a, &idl, &["succeeded", "failed"], 60),
+        "failed"
+    );
+    let res = get(&api, &a, &format!("/v1/requests/{idl}/results")).json();
+    assert!(
+        res["summary"]
+            .as_str()
+            .unwrap()
+            .contains("task_output_refused"),
+        "{res}"
+    );
+    let leak = get(
+        &api,
+        &a,
+        &format!("/v1/requests/{idl}/artifacts/output.leak.txt"),
+    );
+    assert_eq!(leak.status, 404, "{}", leak.body);
+    assert!(!leak.body.contains("TOP-SECRET-HOST"));
+    assert_eq!(billed(&mut api, &usage), 0);
+
+    // What the installed launcher cannot do is refused by name.
+    provider.fixture.refuse_volumes(true);
+    let (idr, _, _) = filed(submit_task(&api, &a, "va-refuse", &sha_a, "outok"));
+    assert_eq!(settle(&api, &a, &idr, &["failed"], 30), "failed");
+    let res = get(&api, &a, &format!("/v1/requests/{idr}/results")).json();
+    let summary = res["summary"].as_str().unwrap();
+    assert!(
+        summary.contains("task_unsupported_by_provider")
+            && summary.contains("job-root-and-volume-mounts"),
+        "{res}"
+    );
+    assert!(
+        volume_dirs(&provider).is_empty(),
+        "a refused job leaves no volume"
+    );
+}
+
+/// Criterion legacy-2, the fixture tier (advisory): `file` and `ccsd-proxy` run only with a consumed receipt, the
+/// task uses its credential at once, and a provider that cannot deliver a receipt (the version 1 wire) or that lies
+/// about one starts nothing. Peers and secrets stay refused.
+#[test]
+fn credential_modes_run_only_with_a_consumed_receipt() {
+    let pg = melt_runtime::testpg::start();
+    let provider = Provider::start("creds");
+    let mut api = start_api(&pg, "task_creds", &provider, None);
+    let scratch = Dir::new("task_creds");
+    let (a, sha_a) = tenant_with_task_project(&api, &scratch, "alpha\n");
+    let (b, _) = tenant_with_task_project(&api, &scratch, "bravo\n");
+    prepay(&mut api, &a.tenant, 10_000);
+
+    // The version 1 wire delivers no receipt: refused by name, nothing left prepared.
+    provider
+        .fixture
+        .set_credential_modes(&["none", "file", "ccsd-proxy"]);
+    let (id, _, _) = filed(submit_task(&api, &a, "c-withheld", &sha_a, "credok"));
+    assert_eq!(settle(&api, &a, &id, &["failed"], 30), "failed");
+    let summary = get(&api, &a, &format!("/v1/requests/{id}/results")).json()["summary"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(summary.contains("credentials.activation"), "{summary}");
+    assert!(provider.fixture.live().is_empty());
+
+    // A provider that activates with no receipt and says so: stopped, unsupported, never ran its task.
+    provider.fixture.set_receipts(Receipts::Lie);
+    let (id, _, _) = filed(submit_task(&api, &a, "c-lie", &sha_a, "credok"));
+    assert_eq!(settle(&api, &a, &id, &["failed"], 30), "failed");
+    let summary = get(&api, &a, &format!("/v1/requests/{id}/results")).json()["summary"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(summary.contains("credentials.activation"), "{summary}");
+    assert!(provider.fixture.live().is_empty());
+
+    // Immediate credential use under both modes, with a receipt consumed at activation.
+    provider.fixture.set_receipts(Receipts::Issue);
+    for (key, op_name, mode) in [
+        ("c-proxy", "credok", "ccsd-proxy"),
+        ("c-file", "filemode", "file"),
+    ] {
+        let (id, op, usage) = filed(submit_task(&api, &a, key, &sha_a, op_name));
+        assert_eq!(
+            settle(&api, &a, &id, &["succeeded", "failed"], 60),
+            "succeeded",
+            "{mode}"
+        );
+        let spec = provider.fixture.spec_json(&op).unwrap();
+        assert_eq!(spec["credentials"]["mode"], mode);
+        let env = spec["env"].to_string();
+        assert!(
+            !env.contains(TOKEN) && !env.contains(&a.token) && !env.contains(&a.tenant),
+            "{env}"
+        );
+        let logs = get(&api, &a, &format!("/v1/requests/{id}/logs")).body;
+        assert!(logs.contains("used its credential"), "{logs}");
+        let res = get(
+            &api,
+            &a,
+            &format!("/v1/requests/{id}/artifacts/task-result.json"),
+        )
+        .json();
+        assert_eq!(res["credentials_mode"], mode);
+        assert_eq!(res["credential_receipt_consumed"], true);
+        assert_eq!(billed(&mut api, &usage), 1);
+        // Denied peer access.
+        assert_eq!(
+            get(&api, &b, &format!("/v1/requests/{id}/results")).status,
+            404
+        );
+        assert_eq!(
+            get(&api, &b, &format!("/v1/requests/{id}/logs")).status,
+            404
+        );
+    }
+
+    // Cancel of a credentialed job that is running: the grant is listed until the child ends.
+    let (id, op, _) = filed(submit_task(&api, &a, "c-hang", &sha_a, "credhang"));
+    assert_eq!(settle(&api, &a, &id, &["running"], 30), "running");
+    provider.fixture.ignore_stop(true);
+    let c = cancel(&api, &a, &id);
+    assert!(c.status == 202 || c.status == 200, "{}", c.body);
+    let status = settle(&api, &a, &id, &["interrupted", "canceled"], 8);
+    assert!(status != "interrupted" && status != "canceled", "{status}");
+    provider.fixture.ignore_stop(false);
+    provider.fixture.expire_deadline(&op);
+    let status = settle(&api, &a, &id, &["interrupted", "canceled"], 60);
+    assert!(status == "interrupted" || status == "canceled", "{status}");
+}
+
+/// Criterion legacy-3, the fixture tier (advisory): the worker's connection to the native server drops while a task
+/// runs. The next lookup dials again, finds the same job, and the request finishes once.
+#[test]
+fn a_dropped_native_socket_is_dialed_again_and_the_task_finishes_once() {
+    let pg = melt_runtime::testpg::start();
+    let provider = Provider::start("reconnect");
+    let mut api = start_api(&pg, "task_reconnect", &provider, None);
+    let scratch = Dir::new("task_reconnect");
+    let (a, sha) = tenant_with_task_project(&api, &scratch, "alpha\n");
+    prepay(&mut api, &a.tenant, 10_000);
+
+    let (id, op, usage) = filed(submit_task(&api, &a, "r-1", &sha, "hang"));
+    assert_eq!(settle(&api, &a, &id, &["running"], 30), "running");
+    provider.control.drop_connections();
+    assert_eq!(settle(&api, &a, &id, &["running"], 30), "running");
+    provider.control.drop_connections();
+    provider.fixture.finish(&op, 0);
+    assert_eq!(
+        settle(&api, &a, &id, &["succeeded", "failed"], 60),
+        "succeeded"
+    );
+    let creates = provider
+        .fixture
+        .effects()
+        .iter()
+        .filter(|e| e.starts_with("create:"))
+        .count();
+    assert_eq!(creates, 1, "the reconnect started nothing twice");
+    assert_eq!(billed(&mut api, &usage), 1);
+
+    // A start after a drop is sent on the new connection, once.
+    provider.control.drop_connections();
+    let (id2, _, _) = filed(submit_task(&api, &a, "r-2", &sha, "ok"));
+    assert_eq!(
+        settle(&api, &a, &id2, &["succeeded", "failed"], 60),
+        "succeeded"
+    );
+}
+
+/// Defeat run: with `follow-output-symlinks` the collector follows a link and publishes a host file. The fence
+/// assertions of the volume journey (a refused task and no `output.leak.txt`) fail on it.
+#[test]
+fn defeat_run_following_output_symlinks_publishes_a_host_file() {
+    let pg = melt_runtime::testpg::start();
+    let provider = Provider::start("defeat-fence");
+    let mut api = start_api(
+        &pg,
+        "task_defeat_fence",
+        &provider,
+        Some("follow-output-symlinks"),
+    );
+    let scratch = Dir::new("task_defeat_fence");
+    let (a, sha) = tenant_with_task_project(&api, &scratch, "alpha\n");
+    prepay(&mut api, &a.tenant, 10_000);
+    let (id, _, _) = filed(submit_task(&api, &a, "df-1", &sha, "outlink"));
+    assert_eq!(
+        settle(&api, &a, &id, &["succeeded", "failed"], 60),
+        "succeeded"
+    );
+    let leak = get(
+        &api,
+        &a,
+        &format!("/v1/requests/{id}/artifacts/output.leak.txt"),
+    );
+    assert_eq!(leak.status, 200, "{}", leak.body);
+    assert!(
+        leak.body.contains("TOP-SECRET-HOST"),
+        "the defeat published the host file {}",
+        provider.secret.display()
+    );
+}
+
+/// Defeat run: with `skip-credential-receipt-check` a provider that activated no receipt still runs the task, which
+/// then has no credential. The credential journey's refusal (`credentials.activation`) fails on it.
+#[test]
+fn defeat_run_a_skipped_receipt_check_runs_a_task_with_no_credential() {
+    let pg = melt_runtime::testpg::start();
+    let provider = Provider::start("defeat-receipt");
+    let mut api = start_api(
+        &pg,
+        "task_defeat_receipt",
+        &provider,
+        Some("skip-credential-receipt-check"),
+    );
+    let scratch = Dir::new("task_defeat_receipt");
+    let (a, sha) = tenant_with_task_project(&api, &scratch, "alpha\n");
+    prepay(&mut api, &a.tenant, 10_000);
+    provider
+        .fixture
+        .set_credential_modes(&["none", "ccsd-proxy"]);
+    provider.fixture.set_receipts(Receipts::Lie);
+    let (id, _, _) = filed(submit_task(&api, &a, "dr-1", &sha, "credok"));
+    assert_eq!(
+        settle(&api, &a, &id, &["succeeded", "failed"], 60),
+        "failed"
+    );
+    let res = get(&api, &a, &format!("/v1/requests/{id}/results")).json();
+    assert_eq!(
+        res["summary"], "task_exit_nonzero: 13",
+        "the task ran with no credential: {res}"
+    );
+}
+
+/// Defeat run: with `skip-reconnect` the worker never dials again, so the request cannot finish after the socket
+/// drops. The reconnect journey's `succeeded` fails on it.
+#[test]
+fn defeat_run_without_reconnect_a_dropped_socket_strands_the_task() {
+    let pg = melt_runtime::testpg::start();
+    let provider = Provider::start("defeat-reconnect");
+    let mut api = start_api(
+        &pg,
+        "task_defeat_reconnect",
+        &provider,
+        Some("skip-reconnect"),
+    );
+    let scratch = Dir::new("task_defeat_reconnect");
+    let (a, sha) = tenant_with_task_project(&api, &scratch, "alpha\n");
+    prepay(&mut api, &a.tenant, 10_000);
+    let (id, op, _) = filed(submit_task(&api, &a, "dc-1", &sha, "hang"));
+    assert_eq!(settle(&api, &a, &id, &["running"], 30), "running");
+    provider.control.drop_connections();
+    provider.fixture.finish(&op, 0);
+    let status = settle(&api, &a, &id, &["succeeded"], 12);
+    assert_ne!(status, "succeeded", "no reconnect, no outcome");
 }

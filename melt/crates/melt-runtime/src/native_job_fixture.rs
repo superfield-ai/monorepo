@@ -391,7 +391,9 @@ impl Backend for FixtureProvider {
                     Some(sp) if sp.readiness.is_some() => HealthState::Healthy,
                     _ => HealthState::Unobserved,
                 };
-                let credentialed = spec.as_ref().is_some_and(|sp| sp.credentials.mode != "none");
+                let credentialed = spec
+                    .as_ref()
+                    .is_some_and(|sp| sp.credentials.mode != "none");
                 let receipts = g.receipts;
                 if credentialed && receipts == Receipts::Withhold {
                     // The version 1 wire has no message that carries a receipt: the job stays prepared.
@@ -420,25 +422,43 @@ impl Backend for FixtureProvider {
                                 done(i, code, format!("task {name} exit {code}\n"));
                             }
                             Some("verify-source") => {
-                                let read = vol(true).and_then(|d| std::fs::read_to_string(d.join(arg(2))).ok());
+                                let read = vol(true)
+                                    .and_then(|d| std::fs::read_to_string(d.join(arg(2))).ok());
                                 match read {
-                                    Some(text) => done(i, 0, format!("task {name} source {}: {}\n", arg(2), text.trim())),
-                                    None => done(i, 7, format!("task {name} source {} missing\n", arg(2))),
+                                    Some(text) => done(
+                                        i,
+                                        0,
+                                        format!("task {name} source {}: {}\n", arg(2), text.trim()),
+                                    ),
+                                    None => done(
+                                        i,
+                                        7,
+                                        format!("task {name} source {} missing\n", arg(2)),
+                                    ),
                                 }
                             }
                             Some("write") => {
                                 let target = vol(false).map(|d| d.join(arg(2)));
                                 let wrote = target.is_some_and(|t| {
-                                    t.parent().is_none_or(|p| std::fs::create_dir_all(p).is_ok())
+                                    t.parent()
+                                        .is_none_or(|p| std::fs::create_dir_all(p).is_ok())
                                         && std::fs::write(t, arg(3)).is_ok()
                                 });
-                                done(i, if wrote { 0 } else { 8 }, format!("task {name} wrote {}\n", arg(2)));
+                                done(
+                                    i,
+                                    if wrote { 0 } else { 8 },
+                                    format!("task {name} wrote {}\n", arg(2)),
+                                );
                             }
                             Some("link") => {
                                 let target = vol(false).map(|d| d.join(arg(2)));
                                 let wrote = target
                                     .is_some_and(|t| std::os::unix::fs::symlink(arg(3), t).is_ok());
-                                done(i, if wrote { 0 } else { 8 }, format!("task {name} linked {}\n", arg(2)));
+                                done(
+                                    i,
+                                    if wrote { 0 } else { 8 },
+                                    format!("task {name} linked {}\n", arg(2)),
+                                );
                             }
                             Some("use-credential") => {
                                 if consumed {
