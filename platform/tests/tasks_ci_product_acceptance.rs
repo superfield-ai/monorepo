@@ -249,9 +249,15 @@ fn receipts_are_classified_advisory_and_a_claimed_protected_profile_is_not_prote
         )
         .expect("read the fixture");
         let v: Value = serde_json::from_str(&text).expect("fixture is json");
-        assert_eq!(v["payload"]["install_profile"], profile, "{name}");
         assert_eq!(
-            receipt_evidence_class(v["payload"]["install_profile"].as_str().unwrap(), false),
+            v["receipt"]["payload"]["install_profile"], profile,
+            "{name}"
+        );
+        assert_eq!(
+            receipt_evidence_class(
+                v["receipt"]["payload"]["install_profile"].as_str().unwrap(),
+                false
+            ),
             EvidenceClass::Advisory,
             "{name} must be advisory without an observed protected install"
         );
