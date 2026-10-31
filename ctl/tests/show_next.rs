@@ -443,3 +443,78 @@ fn the_old_read_commands_agree_with_show_and_say_they_are_deprecated() {
     assert!(String::from_utf8_lossy(&ready.stderr).contains("use `forgectl show --ready`"));
     let _ = std::fs::remove_dir_all(root);
 }
+
+#[test]
+fn show_plan_is_show_full_plus_the_alias_note() {
+    let (root, repo, store) = fixture("full");
+    let plan = run(&repo, &store, Some("coordinator"), &["show-plan"]);
+    let full = run(&repo, &store, Some("coordinator"), &["show", "--full"]);
+    assert!(plan.status.success() && full.status.success());
+    assert_eq!(out(&plan), out(&full), "show-plan is exactly show --full");
+    let note = String::from_utf8_lossy(&plan.stderr);
+    assert!(
+        note.contains("`forgectl show-plan` is deprecated")
+            && note.contains("use `forgectl show --full`"),
+        "{note}"
+    );
+    assert!(!String::from_utf8_lossy(&full.stderr).contains("deprecated"));
+    let text = out(&full);
+    // Nothing the old report had is lost, and the claimed work is named.
+    for part in [
+        "PLAN \u{2014}",
+        "NEXT\n  lead (risk 5)",
+        "READY NOW (3 ready, wave of 2)",
+        "THE PLAN",
+        "HOW TO WORK THIS",
+    ] {
+        assert!(text.contains(part), "missing {part:?}:\n{text}");
+    }
+    assert!(
+        text.contains("UNBLOCKED BUT CLAIMED (1)")
+            && text.contains("held [in-progress] risk=5 claimed by worker"),
+        "{text}"
+    );
+    // The JSON form agrees too.
+    let pj = run(&repo, &store, Some("coordinator"), &["show-plan", "--json"]);
+    let fj = run(
+        &repo,
+        &store,
+        Some("coordinator"),
+        &["show", "--full", "--json"],
+    );
+    assert_eq!(out(&pj), out(&fj));
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn the_next_line_of_show_plan_is_the_first_row_of_next() {
+    let (root, repo, store) = fixture("next-line");
+    let text = out(&run(
+        &repo,
+        &store,
+        Some("coordinator"),
+        &["show", "--full"],
+    ));
+    let line = text
+        .lines()
+        .skip_while(|l| *l != "NEXT")
+        .nth(1)
+        .unwrap()
+        .trim()
+        .to_string();
+    let next = out(&run(
+        &repo,
+        &store,
+        Some("coordinator"),
+        &["next", "--allow-dirty", "--json"],
+    ));
+    let v: serde_json::Value = serde_json::from_str(&next).unwrap();
+    let id = v["picks"][0]["id"].as_str().unwrap();
+    assert!(
+        line.starts_with(&format!("{id} ")),
+        "NEXT says {line:?}, next says {id}"
+    );
+    let ready = show(&repo, &store, &["--ready"]);
+    assert_eq!(row_ids(&ready).first().map(String::as_str), Some(id));
+    let _ = std::fs::remove_dir_all(root);
+}

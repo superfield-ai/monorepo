@@ -1224,18 +1224,9 @@ pub(super) fn execute(
                 return CommandOutcome::ok();
             }
 
-            let mut blockers: Vec<(&String, Vec<&String>)> = Vec::new();
-            for (id, f) in &open {
-                let missing: Vec<&String> = f
-                    .dependencies
-                    .iter()
-                    .filter(|dep| db.features.get(*dep).is_none_or(|d| !d.status.is_done()))
-                    .collect();
-                if !missing.is_empty() {
-                    blockers.push((id, missing));
-                }
-            }
-
+            // What each open feature waits on comes from the same function
+            // `next` and `show --blocked` use, so the three agree.
+            let blockers = db.next_n(Some(caller_of(agent)), now, 1).blocked;
             if blockers.is_empty() {
                 println!("Nothing ready but no obvious blockers. Check phase dependencies:");
                 for (id, _) in &open {
@@ -1246,8 +1237,7 @@ pub(super) fn execute(
             } else {
                 println!("Features blocked by open dependencies:");
                 for (id, deps) in &blockers {
-                    let dep_names: Vec<&str> = deps.iter().map(|d| d.as_str()).collect();
-                    println!("  {} waiting on: {}", id, dep_names.join(", "));
+                    println!("  {} waiting on: {}", id, deps.join(", "));
                 }
             }
             CommandOutcome::ok()

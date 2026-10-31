@@ -185,10 +185,10 @@ pub fn plan_feature_line(
     group_open: bool,
     now: u64,
 ) -> String {
-    let deps_closed = db.feature_deps_closed(fid);
+    let unblocked = db.unblocked(fid);
     let marker = if f.status.is_done() {
         "\u{2713}"
-    } else if deps_closed && group_open {
+    } else if unblocked && group_open {
         "\u{2192}"
     } else {
         "\u{b7}"

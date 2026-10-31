@@ -50,4 +50,10 @@ impl Database {
             &|id| self.feature_archived(id),
         )
     }
+
+    /// Whether nothing blocks `id` (not done, dependencies closed, group and
+    /// barriers clear): the half of "ready" that claims do not touch.
+    pub fn unblocked(&self, id: &str) -> bool {
+        crate::view::unblocked(&self.features, &self.gated(), id)
+    }
 }

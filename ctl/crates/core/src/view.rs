@@ -168,7 +168,7 @@ pub fn ready_ids(
 }
 
 /// Not done, dependencies closed, group dependencies clear, barriers clear.
-fn unblocked(features: &HashMap<String, Feature>, gates: &impl Gates, id: &str) -> bool {
+pub fn unblocked(features: &HashMap<String, Feature>, gates: &impl Gates, id: &str) -> bool {
     features.get(id).is_some_and(|f| !f.status.is_done())
         && dag::feature_deps_closed(features, id)
         && dag::gates_clear(features, gates, id)

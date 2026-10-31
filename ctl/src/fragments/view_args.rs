@@ -40,6 +40,13 @@ pub struct ShowArgs {
     /// The same rows as JSON, for consumption rather than reading.
     #[arg(long)]
     pub json: bool,
+    /// The whole report: counts, NEXT, READY NOW with the wave width, the
+    /// unblocked-but-claimed list, STACKABLE, the tree with group paths and
+    /// archive markers, open flake audits, scheduled runs and the command
+    /// loop. What the deprecated `show-plan` prints, byte for byte. Takes no
+    /// filter.
+    #[arg(long, conflicts_with_all = ["ready", "include_claimed", "completed", "claimed", "unclaimed", "blocked", "group", "status", "all"])]
+    pub full: bool,
 }
 
 /// Arguments of `forgectl next`.
