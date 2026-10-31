@@ -240,7 +240,7 @@ pub(super) fn supports(command: &Commands) -> bool {
             | Commands::RemoveParallelGroup { .. }
             | Commands::ListGroups
             | Commands::ShowGroup { .. }
-            | Commands::Show { .. }
+            | Commands::Show(_)
             | Commands::ShowReady
             | Commands::ShowPlan { .. }
             | Commands::ShowWaterfall
@@ -744,7 +744,7 @@ pub(super) fn execute(
             }
         }
 
-        Commands::Show {
+        Commands::Show(ShowArgs {
             ready,
             include_claimed,
             completed,
@@ -755,7 +755,7 @@ pub(super) fn execute(
             status,
             all,
             json,
-        } => {
+        }) => {
             let status = match status.as_deref().map(parse_show_status).transpose() {
                 Ok(s) => s,
                 Err(e) => {

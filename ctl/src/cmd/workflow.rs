@@ -76,7 +76,7 @@ async fn futures_select_first<F: std::future::Future<Output = i32> + Unpin>(
 pub(super) fn supports(command: &Commands) -> bool {
     matches!(
         command,
-        Commands::Next { .. }
+        Commands::Next(_)
             | Commands::SyncBranch { .. }
             | Commands::RunCi { .. }
             | Commands::SyncAll { .. }
@@ -454,13 +454,13 @@ pub(super) fn execute(
             print_tree_report(&tree_report(db), porcelain, json)
         }
 
-        Commands::Next {
+        Commands::Next(NextArgs {
             n,
             claim,
             allow_dirty,
             allow_stale_release,
             json,
-        } => {
+        }) => {
             if claim && refuse_on_dirty_trunk(db, allow_dirty, "next") {
                 return CommandOutcome::refused();
             }
