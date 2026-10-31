@@ -36,6 +36,7 @@ mod requests;
 mod reviewed_dataset;
 mod seed;
 mod surfaces;
+mod task_executor;
 mod telemetry;
 mod wire;
 mod worker;
@@ -220,6 +221,8 @@ async fn run_worker() -> BoxResult<()> {
         blueprint_release.clone(),
         executor::from_env()?,
     );
+    // Task requests run on the native provider when the operator configured a task catalog (`task_executor.rs`).
+    let executor = task_executor::executor(task_executor::from_env(&data_root().await?)?, executor);
     let dispatch_every = dispatch::interval_from_env()?;
     let ci_keys = Arc::new(
         ci_runs::TrustedKeys::from_env().map_err(|e| format!("worker refuses to start: {e}"))?,
@@ -392,6 +395,11 @@ async fn run_api() -> BoxResult<()> {
         "PLATFORM_EXECUTOR_TIMEOUT_SECS",
         "PLATFORM_DISPATCH_CLAIM_TTL_SECS",
         "PLATFORM_DISPATCH_INTERVAL_SECS",
+        // The task catalog and the fastenv socket the task executor runs jobs on (`task_executor.rs`).
+        "PLATFORM_TASK_CATALOG",
+        "PLATFORM_TASK_FASTENV_SOCKET",
+        "PLATFORM_TASK_FASTENV_TOKEN_FILE",
+        "PLATFORM_TASK_FASTENV_DEPLOYMENT",
         // The pinned Blueprint release the dispatcher runs audits from (`blueprint.rs`).
         "PLATFORM_BLUEPRINT_RELEASE_DIR",
         "PLATFORM_BLUEPRINT_RELEASE_DIGEST",

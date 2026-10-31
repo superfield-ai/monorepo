@@ -27,7 +27,8 @@
 use fastenv::backend::{
     Backend, BackendError, Credentials, DeploymentId, Envelope, ExitView, ImageRef, Lifecycle,
     Limits, LogCursor, Mutation, NetworkSpec, Next, Operation, OperationState, RequestId, Scope,
-    ServiceId, ServiceSpec, SessionId, StreamItem, VolumeMount, PROTOCOL_VERSION,
+    ServiceId, ServiceSpec, SessionId, StreamItem, UnixStreamDialer, UnixTransport, VolumeMount, WireBackend,
+    PROTOCOL_VERSION,
 };
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
@@ -242,6 +243,25 @@ impl NativeJobs {
             #[cfg(any(test, debug_assertions))]
             defeat: std::sync::Mutex::new(JobDefeat::None),
         })
+    }
+
+    /// Connect to the operator's fastenv service socket with a job token, and run jobs on it. The socket's
+    /// owner decides what the token may do. A socket or token that cannot be used is an error, never a fallback.
+    pub fn connect(
+        socket: &std::path::Path,
+        token_file: &std::path::Path,
+        deployment: &str,
+        session: &str,
+    ) -> Result<Self, String> {
+        let token = std::fs::read_to_string(token_file)
+            .map_err(|e| format!("cannot read the job token {}: {e}", token_file.display()))?;
+        let t = UnixTransport::connect(socket).map_err(|e| {
+            format!("cannot reach the fastenv service at {}: {e}", socket.display())
+        })?;
+        let backend = WireBackend::connect_with_token(t, &[PROTOCOL_VERSION], token.trim())
+            .map_err(|e| format!("the fastenv service refused the connection: {e}"))?
+            .with_stream_dialer(Arc::new(UnixStreamDialer::new(socket)));
+        Self::new(Arc::new(backend), deployment, session)
     }
 
     pub fn with_op_wait(mut self, wait: Duration) -> Self {
@@ -465,6 +485,7 @@ impl JobHost for NativeJobs {
             .logs(&inc, LogCursor { segment: 0, offset: 0 })
             .map_err(from_backend)?;
         let mut out = String::new();
+        let until = Instant::now() + self.op_wait.min(Duration::from_secs(5));
         loop {
             match stream.next(Duration::from_millis(100)) {
                 Next::Item(StreamItem::Item(chunk)) => {
@@ -480,8 +501,13 @@ impl JobHost for NativeJobs {
                     }
                 }
                 Next::Item(_) => {}
-                // An idle stream of a finished job has nothing more to say.
-                Next::Idle => break,
+                // Nothing yet. A stream of a finished job ends by itself, so wait for its end up to the bound.
+                Next::Idle => {
+                    if Instant::now() >= until {
+                        stream.cancel();
+                        break;
+                    }
+                }
                 Next::End(_) => break,
             }
         }

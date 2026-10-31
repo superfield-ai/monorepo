@@ -1,0 +1,773 @@
+//! The task executor: an admitted `task` request becomes one bounded job on the native provider, and its observed
+//! outcome comes back as a report (`platform/docs/architecture.md`, "Task requests on the native provider";
+//! feature `platform-task-request-executor`).
+//!
+//! It implements `executor::Executor`, so the dispatcher (`dispatch.rs`) owns every policy question: when to
+//! submit, retry, cancel, and what a report means for the request. This module holds the task semantics only.
+//!
+//! - **Which task runs.** A request names an `operation`. The operator's task catalog (`PLATFORM_TASK_CATALOG`)
+//!   maps that name to the pinned image digest, the profile, the command, the credential mode, the declared
+//!   egress endpoints and the resource and deadline bounds. A caller supplies none of them, so no caller picks an
+//!   image, widens a bound or names a secret. A name the catalog lacks is a definite refusal.
+//! - **Where customer code runs.** In the provider's job, never in this process. This module only talks to
+//!   `melt_runtime::native_job::JobHost`. The API process never reaches it: the dispatcher runs in the worker.
+//! - **The pinned source.** The retained snapshot is verified whole before anything starts. The job receives the
+//!   commit and the manifest digest in its environment. The snapshot's files reach the job only through a
+//!   read-only volume mount, which the native server does not provide yet, so a catalog entry with `source_mount`
+//!   is refused by the provider as unsupported. That refusal is the report, not a fallback.
+//! - **What is observed.** The exit (code or signal), the deadline, and the provider's log. A job that is still
+//!   alive past its deadline plus a short grace is stopped by its exact incarnation and fails
+//!   `deadline_exceeded`. Nothing is invented: an exit the provider did not observe is `exit_unobserved`.
+//! - **Cleanup.** A report's `inventory` lists the incarnation as a child until the provider shows it ended, and
+//!   it lists no credential grant because a job runs under mode `none` only (a mode that needs activation is
+//!   refused as unsupported by `native_job`). Platform ends a canceled request only on a clean inventory.
+//! - **Recovery.** The operation record is written before the provider is called and again after each step. The
+//!   provider request IDs derive from the persisted session and the operation ID, so a restart or a lost reply
+//!   resends the same requests and the provider starts nothing twice. A record that has no incarnation yet
+//!   re-asks the provider on the next lookup.
+//!
+//! What was not observed: a real container, the real fastenv server, a real task image, and any file the job
+//! writes (output volumes are not mounted). See the architecture document for the recorded limits.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use base64::Engine as _;
+use melt_runtime::native_job::{
+    JobError, JobExit, JobHost, JobObservation, JobPhase, JobSpec, NativeJobs, SourceMount,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+
+use crate::executor::{
+    Artifact, Configured, Executor, Inventory, Lookup, Operation, Report, Submit,
+};
+
+/// The seconds after the deadline that the job may live before this module stops it itself. The provider
+/// enforces the deadline first. This is the backstop that leaves no child behind a provider that did not.
+pub const DEADLINE_GRACE_SECS: u64 = 10;
+/// The grace the provider gives a stopping job before it kills it.
+const STOP_GRACE_SECS: u64 = 5;
+const MAX_DEADLINE_SECS: u64 = 3600;
+
+// ---- The catalog ----
+
+/// One task the operator offers.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskDef {
+    pub image_repository: String,
+    pub image_digest: String,
+    pub profile: String,
+    pub command: Vec<String>,
+    #[serde(default = "none_mode")]
+    pub credentials_mode: String,
+    #[serde(default)]
+    pub egress: Vec<String>,
+    pub memory_bytes: u64,
+    #[serde(default)]
+    pub cpus: Option<f64>,
+    #[serde(default)]
+    pub pids: Option<u64>,
+    pub deadline_secs: u64,
+    /// Mount the retained snapshot read-only at this path.
+    #[serde(default)]
+    pub source_mount: Option<String>,
+}
+
+fn none_mode() -> String {
+    "none".into()
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Catalog {
+    pub operations: BTreeMap<String, TaskDef>,
+}
+
+fn is_label(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 64
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+impl Catalog {
+    pub fn parse(text: &str) -> Result<Catalog, String> {
+        let c: Catalog = serde_json::from_str(text).map_err(|e| format!("task catalog: {e}"))?;
+        for (name, d) in &c.operations {
+            let at = |why: &str| format!("task catalog operation {name:?}: {why}");
+            if !is_label(name) {
+                return Err(at("the name must be 1 to 64 of [A-Za-z0-9_-]"));
+            }
+            if !d
+                .image_digest
+                .strip_prefix("sha256:")
+                .is_some_and(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+            {
+                return Err(at("image_digest must be sha256: and 64 hex characters"));
+            }
+            if d.image_repository.is_empty() || d.command.is_empty() {
+                return Err(at("image_repository and command are required"));
+            }
+            if !(1..=MAX_DEADLINE_SECS).contains(&d.deadline_secs) {
+                return Err(at("deadline_secs must be from 1 to 3600"));
+            }
+            if d.memory_bytes == 0 {
+                return Err(at("memory_bytes must be set"));
+            }
+            if !matches!(d.credentials_mode.as_str(), "none" | "file" | "ccsd-proxy") {
+                return Err(at("credentials_mode must be none, file or ccsd-proxy"));
+            }
+            if d.egress.iter().any(|e| !is_label(e)) {
+                return Err(at("egress names an endpoint with an invalid name"));
+            }
+            if d.source_mount.as_ref().is_some_and(|p| !p.starts_with('/')) {
+                return Err(at("source_mount must be an absolute path"));
+            }
+        }
+        Ok(c)
+    }
+}
+
+// ---- The record ----
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Record {
+    operation_id: String,
+    request_id: String,
+    tenant_id: String,
+    project_id: String,
+    operation: String,
+    commit_sha: String,
+    manifest_digest: String,
+    tool_version: String,
+    policy_version: String,
+    image_digest: String,
+    profile: String,
+    credentials_mode: String,
+    egress: Vec<String>,
+    deadline_secs: u64,
+    created_unix: u64,
+    /// The provider's allocated incarnation, once known.
+    incarnation: Option<String>,
+    started_unix: Option<u64>,
+    cancel_requested: bool,
+    /// This module stopped the job because it passed its deadline.
+    deadline_stopped: bool,
+    /// The terminal report. Once set, the record never changes.
+    finished: Option<Report>,
+}
+
+impl Record {
+    fn deadline_unix(&self) -> u64 {
+        self.started_unix.unwrap_or(self.created_unix) + self.deadline_secs
+    }
+}
+
+pub struct TaskExecutor {
+    host: Arc<dyn JobHost>,
+    root: PathBuf,
+    catalog: Catalog,
+    clock: Arc<dyn Fn() -> u64 + Send + Sync>,
+    /// One record changes at a time.
+    lock: Mutex<()>,
+}
+
+fn safe_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+impl TaskExecutor {
+    pub fn new(host: Arc<dyn JobHost>, root: PathBuf, catalog: Catalog) -> TaskExecutor {
+        TaskExecutor {
+            host,
+            root,
+            catalog,
+            clock: Arc::new(crate::ci_runs::now_secs),
+            lock: Mutex::new(()),
+        }
+    }
+
+    #[cfg(test)]
+    fn with_clock(mut self, clock: Arc<dyn Fn() -> u64 + Send + Sync>) -> TaskExecutor {
+        self.clock = clock;
+        self
+    }
+
+    fn now(&self) -> u64 {
+        (self.clock)()
+    }
+
+    fn path(&self, id: &str) -> Result<PathBuf, String> {
+        if !safe_id(id) {
+            return Err("invalid_operation_id".into());
+        }
+        Ok(self.root.join("tasks").join(format!("{id}.json")))
+    }
+
+    fn load(&self, id: &str) -> Result<Option<Record>, String> {
+        match fs::read(self.path(id)?) {
+            Ok(b) => serde_json::from_slice(&b)
+                .map(Some)
+                .map_err(|e| format!("task_record_unreadable: {e}")),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(format!("task_record_unreadable: {e}")),
+        }
+    }
+
+    /// Write whole or not at all: a temporary file, synced, then renamed.
+    fn save(&self, r: &Record) -> Result<(), String> {
+        use std::io::Write as _;
+        let path = self.path(&r.operation_id)?;
+        let dir = path.parent().ok_or("no store")?;
+        fs::create_dir_all(dir).map_err(|e| format!("task_store: {e}"))?;
+        let tmp = dir.join(format!(".{}.tmp", r.operation_id));
+        let mut f = fs::File::create(&tmp).map_err(|e| format!("task_store: {e}"))?;
+        f.write_all(&serde_json::to_vec(r).map_err(|e| e.to_string())?)
+            .and_then(|()| f.sync_all())
+            .map_err(|e| format!("task_store: {e}"))?;
+        fs::rename(&tmp, &path).map_err(|e| format!("task_store: {e}"))
+    }
+
+    fn remove(&self, id: &str) {
+        if let Ok(p) = self.path(id) {
+            let _ = fs::remove_file(p);
+        }
+    }
+
+    /// True when this executor holds the operation. The router asks before it routes a cancel.
+    pub fn holds(&self, operation_id: &str) -> bool {
+        matches!(self.load(operation_id), Ok(Some(_)))
+    }
+
+    fn job_spec(&self, r: &Record, def: &TaskDef) -> JobSpec {
+        let mut env = BTreeMap::new();
+        env.insert("PLATFORM_TASK_OPERATION".into(), r.operation.clone());
+        env.insert("PLATFORM_COMMIT_SHA".into(), r.commit_sha.clone());
+        env.insert("PLATFORM_MANIFEST_DIGEST".into(), r.manifest_digest.clone());
+        JobSpec {
+            id: r.operation_id.clone(),
+            image_repository: def.image_repository.clone(),
+            image_digest: def.image_digest.clone(),
+            command: def.command.clone(),
+            env,
+            profile: def.profile.clone(),
+            credentials_mode: def.credentials_mode.clone(),
+            egress: def.egress.clone(),
+            memory_bytes: def.memory_bytes,
+            cpus: def.cpus,
+            pids: def.pids,
+            wall_clock_secs: def.deadline_secs,
+            source_mount: def.source_mount.as_ref().map(|p| SourceMount {
+                volume: format!("src-{}", &r.manifest_digest[..16.min(r.manifest_digest.len())]),
+                path: p.clone(),
+            }),
+        }
+    }
+
+    /// The definition the record was admitted under. The catalog may change afterwards. The record keeps what
+    /// matters (digest, profile, mode, egress, deadline), and a re-ask rebuilds the spec from the catalog entry
+    /// only when it still has the same digest.
+    fn def_for(&self, r: &Record) -> Result<&TaskDef, String> {
+        match self.catalog.operations.get(&r.operation) {
+            Some(d) if d.image_digest == r.image_digest && d.profile == r.profile => Ok(d),
+            _ => Err("task_definition_changed".into()),
+        }
+    }
+
+    // ---- finishing ----
+
+    fn artifacts(&self, r: &Record, status: &str, reason: Option<&str>, exit: Option<JobExit>, logs: &str) -> Vec<Artifact> {
+        let result = json!({
+            "operation": r.operation,
+            "status": status,
+            "reason": reason,
+            "exit": match exit {
+                Some(JobExit::Code(c)) => json!({"code": c}),
+                Some(JobExit::Signal(s)) => json!({"signal": s}),
+                Some(JobExit::Unobserved) => json!({"unobserved": true}),
+                None => Value::Null,
+            },
+            "deadline_secs": r.deadline_secs,
+            "deadline_stopped_by_executor": r.deadline_stopped,
+            "image_digest": r.image_digest,
+            "profile": r.profile,
+            "credentials_mode": r.credentials_mode,
+            "egress": r.egress,
+            "commit_sha": r.commit_sha,
+            "manifest_digest": r.manifest_digest,
+            "incarnation": r.incarnation,
+            // The task's own output files are not collected: the native server mounts no output volume yet.
+            "output_files": "unsupported",
+        });
+        let result = serde_json::to_vec_pretty(&result).unwrap_or_default();
+        vec![
+            artifact("task-result.json", result, "application/json"),
+            artifact("task.log", logs.as_bytes().to_vec(), "text/plain"),
+        ]
+    }
+
+    /// Record the terminal report. `alive` is whether any process of the job may still run.
+    fn finish(
+        &self,
+        r: &mut Record,
+        status: &str,
+        error: Option<String>,
+        exit: Option<JobExit>,
+        logs: String,
+        children: Option<Vec<Value>>,
+    ) -> Result<Report, String> {
+        let summary = match (&error, status) {
+            (None, "succeeded") => Some(format!("task {} exited 0", r.operation)),
+            (Some(e), _) => Some(e.clone()),
+            _ => None,
+        };
+        let report = Report {
+            operation_id: r.operation_id.clone(),
+            status: status.into(),
+            tool_version: Some(r.tool_version.clone()),
+            policy_version: Some(r.policy_version.clone()),
+            commit_sha: Some(r.commit_sha.clone()),
+            manifest_digest: Some(r.manifest_digest.clone()),
+            summary,
+            error: error.clone(),
+            logs: logs.clone(),
+            artifacts: self.artifacts(r, status, error.as_deref(), exit, &logs),
+            inventory: children.map(|c| Inventory {
+                children: Some(c),
+                credential_grants: Some(Vec::new()),
+            }),
+            receipt: None,
+        };
+        r.finished = Some(report.clone());
+        self.save(r)?;
+        Ok(report)
+    }
+
+    fn running(&self, r: &Record, status: &str, children: Option<Vec<Value>>, error: Option<String>) -> Report {
+        Report {
+            operation_id: r.operation_id.clone(),
+            status: status.into(),
+            tool_version: Some(r.tool_version.clone()),
+            policy_version: Some(r.policy_version.clone()),
+            commit_sha: Some(r.commit_sha.clone()),
+            manifest_digest: Some(r.manifest_digest.clone()),
+            error,
+            inventory: children.map(|c| Inventory {
+                children: Some(c),
+                credential_grants: Some(Vec::new()),
+            }),
+            ..Report::default()
+        }
+    }
+
+    // ---- the steps ----
+
+    /// Ask the provider to start the job (idempotent) and record the incarnation.
+    fn start(&self, r: &mut Record) -> Result<(), JobError> {
+        let spec = match self.def_for(r) {
+            Ok(d) => self.job_spec(r, d),
+            Err(e) => return Err(JobError::Failed(e)),
+        };
+        let started = self.host.start(&spec)?;
+        if r.incarnation.is_none() {
+            r.incarnation = Some(started.incarnation);
+            r.started_unix = Some(self.now());
+            self.save(r).map_err(JobError::Failed)?;
+        }
+        Ok(())
+    }
+
+    fn stop_exact(&self, r: &Record) -> Result<(), JobError> {
+        match &r.incarnation {
+            Some(inc) => self.host.stop(&r.operation_id, inc, STOP_GRACE_SECS),
+            None => Ok(()),
+        }
+    }
+
+    fn reconcile(&self, r: &mut Record) -> Result<Report, String> {
+        if let Some(done) = &r.finished {
+            return Ok(done.clone());
+        }
+        // A start that was never confirmed is asked again with the same request IDs.
+        if r.incarnation.is_none() {
+            match self.start(r) {
+                Ok(()) => {}
+                Err(JobError::Unknown(_) | JobError::Unavailable(_)) => {
+                    return Ok(self.running(r, "queued", None, None));
+                }
+                Err(e) => {
+                    let status = if r.cancel_requested { "canceled" } else { "failed" };
+                    return self.finish(
+                        r,
+                        status,
+                        Some(format!("task_not_started: {e}")),
+                        None,
+                        String::new(),
+                        Some(Vec::new()),
+                    );
+                }
+            }
+        }
+        let obs = self
+            .host
+            .observe(&r.operation_id)
+            .map_err(|e| format!("provider_observation: {e}"))?;
+        self.apply(r, obs)
+    }
+
+    fn child(&self, r: &Record) -> Vec<Value> {
+        vec![json!({"kind": "job", "incarnation": r.incarnation})]
+    }
+
+    fn apply(&self, r: &mut Record, obs: JobObservation) -> Result<Report, String> {
+        if obs.alive() {
+            let past = self.now() > r.deadline_unix() + DEADLINE_GRACE_SECS;
+            if r.cancel_requested || past {
+                if past && !r.cancel_requested {
+                    r.deadline_stopped = true;
+                    self.save(r)?;
+                }
+                // The stop names the exact incarnation. The next lookup shows whether it ended.
+                self.stop_exact(r).map_err(|e| format!("provider_stop: {e}"))?;
+                let after = self
+                    .host
+                    .observe(&r.operation_id)
+                    .map_err(|e| format!("provider_observation: {e}"))?;
+                if after.alive() {
+                    let status = if r.cancel_requested { "canceling" } else { "running" };
+                    return Ok(self.running(r, status, Some(self.child(r)), None));
+                }
+                return self.apply(r, after);
+            }
+            return Ok(self.running(r, "running", Some(self.child(r)), None));
+        }
+        let logs = match &r.incarnation {
+            Some(inc) => self.host.logs(inc).unwrap_or_default(),
+            None => String::new(),
+        };
+        let none = Some(Vec::new());
+        match obs.phase {
+            JobPhase::Exited => {
+                let exit = obs.exit.unwrap_or(JobExit::Unobserved);
+                if r.cancel_requested {
+                    return self.finish(r, "canceled", Some("canceled".into()), Some(exit), logs, none);
+                }
+                match exit {
+                    JobExit::Code(0) => self.finish(r, "succeeded", None, Some(exit), logs, none),
+                    JobExit::Code(c) => self.finish(
+                        r,
+                        "failed",
+                        Some(format!("task_exit_nonzero: {c}")),
+                        Some(exit),
+                        logs,
+                        none,
+                    ),
+                    JobExit::Signal(s) => {
+                        // A signal after the deadline is the deadline: the provider's timer or this module's.
+                        let past = r.deadline_stopped
+                            || self.now() >= r.deadline_unix().saturating_sub(1);
+                        let why = if past {
+                            "task_deadline_exceeded".to_string()
+                        } else {
+                            format!("task_killed_by_signal: {s}")
+                        };
+                        self.finish(r, "failed", Some(why), Some(exit), logs, none)
+                    }
+                    JobExit::Unobserved => self.finish(
+                        r,
+                        "failed",
+                        Some("task_exit_unobserved".into()),
+                        Some(exit),
+                        logs,
+                        none,
+                    ),
+                }
+            }
+            JobPhase::Failed | JobPhase::Removed => {
+                let status = if r.cancel_requested { "canceled" } else { "failed" };
+                self.finish(
+                    r,
+                    status,
+                    Some(format!("task_provider_{}", if obs.phase == JobPhase::Failed { "failed" } else { "removed" })),
+                    obs.exit,
+                    logs,
+                    none,
+                )
+            }
+            // The provider holds nothing under this name although it accepted the start. Platform reads an
+            // absent inventory as "not clean", so a cancel stays open instead of ending on a guess.
+            JobPhase::Absent => self.finish(
+                r,
+                "failed",
+                Some("task_lost_by_provider".into()),
+                None,
+                logs,
+                None,
+            ),
+            _ => unreachable!("alive phases returned above"),
+        }
+    }
+}
+
+fn artifact(name: &str, bytes: Vec<u8>, mime: &str) -> Artifact {
+    Artifact {
+        name: name.into(),
+        sha256: hex::encode(Sha256::digest(&bytes)),
+        content_base64: base64::engine::general_purpose::STANDARD.encode(&bytes),
+        mime_type: Some(mime.into()),
+    }
+}
+
+fn refuse(status: u16, detail: &str) -> Submit {
+    Submit::Refused {
+        status,
+        detail: detail.into(),
+    }
+}
+
+impl Executor for TaskExecutor {
+    fn name(&self) -> &'static str {
+        "task"
+    }
+
+    fn submit(&self, op: &Operation) -> Submit {
+        let _g = self.lock.lock().unwrap_or_else(|p| p.into_inner());
+        if op.kind != "task" {
+            return refuse(422, "task_executor_runs_task_requests_only");
+        }
+        if !safe_id(&op.operation_id) {
+            return refuse(422, "invalid_operation_id");
+        }
+        match self.load(&op.operation_id) {
+            Ok(Some(_)) => return Submit::Accepted,
+            Ok(None) => {}
+            Err(e) => return Submit::Unknown { detail: e },
+        }
+        if op.tool_version != crate::requests::Kind::Task.tool_version()
+            || op.policy_version != crate::requests::Kind::Task.policy_version()
+        {
+            return refuse(422, "task_version_not_supported");
+        }
+        let Some(project) = op.project_id.clone() else {
+            return refuse(422, "task_needs_a_project");
+        };
+        let Some(name) = op.params.get("operation").and_then(Value::as_str) else {
+            return refuse(422, "task_operation_missing");
+        };
+        if op.params.as_object().is_some_and(|o| o.len() != 1) {
+            return refuse(422, "task_params_unknown");
+        }
+        let Some(def) = self.catalog.operations.get(name) else {
+            return refuse(422, "unknown_task_operation");
+        };
+        // The pinned source is verified whole before anything starts.
+        if let Err(e) = crate::blueprint::verify_snapshot(&self.root, op) {
+            return refuse(422, &format!("retained_source_mismatch: {e}"));
+        }
+        let mut rec = Record {
+            operation_id: op.operation_id.clone(),
+            request_id: op.request_id.clone(),
+            tenant_id: op.tenant_id.clone(),
+            project_id: project,
+            operation: name.to_string(),
+            commit_sha: op.commit_sha.clone(),
+            manifest_digest: op.manifest_digest.clone(),
+            tool_version: op.tool_version.clone(),
+            policy_version: op.policy_version.clone(),
+            image_digest: def.image_digest.clone(),
+            profile: def.profile.clone(),
+            credentials_mode: def.credentials_mode.clone(),
+            egress: def.egress.clone(),
+            deadline_secs: def.deadline_secs,
+            created_unix: self.now(),
+            incarnation: None,
+            started_unix: None,
+            cancel_requested: false,
+            deadline_stopped: false,
+            finished: None,
+        };
+        // The intent is durable before the provider hears of it.
+        if let Err(e) = self.save(&rec) {
+            return Submit::Unknown { detail: e };
+        }
+        match self.start(&mut rec) {
+            Ok(()) => Submit::Accepted,
+            // Nothing was sent, or the provider refused before any effect: nothing is held.
+            Err(JobError::Unsupported { field, reason, missing }) => {
+                self.remove(&op.operation_id);
+                refuse(
+                    422,
+                    &format!(
+                        "task_unsupported_by_provider: {field}: {reason}{}",
+                        missing.map(|m| format!(" (missing {m})")).unwrap_or_default()
+                    ),
+                )
+            }
+            Err(JobError::Unavailable(m)) => {
+                self.remove(&op.operation_id);
+                Submit::Unknown {
+                    detail: format!("provider_unavailable: {m}"),
+                }
+            }
+            // The effect may have happened. The record stays, and the next lookup asks with the same IDs.
+            Err(JobError::Unknown(m)) => Submit::Unknown { detail: m },
+            Err(JobError::Failed(m)) => {
+                let _ = self.finish(
+                    &mut rec,
+                    "failed",
+                    Some(format!("task_not_started: {m}")),
+                    None,
+                    String::new(),
+                    Some(Vec::new()),
+                );
+                Submit::Accepted
+            }
+        }
+    }
+
+    fn query(&self, operation_id: &str) -> Result<Lookup, String> {
+        let _g = self.lock.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(mut rec) = self.load(operation_id)? else {
+            return Ok(Lookup::Absent);
+        };
+        self.reconcile(&mut rec).map(|r| Lookup::Found(Box::new(r)))
+    }
+
+    fn cancel(&self, operation_id: &str) -> Result<(), String> {
+        let _g = self.lock.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(mut rec) = self.load(operation_id)? else {
+            return Ok(());
+        };
+        if rec.finished.is_some() {
+            return Ok(());
+        }
+        rec.cancel_requested = true;
+        self.save(&rec)?;
+        // Stop the exact incarnation now. Platform learns the result from a later lookup only.
+        self.stop_exact(&rec).map_err(|e| format!("provider_stop: {e}"))
+    }
+}
+
+// ---- Routing and wiring ----
+
+/// The dispatcher's executor: task operations go to the task executor, and everything else goes where it went
+/// before. With no task executor configured nothing changes.
+struct RoutedTasks {
+    task: Arc<TaskExecutor>,
+    other: Option<Arc<dyn Executor>>,
+}
+
+impl Executor for RoutedTasks {
+    fn name(&self) -> &'static str {
+        if self.other.is_some() {
+            "task+other"
+        } else {
+            "task"
+        }
+    }
+
+    fn submit(&self, op: &Operation) -> Submit {
+        if op.kind == "task" {
+            return self.task.submit(op);
+        }
+        match &self.other {
+            Some(o) => o.submit(op),
+            None => refuse(503, "executor_unavailable"),
+        }
+    }
+
+    fn query(&self, operation_id: &str) -> Result<Lookup, String> {
+        if self.task.holds(operation_id) {
+            return self.task.query(operation_id);
+        }
+        match &self.other {
+            Some(o) => o.query(operation_id),
+            None => Ok(Lookup::Absent),
+        }
+    }
+
+    fn cancel(&self, operation_id: &str) -> Result<(), String> {
+        if self.task.holds(operation_id) {
+            return self.task.cancel(operation_id);
+        }
+        match &self.other {
+            Some(o) => o.cancel(operation_id),
+            None => Ok(()),
+        }
+    }
+}
+
+
+/// The task executor from the environment, or `None` when `PLATFORM_TASK_CATALOG` is unset. A catalog without
+/// a socket and a token, or any bad setting, is an error: the worker refuses to start rather than leave task
+/// requests to a fallback.
+pub fn from_env(root: &Path) -> Result<Option<Arc<TaskExecutor>>, String> {
+    let Ok(catalog) = std::env::var("PLATFORM_TASK_CATALOG") else {
+        return Ok(None);
+    };
+    let text = fs::read_to_string(&catalog)
+        .map_err(|e| format!("cannot read PLATFORM_TASK_CATALOG {catalog}: {e}"))?;
+    let catalog = Catalog::parse(&text)?;
+    let need = |name: &str| {
+        std::env::var(name).map_err(|_| format!("{name} is required with PLATFORM_TASK_CATALOG"))
+    };
+    let socket = need("PLATFORM_TASK_FASTENV_SOCKET")?;
+    let token = need("PLATFORM_TASK_FASTENV_TOKEN_FILE")?;
+    let deployment =
+        std::env::var("PLATFORM_TASK_FASTENV_DEPLOYMENT").unwrap_or_else(|_| "platform-tasks".into());
+    let session = session(root)?;
+    let host = NativeJobs::connect(Path::new(&socket), Path::new(&token), &deployment, &session)?;
+    Ok(Some(Arc::new(TaskExecutor::new(
+        Arc::new(host),
+        root.to_path_buf(),
+        catalog,
+    ))))
+}
+
+/// The session ID that request IDs derive from. It is made once and kept, so a restart resends the same
+/// request IDs and the provider starts nothing twice.
+fn session(root: &Path) -> Result<String, String> {
+    let path = root.join("tasks").join("session");
+    if let Ok(s) = fs::read_to_string(&path) {
+        let s = s.trim().to_string();
+        if crate::registry::uuid_shape(&s).is_some() {
+            return Ok(s);
+        }
+        return Err("the task session file is not a UUID".into());
+    }
+    let id = uuid::Uuid::new_v4().to_string();
+    fs::create_dir_all(root.join("tasks")).map_err(|e| format!("task_store: {e}"))?;
+    fs::write(&path, &id).map_err(|e| format!("task_store: {e}"))?;
+    Ok(id)
+}
+
+/// The executor the dispatcher uses with tasks routed to `task`. The lease timeout the dispatcher checks is
+/// the longer of the two.
+pub fn executor(task: Option<Arc<TaskExecutor>>, other: Option<Configured>) -> Option<Configured> {
+    let Some(task) = task else {
+        return other;
+    };
+    let timeout = other
+        .as_ref()
+        .map(|(_, t)| *t)
+        .unwrap_or(Duration::from_secs(10))
+        .max(Duration::from_secs(10));
+    Some((
+        Arc::new(RoutedTasks {
+            task,
+            other: other.map(|(e, _)| e),
+        }),
+        timeout,
+    ))
+}
+
+#[cfg(test)]
+mod tests;
