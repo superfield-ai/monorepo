@@ -101,6 +101,14 @@ enum Commands {
         /// Socket path (default: <root>/service/fastenv.sock). Mode 0600.
         #[arg(long)]
         socket: Option<PathBuf>,
+        /// Also open the version 1 lifecycle server on this socket (mode 0600). Needs --wire-config.
+        #[arg(long, requires = "wire_config")]
+        wire_socket: Option<PathBuf>,
+        /// The operator's JSON file naming the state directory, the launcher and the image and
+        /// volume integrations (crate::wire_serve::OperatorConfig). An integration absent from it
+        /// is refused as unsupported, never defaulted on.
+        #[arg(long, requires = "wire_socket")]
+        wire_config: Option<PathBuf>,
     },
     /// Check the fastenv host grant and the layers a job gets.
     ///
@@ -365,7 +373,11 @@ fn main() -> Result<()> {
                 },
             }
         }
-        Commands::Serve { socket } => {
+        Commands::Serve {
+            socket,
+            wire_socket,
+            wire_config,
+        } => {
             let socket = socket.unwrap_or_else(|| fastenv::service::default_socket(&cli.root));
             if let Some(dir) = socket.parent() {
                 std::fs::create_dir_all(dir)
@@ -373,6 +385,27 @@ fn main() -> Result<()> {
             }
             let listener = fastenv::service::bind(&socket)?;
             eprintln!("fastenv: serving on {}", socket.display());
+            if let (Some(wire_socket), Some(wire_config)) = (wire_socket, wire_config) {
+                let text = std::fs::read_to_string(&wire_config)
+                    .with_context(|| format!("cannot read {}", wire_config.display()))?;
+                let operator = fastenv::wire_serve::OperatorConfig::parse(&text)?;
+                let (server, notes) = fastenv::wire_serve::open_on_host(&operator)?;
+                for n in &notes {
+                    eprintln!("fastenv: {n}");
+                }
+                if let Some(dir) = wire_socket.parent() {
+                    std::fs::create_dir_all(dir)
+                        .with_context(|| format!("cannot create {}", dir.display()))?;
+                }
+                let wire_listener = fastenv::service::bind(&wire_socket)?;
+                eprintln!("fastenv: version 1 server on {}", wire_socket.display());
+                std::thread::spawn(move || {
+                    if let Err(e) = server.serve(wire_listener) {
+                        eprintln!("fastenv: version 1 server stopped: {e}");
+                        std::process::exit(1);
+                    }
+                });
+            }
             fastenv::service::serve(listener, cli.root.clone())?;
         }
         Commands::Probe => {

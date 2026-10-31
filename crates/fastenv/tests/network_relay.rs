@@ -2501,6 +2501,7 @@ fn grant_host_relay_carries_a_job_in_its_own_network_namespace() {
         map_user: None,
         barrier: false,
         relay: Some(pairs.agent.clone()),
+        pinned_root: false,
     };
     // The launcher installs the job's ends at RELAY_FD_BASE.. and fastenv-ns
     // hands them to the agent it forks inside the job's namespaces.
