@@ -109,6 +109,28 @@ pub struct ChildRequest {
     pub map_user: Option<(u32, u32)>,
 }
 
+impl ParentPolicy {
+    /// The JSON the provider's `narrow` order carries (`ns/nest/authority.rs` `Policy`).
+    pub fn to_wire(&self) -> serde_json::Value {
+        let grants: Vec<_> = self
+            .grants
+            .iter()
+            .map(|g| {
+                serde_json::json!({
+                    "name": g.name, "path": g.path,
+                    "access": g.access.wire(), "delegable": g.delegable,
+                })
+            })
+            .collect();
+        serde_json::json!({
+            "incarnation": self.incarnation, "version": self.version,
+            "depth": self.depth, "max_depth": self.max_depth,
+            "bounds": {"memory_bytes": self.bounds.memory_bytes, "pids": self.bounds.pids},
+            "grants": grants,
+        })
+    }
+}
+
 /// The controller's approval of one request, bound to the parent and its policy version.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Approval {
@@ -266,6 +288,52 @@ impl ServiceDecl {
             sibling_placement: false,
         }
     }
+}
+
+/// The name of the supported monorepo CI service profile (`ctl-native-nested-real-run`).
+pub const MONOREPO_CI_PROFILE: &str = "monorepo-ci";
+
+/// The authority a monorepo CI job holds for its service fixtures: one read-write delegable scratch grant at
+/// `base`, memory and pids ceilings for two fixtures, and exactly one level below the job.
+pub fn monorepo_job_policy(base: &Path) -> ParentPolicy {
+    ParentPolicy {
+        incarnation: "job".into(),
+        version: 1,
+        depth: 1,
+        max_depth: 2,
+        bounds: NestBounds {
+            memory_bytes: 8 << 30,
+            pids: 2048,
+        },
+        grants: vec![NestGrant {
+            name: "scratch".into(),
+            path: base.to_path_buf(),
+            access: NestAccess::ReadWrite,
+            delegable: true,
+        }],
+    }
+}
+
+/// The monorepo CI profile: the Postgres fixture (`testpg`, image pin `postgres:16`) and the mail fixture
+/// (`testmail`, image pin `greenmail/standalone:2.1.3`) of `.forgectl.yaml`, as loopback child scopes of the job
+/// with no further delegation. The commands are the caller's: ctl does not decide what binary a fixture runs.
+pub fn monorepo_ci_profile(base: &Path, postgres: &[&str], mail: &[&str]) -> Vec<ServiceDecl> {
+    let mut pg = ServiceDecl::new("testpg", ServiceKind::Postgres, postgres, "");
+    pg.root = base.join("testpg");
+    pg.memory_bytes = 2 << 30;
+    pg.pids = 256;
+    pg.binds.push(ChildBind {
+        name: "pgdata".into(),
+        source: base.join("pgdata"),
+        target: PathBuf::from("/var/lib/postgresql/data"),
+        access: NestAccess::ReadWrite,
+        delegable: false,
+    });
+    let mut ml = ServiceDecl::new("testmail", ServiceKind::Mail, mail, "");
+    ml.root = base.join("testmail");
+    ml.memory_bytes = 512 << 20;
+    ml.pids = 128;
+    vec![pg, ml]
 }
 
 fn unsupported(field: &str, reason: &str) -> NestRefusal {
@@ -640,6 +708,8 @@ pub trait NestHost {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScopeState {
+    /// Written to the journal before the provider is asked, so a supervisor killed mid-spawn still lists it.
+    Preparing,
     Prepared,
     Active,
     Closing,
@@ -742,7 +812,17 @@ impl<'a> Controller<'a> {
                 serde_json::json!({"scope": id, "parent": r.parent, "state": format!("{:?}", r.state)})
             })
             .collect();
-        let _ = std::fs::write(path, serde_json::Value::Array(rows).to_string());
+        // Write to a sibling file and rename, so a SIGKILL never leaves a half-written journal.
+        let tmp = path.with_extension("tmp");
+        let body = serde_json::Value::Array(rows).to_string();
+        let wrote = std::fs::File::create(&tmp).and_then(|mut f| {
+            use std::io::Write;
+            f.write_all(body.as_bytes())?;
+            f.sync_all()
+        });
+        if wrote.is_ok() {
+            let _ = std::fs::rename(&tmp, path);
+        }
     }
 
     pub fn state(&self, scope: &str) -> Option<ScopeState> {
@@ -821,21 +901,33 @@ impl<'a> Controller<'a> {
             admit(&parent_policy, &id, request.clone())
         }?;
         self.ledger.charge(&id, parent, approval.request.bounds)?;
-        if let Err(e) = self.host.prepare(&id, parent, &approval, &decl.command) {
-            self.ledger.release(&id);
-            return Err(e);
-        }
         let policy = child_policy(&parent_policy, &approval);
+        // Write-ahead: the journal lists the scope before the provider can have started anything for it.
         self.scopes.insert(
             id.clone(),
             ScopeRec {
                 parent: Some(parent.into()),
-                state: ScopeState::Prepared,
+                state: ScopeState::Preparing,
                 policy,
                 fenced_by: None,
                 cancelled: false,
             },
         );
+        self.save();
+        if let Err(e) = self.host.prepare(&id, parent, &approval, &decl.command) {
+            // A named refusal means the provider started nothing. An unreadable outcome may have started it, so
+            // end it by name before the charge is returned.
+            if matches!(e, NestRefusal::Provider(_)) {
+                let _ = self.host.stop(&id);
+            }
+            self.scopes.remove(&id);
+            self.ledger.release(&id);
+            self.save();
+            return Err(e);
+        }
+        if let Some(r) = self.scopes.get_mut(&id) {
+            r.state = ScopeState::Prepared;
+        }
         self.save();
         Ok(id)
     }
