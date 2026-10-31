@@ -123,6 +123,9 @@ fn show_row_line(row: &forge_core::FeatureRow) -> String {
     if let Some(by) = &row.claimed_by {
         line.push_str(&format!("  claimed by {by}"));
     }
+    if let Some(why) = &row.conflict {
+        line.push_str(&format!("  conflict: {why}"));
+    }
     line
 }
 

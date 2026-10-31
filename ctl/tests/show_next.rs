@@ -559,3 +559,38 @@ fn the_next_line_of_show_plan_is_the_first_row_of_next() {
     assert_eq!(row_ids(&ready).first().map(String::as_str), Some(id));
     let _ = std::fs::remove_dir_all(root);
 }
+
+#[test]
+fn next_does_not_offer_a_feature_that_overlaps_a_claimed_one() {
+    let (root, repo, store) = fixture("claimed-overlap");
+    add(&repo, &store, "g5", "inflight", "api", true, &[]);
+    add(&repo, &store, "g6", "sibling", "api/x.rs", true, &[]);
+    let claimed = run(&repo, &store, Some("worker"), &["claim", "inflight"]);
+    assert!(claimed.status.success(), "{}", out(&claimed));
+    let o = run(
+        &repo,
+        &store,
+        Some("coordinator"),
+        &["next", "-n", "5", "--allow-dirty"],
+    );
+    let text = out(&o);
+    assert!(o.status.success(), "{text}");
+    assert!(!text.contains("SPEC sibling"), "{text}");
+    assert!(!text.contains("PRIMARY sibling"), "{text}");
+    assert!(
+        text.contains(
+            "SKIP (conflict) sibling: touchpoints overlap inflight (claimed, in flight) at api/x.rs"
+        ),
+        "{text}"
+    );
+    let ready = show(&repo, &store, &["--ready"]);
+    let line = ready
+        .lines()
+        .find(|l| l.contains("> sibling "))
+        .unwrap_or_else(|| panic!("{ready}"));
+    assert!(
+        line.contains("conflict: touchpoints overlap inflight (claimed, in flight) at api/x.rs"),
+        "{line}"
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
