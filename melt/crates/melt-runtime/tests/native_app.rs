@@ -162,8 +162,14 @@ fn a_writable_volume_has_one_writer_at_a_time() {
     let first = AppHost::start(&a, &svc("web-1")).unwrap();
     // The second writer cannot start while the first runs. It is prepared and never activated.
     assert!(AppHost::start(&a, &svc("web-2")).is_err());
-    assert_ne!(AppHost::observe(&a, "web-2").unwrap().phase, JobPhase::Running);
-    assert_eq!(AppHost::observe(&a, "web-1").unwrap().phase, JobPhase::Running);
+    assert_ne!(
+        AppHost::observe(&a, "web-2").unwrap().phase,
+        JobPhase::Running
+    );
+    assert_eq!(
+        AppHost::observe(&a, "web-1").unwrap().phase,
+        JobPhase::Running
+    );
     AppHost::stop(&a, "web-1", &first.incarnation, 5).unwrap();
     assert!(!AppHost::observe(&a, "web-1").unwrap().alive());
 }
