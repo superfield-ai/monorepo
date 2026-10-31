@@ -15,6 +15,7 @@ mod claims;
 mod credit;
 mod dave;
 mod defeat;
+mod deploy_executor;
 mod discovery;
 mod dispatch;
 mod edge;
@@ -223,6 +224,10 @@ async fn run_worker() -> BoxResult<()> {
     );
     // Task requests run on the native provider when the operator configured a task catalog (`task_executor.rs`).
     let executor = task_executor::executor(task_executor::from_env(&data_root().await?)?, executor);
+    // Customer deployments run on the native provider when the operator configured a deploy policy
+    // (`deploy_executor.rs`).
+    let executor =
+        deploy_executor::executor(deploy_executor::from_env(&data_root().await?)?, executor);
     let dispatch_every = dispatch::interval_from_env()?;
     let ci_keys = Arc::new(
         ci_runs::TrustedKeys::from_env().map_err(|e| format!("worker refuses to start: {e}"))?,
@@ -401,6 +406,15 @@ async fn run_api() -> BoxResult<()> {
         "PLATFORM_TASK_FASTENV_TOKEN_FILE",
         "PLATFORM_TASK_FASTENV_DEPLOYMENT",
         "PLATFORM_TASK_DEADLINE_GRACE_SECS",
+        // The deploy policy, the fastenv socket the deployment executor runs services on, the build provenance and
+        // approval directories, and the operator key file that verifies approvals (`deploy_executor.rs`).
+        "PLATFORM_DEPLOY_POLICY",
+        "PLATFORM_DEPLOY_FASTENV_SOCKET",
+        "PLATFORM_DEPLOY_FASTENV_TOKEN_FILE",
+        "PLATFORM_DEPLOY_FASTENV_DEPLOYMENT",
+        "PLATFORM_DEPLOY_PROVENANCE_DIR",
+        "PLATFORM_DEPLOY_APPROVALS_DIR",
+        "PLATFORM_DEPLOY_OPERATOR_KEYFILE",
         // The pinned Blueprint release the dispatcher runs audits from (`blueprint.rs`).
         "PLATFORM_BLUEPRINT_RELEASE_DIR",
         "PLATFORM_BLUEPRINT_RELEASE_DIGEST",

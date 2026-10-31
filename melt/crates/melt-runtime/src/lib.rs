@@ -51,6 +51,7 @@ pub mod credential_start;
 pub mod event_sources;
 pub mod launcher_retirement;
 pub mod native;
+pub mod native_app;
 pub mod native_job;
 pub mod native_job_fixture;
 pub mod provider_migration;

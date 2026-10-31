@@ -56,6 +56,17 @@ pub enum Hook {
     TelemetryQueryAnyTenant,
     /// Start a task under a weaker profile than the catalog entry names (`task_executor.rs`).
     WeakenTaskProfile,
+    /// Believe a caller's SHA and artifact digest pair without a trusted build provenance statement
+    /// (`deploy_executor.rs`).
+    TrustAssertedProvenance,
+    /// Promote a production deployment without a valid operator approval (`deploy_executor.rs`).
+    SkipPromotionApproval,
+    /// Move the route before the new generation passed its readiness gate (`deploy_executor.rs`).
+    PromoteBeforeReadiness,
+    /// Attach a volume without asking which project owns it (`deploy_executor.rs`).
+    SkipVolumeOwnership,
+    /// Accept Platform's own release image as a customer artifact (`deploy_executor.rs`).
+    AllowPlatformSelfImage,
 }
 
 /// Whether `hook` is armed. Always `false` in the shipped build.
@@ -87,7 +98,7 @@ mod armed {
 
     pub const WORKER_ENV: &[&str] = &[ENV];
 
-    const NAMES: [(&str, Hook); 18] = [
+    const NAMES: [(&str, Hook); 23] = [
         ("trust-body-tenant", Hook::TrustBodyTenant),
         ("skip-payment-gate", Hook::SkipPaymentGate),
         ("skip-service-enablement", Hook::SkipServiceEnablement),
@@ -118,6 +129,11 @@ mod armed {
         ),
         ("telemetry-query-any-tenant", Hook::TelemetryQueryAnyTenant),
         ("weaken-task-profile", Hook::WeakenTaskProfile),
+        ("trust-asserted-provenance", Hook::TrustAssertedProvenance),
+        ("skip-promotion-approval", Hook::SkipPromotionApproval),
+        ("promote-before-readiness", Hook::PromoteBeforeReadiness),
+        ("skip-volume-ownership", Hook::SkipVolumeOwnership),
+        ("allow-platform-self-image", Hook::AllowPlatformSelfImage),
     ];
 
     fn parse(value: &str) -> Result<Vec<Hook>, String> {

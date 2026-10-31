@@ -52,6 +52,8 @@ melt-http = { path = "../melt/crates/melt-http" }
 melt-ui = { path = "../melt/crates/melt-ui", default-features = false }
 melt-pg = { path = "../melt/crates/melt-pg" }
 melt-queue = { path = "../melt/crates/melt-queue" }
+# The target-bound operator approval verifier a production cutover needs (`src/deploy_executor.rs`).
+melt-runbook = { path = "../melt/crates/melt-runbook" }
 # Bounded jobs on the native provider (`melt_runtime::native_job`), for the task executor (`src/task_executor.rs`).
 # Platform reaches FastEnv only through melt-runtime. Its tests also use `melt_runtime::testpg`.
 melt-runtime = { path = "../melt/crates/melt-runtime" }

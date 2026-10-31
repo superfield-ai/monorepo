@@ -63,7 +63,10 @@ pub trait ProtectedReceiptVerifier {
 //         readiness and the runbook approval chain.
 // Approach: build provenance binding artifact digest to the retained commit is verified, not asserted;
 //           an unverified pair refuses before any route change.
-// Status: proposed scaffold; no verifier, approval check, route or rollback exists.
+// Status: implemented in the binary's `deploy_executor.rs` (`platform-customer-deploy-executor`) over
+//         `melt_runtime::native_app`: provenance verified against a trusted builder's signature, the runbook
+//         approval verified and spent at promotion, a route moved only after readiness. This lib-side intent
+//         and trait stay the isolated example's seam only.
 /// What a `deployment` executor would carry: the artifact digest, its build provenance, an approval, and a rollback target (PRD P7).
 #[derive(Debug, Clone)]
 pub struct DeploymentExecutionIntent {

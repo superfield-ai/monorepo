@@ -23,6 +23,7 @@ struct Inc {
     lifecycle: Lifecycle,
     exit: Option<ExitView>,
     log: String,
+    health: HealthState,
 }
 
 #[derive(Default)]
@@ -42,6 +43,11 @@ struct Inner {
     ignore_stop: bool,
     profiles: Vec<String>,
     modes: Vec<String>,
+    egress: Vec<String>,
+    /// Ingress endpoints and health endpoints the fixture declares. Empty means the fixture exposes no ingress
+    /// and serves no readiness probe, as before.
+    ingress: Vec<String>,
+    health_endpoints: Vec<fastenv::relay::HealthEndpoint>,
 }
 
 impl Default for Inner {
@@ -56,6 +62,9 @@ impl Default for Inner {
             ignore_stop: false,
             profiles: vec!["native-worker".into(), "native-service".into()],
             modes: vec!["none".into()],
+            egress: vec!["queue-api".into()],
+            ingress: Vec::new(),
+            health_endpoints: Vec::new(),
         }
     }
 }
@@ -141,10 +150,71 @@ impl FixtureProvider {
         self.g().modes = modes.iter().map(|s| s.to_string()).collect();
     }
 
+    /// Declare the egress endpoints the fixture admits (default `queue-api`).
+    pub fn set_egress(&self, endpoints: &[&str]) {
+        self.g().egress = endpoints.iter().map(|s| s.to_string()).collect();
+    }
+
+    /// Declare ingress endpoints and readiness endpoints (`name`, `port`, scoped paths), as the relay model does.
+    /// Until this is called the fixture exposes no ingress and serves no probe.
+    pub fn set_relay(&self, ingress: &[&str], health: &[(&str, u16, &[&str])]) {
+        let mut g = self.g();
+        g.ingress = ingress.iter().map(|s| s.to_string()).collect();
+        g.health_endpoints = health
+            .iter()
+            .map(|(name, port, paths)| fastenv::relay::HealthEndpoint {
+                name: name.to_string(),
+                port: *port,
+                paths: paths.iter().map(|p| p.to_string()).collect(),
+            })
+            .collect();
+    }
+
+    /// Set the health the provider reports for the service's latest incarnation.
+    pub fn set_health(&self, service: &str, health: crate::native_app::AppHealth) {
+        use crate::native_app::AppHealth;
+        let health = match health {
+            AppHealth::Starting => HealthState::Starting,
+            AppHealth::Healthy => HealthState::Healthy,
+            AppHealth::Unhealthy => HealthState::Unhealthy,
+            AppHealth::Unobserved => HealthState::Unobserved,
+        };
+        if let Some(i) = self
+            .g()
+            .svcs
+            .get_mut(service)
+            .and_then(|s| s.incs.last_mut())
+        {
+            i.health = health;
+        }
+    }
+
+    /// The services whose latest incarnation is not exited and that mount the writable volume `name`.
+    pub fn volume_users(&self, name: &str) -> Vec<String> {
+        let g = self.g();
+        users_of(&g, name, None)
+    }
+
     /// The next `op` is answered `unknown` and recorded: the reply was lost.
     pub fn lose_reply_on(&self, op: &str) {
         self.g().unknown_on = Some(op.to_string());
     }
+}
+
+fn users_of(g: &Inner, volume: &str, except: Option<&str>) -> Vec<String> {
+    g.svcs
+        .iter()
+        .filter(|(n, s)| {
+            Some(n.as_str()) != except
+                && s.incs
+                    .last()
+                    .is_some_and(|i| !matches!(i.lifecycle, Lifecycle::Exited | Lifecycle::Removed))
+                && s.spec
+                    .as_ref()
+                    .is_some_and(|sp| sp.volumes.iter().any(|v| !v.read_only && v.name == volume))
+        })
+        .map(|(n, _)| n.clone())
+        .collect()
 }
 
 fn caps_of(g: &Inner) -> Capabilities {
@@ -158,10 +228,14 @@ fn caps_of(g: &Inner) -> Capabilities {
         operations: ["create", "prepare", "activate", "stop", "remove"]
             .map(String::from)
             .to_vec(),
-        egress_endpoints: vec!["queue-api".into()],
-        network_admission: NetworkAdmission::None,
-        ingress_endpoints: vec![],
-        health_endpoints: vec![],
+        egress_endpoints: g.egress.clone(),
+        network_admission: if g.ingress.is_empty() && g.health_endpoints.is_empty() {
+            NetworkAdmission::None
+        } else {
+            NetworkAdmission::Relay
+        },
+        ingress_endpoints: g.ingress.clone(),
+        health_endpoints: g.health_endpoints.clone(),
         disk: None,
         durable_operations: true,
         generations: true,
@@ -247,19 +321,35 @@ impl Backend for FixtureProvider {
                     lifecycle: Lifecycle::Prepared,
                     exit: None,
                     log: String::new(),
+                    health: HealthState::Unobserved,
                 });
                 ok(json!({"incarnation": id.to_string(), "generation": 1}))
             }
             Mutation::Activate => {
                 let want = env.incarnation.clone().unwrap();
                 let svc = g.svcs.get_mut(&name);
-                let program = svc
-                    .as_ref()
-                    .and_then(|s| s.spec.as_ref())
-                    .map(|s| s.command.clone())
-                    .unwrap_or_default();
+                let spec = svc.as_ref().and_then(|s| s.spec.clone());
+                let program = spec.as_ref().map(|s| s.command.clone()).unwrap_or_default();
+                // A writable volume has one writer at a time: a second live service is refused.
+                let busy = spec.as_ref().is_some_and(|sp| {
+                    sp.volumes
+                        .iter()
+                        .any(|v| !v.read_only && !users_of(&g, &v.name, Some(&name)).is_empty())
+                });
+                if busy {
+                    return Ok(fail(env, "volume-in-use"));
+                }
+                let svc = g.svcs.get_mut(&name);
+                let health = match &spec {
+                    Some(_) if program.iter().any(|a| a == "unhealthy") => HealthState::Unhealthy,
+                    // Never becomes healthy until the control handle says so (`set_health`).
+                    Some(_) if program.iter().any(|a| a == "starting") => HealthState::Starting,
+                    Some(sp) if sp.readiness.is_some() => HealthState::Healthy,
+                    _ => HealthState::Unobserved,
+                };
                 match svc.and_then(|s| s.incs.iter_mut().find(|i| i.id == want)) {
                     Some(i) if i.lifecycle == Lifecycle::Prepared => {
+                        i.health = health;
                         if program.get(1).map(String::as_str) == Some("exit") {
                             let code = program
                                 .get(2)
@@ -324,7 +414,7 @@ impl Backend for FixtureProvider {
                 generation: Generation::new(1),
                 incarnation: Some(i.id.clone()),
                 lifecycle: i.lifecycle,
-                health: HealthState::Unobserved,
+                health: i.health,
                 exit: i.exit,
                 note: None,
             });

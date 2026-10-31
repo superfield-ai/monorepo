@@ -333,6 +333,106 @@ impl NativeJobs {
         }
     }
 
+    /// Create, prepare and activate one service from a wire spec. Shared with [`crate::native_app`]: the same
+    /// admission, the same idempotent request IDs and the same refusal of a credential mode that needs activation.
+    pub(crate) fn start_wire(
+        &self,
+        id: &str,
+        credentials_mode: &str,
+        spec: ServiceSpec,
+    ) -> Result<JobStart, JobError> {
+        if credentials_mode != "none" {
+            // Activation is not wired to jobs. A mode that needs it would start the job without its credential.
+            return Err(JobError::Unsupported {
+                field: "credentials.activation".into(),
+                reason: format!(
+                    "mode {credentials_mode:?} needs an activation this client does not run; the job is not started without it"
+                ),
+                missing: Some(format!("credentials:{credentials_mode}")),
+            });
+        }
+        let caps = self.backend.capabilities().map_err(from_backend)?;
+        let create = self.envelope(id, "create", None, None, Mutation::Create { spec })?;
+        // Admit the whole plan before any side effect.
+        caps.admit(&create).map_err(unsupported)?;
+        let made = self.send(&create)?;
+        let generation = made
+            .get("generation")
+            .and_then(Value::as_u64)
+            .and_then(fastenv::backend::Generation::new);
+        let prepare = self.envelope(id, "prepare", generation, None, Mutation::Prepare)?;
+        caps.admit(&prepare).map_err(unsupported)?;
+        let prepared = self.send(&prepare)?;
+        let inc = incarnation_of(&prepared)?;
+        let activate = self.envelope(
+            id,
+            "activate",
+            generation,
+            Some(inc.clone()),
+            Mutation::Activate,
+        )?;
+        caps.admit(&activate).map_err(unsupported)?;
+        self.send(&activate)?;
+        Ok(JobStart {
+            incarnation: inc.to_string(),
+        })
+    }
+
+    /// Admit a create against the provider's capabilities without sending anything. A refusal names the field and the
+    /// missing capability, so a caller can refuse a whole plan before its first side effect.
+    pub(crate) fn admit_wire(
+        &self,
+        id: &str,
+        credentials_mode: &str,
+        spec: ServiceSpec,
+    ) -> Result<(), JobError> {
+        if credentials_mode != "none" {
+            return Err(JobError::Unsupported {
+                field: "credentials.activation".into(),
+                reason: format!(
+                    "mode {credentials_mode:?} needs an activation this client does not run"
+                ),
+                missing: Some(format!("credentials:{credentials_mode}")),
+            });
+        }
+        let caps = self.backend.capabilities().map_err(from_backend)?;
+        let create = self.envelope(id, "create", None, None, Mutation::Create { spec })?;
+        caps.admit(&create).map_err(unsupported)
+    }
+
+    /// The provider's view of one service, or `None` when it holds none.
+    pub(crate) fn view_of(
+        &self,
+        id: &str,
+    ) -> Result<Option<fastenv::backend::ServiceView>, JobError> {
+        let scope = self.scope(id)?;
+        let snap = self.backend.snapshot(&scope).map_err(from_backend)?;
+        Ok(snap.services.into_iter().find(|s| s.scope == scope))
+    }
+
+    /// Stop the exact incarnation of one service. A stop of a process that already exited is the state wanted.
+    pub(crate) fn stop_wire(
+        &self,
+        id: &str,
+        incarnation: &str,
+        grace_secs: u64,
+    ) -> Result<(), JobError> {
+        let inc = fastenv::backend::IncarnationId::parse(incarnation)
+            .map_err(|e| JobError::Failed(e.to_string()))?;
+        let env = self.envelope(
+            id,
+            &format!("stop:{incarnation}"),
+            None,
+            Some(inc),
+            Mutation::Stop { grace_secs },
+        )?;
+        match self.send(&env) {
+            Ok(_) => Ok(()),
+            Err(JobError::Failed(_)) => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
     fn wire_spec(&self, job: &JobSpec) -> ServiceSpec {
         #[allow(unused_mut)]
         let mut profile = job.profile.clone();
@@ -399,50 +499,7 @@ impl JobHost for NativeJobs {
     }
 
     fn start(&self, job: &JobSpec) -> Result<JobStart, JobError> {
-        if job.credentials_mode != "none" {
-            // Activation is not wired to jobs. A mode that needs it would start the job without its credential.
-            return Err(JobError::Unsupported {
-                field: "credentials.activation".into(),
-                reason: format!(
-                    "mode {:?} needs an activation this client does not run; the job is not started without it",
-                    job.credentials_mode
-                ),
-                missing: Some(format!("credentials:{}", job.credentials_mode)),
-            });
-        }
-        let caps = self.backend.capabilities().map_err(from_backend)?;
-        let create = self.envelope(
-            &job.id,
-            "create",
-            None,
-            None,
-            Mutation::Create {
-                spec: self.wire_spec(job),
-            },
-        )?;
-        // Admit the whole plan before any side effect.
-        caps.admit(&create).map_err(unsupported)?;
-        let made = self.send(&create)?;
-        let generation = made
-            .get("generation")
-            .and_then(Value::as_u64)
-            .and_then(fastenv::backend::Generation::new);
-        let prepare = self.envelope(&job.id, "prepare", generation, None, Mutation::Prepare)?;
-        caps.admit(&prepare).map_err(unsupported)?;
-        let prepared = self.send(&prepare)?;
-        let inc = incarnation_of(&prepared)?;
-        let activate = self.envelope(
-            &job.id,
-            "activate",
-            generation,
-            Some(inc.clone()),
-            Mutation::Activate,
-        )?;
-        caps.admit(&activate).map_err(unsupported)?;
-        self.send(&activate)?;
-        Ok(JobStart {
-            incarnation: inc.to_string(),
-        })
+        self.start_wire(&job.id, &job.credentials_mode, self.wire_spec(job))
     }
 
     fn observe(&self, id: &str) -> Result<JobObservation, JobError> {

@@ -279,6 +279,14 @@ Feature `platform-task-request-executor`. Code: `melt-runtime/src/native_job.rs`
 
 Evidence is advisory. `native_job_fixture::FixtureProvider` is a stateful `Backend` double and `serve` speaks version 1 lines over a unix socket, so one test drives the real `WireBackend` against it. Defeat runs in `native_job.rs`: a skipped stop leaves the child running, and a weakened profile shows in what the provider received. No container ran and the real fastenv server was not used.
 
+## Application services on the native provider, as implemented
+
+Feature `platform-customer-deploy-executor`. Code: `melt-runtime/src/native_app.rs`. Fixture: `melt-runtime/src/native_job_fixture.rs`. Tests: `melt-runtime/tests/native_app.rs`.
+
+`AppHost` is Melt's seam for a service that runs until it is stopped: `capabilities`, `admit`, `start`, `observe`, `logs` and `stop`. It is `JobHost`'s sibling, shares `NativeJobs`' request IDs, admission and exact-incarnation stop, and names no fastenv type, so a hosting product links `melt-runtime` only (Platform's deployment executor is the first). An `AppSpec` carries the image by digest, the command, the profile, `egress` and `ingress` endpoint names, bounds, writable volumes and a readiness probe, and no credential mode: the seam admits mode `none` only, because this client runs no activation. `admit` checks a spec against the provider's capabilities and sends nothing, so a caller admits a whole plan before the first side effect. `observe` reports the phase and the provider's health (`Starting`, `Healthy`, `Unhealthy`, or `Unobserved` when no probe is declared, never healthy by default). The fixture models a relay-style ingress and readiness table (`set_relay`), health (`set_health`, and the command words `unhealthy` and `starting`), declared egress (`set_egress`), and one writer per writable volume.
+
+Evidence is advisory. The fixture is a stateful `Backend` double. No container ran and the real fastenv server was not used. The native server mounts no volume into a service yet, so a spec with a volume is refused by the real server and reported unsupported.
+
 ## What was reused from fastenv, what was written, and why
 
 The owner decided on 9 October 2026 that melt may link Superfield libraries listed in `scripts/product-deps.toml` (`docs/decisions.md`). fastenv was read in full for this design. No library piece of it fit at the time, so this feature added no link. The owner's decision of 23 October 2026 supersedes that outcome: the launcher moves into fastenv and `melt-runtime` links fastenv's library. The `product-deps.toml` entry lands with the feature `fastenv-backend-trait`. The table below records the original comparison.
