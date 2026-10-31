@@ -24,6 +24,7 @@ mod executor;
 mod git_audit;
 mod keys;
 mod listen;
+mod live_traffic;
 mod moves;
 mod pairing;
 mod payments;
@@ -226,8 +227,9 @@ async fn run_worker() -> BoxResult<()> {
     let executor = task_executor::executor(task_executor::from_env(&data_root().await?)?, executor);
     // Customer deployments run on the native provider when the operator configured a deploy policy
     // (`deploy_executor.rs`).
-    let executor =
-        deploy_executor::executor(deploy_executor::from_env(&data_root().await?)?, executor);
+    let deploys = deploy_executor::from_env(&data_root().await?)?;
+    let monitor_every = live_traffic::monitor_interval()?;
+    let executor = deploy_executor::executor(deploys.clone(), executor);
     let dispatch_every = dispatch::interval_from_env()?;
     let ci_keys = Arc::new(
         ci_runs::TrustedKeys::from_env().map_err(|e| format!("worker refuses to start: {e}"))?,
@@ -274,6 +276,18 @@ async fn run_worker() -> BoxResult<()> {
                     telemetry::sweep_interval()
                         .map_err(|e| format!("worker refuses to start: {e}"))?,
                 );
+                // Deployed services are enrolled in telemetry, and their health is watched after promotion
+                // (`deploy_executor/live.rs`).
+                if let Some(d) = &deploys {
+                    d.set_enroller(Arc::new(telemetry::DeployEnroller {
+                        pool: melt_pg::Pool::new(
+                            registry::options_from_env().ok_or("PLATFORM_DB_* changed")?,
+                            2,
+                        ),
+                        audit: audit.clone(),
+                    }));
+                    d.spawn_monitor(monitor_every);
+                }
                 // The service request dispatcher runs only when an executor is configured. Without one, admitted
                 // requests stay queued, as they did before dispatch existed.
                 let dispatcher = match executor {
@@ -322,6 +336,7 @@ async fn run_worker() -> BoxResult<()> {
         audit,
         dispatcher,
         blueprint: blueprint_release,
+        deploys,
     };
     worker::run(config, &bundle).await
 }
@@ -350,6 +365,22 @@ async fn run_api() -> BoxResult<()> {
     // take it between a choice and a bind.
     let listener = tokio::net::TcpListener::bind(listen.bind).await?;
     let bound = listener.local_addr()?;
+    // The customer edge carries traffic to promoted routes. It is a second listener, and it is off unless the
+    // operator sets PLATFORM_CUSTOMER_BIND (`live_traffic.rs`).
+    if let Some(bind) = live_traffic::bind_from_env(listen.tls.is_some())? {
+        let customer = tokio::net::TcpListener::bind(bind).await?;
+        let root = data_root().await?;
+        let dir = root.join("deployments");
+        tokio::fs::create_dir_all(&dir).await?;
+        tokio::fs::write(dir.join("edge.addr"), customer.local_addr()?.to_string()).await?;
+        let mut edge = live_traffic::server(&root);
+        if let Some(tls) = &listen.tls {
+            edge = edge.tls(tls.clone());
+        }
+        tokio::spawn(async move {
+            let _ = edge.serve(customer, std::future::pending::<()>()).await;
+        });
+    }
     let scheme = listen.scheme();
     // Pairing URLs are built on this origin. Behind a proxy, set it to the public one.
     let origin =
@@ -415,6 +446,10 @@ async fn run_api() -> BoxResult<()> {
         "PLATFORM_DEPLOY_PROVENANCE_DIR",
         "PLATFORM_DEPLOY_APPROVALS_DIR",
         "PLATFORM_DEPLOY_OPERATOR_KEYFILE",
+        // The origin deployed services send OTLP to, and how often the worker checks their health
+        // (`deploy_executor/live.rs`).
+        "PLATFORM_DEPLOY_TELEMETRY_ENDPOINT",
+        live_traffic::MONITOR_ENV,
         // The pinned Blueprint release the dispatcher runs audits from (`blueprint.rs`).
         "PLATFORM_BLUEPRINT_RELEASE_DIR",
         "PLATFORM_BLUEPRINT_RELEASE_DIGEST",
