@@ -202,7 +202,12 @@
                             "seed {seed}: next -n {n} picked {id}, which show --ready does not list"
                         );
                     }
-                    if !ready.is_empty() {
+                    // A ready feature whose files a claimed feature holds is
+                    // explained, not offered; anything else ready must be.
+                    if ready
+                        .iter()
+                        .any(|id| dag::claimed_conflict(&features, Some(ME), NOW, id).is_none())
+                    {
                         assert!(!picked.picks.is_empty(), "seed {seed}: something is ready, next named nothing");
                     }
                 }
