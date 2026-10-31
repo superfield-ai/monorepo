@@ -301,6 +301,7 @@ fn helper(id: &str, profile: &crate::testrt::HelperProfile, user: &str, mounts: 
 }
 
 /// The matrix built from the evidence in the tree at [`EVIDENCE_BASE`]. Nothing in it is claimed beyond that.
+#[allow(clippy::vec_init_then_push)]
 pub fn inventory() -> Vec<Consumer> {
     use ProofKind::*;
     let image_and_volume = || {
