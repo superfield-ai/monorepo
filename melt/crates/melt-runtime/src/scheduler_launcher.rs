@@ -303,13 +303,29 @@ impl NativeLauncher {
         Ok(state)
     }
 
-    fn view(&self, scope: &Scope) -> Result<Option<ServiceView>, BackendError> {
+    /// Every view the provider holds under this scope. A provider may list more than one incarnation under a
+    /// name (a process started outside the authority beside the bound one), so no caller may read "the" view
+    /// by taking the first.
+    fn views(&self, scope: &Scope) -> Result<Vec<ServiceView>, BackendError> {
         Ok(self
             .backend
             .snapshot(scope)?
             .services
             .into_iter()
-            .find(|s| s.scope == *scope))
+            .filter(|s| s.scope == *scope)
+            .collect())
+    }
+
+    /// The one view of a scope for callers that act on a single incarnation. When the name holds several live
+    /// incarnations the answer prefers a live one, and the last listed. Callers that must not guess use
+    /// [`NativeLauncher::views`].
+    fn view(&self, scope: &Scope) -> Result<Option<ServiceView>, BackendError> {
+        let mut vs = self.views(scope)?;
+        let pick = vs
+            .iter()
+            .rposition(|v| !Self::dead(v.lifecycle))
+            .or(vs.len().checked_sub(1));
+        Ok(pick.map(|i| vs.swap_remove(i)))
     }
 
     /// The replica the authority bound to this exact incarnation.
@@ -349,7 +365,7 @@ impl NativeLauncher {
                     let Ok(scope) = self.scope_of(&r) else {
                         continue;
                     };
-                    let seen = match self.view(&scope) {
+                    let seen = match self.views(&scope) {
                         Ok(v) => v,
                         Err(e) => {
                             out.push(OrphanFinding::Unobserved {
@@ -359,46 +375,57 @@ impl NativeLauncher {
                             continue;
                         }
                     };
-                    let Some(v) = seen else { continue };
-                    let Some(found) = v.incarnation.clone() else {
-                        continue;
-                    };
-                    if Self::dead(v.lifecycle) {
-                        continue;
-                    }
-                    match &r.incarnation {
-                        Some(bound) if *bound == found => {}
-                        None if r.state == ReplicaState::Prepared => {
-                            out.push(OrphanFinding::Adoptable {
-                                replica: r.id.clone(),
-                                incarnation: found,
-                            })
-                        }
-                        Some(bound) => match self.cfg.orphans {
-                            OrphanPolicy::Report => out.push(OrphanFinding::Reported {
-                                replica: r.id.clone(),
-                                bound: bound.clone(),
-                                found,
-                            }),
-                            OrphanPolicy::Stop => match self.stop_exact(&r, &scope, &found) {
-                                Ok(()) => out.push(OrphanFinding::Stopped {
+                    // Every live incarnation under the name, not the first one listed.
+                    let live: Vec<(IncarnationId, ServiceView)> = seen
+                        .into_iter()
+                        .filter(|v| !Self::dead(v.lifecycle))
+                        .filter_map(|v| v.incarnation.clone().map(|i| (i, v)))
+                        .collect();
+                    for (found, _) in &live {
+                        let found = found.clone();
+                        match &r.incarnation {
+                            Some(bound) if *bound == found => {}
+                            None if r.state == ReplicaState::Prepared && live.len() == 1 => {
+                                out.push(OrphanFinding::Adoptable {
                                     replica: r.id.clone(),
                                     incarnation: found,
-                                }),
-                                Err(why) => out.push(OrphanFinding::Unobserved {
+                                })
+                            }
+                            None if r.state == ReplicaState::Prepared => {
+                                out.push(OrphanFinding::Unobserved {
                                     replica: r.id.clone(),
-                                    why,
+                                    why: format!(
+                                        "{} live incarnations under one prepared replica's name: {found} is not adopted by guess",
+                                        live.len()
+                                    ),
+                                })
+                            }
+                            Some(bound) => match self.cfg.orphans {
+                                OrphanPolicy::Report => out.push(OrphanFinding::Reported {
+                                    replica: r.id.clone(),
+                                    bound: bound.clone(),
+                                    found,
                                 }),
+                                OrphanPolicy::Stop => match self.stop_exact(&r, &scope, &found) {
+                                    Ok(()) => out.push(OrphanFinding::Stopped {
+                                        replica: r.id.clone(),
+                                        incarnation: found,
+                                    }),
+                                    Err(why) => out.push(OrphanFinding::Unobserved {
+                                        replica: r.id.clone(),
+                                        why,
+                                    }),
+                                },
                             },
-                        },
-                        // Reserved past `prepared` with no incarnation, yet a process exists: report it.
-                        None => out.push(OrphanFinding::Unobserved {
-                            replica: r.id.clone(),
-                            why: format!(
-                                "state {} has no bound incarnation but the provider holds {found}",
-                                r.state.name()
-                            ),
-                        }),
+                            // Reserved past `prepared` with no incarnation, yet a process exists: report it.
+                            None => out.push(OrphanFinding::Unobserved {
+                                replica: r.id.clone(),
+                                why: format!(
+                                    "state {} has no bound incarnation but the provider holds {found}",
+                                    r.state.name()
+                                ),
+                            }),
+                        }
                     }
                 }
             }
@@ -415,8 +442,10 @@ impl NativeLauncher {
         inc: &IncarnationId,
     ) -> Result<(), String> {
         let generation = self
-            .view(scope)
+            .views(scope)
             .map_err(|e| e.to_string())?
+            .into_iter()
+            .find(|v| v.incarnation.as_ref() == Some(inc))
             .and_then(|v| v.generation);
         let env = self.envelope(
             replica,
@@ -440,14 +469,24 @@ impl NativeLauncher {
         // Trust the provider's observation of the exact incarnation, not the operation alone.
         let deadline = Instant::now() + self.cfg.op_wait;
         loop {
-            match self.view(scope) {
-                Ok(Some(v)) if v.incarnation.as_ref() == Some(inc) && !Self::dead(v.lifecycle) => {
-                    if Instant::now() >= deadline {
-                        return Err(format!("{inc} is still {:?} after the stop", v.lifecycle));
+            match self.views(scope) {
+                Ok(vs) => {
+                    match vs
+                        .iter()
+                        .find(|v| v.incarnation.as_ref() == Some(inc) && !Self::dead(v.lifecycle))
+                    {
+                        Some(v) => {
+                            if Instant::now() >= deadline {
+                                return Err(format!(
+                                    "{inc} is still {:?} after the stop",
+                                    v.lifecycle
+                                ));
+                            }
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        None => return Ok(()),
                     }
-                    std::thread::sleep(Duration::from_millis(10));
                 }
-                Ok(_) => return Ok(()),
                 Err(e) => return Err(e.to_string()),
             }
         }
@@ -491,18 +530,21 @@ impl Launcher for NativeLauncher {
             }
         }
         // A process already under this name that the authority does not bind is never started over.
-        let existing = match self.view(&scope) {
+        let all = match self.views(&scope) {
             Ok(v) => v,
             Err(e) => return Err(LaunchError::Unknown(format!("snapshot: {e}"))),
         };
-        if let Some(v) = &existing {
-            if v.incarnation.is_some() && Self::exists(v.lifecycle) && !Self::dead(v.lifecycle) {
-                return Err(LaunchError::Unknown(format!(
-                    "{} already holds incarnation {:?}: not started again, adopted by lookup",
-                    scope.service_id, v.incarnation
-                )));
-            }
+        if let Some(v) = all.iter().find(|v| {
+            v.incarnation.is_some() && Self::exists(v.lifecycle) && !Self::dead(v.lifecycle)
+        }) {
+            return Err(LaunchError::Unknown(format!(
+                "{} already holds incarnation {:?}: not started again, adopted by lookup",
+                scope.service_id, v.incarnation
+            )));
         }
+        let existing = self
+            .view(&scope)
+            .map_err(|e| LaunchError::Unknown(format!("snapshot: {e}")))?;
 
         let mut spec = self.cfg.template.clone();
         spec.env.insert(ENV_WORKER_ID.into(), replica.id.clone());
@@ -622,16 +664,28 @@ impl Launcher for NativeLauncher {
                 operation: "lookup: replica scope refused".into(),
             };
         };
-        match self.view(&scope) {
+        match self.views(&scope) {
             Err(_) => Observed::Unknown {
                 operation: "lookup: snapshot".into(),
             },
-            // The provider answered and holds no such service: proof of none.
-            Ok(None) => Observed::Known(None),
-            Ok(Some(v)) => match v.incarnation {
-                Some(inc) if Self::exists(v.lifecycle) => Observed::Known(Some(inc)),
-                _ => Observed::Known(None),
-            },
+            Ok(vs) => {
+                let live: Vec<&ServiceView> = vs
+                    .iter()
+                    .filter(|v| v.incarnation.is_some() && Self::exists(v.lifecycle))
+                    .collect();
+                match live.as_slice() {
+                    // The provider answered and holds no such service: proof of none.
+                    [] => Observed::Known(None),
+                    [v] => Observed::Known(v.incarnation.clone()),
+                    // Several incarnations under one name: adopting one would be a guess.
+                    _ => Observed::Unknown {
+                        operation: format!(
+                            "lookup: {} incarnations under one name, none adopted by guess",
+                            live.len()
+                        ),
+                    },
+                }
+            }
         }
     }
 
@@ -646,25 +700,36 @@ impl Launcher for NativeLauncher {
                 operation: "liveness: replica scope refused".into(),
             };
         };
-        match self.view(&scope) {
+        match self.views(&scope) {
             Err(_) => Observed::Unknown {
                 operation: "liveness: snapshot".into(),
             },
-            Ok(Some(v)) if v.incarnation.as_ref() == Some(incarnation) => match v.lifecycle {
-                Lifecycle::Uncertain => Observed::Unknown {
-                    operation: "liveness: provider reports uncertain".into(),
+            Ok(vs) => match vs
+                .iter()
+                .find(|v| v.incarnation.as_ref() == Some(incarnation))
+            {
+                Some(v) => match v.lifecycle {
+                    Lifecycle::Uncertain => Observed::Unknown {
+                        operation: "liveness: provider reports uncertain".into(),
+                    },
+                    l => Observed::Known(!Self::dead(l)),
                 },
-                l => Observed::Known(!Self::dead(l)),
+                // The name holds other incarnations or none: the one asked about is gone.
+                None => Observed::Known(false),
             },
-            // The name now holds another incarnation or none: the one asked about is gone.
-            Ok(_) => Observed::Known(false),
         }
     }
 
     fn stop(&self, incarnation: &IncarnationId) -> Result<(), String> {
         let replica = self.bound_replica(incarnation)?;
         let scope = self.scope_of(&replica)?;
-        let seen = self.view(&scope).map_err(|e| e.to_string())?;
+        let vs = self.views(&scope).map_err(|e| e.to_string())?;
+        // The bound incarnation's own view when the provider lists it, else the live one the name holds.
+        let seen = vs
+            .iter()
+            .find(|v| v.incarnation.as_ref() == Some(incarnation))
+            .cloned()
+            .or_else(|| self.view(&scope).ok().flatten());
         let Some(v) = seen else {
             return Err(format!("{} is not known to the provider", scope.service_id));
         };
