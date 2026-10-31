@@ -862,10 +862,15 @@ impl Flowd for FlowdService {
         Self::check_request_budgets(&self.budgets, &request)?;
         let token = Self::extract_bearer_token(&request)?;
         let inner = request.into_inner();
-        let spec: ExecutionSpec = inner
-            .spec
-            .ok_or_else(|| Status::invalid_argument("missing execution spec"))?
-            .into();
+        // A per-step submission names an admitted attempt and a manifest
+        // step. It carries no spec of its own (`ctl/docs/flowd-transports.md`
+        // 7.1.1): the attempt's resolved manifest is the only scope. A spec
+        // that is present is still validated as before.
+        let spec: ExecutionSpec = match (inner.spec, inner.execution_id.is_some()) {
+            (Some(spec), _) => spec.into(),
+            (None, true) => ExecutionSpec::default(),
+            (None, false) => return Err(Status::invalid_argument("missing execution spec")),
+        };
         let idempotency_key = inner.idempotency_key;
 
         let canonical_digest = {

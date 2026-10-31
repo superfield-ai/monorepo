@@ -933,6 +933,10 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
         };
+        let application_policy = forge_flowd::execution::application_request_policy(
+            &projects,
+            engine_durable.request_policy(),
+        );
         let engine = std::sync::Arc::new(
             forge_flowd::execution::AttemptEngine::new(
                 projects,
@@ -958,6 +962,9 @@ fn main() -> ExitCode {
         let session_store_instance = shared_session_store
             .clone()
             .unwrap_or_else(|| forge_flowd_proto_grpc::SessionStore::new(&installation));
+        session_store_instance
+            .durable()
+            .set_request_policy(application_policy);
         let gate_engine = std::sync::Arc::new(forge_flowd::gate::GateEngine::new(
             gate_context_for_request.clone(),
             config.log_root.clone(),

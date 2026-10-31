@@ -639,6 +639,83 @@ disposable execution VM for those grants. Cache access likewise needs project
 and trust-level separation; an untrusted writable cache must not silently
 become a trusted input for a privileged run.
 
+### 7.1.1 Application-owned graph workflows
+
+Root cause of the gap (2026-10-31). flowd resolves a manifest only from a
+registered project (`RegisteredProject` in `crates/flowd-protocol/src/lib.rs`)
+and a source object it verifies in the registered repository
+(`AttemptEngine::resolve_source` and `resolve_manifest` in
+`crates/flowd/src/execution.rs`). Canon named no registration for a workflow an
+application owns, such as a Melt graph step. The only registrable kind was a
+gate, which brings a protected destination, policy adoption and executor trust.
+The wire client for such a step (Melt's `GrpcFlowdPeer`) sends a project, an
+expected digest, a source object and a profile on `BeginExecution`, then a
+`SubmitRun` with an execution id, a step id, an idempotency key and no spec.
+flowd also refused that spec-less `SubmitRun` with `missing execution spec`, so
+the frames could not complete against a real flowd.
+
+Decision. An application graph workflow is a registered project whose policy.yaml
+entry carries an `application:` block. The operator writes it. No caller writes
+it, and no RPC registers it.
+
+```yaml
+projects:
+  - project_id: melt-agent-graph          # the project the graph step names
+    repository: /srv/git/melt.git          # the registered repository
+    protected_destination: ""              # unused: an application is never a gate
+    gate_workflow:                         # the registered workflow (name, ordered steps)
+      name: agent-graph
+      steps:
+        - id: run
+          command: "..."
+    execution_profile: ci-unprivileged     # the execution policy
+    image: ...
+    builder_image: ...
+    policy_version: "1"
+    application:
+      application: melt                    # stamped into the manifest
+      source_oids: [<full git object id>]  # the only source objects a caller may name
+```
+
+The registration is the project, the workflow (`gate_workflow`, whose name and
+steps are the application's), the execution policy (profile, image, limits,
+mounts, network rules, secret references, all from the same record), and the
+source objects. Rules, all enforced in `crates/flowd/src/execution_validation.rs`
+and `execution.rs`:
+
+- Load time refuses an `application:` block with no owner name, with no source
+  objects, with a source object that is not a full git object id, or on an entry
+  that also has `policy_adoption`, `pinned_policy`, `trusted_executors` or an
+  `ancestry_rule`.
+- `BeginExecution` for such a project may carry only the project id, an
+  expected digest, a profile equal to the registered one and a registered source
+  object. It refuses, by field name, a workspace, a candidate binding, commands,
+  environment, capabilities, secrets, cache mounts, a runtime bound and resource
+  limits (`caller-asserted scope refused`). A source object not registered for the
+  project is refused. An unregistered project is refused.
+- The manifest is resolved from the record. It sets `application` to the owner,
+  `gate_eligible` to `false` (such an attempt can never satisfy a protected gate,
+  and gate receipt verification refuses its manifest), and keeps flowd's own
+  workspace cleanup. The expected digest is compared with the resolved manifest
+  digest and a difference is refused.
+- A per-step `SubmitRun` names an admitted execution and a manifest step and
+  carries no spec. flowd accepts only a step the resolved manifest requires, in
+  order. A step outside the manifest is refused. A spec that is present is still
+  validated as before.
+- A successful attempt gets a signed execution receipt when flowd has a receipt
+  key. The receipt binds the non-gating manifest.
+
+Not supported, by decision: registering a workflow over the wire, a caller-sent
+step list, and a gate-eligible application attempt. A different application
+workflow needs a second `projects:` entry. No wire message for attest exists
+beyond the receipt on the attempt record.
+
+Evidence: `crates/flowd/src/execution_application_tests.rs` serves a real
+`AttemptEngine` behind a real `FlowdService` on loopback inside the test, with
+temp state and a test session token, and sends the frames above. It runs the
+registered step through a local `sh -c` runner. It does not exercise the Docker
+runner, TLS or the watchdog process, and developer-uid evidence is advisory.
+
 ### 7.2 Evidence across equivalent nodes
 
 The product allows CI on peer nodes and exchanges forge facts through git.
@@ -1516,6 +1593,7 @@ Every decision and architectural component is mapped to its owning implemented f
 | Platform Support Matrix | `flowd-v2-platform-qualification` | **Merged to Main** | `SupportMatrix`, loopback/launcher verification |
 | Ambient UID Authority Retirement | `flowd-v2-retire-uid-authority` | **Merged to Main** | Downgrade prohibition matrix, legacy listener modes |
 | Production Conformance Audit | `flowd-v2-decisions-recorded` | **Merged in this feature** | `docs/flowd-transports.md §11`, `tests/flowd_v2_conformance.rs` |
+| Application-owned graph workflow registration (project, workflow, policy, source objects; zero caller-asserted scope; non-gating manifest) | `flowd-register-application-graph-workflows` | **Implemented, advisory evidence** | `crates/flowd/src/execution_application_tests.rs`, `execution_validation.rs`, §7.1.1. Real engine and gRPC service in-process; Docker runner, TLS and watchdog process not observed. Ships by ctl release; the monorepo consumer waits for that release on `PATH`. |
 
 **Conclusion:** Zero open implementation gaps remain. All security-relevant defaults,
 resource budgets, and failure behaviors are documented, tested, and enforced in shipped code.
