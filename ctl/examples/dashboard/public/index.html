@@ -20,6 +20,7 @@
   --s-prog:#1F5C9E;  --s-prog-soft:#E3EDF8;
   --s-wait-fill:#FFFFFF; --s-wait-line:#798494; --s-wait-ink:#39414F;
   --s-block:#8A93A3; --s-block-soft:#EDF0F5; --s-orange:#B4540C;
+  --s-hl:#7A3FB5; --s-hl-soft:#EFE4F8;
   /* queued behind the DAG: correct, expected, needs nobody — so no colour */
   --s-queue-line:#C9D0DB; --s-queue-ink:#8A93A3;
   --accent:#1F5C9E;
@@ -34,6 +35,7 @@
     --s-prog:#6FA8E8;  --s-prog-soft:#132132;
     --s-wait-fill:#242B36; --s-wait-line:#98A3B3; --s-wait-ink:#E6EAF1;
     --s-block:#6A7382; --s-block-soft:#282E38; --s-orange:#F0A05A;
+    --s-hl:#C49BF0; --s-hl-soft:#2A1E3A;
     --s-queue-line:#39414D; --s-queue-ink:#6A7382;
     --accent:#6FA8E8;
     --shadow:0 1px 2px rgba(0,0,0,.4);
@@ -47,6 +49,7 @@
   --s-prog:#6FA8E8;  --s-prog-soft:#132132;
   --s-wait-fill:#242B36; --s-wait-line:#98A3B3; --s-wait-ink:#E6EAF1;
   --s-block:#6A7382; --s-block-soft:#282E38; --s-orange:#F0A05A;
+  --s-hl:#C49BF0; --s-hl-soft:#2A1E3A;
   --s-queue-line:#39414D; --s-queue-ink:#6A7382;
   --accent:#6FA8E8;
   --shadow:0 1px 2px rgba(0,0,0,.4);
@@ -244,6 +247,8 @@ td.prob{color:var(--ink-2); font-size:13px; min-width:260px}
   border-radius:3px; cursor:pointer; transition:background .12s, color .12s, border-color .12s}
 .filters button:hover{border-color:var(--ink-3); color:var(--ink)}
 .filters button[aria-pressed="true"]{background:var(--ink); color:var(--bg); border-color:var(--ink)}
+.dag-pick{font-family:"IBM Plex Mono",monospace; font-size:11.5px; color:var(--ink-2); display:flex; gap:8px; align-items:center}
+.dag-pick select{font:inherit; padding:5px 8px; border:1px solid var(--rule-2); border-radius:4px; background:var(--bg); color:var(--ink); max-width:360px}
 .filters button:focus-visible{outline:2px solid var(--accent); outline-offset:2px}
 
 .grp{border:1px solid var(--rule); border-radius:5px; background:var(--surface); margin-bottom:14px; overflow:hidden}
@@ -443,11 +448,9 @@ footer{margin-top:56px; padding-top:18px; border-top:1px solid var(--rule);
 <section>
   <div class="shead">
     <h2>Dependency graph</h2>
-    <div class="filters" id="dag-toggle">
-      <button data-v="groups" aria-pressed="true">groups</button>
-      <button data-v="features" aria-pressed="false">features</button>
-      <button id="nested-btn" aria-pressed="false">nested groups</button>
-    </div>
+    <label class="dag-pick">Highlight group
+      <select id="dag-group"><option value="">all groups</option></select>
+    </label>
   </div>
   <figure>
     <svg id="dag" viewBox="0 0 1224 400" role="img" aria-label="Dependency graph, coloured by completion state."></svg>
