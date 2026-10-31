@@ -295,21 +295,6 @@ td.prob{color:var(--ink-2); font-size:13px; min-width:260px}
   display:-webkit-box; -webkit-line-clamp:1; line-clamp:1; -webkit-box-orient:vertical}
 .fside{display:flex; align-items:center; gap:10px; padding-top:2px}
 
-/* ---------- loop ---------- */
-.loop{border:1px solid var(--rule); border-radius:5px; background:var(--surface); padding:22px}
-.loop ol{margin:0; padding:0; list-style:none; counter-reset:step}
-.loop li{counter-increment:step; display:grid; grid-template-columns:26px minmax(0,240px) 1fr;
-  gap:14px; align-items:baseline; padding:8px 0; border-bottom:1px solid var(--rule)}
-.loop li:last-child{border-bottom:0}
-.loop li::before{content:counter(step); font-family:"IBM Plex Mono",monospace; font-size:11px;
-  color:var(--ink-3); font-variant-numeric:tabular-nums}
-.loop code{color:var(--ink); font-weight:500; font-size:12.5px}
-.loop .why{font-size:13px; color:var(--ink-2)}
-.rules{margin-top:18px; padding-top:16px; border-top:1px solid var(--rule); font-size:13.5px; color:var(--ink-2)}
-.rules p{margin:0 0 7px; max-width:80ch}
-.rules p:last-child{margin-bottom:0}
-.rules b{color:var(--ink); font-weight:600}
-
 .act-list{display:flex; flex-direction:column; gap:9px}
 .recent-note{margin:-4px 0 15px; font-size:13px; color:var(--ink-2); max-width:78ch}
 /* Neutral by default. Six rows of tinted blue reads as six alerts; the state
@@ -378,8 +363,6 @@ footer{margin-top:56px; padding-top:18px; border-top:1px solid var(--rule);
   .stats{grid-template-columns:repeat(2,1fr)}
   .brand{font-size:24px}
   .live{margin-left:0}
-  .loop li{grid-template-columns:20px 1fr}
-  .loop li .why{grid-column:2}
 }
 @media (prefers-reduced-motion:reduce){*{transition:none !important; animation:none !important}}
 </style>
@@ -497,37 +480,6 @@ footer{margin-top:56px; padding-top:18px; border-top:1px solid var(--rule);
     acceptance criteria and test plan.
   </p>
   <div id="groups"></div>
-</section>
-
-<section>
-  <div class="shead">
-    <h2>How the loop runs</h2>
-    <span class="note">status is derived from git and CI — never hand-set</span>
-  </div>
-  <div class="loop">
-    <ol>
-      <li><code>forgectl select-next --claim</code><span class="why">Pick and claim the next feature from the DAG.</span></li>
-      <li><code>forgectl show-feature &lt;id&gt;</code><span class="why">Read its criteria, test plan and handoff note.</span></li>
-      <li><code>forgectl ensure-worktree &lt;id&gt;</code><span class="why">Get a worktree on its branch, cut from trunk.</span></li>
-      <li><code>…implement, with tests…</code><span class="why">Criteria met and covered, not merely compiling.</span></li>
-      <li><code>forgectl sync-all &lt;id&gt;</code><span class="why">Record what git and CI actually say.</span></li>
-      <li><code>forgectl check-merge-ready &lt;id&gt;</code><span class="why">List anything still blocking the merge.</span></li>
-      <li><code>forgectl merge-feature &lt;id&gt;</code><span class="why">Merge — it pushes trunk itself.</span></li>
-    </ol>
-    <div class="rules">
-      <p><b>Three gates, all clean, before a merge:</b> <code>cargo test --workspace</code> ·
-      <code>cargo clippy --workspace --all-targets -- -D warnings</code> ·
-      <code>cargo fmt --all -- --check</code>.</p>
-      <p><b>Re-wiring the DAG</b> — dependencies, parallelism, bump, taking work back out of a
-      group — needs <code>FORGECTL_CAPS=replan</code>, withheld by default: write the commands up
-      and hand them over rather than self-granting. Putting new work <i>into</i> a group needs only
-      <code>plan</code>, which is granted by default. <code>forgectl show-capabilities</code> prints the
-      split command by command, generated from the gate.</p>
-      <p><b>The plan is a sibling git repo</b>, <code>../ctl.plan</code>, one YAML file per feature and
-      per group. Every mutating command makes exactly one commit, so a bad edit is a
-      <code>git show</code> away rather than gone.</p>
-    </div>
-  </div>
 </section>
 
 <footer>
