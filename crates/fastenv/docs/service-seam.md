@@ -2828,6 +2828,32 @@ Refusals this module adds to the matrix below:
 | `env`                  | The caller sets `TRACEPARENT`, `TRACESTATE` or `OTEL_*`, or the relay is not loopback | none                     |
 | `docker.stat`          | A Docker statistic is off the closed list, which includes any start duration          | none                     |
 
+### Efficiency benchmark, as implemented
+
+Feature `runtime-efficiency-bench` implements the benchmarks of `docs/technical/runtime-architecture/11-testing.md` ("Benchmarks") in `crates/fastenv/src/efficiency.rs` with the driver `crates/fastenv/src/bin/efficiency-bench.rs`. The measured numbers and their tier are in chapter 11 ("Measured baseline, 31 October 2026").
+
+What it does:
+
+- **Independent clocks.** The coordinator owns one `Instant` per stage plus one end to end. A child's timestamps are never subtracted from them. Telemetry is a side sink and the coordinator numbers do not depend on it.
+- **Three measures, three conditions.** `launch` (spawn to first byte of the program), `prepare_to_ready` (admission, credential stage, application start, readiness line) and `queue_to_first_useful_work` (enqueue, 5 ms poll recovery, capacity reservation, readiness, first task result). Conditions are `warm` (a running worker), `cold` (a fresh copy of the program binary per attempt) and `concurrent8` (eight admitted workers at once).
+- **Every attempt is a record.** A failed or censored attempt is kept. In a percentile it counts as slower than every success, and a rank that lands on one reports `censored`. Dropped telemetry flags the record and never removes it. A phase with no independent observation is `None`, never zero.
+- **Uncertainty.** Percentiles are pooled across runs with a bootstrap 95 percent interval, and the spread of per-run percentiles is reported. A condition meets the sample floor only with at least 1000 successes in total and across three runs.
+- **SLO verdicts.** `LAUNCH_SLO` is p50 300 ms and p99 1 s (chapter 1). `FULL_PATH_SLO` is p50 500 ms and p99 2 s and is a proposal, an open owner decision. The two are reported separately.
+- **Defeat run.** `defeat_run` delays the credential and readiness stages while exec stays fast. The launch-only SLO passes and the full-path SLO fails. Failed attempts stay in the denominator when the telemetry sink is down.
+- **Overhead.** `idle_overhead` reports the resident memory, process and thread counts of the harness and its warm worker. `storage_overhead` reports logical and physical bytes for ten services that share a layer, with writable layers, raw and redacted logs, the journal and volumes separate.
+- **Energy** is `Unproven`. No documented power method exists for this host.
+
+What it does not do (recorded, never reported as measured):
+
+- **Cold image or unpack.** No OCI image is unpacked and the page cache is not dropped (no root). The `cold` condition is a fresh program copy.
+- **Credential activation is a fixture stage.** It is not CCSD activation, and the queue is an in-process queue, not the Melt scheduler queue.
+- **Disk pressure.** The concurrent condition adds CPU and process pressure only.
+- **Relay, monitor, API request rate and shared-controller idle cost.** None of those run in this harness. The idle report names them under `not_measured`.
+- **Idle CPU reads zero** in the 5 s window. The harness is mostly asleep and `/proc` ticks are 10 ms, so the real idle CPU is below that resolution. It is not a claim of zero.
+- **Protected tier.** All numbers are advisory developer-host results (decision of 31 October 2026, "Protected proof is not required"). No protected run exists.
+
+The grant-host tier ran through the installed `fastenv-ns` with `FASTENV_HOST_GRANT=1` as an ordinary uid. Cases that need newer launcher features report `not run: reinstall`.
+
 ### Docker backend, as implemented
 
 Feature `fastenv-docker-backend`. Code: `crates/fastenv/src/docker/` (the adapter,
