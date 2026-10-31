@@ -274,7 +274,7 @@ impl CloseReport {
 }
 
 /// How a scope's processes are ended and observed. The cgroup implementation is the real one.
-pub trait Subtree: Sync {
+pub trait Subtree: Send + Sync {
     fn terminate(&self, node: &NodeView) -> io::Result<()>;
     fn observe(&self, node: &NodeView) -> SubtreeState;
 }

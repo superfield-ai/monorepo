@@ -5,11 +5,12 @@
 //! for [`WireHost`], so the nested controller talks to a fastenv server over the same unix socket, frames and
 //! envelope the job adapter uses. ctl links neither fastenv nor melt-runtime (`scripts/product-deps.toml`).
 //!
-//! The version 1 server serves `create`, `prepare`, `activate`, `stop` and `remove` today. Nesting inside fastenv
-//! runs over a per-scope spawner channel (`ns/nest/wire.rs`) that no client frame reaches yet. The frames below are
-//! therefore ctl's proposal, like `attest`: they are exercised only against a fixture server, and a server that does
-//! not list them among its operations makes the nested path unsupported, naming the missing piece. Nothing here is
-//! ever labelled protected.
+//! The version 1 server serves `create`, `prepare`, `activate`, `stop` and `remove` as lifecycle mutations. Since
+//! `fastenv-wire-nesting-frames` it also serves the frames below when it is configured with a nesting service, and
+//! lists exactly those it serves in its operations (`crates/fastenv/docs/service-seam.md`, "The nesting frames of
+//! the version 1 wire, as implemented"). ctl links no fastenv code, so this adapter is exercised here against a
+//! fixture server and there against the real one with the same literal frames. A server that does not list them
+//! makes the nested path unsupported, naming the missing piece. Nothing here is ever labelled protected.
 //!
 //! The mapping:
 //!

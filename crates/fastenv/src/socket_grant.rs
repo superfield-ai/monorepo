@@ -1003,6 +1003,12 @@ const MUTATIONS: &[&str] = &[
     "signal",
     "remove",
     "gc",
+    // The nesting frames (`nest_wire`, `fastenv-wire-nesting-frames`).
+    "nest_prepare",
+    "nest_activate",
+    "nest_cancel",
+    "nest_stop",
+    "nest_narrow",
 ];
 
 /// Operations that read. They use the same scope checks as mutations.
@@ -1016,6 +1022,8 @@ const READS: &[&str] = &[
     "diff",
     "du",
     "operation",
+    "nest_inventory",
+    "nest_ready",
 ];
 
 /// Version 0 operations that name a fork and carry no scope.
@@ -1221,6 +1229,7 @@ fn v1_view(top: &serde_json::Map<String, Value>) -> Result<View, Refusal> {
         // reads and are checked exactly as every other read is.
         (None, Some("events")) => "events".to_owned(),
         (None, Some("logs")) => "logs".to_owned(),
+        (None, Some(q @ ("nest_inventory" | "nest_ready"))) => q.to_owned(),
         (None, _) => return Err(refuse("op", TOKEN_INVALID)),
     };
     scan_reserved(top)?;
@@ -1371,11 +1380,37 @@ fn check_scope(auth: &Authority, claims: &Claims, v: &View) -> Result<(), Refusa
     Ok(())
 }
 
+/// A copy of a `nest_prepare` line with each `approval.request.binds[].source` replaced by a
+/// placeholder, or `None` when the line is not a `nest_prepare`.
+fn nest_prepare_scrubbed(v: &Value) -> Option<Value> {
+    if v.pointer("/body/op").and_then(Value::as_str) != Some("nest_prepare") {
+        return None;
+    }
+    let mut copy = v.clone();
+    if let Some(Value::Array(binds)) = copy.pointer_mut("/body/approval/request/binds") {
+        for b in binds {
+            if let Value::Object(m) = b {
+                if matches!(m.get("source"), Some(Value::String(_))) {
+                    m.remove("source");
+                }
+            }
+        }
+    }
+    Some(copy)
+}
+
 fn view_of(v: &Value) -> Result<View, Refusal> {
     let top = v
         .as_object()
         .ok_or_else(|| refuse("request", TOKEN_INVALID))?;
-    scan(v, 0)?;
+    // A `nest_prepare` approval names each bind's `source`: a path in the parent scope's own view,
+    // checked against the parent's pinned grants by the runtime and again by the parent's spawner. The
+    // key is the one host-path word the scan refuses everywhere else, so it is set aside here and
+    // nowhere else. A `source` outside `approval.request.binds`, or on any other operation, is refused.
+    match nest_prepare_scrubbed(v) {
+        Some(scrubbed) => scan(&scrubbed, 0)?,
+        None => scan(v, 0)?,
+    }
     // A version 1 line carries its operation in `body.op` or in `query`, never
     // at the top level. The version 0 requests below are unchanged.
     if !top.contains_key("op") {

@@ -275,6 +275,27 @@ pub struct ChildLaunch {
     pub own_spawner: bool,
 }
 
+/// A child held at its barrier whose claim on the parent is not yet spent (`prepare_child`).
+pub struct PreparedChild {
+    res: super::tree::Reservation,
+    barrier: File,
+    scope: Arc<LiveScope>,
+    id: String,
+    depth: u32,
+    cg: ScopeCgroup,
+    policy: Policy,
+    pid_levels: Option<(usize, usize)>,
+}
+
+impl PreparedChild {
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+    pub fn policy(&self) -> &Policy {
+        &self.policy
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChildScope {
     pub id: String,
@@ -441,6 +462,11 @@ impl NestRuntime {
         self
     }
 
+    /// The controller epoch intents are checked against.
+    pub fn epoch(&self) -> NonZeroU64 {
+        self.epoch
+    }
+
     pub fn tree(&self) -> &ScopeTree {
         &self.tree
     }
@@ -589,6 +615,33 @@ impl NestRuntime {
         intent: &DescendantIntent,
         launch: ChildLaunch,
     ) -> Result<ChildScope, LaunchRefusal> {
+        let prepared = self.prepare_child(parent, intent, launch)?;
+        self.activate_child(prepared)
+    }
+
+    /// The first half of `launch_child`: every check, the reservation, the cgroup and the order to the
+    /// parent's spawner, ending with the child held at its barrier. Nothing of the child runs. The
+    /// returned claim is spent by `activate_child` or `cancel_child`. The served `nest_prepare` frame
+    /// is this call.
+    pub fn prepare_child(
+        &self,
+        parent: &VerifiedParent,
+        intent: &DescendantIntent,
+        launch: ChildLaunch,
+    ) -> Result<PreparedChild, LaunchRefusal> {
+        self.prepare_child_with(parent, intent, launch, self.admission)
+    }
+
+    /// `prepare_child` with another layer 1. A controlled-fixture act (see `Admission`): the served
+    /// frames' defeat run uses it to show the parent's own spawner and the binding checks are what
+    /// hold when layer 1 trusts the request.
+    pub fn prepare_child_with(
+        &self,
+        parent: &VerifiedParent,
+        intent: &DescendantIntent,
+        launch: ChildLaunch,
+        admission: Admission,
+    ) -> Result<PreparedChild, LaunchRefusal> {
         check_id(&launch.id)?;
         let ps = self
             .scopes()
@@ -639,7 +692,7 @@ impl NestRuntime {
             return Err(LaunchRefusal::ParentHasNoSpawner(parent.id.clone()));
         };
         // Layer 1, against the policy the runtime holds for the parent. The caller cannot supply one.
-        let approval = (self.admission)(
+        let approval = admission(
             &parent_policy,
             launch.incarnation.clone(),
             launch.request.clone(),
@@ -721,11 +774,36 @@ impl NestRuntime {
             process: Mutex::new(None),
         });
         self.scopes().insert(launch.id.clone(), scope.clone());
+        Ok(PreparedChild {
+            res,
+            barrier,
+            scope,
+            id: launch.id,
+            depth,
+            cg,
+            policy,
+            pid_levels,
+        })
+    }
+
+    /// The second half of `launch_child`: release the held child inside the tree's critical section.
+    /// A parent that closed, a fence, or a failed release spends the claim and the child never runs.
+    pub fn activate_child(&self, p: PreparedChild) -> Result<ChildScope, LaunchRefusal> {
+        let PreparedChild {
+            res,
+            barrier,
+            scope,
+            id,
+            depth,
+            cg,
+            policy,
+            pid_levels,
+        } = p;
         let released = self
             .tree
             .activate(res, || (&barrier).write_all(&[BARRIER_RELEASE]));
         if let Err(e) = released {
-            self.scopes().remove(&launch.id);
+            self.scopes().remove(&id);
             return Err(e.into());
         }
         scope
@@ -734,12 +812,24 @@ impl NestRuntime {
             .unwrap_or_else(|e| e.into_inner())
             .push(barrier);
         Ok(ChildScope {
-            id: launch.id,
+            id,
             depth,
             cgroup: cg,
             policy,
             pid_levels,
         })
+    }
+
+    /// Give up a prepared child. Its barrier is never released: the held ends drop with it.
+    pub fn cancel_child(&self, p: PreparedChild) -> Result<(), TreeRefusal> {
+        let PreparedChild {
+            res, scope, id, cg, ..
+        } = p;
+        self.scopes().remove(&id);
+        drop(scope);
+        let r = self.tree.cancel(res);
+        let _ = self.cgroups.remove(&cg.aggregate);
+        r
     }
 
     /// With the kernel's cgroups: the held child's processes are in its leaf, in a PID namespace
@@ -782,6 +872,30 @@ impl NestRuntime {
     /// The committed effective policy the runtime holds for a live scope.
     pub fn policy_of(&self, id: &str) -> Option<Policy> {
         self.scopes().get(id).map(|s| s.policy())
+    }
+
+    /// The processes of a live scope as the kernel's cgroup files list them, read at call time: its own
+    /// leaf (`immediate`) and every process in a cgroup below its aggregate except that leaf
+    /// (`descendants`). A directory that cannot be read is an error, never an empty answer.
+    pub fn scope_processes(&self, id: &str) -> Option<io::Result<(Vec<u32>, Vec<u32>)>> {
+        let scope = self.scopes().get(id).cloned()?;
+        Some((|| {
+            let immediate = leaf_pids(&scope.cg.leaf)?;
+            let mut descendants = Vec::new();
+            let mut stack = vec![scope.cg.aggregate.clone()];
+            while let Some(dir) = stack.pop() {
+                for e in std::fs::read_dir(&dir)? {
+                    let path = e?.path();
+                    if path.is_dir() && path != scope.cg.leaf {
+                        descendants.extend(leaf_pids(&path)?);
+                        stack.push(path);
+                    }
+                }
+            }
+            descendants.sort_unstable();
+            descendants.dedup();
+            Ok((immediate, descendants))
+        })())
     }
 
     /// Child grant name -> the parent grant it was resolved beneath, for a live scope.
