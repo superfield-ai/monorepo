@@ -1,6 +1,6 @@
 # forgectl repository rules
 
-Use forgectl as the source of truth for planned work. Read `show-plan` before
+Use forgectl as the source of truth for planned work. Read `show` before
 selecting work, keep one worker per claimed feature and worktree, record branch
 and CI checkpoints with forgectl, and merge through `merge-feature` only after
 `check-merge-ready` reports ready.

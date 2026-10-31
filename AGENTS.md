@@ -18,7 +18,7 @@ Run every command from the repository root. Build a feature in a git worktree un
 
 ```sh
 export PATH=~/.local/bin:~/.bun/bin:$PATH
-forgectl show-plan                   # what is ready, in pick order
+forgectl show --ready                # what is ready, in pick order (`forgectl show` is the whole plan, `forgectl next -n 3` the next three safe to run together)
 forgectl show-feature <id>           # criteria, test plan, handoff
 git worktree add ~/tmp/superfield-worktrees/monorepo/<name> -b feature/<id> main
 bash scripts/ci-gates.sh fast        # before every commit, from the worktree

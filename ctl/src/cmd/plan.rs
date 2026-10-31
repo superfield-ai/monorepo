@@ -772,6 +772,8 @@ pub(super) fn execute(
                 all,
             };
             let caller = caller_of(agent);
+            let trunk_name = db.effective_default_branch().to_string();
+            let release_due_now = crate::release_due_groups(db, &trunk_name);
             // Archived records are stubs: the plan's path-derived tree has
             // them, `show` does not list them.
             let view = match db.show_view(Some(caller), now, &filter) {
@@ -821,6 +823,20 @@ pub(super) fn execute(
                         "all": all,
                     },
                     "caller": caller,
+                    "release_due": release_due_now
+                        .iter()
+                        .map(|g| serde_json::json!({
+                            "group": g,
+                            "sha": crate::release_sha_for(db, g),
+                            "command": format!(
+                                "forgectl release-tag {g} {}{}",
+                                crate::release_calver(now),
+                                crate::release_sha_for(db, g)
+                                    .map(|s| format!(" --sha {s}"))
+                                    .unwrap_or_default()
+                            ),
+                        }))
+                        .collect::<Vec<_>>(),
                     "summary": {
                         "features_shown": view.counts.total,
                         "features_ready": view.counts.ready,
@@ -833,6 +849,16 @@ pub(super) fn execute(
                         "groups_total": db.groups.len(),
                         "groups_complete": db.groups.keys().filter(|g| db.group_complete(g)).count(),
                     },
+                    "trunk": {
+                        "name": db.effective_default_branch(),
+                        "dirty_paths": trunk_dirt(db).unwrap_or_default(),
+                    },
+                    // The head of the ready set `next` draws from.
+                    "next": ready_ids.first().map(|id| serde_json::json!({
+                        "id": id,
+                        "risk": db.features[*id].risk,
+                        "position": db.group_position(id),
+                    })),
                     "ready": ready_ids,
                     "claimed_unblocked": view.rows.iter()
                         .filter(|r| r.state == forge_core::ReadyState::Claimed)
@@ -892,6 +918,13 @@ pub(super) fn execute(
                     String::new()
                 }
             );
+            if !release_due_now.is_empty() {
+                println!(
+                    "RELEASE DUE: {} complete group(s) without a release tag on {} (forgectl show --json lists them)",
+                    release_due_now.len(),
+                    trunk_name
+                );
+            }
             if view.rows.is_empty() {
                 println!("  Nothing matches.");
                 return CommandOutcome::ok();

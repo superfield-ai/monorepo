@@ -21,7 +21,7 @@ Cheap means: no test runs until every acceptance criterion is implemented, and t
 ## Start
 
 1. Check `forgectl tree-status` exits 0. If the main checkout is dirty, tell the user and stop.
-2. Check `forgectl show-plan` works from the repo root with `~/.local/bin` and `~/.bun/bin` on `PATH`.
+2. Check `forgectl show` works from the repo root with `~/.local/bin` and `~/.bun/bin` on `PATH`. A build older than the unified read commands (owner decision, 31 October 2026) answers `unrecognized subcommand 'show'` (exit 2). Until the release that adds `show` and `next` is installed, read `show-plan` where this file says `show`, and `select-batch` where it says `next -n`. Both spellings print the same ready set in the new build, with a one-line deprecation note on stderr.
 3. Schedule the cron with CronCreate: `*/5 * * * *`, recurring, prompt `Run the cheap-loop tick with slots=N (see the cheap-loop skill, section Tick).` Say the job id. Say it lives only in this session and expires after 7 days.
 4. Run one tick now.
 
@@ -33,17 +33,17 @@ CronDelete the job. Leave running workers to finish. Do not kill them. List the 
 
 A tick is short and never blocks on a worker. Do these in order.
 
-1. **Reap.** List the features claimed by `cheap-loop-*` (`forgectl show-plan --json`, field `claimed_by`). A claimed feature with no live worker for two ticks in a row gets `forgectl release-claim <id>`. Its worktree stays so the next worker resumes from it.
+1. **Reap.** List the features claimed by `cheap-loop-*` (`forgectl show --claimed --json`, field `claimed_by`). A claimed feature with no live worker for two ticks in a row gets `forgectl release-claim <id>`. Its worktree stays so the next worker resumes from it.
 2. **Merge what is ready.** For each worker that reported GREEN, run "Merge" below. One merge at a time.
 3. **Count free slots.** `free = N - live workers`. If `free` is 0, report the slot table and stop.
-4. **Pick.** Run `forgectl select-batch` (read only). Take up to `free` features it lists. Skip any that already hold a claim. If nothing is ready, say so and stop.
+4. **Pick.** Run `forgectl next -n <free>` (read only). Take the features it lists. It already leaves out claimed features and names why. If it lists none, say so and stop. `forgectl show --claimed` lists unblocked features that a worker already holds.
 5. **Claim and start.** For each pick:
    - `FORGECTL_AGENT=cheap-loop-<id> forgectl claim <id>`.
    - `forgectl ensure-worktree <id>`. This puts the worktree under `~/tmp/superfield-worktrees/`. Do not use the Agent tool's own worktree isolation: it puts the worktree inside the repo.
    - Start one background subagent (Agent tool, run in the background) with the worker prompt below.
 6. **Report** one line per slot: feature, phase, and age.
 
-Never start more than N workers. Never claim a feature that `forgectl show-plan` does not list as ready.
+Never start more than N workers. Never claim a feature that `forgectl show --ready` does not list.
 
 ## Worker prompt
 

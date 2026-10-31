@@ -50,7 +50,7 @@ If nothing resolves, say so, name the two positions that were tried, and stop. D
 Run these steps once, straight through, to see forgectl's primitives work end to end:
 
 1. **Check the tree is clean**: `forgectl check-clean`. If trunk is dirty, `forgectl capture <id>` it first.
-2. **Pick work**: `forgectl show-plan` prints the next feature and everything ready now. Then `forgectl show-ready` to see what is unblocked.
+2. **Pick work**: `forgectl next` prints the next feature. `forgectl show --ready` lists everything ready now, and `forgectl show --claimed` lists what is unblocked but held.
 3. **Claim it and work a worktree**: `FORGECTL_AGENT=<your-name> forgectl claim <id>` records the claim, and `forgectl ensure-worktree <id>` creates the worktree on the feature's branch. Do the work there. To hand a claim back without finishing, run `forgectl release-claim <id>`. The lease runs 4 hours from `claimed_at`, but it is not the only way out. `merge-feature` releases the claim on the way through. Hand a claim back rather than leaving a feature locked to a session that has stopped working on it.
 4. **Record checkpoints**: after committing, run `forgectl sync-branch <id>`. Once the work is done, run `forgectl sync-all <id>` from the main checkout, then `forgectl check-merge-ready <id>`.
 5. **Merge**: `forgectl merge-feature <id>` from the main checkout. A gate refusal names the flowd policy stanza. Hand that stanza to the operator.
@@ -66,7 +66,7 @@ Sometimes work happens in the trunk working tree before any feature tracks it �
 
 `forgectl capture <id>` is the on-ramp. It commits trunk's working tree onto a new branch, registers it as an adhoc feature with its branch SHA recorded, and leaves trunk clean. `forgectl capture <id> -- <paths>` captures only some paths, so a tree holding two unrelated concerns becomes two features rather than one blob commit. The `capture` skill walks the whole shape.
 
-`forgectl check-clean` reports what is currently stranded, attributed to the features whose touchpoints cover each path. `select-next`, `select-batch` and `ensure-worktree` refuse to hand out new work while trunk is dirty — starting on a dirty base strands those edits where no branch will carry them. `--allow-dirty` overrides when the dirt is genuinely unrelated.
+`forgectl check-clean` reports what is currently stranded, attributed to the features whose touchpoints cover each path. `next --claim`, `select-next`, `select-batch` and `ensure-worktree` refuse to hand out new work while trunk is dirty — starting on a dirty base strands those edits where no branch will carry them. `--allow-dirty` overrides when the dirt is genuinely unrelated.
 
 ### Pushing: automatic after a merge, yours the rest of the time
 
