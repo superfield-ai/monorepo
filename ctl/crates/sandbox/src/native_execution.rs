@@ -34,8 +34,10 @@ pub enum NativeEvidence {
 //         cache, mapped user, network/storage limits, controller epoch and exact SHA/incarnation evidence.
 // Approach: submit once, then query the same operation; a missing exit is `Unknown`, never green. The
 //           selected backend stays `CiBackend::Fastenv` with no fallback to Docker or the host.
-// Status: proposed scaffold; nothing implements `NativeExecutionAdapter`. `ObservedExit` is vocabulary,
-//         not a producer, and no receipt is verified.
+// Status: implemented as `crate::native_ci::run_native_ci_job` over ctl's own `NativeCiHost` seam; its
+//         outcome maps onto `ExecutionObservation` (`NativeCiOutcome::observation`) and its receipt is
+//         verified (`NativeReceipt::mismatch`). `NativeExecutionAdapter` itself is still not implemented, and
+//         no adapter to the real fastenv wire client exists. The backend stays unselectable.
 #[derive(Debug, Clone)]
 pub struct NativeJobIntent {
     pub candidate: CandidateBinding,

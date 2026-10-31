@@ -199,6 +199,61 @@ Until then `fastenv` is a valid config name whose probe always fails, with
 the refusal above. The schema is stable for when the service lands (the
 monorepo `fastenv-design` group).
 
+## The native fastenv backend
+
+Feature `ctl-ci-fastenv-backend`, `crates/sandbox/src/native_ci.rs`. Evidence is advisory: a stateful provider
+double, no real fastenv, container or toolchain image (owner decision, 31 October 2026: protected proof is not
+required, honesty rules stay).
+
+`run_native_ci_job` is the native `confine_ci`. A docker job is an argv. A native job is a request to a provider,
+so it submits one job and observes the exact incarnation it was given. The provider interface is ctl's own trait,
+`NativeCiHost` (capabilities, start, observe, receipt, stop). ctl links neither fastenv nor melt-runtime, because
+`scripts/product-deps.toml` allows neither link. An adapter from that trait to the real wire client is not built.
+
+- **Admission, before any side effect.** The request must carry an authenticated principal and domain, a mapped
+  non-root uid and gid, an image pinned by digest, bounds for memory, hard storage and wall clock, and a profile the
+  provider serves. Every mount must be on the operator's approved list, at no wider access than approved (a
+  read-only approval never allows read-write), at a clean absolute path. Every egress endpoint must be approved and
+  offered by the provider. `nested_containers` is refused: sibling services belong to
+  `ctl-nested-containers-via-fastenv`. A provider that does not prove user mapping, storage limits or mounts
+  refuses the request. A refusal names the field, is unsupported and never green, and nothing falls back to docker or
+  the host.
+- **Green needs three facts.** The provider observed the exact incarnation exited with code 0, and a
+  `NativeReceipt` binds that exit to the request's SHA, incarnation, profile, image digest and controller epoch
+  (a SHA-256 over those fields and the exit code). A missing or unobserved exit, a missing, unparsable or tampered
+  receipt, a receipt for another candidate, incarnation, profile or epoch, a stale incarnation and an uncertain
+  provider are all `Unknown`. A non-zero exit is `Failed` only with a binding receipt.
+- **Outcomes.** `Passed`, `Failed`, `Killed` (signal), `Interrupted` (the provider ended or lost the job before an
+  exit), `Refused`, `Unknown`, `DeadlineExceeded { stopped }` and `Cancelled { started, stopped }`. Only `Passed`
+  maps to a success conclusion. `Cancelled` maps to the cancelled conclusion and everything else to failure.
+- **Deadline and cancel** stop the exact incarnation and then check the provider shows it ended. `stopped` is true
+  only on that observation. An exit observed before or while stopping is reported as it happened. Cancel before the
+  start sends nothing. A provider that dies mid-run ends at the deadline as `DeadlineExceeded { stopped: false }`.
+- **Restart.** The job id derives from the SHA, image digest, command and controller epoch, so a restarted
+  controller resends the same request and the provider starts nothing twice. A new epoch is a new job.
+- **Run record.** `NativeCiOutcome::tier` names backend `fastenv` and the mapped uid and gid. A refusal records no
+  tier.
+
+The backend stays unselectable. `backend_available(CiBackend::Fastenv)` is still false and the missing-service
+refusal is unchanged. Promotion order: merge, cut the ctl release, install it on `PATH`, build the adapter to the
+real provider, and only then change the probe. No consumer selects `fastenv` before that.
+
+Defeat runs (`native_ci_tests.rs`): `defeat_run_inferring_green_from_a_missing_exit_is_caught` makes a missing exit
+green and shows the false green. `defeat_run_relaxing_the_mount_and_endpoint_scope_lets_the_access_canaries_through`
+relaxes the scope and shows the unapproved mount and endpoint reach the provider.
+
+Not observed, so unsupported until a follow-on supplies it:
+
+- a real toolchain job on the native server (no grant host, no registry, no Docker daemon in the development sandbox)
+- the adapter from `NativeCiHost` to the fastenv wire client, and the installed ctl promotion
+- a real kill of the controller and of the service, and real process inventories before and after a cancel
+- provider-signed receipts: the binding detects a replayed or mismatched receipt but does not authenticate the
+  provider
+- authenticated grants against a real socket grant authority, real mounts of the approved cache, a real mapped user,
+  real network and storage enforcement
+- the installed `fastenv-ns` lacks pinned-root, relay and nest-narrow, so those grant cases report "not run:
+  reinstall"
+
 ## System install: protected grant runner configuration and evidence qualification
 
 Native release evidence requires a verified protected grant-capable runner configuration (`runtime-grant-runner-provisioning`). Discovering runner unreadiness late at default cutover would block the entire migration.

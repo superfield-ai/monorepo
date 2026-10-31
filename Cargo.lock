@@ -2224,6 +2224,7 @@ dependencies = [
  "forge-core",
  "forge-test-skip",
  "libc",
+ "ring",
  "serde_json",
 ]
 
