@@ -965,6 +965,46 @@ pub fn shared_touchpoints(a: &Feature, b: &Feature) -> Vec<String> {
     shared
 }
 
+/// Whether `id` would edit files a feature in flight already holds.
+///
+/// "In flight" is a live claim by anyone other than `caller` on a feature that
+/// is not done: exactly [`is_claim_blocking`]. The first such claimant, by id,
+/// whose declared touchpoints meet `id`'s is named, with the shared paths. A
+/// feature or claimant with no declared touchpoints is never reported: an
+/// empty list is the absence of evidence, and blind work is already refused
+/// beside other work by the speculative tests. `select_batch_with_skips`
+/// drops these candidates and `show` marks them from this one function, so
+/// the two cannot name different conflicts.
+pub fn claimed_conflict(
+    features: &HashMap<String, Feature>,
+    caller: Option<&str>,
+    now: u64,
+    id: &str,
+) -> Option<SkipReason> {
+    let candidate = features.get(id)?;
+    if candidate.expected_touchpoints.is_empty() {
+        return None;
+    }
+    let mut claimants: Vec<&String> = features
+        .iter()
+        .filter(|(oid, o)| {
+            oid.as_str() != id
+                && !o.status.is_done()
+                && !o.expected_touchpoints.is_empty()
+                && is_claim_blocking(o, caller, now)
+        })
+        .map(|(oid, _)| oid)
+        .collect();
+    claimants.sort();
+    claimants.into_iter().find_map(|oid| {
+        let paths = shared_touchpoints(candidate, &features[oid]);
+        (!paths.is_empty()).then(|| SkipReason::ClaimedOverlap {
+            with: oid.clone(),
+            paths,
+        })
+    })
+}
+
 /// Why a candidate that was otherwise eligible did not get a speculative slot.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SkipReason {
@@ -976,6 +1016,10 @@ pub enum SkipReason {
     BlindNeighbour { with: String },
     /// Both sides declared, and the declarations meet at these paths.
     Overlap { with: String, paths: Vec<String> },
+    /// A feature another caller holds a live claim on declares these paths
+    /// too. That work is in flight, so the files are occupied: the candidate
+    /// is not offered at any position, primary included.
+    ClaimedOverlap { with: String, paths: Vec<String> },
 }
 
 /// One rejected speculative candidate and the reason, so a wave that comes
@@ -1000,6 +1044,11 @@ impl SkipReason {
             SkipReason::Overlap { with, paths } => {
                 format!("touchpoints overlap {} at {}", with, paths.join(", "))
             }
+            SkipReason::ClaimedOverlap { with, paths } => format!(
+                "touchpoints overlap {} (claimed, in flight) at {}",
+                with,
+                paths.join(", ")
+            ),
         }
     }
 }
@@ -1110,7 +1159,22 @@ pub fn select_batch_with_skips(
     now: u64,
     max_speculative: usize,
 ) -> SelectedBatch {
-    let ordered = ready_ordered(features, gates, history, caller, now);
+    // Files held by work in flight are occupied for every position, primary
+    // included. Dropped here, before the head is read, and recorded as skips.
+    let mut skipped: Vec<SpeculativeSkip> = Vec::new();
+    let ordered: Vec<String> = ready_ordered(features, gates, history, caller, now)
+        .into_iter()
+        .filter(|id| match claimed_conflict(features, caller, now, id) {
+            Some(reason) => {
+                skipped.push(SpeculativeSkip {
+                    feature_id: id.clone(),
+                    reason,
+                });
+                false
+            }
+            None => true,
+        })
+        .collect();
 
     // Immediately: every feature marked for immediate execution and eligible.
     // Otherwise the head of the plan. `ready_ordered` puts exactly the bumped
@@ -1137,7 +1201,6 @@ pub fn select_batch_with_skips(
     // order. Eligibility is not re-tested — `ordered` is already filtered by
     // `selectable`, which is the point: a speculative slot cannot offer a
     // feature the primary slot would have refused.
-    let mut skipped: Vec<SpeculativeSkip> = Vec::new();
     for id in ordered {
         if result.len() > max_speculative {
             break;

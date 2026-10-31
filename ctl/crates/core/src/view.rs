@@ -78,6 +78,10 @@ pub struct FeatureRow {
     pub problem: String,
     pub bumped: bool,
     pub priority_rank: i64,
+    /// Set on a [`ReadyState::Ready`] row whose declared files a claimed
+    /// feature already holds: the same reason `next` lists as a conflict
+    /// and does not offer the feature.
+    pub conflict: Option<String>,
 }
 
 /// `show`'s filters. Every set filter must hold for a row to be kept (they
@@ -246,6 +250,11 @@ pub fn all_rows(
         problem: f.problem.clone(),
         bumped: f.bumped_now,
         priority_rank: f.priority_rank,
+        conflict: if state_of(id, f) == ReadyState::Ready {
+            dag::claimed_conflict(features, caller, now, id).map(|r| r.explain())
+        } else {
+            None
+        },
     };
 
     let mut rows: Vec<FeatureRow> = Vec::new();
