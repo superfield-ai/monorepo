@@ -419,6 +419,34 @@ The buy-versus-build step that decided it is step 1: the service runtime is fast
 - The approval proof and the provenance statement are placed in operator-owned directories. There is no operator API to submit them, and no runbook run was driven.
 - A domain claim is not released. Deleting an application and freeing its domain is not built.
 
+## Runtime vision acceptance
+
+Feature `platform-runtime-vision-acceptance`. Code and evidence: `platform/tests/vision_acceptance.rs`, with `platform/tests/git_roundtrip.sh` kept green. It adds no product code. It assembles the task executor, the deploy executor, customer telemetry, the cancel reconciliation, the QUIC worker link and the billing ledger, and runs one customer journey through the public API of one real Platform process on real Postgres (`melt_runtime::testpg`).
+
+**Evidence class: advisory.** Developer uid, fixture tier, host tier. The owner decision of 31 October 2026 ("Protected proof is not required", `docs/engineering-strategy.md` section 4) makes that enough to accept. Nothing here is labelled protected. The test writes a record to `$CARGO_TARGET_TMPDIR/vision-acceptance-evidence.json` and prints it. The record carries the class, the topology, the latencies, what was observed and `not_run`.
+
+**Admitted topology.** One organisation host, two processes: the API edge (a TCP listener) and its Git worker (a child process with a UDP socket, no TCP listener, no `PLATFORM_TOKEN`), joined by melt-quic with mutual TLS. One Postgres. One Platform process serves both the task catalog and the deploy policy, each on its own provider fixture (`platform-tasks`, `platform-apps`). The test reads the worker's sockets and environment from `/proc` and asserts them. Two tenants exist in the run so denial can be shown.
+
+**What the journey shows.**
+- A Git push and clone through the edge and the worker. The first task runs from scale zero: no job or service exists, an unauthenticated `POST /v1/tasks` is refused and starts nothing, and an authenticated one is moved only by the worker's own dispatcher (no test dispatch call). The same `Idempotency-Key` answers the stored record (`replayed: true`), the provider saw one create, and the ledger holds one row.
+- Credential denial: a task whose catalog entry needs `ccsd-proxy` fails `task_unsupported_by_provider` naming `credentials.activation`, starts no job and is not billed. Another tenant reads none of a task's request, results, logs, artifact or cancel (404), reads no artifact by digest (403), and a body naming a secret, env, image or tenant is a 400.
+- Cancellation stops the exact incarnation and the request ends only on a clean inventory. A provider deadline kill is `task_deadline_exceeded` and is not billed.
+- Failure injection with inventory reconciliation. The worker is killed with SIGKILL after the job ran to its exit on the provider and before the completion is published, then the controller restarts. The restart finds the same job, publishes once, and the ledger holds one row. A controller restart in the middle of a deployment adopts the same incarnations and starts nothing twice. After each failure the process inventory (only the worker under the API), the provider inventories (no unowned job, no unowned service) and the data and session records (the usage ledger rows against the succeeded requests, the task operation records) agree.
+- A source-bound deployment is promoted only after readiness and is billed once. A bad release fails its readiness gate, the route stays on generation 1, and the previous generation is restored after the writable volume handoff. It is not billed.
+- Monitoring: the owner enrolls a deployment, ingests a log with the incarnation token, reads it back, and a forged token and a peer are denied.
+- Useful-work latency (one run, this host): a task from request to `succeeded` with no assisted dispatch took about 4.6 s, including the worker's 1 s sweep. A deployment from request to promoted took about 17.8 s with test-driven 300 ms steps. These measure the fixture and Platform's own path, not a container start.
+
+**Defeat runs.** `defeat_run_losing_the_start_reply_with_a_fresh_retry_fails_one_business_effect` loses the reply to a task's start after the job exists, with `fresh-operation-id-on-retry` armed. The retry submits fresh work and `no_duplicate_effect` fails (two creates). `a_lost_start_reply_is_adopted_by_the_retry_and_starts_no_second_job` is its shipped control: one create. `defeat_run_another_principals_artifact_by_digest_fails_the_denial_acceptance` arms `authorize-by-digest`, and `deny_other_principal` fails because the peer reads the owner's artifact. `another_principal_cannot_reach_the_owners_artifact_endpoint_or_secret` is its shipped control.
+
+**Recorded limits. What was not observed.**
+- No real container and no real task image ran. No real customer image ran, and no traffic reached a deployed route (the route is Platform's record). No real fastenv native server ran: both providers are `FixtureProvider` on unix sockets served by the test process. Follow-on features hold the real runs (`platform-task-native-real-run`, `platform-deploy-live-traffic-and-health`, `platform-deploy-database-and-volumes`, `melt-scheduler-real-recovery-run`). This feature does not duplicate them.
+- Credential use is not observed. Credential modes other than `none` are unsupported, so "credential denial" is the unsupported result and the peer denial, not a delivered and revoked credential. No database credential reached an application.
+- A lost reply to a start's activation is held unresolved by the fixture, which replays the stored `unknown` answer. The shipped retry starts no second job, but the request stays open and unbilled, and a cancel of it stays `cancel_pending` because the start's outcome is unknown and the inventory is not clean. A real server would answer the retried activation. That resolution is not observed.
+- Task output files are not collected, and source is not delivered into the job (recorded under "Task requests on the native provider").
+- The worker is not respawned by the API when it dies. The test restarts the whole process, which is the controller recovery observed. A worker-only respawn is not built.
+- No protected runner, `flowd`, `workctl` or root-installed launcher was used, and none is required.
+- Controller, service and worker failures are injected by killing a process or by the fixture. No kernel-level fault, network partition or disk failure was injected.
+
 ## Integration contracts
 
 | Capability | Platform sends | System returns |
