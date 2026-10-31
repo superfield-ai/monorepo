@@ -142,13 +142,27 @@ impl NativeCiHost for Fake {
             ReceiptMode::Missing => return Ok(None),
             ReceiptMode::Garbage => return Ok(Some(b"not json".to_vec())),
             ReceiptMode::WrongSha => {
-                rc = NativeReceipt::seal("othersha", incarnation, &r.profile, &r.image_digest, 1, code)
+                rc = NativeReceipt::seal(
+                    "othersha",
+                    incarnation,
+                    &r.profile,
+                    &r.image_digest,
+                    1,
+                    code,
+                )
             }
             ReceiptMode::WrongEpoch => {
                 rc = NativeReceipt::seal(&r.sha, incarnation, &r.profile, &r.image_digest, 99, code)
             }
             ReceiptMode::WrongProfile => {
-                rc = NativeReceipt::seal(&r.sha, incarnation, "native-service", &r.image_digest, 1, code)
+                rc = NativeReceipt::seal(
+                    &r.sha,
+                    incarnation,
+                    "native-service",
+                    &r.image_digest,
+                    1,
+                    code,
+                )
             }
             ReceiptMode::WrongIncarnation => {
                 rc = NativeReceipt::seal(&r.sha, "inc-other", &r.profile, &r.image_digest, 1, code)
@@ -282,7 +296,10 @@ fn an_observed_zero_exit_with_a_bound_receipt_is_green_and_names_what_it_observe
 #[test]
 fn a_nonzero_exit_is_failed_with_its_code_and_a_signal_is_killed() {
     let out = run(&Fake::exits(3));
-    assert!(matches!(&out, NativeCiOutcome::Failed { code: 3, .. }), "{out:?}");
+    assert!(
+        matches!(&out, NativeCiOutcome::Failed { code: 3, .. }),
+        "{out:?}"
+    );
     assert_eq!(out.conclusion(), StepConclusion::Failure);
     let sig = Fake::new(vec![obs(HostPhase::Exited, Some(HostExit::Signal(9)))]);
     assert_eq!(run(&sig), NativeCiOutcome::Killed { signal: 9 });
@@ -350,7 +367,10 @@ fn an_exit_code_that_differs_from_the_receipt_is_refused() {
 
 #[test]
 fn the_provider_ending_or_losing_the_job_is_interrupted_or_unknown() {
-    let failed = Fake::new(vec![obs(HostPhase::Running, None), obs(HostPhase::Failed, None)]);
+    let failed = Fake::new(vec![
+        obs(HostPhase::Running, None),
+        obs(HostPhase::Failed, None),
+    ]);
     assert!(matches!(run(&failed), NativeCiOutcome::Interrupted(_)));
     let removed = Fake::new(vec![obs(HostPhase::Removed, None)]);
     assert!(matches!(run(&removed), NativeCiOutcome::Interrupted(_)));
@@ -387,7 +407,10 @@ fn the_deadline_stops_the_exact_incarnation_and_reports_whether_it_ended() {
     );
     // A stop the provider never confirms is not reported as stopped.
     let stuck = Fake::new(vec![running]);
-    assert_eq!(run(&stuck), NativeCiOutcome::DeadlineExceeded { stopped: false });
+    assert_eq!(
+        run(&stuck),
+        NativeCiOutcome::DeadlineExceeded { stopped: false }
+    );
     assert_eq!(stuck.state.lock().unwrap().stops.len(), 1);
 }
 
@@ -453,7 +476,8 @@ fn a_restarted_controller_resends_the_same_request_and_starts_nothing_twice() {
 
 #[test]
 fn a_provider_that_may_have_started_the_job_is_unknown_not_retried() {
-    let host = Fake::exits(0).with(|s| s.start_error = Some(HostError::Unknown("reply lost".into())));
+    let host =
+        Fake::exits(0).with(|s| s.start_error = Some(HostError::Unknown("reply lost".into())));
     assert!(matches!(run(&host), NativeCiOutcome::Unknown(_)));
     let host = Fake::exits(0).with(|s| s.start_error = Some(HostError::Unavailable("down".into())));
     let out = run(&host);
@@ -475,10 +499,16 @@ type Mutate = Box<dyn Fn(&mut NativeCiRequest)>;
 #[test]
 fn every_unadmitted_request_is_refused_by_field_before_anything_starts() {
     let cases: Vec<(&str, Mutate)> = vec![
-        ("nested_containers", Box::new(|r| r.nested_containers = true)),
+        (
+            "nested_containers",
+            Box::new(|r| r.nested_containers = true),
+        ),
         ("grant", Box::new(|r| r.grant.principal.clear())),
         ("user", Box::new(|r| r.uid = 0)),
-        ("image", Box::new(|r| r.image_digest = "sha256:short".into())),
+        (
+            "image",
+            Box::new(|r| r.image_digest = "sha256:short".into()),
+        ),
         ("command", Box::new(|r| r.command.clear())),
         ("memory", Box::new(|r| r.memory_bytes = 0)),
         ("storage", Box::new(|r| r.storage_bytes = 0)),
@@ -496,7 +526,10 @@ fn every_unadmitted_request_is_refused_by_field_before_anything_starts() {
         ),
         // The cache is approved read-only only.
         ("mounts", Box::new(|r| r.mounts[1].read_only = false)),
-        ("mounts", Box::new(|r| r.mounts[0].path = "/workspace/../etc".into())),
+        (
+            "mounts",
+            Box::new(|r| r.mounts[0].path = "/workspace/../etc".into()),
+        ),
         ("egress", Box::new(|r| r.egress = vec!["evil".into()])),
     ];
     for (field, mutate) in cases {
@@ -537,7 +570,10 @@ fn defeat_run_relaxing_the_mount_and_endpoint_scope_lets_the_access_canaries_thr
     r.egress = vec!["registry".into(), "evil".into()];
 
     let guarded = Fake::exits(0);
-    assert!(matches!(run_with(&guarded, &r, None), NativeCiOutcome::Refused { .. }));
+    assert!(matches!(
+        run_with(&guarded, &r, None),
+        NativeCiOutcome::Refused { .. }
+    ));
     assert!(guarded.state.lock().unwrap().started_mounts.is_empty());
     assert!(guarded.state.lock().unwrap().started_egress.is_empty());
 

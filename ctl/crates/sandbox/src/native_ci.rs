@@ -245,14 +245,26 @@ impl NativeReceipt {
     }
 
     /// Why this receipt does not belong to `request`'s job and `incarnation` exit `code`. `None` means it binds.
-    pub fn mismatch(&self, request: &NativeCiRequest, incarnation: &str, code: i32) -> Option<String> {
-        let check = |what: &str, ok: bool| (!ok).then(|| format!("receipt {what} does not match the request"));
+    pub fn mismatch(
+        &self,
+        request: &NativeCiRequest,
+        incarnation: &str,
+        code: i32,
+    ) -> Option<String> {
+        let check = |what: &str, ok: bool| {
+            (!ok).then(|| format!("receipt {what} does not match the request"))
+        };
         check("version", self.version == RECEIPT_VERSION)
             .or_else(|| check("sha", self.sha == request.sha))
             .or_else(|| check("incarnation", self.incarnation == incarnation))
             .or_else(|| check("profile", self.profile == request.profile))
             .or_else(|| check("image digest", self.image_digest == request.image_digest))
-            .or_else(|| check("controller epoch", self.controller_epoch == request.controller_epoch.get()))
+            .or_else(|| {
+                check(
+                    "controller epoch",
+                    self.controller_epoch == request.controller_epoch.get(),
+                )
+            })
             .or_else(|| check("exit code", self.exit_code == code))
             .or_else(|| check("binding", self.binding == self.compute_binding()))
     }
@@ -264,7 +276,10 @@ pub enum NativeCiOutcome {
     /// Exit 0 observed on the exact incarnation, with a receipt that binds.
     Passed(NativeCiEvidence),
     /// A non-zero exit observed on the exact incarnation, with a receipt that binds.
-    Failed { code: i32, evidence: NativeCiEvidence },
+    Failed {
+        code: i32,
+        evidence: NativeCiEvidence,
+    },
     /// The job was ended by a signal.
     Killed { signal: i32 },
     /// The provider ended or lost the job after it started. No exit exists.
@@ -328,7 +343,9 @@ impl NativeCiOutcome {
                     receipt,
                 }
             }
-            NativeCiOutcome::Refused { reason, .. } => ExecutionObservation::Refused(reason.clone()),
+            NativeCiOutcome::Refused { reason, .. } => {
+                ExecutionObservation::Refused(reason.clone())
+            }
             NativeCiOutcome::Interrupted(_) | NativeCiOutcome::Killed { .. } => {
                 ExecutionObservation::Interrupted
             }
@@ -395,19 +412,28 @@ pub fn admit(
         ));
     }
     if request.grant.principal.is_empty() || request.grant.domain.is_empty() {
-        return Some(refuse("grant", "the request carries no authenticated principal and domain"));
+        return Some(refuse(
+            "grant",
+            "the request carries no authenticated principal and domain",
+        ));
     }
     if request.sha.is_empty() {
         return Some(refuse("sha", "the request names no candidate commit"));
     }
     if request.uid == 0 || request.gid == 0 {
-        return Some(refuse("user", "the job must run as a mapped non-root uid:gid"));
+        return Some(refuse(
+            "user",
+            "the job must run as a mapped non-root uid:gid",
+        ));
     }
     if !caps.user_mapping {
         return Some(refuse("user", "the provider does not prove user mapping"));
     }
     if !is_digest(&request.image_digest) || request.image_repository.is_empty() {
-        return Some(refuse("image", "the image must be named and pinned by sha256 digest"));
+        return Some(refuse(
+            "image",
+            "the image must be named and pinned by sha256 digest",
+        ));
     }
     if request.command.is_empty() {
         return Some(refuse("command", "the job has no command"));
@@ -419,7 +445,10 @@ pub fn admit(
         return Some(refuse("storage", "a hard storage bound is required"));
     }
     if !caps.storage_limit {
-        return Some(refuse("storage", "the provider does not prove a hard storage limit"));
+        return Some(refuse(
+            "storage",
+            "the provider does not prove a hard storage limit",
+        ));
     }
     if request.wall_clock_secs == 0 {
         return Some(refuse("wall_clock", "a wall clock bound is required"));
@@ -438,7 +467,10 @@ pub fn admit(
         let approved: BTreeSet<&NativeMount> = approval.mounts.iter().collect();
         for m in &request.mounts {
             if !clean_abs(&m.path) {
-                return Some(refuse("mounts", format!("mount path {} is not a clean absolute path", m.path)));
+                return Some(refuse(
+                    "mounts",
+                    format!("mount path {} is not a clean absolute path", m.path),
+                ));
             }
             // A read-write approval allows a read-only mount. A read-only approval never allows read-write.
             let ok = approved
@@ -447,7 +479,10 @@ pub fn admit(
             if !ok {
                 return Some(refuse(
                     "mounts",
-                    format!("mount {} at {} is not approved at this access", m.volume, m.path),
+                    format!(
+                        "mount {} at {} is not approved at this access",
+                        m.volume, m.path
+                    ),
                 ));
             }
         }
@@ -456,12 +491,18 @@ pub fn admit(
                 return Some(refuse("egress", format!("endpoint {e} is not approved")));
             }
             if !caps.endpoints.contains(e) {
-                return Some(refuse("egress", format!("the provider offers no endpoint {e}")));
+                return Some(refuse(
+                    "egress",
+                    format!("the provider offers no endpoint {e}"),
+                ));
             }
         }
     }
     if !request.mounts.is_empty() && !caps.mounts {
-        return Some(refuse("mounts", "the provider does not prove volume mounts"));
+        return Some(refuse(
+            "mounts",
+            "the provider does not prove volume mounts",
+        ));
     }
     None
 }
@@ -580,9 +621,12 @@ fn settled(
         HostPhase::Uncertain => Some(NativeCiOutcome::Unknown(
             "the provider cannot say what became of the job".into(),
         )),
-        HostPhase::Absent | HostPhase::Failed | HostPhase::Removed => Some(NativeCiOutcome::Interrupted(
-            format!("the provider reports the job {:?} before any exit", o.phase),
-        )),
+        HostPhase::Absent | HostPhase::Failed | HostPhase::Removed => {
+            Some(NativeCiOutcome::Interrupted(format!(
+                "the provider reports the job {:?} before any exit",
+                o.phase
+            )))
+        }
         HostPhase::Exited => Some(match o.exit {
             Some(HostExit::Code(code)) => bound_exit(host, request, incarnation, code),
             Some(HostExit::Signal(signal)) => NativeCiOutcome::Killed { signal },
@@ -642,7 +686,11 @@ fn sha256_hex(parts: &[&str]) -> String {
         ctx.update(&(p.len() as u64).to_le_bytes());
         ctx.update(p.as_bytes());
     }
-    ctx.finish().as_ref().iter().map(|b| format!("{b:02x}")).collect()
+    ctx.finish()
+        .as_ref()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 #[cfg(test)]
