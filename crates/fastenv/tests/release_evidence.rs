@@ -5,8 +5,10 @@
 //! check and the base of the defeat runs. It is not evidence of anything: no Native provider serves
 //! version 1 and no protected flowd install exists on the development host.
 //!
-//! The REAL record is the journal fixture's run, submitted as native protected evidence. The gate
-//! refuses it. That refusal is the honest state today.
+//! The REAL record is the journal fixture's run produced on this host. Owner decision, 31 October
+//! 2026: protected proof is not required, so the gate accepts it at its true advisory tier, reports
+//! the cases the fixture did not execute as unsupported, and refuses it only when it is labelled
+//! protected.
 
 use fastenv::conformance::fixture::JournalFixture;
 use fastenv::conformance::foundation::*;
@@ -52,14 +54,14 @@ fn synthetic() -> ReleaseRecord {
         head: HEAD.into(),
         base: BASE.into(),
         classification: Classification::Protected,
-        runner: RunnerReceipt {
+        runner: Some(RunnerReceipt {
             install_profile: "protected".into(),
             flowd_uid: 990,
             caller_uid: 1000,
             kernel: KERNEL.into(),
             candidate_head: HEAD.into(),
             trunk_base: BASE.into(),
-        },
+        }),
         coverage: CoverageReceipt {
             foundation_contract_version: FOUNDATION_CONTRACT_VERSION,
             claimed_support: vec![],
@@ -112,7 +114,7 @@ fn defeat_run_wrong_head_is_refused() {
     let mut r = synthetic();
     r.head = "3333333333333333333333333333333333333333".into();
     r.run.head = r.head.clone();
-    r.runner.candidate_head = r.head.clone();
+    r.runner.as_mut().unwrap().candidate_head = r.head.clone();
     let out = refusals(&r);
     assert!(
         out.iter().any(|x| matches!(x, R::WrongHead { .. })),
@@ -135,7 +137,7 @@ fn defeat_run_stale_base_is_refused() {
     let mut r = synthetic();
     r.base = "4444444444444444444444444444444444444444".into();
     r.run.base = r.base.clone();
-    r.runner.trunk_base = r.base.clone();
+    r.runner.as_mut().unwrap().trunk_base = r.base.clone();
     let out = refusals(&r);
     assert!(
         out.iter().any(|x| matches!(x, R::StaleBase { .. })),
@@ -158,30 +160,40 @@ fn defeat_run_missing_expectation_refuses_everything_it_cannot_compare() {
 }
 
 #[test]
-fn defeat_run_weaker_tier_relabeled_as_grant_is_refused() {
+fn weaker_tiers_are_accepted_at_their_true_tier_when_labelled_honestly() {
+    for (kind, tier, label) in [
+        (ProviderKind::Docker, EvidenceTier::Docker, "docker"),
+        (
+            ProviderKind::LocalLauncher,
+            EvidenceTier::LocalLauncher,
+            "local-launcher",
+        ),
+        (ProviderKind::Fixture, EvidenceTier::Fixture, "fixture"),
+    ] {
+        let mut r = synthetic();
+        r.classification = Classification::Advisory;
+        r.runner = None;
+        r.run.subject.kind = kind;
+        r.run.subject.evidence = tier;
+        r.run.subject.tier_label = label.into();
+        r.run.subject.protected = false;
+        r.run.subject.host.host_grant = false;
+        let a = RELEASE_GATE.assess(&r, &expect());
+        assert_eq!(a.refusals, vec![], "{kind:?}");
+        assert!(a.accepted());
+        assert_eq!(a.tier, tier);
+        assert!(!a.protected, "advisory evidence is never protected");
+    }
+}
+
+#[test]
+fn defeat_run_weaker_tier_relabeled_as_a_higher_tier_is_refused() {
     for (kind, tier) in [
         (ProviderKind::Docker, EvidenceTier::Docker),
         (ProviderKind::LocalLauncher, EvidenceTier::LocalLauncher),
         (ProviderKind::Fixture, EvidenceTier::Fixture),
     ] {
-        // Honest weaker tier.
-        let mut r = synthetic();
-        r.run.subject.kind = kind;
-        r.run.subject.evidence = tier;
-        let out = refusals(&r);
-        assert!(
-            out.contains(&R::Foundation(FoundationRefusal::NotNativeProvider {
-                recorded: kind
-            })),
-            "{kind:?}"
-        );
-        assert!(
-            out.contains(&R::Foundation(FoundationRefusal::TierBelowGrant {
-                recorded: tier
-            }))
-        );
-        assert!(out.iter().any(|x| matches!(x, R::TierLabelMismatch { .. })));
-        // Weaker provider relabeled as grant.
+        // Provider kind says weaker, record says grant.
         let mut r = synthetic();
         r.run.subject.kind = kind;
         let out = refusals(&r);
@@ -192,34 +204,69 @@ fn defeat_run_weaker_tier_relabeled_as_grant_is_refused() {
             )),
             "{kind:?}"
         );
+        // Tier is honest but the label text says grant.
+        let mut r = synthetic();
+        r.run.subject.kind = kind;
+        r.run.subject.evidence = tier;
+        let out = refusals(&r);
+        assert!(out.iter().any(|x| matches!(x, R::TierLabelMismatch { .. })));
     }
 }
 
 #[test]
-fn defeat_run_docker_trusted_and_advisory_records_are_refused_as_protected() {
-    for c in [Classification::DockerTrusted, Classification::Advisory] {
-        let mut r = synthetic();
-        r.classification = c;
-        assert!(refusals(&r).contains(&R::NotClassifiedProtected { recorded: c }));
-    }
-    // Developer-host run: not protected, no grant host, developer install profile.
+fn defeat_run_docker_trusted_and_advisory_records_labelled_protected_are_refused() {
+    // Docker/trusted run labelled protected.
     let mut r = synthetic();
-    r.classification = Classification::Advisory;
+    r.run.subject.kind = ProviderKind::Docker;
+    r.run.subject.evidence = EvidenceTier::Docker;
+    r.run.subject.tier_label = "docker".into();
+    let out = refusals(&r);
+    assert!(
+        out.iter()
+            .any(|x| matches!(x, R::FalseProtectedLabel { .. })),
+        "{out:?}"
+    );
+    // Developer-host run labelled protected: not protected, no grant host, developer profile.
+    let mut r = synthetic();
     r.run.subject.protected = false;
     r.run.subject.host.host_grant = false;
-    r.runner.install_profile = "developer".into();
+    r.runner.as_mut().unwrap().install_profile = "developer".into();
     let out = refusals(&r);
-    assert!(out.contains(&R::Foundation(FoundationRefusal::NotProtected)));
-    assert!(out.contains(&R::Foundation(FoundationRefusal::GrantHostAbsent)));
+    assert!(out
+        .iter()
+        .any(|x| matches!(x, R::FalseProtectedLabel { .. })));
     assert!(out.contains(&R::RunnerProfileNotProtected {
         recorded: "developer".into()
     }));
+    // Protected label with no runner receipt at all.
+    let mut r = synthetic();
+    r.runner = None;
+    assert!(refusals(&r)
+        .iter()
+        .any(|x| matches!(x, R::FalseProtectedLabel { .. })));
+    // The same evidence labelled honestly as advisory is accepted, and not protected.
+    let mut r = synthetic();
+    r.run.subject.protected = false;
+    r.run.subject.host.host_grant = false;
+    r.classification = Classification::Advisory;
+    let a = RELEASE_GATE.assess(&r, &expect());
+    assert!(a.accepted(), "{:?}", a.refusals);
+    assert!(!a.protected);
+}
+
+#[test]
+fn a_fully_backed_protected_claim_is_reported_protected() {
+    let a = RELEASE_GATE.assess(&synthetic(), &expect());
+    assert!(a.accepted());
+    assert!(a.protected);
+    assert_eq!(a.tier, EvidenceTier::Grant);
 }
 
 #[test]
 fn defeat_run_same_uid_runner_receipt_is_refused() {
     let mut r = synthetic();
-    r.runner.flowd_uid = r.runner.caller_uid;
+    let caller = r.runner.as_ref().unwrap().caller_uid;
+    r.runner.as_mut().unwrap().flowd_uid = caller;
     assert!(refusals(&r)
         .iter()
         .any(|x| matches!(x, R::SharedServiceUid { .. })));
@@ -228,13 +275,13 @@ fn defeat_run_same_uid_runner_receipt_is_refused() {
 #[test]
 fn defeat_run_kernel_not_matching_the_runner_is_refused() {
     let mut r = synthetic();
-    r.runner.kernel = "6.1.0-other".into();
+    r.runner.as_mut().unwrap().kernel = "6.1.0-other".into();
     assert!(refusals(&r)
         .iter()
         .any(|x| matches!(x, R::RunnerKernelDiffers { .. })));
     let mut r = synthetic();
     r.run.subject.host.kernel = "unknown".into();
-    r.runner.kernel = "unknown".into();
+    r.runner.as_mut().unwrap().kernel = "unknown".into();
     assert!(refusals(&r).contains(&R::Foundation(FoundationRefusal::MissingKernel)));
 }
 
@@ -251,9 +298,10 @@ fn defeat_run_skipped_prerequisite_is_refused() {
         case: id,
         reason: "FASTENV_HOST_GRANT unset".into()
     }));
-    assert!(out
-        .iter()
-        .any(|x| matches!(x, R::Foundation(FoundationRefusal::NotExecuted { .. }))));
+    // A skip is refused by name and is not reported as merely unsupported.
+    let a = RELEASE_GATE.assess(&r, &expect());
+    assert!(!a.accepted());
+    assert!(a.unsupported.is_empty());
 }
 
 #[test]
@@ -302,24 +350,54 @@ fn defeat_run_wrong_contract_versions_are_refused() {
         .any(|x| matches!(x, R::FoundationContractVersionMismatch { .. })));
 }
 
-#[test]
-fn the_real_fixture_run_submitted_as_native_protected_evidence_is_refused() {
-    // Real execution of the suite through the only provider that serves it. Advisory fixture tier.
+fn real_fixture_record(classification: Classification) -> ReleaseRecord {
     let f = JournalFixture::new().advertising(MATRIX_PROFILE);
     let report = run_profile(&f, MATRIX_PROFILE);
     let mut rec = synthetic();
     rec.run = FoundationRun::from_report(&report, HEAD, BASE);
-    // The submitter relabels everything it can: classification, install profile, claimed tier text.
-    rec.classification = Classification::Protected;
-    rec.runner.kernel = rec.run.subject.host.kernel.clone();
-    let out = refusals(&rec);
-    assert!(!out.is_empty());
-    assert!(
-        out.contains(&R::Foundation(FoundationRefusal::NotNativeProvider {
-            recorded: ProviderKind::Fixture
-        }))
+    rec.classification = classification;
+    rec.runner = None;
+    rec
+}
+
+#[test]
+fn a_real_advisory_record_from_this_host_is_accepted_at_tier_advisory() {
+    // Real execution of the suite through the only provider that serves it: the journal fixture.
+    let rec = real_fixture_record(Classification::Advisory);
+    let a = RELEASE_GATE.assess(&rec, &expect());
+    eprintln!(
+        "tier {:?} protected {} unsupported {:?} refusals {:?}",
+        a.tier, a.protected, a.unsupported, a.refusals
     );
-    assert!(out.contains(&R::Foundation(FoundationRefusal::NotProtected)));
-    assert!(out.iter().any(|x| matches!(x, R::TierLabelMismatch { .. })
-        || matches!(x, R::Foundation(FoundationRefusal::TierBelowGrant { .. }))));
+    assert_eq!(a.refusals, vec![]);
+    assert!(a.accepted());
+    assert_eq!(a.tier, EvidenceTier::Fixture);
+    assert!(!a.protected);
+    // Whatever the fixture did not execute is unsupported, not passed.
+    for case in &a.unsupported {
+        assert!(NATIVE_FOUNDATION
+            .requirements
+            .iter()
+            .any(|r| r.case_id == *case));
+    }
+}
+
+#[test]
+fn defeat_run_the_real_fixture_record_labelled_protected_is_refused() {
+    let rec = real_fixture_record(Classification::Protected);
+    let out = refusals(&rec);
+    assert!(
+        out.iter()
+            .any(|x| matches!(x, R::FalseProtectedLabel { .. })),
+        "{out:?}"
+    );
+}
+
+#[test]
+fn defeat_run_a_real_record_at_another_head_is_refused() {
+    let mut rec = real_fixture_record(Classification::Advisory);
+    rec.run.head = "5555555555555555555555555555555555555555".into();
+    assert!(refusals(&rec)
+        .iter()
+        .any(|x| matches!(x, R::RunHeadDiffers { .. })));
 }
