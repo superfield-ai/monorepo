@@ -219,6 +219,55 @@ pub fn settle(aggregate: &Path, timeout: Duration) -> SubtreeState {
     }
 }
 
+/// What is still alive below the aggregate, one entry per process: its pid, the directory it sits in, its
+/// kernel state letter and its command name. A zombie is named as one. For a failure message that must
+/// say what a settle deadline left standing. A directory that cannot be read is named, never skipped.
+pub fn describe_live(aggregate: &Path) -> String {
+    fn visit(dir: &Path, out: &mut Vec<String>) {
+        match std::fs::read_to_string(dir.join("cgroup.procs")) {
+            Ok(procs) => {
+                for pid in procs.lines().map(str::trim).filter(|l| !l.is_empty()) {
+                    let stat =
+                        std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+                    // `pid (comm) S ...`: the name may hold spaces and parentheses, so cut at the last `)`.
+                    let (comm, state) = match (stat.find('('), stat.rfind(')')) {
+                        (Some(a), Some(b)) if a < b => (
+                            stat[a + 1..b].to_owned(),
+                            stat[b + 1..].trim_start().chars().next().unwrap_or('?'),
+                        ),
+                        _ => ("gone".to_owned(), '?'),
+                    };
+                    out.push(format!(
+                        "pid {pid} {comm} state {state} in {}",
+                        dir.display()
+                    ));
+                }
+            }
+            Err(e) => out.push(format!("{} unreadable: {e}", dir.display())),
+        }
+        if let Ok(rd) = std::fs::read_dir(dir) {
+            let mut kids: Vec<PathBuf> = rd
+                .flatten()
+                .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
+                .map(|e| e.path())
+                .collect();
+            kids.sort();
+            for k in kids {
+                visit(&k, out);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    if aggregate.exists() {
+        visit(aggregate, &mut out);
+    }
+    if out.is_empty() {
+        "nothing listed".to_owned()
+    } else {
+        out.join("; ")
+    }
+}
+
 /// Remove every directory under the aggregate, deepest first, then the aggregate. The first error is
 /// returned and nothing above the failing directory is attempted.
 pub fn remove_subtree(aggregate: &Path) -> io::Result<()> {

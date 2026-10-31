@@ -541,7 +541,11 @@ impl ProcessProbe for LinuxProbe {
         let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0) };
         if fd < 0 {
             let e = io::Error::last_os_error();
-            return if e.raw_os_error() == Some(libc::ESRCH) {
+            // ESRCH: no such process. EINVAL: the number is live but is not a process (a thread that is
+            // not its group's leader holds it), which is what a recorded pid becomes once the kernel
+            // reuses it as a thread id. The flags are zero and the pid is positive, so EINVAL cannot
+            // mean a bad argument here. Neither is the recorded process, so neither is ever signalled.
+            return if matches!(e.raw_os_error(), Some(libc::ESRCH | libc::EINVAL)) {
                 Ok(None)
             } else {
                 Err(e)
