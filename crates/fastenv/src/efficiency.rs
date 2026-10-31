@@ -297,7 +297,7 @@ pub fn summarize(
             p99: percentile(&ok, unfinished, 99.0),
         });
         pooled_all.extend(ok.iter().copied());
-        pooled_all.extend(std::iter::repeat(u64::MAX).take(unfinished));
+        pooled_all.extend(std::iter::repeat_n(u64::MAX, unfinished));
         ok_all.extend(ok);
     }
     pooled_all.sort_unstable();
@@ -806,8 +806,8 @@ fn prepare(
     if !ctx.cfg.faults.credential_delay.is_zero() {
         std::thread::sleep(ctx.cfg.faults.credential_delay);
     }
-    let refused =
-        ctx.cfg.faults.credential_fail_every != 0 && id % ctx.cfg.faults.credential_fail_every == 0;
+    let refused = ctx.cfg.faults.credential_fail_every != 0
+        && id.is_multiple_of(ctx.cfg.faults.credential_fail_every);
     let cred_ok = !refused && std::fs::read(&ctx.credential).is_ok();
     stages.push(("credential", us(t)));
     if !cred_ok {
@@ -874,8 +874,8 @@ fn prepare_warm(
     if !ctx.cfg.faults.credential_delay.is_zero() {
         std::thread::sleep(ctx.cfg.faults.credential_delay);
     }
-    let refused =
-        ctx.cfg.faults.credential_fail_every != 0 && id % ctx.cfg.faults.credential_fail_every == 0;
+    let refused = ctx.cfg.faults.credential_fail_every != 0
+        && id.is_multiple_of(ctx.cfg.faults.credential_fail_every);
     let cred_ok = !refused && std::fs::read(&ctx.credential).is_ok();
     stages.push(("credential", us(t)));
     if !cred_ok {
@@ -1206,7 +1206,7 @@ pub fn run_condition(
                                 enq: Instant::now(),
                             });
                             let lost = cfg.faults.notify_loss_every != 0
-                                && id % cfg.faults.notify_loss_every == 0;
+                                && id.is_multiple_of(cfg.faults.notify_loss_every);
                             if !lost {
                                 q.cv.notify_one();
                             }
