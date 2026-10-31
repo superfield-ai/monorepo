@@ -357,7 +357,9 @@ fn check_digest(policy: &RequestPolicy, spec: &ExecutionSpec) -> Result<(), Refu
         return Ok(());
     }
     if policy.engine_resolved_digests.contains(&spec.project_id)
-        && !policy.resolved_workflow_digests.contains_key(&spec.project_id)
+        && !policy
+            .resolved_workflow_digests
+            .contains_key(&spec.project_id)
     {
         return Ok(());
     }

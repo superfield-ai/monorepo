@@ -227,7 +227,7 @@ fn admit_application_begin(
         return deny("spec.resources");
     }
     let oid = spec.source_oid.to_ascii_lowercase();
-    if !app.source_oids.iter().any(|r| *r == oid) {
+    if !app.source_oids.contains(&oid) {
         return Err(ProtocolError::PolicyDenied(format!(
             "application workflow {}: source object {} is not registered for project {}",
             app.application, spec.source_oid, project.project_id
