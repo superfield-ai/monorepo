@@ -13,15 +13,24 @@ use std::time::{Duration, Instant};
 use fastenv::efficiency::*;
 
 fn arg(args: &[String], name: &str) -> Option<String> {
-    args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned()
+    args.iter()
+        .position(|a| a == name)
+        .and_then(|i| args.get(i + 1))
+        .cloned()
 }
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let attempts: usize = arg(&args, "--attempts").and_then(|v| v.parse().ok()).unwrap_or(1000);
-    let runs: u32 = arg(&args, "--runs").and_then(|v| v.parse().ok()).unwrap_or(3);
+    let attempts: usize = arg(&args, "--attempts")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1000);
+    let runs: u32 = arg(&args, "--runs")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(3);
     let tier = arg(&args, "--tier").unwrap_or_else(|| "both".into());
-    let idle_ms: u64 = arg(&args, "--idle-ms").and_then(|v| v.parse().ok()).unwrap_or(3000);
+    let idle_ms: u64 = arg(&args, "--idle-ms")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(3000);
     let out_dir = PathBuf::from(arg(&args, "--out").unwrap_or_else(|| "efficiency-out".into()));
     std::fs::create_dir_all(&out_dir).expect("create --out");
     let scratch = tempfile::tempdir().expect("scratch");
@@ -43,21 +52,34 @@ fn main() {
     report.insert("commit".into(), env_or_git().into());
     report.insert(
         "kernel".into(),
-        std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default().trim().into(),
+        std::fs::read_to_string("/proc/sys/kernel/osrelease")
+            .unwrap_or_default()
+            .trim()
+            .into(),
     );
     report.insert("attempts_per_run".into(), attempts.into());
     report.insert("runs".into(), runs.into());
-    report.insert("evidence".into(), "advisory: developer host, not protected".into());
-    report.insert("energy".into(), serde_json::to_value(EnergyClaim::Unproven).unwrap());
+    report.insert(
+        "evidence".into(),
+        "advisory: developer host, not protected".into(),
+    );
+    report.insert(
+        "energy".into(),
+        serde_json::to_value(EnergyClaim::Unproven).unwrap(),
+    );
     report.insert(
         "energy_note".into(),
-        "unproven: no documented power method (no RAPL or meter workflow) exists for this host".into(),
+        "unproven: no documented power method (no RAPL or meter workflow) exists for this host"
+            .into(),
     );
     report.insert(
         "launch_slo".into(),
         serde_json::to_value(LAUNCH_SLO).unwrap(),
     );
-    report.insert("full_path_slo_proposed".into(), serde_json::to_value(FULL_PATH_SLO).unwrap());
+    report.insert(
+        "full_path_slo_proposed".into(),
+        serde_json::to_value(FULL_PATH_SLO).unwrap(),
+    );
 
     let mut tiers = Vec::new();
     for launcher in &launchers {
@@ -66,13 +88,28 @@ fn main() {
         let tele = Telemetry::bounded(256, Duration::from_micros(20));
         let mut raw = Vec::new();
         let mut summaries = Vec::new();
-        for m in [Measure::Launch, Measure::PrepareToReady, Measure::QueueToFirstUsefulWork] {
-            summaries.extend(run_matrix(launcher, &cfg, &tele, scratch.path(), m, &mut raw));
+        for m in [
+            Measure::Launch,
+            Measure::PrepareToReady,
+            Measure::QueueToFirstUsefulWork,
+        ] {
+            summaries.extend(run_matrix(
+                launcher,
+                &cfg,
+                &tele,
+                scratch.path(),
+                m,
+                &mut raw,
+            ));
         }
         let verdicts: Vec<_> = summaries
             .iter()
             .map(|s| {
-                let slo = if s.measure == Measure::Launch { &LAUNCH_SLO } else { &FULL_PATH_SLO };
+                let slo = if s.measure == Measure::Launch {
+                    &LAUNCH_SLO
+                } else {
+                    &FULL_PATH_SLO
+                };
                 serde_json::json!({
                     "measure": s.measure, "condition": s.condition, "verdict": evaluate(slo, s)
                 })
@@ -123,7 +160,10 @@ fn main() {
     not_run.push("disk pressure: concurrent condition adds CPU and process pressure only".into());
     not_run.push("energy: no documented power method".into());
     report.insert("not_measured".into(), not_run.into());
-    report.insert("wall_seconds".into(), started.elapsed().as_secs_f64().into());
+    report.insert(
+        "wall_seconds".into(),
+        started.elapsed().as_secs_f64().into(),
+    );
 
     println!("{}", serde_json::to_string_pretty(&report).unwrap());
 }

@@ -258,7 +258,10 @@ fn bootstrap(values: &[u64], p: f64, seed: u64) -> Option<Interval> {
 }
 
 /// Summarise the records of one (measure, tier, condition). Every record is in the denominator.
-pub fn summarize(records: &[AttemptRecord], cpu_us_per_attempt: Option<f64>) -> Option<ConditionSummary> {
+pub fn summarize(
+    records: &[AttemptRecord],
+    cpu_us_per_attempt: Option<f64>,
+) -> Option<ConditionSummary> {
     let first = records.first()?;
     let mut runs: Vec<u32> = records.iter().map(|r| r.run).collect();
     runs.sort_unstable();
@@ -268,7 +271,11 @@ pub fn summarize(records: &[AttemptRecord], cpu_us_per_attempt: Option<f64>) -> 
     let mut ok_all: Vec<u64> = Vec::new();
     for run in &runs {
         let rs: Vec<&AttemptRecord> = records.iter().filter(|r| r.run == *run).collect();
-        let mut ok: Vec<u64> = rs.iter().filter(|r| r.succeeded()).filter_map(|r| r.primary_us()).collect();
+        let mut ok: Vec<u64> = rs
+            .iter()
+            .filter(|r| r.succeeded())
+            .filter_map(|r| r.primary_us())
+            .collect();
         ok.sort_unstable();
         let failed = rs
             .iter()
@@ -362,7 +369,9 @@ pub fn evaluate(slo: &Slo, s: &ConditionSummary) -> SloVerdict {
     let mut reasons = Vec::new();
     let mut check = |what: String, p: Option<Pct>, budget: u64| match p {
         Some(p) if p.within(budget) => {}
-        Some(Pct::Censored) => reasons.push(format!("{what} lands on a failed or censored attempt")),
+        Some(Pct::Censored) => {
+            reasons.push(format!("{what} lands on a failed or censored attempt"))
+        }
         Some(Pct::Value(v)) => reasons.push(format!("{what} {v} us exceeds {budget} us")),
         None => reasons.push(format!("{what} has no attempts")),
     };
@@ -405,7 +414,10 @@ impl Telemetry {
                 *r.lock().unwrap() += 1;
             }
         });
-        Telemetry { tx: Some(tx), received }
+        Telemetry {
+            tx: Some(tx),
+            received,
+        }
     }
     /// A sink that drops every sample (the collector is down).
     pub fn down() -> Telemetry {
@@ -418,7 +430,10 @@ impl Telemetry {
     pub fn emit(&self, m: Measure, us: u64) -> bool {
         match &self.tx {
             None => true,
-            Some(tx) => matches!(tx.try_send((m, us)), Err(TrySendError::Full(_) | TrySendError::Disconnected(_))),
+            Some(tx) => matches!(
+                tx.try_send((m, us)),
+                Err(TrySendError::Full(_) | TrySendError::Disconnected(_))
+            ),
         }
     }
 }
@@ -432,12 +447,18 @@ pub enum Launcher {
     /// Direct child of the benchmark process.
     Host { scratch: PathBuf },
     /// A job through the installed `fastenv-ns` at the grant path.
-    Grant { scratch: PathBuf, root: PathBuf, binds: Vec<crate::ns::Bind> },
+    Grant {
+        scratch: PathBuf,
+        root: PathBuf,
+        binds: Vec<crate::ns::Bind>,
+    },
 }
 
 impl Launcher {
     pub fn host(scratch: &Path) -> Launcher {
-        Launcher::Host { scratch: scratch.to_path_buf() }
+        Launcher::Host {
+            scratch: scratch.to_path_buf(),
+        }
     }
 
     /// A grant-host launcher. `Err` names why the grant is unavailable.
@@ -450,7 +471,11 @@ impl Launcher {
         std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
         let ws = scratch.join("grant-ws");
         std::fs::create_dir_all(&ws).map_err(|e| e.to_string())?;
-        let mut binds = vec![crate::ns::Bind { source: "/usr".into(), target: "/usr".into(), read_only: true }];
+        let mut binds = vec![crate::ns::Bind {
+            source: "/usr".into(),
+            target: "/usr".into(),
+            read_only: true,
+        }];
         for top in ["bin", "sbin", "lib", "lib32", "lib64"] {
             let host = Path::new("/").join(top);
             match std::fs::read_link(&host) {
@@ -468,8 +493,16 @@ impl Launcher {
                 Err(_) => {}
             }
         }
-        binds.push(crate::ns::Bind { source: ws, target: "/workspace".into(), read_only: false });
-        Ok(Launcher::Grant { scratch: scratch.to_path_buf(), root, binds })
+        binds.push(crate::ns::Bind {
+            source: ws,
+            target: "/workspace".into(),
+            read_only: false,
+        });
+        Ok(Launcher::Grant {
+            scratch: scratch.to_path_buf(),
+            root,
+            binds,
+        })
     }
 
     pub fn tier(&self) -> Tier {
@@ -486,7 +519,10 @@ impl Launcher {
                 let p = scratch.join(name);
                 (p.clone(), p)
             }
-            Launcher::Grant { scratch, .. } => (scratch.join("grant-ws").join(name), Path::new("/workspace").join(name)),
+            Launcher::Grant { scratch, .. } => (
+                scratch.join("grant-ws").join(name),
+                Path::new("/workspace").join(name),
+            ),
         }
     }
 
@@ -511,7 +547,10 @@ impl Launcher {
                     pinned_root: false,
                 };
                 let mut c = Command::new(crate::grant::GRANT_PATH);
-                c.args(spec.to_args()).env_clear().env("PATH", "/usr/bin:/bin").env("HOME", "/tmp");
+                c.args(spec.to_args())
+                    .env_clear()
+                    .env("PATH", "/usr/bin:/bin")
+                    .env("HOME", "/tmp");
                 c
             }
         }
@@ -520,10 +559,17 @@ impl Launcher {
 
 /// A freshly written executable can be briefly busy (ETXTBSY) when another thread forks while
 /// the copy's write fd is open. The retry time stays inside the attempt's clock.
+/// Copies hold this exclusively, spawns share it, so no fork runs while a copy's write fd is open.
+static COPY_LOCK: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
 fn retry_busy<T>(mut f: impl FnMut() -> io::Result<T>) -> io::Result<T> {
     let mut tries = 0;
     loop {
-        match f() {
+        let r = {
+            let _g = COPY_LOCK.read().unwrap();
+            f()
+        };
+        match r {
             Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) && tries < 50 => {
                 tries += 1;
                 std::thread::sleep(Duration::from_millis(1));
@@ -534,6 +580,7 @@ fn retry_busy<T>(mut f: impl FnMut() -> io::Result<T>) -> io::Result<T> {
 }
 
 fn copy_program(src: &str, dst: &Path) -> io::Result<()> {
+    let _g = COPY_LOCK.write().unwrap();
     let _ = std::fs::remove_file(dst);
     std::fs::copy(src, dst)?;
     Ok(())
@@ -570,12 +617,24 @@ impl App {
                 .spawn()
         })?;
         let stdin = child.stdin.take();
-        let out: OwnedFd = child.stdout.take().ok_or_else(|| io::Error::other("no stdout"))?.into();
-        Ok(App { child, stdin, out, cleanup: None })
+        let out: OwnedFd = child
+            .stdout
+            .take()
+            .ok_or_else(|| io::Error::other("no stdout"))?
+            .into();
+        Ok(App {
+            child,
+            stdin,
+            out,
+            cleanup: None,
+        })
     }
 
     fn roundtrip(&mut self, line: &str, deadline: Instant) -> Result<(), Rt> {
-        let stdin = self.stdin.as_mut().ok_or_else(|| Rt::Io("stdin closed".into()))?;
+        let stdin = self
+            .stdin
+            .as_mut()
+            .ok_or_else(|| Rt::Io("stdin closed".into()))?;
         writeln!(stdin, "{line}").map_err(|e| Rt::Io(e.to_string()))?;
         stdin.flush().map_err(|e| Rt::Io(e.to_string()))?;
         let mut got = Vec::new();
@@ -584,7 +643,11 @@ impl App {
             if left.is_zero() {
                 return Err(Rt::Timeout);
             }
-            let mut pfd = libc::pollfd { fd: self.out.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+            let mut pfd = libc::pollfd {
+                fd: self.out.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
             let ms = left.as_millis().min(i32::MAX as u128).max(1) as i32;
             let n = unsafe { libc::poll(&mut pfd, 1, ms) };
             if n < 0 {
@@ -603,7 +666,11 @@ impl App {
                 return Err(Rt::Io("app closed its output".into()));
             }
             if b[0] == b'\n' {
-                return if got == line.as_bytes() { Ok(()) } else { Err(Rt::Io("unexpected app output".into())) };
+                return if got == line.as_bytes() {
+                    Ok(())
+                } else {
+                    Err(Rt::Io("unexpected app output".into()))
+                };
             }
             got.push(b[0]);
         }
@@ -654,7 +721,13 @@ impl Config {
         }
     }
     pub fn conditions(&self) -> [Condition; 3] {
-        [Condition::Warm, Condition::Cold, Condition::Concurrent { workers: self.concurrency }]
+        [
+            Condition::Warm,
+            Condition::Cold,
+            Condition::Concurrent {
+                workers: self.concurrency,
+            },
+        ]
     }
 }
 
@@ -696,10 +769,18 @@ struct Bad {
 }
 
 fn failed(reason: &str) -> Bad {
-    Bad { outcome: AttemptOutcome::Failed { reason: reason.into() } }
+    Bad {
+        outcome: AttemptOutcome::Failed {
+            reason: reason.into(),
+        },
+    }
 }
 fn censored(reason: &str) -> Bad {
-    Bad { outcome: AttemptOutcome::Censored { reason: reason.into() } }
+    Bad {
+        outcome: AttemptOutcome::Censored {
+            reason: reason.into(),
+        },
+    }
 }
 
 fn us(since: Instant) -> u64 {
@@ -725,7 +806,8 @@ fn prepare(
     if !ctx.cfg.faults.credential_delay.is_zero() {
         std::thread::sleep(ctx.cfg.faults.credential_delay);
     }
-    let refused = ctx.cfg.faults.credential_fail_every != 0 && id % ctx.cfg.faults.credential_fail_every == 0;
+    let refused =
+        ctx.cfg.faults.credential_fail_every != 0 && id % ctx.cfg.faults.credential_fail_every == 0;
     let cred_ok = !refused && std::fs::read(&ctx.credential).is_ok();
     stages.push(("credential", us(t)));
     if !cred_ok {
@@ -792,7 +874,8 @@ fn prepare_warm(
     if !ctx.cfg.faults.credential_delay.is_zero() {
         std::thread::sleep(ctx.cfg.faults.credential_delay);
     }
-    let refused = ctx.cfg.faults.credential_fail_every != 0 && id % ctx.cfg.faults.credential_fail_every == 0;
+    let refused =
+        ctx.cfg.faults.credential_fail_every != 0 && id % ctx.cfg.faults.credential_fail_every == 0;
     let cred_ok = !refused && std::fs::read(&ctx.credential).is_ok();
     stages.push(("credential", us(t)));
     if !cred_ok {
@@ -843,14 +926,19 @@ fn launch_attempt(ctx: &Ctx, run: u32, cond: Condition, id: u64) -> AttemptRecor
     let prog = if cond == Condition::Cold {
         let (host, view) = ctx.launcher.cold_slot(&format!("true-{id}"));
         if let Err(e) = copy_program("/usr/bin/true", &host) {
-            rec.outcome = AttemptOutcome::Failed { reason: format!("program copy: {e}") };
+            rec.outcome = AttemptOutcome::Failed {
+                reason: format!("program copy: {e}"),
+            };
             return finish(ctx, rec);
         }
         Some((host, view.to_string_lossy().into_owned()))
     } else {
         None
     };
-    let argv = vec![prog.as_ref().map(|p| p.1.clone()).unwrap_or_else(|| "/usr/bin/true".into())];
+    let argv = vec![prog
+        .as_ref()
+        .map(|p| p.1.clone())
+        .unwrap_or_else(|| "/usr/bin/true".into())];
     let t = Instant::now();
     let r = retry_busy(|| {
         ctx.launcher
@@ -869,13 +957,27 @@ fn launch_attempt(ctx: &Ctx, run: u32, cond: Condition, id: u64) -> AttemptRecor
             rec.launch_us = Some(took);
             rec.stages.push(("spawn_to_exit", took));
         }
-        Ok(s) => rec.outcome = AttemptOutcome::Failed { reason: format!("exit {s}") },
-        Err(e) => rec.outcome = AttemptOutcome::Failed { reason: format!("spawn: {e}") },
+        Ok(s) => {
+            rec.outcome = AttemptOutcome::Failed {
+                reason: format!("exit {s}"),
+            }
+        }
+        Err(e) => {
+            rec.outcome = AttemptOutcome::Failed {
+                reason: format!("spawn: {e}"),
+            }
+        }
     }
     finish(ctx, rec)
 }
 
-fn prepare_attempt(ctx: &Ctx, run: u32, cond: Condition, id: u64, warm: &mut Option<App>) -> AttemptRecord {
+fn prepare_attempt(
+    ctx: &Ctx,
+    run: u32,
+    cond: Condition,
+    id: u64,
+    warm: &mut Option<App>,
+) -> AttemptRecord {
     let mut rec = record(ctx, run, Measure::PrepareToReady, cond);
     let t0 = Instant::now();
     let deadline = t0 + ctx.cfg.timeout;
@@ -908,7 +1010,13 @@ struct Queue {
     cv: Condvar,
 }
 
-fn queue_attempt(ctx: &Ctx, run: u32, cond: Condition, job: &Job, warm: &mut Option<App>) -> AttemptRecord {
+fn queue_attempt(
+    ctx: &Ctx,
+    run: u32,
+    cond: Condition,
+    job: &Job,
+    warm: &mut Option<App>,
+) -> AttemptRecord {
     let mut rec = record(ctx, run, Measure::QueueToFirstUsefulWork, cond);
     let deadline = job.enq + ctx.cfg.timeout;
     let mut stages = vec![("queue_wait", us(job.enq))];
@@ -935,7 +1043,11 @@ fn queue_attempt(ctx: &Ctx, run: u32, cond: Condition, job: &Job, warm: &mut Opt
     match res {
         Ok(spawn) => {
             rec.launch_us = spawn;
-            rec.prepare_to_ready_us = rec.stages.iter().find(|s| s.0 == "ready").map(|_| us(t_prep));
+            rec.prepare_to_ready_us = rec
+                .stages
+                .iter()
+                .find(|s| s.0 == "ready")
+                .map(|_| us(t_prep));
             rec.queue_to_first_useful_work_us = Some(us(job.enq));
         }
         Err(b) => rec.outcome = b.outcome,
@@ -974,7 +1086,11 @@ pub fn run_condition(
         launcher,
         cfg,
         telemetry,
-        admission: Admission { cap: workers, used: Mutex::new(0), cv: Condvar::new() },
+        admission: Admission {
+            cap: workers,
+            used: Mutex::new(0),
+            cv: Condvar::new(),
+        },
         credential,
     };
     let out: Mutex<Vec<AttemptRecord>> = Mutex::new(Vec::new());
@@ -986,11 +1102,12 @@ pub fn run_condition(
             std::thread::scope(|s| {
                 for _ in 0..workers {
                     s.spawn(|| {
-                        let mut warm = if measure == Measure::PrepareToReady && cond == Condition::Warm {
-                            App::spawn(launcher, "/bin/sh").ok()
-                        } else {
-                            None
-                        };
+                        let mut warm =
+                            if measure == Measure::PrepareToReady && cond == Condition::Warm {
+                                App::spawn(launcher, "/bin/sh").ok()
+                            } else {
+                                None
+                            };
                         loop {
                             let i = {
                                 let mut n = next.lock().unwrap();
@@ -1008,7 +1125,11 @@ pub fn run_condition(
                             out.lock().unwrap().push(rec);
                             // A warm app that died is replaced untimed. The failure stays recorded.
                             if cond == Condition::Warm && measure == Measure::PrepareToReady {
-                                let dead = out.lock().unwrap().last().is_some_and(|r| r.outcome != AttemptOutcome::Succeeded);
+                                let dead = out
+                                    .lock()
+                                    .unwrap()
+                                    .last()
+                                    .is_some_and(|r| r.outcome != AttemptOutcome::Succeeded);
                                 if dead {
                                     if let Some(a) = warm.take() {
                                         a.stop();
@@ -1025,12 +1146,19 @@ pub fn run_condition(
             });
         }
         Measure::QueueToFirstUsefulWork => {
-            let q = Queue { jobs: Mutex::new((VecDeque::new(), false)), cv: Condvar::new() };
+            let q = Queue {
+                jobs: Mutex::new((VecDeque::new(), false)),
+                cv: Condvar::new(),
+            };
             let done = (Mutex::new(0usize), Condvar::new());
             std::thread::scope(|s| {
                 for _ in 0..workers {
                     s.spawn(|| {
-                        let mut warm = if cond == Condition::Warm { App::spawn(launcher, "/bin/sh").ok() } else { None };
+                        let mut warm = if cond == Condition::Warm {
+                            App::spawn(launcher, "/bin/sh").ok()
+                        } else {
+                            None
+                        };
                         loop {
                             let job = {
                                 let mut g = q.jobs.lock().unwrap();
@@ -1073,8 +1201,12 @@ pub fn run_condition(
                         for _ in 0..batch {
                             submitted += 1;
                             let id = base_id + submitted as u64;
-                            g.0.push_back(Job { id, enq: Instant::now() });
-                            let lost = cfg.faults.notify_loss_every != 0 && id % cfg.faults.notify_loss_every == 0;
+                            g.0.push_back(Job {
+                                id,
+                                enq: Instant::now(),
+                            });
+                            let lost = cfg.faults.notify_loss_every != 0
+                                && id % cfg.faults.notify_loss_every == 0;
                             if !lost {
                                 q.cv.notify_one();
                             }
@@ -1107,10 +1239,16 @@ pub fn run_matrix(
         let mut recs = Vec::new();
         let cpu0 = cpu_us();
         for run in 1..=cfg.runs {
-            recs.extend(run_condition(launcher, cfg, telemetry, scratch, measure, cond, run));
+            recs.extend(run_condition(
+                launcher, cfg, telemetry, scratch, measure, cond, run,
+            ));
         }
         let cpu = cpu_us() - cpu0;
-        let per = if recs.is_empty() { None } else { Some(cpu as f64 / recs.len() as f64) };
+        let per = if recs.is_empty() {
+            None
+        } else {
+            Some(cpu as f64 / recs.len() as f64)
+        };
         if let Some(s) = summarize(&recs, per) {
             out.push(s);
         }
@@ -1186,7 +1324,12 @@ pub fn idle_overhead(launcher: &Launcher, window: Duration) -> io::Result<IdleRe
         threads: proc_status(me, "Threads:") + proc_status(child, "Threads:"),
         processes: 2,
         cpu_us_in_window: c1.saturating_sub(c0),
-        components: vec!["bench process", "warm worker child", "5 ms queue poller", "telemetry collector"],
+        components: vec![
+            "bench process",
+            "warm worker child",
+            "5 ms queue poller",
+            "telemetry collector",
+        ],
         not_measured: vec![
             "relay and monitor costs (no relay or monitor runs in this harness)",
             "API request rate (no API server runs in this harness)",
@@ -1280,12 +1423,27 @@ pub fn defeat_run(
     cfg.faults.readiness_delay = Duration::from_millis(300);
     cfg.faults.credential_fail_every = 5;
     let tele = Telemetry::down();
-    let cond = Condition::Concurrent { workers: cfg.concurrency };
+    let cond = Condition::Concurrent {
+        workers: cfg.concurrency,
+    };
     let launch = run_condition(launcher, &cfg, &tele, scratch, Measure::Launch, cond, 1);
-    let full = run_condition(launcher, &cfg, &tele, scratch, Measure::QueueToFirstUsefulWork, cond, 1);
+    let full = run_condition(
+        launcher,
+        &cfg,
+        &tele,
+        scratch,
+        Measure::QueueToFirstUsefulWork,
+        cond,
+        1,
+    );
     let ls = summarize(&launch, None).expect("launch records");
     let fs = summarize(&full, None).expect("full-path records");
-    (evaluate(&LAUNCH_SLO, &ls), evaluate(&FULL_PATH_SLO, &fs), ls, fs)
+    (
+        evaluate(&LAUNCH_SLO, &ls),
+        evaluate(&FULL_PATH_SLO, &fs),
+        ls,
+        fs,
+    )
 }
 
 #[allow(dead_code)]
@@ -1326,7 +1484,11 @@ mod tests {
             v.push(rec(Some(100 + i), AttemptOutcome::Succeeded, i % 2 == 0));
         }
         for _ in 0..10 {
-            v.push(rec(None, AttemptOutcome::Failed { reason: "x".into() }, true));
+            v.push(rec(
+                None,
+                AttemptOutcome::Failed { reason: "x".into() },
+                true,
+            ));
         }
         let s = summarize(&v, None).unwrap();
         assert_eq!(s.attempts, 100);
@@ -1370,7 +1532,11 @@ mod tests {
         cfg.concurrency = NonZeroU64::new(2).unwrap();
         let tele = Telemetry::bounded(4, Duration::from_millis(5));
         let mut raw = Vec::new();
-        for m in [Measure::Launch, Measure::PrepareToReady, Measure::QueueToFirstUsefulWork] {
+        for m in [
+            Measure::Launch,
+            Measure::PrepareToReady,
+            Measure::QueueToFirstUsefulWork,
+        ] {
             let sums = run_matrix(&l, &cfg, &tele, d.path(), m, &mut raw);
             assert_eq!(sums.len(), 3);
             for s in sums {
