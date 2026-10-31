@@ -353,10 +353,12 @@ claimed. Nothing here is protected.
 
 - **Frames, not a link.** `impl NestHost for WireHost` speaks the version 1 envelope of the job adapter. The mutations
   are `nest_prepare` (parent, scope, `Approval::to_wire`, command), `nest_activate`, `nest_cancel`, `nest_stop` and
-  `nest_narrow`. The queries are `nest_inventory` and `nest_ready`. The version 1 server serves none of them today
-  (nesting runs over a per-scope spawner channel that no client frame reaches), so they are ctl's proposal, like
-  `attest`: exercised only against the fixture. A server that does not list them makes the nested path unsupported
-  and names the first missing one. ctl links neither fastenv nor melt-runtime.
+  `nest_narrow`. The queries are `nest_inventory` and `nest_ready`. Feature `fastenv-wire-nesting-frames` made
+  fastenv's version 1 server serve them (`crates/fastenv/docs/service-seam.md`, "The nesting frames of the version 1
+  wire, as implemented"). The adapter is unchanged: fastenv's own tests send the same literal frames to the real
+  in-process server. `attest` stays explicitly open. A server that does not list the frames makes the nested path
+  unsupported and names the first missing one. ctl links neither fastenv nor melt-runtime, so the adapter itself has
+  not been run against the real server in one process.
 - **Restart safe.** Request ids derive from the scope id and the purpose, so a restarted supervisor sends the same
   ids and the server answers from its record. `nest_stop` carries a nonce, because a stop retry must reach the
   server. The journal is written before the provider is asked (state `Preparing`), through a temp file, an fsync and a
