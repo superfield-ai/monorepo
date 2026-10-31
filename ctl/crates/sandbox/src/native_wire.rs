@@ -254,7 +254,7 @@ impl WireCapabilities {
         })
     }
 
-    fn lists(&self, op: &str) -> bool {
+    pub(crate) fn lists(&self, op: &str) -> bool {
         self.operations.iter().any(|o| o == op)
     }
 }
@@ -356,12 +356,20 @@ impl<T: WireIo> WireHost<T> {
         &self.caps
     }
 
+    pub(crate) fn deployment_id(&self) -> &str {
+        &self.scope.deployment_id
+    }
+
+    pub(crate) fn launcher_features(&self) -> &[String] {
+        &self.launcher_features
+    }
+
     fn scope_value(&self, service: &str) -> Value {
         json!({ "deployment_id": self.scope.deployment_id, "service_id": label(service) })
     }
 
     /// Send one line with the token. `Ok(reply)` is a parsed reply object of either kind.
-    fn call(&self, mut line: Value) -> Result<Value, HostError> {
+    pub(crate) fn call(&self, mut line: Value) -> Result<Value, HostError> {
         line["token"] = Value::String(self.token.clone());
         let text = line.to_string();
         if text.len() > self.caps.max_frame_bytes {
@@ -401,7 +409,18 @@ impl<T: WireIo> WireHost<T> {
         incarnation: Option<&str>,
         body: Value,
     ) -> Result<Value, HostError> {
-        let scope = self.scope_value(job_id);
+        self.submit_at(job_id, self.scope_value(job_id), purpose, incarnation, body)
+    }
+
+    /// `submit` for an explicit scope value. The request and session ids derive from `key`.
+    pub(crate) fn submit_at(
+        &self,
+        job_id: &str,
+        scope: Value,
+        purpose: &str,
+        incarnation: Option<&str>,
+        body: Value,
+    ) -> Result<Value, HostError> {
         let inc = incarnation.map_or(Value::Null, |i| Value::String(i.into()));
         let request = derived_uuid(&["native-ci-request", job_id, purpose]);
         let session = derived_uuid(&["native-ci-session", job_id]);
@@ -512,6 +531,7 @@ impl<T: WireIo> NativeCiHost for WireHost<T> {
             mounts: self.caps.volumes,
             storage_limit: self.caps.disk_hard,
             user_mapping: self.launcher_features.iter().any(|f| f == "map-user"),
+            nested: crate::native_nest_wire::nested_support(&self.caps, &self.launcher_features),
         })
     }
 

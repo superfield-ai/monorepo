@@ -5,8 +5,9 @@
 //! provider, so the entry point submits one job, observes the exact incarnation it was given and returns a
 //! [`NativeCiOutcome`]. Rules this file keeps:
 //!
-//! - **No sibling-launch authority.** A request with `nested_containers` is refused. Sibling services belong to
-//!   `ctl-nested-containers-via-fastenv`.
+//! - **No sibling-launch authority.** A request with `nested_containers` is admitted only on recursive nested
+//!   scopes: when `HostCapabilities::nested` is `Supported` (the NestHost adapter, the launcher's `nest-scope` and
+//!   the server's nested operations, `native_nest_wire`). Otherwise it is refused naming the missing piece.
 //! - **Everything is admitted before a side effect.** The job runs as a mapped non-root uid. Every mount is on
 //!   the approved list and no wider than approved. Every egress endpoint is approved and offered by the provider.
 //!   Memory, storage, pids and the wall clock are bounded. A refusal names the field. Nothing falls back to
@@ -149,6 +150,20 @@ pub enum HostError {
     Failed(String),
 }
 
+/// Whether the provider proves recursive nested scopes (`ctl-native-nested-real-run`). A job that asks for
+/// `nested_containers` is admitted only on `Supported`. `Missing` names the first piece that is not there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NestedSupport {
+    Supported,
+    Missing(String),
+}
+
+impl Default for NestedSupport {
+    fn default() -> Self {
+        NestedSupport::Missing("the provider does not prove nested scopes".into())
+    }
+}
+
 /// What the provider proves it offers.
 #[derive(Debug, Clone, Default)]
 pub struct HostCapabilities {
@@ -157,6 +172,7 @@ pub struct HostCapabilities {
     pub mounts: bool,
     pub storage_limit: bool,
     pub user_mapping: bool,
+    pub nested: NestedSupport,
 }
 
 /// The native provider interface, in ctl's words. Every call after `start` names the incarnation.
@@ -475,11 +491,16 @@ pub fn admit(
     caps: &HostCapabilities,
 ) -> Option<NativeCiOutcome> {
     if request.nested_containers {
-        return Some(refuse(
-            "nested_containers",
-            "a native CI job has no sibling-launch authority; service fixtures belong to \
-             ctl-nested-containers-via-fastenv",
-        ));
+        // Recursive nested scopes only. A native job never gets a sibling-launch authority, and a provider that
+        // cannot prove the adapter, the launcher features and the server operations refuses by naming the piece.
+        if let NestedSupport::Missing(piece) = &caps.nested {
+            return Some(refuse(
+                "nested_containers",
+                format!(
+                    "a native CI job has no sibling-launch authority and nested scopes are not proven: {piece}"
+                ),
+            ));
+        }
     }
     if request.grant.principal.is_empty() || request.grant.domain.is_empty() {
         return Some(refuse(

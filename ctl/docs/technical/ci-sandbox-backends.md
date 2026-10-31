@@ -215,8 +215,8 @@ so it submits one job and observes the exact incarnation it was given. The provi
   non-root uid and gid, an image pinned by digest, bounds for memory, hard storage and wall clock, and a profile the
   provider serves. Every mount must be on the operator's approved list, at no wider access than approved (a
   read-only approval never allows read-write), at a clean absolute path. Every egress endpoint must be approved and
-  offered by the provider. `nested_containers` is refused: sibling services belong to
-  `ctl-nested-containers-via-fastenv`. A provider that does not prove user mapping, storage limits or mounts
+  offered by the provider. `nested_containers` is admitted only on proven recursive nested scopes ("The nested wire
+  adapter" below) and otherwise refused, naming the missing piece. A sibling launch is never offered. A provider that does not prove user mapping, storage limits or mounts
   refuses the request. A refusal names the field, is unsupported and never green, and nothing falls back to docker or
   the host.
 - **Green needs three facts.** The provider observed the exact incarnation exited with code 0, and a
@@ -338,15 +338,86 @@ Defeat runs (`native_nested_tests.rs`):
 spawner check refuses), `defeat_run_acknowledging_cleanup_on_an_empty_immediate_cgroup_is_rejected_by_the_subtree_inventory`
 and `defeat_run_charging_only_the_immediate_parent_admits_the_over_budget_descendant`.
 
+Superseded in part by "The nested wire adapter" below: the adapter, the `ci-exec` decision, real stand-in
+children, the supervisor SIGKILL and the narrowing refusal now exist at fixture tier. What stays unobserved is
+listed there.
+
+## The nested wire adapter
+
+Feature `ctl-native-nested-real-run`, `crates/sandbox/src/native_nest_wire.rs` and `native_nest_wire_tests.rs`.
+Evidence is advisory (owner decision, 31 October 2026: protected proof is not required, honesty rules stay). The
+tier is a fixture server on a real unix socket that speaks ctl's proposed nested frames and starts real child
+processes on the host as the invoking user. The children are `sh` and `sleep` stand-ins named for the Postgres and
+mail fixtures. They run without a namespace, cgroup, mapped user, mount or network limit, so no containment is
+claimed. Nothing here is protected.
+
+- **Frames, not a link.** `impl NestHost for WireHost` speaks the version 1 envelope of the job adapter. The mutations
+  are `nest_prepare` (parent, scope, `Approval::to_wire`, command), `nest_activate`, `nest_cancel`, `nest_stop` and
+  `nest_narrow`. The queries are `nest_inventory` and `nest_ready`. The version 1 server serves none of them today
+  (nesting runs over a per-scope spawner channel that no client frame reaches), so they are ctl's proposal, like
+  `attest`: exercised only against the fixture. A server that does not list them makes the nested path unsupported
+  and names the first missing one. ctl links neither fastenv nor melt-runtime.
+- **Restart safe.** Request ids derive from the scope id and the purpose, so a restarted supervisor sends the same
+  ids and the server answers from its record. `nest_stop` carries a nonce, because a stop retry must reach the
+  server. The journal is written before the provider is asked (state `Preparing`), through a temp file, an fsync and a
+  rename, so a SIGKILL mid-spawn leaves a scope the restart can end and never a half-written table.
+- **Independent confinement over the wire.** The fixture parses the approval off the frame and runs `confine` on the
+  policy it pinned. It does not call `admit`. A refusal comes back with the stable refusal code and the adapter maps
+  it to the typed `NestRefusal`.
+- **Subtree inventory.** `nest_inventory` returns `immediate` and `descendants`. The adapter accepts it only when it
+  names the scope that was asked about. The fixture finds a scope's processes by the scope lineage in each process's
+  environment, so a descendant that left the process group is still listed. The tests check the same facts with
+  `/proc` command lines, which the server does not use.
+- **`native_ci::admit` and `ci-exec`.** `HostCapabilities.nested` is `Supported` only when the adapter is compiled
+  in, the launcher lists `nest-scope` and the server lists every nested operation. A request with
+  `nested_containers` is otherwise refused by field with the first missing piece. A job without it is unaffected.
+  `backend::native_refusal_message` is what `confine_ci` answers a selected `fastenv` with: for `nested_containers` it
+  runs `nested_decision` and names the missing piece (or says nested scopes are proven and the fixtures start through
+  `run_with_services`). A native job is still not an argv, and nothing falls back to docker or the host.
+- **Monorepo CI profile.** `monorepo_ci_profile` declares `testpg` (`postgres:16`) and `testmail`
+  (`greenmail/standalone:2.1.3`) as loopback child scopes with no further delegation, under `monorepo_job_policy`.
+  The test runs both through `run_with_services` over the wire. Green needs the job exit and an observed-empty
+  teardown. A failing body and a fixture that is never ready are never green and leave no process.
+- **Three-level hostile launch.** Three nested levels start real processes, each leaving a detached child outside its
+  process group. The inventories nest (a level lists every descendant's process), the controller refuses a wider
+  request, a fourth level, a deeper `nest_depth` and a root outside the grants before the provider is asked, and
+  closing the first level ends the whole subtree with `/proc` agreeing.
+- **Real SIGKILL of the supervisor.** The test re-runs its own binary as the supervisor, waits until the third level's
+  held process exists on the server while its prepare is unanswered, and sends SIGKILL to the supervisor. The children
+  are still alive afterwards. A fresh supervisor restarts from the journal, adopts nothing and ends every scope
+  deepest first, and `/proc` shows no process left.
+- **In-place narrowing.** `narrow` is refused by name with "not run: reinstall" when the launcher does not list
+  `nest-narrow`, and a tightening then ends what it cannot narrow and keeps the old version. With `nest-narrow` listed
+  and a server that serves `nest_narrow`, the fixture narrows in place and nothing is ended. A real spawner is not
+  reached: ctl links no fastenv.
+
+Defeat runs (`native_nest_wire_tests.rs`):
+`defeat_run_a_wider_child_approved_by_the_controller_is_refused_by_the_server_spawner` (the controller approves
+anything, the server's own check refuses by the same code and nothing runs) and
+`defeat_run_acknowledging_an_empty_immediate_scope_is_rejected_by_the_subtree_inventory` (a hostile stop leaves a
+descendant, the honest controller reports it, the broken one acknowledges an empty immediate scope and `/proc` shows
+live processes). The earlier in-memory defeat runs stay.
+
+Grant host: `grant_host_the_installed_launcher_lists_what_the_nested_adapter_needs` runs the installed `fastenv-ns` as
+the invoking user under `FASTENV_HOST_GRANT=1` and asserts `nest-scope`. The installed launcher lists
+`barrier map-user nest-scope`, so `pinned-root`, `relay` and `nest-narrow` print
+`not run: grant_host_...: reinstall`. Without the variable the test records a skip by name.
+
+Run record, 31 October 2026: kernel `6.8.0-146-generic`, installed launcher `/usr/local/libexec/fastenv/fastenv-ns`
+listing `barrier map-user nest-scope`, ctl 0.18.0, head recorded in the feature's merge commit.
+
 Not observed, so unsupported until a follow-on supplies it:
 
-- real Postgres and mail child processes on the native server, and readiness of a real service
-- the adapter from `NestHost` to the fastenv wire client, and ctl's use of it from `ci-exec`; `native_ci::admit` still
-  refuses `nested_containers`
-- the full monorepo CI profile through installed ctl/native
-- a three-level hostile launch on a grant host with the installed launcher, and a real SIGKILL of the supervisor
-  mid-spawn (the journal is exercised only by dropping the controller)
-- in-place narrowing by a real spawner (the installed launcher lacks `nest-narrow`)
+- real Postgres and mail (greenmail) child processes on a native server: this host has no Postgres server binary (the
+  client tools only), no greenmail, and no version 1 server that serves the nested frames or issues a token. The
+  stand-ins prove the lifecycle, not the services.
+- the full monorepo CI profile through installed ctl on the native backend: a native job is still not an argv, and no
+  version 1 server is installed
+- the nested frames against a real fastenv server, and a three-level launch through real `fastenv-ns` spawners,
+  namespaces and cgroups (the fastenv crate's own grant-host tests cover that side)
+- in-place narrowing by a real spawner (the installed launcher lacks `nest-narrow`; the fixture narrows, no real
+  spawner does)
+- pinned-root, relay and nest-narrow grant cases: not run, reinstall
 
 ## System install: protected grant runner configuration and evidence qualification
 

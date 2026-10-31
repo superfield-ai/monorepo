@@ -55,6 +55,32 @@ pub fn native_is_not_an_argv_message() -> String {
         .to_string()
 }
 
+/// What `ci-exec` answers for a selected native backend (`ctl-native-nested-real-run`). A job that asks for
+/// `nested_containers` is decided by `native_nest_wire::nested_decision`: it is admitted only when the NestHost
+/// adapter, the launcher's `nest-scope` feature and the server's nested operations are all present, and otherwise
+/// the refusal names the first missing piece. Nested scopes are recursive children of the job, never a docker
+/// socket or a sibling. Nothing falls back to docker or the host.
+pub fn native_refusal_message(
+    nested_containers: bool,
+    probe: &crate::native_wire::Probe,
+) -> String {
+    if !nested_containers {
+        return native_is_not_an_argv_message();
+    }
+    match crate::native_nest_wire::nested_decision(probe) {
+        Err(piece) => format!(
+            "CI sandbox 'fastenv' cannot run nested_containers: {piece}. A native job gets recursive child \
+             scopes from the provider, never a docker socket or a sibling launch, so the job was not run. \
+             There is no fallback to another backend or to the host."
+        ),
+        Ok(()) => format!(
+            "{} Nested scopes are proven: the job's service fixtures start as child scopes through \
+             forge_sandbox::native_nested::run_with_services.",
+            native_is_not_an_argv_message()
+        ),
+    }
+}
+
 /// Pick the declared backend and probe it, and only it. A failed probe is a
 /// refusal, never a step to the next entry.
 pub fn select_backend(
@@ -250,7 +276,10 @@ pub fn confine_ci(
     if forge_core::ci_backend::is_declared(&cfg.ci_sandbox, &cfg.ci_require) {
         let backend = select_backend(&cfg.ci_sandbox, &cfg.ci_require, available)?;
         if backend == CiBackend::Fastenv {
-            return Err(native_is_not_an_argv_message());
+            return Err(native_refusal_message(
+                cfg.nested_containers,
+                &crate::native_wire::Probe::from_env(),
+            ));
         }
         if backend != CiBackend::Docker {
             return Err(missing_message(backend));
