@@ -55,10 +55,20 @@ pub struct RequiredCase {
     pub real_processes: &'static [&'static str],
 }
 
+/// What tier of evidence a contract accepts. Decided 31 October 2026 (`docs/engineering-strategy.md`,
+/// section 4, "Protected proof is not required"): advisory evidence may be accepted, and it is never
+/// labelled protected. A contract that has not been moved to `AdvisoryAccepted` keeps refusing it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EvidencePolicy {
+    ProtectedRequired,
+    AdvisoryAccepted,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct AcceptanceContract {
     pub feature: &'static str,
     pub version: u32,
+    pub evidence: EvidencePolicy,
     pub cases: &'static [RequiredCase],
 }
 
@@ -171,7 +181,9 @@ impl AcceptanceContract {
                 out.push(R::MissingField { field });
             }
         }
-        if run.class != EvidenceClass::Protected {
+        if run.class != EvidenceClass::Protected
+            && self.evidence == EvidencePolicy::ProtectedRequired
+        {
             out.push(R::AdvisoryEvidence);
         }
         for case in self.cases {
@@ -217,35 +229,42 @@ impl AcceptanceContract {
 }
 
 const EDGE_WORKER_DB: &[&str] = &["platform-edge", "platform-worker", "postgres"];
-const HOSTED: &[&str] = &[
-    "platform-edge",
-    "platform-worker",
-    "postgres",
-    "melt-runtime",
-    "fastenv",
-];
 
 // Plan: platform-hosting-ui-product-acceptance
-// Intent: the deployed Stage 5 customer journey (deploy, restart, rollback with retained data,
-//         tenant-scoped telemetry, generated surface publication and actions) through public APIs and
-//         a browser, with authorization, billing, quotas, retention and recovery verified.
-// Approach: checked against this contract; single-org evidence is kept apart from the optional
-//           multi-org VM gate (platform-org-vm-acceptance).
-// Status: proposed scaffold. No journey ran; platform/tests/stage5_hosting.rs is unchanged.
+// Intent: the Stage 5 customer journey (deploy, restart, rollback with retained data, tenant-scoped
+//         telemetry, generated surface publication and actions in a browser) through public APIs, with
+//         authorization, billing, quotas, retention and recovery verified on the same product.
+// Approach: `tests/hosting_ui_product_acceptance.rs` runs the merged component journeys and records
+//           what each observed. Single-org evidence only: the separate optional multi-org VM gate is
+//           `ORG_VM_ACCEPTANCE` and is never claimed here. Advisory evidence is accepted (owner decision
+//           31 October 2026). The processes named below are the ones the journeys observe at the fixture
+//           tier. The real fastenv container, the real route and a database credential on the native
+//           server belong to `platform-task-native-real-run` and `platform-deploy-database-and-volumes`
+//           and are recorded as not observed, never as passed.
+// Status: version 1. Accepted at the advisory tier only.
+pub const HOSTING_UI_ACCEPTED_VERSION: u32 = 1;
+const HOSTING_DEPLOY: &[&str] = &[
+    "platform-server",
+    "postgres",
+    "melt-runtime",
+    "native-provider-fixture",
+    "git",
+];
 pub const HOSTING_UI_PRODUCT_ACCEPTANCE: AcceptanceContract = AcceptanceContract {
     feature: "platform-hosting-ui-product-acceptance",
-    version: PROPOSED_VERSION,
+    version: HOSTING_UI_ACCEPTED_VERSION,
+    evidence: EvidencePolicy::AdvisoryAccepted,
     cases: &[
         RequiredCase { id: "hosting-deploy-restart-rollback-retained-data", role: CaseRole::Positive, public_api: true,
-            claim: "deploy, restart and roll back a customer app with its database and retained data", real_processes: HOSTED },
+            claim: "deploy, restart and roll back a customer app with its retained project volume", real_processes: HOSTING_DEPLOY },
         RequiredCase { id: "hosting-tenant-scoped-telemetry", role: CaseRole::Positive, public_api: true,
-            claim: "telemetry reads return only the caller tenant's data", real_processes: &["platform-edge", "platform-worker", "postgres", "collector"] },
+            claim: "telemetry reads return only the caller tenant's data, and retention expires it", real_processes: &["platform-server", "postgres", "collector"] },
         RequiredCase { id: "hosting-surface-publication-journey", role: CaseRole::Positive, public_api: true,
-            claim: "a generated surface publishes and its actions complete in a browser", real_processes: &["platform-edge", "platform-worker", "browser"] },
+            claim: "a generated surface publishes, its actions complete in a browser, and it is revoked", real_processes: &["platform-server", "postgres", "browser"] },
         RequiredCase { id: "hosting-billing-quota-retention-recovery", role: CaseRole::Positive, public_api: true,
-            claim: "billing, quotas, retention and owner recovery hold on the deployed product", real_processes: EDGE_WORKER_DB },
+            claim: "billing, quotas, authorization and owner key-loss recovery hold on the deployed product", real_processes: &["platform-server", "postgres", "git"] },
         RequiredCase { id: "hosting-defeat-fixture-or-cross-tenant", role: CaseRole::DefeatRun, public_api: true,
-            claim: "a self-hosting or direct-library fixture, or a cross-wired tenant binding, fails acceptance", real_processes: EDGE_WORKER_DB },
+            claim: "a self-hosting or direct-library fixture, or a cross-wired tenant binding, fails acceptance", real_processes: &["platform-server", "postgres"] },
     ],
 };
 
@@ -266,6 +285,7 @@ const TWO_ORG_VMS: &[&str] = &[
 pub const ORG_VM_ACCEPTANCE: AcceptanceContract = AcceptanceContract {
     feature: "platform-org-vm-acceptance",
     version: PROPOSED_VERSION,
+    evidence: EvidencePolicy::ProtectedRequired,
     cases: &[
         RequiredCase {
             id: "orgvm-two-orgs-deploy-task-git",
@@ -323,6 +343,7 @@ const NATIVE_ONE_ORG: &[&str] = &[
 pub const RUNTIME_VISION_ACCEPTANCE: AcceptanceContract = AcceptanceContract {
     feature: "platform-runtime-vision-acceptance",
     version: PROPOSED_VERSION,
+    evidence: EvidencePolicy::ProtectedRequired,
     cases: &[
         RequiredCase {
             id: "vision-git-roundtrip",
@@ -388,6 +409,7 @@ const NATIVE_TASK: &[&str] = &[
 pub const TASKS_CI_ACCEPTANCE: AcceptanceContract = AcceptanceContract {
     feature: "platform-tasks-ci-acceptance",
     version: PROPOSED_VERSION,
+    evidence: EvidencePolicy::ProtectedRequired,
     cases: &[
         RequiredCase { id: "tasksci-ci-signed-receipt-binding", role: CaseRole::Positive, public_api: true,
             claim: "submit, retry and cancel CI; the protected receipt binds SHA, workflow, policy and tenant", real_processes: PROTECTED_CI },

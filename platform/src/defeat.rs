@@ -67,6 +67,10 @@ pub enum Hook {
     SkipVolumeOwnership,
     /// Accept Platform's own release image as a customer artifact (`deploy_executor.rs`).
     AllowPlatformSelfImage,
+    /// Keep serving a promoted version that failed its health checks, and never roll back (`deploy_executor/live.rs`).
+    SkipPostPromotionRollback,
+    /// Keep an application's domain claim after the application is removed (`deploy_executor/live.rs`).
+    KeepDomainClaim,
 }
 
 /// Whether `hook` is armed. Always `false` in the shipped build.
@@ -98,7 +102,7 @@ mod armed {
 
     pub const WORKER_ENV: &[&str] = &[ENV];
 
-    const NAMES: [(&str, Hook); 23] = [
+    const NAMES: [(&str, Hook); 25] = [
         ("trust-body-tenant", Hook::TrustBodyTenant),
         ("skip-payment-gate", Hook::SkipPaymentGate),
         ("skip-service-enablement", Hook::SkipServiceEnablement),
@@ -134,6 +138,11 @@ mod armed {
         ("promote-before-readiness", Hook::PromoteBeforeReadiness),
         ("skip-volume-ownership", Hook::SkipVolumeOwnership),
         ("allow-platform-self-image", Hook::AllowPlatformSelfImage),
+        (
+            "skip-post-promotion-rollback",
+            Hook::SkipPostPromotionRollback,
+        ),
+        ("keep-domain-claim", Hook::KeepDomainClaim),
     ];
 
     fn parse(value: &str) -> Result<Vec<Hook>, String> {

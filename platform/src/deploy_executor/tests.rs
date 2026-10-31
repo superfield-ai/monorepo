@@ -1228,3 +1228,123 @@ fn the_requests_the_executor_does_not_own_are_refused_or_routed_on() {
     let (_, d) = refused(h.exec.submit(&op("op-5", TENANT, COMMIT, &src, A1)));
     assert!(d.starts_with("retained_source_mismatch"), "{d}");
 }
+
+// ---- The edge's lookup (`live.rs`, feature `platform-deploy-live-traffic-and-health`) ----
+
+mod edge_lookup {
+    use super::*;
+
+    struct Root(PathBuf);
+
+    impl Drop for Root {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    const DOMAIN: &str = "shop.apps.example.test";
+
+    /// A promoted route, its claim and its upstream, each written as the executor and the relay write them.
+    fn world(tag: &str) -> (Root, PathBuf) {
+        let root = std::env::temp_dir().join(format!(
+            "edge-lookup-{tag}-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let base = root.join("deployments");
+        for d in ["routes", "domains", "upstreams"] {
+            std::fs::create_dir_all(base.join(d)).unwrap();
+        }
+        std::fs::write(
+            base.join("routes").join(format!("{DOMAIN}.json")),
+            json!({"domain": DOMAIN, "tenant_id": TENANT, "project_id": PROJECT, "app": "shop",
+                   "generation": 3, "service": "a1-g3-api", "endpoint": "app-http",
+                   "artifact_digest": "sha256:x", "promoted_unix": 1})
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            base.join("domains").join(format!("{DOMAIN}.json")),
+            json!({"tenant_id": TENANT, "project_id": PROJECT, "app": "shop"}).to_string(),
+        )
+        .unwrap();
+        std::fs::write(base.join("upstreams").join("a1-g3-api"), "127.0.0.1:9\n").unwrap();
+        let ups = base.join("upstreams");
+        (Root(root), ups)
+    }
+
+    #[test]
+    fn a_claimed_route_resolves_and_its_host_is_normalised() {
+        let (root, ups) = world("ok");
+        let up = resolve(&root.0, &ups, "Shop.Apps.Example.Test:8443").unwrap();
+        assert_eq!(up.addr.to_string(), "127.0.0.1:9");
+        assert_eq!((up.tenant_id.as_str(), up.generation), (TENANT, 3));
+        assert!(resolve(&root.0, &ups, "shop.apps.example.test.").is_ok());
+    }
+
+    #[test]
+    fn a_missing_or_foreign_claim_a_suspension_and_a_missing_upstream_are_refused() {
+        let (root, ups) = world("refused");
+        let base = root.0.join("deployments");
+        // Another organisation holds the claim: the route is not served.
+        let claim = base.join("domains").join(format!("{DOMAIN}.json"));
+        std::fs::write(
+            &claim,
+            json!({"tenant_id": OTHER_TENANT, "project_id": PROJECT, "app": "shop"}).to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            resolve(&root.0, &ups, DOMAIN),
+            Err((421, "domain_not_claimed"))
+        );
+        // A released claim is not served either.
+        std::fs::remove_file(&claim).unwrap();
+        assert_eq!(
+            resolve(&root.0, &ups, DOMAIN),
+            Err((421, "domain_not_claimed"))
+        );
+        std::fs::write(
+            &claim,
+            json!({"tenant_id": TENANT, "project_id": PROJECT, "app": "shop"}).to_string(),
+        )
+        .unwrap();
+        assert!(resolve(&root.0, &ups, DOMAIN).is_ok());
+        // A suspended route answers 503.
+        let route = base.join("routes").join(format!("{DOMAIN}.json"));
+        let mut doc: Value = serde_json::from_slice(&std::fs::read(&route).unwrap()).unwrap();
+        doc["suspended"] = json!("deploy_health_failed");
+        std::fs::write(&route, doc.to_string()).unwrap();
+        assert_eq!(
+            resolve(&root.0, &ups, DOMAIN),
+            Err((503, "deployment_unavailable"))
+        );
+        // No upstream is a 502, and an unknown host is a 404.
+        doc.as_object_mut().unwrap().remove("suspended");
+        std::fs::write(&route, doc.to_string()).unwrap();
+        std::fs::remove_file(ups.join("a1-g3-api")).unwrap();
+        assert_eq!(resolve(&root.0, &ups, DOMAIN), Err((502, "no_upstream")));
+        assert_eq!(
+            resolve(&root.0, &ups, "other.apps.example.test"),
+            Err((404, "no_route"))
+        );
+    }
+
+    #[test]
+    fn a_host_that_is_not_a_domain_name_is_refused() {
+        let (root, ups) = world("host");
+        for host in [
+            "",
+            "[::1]:80",
+            "a@b.test",
+            "x..test",
+            "UP_PER.test",
+            "a/b.test",
+        ] {
+            assert_eq!(
+                resolve(&root.0, &ups, host),
+                Err((400, "bad_host")),
+                "{host:?}"
+            );
+        }
+    }
+}

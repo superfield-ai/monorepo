@@ -48,6 +48,8 @@ fn the_shipped_build_has_no_defeat_switch_and_the_defeat_build_has_one() {
             "promote-before-readiness",
             "skip-volume-ownership",
             "allow-platform-self-image",
+            "skip-post-promotion-rollback",
+            "keep-domain-claim",
         ]);
     for name in hook_names {
         assert!(
