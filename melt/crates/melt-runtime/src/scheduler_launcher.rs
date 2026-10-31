@@ -91,6 +91,9 @@ pub enum LauncherDefeat {
     ActByServiceName,
     /// `start` does not check the controller epoch.
     DropEpochFence,
+    /// Every read of a name's views keeps only the first listed incarnation (the launcher before the orphan
+    /// finding of `melt-scheduler-real-recovery-run` was closed).
+    FirstViewOnly,
 }
 
 #[derive(Debug, Clone)]
@@ -214,7 +217,8 @@ impl NativeLauncher {
             let d = *self.defeat.lock().unwrap_or_else(|p| p.into_inner());
             return match _which {
                 0 => d == LauncherDefeat::ActByServiceName,
-                _ => d == LauncherDefeat::DropEpochFence,
+                1 => d == LauncherDefeat::DropEpochFence,
+                _ => d == LauncherDefeat::FirstViewOnly,
             };
         }
         #[allow(unreachable_code)]
@@ -307,13 +311,17 @@ impl NativeLauncher {
     /// name (a process started outside the authority beside the bound one), so no caller may read "the" view
     /// by taking the first.
     fn views(&self, scope: &Scope) -> Result<Vec<ServiceView>, BackendError> {
-        Ok(self
+        let mut vs: Vec<ServiceView> = self
             .backend
             .snapshot(scope)?
             .services
             .into_iter()
             .filter(|s| s.scope == *scope)
-            .collect())
+            .collect();
+        if self.defeat_is(2) {
+            vs.truncate(1);
+        }
+        Ok(vs)
     }
 
     /// The one view of a scope for callers that act on a single incarnation. When the name holds several live

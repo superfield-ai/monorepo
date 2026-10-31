@@ -830,3 +830,19 @@ fn several_live_incarnations_under_a_prepared_name_are_not_adopted_by_guess() {
         .all(|f| matches!(f, OrphanFinding::Unobserved { .. })));
     assert!(e.dbl.stops().is_empty());
 }
+
+#[test]
+fn defeat_run_reading_only_the_first_view_leaves_the_orphan_unseen() {
+    let e = Env::new();
+    e.dbl.g().multi_view = true;
+    let l = e.launcher(OrphanPolicy::Stop);
+    let (_r, bound, foreign) = bound_with_foreign(&e, &l);
+    l.set_defeat(LauncherDefeat::FirstViewOnly);
+    // The old behaviour: the bound incarnation is the first view, so nothing is found and nothing is stopped.
+    assert!(l.reconcile_orphans().is_empty());
+    assert!(e.dbl.stops().is_empty());
+    assert_eq!(e.dbl.lifecycle_of(&foreign), Some(Lifecycle::Running));
+    l.set_defeat(LauncherDefeat::None);
+    assert_eq!(l.reconcile_orphans().len(), 1);
+    assert_eq!(e.dbl.lifecycle_of(&bound), Some(Lifecycle::Running));
+}
