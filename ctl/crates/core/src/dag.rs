@@ -69,7 +69,10 @@ pub fn feature_deps_closed(features: &HashMap<String, Feature>, feature_id: &str
 /// left alone here: what multi-membership *ought* to mean is
 /// `docs/technical/grouping-vs-scheduling.md`'s open question, and answering
 /// it replaces membership rather than picking a winner among today's.
-fn direct_parent<'a>(groups: &'a HashMap<String, Group>, feature_id: &str) -> Option<&'a Group> {
+pub(crate) fn direct_parent<'a>(
+    groups: &'a HashMap<String, Group>,
+    feature_id: &str,
+) -> Option<&'a Group> {
     let target = GroupChild::Feature(feature_id.to_string());
     groups.values().find(|g| g.children.contains(&target))
 }
@@ -236,7 +239,11 @@ fn group_deps_clear(
 /// whole of what sits between a dependency-closed feature and eligibility.
 /// A bare group map carries no barriers and this is `group_deps_clear`
 /// exactly; `Database` passes a [`crate::barrier::Gated`] and both apply.
-fn gates_clear(features: &HashMap<String, Feature>, gates: &impl Gates, feature_id: &str) -> bool {
+pub(crate) fn gates_clear(
+    features: &HashMap<String, Feature>,
+    gates: &impl Gates,
+    feature_id: &str,
+) -> bool {
     group_deps_clear(features, gates.groups(), feature_id)
         && barrier::barriers_clear(features, gates, feature_id)
 }
@@ -585,7 +592,7 @@ impl ClaimState {
 /// Whether `f` is currently held by anyone, lease still unexpired — claim
 /// facts without regard to who's asking. `is_claim_blocking` and
 /// `recompute_status` each add their own "who" question on top of this.
-fn claim_active(f: &Feature, now: u64) -> bool {
+pub(crate) fn claim_active(f: &Feature, now: u64) -> bool {
     f.claimed_by.is_some() && now.saturating_sub(f.claimed_at.unwrap_or(0)) < CLAIM_LEASE_SECS
 }
 
@@ -604,11 +611,11 @@ pub fn release_claim(f: &mut Feature) -> bool {
 /// Whether `f`'s claim should keep `caller` from selecting it: someone else
 /// holds it, and their lease has not yet expired. The same caller reclaiming
 /// or resuming its own feature is never blocked.
-fn is_claim_blocking(f: &Feature, caller: Option<&str>, now: u64) -> bool {
+pub(crate) fn is_claim_blocking(f: &Feature, caller: Option<&str>, now: u64) -> bool {
     claim_active(f, now) && f.claimed_by.as_deref() != caller
 }
 
-fn is_spinning(history: &[SelectRecord], feature_id: &str) -> bool {
+pub(crate) fn is_spinning(history: &[SelectRecord], feature_id: &str) -> bool {
     let recent: Vec<&SelectRecord> = history
         .iter()
         .rev()
@@ -757,7 +764,7 @@ pub fn ordering_keys(
 
 /// [`ordering_keys`] over whatever `eligible` lets through, in the same
 /// comparator order.
-fn ordering_keys_where(
+pub(crate) fn ordering_keys_where(
     features: &HashMap<String, Feature>,
     gates: &impl Gates,
     eligible: impl Fn(&str) -> bool,
@@ -1840,4 +1847,5 @@ mod tests {
     include!("dag_tests/selection.rs");
     include!("dag_tests/touchpoints.rs");
     include!("dag_tests/docs_trunk_merge.rs");
+    include!("dag_tests/view.rs");
 }

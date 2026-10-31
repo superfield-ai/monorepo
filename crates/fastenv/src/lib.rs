@@ -113,6 +113,7 @@ pub mod watchdog;
 // activate, status, operation, stop and remove over the real unix socket, behind
 // the socket grant, on the journal, the admission ledger and the launcher
 // barrier (service-seam.md, "The version 1 lifecycle server, as implemented").
+pub mod wire_serve;
 pub mod wire_server;
 pub mod wire_streams;
 

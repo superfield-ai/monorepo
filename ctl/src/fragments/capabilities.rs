@@ -337,6 +337,12 @@ capability_families! {
         SetBranch,
         ListFeatures,
         ShowFeature,
+        // The two read subcommands that replaced the ten overlapping ones
+        // (owner decision, 31 October 2026). `next --claim` records a claim,
+        // a fact about who is working, and is ungated for the same reason
+        // `select-next --claim` and `claim` are.
+        Show,
+        Next,
         // Recording an agent's or operator's own account of checklist
         // progress — not a reshaping of the spec, the same family
         // `set-branch` and `sync-*` are ungated for. Never wired into
