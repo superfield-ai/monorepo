@@ -400,6 +400,7 @@ async fn run_api() -> BoxResult<()> {
         "PLATFORM_TASK_FASTENV_SOCKET",
         "PLATFORM_TASK_FASTENV_TOKEN_FILE",
         "PLATFORM_TASK_FASTENV_DEPLOYMENT",
+        "PLATFORM_TASK_DEADLINE_GRACE_SECS",
         // The pinned Blueprint release the dispatcher runs audits from (`blueprint.rs`).
         "PLATFORM_BLUEPRINT_RELEASE_DIR",
         "PLATFORM_BLUEPRINT_RELEASE_DIGEST",

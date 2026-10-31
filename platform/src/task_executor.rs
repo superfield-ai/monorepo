@@ -174,6 +174,8 @@ pub struct TaskExecutor {
     root: PathBuf,
     catalog: Catalog,
     clock: Arc<dyn Fn() -> u64 + Send + Sync>,
+    /// Seconds past the deadline before this executor stops the job itself.
+    grace: u64,
     /// One record changes at a time.
     lock: Mutex<()>,
 }
@@ -191,8 +193,15 @@ impl TaskExecutor {
             root,
             catalog,
             clock: Arc::new(crate::ci_runs::now_secs),
+            grace: DEADLINE_GRACE_SECS,
             lock: Mutex::new(()),
         }
+    }
+
+    /// The seconds past the deadline before the backstop stop (default [`DEADLINE_GRACE_SECS`]).
+    pub fn with_grace(mut self, secs: u64) -> TaskExecutor {
+        self.grace = secs;
+        self
     }
 
     #[cfg(test)]
@@ -429,7 +438,7 @@ impl TaskExecutor {
 
     fn apply(&self, r: &mut Record, obs: JobObservation) -> Result<Report, String> {
         if obs.alive() {
-            let past = self.now() > r.deadline_unix() + DEADLINE_GRACE_SECS;
+            let past = self.now() > r.deadline_unix() + self.grace;
             if r.cancel_requested || past {
                 if past && !r.cancel_requested {
                     r.deadline_stopped = true;
@@ -725,11 +734,20 @@ pub fn from_env(root: &Path) -> Result<Option<Arc<TaskExecutor>>, String> {
         std::env::var("PLATFORM_TASK_FASTENV_DEPLOYMENT").unwrap_or_else(|_| "platform-tasks".into());
     let session = session(root)?;
     let host = NativeJobs::connect(Path::new(&socket), Path::new(&token), &deployment, &session)?;
-    Ok(Some(Arc::new(TaskExecutor::new(
-        Arc::new(host),
-        root.to_path_buf(),
-        catalog,
-    ))))
+    let grace = match std::env::var("PLATFORM_TASK_DEADLINE_GRACE_SECS") {
+        Err(_) => DEADLINE_GRACE_SECS,
+        Ok(v) => match v.parse::<u64>() {
+            Ok(n) if (1..=300).contains(&n) => n,
+            _ => {
+                return Err(
+                    "PLATFORM_TASK_DEADLINE_GRACE_SECS must be a whole number from 1 to 300".into(),
+                )
+            }
+        },
+    };
+    Ok(Some(Arc::new(
+        TaskExecutor::new(Arc::new(host), root.to_path_buf(), catalog).with_grace(grace),
+    )))
 }
 
 /// The session ID that request IDs derive from. It is made once and kept, so a restart resends the same
