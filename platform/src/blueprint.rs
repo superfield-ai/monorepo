@@ -747,7 +747,10 @@ fn evaluate(
 
 /// The retained snapshot the operation pinned, checked whole: its manifest names this operation's tenant,
 /// repository, commit, and digest; the digest recomputes; and the files on disk are exactly the manifest's.
-pub(crate) fn verify_snapshot(root: &Path, op: &Operation) -> Result<(SnapshotManifest, PathBuf), String> {
+pub(crate) fn verify_snapshot(
+    root: &Path,
+    op: &Operation,
+) -> Result<(SnapshotManifest, PathBuf), String> {
     if uuid_shape(&op.tenant_id).is_none() || uuid_shape(&op.snapshot_id).is_none() {
         return Err("operation names no valid snapshot".into());
     }
