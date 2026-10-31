@@ -75,6 +75,10 @@ pub fn validate_registered_projects(
                 ));
             }
         }
+        let application = match &entry.application {
+            None => None,
+            Some(app) => Some(validate_application(entry, app)?),
+        };
         let project = RegisteredProject {
             project_id: entry.project_id.clone(),
             repository: entry.repository.clone(),
@@ -123,10 +127,111 @@ pub fn validate_registered_projects(
             receipt_freshness_seconds: entry.receipt_freshness_seconds,
             ancestry_rule: entry.ancestry_rule,
             pinned_policy: entry.pinned_policy.clone(),
+            application,
         };
         if projects.insert(entry.project_id.clone(), project).is_some() {
             return Err(format!("duplicate registered project {}", entry.project_id));
         }
     }
     Ok(projects)
+}
+
+/// An application graph registration is a different kind of project: it
+/// can never be a gate. The registration must name its owner and at least
+/// one full source object id, and may not carry any gate machinery.
+fn validate_application(
+    entry: &crate::config::RegisteredProjectYaml,
+    app: &crate::config::ApplicationWorkflowYaml,
+) -> Result<forge_flowd_protocol::ApplicationWorkflowRegistration, String> {
+    let id = &entry.project_id;
+    if app.application.trim().is_empty() {
+        return Err(format!("project {id}: application workflow has an empty application name"));
+    }
+    if app.source_oids.is_empty() {
+        return Err(format!(
+            "project {id}: application workflow registers no source objects (a caller could name nothing)"
+        ));
+    }
+    for oid in &app.source_oids {
+        if !(oid.len() == 40 || oid.len() == 64) || !oid.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Err(format!(
+                "project {id}: application source object is not a full git object id: {oid}"
+            ));
+        }
+    }
+    if entry.policy_adoption.is_some() {
+        return Err(format!(
+            "project {id}: an application workflow cannot adopt steps from source (policy_adoption)"
+        ));
+    }
+    if entry.pinned_policy.is_some() {
+        return Err(format!(
+            "project {id}: an application workflow cannot carry a pinned gate policy"
+        ));
+    }
+    if !entry.trusted_executors.is_empty() || entry.ancestry_rule.is_some() {
+        return Err(format!(
+            "project {id}: an application workflow is never a protected gate (no trusted_executors or ancestry_rule)"
+        ));
+    }
+    Ok(forge_flowd_protocol::ApplicationWorkflowRegistration {
+        application: app.application.clone(),
+        source_oids: app.source_oids.iter().map(|o| o.to_ascii_lowercase()).collect(),
+    })
+}
+
+/// Refuse an application graph `BeginExecution` that asserts any scope
+/// ("Zero Caller-Asserted Scope", `ctl/docs/flowd-transports.md` 11.6). The
+/// caller may name the project, an expected digest, a profile that must
+/// equal the registered one and a registered source object. Nothing else.
+fn admit_application_begin(
+    project: &RegisteredProject,
+    app: &forge_flowd_protocol::ApplicationWorkflowRegistration,
+    intent: &BeginExecutionIntent,
+) -> Result<(), ProtocolError> {
+    let spec = &intent.spec;
+    let deny = |field: &str| {
+        Err(ProtocolError::PolicyDenied(format!(
+            "application workflow {}: caller-asserted scope refused: `{field}` (project {})",
+            app.application, project.project_id
+        )))
+    };
+    if intent.workspace.is_some() {
+        return deny("workspace");
+    }
+    if intent.destination_ref.is_some()
+        || intent.staging_ref.is_some()
+        || intent.candidate_oid.is_some()
+    {
+        return deny("candidate binding");
+    }
+    if !spec.commands.is_empty() {
+        return deny("spec.commands");
+    }
+    if !spec.env.is_empty() {
+        return deny("spec.env");
+    }
+    if !spec.capabilities.is_empty() {
+        return deny("spec.capabilities");
+    }
+    if !spec.secrets.is_empty() {
+        return deny("spec.secrets");
+    }
+    if !spec.cache.is_empty() {
+        return deny("spec.cache");
+    }
+    if spec.max_runtime_seconds != 0 {
+        return deny("spec.max_runtime_seconds");
+    }
+    if spec.resources != forge_flowd_protocol::ResourceLimits::default() {
+        return deny("spec.resources");
+    }
+    let oid = spec.source_oid.to_ascii_lowercase();
+    if !app.source_oids.iter().any(|r| *r == oid) {
+        return Err(ProtocolError::PolicyDenied(format!(
+            "application workflow {}: source object {} is not registered for project {}",
+            app.application, spec.source_oid, project.project_id
+        )));
+    }
+    Ok(())
 }

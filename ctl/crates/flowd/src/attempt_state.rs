@@ -462,7 +462,7 @@ impl AttemptEngine {
             }
         }
 
-        if record.manifest.gate_eligible {
+        if record.manifest.authority_owned_workspace() {
             if let Err(e) = self.remove_workspace(&record.project_id, record.execution_id) {
                 record.failure_reason = Some(format!(
                     "{}; cleanup not confirmed: {}",
@@ -489,7 +489,7 @@ impl AttemptEngine {
         now: u64,
     ) -> Result<AttemptState, ProtocolError> {
         debug_assert_eq!(record.state(), AttemptState::Finalizing);
-        if record.manifest.gate_eligible {
+        if record.manifest.authority_owned_workspace() {
             if let Err(e) = self.remove_workspace(&record.project_id, record.execution_id) {
                 return self.stop(
                     record,
