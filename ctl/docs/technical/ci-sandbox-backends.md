@@ -286,7 +286,8 @@ socket that speaks the documented frames and runs the job's command as a real ch
   native path yet. Nothing falls back to docker or the host.
 - **Process inventories.** `process_inventory(marker)` reads `/proc`. `cancel_stops_the_real_process_and_the_inventory_shows_it_gone`
   and `the_deadline_stops_a_real_process` show the job's process absent before, present while the job lives and
-  absent after the wire `stop`. `a_service_killed_from_outside_is_killed_never_green` kills a real service with
+  absent after the wire `stop`. A cancel whose stop ends the job by signal stays `Cancelled`. A deadline stop whose
+  signal exit the server records is reported as `Killed`, never green. `a_service_killed_from_outside_is_killed_never_green` kills a real service with
   SIGKILL and gets `Killed`, never green.
 
 Grant host: `grant_host_the_installed_launcher_lists_what_the_adapter_needs` runs the installed `fastenv-ns` as the

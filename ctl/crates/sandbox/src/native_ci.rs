@@ -628,9 +628,11 @@ pub fn run_native_ci_job(
         }
         if cancel_seen || over {
             let stopped = stop_confirmed(host, &id, &incarnation, request, env);
-            // An exit observed while stopping is a fact and wins over the cancel.
+            // An exit observed while stopping is a fact and wins over the cancel or the deadline. After a
+            // cancel, a signal exit is the stop's own effect, so it stays a cancel.
             if let Ok(o) = host.observe(&id) {
-                if o.phase == HostPhase::Exited {
+                let ours = cancel_seen && matches!(o.exit, Some(HostExit::Signal(_)));
+                if o.phase == HostPhase::Exited && !ours {
                     if let Some(done) = settled(host, request, approval, &incarnation, &o) {
                         return done;
                     }

@@ -546,7 +546,10 @@ fn the_deadline_stops_a_real_process() {
     let mut req = request(&format!("sleep 30 # {marker}"));
     req.wall_clock_secs = 1;
     let out = run_real(&host(&s), &req, &never);
-    assert_eq!(out, NativeCiOutcome::DeadlineExceeded { stopped: true });
+    // The server records the signal exit of the stop, and the runner reports an exit seen while stopping as it
+    // happened (`the_deadline_stops_the_exact_incarnation_and_reports_whether_it_ended`). Never green.
+    assert_eq!(out, NativeCiOutcome::Killed { signal: 9 });
+    assert!(!out.is_green());
     wait_for("the job process to be gone", || {
         process_inventory(&marker).is_empty()
     });
