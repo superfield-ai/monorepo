@@ -824,6 +824,11 @@ impl AttemptEngine {
                 .unwrap_or_default(),
             build,
             candidate,
+            application: project
+                .application
+                .as_ref()
+                .map(|a| a.application.clone())
+                .unwrap_or_default(),
             ..ExecutionManifest::default()
         };
 
@@ -1222,6 +1227,9 @@ impl ExecutionBackend for AttemptEngine {
     ) -> Result<BeginExecutionOutcome, ProtocolError> {
         let spec = &intent.spec;
         let project = self.project(&spec.project_id)?;
+        if let Some(app) = &project.application {
+            admit_application_begin(project, app, intent)?;
+        }
         // Admission: the registered profile must exist and this runtime
         // must be able to enforce its hard limits — refused by name,
         // never run under weaker limits.
@@ -1730,7 +1738,8 @@ impl AttemptEngine {
         // never satisfy a protected gate. Its source object is not
         // verified — the workspace is the caller's own, and the label is
         // what keeps it out of gate evidence.
-        let gate_eligible = intent.workspace.is_none();
+        // An application graph attempt is never gate eligible either.
+        let gate_eligible = intent.workspace.is_none() && project.application.is_none();
         let (workspace, object_format) = match &intent.workspace {
             Some(path) => {
                 let p = Path::new(path);
@@ -1785,7 +1794,8 @@ impl AttemptEngine {
         }
 
         // Confined builder for a dockerfile: image spec.
-        let build = if project.image.starts_with(forge_sandbox::DOCKERFILE_PREFIX) && gate_eligible
+        let build = if project.image.starts_with(forge_sandbox::DOCKERFILE_PREFIX)
+            && intent.workspace.is_none()
         {
             Some(self.run_confined_builder(project, execution_id, &workspace, &project.image)?)
         } else {
@@ -1897,6 +1907,7 @@ impl AttemptEngine {
 #[cfg(test)]
 mod tests {
     include!("execution_tests.rs");
+    include!("execution_application_tests.rs");
     include!("execution_cancel_tests.rs");
     include!("attempt_state_tests.rs");
     include!("profile_limits_tests.rs");

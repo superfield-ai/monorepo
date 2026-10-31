@@ -59,6 +59,7 @@ fn project(key: &crate::receipt::ReceiptKey) -> proto::RegisteredProject {
         receipt_freshness_seconds: Some(86400),
         ancestry_rule: Some(proto::AncestryRule::FastForwardOrMerge),
         pinned_policy: None,
+        application: None,
     }
 }
 

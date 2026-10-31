@@ -539,6 +539,16 @@ pub struct RegisteredProjectYaml {
     /// by `forge_ci::manifest::pin_policy_from_trunk`.
     #[serde(default)]
     pub pinned_policy: Option<forge_flowd_protocol::policy_pin::PinnedPolicy>,
+    /// Registers `gate_workflow` as an application-owned graph workflow
+    /// (`ctl/docs/flowd-transports.md` 7.1.1) instead of a gate.
+    #[serde(default)]
+    pub application: Option<ApplicationWorkflowYaml>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ApplicationWorkflowYaml {
+    pub application: String,
+    pub source_oids: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
