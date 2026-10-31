@@ -47,6 +47,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
+mod live;
+pub use live::{resolve, TelemetryEnroller};
+use live::{HealthState, RollbackState};
+
 use crate::executor::{
     Artifact, Configured, Executor, Inventory, Lookup, Operation, Report, Submit,
 };
@@ -167,6 +171,13 @@ pub struct Policy {
     pub health_deadline_secs: u64,
     #[serde(default)]
     pub production: Option<ProductionPolicy>,
+    /// Failed health checks in a row, after promotion, before the route is suspended and the rollback starts.
+    #[serde(default = "default_unhealthy_checks")]
+    pub unhealthy_checks_before_rollback: u32,
+}
+
+fn default_unhealthy_checks() -> u32 {
+    2
 }
 
 impl Policy {
@@ -223,6 +234,9 @@ impl Policy {
         }
         if !(1..=600).contains(&p.health_deadline_secs) {
             return Err(at("health_deadline_secs must be from 1 to 600"));
+        }
+        if !(1..=live::MAX_UNHEALTHY_CHECKS).contains(&p.unhealthy_checks_before_rollback) {
+            return Err(at("unhealthy_checks_before_rollback must be from 1 to 100"));
         }
         Ok(p)
     }
@@ -614,6 +628,18 @@ struct App {
     schema_version: Option<u64>,
     active_operation: Option<String>,
     generations: Vec<Gen>,
+    /// The application is being removed: its route is gone and its services are stopping.
+    #[serde(default)]
+    removing: bool,
+    #[serde(default)]
+    removed: bool,
+    /// Rollbacks started after promotion, so each restored copy has a name of its own.
+    #[serde(default)]
+    restores: u32,
+    #[serde(default)]
+    rollback: Option<RollbackState>,
+    #[serde(default)]
+    health: HealthState,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -680,6 +706,9 @@ struct RouteRecord {
     endpoint: String,
     artifact_digest: String,
     promoted_unix: u64,
+    /// Why the edge answers 503: the promoted version failed its health checks. `None` serves.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    suspended: Option<String>,
 }
 
 // ---- The executor ----
@@ -695,6 +724,10 @@ pub struct DeployExecutor {
     clock: Arc<dyn Fn() -> u64 + Send + Sync>,
     /// One record changes at a time.
     lock: Mutex<()>,
+    /// Where an enrolled incarnation's ingest grant is made (`live.rs`). Set once by the worker.
+    enroller: std::sync::OnceLock<Arc<dyn TelemetryEnroller>>,
+    /// The origin deployed services send OTLP to. Without it no service is enrolled.
+    telemetry_endpoint: Option<String>,
 }
 
 fn refuse(status: u16, detail: &str) -> Submit {
@@ -744,6 +777,8 @@ impl DeployExecutor {
             root,
             clock: Arc::new(crate::ci_runs::now_secs),
             lock: Mutex::new(()),
+            enroller: std::sync::OnceLock::new(),
+            telemetry_endpoint: None,
         })
     }
 
@@ -1108,6 +1143,9 @@ impl DeployExecutor {
                     who.generation.to_string(),
                 );
                 env.insert("PLATFORM_SERVICE".into(), s.name.clone());
+                if s.egress.iter().any(|e| e == "collector") {
+                    self.telemetry_env(&provider_id, &mut env);
+                }
                 let spec = AppSpec {
                     id: provider_id.clone(),
                     image_repository: m.artifact.repository.clone(),
@@ -1463,6 +1501,20 @@ impl DeployExecutor {
                     }
                 }
                 Phase::Starting => {
+                    // Each service that may reach the collector is enrolled before it starts.
+                    let who = Who {
+                        tenant: &r.tenant_id.clone(),
+                        project: &r.project_id.clone(),
+                        appkey: &r.appkey.clone(),
+                        generation: r.generation,
+                    };
+                    if let Err(e) = self.ensure_enrolled(&who, 0, &r.manifest) {
+                        if self.now() > r.created_unix + self.policy.health_deadline_secs {
+                            self.fail(r, format!("deploy_telemetry_enroll_failed: {e}"));
+                            continue;
+                        }
+                        return Ok(false);
+                    }
                     let mut plan = self.all_specs(r);
                     for ((svc, _), have) in plan.iter_mut().zip(r.services.iter()) {
                         svc.incarnation = have.incarnation.clone();
@@ -1567,6 +1619,7 @@ impl DeployExecutor {
                         endpoint: r.manifest.route.endpoint.clone(),
                         artifact_digest: r.artifact_digest.clone(),
                         promoted_unix: self.now(),
+                        suspended: None,
                     };
                     self.write_json(&self.route_path(&route.domain), &route)?;
                     r.route_promoted = true;
@@ -1608,6 +1661,12 @@ impl DeployExecutor {
                         {
                             g.status = "retired".into();
                         }
+                        self.revoke_services(
+                            &r.tenant_id,
+                            &r.project_id,
+                            &r.manifest.name,
+                            prev.live(),
+                        );
                         self.event(
                             r,
                             "retired",
@@ -1626,6 +1685,7 @@ impl DeployExecutor {
                     if !self.stop_all(&mine)? {
                         return Ok(false);
                     }
+                    self.revoke_services(&r.tenant_id, &r.project_id, &r.manifest.name, &mine);
                     // A handoff stopped the promoted generation. Restore it.
                     if r.outage && r.rolled_back_to.is_none() {
                         let prev = app
@@ -1846,7 +1906,7 @@ impl DeployExecutor {
                 "promoted": r.route_promoted,
                 "serving_generation": app.route_generation,
                 "endpoint": m.route.endpoint,
-                "recorded_only": "the route is Platform's record; no traffic was carried",
+                "traffic": "carried by the customer edge when PLATFORM_CUSTOMER_BIND is set; advisory, never observed on a real network",
             },
             "rollback": {
                 "target": m.rollback.target,
@@ -1868,7 +1928,7 @@ impl DeployExecutor {
                 "collector_egress": m.services.iter().any(|s| s.egress.iter().any(|e| e == "collector")),
             },
             "unobserved": [
-                "no real traffic reached the route",
+                "no traffic over a real network reached the route",
                 "no real container or customer image ran",
                 "no database credential was delivered to the application",
             ],
@@ -2123,6 +2183,11 @@ impl Executor for DeployExecutor {
                 schema_version: None,
                 active_operation: None,
                 generations: Vec::new(),
+                removing: false,
+                removed: false,
+                restores: 0,
+                rollback: None,
+                health: HealthState::default(),
             },
             Err(e) => return Submit::Unknown { detail: e },
         };
@@ -2134,6 +2199,12 @@ impl Executor for DeployExecutor {
         }
         if app.active_operation.is_some() {
             return refuse(409, "deploy_in_progress");
+        }
+        if app.removing || app.rollback.is_some() {
+            return refuse(
+                409,
+                "deploy_app_busy: a removal or a rollback is still finishing",
+            );
         }
         // The master seed and data-move policy.
         let mut needs_seed = false;
@@ -2252,6 +2323,8 @@ impl Executor for DeployExecutor {
             return Submit::Unknown { detail: e };
         }
         app.next_generation = generation + 1;
+        // A removed application is deployed again as a new generation. Its volume data was kept.
+        app.removed = false;
         app.active_operation = Some(rec.operation_id.clone());
         app.generations.push(self.new_gen(&rec));
         if let Err(e) = self.save_app(&appkey, &app) {
@@ -2380,6 +2453,17 @@ pub fn from_env(root: &Path) -> Result<Option<Arc<DeployExecutor>>, String> {
             (None, _) => None,
         };
     let mut exec = DeployExecutor::new(Arc::new(host), root.to_path_buf(), policy, verifier)?;
+    if let Ok(origin) = std::env::var("PLATFORM_DEPLOY_TELEMETRY_ENDPOINT") {
+        if !(origin.starts_with("http://") || origin.starts_with("https://"))
+            || origin.ends_with('/')
+        {
+            return Err(
+                "PLATFORM_DEPLOY_TELEMETRY_ENDPOINT must be an http(s) origin with no trailing slash"
+                    .into(),
+            );
+        }
+        exec = exec.with_telemetry_endpoint(origin);
+    }
     let dir =
         |name: &str, default: PathBuf| std::env::var(name).map(PathBuf::from).unwrap_or(default);
     exec = exec.with_dirs(

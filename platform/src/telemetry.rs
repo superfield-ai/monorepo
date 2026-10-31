@@ -1279,6 +1279,139 @@ pub fn spawn_sweep(pool: Pool, audit: Arc<melt_data::audit::AuditLog>, every: Du
     });
 }
 
+/// Enrolls and revokes the incarnations of deployed customer services (`deploy_executor/live.rs`). It is Platform's
+/// own act, not an agent's: the grant is the `collector` egress the manifest declared and the operator's policy
+/// offered. The audit entry names the system actor.
+pub struct DeployEnroller {
+    pub pool: Pool,
+    pub audit: Arc<melt_data::audit::AuditLog>,
+}
+
+const DEPLOY_ACTOR: &str = "system:deploy-executor";
+
+impl crate::deploy_executor::TelemetryEnroller for DeployEnroller {
+    fn enroll(
+        &self,
+        tenant: &str,
+        project: &str,
+        deployment: &str,
+        incarnation: &str,
+        token_sha256: &str,
+    ) -> Result<(), String> {
+        if !valid_component(deployment) {
+            return Err("invalid_deployment_name".into());
+        }
+        let mut c = self
+            .pool
+            .get(Duration::from_secs(5))
+            .map_err(|e| e.to_string())?;
+        let id = uuid::Uuid::new_v4().to_string();
+        c.query(
+            "insert into telemetry_deployments (deployment_id, tenant_id, project_id, name)
+             values ($1::uuid, $2::uuid, $3::uuid, $4)
+             on conflict (project_id, name) do nothing",
+            &[Some(&id), Some(tenant), Some(project), Some(deployment)],
+        )
+        .map_err(|e| e.to_string())?;
+        let r = c
+            .query(
+                "select deployment_id::text from telemetry_deployments
+                 where project_id = $1::uuid and tenant_id = $2::uuid and name = $3",
+                &[Some(project), Some(tenant), Some(deployment)],
+            )
+            .map_err(|e| e.to_string())?;
+        let dep = r
+            .rows
+            .first()
+            .and_then(|row| row[0].clone())
+            .ok_or("telemetry deployment missing")?;
+        c.query(
+            "insert into telemetry_collectors
+                (collector_id, deployment_id, tenant_id, project_id, incarnation, token_hash)
+             values (gen_random_uuid(), $1::uuid, $2::uuid, $3::uuid, $4, $5)
+             on conflict (deployment_id, incarnation) do update set token_hash = excluded.token_hash",
+            &[
+                Some(&dep),
+                Some(tenant),
+                Some(project),
+                Some(incarnation),
+                Some(token_sha256),
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        Audit(Some(&self.audit))
+            .put(
+                "telemetry.collector.enroll",
+                DEPLOY_ACTOR.into(),
+                ActorKind::System,
+                "telemetry_deployment",
+                &dep,
+                AuditResult::Allowed,
+                json!({
+                    "tenant_id": tenant, "project_id": project, "deployment_id": dep,
+                    "incarnation": incarnation, "egress": ["collector"], "by": "deploy_executor",
+                }),
+            )
+            .map_err(|(_, doc)| doc.to_string())
+    }
+
+    fn revoke(
+        &self,
+        tenant: &str,
+        project: &str,
+        deployment: &str,
+        incarnation: &str,
+    ) -> Result<(), String> {
+        let mut c = self
+            .pool
+            .get(Duration::from_secs(5))
+            .map_err(|e| e.to_string())?;
+        let r = c
+            .query(
+                "update telemetry_collectors set revoked_at = coalesce(revoked_at, now())
+                 where incarnation = $1 and project_id = $2::uuid and tenant_id = $3::uuid
+                   and deployment_id in (select deployment_id from telemetry_deployments
+                                         where project_id = $2::uuid and name = $4)
+                 returning deployment_id::text",
+                &[
+                    Some(incarnation),
+                    Some(project),
+                    Some(tenant),
+                    Some(deployment),
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+        if let Some(dep) = r.rows.first().and_then(|row| row[0].clone()) {
+            Audit(Some(&self.audit))
+                .put(
+                    "telemetry.collector.revoke",
+                    DEPLOY_ACTOR.into(),
+                    ActorKind::System,
+                    "telemetry_deployment",
+                    &dep,
+                    AuditResult::Allowed,
+                    json!({ "tenant_id": tenant, "project_id": project, "incarnation": incarnation }),
+                )
+                .map_err(|(_, doc)| doc.to_string())?;
+        }
+        Ok(())
+    }
+
+    fn project_exists(&self, tenant: &str, project: &str) -> Result<bool, String> {
+        let mut c = self
+            .pool
+            .get(Duration::from_secs(5))
+            .map_err(|e| e.to_string())?;
+        let r = c
+            .query(
+                "select 1 from projects where project_id = $1::uuid and tenant_id = $2::uuid",
+                &[Some(project), Some(tenant)],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(!r.rows.is_empty())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
