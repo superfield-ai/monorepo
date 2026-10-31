@@ -549,7 +549,10 @@ impl Dest {
         }
         for w in self.doc_accepted.windows(2) {
             if w[1] <= w[0] {
-                v.push(format!("stale write fence {} accepted after {}", w[1], w[0]));
+                v.push(format!(
+                    "stale write fence {} accepted after {}",
+                    w[1], w[0]
+                ));
             }
         }
         v
@@ -609,9 +612,7 @@ fn try_claim(
     }
     let accepting = env.cl.g().workers.as_ref().is_some_and(|ws| {
         ws.iter().any(|w| {
-            w.worker_id == worker
-                && w.incarnation == incarnation
-                && w.state == WorkerReg::Accepting
+            w.worker_id == worker && w.incarnation == incarnation && w.state == WorkerReg::Accepting
         })
     });
     if !accepting {
@@ -900,7 +901,10 @@ fn a_forced_drain_abandons_a_claim_and_the_stale_effect_is_deduplicated() {
         env.cl.g().idle = Some(vec![w.id.clone()]);
         let r = step(&env, &mut s, &mut q, 5_300);
         assert!(r.draining.contains(&w.id), "{r:?}");
-        assert!(env.cl.g().stopped.is_empty(), "nothing stopped under a claim");
+        assert!(
+            env.cl.g().stopped.is_empty(),
+            "nothing stopped under a claim"
+        );
         // The handler never finishes. After the grace the drain is forced and the claim is abandoned.
         let mut forced = vec![];
         for _ in 0..30 {
@@ -1032,7 +1036,10 @@ fn actual_worker_state_that_diverged_while_no_controller_ran_is_reconciled_by_ex
     let mut want = vec![i0.clone(), i1.clone()];
     want.sort();
     assert_eq!(stopped, want, "exactly the bound incarnations");
-    assert!(!env.cl.g().stopped.contains(&renamed), "wrong incarnation untouched");
+    assert!(
+        !env.cl.g().stopped.contains(&renamed),
+        "wrong incarnation untouched"
+    );
     assert!(
         r.ready.is_empty(),
         "a same-name process is not the bound worker: {r:?}"
@@ -1061,7 +1068,10 @@ fn an_unobserved_queue_and_registry_after_service_death_change_nothing() {
     }
     env.clock.advance(10_000);
     let r = s.tick();
-    assert!(r.started.is_empty() && r.draining.is_empty() && r.released.is_empty(), "{r:?}");
+    assert!(
+        r.started.is_empty() && r.draining.is_empty() && r.released.is_empty(),
+        "{r:?}"
+    );
     assert!(env.cl.g().stopped.is_empty() && env.cl.g().drained.is_empty());
     assert!(!r.observations.is_empty());
     assert_eq!(replicas(&auth).len(), before.len());
@@ -1156,7 +1166,11 @@ fn adopting_by_service_name_controls_the_wrong_incarnation_and_the_exact_binding
     // Defeated: by name, the other process is ready and is the one that gets stopped.
     let (ready, stopped) = adopt_by_name(&env, &auth);
     assert_eq!(ready, vec![rep.id.clone()]);
-    assert_eq!(stopped, vec![other.clone()], "wrong-incarnation control detected");
+    assert_eq!(
+        stopped,
+        vec![other.clone()],
+        "wrong-incarnation control detected"
+    );
     // Real: the exact binding sees a crash of `bound` and never touches `other`.
     let r = step(&env, &mut s, &mut q, 250);
     assert!(r.ready.is_empty(), "{r:?}");
