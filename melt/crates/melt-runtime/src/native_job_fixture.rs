@@ -9,6 +9,17 @@
 //! A job's program is its command. `["/task", "exit", "<n>"]` exits with code `n` as soon as it is activated.
 //! Any other command keeps running until the control handle finishes it, a stop reaches it, or the control
 //! handle expires its deadline (the provider's wall-clock kill, signal 9).
+//!
+//! Volumes (after `set_volume_root`): a volume `v` is the directory `<root>/v`, and a spec naming a volume whose
+//! directory does not exist is refused as an unknown volume, as the server refuses one the operator did not
+//! register. The job programs `["/task","verify-source",<rel>]` (reads `<rel>` under the read-only volume, exit 7
+//! if missing), `["/task","write",<rel>,<text>]` and `["/task","link",<rel>,<target>]` (write a file or a symlink
+//! under the writable volume) model a job that reads its source and writes its output.
+//!
+//! Credentials: a spec with a credential mode activates per `set_receipts`. `Issue` models an enrolled issuer
+//! (the activation consumes a receipt, `["/task","use-credential"]` exits 0 at once), `Withhold` models the
+//! version 1 wire (no receipt can arrive: `activation-receipt-required`, the job stays prepared), and `Lie`
+//! activates with no receipt and says so (`receipt_consumed: false`).
 
 use fastenv::backend::*;
 use serde_json::{json, Value};
@@ -17,6 +28,18 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+
+/// What the fixture does about an activation receipt for a credentialed job.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Receipts {
+    /// No receipt can arrive. The activation is refused and the job stays prepared (the version 1 wire).
+    #[default]
+    Withhold,
+    /// An enrolled issuer presents a receipt, which the activation consumes.
+    Issue,
+    /// The activation succeeds with no receipt and reports `receipt_consumed: false`.
+    Lie,
+}
 
 struct Inc {
     id: IncarnationId,
@@ -48,6 +71,8 @@ struct Inner {
     /// and serves no readiness probe, as before.
     ingress: Vec<String>,
     health_endpoints: Vec<fastenv::relay::HealthEndpoint>,
+    volume_root: Option<std::path::PathBuf>,
+    receipts: Receipts,
 }
 
 impl Default for Inner {
@@ -65,6 +90,8 @@ impl Default for Inner {
             egress: vec!["queue-api".into()],
             ingress: Vec::new(),
             health_endpoints: Vec::new(),
+            volume_root: None,
+            receipts: Receipts::Withhold,
         }
     }
 }
@@ -140,6 +167,15 @@ impl FixtureProvider {
     /// Refuse a spec with a volume the way the native server does while the launcher mounts none.
     pub fn refuse_volumes(&self, on: bool) {
         self.g().refuse_volumes = on;
+    }
+
+    /// Serve volumes from `<root>/<name>`. A spec naming a volume with no such directory is refused.
+    pub fn set_volume_root(&self, root: &Path) {
+        self.g().volume_root = Some(root.to_path_buf());
+    }
+
+    pub fn set_receipts(&self, r: Receipts) {
+        self.g().receipts = r;
     }
 
     pub fn set_profiles(&self, profiles: &[&str]) {
@@ -300,6 +336,15 @@ impl Backend for FixtureProvider {
                         Some("job-root-and-volume-mounts"),
                     )));
                 }
+                if let Some(root) = &g.volume_root {
+                    if let Some(v) = spec.volumes.iter().find(|v| !root.join(&v.name).is_dir()) {
+                        return Err(BackendError::Refused(Refusal::new(
+                            "volumes",
+                            &format!("volume {:?} is not registered", v.name),
+                            None,
+                        )));
+                    }
+                }
                 if g.svcs.get(&name).is_some_and(|s| s.spec.is_some()) {
                     fail(env, "already-exists")
                 } else {
@@ -339,7 +384,6 @@ impl Backend for FixtureProvider {
                 if busy {
                     return Ok(fail(env, "volume-in-use"));
                 }
-                let svc = g.svcs.get_mut(&name);
                 let health = match &spec {
                     Some(_) if program.iter().any(|a| a == "unhealthy") => HealthState::Unhealthy,
                     // Never becomes healthy until the control handle says so (`set_health`).
@@ -347,23 +391,73 @@ impl Backend for FixtureProvider {
                     Some(sp) if sp.readiness.is_some() => HealthState::Healthy,
                     _ => HealthState::Unobserved,
                 };
+                let credentialed = spec.as_ref().is_some_and(|sp| sp.credentials.mode != "none");
+                let receipts = g.receipts;
+                if credentialed && receipts == Receipts::Withhold {
+                    // The version 1 wire has no message that carries a receipt: the job stays prepared.
+                    return Ok(fail(env, "activation-receipt-required"));
+                }
+                let consumed = credentialed && receipts == Receipts::Issue;
+                let root = g.volume_root.clone();
+                let svc = g.svcs.get_mut(&name);
                 match svc.and_then(|s| s.incs.iter_mut().find(|i| i.id == want)) {
                     Some(i) if i.lifecycle == Lifecycle::Prepared => {
                         i.health = health;
-                        if program.get(1).map(String::as_str) == Some("exit") {
-                            let code = program
-                                .get(2)
-                                .and_then(|c| c.parse::<i32>().ok())
-                                .unwrap_or(0);
+                        let sp = spec.as_ref();
+                        let vol = |ro: bool| {
+                            sp.and_then(|sp| sp.volumes.iter().find(|v| v.read_only == ro))
+                                .and_then(|v| root.as_ref().map(|r| r.join(&v.name)))
+                        };
+                        let arg = |n: usize| program.get(n).cloned().unwrap_or_default();
+                        let done = |i: &mut Inc, code: i32, log: String| {
                             i.lifecycle = Lifecycle::Exited;
                             i.exit = Some(ExitView::Code(code));
-                            i.log = format!("task {name} exit {code}\n");
-                        } else {
-                            i.lifecycle = Lifecycle::Running;
-                            i.log = format!("task {name} running\n");
+                            i.log = log;
+                        };
+                        match program.get(1).map(String::as_str) {
+                            Some("exit") => {
+                                let code = arg(2).parse::<i32>().unwrap_or(0);
+                                done(i, code, format!("task {name} exit {code}\n"));
+                            }
+                            Some("verify-source") => {
+                                let read = vol(true).and_then(|d| std::fs::read_to_string(d.join(arg(2))).ok());
+                                match read {
+                                    Some(text) => done(i, 0, format!("task {name} source {}: {}\n", arg(2), text.trim())),
+                                    None => done(i, 7, format!("task {name} source {} missing\n", arg(2))),
+                                }
+                            }
+                            Some("write") => {
+                                let target = vol(false).map(|d| d.join(arg(2)));
+                                let wrote = target.is_some_and(|t| {
+                                    t.parent().is_none_or(|p| std::fs::create_dir_all(p).is_ok())
+                                        && std::fs::write(t, arg(3)).is_ok()
+                                });
+                                done(i, if wrote { 0 } else { 8 }, format!("task {name} wrote {}\n", arg(2)));
+                            }
+                            Some("link") => {
+                                let target = vol(false).map(|d| d.join(arg(2)));
+                                let wrote = target
+                                    .is_some_and(|t| std::os::unix::fs::symlink(arg(3), t).is_ok());
+                                done(i, if wrote { 0 } else { 8 }, format!("task {name} linked {}\n", arg(2)));
+                            }
+                            Some("use-credential") => {
+                                if consumed {
+                                    done(i, 0, format!("task {name} used its credential\n"));
+                                } else {
+                                    done(i, 13, format!("task {name} had no credential\n"));
+                                }
+                            }
+                            _ => {
+                                i.lifecycle = Lifecycle::Running;
+                                i.log = format!("task {name} running\n");
+                            }
                         }
                         g.log.push(format!("activate:{name}"));
-                        ok(json!({"incarnation": want.to_string()}))
+                        let mut result = json!({"incarnation": want.to_string()});
+                        if credentialed {
+                            result["receipt_consumed"] = json!(consumed);
+                        }
+                        ok(result)
                     }
                     _ => fail(env, "not prepared"),
                 }
@@ -376,7 +470,7 @@ impl Backend for FixtureProvider {
                     .get_mut(&name)
                     .and_then(|s| s.incs.iter_mut().find(|i| i.id == want))
                 {
-                    Some(i) if i.lifecycle == Lifecycle::Running => {
+                    Some(i) if matches!(i.lifecycle, Lifecycle::Running | Lifecycle::Prepared) => {
                         if !ignore {
                             i.lifecycle = Lifecycle::Exited;
                             i.exit = Some(ExitView::Signal(15));
@@ -581,19 +675,46 @@ fn serve_connection(b: Arc<dyn Backend>, stream: UnixStream) {
     }
 }
 
+/// Control over a served socket: drop every open connection, as a restarted or wedged server would.
+#[derive(Clone, Default)]
+pub struct ServerControl(Arc<Mutex<Vec<UnixStream>>>);
+
+impl ServerControl {
+    /// Close every connection now. The listener keeps accepting, so a client may dial again.
+    pub fn drop_connections(&self) {
+        let mut v = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        for s in v.drain(..) {
+            let _ = s.shutdown(std::net::Shutdown::Both);
+        }
+    }
+}
+
 /// Serve `backend` on a unix socket in a background thread. Each connection is served on a thread of its own.
 /// The token a client presents is not checked: the fixture has no authority.
 pub fn serve(socket: &Path, backend: Arc<dyn Backend>) -> std::io::Result<()> {
+    serve_controlled(socket, backend).map(|_| ())
+}
+
+/// [`serve`], with a handle that can drop the open connections.
+pub fn serve_controlled(
+    socket: &Path,
+    backend: Arc<dyn Backend>,
+) -> std::io::Result<ServerControl> {
     let _ = std::fs::remove_file(socket);
     let listener = UnixListener::bind(socket)?;
+    let control = ServerControl::default();
+    let held = control.clone();
     std::thread::Builder::new()
         .name("melt-job-fixture".into())
         .spawn(move || {
             for conn in listener.incoming() {
                 let Ok(conn) = conn else { continue };
+                if let Ok(c) = conn.try_clone() {
+                    held.0.lock().unwrap_or_else(|p| p.into_inner()).push(c);
+                }
                 let b = backend.clone();
                 std::thread::spawn(move || serve_connection(b, conn));
             }
         })?;
-    Ok(())
+    Ok(control)
 }

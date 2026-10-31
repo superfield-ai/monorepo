@@ -10,7 +10,7 @@
 //! `defeat_run_a_weakened_profile_is_visible_in_the_provider_spec`.
 
 use melt_runtime::native_job::*;
-use melt_runtime::native_job_fixture::{serve, FixtureProvider};
+use melt_runtime::native_job_fixture::{serve, serve_controlled, FixtureProvider, Receipts};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -33,6 +33,7 @@ fn job(id: &str) -> JobSpec {
         pids: Some(64),
         wall_clock_secs: 30,
         source_mount: None,
+        output_mount: None,
     }
 }
 
@@ -118,12 +119,154 @@ fn a_credential_mode_that_needs_activation_is_never_started_without_it() {
     d.set_credential_modes(&["none", "ccsd-proxy"]);
     let mut spec = job("op-4");
     spec.credentials_mode = "ccsd-proxy".into();
-    // The double lists ccsd-proxy, yet this client runs no activation: unsupported, not started.
+    // The double lists ccsd-proxy, yet it can deliver no receipt (the version 1 wire): the activation is refused,
+    // the prepared incarnation is stopped, and the job is unsupported. It never ran.
+    assert!(matches!(
+        jobs(&d).start(&spec),
+        Err(JobError::Unsupported { field, .. }) if field == "credentials.activation"
+    ));
+    assert!(!d.effects().iter().any(|e| e.starts_with("activate:")));
+    assert!(d.live().is_empty(), "no incarnation is left prepared");
+    // A provider that does not offer the mode at all is refused before any side effect.
+    let d = Dbl::new();
     assert!(matches!(
         jobs(&d).start(&spec),
         Err(JobError::Unsupported { field, .. }) if field == "credentials.activation"
     ));
     assert!(d.effects().is_empty());
+}
+
+#[test]
+fn a_credentialed_job_runs_only_with_a_consumed_receipt_and_uses_it_at_once() {
+    let d = Dbl::new();
+    d.set_credential_modes(&["none", "ccsd-proxy", "file"]);
+    d.set_receipts(Receipts::Issue);
+    for (id, mode) in [("cred-1", "ccsd-proxy"), ("cred-2", "file")] {
+        let mut spec = job(id);
+        spec.credentials_mode = mode.into();
+        spec.command = vec!["/task".into(), "use-credential".into()];
+        jobs(&d).start(&spec).unwrap();
+        let seen = jobs(&d).observe(id).unwrap();
+        assert_eq!(seen.exit, Some(JobExit::Code(0)), "{mode}: immediate use");
+    }
+}
+
+#[test]
+fn a_provider_that_activates_without_a_receipt_is_stopped_and_unsupported() {
+    let d = Dbl::new();
+    d.set_credential_modes(&["none", "ccsd-proxy"]);
+    d.set_receipts(Receipts::Lie);
+    let mut spec = job("cred-3");
+    spec.credentials_mode = "ccsd-proxy".into();
+    spec.command = vec!["/task".into(), "hang".into()];
+    assert!(matches!(
+        jobs(&d).start(&spec),
+        Err(JobError::Unsupported { field, .. }) if field == "credentials.activation"
+    ));
+    assert!(d.live().is_empty(), "the unauthorized job was stopped");
+}
+
+#[test]
+fn defeat_run_a_skipped_receipt_check_runs_a_job_with_no_credential() {
+    let d = Dbl::new();
+    d.set_credential_modes(&["none", "ccsd-proxy"]);
+    d.set_receipts(Receipts::Lie);
+    let j = jobs(&d);
+    j.set_defeat(JobDefeat::SkipReceiptCheck);
+    let mut spec = job("cred-4");
+    spec.credentials_mode = "ccsd-proxy".into();
+    spec.command = vec!["/task".into(), "hang".into()];
+    // The check is what made the previous test pass: without it the job runs unauthorized.
+    assert!(j.start(&spec).is_ok());
+    assert_eq!(d.live(), vec!["cred-4".to_string()]);
+}
+
+#[test]
+fn a_source_volume_is_read_and_an_output_volume_is_written() {
+    let root = std::env::temp_dir().join(format!("nj-vol-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("src-1")).unwrap();
+    std::fs::create_dir_all(root.join("out-1")).unwrap();
+    std::fs::write(root.join("src-1/a.txt"), "hello\n").unwrap();
+    let d = Dbl::new();
+    d.set_volume_root(&root);
+    let mut spec = job("vol-1");
+    spec.command = vec!["/task".into(), "verify-source".into(), "a.txt".into()];
+    spec.source_mount = Some(SourceMount {
+        volume: "src-1".into(),
+        path: "/workspace".into(),
+    });
+    spec.output_mount = Some(SourceMount {
+        volume: "out-1".into(),
+        path: "/out".into(),
+    });
+    jobs(&d).start(&spec).unwrap();
+    let wire = d.spec_json("vol-1").unwrap();
+    assert_eq!(wire["volumes"][0]["read_only"], true);
+    assert_eq!(wire["volumes"][1]["read_only"], false);
+    assert_eq!(
+        jobs(&d).observe("vol-1").unwrap().exit,
+        Some(JobExit::Code(0))
+    );
+    // A volume the operator did not register is refused before any side effect.
+    let mut spec = job("vol-2");
+    spec.output_mount = Some(SourceMount {
+        volume: "out-missing".into(),
+        path: "/out".into(),
+    });
+    assert!(matches!(
+        jobs(&d).start(&spec),
+        Err(JobError::Unsupported { field, .. }) if field == "volumes"
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+fn socket_dir(tag: &str) -> std::path::PathBuf {
+    let d = std::env::temp_dir().join(format!("nj-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+#[test]
+fn a_dropped_connection_is_dialed_again_and_the_job_is_observed() {
+    let dir = socket_dir("rc");
+    let d = Dbl::new();
+    let control = serve_controlled(&dir.join("f.sock"), Arc::new(d.clone())).unwrap();
+    std::fs::write(dir.join("tok"), "t\n").unwrap();
+    let j = NativeJobs::connect(&dir.join("f.sock"), &dir.join("tok"), "tasks", SESSION).unwrap();
+    let mut spec = job("rc-1");
+    spec.command = vec!["/task".into(), "hang".into()];
+    j.start(&spec).unwrap();
+    control.drop_connections();
+    // The read repeats on a new connection.
+    assert_eq!(j.observe("rc-1").unwrap().phase, JobPhase::Running);
+    // A start whose connection dropped before it was sent is sent on a new connection, once.
+    control.drop_connections();
+    let mut spec = job("rc-2");
+    spec.command = vec!["/task".into(), "hang".into()];
+    j.start(&spec).unwrap();
+    assert_eq!(
+        d.effects().iter().filter(|e| e.starts_with("create:rc-2")).count(),
+        1
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn defeat_run_without_reconnect_a_dropped_connection_loses_the_job() {
+    let dir = socket_dir("nrc");
+    let d = Dbl::new();
+    let control = serve_controlled(&dir.join("f.sock"), Arc::new(d.clone())).unwrap();
+    std::fs::write(dir.join("tok"), "t\n").unwrap();
+    let j = NativeJobs::connect(&dir.join("f.sock"), &dir.join("tok"), "tasks", SESSION).unwrap();
+    j.set_defeat(JobDefeat::NoReconnect);
+    let mut spec = job("nrc-1");
+    spec.command = vec!["/task".into(), "hang".into()];
+    j.start(&spec).unwrap();
+    control.drop_connections();
+    assert!(j.observe("nrc-1").is_err(), "no reconnect, no observation");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
