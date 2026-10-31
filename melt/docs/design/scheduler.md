@@ -67,7 +67,7 @@ Launcher (`NativeLauncher`, over any `fastenv::backend::Backend`):
 - `start` runs `create`, `prepare` (the provider allocates the incarnation) and `activate` of that exact incarnation. Request IDs derive from the session, the replica, the epoch and the step, so a retry resends the same request. It refuses to start unless the authority still holds the epoch the replica was reserved under (`fenced`). It never starts over a process already under the name: that is `Unknown`, and `lookup` adopts it. A provider error that may have applied is `Unknown` and the capacity stays held. A refusal before any effect is `Failed`.
 - `lookup` returns `Known(None)` only when the provider answered and holds no service or no live incarnation under the name. A snapshot that fails is `Unknown`. An incarnation found is adopted by that incarnation.
 - `liveness` and `stop` resolve an incarnation to its replica only through the authority's record. An incarnation the authority does not bind is refused. If the name now holds another incarnation than the bound one, `stop` refuses and stops nothing.
-- Orphan reconciliation, `reconcile_orphans`, runs before each tick in `run_loop`. A process under a reserved, unbound replica's name is `Adoptable` (adopted by `lookup`, never stopped). A process under a bound replica's name that the authority does not bind is `Reported` (default) or `Stopped` by its exact incarnation (`OrphanPolicy::Stop`). An unreadable name is `Unobserved`. Every finding is returned. Names that match no held replica cannot be enumerated, because the provider snapshot is per scope: that is unsupported.
+- Orphan reconciliation, `reconcile_orphans`, runs before each tick in `run_loop`. It reads every view the provider lists under a held replica's name, not the first (finding closed by `melt-scheduler-real-recovery-run`: a first-view read missed a process listed after the bound one, or beside a dead bound one). A live process under a reserved, unbound replica's name is `Adoptable` (adopted by `lookup`, never stopped) when it is the only one, and `Unobserved` when several run, because adopting one would be a guess. A live process under a bound replica's name that the authority does not bind is `Reported` (default) or `Stopped` by its exact incarnation (`OrphanPolicy::Stop`). An unreadable name is `Unobserved`. Every finding is returned. `lookup` is `Unknown` when several incarnations run under one name. `liveness` and `stop` use the view of the bound incarnation itself. Names that match no held replica cannot be enumerated, because the provider snapshot is per scope: that is unsupported.
 - The launcher sets `MELT_WORKER_ID` (the replica ID) and `MELT_AGENT_TYPE` in the job. A template that sets either, or `MELT_INCARNATION_ID`, is refused when the launcher is built.
 
 Queue adapter (`QuicQueueApi`, over `QuicControllerClient`): one adapter serves one agent type of one tenant, and another type is refused by name without a call. A transport failure is `Unavailable`. An operation the server does not offer (`404 unsupported_op`) is `ApiError::Unsupported` and reads as unobserved. Report ages arrive in whole seconds and are read as the upper bound of the second. `idle_after` rounds up and `stale_after` rounds down, so the adapter can only list fewer idle workers. The oldest pending task's age is not offered, so `queue_to_work` is not observed.
@@ -77,12 +77,12 @@ Loop (`wire`, `run_loop`): `wire` builds the `Scheduler` over `FastenvController
 | Operation                                              | State                                      | Refusal or limit                                                                                                         |
 | ------------------------------------------------------ | ------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------ |
 | Launcher start, stop, adopt by incarnation             | Built, advisory (provider double)          | Stale epoch: `fenced`. Unbound incarnation: refused. Name holds another incarnation: stop refused                         |
-| Orphan adopt, stop or report                           | Built, advisory                            | Only names of held replicas. Other names cannot be enumerated: unsupported                                               |
+| Orphan adopt, stop or report                           | Built, advisory (double and real processes) | Reads every view under a held replica's name. Other names cannot be enumerated: unsupported                              |
 | `QueueApi` pending, workers, idle, drain, finish       | Built, tested over mTLS QUIC               | Real registry on Postgres, host run only. Unregistered type: unobserved. Other agent type: refused by name              |
 | Oldest pending task age                                | Unsupported                                | `queue_to_work` is not observed                                                                                          |
 | Delivering `MELT_INCARNATION_ID` to a native job       | Unsupported                                | The provider allocates the incarnation after the spec is fixed. A native worker therefore runs as a polling worker and never registers, so the scheduler would time its start out. Needs a FastEnv way to hand the incarnation to the job. Owner decision open |
 | Image tree and volume data inside the job              | Unsupported                                | Not mounted by the provider (`fastenv-launcher-job-root-and-volume-mounts`). A service that needs them stays refused      |
-| Real scheduler, API and Worker on a real provider      | Not run                                    | The loop test uses a stub API server and a provider double that stands in for the Worker. No real container ran         |
+| Real scheduler, API and Worker on a real provider      | Partly run, advisory (host processes)      | Ran on real processes, a real Postgres queue and a process-backed provider ("Real recovery run"). No native container ran |
 | Native default                                         | Not offered                                | `Selection::Legacy` is refused by `wire`. Whether the default ever switches stays an owner decision                     |
 
 Evidence is advisory. `scheduler_launcher.rs` runs the real `Reservations` authority against a stateful provider double. The `scheduler_wiring.rs` tests run the real adapter, client, server transport and authority against a stub API server and the same kind of double. One test, `the_adapter_reads_and_drains_the_real_registry_over_authenticated_quic`, runs the real `melt-queue` registry on Postgres over a real `WorkerApiServer`. Where the Postgres harness cannot start it prints `PREREQUISITE SKIPPED` and passes, which is a skip and not evidence. `MELT_REQUIRE_REAL_QUEUE=1` makes that a failure. Defeat runs: `defeat_run_acting_by_service_name_stops_the_wrong_incarnation` shows the process the authority never bound is the one stopped when the launcher acts by service name, and `a_stale_epoch_starts_nothing_and_the_defeat_run_shows_it_would` with `defeat_run_without_the_epoch_fence_a_second_epoch_runs_two_processes_for_one_slot` show a stale authority starting a process when the epoch fence is removed.
@@ -115,17 +115,44 @@ What the tests show:
 - Queue to effect: a lost completion after a durable effect, a resumed stale worker, a slow-ready worker (claims nothing, times out, a late old incarnation is refused), a persisted restart backoff that survives a controller and authority restart, a claim after the drain gate, and a forced drain that abandons a live claim. The destination applies the effect once and refuses the older fence in each case.
 - Defeat runs. `removing_destination_deduplication_repeats_the_effect_and_the_repeat_is_detected` and the fence case in `a_resumed_stale_worker_cannot_overwrite_a_newer_claim_when_the_destination_compares_fences` run the same scenario with the destination guards off: the effect repeats or the stale write wins, and `Dest::violations` reports it, while the queue token still refuses the old claim. `adopting_by_service_name_controls_the_wrong_incarnation_and_the_exact_binding_does_not` shows a by-name adopter treating the replacement process as ready and stopping it, where the exact-incarnation binding does neither.
 
-NOT observed, so unsupported and not passed:
-
-- Real native containers. No container, cgroup or provider ran.
-- A real Postgres queue. `QueueModel` is a model. The Postgres queue-library tier of the effect cases is `crates/melt-worker/tests/effects.rs`, which does not run the `Worker` loop.
-- The scheduler, API and `Worker` loops as real processes, and a controller or service restart on real processes. Restarts here drop and reopen in-process objects over the on-disk ledger.
-- `QueueApi` over `melt-queue` and a `Launcher` over the fastenv provider now exist (feature `melt-scheduler-launcher-and-queue-adapters`, see "The launcher and queue adapters, as implemented"). A recovery run through those adapters against real native containers was not observed, so it stays unsupported here.
+NOT observed at the fixture tier, and what ran later: see "Real recovery run" below. The fixture tier above is unchanged.
 
 Findings:
 
-- A process the provider starts under a bound replica's name, outside the authority, is not adopted and not stopped, and the scheduler does not report it as an orphan. Orphan reconciliation belongs to the `Launcher` over the provider (`melt-runtime-fastenv-provider`).
-- Both acceptance criteria of the feature stay open. The test plan requires the real-container run above.
+- Closed by `melt-scheduler-real-recovery-run`: a process the provider starts under a bound replica's name, outside the authority, was not adopted, not stopped and not reported when the provider listed it after the bound incarnation. The launcher now reads every view (see "The launcher and queue adapters, as implemented").
+
+## Real recovery run
+
+Feature `melt-scheduler-real-recovery-run`. Code: `crates/melt-cli/src/scheduler_real_recovery.rs` (a test-only child of `scheduler_wiring.rs`), the launcher change in `crates/melt-runtime/src/scheduler_launcher.rs` and its tests in `crates/melt-runtime/tests/scheduler_launcher.rs`. Evidence class: ADVISORY, developer host. Owner decision of 31 October 2026 (`docs/engineering-strategy.md` section 4, "Protected proof is not required") makes advisory evidence enough to merge. Nothing here is protected evidence and none is labelled so.
+
+Run record. Code commit under test: `6159a0c6` (documentation commits follow it and change no code). Kernel: Linux 6.8.0-146-generic x86_64. Postgres: the host's test container through `melt_runtime::testpg`, run as an ordinary user. Launcher build: no native launcher built or used. The provider was `ProcBackend` (below). Run with `MELT_REQUIRE_REAL_QUEUE=1`, which turns a missing Postgres harness into a failure. Without it each test prints `PREREQUISITE SKIPPED` and passes, which is a skip and not evidence. The six tests passed on two consecutive runs on this host.
+
+What ran for real:
+
+- The queue: the real `melt-queue` registry on Postgres behind a real `WorkerApiServer` on mutual-TLS QUIC.
+- The controller: a real OS process (the test binary re-executed, role `controller`) running `wire` and `run_loop` over the real `Reservations` authority, the real `QuicQueueApi` and the real `NativeLauncher`. A restart is `SIGKILL` and a new process over the same on-disk ledger, controller store and scheduler state.
+- The service: a real OS process (role `worker`) running the real `melt_worker::Worker` over `QuicWorkerApi`, with no database credentials. It applies the effect to a file destination, then (once, by a marker file) kills itself before it reports completion.
+- The provider: `ProcBackend`, a `fastenv::backend::Backend` that starts host processes, keeps a durable per-incarnation record on disk, answers a repeated request ID from that record, and lists every incarnation under a name as its own view.
+
+Cases:
+
+- `a_lost_completion_after_a_durable_effect_survives_a_controller_and_service_restart_on_real_processes`: the task is enqueued, a replica starts, the service applies the effect and dies before completion, the controller is killed, a new controller process takes a later epoch, the dead replica is stopped and released, the queue sweep requeues the task, a replacement incarnation runs it, and the destination applies the effect once and deduplicates the retry. The task ends `completed` after two attempts.
+- `defeat_run_without_destination_deduplication_the_repeat_is_applied_and_detected_on_the_real_path`: the same scenario with the destination guard off. The effect applies twice and the check reports the key.
+- `a_process_outside_the_authority_under_a_bound_replicas_name_is_reported_by_a_successor_controller` and `..._is_stopped_by_exact_incarnation_under_the_stop_policy`: a process is started under a bound replica's name outside the authority, the controller is killed, and the successor reports it (policy report, orphan left running) or stops it by its exact incarnation (policy stop). The bound replica stays and nothing replaces it.
+- `defeat_run_reading_only_the_first_view_the_orphan_is_ignored_on_the_real_path`: with `LauncherDefeat::FirstViewOnly` the orphan is neither found nor stopped. The fixture-tier equivalents are in `tests/scheduler_launcher.rs`.
+- `child_process_entry` is the entry point the children run. In an ordinary run it returns at once and tests nothing.
+
+NOT observed, so unsupported and not passed:
+
+- Real native containers. No container, cgroup, image or fastenv server ran. `ProcBackend` never reads the image. The installed `fastenv-ns` lists `barrier map-user nest-scope` and no pinned root, and this host has no registry, so a native task image could not start.
+- `MELT_INCARNATION_ID` delivered by a native provider. `ProcBackend` hands it to the process at activation. The real provider cannot yet (see the table above). That stays unsupported.
+- Credential orchestration for the service. The test issues each incarnation's certificate and enrolls its fingerprint. The Melt native provider's credential orchestration did not run.
+- A real external destination. The effect lands in files, a fixture. The fence comparison at the destination was not run on this path.
+- The API server and Postgres as separate restarted processes. Only the controller and the service were killed. The API server ran inside the test process.
+- Protected runners, flowd, workctl and a root-installed launcher. None was used or needed.
+- Process-start timing. A tick took several seconds on this host while a service process started and registered, so the lease was set to 20 s. No latency budget is claimed.
+
+Open decisions: none new. A first-class listing of names that match no held replica remains unsupported.
 
 ## Authenticated API transport and caller binding
 

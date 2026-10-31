@@ -59,6 +59,9 @@ struct Inner {
     stops: Vec<String>,
     next: u64,
     fail_snapshot: bool,
+    /// List every incarnation under a name as its own view, in start order (the real provider's per-incarnation
+    /// record). Off, the double lists one view per name, the running latest.
+    multi_view: bool,
     unknown_on: Option<&'static str>,
 }
 
@@ -272,7 +275,19 @@ impl Backend for Dbl {
             return Err(BackendError::Backend("snapshot unavailable".into()));
         }
         let mut services = Vec::new();
-        if let Some(s) = g.svcs.get(scope.service_id.as_str()) {
+        if let (true, Some(s)) = (g.multi_view, g.svcs.get(scope.service_id.as_str())) {
+            for i in &s.incs {
+                services.push(ServiceView {
+                    scope: scope.clone(),
+                    generation: Generation::new(1),
+                    incarnation: Some(i.id.clone()),
+                    lifecycle: i.lifecycle,
+                    health: HealthState::Unobserved,
+                    exit: None,
+                    note: None,
+                });
+            }
+        } else if let Some(s) = g.svcs.get(scope.service_id.as_str()) {
             let pick = s
                 .incs
                 .iter()
@@ -732,5 +747,102 @@ fn defeat_run_acting_by_service_name_stops_the_wrong_incarnation() {
     // The process the authority never bound was the one stopped, which is the wrong-incarnation control.
     assert_eq!(e.dbl.stops(), vec![foreign.to_string()]);
     assert_ne!(e.dbl.stops(), vec![bound.to_string()]);
+    assert_eq!(e.dbl.lifecycle_of(&bound), Some(Lifecycle::Running));
+}
+
+// Finding closed by `melt-scheduler-real-recovery-run`: a provider that lists every incarnation under a name
+// (the process-backed provider of `scheduler_wiring::real_recovery` does) showed the first view only, so a
+// process started outside the authority beside the bound one was never seen. Both tests below fail on the
+// first-view launcher and pass on the one that reads every view.
+#[test]
+fn an_orphan_listed_after_the_bound_incarnation_is_still_reported_or_stopped() {
+    for policy in [OrphanPolicy::Report, OrphanPolicy::Stop] {
+        let e = Env::new();
+        e.dbl.g().multi_view = true;
+        let l = e.launcher(policy);
+        // The bound incarnation is listed first, the foreign one second.
+        let (r, bound, foreign) = bound_with_foreign(&e, &l);
+        let found = l.reconcile_orphans();
+        match policy {
+            OrphanPolicy::Report => {
+                assert_eq!(
+                    found,
+                    vec![OrphanFinding::Reported {
+                        replica: r.id.clone(),
+                        bound: bound.clone(),
+                        found: foreign.clone()
+                    }]
+                );
+                assert!(e.dbl.stops().is_empty());
+            }
+            OrphanPolicy::Stop => {
+                assert_eq!(
+                    found,
+                    vec![OrphanFinding::Stopped {
+                        replica: r.id.clone(),
+                        incarnation: foreign.clone()
+                    }]
+                );
+                assert_eq!(e.dbl.stops(), vec![foreign.to_string()]);
+            }
+        }
+        assert_eq!(e.dbl.lifecycle_of(&bound), Some(Lifecycle::Running));
+    }
+}
+
+#[test]
+fn a_live_orphan_beside_a_dead_bound_incarnation_is_reported() {
+    let e = Env::new();
+    e.dbl.g().multi_view = true;
+    let l = e.launcher(OrphanPolicy::Report);
+    let (r, bound, foreign) = bound_with_foreign(&e, &l);
+    // The bound process dies. The first view is now a dead one, and the orphan still runs.
+    e.dbl
+        .g()
+        .svcs
+        .values_mut()
+        .flat_map(|s| s.incs.iter_mut())
+        .filter(|i| i.id == bound)
+        .for_each(|i| i.lifecycle = Lifecycle::Exited);
+    assert_eq!(
+        l.reconcile_orphans(),
+        vec![OrphanFinding::Reported {
+            replica: r.id,
+            bound,
+            found: foreign
+        }]
+    );
+}
+
+#[test]
+fn several_live_incarnations_under_a_prepared_name_are_not_adopted_by_guess() {
+    let e = Env::new();
+    e.dbl.g().multi_view = true;
+    let epoch = e.acquire(SESSION_A);
+    let l = e.launcher(OrphanPolicy::Stop);
+    let r = e.reserve(SESSION_A, epoch, REQ1);
+    e.dbl.inject(&svc_name(&r));
+    e.dbl.inject(&svc_name(&r));
+    assert!(matches!(l.lookup(&r.id), Observed::Unknown { .. }));
+    assert!(l
+        .reconcile_orphans()
+        .iter()
+        .all(|f| matches!(f, OrphanFinding::Unobserved { .. })));
+    assert!(e.dbl.stops().is_empty());
+}
+
+#[test]
+fn defeat_run_reading_only_the_first_view_leaves_the_orphan_unseen() {
+    let e = Env::new();
+    e.dbl.g().multi_view = true;
+    let l = e.launcher(OrphanPolicy::Stop);
+    let (_r, bound, foreign) = bound_with_foreign(&e, &l);
+    l.set_defeat(LauncherDefeat::FirstViewOnly);
+    // The old behaviour: the bound incarnation is the first view, so nothing is found and nothing is stopped.
+    assert!(l.reconcile_orphans().is_empty());
+    assert!(e.dbl.stops().is_empty());
+    assert_eq!(e.dbl.lifecycle_of(&foreign), Some(Lifecycle::Running));
+    l.set_defeat(LauncherDefeat::None);
+    assert_eq!(l.reconcile_orphans().len(), 1);
     assert_eq!(e.dbl.lifecycle_of(&bound), Some(Lifecycle::Running));
 }

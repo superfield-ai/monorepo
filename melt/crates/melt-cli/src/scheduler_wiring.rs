@@ -889,7 +889,7 @@ mod tests {
         }
     }
 
-    fn resources(big: bool) -> Resources {
+    pub(super) fn resources(big: bool) -> Resources {
         let d = if big { 1 } else { 0 };
         Resources {
             memory_bytes: if big { 8 << 30 } else { 1 << 28 },
@@ -1323,3 +1323,7 @@ mod real_queue_tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "scheduler_real_recovery.rs"]
+mod real_recovery;
