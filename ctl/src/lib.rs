@@ -612,10 +612,79 @@ pub enum Commands {
     },
 
     // --- Query commands ---
+    /// The plan, as a tree of the groups and features that are not done.
+    ///
+    /// The one read subcommand (owner decision, 31 October 2026). Filters
+    /// compose by intersection: `--ready --unclaimed`, `--claimed --blocked`.
+    /// The header counts are computed from the rows printed under it, and
+    /// `next` draws from the same functions, so the two cannot disagree.
+    ///
+    /// Marks: `+` done, `>` ready, `=` unblocked but held by someone else,
+    /// `~` spinning (the spin guard dropped it), `.` blocked.
+    Show {
+        /// Only ready features: unblocked, barrier-complete, unclaimed by
+        /// anyone else, in pick order.
+        #[arg(long)]
+        ready: bool,
+        /// With `--ready`: also list unblocked features another caller holds.
+        #[arg(long)]
+        include_claimed: bool,
+        /// Only done features (merged or wontfix).
+        #[arg(long)]
+        completed: bool,
+        /// Only features with a live claim, whoever holds it.
+        #[arg(long)]
+        claimed: bool,
+        /// Only features with no live claim.
+        #[arg(long)]
+        unclaimed: bool,
+        /// Only features waiting on a dependency, a group or a barrier.
+        #[arg(long)]
+        blocked: bool,
+        /// Only features at any depth under this group.
+        #[arg(long)]
+        group: Option<String>,
+        /// Only features in this status (proposed, specced, in-progress,
+        /// coded, qa, wontfix, merged).
+        #[arg(long)]
+        status: Option<String>,
+        /// Do not hide done features.
+        #[arg(long)]
+        all: bool,
+        /// The same rows as JSON, for consumption rather than reading.
+        #[arg(long)]
+        json: bool,
+    },
+    /// The next N features to work: touchpoint-safe and parallel-safe, by the
+    /// rule `select-batch` always used. Read-only unless `--claim`.
+    ///
+    /// Names why a feature was left out (claimed, conflict, blocked) so a
+    /// short answer is explained. Draws from the same ready set as `show
+    /// --ready`, so every pick is listed there.
+    Next {
+        /// How many features to pick.
+        #[arg(short = 'n', long = "count", default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..))]
+        n: u32,
+        /// Take the picks: record this caller as `claimed_by` on each and
+        /// advance them to `in-progress` if they have not started.
+        #[arg(long)]
+        claim: bool,
+        /// Hand out work even though trunk has uncommitted changes.
+        #[arg(long)]
+        allow_dirty: bool,
+        /// `release-hygiene-gate`: see `claim --allow-stale-release`.
+        #[arg(long)]
+        allow_stale_release: bool,
+        /// The same answer as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Deprecated alias of `show --ready`; prefer `show`.
     ShowReady,
+    /// Deprecated alias of `show`; prefer `show`.
     ShowWaterfall,
-    /// The whole plan in one call: counts, what is ready, the group/feature
-    /// DAG, and the loop to work it.
+    /// Deprecated: prefer `show` (and `next`). The whole plan in one call:
+    /// counts, what is ready, the group/feature DAG, and the loop to work it.
     ///
     /// Deliberately self-teaching. An agent handed only this output should be
     /// able to act correctly with no skill installed and no other context —
@@ -1009,7 +1078,7 @@ pub enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Pick the best feature to develop next
+    /// Deprecated: prefer `next`. Pick the best feature to develop next
     SelectNext {
         /// Hand out work even though trunk has uncommitted changes.
         #[arg(long)]
@@ -1022,7 +1091,7 @@ pub enum Commands {
         #[arg(long)]
         allow_stale_release: bool,
     },
-    /// Pick primary + speculative features
+    /// Deprecated: prefer `next -n N`. Pick primary + speculative features
     SelectBatch {
         #[arg(long, default_value = "2")]
         max_speculative: usize,
@@ -1131,7 +1200,7 @@ pub enum Commands {
         #[arg(long)]
         force: bool,
     },
-    /// Show where a feature sits in the execution queue
+    /// Deprecated: prefer `show`. Show where a feature sits in the execution queue
     PlanPosition {
         id: String,
     },
@@ -1141,7 +1210,7 @@ pub enum Commands {
     },
     /// Reconcile crashes across the speculative merge queue
     QueueReconcile,
-    /// Dashboard: counts by status, group completion
+    /// Deprecated: prefer `show`. Dashboard: counts by status, group completion
     StatusSummary,
 
     // --- Tier 3: Mutation workflows ---
@@ -1198,7 +1267,8 @@ pub enum Commands {
     Remediate {
         id: String,
     },
-    /// Suggest what to unblock when nothing is ready
+    /// Deprecated: prefer `show --blocked`. Suggest what to unblock when
+    /// nothing is ready
     IdleWork,
 
     // --- Tier 5: Audit ---

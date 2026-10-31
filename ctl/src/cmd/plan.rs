@@ -62,6 +62,134 @@ fn show_plan_feature_json(
     exported
 }
 
+/// The deprecation note the old read subcommands print on stderr, so stdout
+/// (and `--json`) stay machine-readable. Owner decision, 31 October 2026.
+pub(crate) fn deprecated(old: &str, new: &str) {
+    eprintln!(
+        "note: `forgectl {old}` is deprecated (owner decision, 31 October 2026); use `forgectl {new}`."
+    );
+}
+
+/// Every live group with its children and blockers, as `show-plan --json` and
+/// `show --json` both print them.
+fn groups_json(db: &Database) -> Vec<serde_json::Value> {
+    db.groups
+        .iter()
+        .filter(|(id, _)| !db.group_archived(id))
+        .map(|(id, g)| {
+            serde_json::json!({
+                "id": id,
+                "name": g.name,
+                "goal": g.goal,
+                "paths": g.paths,
+                "complete": db.group_complete(id),
+                "blocked_by": db.group_blocked(id),
+                "children": g.children.iter().map(|c| match c {
+                    GroupChild::Feature(f) => serde_json::json!({"feature": f}),
+                    GroupChild::Group(gg) => serde_json::json!({"group": gg}),
+                }).collect::<Vec<_>>(),
+            })
+        })
+        .collect()
+}
+
+/// `forgectl show`'s mark for a row: one character per [`ReadyState`].
+fn state_mark(state: forge_core::ReadyState) -> &'static str {
+    match state {
+        forge_core::ReadyState::Done => "+",
+        forge_core::ReadyState::Ready => ">",
+        forge_core::ReadyState::Claimed => "=",
+        forge_core::ReadyState::Spinning => "~",
+        forge_core::ReadyState::Blocked => ".",
+    }
+}
+
+fn show_row_line(row: &forge_core::FeatureRow) -> String {
+    let mut line = format!(
+        "{} {} [{}] risk={} \u{2014} {}",
+        state_mark(row.state),
+        row.id,
+        row.status,
+        row.risk,
+        truncate_problem(&row.problem, 72)
+    );
+    if !row.waits_on.is_empty() {
+        line.push_str(&format!("  waits on: {}", row.waits_on.join(", ")));
+    }
+    if let Some(by) = &row.claimed_by {
+        line.push_str(&format!("  claimed by {by}"));
+    }
+    line
+}
+
+/// Whether `gid` or any group under it holds a row `show` kept.
+fn group_has_rows(
+    db: &Database,
+    gid: &str,
+    rows: &HashMap<&str, &forge_core::FeatureRow>,
+    seen: &mut HashSet<String>,
+) -> bool {
+    if !seen.insert(gid.to_string()) {
+        return false;
+    }
+    let Some(g) = db.groups.get(gid) else {
+        return false;
+    };
+    g.children.iter().any(|c| match c {
+        GroupChild::Feature(f) => rows.contains_key(f.as_str()),
+        GroupChild::Group(sub) => !db.group_archived(sub) && group_has_rows(db, sub, rows, seen),
+    })
+}
+
+fn print_show_tree(
+    db: &Database,
+    gid: &str,
+    depth: usize,
+    rows: &HashMap<&str, &forge_core::FeatureRow>,
+) {
+    if db.group_archived(gid) || !group_has_rows(db, gid, rows, &mut HashSet::new()) {
+        return;
+    }
+    let Some(group) = db.groups.get(gid) else {
+        return;
+    };
+    let indent = "  ".repeat(depth);
+    let blocked = db.group_blocked(gid);
+    let status = if db.group_complete(gid) {
+        "DONE"
+    } else if !blocked.is_empty() {
+        "BLOCKED"
+    } else {
+        "OPEN"
+    };
+    println!(
+        "{}{} [{}] {}",
+        indent,
+        group.name,
+        status,
+        truncate_problem(&group.goal, 110)
+    );
+    if !blocked.is_empty() {
+        println!("{}  blocked by: {}", indent, blocked.join(", "));
+    }
+    for child in &group.children {
+        match child {
+            GroupChild::Feature(fid) => {
+                if let Some(row) = rows.get(fid.as_str()) {
+                    println!("{}  {}", indent, show_row_line(row));
+                }
+            }
+            GroupChild::Group(sub) => print_show_tree(db, sub, depth + 1, rows),
+        }
+    }
+}
+
+fn parse_show_status(text: &str) -> Result<FeatureStatus, String> {
+    text.parse::<FeatureStatus>().map_err(|_| {
+        format!("Unknown --status '{text}' (expected proposed, specced, in-progress, coded, qa, wontfix or merged)")
+    })
+}
+
 /// Parse and validate a group's completion rule from `--completion`/
 /// `--n-of-m`, the one place this logic lives so `add-group` and
 /// `set-group-completion` cannot drift apart on what counts as valid.
@@ -105,6 +233,7 @@ pub(super) fn supports(command: &Commands) -> bool {
             | Commands::RemoveParallelGroup { .. }
             | Commands::ListGroups
             | Commands::ShowGroup { .. }
+            | Commands::Show { .. }
             | Commands::ShowReady
             | Commands::ShowPlan { .. }
             | Commands::ShowWaterfall
@@ -608,12 +737,221 @@ pub(super) fn execute(
             }
         }
 
+        Commands::Show {
+            ready,
+            include_claimed,
+            completed,
+            claimed,
+            unclaimed,
+            blocked,
+            group,
+            status,
+            all,
+            json,
+        } => {
+            let status = match status.as_deref().map(parse_show_status).transpose() {
+                Ok(s) => s,
+                Err(e) => {
+                    println!("{e}");
+                    return CommandOutcome::refused();
+                }
+            };
+            if include_claimed && !ready {
+                println!("--include-claimed widens --ready; pass both.");
+                return CommandOutcome::refused();
+            }
+            let filter = forge_core::ShowFilter {
+                ready,
+                include_claimed,
+                completed,
+                claimed,
+                unclaimed,
+                blocked,
+                group,
+                status,
+                all,
+            };
+            let caller = caller_of(agent);
+            // Archived records are stubs: the plan's path-derived tree has
+            // them, `show` does not list them.
+            let view = match db.show_view(Some(caller), now, &filter) {
+                Ok(v) => v,
+                Err(e) => {
+                    println!("{e}");
+                    return CommandOutcome::refused();
+                }
+            };
+            let archived = db
+                .features
+                .keys()
+                .filter(|id| db.feature_archived(id))
+                .count();
+            let ready_ids: Vec<&str> = view
+                .rows
+                .iter()
+                .filter(|r| r.state == forge_core::ReadyState::Ready)
+                .map(|r| r.id.as_str())
+                .collect();
+            if json {
+                let features: Vec<serde_json::Value> = view
+                    .rows
+                    .iter()
+                    .map(|row| {
+                        let f = &db.features[&row.id];
+                        let mut v = serde_json::to_value(row).expect("row is JSON");
+                        let o = v.as_object_mut().expect("row is an object");
+                        o.insert("ready".into(), (row.state == forge_core::ReadyState::Ready).into());
+                        o.insert("depends_on".into(), serde_json::json!(f.dependencies));
+                        o.insert("barriers".into(), serde_json::json!(f.barriers));
+                        // The raw holder, expired or not, as `show-plan --json`
+                        // printed it: the cheap loop reaps on it.
+                        o.insert("claimed_by".into(), serde_json::json!(f.claimed_by));
+                        let cs = claim_state(f, now);
+                        o.insert("claim_state".into(), claim_state_label(&cs).into());
+                        o.insert("claim_reclaimable".into(), cs.is_reclaimable().into());
+                        v
+                    })
+                    .collect();
+                let out = serde_json::json!({
+                    "filter": {
+                        "ready": ready, "include_claimed": include_claimed,
+                        "completed": completed, "claimed": claimed,
+                        "unclaimed": unclaimed, "blocked": blocked,
+                        "group": filter.group, "status": filter.status.map(|s| s.to_string()),
+                        "all": all,
+                    },
+                    "caller": caller,
+                    "summary": {
+                        "features_shown": view.counts.total,
+                        "features_ready": view.counts.ready,
+                        "features_claimed_unblocked": view.counts.claimed,
+                        "features_spinning": view.counts.spinning,
+                        "features_blocked": view.counts.blocked,
+                        "features_done": view.counts.done,
+                        "features_total": db.features.len(),
+                        "features_archived": archived,
+                        "groups_total": db.groups.len(),
+                        "groups_complete": db.groups.keys().filter(|g| db.group_complete(g)).count(),
+                    },
+                    "ready": ready_ids,
+                    "claimed_unblocked": view.rows.iter()
+                        .filter(|r| r.state == forge_core::ReadyState::Claimed)
+                        .map(|r| r.id.as_str()).collect::<Vec<_>>(),
+                    "groups": groups_json(db),
+                    "features": features,
+                });
+                return match serde_json::to_string_pretty(&out) {
+                    Ok(j) => {
+                        println!("{j}");
+                        CommandOutcome::ok()
+                    }
+                    Err(e) => {
+                        eprintln!("Error: {e}");
+                        CommandOutcome::failed()
+                    }
+                };
+            }
+
+            let c = &view.counts;
+            println!(
+                "SHOW \u{2014} {} feature(s): {} ready, {} unblocked but claimed, {} blocked, {} spinning, {} done",
+                c.total, c.ready, c.claimed, c.blocked, c.spinning, c.done
+            );
+            let mut active: Vec<String> = Vec::new();
+            for (on, name) in [
+                (ready, "ready"),
+                (include_claimed, "include-claimed"),
+                (completed, "completed"),
+                (claimed, "claimed"),
+                (unclaimed, "unclaimed"),
+                (blocked, "blocked"),
+                (all, "all"),
+            ] {
+                if on {
+                    active.push(name.to_string());
+                }
+            }
+            if let Some(g) = &filter.group {
+                active.push(format!("group={g}"));
+            }
+            if let Some(s) = filter.status {
+                active.push(format!("status={s}"));
+            }
+            println!(
+                "  filter: {}; {} of {} features in the plan{}",
+                if active.is_empty() {
+                    "incomplete work".to_string()
+                } else {
+                    active.join(", ")
+                },
+                c.total,
+                db.features.len(),
+                if archived > 0 {
+                    format!(" ({archived} archived)")
+                } else {
+                    String::new()
+                }
+            );
+            if view.rows.is_empty() {
+                println!("  Nothing matches.");
+                return CommandOutcome::ok();
+            }
+            let by_id: HashMap<&str, &forge_core::FeatureRow> =
+                view.rows.iter().map(|r| (r.id.as_str(), r)).collect();
+            if !ready_ids.is_empty() {
+                println!();
+                println!("READY, in pick order");
+                for id in &ready_ids {
+                    println!("  {}", show_row_line(by_id[id]));
+                }
+            }
+            let held: Vec<&forge_core::FeatureRow> = view
+                .rows
+                .iter()
+                .filter(|r| r.state == forge_core::ReadyState::Claimed)
+                .collect();
+            if !held.is_empty() {
+                println!();
+                println!("UNBLOCKED BUT CLAIMED ({}), held by someone else", held.len());
+                for r in held {
+                    println!("  {}", show_row_line(r));
+                }
+            }
+            let roots = match ordered_root_groups(db) {
+                Ok(r) => r,
+                Err(e) => {
+                    println!("Error: {}", e);
+                    return CommandOutcome::failed();
+                }
+            };
+            println!();
+            println!("THE PLAN");
+            for gid in &roots {
+                print_show_tree(db, gid, 1, &by_id);
+            }
+            let loose: Vec<&forge_core::FeatureRow> = view
+                .rows
+                .iter()
+                .filter(|r| r.group.is_none())
+                .collect();
+            if !loose.is_empty() {
+                println!("  UNGROUPED ({})", loose.len());
+                for r in loose {
+                    println!("    {}", show_row_line(r));
+                }
+            }
+            println!();
+            println!("  +=done  >=ready  =unblocked but claimed  ~=spinning  .=blocked");
+            CommandOutcome::ok()
+        }
+
         Commands::ShowReady => {
+            deprecated("show-ready", "show --ready");
             // Normalized through `caller_of`, as on trunk before this feature:
             // the arm takes an `Option`, and a caller that supplied none must
             // read its own claim the same way `tick` and `claim` do rather than
             // seeing every live claim as somebody else's.
-            let ready = db.ready_features_for(Some(caller_of(agent)), now);
+            let ready = db.ready_ids(Some(caller_of(agent)), now, false);
             if ready.is_empty() {
                 println!("No features ready to develop.");
             } else {
@@ -632,6 +970,7 @@ pub(super) fn execute(
         }
 
         Commands::ShowPlan { json } => {
+            deprecated("show-plan", "show (and `next`)");
             // Same normalization as `ShowReady` above, and for the same reason.
             let caller = caller_of(agent);
             let ready = db.ready_ordered(Some(caller), now);
@@ -686,25 +1025,7 @@ pub(super) fn execute(
                         )
                     })
                     .collect();
-                let groups: Vec<serde_json::Value> = db
-                    .groups
-                    .iter()
-                    .filter(|(id, _)| !db.group_archived(id))
-                    .map(|(id, g)| {
-                        serde_json::json!({
-                            "id": id,
-                            "name": g.name,
-                            "goal": g.goal,
-                            "paths": g.paths,
-                            "complete": db.group_complete(id),
-                            "blocked_by": db.group_blocked(id),
-                            "children": g.children.iter().map(|c| match c {
-                                GroupChild::Feature(f) => serde_json::json!({"feature": f}),
-                                GroupChild::Group(gg) => serde_json::json!({"group": gg}),
-                            }).collect::<Vec<_>>(),
-                        })
-                    })
-                    .collect();
+                let groups = groups_json(db);
                 let release_due: Vec<serde_json::Value> = crate::release_due_groups(db, &trunk)
                     .into_iter()
                     .map(|g| {
@@ -961,6 +1282,7 @@ pub(super) fn execute(
         }
 
         Commands::ShowWaterfall => {
+            deprecated("show-waterfall", "show");
             let roots = match ordered_root_groups(db) {
                 Ok(r) => r,
                 Err(e) => {

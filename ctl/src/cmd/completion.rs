@@ -1203,7 +1203,8 @@ pub(super) fn execute(
         }
 
         Commands::IdleWork => {
-            let ready = db.ready_features();
+            super::plan::deprecated("idle-work", "show --blocked");
+            let ready = db.ready_ids(Some(caller_of(agent)), now, false);
             if !ready.is_empty() {
                 println!("Features ready to develop:");
                 for id in &ready {

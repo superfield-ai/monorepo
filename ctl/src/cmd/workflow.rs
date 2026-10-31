@@ -76,7 +76,8 @@ async fn futures_select_first<F: std::future::Future<Output = i32> + Unpin>(
 pub(super) fn supports(command: &Commands) -> bool {
     matches!(
         command,
-        Commands::SyncBranch { .. }
+        Commands::Next { .. }
+            | Commands::SyncBranch { .. }
             | Commands::RunCi { .. }
             | Commands::SyncAll { .. }
             | Commands::SyncAllFeatures
@@ -453,11 +454,105 @@ pub(super) fn execute(
             print_tree_report(&tree_report(db), porcelain, json)
         }
 
+        Commands::Next {
+            n,
+            claim,
+            allow_dirty,
+            allow_stale_release,
+            json,
+        } => {
+            if claim && refuse_on_dirty_trunk(db, allow_dirty, "next") {
+                return CommandOutcome::refused();
+            }
+            let caller = caller_of(agent);
+            let n = n as usize;
+            let sel = db.next_n(Some(caller), now, n);
+            if json {
+                let pick = |i: usize, id: &String| {
+                    let f = &db.features[id];
+                    serde_json::json!({
+                        "id": id,
+                        "role": if i == 0 { "primary" } else { "speculative" },
+                        "status": f.status.to_string(),
+                        "risk": f.risk,
+                        "problem": f.problem,
+                        "branch": f.branch_name,
+                        "touchpoints": f.expected_touchpoints,
+                        "position": db.group_position(id),
+                    })
+                };
+                let out = serde_json::json!({
+                    "n": n,
+                    "picks": sel.picks.iter().enumerate().map(|(i, id)| pick(i, id)).collect::<Vec<_>>(),
+                    "skipped": sel.skipped.iter().map(|s| serde_json::json!({
+                        "id": s.id, "kind": s.reason.kind(), "reason": s.reason.explain(),
+                    })).collect::<Vec<_>>(),
+                    "blocked": sel.blocked.iter().map(|(id, w)| serde_json::json!({
+                        "id": id, "waits_on": w,
+                    })).collect::<Vec<_>>(),
+                });
+                println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
+            } else {
+                if sel.picks.is_empty() {
+                    println!("No features ready to develop.");
+                }
+                for (i, id) in sel.picks.iter().enumerate() {
+                    let f = &db.features[id];
+                    let label = if i == 0 { "PRIMARY" } else { "SPEC" };
+                    println!(
+                        "  {} {} [{}] {} (risk={})",
+                        label,
+                        id,
+                        f.status,
+                        one_line(&f.problem),
+                        f.risk
+                    );
+                    if let Some(pos) = db.group_position(id) {
+                        println!("    {}", pos);
+                    }
+                }
+                if sel.picks.len() < n {
+                    println!(
+                        "  Asked for {}, found {}. Left out, and why:",
+                        n,
+                        sel.picks.len()
+                    );
+                }
+                for s in &sel.skipped {
+                    println!("  SKIP ({}) {}: {}", s.reason.kind(), s.id, s.reason.explain());
+                }
+                for (id, waits) in sel.blocked.iter().take(5) {
+                    println!("  SKIP (blocked) {}: waits on {}", id, waits.join(", "));
+                }
+                if sel.blocked.len() > 5 {
+                    println!(
+                        "  ... and {} more blocked (forgectl show --blocked)",
+                        sel.blocked.len() - 5
+                    );
+                }
+            }
+            if !claim || sel.picks.is_empty() {
+                return CommandOutcome::ok();
+            }
+            let Some(note) = release_gate(db, allow_stale_release) else {
+                return CommandOutcome::refused();
+            };
+            for id in &sel.picks {
+                let displaced = claim_feature(db, id, caller, now);
+                record_claim_override(db, id, note.clone());
+                if !json {
+                    print_claim_taken(id, caller, displaced);
+                }
+            }
+            CommandOutcome::changed()
+        }
+
         Commands::SelectNext {
             allow_dirty,
             claim,
             allow_stale_release,
         } => {
+            super::plan::deprecated("select-next", "next");
             if refuse_on_dirty_trunk(db, allow_dirty, "select-next") {
                 return CommandOutcome::refused();
             }
@@ -500,6 +595,7 @@ pub(super) fn execute(
             claim,
             explain,
         } => {
+            super::plan::deprecated("select-batch", "next -n N");
             if refuse_on_dirty_trunk(db, allow_dirty, "select-batch") {
                 return CommandOutcome::refused();
             }
@@ -827,6 +923,7 @@ pub(super) fn execute(
         }
 
         Commands::PlanPosition { id } => {
+            super::plan::deprecated("plan-position", "show --group <id>");
             // A feature's group is found by scanning every group's children
             // for a reference to it, and a stub group's children are empty —
             // so the group tree has to be real before the question can be
@@ -905,9 +1002,10 @@ pub(super) fn execute(
         }
 
         Commands::StatusSummary => {
+            super::plan::deprecated("status-summary", "show");
             let total = db.features.len();
             let done = db.features.values().filter(|f| f.status.is_done()).count();
-            let ready = db.ready_features().len();
+            let ready = db.ready_ids(Some(caller_of(agent)), now, false).len();
             let total_groups = db.groups.len();
             let complete_groups = db.groups.keys().filter(|id| db.group_complete(id)).count();
 
