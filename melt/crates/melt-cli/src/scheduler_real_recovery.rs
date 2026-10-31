@@ -238,10 +238,15 @@ impl ProcBackend {
     }
 
     /// Start a process under `name` without the authority: no reservation, no binding, no credential.
-    pub(super) fn start_outside_the_authority(&self, name: &str) -> (String, u32) {
+    pub(super) fn start_outside_the_authority(
+        &self,
+        name: &str,
+        extra: &BTreeMap<String, String>,
+    ) -> (String, u32) {
         let _g = self.lock();
         let mut v = self.read(name).expect("the service exists");
-        let env: BTreeMap<String, String> = serde_json::from_value(v["env"].clone()).unwrap();
+        let mut env: BTreeMap<String, String> = serde_json::from_value(v["env"].clone()).unwrap();
+        env.extend(extra.clone());
         let n = v["incs"].as_array().unwrap().len();
         let inc = digest_uuid(&format!("foreign:{name}:{n}:{:?}", Instant::now()));
         let (pid, start) = self.spawn(name, &inc, &env);
@@ -301,18 +306,19 @@ impl ProcBackend {
 }
 
 impl DurableRecord for ProcBackend {
-    fn current_generation(&self, _: &str, scope: &Scope) -> Option<Generation> {
-        self.read(scope.service_id.as_str())
-            .and_then(|v| Generation::new(v["generation"].as_u64()?))
+    fn current_generation(&self, _: &str, _: &Scope) -> Option<Generation> {
+        // The generation is the deployment's and is known before any replica's service exists. The authority
+        // asks about the worker type's scope, and a replica's service is named `<type>-r<n>`.
+        Generation::new(1)
     }
-    fn holds(&self, _: &str, scope: &Scope, inc: &IncarnationId) -> bool {
-        self.incarnations(scope.service_id.as_str())
+    fn holds(&self, _: &str, _: &Scope, inc: &IncarnationId) -> bool {
+        self.all_incarnations()
             .iter()
             .any(|i| i.0 == inc.to_string())
     }
-    fn liveness(&self, _: &str, scope: &Scope, inc: &IncarnationId) -> Liveness {
+    fn liveness(&self, _: &str, _: &Scope, inc: &IncarnationId) -> Liveness {
         match self
-            .incarnations(scope.service_id.as_str())
+            .all_incarnations()
             .iter()
             .find(|i| i.0 == inc.to_string())
         {
@@ -672,8 +678,8 @@ fn run_controller() {
     let settings = Settings {
         grant_node: "grant-root".into(),
         grant_limits: resources(true),
-        lease_ms: 2_000,
-        renew_ms: 500,
+        lease_ms: 20_000,
+        renew_ms: 5_000,
         worker_max: [(AGENT.to_owned(), 2)].into_iter().collect(),
     };
     let (authority, _) = Reservations::open(
@@ -748,12 +754,20 @@ fn run_controller() {
             parts.push("fenced".into());
         }
         parts.push(format!("held={}", r.held));
+        for o in &r.observations {
+            parts.push(format!("obs=[{o}]"));
+        }
+        parts.push(format!("orphan_pass_findings={}", findings.len()));
         for f in findings {
             parts.push(format!("finding={f:?}"));
         }
         let s = parts.join(" ");
         if s != last {
-            line(&log, &s);
+            let ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() % 1_000_000)
+                .unwrap_or(0);
+            line(&log, &format!("t={ms} {s}"));
             last = s;
         }
     });
@@ -819,7 +833,7 @@ struct Rig {
     helpers: Vec<std::thread::JoinHandle<()>>,
     controllers: AtomicU32,
     started: Mutex<Vec<u32>>,
-    _dir: Dir,
+    _dir: Option<Dir>,
 }
 
 impl Drop for Rig {
@@ -840,6 +854,10 @@ impl Drop for Rig {
         }
         for h in self.helpers.drain(..) {
             let _ = h.join();
+        }
+        // MELT_RR_KEEP=1 keeps the run directory (logs, provider records) for a post-mortem.
+        if std::env::var("MELT_RR_KEEP").as_deref() == Ok("1") {
+            std::mem::forget(self._dir.take());
         }
     }
 }
@@ -983,7 +1001,7 @@ impl Rig {
             helpers,
             controllers: AtomicU32::new(0),
             started: Mutex::new(Vec::new()),
-            _dir: dir,
+            _dir: Some(dir),
         })
     }
 
@@ -1127,7 +1145,10 @@ fn lost_completion_with_both_restarted(dedupe: bool) -> Option<Lost> {
             && rig.backend.all_incarnations().iter().all(|i| !i.3)
     });
     let first = rig.backend.all_incarnations()[0].0.clone();
-    // The controller dies too, with the completion still unreported.
+    // The controller reports one pass, so its epoch is known. Then it dies too, with the completion unreported.
+    wait_for("the first controller reports a pass", 90, || {
+        epoch_of(&read(&log1)).is_some()
+    });
     rig.kill9(c1);
     let first_epoch = epoch_of(&read(&log1)).expect("the first controller held an epoch");
     assert_ne!(
@@ -1237,7 +1258,13 @@ fn orphan_beside_a_bound_replica(
         assert_eq!(w.len(), 1, "{w:?}");
         w[0].clone()
     };
-    let (foreign, foreign_pid) = rig.backend.start_outside_the_authority(&name);
+    let (foreign, foreign_pid) = rig.backend.start_outside_the_authority(
+        &name,
+        &BTreeMap::from([
+            ("MELT_RR_DIR".to_owned(), rig.base.display().to_string()),
+            ("MELT_RR_API".to_owned(), rig.addr.to_string()),
+        ]),
+    );
     assert_ne!(foreign, bound);
     // The controller dies and a new process takes over, so a successor finds the orphan.
     rig.kill9(c1);
