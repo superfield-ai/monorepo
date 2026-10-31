@@ -796,6 +796,36 @@ fn unobserved_cancellation_stays_failed_across_a_restart_and_keeps_its_fence() {
     assert!(!process_alive(&rt2, "l2"));
 }
 
+/// A recorded pid that the kernel has since reused as the thread id of another process is not the
+/// recorded process. Pinning it used to fail with EINVAL, which stuck a recovery as `Failed`; it is now
+/// absent, as a pid that no longer exists is.
+#[test]
+fn a_recorded_pid_reused_as_a_thread_id_is_absent_not_an_error() {
+    use fastenv::recovery::ProcessProbe;
+    let probe = fastenv::recovery::LinuxProbe::new(Path::new("/sys/fs/cgroup"), "");
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+    let t = std::thread::spawn(move || {
+        // SAFETY: gettid takes no arguments.
+        tx.send(unsafe { libc::gettid() } as u32).unwrap();
+        let _ = done_rx.recv();
+    });
+    let tid = rx.recv().unwrap();
+    assert_ne!(
+        tid,
+        std::process::id(),
+        "the helper is not the group leader"
+    );
+    let pinned = probe.pin(tid);
+    drop(done_tx);
+    t.join().unwrap();
+    assert!(
+        matches!(pinned, Ok(None)),
+        "a thread id is not a process: {:?}",
+        pinned.map(|p| p.is_some())
+    );
+}
+
 #[test]
 fn recovery_adopts_nothing_and_ends_every_open_scope() {
     let fx = fixture();
@@ -1387,8 +1417,19 @@ wait
 
     fn real_subtree() -> Box<dyn Subtree> {
         Box::new(CgroupSubtree {
-            settle: Duration::from_secs(20),
+            settle: REAL_SETTLE,
         })
+    }
+
+    /// Cancel a scope and fail with what was still alive when the settle deadline expired, not only the
+    /// report's outcomes. The assertion keeps its meaning: every scope of the closure was observed empty.
+    fn cancel_closed(&self, rt: &NestRuntime, id: &str) {
+        let report = rt.cancel(id).unwrap();
+        assert!(
+            report.complete(),
+            "cancel of {id} left scopes not observed empty within {REAL_SETTLE:?}: {report:?}; still alive under the rig's cgroup: {}",
+            cgroups::describe_live(&self.cg)
+        );
     }
 
     fn start(&self, rt: &NestRuntime) -> VerifiedParent {
@@ -1448,6 +1489,12 @@ wait
         [l2, l3, l2b]
     }
 }
+
+/// The deadline for a real kill to be observed. The wait ends the moment the subtree reads empty, so
+/// this is only ever spent when something is stuck: on a healthy host the kill settles in milliseconds
+/// (see "The nested kill settle under load, pinned" in crates/fastenv/docs/service-seam.md). It is large
+/// because a host stalled for minutes (a 190 s suite run was seen) makes any short fixed budget a flake.
+const REAL_SETTLE: Duration = Duration::from_secs(180);
 
 fn reply_of(report: &str) -> &str {
     report
@@ -1526,8 +1573,7 @@ fn grant_host_runtime_clusters_repeat_ports_nest_one_pid_level_and_cancel_by_sub
         SubtreeState::Live { .. }
     ));
     // Stopping the l2 cluster ends l2 and l3 only.
-    let report = rt.cancel("l2").unwrap();
-    assert!(report.complete(), "{report:?}");
+    rig.cancel_closed(&rt, "l2");
     assert_eq!(
         cgroups::observe_subtree(&l2.cgroup.aggregate),
         SubtreeState::RecursivelyEmpty
@@ -1556,8 +1602,7 @@ fn grant_host_runtime_clusters_repeat_ports_nest_one_pid_level_and_cancel_by_sub
     );
     assert!(late.is_err(), "nothing is admitted under a closed subtree");
     // Cancelling the root ends everything and the inventory sees nothing left.
-    let report = rt.cancel("l1").unwrap();
-    assert!(report.complete(), "{report:?}");
+    rig.cancel_closed(&rt, "l1");
     assert_eq!(
         rt.observe_subtree("l1").unwrap(),
         SubtreeState::RecursivelyEmpty
@@ -1590,7 +1635,11 @@ fn grant_host_runtime_daemon_recovery_adopts_nothing_and_ends_the_real_subtree()
         "a restarted runtime adopts nothing by name"
     );
     let report = rt2.recover().unwrap();
-    assert!(report.complete(), "{report:?}");
+    assert!(
+        report.complete(),
+        "recovery left scopes not observed empty within {REAL_SETTLE:?}: {report:?}; still alive under the rig's cgroup: {}",
+        cgroups::describe_live(&rig.cg)
+    );
     for c in [&l2, &l3] {
         assert_eq!(
             cgroups::observe_subtree(&c.cgroup.aggregate),
@@ -1600,6 +1649,89 @@ fn grant_host_runtime_daemon_recovery_adopts_nothing_and_ends_the_real_subtree()
         );
     }
     assert!(rt2.inventory().clean(), "{:?}", rt2.inventory());
+}
+
+/// A real subtree whose kill lands `delay` after it is asked for, as on a host that stalls the teardown.
+struct DelayedKill {
+    inner: CgroupSubtree,
+    delay: Duration,
+}
+
+impl Subtree for DelayedKill {
+    fn terminate(&self, node: &NodeView) -> io::Result<()> {
+        if let Some(aggregate) = node.cgroup.clone() {
+            let delay = self.delay;
+            std::thread::spawn(move || {
+                std::thread::sleep(delay);
+                let _ = cgroups::kill_subtree(&aggregate);
+            });
+        }
+        Ok(())
+    }
+    fn observe(&self, node: &NodeView) -> SubtreeState {
+        self.inner.observe(node)
+    }
+}
+
+#[test]
+fn grant_host_runtime_a_slow_teardown_is_waited_for_and_an_expired_budget_names_what_was_alive() {
+    let name = "grant_host_runtime_a_slow_teardown_is_waited_for_and_an_expired_budget_names_what_was_alive";
+    let Some(rig) = grant_rig(name) else {
+        return;
+    };
+    // A kill that lands 4 s after it is asked for is waited for: the wait ends when the subtree reads empty.
+    let slow = || {
+        Box::new(DelayedKill {
+            inner: CgroupSubtree {
+                settle: REAL_SETTLE,
+            },
+            delay: Duration::from_secs(4),
+        }) as Box<dyn Subtree>
+    };
+    let rt = rig.runtime("journal", slow());
+    let l1 = rig.start(&rt);
+    let [_l2, l3, _l2b] = rig.cluster(&rt, &l1);
+    let began = std::time::Instant::now();
+    rig.cancel_closed(&rt, "l1");
+    assert!(
+        began.elapsed() >= Duration::from_secs(4),
+        "the cancel returned before the delayed kill could have landed"
+    );
+    assert_eq!(
+        cgroups::observe_subtree(&l3.cgroup.aggregate),
+        SubtreeState::RecursivelyEmpty
+    );
+
+    // Defeat: the same stall against a budget it exceeds. The cancel is not complete, the scopes keep
+    // their fence, and `describe_live` names the processes that were standing at the deadline.
+    let rig2 = grant_rig(name).expect("the first rig ran, so the second does");
+    let short = Box::new(DelayedKill {
+        inner: CgroupSubtree {
+            settle: Duration::from_millis(300),
+        },
+        delay: Duration::from_secs(4),
+    });
+    let rt2 = rig2.runtime("journal", short);
+    let l1b = rig2.start(&rt2);
+    let _ = rig2.cluster(&rt2, &l1b);
+    let report = rt2.cancel("l1").unwrap();
+    assert!(
+        !report.complete(),
+        "a budget shorter than the teardown is not complete: {report:?}"
+    );
+    let alive = cgroups::describe_live(&rig2.cg);
+    assert!(
+        alive.contains("pid "),
+        "the expired budget must say what was alive: {alive}"
+    );
+    // Calling again retries, and once the kill has landed the closure is observed empty.
+    std::thread::sleep(Duration::from_secs(5));
+    let again = rt2.cancel("l1").unwrap();
+    assert!(
+        again.complete(),
+        "{again:?}: {}",
+        cgroups::describe_live(&rig2.cg)
+    );
 }
 
 /// A process the test owns, placed in a scope's leaf cgroup. It sits outside every PID namespace the
