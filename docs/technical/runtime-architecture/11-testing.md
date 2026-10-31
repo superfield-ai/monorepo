@@ -82,3 +82,53 @@ Use a local monotonic observer for lifecycle durations and correlation with prod
 | Telemetry failure          | Queue bounds, dropped samples, bounded stop time, collector CPU/storage and sender overhead                                             |
 
 Collect at least 1,000 successful attempts per latency condition plus failures, repeat on at least three runs, and publish sample size and uncertainty with percentiles. These are baseline experiments, not universal capacity guarantees. Measure power/energy only with a documented host method and workload boundary; until then energy efficiency is a hypothesis. The end-to-end budget test deliberately delays readiness and credentials while keeping exec fast; it must fail even when the launch-only budget passes.
+
+## Measured baseline, 31 October 2026
+
+Tier: advisory developer host. Commit `396afa10`, kernel 6.8.0-146-generic, three runs of 1000 attempts per condition (3000 per condition), `efficiency-bench --attempts 1000 --runs 3 --tier both --idle-ms 5000 --defeat`, wall time 135 s. The host load average was about 28 during the run, so every time is a loaded-host number. `host` is a real child process started by the developer uid. `grant_host` goes through the installed `fastenv-ns` with `FASTENV_HOST_GRANT=1`. Neither is a protected result. The harness is `crates/fastenv/src/bin/efficiency-bench.rs`, described under "Efficiency benchmark, as implemented" in `crates/fastenv/docs/service-seam.md`. Raw per-attempt records stay out of git.
+
+All 18 conditions had 3000 successes, 0 failed and 0 censored attempts. Telemetry drops (bounded 256-row queue, deliberately slow sink) kept their attempts in the denominator: they are the `tdrop` column. Values are pooled p50 and p99 in microseconds with a bootstrap 95 percent interval. Sample size is 3000 successes per row.
+
+| Tier       | Measure                    | Condition   | p50 (95% CI)        | p99 (95% CI)           | tdrop |
+| ---------- | -------------------------- | ----------- | ------------------- | ---------------------- | ----- |
+| host       | launch                     | warm        | 271 (267-275)       | 1605 (1037-2362)       | 0     |
+| host       | launch                     | cold        | 378 (373-383)       | 3659 (3259-4250)       | 0     |
+| host       | launch                     | concurrent8 | 415 (410-420)       | 3532 (3264-3748)       | 506   |
+| host       | prepare-to-ready           | warm        | 15 (15-15)          | 38 (34-51)             | 1878  |
+| host       | prepare-to-ready           | cold        | 403 (401-406)       | 726 (679-867)          | 0     |
+| host       | prepare-to-ready           | concurrent8 | 921 (906-944)       | 4910 (4095-7164)       | 0     |
+| host       | queue-to-first-useful-work | warm        | 21 (21-21)          | 39 (34-41)             | 1354  |
+| host       | queue-to-first-useful-work | cold        | 393 (391-395)       | 560 (539-582)          | 0     |
+| host       | queue-to-first-useful-work | concurrent8 | 994 (976-1012)      | 6058 (4209-8430)       | 0     |
+| grant_host | launch                     | warm        | 1680 (1673-1687)    | 7432 (6649-8665)       | 0     |
+| grant_host | launch                     | cold        | 1748 (1739-1758)    | 7070 (6323-8427)       | 0     |
+| grant_host | launch                     | concurrent8 | 7629 (7484-7738)    | 22901 (21120-24782)    | 0     |
+| grant_host | prepare-to-ready           | warm        | 19 (19-19)          | 35 (31-50)             | 1407  |
+| grant_host | prepare-to-ready           | cold        | 3268 (3254-3286)    | 115519 (40305-173135)  | 0     |
+| grant_host | prepare-to-ready           | concurrent8 | 11461 (11222-11731) | 38491 (35806-47952)    | 0     |
+| grant_host | queue-to-first-useful-work | warm        | 40 (39-40)          | 84 (74-100)            | 395   |
+| grant_host | queue-to-first-useful-work | cold        | 4223 (4092-4357)    | 155466 (106973-220212) | 0     |
+| grant_host | queue-to-first-useful-work | concurrent8 | 14621 (14046-15063) | 490873 (448339-501269) | 0     |
+
+Reading the numbers:
+
+- **Launch against the proposed targets.** Every launch condition meets p50 under 300 ms and p99 under 1 s on both tiers. The launched program is a tiny fixture, so this is the floor of the exec path and says nothing about a real application image.
+- **Full path against its proposed budget (p50 500 ms, p99 2 s, owner decision open).** Everything passes at the fixture tier because the credential and application stages are fixtures with no real work. The number is a floor, not a response-time claim.
+- **Defeat run (host tier, 24 attempts).** With credentials and readiness delayed and exec fast, the launch-only SLO passed (p50 457 us, p99 1644 us) and the full-path SLO failed (p50 991921 us above 500000 us, p99 censored because 4 of 24 attempts failed). All 24 full-path attempts had dropped telemetry and still counted. The same defeat is a unit test in `efficiency::tests`.
+- **Across-run spread.** The per-run p50 standard deviation is in the raw summary. It is 1.5 us to 6.2 ms depending on the row, and the concurrent grant-host rows are the least stable (loaded host).
+
+Overhead:
+
+- **Idle.** The harness plus one warm worker: host tier 2 processes, 5 threads, 13040 kB resident. Grant-host tier 2 processes, 5 threads, 14920 kB resident. CPU in the 5 s window is below the 10 ms `/proc` resolution (reported 0, not a claim of zero).
+- **Storage, ten services sharing one 1 MiB layer (fixture tier).** Logical 12820480 bytes, physical 3383296 bytes, writable layers 655360, raw logs 163840, redacted logs 163840, journal 40960, volumes 1310720.
+- **CPU per attempt** (process CPU over attempts): host launch 324 to 444 us, grant-host launch 1.8 to 3.2 ms. Full per-condition values are in the raw summary.
+- **Energy: unproven.** No documented power method (no RAPL or meter workflow) exists for this host. Energy efficiency stays a hypothesis.
+
+Not measured, and why:
+
+- Cold image or unpack: no OCI image is unpacked and the page cache cannot be dropped without root. The cold condition is a fresh copy of the program.
+- Real credential activation (CCSD), the Melt scheduler queue, and real application initialization: fixture stages stand in.
+- Disk pressure: the concurrent condition adds CPU and process pressure only.
+- Relay, monitor, API request and shared-controller idle costs: none of those run in this harness.
+- Protected tier: not run and not required (decision of 31 October 2026). Nothing above is protected evidence.
+- Quiet-host timings: the run shared the host with other jobs.
