@@ -165,6 +165,26 @@ fn main() -> ExitCode {
                 }
             }
         }
+        Some("native-default-gate") => {
+            // Reports the gate in front of the native default. It changes no default and reads no owner decision:
+            // that stays open until canon records it (melt/docs/design/deploy.md, "Native default gate").
+            let mut input = melt_runtime::native_default_gate::today();
+            match args.get(1).map(String::as_str) {
+                None => {}
+                Some("--base") if args.len() == 3 => input.cutover_base = args[2].clone(),
+                _ => return usage(),
+            }
+            let verdict = melt_runtime::native_default_gate::evaluate(&input);
+            print!(
+                "{}",
+                melt_runtime::native_default_gate::report(&input, &verdict)
+            );
+            if verdict.accepted() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(1)
+            }
+        }
         Some("prune") if args.get(1).map(String::as_str) == Some("report") => {
             use std::io::Read;
             let mut input = String::new();
@@ -255,7 +275,7 @@ fn main() -> ExitCode {
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage: melt new <name> | melt check [--strict] | melt init-host --port N --out DIR [flags] | melt deploy [status|stop] <spec.yaml> | melt deploy import-compose|export-compose <file> | melt migrate seed|check|status [--file db/seed.json] | melt prune report --port N [flags] | melt doctor [dir] | melt lint-tests [dir] | melt fixtures check [dir] | melt new-upgrade <name> | melt runbook validate <file> | melt runbook emit <name> | melt runbook todo <step-id> | melt runbook step|gate|attest|status | melt telemetry top|findings|search|trace|explain|changes|metrics (see melt/docs/debugging.md)"
+        "usage: melt new <name> | melt check [--strict] | melt init-host --port N --out DIR [flags] | melt deploy [status|stop] <spec.yaml> | melt deploy import-compose|export-compose <file> | melt native-default-gate [--base SHA] | melt migrate seed|check|status [--file db/seed.json] | melt prune report --port N [flags] | melt doctor [dir] | melt lint-tests [dir] | melt fixtures check [dir] | melt new-upgrade <name> | melt runbook validate <file> | melt runbook emit <name> | melt runbook todo <step-id> | melt runbook step|gate|attest|status | melt telemetry top|findings|search|trace|explain|changes|metrics (see melt/docs/debugging.md)"
     );
     ExitCode::from(2)
 }

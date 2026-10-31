@@ -1,0 +1,732 @@
+//! The default-change gate in front of the native provider (feature `melt-runtime-native-default`).
+//!
+//! This module is the gate, not the switch. It changes no default, selects no provider and starts nothing. The
+//! legacy launcher stays the default. Whether the production default ever moves to the native provider is an open
+//! owner decision (`docs/decisions.md`, `docs/design/deploy.md` "Provider and profile selection"), and the gate
+//! reports that decision as a refusal until a caller says it was recorded.
+//!
+//! The gate reads a matrix: one row per existing Melt consumer, with its real profile (user, image, mounts, network,
+//! credentials), the native capabilities that profile needs and the native provider does not have, and the proofs
+//! that exist. A change is accepted only when every consumer has, on the native provider, a proof of each required
+//! kind at an acceptable tier and on the cutover base. Proofs of the legacy launcher are a baseline for comparison
+//! and never count. A refusal of a required capability is a gap, never a passed workload.
+//!
+//! The matrix of [`today`] is built from the evidence that exists in the tree. The helper rows take their gaps from
+//! `testrt::native_refusals`, so the matrix moves when the recorded observation moves. Run it with
+//! `melt native-default-gate`. See `docs/design/deploy.md`, "Native default gate".
+
+use std::collections::BTreeSet;
+use std::fmt;
+
+use crate::testrt::{native_refusals, NATIVE_OBSERVED};
+
+/// How much a proof shows, weakest first. The owner decision of 31 October 2026 (`docs/engineering-strategy.md`,
+/// "Protected proof is not required") makes advisory evidence enough to accept, so [`MIN_TIER`] is
+/// [`Tier::RealAdvisory`]. A test double or a refusal judgement is never enough: the claim is about real consumers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Tier {
+    /// Nothing ran the consumer: a type check or a refusal judgement.
+    Unit,
+    /// A stateful double or a fixture served the provider side. No real fastenv server ran.
+    Fixture,
+    /// A real process on the real provider, advisory.
+    RealAdvisory,
+    /// A protected run (sandbox, recorded commit). Never claimed by this record.
+    Protected,
+}
+
+/// The lowest tier a proof may have.
+pub const MIN_TIER: Tier = Tier::RealAdvisory;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ProofKind {
+    UsefulWork,
+    Failure,
+    Rollback,
+    /// The applicable native assurance: the confinement or profile claim the consumer depends on.
+    Assurance,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Provider {
+    Legacy,
+    Native,
+}
+
+#[derive(Debug, Clone)]
+pub struct Proof {
+    pub provider: Provider,
+    pub kind: ProofKind,
+    pub tier: Tier,
+    /// The commit the proof was taken on. Fresh only when it equals the cutover base.
+    pub base: String,
+    /// The test or run that holds it.
+    pub evidence: String,
+}
+
+/// A capability the consumer's profile needs and the native provider does not have.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Gap {
+    pub field: String,
+    pub capability: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct Consumer {
+    pub id: String,
+    pub what: String,
+    pub user: String,
+    pub image: String,
+    pub mounts: String,
+    pub network: String,
+    pub credentials: String,
+    /// `Some(reason)` when the consumer never runs on the native provider (a ramp, for example). It then needs
+    /// no native proof, and the reason is printed.
+    pub not_native: Option<String>,
+    pub gaps: Vec<Gap>,
+    pub required: Vec<ProofKind>,
+    pub proofs: Vec<Proof>,
+    /// Tests that show the refusal is named and falls back to nothing. Informational: a refusal is not a proof.
+    pub refusal_evidence: Vec<String>,
+}
+
+/// Every consumer the matrix must hold. A matrix without one of these is refused, so a row cannot be dropped.
+pub const REQUIRED_CONSUMERS: &[&str] = &[
+    "testpg",
+    "testpg-pgvector",
+    "testmail",
+    "melt-deploy-apps",
+    "compose-ramp",
+    "scheduler-agent-flow",
+    "platform-task-executor",
+    "platform-deploy-executor",
+    "examples",
+];
+
+/// The commit the recorded test files exist at. The gate does not rerun them.
+pub const EVIDENCE_BASE: &str = "5bf421f1";
+
+pub struct GateInput {
+    pub consumers: Vec<Consumer>,
+    /// The commit the default would change on. Evidence on another commit is stale.
+    pub cutover_base: String,
+    pub min_tier: Tier,
+    /// True only when the owner decision to move the default is recorded in canon. Today it is not.
+    pub owner_decision_recorded: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Refusal {
+    OwnerDecisionOpen,
+    MissingConsumer(String),
+    ProfileUnsupported {
+        consumer: String,
+        gaps: Vec<Gap>,
+    },
+    MissingProof {
+        consumer: String,
+        kind: ProofKind,
+    },
+    WeakerTier {
+        consumer: String,
+        kind: ProofKind,
+        best: Tier,
+        need: Tier,
+    },
+    StaleBase {
+        consumer: String,
+        kind: ProofKind,
+        proof_base: String,
+        cutover_base: String,
+    },
+}
+
+impl fmt::Display for Refusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Refusal::OwnerDecisionOpen => write!(
+                f,
+                "owner decision: moving the default to the native provider is not recorded"
+            ),
+            Refusal::MissingConsumer(c) => write!(f, "{c}: consumer is missing from the matrix"),
+            Refusal::ProfileUnsupported { consumer, gaps } => {
+                let g: Vec<String> = gaps
+                    .iter()
+                    .map(|g| format!("{} (missing {})", g.field, g.capability))
+                    .collect();
+                write!(f, "{consumer}: profile unsupported: {}", g.join(", "))
+            }
+            Refusal::MissingProof { consumer, kind } => {
+                write!(f, "{consumer}: no native {kind:?} proof")
+            }
+            Refusal::WeakerTier {
+                consumer,
+                kind,
+                best,
+                need,
+            } => write!(
+                f,
+                "{consumer}: native {kind:?} proof is {best:?}, need at least {need:?}"
+            ),
+            Refusal::StaleBase {
+                consumer,
+                kind,
+                proof_base,
+                cutover_base,
+            } => write!(
+                f,
+                "{consumer}: native {kind:?} proof is on {proof_base}, cutover base is {cutover_base}"
+            ),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Verdict {
+    pub refusals: Vec<Refusal>,
+}
+
+impl Verdict {
+    /// True only when nothing refuses. Even then the gate changes nothing: the caller makes the switch.
+    pub fn accepted(&self) -> bool {
+        self.refusals.is_empty()
+    }
+}
+
+/// Judge the matrix. Every reason is returned, not only the first.
+pub fn evaluate(input: &GateInput) -> Verdict {
+    let mut out = Vec::new();
+    if !input.owner_decision_recorded {
+        out.push(Refusal::OwnerDecisionOpen);
+    }
+    let have: BTreeSet<&str> = input.consumers.iter().map(|c| c.id.as_str()).collect();
+    for want in REQUIRED_CONSUMERS {
+        if !have.contains(want) {
+            out.push(Refusal::MissingConsumer((*want).to_string()));
+        }
+    }
+    for c in &input.consumers {
+        if c.not_native.is_some() {
+            continue;
+        }
+        if !c.gaps.is_empty() {
+            out.push(Refusal::ProfileUnsupported {
+                consumer: c.id.clone(),
+                gaps: c.gaps.clone(),
+            });
+        }
+        for &kind in &c.required {
+            let native: Vec<&Proof> = c
+                .proofs
+                .iter()
+                .filter(|p| p.provider == Provider::Native && p.kind == kind)
+                .collect();
+            let Some(best) = native.iter().map(|p| p.tier).max() else {
+                out.push(Refusal::MissingProof {
+                    consumer: c.id.clone(),
+                    kind,
+                });
+                continue;
+            };
+            let strong: Vec<&&Proof> = native.iter().filter(|p| p.tier >= input.min_tier).collect();
+            if strong.is_empty() {
+                out.push(Refusal::WeakerTier {
+                    consumer: c.id.clone(),
+                    kind,
+                    best,
+                    need: input.min_tier,
+                });
+                continue;
+            }
+            if !strong.iter().any(|p| p.base == input.cutover_base) {
+                out.push(Refusal::StaleBase {
+                    consumer: c.id.clone(),
+                    kind,
+                    proof_base: strong[0].base.clone(),
+                    cutover_base: input.cutover_base.clone(),
+                });
+            }
+        }
+    }
+    Verdict { refusals: out }
+}
+
+fn gap(field: &str, capability: &str) -> Gap {
+    Gap {
+        field: field.into(),
+        capability: capability.into(),
+    }
+}
+
+fn proof(provider: Provider, kind: ProofKind, tier: Tier, evidence: &str) -> Proof {
+    Proof {
+        provider,
+        kind,
+        tier,
+        base: EVIDENCE_BASE.into(),
+        evidence: evidence.into(),
+    }
+}
+
+fn helper_gaps(profile: &crate::testrt::HelperProfile) -> Vec<Gap> {
+    native_refusals(profile, &NATIVE_OBSERVED)
+        .into_iter()
+        .map(|r| Gap {
+            field: r.field.to_string(),
+            capability: r.capability.to_string(),
+        })
+        .collect()
+}
+
+fn helper(id: &str, profile: &crate::testrt::HelperProfile, user: &str, mounts: &str) -> Consumer {
+    use ProofKind::*;
+    Consumer {
+        id: id.into(),
+        what: format!("test helper `{}`; its dependents are sf-db's testdb, melt-data, melt-runbook and Platform test suites", profile.helper),
+        user: user.into(),
+        image: profile.image.clone(),
+        mounts: mounts.into(),
+        network: format!("loopback publication of {:?}; readiness {}", profile.loopback_ports, profile.readiness),
+        credentials: "a generated password held in the test process; no external credential".into(),
+        not_native: None,
+        gaps: helper_gaps(profile),
+        required: vec![UsefulWork, Failure, Assurance],
+        proofs: vec![
+            proof(Provider::Legacy, UsefulWork, Tier::RealAdvisory, "melt-runtime/tests/testpg.rs, testpg_images.rs, testpg_shared.rs (legacy launcher)"),
+        ],
+        refusal_evidence: vec![
+            "melt-runtime/tests/testhelpers_native.rs: the native request is refused by field and never falls back".into(),
+        ],
+    }
+}
+
+/// The matrix built from the evidence in the tree at [`EVIDENCE_BASE`]. Nothing in it is claimed beyond that.
+pub fn inventory() -> Vec<Consumer> {
+    use ProofKind::*;
+    let image_and_volume = || {
+        vec![
+            gap("image", "image-tree-mount"),
+            gap("volumes", "volume-mount"),
+        ]
+    };
+    let app_gaps = || {
+        let mut g = image_and_volume();
+        g.extend([
+            gap("jobs", "job-mapping"),
+            gap("user", "startup-user"),
+            gap("secrets", "secret-mount"),
+            gap("ports", "port-publication"),
+            gap("network", "host-or-bridge-network"),
+            gap("credentials.ccsd-proxy", "ccsd_proxy_activation"),
+        ]);
+        g
+    };
+    let mut v = Vec::new();
+    v.push(helper(
+        "testpg",
+        &crate::testpg::TestPg::profile(crate::testpg::IMAGE),
+        "image starts as root and drops to `postgres`",
+        "image file tree as the root; a writable data volume",
+    ));
+    v.push(helper(
+        "testpg-pgvector",
+        &crate::testpg::TestPg::profile(crate::testpg::PGVECTOR_IMAGE),
+        "image starts as root and drops to `postgres`",
+        "image file tree as the root; a writable data volume",
+    ));
+    v.push(helper(
+        "testmail",
+        &crate::testmail::TestMail::profile(),
+        "the image's own user",
+        "image file tree as the root; no volume",
+    ));
+    v.push(Consumer {
+        id: "melt-deploy-apps".into(),
+        what: "`melt deploy` specs (Platform itself, Postgres, edge): jobs and services".into(),
+        user: "numeric user, 65532:65532 by default; root refused".into(),
+        image: "digest-pinned, from an OCI layout or a registry".into(),
+        mounts: "image root, read-only secrets under /run/secrets, writable volumes".into(),
+        network: "private, host or bridge; declared TCP ports".into(),
+        credentials: "secret files; ccsd-proxy only on the native path".into(),
+        not_native: None,
+        gaps: app_gaps(),
+        required: vec![UsefulWork, Failure, Rollback, Assurance],
+        proofs: vec![
+            proof(Provider::Legacy, UsefulWork, Tier::RealAdvisory, "melt-cli/tests/deploy.rs, platform/tests/deploy.rs (legacy launcher; needs a launched container)"),
+            proof(Provider::Native, UsefulWork, Tier::Fixture, "melt-runtime/tests/native_provider.rs: a_new_deploy_runs_records_desired_and_observed_and_a_second_run_adopts (stateful double)"),
+            proof(Provider::Native, Failure, Tier::Fixture, "native_provider.rs: an_unhealthy_service_is_replaced_by_stopping_the_exact_observed_incarnation (double)"),
+            proof(Provider::Native, Rollback, Tier::Fixture, "native_provider.rs: a_failed_gate_rolls_the_code_back_and_the_old_process_keeps_running (double)"),
+            proof(Provider::Native, Assurance, Tier::Unit, "native_provider.rs: preflight_refuses_unsupported_credential_egress_and_trusted_tier_by_name"),
+        ],
+        refusal_evidence: vec![
+            "native_provider.rs: selection_is_explicit_and_the_legacy_default_stays".into(),
+            "native_provider.rs: provider_and_tier_drift_against_the_record_are_refused".into(),
+            "native_provider.rs: a_data_rollback_claim_is_refused (data volumes are never rolled back)".into(),
+        ],
+    });
+    v.push(Consumer {
+        id: "compose-ramp".into(),
+        what: "`melt deploy import-compose` and `export-compose`, the on-ramp and off-ramp".into(),
+        user: "per the Compose file".into(),
+        image: "per the Compose file, digest-pinned on import".into(),
+        mounts: "named volumes, read-only root".into(),
+        network: "private; host is not expressible".into(),
+        credentials: "none".into(),
+        not_native: Some("the ramp's output names no provider and runs on the legacy launcher or the optional container-engine adapter; it never selects the native provider".into()),
+        gaps: vec![],
+        required: vec![],
+        proofs: vec![proof(Provider::Legacy, UsefulWork, Tier::Fixture, "melt-runtime/tests/compose_ramp.rs, melt-cli/tests/compose.rs (in-memory engine)")],
+        refusal_evidence: vec![],
+    });
+    v.push(Consumer {
+        id: "scheduler-agent-flow".into(),
+        what: "the scheduler's worker launcher and the agent flow it starts".into(),
+        user: "the provider chooses the job identity".into(),
+        image: "digest-pinned worker image".into(),
+        mounts: "none requested".into(),
+        network: "declared egress only".into(),
+        credentials: "none, file or ccsd-proxy per worker".into(),
+        not_native: None,
+        gaps: vec![
+            gap("env.MELT_INCARNATION_ID", "incarnation-delivery"),
+            gap("credentials.ccsd-proxy", "ccsd_proxy_activation"),
+            gap("image", "image-tree-mount"),
+        ],
+        required: vec![UsefulWork, Failure, Assurance],
+        proofs: vec![
+            proof(Provider::Native, UsefulWork, Tier::Fixture, "melt-runtime/tests/scheduler_launcher.rs: start_binds_the_reservation_and_every_later_call_names_the_incarnation (double)"),
+            proof(Provider::Native, Failure, Tier::Fixture, "scheduler_launcher.rs: a_failed_prepare_is_failed_and_a_lost_activate_is_unknown_and_never_started_twice (double)"),
+            proof(Provider::Native, Assurance, Tier::Fixture, "scheduler_launcher.rs: a_stale_epoch_starts_nothing_and_the_defeat_run_shows_it_would (double)"),
+        ],
+        refusal_evidence: vec!["scheduler_launcher.rs: the_launcher_owns_its_environment_and_refuses_an_incarnation_it_cannot_deliver".into()],
+    });
+    v.push(Consumer {
+        id: "platform-task-executor".into(),
+        what: "Platform's bounded task executor over `NativeJobs` (`platform/src/task_executor.rs`)".into(),
+        user: "the provider chooses the job identity".into(),
+        image: "catalog image, digest-pinned".into(),
+        mounts: "optional source_mount (refused today); no output volume".into(),
+        network: "declared egress endpoints".into(),
+        credentials: "credentials_mode none only; file and ccsd-proxy refused".into(),
+        not_native: None,
+        gaps: vec![
+            gap("source_mount", "job-root-and-volume-mounts"),
+            gap("credentials_mode", "credentials.activation"),
+            gap("output_files", "output-volume"),
+        ],
+        required: vec![UsefulWork, Failure, Assurance],
+        proofs: vec![
+            proof(Provider::Native, UsefulWork, Tier::Fixture, "platform/tests/task_requests.rs: two_projects_run_tasks_through_the_public_api_and_cannot_read_each_other (FixtureProvider)"),
+            proof(Provider::Native, Failure, Tier::Fixture, "task_requests.rs: expiry_cancel_and_unsupported_requests_leave_no_child (FixtureProvider)"),
+            proof(Provider::Native, Assurance, Tier::Fixture, "task_requests.rs: defeat_run_a_weakened_task_profile_reaches_the_provider (FixtureProvider)"),
+        ],
+        refusal_evidence: vec!["melt-runtime/tests/native_job.rs: an_unproven_request_is_unsupported_and_nothing_is_started".into()],
+    });
+    v.push(Consumer {
+        id: "platform-deploy-executor".into(),
+        what: "Platform's customer deploy executor over `AppHost` (`platform/src/deploy_executor.rs`)".into(),
+        user: "the provider chooses the service identity".into(),
+        image: "customer artifact, digest-pinned".into(),
+        mounts: "image root and writable volumes with one writer".into(),
+        network: "ingress through a relay, declared egress".into(),
+        credentials: "none; project-postgres needs activation and is refused".into(),
+        not_native: None,
+        gaps: vec![
+            gap("image", "image-tree-mount"),
+            gap("volumes", "volume-mount"),
+            gap("database.project-postgres", "credentials.activation"),
+        ],
+        required: vec![UsefulWork, Failure, Rollback, Assurance],
+        proofs: vec![
+            proof(Provider::Native, UsefulWork, Tier::Fixture, "melt-runtime/tests/native_app.rs: a_service_starts_once_reports_health_and_stops_by_its_exact_incarnation (FixtureProvider)"),
+            proof(Provider::Native, Failure, Tier::Fixture, "native_app.rs: health_follows_the_provider (FixtureProvider)"),
+            proof(Provider::Native, Rollback, Tier::Fixture, "native_app.rs: a_writable_volume_has_one_writer_at_a_time (FixtureProvider)"),
+            proof(Provider::Native, Assurance, Tier::Fixture, "native_app.rs: what_the_provider_has_not_proven_is_unsupported_and_names_the_field"),
+        ],
+        refusal_evidence: vec!["platform/tests/deploy_requests.rs: deploy_unsupported_by_provider naming the field".into()],
+    });
+    v.push(Consumer {
+        id: "examples".into(),
+        what: "`melt/examples/agent-graph` and `melt/examples/wham-demo`: library examples, none deploys through the launcher".into(),
+        user: "none".into(),
+        image: "none".into(),
+        mounts: "none".into(),
+        network: "none".into(),
+        credentials: "none".into(),
+        not_native: Some("neither example depends on melt-runtime or starts a container".into()),
+        gaps: vec![],
+        required: vec![],
+        proofs: vec![],
+        refusal_evidence: vec![],
+    });
+    v
+}
+
+/// Today's matrix against the base it was recorded on, with the owner decision open.
+pub fn today() -> GateInput {
+    GateInput {
+        consumers: inventory(),
+        cutover_base: EVIDENCE_BASE.into(),
+        min_tier: MIN_TIER,
+        owner_decision_recorded: false,
+    }
+}
+
+/// A plain-text report of the matrix and the verdict.
+pub fn report(input: &GateInput, verdict: &Verdict) -> String {
+    let mut s = String::new();
+    s.push_str(&format!(
+        "native default gate: cutover base {}, minimum tier {:?}\n",
+        input.cutover_base, input.min_tier
+    ));
+    for c in &input.consumers {
+        s.push_str(&format!("\n{}: {}\n", c.id, c.what));
+        s.push_str(&format!(
+            "  user: {}\n  image: {}\n  mounts: {}\n  network: {}\n  credentials: {}\n",
+            c.user, c.image, c.mounts, c.network, c.credentials
+        ));
+        if let Some(r) = &c.not_native {
+            s.push_str(&format!("  not a native consumer: {r}\n"));
+        }
+        for g in &c.gaps {
+            s.push_str(&format!("  gap: {} (missing {})\n", g.field, g.capability));
+        }
+        for p in &c.proofs {
+            s.push_str(&format!(
+                "  proof [{:?}] {:?} {:?} on {}: {}\n",
+                p.provider, p.kind, p.tier, p.base, p.evidence
+            ));
+        }
+    }
+    s.push('\n');
+    if verdict.accepted() {
+        s.push_str("verdict: matrix accepted. The gate changes no default.\n");
+    } else {
+        s.push_str("verdict: REFUSED. The default stays on the legacy launcher.\n");
+        for r in &verdict.refusals {
+            s.push_str(&format!("  refused: {r}\n"));
+        }
+    }
+    s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A matrix in which every native consumer has every required proof at the minimum tier on the base.
+    fn passing() -> GateInput {
+        let mut input = today();
+        for c in &mut input.consumers {
+            if c.not_native.is_some() {
+                continue;
+            }
+            c.gaps.clear();
+            c.proofs.retain(|p| p.provider == Provider::Legacy);
+            for &k in &c.required.clone() {
+                c.proofs.push(Proof {
+                    provider: Provider::Native,
+                    kind: k,
+                    tier: Tier::RealAdvisory,
+                    base: input.cutover_base.clone(),
+                    evidence: "synthetic".into(),
+                });
+            }
+        }
+        input.owner_decision_recorded = true;
+        input
+    }
+
+    fn row<'a>(i: &'a mut GateInput, id: &str) -> &'a mut Consumer {
+        i.consumers.iter_mut().find(|c| c.id == id).unwrap()
+    }
+
+    #[test]
+    fn today_the_gate_refuses_and_names_every_known_gap() {
+        let input = today();
+        let v = evaluate(&input);
+        assert!(!v.accepted());
+        let text = report(&input, &v);
+        assert!(text.contains("REFUSED"), "{text}");
+        assert!(v.refusals.contains(&Refusal::OwnerDecisionOpen));
+        for id in [
+            "testpg",
+            "testpg-pgvector",
+            "testmail",
+            "melt-deploy-apps",
+            "scheduler-agent-flow",
+            "platform-task-executor",
+            "platform-deploy-executor",
+        ] {
+            assert!(
+                v.refusals.iter().any(
+                    |r| matches!(r, Refusal::ProfileUnsupported { consumer, .. } if consumer == id)
+                ),
+                "{id} not refused: {text}"
+            );
+        }
+        for r in &v.refusals {
+            if let Refusal::ProfileUnsupported { consumer, gaps } = r {
+                if consumer == "melt-deploy-apps" {
+                    let f: Vec<&str> = gaps.iter().map(|g| g.field.as_str()).collect();
+                    for want in [
+                        "image",
+                        "volumes",
+                        "ports",
+                        "jobs",
+                        "secrets",
+                        "network",
+                        "credentials.ccsd-proxy",
+                    ] {
+                        assert!(f.contains(&want), "missing {want}: {f:?}");
+                    }
+                }
+            }
+        }
+        // No fixture or unit proof is promoted: the best native tier below the minimum is named.
+        assert!(v.refusals.iter().any(|r| matches!(
+            r,
+            Refusal::WeakerTier {
+                best: Tier::Fixture,
+                ..
+            }
+        )));
+        assert!(v
+            .refusals
+            .iter()
+            .any(|r| matches!(r, Refusal::MissingProof { .. })));
+    }
+
+    #[test]
+    fn the_helper_rows_follow_the_recorded_observation() {
+        let v = inventory();
+        let pg = v.iter().find(|c| c.id == "testpg").unwrap();
+        let f: Vec<&str> = pg.gaps.iter().map(|g| g.field.as_str()).collect();
+        for want in ["user", "image", "volumes", "ingress", "health"] {
+            assert!(f.contains(&want), "{f:?}");
+        }
+        let mail = v.iter().find(|c| c.id == "testmail").unwrap();
+        assert!(mail.gaps.iter().any(|g| g.field == "ingress"));
+    }
+
+    #[test]
+    fn a_complete_matrix_with_the_owner_decision_recorded_is_accepted() {
+        let v = evaluate(&passing());
+        assert!(v.accepted(), "{:?}", v.refusals);
+    }
+
+    #[test]
+    fn a_complete_matrix_still_refuses_while_the_owner_decision_is_open() {
+        let mut i = passing();
+        i.owner_decision_recorded = false;
+        assert_eq!(evaluate(&i).refusals, vec![Refusal::OwnerDecisionOpen]);
+    }
+
+    #[test]
+    fn defeat_run_removing_one_consumer_profile_proof_is_refused() {
+        let mut i = passing();
+        row(&mut i, "platform-deploy-executor")
+            .proofs
+            .retain(|p| !(p.provider == Provider::Native && p.kind == ProofKind::Rollback));
+        let v = evaluate(&i);
+        assert_eq!(
+            v.refusals,
+            vec![Refusal::MissingProof {
+                consumer: "platform-deploy-executor".into(),
+                kind: ProofKind::Rollback
+            }]
+        );
+    }
+
+    #[test]
+    fn defeat_run_a_weaker_tier_proof_is_refused() {
+        let mut i = passing();
+        for p in &mut row(&mut i, "testmail").proofs {
+            if p.provider == Provider::Native && p.kind == ProofKind::UsefulWork {
+                p.tier = Tier::Fixture;
+            }
+        }
+        let v = evaluate(&i);
+        assert_eq!(
+            v.refusals,
+            vec![Refusal::WeakerTier {
+                consumer: "testmail".into(),
+                kind: ProofKind::UsefulWork,
+                best: Tier::Fixture,
+                need: MIN_TIER
+            }]
+        );
+    }
+
+    #[test]
+    fn defeat_run_a_stale_base_proof_is_refused() {
+        let mut i = passing();
+        for p in &mut row(&mut i, "testpg").proofs {
+            if p.provider == Provider::Native && p.kind == ProofKind::Failure {
+                p.base = "deadbeef".into();
+            }
+        }
+        let v = evaluate(&i);
+        assert!(matches!(
+            v.refusals.as_slice(),
+            [Refusal::StaleBase { consumer, kind: ProofKind::Failure, .. }] if consumer == "testpg"
+        ));
+        // A moved cutover base makes every proof stale, not only one.
+        let mut j = passing();
+        j.cutover_base = "feedface".into();
+        let stale = evaluate(&j)
+            .refusals
+            .iter()
+            .filter(|r| matches!(r, Refusal::StaleBase { .. }))
+            .count();
+        assert!(stale > 5, "{stale}");
+    }
+
+    #[test]
+    fn defeat_run_legacy_launcher_proofs_never_stand_in_for_native_ones() {
+        let mut i = passing();
+        let base = i.cutover_base.clone();
+        let c = row(&mut i, "testpg");
+        c.proofs.retain(|p| p.kind != ProofKind::UsefulWork);
+        c.proofs.push(Proof {
+            provider: Provider::Legacy,
+            kind: ProofKind::UsefulWork,
+            tier: Tier::Protected,
+            base,
+            evidence: "legacy".into(),
+        });
+        assert!(evaluate(&i).refusals.iter().any(|r| matches!(
+            r,
+            Refusal::MissingProof { consumer, kind: ProofKind::UsefulWork } if consumer == "testpg"
+        )));
+    }
+
+    #[test]
+    fn defeat_run_an_unsupported_profile_is_refused_even_with_every_proof() {
+        let mut i = passing();
+        row(&mut i, "testpg")
+            .gaps
+            .push(gap("volumes", "volume-mount"));
+        assert!(matches!(
+            evaluate(&i).refusals.as_slice(),
+            [Refusal::ProfileUnsupported { consumer, .. }] if consumer == "testpg"
+        ));
+    }
+
+    #[test]
+    fn defeat_run_a_dropped_consumer_row_is_refused() {
+        let mut i = passing();
+        i.consumers.retain(|c| c.id != "scheduler-agent-flow");
+        assert_eq!(
+            evaluate(&i).refusals,
+            vec![Refusal::MissingConsumer("scheduler-agent-flow".into())]
+        );
+        let mut empty = passing();
+        empty.consumers.clear();
+        assert_eq!(
+            evaluate(&empty).refusals.len(),
+            REQUIRED_CONSUMERS.len(),
+            "an empty matrix is never accepted"
+        );
+    }
+}
