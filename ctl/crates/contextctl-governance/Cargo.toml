@@ -1,6 +1,6 @@
 [package]
 name = "contextctl-governance"
-version = "0.18.0"
+version = "0.18.1"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 description = "Governed proposals, outcome feedback and evidence clustering over contextctl's store"
