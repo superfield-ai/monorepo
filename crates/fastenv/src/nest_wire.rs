@@ -512,10 +512,15 @@ impl NestService {
             .get(name)
             .filter(|r| r.owner == principal)
             .ok_or_else(|| NestFail::Failed("no such scope".into()))?;
-        let procs = self
-            .rt
-            .scope_processes(&reg.rid)
-            .ok_or_else(|| NestFail::Failed("no such scope".into()))?
+        let Some(procs) = self.rt.scope_processes(&reg.rid) else {
+            // The runtime no longer holds the scope: it ended. It is not ready, and has nothing to list.
+            return if query == "nest_ready" {
+                Ok(json!({"scope": name, "ready": false}))
+            } else {
+                Err(NestFail::Failed("no such scope".into()))
+            };
+        };
+        let procs = procs
             .map_err(|e| NestFail::Failed(format!("the scope's cgroup was not readable: {e}")))?;
         match query {
             "nest_inventory" => Ok(json!({

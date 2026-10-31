@@ -103,6 +103,10 @@ impl CgroupDriver for DirCgroups {
         }
         std::fs::remove_dir_all(aggregate)
     }
+    fn set_limits(&self, _aggregate: &Path, _bounds: &Bounds) -> io::Result<()> {
+        // The fixture has no ceilings to lower. The ceiling is the host's policy and the spawner's pin.
+        Ok(())
+    }
     fn kernel(&self) -> bool {
         false
     }
@@ -171,6 +175,7 @@ fn scratch_base() -> PathBuf {
 }
 
 fn dirs(tmp: &Path) -> Dirs {
+    std::fs::create_dir_all(tmp).unwrap();
     let root = std::fs::canonicalize(tmp).unwrap();
     let mk = |p: &str| {
         let d = root.join(p);
@@ -940,7 +945,7 @@ fn wrong_parent_and_stale_policy_are_refused_before_any_child_exists() {
 
 #[test]
 fn a_scope_of_another_principal_is_not_reachable_through_a_frame() {
-    let rig = rig(Opts::normal(), &["c1"]);
+    let rig = rig(Opts::normal(), &["c1", "theirs"]);
     // The same runtime also holds a root that belongs to someone else.
     let service = rig.service.as_ref().unwrap();
     service.register_root("theirs", "root", "someone-else");
@@ -1193,18 +1198,27 @@ fn a_host_path_word_is_refused_everywhere_except_a_binds_source_in_nest_prepare(
         "c1",
         json!({"op": "nest_stop", "scope": "c1", "source": "/etc"}),
     );
-    assert_eq!(code(&r), "source", "{r:?}");
+    assert_eq!(
+        r,
+        Err(("refused".to_owned(), "host-path-refused".to_owned()))
+    );
     // So is a smuggled one in the same frame as a good prepare.
     let mut a = rig.approval(&rig.d.work, "c1", 2, 0);
     a["request"]["source"] = json!("/etc");
     let r = c.prepare("c1", "root", a);
-    assert_eq!(code(&r), "source", "{r:?}");
+    assert_eq!(
+        r,
+        Err(("refused".to_owned(), "host-path-refused".to_owned()))
+    );
     // And a host hook key.
     let r = c.mutation(
         "c1",
         json!({"op": "nest_cancel", "scope": "c1", "pre_start": "/bin/true"}),
     );
-    assert_eq!(code(&r), "pre_start", "{r:?}");
+    assert_eq!(
+        r,
+        Err(("refused".to_owned(), "host-hook-refused".to_owned()))
+    );
     assert_eq!(rig.state(&label("c1")), None);
 }
 
@@ -1215,7 +1229,7 @@ fn a_scope_the_grant_does_not_name_is_refused_by_the_gate() {
     let a = rig.approval(&rig.d.work, "c1", 2, 0);
     // `c1` is not among the grant's service ids.
     let r = c.prepare("c1", "root", a);
-    assert_eq!(code(&r), "scope", "{r:?}");
+    assert_eq!(r, Err(("refused".to_owned(), "scope-denied".to_owned())));
     assert_eq!(rig.state(&label("c1")), None);
 }
 
@@ -1574,44 +1588,45 @@ mod grant_host {
             "the report lists nest_narrow only when the launcher lists nest-narrow: {ops:?}"
         );
 
-        let kid = |name: &str, host_dir: PathBuf, nest_depth: u32, memory: u64| -> Value {
-            mkroot(&host_dir);
-            let root = format!("/scopes/{name}");
-            ctl_approval(
-                &uuid(1),
-                1,
-                &uuid(match name {
-                    "l2" => 2,
-                    "l3" => 3,
-                    "bad" => 4,
-                    _ => 5,
-                }),
-                Path::new(&root),
-                vec![
-                    wire_bind(
-                        "usr",
-                        Path::new("/usr"),
-                        Path::new("/usr"),
-                        "read_only",
-                        true,
-                    ),
-                    wire_bind(
-                        "work",
-                        Path::new("/work"),
-                        Path::new("/work"),
-                        "read_write",
-                        true,
-                    ),
-                ],
-                memory,
-                32,
-                nest_depth,
-            )
-        };
+        let kid =
+            |name: &str, host_dir: PathBuf, nest_depth: u32, memory: u64, parent: u64| -> Value {
+                mkroot(&host_dir);
+                let root = format!("/scopes/{name}");
+                ctl_approval(
+                    &uuid(parent),
+                    1,
+                    &uuid(match name {
+                        "l2" => 2,
+                        "l3" => 3,
+                        "bad" => 4,
+                        _ => 5,
+                    }),
+                    Path::new(&root),
+                    vec![
+                        wire_bind(
+                            "usr",
+                            Path::new("/usr"),
+                            Path::new("/usr"),
+                            "read_only",
+                            true,
+                        ),
+                        wire_bind(
+                            "work",
+                            Path::new("/work"),
+                            Path::new("/work"),
+                            "read_write",
+                            true,
+                        ),
+                    ],
+                    memory,
+                    32,
+                    nest_depth,
+                )
+            };
         let sleeper = json!(["/usr/bin/sleep", "600"]);
 
         // l2 may delegate once. Its root directory is made by the test in the shared scopes dir.
-        let l2 = kid("l2", t.join("scopes/l2"), 1, 64 << 20);
+        let l2 = kid("l2", t.join("scopes/l2"), 1, 64 << 20, 1);
         let r = c.mutation(
             "l2",
             json!({"op": "nest_prepare", "scope": "l2", "parent": "l1", "approval": l2,
@@ -1631,12 +1646,12 @@ mod grant_host {
         );
 
         // A wider child is refused by the real server and the real spawner, and nothing starts.
-        let mut wide = kid("bad", t.join("scopes/bad"), 0, 64 << 20);
+        let mut wide = kid("bad", t.join("scopes/bad"), 0, 64 << 20, 1);
         wide["request"]["bounds"]["memory_bytes"] = json!(1u64 << 40);
         let r = c.prepare("bad", "l1", wide);
         assert_eq!(code(&r), "widens", "{r:?}");
         // l2 had depth for one more level and no more: a child asking two is refused.
-        let deep = kid("deep", t.join("scopes/deep"), 2, 32 << 20);
+        let deep = kid("deep", t.join("scopes/deep"), 2, 32 << 20, 2);
         let r = c.prepare("deep", "l2", deep);
         assert_eq!(code(&r), "depth-exceeded", "{r:?}");
 
@@ -1664,9 +1679,9 @@ mod grant_host {
         // Stop is success only when the kernel's recursive view shows the subtree empty.
         c.simple("nest_stop", "l2")
             .expect("l2 stops, observed empty");
-        assert_eq!(rt.tree().state("l2"), Some(State::Closed));
+        assert_eq!(rt.tree().state(&label("l2")), Some(State::Closed));
         assert!(matches!(
-            rt.observe_subtree("l2"),
+            rt.observe_subtree(&label("l2")),
             Ok(SubtreeState::RecursivelyEmpty)
         ));
         let report = rt.cancel("l1").unwrap();
