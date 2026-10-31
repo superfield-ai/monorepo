@@ -391,10 +391,14 @@ fn err_line(e: &BackendError) -> String {
 }
 
 fn answer(b: &dyn Backend, line: &str) -> String {
-    let Ok(v) = serde_json::from_str::<Value>(line) else {
+    let Ok(mut v) = serde_json::from_str::<Value>(line) else {
         return json!({"ok": false, "error": {"kind": "bad_request", "message": "not json"}})
             .to_string();
     };
+    // The client presents its job token on every line. The fixture has no authority to check it against.
+    if let Some(o) = v.as_object_mut() {
+        o.remove("token");
+    }
     if v.get("hello").is_some() {
         return match b.capabilities() {
             Ok(c) => ok_line(json!({"version": PROTOCOL_VERSION, "capabilities": c})),

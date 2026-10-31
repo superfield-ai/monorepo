@@ -267,7 +267,12 @@ impl TaskExecutor {
             image_digest: def.image_digest.clone(),
             command: def.command.clone(),
             env,
-            profile: def.profile.clone(),
+            // DEFEAT HOOK (test build only, `defeat.rs`): start the job under a weaker profile than the catalog names.
+            profile: if crate::defeat::on(crate::defeat::Hook::WeakenTaskProfile) {
+                "native-service".to_string()
+            } else {
+                def.profile.clone()
+            },
             credentials_mode: def.credentials_mode.clone(),
             egress: def.egress.clone(),
             memory_bytes: def.memory_bytes,

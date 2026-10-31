@@ -79,15 +79,24 @@ struct Provider {
     socket: PathBuf,
     token: PathBuf,
     catalog: PathBuf,
-    _dir: Dir,
+    /// A short path: a unix socket's path must fit `SUN_LEN`, which the target directory's path does not.
+    _dir: PathBuf,
+}
+
+impl Drop for Provider {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self._dir);
+    }
 }
 
 impl Provider {
     fn start(tag: &str) -> Provider {
-        let dir = Dir::new(&format!("prov-{tag}"));
-        let socket = dir.0.join("fastenv.sock");
-        let token = dir.0.join("job.token");
-        let catalog = dir.0.join("catalog.json");
+        let _ = tag;
+        let dir = std::env::temp_dir().join(format!("tj{}-{}", std::process::id(), &uuid::Uuid::new_v4().to_string()[..8]));
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket = dir.join("f.sock");
+        let token = dir.join("job.token");
+        let catalog = dir.join("catalog.json");
         std::fs::write(&token, "fixture-job-token\n").unwrap();
         let entry = |command: &str, deadline: u64, extra: &str| {
             format!(
@@ -696,4 +705,22 @@ fn defeat_run_a_child_left_after_cancel_keeps_the_request_open_and_the_child_lis
     provider.fixture.expire_deadline(&op);
     let status = settle(&api, &a, &id, &["interrupted", "canceled"], 60);
     assert!(status == "interrupted" || status == "canceled", "{status}");
+}
+
+/// Defeat run: the defeat build with `weaken-task-profile` armed starts the job under a weaker profile than the
+/// catalog names. The profile assertion the journey makes (`spec["profile"] == "native-worker"`) fails on it, so
+/// that assertion is load-bearing.
+#[test]
+fn defeat_run_a_weakened_task_profile_reaches_the_provider() {
+    let pg = melt_runtime::testpg::start();
+    let provider = Provider::start("defeat-profile");
+    let mut api = start_api(&pg, "task_defeat_profile", &provider, Some("weaken-task-profile"));
+    let scratch = Dir::new("task_defeat_profile");
+    let (a, sha) = tenant_with_task_project(&api, &scratch, "alpha\n");
+    prepay(&mut api, &a.tenant, 10_000);
+    let (id, op, _) = filed(submit_task(&api, &a, "t-weak", &sha, "ok"));
+    assert_eq!(settle(&api, &a, &id, &["succeeded", "failed"], 60), "succeeded");
+    let spec = provider.fixture.spec_json(&op).unwrap();
+    assert_ne!(spec["profile"], "native-worker", "the defeat weakened the profile");
+    assert_eq!(spec["profile"], "native-service");
 }
