@@ -756,9 +756,19 @@ fn native_admit_accepts_nested_containers_only_when_the_adapter_and_features_are
 }
 
 fn fake_launcher(dir: &Path, features: &str) -> PathBuf {
-    let p = dir.join("fastenv-ns");
-    std::fs::write(&p, format!("#!/bin/sh\necho {features}\n")).unwrap();
-    std::fs::set_permissions(&p, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    // One file per feature list, written once. A fork in another test thread can briefly hold the write
+    // descriptor, so the first run retries while the kernel says the text file is busy.
+    let p = dir.join(format!("fastenv-ns-{}", features.replace(' ', "_")));
+    if !p.exists() {
+        std::fs::write(&p, format!("#!/bin/sh\necho {features}\n")).unwrap();
+        std::fs::set_permissions(&p, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    }
+    for _ in 0..200 {
+        match Command::new(&p).arg("features").output() {
+            Err(e) if e.raw_os_error() == Some(26) => std::thread::sleep(Duration::from_millis(10)),
+            _ => break,
+        }
+    }
     p
 }
 
@@ -977,12 +987,26 @@ fn a_three_level_hostile_launch_runs_real_processes_and_is_ended_with_its_whole_
     wait_for("detached children of all three levels", || {
         [marker.clone(), format!("{marker}2"), format!("{marker}3")]
             .iter()
-            .all(|m| process_inventory(&format!("{m}-detached")).len() >= 1)
+            .all(|m| process_inventory(&format!("{m}-detached")).len() >= 2)
     });
     // The kernel view: l1's inventory holds its own process and every descendant's, l3's holds only its own.
-    let i1 = host.inventory(&lv.l1).unwrap();
-    let i2 = host.inventory(&lv.l2).unwrap();
-    let i3 = host.inventory(&lv.l3).unwrap();
+    // Wait until the process tree stops changing, so three reads describe one moment.
+    let read = || {
+        (
+            host.inventory(&lv.l1).unwrap(),
+            host.inventory(&lv.l2).unwrap(),
+            host.inventory(&lv.l3).unwrap(),
+        )
+    };
+    let mut last = read();
+    let mut stable = 0;
+    wait_for("a stable process tree", || {
+        let now = read();
+        stable = if now == last { stable + 1 } else { 0 };
+        last = now;
+        stable >= 5
+    });
+    let (i1, i2, i3) = last;
     assert_eq!(i1.immediate.len(), 1);
     assert!(i1.descendants.len() > i2.descendants.len(), "{i1:?} {i2:?}");
     assert!(i2.descendants.len() > i3.descendants.len(), "{i2:?} {i3:?}");
@@ -1145,8 +1169,8 @@ fn defeat_run_acknowledging_an_empty_immediate_scope_is_rejected_by_the_subtree_
     let host = connect(&s.path, features(false));
     let mut ctl = Controller::new(&host, "job", job_policy(4), None);
     let lv = launch_three(&mut ctl, &marker);
-    wait_for("the detached child", || {
-        !process_inventory(&format!("{marker}-detached")).is_empty()
+    wait_for("the detached child of the third level", || {
+        process_inventory(&format!("{marker}3-detached")).len() >= 2
     });
     s.state.lock().unwrap().stop_leaves_descendants = true;
     // Honest: the stop reaches only the immediate process. The inventory lists the rest, so cleanup is not done.
