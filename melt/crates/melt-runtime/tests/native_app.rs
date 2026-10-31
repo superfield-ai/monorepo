@@ -118,21 +118,15 @@ fn what_the_provider_has_not_proven_is_unsupported_and_names_the_field() {
     let bare = FixtureProvider::new();
     bare.set_egress(&["queue-api"]);
     let a = apps(&bare);
-    for (what, edit) in [(
-        "network.ingress",
-        Box::new(|_: &mut AppSpec| {}) as Box<dyn Fn(&mut AppSpec)>,
-    )] {
-        let mut s = svc("web");
-        edit(&mut s);
-        match AppHost::admit(&a, &s) {
-            Err(JobError::Unsupported { field, .. }) => assert_eq!(field, what),
-            other => panic!("{other:?}"),
-        }
-        assert!(matches!(
-            AppHost::start(&a, &s),
-            Err(JobError::Unsupported { .. })
-        ));
+    let s = svc("web");
+    match AppHost::admit(&a, &s) {
+        Err(JobError::Unsupported { field, .. }) => assert_eq!(field, "network.ingress"),
+        other => panic!("{other:?}"),
     }
+    assert!(matches!(
+        AppHost::start(&a, &s),
+        Err(JobError::Unsupported { .. })
+    ));
     assert!(bare.effects().is_empty(), "nothing started");
     // An ingress endpoint, a probe port or a profile the provider did not declare.
     let d = provider();

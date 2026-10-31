@@ -951,7 +951,7 @@ impl DeployExecutor {
         let v = verifier
             .verify(Some(&proof), now, &target)
             .map_err(|e| format!("approval_refused: {}", e.reason))?;
-        if !v.scopes.iter().any(|s| *s == prod.scope) {
+        if !v.scopes.contains(&prod.scope) {
             return Err(format!(
                 "approval_refused: the approver lacks the {} scope",
                 prod.scope
@@ -1085,30 +1085,27 @@ impl DeployExecutor {
     /// started to restore it.
     fn specs(
         &self,
-        tenant: &str,
-        project: &str,
-        appkey: &str,
-        generation: u64,
+        who: &Who,
         restore: u32,
         m: &Manifest,
         artifact_digest: &str,
         commit_sha: &str,
     ) -> Vec<(Svc, AppSpec)> {
         let gen = if restore == 0 {
-            format!("g{generation}")
+            format!("g{}", who.generation)
         } else {
-            format!("g{generation}r{restore}")
+            format!("g{}r{restore}", who.generation)
         };
         m.services
             .iter()
             .map(|s| {
-                let provider_id = format!("{appkey}-{gen}-{}", s.name);
+                let provider_id = format!("{}-{gen}-{}", who.appkey, s.name);
                 let mut env = s.env.clone();
                 env.insert("PLATFORM_COMMIT_SHA".into(), commit_sha.into());
                 env.insert("PLATFORM_ARTIFACT_DIGEST".into(), artifact_digest.into());
                 env.insert(
                     "PLATFORM_DEPLOYMENT_GENERATION".into(),
-                    generation.to_string(),
+                    who.generation.to_string(),
                 );
                 env.insert("PLATFORM_SERVICE".into(), s.name.clone());
                 let spec = AppSpec {
@@ -1128,7 +1125,7 @@ impl DeployExecutor {
                         .volumes
                         .iter()
                         .map(|v| AppVolume {
-                            name: Self::volume_name(tenant, project, v),
+                            name: Self::volume_name(who.tenant, who.project, v),
                             path: v.path.clone(),
                         })
                         .collect(),
@@ -1191,16 +1188,13 @@ impl DeployExecutor {
     }
 
     fn all_specs(&self, r: &Record) -> Vec<(Svc, AppSpec)> {
-        self.specs(
-            &r.tenant_id,
-            &r.project_id,
-            &r.appkey,
-            r.generation,
-            0,
-            &r.manifest,
-            &r.artifact_digest,
-            &r.commit_sha,
-        )
+        let who = Who {
+            tenant: &r.tenant_id,
+            project: &r.project_id,
+            appkey: &r.appkey,
+            generation: r.generation,
+        };
+        self.specs(&who, 0, &r.manifest, &r.artifact_digest, &r.commit_sha)
     }
 
     // ---- provider helpers ----
@@ -1281,6 +1275,14 @@ impl DeployExecutor {
     }
 }
 
+/// Whose generation a set of provider names belongs to.
+struct Who<'a> {
+    tenant: &'a str,
+    project: &'a str,
+    appkey: &'a str,
+    generation: u64,
+}
+
 enum StartFailure {
     Wait,
     Fail(String),
@@ -1321,11 +1323,8 @@ impl DeployExecutor {
                     s.name
                 )));
             }
-            let ok = match (probe, obs.phase == JobPhase::Running, obs.health) {
-                (true, true, AppHealth::Healthy) => true,
-                (false, true, _) => true,
-                _ => false,
-            };
+            let running = obs.phase == JobPhase::Running;
+            let ok = running && (!probe || obs.health == AppHealth::Healthy);
             if !ok {
                 waiting = true;
             }
@@ -1637,11 +1636,14 @@ impl DeployExecutor {
                         if let Some(prev) = prev {
                             if r.restore.is_empty() {
                                 r.restore_n += 1;
+                                let who = Who {
+                                    tenant: &r.tenant_id,
+                                    project: &r.project_id,
+                                    appkey: &r.appkey,
+                                    generation: prev.generation,
+                                };
                                 let plan = self.specs(
-                                    &r.tenant_id,
-                                    &r.project_id,
-                                    &r.appkey,
-                                    prev.generation,
+                                    &who,
                                     r.restore_n,
                                     &prev.manifest,
                                     &prev.artifact_digest,
@@ -1655,11 +1657,14 @@ impl DeployExecutor {
                                 );
                                 self.save(r)?;
                             }
+                            let who = Who {
+                                tenant: &r.tenant_id,
+                                project: &r.project_id,
+                                appkey: &r.appkey,
+                                generation: prev.generation,
+                            };
                             let mut plan = self.specs(
-                                &r.tenant_id,
-                                &r.project_id,
-                                &r.appkey,
-                                prev.generation,
+                                &who,
                                 r.restore_n,
                                 &prev.manifest,
                                 &prev.artifact_digest,

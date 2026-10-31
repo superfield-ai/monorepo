@@ -956,7 +956,8 @@ fn one_organisation_owns_a_domain() {
 #[test]
 fn a_manifest_that_asks_for_more_than_the_policy_offers_is_refused() {
     let h = h("policy");
-    let cases: Vec<(&str, Box<dyn Fn(&mut Value)>)> = vec![
+    type Edit = Box<dyn Fn(&mut Value)>;
+    let cases: Vec<(&str, Edit)> = vec![
         (
             "egress",
             Box::new(|m| m["services"][0]["egress"] = json!(["platform-db"])),

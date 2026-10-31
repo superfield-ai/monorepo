@@ -732,6 +732,7 @@ struct Filed {
 
 /// File a deployment of `artifact_hex` built from `commit`. When `bind` names a builder the provenance is signed
 /// for the commit the request pins. `bind_commit` signs it for another commit instead.
+#[allow(clippy::too_many_arguments)]
 fn file(
     api: &Api,
     p: &Provider,
