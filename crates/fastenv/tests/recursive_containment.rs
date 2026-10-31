@@ -1602,6 +1602,32 @@ fn grant_host_runtime_daemon_recovery_adopts_nothing_and_ends_the_real_subtree()
     assert!(rt2.inventory().clean(), "{:?}", rt2.inventory());
 }
 
+/// A process the test owns, placed in a scope's leaf cgroup. It sits outside every PID namespace the
+/// scopes created, so no teardown of the nested launchers can end it. It is killed and reaped on drop.
+struct Survivor(std::process::Child);
+
+impl Survivor {
+    fn place(leaf: &Path) -> Survivor {
+        let child = Command::new("sleep")
+            .arg("300")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let s = Survivor(child);
+        std::fs::write(leaf.join("cgroup.procs"), format!("{}\n", s.0.id())).unwrap();
+        s
+    }
+}
+
+impl Drop for Survivor {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 #[test]
 fn grant_host_runtime_defeat_immediate_procs_calls_a_live_subtree_empty_and_the_inventory_catches_it(
 ) {
@@ -1612,6 +1638,20 @@ fn grant_host_runtime_defeat_immediate_procs_calls_a_live_subtree_empty_and_the_
     let l1 = rig.start(&rt);
     let [l2, l3, _] = rig.cluster(&rt, &l1);
     rig.report("l3");
+    // Before anything is cancelled the real nested subtree is live: nothing has been ended yet.
+    assert!(matches!(
+        cgroups::observe_subtree(&l3.cgroup.aggregate),
+        SubtreeState::Live { .. }
+    ));
+    // Cancelling drops the host's ends of every scope, and the nested launchers then end the rest of the
+    // real processes asynchronously, within milliseconds. A check that depends on those processes still
+    // being there is a race. So each level also holds a process of the test's own, outside every PID
+    // namespace, that the cancel cannot end: a leaked descendant that stays observable by the kernel.
+    let _survivors = [
+        Survivor::place(&rig.cg.join("l1").join(cgroups::LEAF)),
+        Survivor::place(&l2.cgroup.leaf),
+        Survivor::place(&l3.cgroup.leaf),
+    ];
     // The scope's aggregate never holds a process itself, so its immediate cgroup.procs is always empty.
     let report = rt.cancel("l1").unwrap();
     assert!(
@@ -1632,6 +1672,5 @@ fn grant_host_runtime_defeat_immediate_procs_calls_a_live_subtree_empty_and_the_
             "{id} is an orphan the observer missed: {inv:?}"
         );
     }
-    let _ = l2;
     // The rig's guard kills the leftover subtree when it drops.
 }
