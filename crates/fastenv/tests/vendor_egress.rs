@@ -386,7 +386,8 @@ fn refusal_of(head: &str) -> Option<String> {
 }
 
 fn read_to_eof(s: &mut TcpStream, within: Duration) -> bool {
-    s.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
+    s.set_read_timeout(Some(Duration::from_millis(200)))
+        .unwrap();
     let deadline = Instant::now() + within;
     let mut buf = [0u8; 4096];
     while Instant::now() < deadline {
@@ -489,7 +490,9 @@ fn an_allowlisted_host_is_tunnelled_to_a_loopback_tls_fixture() {
     let stats = v.pairs.relay.stats();
     assert_eq!(
         stats.connected,
-        [format!("{ALLOWED}:443")].into_iter().collect::<BTreeSet<_>>()
+        [format!("{ALLOWED}:443")]
+            .into_iter()
+            .collect::<BTreeSet<_>>()
     );
     assert_eq!(stats.refused, 0, "{stats:?}");
     drop(tls);
@@ -556,13 +559,20 @@ fn an_unlisted_host_a_non_443_port_an_ip_literal_and_a_bare_http_request_are_ref
     for (request, want) in &cases {
         let (mut s, head) = proxy_request(v.proxy, request);
         assert!(head.starts_with("HTTP/1.1 403 "), "{request:?}: {head}");
-        assert_eq!(refusal_of(&head).as_deref(), Some(*want), "{request:?}: {head}");
+        assert_eq!(
+            refusal_of(&head).as_deref(),
+            Some(*want),
+            "{request:?}: {head}"
+        );
         let mut body = String::new();
         let _ = s.read_to_string(&mut body);
         assert!(body.starts_with(want), "the body names the reason: {body}");
     }
     let rec = canary.record();
-    assert!(rec.is_empty(), "a refused CONNECT reached the canary: {rec:?}");
+    assert!(
+        rec.is_empty(),
+        "a refused CONNECT reached the canary: {rec:?}"
+    );
     assert!(
         allowed.record().is_empty(),
         "a refused CONNECT fell back to a declared host: {:?}",
@@ -585,7 +595,11 @@ fn an_unlisted_host_a_non_443_port_an_ip_literal_and_a_bare_http_request_are_ref
         health_paths: vec![],
     }])
     .expect_err("an unsettled host");
-    assert_eq!(relay::reason_of(&r), Some(relay::CONNECT_HOST_NOT_SETTLED), "{r}");
+    assert_eq!(
+        relay::reason_of(&r),
+        Some(relay::CONNECT_HOST_NOT_SETTLED),
+        "{r}"
+    );
 }
 
 /// A live tunnel ends when the grant is revoked, and the next CONNECT is
@@ -620,7 +634,10 @@ fn revocation_ends_a_live_tunnel_and_the_next_connect_is_refused() {
     let _ = tls.write_all(b"after-revocation\n");
     std::thread::sleep(Duration::from_millis(300));
     assert!(
-        !fixture.record().iter().any(|l| l.contains("after-revocation")),
+        !fixture
+            .record()
+            .iter()
+            .any(|l| l.contains("after-revocation")),
         "a revoked tunnel carried bytes: {:?}",
         fixture.record()
     );
@@ -630,7 +647,11 @@ fn revocation_ends_a_live_tunnel_and_the_next_connect_is_refused() {
 
     let (_s, head) = connect(v.proxy, &format!("{ALLOWED}:443"));
     assert!(head.starts_with("HTTP/1.1 403 "), "{head}");
-    assert_eq!(refusal_of(&head).as_deref(), Some(relay::RELAY_REVOKED), "{head}");
+    assert_eq!(
+        refusal_of(&head).as_deref(),
+        Some(relay::RELAY_REVOKED),
+        "{head}"
+    );
     let accepted = fixture.record().iter().filter(|l| *l == "accept").count();
     assert_eq!(accepted, 1, "the refused CONNECT opened a connection");
 
@@ -656,7 +677,11 @@ fn revocation_ends_a_live_tunnel_and_the_next_connect_is_refused() {
     let ends = v.wait_ends(1);
     assert_eq!(ends.get(relay::TUNNEL_EXPIRED), Some(&1), "{ends:?}");
     let (_s, head) = connect(v.proxy, &format!("{ALLOWED}:443"));
-    assert_eq!(refusal_of(&head).as_deref(), Some(relay::RELAY_EXPIRED), "{head}");
+    assert_eq!(
+        refusal_of(&head).as_deref(),
+        Some(relay::RELAY_EXPIRED),
+        "{head}"
+    );
 }
 
 /// Each tunnel is bounded in bytes and in idle time, and the slots are the
@@ -682,7 +707,8 @@ fn a_tunnel_is_bounded_in_bytes_idle_time_and_count() {
     assert!(head.starts_with("HTTP/1.1 200 "), "{head}");
     let mut back = s.try_clone().unwrap();
     let reader = std::thread::spawn(move || {
-        back.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        back.set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
         let mut got = 0usize;
         let mut buf = [0u8; 8192];
         loop {
@@ -701,7 +727,11 @@ fn a_tunnel_is_bounded_in_bytes_idle_time_and_count() {
     let echoed = reader.join().unwrap();
     assert!(echoed < 32 << 10, "{echoed} bytes came back past the bound");
     let ends = v.wait_ends(1);
-    assert_eq!(ends.get(relay::TUNNEL_BYTES_EXHAUSTED), Some(&1), "{ends:?}");
+    assert_eq!(
+        ends.get(relay::TUNNEL_BYTES_EXHAUSTED),
+        Some(&1),
+        "{ends:?}"
+    );
     let stats = v.pairs.relay.stats();
     assert!(
         stats.carried_to_destination + stats.carried_to_job <= 32 << 10,
@@ -722,7 +752,10 @@ fn a_tunnel_is_bounded_in_bytes_idle_time_and_count() {
     let (mut s, head) = connect(v.proxy, &format!("{ALSO_ALLOWED}:443"));
     assert!(head.starts_with("HTTP/1.1 200 "), "{head}");
     let started = Instant::now();
-    assert!(read_to_eof(&mut s, Duration::from_secs(5)), "an idle tunnel never ended");
+    assert!(
+        read_to_eof(&mut s, Duration::from_secs(5)),
+        "an idle tunnel never ended"
+    );
     assert!(started.elapsed() >= Duration::from_millis(300));
     let ends = v.wait_ends(1);
     assert_eq!(ends.get(relay::TUNNEL_IDLE), Some(&1), "{ends:?}");

@@ -436,9 +436,7 @@ impl Declared {
             if *max_tunnel_bytes == 0 || *max_tunnel_bytes > MAX_TUNNEL_BYTES {
                 return Err(at(
                     CONNECT_LIMIT_OUT_OF_RANGE,
-                    &format!(
-                        "max_tunnel_bytes is 1 to {MAX_TUNNEL_BYTES}, not {max_tunnel_bytes}"
-                    ),
+                    &format!("max_tunnel_bytes is 1 to {MAX_TUNNEL_BYTES}, not {max_tunnel_bytes}"),
                 ));
             }
             if !(MIN_TUNNEL_IDLE_MS..=MAX_TUNNEL_IDLE_MS).contains(idle_timeout_ms) {
@@ -1057,9 +1055,9 @@ fn pump_with(
         }
         // What the first read took comes off the second's room.
         let want = match bound {
-            Some(bd) => cap.min(
-                usize::try_from(bd.max_bytes.saturating_sub(taken)).unwrap_or(usize::MAX),
-            ),
+            Some(bd) => {
+                cap.min(usize::try_from(bd.max_bytes.saturating_sub(taken)).unwrap_or(usize::MAX))
+            }
             None => cap,
         };
         if fds[1].revents & libc::POLLIN != 0 && want > 0 {
@@ -2283,8 +2281,8 @@ impl Relay {
             stop: &stop,
         };
         let peer = stream.into_raw_fd();
-        let (mut carried, ended) = pump_with(raw, peer, d.max_buffer_bytes as usize, Some(&bound))
-            .unwrap_or_default();
+        let (mut carried, ended) =
+            pump_with(raw, peer, d.max_buffer_bytes as usize, Some(&bound)).unwrap_or_default();
         carried.to_destination += early.len() as u64;
         // SAFETY: a descriptor this function took ownership of.
         unsafe { libc::close(peer) };
@@ -3659,15 +3657,27 @@ mod tests {
                 "CONNECT api.anthropic.com:8443 HTTP/1.1\r\n\r\n",
                 CONNECT_PORT_REFUSED,
             ),
-            ("CONNECT 1.1.1.1:443 HTTP/1.1\r\n\r\n", CONNECT_IP_LITERAL_REFUSED),
+            (
+                "CONNECT 1.1.1.1:443 HTTP/1.1\r\n\r\n",
+                CONNECT_IP_LITERAL_REFUSED,
+            ),
             (
                 "CONNECT [2606:4700::1111]:443 HTTP/1.1\r\n\r\n",
                 CONNECT_IP_LITERAL_REFUSED,
             ),
-            ("CONNECT api.anthropic.com HTTP/1.1\r\n\r\n", CONNECT_REQUEST_MALFORMED),
-            ("CONNECT *.x.com:443 HTTP/1.1\r\n\r\n", CONNECT_HOST_NOT_DECLARED),
+            (
+                "CONNECT api.anthropic.com HTTP/1.1\r\n\r\n",
+                CONNECT_REQUEST_MALFORMED,
+            ),
+            (
+                "CONNECT *.x.com:443 HTTP/1.1\r\n\r\n",
+                CONNECT_HOST_NOT_DECLARED,
+            ),
             ("not http at all\r\n\r\n", CONNECT_REQUEST_MALFORMED),
-            ("CONNECT api.anthropic.com:443 HTTP/1.1\r\n", CONNECT_REQUEST_MALFORMED),
+            (
+                "CONNECT api.anthropic.com:443 HTTP/1.1\r\n",
+                CONNECT_REQUEST_MALFORMED,
+            ),
         ] {
             let r = connect_target(&head(req)).expect_err(req);
             assert_eq!(reason_of(&r), Some(want), "{req:?}: {r}");
