@@ -253,7 +253,15 @@ fn the_contract_accepts_a_full_advisory_run_and_never_claims_protected_or_multi_
         "a complete advisory run is accepted"
     );
     // The multi-org gate is a different contract. It needs one real Firecracker VM per org on every VM case, and
-    // this run does not satisfy it (`platform-org-vm-acceptance`).
+    // this run does not satisfy it (`platform-org-vm-acceptance`). Even relabelled with the org VM case ids, the
+    // processes a single-org run observed never include a real VM per org.
+    let mut relabelled = run.clone();
+    relabelled.feature = ORG_VM_ACCEPTANCE.feature.into();
+    relabelled.cases = ORG_VM_ACCEPTANCE
+        .cases
+        .iter()
+        .map(|c| genuine_case(c.id, CONTRACT.cases[0].real_processes))
+        .collect();
     for vm in ORG_VM_REAL_VMS {
         assert!(
             ORG_VM_ACCEPTANCE
@@ -263,10 +271,13 @@ fn the_contract_accepts_a_full_advisory_run_and_never_claims_protected_or_multi_
             "the org VM gate names {vm}"
         );
         assert!(
-            ORG_VM_ACCEPTANCE.refusals(&run).iter().any(|r| matches!(
-                r,
-                AcceptanceRefusal::MissingRealProcess { process, .. } if process == vm
-            )),
+            ORG_VM_ACCEPTANCE
+                .refusals(&relabelled)
+                .iter()
+                .any(|r| matches!(
+                    r,
+                    AcceptanceRefusal::MissingRealProcess { process, .. } if process == vm
+                )),
             "a single-org run never shows {vm}"
         );
     }
