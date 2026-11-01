@@ -66,6 +66,10 @@ pub struct AppSpec {
     pub wall_clock_secs: Option<u64>,
     pub volumes: Vec<AppVolume>,
     pub readiness: Option<AppProbe>,
+    /// The credential mode the service needs: `none`, or a mode the provider offers such as `ccsd-proxy`. A mode
+    /// other than `none` is admitted only when the provider lists it, and the service runs only if the activation
+    /// consumed a receipt, so it never runs without the credential it was promised.
+    pub credentials_mode: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -133,7 +137,7 @@ fn wire_spec(spec: &AppSpec) -> ServiceSpec {
         tier: "grant".into(),
         profile: spec.profile.clone(),
         credentials: Credentials {
-            mode: "none".into(),
+            mode: spec.credentials_mode.clone(),
         },
         volumes: spec
             .volumes
@@ -161,11 +165,11 @@ impl AppHost for NativeJobs {
     }
 
     fn admit(&self, spec: &AppSpec) -> Result<(), JobError> {
-        self.admit_wire(&spec.id, "none", wire_spec(spec))
+        self.admit_wire(&spec.id, &spec.credentials_mode, wire_spec(spec))
     }
 
     fn start(&self, spec: &AppSpec) -> Result<JobStart, JobError> {
-        self.start_wire(&spec.id, "none", wire_spec(spec))
+        self.start_wire(&spec.id, &spec.credentials_mode, wire_spec(spec))
     }
 
     fn observe(&self, id: &str) -> Result<AppObservation, JobError> {

@@ -68,7 +68,15 @@ pub const SCOPE_REPO_CREATE: &str = "repo:create";
 pub const SCOPE_GIT_READ: &str = "git:read";
 /// Push.
 pub const SCOPE_GIT_WRITE: &str = "git:write";
-const ALLOWED_SCOPES: [&str; 3] = [SCOPE_REPO_CREATE, SCOPE_GIT_READ, SCOPE_GIT_WRITE];
+/// The operator's deployment calls: submit build provenance statements and production approvals. Only the
+/// bootstrap token mints it, and a claimed agent's session never carries it (`deploy_operator.rs`).
+pub const SCOPE_DEPLOY_OPERATE: &str = "deploy:operate";
+const ALLOWED_SCOPES: [&str; 4] = [
+    SCOPE_REPO_CREATE,
+    SCOPE_GIT_READ,
+    SCOPE_GIT_WRITE,
+    SCOPE_DEPLOY_OPERATE,
+];
 const DEFAULT_TOKEN_SECS: u64 = 3600;
 
 pub struct Api {
@@ -239,7 +247,7 @@ fn is_billing_path(path: &str) -> bool {
 }
 
 /// 403 unless the verified token carries `scope`.
-async fn require_scope(api: &Api, req: &Request, scope: &str) -> Option<Response> {
+pub(crate) async fn require_scope(api: &Api, req: &Request, scope: &str) -> Option<Response> {
     let held = req
         .ctx
         .claims
@@ -654,7 +662,8 @@ pub fn router(api: Arc<Api>) -> Router {
         .get("/git/*path", move |req| git(b.clone(), req))
         .post("/git/*path", move |req| git(c.clone(), req))
         .get("/:address", move |req| pairing_page(f.clone(), req));
-    crate::live_traffic::routes(router, &lt)
+    let router = crate::live_traffic::routes(router, &lt);
+    crate::deploy_operator::routes(router, &lt)
 }
 
 fn bytes_response(status: StatusCode, body: Vec<u8>, content_type: &'static str) -> Response {
@@ -1602,7 +1611,7 @@ async fn mint_token(api: Arc<Api>, req: Request) -> Response {
     else {
         return text(
             StatusCode::BAD_REQUEST,
-            "scopes must be a list of repo:create, git:read, git:write",
+            "scopes must be a list of repo:create, git:read, git:write, deploy:operate",
         );
     };
     if scopes.is_empty() {
