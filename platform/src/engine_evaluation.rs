@@ -66,7 +66,8 @@ pub struct EngineBaselineIntent {
 //         public API and a rollback to the prior configured engine.
 // Approach: promotion needs measured outcomes for every gate; insufficient evidence leaves the current
 //           engine active. Future training uses effective EULA rights (`eula.rs`).
-// Status: record shape only; no promotion path exists.
+// Status: implemented in the binary's `engine_promotion.rs` (`superfield-platform engine-promote` and
+//         `PLATFORM_DAVE_PROMOTION_FILE`); `tests/dave.rs` runs it. This library record is still unused.
 /// A proposed promotion of a candidate over the current engine, with the gate outcomes and the rollback engine (Stage 6).
 #[derive(Debug, Clone)]
 pub struct EnginePromotionIntent {
