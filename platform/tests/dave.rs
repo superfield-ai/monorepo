@@ -906,9 +906,11 @@ fn passing_report(version: &str) -> Value {
     })
 }
 
-/// Run `engine-promote` with the prior engine configured as `api`'s. Returns success and the combined output.
+/// Run `engine-promote` with the prior engine configured at `prior_url`, as the API's is. Returns success and
+/// the combined output.
 #[allow(clippy::too_many_arguments)]
 fn promote(
+    prior_url: &str,
     pg: &TestPg,
     db: &str,
     dir: &Path,
@@ -923,7 +925,7 @@ fn promote(
     std::fs::write(&report_file, report.to_string()).unwrap();
     let manifest_file = dir.join(format!("manifest-{}.json", uuid::Uuid::new_v4()));
     std::fs::write(&manifest_file, manifest.to_string()).unwrap();
-    let o = platform_cmd(pg, db, dir, "http://127.0.0.1:9/v1", DAVE_MODEL)
+    let o = platform_cmd(pg, db, dir, prior_url, DAVE_MODEL)
         .stderr(Stdio::piped())
         .arg("engine-promote")
         .arg("--report")
@@ -996,7 +998,9 @@ fn the_real_held_out_evaluation_refuses_the_engine_so_dave_keeps_his_configured_
     let key_file = engine_key_file(&keys);
     let engine = start_engine(&fake, &key_file, 0);
 
-    // The frozen harness on the frozen pilot, with the engine as its generator over the same upstream.
+    // The frozen harness on the frozen pilot, with the engine as its generator over the same upstream. Its report
+    // goes to a file: the harness exits as soon as it has written, which can cut a pipe short.
+    let report_file = keys.0.join("report.json");
     let run = Command::new("bun")
         .current_dir(blueprint_dir())
         .args([
@@ -1008,6 +1012,7 @@ fn the_real_held_out_evaluation_refuses_the_engine_so_dave_keeps_his_configured_
         ])
         .env("BLUEPRINT_ENGINE_UPSTREAM_URL", &fake.base_url)
         .env("BLUEPRINT_ENGINE_UPSTREAM_MODEL", DAVE_MODEL)
+        .stdout(std::fs::File::create(&report_file).unwrap())
         .output()
         .expect("bun runs the harness");
     assert!(
@@ -1015,7 +1020,8 @@ fn the_real_held_out_evaluation_refuses_the_engine_so_dave_keeps_his_configured_
         "{}",
         String::from_utf8_lossy(&run.stderr)
     );
-    let report: Value = serde_json::from_slice(&run.stdout).unwrap();
+    let report: Value =
+        serde_json::from_str(&std::fs::read_to_string(&report_file).unwrap()).unwrap();
     let judged = report["models"]
         .as_array()
         .unwrap()
@@ -1031,6 +1037,7 @@ fn the_real_held_out_evaluation_refuses_the_engine_so_dave_keeps_his_configured_
     let api = start_api(&pg, "dave_eval", &fake);
     let out = api._dir.0.join("promotion.json");
     let (ok, said) = promote(
+        &fake.base_url,
         &pg,
         "dave_eval",
         &api._dir.0,
@@ -1099,6 +1106,7 @@ fn a_promoted_engine_keeps_daves_api_billing_and_authority_and_rolls_back_to_the
     let record = api._dir.0.join("promotion.json");
     let version = engine_version(&engine.index_sha256);
     let (ok, said) = promote(
+        &fake.base_url,
         &pg,
         db,
         &api._dir.0,
@@ -1225,6 +1233,7 @@ fn defeat_promotion_refuses_citations_for_correctness_a_tenant_context_leak_and_
     let out = dir.join("promotion.json");
     let try_promote = |report: &Value, manifest: &Value| {
         promote(
+            &fake.base_url,
             &pg,
             db,
             &dir,

@@ -432,6 +432,8 @@ async fn run_api() -> BoxResult<()> {
         "PLATFORM_DAVE_MODEL",
         "PLATFORM_DAVE_API_KEY_FILE",
         "PLATFORM_DAVE_TIMEOUT_SECS",
+        // A promoted engine's record (`engine_promotion.rs`). The worker judges it again at start.
+        "PLATFORM_DAVE_PROMOTION_FILE",
         // The executor the dispatcher submits service requests to, and the dispatcher's settings.
         "PLATFORM_EXECUTOR_URL",
         "PLATFORM_EXECUTOR_TIMEOUT_SECS",
