@@ -3522,4 +3522,198 @@ mod tests {
         assert!(!loopback_only(&"0.0.0.0:1".parse().unwrap()));
         assert!(!loopback_only(&"10.0.0.1:1".parse().unwrap()));
     }
+
+    fn vendor(hosts: &[&str]) -> Declared {
+        Declared {
+            name: "vendor".to_owned(),
+            class: Class::VendorConnect,
+            protocol: "tcp".to_owned(),
+            listen_port: Some(3128),
+            to: Target::Connect {
+                hosts: hosts.iter().map(|h| h.to_string()).collect(),
+                max_tunnel_bytes: 1 << 20,
+                idle_timeout_ms: 5_000,
+            },
+            slots: 4,
+            max_buffer_bytes: 64 << 10,
+            health_paths: vec![],
+        }
+    }
+
+    /// The settled allowlist is the Docker agent sandbox's, exactly: the
+    /// claude login's three hosts and the six `--egress-host` entries.
+    #[test]
+    fn the_vendor_allowlist_is_the_docker_sandbox_list() {
+        let want: BTreeSet<&str> = [
+            "api.anthropic.com",
+            "console.anthropic.com",
+            "platform.claude.com",
+            "index.crates.io",
+            "static.crates.io",
+            "registry.npmjs.org",
+            "github.com",
+            "objects.githubusercontent.com",
+            "release-assets.githubusercontent.com",
+        ]
+        .into_iter()
+        .collect();
+        let got: BTreeSet<&str> = VENDOR_CONNECT_HOSTS.iter().copied().collect();
+        assert_eq!(got, want);
+        assert_eq!(got.len(), VENDOR_CONNECT_HOSTS.len(), "no host twice");
+        assert!(vendor(&VENDOR_CONNECT_HOSTS).check().is_ok());
+    }
+
+    #[test]
+    fn a_vendor_connect_declaration_names_only_settled_hosts_inside_its_bounds() {
+        assert!(vendor(&["api.anthropic.com"]).check().is_ok());
+        for bad in [
+            "example.com",
+            "*.anthropic.com",
+            "anthropic.com",
+            "API.anthropic.com",
+            "api.anthropic.com.",
+            "api.anthropic.com:443",
+            "1.1.1.1",
+        ] {
+            let r = vendor(&[bad]).check().expect_err(bad);
+            assert_eq!(reason_of(&r), Some(CONNECT_HOST_NOT_SETTLED), "{bad}: {r}");
+        }
+        let r = vendor(&[]).check().expect_err("no host");
+        assert_eq!(reason_of(&r), Some(CONNECT_HOST_NOT_SETTLED));
+        let r = vendor(&["github.com", "github.com"])
+            .check()
+            .expect_err("a host twice");
+        assert_eq!(reason_of(&r), Some(NAME_INVALID));
+        // The class and the target take each other and nothing else.
+        let mut d = vendor(&["github.com"]);
+        d.to = Target::Addr {
+            addr: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            port: 443,
+        };
+        assert_eq!(
+            reason_of(&d.check().expect_err("a proxy with a fixed address")),
+            Some(CLASS_FLOW_MISMATCH)
+        );
+        let mut d = declared("db", Class::Database, 5432);
+        d.to = vendor(&["github.com"]).to;
+        assert_eq!(
+            reason_of(&d.check().expect_err("a database as a proxy")),
+            Some(CLASS_FLOW_MISMATCH)
+        );
+        // The bounds of each tunnel.
+        for (bytes, idle) in [
+            (0, 5_000),
+            (MAX_TUNNEL_BYTES + 1, 5_000),
+            (1 << 20, MIN_TUNNEL_IDLE_MS - 1),
+            (1 << 20, MAX_TUNNEL_IDLE_MS + 1),
+        ] {
+            let mut d = vendor(&["github.com"]);
+            d.to = Target::Connect {
+                hosts: vec!["github.com".to_owned()],
+                max_tunnel_bytes: bytes,
+                idle_timeout_ms: idle,
+            };
+            assert_eq!(
+                reason_of(&d.check().expect_err("out of range")),
+                Some(CONNECT_LIMIT_OUT_OF_RANGE),
+                "{bytes} {idle}"
+            );
+        }
+        // A vendor endpoint is an egress name a spec may grant.
+        let t = Declarations::load(vec![vendor(&["github.com"])]).expect("a table");
+        assert_eq!(t.egress_names(), vec!["vendor"]);
+    }
+
+    #[test]
+    fn a_connect_request_is_refused_by_name_unless_it_names_a_host_on_443() {
+        let head = |s: &str| s.as_bytes().to_vec();
+        assert_eq!(
+            connect_target(&head(
+                "CONNECT api.anthropic.com:443 HTTP/1.1\r\nHost: api.anthropic.com:443\r\n\r\n"
+            ))
+            .expect("a CONNECT"),
+            "api.anthropic.com"
+        );
+        assert_eq!(
+            connect_target(&head("CONNECT GitHub.com:443 HTTP/1.1\r\n\r\n")).expect("a CONNECT"),
+            "github.com",
+            "a host name is compared lowercased"
+        );
+        for (req, want) in [
+            (
+                "GET http://api.anthropic.com/ HTTP/1.1\r\nHost: api.anthropic.com\r\n\r\n",
+                CONNECT_METHOD_REFUSED,
+            ),
+            ("POST / HTTP/1.1\r\n\r\n", CONNECT_METHOD_REFUSED),
+            (
+                "CONNECT api.anthropic.com:80 HTTP/1.1\r\n\r\n",
+                CONNECT_PORT_REFUSED,
+            ),
+            (
+                "CONNECT api.anthropic.com:8443 HTTP/1.1\r\n\r\n",
+                CONNECT_PORT_REFUSED,
+            ),
+            ("CONNECT 1.1.1.1:443 HTTP/1.1\r\n\r\n", CONNECT_IP_LITERAL_REFUSED),
+            (
+                "CONNECT [2606:4700::1111]:443 HTTP/1.1\r\n\r\n",
+                CONNECT_IP_LITERAL_REFUSED,
+            ),
+            ("CONNECT api.anthropic.com HTTP/1.1\r\n\r\n", CONNECT_REQUEST_MALFORMED),
+            ("CONNECT *.x.com:443 HTTP/1.1\r\n\r\n", CONNECT_HOST_NOT_DECLARED),
+            ("not http at all\r\n\r\n", CONNECT_REQUEST_MALFORMED),
+            ("CONNECT api.anthropic.com:443 HTTP/1.1\r\n", CONNECT_REQUEST_MALFORMED),
+        ] {
+            let r = connect_target(&head(req)).expect_err(req);
+            assert_eq!(reason_of(&r), Some(want), "{req:?}: {r}");
+            let answer = String::from_utf8(connect_refusal_response(&r)).unwrap();
+            assert!(answer.starts_with("HTTP/1.1 403 "), "{answer}");
+            assert!(
+                answer.contains(&format!("X-Fastenv-Refusal: relay:{want}\r\n")),
+                "{answer}"
+            );
+        }
+    }
+
+    /// The pump's tunnel bound ends a tunnel at its byte count, at its idle
+    /// time, and at the stop signal, whatever the two sides do.
+    #[test]
+    fn a_tunnel_bound_ends_the_pump_at_its_bytes_its_idle_time_and_its_stop() {
+        let never = || -> Option<&'static str> { None };
+        // Bytes: 10 KiB offered, 4 KiB allowed.
+        let (a_job, a) = socketpair().unwrap();
+        let (b, b_peer) = socketpair().unwrap();
+        write_all(a_job.as_raw_fd(), &[7u8; 10 << 10]).unwrap();
+        let bound = TunnelBound {
+            max_bytes: 4 << 10,
+            idle: Duration::from_secs(5),
+            stop: &never,
+        };
+        let (c, why) = pump_with(a.as_raw_fd(), b.as_raw_fd(), 64 << 10, Some(&bound)).unwrap();
+        assert_eq!(why, Some(TUNNEL_BYTES_EXHAUSTED));
+        assert_eq!(c.to_destination, 4 << 10);
+        drop(b_peer);
+        // Idle: nothing moves.
+        let (_a_job, a) = socketpair().unwrap();
+        let (b, _b_peer) = socketpair().unwrap();
+        let bound = TunnelBound {
+            max_bytes: 1 << 20,
+            idle: Duration::from_millis(300),
+            stop: &never,
+        };
+        let t = Instant::now();
+        let (_, why) = pump_with(a.as_raw_fd(), b.as_raw_fd(), 64 << 10, Some(&bound)).unwrap();
+        assert_eq!(why, Some(TUNNEL_IDLE));
+        assert!(t.elapsed() < Duration::from_secs(3));
+        // Stop: revocation or expiry, read every turn.
+        let (_a_job, a) = socketpair().unwrap();
+        let (b, _b_peer) = socketpair().unwrap();
+        let revoked = || -> Option<&'static str> { Some(TUNNEL_REVOKED) };
+        let bound = TunnelBound {
+            max_bytes: 1 << 20,
+            idle: Duration::from_secs(5),
+            stop: &revoked,
+        };
+        let (_, why) = pump_with(a.as_raw_fd(), b.as_raw_fd(), 64 << 10, Some(&bound)).unwrap();
+        assert_eq!(why, Some(TUNNEL_REVOKED));
+    }
 }
