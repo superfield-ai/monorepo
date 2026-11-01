@@ -37,10 +37,7 @@ fn claude_profile() -> AuthProfile {
         expiry_json_path: Vec::new(),
         login_hint: String::new(),
         host_credential_files: Vec::new(),
-        container_env: vec![(
-            "CLAUDE_CONFIG_DIR".into(),
-            format!("{LOGIN_HOME}/.claude"),
-        )],
+        container_env: vec![("CLAUDE_CONFIG_DIR".into(), format!("{LOGIN_HOME}/.claude"))],
         source_note: String::new(),
     }
 }
@@ -76,7 +73,12 @@ fn spec<'a>(
     AgentJobSpec {
         config,
         profile,
-        vendor_argv: vec!["claude".into(), "-p".into(), "--output-format".into(), "json".into()],
+        vendor_argv: vec![
+            "claude".into(),
+            "-p".into(),
+            "--output-format".into(),
+            "json".into(),
+        ],
         worktree,
         worktree_volume: "wt-a".into(),
         login_volume: "login-a".into(),
@@ -350,10 +352,17 @@ fn docker_is_the_agent_sandbox_default_and_the_switch_is_explicit() {
 #[test]
 fn a_selected_native_sandbox_is_refused_by_name_and_never_routed_to_docker() {
     let c = switched();
-    let not_ready = agent_route(&c, || Err("missing piece: installed launcher".into())).unwrap_err();
+    let not_ready =
+        agent_route(&c, || Err("missing piece: installed launcher".into())).unwrap_err();
     assert_eq!(not_ready.name, "native-agent-not-ready");
-    assert!(not_ready.detail.contains("installed launcher"), "{not_ready}");
-    assert!(not_ready.to_string().contains("no fallback to Docker"), "{not_ready}");
+    assert!(
+        not_ready.detail.contains("installed launcher"),
+        "{not_ready}"
+    );
+    assert!(
+        not_ready.to_string().contains("no fallback to Docker"),
+        "{not_ready}"
+    );
     let ready = agent_route(&c, || Ok(())).unwrap_err();
     assert_eq!(ready.name, "native-agent-host-not-wired");
 }
@@ -390,9 +399,20 @@ fn the_claude_login_request_is_bounded_to_the_vendor_endpoint_and_its_own_worktr
             "static.crates.io"
         ]
     );
-    let paths: Vec<_> = r.job.mounts.iter().map(|m| (m.volume.as_str(), m.path.as_str())).collect();
+    let paths: Vec<_> = r
+        .job
+        .mounts
+        .iter()
+        .map(|m| (m.volume.as_str(), m.path.as_str()))
+        .collect();
     assert_eq!(paths, [("wt-a", STABLE_WORKDIR), ("login-a", LOGIN_HOME)]);
-    let env = |k: &str| r.job.env.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
+    let env = |k: &str| {
+        r.job
+            .env
+            .iter()
+            .find(|(n, _)| n == k)
+            .map(|(_, v)| v.clone())
+    };
     assert_eq!(env("HTTPS_PROXY").as_deref(), Some("http://127.0.0.1:3128"));
     assert_eq!(env("HOME").as_deref(), Some(LOGIN_HOME));
     assert!(env("ANTHROPIC_API_KEY").is_none());
@@ -418,7 +438,9 @@ fn every_settled_host_is_the_docker_sandbox_list_and_an_unsettled_vendor_is_refu
     wide.egress_hosts.push("example.com".into());
     let p = claude_profile();
     assert_eq!(
-        build_request(&spec(&wide, Some(&p), &wt, &no_env)).unwrap_err().name,
+        build_request(&spec(&wide, Some(&p), &wt, &no_env))
+            .unwrap_err()
+            .name,
         "connect-host-not-settled"
     );
 }
@@ -466,19 +488,25 @@ fn docker_only_settings_a_broader_network_and_host_mounts_are_refused_by_name() 
     ];
     for (c, name) in cases {
         assert_eq!(
-            build_request(&spec(&c, Some(&p), &wt, &no_env)).unwrap_err().name,
+            build_request(&spec(&c, Some(&p), &wt, &no_env))
+                .unwrap_err()
+                .name,
             name,
             "{c:?}"
         );
     }
     let c = switched();
     assert_eq!(
-        build_request(&spec(&c, None, &wt, &no_env)).unwrap_err().name,
+        build_request(&spec(&c, None, &wt, &no_env))
+            .unwrap_err()
+            .name,
         "vendor-has-no-login-profile"
     );
     let rel = PathBuf::from("/srv/worktrees/a/../b");
     assert_eq!(
-        build_request(&spec(&c, Some(&p), &rel, &no_env)).unwrap_err().name,
+        build_request(&spec(&c, Some(&p), &rel, &no_env))
+            .unwrap_err()
+            .name,
         "worktree-not-isolated"
     );
 }
@@ -497,12 +525,17 @@ fn a_raw_key_client_and_the_unproven_monitored_proxy_are_refused_by_name() {
         ..switched()
     };
     assert_eq!(
-        build_request(&spec(&forwarded, Some(&p), &wt, &no_env)).unwrap_err().name,
+        build_request(&spec(&forwarded, Some(&p), &wt, &no_env))
+            .unwrap_err()
+            .name,
         "raw-key-client"
     );
     let mut s = spec(&c, Some(&p), &wt, &no_env);
     s.credential = CredentialDelivery::MonitoredProxy;
-    assert_eq!(build_request(&s).unwrap_err().name, "monitored-proxy-not-proven");
+    assert_eq!(
+        build_request(&s).unwrap_err().name,
+        "monitored-proxy-not-proven"
+    );
     // Hand-built requests meet the same acceptance right before the job starts.
     let mut r = good_request();
     r.job.env.push(("ANTHROPIC_AUTH_TOKEN".into(), "t".into()));
@@ -525,12 +558,17 @@ fn defeat_run_falling_back_to_a_raw_credential_is_caught() {
     let host = Fake::exits(0);
     let _ = run_with(&host, &r, None);
     assert!(
-        host.st(|s| s.started_env.iter().any(|(k, v)| k == "ANTHROPIC_API_KEY" && v == "sk-ant-canary")),
+        host.st(|s| s
+            .started_env
+            .iter()
+            .any(|(k, v)| k == "ANTHROPIC_API_KEY" && v == "sk-ant-canary")),
         "the defeat must deliver the canary key the refusal catches"
     );
     drop(g);
     assert_eq!(
-        build_request(&spec(&c, Some(&p), &wt, &keyed)).unwrap_err().name,
+        build_request(&spec(&c, Some(&p), &wt, &keyed))
+            .unwrap_err()
+            .name,
         "raw-key-client"
     );
 }
@@ -550,10 +588,16 @@ fn another_worktrees_volume_and_an_extra_mount_are_refused_before_anything_start
         path: "/host".into(),
         read_only: true,
     });
-    assert_eq!(refused_name(&run_with(&host, &extra, None)), "worktree-not-isolated");
+    assert_eq!(
+        refused_name(&run_with(&host, &extra, None)),
+        "worktree-not-isolated"
+    );
     let mut root = good_request();
     root.job.uid = 0;
-    assert_eq!(refused_name(&run_with(&host, &root, None)), "native-admission");
+    assert_eq!(
+        refused_name(&run_with(&host, &root, None)),
+        "native-admission"
+    );
     assert_eq!(host.st(|s| s.starts), 0);
 }
 
@@ -577,7 +621,10 @@ fn a_provider_endpoint_wider_than_settled_or_of_another_class_is_refused() {
     let mut open = good_request();
     open.job.egress.push("open-internet".into());
     let host = Fake::exits(0);
-    assert_eq!(refused_name(&run_with(&host, &open, None)), "broader-network");
+    assert_eq!(
+        refused_name(&run_with(&host, &open, None)),
+        "broader-network"
+    );
     for h in [&wide, &class, &narrow, &host] {
         assert_eq!(h.st(|s| s.starts), 0);
     }
@@ -634,10 +681,24 @@ fn a_bound_exit_with_output_and_an_empty_subtree_is_a_reply() {
 fn cancellation_stops_the_exact_incarnation_and_removes_its_children() {
     let host = Fake::running();
     let out = run_with(&host, &good_request(), Some(2));
-    let NativeAgentOutcome::Finished { job, cleanup, stdout } = &out else {
+    let NativeAgentOutcome::Finished {
+        job,
+        cleanup,
+        stdout,
+    } = &out
+    else {
         panic!("{out:?}")
     };
-    assert!(matches!(job, NativeCiOutcome::Cancelled { started: true, stopped: true }), "{job:?}");
+    assert!(
+        matches!(
+            job,
+            NativeCiOutcome::Cancelled {
+                started: true,
+                stopped: true
+            }
+        ),
+        "{job:?}"
+    );
     assert_eq!(*cleanup, Cleanup::Clean);
     assert!(stdout.is_none());
     assert!(out.reply().is_none());
@@ -647,7 +708,13 @@ fn cancellation_stops_the_exact_incarnation_and_removes_its_children() {
     let early = Fake::running();
     let out = run_with(&early, &good_request(), Some(1));
     assert!(
-        matches!(&out, NativeAgentOutcome::Finished { cleanup: Cleanup::NotStarted, .. }),
+        matches!(
+            &out,
+            NativeAgentOutcome::Finished {
+                cleanup: Cleanup::NotStarted,
+                ..
+            }
+        ),
         "{out:?}"
     );
     assert_eq!(early.st(|s| s.starts), 0);
@@ -662,7 +729,10 @@ fn the_deadline_stops_the_job_and_its_children_are_removed() {
     let NativeAgentOutcome::Finished { job, cleanup, .. } = &out else {
         panic!("{out:?}")
     };
-    assert!(matches!(job, NativeCiOutcome::DeadlineExceeded { stopped: true }), "{job:?}");
+    assert!(
+        matches!(job, NativeCiOutcome::DeadlineExceeded { stopped: true }),
+        "{job:?}"
+    );
     assert_eq!(*cleanup, Cleanup::Clean);
     assert!(out.reply().is_none());
 }
@@ -679,7 +749,13 @@ fn a_surviving_child_or_an_unreadable_inventory_is_never_a_reply() {
     let blind = Fake::exits(0).with(|s| s.inventory_error = true);
     let out = run_with(&blind, &good_request(), None);
     assert!(
-        matches!(&out, NativeAgentOutcome::Finished { cleanup: Cleanup::Unconfirmed(_), .. }),
+        matches!(
+            &out,
+            NativeAgentOutcome::Finished {
+                cleanup: Cleanup::Unconfirmed(_),
+                ..
+            }
+        ),
         "{out:?}"
     );
     assert!(out.reply().is_none());
@@ -690,14 +766,20 @@ fn a_surviving_child_or_an_unreadable_inventory_is_never_a_reply() {
 #[test]
 fn defeat_run_skipping_the_child_inventory_is_caught() {
     let survivor = || Fake::exits(0).with(|s| s.survivors = vec![42]);
-    assert!(run_with(&survivor(), &good_request(), None).reply().is_none());
+    assert!(run_with(&survivor(), &good_request(), None)
+        .reply()
+        .is_none());
     let g = DefeatGuard::set(Defeat::SkipChildInventory);
     assert!(
-        run_with(&survivor(), &good_request(), None).reply().is_some(),
+        run_with(&survivor(), &good_request(), None)
+            .reply()
+            .is_some(),
         "the defeat must turn a surviving child into a reply"
     );
     drop(g);
-    assert!(run_with(&survivor(), &good_request(), None).reply().is_none());
+    assert!(run_with(&survivor(), &good_request(), None)
+        .reply()
+        .is_none());
 }
 
 #[test]

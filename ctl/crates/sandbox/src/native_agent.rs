@@ -524,7 +524,9 @@ pub fn check_endpoint(decl: &EndpointDecl, needed: &[String]) -> Result<(), Agen
     {
         return Err(refusal(
             "endpoint-wider-than-settled",
-            format!("the provider's `{VENDOR_ENDPOINT}` endpoint declares {h}, which is not settled"),
+            format!(
+                "the provider's `{VENDOR_ENDPOINT}` endpoint declares {h}, which is not settled"
+            ),
         ));
     }
     if let Some(h) = needed.iter().find(|h| !decl.hosts.contains(h)) {
