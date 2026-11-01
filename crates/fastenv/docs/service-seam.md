@@ -2614,7 +2614,10 @@ to any host, the way an open forward proxy behaves.
 `CONNECT example.com:443` the refusal case refuses: the canary completes a TLS
 handshake for `example.com` and records the planted line. Undefeated, the refusal
 case's 403 and empty canary hold, so the host check is what provides them. The
-port and IP-literal checks stay in force under the defeat.
+port and IP-literal checks stay in force under the defeat. On 1 November 2026 the
+refusal case itself was also run once with the switch on, by hand and not
+committed: it failed at its first case, `CONNECT example.com:443` answered
+`200 Connection established`. Evidence is advisory.
 
 Not implemented by this feature, and not observed:
 

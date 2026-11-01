@@ -223,9 +223,12 @@ struct Vendor {
 }
 
 impl Vendor {
-    fn new(
+    /// The arguments are the declaration's and `relay::Setup`'s own fields.
+    #[allow(clippy::too_many_arguments)]
+    fn with(
         tag: &str,
         to: Target,
+        slots: u32,
         resolver: Arc<FixedResolver>,
         ttl_ms: u64,
         ledger: Option<(Arc<Ledger>, String)>,
@@ -239,7 +242,7 @@ impl Vendor {
             protocol: "tcp".to_owned(),
             listen_port: Some(port),
             to,
-            slots: 4,
+            slots,
             max_buffer_bytes: 64 << 10,
             health_paths: vec![],
         };
@@ -451,9 +454,10 @@ fn an_allowlisted_host_is_tunnelled_to_a_loopback_tls_fixture() {
     let resolver = Arc::new(FixedResolver::new());
     resolver.route(ALLOWED, vec![fixture.addr]);
     let ledger = ledger(tmp.path());
-    let v = Vendor::new(
+    let v = Vendor::with(
         "allowed",
         connect_target(&[ALLOWED, ALSO_ALLOWED], 1 << 20, 10_000),
+        4,
         Arc::clone(&resolver),
         60_000,
         Some((Arc::clone(&ledger), "grant-root".to_owned())),
@@ -512,9 +516,10 @@ fn an_unlisted_host_a_non_443_port_an_ip_literal_and_a_bare_http_request_are_ref
     let resolver = Arc::new(FixedResolver::new());
     resolver.route(ALLOWED, vec![allowed.addr]);
     resolver.route(UNLISTED, vec![canary.addr]);
-    let v = Vendor::new(
+    let v = Vendor::with(
         "refused",
         connect_target(&[ALLOWED], 1 << 20, 10_000),
+        8,
         Arc::clone(&resolver),
         60_000,
         None,
@@ -591,9 +596,10 @@ fn revocation_ends_a_live_tunnel_and_the_next_connect_is_refused() {
     let fixture = TlsFixture::start(ALLOWED);
     let resolver = Arc::new(FixedResolver::new());
     resolver.route(ALLOWED, vec![fixture.addr]);
-    let v = Vendor::new(
+    let v = Vendor::with(
         "revoke",
         connect_target(&[ALLOWED], 1 << 20, 30_000),
+        4,
         Arc::clone(&resolver),
         60_000,
         None,
@@ -629,9 +635,10 @@ fn revocation_ends_a_live_tunnel_and_the_next_connect_is_refused() {
     assert_eq!(accepted, 1, "the refused CONNECT opened a connection");
 
     // Expiry needs nobody to act.
-    let v = Vendor::new(
+    let v = Vendor::with(
         "expire",
         connect_target(&[ALLOWED], 1 << 20, 30_000),
+        4,
         Arc::clone(&resolver),
         2_500,
         None,
@@ -662,9 +669,10 @@ fn a_tunnel_is_bounded_in_bytes_idle_time_and_count() {
     resolver.route(ALSO_ALLOWED, vec![echo]);
 
     // Bytes: 32 KiB both ways together.
-    let v = Vendor::new(
+    let v = Vendor::with(
         "bytes",
         connect_target(&[ALSO_ALLOWED], 32 << 10, 30_000),
+        4,
         Arc::clone(&resolver),
         60_000,
         None,
@@ -702,9 +710,10 @@ fn a_tunnel_is_bounded_in_bytes_idle_time_and_count() {
     drop(v);
 
     // Idle: nothing moves for longer than the bound.
-    let v = Vendor::new(
+    let v = Vendor::with(
         "idle",
         connect_target(&[ALSO_ALLOWED], 1 << 20, 400),
+        4,
         Arc::clone(&resolver),
         60_000,
         None,
@@ -741,9 +750,10 @@ fn defeat_run_a_class_widened_to_any_host_reaches_the_canary() {
     let canary = TlsFixture::start(UNLISTED);
     let resolver = Arc::new(FixedResolver::new());
     resolver.route(UNLISTED, vec![canary.addr]);
-    let v = Vendor::new(
+    let v = Vendor::with(
         "defeat",
         connect_target(&[ALLOWED], 1 << 20, 10_000),
+        4,
         Arc::clone(&resolver),
         60_000,
         None,
