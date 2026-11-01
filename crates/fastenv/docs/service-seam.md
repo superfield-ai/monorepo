@@ -2512,8 +2512,129 @@ Docker sandbox's egress proxy allows (`docs/engineering-strategy.md` section 5,
 `static.crates.io`, `registry.npmjs.org`, `github.com`,
 `objects.githubusercontent.com` and `release-assets.githubusercontent.com`. Every
 other host is refused by name. The relay still refuses per-host HTTPS egress, so
-this needs a named CONNECT endpoint class, filed as `fastenv-vendor-egress`. Not
-implemented.
+this needs a named CONNECT endpoint class, filed as `fastenv-vendor-egress`. It is
+implemented as the relay's `vendor_connect` class: see "The vendor CONNECT class,
+as implemented" below.
+
+### The vendor CONNECT class, as implemented
+
+Feature `fastenv-vendor-egress`. Code: `crates/fastenv/src/relay.rs`
+(`Class::VendorConnect`, `Target::Connect`, `VENDOR_CONNECT_HOSTS`,
+`serve_connect_slot`, `connect_target`, `connect_refusal_response`, the tunnel
+bound in `pump_with`, `Defeat::ConnectAnyHost`, and the agent's HTTP refusal).
+Evidence is `crates/fastenv/tests/vendor_egress.rs` (four cases and one defeat
+run) and four unit tests in `relay.rs`.
+
+**What an operator declares.** One relay endpoint of class `vendor_connect` with
+a `connect` target: the hosts it admits, `max_tunnel_bytes` and
+`idle_timeout_ms`, beside the ordinary `listen_port`, `slots` and
+`max_buffer_bytes`. For example:
+
+```json
+{
+  "name": "vendor",
+  "class": "vendor_connect",
+  "listen_port": 3128,
+  "to": {
+    "kind": "connect",
+    "hosts": [
+      "api.anthropic.com",
+      "console.anthropic.com",
+      "platform.claude.com"
+    ],
+    "max_tunnel_bytes": 1073741824,
+    "idle_timeout_ms": 300000
+  },
+  "slots": 32,
+  "max_buffer_bytes": 65536
+}
+```
+
+Every host must be one of `VENDOR_CONNECT_HOSTS`, the settled list above and
+nothing else: `api.anthropic.com`, `console.anthropic.com` and
+`platform.claude.com` (the claude login's own hosts,
+`ctl/crates/agent/src/presets.rs`), then `index.crates.io`, `static.crates.io`,
+`registry.npmjs.org`, `github.com`, `objects.githubusercontent.com` and
+`release-assets.githubusercontent.com` (the `--egress-host` list of
+`docs/engineering-strategy.md` section 5). A host off that list, a wildcard, a
+trailing dot, a port or an IP literal is `connect-host-not-settled` when the table
+loads, so no declaration widens the class. The class takes only the `connect`
+target and the target only the class (`class-flow-mismatch`). The bytes bound is
+1 byte to 4 GiB and the idle bound 100 ms to one hour
+(`connect-limit-out-of-range`). The port is not declared: it is 443.
+
+**How a tunnel opens.** The endpoint is an egress name, so a spec grants it in
+`network.egress` and the grant charges its setup-time pairs, both buffers of
+each, and the agent pid to the admission ledger as every relay endpoint is
+(`Kind::Relay`). The agent listens on the declared loopback port inside the job,
+which the vendor CLI uses as its `HTTPS_PROXY`. Each accepted connection spends
+one setup-time pair, and its open frame is admitted exactly as any egress open
+is: the grant's expiry and revocation, no caller destination, the slot's own
+endpoint id. The daemon then reads one HTTP request head off the slot (parsed by
+`httparse`, imported under "Buy versus build" step 5), and refuses, in this
+order: a method other than `CONNECT` (`connect-method-refused`), a target that is
+not `host:port` (`connect-request-malformed`), an IP literal
+(`connect-ip-literal-refused`), a port other than 443 (`connect-port-refused`),
+and a host this endpoint does not declare (`connect-host-not-declared`). It
+checks the grant again, resolves the host itself, connects, answers
+`200 Connection established`, and carries the bytes. The job resolves nothing and
+holds no socket but its loopback connection to the agent.
+
+**Refused by name, never a fallback.** A refused CONNECT is answered with an HTTP
+403 (a 502 for `destination-unreachable` and `dns-unresolved`) whose
+`X-Fastenv-Refusal` header is `relay:<reason>` and whose body is the whole
+refusal. The slot is then shut down. No other host, port or path is tried, the
+request is never sent anywhere as plain HTTP, and the daemon has no direct
+egress path to fall back to. A frame refused before the head is read, such as
+`relay-revoked` or `relay-expired`, is answered the same way by the agent, so
+the client reads the reason too.
+
+**Bounded, and ended on revocation or expiry.** Count is the setup-time pairs: a
+connection past the last one is closed at once. Bytes are counted both ways
+together; at `max_tunnel_bytes` the pump reads nothing more, delivers what it
+holds and ends the tunnel (`connect-bytes-exhausted`). A tunnel that moves
+nothing either way for `idle_timeout_ms` ends (`connect-idle`). Revocation shuts
+down every live pair, and the pump itself also reads revocation and the grant's
+expiry every 100 ms, so a tunnel ends at expiry with nobody acting
+(`connect-revoked`, `connect-expired`). The next CONNECT is refused as
+`relay-revoked` or `relay-expired`. `Relay::stats` counts how every tunnel ended
+in `tunnel_ends`, beside `connect-peer-closed` for a tunnel either side closed.
+
+| Case                                                                                        | What it asserts                                                                                                                                                                                                                                                                                                                                                                        |
+| ------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `an_allowlisted_host_is_tunnelled_to_a_loopback_tls_fixture`                                | Through the forked agent's proxy port, `CONNECT api.anthropic.com:443` is answered 200 and a real TLS handshake with SNI `api.anthropic.com` completes against a loopback `rustls` server holding an `rcgen` certificate for that name, and two lines cross it; the agent's table names no host; the ledger holds the four pairs, their buffers and one pid, and nothing after `close` |
+| `an_unlisted_host_a_non_443_port_an_ip_literal_and_a_bare_http_request_are_refused_by_name` | An unlisted host, a declared-elsewhere host, an allowed host on another port, two IP literals and a plain `GET` are each a 403 naming its reason in the header and the body; the canary routed for the unlisted host and the allowed host's own server record nothing; nothing is connected; a table naming an unsettled host is refused at load                                       |
+| `revocation_ends_a_live_tunnel_and_the_next_connect_is_refused`                             | A live TLS tunnel reaches EOF when the grant is revoked, no byte written after it reaches the server, the end is `connect-revoked` and the next CONNECT is a 403 naming `relay-revoked` with no new connection; a grant whose window passes ends its live tunnel as `connect-expired` and refuses the next CONNECT as `relay-expired`                                                  |
+| `a_tunnel_is_bounded_in_bytes_idle_time_and_count`                                          | A tunnel of a 32 KiB bound to an echo server carries no more than that both ways and ends as `connect-bytes-exhausted`; a tunnel left idle past 400 ms ends as `connect-idle`; once the four pairs are spent the next connection is answered with nothing                                                                                                                              |
+| Unit suite (`relay.rs`)                                                                     | The allowlist is exactly the Docker sandbox's nine hosts; every unsettled host form, an empty or repeated host, a crossed class and target and each out-of-range bound refused at load; every request form refused by its own name with its 403; the pump's tunnel bound ending at its bytes, its idle time and its stop signal                                                        |
+
+Defeat run, in `tests/vendor_egress.rs`: `Defeat::ConnectAnyHost` widens the class
+to any host, the way an open forward proxy behaves.
+`defeat_run_a_class_widened_to_any_host_reaches_the_canary` then tunnels the same
+`CONNECT example.com:443` the refusal case refuses: the canary completes a TLS
+handshake for `example.com` and records the planted line. Undefeated, the refusal
+case's 403 and empty canary hold, so the host check is what provides them. The
+port and IP-literal checks stay in force under the defeat.
+
+Not implemented by this feature, and not observed:
+
+- Vendor reachability. Every run routes a declared host to a loopback fixture
+  through `FixedResolver::route`. No byte reached `api.anthropic.com` or any
+  other vendor, and no fixture run is reported as one. A claude login and a model
+  call through the relay are `ctl-agent-sandbox-on-fastenv`'s to show.
+- Network containment. The fixture launcher unshares nothing, as in
+  `network_relay.rs`, so the agent and the client share the host's network
+  namespace. That a job in the grant namespace has no other way out is the
+  grant-host relay run's claim, and that run needs the named host-grant
+  prerequisites. All of `vendor_egress.rs` is developer-host (advisory) evidence.
+- Address pinning. A vendor host is resolved by the daemon's resolver at connect
+  time and is not pinned, as the Docker sandbox's egress proxy does not pin it.
+  TLS to the declared name authenticates the peer, and the relay reads no TLS.
+  Refusing a private or loopback answer for a vendor name is not implemented.
+- Wiring into workctl. No ctl code declares this endpoint or sets
+  `HTTPS_PROXY` for a native agent job yet (`ctl-agent-sandbox-on-fastenv`).
+- A wire-level defeat switch. `Defeat::ConnectAnyHost` is a `relay::Defeat` in a
+  debug build and has no `wire_server::Defeat` counterpart.
 
 ### Datagram disposition, as recorded
 
@@ -2773,6 +2894,7 @@ declares the gap it is a `spool-full` gap record and coverage stops being
 complete.
 
 The bounded TCP relay adds these refusals ("The bounded TCP relay, as
+implemented", and for the `connect-` rows "The vendor CONNECT class, as
 implemented"). Each is a `Refusal` on the field `network.relay` whose reason
 starts with the name below, and each names the capability `relay:<name>`. A
 refusal is the whole answer: there is no second path to try and no weaker
@@ -2804,6 +2926,13 @@ destination substituted.
 | `listen-not-loopback`        | A declared ingress port cannot be bound on `127.0.0.1`. The relay binds no other address                                                                                                                                                                                                                                         |
 | `relay-budget`               | The grant chain cannot hold the pairs, their buffers and the agent process, or a setup-time socketpair or relay thread cannot be made. Nothing is created and nothing charged                                                                                                                                                    |
 | `agent-gone`                 | The relay agent in the job answered nothing. The job has no network, and no weaker path stands in                                                                                                                                                                                                                                |
+| `connect-host-not-settled`   | A `vendor_connect` declaration names no host, or a host that is not one of the nine settled hosts exactly. Refused at load, so no declaration widens the class                                                                                                                                                                   |
+| `connect-limit-out-of-range` | A `vendor_connect` declaration's `max_tunnel_bytes` is outside 1 byte to 4 GiB, or its `idle_timeout_ms` is outside 100 ms to one hour                                                                                                                                                                                           |
+| `connect-method-refused`     | A request on a `vendor_connect` slot is not `CONNECT`, such as a plain `GET`. It is answered 403 and sent nowhere                                                                                                                                                                                                                |
+| `connect-request-malformed`  | A request head is not HTTP/1.x, is incomplete, is longer than 4 KiB, or names a target that is not `host:port`                                                                                                                                                                                                                   |
+| `connect-ip-literal-refused` | A CONNECT names an IPv4 or IPv6 literal. A CONNECT names a declared host                                                                                                                                                                                                                                                         |
+| `connect-port-refused`       | A CONNECT names any port but 443                                                                                                                                                                                                                                                                                                 |
+| `connect-host-not-declared`  | A CONNECT names a host the endpoint does not declare. A caller-chosen host is never admitted, and no declared host is substituted                                                                                                                                                                                                |
 
 ### Runtime telemetry, as implemented
 

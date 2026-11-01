@@ -47,6 +47,12 @@
 //     a unix destination are refused by name at declaration load. A listen
 //     address that is not loopback is refused. There is no fallback path: a
 //     refusal is the answer.
+//   - **One named CONNECT class.** `vendor_connect` admits HTTPS CONNECT only to
+//     the exact `host:443` entries an operator declares, each one of the
+//     settled Docker agent sandbox allowlist (`VENDOR_CONNECT_HOSTS`). The
+//     daemon reads the request, refuses every other form by name, resolves and
+//     connects itself, and bounds each tunnel in bytes and idle time
+//     (service-seam.md, "The vendor CONNECT class, as implemented").
 //
 // What is not here: a general outbound socket, name resolution inside the job,
 // a datagram flow (`fastenv-network-datagrams`), and the protocol inventory
