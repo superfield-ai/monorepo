@@ -1070,6 +1070,44 @@ fn a_policy_cannot_grant_a_control_plane_endpoint() {
     assert!(Policy::parse(&p.to_string()).is_err());
 }
 
+/// The org VM tier (`platform-org-vm-acceptance`): no policy offers it, and a manifest that names it as the tier or
+/// as a service profile is refused by name before anything reaches the provider.
+#[test]
+fn the_org_vm_tier_is_refused_by_name_in_policy_and_manifest_and_nothing_starts() {
+    let mut p: Value = serde_json::from_str(&policy_json(&builder(), false)).unwrap();
+    p["profiles"] = json!(["native-service", "org-vm"]);
+    let e = Policy::parse(&p.to_string()).unwrap_err();
+    assert!(e.contains("\"org-vm\" cannot be offered"), "{e}");
+
+    let h = h("orgvm");
+    let mut tier = stateless();
+    tier["tier"] = json!("org-vm");
+    let mut profile = stateless();
+    profile["services"][0]["profile"] = json!("org-vm");
+    let service = profile["services"][0]["name"].as_str().unwrap().to_string();
+    for (i, (m, field)) in [
+        (tier, "tier".to_string()),
+        (profile, format!("services.{service}.profile")),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (status, detail) = refused(h.exec.submit(&good(&h, &format!("op-{i}"), &m, A1)));
+        assert_eq!(status, 422, "{detail}");
+        assert!(
+            detail.starts_with(&format!(
+                "deploy_profile_unsupported: {field}: profile:org-vm"
+            )),
+            "{detail}"
+        );
+        assert!(detail.contains("(missing profile:org-vm)"), "{detail}");
+    }
+    assert!(
+        h.provider.effects().is_empty(),
+        "an org VM request reached the provider"
+    );
+}
+
 #[test]
 fn what_the_provider_has_not_proven_is_unsupported_and_nothing_starts() {
     let h = h("unsupported");

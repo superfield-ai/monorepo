@@ -5,10 +5,11 @@ edition = "2021"
 publish = false
 description = "Hosted entry point for Superfield repositories and workloads"
 
-# Its tests build ccsd and melt with `cargo build -p`, so a change to either selects these tests
+# Its tests build ccsd and melt with `cargo build -p`, and the org VM acceptance (`tests/org_vm_acceptance.rs`) runs
+# fastenv's org VM tests with `cargo test -p`, so a change to any of them selects these tests
 # (ci/affected-packages.py). `scripts/ci-gates.sh` fails when a test builds a package not named here.
 [package.metadata.ci]
-builds = ["ccsd-core", "melt-cli"]
+builds = ["ccsd-core", "melt-cli", "fastenv"]
 
 [[bin]]
 name = "superfield-platform"

@@ -1629,6 +1629,65 @@ fn domains_volumes_and_policy_hold_and_unsupported_is_a_result() {
     assert_eq!(billed(&mut api, &f.usage), 0);
 }
 
+/// The org VM tier through the public API (`platform-org-vm-acceptance`, case `orgvm-unsupported-host-refused`).
+/// Two organisations each ask for the org VM, as the tier and as a service profile. No provider lists it and this
+/// host has no approved VM prerequisite, so every request fails by name. Nothing reaches the provider, no route
+/// appears, nothing is billed, and no other tier is tried in its place.
+#[test]
+fn an_org_vm_tier_or_profile_is_refused_by_name_for_two_orgs_and_reaches_no_provider() {
+    let pg = melt_runtime::testpg::start();
+    let provider = Provider::start("orgvm_refused");
+    let mut api = start_api(&pg, "deploy_orgvm_refused", &provider, None);
+    let scratch = Dir::new("deploy_orgvm_refused");
+    let a = customer(&api, &scratch);
+    let b = customer(&api, &scratch);
+    prepay(&mut api, &a.agent.tenant, 10_000);
+    prepay(&mut api, &b.agent.tenant, 10_000);
+    let before = provider.fixture.effects().len();
+    let mut i = 0;
+    for (c, domain) in [(&a, DOMAIN_A), (&b, DOMAIN_B)] {
+        let mut tier = manifest(domain);
+        tier["tier"] = json!("org-vm");
+        let mut profile = manifest(domain);
+        profile["services"][1]["profile"] = json!("org-vm");
+        for (m, field) in [(tier, "tier"), (profile, "services.worker.profile")] {
+            i += 1;
+            let sha = push_manifest(&api, c, &m, &format!("org vm {i}"));
+            let f = file(
+                &api,
+                &provider,
+                c,
+                &format!("i-orgvm-{i}"),
+                &sha,
+                A1,
+                Some("builder-1"),
+                None,
+            );
+            assert_eq!(
+                settle(&api, &c.agent, &f.id, &["succeeded", "failed"], 60),
+                "failed",
+                "{field}"
+            );
+            let s = summary(&api, &c.agent, &f.id);
+            assert_eq!(
+                s,
+                format!(
+                    "executor_refused_422: deploy_profile_unsupported: {field}: profile:org-vm is listed by no \
+                     provider and multi-org org VM hosting is refused (missing profile:org-vm)"
+                ),
+                "{field}"
+            );
+            assert_eq!(
+                provider.fixture.effects().len(),
+                before,
+                "{field}: nothing reached the provider"
+            );
+            assert!(route_file(&api, domain).is_none(), "{field}: no route");
+            assert_eq!(billed(&mut api, &f.usage), 0, "{field}: nothing billed");
+        }
+    }
+}
+
 /// Cancellation: a deployment that has not passed its gate is canceled through the public API. Its services are
 /// stopped by exact incarnation, the request ends only once the provider shows nothing of it alive, and the
 /// route stays on the promoted generation.

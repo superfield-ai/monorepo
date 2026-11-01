@@ -272,20 +272,28 @@ pub const HOSTING_UI_PRODUCT_ACCEPTANCE: AcceptanceContract = AcceptanceContract
 // Intent: two real org workloads with separate VM authority, ingress, queues, volumes and credential
 //         sessions, with no cross-org socket, endpoint, layer, volume or secret access through normal
 //         operation and host/guest recovery; unsupported hosts stay refused.
-// Approach: checked against this contract. It depends on the org VM design, which is written down with two owner decisions
-//           still open (`fastenv::placement::OrgVmDesignQuestion`, reached here only by name).
-// Status: proposed scaffold. No VM, org or drill exists.
+// Approach: `tests/org_vm_acceptance.rs` runs the merged two-org Platform journeys (public API, fixture provider)
+//           and fastenv's org VM lifecycle and channel tests (a stand-in VMM) at the same time, and judges the
+//           record against this contract. Advisory evidence is accepted (owner decision 31 October 2026). Each VM
+//           case names one real Firecracker VM per org. None has run: both owner decisions of
+//           `crates/fastenv/docs/ext-vm-design.md` (the VMM, KVM access) are open, and no provider lists the
+//           profile, so Platform reaches the org VM only by a direct library call against a stand-in.
+// Status: version 1. The gate refuses: the real VMs are not observed and the VM layer is not behind a public API.
+//         `ORG_VM_GATE_OPEN_REASONS` lists exactly why. Multi-org hosting stays refused (`deploy_executor::ORG_VM_PROFILE`).
+pub const ORG_VM_CONTRACT_VERSION: u32 = 1;
+/// The real VMM process of each org. A stand-in VMM is not one.
+pub const ORG_VM_REAL_VMS: &[&str] = &["firecracker-org-a", "firecracker-org-b"];
 const TWO_ORG_VMS: &[&str] = &[
-    "platform-edge",
-    "platform-worker",
-    "org-vm-a",
-    "org-vm-b",
-    "fastenv",
+    "platform-server",
+    "postgres",
+    "fastenv-org-vm-supervisor",
+    "firecracker-org-a",
+    "firecracker-org-b",
 ];
 pub const ORG_VM_ACCEPTANCE: AcceptanceContract = AcceptanceContract {
     feature: "platform-org-vm-acceptance",
-    version: PROPOSED_VERSION,
-    evidence: EvidencePolicy::ProtectedRequired,
+    version: ORG_VM_CONTRACT_VERSION,
+    evidence: EvidencePolicy::AdvisoryAccepted,
     cases: &[
         RequiredCase {
             id: "orgvm-two-orgs-deploy-task-git",
@@ -313,7 +321,7 @@ pub const ORG_VM_ACCEPTANCE: AcceptanceContract = AcceptanceContract {
             role: CaseRole::Refusal,
             public_api: true,
             claim: "a host without the approved prerequisites refuses the org VM profile",
-            real_processes: &["platform-edge", "fastenv"],
+            real_processes: &["platform-server", "postgres", "fastenv-org-vm-supervisor"],
         },
         RequiredCase {
             id: "orgvm-defeat-cross-wired-binding",
@@ -324,6 +332,13 @@ pub const ORG_VM_ACCEPTANCE: AcceptanceContract = AcceptanceContract {
         },
     ],
 };
+
+/// Why the org VM gate stays closed on every host this repository has run on. Each names the canon that would
+/// change it. The acceptance test asserts the recorded refusals are exactly these, so a new gap fails by name.
+pub const ORG_VM_GATE_OPEN_REASONS: &[&str] = &[
+    "no real Firecracker VM per org was observed: the VMM and KVM access owner decisions are open (crates/fastenv/docs/ext-vm-design.md, section 3)",
+    "the VM layer is reached by a direct library call against a stand-in VMM: no provider lists the org-vm profile, so no public Platform API reaches it",
+];
 
 // Plan: platform-runtime-vision-acceptance
 // Intent: real Platform edge, worker and database on native profiles; the existing Git round trip

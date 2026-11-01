@@ -1,10 +1,19 @@
-# Migration Note: Project VM Cutover
+# Migration Note: Project VM Cutover (pre-redesign record)
 
 > **Owner decisions, 14 October 2026.** fastenv is ALWAYS rootless, and it is
 > redesigned in the plan group `fastenv-design` ([prd.md](prd.md) section 0).
 > This note records the shipped pre-redesign state. The Firecracker, `crun`,
 > overlayfs, and eBPF mechanisms it describes are redesign-pending (prd.md
 > section 0.2).
+>
+> **The approved VM model is the org VM.** The Firecracker VM is an optional
+> `fastenv-ext-vm` tier keyed per organization, one VM per org
+> ([ext-vm-design.md](ext-vm-design.md); `docs/engineering-strategy.md`, 23
+> October 2026). Where this note says "project VM" it names the pre-redesign
+> per-project design and the shipped smoke path (`host_control_plane.rs`,
+> `guest_harness.rs`), not the target. The org VM tier is unsupported, and
+> Platform refuses multi-org hosting by name until `platform-org-vm-acceptance`
+> observes real org VMs (`platform/docs/architecture.md`, "Org VM acceptance").
 
 ## Summary
 
@@ -24,8 +33,9 @@ The product now runs on a two-layer host/guest split:
 - **Guest runtime** — runs `crun` containers inside each project VM, manages
   per-agent overlayfs workspaces, and applies guest-kernel eBPF policy.
 
-The host no longer executes project code directly. Every agent run goes through
-a project VM boundary.
+In that design the host no longer executed project code directly, and every
+agent run went through a project VM boundary. The approved model replaces the
+project VM with the optional org VM tier.
 
 ### Boundary surface
 
@@ -42,7 +52,7 @@ Code that called workspace modules directly should be updated to go through
 
 ### Supported command set after cutover
 
-The following commands are supported through the project VM design:
+The following commands were supported through the pre-redesign project VM design:
 
 | Command        | Boundary     | Notes                                                    |
 | -------------- | ------------ | -------------------------------------------------------- |
@@ -146,7 +156,7 @@ Settled on 20 October 2026. The owner authorised settling this decision from can
 
 The optional `fastenv-ext-vm` tier is keyed per org (the tenant), the widest key this choice
 allows. Its design, with two open owner decisions, is [ext-vm-design.md](ext-vm-design.md). The
-per-project Firecracker smoke path described in this note is unchanged by that design. `fastenv-ext-vm-per-org` added the org lifecycle and the guest control channel in `org_vm.rs` and `org_vm_guest.rs`, proven only against a stand-in VMM; `host_control_plane.rs` and `guest_harness.rs` are still unchanged (ext-vm-design.md, section 7).
+per-project Firecracker smoke path described in this note is unchanged by that design. `fastenv-ext-vm-per-org` added the org lifecycle and the guest control channel in `org_vm.rs` and `org_vm_guest.rs`, proven only against a stand-in VMM; `host_control_plane.rs` and `guest_harness.rs` are still unchanged (ext-vm-design.md, section 7). `platform-org-vm-acceptance` ran the two-org drill on 1 November 2026 at the fixture tier against that stand-in, and recorded the gate closed: no real VM per org was observed, and no provider lists the profile (`platform/docs/architecture.md`, "Org VM acceptance").
 
 **Rests on:**
 
