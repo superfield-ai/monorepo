@@ -2793,7 +2793,9 @@ fn postgres_deploy(
 fn a_project_database_is_attached_with_an_activated_credential_and_seeded() {
     let pg = melt_runtime::testpg::start();
     let provider = Provider::start("pg-ok");
-    provider.fixture.set_credential_modes(&["ccsd-proxy"]);
+    provider
+        .fixture
+        .set_credential_modes(&["none", "ccsd-proxy"]);
     provider.fixture.set_receipts(Receipts::Issue);
     let mut api = start_api(&pg, "deploy_pg_ok", &provider, None);
     let scratch = Dir::new("deploy_pg_ok");
@@ -2862,7 +2864,9 @@ fn a_project_database_is_refused_by_name_where_the_provider_has_no_activation() 
 fn an_activation_that_consumed_no_receipt_never_runs_the_service() {
     let pg = melt_runtime::testpg::start();
     let provider = Provider::start("pg-lie");
-    provider.fixture.set_credential_modes(&["ccsd-proxy"]);
+    provider
+        .fixture
+        .set_credential_modes(&["none", "ccsd-proxy"]);
     provider.fixture.set_receipts(Receipts::Lie);
     let (status, summary) = postgres_deploy(&pg, "deploy_pg_lie", &provider, None);
     assert_eq!(status, "failed", "{summary}");
@@ -2875,7 +2879,9 @@ fn an_activation_that_consumed_no_receipt_never_runs_the_service() {
 fn defeat_run_skipping_the_credential_receipt_runs_a_service_without_its_credential() {
     let pg = melt_runtime::testpg::start();
     let provider = Provider::start("pg-defeat");
-    provider.fixture.set_credential_modes(&["ccsd-proxy"]);
+    provider
+        .fixture
+        .set_credential_modes(&["none", "ccsd-proxy"]);
     provider.fixture.set_receipts(Receipts::Lie);
     let (status, summary) = postgres_deploy(
         &pg,
@@ -2894,7 +2900,9 @@ fn defeat_run_skipping_the_credential_receipt_runs_a_service_without_its_credent
 fn the_operator_submits_provenance_and_approvals_and_a_production_promotion_needs_both() {
     let pg = melt_runtime::testpg::start();
     let provider = Provider::start("operator");
-    provider.fixture.set_credential_modes(&["ccsd-proxy"]);
+    provider
+        .fixture
+        .set_credential_modes(&["none", "ccsd-proxy"]);
     provider.fixture.set_receipts(Receipts::Issue);
     let mut api = start_api(&pg, "deploy_operator", &provider, None);
     let scratch = Dir::new("deploy_operator");
@@ -3015,7 +3023,9 @@ fn the_operator_submits_provenance_and_approvals_and_a_production_promotion_need
 fn defeat_run_promotion_without_the_operators_approval_fails_the_operator_journey() {
     let pg = melt_runtime::testpg::start();
     let provider = Provider::start("operator-defeat");
-    provider.fixture.set_credential_modes(&["ccsd-proxy"]);
+    provider
+        .fixture
+        .set_credential_modes(&["none", "ccsd-proxy"]);
     provider.fixture.set_receipts(Receipts::Issue);
     let mut api = start_api(
         &pg,

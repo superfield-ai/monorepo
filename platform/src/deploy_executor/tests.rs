@@ -1125,7 +1125,7 @@ fn postgres() -> Value {
 }
 
 fn activation_on(h: &H) {
-    h.provider.set_credential_modes(&["ccsd-proxy"]);
+    h.provider.set_credential_modes(&["none", "ccsd-proxy"]);
     h.provider.set_receipts(Receipts::Issue);
 }
 
@@ -1170,13 +1170,16 @@ fn a_project_database_is_refused_by_name_where_no_activation_is_offered() {
     let mut m = postgres();
     m["database"]["services"] = json!(["nope"]);
     let (_, d) = refused(h.exec.submit(&good(&h, "op-2", &m, A2)));
-    assert!(d.starts_with("deploy_manifest_invalid"), "{d}");
+    assert!(
+        d.contains("database.services must name declared services"),
+        "{d}"
+    );
 }
 
 #[test]
 fn an_activation_without_a_consumed_receipt_never_runs_a_service() {
     let h = h("pg-lie");
-    h.provider.set_credential_modes(&["ccsd-proxy"]);
+    h.provider.set_credential_modes(&["none", "ccsd-proxy"]);
     h.provider.set_receipts(Receipts::Lie);
     let sub = h.exec.submit(&good(&h, "op-1", &postgres(), A1));
     if sub == Submit::Accepted {
@@ -1190,7 +1193,7 @@ fn an_activation_without_a_consumed_receipt_never_runs_a_service() {
 #[test]
 fn defeat_run_skipping_the_receipt_check_deploys_a_service_without_its_credential() {
     let mut h = h("pg-defeat");
-    h.provider.set_credential_modes(&["ccsd-proxy"]);
+    h.provider.set_credential_modes(&["none", "ccsd-proxy"]);
     h.provider.set_receipts(Receipts::Lie);
     let jobs = Arc::new(NativeJobs::new(Arc::new(h.provider.clone()), "apps", SESSION).unwrap());
     jobs.set_defeat(JobDefeat::SkipReceiptCheck);
