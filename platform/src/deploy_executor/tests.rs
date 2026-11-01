@@ -8,8 +8,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use melt_auth::token::TokenKind;
 use melt_runbook::auth::{ApprovalIssueRequest, OperatorAuthority};
-use melt_runtime::native_job::NativeJobs;
-use melt_runtime::native_job_fixture::FixtureProvider;
+use melt_runtime::native_job::{JobDefeat, NativeJobs};
+use melt_runtime::native_job_fixture::{FixtureProvider, Receipts};
 use ring::signature::{Ed25519KeyPair, KeyPair};
 
 use super::*;
@@ -199,6 +199,24 @@ fn provenance(
     src: &Source,
     builder_id: &str,
 ) {
+    let dir = h.root.join("deployments").join("provenance");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join(format!("{artifact_hex}.json")),
+        statement(h, artifact_hex, tenant, commit, src, builder_id).to_string(),
+    )
+    .unwrap();
+}
+
+/// A provenance statement the trusted builder signed, as the operator submits it.
+fn statement(
+    h: &H,
+    artifact_hex: &str,
+    tenant: &str,
+    commit: &str,
+    src: &Source,
+    builder_id: &str,
+) -> Value {
     let payload = json!({
         "schema": PROVENANCE_SCHEMA,
         "artifact_digest": format!("sha256:{artifact_hex}"),
@@ -211,13 +229,7 @@ fn provenance(
     });
     let msg = provenance_message(&payload).unwrap();
     let sig = h.builder.sign(&msg);
-    let dir = h.root.join("deployments").join("provenance");
-    fs::create_dir_all(&dir).unwrap();
-    fs::write(
-        dir.join(format!("{artifact_hex}.json")),
-        json!({"payload": payload, "signature": hex::encode(sig.as_ref())}).to_string(),
-    )
-    .unwrap();
+    json!({"payload": payload, "signature": hex::encode(sig.as_ref())})
 }
 
 fn op(id: &str, tenant: &str, commit: &str, src: &Source, artifact_hex: &str) -> Operation {
@@ -302,8 +314,23 @@ fn approve(
     iat: u64,
     exp: u64,
 ) {
-    let proof = h
-        .authority
+    let proof = proof_for(h, artifact_hex, kind, scopes, id, iat, exp);
+    let dir = h.root.join("deployments").join("approvals");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join(format!("{artifact_hex}.proof")), proof).unwrap();
+}
+
+/// An operator approval proof for `artifact_hex`.
+fn proof_for(
+    h: &H,
+    artifact_hex: &str,
+    kind: TokenKind,
+    scopes: &[&str],
+    id: &str,
+    iat: u64,
+    exp: u64,
+) -> String {
+    h.authority
         .issue_approval(&ApprovalIssueRequest {
             approval_id: id.into(),
             sub: "op-alice".into(),
@@ -323,10 +350,7 @@ fn approve(
             on_behalf_of: None,
             twin: None,
         })
-        .unwrap();
-    let dir = h.root.join("deployments").join("approvals");
-    fs::create_dir_all(&dir).unwrap();
-    fs::write(dir.join(format!("{artifact_hex}.proof")), proof).unwrap();
+        .unwrap()
 }
 
 fn production() -> Value {
@@ -1089,6 +1113,270 @@ fn a_volume_the_native_server_cannot_mount_is_reported_unsupported_and_the_start
     );
     assert!(live(&h).is_empty());
     assert!(clean(&r));
+}
+
+// ---- the project database and the operator API ----
+
+fn postgres() -> Value {
+    let mut m = stateless();
+    m["database"] = json!({"kind": "project-postgres", "services": ["api"], "schema_version": 1,
+                           "data_move": "none", "seed_command": ["/app", "exit", "0"]});
+    m
+}
+
+fn activation_on(h: &H) {
+    h.provider.set_credential_modes(&["none", "ccsd-proxy"]);
+    h.provider.set_receipts(Receipts::Issue);
+}
+
+#[test]
+fn a_project_database_gets_an_activated_credential_for_the_named_services_and_the_seed_job() {
+    let h = h("pg");
+    activation_on(&h);
+    assert_eq!(
+        h.exec.submit(&good(&h, "op-1", &postgres(), A1)),
+        Submit::Accepted
+    );
+    let r = settle(&h, "op-1");
+    assert_eq!(r.status, "succeeded", "{r:?}");
+    let effects = h.provider.effects();
+    let named = |part: &str| {
+        effects
+            .iter()
+            .find(|e| e.contains(part) && e.starts_with("activate:"))
+            .unwrap_or_else(|| panic!("no {part} in {effects:?}"))
+            .trim_start_matches("activate:")
+            .to_string()
+    };
+    let mode =
+        |part: &str| h.provider.spec_json(&named(part)).unwrap()["credentials"]["mode"].clone();
+    assert_eq!(mode("-seed"), "ccsd-proxy");
+    assert_eq!(mode("-g1-api"), "ccsd-proxy");
+    assert_eq!(mode("-g1-worker"), "none");
+}
+
+#[test]
+fn a_project_database_is_refused_by_name_where_no_activation_is_offered() {
+    let h = h("pg-none");
+    let (status, d) = refused(h.exec.submit(&good(&h, "op-1", &postgres(), A1)));
+    assert_eq!(status, 422);
+    assert!(
+        d.starts_with("deploy_unsupported_by_provider: database.project-postgres")
+            && d.contains("credentials.activation"),
+        "{d}"
+    );
+    assert!(h.provider.effects().is_empty());
+    // A service the database names must exist.
+    let mut m = postgres();
+    m["database"]["services"] = json!(["nope"]);
+    let (_, d) = refused(h.exec.submit(&good(&h, "op-2", &m, A2)));
+    assert!(
+        d.contains("database.services must name declared services"),
+        "{d}"
+    );
+}
+
+#[test]
+fn an_activation_without_a_consumed_receipt_never_runs_a_service() {
+    let h = h("pg-lie");
+    h.provider.set_credential_modes(&["none", "ccsd-proxy"]);
+    h.provider.set_receipts(Receipts::Lie);
+    let sub = h.exec.submit(&good(&h, "op-1", &postgres(), A1));
+    if sub == Submit::Accepted {
+        assert_eq!(settle(&h, "op-1").status, "failed");
+    }
+    assert!(live(&h).is_empty());
+    assert!(h.exec.route("shop.apps.example.test").unwrap().is_none());
+}
+
+/// Defeat run: with the receipt check skipped the same deployment runs a service that holds no credential.
+#[test]
+fn defeat_run_skipping_the_receipt_check_deploys_a_service_without_its_credential() {
+    let mut h = h("pg-defeat");
+    h.provider.set_credential_modes(&["none", "ccsd-proxy"]);
+    h.provider.set_receipts(Receipts::Lie);
+    let jobs = Arc::new(NativeJobs::new(Arc::new(h.provider.clone()), "apps", SESSION).unwrap());
+    jobs.set_defeat(JobDefeat::SkipReceiptCheck);
+    let c = h.clock.clone();
+    let policy = Policy::parse(&policy_json(&builder(), true)).unwrap();
+    h.exec = DeployExecutor::new(jobs, h.root.clone(), policy, Some(h.authority.verifier()))
+        .unwrap()
+        .with_clock(Arc::new(move || c.load(Ordering::SeqCst)));
+    assert_eq!(
+        h.exec.submit(&good(&h, "op-1", &postgres(), A1)),
+        Submit::Accepted
+    );
+    let r = settle(&h, "op-1");
+    assert_eq!(r.status, "succeeded", "{r:?}");
+    assert!(!live(&h).is_empty(), "the defeat ran without a credential");
+}
+
+fn audit_lines(h: &H) -> Vec<Value> {
+    fs::read_to_string(h.root.join("deployments/audit/operator.jsonl"))
+        .unwrap_or_default()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
+#[test]
+fn the_operator_submits_provenance_it_is_audited_and_a_bad_statement_is_never_stored() {
+    let h = h("op-prov");
+    let m = stateless();
+    let src = snapshot(&h.root, TENANT, COMMIT, &m);
+    let stmt = |hex: &str, builder: &str| statement(&h, hex, TENANT, COMMIT, &src, builder);
+    let stored = |hex: &str| {
+        h.root
+            .join(format!("deployments/provenance/{hex}.json"))
+            .exists()
+    };
+
+    // Untrusted builder, forged signature, another digest and a malformed body: refused, audited, not stored.
+    let (s, d) = h
+        .exec
+        .submit_provenance(A1, &stmt(A1, "builder-9"), "operator:alice")
+        .unwrap_err();
+    assert_eq!(s, 422);
+    assert!(d.contains("provenance_untrusted_builder"), "{d}");
+    let mut forged = stmt(A1, "builder-1");
+    forged["signature"] = json!("00".repeat(64));
+    let (_, d) = h
+        .exec
+        .submit_provenance(A1, &forged, "operator:alice")
+        .unwrap_err();
+    assert!(d.contains("provenance_bad_signature"), "{d}");
+    let (_, d) = h
+        .exec
+        .submit_provenance(A2, &stmt(A1, "builder-1"), "operator:alice")
+        .unwrap_err();
+    assert!(d.contains("provenance_artifact_mismatch"), "{d}");
+    let (_, d) = h
+        .exec
+        .submit_provenance(A1, &json!({"x": 1}), "operator:alice")
+        .unwrap_err();
+    assert!(d.contains("provenance_malformed"), "{d}");
+    let (s, _) = h
+        .exec
+        .submit_provenance("nothex", &stmt(A1, "builder-1"), "operator:alice")
+        .unwrap_err();
+    assert_eq!(s, 400);
+    assert!(!stored(A1) && !stored(A2));
+
+    // A good statement is stored, audited, and the deployment then runs on it.
+    let ok = h
+        .exec
+        .submit_provenance(A1, &stmt(A1, "builder-1"), "operator:alice")
+        .unwrap();
+    assert_eq!(ok["stored"], true);
+    assert!(stored(A1));
+    assert_eq!(
+        h.exec.submit(&op("op-1", TENANT, COMMIT, &src, A1)),
+        Submit::Accepted
+    );
+    assert_eq!(settle(&h, "op-1").status, "succeeded");
+
+    // The same statement again changes nothing. Another statement for the digest never replaces it.
+    let again = h
+        .exec
+        .submit_provenance(A1, &stmt(A1, "builder-1"), "operator:alice");
+    if let Ok(v) = again {
+        assert_eq!(v["stored"], false);
+    }
+    let mut other = stmt(A1, "builder-1");
+    other["payload"]["commit_sha"] = json!(OTHER_COMMIT);
+    let (s, _) = h
+        .exec
+        .submit_provenance(A1, &other, "operator:alice")
+        .unwrap_err();
+    assert!(matches!(s, 409 | 422), "{s}");
+
+    let lines = audit_lines(&h);
+    assert!(
+        lines.iter().filter(|l| l["result"] == "refused").count() >= 5,
+        "{lines:?}"
+    );
+    assert!(lines.iter().any(|l| l["result"] == "accepted"
+        && l["actor"] == "operator:alice"
+        && l["action"] == "deploy.provenance.submit"));
+}
+
+#[test]
+fn the_operator_submits_an_approval_that_is_checked_audited_and_enough_for_production() {
+    let h = h("op-appr");
+    let o = good(&h, "op-1", &production(), A1);
+    let proof = |hex: &str, kind, scopes: &[&str], id: &str| {
+        proof_for(&h, hex, kind, scopes, id, NOW - 5, NOW + 600)
+    };
+    let stored = || {
+        h.root
+            .join(format!("deployments/approvals/{A1}.proof"))
+            .exists()
+    };
+
+    for (what, p) in [
+        (
+            "another digest",
+            proof(A2, TokenKind::User, &["cutover"], "ap-1"),
+        ),
+        (
+            "an agent",
+            proof(A1, TokenKind::Agent, &["cutover"], "ap-2"),
+        ),
+        (
+            "no cutover scope",
+            proof(A1, TokenKind::User, &["read"], "ap-3"),
+        ),
+        (
+            "expired",
+            proof_for(
+                &h,
+                A1,
+                TokenKind::User,
+                &["cutover"],
+                "ap-4",
+                NOW - 700,
+                NOW - 100,
+            ),
+        ),
+        ("garbage", "not-a-proof".to_string()),
+        ("empty", String::new()),
+    ] {
+        let (s, d) = h
+            .exec
+            .submit_approval(A1, &p, "operator:alice")
+            .unwrap_err();
+        assert_eq!(s, 422, "{what}: {d}");
+        assert!(!stored(), "{what}");
+    }
+    // Nothing submitted: production is still refused before any route change.
+    let (_, d) = refused(h.exec.submit(&o));
+    assert_eq!(d, "deploy_approval_refused: approval_missing");
+
+    let ok = h
+        .exec
+        .submit_approval(
+            A1,
+            &proof(A1, TokenKind::User, &["cutover"], "ap-ok"),
+            "operator:alice",
+        )
+        .unwrap();
+    assert_eq!(ok["approver"], "op-alice");
+    assert!(stored());
+    assert_eq!(h.exec.submit(&o), Submit::Accepted);
+    assert_eq!(settle(&h, "op-1").status, "succeeded");
+    // A spent approval is not accepted again.
+    let (s, d) = h
+        .exec
+        .submit_approval(
+            A1,
+            &proof(A1, TokenKind::User, &["cutover"], "ap-ok"),
+            "operator:alice",
+        )
+        .unwrap_err();
+    assert_eq!(s, 409, "{d}");
+    assert!(audit_lines(&h)
+        .iter()
+        .any(|l| l["action"] == "deploy.approval.submit" && l["result"] == "accepted"));
 }
 
 // ---- cancellation and readiness ----

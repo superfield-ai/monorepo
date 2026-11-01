@@ -16,9 +16,11 @@ mod credit;
 mod dave;
 mod defeat;
 mod deploy_executor;
+mod deploy_operator;
 mod discovery;
 mod dispatch;
 mod edge;
+mod engine_promotion;
 mod eula;
 mod executor;
 mod git_audit;
@@ -107,6 +109,10 @@ async fn main() -> BoxResult<()> {
         Some("blueprint-release") => {
             let args: Vec<String> = std::env::args().skip(2).collect();
             blueprint::run_release_cli(&args).map_err(Into::into)
+        }
+        Some("engine-promote") => {
+            let args: Vec<String> = std::env::args().skip(2).collect();
+            engine_promotion::run_cli(&args).map_err(Into::into)
         }
         Some("release") => {
             let args: Vec<String> = std::env::args().skip(2).collect();
@@ -426,6 +432,8 @@ async fn run_api() -> BoxResult<()> {
         "PLATFORM_DAVE_MODEL",
         "PLATFORM_DAVE_API_KEY_FILE",
         "PLATFORM_DAVE_TIMEOUT_SECS",
+        // A promoted engine's record (`engine_promotion.rs`). The worker judges it again at start.
+        "PLATFORM_DAVE_PROMOTION_FILE",
         // The executor the dispatcher submits service requests to, and the dispatcher's settings.
         "PLATFORM_EXECUTOR_URL",
         "PLATFORM_EXECUTOR_TIMEOUT_SECS",

@@ -77,6 +77,30 @@ fn start_api(pg: &TestPg, db: &str, fake: &FakeProvider) -> Api {
     start_api_on(pg, db, &fake.base_url, DAVE_MODEL, provider_key)
 }
 
+/// The Platform command for `db`, with Dave's configured engine at `base_url` serving `model`.
+fn platform_cmd(pg: &TestPg, db: &str, dir: &Path, base_url: &str, model: &str) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_superfield-platform"));
+    cmd.env("PLATFORM_TOKEN", TOKEN)
+        .env("PLATFORM_DATA_DIR", dir.join("data"))
+        .env_remove("PLATFORM_PUBLIC_ORIGIN")
+        .env_remove("PLATFORM_DAVE_PROMOTION_FILE")
+        .env("PLATFORM_DB_HOST", pg.host)
+        .env("PLATFORM_DB_PORT", pg.port.to_string())
+        .env("PLATFORM_DB_USER", USER)
+        .env("PLATFORM_DB_PASSWORD", &pg.password)
+        .env("PLATFORM_DB_NAME", db)
+        .env(
+            "PLATFORM_DB_TIMEOUT_SECS",
+            melt_runtime::testpg::CLIENT_TIMEOUT.as_secs().to_string(),
+        )
+        .env("PLATFORM_DAVE_PROVIDER", DAVE_PROVIDER)
+        .env("PLATFORM_DAVE_BASE_URL", base_url)
+        .env("PLATFORM_DAVE_MODEL", model)
+        .env("PLATFORM_DAVE_API_KEY_FILE", dir.join("provider.key"))
+        .stderr(Stdio::null());
+    cmd
+}
+
 /// As [`start_api`], with Dave's provider at `base_url` serving `model`, reached with `provider_key`.
 fn start_api_on(pg: &TestPg, db: &str, base_url: &str, model: &str, provider_key: String) -> Api {
     use std::os::unix::fs::PermissionsExt as _;
@@ -84,27 +108,7 @@ fn start_api_on(pg: &TestPg, db: &str, base_url: &str, model: &str, provider_key
     let key_file = dir.0.join("provider.key");
     std::fs::write(&key_file, &provider_key).unwrap();
     std::fs::set_permissions(&key_file, std::fs::Permissions::from_mode(0o600)).unwrap();
-    let platform = || {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_superfield-platform"));
-        cmd.env("PLATFORM_TOKEN", TOKEN)
-            .env("PLATFORM_DATA_DIR", dir.0.join("data"))
-            .env_remove("PLATFORM_PUBLIC_ORIGIN")
-            .env("PLATFORM_DB_HOST", pg.host)
-            .env("PLATFORM_DB_PORT", pg.port.to_string())
-            .env("PLATFORM_DB_USER", USER)
-            .env("PLATFORM_DB_PASSWORD", &pg.password)
-            .env("PLATFORM_DB_NAME", db)
-            .env(
-                "PLATFORM_DB_TIMEOUT_SECS",
-                melt_runtime::testpg::CLIENT_TIMEOUT.as_secs().to_string(),
-            )
-            .env("PLATFORM_DAVE_PROVIDER", DAVE_PROVIDER)
-            .env("PLATFORM_DAVE_BASE_URL", base_url)
-            .env("PLATFORM_DAVE_MODEL", model)
-            .env("PLATFORM_DAVE_API_KEY_FILE", &key_file)
-            .stderr(Stdio::null());
-        cmd
-    };
+    let platform = || platform_cmd(pg, db, &dir.0, base_url, model);
     Connection::connect(&opts(pg, DATABASE))
         .unwrap()
         .batch_execute(&format!("create database {db}"))
@@ -855,4 +859,457 @@ fn dave_keeps_its_api_billing_and_grants_with_the_blueprint_engine_as_provider()
     let r = say(&api, &a, &id, Some("k4"), "One more?");
     assert_eq!(r.status, 502, "{}", r.body);
     assert_eq!(ledger(&mut api, &a.tenant).len(), 3);
+}
+
+// ---- Promoting the Blueprint engine (platform-expert-model) ----
+//
+// `superfield-platform engine-promote` judges the frozen harness's report again and writes a promotion record only
+// when every gate passes. `PLATFORM_DAVE_PROMOTION_FILE` points Dave at it; unsetting it rolls back to the engine
+// `PLATFORM_DAVE_*` configures. These tests run the real harness, the real engine process, and the real Platform.
+
+/// The engine's provider name in the ledger once promoted.
+const PROMOTED_PROVIDER: &str = "blueprint";
+
+fn blueprint_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../blueprint")
+}
+
+/// The revision the harness records for the engine on `index` (`blueprint/engine/decide.ts`).
+fn engine_version(index: &str) -> String {
+    format!("{ENGINE_MODEL}+{DAVE_MODEL}@{}", &index[..12])
+}
+
+/// A report in the frozen harness's shape where every gate passes for the engine on `version`. No model passes
+/// on pilot-1 today (the real run below is refused), so this stands for the evidence a larger reviewed set and a
+/// priced, pinned upstream would give. It exercises Platform's judgment and the switch, not a measurement.
+fn passing_report(version: &str) -> Value {
+    let pass = || json!({ "outcome": "pass", "reason": "test" });
+    json!({
+        "format": "eval-report/1",
+        "evaluation_digest": "e".repeat(64),
+        "inputs": {
+            "thresholds": { "sha256": "ff65888924d1b11e8748aa922bad8755a3630494d855a83129b08361f23f6030", "refusals": [] },
+            "index_scope": "per-source",
+        },
+        "models": [{ "id": "retrieval-generative", "revision": version }],
+        "gates": { "retrieval-generative": {
+            "integrity": { "outcome": "pass", "observed": { "refusals": [], "cross_source_context": [] }, "reason": "test" },
+            "held_out_coverage": pass(),
+            "quality": { "outcome": "pass", "observed": { "metric": "outcome_correct" }, "reason": "test" },
+            "false_allow": pass(),
+            "missing_facts": pass(),
+            "calibration": { "outcome": "not_applicable", "reason": "no probability" },
+            "agent_compatibility": pass(),
+        }},
+        "operations": { "retrieval-generative": { "latency": pass(), "cost": pass() } },
+        "promotion": { "retrieval-generative": { "promoted": true, "blocking": [] } },
+    })
+}
+
+/// Run `engine-promote` with the prior engine configured at `prior_url`, as the API's is. Returns success and
+/// the combined output.
+#[allow(clippy::too_many_arguments)]
+fn promote(
+    prior_url: &str,
+    pg: &TestPg,
+    db: &str,
+    dir: &Path,
+    report: &Value,
+    manifest: &Value,
+    index: &str,
+    engine_port: u16,
+    engine_key: &Path,
+    out: &Path,
+) -> (bool, String) {
+    let report_file = dir.join(format!("report-{}.json", uuid::Uuid::new_v4()));
+    std::fs::write(&report_file, report.to_string()).unwrap();
+    let manifest_file = dir.join(format!("manifest-{}.json", uuid::Uuid::new_v4()));
+    std::fs::write(&manifest_file, manifest.to_string()).unwrap();
+    let o = platform_cmd(pg, db, dir, prior_url, DAVE_MODEL)
+        .stderr(Stdio::piped())
+        .arg("engine-promote")
+        .arg("--report")
+        .arg(&report_file)
+        .arg("--manifest")
+        .arg(&manifest_file)
+        .args(["--index-sha256", index, "--provider", PROMOTED_PROVIDER])
+        .args(["--base-url", &format!("http://127.0.0.1:{engine_port}/v1")])
+        .args(["--model", ENGINE_MODEL])
+        .arg("--api-key-file")
+        .arg(engine_key)
+        .arg("--out")
+        .arg(out)
+        .output()
+        .unwrap();
+    (
+        o.status.success(),
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&o.stdout),
+            String::from_utf8_lossy(&o.stderr)
+        ),
+    )
+}
+
+fn engine_manifest() -> Value {
+    serde_json::from_str(
+        &std::fs::read_to_string(blueprint_dir().join("engine/engine.json")).unwrap(),
+    )
+    .unwrap()
+}
+
+/// Restart `api` on the same database and data, Dave configured with `base_url`, and promoted by `promotion`.
+fn relaunch(
+    api: &mut Api,
+    pg: &TestPg,
+    db: &str,
+    base_url: &str,
+    promotion: Option<&Path>,
+) -> Result<(), Option<std::process::ExitStatus>> {
+    let _ = api.child.kill();
+    let _ = api.child.wait();
+    let mut cmd = platform_cmd(pg, db, &api._dir.0, base_url, DAVE_MODEL);
+    if let Some(p) = promotion {
+        cmd.env("PLATFORM_DAVE_PROMOTION_FILE", p);
+    }
+    let (child, port) = common::try_spawn_ready(&mut cmd)?;
+    api.child = child;
+    api.origin = format!("http://127.0.0.1:{port}");
+    Ok(())
+}
+
+fn engine_key_file(dir: &Dir) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt as _;
+    let key_file = dir.0.join("engine.key");
+    std::fs::write(
+        &key_file,
+        format!("engine-key-{}", uuid::Uuid::new_v4().simple()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&key_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    key_file
+}
+
+#[test]
+fn the_real_held_out_evaluation_refuses_the_engine_so_dave_keeps_his_configured_engine() {
+    let fake = FakeProvider::start();
+    let pg = melt_runtime::testpg::start();
+    let keys = Dir::new("eval-key");
+    let key_file = engine_key_file(&keys);
+    let engine = start_engine(&fake, &key_file, 0);
+
+    // The frozen harness on the frozen pilot, with the engine as its generator over the same upstream. Its report
+    // goes to a file: the harness exits as soon as it has written, which can cut a pipe short.
+    let report_file = keys.0.join("report.json");
+    let run = Command::new("bun")
+        .current_dir(blueprint_dir())
+        .args([
+            "--no-install",
+            "evaluate_baselines.ts",
+            "--generator",
+            "engine/decide.ts",
+            "--json",
+        ])
+        .env("BLUEPRINT_ENGINE_UPSTREAM_URL", &fake.base_url)
+        .env("BLUEPRINT_ENGINE_UPSTREAM_MODEL", DAVE_MODEL)
+        .stdout(std::fs::File::create(&report_file).unwrap())
+        .output()
+        .expect("bun runs the harness");
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let report: Value =
+        serde_json::from_str(&std::fs::read_to_string(&report_file).unwrap()).unwrap();
+    let judged = report["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"] == "retrieval-generative")
+        .unwrap();
+    assert_eq!(judged["revision"], engine_version(&engine.index_sha256));
+    assert_eq!(
+        report["promotion"]["retrieval-generative"]["promoted"],
+        false
+    );
+
+    let api = start_api(&pg, "dave_eval", &fake);
+    let out = api._dir.0.join("promotion.json");
+    let (ok, said) = promote(
+        &fake.base_url,
+        &pg,
+        "dave_eval",
+        &api._dir.0,
+        &report,
+        &engine_manifest(),
+        &engine.index_sha256,
+        engine.port,
+        &key_file,
+        &out,
+    );
+    assert!(!ok, "{said}");
+    assert!(said.contains("promotion refused"), "{said}");
+    assert!(
+        said.contains(&format!("the configured engine {DAVE_MODEL} stays active")),
+        "{said}"
+    );
+    // Each paid upstream call leaves cost unsupported, and pilot-1 holds too few held-out scenarios.
+    assert!(said.contains("cost: unsupported"), "{said}");
+    assert!(
+        said.contains("held_out_coverage: insufficient_data"),
+        "{said}"
+    );
+    assert!(!out.exists());
+
+    // Dave still answers on the configured engine.
+    let a = claim(&api.origin);
+    let conv = open(&api, &a, "onboarding");
+    assert_eq!(
+        (&conv["provider"], &conv["model_id"]),
+        (&json!(DAVE_PROVIDER), &json!(DAVE_MODEL))
+    );
+}
+
+#[test]
+fn a_promoted_engine_keeps_daves_api_billing_and_authority_and_rolls_back_to_the_configured_engine()
+{
+    let fake = FakeProvider::start();
+    let pg = melt_runtime::testpg::start();
+    let keys = Dir::new("promote-key");
+    let key_file = engine_key_file(&keys);
+    let engine = start_engine(&fake, &key_file, 0);
+    let db = "dave_promote";
+    let mut api = start_api(&pg, db, &fake);
+    let a = claim(&api.origin);
+
+    // The configured engine: a first reply, billed.
+    let conv = open(&api, &a, "onboarding");
+    let id = conv["conversation_id"].as_str().unwrap().to_string();
+    let r = say(&api, &a, &id, Some("k1"), "Hello Dave.");
+    assert_eq!(r.status, 402, "{}", r.body);
+    pay(
+        r.json()["billing_url"].as_str().unwrap(),
+        &a,
+        &api.origin,
+        500,
+    );
+    let r = say(&api, &a, &id, Some("k1"), "Hello Dave.");
+    assert_eq!(r.status, 201, "{}", r.body);
+    assert_eq!(r.json()["usage"]["provider"], DAVE_PROVIDER);
+    assert!(fake.requests()[0].1["messages"][0]["content"]
+        .as_str()
+        .unwrap()
+        .contains("You grant nothing"));
+
+    // Promote on evidence that passes every gate.
+    let record = api._dir.0.join("promotion.json");
+    let version = engine_version(&engine.index_sha256);
+    let (ok, said) = promote(
+        &fake.base_url,
+        &pg,
+        db,
+        &api._dir.0,
+        &passing_report(&version),
+        &engine_manifest(),
+        &engine.index_sha256,
+        engine.port,
+        &key_file,
+        &record,
+    );
+    assert!(ok, "{said}");
+    assert!(
+        said.contains(&format!("promoted {version} over {DAVE_MODEL}")),
+        "{said}"
+    );
+    relaunch(&mut api, &pg, db, &fake.base_url, Some(&record)).expect("the promoted engine starts");
+
+    // The same public API on the promoted engine. A new conversation names it.
+    let conv2 = open(&api, &a, "support");
+    assert_eq!(
+        (&conv2["provider"], &conv2["model_id"]),
+        (&json!(PROMOTED_PROVIDER), &json!(ENGINE_MODEL))
+    );
+    // The open conversation goes on, and a tool turn is filed under the customer's own grants.
+    fake.push(
+        200,
+        completion(
+            "I created a repository named app.",
+            json!([tool_call("create_repository", json!({ "name": "app" }))]),
+            120,
+            30,
+        ),
+    );
+    let r = say(&api, &a, &id, Some("k2"), "Make me a repository.");
+    assert_eq!(r.status, 201, "{}", r.body);
+    let reply = r.json();
+    assert_eq!(reply["actions"][0]["tool"], "create_repository");
+    assert_eq!(reply["actions"][0]["status"], 201);
+    assert_eq!(
+        reply["usage"],
+        json!({ "provider": PROMOTED_PROVIDER, "model_id": ENGINE_MODEL, "input_tokens": 120, "output_tokens": 30 })
+    );
+    assert_eq!(repo_count(&mut api, &a.tenant), 1);
+    // The answer came through the pinned engine: its grounding names the promoted index.
+    let sent = fake.requests();
+    let grounding = sent.last().unwrap().1["messages"][0]["content"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        grounding.contains(&format!("Release index sha256:{}", engine.index_sha256)),
+        "{grounding}"
+    );
+    // A repeated request key returns the stored reply and bills nothing again.
+    let calls = fake.count();
+    let again = say(&api, &a, &id, Some("k2"), "Make me a repository.");
+    assert_eq!(again.status, 200, "{}", again.body);
+    assert_eq!(fake.count(), calls);
+    // Authorization is still the public API's: another tenant's agent reaches nothing.
+    let b = claim(&api.origin);
+    assert_eq!(say(&api, &b, &id, Some("x1"), "Hello?").status, 404);
+
+    // A failed promotion: a record edited to a failed gate, or one whose prior is not the configured engine,
+    // refuses to start. Dave never falls back on his own.
+    let mut tampered: Value =
+        serde_json::from_str(&std::fs::read_to_string(&record).unwrap()).unwrap();
+    tampered["report"]["gates"]["retrieval-generative"]["quality"]["outcome"] = "fail".into();
+    let bad = api._dir.0.join("tampered.json");
+    std::fs::write(&bad, tampered.to_string()).unwrap();
+    assert!(relaunch(&mut api, &pg, db, &fake.base_url, Some(&bad)).is_err());
+    let other_prior = format!("http://127.0.0.1:{}/v1", engine.port);
+    assert!(relaunch(&mut api, &pg, db, &other_prior, Some(&record)).is_err());
+
+    // Rollback: unset the record. Dave answers on the configured engine again, in the same conversation.
+    relaunch(&mut api, &pg, db, &fake.base_url, None).expect("the configured engine starts");
+    let conv3 = open(&api, &a, "support");
+    assert_eq!(
+        (&conv3["provider"], &conv3["model_id"]),
+        (&json!(DAVE_PROVIDER), &json!(DAVE_MODEL))
+    );
+    let r = say(&api, &a, &id, Some("k3"), "Are you still there?");
+    assert_eq!(r.status, 201, "{}", r.body);
+    assert_eq!(r.json()["usage"]["provider"], DAVE_PROVIDER);
+    assert!(!fake.requests().last().unwrap().1["messages"][0]["content"]
+        .as_str()
+        .unwrap()
+        .contains("Release index sha256"));
+
+    // The billing identity is the same on every engine: tenant, agent, service, unit, ledger key, and price.
+    // Only the provider and model the reply ran on differ.
+    let rows = ledger(&mut api, &a.tenant);
+    assert_eq!(rows.len(), 3, "{rows:?}");
+    for (row, (key, provider, model)) in rows.iter().zip([
+        ("k1", DAVE_PROVIDER, DAVE_MODEL),
+        ("k2", PROMOTED_PROVIDER, ENGINE_MODEL),
+        ("k3", DAVE_PROVIDER, DAVE_MODEL),
+    ]) {
+        assert_eq!(row[0].as_deref(), Some(format!("dave:{id}:{key}").as_str()));
+        assert_eq!(
+            (row[1].as_deref(), row[2].as_deref()),
+            (Some(provider), Some(model))
+        );
+        assert_eq!(row[5].as_deref(), Some("100"));
+        assert_eq!(row[6].as_deref(), Some(a.agent_id.as_str()));
+        assert_eq!(
+            (row[7].as_deref(), row[8].as_deref()),
+            (Some("dave"), Some("reply"))
+        );
+    }
+}
+
+#[test]
+fn defeat_promotion_refuses_citations_for_correctness_a_tenant_context_leak_and_a_dataset_with_withdrawn_data(
+) {
+    let fake = FakeProvider::start();
+    let pg = melt_runtime::testpg::start();
+    let keys = Dir::new("defeat-key");
+    let key_file = engine_key_file(&keys);
+    let engine = start_engine(&fake, &key_file, 0);
+    let db = "dave_promote_defeat";
+    let mut api = start_api(&pg, db, &fake);
+    let dir = api._dir.0.clone();
+    let version = engine_version(&engine.index_sha256);
+    let out = dir.join("promotion.json");
+    let try_promote = |report: &Value, manifest: &Value| {
+        promote(
+            &fake.base_url,
+            &pg,
+            db,
+            &dir,
+            report,
+            manifest,
+            &engine.index_sha256,
+            engine.port,
+            &key_file,
+            &out,
+        )
+    };
+
+    // Citation resolution substituted for correctness.
+    let mut r = passing_report(&version);
+    r["gates"]["retrieval-generative"]["quality"]["observed"]["metric"] = "citation_support".into();
+    let (ok, said) = try_promote(&r, &engine_manifest());
+    assert!(
+        !ok && said.contains("citation_is_not_correctness"),
+        "{said}"
+    );
+
+    // Another tenant's rules in a scenario's context, or one index pooled over every source.
+    let mut r = passing_report(&version);
+    r["gates"]["retrieval-generative"]["integrity"]["observed"]["cross_source_context"] =
+        json!(["ci-1: WEB-001 from web-src"]);
+    let (ok, said) = try_promote(&r, &engine_manifest());
+    assert!(!ok && said.contains("cross_source_context"), "{said}");
+    let mut r = passing_report(&version);
+    r["inputs"]["index_scope"] = "pooled".into();
+    let (ok, said) = try_promote(&r, &engine_manifest());
+    assert!(!ok && said.contains("cross_source_context"), "{said}");
+    assert!(!out.exists());
+
+    // A tuned engine whose dataset admitted data from a tenant who had withdrawn, and one whose contributor
+    // withdrew only after the model was trained.
+    let (withdrew_first, withdrew_later) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+    let mut model = |tenant: uuid::Uuid, withdrawn_days_ago: u32| {
+        let (dataset, model) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+        api.db
+            .batch_execute(&format!(
+                "insert into tenants (tenant_id) values ('{tenant}');
+                 insert into eula_acceptances (acceptance_id, tenant_id, agent_id, terms_version, terms_sha256,
+                     data_grant, accepted_at, withdrawn_at)
+                     values (gen_random_uuid(), '{tenant}', gen_random_uuid(), 'v1', 'x', '[\"training\"]',
+                     now() - interval '10 days', now() - interval '{withdrawn_days_ago} days');
+                 insert into dataset_manifests (dataset_id, tenant_id, name, run_type, admitted_count,
+                     admitted_items, manifest_sha256, created_at)
+                     values ('{dataset}', '{tenant}', 'd', 'training', 1,
+                     '[{{\"tenant_id\": \"{tenant}\"}}]', 'x', now() - interval '5 days');
+                 insert into trained_models (model_id, tenant_id, name, run_type, dataset_id, created_at)
+                     values ('{model}', '{tenant}', 'm', 'training', '{dataset}', now() - interval '4 days');"
+            ))
+            .unwrap();
+        let mut m = engine_manifest();
+        m["tuning"] = json!({
+            "platform_model": { "model_id": model.to_string(), "dataset_id": dataset.to_string(),
+                "run_type": "training", "status": "valid", "rights_verification": "live_unwithdrawn_grant" },
+            "measured_gap": { "evaluation_digest": "f".repeat(64), "gate": "quality" },
+        });
+        m
+    };
+    let admitted_withdrawn = model(withdrew_first, 7);
+    let trained_before_withdrawal = model(withdrew_later, 1);
+    let (ok, said) = try_promote(&passing_report(&version), &admitted_withdrawn);
+    assert!(
+        !ok && said.contains("dataset_rights_not_effective"),
+        "{said}"
+    );
+    assert!(said.contains(&withdrew_first.to_string()), "{said}");
+    assert!(!out.exists());
+    // A model trained under active permission is not retired by a later withdrawal.
+    let (ok, said) = try_promote(&passing_report(&version), &trained_before_withdrawal);
+    assert!(ok, "{said}");
+    let rec: Value = serde_json::from_str(&std::fs::read_to_string(&out).unwrap()).unwrap();
+    assert_eq!(
+        rec["rights"]["verification"],
+        "granted_unwithdrawn_at_admission_and_training"
+    );
 }

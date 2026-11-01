@@ -508,16 +508,15 @@ impl NativeJobs {
         credentials_mode: &str,
         spec: ServiceSpec,
     ) -> Result<(), JobError> {
-        if credentials_mode != "none" {
-            return Err(JobError::Unsupported {
-                field: "credentials.activation".into(),
-                reason: format!(
-                    "mode {credentials_mode:?} needs an activation this client does not run"
-                ),
-                missing: Some(format!("credentials:{credentials_mode}")),
-            });
-        }
         let caps = self.read(|b| b.capabilities())?;
+        if credentials_mode != "none"
+            && !caps.credential_modes.iter().any(|m| m == credentials_mode)
+        {
+            return Err(no_activation(
+                credentials_mode,
+                "the provider does not offer this mode",
+            ));
+        }
         let create = self.envelope(id, "create", None, None, Mutation::Create { spec })?;
         caps.admit(&create).map_err(unsupported)
     }

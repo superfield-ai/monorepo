@@ -48,6 +48,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 mod live;
+mod operator;
 pub use live::{resolve, TelemetryEnroller};
 use live::{HealthState, RollbackState};
 
@@ -59,6 +60,8 @@ use crate::executor::{
 pub const MANIFEST_PATH: &str = "superfield.deploy.json";
 const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
 const STOP_GRACE_SECS: u64 = 5;
+/// The credential mode a project database attachment activates (`credentials.mode` of the fastenv service seam).
+const POSTGRES_CREDENTIAL_MODE: &str = "ccsd-proxy";
 /// The domain-separation prefix of a build provenance signature.
 const PROVENANCE_DOMAIN: &[u8] = b"superfield-build-provenance/1\n";
 const PROVENANCE_SCHEMA: &str = "superfield-build-provenance/1";
@@ -320,11 +323,16 @@ pub enum DataMove {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DatabaseDecl {
-    /// `volume` (a database kept on a project volume) or `project-postgres` (refused: the provider activates no
-    /// credential for the application).
+    /// `volume` (a database kept on a project volume) or `project-postgres` (the project's Postgres, reached with a
+    /// credential the provider activates for the service: `credentials.activation`, mode `ccsd-proxy`). Where the
+    /// provider offers no activation a `project-postgres` attachment is refused by name.
     pub kind: String,
     #[serde(default)]
     pub volume: Option<String>,
+    /// For `project-postgres`: the services that receive the credential. Empty means every service. The master seed
+    /// job always receives it.
+    #[serde(default)]
+    pub services: Vec<String>,
     pub schema_version: u64,
     pub data_move: DataMove,
     /// The master seed, run as a pre-rollout job when the schema version rises.
@@ -500,7 +508,14 @@ impl Manifest {
                     }
                 }
                 "project-postgres" => {
-                    return Err("deploy_unsupported_by_provider: database.project-postgres: the provider activates no credential for the application (credentials.activation)".into());
+                    if db.volume.is_some() {
+                        return bad("database.volume is for kind volume only".into());
+                    }
+                    let names: BTreeSet<&str> =
+                        self.services.iter().map(|s| s.name.as_str()).collect();
+                    if db.services.iter().any(|n| !names.contains(n.as_str())) {
+                        return bad("database.services must name declared services".into());
+                    }
                 }
                 other => return bad(format!("database.kind {other:?} is not offered")),
             }
@@ -924,26 +939,8 @@ impl DeployExecutor {
         let file: ProvenanceFile =
             serde_json::from_slice(&bytes).map_err(|_| "provenance_malformed".to_string())?;
         let p = &file.payload;
-        let digest = format!("sha256:{artifact_hex}");
         let check = || -> Result<(), String> {
-            if p.schema != PROVENANCE_SCHEMA {
-                return Err("provenance_unsupported_version".into());
-            }
-            let Some((_, key)) = self.builders.iter().find(|(id, _)| *id == p.builder) else {
-                return Err("provenance_untrusted_builder".into());
-            };
-            let sig = hex::decode(&file.signature)
-                .ok()
-                .filter(|s| s.len() == 64)
-                .ok_or("provenance_bad_signature")?;
-            let mut message = PROVENANCE_DOMAIN.to_vec();
-            message.extend(serde_json::to_vec(p).map_err(|_| "provenance_malformed")?);
-            UnparsedPublicKey::new(&ED25519, key)
-                .verify(&message, &sig)
-                .map_err(|_| "provenance_bad_signature")?;
-            if p.artifact_digest != digest {
-                return Err("provenance_artifact_mismatch".into());
-            }
+            self.check_statement(&file, artifact_hex)?;
             if p.tenant_id != op.tenant_id || p.repository != op.repository {
                 return Err("provenance_source_mismatch".into());
             }
@@ -969,13 +966,52 @@ impl DeployExecutor {
         })
     }
 
+    /// The checks of a statement that do not depend on a request: the schema, a trusted builder, a good signature
+    /// and the artifact digest it names. A submission is held to these before it is stored.
+    fn check_statement(&self, file: &ProvenanceFile, artifact_hex: &str) -> Result<(), String> {
+        let p = &file.payload;
+        if p.schema != PROVENANCE_SCHEMA {
+            return Err("provenance_unsupported_version".into());
+        }
+        let Some((_, key)) = self.builders.iter().find(|(id, _)| *id == p.builder) else {
+            return Err("provenance_untrusted_builder".into());
+        };
+        let sig = hex::decode(&file.signature)
+            .ok()
+            .filter(|s| s.len() == 64)
+            .ok_or("provenance_bad_signature")?;
+        let mut message = PROVENANCE_DOMAIN.to_vec();
+        message.extend(serde_json::to_vec(p).map_err(|_| "provenance_malformed")?);
+        UnparsedPublicKey::new(&ED25519, key)
+            .verify(&message, &sig)
+            .map_err(|_| "provenance_bad_signature")?;
+        if p.artifact_digest != format!("sha256:{artifact_hex}") {
+            return Err("provenance_artifact_mismatch".into());
+        }
+        Ok(())
+    }
+
     /// Verify the operator approval for `artifact_hex`. It does not spend the approval.
     fn verify_approval(&self, artifact_hex: &str, now: u64) -> Result<(String, String), String> {
+        let proof = fs::read_to_string(self.approvals_dir.join(format!("{artifact_hex}.proof")))
+            .map_err(|_| "approval_missing".to_string());
+        // Without a production environment no approval can be read or checked.
+        if self.policy.production.is_none() || self.verifier.is_none() {
+            return Err("approval_unavailable".into());
+        }
+        self.verify_proof(artifact_hex, &proof?, now)
+    }
+
+    /// Verify `proof` as the approval for `artifact_hex`.
+    fn verify_proof(
+        &self,
+        artifact_hex: &str,
+        proof: &str,
+        now: u64,
+    ) -> Result<(String, String), String> {
         let (Some(prod), Some(verifier)) = (&self.policy.production, &self.verifier) else {
             return Err("approval_unavailable".into());
         };
-        let proof = fs::read_to_string(self.approvals_dir.join(format!("{artifact_hex}.proof")))
-            .map_err(|_| "approval_missing".to_string())?;
         let target = ApprovalTarget {
             action: APPROVAL_ACTION.into(),
             runbook: prod.runbook.clone(),
@@ -984,7 +1020,7 @@ impl DeployExecutor {
             env: APPROVAL_ENV.into(),
         };
         let v = verifier
-            .verify(Some(&proof), now, &target)
+            .verify(Some(proof), now, &target)
             .map_err(|e| format!("approval_refused: {}", e.reason))?;
         if !v.scopes.contains(&prod.scope) {
             return Err(format!(
@@ -1174,6 +1210,7 @@ impl DeployExecutor {
                         },
                         _ => AppProbe::Tcp { port: h.port },
                     }),
+                    credentials_mode: Self::credentials_mode_of(m, &s.name),
                 };
                 (
                     Svc {
@@ -1187,16 +1224,35 @@ impl DeployExecutor {
             .collect()
     }
 
-    /// The master seed job: the artifact's image, the seed command, the database volume, no network.
+    /// The credential mode a service of `m` needs: `ccsd-proxy` for a service that receives the project database
+    /// credential, otherwise `none`.
+    fn credentials_mode_of(m: &Manifest, service: &str) -> String {
+        match &m.database {
+            Some(db)
+                if db.kind == "project-postgres"
+                    && (db.services.is_empty() || db.services.iter().any(|n| n == service)) =>
+            {
+                POSTGRES_CREDENTIAL_MODE.into()
+            }
+            _ => "none".into(),
+        }
+    }
+
+    /// The master seed job: the artifact's image, the seed command, the database volume or credential, no network.
     fn seed_spec(&self, r: &Record) -> Option<AppSpec> {
         let db = r.manifest.database.as_ref()?;
         let command = db.seed_command.clone()?;
-        let vol_name = db.volume.as_ref()?;
-        let vol = r
-            .manifest
-            .volume_decls()
-            .into_iter()
-            .find(|v| &v.name == vol_name)?;
+        let postgres = db.kind == "project-postgres";
+        let vol = match (&db.volume, postgres) {
+            (Some(vol_name), false) => Some(
+                r.manifest
+                    .volume_decls()
+                    .into_iter()
+                    .find(|v| &v.name == vol_name)?,
+            ),
+            (None, true) => None,
+            _ => return None,
+        };
         let mut env = BTreeMap::new();
         env.insert("PLATFORM_COMMIT_SHA".into(), r.commit_sha.clone());
         env.insert(
@@ -1217,11 +1273,19 @@ impl DeployExecutor {
             cpus: None,
             pids: None,
             wall_clock_secs: Some(600),
-            volumes: vec![AppVolume {
-                name: Self::volume_name(&r.tenant_id, &r.project_id, vol),
-                path: vol.path.clone(),
-            }],
+            volumes: vol
+                .map(|vol| AppVolume {
+                    name: Self::volume_name(&r.tenant_id, &r.project_id, vol),
+                    path: vol.path.clone(),
+                })
+                .into_iter()
+                .collect(),
             readiness: None,
+            credentials_mode: if postgres {
+                POSTGRES_CREDENTIAL_MODE.into()
+            } else {
+                "none".into()
+            },
         })
     }
 
@@ -1930,7 +1994,7 @@ impl DeployExecutor {
             "unobserved": [
                 "no traffic over a real network reached the route",
                 "no real container or customer image ran",
-                "no database credential was delivered to the application",
+                "no database credential was delivered unless database.kind is project-postgres and the provider activated it",
             ],
         })
     }
@@ -2149,6 +2213,29 @@ impl Executor for DeployExecutor {
         };
         if let Err(e) = manifest.admit(&self.policy, &artifact_digest) {
             return refuse(422, &e);
+        }
+        // A project database needs a credential the provider activates. Where it offers none, the attachment is
+        // refused by name before anything starts.
+        if manifest
+            .database
+            .as_ref()
+            .is_some_and(|d| d.kind == "project-postgres")
+        {
+            match self.host.capabilities() {
+                Ok(caps)
+                    if caps
+                        .credential_modes
+                        .iter()
+                        .any(|m| m == POSTGRES_CREDENTIAL_MODE) => {}
+                Ok(_) => {
+                    return refuse(422, "deploy_unsupported_by_provider: database.project-postgres: the provider offers no credential activation for the application (credentials.activation, missing credentials:ccsd-proxy)");
+                }
+                Err(e) => {
+                    return Submit::Unknown {
+                        detail: format!("provider_capabilities: {e}"),
+                    }
+                }
+            }
         }
         let now = self.now();
         // The artifact is source-bound, or it is refused before the provider is called.
@@ -2440,6 +2527,11 @@ pub fn from_env(root: &Path) -> Result<Option<Arc<DeployExecutor>>, String> {
         .unwrap_or_else(|_| "platform-apps".into());
     let session = session(root)?;
     let host = NativeJobs::connect(Path::new(&socket), Path::new(&token), &deployment, &session)?;
+    // DEFEAT HOOK (test build only, `defeat.rs`): run a credentialed service on an activation that consumed no receipt.
+    #[cfg(debug_assertions)]
+    if crate::defeat::on(crate::defeat::Hook::SkipCredentialReceiptCheck) {
+        host.set_defeat(melt_runtime::native_job::JobDefeat::SkipReceiptCheck);
+    }
     let verifier =
         match (
             &policy.production,
