@@ -201,9 +201,11 @@ code{font-family:"IBM Plex Mono",monospace; font-size:.92em}
 /* ---------- figure ---------- */
 figure{margin:0; background:var(--surface); border:1px solid var(--rule); border-radius:5px;
   padding:22px 22px 16px; overflow-x:auto}
-/* The diagram scales to its container at every width. Nothing sets a minimum
-   width, so the figure never scrolls sideways. */
+/* The diagram shrinks to its container at every width. Nothing sets a minimum
+   width, so the figure never scrolls sideways. app.js caps the width at the
+   layout's natural size, so a small graph is never blown up. */
 figure svg{max-width:100%; width:100%; height:auto; color:var(--ink-2)}
+figure svg[hidden]{display:none}
 figcaption{margin-top:14px; padding-top:13px; border-top:1px solid var(--rule);
   font-size:13px; color:var(--ink-2); max-width:82ch}
 figcaption b{color:var(--ink); font-weight:600}

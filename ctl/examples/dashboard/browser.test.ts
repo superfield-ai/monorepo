@@ -253,10 +253,56 @@ describe("dashboard browser", () => {
     // The merged feature is not drawn: four open nodes, each with a pill.
     expect(out.before.options).toEqual(["", "gA", "gB", "gC"]);
     expect(out.hl).toBe(2);
-    expect(out.dim).toBe(2);
-    // A group whose only open feature has no dependency edge is still drawn.
+    // Every open feature is drawn: picking gB dims a1, a2 and the independent lone.
+    expect(out.dim).toBe(3);
+    // A group whose only open feature has no dependency edge is drawn too.
     expect(out.loneHl).toBe(1);
     expect(out.hlAfter).toBe(0);
+    expect(pageErrors).toEqual([]);
+    await page.close();
+  });
+
+  test("dependency graph: independent open work is drawn, no open work hides the SVG", async () => {
+    const res = await fetch(`${BASE}/api/plan`);
+    const base = await res.json();
+    const page = await openPage();
+    const out = await page.evaluate((baseSnap: any) => {
+      const snap = JSON.parse(JSON.stringify(baseSnap));
+      const template = snap.features[Object.keys(snap.features)[0]];
+      const mk = (id: string, deps: string[], status: string) => ({
+        ...template, id, deps, group: "gA", status, archived: false, archivedAt: null,
+        claimed: null, criteria: ["c"], testPlan: ["t"], ready: false, rank: null,
+      });
+      const g = snap.groups[0];
+      snap.groups = [{ ...g, id: "gA", name: "Group A", kids: ["x", "y"], n: 2, done: 0, deps: [] }];
+      const svg = document.getElementById("dag")!;
+      const cap = document.getElementById("dag-caption")!;
+      // Two open features whose only dependency is merged: no open edge, both drawn.
+      snap.features = { m: mk("m", [], "Merged"), x: mk("x", ["m"], "Specced"), y: mk("y", ["m"], "InProgress") };
+      snap.generatedAt = Date.now();
+      (window as any).render(snap);
+      const indep = { hidden: svg.hasAttribute("hidden"), nodes: [...svg.querySelectorAll("g > g title")].map((t) => t.textContent!.split(" ")[0]).sort() };
+      // Everything done: nothing to draw.
+      snap.features = { m: mk("m", [], "Merged") };
+      snap.generatedAt = Date.now() + 1;
+      (window as any).render(snap);
+      const empty = { hidden: svg.hasAttribute("hidden"), text: svg.textContent, shown: svg.getBoundingClientRect().height, caption: cap.textContent };
+      // One edge: the SVG comes back at its natural width, not stretched.
+      snap.features = { x: mk("x", [], "Specced"), y: mk("y", ["x"], "Specced") };
+      snap.generatedAt = Date.now() + 2;
+      (window as any).render(snap);
+      const vbW = Number(svg.getAttribute("viewBox")!.split(" ")[2]);
+      return { indep, empty, back: { hidden: svg.hasAttribute("hidden"), w: svg.getBoundingClientRect().width, vbW } };
+    }, base);
+
+    expect(out.indep.hidden).toBe(false);
+    expect(out.indep.nodes).toEqual(["x", "y"]);
+    expect(out.empty.hidden).toBe(true);
+    expect(out.empty.text).toBe("");
+    expect(out.empty.shown).toBe(0);
+    expect(out.empty.caption).toContain("No open features");
+    expect(out.back.hidden).toBe(false);
+    expect(out.back.w).toBeLessThanOrEqual(out.back.vbW + 0.5);
     expect(pageErrors).toEqual([]);
     await page.close();
   });

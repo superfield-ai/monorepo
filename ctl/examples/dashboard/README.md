@@ -349,8 +349,12 @@ to re-tune the table by hand to keep the picture legible, and features were
 never in the table at all. A new group or feature now just works — it is
 placed and routed from the dependency graph with no layout edits.
 
-Only features that carry a dependency edge are drawn in the features view,
-and the caption says how many were left out.
+Every incomplete feature is drawn, whether or not it carries a dependency
+edge, so the graph always holds the same work as the In progress and Up next
+panels. A feature with no open dependency sits in the first column. Edges to
+features that are already done are not drawn. The caption says how many of the
+drawn features are linked and how many are independent. With no open work at
+all, the graph is hidden and the caption says so.
 
 ### Unblocked but claimed
 

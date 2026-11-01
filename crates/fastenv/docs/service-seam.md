@@ -2501,8 +2501,19 @@ pass it, so the run fails on that judge.
 
 **Owner decisions left open.** None is decided here. Whether the supported
 topology (edge and worker co-located) is the long-term answer or the datagram
-extension is built, and which vendor-CLI endpoints a job may reach, are open and
-stay with the owner.
+extension is built is open and stays with the owner.
+
+**Vendor-CLI endpoints, settled 1 November 2026.** The owner decided that fastenv
+development continues until it can replace the Docker agent sandbox
+(`docs/technical/runtime-architecture/10-ctl.md`, "Agent runtime decision"). A
+replacement needs parity, so a native agent job may reach exactly the hosts the
+Docker sandbox's egress proxy allows (`docs/engineering-strategy.md` section 5,
+"Egress"): the claude login's own hosts, `api.anthropic.com`, `index.crates.io`,
+`static.crates.io`, `registry.npmjs.org`, `github.com`,
+`objects.githubusercontent.com` and `release-assets.githubusercontent.com`. Every
+other host is refused by name. The relay still refuses per-host HTTPS egress, so
+this needs a named CONNECT endpoint class, filed as `fastenv-vendor-egress`. Not
+implemented.
 
 ### Datagram disposition, as recorded
 
