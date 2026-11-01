@@ -551,6 +551,9 @@ fn another_worktrees_volume_and_an_extra_mount_are_refused_before_anything_start
         read_only: true,
     });
     assert_eq!(refused_name(&run_with(&host, &extra, None)), "worktree-not-isolated");
+    let mut root = good_request();
+    root.job.uid = 0;
+    assert_eq!(refused_name(&run_with(&host, &root, None)), "native-admission");
     assert_eq!(host.st(|s| s.starts), 0);
 }
 

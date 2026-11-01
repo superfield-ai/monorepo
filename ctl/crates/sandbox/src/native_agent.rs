@@ -438,12 +438,7 @@ pub fn accept(r: &NativeAgentRequest) -> Result<(), AgentRefusal> {
             ),
         ));
     }
-    if r.job.uid == 0 || r.job.gid == 0 {
-        return Err(refusal(
-            "unconfined-user",
-            "the agent must run as a mapped non-root uid:gid",
-        ));
-    }
+    // A root uid or gid is refused by the native admission (`native_ci::admit`, field `user`).
     if r.job.nested_containers {
         return Err(refusal(
             "docker-only-setting",
