@@ -172,7 +172,7 @@ fn target_dir() -> PathBuf {
     }
 }
 
-fn test_args<'a>(c: &'a Component) -> Vec<&'a str> {
+fn test_args(c: &Component) -> Vec<&str> {
     let mut args: Vec<&str> = vec!["test", "-p", c.package];
     if c.target == "bin" {
         args.push("--bins");
@@ -450,7 +450,7 @@ fn defeat_run_a_cross_wired_binding_a_stand_in_vmm_or_a_skip_fails_the_org_vm_ac
                     .refusals(&run)
                     .contains(&AcceptanceRefusal::MissingRealProcess {
                         case: rc.id,
-                        process: *vm
+                        process: vm
                     }),
                 "a stand-in in place of {vm} in {} must be refused",
                 rc.id
