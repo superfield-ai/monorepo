@@ -47,6 +47,12 @@
 //     a unix destination are refused by name at declaration load. A listen
 //     address that is not loopback is refused. There is no fallback path: a
 //     refusal is the answer.
+//   - **One named CONNECT class.** `vendor_connect` admits HTTPS CONNECT only to
+//     the exact `host:443` entries an operator declares, each one of the
+//     settled Docker agent sandbox allowlist (`VENDOR_CONNECT_HOSTS`). The
+//     daemon reads the request, refuses every other form by name, resolves and
+//     connects itself, and bounds each tunnel in bytes and idle time
+//     (service-seam.md, "The vendor CONNECT class, as implemented").
 //
 // What is not here: a general outbound socket, name resolution inside the job,
 // a datagram flow (`fastenv-network-datagrams`), and the protocol inventory
@@ -125,6 +131,53 @@ pub const TOO_MANY_ENDPOINTS: &str = "too-many-endpoints";
 pub const BUFFER_OUT_OF_RANGE: &str = "buffer-out-of-range";
 pub const NAME_INVALID: &str = "name-invalid";
 pub const CLASS_FLOW_MISMATCH: &str = "class-flow-mismatch";
+// The vendor CONNECT class (`fastenv-vendor-egress`).
+pub const CONNECT_HOST_NOT_SETTLED: &str = "connect-host-not-settled";
+pub const CONNECT_HOST_NOT_DECLARED: &str = "connect-host-not-declared";
+pub const CONNECT_IP_LITERAL_REFUSED: &str = "connect-ip-literal-refused";
+pub const CONNECT_PORT_REFUSED: &str = "connect-port-refused";
+pub const CONNECT_METHOD_REFUSED: &str = "connect-method-refused";
+pub const CONNECT_REQUEST_MALFORMED: &str = "connect-request-malformed";
+pub const CONNECT_LIMIT_OUT_OF_RANGE: &str = "connect-limit-out-of-range";
+
+// How a vendor CONNECT tunnel ended, when the relay ended it. These are not
+// refusals: the tunnel was admitted and carried bytes. They are counted in
+// `Stats::tunnel_ends` beside the other ends (`peer-closed`, `revoked`).
+pub const TUNNEL_BYTES_EXHAUSTED: &str = "connect-bytes-exhausted";
+pub const TUNNEL_IDLE: &str = "connect-idle";
+pub const TUNNEL_REVOKED: &str = "connect-revoked";
+pub const TUNNEL_EXPIRED: &str = "connect-expired";
+pub const TUNNEL_PEER_CLOSED: &str = "connect-peer-closed";
+
+/// The only hosts a `vendor_connect` endpoint may ever name: the Docker agent
+/// sandbox's egress allowlist, settled by the owner on 1 November 2026
+/// (service-seam.md, "Vendor-CLI endpoints, settled 1 November 2026"). The
+/// first three are the claude login's own hosts
+/// (`ctl/crates/agent/src/presets.rs`, `auth_profile("claude")`); the rest are
+/// the `--egress-host` list of `docs/engineering-strategy.md` section 5. An
+/// operator declares a subset; a host outside this list is refused at load,
+/// so no declaration and no caller can widen it.
+pub const VENDOR_CONNECT_HOSTS: [&str; 9] = [
+    "api.anthropic.com",
+    "console.anthropic.com",
+    "platform.claude.com",
+    "index.crates.io",
+    "static.crates.io",
+    "registry.npmjs.org",
+    "github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+];
+
+/// The one port a vendor CONNECT may name. HTTPS only.
+pub const CONNECT_PORT: u16 = 443;
+
+/// The bounds on one vendor CONNECT tunnel's bytes, both ways together.
+pub const MAX_TUNNEL_BYTES: u64 = 4 << 30;
+
+/// The bounds on one vendor CONNECT tunnel's idle time.
+pub const MIN_TUNNEL_IDLE_MS: u64 = 100;
+pub const MAX_TUNNEL_IDLE_MS: u64 = 60 * 60 * 1_000;
 
 fn refuse(reason: &str, detail: &str) -> Refusal {
     Refusal::new(
@@ -156,6 +209,12 @@ pub enum Class {
     Ingress,
     /// The readiness path of the job, reached by the daemon only.
     Health,
+    /// HTTPS CONNECT to the exact `host:443` entries the operator declared,
+    /// each one of [`VENDOR_CONNECT_HOSTS`]. Job to host. The agent listens
+    /// on the declared loopback port inside the job as an HTTP proxy port;
+    /// the daemon reads the CONNECT request, admits only a declared host and
+    /// opens the tunnel itself (`fastenv-vendor-egress`).
+    VendorConnect,
 }
 
 /// Which way the bytes go.
@@ -177,24 +236,28 @@ impl Class {
             Class::Collector => "collector",
             Class::Ingress => "ingress",
             Class::Health => "health",
+            Class::VendorConnect => "vendor_connect",
         }
     }
 
     pub fn direction(self) -> Direction {
         match self {
-            Class::Queue | Class::Database | Class::Collector => Direction::Egress,
+            Class::Queue | Class::Database | Class::Collector | Class::VendorConnect => {
+                Direction::Egress
+            }
             Class::Ingress => Direction::Inbound,
             Class::Health => Direction::Probe,
         }
     }
 
     /// Every class, for a report that must be complete.
-    pub const ALL: [Class; 5] = [
+    pub const ALL: [Class; 6] = [
         Class::Queue,
         Class::Database,
         Class::Collector,
         Class::Ingress,
         Class::Health,
+        Class::VendorConnect,
     ];
 }
 
@@ -215,6 +278,19 @@ pub enum Target {
     },
     /// A port on the job's own loopback, inside its network namespace.
     JobPort { port: u16 },
+    /// `vendor_connect` only: the exact hosts a CONNECT may name, each one of
+    /// [`VENDOR_CONNECT_HOSTS`], always on port [`CONNECT_PORT`], and the
+    /// bounds of each tunnel. The host is the caller's to pick only from this
+    /// set; a host outside it is refused by name and nothing is connected.
+    Connect {
+        hosts: Vec<String>,
+        /// Bytes one tunnel carries, both ways together, before the relay
+        /// ends it.
+        max_tunnel_bytes: u64,
+        /// How long a tunnel may carry nothing either way before the relay
+        /// ends it.
+        idle_timeout_ms: u64,
+    },
 }
 
 /// One endpoint, as the operator declared it. This is the whole source of a
@@ -316,7 +392,65 @@ impl Declared {
                 ),
             ));
         }
+        // The CONNECT target and the CONNECT class take each other and
+        // nothing else: a database cannot become a proxy, and a proxy cannot
+        // be pointed at a fixed address.
+        match (self.class, &self.to) {
+            (Class::VendorConnect, Target::Connect { .. }) => {}
+            (Class::VendorConnect, _) | (_, Target::Connect { .. }) => {
+                return Err(at(
+                    CLASS_FLOW_MISMATCH,
+                    "the vendor_connect class takes the connect target, and only it does",
+                ));
+            }
+            _ => {}
+        }
+        if let Target::Connect {
+            hosts,
+            max_tunnel_bytes,
+            idle_timeout_ms,
+        } = &self.to
+        {
+            if hosts.is_empty() {
+                return Err(at(
+                    CONNECT_HOST_NOT_SETTLED,
+                    "a vendor_connect endpoint names the hosts it admits; an empty set admits none",
+                ));
+            }
+            let mut seen = BTreeSet::new();
+            for h in hosts {
+                if !VENDOR_CONNECT_HOSTS.contains(&h.as_str()) {
+                    return Err(at(
+                        CONNECT_HOST_NOT_SETTLED,
+                        &format!(
+                            "{h:?} is not on the settled vendor allowlist (the Docker agent \
+                             sandbox's, 1 November 2026); a vendor_connect endpoint names only \
+                             those hosts, exactly"
+                        ),
+                    ));
+                }
+                if !seen.insert(h.as_str()) {
+                    return Err(at(NAME_INVALID, &format!("host {h:?} is declared twice")));
+                }
+            }
+            if *max_tunnel_bytes == 0 || *max_tunnel_bytes > MAX_TUNNEL_BYTES {
+                return Err(at(
+                    CONNECT_LIMIT_OUT_OF_RANGE,
+                    &format!("max_tunnel_bytes is 1 to {MAX_TUNNEL_BYTES}, not {max_tunnel_bytes}"),
+                ));
+            }
+            if !(MIN_TUNNEL_IDLE_MS..=MAX_TUNNEL_IDLE_MS).contains(idle_timeout_ms) {
+                return Err(at(
+                    CONNECT_LIMIT_OUT_OF_RANGE,
+                    &format!(
+                        "idle_timeout_ms is {MIN_TUNNEL_IDLE_MS} to {MAX_TUNNEL_IDLE_MS}, not \
+                         {idle_timeout_ms}"
+                    ),
+                ));
+            }
+        }
         match (self.class.direction(), &self.to) {
+            (Direction::Egress, Target::Connect { .. }) => {}
             (Direction::Egress, Target::Addr { port, .. } | Target::Dns { port, .. }) => {
                 if *port == 0 {
                     return Err(at(HOST_UNSUPPORTED, "port 0 is not a destination"));
@@ -337,6 +471,7 @@ impl Declared {
                             Target::Addr { .. } => "addr",
                             Target::Dns { .. } => "dns",
                             Target::JobPort { .. } => "job_port",
+                            Target::Connect { .. } => "connect",
                         }
                     ),
                 ))
@@ -805,7 +940,33 @@ pub struct Carried {
 /// bounded buffer per direction and nothing queued beyond them. Returns what
 /// was carried. `a` is the slot side.
 fn pump(a: RawFd, b: RawFd, cap: usize) -> io::Result<Carried> {
+    pump_with(a, b, cap, None).map(|(c, _)| c)
+}
+
+/// The bounds of one vendor CONNECT tunnel, checked by the pump itself so a
+/// tunnel ends at its bound whatever either side does.
+struct TunnelBound<'a> {
+    /// Bytes read from either side, both ways together.
+    max_bytes: u64,
+    /// How long nothing may move either way.
+    idle: Duration,
+    /// Revocation or expiry, read on every turn: `Some(reason)` ends the
+    /// tunnel with that reason.
+    stop: &'a dyn Fn() -> Option<&'static str>,
+}
+
+/// [`pump`], with an optional tunnel bound. Returns what was carried and, when
+/// the bound ended it, which bound.
+fn pump_with(
+    a: RawFd,
+    b: RawFd,
+    cap: usize,
+    bound: Option<&TunnelBound<'_>>,
+) -> io::Result<(Carried, Option<&'static str>)> {
     let cap = cap.clamp(MIN_BUFFER_BYTES as usize, MAX_BUFFER_BYTES as usize);
+    let poll_ms = if bound.is_some() { 100 } else { 1_000 };
+    let mut taken: u64 = 0;
+    let mut last_moved = Instant::now();
     let mut ab = vec![0u8; cap];
     let mut ba = vec![0u8; cap];
     // (from, to, buffer, filled, at, read_open, write_open)
@@ -817,6 +978,22 @@ fn pump(a: RawFd, b: RawFd, cap: usize) -> io::Result<Carried> {
     let mut ba_len = 0usize;
     let mut ba_at = 0usize;
     while a_open || b_open || ab_at < ab_len || ba_at < ba_len {
+        // The tunnel bound, before anything else this turn: revocation and
+        // expiry first, then the byte bound once what was read is delivered,
+        // then the idle bound.
+        let mut room = usize::MAX;
+        if let Some(bd) = bound {
+            if let Some(why) = (bd.stop)() {
+                return Ok((carried, Some(why)));
+            }
+            if taken >= bd.max_bytes && ab_at >= ab_len && ba_at >= ba_len {
+                return Ok((carried, Some(TUNNEL_BYTES_EXHAUSTED)));
+            }
+            if last_moved.elapsed() >= bd.idle {
+                return Ok((carried, Some(TUNNEL_IDLE)));
+            }
+            room = usize::try_from(bd.max_bytes.saturating_sub(taken)).unwrap_or(usize::MAX);
+        }
         let mut fds = [
             libc::pollfd {
                 fd: a,
@@ -831,10 +1008,11 @@ fn pump(a: RawFd, b: RawFd, cap: usize) -> io::Result<Carried> {
         ];
         // Read only when this direction's buffer is drained, so nothing is
         // buffered past the bound and a slow destination backpressures the job.
-        if a_open && ab_at == ab_len {
+        // A tunnel past its byte bound reads nothing more.
+        if a_open && ab_at == ab_len && room > 0 {
             fds[0].events |= libc::POLLIN;
         }
-        if b_open && ba_at == ba_len {
+        if b_open && ba_at == ba_len && room > 0 {
             fds[1].events |= libc::POLLIN;
         }
         if ab_at < ab_len {
@@ -847,7 +1025,7 @@ fn pump(a: RawFd, b: RawFd, cap: usize) -> io::Result<Carried> {
             break;
         }
         // SAFETY: two valid pollfds.
-        let n = unsafe { libc::poll(fds.as_mut_ptr(), 2, 1_000) };
+        let n = unsafe { libc::poll(fds.as_mut_ptr(), 2, poll_ms) };
         if n < 0 {
             let e = io::Error::last_os_error();
             if e.kind() == io::ErrorKind::Interrupted {
@@ -858,8 +1036,9 @@ fn pump(a: RawFd, b: RawFd, cap: usize) -> io::Result<Carried> {
         if n == 0 {
             continue;
         }
+        let want = cap.min(room);
         if fds[0].revents & libc::POLLIN != 0 {
-            match read_some(a, &mut ab) {
+            match read_some(a, &mut ab[..want]) {
                 Ok(0) => {
                     a_open = false;
                     // SAFETY: a shutdown of the write half of a valid fd.
@@ -868,12 +1047,21 @@ fn pump(a: RawFd, b: RawFd, cap: usize) -> io::Result<Carried> {
                 Ok(got) => {
                     ab_len = got;
                     ab_at = 0;
+                    taken = taken.saturating_add(got as u64);
+                    last_moved = Instant::now();
                 }
                 Err(_) => a_open = false,
             }
         }
-        if fds[1].revents & libc::POLLIN != 0 {
-            match read_some(b, &mut ba) {
+        // What the first read took comes off the second's room.
+        let want = match bound {
+            Some(bd) => {
+                cap.min(usize::try_from(bd.max_bytes.saturating_sub(taken)).unwrap_or(usize::MAX))
+            }
+            None => cap,
+        };
+        if fds[1].revents & libc::POLLIN != 0 && want > 0 {
+            match read_some(b, &mut ba[..want]) {
                 Ok(0) => {
                     b_open = false;
                     // SAFETY: a shutdown of the write half of a valid fd.
@@ -882,6 +1070,8 @@ fn pump(a: RawFd, b: RawFd, cap: usize) -> io::Result<Carried> {
                 Ok(got) => {
                     ba_len = got;
                     ba_at = 0;
+                    taken = taken.saturating_add(got as u64);
+                    last_moved = Instant::now();
                 }
                 Err(_) => b_open = false,
             }
@@ -891,6 +1081,9 @@ fn pump(a: RawFd, b: RawFd, cap: usize) -> io::Result<Carried> {
                 Ok(n) => {
                     ab_at += n;
                     carried.to_destination += n as u64;
+                    if n > 0 {
+                        last_moved = Instant::now();
+                    }
                 }
                 Err(_) => {
                     b_open = false;
@@ -903,6 +1096,9 @@ fn pump(a: RawFd, b: RawFd, cap: usize) -> io::Result<Carried> {
                 Ok(n) => {
                     ba_at += n;
                     carried.to_job += n as u64;
+                    if n > 0 {
+                        last_moved = Instant::now();
+                    }
                 }
                 Err(_) => {
                     a_open = false;
@@ -920,7 +1116,7 @@ fn pump(a: RawFd, b: RawFd, cap: usize) -> io::Result<Carried> {
             break;
         }
     }
-    Ok(carried)
+    Ok((carried, None))
 }
 
 fn read_some(fd: RawFd, buf: &mut [u8]) -> io::Result<usize> {
@@ -943,6 +1139,150 @@ fn write_some(fd: RawFd, buf: &[u8]) -> io::Result<usize> {
         return Err(io::Error::last_os_error());
     }
     Ok(n as usize)
+}
+
+// ---- the vendor CONNECT request ----------------------------------------------
+
+/// Read one HTTP request head off a slot: everything up to and including the
+/// blank line, within `timeout` and [`MAX_FRAME_BYTES`]. Returns the head and
+/// any bytes the client sent after it, which are the tunnel's first bytes.
+fn read_connect_head(fd: RawFd, timeout: Duration) -> Result<(Vec<u8>, Vec<u8>), Refusal> {
+    let deadline = Instant::now() + timeout;
+    let mut buf: Vec<u8> = Vec::with_capacity(512);
+    let mut chunk = [0u8; 512];
+    loop {
+        if let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            let rest = buf.split_off(end + 4);
+            return Ok((buf, rest));
+        }
+        if buf.len() >= MAX_FRAME_BYTES {
+            return Err(refuse(
+                CONNECT_REQUEST_MALFORMED,
+                &format!("the request head is longer than {MAX_FRAME_BYTES} bytes"),
+            ));
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(refuse(
+                CONNECT_REQUEST_MALFORMED,
+                "no complete request head arrived in time",
+            ));
+        }
+        match poll_in(fd, left) {
+            Ok(true) => {}
+            Ok(false) => continue,
+            Err(e) => {
+                return Err(refuse(
+                    CONNECT_REQUEST_MALFORMED,
+                    &format!("the slot failed: {e}"),
+                ))
+            }
+        }
+        let room = (MAX_FRAME_BYTES - buf.len()).min(chunk.len());
+        match read_some(fd, &mut chunk[..room]) {
+            Ok(0) => {
+                return Err(refuse(
+                    CONNECT_REQUEST_MALFORMED,
+                    "the client closed before a complete request head",
+                ))
+            }
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            Err(e) => {
+                return Err(refuse(
+                    CONNECT_REQUEST_MALFORMED,
+                    &format!("the slot failed: {e}"),
+                ))
+            }
+        }
+    }
+}
+
+/// The host a CONNECT request head names, lowercased, once the method is
+/// CONNECT, the target is `host:443` in authority form and the host is a name
+/// and not an IP literal. Nothing here decides whether the host is allowed.
+/// The head is parsed by `httparse`, imported for this ("Buy versus build",
+/// step 5).
+pub fn connect_target(head: &[u8]) -> Result<String, Refusal> {
+    let mut headers = [httparse::EMPTY_HEADER; 64];
+    let mut req = httparse::Request::new(&mut headers);
+    match req.parse(head) {
+        Ok(httparse::Status::Complete(_)) => {}
+        Ok(httparse::Status::Partial) => {
+            return Err(refuse(
+                CONNECT_REQUEST_MALFORMED,
+                "the request head is incomplete",
+            ))
+        }
+        Err(e) => {
+            return Err(refuse(
+                CONNECT_REQUEST_MALFORMED,
+                &format!("the request head is not HTTP/1.x: {e}"),
+            ))
+        }
+    }
+    let method = req.method.unwrap_or_default();
+    if method != "CONNECT" {
+        return Err(refuse(
+            CONNECT_METHOD_REFUSED,
+            &format!(
+                "{method:?} is not CONNECT; this endpoint carries HTTPS CONNECT tunnels to \
+                 declared hosts and never a plain HTTP request"
+            ),
+        ));
+    }
+    let target = req.path.unwrap_or_default();
+    if target.starts_with('[') {
+        return Err(refuse(
+            CONNECT_IP_LITERAL_REFUSED,
+            &format!("{target:?} names an IP literal; a CONNECT names a declared host"),
+        ));
+    }
+    let Some((host, port)) = target.rsplit_once(':') else {
+        return Err(refuse(
+            CONNECT_REQUEST_MALFORMED,
+            &format!("{target:?} is not the authority form host:port"),
+        ));
+    };
+    if host.parse::<IpAddr>().is_ok() {
+        return Err(refuse(
+            CONNECT_IP_LITERAL_REFUSED,
+            &format!("{target:?} names an IP literal; a CONNECT names a declared host"),
+        ));
+    }
+    if port != "443" {
+        return Err(refuse(
+            CONNECT_PORT_REFUSED,
+            &format!("{target:?} names port {port:?}; a CONNECT carries HTTPS on 443 only"),
+        ));
+    }
+    let host = host.to_ascii_lowercase();
+    if !valid_dns_name(&host) {
+        return Err(refuse(
+            CONNECT_HOST_NOT_DECLARED,
+            &format!("{host:?} is not a plain DNS name, so it is no declared host"),
+        ));
+    }
+    Ok(host)
+}
+
+/// The HTTP answer to a refused CONNECT: a 403, or a 502 when the declared
+/// host did not accept, whose `X-Fastenv-Refusal` header is the capability
+/// `relay:<reason>` and whose body is the whole refusal. The client reads the
+/// name; there is no second path in the answer.
+pub fn connect_refusal_response(r: &Refusal) -> Vec<u8> {
+    let reason = reason_of(r).unwrap_or("refused");
+    let status = if reason == DESTINATION_UNREACHABLE || reason == DNS_UNRESOLVED {
+        "502 Bad Gateway"
+    } else {
+        "403 Forbidden"
+    };
+    let body = format!("{}\n", r.reason.replace(['\r', '\n'], " "));
+    format!(
+        "HTTP/1.1 {status}\r\nX-Fastenv-Refusal: relay:{reason}\r\nContent-Type: text/plain\r\n\
+         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .into_bytes()
 }
 
 /// One `AF_UNIX` stream socketpair, made before the job exists.
@@ -986,6 +1326,11 @@ impl Resolve for SystemResolver {
 #[derive(Debug, Default)]
 pub struct FixedResolver {
     answers: Mutex<BTreeMap<String, Vec<IpAddr>>>,
+    /// Whole socket addresses, port included, for a fixture that must stand a
+    /// loopback server in for `host:443` without binding port 443. Consulted
+    /// before `answers`. A fixture route is advisory and is never vendor
+    /// reachability.
+    routes: Mutex<BTreeMap<String, Vec<SocketAddr>>>,
 }
 
 impl FixedResolver {
@@ -999,10 +1344,27 @@ impl FixedResolver {
             .unwrap_or_else(|p| p.into_inner())
             .insert(name.to_owned(), addrs);
     }
+
+    /// Route `name` to exactly these socket addresses, whatever port is asked
+    /// for. Fixture use only.
+    pub fn route(&self, name: &str, to: Vec<SocketAddr>) {
+        self.routes
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(name.to_owned(), to);
+    }
 }
 
 impl Resolve for FixedResolver {
     fn resolve(&self, name: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
+        if let Some(to) = self
+            .routes
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(name)
+        {
+            return Ok(to.clone());
+        }
         let g = self.answers.lock().unwrap_or_else(|p| p.into_inner());
         match g.get(name) {
             Some(a) => Ok(a.iter().map(|ip| SocketAddr::new(*ip, port)).collect()),
@@ -1038,6 +1400,10 @@ pub enum Defeat {
     /// Stop checking expiry and revocation on open, the way a relay that
     /// authorizes once at setup behaves.
     NoExpiryCheck,
+    /// Widen the vendor CONNECT class to any host: a CONNECT is admitted
+    /// whatever host it names, the way an open forward proxy behaves. The
+    /// port and IP-literal checks stay, so only the host allowlist is gone.
+    ConnectAnyHost,
 }
 
 #[cfg(not(debug_assertions))]
@@ -1162,6 +1528,8 @@ pub struct Stats {
     pub reasons: BTreeMap<String, u64>,
     /// Every destination a pair actually connected to.
     pub connected: BTreeSet<String>,
+    /// How each vendor CONNECT tunnel ended, with how often.
+    pub tunnel_ends: BTreeMap<String, u64>,
 }
 
 struct Inner {
@@ -1660,6 +2028,12 @@ impl Relay {
         match &d.to {
             Target::Addr { addr, port } => Ok(SocketAddr::new(*addr, *port)),
             Target::JobPort { port } => Ok(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), *port)),
+            // A CONNECT endpoint has no destination of its own: the host is
+            // read from the request and admitted by `serve_connect_slot`.
+            Target::Connect { .. } => Err(refuse(
+                CLASS_FLOW_MISMATCH,
+                &format!("endpoint {:?} is a CONNECT endpoint", d.name),
+            )),
             Target::Dns {
                 name,
                 allowed,
@@ -1736,6 +2110,10 @@ impl Relay {
                 return;
             }
         };
+        if self.inner.endpoints[e].declared.class == Class::VendorConnect {
+            self.serve_connect_slot(e, s, raw, &open);
+            return;
+        }
         match self.authorize_egress(e, &open) {
             Ok(to) => {
                 let cap = self.inner.endpoints[e].declared.max_buffer_bytes as usize;
@@ -1752,16 +2130,25 @@ impl Relay {
     /// that costs least: the grant, then the slot's own endpoint, then the
     /// frame, then the destination.
     fn authorize_egress(&self, e: usize, open: &Open) -> Result<SocketAddr, Refusal> {
-        self.admit()?;
-        // A frame that names where to go is refused by name. The field is
-        // parsed only so this refusal exists: ignoring it would read as
-        // support.
+        // The defeat honours a destination the frame names, after the grant.
         #[cfg(debug_assertions)]
         if self.inner.defeat == Defeat::CallerDestination {
+            self.admit()?;
             if let Some(to) = self.caller_destination(open) {
                 return Ok(to);
             }
         }
+        let at = self.authorize_frame(e, open)?;
+        self.destination(&self.inner.endpoints[at].declared)
+    }
+
+    /// The grant, the slot's own endpoint and the frame, for every egress
+    /// open. Returns the endpoint the frame is admitted for.
+    fn authorize_frame(&self, e: usize, open: &Open) -> Result<usize, Refusal> {
+        self.admit()?;
+        // A frame that names where to go is refused by name. The field is
+        // parsed only so this refusal exists: ignoring it would read as
+        // support.
         if open.names_a_destination() {
             return Err(refuse(
                 CALLER_DESTINATION_REFUSED,
@@ -1783,7 +2170,165 @@ impl Relay {
                 &format!("endpoint {:?} does not carry egress", d.name),
             ));
         }
-        self.destination(d)
+        Ok(at)
+    }
+
+    /// Serve one vendor CONNECT slot. The frame is admitted exactly as any
+    /// egress open is. The slot then speaks HTTP to the client in the job: the
+    /// daemon reads one CONNECT request, admits it only for a declared
+    /// `host:443`, checks the grant again, resolves and connects itself, and
+    /// carries the tunnel inside its bounds. A refusal is an HTTP 403 whose
+    /// `X-Fastenv-Refusal` header and body name the reason. Nothing falls
+    /// back: no other host, port or path is tried.
+    fn serve_connect_slot(&self, e: usize, s: usize, raw: RawFd, open: &Open) {
+        let at = match self.authorize_frame(e, open) {
+            Ok(at) => at,
+            Err(r) => {
+                self.note_refusal(&r);
+                let _ = write_frame(raw, &Reply::refused(r));
+                return;
+            }
+        };
+        let d = self.inner.endpoints[at].declared.clone();
+        let Target::Connect {
+            hosts,
+            max_tunnel_bytes,
+            idle_timeout_ms,
+        } = &d.to
+        else {
+            let r = refuse(
+                CLASS_FLOW_MISMATCH,
+                &format!("endpoint {:?} is not a CONNECT endpoint", d.name),
+            );
+            self.note_refusal(&r);
+            let _ = write_frame(raw, &Reply::refused(r));
+            return;
+        };
+        // The frame is admitted. What follows on the slot is the client's
+        // HTTP, and every answer from here is HTTP too.
+        if write_frame(raw, &Reply::ok()).is_err() {
+            return;
+        }
+        let (head, early) = match read_connect_head(raw, FRAME_TIMEOUT) {
+            Ok(v) => v,
+            Err(r) => {
+                self.refuse_connect(raw, &r);
+                return;
+            }
+        };
+        let host = match self.admit_connect(&head, hosts) {
+            Ok(h) => h,
+            Err(r) => {
+                self.refuse_connect(raw, &r);
+                return;
+            }
+        };
+        // The request may have waited: the grant is checked again before any
+        // byte leaves the host.
+        if let Err(r) = self.admit() {
+            self.refuse_connect(raw, &r);
+            return;
+        }
+        let to = match self.inner.resolver.resolve(&host, CONNECT_PORT) {
+            Ok(got) if !got.is_empty() => got[0],
+            Ok(_) => {
+                let r = refuse(DNS_UNRESOLVED, &format!("{host:?} resolves to nothing"));
+                self.refuse_connect(raw, &r);
+                return;
+            }
+            Err(err) => {
+                let r = refuse(DNS_UNRESOLVED, &format!("{host:?} does not resolve: {err}"));
+                self.refuse_connect(raw, &r);
+                return;
+            }
+        };
+        let mut stream = match TcpStream::connect_timeout(&to, CONNECT_TIMEOUT) {
+            Ok(st) => st,
+            Err(err) => {
+                let r = refuse(
+                    DESTINATION_UNREACHABLE,
+                    &format!("{host}:{CONNECT_PORT} at {to} did not accept: {err}"),
+                );
+                self.refuse_connect(raw, &r);
+                return;
+            }
+        };
+        if write_all(raw, b"HTTP/1.1 200 Connection established\r\n\r\n").is_err() {
+            return;
+        }
+        if !early.is_empty() && io::Write::write_all(&mut stream, &early).is_err() {
+            return;
+        }
+        self.note_open(&format!("{host}:{CONNECT_PORT}"));
+        self.mark_live(e, s, true);
+        let me = self.clone();
+        let stop = move || -> Option<&'static str> {
+            #[cfg(debug_assertions)]
+            if me.inner.defeat == Defeat::NoExpiryCheck {
+                return None;
+            }
+            if me.inner.closed.load(Ordering::SeqCst) || me.inner.revoked.load(Ordering::SeqCst) {
+                return Some(TUNNEL_REVOKED);
+            }
+            if me.inner.clock.now_ms() >= me.inner.expires_unix_ms {
+                return Some(TUNNEL_EXPIRED);
+            }
+            None
+        };
+        let bound = TunnelBound {
+            max_bytes: max_tunnel_bytes.saturating_sub(early.len() as u64),
+            idle: Duration::from_millis(*idle_timeout_ms),
+            stop: &stop,
+        };
+        let peer = stream.into_raw_fd();
+        let (mut carried, ended) =
+            pump_with(raw, peer, d.max_buffer_bytes as usize, Some(&bound)).unwrap_or_default();
+        carried.to_destination += early.len() as u64;
+        // SAFETY: a descriptor this function took ownership of.
+        unsafe { libc::close(peer) };
+        if ended.is_some() {
+            // The relay ended the tunnel, so the job's end must see it end:
+            // a shutdown of a descriptor this relay owns for its whole life.
+            // SAFETY: as above.
+            unsafe { libc::shutdown(raw, libc::SHUT_RDWR) };
+        }
+        self.mark_live(e, s, false);
+        self.note_closed(carried);
+        let mut g = self.inner.stats.lock().unwrap_or_else(|p| p.into_inner());
+        *g.tunnel_ends
+            .entry(ended.unwrap_or(TUNNEL_PEER_CLOSED).to_owned())
+            .or_default() += 1;
+    }
+
+    /// Admit one CONNECT request head against the endpoint's declared hosts.
+    /// Returns the host, lowercased. The order is the cheapest refusal first:
+    /// the method, the authority form, an IP literal, the port, the host.
+    fn admit_connect(&self, head: &[u8], hosts: &[String]) -> Result<String, Refusal> {
+        let target = connect_target(head)?;
+        #[cfg(debug_assertions)]
+        if self.inner.defeat == Defeat::ConnectAnyHost {
+            return Ok(target);
+        }
+        if !hosts.iter().any(|h| h == &target) {
+            return Err(refuse(
+                CONNECT_HOST_NOT_DECLARED,
+                &format!(
+                    "{target}:{CONNECT_PORT} is not one of this endpoint's declared hosts \
+                     {hosts:?}; a caller-chosen host is never admitted"
+                ),
+            ));
+        }
+        Ok(target)
+    }
+
+    /// Answer a refused CONNECT on the slot, by name, and end the slot. Not a
+    /// fallback: the client learns why and nothing else is tried.
+    fn refuse_connect(&self, raw: RawFd, r: &Refusal) {
+        self.note_refusal(r);
+        let _ = write_all(raw, &connect_refusal_response(r));
+        // SAFETY: a shutdown of a descriptor this relay owns for its whole
+        // life, so the number cannot mean another socket.
+        unsafe { libc::shutdown(raw, libc::SHUT_RDWR) };
     }
 
     fn connect_and_pump(&self, e: usize, s: usize, slot: RawFd, to: SocketAddr, cap: usize) {
@@ -2337,6 +2882,12 @@ pub mod agent {
             Ok(Some(r)) if r.ok => {}
             Ok(Some(r)) => {
                 if let Some(x) = r.refusal {
+                    // A CONNECT client in the job reads the refusal by name
+                    // as HTTP, so a revoked or expired grant says why.
+                    if e.class == Class::VendorConnect {
+                        let mut stream = stream;
+                        let _ = io::Write::write_all(&mut stream, &connect_refusal_response(&x));
+                    }
                     eprintln!("fastenv-relay: refused: {x}");
                 }
                 return;
@@ -2974,5 +3525,211 @@ mod tests {
         assert!(loopback_only(&"[::1]:1".parse().unwrap()));
         assert!(!loopback_only(&"0.0.0.0:1".parse().unwrap()));
         assert!(!loopback_only(&"10.0.0.1:1".parse().unwrap()));
+    }
+
+    fn vendor(hosts: &[&str]) -> Declared {
+        Declared {
+            name: "vendor".to_owned(),
+            class: Class::VendorConnect,
+            protocol: "tcp".to_owned(),
+            listen_port: Some(3128),
+            to: Target::Connect {
+                hosts: hosts.iter().map(|h| h.to_string()).collect(),
+                max_tunnel_bytes: 1 << 20,
+                idle_timeout_ms: 5_000,
+            },
+            slots: 4,
+            max_buffer_bytes: 64 << 10,
+            health_paths: vec![],
+        }
+    }
+
+    /// The settled allowlist is the Docker agent sandbox's, exactly: the
+    /// claude login's three hosts and the six `--egress-host` entries.
+    #[test]
+    fn the_vendor_allowlist_is_the_docker_sandbox_list() {
+        let want: BTreeSet<&str> = [
+            "api.anthropic.com",
+            "console.anthropic.com",
+            "platform.claude.com",
+            "index.crates.io",
+            "static.crates.io",
+            "registry.npmjs.org",
+            "github.com",
+            "objects.githubusercontent.com",
+            "release-assets.githubusercontent.com",
+        ]
+        .into_iter()
+        .collect();
+        let got: BTreeSet<&str> = VENDOR_CONNECT_HOSTS.iter().copied().collect();
+        assert_eq!(got, want);
+        assert_eq!(got.len(), VENDOR_CONNECT_HOSTS.len(), "no host twice");
+        assert!(vendor(&VENDOR_CONNECT_HOSTS).check().is_ok());
+    }
+
+    #[test]
+    fn a_vendor_connect_declaration_names_only_settled_hosts_inside_its_bounds() {
+        assert!(vendor(&["api.anthropic.com"]).check().is_ok());
+        for bad in [
+            "example.com",
+            "*.anthropic.com",
+            "anthropic.com",
+            "API.anthropic.com",
+            "api.anthropic.com.",
+            "api.anthropic.com:443",
+            "1.1.1.1",
+        ] {
+            let r = vendor(&[bad]).check().expect_err(bad);
+            assert_eq!(reason_of(&r), Some(CONNECT_HOST_NOT_SETTLED), "{bad}: {r}");
+        }
+        let r = vendor(&[]).check().expect_err("no host");
+        assert_eq!(reason_of(&r), Some(CONNECT_HOST_NOT_SETTLED));
+        let r = vendor(&["github.com", "github.com"])
+            .check()
+            .expect_err("a host twice");
+        assert_eq!(reason_of(&r), Some(NAME_INVALID));
+        // The class and the target take each other and nothing else.
+        let mut d = vendor(&["github.com"]);
+        d.to = Target::Addr {
+            addr: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            port: 443,
+        };
+        assert_eq!(
+            reason_of(&d.check().expect_err("a proxy with a fixed address")),
+            Some(CLASS_FLOW_MISMATCH)
+        );
+        let mut d = declared("db", Class::Database, 5432);
+        d.to = vendor(&["github.com"]).to;
+        assert_eq!(
+            reason_of(&d.check().expect_err("a database as a proxy")),
+            Some(CLASS_FLOW_MISMATCH)
+        );
+        // The bounds of each tunnel.
+        for (bytes, idle) in [
+            (0, 5_000),
+            (MAX_TUNNEL_BYTES + 1, 5_000),
+            (1 << 20, MIN_TUNNEL_IDLE_MS - 1),
+            (1 << 20, MAX_TUNNEL_IDLE_MS + 1),
+        ] {
+            let mut d = vendor(&["github.com"]);
+            d.to = Target::Connect {
+                hosts: vec!["github.com".to_owned()],
+                max_tunnel_bytes: bytes,
+                idle_timeout_ms: idle,
+            };
+            assert_eq!(
+                reason_of(&d.check().expect_err("out of range")),
+                Some(CONNECT_LIMIT_OUT_OF_RANGE),
+                "{bytes} {idle}"
+            );
+        }
+        // A vendor endpoint is an egress name a spec may grant.
+        let t = Declarations::load(vec![vendor(&["github.com"])]).expect("a table");
+        assert_eq!(t.egress_names(), vec!["vendor"]);
+    }
+
+    #[test]
+    fn a_connect_request_is_refused_by_name_unless_it_names_a_host_on_443() {
+        let head = |s: &str| s.as_bytes().to_vec();
+        assert_eq!(
+            connect_target(&head(
+                "CONNECT api.anthropic.com:443 HTTP/1.1\r\nHost: api.anthropic.com:443\r\n\r\n"
+            ))
+            .expect("a CONNECT"),
+            "api.anthropic.com"
+        );
+        assert_eq!(
+            connect_target(&head("CONNECT GitHub.com:443 HTTP/1.1\r\n\r\n")).expect("a CONNECT"),
+            "github.com",
+            "a host name is compared lowercased"
+        );
+        for (req, want) in [
+            (
+                "GET http://api.anthropic.com/ HTTP/1.1\r\nHost: api.anthropic.com\r\n\r\n",
+                CONNECT_METHOD_REFUSED,
+            ),
+            ("POST / HTTP/1.1\r\n\r\n", CONNECT_METHOD_REFUSED),
+            (
+                "CONNECT api.anthropic.com:80 HTTP/1.1\r\n\r\n",
+                CONNECT_PORT_REFUSED,
+            ),
+            (
+                "CONNECT api.anthropic.com:8443 HTTP/1.1\r\n\r\n",
+                CONNECT_PORT_REFUSED,
+            ),
+            (
+                "CONNECT 1.1.1.1:443 HTTP/1.1\r\n\r\n",
+                CONNECT_IP_LITERAL_REFUSED,
+            ),
+            (
+                "CONNECT [2606:4700::1111]:443 HTTP/1.1\r\n\r\n",
+                CONNECT_IP_LITERAL_REFUSED,
+            ),
+            (
+                "CONNECT api.anthropic.com HTTP/1.1\r\n\r\n",
+                CONNECT_REQUEST_MALFORMED,
+            ),
+            (
+                "CONNECT *.x.com:443 HTTP/1.1\r\n\r\n",
+                CONNECT_HOST_NOT_DECLARED,
+            ),
+            ("not http at all\r\n\r\n", CONNECT_REQUEST_MALFORMED),
+            (
+                "CONNECT api.anthropic.com:443 HTTP/1.1\r\n",
+                CONNECT_REQUEST_MALFORMED,
+            ),
+        ] {
+            let r = connect_target(&head(req)).expect_err(req);
+            assert_eq!(reason_of(&r), Some(want), "{req:?}: {r}");
+            let answer = String::from_utf8(connect_refusal_response(&r)).unwrap();
+            assert!(answer.starts_with("HTTP/1.1 403 "), "{answer}");
+            assert!(
+                answer.contains(&format!("X-Fastenv-Refusal: relay:{want}\r\n")),
+                "{answer}"
+            );
+        }
+    }
+
+    /// The pump's tunnel bound ends a tunnel at its byte count, at its idle
+    /// time, and at the stop signal, whatever the two sides do.
+    #[test]
+    fn a_tunnel_bound_ends_the_pump_at_its_bytes_its_idle_time_and_its_stop() {
+        let never = || -> Option<&'static str> { None };
+        // Bytes: 10 KiB offered, 4 KiB allowed.
+        let (a_job, a) = socketpair().unwrap();
+        let (b, b_peer) = socketpair().unwrap();
+        write_all(a_job.as_raw_fd(), &[7u8; 10 << 10]).unwrap();
+        let bound = TunnelBound {
+            max_bytes: 4 << 10,
+            idle: Duration::from_secs(5),
+            stop: &never,
+        };
+        let (c, why) = pump_with(a.as_raw_fd(), b.as_raw_fd(), 64 << 10, Some(&bound)).unwrap();
+        assert_eq!(why, Some(TUNNEL_BYTES_EXHAUSTED));
+        assert_eq!(c.to_destination, 4 << 10);
+        drop(b_peer);
+        // Idle: nothing moves.
+        let (_a_job, a) = socketpair().unwrap();
+        let (b, _b_peer) = socketpair().unwrap();
+        let bound = TunnelBound {
+            max_bytes: 1 << 20,
+            idle: Duration::from_millis(300),
+            stop: &never,
+        };
+        let t = Instant::now();
+        let (_, why) = pump_with(a.as_raw_fd(), b.as_raw_fd(), 64 << 10, Some(&bound)).unwrap();
+        assert_eq!(why, Some(TUNNEL_IDLE));
+        assert!(t.elapsed() < Duration::from_secs(3));
+        // Stop: revocation or expiry, read every turn.
+        let (_a_job, a) = socketpair().unwrap();
+        let (b, _b_peer) = socketpair().unwrap();
+        let revoked = || -> Option<&'static str> { Some(TUNNEL_REVOKED) };
+        let bound = TunnelBound {
+            max_bytes: 1 << 20,
+            idle: Duration::from_secs(5),
+            stop: &revoked,
+        };
+        let (_, why) = pump_with(a.as_raw_fd(), b.as_raw_fd(), 64 << 10, Some(&bound)).unwrap();
+        assert_eq!(why, Some(TUNNEL_REVOKED));
     }
 }
