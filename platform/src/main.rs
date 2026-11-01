@@ -20,6 +20,7 @@ mod deploy_operator;
 mod discovery;
 mod dispatch;
 mod edge;
+mod engine_promotion;
 mod eula;
 mod executor;
 mod git_audit;
@@ -108,6 +109,10 @@ async fn main() -> BoxResult<()> {
         Some("blueprint-release") => {
             let args: Vec<String> = std::env::args().skip(2).collect();
             blueprint::run_release_cli(&args).map_err(Into::into)
+        }
+        Some("engine-promote") => {
+            let args: Vec<String> = std::env::args().skip(2).collect();
+            engine_promotion::run_cli(&args).map_err(Into::into)
         }
         Some("release") => {
             let args: Vec<String> = std::env::args().skip(2).collect();

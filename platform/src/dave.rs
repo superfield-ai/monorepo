@@ -151,6 +151,8 @@ pub struct OpenAiCompatible {
     model: String,
     key: Option<Redacted<String>>,
     agent: ureq::Agent,
+    /// The `system_fingerprint` every answer must carry, for a promoted Blueprint engine pinned to one index.
+    fingerprint: Option<String>,
 }
 
 impl OpenAiCompatible {
@@ -215,6 +217,18 @@ pub fn parse_completion(doc: &Value) -> Result<Completion, String> {
     })
 }
 
+/// A promoted engine answers with the fingerprint of the index it was promoted on. Another fingerprint, or none,
+/// is a failure: the reply answers 502 and bills nothing.
+pub fn check_fingerprint(doc: &Value, want: Option<&str>) -> Result<(), String> {
+    match want {
+        Some(want) if doc["system_fingerprint"].as_str() != Some(want) => Err(format!(
+            "the engine answered fingerprint {}, not the promoted {want}",
+            doc["system_fingerprint"].as_str().unwrap_or("none")
+        )),
+        _ => Ok(()),
+    }
+}
+
 impl ModelProvider for OpenAiCompatible {
     fn name(&self) -> &str {
         &self.name
@@ -242,6 +256,7 @@ impl ModelProvider for OpenAiCompatible {
             })?;
         let doc: Value = serde_json::from_reader(res.into_reader().take(1 << 20))
             .map_err(|_| "the provider's answer is not JSON".to_string())?;
+        check_fingerprint(&doc, self.fingerprint.as_deref())?;
         parse_completion(&doc)
     }
 }
@@ -294,19 +309,52 @@ fn read_key(path: &Path) -> Result<Redacted<String>, String> {
     Ok(Redacted::new(key))
 }
 
-impl Dave {
-    /// Dave's provider from the environment:
-    /// - `PLATFORM_DAVE_PROVIDER`: the provider's name for the ledger, such as `openrouter`.
-    /// - `PLATFORM_DAVE_BASE_URL`: the OpenAI-compatible base URL, such as `https://openrouter.ai/api/v1`.
-    ///   It must be https, except on loopback.
-    /// - `PLATFORM_DAVE_MODEL`: the pinned model ID.
-    /// - `PLATFORM_DAVE_API_KEY_FILE`: a file holding the key, mode 0600. Required unless the base URL is
-    ///   loopback.
-    /// - `PLATFORM_DAVE_TIMEOUT_SECS`: how long one model call may take, from 1 to 300 (default 60).
-    ///
-    /// None set means Dave is off, and the conversation routes answer 503. Some but not all, or a bad value,
-    /// is an error, so a misconfigured server refuses to start.
-    pub fn from_env() -> Result<Option<Dave>, String> {
+/// One explicitly configured Dave engine: the provider's ledger name, its OpenAI-compatible base URL, the pinned
+/// model ID, and the key file, if any. `PLATFORM_DAVE_*` names the configured one. A promotion record
+/// (`engine_promotion.rs`) names a candidate and the configured engine it replaces.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EngineConfig {
+    pub provider: String,
+    pub base_url: String,
+    pub model: String,
+    pub api_key_file: Option<String>,
+}
+
+impl EngineConfig {
+    /// Check the names and the URL, and trim the base URL's trailing slash. `what` names the setting in errors.
+    pub fn checked(mut self, what: &str) -> Result<EngineConfig, String> {
+        let name = &self.provider;
+        if name.is_empty()
+            || name.len() > 64
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"_-.".contains(&b))
+        {
+            return Err(format!(
+                "{what} provider is 1 to 64 characters of a-z, 0-9, _ - ."
+            ));
+        }
+        if self.model.is_empty()
+            || self.model.len() > 128
+            || self.model.contains(char::is_whitespace)
+        {
+            return Err(format!("{what} model is a model ID of 1 to 128 characters"));
+        }
+        self.base_url = self.base_url.trim_end_matches('/').to_string();
+        let base = &self.base_url;
+        if !(base.starts_with("https://") || loopback(base)) || base.contains(char::is_whitespace) {
+            return Err(format!(
+                "{what} base URL must be an https URL, or http on a loopback host"
+            ));
+        }
+        if self.api_key_file.is_none() && !loopback(base) {
+            return Err(format!("{what} needs a key file for a remote provider"));
+        }
+        Ok(self)
+    }
+
+    /// The configured engine from `PLATFORM_DAVE_*`, checked. None when none of them is set.
+    pub fn from_env() -> Result<Option<EngineConfig>, String> {
         let (name, base, model, key_file) = (
             env("PLATFORM_DAVE_PROVIDER"),
             env("PLATFORM_DAVE_BASE_URL"),
@@ -316,37 +364,68 @@ impl Dave {
         if name.is_none() && base.is_none() && model.is_none() && key_file.is_none() {
             return Ok(None);
         }
-        let (Some(name), Some(base), Some(model)) = (name, base, model) else {
+        let (Some(provider), Some(base_url), Some(model)) = (name, base, model) else {
             return Err(
                 "Dave needs PLATFORM_DAVE_PROVIDER, PLATFORM_DAVE_BASE_URL, and PLATFORM_DAVE_MODEL together"
                     .into(),
             );
         };
-        if name.is_empty()
-            || name.len() > 64
-            || !name
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"_-.".contains(&b))
-        {
-            return Err("PLATFORM_DAVE_PROVIDER is 1 to 64 characters of a-z, 0-9, _ - .".into());
+        EngineConfig {
+            provider,
+            base_url,
+            model,
+            api_key_file: key_file,
         }
-        if model.is_empty() || model.len() > 128 || model.contains(char::is_whitespace) {
-            return Err("PLATFORM_DAVE_MODEL is a model ID of 1 to 128 characters".into());
-        }
-        let base = base.trim_end_matches('/').to_string();
-        let local = loopback(&base);
-        if !(base.starts_with("https://") || local) || base.contains(char::is_whitespace) {
-            return Err(
-                "PLATFORM_DAVE_BASE_URL must be an https URL, or http on a loopback host".into(),
-            );
-        }
-        let key = match key_file {
-            Some(path) => Some(read_key(Path::new(&path))?),
-            None if local => None,
-            None => {
-                return Err("PLATFORM_DAVE_API_KEY_FILE is required for a remote provider".into())
-            }
+        .checked("PLATFORM_DAVE")
+        .map(Some)
+    }
+
+    /// The provider that serves this engine. `fingerprint`, when set, is the `system_fingerprint` every answer
+    /// must carry: a promoted Blueprint engine answers with its pinned index, and any other answer is a failure.
+    pub fn provider(
+        &self,
+        timeout: Duration,
+        fingerprint: Option<String>,
+    ) -> Result<OpenAiCompatible, String> {
+        let key = match &self.api_key_file {
+            Some(path) => Some(read_key(Path::new(path))?),
+            None => None,
         };
+        let agent = ureq::AgentBuilder::new()
+            .timeout(timeout)
+            .redirects(0)
+            .build();
+        Ok(OpenAiCompatible {
+            name: self.provider.clone(),
+            base_url: self.base_url.clone(),
+            model: self.model.clone(),
+            key,
+            agent,
+            fingerprint,
+        })
+    }
+}
+
+impl Dave {
+    /// Dave's provider from the environment:
+    /// - `PLATFORM_DAVE_PROVIDER`: the provider's name for the ledger, such as `openrouter`.
+    /// - `PLATFORM_DAVE_BASE_URL`: the OpenAI-compatible base URL, such as `https://openrouter.ai/api/v1`.
+    ///   It must be https, except on loopback.
+    /// - `PLATFORM_DAVE_MODEL`: the pinned model ID.
+    /// - `PLATFORM_DAVE_API_KEY_FILE`: a file holding the key, mode 0600. Required unless the base URL is
+    ///   loopback.
+    /// - `PLATFORM_DAVE_TIMEOUT_SECS`: how long one model call may take, from 1 to 300 (default 60).
+    /// - `PLATFORM_DAVE_PROMOTION_FILE`: a promotion record written by `superfield-platform engine-promote`
+    ///   (`engine_promotion.rs`). When set, Dave serves the record's promoted Blueprint engine. The record must
+    ///   name the configured engine above as the one it replaces, and its evidence is judged again here.
+    ///   Unset it to roll back to the configured engine.
+    ///
+    /// None set means Dave is off, and the conversation routes answer 503. Some but not all, or a bad value,
+    /// is an error, so a misconfigured server refuses to start. A promotion record that fails its gates, or
+    /// names another prior engine, is an error too: Dave never falls back on his own.
+    pub fn from_env() -> Result<Option<Dave>, String> {
+        let configured = EngineConfig::from_env()?;
+        let promotion = env("PLATFORM_DAVE_PROMOTION_FILE");
         let timeout = match env("PLATFORM_DAVE_TIMEOUT_SECS") {
             None => 60,
             Some(v) => match v.parse::<u64>() {
@@ -356,18 +435,36 @@ impl Dave {
                 }
             },
         };
-        let agent = ureq::AgentBuilder::new()
-            .timeout(Duration::from_secs(timeout))
-            .redirects(0)
-            .build();
+        let timeout = Duration::from_secs(timeout);
+        let Some(configured) = configured else {
+            if promotion.is_some() {
+                return Err(
+                    "PLATFORM_DAVE_PROMOTION_FILE needs the configured engine it replaces in PLATFORM_DAVE_*"
+                        .into(),
+                );
+            }
+            return Ok(None);
+        };
+        let provider = match promotion {
+            None => configured.provider(timeout, None)?,
+            Some(path) => {
+                let record = crate::engine_promotion::load(Path::new(&path), &configured)?;
+                eprintln!(
+                    "dave: serving the promoted engine {} ({} at {}, index sha256:{}) over the configured {}; unset PLATFORM_DAVE_PROMOTION_FILE to roll back",
+                    record.candidate.model_version,
+                    record.candidate.engine.model,
+                    record.candidate.engine.base_url,
+                    record.candidate.index_sha256,
+                    configured.model,
+                );
+                record
+                    .candidate
+                    .engine
+                    .provider(timeout, Some(record.candidate.fingerprint()))?
+            }
+        };
         Ok(Some(Dave {
-            provider: Box::new(OpenAiCompatible {
-                name,
-                base_url: base,
-                model,
-                key,
-                agent,
-            }),
+            provider: Box::new(provider),
         }))
     }
 }
