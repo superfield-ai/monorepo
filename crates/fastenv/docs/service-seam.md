@@ -2634,8 +2634,14 @@ Not implemented by this feature, and not observed:
   time and is not pinned, as the Docker sandbox's egress proxy does not pin it.
   TLS to the declared name authenticates the peer, and the relay reads no TLS.
   Refusing a private or loopback answer for a vendor name is not implemented.
-- Wiring into workctl. No ctl code declares this endpoint or sets
-  `HTTPS_PROXY` for a native agent job yet (`ctl-agent-sandbox-on-fastenv`).
+- Wiring into workctl, end to end. `ctl-agent-sandbox-on-fastenv` added
+  ctl's side (`ctl/crates/sandbox/src/native_agent.rs`): a native agent job
+  is granted only the `vendor` endpoint, sets `HTTPS_PROXY` to the loopback
+  port 3128, and refuses a provider declaration of another class or of a host
+  off the settled list. No ctl wire frame reads the endpoint declaration, the
+  job's output or its descendant inventory, so workctl refuses a selected
+  native agent sandbox by name (`ctl/docs/architecture.md`, "The native agent
+  sandbox"). No live claude login or model call has crossed the relay.
 - A wire-level defeat switch. `Defeat::ConnectAnyHost` is a `relay::Defeat` in a
   debug build and has no `wire_server::Defeat` counterpart.
 
