@@ -509,7 +509,9 @@ impl NativeJobs {
         spec: ServiceSpec,
     ) -> Result<(), JobError> {
         let caps = self.read(|b| b.capabilities())?;
-        if credentials_mode != "none" && !caps.credential_modes.iter().any(|m| m == credentials_mode) {
+        if credentials_mode != "none"
+            && !caps.credential_modes.iter().any(|m| m == credentials_mode)
+        {
             return Err(no_activation(
                 credentials_mode,
                 "the provider does not offer this mode",
