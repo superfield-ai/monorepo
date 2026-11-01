@@ -74,6 +74,13 @@ fn free_port() -> u16 {
 
 // ---- the loopback TLS fixture -----------------------------------------------
 
+/// The ring provider, named. A whole-workspace test run unifies features, and
+/// another package turns on rustls's aws-lc-rs provider too, so rustls cannot
+/// pick a process default and `builder()` would panic.
+fn ring() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(rustls::crypto::ring::default_provider())
+}
+
 /// One loopback TLS server holding a self-signed certificate for `name`. It
 /// records every connection it accepts, the SNI of every handshake, and every
 /// line it is sent, and answers each line with `pong <line>`. As the canary it
@@ -90,7 +97,9 @@ impl TlsFixture {
         let cert = CertificateDer::from(ck.cert.der().to_vec());
         let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(ck.signing_key.serialize_der()));
         let config = Arc::new(
-            rustls::ServerConfig::builder()
+            rustls::ServerConfig::builder_with_provider(ring())
+                .with_safe_default_protocol_versions()
+                .expect("the ring provider's versions")
                 .with_no_client_auth()
                 .with_single_cert(vec![cert.clone()], key)
                 .expect("a server config"),
@@ -359,7 +368,9 @@ fn tls_over(
 ) -> rustls::StreamOwned<rustls::ClientConnection, TcpStream> {
     let mut roots = rustls::RootCertStore::empty();
     roots.add(cert.clone()).expect("the fixture root");
-    let config = rustls::ClientConfig::builder()
+    let config = rustls::ClientConfig::builder_with_provider(ring())
+        .with_safe_default_protocol_versions()
+        .expect("the ring provider's versions")
         .with_root_certificates(roots)
         .with_no_client_auth();
     let conn = rustls::ClientConnection::new(
