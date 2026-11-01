@@ -513,7 +513,8 @@ function groupDagArrow() {
 /* ---------- feature-level DAG ---------- */
 const F_W = 330, F_H = 26, F_COL = 370, F_ROW = 34, F_TOP = 56;
 
-/* Only incomplete work is drawn. The dropdown picks one group: its features
+/* Every incomplete feature is drawn, with or without a dependency edge, so the
+   graph holds exactly the work the In progress and Up next panels list. The dropdown picks one group: its features
    take the highlight colour and everything else dims, so the group's place in
    the graph is visible without hiding the rest. */
 function renderDag(d) {
@@ -529,25 +530,20 @@ function renderDag(d) {
     .map(({ g, n }) => `<option value="${esc(g.id)}">${esc(g.name)} · ${n} open</option>`).join(""));
   sel.value = groupFocus;
   const depsOf = (id) => d.features[id].deps.filter(shown);
-  const targets = new Set();
-  for (const id of Object.keys(d.features)) if (shown(id)) depsOf(id).forEach((x) => targets.add(x));
-  // A picked group draws all of its open features, even those with no
-  // dependency edge, so there is always something to highlight.
   const inFocus = (id) => groupFocus && d.features[id].group === groupFocus;
-  const nodeIds = Object.keys(d.features).filter((id) => shown(id) && (depsOf(id).length || targets.has(id) || inFocus(id)));
-  const isolated = Object.keys(d.features).filter(shown).length - nodeIds.length;
+  const nodeIds = open;
 
   const edges = [];
   for (const id of nodeIds) for (const dep of depsOf(id)) edges.push({ from: dep, to: id });
 
   const svg = $("dag");
-  // Nothing to draw: empty the SVG and hide it. A layout of zero nodes is
-  // 40 units wide, and its lone column header stretched to full width read as
-  // a giant "NO".
+  // No open work: empty the SVG and hide it. A layout of zero nodes is 40
+  // units wide, and its lone column header stretched to full width read as a
+  // giant "NO".
   if (!nodeIds.length) {
     setHTML(svg, "");
     svg.setAttribute("hidden", "");
-    $("dag-caption").textContent = `No open feature has a dependency edge. All ${open.length} open feature${open.length === 1 ? " is" : "s are"} independent.`;
+    $("dag-caption").textContent = "No open features. Every feature in the plan is done.";
     return;
   }
   svg.removeAttribute("hidden");
@@ -580,22 +576,25 @@ function renderDag(d) {
     <defs>${groupDagArrow()}</defs>
     ${layout.layers
       .map((c, i) => `<text x="${20 + i * F_COL}" y="34" font-family="IBM Plex Mono, monospace" font-size="10" letter-spacing="1.2" fill="currentColor" opacity=".6">${
-        i === 0 ? "NO DEPENDENCIES" : `DEPTH ${i}`
+        i === 0 ? "NO OPEN DEPENDENCIES" : `DEPTH ${i}`
       } · ${c.length}</text>`)
       .join("")}
     <g stroke="currentColor" stroke-width="1.1" opacity=".45" marker-end="url(#ar)" fill="none">${edgePaths.map((p) => `<path d="${p}"></path>`).join("")}</g>
     <g font-family="IBM Plex Mono, monospace">${nodeIds.map(node).join("")}</g>`);
 
+  const linked = new Set(edges.flatMap((e) => [e.from, e.to]));
+  const isolated = nodeIds.length - linked.size;
   const needsHuman = nodeIds.filter((id) => stateOf(d.features[id]) === "block").length;
   const queued = nodeIds.filter((id) => stateOf(d.features[id]) === "queue").length;
 
   $("dag-caption").innerHTML =
     (groupFocus
-      ? `<b>${open.filter(inFocus).length} open features in this group</b> are drawn in the highlight colour, including any with no dependency edge. `
+      ? `<b>${open.filter(inFocus).length} open features in this group</b> are drawn in the highlight colour. `
       : "") +
-    `<b>${nodeIds.length} open features carry a dependency edge</b> — the other ${isolated} are
-     independent and not drawn, which is why so much of the plan can run in parallel once a group opens.
-     Columns are longest-path depth. Of the drawn features ${queued} are simply queued behind upstream
+    `<b>${nodeIds.length} open features</b>, ${linked.size} linked by a dependency edge and ${isolated}
+     independent. Independent features sit in the first column with nothing waiting on them, which is
+     why so much of the plan can run in parallel. Columns are longest-path depth over open work only:
+     a dependency that is already done is not drawn. Of the drawn features ${queued} are simply queued behind upstream
      work — no colour, nothing to do — and ${needsHuman} need a person to write a spec before any agent
      can touch them. Arrows point from a dependency to the feature that needs it.`;
 }
