@@ -540,6 +540,18 @@ function renderDag(d) {
   const edges = [];
   for (const id of nodeIds) for (const dep of depsOf(id)) edges.push({ from: dep, to: id });
 
+  const svg = $("dag");
+  // Nothing to draw: empty the SVG and hide it. A layout of zero nodes is
+  // 40 units wide, and its lone column header stretched to full width read as
+  // a giant "NO".
+  if (!nodeIds.length) {
+    setHTML(svg, "");
+    svg.setAttribute("hidden", "");
+    $("dag-caption").textContent = `No open feature has a dependency edge. All ${open.length} open feature${open.length === 1 ? " is" : "s are"} independent.`;
+    return;
+  }
+  svg.removeAttribute("hidden");
+
   const layout = computeDagLayout(nodeIds, edges, {
     nodeWidth: F_W, nodeHeight: F_H, colGap: F_COL - F_W, rowGap: F_ROW - F_H, originX: 20, originY: F_TOP,
     // Cluster the root layer by group first, same tie-break the hand-rolled
@@ -560,8 +572,11 @@ function renderDag(d) {
 
   const edgePaths = edges.map((e) => layout.edgePath(e.from, e.to)).filter(Boolean);
 
-  $("dag").setAttribute("viewBox", `0 0 ${layout.width} ${layout.height}`);
-  setHTML($("dag"), `
+  svg.setAttribute("viewBox", `0 0 ${layout.width} ${layout.height}`);
+  // Draw at natural size at most: max-width still shrinks a wide graph to fit,
+  // a small graph is never blown up to fill the figure.
+  svg.style.width = `${layout.width}px`;
+  setHTML(svg, `
     <defs>${groupDagArrow()}</defs>
     ${layout.layers
       .map((c, i) => `<text x="${20 + i * F_COL}" y="34" font-family="IBM Plex Mono, monospace" font-size="10" letter-spacing="1.2" fill="currentColor" opacity=".6">${
@@ -571,10 +586,6 @@ function renderDag(d) {
     <g stroke="currentColor" stroke-width="1.1" opacity=".45" marker-end="url(#ar)" fill="none">${edgePaths.map((p) => `<path d="${p}"></path>`).join("")}</g>
     <g font-family="IBM Plex Mono, monospace">${nodeIds.map(node).join("")}</g>`);
 
-  if (!nodeIds.length) {
-    $("dag-caption").textContent = "No open feature has a dependency edge.";
-    return;
-  }
   const needsHuman = nodeIds.filter((id) => stateOf(d.features[id]) === "block").length;
   const queued = nodeIds.filter((id) => stateOf(d.features[id]) === "queue").length;
 

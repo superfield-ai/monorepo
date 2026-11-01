@@ -261,6 +261,44 @@ describe("dashboard browser", () => {
     await page.close();
   });
 
+  test("dependency graph: no edges hides the SVG instead of a giant header", async () => {
+    const res = await fetch(`${BASE}/api/plan`);
+    const base = await res.json();
+    const page = await openPage();
+    const out = await page.evaluate((baseSnap: any) => {
+      const snap = JSON.parse(JSON.stringify(baseSnap));
+      const template = snap.features[Object.keys(snap.features)[0]];
+      const mk = (id: string, deps: string[], status: string) => ({
+        ...template, id, deps, group: "gA", status, archived: false, archivedAt: null,
+        claimed: null, criteria: ["c"], testPlan: ["t"], ready: false, rank: null,
+      });
+      const g = snap.groups[0];
+      snap.groups = [{ ...g, id: "gA", name: "Group A", kids: ["x", "y"], n: 2, done: 0, deps: [] }];
+      const svg = document.getElementById("dag")!;
+      const cap = document.getElementById("dag-caption")!;
+      // Two independent open features: nothing carries an edge.
+      snap.features = { x: mk("x", [], "Specced"), y: mk("y", [], "Specced") };
+      snap.generatedAt = Date.now();
+      (window as any).render(snap);
+      const empty = { hidden: svg.hasAttribute("hidden"), text: svg.textContent, shown: svg.getBoundingClientRect().height, caption: cap.textContent };
+      // One edge: the SVG comes back at its natural width, not stretched.
+      snap.features = { x: mk("x", [], "Specced"), y: mk("y", ["x"], "Specced") };
+      snap.generatedAt = Date.now() + 1;
+      (window as any).render(snap);
+      const vbW = Number(svg.getAttribute("viewBox")!.split(" ")[2]);
+      return { empty, back: { hidden: svg.hasAttribute("hidden"), w: svg.getBoundingClientRect().width, vbW } };
+    }, base);
+
+    expect(out.empty.hidden).toBe(true);
+    expect(out.empty.text).toBe("");
+    expect(out.empty.shown).toBe(0);
+    expect(out.empty.caption).toContain("No open feature has a dependency edge");
+    expect(out.back.hidden).toBe(false);
+    expect(out.back.w).toBeLessThanOrEqual(out.back.vbW + 0.5);
+    expect(pageErrors).toEqual([]);
+    await page.close();
+  });
+
   test("recorded runs: ten per page, newest first", async () => {
     const res = await fetch(`${BASE}/api/plan`);
     const base = await res.json();
