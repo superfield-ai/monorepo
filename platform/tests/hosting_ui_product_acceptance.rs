@@ -24,7 +24,7 @@ use std::process::Command;
 use serde_json::{json, Value};
 use superfield_platform::acceptance::{
     AcceptanceRefusal, EvidenceClass, EvidencePolicy, RecordedCase, RecordedRun, Substitute,
-    HOSTING_UI_PRODUCT_ACCEPTANCE as CONTRACT, ORG_VM_ACCEPTANCE,
+    HOSTING_UI_PRODUCT_ACCEPTANCE as CONTRACT, ORG_VM_ACCEPTANCE, ORG_VM_REAL_VMS,
 };
 
 /// One merged test that carries part of a case.
@@ -252,12 +252,24 @@ fn the_contract_accepts_a_full_advisory_run_and_never_claims_protected_or_multi_
         vec![],
         "a complete advisory run is accepted"
     );
-    // The multi-org gate is a different contract. It stays a proposal that requires protected evidence, and this
-    // run does not satisfy it.
-    assert_eq!(
-        ORG_VM_ACCEPTANCE.evidence,
-        EvidencePolicy::ProtectedRequired
-    );
+    // The multi-org gate is a different contract. It needs one real Firecracker VM per org on every VM case, and
+    // this run does not satisfy it (`platform-org-vm-acceptance`).
+    for vm in ORG_VM_REAL_VMS {
+        assert!(
+            ORG_VM_ACCEPTANCE
+                .cases
+                .iter()
+                .any(|c| c.real_processes.contains(vm)),
+            "the org VM gate names {vm}"
+        );
+        assert!(
+            ORG_VM_ACCEPTANCE.refusals(&run).iter().any(|r| matches!(
+                r,
+                AcceptanceRefusal::MissingRealProcess { process, .. } if process == vm
+            )),
+            "a single-org run never shows {vm}"
+        );
+    }
     assert!(
         CONTRACT.cases.iter().all(|c| !c.id.starts_with("orgvm-")),
         "single-org evidence must not carry org VM cases"
