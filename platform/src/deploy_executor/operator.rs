@@ -57,18 +57,13 @@ impl DeployExecutor {
         fs::create_dir_all(dir).map_err(store)?;
         let tmp = dir.join(format!(".{name}.tmp"));
         let mut f = fs::File::create(&tmp).map_err(store)?;
-        f.write_all(bytes).and_then(|()| f.sync_all()).map_err(store)?;
+        f.write_all(bytes)
+            .and_then(|()| f.sync_all())
+            .map_err(store)?;
         fs::rename(&tmp, dir.join(name)).map_err(store)
     }
 
-    fn refused(
-        &self,
-        actor: &str,
-        action: &str,
-        hex: &str,
-        status: u16,
-        code: String,
-    ) -> Refused {
+    fn refused(&self, actor: &str, action: &str, hex: &str, status: u16, code: String) -> Refused {
         // The refusal is audited too. A failed audit write does not change what the caller is told.
         let _ = self.operator_audit(actor, action, hex, "refused", json!({"reason": code}));
         (status, code)
@@ -138,9 +133,13 @@ impl DeployExecutor {
         if !super::is_hex(artifact_hex, 64) {
             return Err((400, "deploy_artifact_digest_invalid".into()));
         }
-        let no = |status: u16, code: String| self.refused(actor, ACTION, artifact_hex, status, code);
+        let no =
+            |status: u16, code: String| self.refused(actor, ACTION, artifact_hex, status, code);
         if proof.is_empty() || proof.len() > MAX_PROOF_BYTES {
-            return Err(no(422, "deploy_approval_refused: approval_malformed".into()));
+            return Err(no(
+                422,
+                "deploy_approval_refused: approval_malformed".into(),
+            ));
         }
         let (approver, approval_id) = self
             .verify_proof(artifact_hex, proof.trim(), self.now())

@@ -653,6 +653,22 @@ fn sign_provenance(
     manifest_digest: &str,
     builder: &str,
 ) {
+    std::fs::write(
+        p.provenance.join(format!("{artifact_hex}.json")),
+        signed_statement(p, artifact_hex, tenant, commit, manifest_digest, builder).to_string(),
+    )
+    .unwrap();
+}
+
+/// The statement the trusted builder signed, as the operator submits it.
+fn signed_statement(
+    p: &Provider,
+    artifact_hex: &str,
+    tenant: &str,
+    commit: &str,
+    manifest_digest: &str,
+    builder: &str,
+) -> Value {
     let payload = Payload {
         schema: "superfield-build-provenance/1",
         artifact_digest: format!("sha256:{artifact_hex}"),
@@ -666,12 +682,7 @@ fn sign_provenance(
     let mut message = b"superfield-build-provenance/1\n".to_vec();
     message.extend(serde_json::to_vec(&payload).unwrap());
     let sig = p.builder.sign(&message);
-    std::fs::write(
-        p.provenance.join(format!("{artifact_hex}.json")),
-        json!({"payload": payload_value(&payload), "signature": hex::encode(sig.as_ref())})
-            .to_string(),
-    )
-    .unwrap();
+    json!({"payload": payload_value(&payload), "signature": hex::encode(sig.as_ref())})
 }
 
 /// The payload as the executor parses it. Its field order is the signed order.
@@ -681,9 +692,20 @@ fn payload_value(p: &Payload) -> Value {
 
 /// The operator approves `artifact_hex` for production cutover.
 fn approve(p: &Provider, artifact_hex: &str, kind: TokenKind, scopes: &[&str], id: &str) {
+    let proof = approval_proof(p, artifact_hex, kind, scopes, id);
+    std::fs::write(p.approvals.join(format!("{artifact_hex}.proof")), proof).unwrap();
+}
+
+/// The operator's approval proof for `artifact_hex`.
+fn approval_proof(
+    p: &Provider,
+    artifact_hex: &str,
+    kind: TokenKind,
+    scopes: &[&str],
+    id: &str,
+) -> String {
     let t = now();
-    let proof = p
-        .authority
+    p.authority
         .issue_approval(&ApprovalIssueRequest {
             approval_id: id.into(),
             sub: "op-alice".into(),
@@ -703,8 +725,7 @@ fn approve(p: &Provider, artifact_hex: &str, kind: TokenKind, scopes: &[&str], i
             on_behalf_of: None,
             twin: None,
         })
-        .unwrap();
-    std::fs::write(p.approvals.join(format!("{artifact_hex}.proof")), proof).unwrap();
+        .unwrap()
 }
 
 // ---- deployments ----
@@ -2673,4 +2694,354 @@ fn defeat_run_a_cross_tenant_telemetry_read_fails_telemetry_acceptance() {
             .is_err_and(|e| e.contains("read another tenant's telemetry")),
         "{verdict:?}"
     );
+}
+
+// ---- Database credential, tenant volumes and the operator API (feature `platform-deploy-database-and-volumes`) ----
+//
+// EVIDENCE CLASS: ADVISORY (fixture tier, developer uid). The Platform binary, its operator API and Postgres are
+// real. The provider is the fixture, so the credential activation and the volume mounts are the fixture's, not the
+// native server's. Where the host cannot run the native server these are the only tier that runs, and they are
+// labelled advisory. No real container, no real Postgres for the customer application and no native server ran.
+
+use melt_runtime::native_job_fixture::Receipts;
+
+/// A staging application whose database is the project's Postgres. `api` receives the credential. The master seed
+/// job receives it too.
+fn postgres_manifest(domain: &str, environment: &str) -> Value {
+    let mut m = stateless(domain);
+    m["environment"] = json!(environment);
+    m["database"] = json!({
+        "kind": "project-postgres", "services": ["api"], "schema_version": 1, "data_move": "none",
+        "seed_command": ["/app", "exit", "0"],
+    });
+    m
+}
+
+/// The operator's token, minted by the bootstrap token.
+fn operator_token(api: &Api) -> String {
+    let r = call(
+        &format!("{}/v1/tokens", api.origin),
+        "POST",
+        TOKEN,
+        None,
+        Some(&json!({"sub": "op-alice", "scopes": ["deploy:operate"]})),
+    );
+    assert_eq!(r.status, 200, "{}", r.body);
+    r.json()["token"].as_str().unwrap().to_string()
+}
+
+fn operator_put(api: &Api, token: &str, artifact_hex: &str, what: &str, body: &Value) -> Reply {
+    call(
+        &format!(
+            "{}/v1/operator/deployments/sha256:{artifact_hex}/{what}",
+            api.origin
+        ),
+        "PUT",
+        token,
+        None,
+        Some(body),
+    )
+}
+
+fn operator_audit(api: &Api) -> Vec<Value> {
+    let path = api
+        ._dir
+        .0
+        .join("data")
+        .join("deployments")
+        .join("audit")
+        .join("operator.jsonl");
+    std::fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
+/// File and settle a staging deployment with a project database. Answers the status and the summary.
+fn postgres_deploy(
+    pg: &TestPg,
+    db: &str,
+    provider: &Provider,
+    defeat: Option<&str>,
+) -> (String, String) {
+    let mut api = start_api(pg, db, provider, defeat);
+    let scratch = Dir::new(db);
+    let a = customer(&api, &scratch);
+    prepay(&mut api, &a.agent.tenant, 10_000);
+    let sha = push_manifest(
+        &api,
+        &a,
+        &postgres_manifest(DOMAIN_A, "staging"),
+        "database",
+    );
+    let f = file(
+        &api,
+        provider,
+        &a,
+        "pg-1",
+        &sha,
+        A1,
+        Some("builder-1"),
+        None,
+    );
+    let status = settle(&api, &a.agent, &f.id, &["succeeded", "failed"], 90);
+    (status, summary(&api, &a.agent, &f.id))
+}
+
+#[test]
+fn a_project_database_is_attached_with_an_activated_credential_and_seeded() {
+    let pg = melt_runtime::testpg::start();
+    let provider = Provider::start("pg-ok");
+    provider.fixture.set_credential_modes(&["ccsd-proxy"]);
+    provider.fixture.set_receipts(Receipts::Issue);
+    let mut api = start_api(&pg, "deploy_pg_ok", &provider, None);
+    let scratch = Dir::new("deploy_pg_ok");
+    let a = customer(&api, &scratch);
+    prepay(&mut api, &a.agent.tenant, 10_000);
+    let sha = push_manifest(
+        &api,
+        &a,
+        &postgres_manifest(DOMAIN_A, "staging"),
+        "database",
+    );
+    let f = file(
+        &api,
+        &provider,
+        &a,
+        "pg-1",
+        &sha,
+        A1,
+        Some("builder-1"),
+        None,
+    );
+    assert_eq!(
+        settle(&api, &a.agent, &f.id, &["succeeded", "failed"], 90),
+        "succeeded",
+        "{}",
+        summary(&api, &a.agent, &f.id)
+    );
+    let effects = provider.fixture.effects();
+    let seed_at = effects
+        .iter()
+        .position(|e| e.contains("-seed") && e.starts_with("activate:"))
+        .expect("the seed job ran");
+    let api_at = effects
+        .iter()
+        .position(|e| e.contains("-g1-api") && e.starts_with("activate:"))
+        .unwrap();
+    assert!(seed_at < api_at, "{effects:?}");
+    let spec = |name: &str| provider.fixture.spec_json(name).unwrap();
+    assert_eq!(
+        spec(&service_named(&provider, 1, "api"))["credentials"]["mode"],
+        "ccsd-proxy"
+    );
+    assert_eq!(
+        spec(&service_named(&provider, 1, "worker"))["credentials"]["mode"],
+        "none",
+        "a service the manifest does not name gets no credential"
+    );
+    assert!(route_file(&api, DOMAIN_A).is_some());
+}
+
+#[test]
+fn a_project_database_is_refused_by_name_where_the_provider_has_no_activation() {
+    let pg = melt_runtime::testpg::start();
+    let provider = Provider::start("pg-none");
+    let (status, summary) = postgres_deploy(&pg, "deploy_pg_none", &provider, None);
+    assert_eq!(status, "failed");
+    assert!(
+        summary.contains("deploy_unsupported_by_provider: database.project-postgres")
+            && summary.contains("credentials.activation"),
+        "{summary}"
+    );
+    assert!(provider.fixture.effects().is_empty(), "nothing started");
+}
+
+#[test]
+fn an_activation_that_consumed_no_receipt_never_runs_the_service() {
+    let pg = melt_runtime::testpg::start();
+    let provider = Provider::start("pg-lie");
+    provider.fixture.set_credential_modes(&["ccsd-proxy"]);
+    provider.fixture.set_receipts(Receipts::Lie);
+    let (status, summary) = postgres_deploy(&pg, "deploy_pg_lie", &provider, None);
+    assert_eq!(status, "failed", "{summary}");
+    assert!(provider.fixture.live().is_empty(), "no service ran");
+}
+
+/// Defeat run: with `skip-credential-receipt-check` the service runs although its activation consumed no receipt.
+/// The shipped build fails the same deployment (the test above), so this run shows the journey test can fail.
+#[test]
+fn defeat_run_skipping_the_credential_receipt_runs_a_service_without_its_credential() {
+    let pg = melt_runtime::testpg::start();
+    let provider = Provider::start("pg-defeat");
+    provider.fixture.set_credential_modes(&["ccsd-proxy"]);
+    provider.fixture.set_receipts(Receipts::Lie);
+    let (status, summary) = postgres_deploy(
+        &pg,
+        "deploy_pg_defeat",
+        &provider,
+        Some("skip-credential-receipt-check"),
+    );
+    assert_eq!(status, "succeeded", "{summary}");
+    assert!(
+        !provider.fixture.live().is_empty(),
+        "the defeat ran a service with no credential"
+    );
+}
+
+#[test]
+fn the_operator_submits_provenance_and_approvals_and_a_production_promotion_needs_both() {
+    let pg = melt_runtime::testpg::start();
+    let provider = Provider::start("operator");
+    provider.fixture.set_credential_modes(&["ccsd-proxy"]);
+    provider.fixture.set_receipts(Receipts::Issue);
+    let mut api = start_api(&pg, "deploy_operator", &provider, None);
+    let scratch = Dir::new("deploy_operator");
+    let a = customer(&api, &scratch);
+    prepay(&mut api, &a.agent.tenant, 10_000);
+    let op = operator_token(&api);
+    let sha = push_manifest(
+        &api,
+        &a,
+        &postgres_manifest(DOMAIN_A, "production"),
+        "production",
+    );
+    let f = file(&api, &provider, &a, "op-0", &sha, A1, None, None);
+    let digest = manifest_digest(&api, &a.agent, &f.id);
+    let statement =
+        |builder: &str| signed_statement(&provider, A1, &a.agent.tenant, &sha, &digest, builder);
+
+    // Authority: the customer's agent, and no token, cannot submit. Neither can a claimed agent name the scope.
+    let r = operator_put(
+        &api,
+        &a.agent.token,
+        A1,
+        "provenance",
+        &statement("builder-1"),
+    );
+    assert_eq!(r.status, 403, "{}", r.body);
+    let r = operator_put(&api, "", A1, "provenance", &statement("builder-1"));
+    assert!(matches!(r.status, 401 | 403), "{}", r.body);
+
+    // A statement from a builder the operator does not trust is refused, and nothing is stored.
+    let r = operator_put(&api, &op, A1, "provenance", &statement("builder-9"));
+    assert_eq!(r.status, 422, "{}", r.body);
+    assert!(
+        r.body.contains("provenance_untrusted_builder"),
+        "{}",
+        r.body
+    );
+    assert!(!provider.provenance.join(format!("{A1}.json")).exists());
+
+    // A statement for another digest than the path names is refused.
+    let r = operator_put(&api, &op, A2, "provenance", &statement("builder-1"));
+    assert_eq!(r.status, 422, "{}", r.body);
+    assert!(
+        r.body.contains("provenance_artifact_mismatch"),
+        "{}",
+        r.body
+    );
+
+    // A good statement is stored.
+    let r = operator_put(&api, &op, A1, "provenance", &statement("builder-1"));
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(r.json()["stored"], true);
+    assert!(provider.provenance.join(format!("{A1}.json")).exists());
+
+    // Without an approval the production promotion is refused before the provider is called.
+    let f = file(&api, &provider, &a, "op-1", &sha, A1, None, None);
+    assert_eq!(
+        settle(&api, &a.agent, &f.id, &["succeeded", "failed"], 60),
+        "failed"
+    );
+    assert_eq!(
+        summary(&api, &a.agent, &f.id),
+        "executor_refused_422: deploy_approval_refused: approval_missing"
+    );
+    assert!(provider.fixture.effects().is_empty());
+    assert!(route_file(&api, DOMAIN_A).is_none());
+
+    // An approval for another digest, an agent's approval and one without the cutover scope are refused.
+    for (what, hex, kind, scopes) in [
+        ("another digest", A2, TokenKind::User, vec!["cutover"]),
+        ("an agent", A1, TokenKind::Agent, vec!["cutover"]),
+        ("no cutover scope", A1, TokenKind::User, vec!["read"]),
+    ] {
+        let proof = approval_proof(&provider, hex, kind, &scopes, &format!("ap-{what}"));
+        let r = operator_put(&api, &op, A1, "approval", &json!({"proof": proof}));
+        assert_eq!(r.status, 422, "{what}: {}", r.body);
+        assert!(
+            !provider.approvals.join(format!("{A1}.proof")).exists(),
+            "{what}"
+        );
+    }
+    let r = operator_put(&api, &a.agent.token, A1, "approval", &json!({"proof": "x"}));
+    assert_eq!(
+        r.status, 403,
+        "a customer cannot approve its own promotion: {}",
+        r.body
+    );
+
+    // A valid approval is stored, and the promotion goes through.
+    let proof = approval_proof(&provider, A1, TokenKind::User, &["cutover"], "ap-ok");
+    let r = operator_put(&api, &op, A1, "approval", &json!({"proof": proof}));
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(r.json()["approver"], "op-alice");
+    let f = file(&api, &provider, &a, "op-2", &sha, A1, None, None);
+    assert_eq!(
+        settle(&api, &a.agent, &f.id, &["succeeded", "failed"], 90),
+        "succeeded",
+        "{}",
+        summary(&api, &a.agent, &f.id)
+    );
+    assert!(route_file(&api, DOMAIN_A).is_some());
+
+    // The audit trail names the operator and records the refusals too.
+    let audit = operator_audit(&api);
+    let accepted = |action: &str| {
+        audit.iter().any(|l| {
+            l["action"] == action && l["result"] == "accepted" && l["actor"] == "operator:op-alice"
+        })
+    };
+    assert!(accepted("deploy.provenance.submit"), "{audit:?}");
+    assert!(accepted("deploy.approval.submit"), "{audit:?}");
+    assert!(audit.iter().any(|l| l["result"] == "refused"), "{audit:?}");
+}
+
+/// Defeat run: with `skip-promotion-approval` a production promotion needs no approval, so the operator journey
+/// above, which expects the unapproved promotion to be refused, would fail.
+#[test]
+fn defeat_run_promotion_without_the_operators_approval_fails_the_operator_journey() {
+    let pg = melt_runtime::testpg::start();
+    let provider = Provider::start("operator-defeat");
+    provider.fixture.set_credential_modes(&["ccsd-proxy"]);
+    provider.fixture.set_receipts(Receipts::Issue);
+    let mut api = start_api(
+        &pg,
+        "deploy_operator_defeat",
+        &provider,
+        Some("skip-promotion-approval"),
+    );
+    let scratch = Dir::new("deploy_operator_defeat");
+    let a = customer(&api, &scratch);
+    prepay(&mut api, &a.agent.tenant, 10_000);
+    let op = operator_token(&api);
+    let sha = push_manifest(
+        &api,
+        &a,
+        &postgres_manifest(DOMAIN_A, "production"),
+        "production",
+    );
+    let f = file(&api, &provider, &a, "op-0", &sha, A1, None, None);
+    let digest = manifest_digest(&api, &a.agent, &f.id);
+    let st = signed_statement(&provider, A1, &a.agent.tenant, &sha, &digest, "builder-1");
+    assert_eq!(operator_put(&api, &op, A1, "provenance", &st).status, 200);
+    let f = file(&api, &provider, &a, "op-1", &sha, A1, None, None);
+    assert_eq!(
+        settle(&api, &a.agent, &f.id, &["succeeded", "failed"], 90),
+        "succeeded",
+        "the defeat promoted without an approval"
+    );
+    assert!(route_file(&api, DOMAIN_A).is_some());
 }

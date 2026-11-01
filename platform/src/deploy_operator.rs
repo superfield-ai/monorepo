@@ -73,7 +73,10 @@ pub async fn worker_op(config: &Config, mut call: Call) {
         return;
     };
     let op = call.head.op.clone();
-    let (status, doc) = match (config.deploys.clone(), serde_json::from_slice::<Value>(&body)) {
+    let (status, doc) = match (
+        config.deploys.clone(),
+        serde_json::from_slice::<Value>(&body),
+    ) {
         (_, Err(_)) => (400, json!({"error": "bad_request"})),
         (None, _) => (503, json!({"error": "deploy_unavailable"})),
         (Some(deploys), Ok(input)) => tokio::task::spawn_blocking(move || {

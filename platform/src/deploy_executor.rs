@@ -2222,7 +2222,11 @@ impl Executor for DeployExecutor {
             .is_some_and(|d| d.kind == "project-postgres")
         {
             match self.host.capabilities() {
-                Ok(caps) if caps.credential_modes.iter().any(|m| m == POSTGRES_CREDENTIAL_MODE) => {}
+                Ok(caps)
+                    if caps
+                        .credential_modes
+                        .iter()
+                        .any(|m| m == POSTGRES_CREDENTIAL_MODE) => {}
                 Ok(_) => {
                     return refuse(422, "deploy_unsupported_by_provider: database.project-postgres: the provider offers no credential activation for the application (credentials.activation, missing credentials:ccsd-proxy)");
                 }
