@@ -2726,7 +2726,7 @@ fn operator_token(api: &Api) -> String {
         None,
         Some(&json!({"sub": "op-alice", "scopes": ["deploy:operate"]})),
     );
-    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(r.status, 201, "{}", r.body);
     r.json()["token"].as_str().unwrap().to_string()
 }
 
