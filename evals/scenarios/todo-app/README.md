@@ -1,7 +1,7 @@
 # Scenario: todo-app
 
 > **Implemented.** The scenario is specified here and executed by the
-> [`live` runner](../../runners/live.md) from the [`sf-eval`](../../../crates/sf-eval)
+> [`live` runner](../../runners/live.md) from the `sf-eval`
 > crate. A GitHub Actions job used to build and run it end to end. That job is
 > retired, because forgectl CI is the only CI (`monorepo-remove-gh-actions`), and
 > no forgectl job runs it yet. It is the concrete instance of the Tier-2 scenario

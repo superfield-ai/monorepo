@@ -2,7 +2,7 @@
 
 > The cheap engine: instead of driving the live loop, it **replays a recorded
 > episode trace** and runs graders over the stored artifacts. No model call, no
-> appliance boot. Spec only — code lands later in `crates/sf-eval`.
+> appliance boot. Spec only — code lands later in the removed `sf-eval` crate.
 
 ## Why it exists
 

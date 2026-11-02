@@ -461,6 +461,178 @@ pub fn sweep(scope: &Scope, dry_run: bool, probe: &Probe) -> (Vec<String>, bool)
     (lines, ok)
 }
 
+// ---------------------------------------------------------------------------
+// `build-cleanup-tmp-target-dirs`: cargo target dirs left directly under
+// `$HOME/tmp` (outside the worktrees root), which no worktree scope reaches.
+// ---------------------------------------------------------------------------
+
+/// Whether a folder directly under `$HOME/tmp` must never be read or removed:
+/// a session folder, anything with keys in its name, a lock folder, or the
+/// worktrees root itself. Decided from the name alone, before any read.
+pub fn tmp_name_is_protected(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.starts_with("claude-")
+        || lower.contains("key")
+        || lower.starts_with("rm-target-lock-")
+        || lower.starts_with("retarget-unit-noloader-")
+        || lower == "superfield-worktrees"
+}
+
+/// Whether `dir` looks like a cargo target dir: it holds cargo's
+/// `.rustc_info.json` or its `CACHEDIR.TAG`.
+fn looks_like_cargo_target(dir: &Path) -> bool {
+    dir.join(".rustc_info.json").is_file() || dir.join("CACHEDIR.TAG").is_file()
+}
+
+/// Whether a live `cargo` or `rustc` process names `dir` in its command line,
+/// environment, or working directory. Read from `/proc`; spawns nothing.
+/// A process that cannot be inspected is not counted: the lock and recent
+/// write checks in [`build_running`] still guard the dir.
+pub fn live_cargo_process_in(dir: &Path) -> Option<String> {
+    let needle = dir.to_string_lossy().into_owned();
+    let rd = std::fs::read_dir("/proc").ok()?;
+    for e in rd.flatten() {
+        let pid = e.file_name();
+        if !pid.to_string_lossy().bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let p = e.path();
+        let Ok(comm) = std::fs::read_to_string(p.join("comm")) else {
+            continue;
+        };
+        let comm = comm.trim();
+        if comm != "cargo" && comm != "rustc" && !comm.starts_with("cargo-") {
+            continue;
+        }
+        let mentions = |f: &str| {
+            std::fs::read(p.join(f))
+                .map(|b| String::from_utf8_lossy(&b).contains(&needle))
+                .unwrap_or(false)
+        };
+        let in_cwd = std::fs::read_link(p.join("cwd")).is_ok_and(|c| c.starts_with(dir));
+        if in_cwd || mentions("cmdline") || mentions("environ") {
+            return Some(format!("{comm} pid {} uses it", pid.to_string_lossy()));
+        }
+    }
+    None
+}
+
+/// One cargo target dir directly under `$HOME/tmp`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct TmpTarget {
+    pub dir: PathBuf,
+    pub bytes: u64,
+    /// `Some(why)` when it is kept: a build may be running in it.
+    pub kept: Option<String>,
+}
+
+/// List the cargo target dirs directly under `tmp` (which must lie under
+/// `home`). Protected names are skipped without being read, as are symlinks
+/// and anything that resolves outside `home`. `live` answers whether a cargo
+/// or rustc process uses a dir ([`live_cargo_process_in`] in production).
+pub fn scan_tmp_targets(
+    home: &Path,
+    tmp: &Path,
+    now: u64,
+    live: &dyn Fn(&Path) -> Option<String>,
+) -> Vec<TmpTarget> {
+    let (Ok(home), Ok(tmp)) = (home.canonicalize(), tmp.canonicalize()) else {
+        return Vec::new();
+    };
+    if tmp.parent() != Some(home.as_path()) {
+        return Vec::new();
+    }
+    let Ok(rd) = std::fs::read_dir(&tmp) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for e in rd.flatten() {
+        if tmp_name_is_protected(&e.file_name().to_string_lossy()) {
+            continue;
+        }
+        let dir = e.path();
+        let Ok(meta) = std::fs::symlink_metadata(&dir) else {
+            continue;
+        };
+        if !meta.is_dir() || !looks_like_cargo_target(&dir) {
+            continue;
+        }
+        let kept = live(&dir).or_else(|| build_running(&dir, now));
+        out.push(TmpTarget {
+            bytes: crate::cache::dir_bytes(&dir),
+            dir,
+            kept,
+        });
+    }
+    out.sort_by(|a, b| a.dir.cmp(&b.dir));
+    out
+}
+
+/// Sweep the cargo target dirs directly under `tmp`: one line per dir with
+/// its bytes (a dry run prints them all before anything is deleted), then a
+/// total. A dir that cannot be removed is listed by name with the reason.
+/// Returns the lines and whether every removal succeeded.
+pub fn sweep_tmp_targets(
+    home: &Path,
+    tmp: &Path,
+    dry_run: bool,
+    now: u64,
+    live: &dyn Fn(&Path) -> Option<String>,
+) -> (Vec<String>, bool) {
+    let verb = if dry_run { "would remove" } else { "removed" };
+    let mut lines = Vec::new();
+    let (mut freed, mut count, mut ok) = (0u64, 0usize, true);
+    let found = scan_tmp_targets(home, tmp, now, live);
+    for t in found.iter().filter(|t| t.kept.is_none()) {
+        if dry_run {
+            lines.push(format!(
+                "  {verb} {} ({} bytes, unused cargo target dir)",
+                t.dir.display(),
+                t.bytes
+            ));
+            freed += t.bytes;
+            count += 1;
+            continue;
+        }
+        // Re-check just before deleting: a build may have started since.
+        if let Some(why) = live(&t.dir).or_else(|| build_running(&t.dir, now)) {
+            lines.push(format!(
+                "  kept: build running ({why}): {}",
+                t.dir.display()
+            ));
+            continue;
+        }
+        match std::fs::remove_dir_all(&t.dir) {
+            Ok(()) => {
+                lines.push(format!(
+                    "  {verb} {} ({} bytes, unused cargo target dir)",
+                    t.dir.display(),
+                    t.bytes
+                ));
+                freed += t.bytes;
+                count += 1;
+            }
+            Err(e) => {
+                lines.push(format!("  could not remove {} ({e})", t.dir.display()));
+                ok = false;
+            }
+        }
+    }
+    lines.push(format!(
+        "  {verb} {count} cargo target dir(s) directly under {}, {freed} bytes",
+        tmp.display()
+    ));
+    for t in found.iter().filter(|t| t.kept.is_some()) {
+        lines.push(format!(
+            "  kept: build running ({}): {} ({} bytes)",
+            t.kept.as_deref().unwrap_or_default(),
+            t.dir.display(),
+            t.bytes
+        ));
+    }
+    (lines, ok)
+}
+
 #[cfg(test)]
 mod tests {
     include!("build_cleanup_tests.rs");

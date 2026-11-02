@@ -23,12 +23,9 @@ nexum = "nexum"
 sharp = "sharp"
 sf-auth = "core"
 sf-cli = "core"
-sf-connector = "core"
 sf-db = "core"
 sf-deploy = "core"
-sf-eval = "core"
 sf-loop = "core"
-sf-notify = "core"
 sf-serve = "core"
 superfield = "core"
 
@@ -47,8 +44,8 @@ fastenv = ["anomaly"]
 platform = ["melt", "wham"]
 # The core crates are the Forge applications that use the products.
 # - core links fastenv: superfield reads fastenv's deployment health.
-# - core links nexum: sf-serve and sf-cli ingest and query documents, and sf-eval
-#   runs semantic search. superfield declares nexum but does not use it in source.
+# - core links nexum: sf-serve and sf-cli ingest and query documents.
+#   superfield declares nexum but does not use it in source.
 # - core links sharp: sf-cli writes episode refs through sharp's task verb, and
 #   sf-loop uses semantic merge. superfield declares sharp but does not use it in source.
 # - core links melt for tests only: sf-db's `testpg` feature (src/testdb.rs) gets every

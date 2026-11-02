@@ -2,10 +2,10 @@
 """eval-tier2-nightly-aggregate.py — corpus-envelope glue for issue #864.
 
 Wraps ONE scenario's existing per-scenario `result.json` (the #780
-`RunResult` shape `crates/sf-eval` already emits under
+`RunResult` shape the removed sf-eval crate emitted under
 `evals/results/<scenario>/<workspace-id>/result.json`) into the corpus-level
 `CorpusResult` aggregate envelope pinned by the dev-scout (issue #870,
-`crates/sf-eval/src/corpus.rs`):
+the sf-eval crate that defined it is removed):
 
     {"scenarios": [{"scenario": "<name>", "green": <bool>,
                     "failing_stage": "<string-or-null>"}]}

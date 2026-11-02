@@ -226,8 +226,25 @@ fn run_build_cleanup(
         return CommandOutcome::failed();
     };
     let (lines, ok) = forge_core::build_cleanup::sweep(&scope, dry_run, &build_cleanup_probe());
+    let mut ok = ok;
     for line in lines {
         println!("{line}");
+    }
+    // Cargo target dirs left directly under `$HOME/tmp`, outside the root.
+    if let Some(tmp) = root.parent() {
+        if let Some(home) = tmp.parent() {
+            let (tmp_lines, tmp_ok) = forge_core::build_cleanup::sweep_tmp_targets(
+                home,
+                tmp,
+                dry_run,
+                now,
+                &forge_core::build_cleanup::live_cargo_process_in,
+            );
+            for line in tmp_lines {
+                println!("{line}");
+            }
+            ok &= tmp_ok;
+        }
     }
     let cache_root = forge_ci::log::node_root(db.config()).join("cache");
     let parts = forge_core::cache::mark_merged(

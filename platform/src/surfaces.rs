@@ -634,25 +634,6 @@ fn vet(spec: &Value, claimed: &CheckRequest, catalog: &Value) -> Result<BTreeSet
 
 // ---- Authority ----
 
-/// The server's decision to run an action for a role. The role must hold the action by name, and the authority
-/// must allow its capability. The pinned library checks the capability only, so a role that holds a sibling
-/// action with the same capability would pass it. Platform requires both.
-fn authorize_action(
-    svc: &UiService,
-    role: &str,
-    action: &str,
-) -> Result<ActionResult, ActionError> {
-    let result = svc.execute_action(role, action, None)?;
-    if !svc.authority().is_action_granted(role, action) {
-        return Err(ActionError::Denied {
-            role: role.to_string(),
-            capability: result.capability,
-            reason: format!("role '{role}' is not granted action '{action}'"),
-        });
-    }
-    Ok(result)
-}
-
 type Authorize<'a> = &'a dyn Fn(&UiService, &str, &str) -> Result<ActionResult, ActionError>;
 
 // ---- The rendered model ----
@@ -1814,7 +1795,9 @@ fn preview_op(config: &Handles, c: &mut Connection, input: &Value) -> Result<Ans
     };
     references_hold(&catalog, &v.spec, &v.operations)?;
     let roles = roles_of(&v.spec);
-    let outcomes = server_checks(&v.spec, &roles, &authorize_action);
+    let outcomes = server_checks(&v.spec, &roles, &|svc, role, action| {
+        svc.execute_action(role, action, None)
+    });
     for o in &outcomes {
         record_evidence(c, &w.tenant, &digest, o)?;
     }
@@ -1981,7 +1964,7 @@ fn preview_action_op(c: &mut Connection, input: &Value) -> Result<Answer, Answer
     let svc = UiService::new(v.spec.clone())
         .map_err(|e| refuse_with(422, "spec_invalid", e.to_string()))?;
     // The role is the token's. A body that names another role is not read.
-    let (status, doc) = match authorize_action(&svc, &proof.role, action) {
+    let (status, doc) = match svc.execute_action(&proof.role, action, None) {
         Ok(done) => (
             200,
             json!({ "applied": done.applied, "capability": done.capability }),
@@ -2262,7 +2245,7 @@ fn publish_op(config: &Handles, c: &mut Connection, input: &Value) -> Result<Ans
         &digest,
         &v,
         &body.role,
-        &authorize_action,
+        &|svc, role, action| svc.execute_action(role, action, None),
     )?;
     let accepted = match outcome {
         Ok(a) => a,
@@ -2450,7 +2433,7 @@ fn action_op(config: &Handles, c: &mut Connection, input: &Value) -> Result<Answ
     let name = input["name"].as_str().unwrap_or("").to_string();
     let s = serving(config, c, input, &digest)?;
     // Authorized again, here, by the role the owner bound. Nothing the page showed is trusted.
-    let (status, doc, allowed) = match authorize_action(&s.scoped_service, &s.role, &name) {
+    let (status, doc, allowed) = match s.scoped_service.execute_action(&s.role, &name, None) {
         Ok(done) => (
             200,
             json!({ "applied": done.applied, "action": done.action, "capability": done.capability }),
@@ -2833,19 +2816,20 @@ mod tests {
             { "component": "action", "action": "open", "props": { "label": "Open" } }
         ]);
         let svc = UiService::new(s).unwrap();
-        assert!(
-            svc.execute_action("viewer", "open_other", None).is_ok(),
-            "the library alone allows it"
-        );
-        assert!(authorize_action(&svc, "viewer", "open").is_ok());
-        assert!(authorize_action(&svc, "viewer", "open_other").is_err());
+        let refused = svc
+            .execute_action("viewer", "open_other", None)
+            .expect_err("the library refuses the ungranted action");
+        assert!(refused.to_string().contains("open_other"), "{refused}");
+        assert!(svc.execute_action("viewer", "open", None).is_ok());
     }
 
     #[test]
     fn the_executed_role_gate_rejects_a_server_that_skips_reauthorization() {
         let s = spec();
         let roles = roles_of(&s);
-        let honest = server_checks(&s, &roles, &authorize_action);
+        let honest = server_checks(&s, &roles, &|svc, role, action| {
+            svc.execute_action(role, action, None)
+        });
         assert!(honest.iter().all(|o| o.passed), "{honest:?}");
         // Defeat: an executor that allows every action. The viewer must not be able to save.
         let permissive: &dyn Fn(&UiService, &str, &str) -> Result<ActionResult, ActionError> =
@@ -2881,7 +2865,9 @@ mod tests {
 
     #[test]
     fn server_checks_run_for_every_role_and_class() {
-        let outcomes = server_checks(&spec(), &roles_of(&spec()), &authorize_action);
+        let outcomes = server_checks(&spec(), &roles_of(&spec()), &|svc, role, action| {
+            svc.execute_action(role, action, None)
+        });
         let kinds = |k: &str| outcomes.iter().filter(|o| o.kind == k).count();
         assert_eq!(kinds("vamp"), 1);
         assert_eq!(kinds("role_journey"), 2);
@@ -2890,7 +2876,9 @@ mod tests {
         // A mobile surface that is missing fails the responsive check for that class.
         let mut s = spec();
         s["surfaces"].as_object_mut().unwrap().remove("mobile");
-        let outcomes = server_checks(&s, &roles_of(&s), &authorize_action);
+        let outcomes = server_checks(&s, &roles_of(&s), &|svc, role, action| {
+            svc.execute_action(role, action, None)
+        });
         assert!(outcomes
             .iter()
             .any(|o| o.kind == "responsive" && o.subject.ends_with("/mobile") && !o.passed));
