@@ -187,9 +187,6 @@ crates/
   sharp/         Agent-native VCS and semantic-merge gate
   fastenv/       Appliance execution environment (workload isolation, no k3s)
   sf-deploy/     Deploy target validation and transports
-  sf-connector/  Read connectors to external systems of record
-  sf-notify/     Notification delivery
-  sf-eval/       Evaluation harness
 docs/
   prd.md            Canonical product requirements
   technical-requirements.md  Required software, derived from the vision

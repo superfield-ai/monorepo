@@ -30,10 +30,9 @@ GATE="scripts/eval-tier2-nightly-gate.sh"
 AGGREGATE="scripts/eval-tier2-nightly-aggregate.py"
 
 # Fixtures pinned by the dev-scout (issue #870) against the REAL, merged
-# CorpusResult type (crates/sf-eval/tests/corpus_fixtures.rs round-trips
-# these), so the green/red-scenario cases are schema-accurate, not guessed.
-FIXTURE_GREEN="crates/sf-eval/tests/fixtures/corpus/result.green.json"
-FIXTURE_MIXED="crates/sf-eval/tests/fixtures/corpus/result.mixed.json"
+# CorpusResult shape (the removed sf-eval crate defined it), so the green/red-scenario cases are schema-accurate, not guessed.
+FIXTURE_GREEN="tests/fixtures/eval-tier2-nightly-gate/corpus-green.json"
+FIXTURE_MIXED="tests/fixtures/eval-tier2-nightly-gate/corpus-mixed.json"
 # Net-new fixtures for the two conditions the scenario-verdict-only envelope
 # doesn't model on its own (issue #870's scout comment on #864): zero
 # scenarios executed, and a budget-cap breach (stamped as the

@@ -97,14 +97,6 @@ tests_executed_in_ci = 0
 note = "Compiled by `cargo check --workspace`; no CI gate runs its tests."
 
 [[unit]]
-path = "crates/sf-connector"
-kind = "crate"
-compiled_in_ci = true
-migrated_in_ci = false
-tests_executed_in_ci = 0
-note = "Compiled by `cargo check --workspace`; no CI gate runs its tests."
-
-[[unit]]
 path = "crates/sf-db"
 kind = "crate"
 compiled_in_ci = true
@@ -122,28 +114,12 @@ tests_executed_in_ci = 0
 note = "Compiled by `cargo check --workspace`; no CI gate runs its tests."
 
 [[unit]]
-path = "crates/sf-eval"
-kind = "crate"
-compiled_in_ci = true
-migrated_in_ci = false
-tests_executed_in_ci = 0
-note = "Compiled by `cargo check --workspace`; no CI gate runs its tests. scripts/ci-gates.sh does run tests/eval-tier2-nightly-gate-selftest.sh, which checks the eval gate and aggregate scripts against sf-eval's corpus fixtures."
-
-[[unit]]
 path = "crates/sf-loop"
 kind = "crate"
 compiled_in_ci = true
 migrated_in_ci = false
 tests_executed_in_ci = 0
 note = "No CI gate runs its tests. The retired rust.yml rust-test-seam job ran 3 DB-gated sf-loop tests; that is a gap until a feature brings sf-loop into `ci`."
-
-[[unit]]
-path = "crates/sf-notify"
-kind = "crate"
-compiled_in_ci = true
-migrated_in_ci = false
-tests_executed_in_ci = 0
-note = "Compiled by `cargo check --workspace`; no CI gate runs its tests."
 
 [[unit]]
 path = "crates/sf-serve"

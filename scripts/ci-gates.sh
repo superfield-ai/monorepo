@@ -331,6 +331,8 @@ step "ci gate order"
 # The cheap tests step comes before the long gates, each step prints start and end markers, and the test runs fail
 # fast unless FORGE_CI_NO_FAIL_FAST is set (forgectl-ci-shows-progress-cheapest-first).
 check bash tests/ci-gates-order-selftest.sh
+check bash scripts/check-agents-build-dir.sh
+check bash tests/agents-build-dir-selftest.sh
 
 step "blocking stdio"
 # The gate's stdout stays blocking after prettier (bun) runs (`ci-gate-stdout-eagain-kills-full-runs`).

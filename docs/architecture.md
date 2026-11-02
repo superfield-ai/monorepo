@@ -225,33 +225,6 @@ instance.
 
 ---
 
-## Outbound Notifications — `sf-notify`
-
-PRD §7 requires alerting a human when a change awaits approval or a runtime signal demands attention. The `crates/sf-notify` crate is that outbound seam — it owns _delivery_, not the decision of _when_ to alert. The governance/policy layer decides a change should await approval (see §Policy engine) or that a signal is worth a human's attention, then calls the `Notifier`.
-
-**Transport seam:** `NotificationChannel` is a `Send + Sync` transport trait returning a boxed future, mirroring the established trait-seam style elsewhere in the workspace (`sf_loop::agent::AgentExecutor`, `sf_db::provisioner::PostgresProvisioner`). Two implementations ship: `WebhookChannel` (the real transport) and `InMemoryChannel` (a test double that captures every dispatched `Notification` for assertions).
-
-**Dispatcher (`Notifier`):** turns the two product triggers into `Notification`s:
-
-- `Notifier::notify_awaiting_approval` — **always** dispatches. Reaching `awaiting-approval` (`sf_db::change::ChangeState::AwaitingApproval`) is itself the human-in-the-loop trigger, so there is no severity gate here.
-- `Notifier::notify_signal` — dispatches **only** for high-severity signals (`SignalSeverity::is_high`, i.e. `High` or `Critical`). A `Low`/`Medium` signal is dropped at the channel so a flood of routine production noise never pages a human.
-
-**Severity is a notification-layer concept, not a signal-store column.** `SignalSeverity` lives in `sf-notify`, not on sf-db's `forge.runtime_signals` table. A caller maps whatever it knows (signal kind, payload, policy verdict) to a `SignalSeverity` and passes it in; this keeps the channel decoupled from the signal store and is the only severity judgement the channel makes — richer routing belongs in the policy engine, not here.
-
----
-
-## Systems-of-Record Connector Seam — `sf-connector`
-
-PRD US18 / §7 ("read from systems of record") requires a new Superfield app to read data the enterprise already maintains in its existing systems of record (CRM, ERP, ticketing, …) _without modifying or replacing those systems_ (a PRD §Non-Goal). The `crates/sf-connector` crate defines that seam.
-
-**Read-only by construction.** The `Connector` trait (`Send + Sync`) exposes only read verbs — `query`, `fetch`, and the introspection helpers `source_name` / `resources`. There is deliberately **no** `insert` / `update` / `delete` / `write` / `sync` method anywhere in the trait, so the read-only guarantee is structural rather than merely documented; a `connector_seam` test asserts the trait exposes only read methods so a write-shaped addition is caught at compile/test time. Reads are on demand: an app calls `query`/`fetch` when it needs data and the seam returns the rows it read.
-
-**Per-workspace credentials.** `ConnectorCredentials` is scoped to exactly one workspace via `workspace_id` (keyed by `workspaces.id`, the same per-tenant key used across the substrate). There is no cross-workspace or global credential variant — a credential minted for workspace A can never be presented for workspace B, because the reference connector binds the credential's `workspace_id` at construction and the seam offers no way to retarget it. `CredentialKind` is a closed schema (`ApiKey`, `BasicAuth`, `OAuthBearer`) rather than an opaque blob, so the governance layer can reason about credential types per workspace without inspecting the secret material.
-
-**Reference connector.** `InMemoryConnector` holds an immutable in-memory `FakeSource` table set and serves reads from it; it never mutates its backing source on any call. It is the connector used by tests and by component crates that need the seam without a live external system.
-
----
-
 ## Governed Embedding Standard
 
 **Decision date:** 2026-05-31

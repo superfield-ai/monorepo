@@ -89,6 +89,15 @@ pub fn execute_action(
         });
     }
 
+    // The named action must be granted to the role, not merely a sibling with the same capability.
+    if !authority.is_action_granted(role, action_name) {
+        return Err(ActionError::Denied {
+            role: role.to_string(),
+            capability: action_def.capability.clone(),
+            reason: format!("role '{role}' is not granted action '{action_name}'"),
+        });
+    }
+
     Ok(ActionResult {
         action: action_name.to_string(),
         capability: action_def.capability.clone(),
