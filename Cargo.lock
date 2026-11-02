@@ -2091,6 +2091,7 @@ dependencies = [
  "forge-sandbox",
  "forge-test-skip",
  "forge-uds",
+ "httparse",
  "libc",
  "ring",
  "rustls",

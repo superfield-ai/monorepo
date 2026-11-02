@@ -21,8 +21,59 @@ use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+
+/// Most connections the proxy holds open at once. A connection past this is
+/// answered 503 and closed without a thread.
+pub const MAX_CONNECTIONS: usize = 128;
+
+/// The count of open connections. [`ConnSlots::try_acquire`] takes a slot
+/// atomically and refuses once `cap` are held. The slot is returned when the
+/// guard drops, panic or not.
+#[derive(Clone)]
+pub(crate) struct ConnSlots {
+    open: Arc<AtomicUsize>,
+    cap: usize,
+}
+
+pub(crate) struct ConnSlot(Arc<AtomicUsize>);
+
+impl Drop for ConnSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+impl ConnSlots {
+    pub(crate) fn new(cap: usize) -> Self {
+        ConnSlots {
+            open: Arc::new(AtomicUsize::new(0)),
+            cap,
+        }
+    }
+
+    pub(crate) fn try_acquire(&self) -> Option<ConnSlot> {
+        let mut cur = self.open.load(Ordering::SeqCst);
+        loop {
+            if cur >= self.cap {
+                return None;
+            }
+            match self
+                .open
+                .compare_exchange(cur, cur + 1, Ordering::SeqCst, Ordering::SeqCst)
+            {
+                Ok(_) => return Some(ConnSlot(self.open.clone())),
+                Err(now) => cur = now,
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn open(&self) -> usize {
+        self.open.load(Ordering::SeqCst)
+    }
+}
 
 /// The oldest Engine API version a job may speak.
 pub const MIN_API: (u32, u32) = (1, 41);
@@ -211,14 +262,33 @@ impl Proxy {
         let accept = {
             let shared = shared.clone();
             let stop = stop.clone();
+            let slots = ConnSlots::new(MAX_CONNECTIONS);
             std::thread::spawn(move || {
                 for conn in listener.incoming() {
                     if stop.load(Ordering::SeqCst) {
                         break;
                     }
-                    let Ok(conn) = conn else { continue };
+                    let Ok(mut conn) = conn else { continue };
+                    let Some(slot) = slots.try_acquire() else {
+                        log_refusal(
+                            &shared,
+                            &format!(
+                                "docker proxy refused a connection: {MAX_CONNECTIONS} are already open"
+                            ),
+                        );
+                        let _ = conn.set_write_timeout(Some(std::time::Duration::from_secs(1)));
+                        respond(
+                            &mut conn,
+                            503,
+                            &json!({ "message": "too many open connections" }),
+                        );
+                        continue;
+                    };
                     let shared = shared.clone();
-                    std::thread::spawn(move || serve(&shared, conn));
+                    std::thread::spawn(move || {
+                        let _slot = slot;
+                        serve(&shared, conn)
+                    });
                 }
             })
         };
@@ -464,6 +534,10 @@ fn serve(shared: &Shared, mut conn: UnixStream) {
             return;
         }
     };
+    // The read deadline covered the request only. A hijacked attach stream
+    // that follows is as long-lived as the container's output. The option is
+    // shared with the clone the stream copy uses.
+    let _ = conn.set_read_timeout(None);
     shared.inner.lock().unwrap().report.requests += 1;
     if let Err(r) = route(shared, &mut conn, &req) {
         refuse(shared, &mut conn, &req, &r);

@@ -31,7 +31,9 @@ pub const DEFAULT_TENANT_MAX_ARTIFACT_BYTES: u64 = 50 * 1024 * 1024;
 pub const DEFAULT_TENANT_MAX_CONCURRENT_REQUESTS: u64 = 10;
 
 /// The settings the worker reads. The API passes them on to the worker process.
-pub const WORKER_ENV: [&str; 6] = [
+pub const WORKER_ENV: [&str; 8] = [
+    "PLATFORM_SNAPSHOT_MAX_ENTRIES",
+    "PLATFORM_SNAPSHOT_MAX_TREE_BYTES",
     "PLATFORM_GIT_REPO_MAX_BYTES",
     "PLATFORM_GIT_TENANT_MAX_BYTES",
     "PLATFORM_ARTIFACT_MAX_BYTES",
@@ -77,6 +79,30 @@ pub fn artifact_limits() -> (u64, u64, u64) {
     )
     .unwrap_or(DEFAULT_TENANT_MAX_ARTIFACT_BYTES);
     (max_art, max_req, max_tenant)
+}
+
+/// The default most files in one source snapshot.
+pub const DEFAULT_SNAPSHOT_MAX_ENTRIES: u64 = 20_000;
+/// The default most bytes of `git ls-tree` output admission reads: 8 MiB.
+pub const DEFAULT_SNAPSHOT_MAX_TREE_BYTES: u64 = 8 * 1024 * 1024;
+
+/// The source snapshot tree limits: (most files, most bytes of tree listing).
+pub fn snapshot_tree_limits() -> (u64, u64) {
+    let entries = env_number(
+        "PLATFORM_SNAPSHOT_MAX_ENTRIES",
+        DEFAULT_SNAPSHOT_MAX_ENTRIES,
+        1,
+        10_000_000,
+    )
+    .unwrap_or(DEFAULT_SNAPSHOT_MAX_ENTRIES);
+    let listing = env_number(
+        "PLATFORM_SNAPSHOT_MAX_TREE_BYTES",
+        DEFAULT_SNAPSHOT_MAX_TREE_BYTES,
+        1,
+        1 << 30,
+    )
+    .unwrap_or(DEFAULT_SNAPSHOT_MAX_TREE_BYTES);
+    (entries, listing)
 }
 
 /// The concurrent request limit for one tenant.

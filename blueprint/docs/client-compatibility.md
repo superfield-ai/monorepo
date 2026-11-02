@@ -103,7 +103,7 @@ Run these flows with unmodified installed CLIs and a pinned server build. Record
 
 ## Current evidence
 
-`bun engine/client_conformance.ts --out FILE` runs the conformance gate with the installed CLIs, a real engine process, and the scripted fake upstream, and writes evidence the harness reads with `--agent-evidence` ([research program](research-program.md), "Engine baseline"). Each workflow is judged from the CLI's own output and exit status and from the engine's redacted request trace (`BLUEPRINT_ENGINE_TRACE_FILE`: headers without credentials, field shapes, never text). The run on 29 October 2026 is recorded in `evaluation/client-conformance.json`, with the commit it ran on (65d2a6e6, after the loopback proxy fix).
+`bun engine/client_conformance.ts --out FILE` runs the conformance gate with the installed CLIs, a real engine process, and the scripted fake upstream, and writes evidence the harness reads with `--agent-evidence` ([research program](research-program.md), "Engine baseline"). Each workflow is judged from the CLI's own output and exit status and from the engine's redacted request trace (`BLUEPRINT_ENGINE_TRACE_FILE`: headers without credentials, field shapes, never text). The run on 2 November 2026, after the upstream request began refusing redirects (`blueprint-engine-refuses-upstream-redirects`), is recorded in `evaluation/client-conformance.json`, with the commit it ran on (b9c5ca21).
 
 | Workflow | OpenCode 1.19.4 | Claude Code 2.1.312 |
 | --- | --- | --- |
