@@ -1,6 +1,8 @@
 # Monorepo deep code review
 
-Reviewed revision: `e9ff94649812c1006965bc31faf8910bc24915da` (main, 2 November 2026). A second pass checked every finding against the code and against the canonical documents, the same day. Implementation was not changed.
+Status: final, 2 November 2026.
+
+Reviewed revision: `e9ff94649812c1006965bc31faf8910bc24915da` (main, 2 November 2026). Three workers wrote the first pass. A verification pass the same day reread every cited line, checked each product's status in its own documents, and graded the findings against the requirements below. Implementation was not changed. No plan entry was created by the review itself; the owner files the features.
 
 Start with the [finding index](findings.md). The area reports hold the evidence: [ctl and CI](ctl-review.md), [Platform, execution and credentials](platform-review.md), and [product suite](products-review.md). [Coverage](coverage.md) records what was and was not executed. The area reports keep their first-pass severities and remedies as a record. Where they differ from this file or the index, this file and the index win.
 
@@ -16,6 +18,8 @@ This review grades code against requirements already in the canonical documents.
 6. **Buy versus build.** An inert, mature import beats a hand-written copy (strategy section 3).
 
 ## Assessment
+
+The sampled products have explicit ownership, protocol and dependency boundaries. The defects sit where one boundary hands off to another, and where resources are allocated before they are measured.
 
 There are **nineteen findings: three P1 and sixteen P2**. P1 means a guarantee is broken on a path that is live today or is the next delivery step. P2 means the defect is narrower, or sits behind a capability that is not yet turned on.
 
@@ -73,6 +77,13 @@ The rest of the loop track is the specification's candidate list.
 - "The single-organization topology lowers PLAT-06's exposure." One host serves many tenants.
 - A broad delivery-acceptance feature. It is replaced by product item 5.
 - "No implementation was shown to be safely removable." See the reuse and removal section above.
+
+## How to use this review
+
+1. File each remediation item as a feature in the forgectl plan, in its group: `melt`, `platform`, `fastenv`, `stage-4-ci-tasks`, `blueprint` or `chord`. Give it the criteria, the test plan with its defeat run, and the handoff lines from the area report.
+2. Do not file the appliance items. `sf-remove-appliance-crates` resolves them.
+3. A finding with a **Gate** disposition becomes an acceptance criterion of the feature that turns its capability on, not a feature of its own.
+4. Record a fix in the finding index when it merges, with the merge commit.
 
 ## Method and limits
 
