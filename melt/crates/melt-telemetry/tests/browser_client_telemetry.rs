@@ -198,7 +198,7 @@ fn cell(r: &[Option<String>], i: usize) -> &str {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn chromium_page_reports_load_api_call_and_error_with_the_session_tenant() {
-    let pg = tokio::task::spawn_blocking(|| start()).await.unwrap();
+    let pg = tokio::task::spawn_blocking(start).await.unwrap();
     let pg = Arc::new(pg);
     let p2 = pg.clone();
     let collector = tokio::task::spawn_blocking(move || start_collector(&p2))
