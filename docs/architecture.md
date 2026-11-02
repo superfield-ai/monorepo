@@ -62,12 +62,12 @@ instance.
 
 Stated once here. Each component's own document owns the detail.
 
-| Component | Where it stores state                                                                                                                  | Owning document                                                                                  |
-| --------- | -------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------ |
-| Nexum     | Postgres, schema `nexum`, with pgvector (`crates/nexum/Cargo.toml` takes `sqlx-postgres`).                                              | This document, "Governed Embedding Standard".                                                    |
-| Sharp     | Git objects and refs, written through gitoxide. Sharp has no schema, no `sqlx`, and no vector columns.                                  | [`crates/sharp/docs/git-backed-design.md`](../crates/sharp/docs/git-backed-design.md) section 14 |
-| Blueprint | Rule files and the compiled graph at `blueprint/rules/graph.yaml`, in this repository.                                                  | [`blueprint/docs/`](../blueprint/docs)                                                           |
-| fastenv   | No Postgres dependency (`crates/fastenv/Cargo.toml`). Its workspace and deployment state are described in its own note.                 | [`crates/fastenv/docs/migration-note.md`](../crates/fastenv/docs/migration-note.md)              |
+| Component | Where it stores state                                                                                                   | Owning document                                                                                  |
+| --------- | ----------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------ |
+| Nexum     | Postgres, schema `nexum`, with pgvector (`crates/nexum/Cargo.toml` takes `sqlx-postgres`).                              | This document, "Governed Embedding Standard".                                                    |
+| Sharp     | Git objects and refs, written through gitoxide. Sharp has no schema, no `sqlx`, and no vector columns.                  | [`crates/sharp/docs/git-backed-design.md`](../crates/sharp/docs/git-backed-design.md) section 14 |
+| Blueprint | Rule files and the compiled graph at `blueprint/rules/graph.yaml`, in this repository.                                  | [`blueprint/docs/`](../blueprint/docs)                                                           |
+| fastenv   | No Postgres dependency (`crates/fastenv/Cargo.toml`). Its workspace and deployment state are described in its own note. | [`crates/fastenv/docs/migration-note.md`](../crates/fastenv/docs/migration-note.md)              |
 
 The `sf-*` crates and their master seed are removed (2 November 2026), so `nexum` is the only Postgres schema the appliance code creates. An older database may keep retired `sharp` tables (git-backed-design section 14).
 
