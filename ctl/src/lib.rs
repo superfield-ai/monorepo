@@ -6,6 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 mod cmd;
+pub use cmd::build_output::BuildOutputCommands;
 pub use cmd::flake_audit::FlakeAuditCommands;
 
 pub use forge_core::claim_state;
@@ -1350,6 +1351,13 @@ pub enum Commands {
         /// Write the converted file to this new path. Refused if it exists.
         #[arg(long, value_name = "NEW_PATH")]
         write: Option<PathBuf>,
+    },
+
+    /// Build output dirs: register an owner record, release when the feature
+    /// is merged or abandoned and nothing has the dir open. Never by age.
+    BuildOutput {
+        #[command(subcommand)]
+        command: BuildOutputCommands,
     },
 
     /// Flake audits: a suspected flake graded, skipped provisionally, and
