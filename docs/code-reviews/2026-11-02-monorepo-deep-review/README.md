@@ -80,10 +80,12 @@ The rest of the loop track is the specification's candidate list.
 
 ## How to use this review
 
-1. File each remediation item as a feature in the forgectl plan, in its group: `melt`, `platform`, `fastenv`, `stage-4-ci-tasks`, `blueprint` or `chord`. Give it the criteria, the test plan with its defeat run, and the handoff lines from the area report.
-2. Do not file the appliance items. `sf-remove-appliance-crates` resolves them.
-3. A finding with a **Gate** disposition becomes an acceptance criterion of the feature that turns its capability on, not a feature of its own.
-4. Record a fix in the finding index when it merges, with the merge commit.
+Every finding that will be fixed, and two further issues the reports raise, are filed in the forgectl plan (2 November 2026), with dependency edges listed in the finding index. The [finding index](findings.md) names the feature for each. Features are in the group `deep-review-remediation`, except the two flowd features, which are in `consumer-findings` as the root `AGENTS.md` requires for harness defects. Each carries criteria, a test plan with a defeat run, and a handoff that names files and lines.
+
+1. Work them in plan order (`forgectl show --ready`). Ranks follow the strategy's pick order.
+2. A **Gate** finding is a feature that the enabling feature depends on. Add the dependency when the enabling feature is filed: CCSD activation for `ccsd-proxy-https-by-scheme-and-framing`, the `docker_api` lane for the two ctl features, approving a remote Blueprint upstream for `blueprint-engine-refuses-upstream-redirects`, and collaborative Chord for `chord-single-session-membership`.
+3. The appliance findings are not filed. `sf-remove-appliance-crates` resolves them.
+4. When a feature merges, record its merge commit in the finding index.
 
 ## Method and limits
 
