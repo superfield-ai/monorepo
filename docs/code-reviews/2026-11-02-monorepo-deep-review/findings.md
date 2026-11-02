@@ -1,6 +1,6 @@
 # Findings
 
-Revision: `e9ff94649812c1006965bc31faf8910bc24915da`. Every finding was confirmed in the code by the verification pass. P1 means a guarantee is broken on a path that is live today or is the next delivery step. P2 means the defect is narrower, or sits behind a capability that is not yet turned on. The [README](README.md) gives the remediation order.
+Revision: `e9ff94649812c1006965bc31faf8910bc24915da`. Every finding was confirmed in the code by the verification pass. P1 means a guarantee is broken on a path that is live today or is the next delivery step. P2 means the defect is narrower, or sits behind a capability that is not yet turned on. The [README](README.md) gives the remediation order. The area reports keep their first-pass headings, so a link below may land on a heading that still says P1 for a finding this index rates P2. The index is the verdict.
 
 Dispositions:
 
