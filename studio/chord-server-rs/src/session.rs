@@ -281,7 +281,11 @@ impl Session {
 
     /// Attach a joined client and broadcast fresh state to all (presence
     /// update for existing members, full state for the joiner).
+    /// A connection holds ONE membership per session: a repeated join by the
+    /// same connection replaces its handle (latest actor/role wins), so a
+    /// connection id never appears twice (PROD-04).
     pub fn join(&mut self, client: ClientHandle) {
+        self.clients.retain(|c| c.conn_id != client.conn_id);
         self.clients.push(client);
         self.broadcast();
     }
@@ -468,6 +472,15 @@ impl Hub {
     /// session and ignore `seed_ref` (§10.4).
     pub fn get_or_create(&self, id: &str, seed_ref: Option<&str>) -> Arc<Mutex<Session>> {
         let mut sessions = self.sessions.lock().expect("sessions mutex poisoned");
+        self.get_or_create_locked(&mut sessions, id, seed_ref)
+    }
+
+    fn get_or_create_locked(
+        &self,
+        sessions: &mut HashMap<String, Arc<Mutex<Session>>>,
+        id: &str,
+        seed_ref: Option<&str>,
+    ) -> Arc<Mutex<Session>> {
         if let Some(existing) = sessions.get(id) {
             return existing.clone();
         }
@@ -497,14 +510,33 @@ impl Hub {
         handle
     }
 
-    /// Remove a client from its session (on socket close); drop the session
-    /// entirely once it is empty.
-    pub fn disconnect(&self, session_id: &str, conn_id: u64) {
-        let session_arc = {
-            let sessions = self.sessions.lock().expect("sessions mutex poisoned");
-            sessions.get(session_id).cloned()
-        };
-        let Some(session_arc) = session_arc else {
+    /// Join `client` to session `id`, first detaching it from `previous` when
+    /// that is a different session. Runs under the registry lock, so a final
+    /// leave that empties a session can never interleave with a join into it
+    /// (the joiner would otherwise hold a session already dropped from the
+    /// registry). Lock order is always registry, then session.
+    pub fn join(
+        &self,
+        previous: Option<&str>,
+        id: &str,
+        seed_ref: Option<&str>,
+        client: ClientHandle,
+    ) -> Arc<Mutex<Session>> {
+        let mut sessions = self.sessions.lock().expect("sessions mutex poisoned");
+        if let Some(prev) = previous.filter(|p| *p != id) {
+            Self::leave_locked(&mut sessions, prev, client.conn_id);
+        }
+        let session = self.get_or_create_locked(&mut sessions, id, seed_ref);
+        session.lock().expect("session mutex poisoned").join(client);
+        session
+    }
+
+    fn leave_locked(
+        sessions: &mut HashMap<String, Arc<Mutex<Session>>>,
+        session_id: &str,
+        conn_id: u64,
+    ) {
+        let Some(session_arc) = sessions.get(session_id).cloned() else {
             return;
         };
         let empty = {
@@ -513,9 +545,15 @@ impl Hub {
             session.is_empty()
         };
         if empty {
-            let mut sessions = self.sessions.lock().expect("sessions mutex poisoned");
             sessions.remove(session_id);
         }
+    }
+
+    /// Remove a client from its session (on socket close); drop the session
+    /// entirely once it is empty.
+    pub fn disconnect(&self, session_id: &str, conn_id: u64) {
+        let mut sessions = self.sessions.lock().expect("sessions mutex poisoned");
+        Self::leave_locked(&mut sessions, session_id, conn_id);
     }
 }
 

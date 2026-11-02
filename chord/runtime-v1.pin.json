@@ -5,6 +5,7 @@
   "artifacts": {
     "capabilities.json": "a4db8886db40a615e2e1aa67715793bb2b4a2d3b6f6413816df59bcbb59f9032",
     "conformance/VECTOR-FORMAT.md": "bd6b6811e74e113499435d0625ea5c67d4a17c217f042d8133f7dfb81804825d",
+    "conformance/vectors/membership/single-session-membership.json": "e1c306a7545dc332e6d0c355ba86648557bb4e66df5162023fc24f4190270008",
     "conformance/vectors/verdict/accept.expected.json": "acf91deb3d72b64b333eebd9fc8a4703d4484246ebfe4d5b137ac13ccd0f56f1",
     "conformance/vectors/verdict/accept.json": "6bfc2bfa01e36c8a86563c492d91f5bf2f30ee1d9e256202161853ea29f8b2c6",
     "conformance/vectors/verdict/missing-version.expected.json": "03bd4d87ff3340b00fe3108af07a4e17930d6277f3504f5dffdfdf4c4cb7064f",

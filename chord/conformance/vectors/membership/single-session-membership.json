@@ -1,0 +1,211 @@
+{
+  "name": "single-session-membership",
+  "description": "One connection holds one membership. Joining a second session detaches the first, rejoining a session holds one membership, close removes it. Each step sends one frame (or closes) as `conn`. `expect` lists, per connection, the exact ordered state frames (session and presence) that connection must receive because of that step. No other frame may arrive on any connection, now or at the end.",
+  "steps": [
+    {
+      "conn": "alice",
+      "send": {
+        "t": "join",
+        "session": "membership-a",
+        "actor": "alice",
+        "role": "editor"
+      },
+      "expect": {
+        "alice": [
+          {
+            "session": "membership-a",
+            "presence": [
+              "alice"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "conn": "bob",
+      "send": {
+        "t": "join",
+        "session": "membership-a",
+        "actor": "bob",
+        "role": "editor"
+      },
+      "expect": {
+        "alice": [
+          {
+            "session": "membership-a",
+            "presence": [
+              "alice",
+              "bob"
+            ]
+          }
+        ],
+        "bob": [
+          {
+            "session": "membership-a",
+            "presence": [
+              "alice",
+              "bob"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "conn": "alice",
+      "send": {
+        "t": "join",
+        "session": "membership-b",
+        "actor": "alice",
+        "role": "editor"
+      },
+      "note": "switching sessions detaches alice from A: bob sees the leave, alice sees only B",
+      "expect": {
+        "bob": [
+          {
+            "session": "membership-a",
+            "presence": [
+              "bob"
+            ]
+          }
+        ],
+        "alice": [
+          {
+            "session": "membership-b",
+            "presence": [
+              "alice"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "conn": "alice",
+      "send": {
+        "t": "join",
+        "session": "membership-b",
+        "actor": "alice",
+        "role": "editor"
+      },
+      "note": "rejoining the same session holds one membership",
+      "expect": {
+        "alice": [
+          {
+            "session": "membership-b",
+            "presence": [
+              "alice"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "conn": "bob",
+      "send": {
+        "t": "nav",
+        "docId": "d1",
+        "headingId": null
+      },
+      "note": "a change in A must not reach alice",
+      "expect": {
+        "bob": [
+          {
+            "session": "membership-a",
+            "presence": [
+              "bob"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "conn": "carol",
+      "send": {
+        "t": "join",
+        "session": "membership-b",
+        "actor": "carol",
+        "role": "editor"
+      },
+      "expect": {
+        "alice": [
+          {
+            "session": "membership-b",
+            "presence": [
+              "alice",
+              "carol"
+            ]
+          }
+        ],
+        "carol": [
+          {
+            "session": "membership-b",
+            "presence": [
+              "alice",
+              "carol"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "conn": "bob",
+      "send": {
+        "t": "join",
+        "session": "membership-a",
+        "actor": "bob",
+        "role": "watch"
+      },
+      "note": "rejoin rebinds the one membership: a stale editor handle would keep bob in presence",
+      "expect": {
+        "bob": [
+          {
+            "session": "membership-a",
+            "presence": []
+          }
+        ]
+      }
+    },
+    {
+      "conn": "alice",
+      "close": true,
+      "note": "close removes alice from B",
+      "expect": {
+        "carol": [
+          {
+            "session": "membership-b",
+            "presence": [
+              "carol"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "conn": "carol",
+      "send": {
+        "t": "join",
+        "session": "membership-a",
+        "actor": "carol",
+        "role": "editor"
+      },
+      "note": "carol leaves B for A",
+      "expect": {
+        "bob": [
+          {
+            "session": "membership-a",
+            "presence": [
+              "carol"
+            ]
+          }
+        ],
+        "carol": [
+          {
+            "session": "membership-a",
+            "presence": [
+              "carol"
+            ]
+          }
+        ]
+      }
+    }
+  ]
+}
