@@ -1,0 +1,715 @@
+meta:
+  domain: IMPL-WEB
+  title: Static Web Front End - TypeScript Implementation (plain HTML, Alpine.js CSP build, Bun)
+  implements: WEB
+  version: 1
+  scope: |
+    These rules implement the WEB blueprint for a static front end built from plain HTML templates and
+    Alpine.js (CSP build), bundled and tested with Bun, and served by a Melt app with the API on the
+    same origin. For such a front end they take the place of the React (IMPL-ARCH-003), Tailwind
+    (IMPL-ARCH-004), and Vitest (IMPL-TEST-001) bindings of the general TypeScript set. The in-house
+    browser harness here takes the place of Vitest browser mode.
+
+rules:
+  # ── Toolchain ────────────────────────────────────────────────────────────────
+
+  - number: IMPL-WEB-001
+    hash: 7dbb01c3c0c6
+    name: bun-is-the-whole-toolchain
+    type: implementation
+    description: >
+      Bun is the runtime, package manager, script runner, bundler (`Bun.build`, and HTML imports in
+      `Bun.serve` for development), test orchestrator (`bun test`), and the runtime of both local
+      servers. No Node.js appears anywhere in the toolchain, including in a tool's launcher. Use
+      `Bun.serve`, `Bun.file`, `Bun.build`, `Bun.spawn`, and `Bun.env` rather than Express, dotenv,
+      `ws`, or other packages Bun already provides. Commit `bun.lock` and add no other lockfile.
+    links:
+      - {target: d64ed7211b48, rel: implements}  # WEB-P-031 one-runtime-one-bundler
+      - {target: ac3c85d0c744, rel: refines}  # IMPL-ARCH-002 bun-runtime
+    deprecated: false
+
+  - number: IMPL-WEB-002
+    hash: f39bdd10da11
+    name: forbidden-front-end-tools
+    type: implementation
+    description: >
+      Not used in this stack: React or any virtual-DOM library, JSX, jsdom, happy-dom, Vite, Vitest,
+      Jest, Mocha, Chai, `@playwright/test`, Babel or TypeScript transform plugins, and test logic running
+      in Bun. A `Bun.build` plugin that only resolves or synthesises modules, like the harness's entry
+      plugin, is allowed. Extend the in-house harness, for example with a new matcher, rather than adding
+      a test framework.
+    links:
+      - {target: d64ed7211b48, rel: implements}  # WEB-P-031 one-runtime-one-bundler
+      - {target: db50ca7cf782, rel: refines}  # IMPL-TEST-027 no-jsdom-as-browser
+    deprecated: false
+
+  - number: IMPL-WEB-003
+    hash: b852a09864de
+    name: two-tsconfig-projects-by-platform
+    type: implementation
+    description: >
+      `tsconfig.json` has DOM types and no Bun types and holds `src/web`, every browser test and support
+      module, the browser and shared harness code, and the pure modules browser tests import, such as each
+      process's `loadConfig` and the fixture-name mapper. `tsconfig.bun.json` has Bun types and no DOM and
+      holds both local servers, `tools/`, the Bun side of the harness, and the `tests/*.test.ts`
+      orchestrators. Both extend `tsconfig.base.json` with `strict`, `noUncheckedIndexedAccess`,
+      `noImplicitOverride`, `noUnusedLocals`, `noUnusedParameters`, `verbatimModuleSyntax`,
+      `allowImportingTsExtensions`, `module: Preserve`, and `moduleResolution: bundler`. These flags are
+      never weakened to make code compile. `bun run typecheck` runs both projects and then the import
+      check.
+    links:
+      - {target: 4129038620db, rel: implements}  # WEB-P-030 platform-split-type-boundary
+      - {target: 39e42948f441, rel: implements}  # ARCH-D-001 strict-runtime-separation
+    deprecated: false
+
+  - number: IMPL-WEB-004
+    hash: 457c5daaef7b
+    name: module-declaration-shims
+    type: implementation
+    description: >
+      The browser project has no Bun types, so `src/web/bundle.d.ts` declares `module "bun:bundle"` with
+      `feature(name: string): boolean`. `src/web/alpine.d.ts` declares `*.html` as a string, because
+      `bun-types` claims the extension for HTML bundles. Local imports carry their `.ts` extension, and
+      the module system is ES modules throughout. Delete a shim when the upstream types start covering
+      it.
+    links:
+      - {target: 4129038620db, rel: implements}  # WEB-P-030 platform-split-type-boundary
+    deprecated: false
+
+  # ── Build command ────────────────────────────────────────────────────────────
+
+  - number: IMPL-WEB-005
+    hash: ff2fad255bf1
+    name: bun-build-html-entry
+    type: implementation
+    description: >
+      `bun run build` runs `tools/build.ts`, which calls `Bun.build({ entrypoints: ["src/web/index.html"],
+      outdir: "dist", minify: true, metafile: true })` with `naming` set so assets are
+      `index-[hash].js` and `index-[hash].css`, and no `features`, so the test gate is false. The bundler
+      writes relative `./index-<hash>.*` references and the `crossorigin` attribute integrity needs. Any
+      failed step removes `dist/`. `dist/` is git-ignored and never committed. A release is identified by
+      its manifest's version and source revision, never by `package.json`'s version.
+    links:
+      - {target: cd7e92b28b91, rel: implements}  # WEB-D-001 single-build-command
+      - {target: 956303c10b5e, rel: implements}  # WEB-D-002 content-hashed-assets-revalidated-entry
+      - {target: 630c178303c0, rel: refines}  # IMPL-DEPLOY-018 browser-build-command
+    deprecated: false
+
+  - number: IMPL-WEB-006
+    hash: b7e2be78c2de
+    name: sri-and-csp-json-post-process
+    type: implementation
+    description: >
+      After bundling, `tools/build.ts` computes the SHA-384 of the file each `<script src>` and
+      `<link rel="stylesheet">` in `dist/index.html` references and adds `integrity="sha384-…"`. It
+      computes the SHA-256 of each inline `<script>` and writes `dist/csp.json` as
+      `{ "script-src": ["'sha256-…'"] }`. It then reports each output file's raw and gzip size.
+    links:
+      - {target: cd7e92b28b91, rel: implements}  # WEB-D-001 single-build-command
+      - {target: 2530d6358046, rel: implements}  # WEB-D-003 published-inline-script-hashes
+    deprecated: false
+
+  - number: IMPL-WEB-007
+    hash: af30d7af518d
+    name: metafile-artifact-check
+    type: implementation
+    description: >
+      The build's last check fails if any key of `metafile.inputs` is under `tests/`, or if any output file
+      contains `bun:bundle`, `feature(`, or the harness marker string that `tests/harness/browser/runtime.ts`
+      embeds in every bundle that holds the harness.
+    links:
+      - {target: 80a3bff06f08, rel: implements}  # WEB-D-004 artifact-test-code-check
+    deprecated: false
+
+  - number: IMPL-WEB-008
+    hash: 59cd12c08819
+    name: bun-bundle-feature-test-gate
+    type: implementation
+    description: >
+      An in-source test block is `if (feature("TEST")) { const { inSource, describe, it, expect } = await
+      import("../../tests/harness/browser/index.ts"); inSource("src/web/<module>.ts", () => { … }); }`,
+      with `feature` imported from `bun:bundle`, at the end of the module. Only the unit layer's
+      `Bun.build` passes `features: ["TEST"]`, and it includes every `src/web` module whose source holds
+      `feature("TEST")` except `src/web/main.ts`. `inSource` files the block's tests under the module's
+      path, because they register after an `await` when other files may already have loaded. The `inSource`
+      body is synchronous, like a `describe` body. The harness runtime loads through a dynamic `import()` in
+      the test entry's body, so readiness comes after every in-source block has registered. A unit test
+      fails if the layer stops finding gated modules.
+    links:
+      - {target: 49062988626a, rel: implements}  # WEB-D-005 compile-time-test-gate
+    deprecated: false
+
+  - number: IMPL-WEB-009
+    hash: 2201df5b231c
+    name: transpiler-import-check
+    type: implementation
+    description: >
+      `tools/checkImports.ts` scans every module under `src/` with `Bun.Transpiler.scanImports`. It fails on
+      any import declaration or `require` that resolves under `tests/`, on any dynamic `import()` that
+      resolves under `tests/` in a module without `feature("TEST")`, on the gate in `src/web/main.ts`, and on
+      any import between `src/web`, `src/server`, and `src/mock-api`. The static server's reference to
+      `src/web/index.html`, which it bundles in development mode, is the one exception.
+    links:
+      - {target: e2b7df113113, rel: implements}  # WEB-D-006 import-boundary-check
+      - {target: 1db3ca649db3, rel: refines}  # IMPL-ARCH-010 web-browser-only-bundle
+    deprecated: false
+
+  # ── Alpine.js ────────────────────────────────────────────────────────────────
+
+  - number: IMPL-WEB-010
+    hash: 85e5234b5c38
+    name: alpine-csp-build
+    type: implementation
+    description: >
+      The UI library is Alpine.js from `@alpinejs/csp`, never the standard build, which evaluates attribute
+      strings with the `Function` constructor and needs `unsafe-eval`. A directive value is an identifier
+      (`isLoading`), a dotted path (`item.title`), a method name (`load`), or an `x-for` clause
+      (`item in items`), and nothing else, so `x-if="items.length > 0"` becomes a `hasItems` getter.
+      `@types/alpinejs` supplies the types and is upgraded together with `@alpinejs/csp`, same minor.
+    links:
+      - {target: bfe14949bdb3, rel: implements}  # WEB-P-007 works-under-strict-csp
+      - {target: 1b69991f3f96, rel: implements}  # WEB-P-027 logic-out-of-templates
+    deprecated: false
+
+  - number: IMPL-WEB-011
+    hash: 8446c20d72c9
+    name: x-component-registry
+    type: implementation
+    description: >
+      Alpine has no component model, so `src/web/components/` defines one. A component is `<name>.html`
+      and `<name>.ts`, which imports the template `with { type: "text" }` and exports a `Component` with
+      `name`, `template`, and `data`. `registry.ts` lists every component, registers each `data` factory
+      with `Alpine.data`, and defines the `x-component` directive, which sets the element's `innerHTML` to
+      the named bundled template and then calls `Alpine.initTree` on each child. The explicit `initTree` is
+      required because Alpine defers directive handlers until its tree walk ends, so children a directive
+      stamps are otherwise never initialised and silently render nothing. Components are not custom
+      elements, and Alpine adds none.
+    links:
+      - {target: c027f47bd0ab, rel: implements}  # WEB-D-036 component-template-definition-pair
+    deprecated: false
+
+  - number: IMPL-WEB-012
+    hash: 8084226b35c6
+    name: data-attribute-inputs
+    type: implementation
+    description: >
+      A component is placed with `<div x-data="exampleList" x-component="exampleList"
+      data-source="example">`. Its inputs are `data-*` attributes read through `this.$el.dataset` in the
+      data factory and exposed through getters. They are strings, every one is validated, and richer data
+      is passed by naming a store in an input.
+    links:
+      - {target: c027f47bd0ab, rel: implements}  # WEB-D-036 component-template-definition-pair
+    deprecated: false
+
+  - number: IMPL-WEB-013
+    hash: 3daab9735bfe
+    name: alpine-store-behind-readonly-interface
+    type: implementation
+    description: >
+      Each store lives in `src/web/state/` as a plain object registered with `Alpine.store(name, object)`,
+      behind an interface that declares `readonly view` and the store's methods, so the type checker rejects
+      a component that assigns the view. The store's own methods write `this.view`. On the registered
+      object `this` is Alpine's reactive proxy, so the write is observed. A write to a closure variable
+      is never seen by templates.
+    links:
+      - {target: 799eb9ba06f3, rel: implements}  # WEB-P-024 stores-own-data-lifecycle
+    deprecated: false
+
+  - number: IMPL-WEB-014
+    hash: 6646226dfc17
+    name: store-read-by-name-each-time
+    type: implementation
+    description: >
+      Components read a store through `store<T>(name)` on every access, never through a saved reference,
+      because the object passed to `Alpine.store` and the proxy Alpine returns are different objects. Test
+      helpers write a fake store's view through the proxy that `render` returns, never through the object
+      the test created.
+    links:
+      - {target: 53487c07ed71, rel: implements}  # WEB-D-037 store-view-lifecycle
+    deprecated: false
+
+  - number: IMPL-WEB-015
+    hash: 7209370e602e
+    name: keyed-x-for
+    type: implementation
+    description: >
+      Every `x-for` carries `:key="item.id"`, on every list.
+    links:
+      - {target: ae17604eab28, rel: implements}  # WEB-D-038 keyed-lists
+    deprecated: false
+
+  - number: IMPL-WEB-016
+    hash: 40f583b90841
+    name: x-text-only
+    type: implementation
+    description: >
+      All user and API text goes through `x-text`. No `x-html`, no `innerHTML` of data, and no `eval`. The
+      `x-component` directive sets `innerHTML` from bundled templates only.
+    links:
+      - {target: fb9b2bcf4736, rel: implements}  # WEB-P-029 render-data-as-text
+    deprecated: false
+
+  - number: IMPL-WEB-017
+    hash: 190cc13f82f1
+    name: alpine-expression-error-fails-test
+    type: implementation
+    description: >
+      While a test runs, the harness runtime wraps `console.warn`, and a warning beginning `Alpine
+      Expression Error` fails the running test with the warning's text. `BROWSER_CONSOLE=1` prints it in
+      full. A unit test also renders every registered component and fails when a name its template reads
+      does not exist on its data. That check closes the misspelt-name case only, not types or
+      accessibility.
+    links:
+      - {target: f1076023eaed, rel: implements}  # WEB-P-028 template-mistakes-fail-their-test
+    deprecated: false
+
+  - number: IMPL-WEB-018
+    hash: 375c73e78df7
+    name: global-styles-by-component-class
+    type: implementation
+    description: >
+      All CSS is in `src/web/styles.css`, with class names that name the component and selectors prefixed by
+      them, and design tokens as CSS custom properties on `:root`. Alpine offers no style scoping, and shadow
+      DOM would give up the plain-HTML templates, so neither is used.
+    links:
+      - {target: c027f47bd0ab, rel: implements}  # WEB-D-036 component-template-definition-pair
+    deprecated: false
+
+  # ── Boot, routing, and data ─────────────────────────────────────────────────
+
+  - number: IMPL-WEB-019
+    hash: 4196f03ef130
+    name: main-ts-boot
+    type: implementation
+    description: >
+      `src/web/main.ts`, in order: `registerComponents()`; `Alpine.store("router", createRouterStore(routes,
+      window))`; registration of the `factories` store; `Alpine.start()`, which stamps
+      `<div id="app" x-data="shell" x-component="shell">` over its "Loading…" placeholder. `main.ts` creates
+      no data store, never contains `feature("TEST")`, and is never loaded by the unit layer.
+    links:
+      - {target: b4d308f4e210, rel: implements}  # WEB-D-039 front-end-boot-sequence
+    deprecated: false
+
+  - number: IMPL-WEB-020
+    hash: ce3f34573177
+    name: urlpattern-hash-router
+    type: implementation
+    description: >
+      `src/web/router/routes.ts` is the route table. `src/web/router/routerStore.ts` matches
+      `location.hash` against it with `URLPattern` in a private function tested in-source, listens to
+      `hashchange`, exposes `view` as `{ screen, params, title }`, and sets `document.title` to the screen
+      title and the product name. Links are plain `<a href="#/…">`. No router library is used.
+    links:
+      - {target: c95e747ac57f, rel: implements}  # WEB-D-032 shell-route-table-router-store
+      - {target: fc7820c6331e, rel: implements}  # WEB-P-004 fragment-addressed-locations
+    deprecated: false
+
+  - number: IMPL-WEB-021
+    hash: 757872f48751
+    name: x-screen-directive
+    type: implementation
+    description: >
+      The `x-screen` directive on the shell's `<main>` follows the router store. When the screen changes it
+      calls `Alpine.destroyTree` on the old screen, so its `destroy` hook disposes its stores before the new
+      screen's `init` creates its own, then stamps the new screen named by the route table. It then focuses
+      the screen's `<h1 class="screen-heading" tabindex="-1">`, and the shell sets `aria-current="page"` on
+      the current link. A screen's `init` gets a store from the `factories` store, registers it under its
+      store name, and loads it. Its `destroy` calls `dispose()` and removes the store from Alpine. The last
+      screen's stores are disposed on `pagehide`.
+    links:
+      - {target: af8210bba590, rel: implements}  # WEB-D-033 screens-own-their-stores
+      - {target: aebbe3ca31e2, rel: implements}  # WEB-D-034 accessible-navigation
+    deprecated: false
+
+  - number: IMPL-WEB-022
+    hash: db776d875a44
+    name: fetch-api-client
+    type: implementation
+    description: >
+      `src/web/api.ts` holds the response types, a guard per response (`isExampleResponse`), `ApiError` with
+      `kind` `offline`, `server`, or `bad-response`, and the `Api` interface stores depend on and tests fake.
+      Its one implementation calls `fetch` with relative `/api/...` URLs, passes each call's `AbortSignal`
+      through, and lets an `AbortError` reject unchanged. An `unknown` value is narrowed by the guard, never
+      cast with `as`.
+    links:
+      - {target: 31aaf3a265e2, rel: implements}  # WEB-D-040 one-way-data-flow
+      - {target: e4bf6cbe302a, rel: implements}  # WEB-P-025 validate-every-response-at-run-time
+      - {target: 8b632077fded, rel: implements}  # WEB-P-003 same-origin-relative-api-only
+    deprecated: false
+
+  - number: IMPL-WEB-023
+    hash: 8e2f9da5863c
+    name: messages-per-screen
+    type: implementation
+    description: >
+      User-facing copy lives in one `MESSAGES` module per screen, which maps each `ApiErrorKind` to plain
+      language. The raw error goes to `console.error`. No i18n library is used until a requirement asks for
+      one.
+    links:
+      - {target: 1fec6152a3a9, rel: implements}  # WEB-P-026 user-actionable-failure-kinds
+    deprecated: false
+
+  - number: IMPL-WEB-024
+    hash: 0176b27dc9cb
+    name: index-html-fallbacks
+    type: implementation
+    description: >
+      `src/web/index.html` holds "Loading…" inside `#app`, a `<noscript>` message, and one inline capturing
+      `error` listener that replaces the placeholder with a failure message when the module script fails to
+      load. `tools/build.ts` publishes its hash in `csp.json`. No other inline script is added to
+      `index.html`.
+    links:
+      - {target: 19ba39a48913, rel: implements}  # WEB-D-041 load-failure-fallback
+    deprecated: false
+
+  # ── Local processes ─────────────────────────────────────────────────────────
+
+  - number: IMPL-WEB-025
+    hash: cb9844d8cf3b
+    name: bun-serve-static-server
+    type: implementation
+    description: >
+      `src/server/main.ts` runs `Bun.serve`. In production mode, the default, `/` returns `dist/index.html`
+      with `Cache-Control: no-cache`, a file in `dist/` is returned with the immutable header, and the policy
+      is built from `dist/csp.json`; it refuses to start when `dist/` is missing, naming `bun run build`.
+      `STATIC_DEV=1`, set only by `bun run dev`, serves Bun's HTML import of `src/web/index.html` with hot
+      reload, and any other value is an error. `/healthz` returns `{ status, upstream }`. `/api/*` is
+      forwarded to `API_UPSTREAM` with method, path, query, and body, appended to any base path; the
+      upstream's `content-encoding` and `content-length` are dropped because Bun already decoded the body;
+      an unreachable upstream answers 502 and `AbortSignal.timeout(API_UPSTREAM_TIMEOUT_MS)` answers 504,
+      each as JSON naming the problem. Every other path is 404.
+    links:
+      - {target: a94103542441, rel: implements}  # WEB-P-019 local-server-does-only-what-a-host-does
+      - {target: 35b8a52a9b3f, rel: refines}  # IMPL-DEPLOY-024 no-hot-reload-dev-servers
+    deprecated: false
+
+  - number: IMPL-WEB-026
+    hash: 6977cc00895a
+    name: bun-serve-mock-api
+    type: implementation
+    description: >
+      `src/mock-api/main.ts` runs its own `Bun.serve`. `goldenFileName` in `src/mock-api/goldenFileName.ts`
+      maps `/api/*` to a flat file in `GOLDEN_DIR`, and the response carries an `x-golden-fixture` header
+      naming it. An envelope is recognised by its `$status` key and may carry `$headers` and `body`. A query
+      string answers 400 `{ "error": "query strings are not supported by the mock" }`, a missing fixture
+      404 naming the expected file, and an empty one 500 `{ "error": "golden fixture is empty" }`.
+      `/healthz` returns `{ status }`. On startup it prints `listening <url>` as its first line, so a parent
+      that started it with `MOCK_API_PORT=0` learns its address.
+    links:
+      - {target: bdfae9f7aa1a, rel: implements}  # WEB-D-020 flat-golden-fixture-naming
+      - {target: c487787609b8, rel: implements}  # WEB-D-021 fixture-envelope
+      - {target: 7a80c8432e85, rel: implements}  # WEB-D-022 stateless-mock-refuses-the-unsupported
+      - {target: 75a6b75316d3, rel: implements}  # WEB-P-018 api-side-is-a-separate-process
+    deprecated: false
+
+  - number: IMPL-WEB-027
+    hash: e6ccd1d2b06c
+    name: load-config-per-process
+    type: implementation
+    description: >
+      Each local process has a `loadConfig(env)` in its own `config.ts` with no Bun or Node imports, unit
+      tested in the browser, and each `main.ts` passes `Bun.env` and reads nothing else from it. The static
+      server reads `PORT`, `API_UPSTREAM` (default the mock's local address), `API_UPSTREAM_TIMEOUT_MS`, and
+      `STATIC_DEV`. The mock reads `MOCK_API_PORT` and `GOLDEN_DIR`, which resolves against the repository
+      root, not the working directory, and must exist at startup. Bun loads `.env` for every process
+      started from the repository, so the distinct names are what keep them apart. Each variable is
+      documented in `.env.example`, the architecture document, and the README.
+    links:
+      - {target: f1350ccb3dcf, rel: implements}  # WEB-P-032 configuration-owned-per-process
+    deprecated: false
+
+  - number: IMPL-WEB-028
+    hash: 0a07a37ae1da
+    name: dev-scripts-two-processes
+    type: implementation
+    description: >
+      `bun run mock-api` starts the mock API server on port 3001. `bun run dev` starts the static server on
+      port 3000 in development mode with `/api` forwarded to 3001. `bun run start` runs `bun run build` and
+      then the static server in production mode serving `dist/`.
+    links:
+      - {target: 75a6b75316d3, rel: implements}  # WEB-P-018 api-side-is-a-separate-process
+      - {target: a94103542441, rel: implements}  # WEB-P-019 local-server-does-only-what-a-host-does
+    deprecated: false
+
+  # ── Fixtures ────────────────────────────────────────────────────────────────
+
+  - number: IMPL-WEB-029
+    hash: cf35d3925d8b
+    name: fixtures-satisfies-and-guard
+    type: implementation
+    description: >
+      `tests/unit/fixtures.browser.ts` imports each file of `fixtures/golden/` with `satisfies
+      <ResponseType>`, checks the envelope body for an envelope, and runs the API client's guard on it. A new
+      fixture is added by creating the file, adding the type, guard, and client function in `api.ts` with
+      unit tests, registering it here, and adding an end-to-end test that reaches it.
+    links:
+      - {target: 3bd5bd1ae350, rel: implements}  # WEB-D-023 fixtures-checked-against-ui-types
+    deprecated: false
+
+  - number: IMPL-WEB-030
+    hash: 3e77289b53b9
+    name: refresh-fixtures-tool
+    type: implementation
+    description: >
+      `bun tools/refreshFixtures.ts --upstream <API URL> [--dir <dir>]` reads every fixture name, replays the
+      `GET` and `HEAD` ones against the upstream, writes a plain body for a 200 and an envelope otherwise,
+      keeps the header names an envelope already listed, leaves unchanged, unfetchable, and non-JSON
+      responses alone, prints what changed, exits non-zero on any failure, and commits nothing.
+    links:
+      - {target: aac92547b19d, rel: implements}  # WEB-D-024 review-only-fixture-refresh
+      - {target: 21b9f880e12a, rel: refines}  # IMPL-TEST-013 golden-fixture-recorder
+    deprecated: false
+
+  # ── Test harness ────────────────────────────────────────────────────────────
+
+  - number: IMPL-WEB-031
+    hash: 5a7d89f06151
+    name: bun-test-browser-harness
+    type: implementation
+    description: >
+      Each layer has an orchestrator `tests/<layer>.test.ts` that calls `await registerBrowserTests("<layer>")`
+      from `tests/harness/bun/register.ts`. Browser test files end in `.browser.ts`, which `bun test` never
+      collects on its own. `tests/harness/bun/bundle.ts` builds the layer's files with `Bun.build` (target
+      browser, external source map), using one plugin that synthesises the entry and prepends
+      `__enterFile(path)` to each file's first line so line numbers stay exact. The page installs
+      `window.__harness = { manifest, invoke }` as its ready signal; the manifest is mirrored as
+      `describe`/`test`/hooks with `.skip`/`.only`/`.todo`, and each test body is
+      `page.evaluate(__harness.invoke(id))`. Tests import `describe`, `it`, hooks, and `expect` from
+      `tests/harness/browser/index.ts`; there are no globals, `describe` bodies are synchronous, and nothing a
+      browser test imports may use `node:*`, `Bun.*`, or `bun:test`. `LAYERS=unit,component` makes every
+      other orchestrator return before it bundles or launches a browser.
+    links:
+      - {target: ab6abe61f092, rel: implements}  # WEB-A-003 browser-test-harness
+      - {target: c63a2b58027d, rel: implements}  # WEB-P-020 browser-decides-every-outcome
+      - {target: 3704bdb0767d, rel: implements}  # WEB-D-025 browser-test-layers
+    deprecated: false
+
+  - number: IMPL-WEB-032
+    hash: b6b8b2376733
+    name: playwright-library-and-network-block
+    type: implementation
+    description: >
+      `tests/harness/bun/session.ts` uses Playwright as a library only: `launch`, `newPage`, `goto`,
+      `evaluate`, `waitForFunction`, `route`, and the `pageerror` and `console` events. `BROWSER` selects
+      `chromium` (default), `firefox`, or `webkit`, `HEADED=1` shows the window with devtools open in
+      Chromium, and `BROWSER_CONSOLE=1` prints the page's console. For unit and component it installs
+      `page.route("**/*")`: requests for `/__tests__/` continue, anything else is aborted and recorded, and
+      the running test fails naming the URL.
+    links:
+      - {target: ed379449dd94, rel: implements}  # WEB-D-026 network-blocked-below-page-code
+      - {target: 4aedb059bee0, rel: implements}  # WEB-P-022 every-engine-every-layer
+      - {target: 0d46961a3ef9, rel: refines}  # IMPL-TEST-002 playwright-browser-provider
+    deprecated: false
+
+  - number: IMPL-WEB-033
+    hash: 748012f2b078
+    name: e2e-servers-and-open-app
+    type: implementation
+    description: >
+      For the e2e layer `tests/harness/bun/servers.ts` runs the build command's steps into a temporary
+      directory, spawns the mock with `Bun.spawn(["bun", "src/mock-api/main.ts"])` and `MOCK_API_PORT=0`,
+      reads its `listening <url>` line, and starts a static server composed from `src/server/`'s
+      production-mode handler over that directory with `/api` pointed at the mock and the `/__tests__/` routes
+      added. The test page gets no policy and the app in the frame gets the hosting contract's. `openApp(path)`
+      loads the app in an iframe and returns its `document`. `afterAll` removes the directory and kills the
+      child.
+    links:
+      - {target: e12c30a4f284, rel: implements}  # WEB-D-027 end-to-end-against-the-release-artifact
+    deprecated: false
+
+  - number: IMPL-WEB-034
+    hash: ef5d149ac6e8
+    name: in-house-expect
+    type: implementation
+    description: >
+      `tests/harness/browser/expect.ts` implements `expect` with `bun:test` matcher names and semantics,
+      `.not` for all of them, and `.resolves` and `.rejects`, throwing an `AssertionError` that carries the
+      matcher, actual, and expected values. When the browser fails a `toBe` or `toEqual` on plain data, the
+      Bun side re-runs that comparison with `bun:test`'s `expect` on the reported values, only to print Bun's
+      diff. A missing matcher is added here with the `bun:test` name and a failing-case check.
+    links:
+      - {target: c63a2b58027d, rel: implements}  # WEB-P-020 browser-decides-every-outcome
+      - {target: f6b17f15e9ff, rel: implements}  # WEB-D-030 source-mapped-browser-failure
+    deprecated: false
+
+  - number: IMPL-WEB-035
+    hash: 91d4748d240d
+    name: source-map-remap
+    type: implementation
+    description: >
+      `tests/harness/shared/sourcemap.ts` is a minimal source map v3 reader and `shared/remap.ts` turns a browser
+      stack into source positions and drops harness, `node_modules`, and driver frames for Chromium, Firefox,
+      and WebKit frame formats. Neither has runtime-only imports, so the harness layer tests both in the
+      browser. Bun's code frame for a failure points into the harness, and its banner says to read
+      "Browser stack" instead.
+    links:
+      - {target: f6b17f15e9ff, rel: implements}  # WEB-D-030 source-mapped-browser-failure
+    deprecated: false
+
+  - number: IMPL-WEB-036
+    hash: dd4db91a3231
+    name: control-endpoint
+    type: implementation
+    description: >
+      `tests/harness/bun/control.ts` serves `POST /__control__/<name>` on the system and harness layers' test
+      server, for the operations `makeTree`, `runTool` (`build`, `checkImports`, `refreshFixtures`), `start`,
+      `stop`, `upstream` (`echo`, `gzip`, `hang`), `request`, `list`, `read`, `write`, `runSuite`, and
+      `releaseScenario`. Browser tests call them through `tests/support/control.ts`. A fixture suite's
+      orchestrator is named `run.suite.ts`, which `bun test` never collects on its own. System tests get a
+      30-second timeout.
+    links:
+      - {target: 3f2039c38e09, rel: implements}  # WEB-D-028 closed-control-operations
+    deprecated: false
+
+  - number: IMPL-WEB-037
+    hash: 249570d7bbed
+    name: page-reset-and-waitfor
+    type: implementation
+    description: >
+      After every test, inside `invoke` and after its hooks, the runtime restores `localStorage`,
+      `sessionStorage`, and `document.title`, calls `history.replaceState` back to `/__tests__/`, and fails the
+      test if `window.fetch` is not the original. `registerBrowserTests("<layer>", { isolate: "page" })`
+      reloads the page before every test instead. Component tests call `afterEach(clearFixture)`.
+      `waitFor(predicate)` polls on animation frames while the page is visible and on 16 ms timers when it
+      is hidden, failing after 2 seconds.
+    links:
+      - {target: ae0d40aae677, rel: implements}  # WEB-D-029 between-test-page-reset
+      - {target: f6b17f15e9ff, rel: implements}  # WEB-D-030 source-mapped-browser-failure
+    deprecated: false
+
+  - number: IMPL-WEB-038
+    hash: 1cbaa00a8cc5
+    name: render-fake-store-fake-api-stub-fetch
+    type: implementation
+    description: >
+      `render(name, { stores, data })` stamps a component into `#fixture`, registers the stores, sets
+      `data-*` from `data`, and resolves once Alpine has initialised, returning `{ root, stores }` with the
+      reactive proxies. While a component is rendered, `fetch` throws until `clearFixture()`. `fakeStore(view)`
+      is a store with no API and counts `load()` calls. `fakeApi(respond)` is a plain-object `Api` that
+      records every signal. `stubFetch(handler)` replaces `window.fetch` for testing `api.ts` and is restored
+      in `afterEach`. Both `fakeApi` and `stubFetch` reject a pending call with an `AbortError` when its
+      signal aborts.
+    links:
+      - {target: 3187515c559d, rel: implements}  # WEB-D-031 doubles-honour-cancellation
+      - {target: 01cb52153fba, rel: implements}  # WEB-P-023 components-are-presentational
+    deprecated: false
+
+  # ── Release tooling ─────────────────────────────────────────────────────────
+
+  - number: IMPL-WEB-039
+    hash: f08fd5d98791
+    name: age-minisign-release-formats
+    type: implementation
+    description: >
+      Bundles are encrypted with `age` to X25519 recipients and manifests signed with `minisign` (Ed25519,
+      prehashed `ED` signatures over BLAKE2b-512), whose signatures carry the 8-byte identifier of the key
+      that made them. Archives are deterministic ustar, the equivalent of `tar --sort=name --mtime=@0
+      --owner=0 --group=0 --format=posix`. File and ciphertext hashes are SHA-256. The repository's reference
+      tools in `tools/release/` (`pipeline.ts`, `minisign.ts`, `tar.ts`, `deployAgent.ts`) write and read the
+      same formats under Bun with `age-encryption`, WebCrypto Ed25519, and
+      `Bun.CryptoHasher("blake2b512")`, so the system layer proves every release rule with keys generated per
+      test and no external binary. A pipeline whose key sits behind a KMS or HSM runs the CLIs instead.
+    links:
+      - {target: 0cd242713f99, rel: implements}  # WEB-D-009 signed-encrypted-release-bundle
+      - {target: ac52130ae8c6, rel: implements}  # WEB-D-010 release-manifest
+    deprecated: false
+
+  - number: IMPL-WEB-040
+    hash: 9a1070481354
+    name: reference-deploy-agent
+    type: implementation
+    description: >
+      `tools/release/deployAgent.ts` takes the artifact-store directory and deploy root on its command line,
+      reads the key from its decryption-key environment variable, deletes that variable before anything else,
+      starts no child process, and never writes the key anywhere. It confirms staging is `tmpfs` from
+      `/proc/mounts` after following a link, so a host may make staging a link into `/dev/shm`, and refuses
+      when the mount table cannot be read. It copies the checked files to `releases/.incoming-<version>` and
+      renames that to `releases/<version>`, and replaces the `current`, `previous`, and
+      `current.manifest.json` links by renaming new links over them. Trusted keys are files in `keys/` named
+      by key identifier.
+    links:
+      - {target: e11b414ec08c, rel: implements}  # WEB-D-012 deploy-agent-step-order
+      - {target: c5405114ce73, rel: implements}  # WEB-D-017 deploy-key-leaves-environment-first
+      - {target: 24a3708b278e, rel: implements}  # WEB-D-014 memory-backed-staging-confirmed
+      - {target: 33fd0dbf1156, rel: implements}  # WEB-D-016 symlink-swap-release-layout
+    deprecated: false
+
+  - number: IMPL-WEB-041
+    hash: d6ecb43d5746
+    name: conditional-write-counter
+    type: implementation
+    description: >
+      The version counter is one object, `counters/<env>`, holding one integer. The pipeline increments it
+      with a conditional write, an `If-Match` on the object or the store's generation precondition, and
+      retries on conflict. Its history is the store's object versioning.
+    links:
+      - {target: 3da007516386, rel: implements}  # WEB-D-011 per-environment-version-counter
+    deprecated: false
+
+  - number: IMPL-WEB-042
+    hash: e1f8e5d4c1d7
+    name: web-server-for-deploy-layout
+    type: implementation
+    description: >
+      The web server's document root is `current/`. A request matching `index-*.*` that is not found in
+      `current/` is tried in `previous/`. `index.html` is served with `no-cache`, hashed assets with the
+      immutable header, `/api/` is proxied to the API, and the Content-Security-Policy is built from
+      `current/csp.json`. Example (non-normative): a Melt app serving the front end applies these routes.
+    links:
+      - {target: 2a2f49a68308, rel: implements}  # WEB-D-007 previous-release-assets-stay-servable
+      - {target: c90c361ca772, rel: implements}  # WEB-D-008 strict-csp-baseline
+      - {target: e6c952d86f91, rel: implements}  # WEB-P-005 hosting-contract-written-down
+    deprecated: false
+
+  # ── CI and upgrades ─────────────────────────────────────────────────────────
+
+  - number: IMPL-WEB-043
+    hash: f5f645feac57
+    name: check-engines-ci-scripts
+    type: implementation
+    description: >
+      `bun run check` runs `typecheck` and then every layer on Chromium. `bun run test:engines` runs every
+      layer on Chromium, Firefox, and WebKit. `bun run ci` runs `typecheck`, `build`, and every layer on every
+      engine with the JUnit reporter into `reports/`, through `tools/ci.ts`, which runs every engine even
+      when one fails and then exits non-zero. Continuous integration runs `bun install --frozen-lockfile`,
+      `bunx playwright install --with-deps chromium firefox webkit`, and `bun run ci`, and keeps the reports.
+      Release scenarios put staging on `/dev/shm`, so CI runs on Linux.
+    links:
+      - {target: b5aef8a89abd, rel: implements}  # WEB-D-044 full-matrix-ci
+      - {target: 7faa287bdafc, rel: refines}  # IMPL-DEPLOY-002 frozen-lockfile-install
+    deprecated: false
+
+  - number: IMPL-WEB-044
+    hash: 074a0da563aa
+    name: bun-managed-versions
+    type: implementation
+    description: >
+      Use `bun update <name>` for the latest in range or `bun add <name>@<version>` to cross a major, let
+      `bun add` write the range, never hand-edit `package.json` versions, and commit `bun.lock` with the
+      change. Bun itself is upgraded with `bun upgrade`, raising `engines.bun` only when the new version is
+      required, and rolled back with the install script pinned to `bun-v<version>`. Runtime needs go in
+      `dependencies` and build and test tools in `devDependencies`. A dependency is added only when Bun or the
+      platform cannot do the job, and the commit says why and records the bundle size change.
+    links:
+      - {target: 6d6852e77b75, rel: implements}  # WEB-D-042 deliberate-dependency-upgrade
+      - {target: 0c910f1f0382, rel: refines}  # IMPL-ARCH-022 dependency-dual-threshold
+    deprecated: false
+
+  - number: IMPL-WEB-045
+    hash: 97c7eefd3b8e
+    name: dependency-surfaces-bun-alpine-playwright-typescript
+    type: implementation
+    description: >
+      Bun: `Bun.build` of an HTML entry with `metafile`, `bun:bundle` `feature()`, `Bun.serve` HTML imports,
+      `Bun.spawn`, `Bun.Transpiler.scanImports`, `onResolve`/`onLoad` plugin hooks, `bun test` semantics the
+      harness mirrors, `with { type: "text" }` imports, and source map v3 output; after an upgrade confirm
+      `dist/` holds no `feature(`. `@alpinejs/csp` and `@types/alpinejs`: the CSP evaluator's syntax,
+      directive deferral, proxy semantics, and the `Alpine Expression Error` text; upgrade both together.
+      Playwright: `evaluate` error wrapping and stack frames, `route` matching, and the browser builds;
+      always re-run `bunx playwright install --with-deps chromium firefox webkit`, then `bun run
+      test:engines`, then a deliberate failure to confirm driver frames are still filtered. TypeScript: the
+      base flags and both projects; re-run the negative checks. `@types/bun`: keep in step with the installed
+      Bun minor.
+    links:
+      - {target: b0e5af241ffb, rel: implements}  # WEB-D-043 dependency-surface-map
+    deprecated: false
