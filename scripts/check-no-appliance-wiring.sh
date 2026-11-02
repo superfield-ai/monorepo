@@ -12,7 +12,7 @@ root=${1:-$(cd "$(dirname "$0")/.." && pwd)}
 cd "$root"
 
 # `superfield-platform`, `superfield-studio`, `~/.cache/superfield` and the like are other things and do not match.
-pattern='(-p superfield([[:space:]"'"'"']|$))|((release|debug|bin)/superfield([[:space:]"'"'"']|$))|(superfield (noop|migrate|serve|status|restore))|(crates/(superfield|sf-(db|auth|cli|serve|loop|deploy))([^A-Za-z0-9_-]|$))|(\bsf[-_](db|auth|cli|serve|loop|deploy)\b)|(release-build\.sh|release-checksums\.sh|install-selftest)|(superfield-linux)'
+pattern='(-p"?,? ?"?superfield([[:space:]"'"'"']|$))|((release|debug|bin)/superfield([[:space:]"'"'"']|$))|(superfield (noop|migrate|serve|status|restore))|(crates/(superfield|sf-(db|auth|cli|serve|loop|deploy))([^A-Za-z0-9_-]|$))|(\bsf[-_](db|auth|cli|serve|loop|deploy)\b)|(release-build\.sh|release-checksums\.sh|install-selftest)|(superfield-linux)'
 
 targets=()
 for t in scripts ci tests .forgectl.yaml Cargo.toml coverage-truth.toml docker-compose.yml docker-compose.replication.yml install.sh; do
