@@ -116,7 +116,10 @@ pub fn report(dir: &Path) -> String {
         c.read_only_hits
     ));
     out.push_str(&format!("rustc_cache_misses {}\n", c.misses));
-    out.push_str(&format!("rustc_cache_restored_reflink {}\n", c.restored.reflink));
+    out.push_str(&format!(
+        "rustc_cache_restored_reflink {}\n",
+        c.restored.reflink
+    ));
     out.push_str(&format!(
         "rustc_cache_restored_hardlink {}\n",
         c.restored.hardlink

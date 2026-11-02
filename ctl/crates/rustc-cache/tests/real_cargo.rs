@@ -74,6 +74,16 @@ struct Run {
 }
 
 fn build(ws: &Path, target: &Path, store: Option<&Path>, envs: &[(&str, &str)]) -> Run {
+    build_args(ws, target, store, envs, &[])
+}
+
+fn build_args(
+    ws: &Path,
+    target: &Path,
+    store: Option<&Path>,
+    envs: &[(&str, &str)],
+    args: &[&str],
+) -> Run {
     if let Some(s) = store {
         let _ = std::fs::remove_file(s.join("events.log"));
     }
@@ -81,6 +91,7 @@ fn build(ws: &Path, target: &Path, store: Option<&Path>, envs: &[(&str, &str)]) 
     c.arg("build")
         .arg("--manifest-path")
         .arg(ws.join("Cargo.toml"))
+        .args(args)
         .env("CARGO_TARGET_DIR", target)
         .env("CARGO_INCREMENTAL", "0")
         .env("RUSTC_WRAPPER", wrapper())
@@ -695,15 +706,18 @@ fn new_bytes(dir: &Path, known: &mut std::collections::HashSet<(u64, u64)>) -> u
 /// Disk the second target dir adds beyond the first target dir and the
 /// store, and the first dir's size: the scout's controlled comparison, with
 /// the scratch workspace standing in for sf-notify (offline, no registry).
-fn second_worktree_added(envs: &[(&str, &str)]) -> (u64, u64, Run) {
-    let dir = scratch("added");
+fn second_worktree_added(name: &str, envs: &[(&str, &str)]) -> (u64, u64, Run) {
+    let dir = scratch(name);
     let (ws, store) = (dir.join("ws"), dir.join("store"));
     workspace(&ws);
-    build(&ws, &dir.join("t1"), Some(&store), envs);
+    // The libraries only: a linked executable is written by the linker, not
+    // restored, and in the scout's sf-notify tree the libraries dominate.
+    let libs = ["-p", "fcore", "-p", "futil", "-p", "fleaf"];
+    build_args(&ws, &dir.join("t1"), Some(&store), envs, &libs);
     let mut known = std::collections::HashSet::new();
     let first = new_bytes(&dir.join("t1"), &mut known);
     new_bytes(&store, &mut known);
-    let second = build(&ws, &dir.join("t2"), Some(&store), envs);
+    let second = build_args(&ws, &dir.join("t2"), Some(&store), envs, &libs);
     let added = new_bytes(&dir.join("t2"), &mut known);
     let _ = std::fs::remove_dir_all(&dir);
     (added, first, second)
@@ -711,7 +725,7 @@ fn second_worktree_added(envs: &[(&str, &str)]) -> (u64, u64, Run) {
 
 #[test]
 fn a_second_worktree_adds_under_ten_percent_of_the_first_and_reports_links() {
-    let (added, first, second) = second_worktree_added(&[]);
+    let (added, first, second) = second_worktree_added("added-link", &[]);
     assert_eq!(second.misses.len(), 0, "misses {:?}", second.misses);
     eprintln!("second worktree added {added} of {first} bytes");
     assert!(
@@ -729,10 +743,13 @@ fn a_second_worktree_adds_under_ten_percent_of_the_first_and_reports_links() {
 /// the disk added returns to a large share of the first target dir.
 #[test]
 fn defeat_copy_mode_brings_the_added_disk_back_to_the_copy_cost() {
-    let (added, first, second) = second_worktree_added(&[
-        ("FORGE_RUSTC_CACHE_RESTORE", "copy"),
-        ("FORGE_RUSTC_CACHE_COMPRESS", "0"),
-    ]);
+    let (added, first, second) = second_worktree_added(
+        "added-copy",
+        &[
+            ("FORGE_RUSTC_CACHE_RESTORE", "copy"),
+            ("FORGE_RUSTC_CACHE_COMPRESS", "0"),
+        ],
+    );
     eprintln!("copy mode: second worktree added {added} of {first} bytes");
     assert!(
         added * 10 >= first * 5,
@@ -756,9 +773,9 @@ fn a_linked_artifact_cannot_be_overwritten_and_a_tampered_entry_is_rejected() {
             .flat_map(|e| std::fs::read_dir(e.path()).unwrap().flatten())
             .map(|f| f.path())
             .find(|p| {
-                p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
-                    n.starts_with(&format!("lib{krate}-")) && n.ends_with(".rlib")
-                })
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with(&format!("lib{krate}-")) && n.ends_with(".rlib"))
             })
             .expect("stored rlib")
     };
@@ -787,7 +804,11 @@ fn a_linked_artifact_cannot_be_overwritten_and_a_tampered_entry_is_rejected() {
         // The next hit sees a writable store file, rejects the entry and
         // recompiles it: the store holds the good bytes again.
         let again = build(&ws, &dir.join("t3"), Some(&store), &[]);
-        assert!(again.misses.contains(&"fcore".to_string()), "{:?}", again.misses);
+        assert!(
+            again.misses.contains(&"fcore".to_string()),
+            "{:?}",
+            again.misses
+        );
         assert_eq!(std::fs::read(stored("fcore")).unwrap(), good);
         assert_eq!(run_app(&dir.join("t3")), "49");
     }
