@@ -69,9 +69,21 @@ struct Run {
     misses: Vec<String>,
     /// Passthrough reasons, one per uncached invocation.
     passes: Vec<String>,
+    /// Files restored per method across the hits.
+    restored: forge_rustc_cache::store::RestoreCounts,
 }
 
 fn build(ws: &Path, target: &Path, store: Option<&Path>, envs: &[(&str, &str)]) -> Run {
+    build_args(ws, target, store, envs, &[])
+}
+
+fn build_args(
+    ws: &Path,
+    target: &Path,
+    store: Option<&Path>,
+    envs: &[(&str, &str)],
+    args: &[&str],
+) -> Run {
     if let Some(s) = store {
         let _ = std::fs::remove_file(s.join("events.log"));
     }
@@ -79,6 +91,7 @@ fn build(ws: &Path, target: &Path, store: Option<&Path>, envs: &[(&str, &str)]) 
     c.arg("build")
         .arg("--manifest-path")
         .arg(ws.join("Cargo.toml"))
+        .args(args)
         .env("CARGO_TARGET_DIR", target)
         .env("CARGO_INCREMENTAL", "0")
         .env("RUSTC_WRAPPER", wrapper())
@@ -105,8 +118,10 @@ fn build(ws: &Path, target: &Path, store: Option<&Path>, envs: &[(&str, &str)]) 
     let mut hits = Vec::new();
     let mut misses = Vec::new();
     let mut passes = Vec::new();
+    let mut restored = Default::default();
     if let Some(s) = store {
         let log = std::fs::read_to_string(s.join("events.log")).unwrap_or_default();
+        restored = forge_rustc_cache::stats::counts(&log).restored;
         for line in log.lines() {
             let f: Vec<&str> = line.split('\t').collect();
             match f.first().copied() {
@@ -124,6 +139,7 @@ fn build(ws: &Path, target: &Path, store: Option<&Path>, envs: &[(&str, &str)]) 
         hits,
         misses,
         passes,
+        restored,
     }
 }
 
@@ -496,7 +512,8 @@ fn compressed_entries_are_smaller_and_restore_byte_identical_builds() {
     let (ws, store_z, store_raw) = (dir.join("ws"), dir.join("store-z"), dir.join("store-raw"));
     workspace(&ws);
     // The same cold build into a compressing and a raw store.
-    build(&ws, &dir.join("t1"), Some(&store_z), &[]);
+    let z_env = [("FORGE_RUSTC_CACHE_COMPRESS", "1")];
+    build(&ws, &dir.join("t1"), Some(&store_z), &z_env);
     build(
         &ws,
         &dir.join("t2"),
@@ -510,7 +527,7 @@ fn compressed_entries_are_smaller_and_restore_byte_identical_builds() {
     );
     let before = std::fs::read(find_rlib(&dir.join("t1"), "fcore")).unwrap();
     std::fs::remove_dir_all(dir.join("t1")).unwrap();
-    let warm = build(&ws, &dir.join("t3"), Some(&store_z), &[]);
+    let warm = build(&ws, &dir.join("t3"), Some(&store_z), &z_env);
     assert_eq!(
         warm.hits,
         vec!["fcore", "fleaf", "futil"],
@@ -665,4 +682,135 @@ fn has_files(dir: &Path) -> bool {
             })
         })
         .unwrap_or(false)
+}
+
+// ---- rustc-cache-restore-by-link ----
+
+/// Sum of the sizes of files under `dir` whose inode is not in `known`;
+/// every counted inode joins `known`, so a file linked twice counts once.
+fn new_bytes(dir: &Path, known: &mut std::collections::HashSet<(u64, u64)>) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    let mut total = 0;
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let p = e.path();
+        let m = std::fs::symlink_metadata(&p).unwrap();
+        if m.is_dir() {
+            total += new_bytes(&p, known);
+        } else if m.is_file() && known.insert((m.dev(), m.ino())) {
+            total += m.len();
+        }
+    }
+    total
+}
+
+/// Disk the second target dir adds beyond the first target dir and the
+/// store, and the first dir's size: the scout's controlled comparison, with
+/// the scratch workspace standing in for sf-notify (offline, no registry).
+fn second_worktree_added(name: &str, envs: &[(&str, &str)]) -> (u64, u64, Run) {
+    let dir = scratch(name);
+    let (ws, store) = (dir.join("ws"), dir.join("store"));
+    workspace(&ws);
+    // The libraries only: a linked executable is written by the linker, not
+    // restored, and in the scout's sf-notify tree the libraries dominate.
+    let libs = ["-p", "fcore", "-p", "futil", "-p", "fleaf"];
+    build_args(&ws, &dir.join("t1"), Some(&store), envs, &libs);
+    let mut known = std::collections::HashSet::new();
+    let first = new_bytes(&dir.join("t1"), &mut known);
+    new_bytes(&store, &mut known);
+    let second = build_args(&ws, &dir.join("t2"), Some(&store), envs, &libs);
+    let added = new_bytes(&dir.join("t2"), &mut known);
+    let _ = std::fs::remove_dir_all(&dir);
+    (added, first, second)
+}
+
+#[test]
+fn a_second_worktree_adds_under_ten_percent_of_the_first_and_reports_links() {
+    let (added, first, second) = second_worktree_added("added-link", &[]);
+    assert_eq!(second.misses.len(), 0, "misses {:?}", second.misses);
+    eprintln!("second worktree added {added} of {first} bytes");
+    assert!(
+        added * 10 < first,
+        "the second worktree added {added} bytes of {first}"
+    );
+    assert!(
+        second.restored.reflink + second.restored.hardlink > 0 && second.restored.copy == 0,
+        "restore methods: {:?}",
+        second.restored
+    );
+}
+
+/// The defeat run: with linking off every restored artifact is a copy and
+/// the disk added returns to a large share of the first target dir.
+#[test]
+fn defeat_copy_mode_brings_the_added_disk_back_to_the_copy_cost() {
+    let (added, first, second) = second_worktree_added(
+        "added-copy",
+        &[
+            ("FORGE_RUSTC_CACHE_RESTORE", "copy"),
+            ("FORGE_RUSTC_CACHE_COMPRESS", "0"),
+        ],
+    );
+    eprintln!("copy mode: second worktree added {added} of {first} bytes");
+    assert!(
+        added * 10 >= first * 5,
+        "copy mode added only {added} bytes of {first}: the linking test cannot fail"
+    );
+    assert!(second.restored.copy > 0 && second.restored.hardlink + second.restored.reflink == 0);
+}
+
+#[test]
+fn a_linked_artifact_cannot_be_overwritten_and_a_tampered_entry_is_rejected() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = scratch("tamper");
+    let (ws, store) = (dir.join("ws"), dir.join("store"));
+    workspace(&ws);
+    build(&ws, &dir.join("t1"), Some(&store), &[]);
+    let stored = |krate: &str| -> PathBuf {
+        std::fs::read_dir(store.join("entries"))
+            .unwrap()
+            .flatten()
+            .flat_map(|s| std::fs::read_dir(s.path()).unwrap().flatten())
+            .flat_map(|e| std::fs::read_dir(e.path()).unwrap().flatten())
+            .map(|f| f.path())
+            .find(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with(&format!("lib{krate}-")) && n.ends_with(".rlib"))
+            })
+            .expect("stored rlib")
+    };
+    let entry_file = stored("fcore");
+    let good = std::fs::read(&entry_file).unwrap();
+    let hit = build(&ws, &dir.join("t2"), Some(&store), &[]);
+    assert!(hit.misses.is_empty());
+    // Overwriting through the target dir is refused (skipped as root, which
+    // ignores modes) and the store entry is unchanged.
+    let linked = find_rlib(&dir.join("t2"), "fcore");
+    let is_link = {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(&linked).unwrap().ino() == std::fs::metadata(&entry_file).unwrap().ino()
+    };
+    if is_link {
+        let r = std::fs::OpenOptions::new().write(true).open(&linked);
+        let root = unsafe { libc::geteuid() } == 0;
+        assert!(root || r.is_err(), "a linked artifact opened for writing");
+        assert_eq!(std::fs::read(&entry_file).unwrap(), good);
+        // Defeat: make it writable and corrupt it through the target dir.
+        let mut perm = std::fs::metadata(&linked).unwrap().permissions();
+        perm.set_mode(0o644);
+        std::fs::set_permissions(&linked, perm).unwrap();
+        std::fs::write(&linked, b"corrupt").unwrap();
+        assert_eq!(std::fs::read(&entry_file).unwrap(), b"corrupt");
+        // The next hit sees a writable store file, rejects the entry and
+        // recompiles it: the store holds the good bytes again.
+        let again = build(&ws, &dir.join("t3"), Some(&store), &[]);
+        assert!(
+            again.misses.contains(&"fcore".to_string()),
+            "{:?}",
+            again.misses
+        );
+        assert_eq!(std::fs::read(stored("fcore")).unwrap(), good);
+        assert_eq!(run_app(&dir.join("t3")), "49");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }
