@@ -41,6 +41,7 @@ Two tracks run side by side. Loop work serves requirement 2 and does not wait fo
 
 ### Loop track
 
+0. **Find out why target directories reached about 800 GB** (`scout-why-rust-target-dirs-reached-800gb`, rank 80). The owner reported it on 2 November 2026. The earlier shared-store fix did not hold in the hand-run loop, and root `AGENTS.md` line 43 steers parallel workers to private target dirs. The scout inventories, assigns gigabytes to causes, and files the remedies. It deletes nothing.
 1. **Use the shared compile store for every build** (RES-01). `forge-rustc-cache` is installed at `~/.local/bin`. Only `forgectl run-ci` mounts it (`.forgectl.yaml:83`), and that command is paused. Run `forgectl cache enable` for this repository's worktree folder. Pass the wrapper and store into the hand-run CI-image command in `AGENTS.md`. Proof: a second worktree build of an unchanged tree compiles nothing, measured with the cache's own hit counts.
 2. **Measure disk by class on the node** (code-aware SDLC RM-6). The baseline is in the specification, section 5.
 
