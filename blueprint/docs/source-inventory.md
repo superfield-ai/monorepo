@@ -22,7 +22,7 @@ The validator checks YAML parsing, duplicate hashes and numbers, link targets, a
 
 | Source | Commit | Rules | Rights |
 | --- | --- | --- | --- |
-| A private static web front-end repository in the owner's org | `c6a87598` | `rules/blueprints/web.yaml` (domain WEB): 146 rules, being 18 threats, 35 principles, 45 design patterns, 3 architectures, 20 checklists, and 25 antipatterns. `rules/implementations/ts/web-ts.yaml` (domain IMPL-WEB): 45 implementation records. Changelog version 31. | The owner stated on 2 November 2026 that `silex-ai` is the owner's private organisation. |
+| A private static web front-end repository in the owner's org | `c6a87598` | `rules/blueprints/web.yaml` (domain WEB): 146 rules, being 18 threats, 35 principles, 45 design patterns, 3 architectures, 20 checklists, and 25 antipatterns. `rules/implementations/ts/web-ts.yaml` (domain IMPL-WEB): 45 implementation records. Changelog version 31. | The owner stated on 2 November 2026 that the source is the owner's private repository. |
 
 The WEB rules come from that repository's `docs/architecture.md`, `requirements.md`, `specification.md`, `testing.md`, `engineering-handbook.md`, `code-review-guide.md`, and `stack-experiments.md`. Its `docs/archive/` and `docs/code-reviews/` were read as context only, as the source of the rejected designs the antipatterns record. Product-specific content, the per-row status of its specification, and its dated experiment measurements were not imported. Rule text names neither the product nor the organisation.
 
