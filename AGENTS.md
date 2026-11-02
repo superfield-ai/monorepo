@@ -38,6 +38,7 @@ docker run --rm --network none --user "$(id -u):$(id -g)" -v "$PWD:$PWD" -w "$PW
   monorepo-ci bash scripts/ci-gates.sh <mode>
 ```
 
+- Register the build dir when you create it: `forgectl build-output register <id> "$d" --owner "ci-user:$USER"`. `forgectl adopt-merged` then releases it. `forgectl build-output release` frees only merged or abandoned features' dirs that nothing has open, never by age. A dir with no record is reported as unowned and kept.
 - Merge into `main` with git from the main checkout, only after the gates pass. Then record it: `forgectl adopt-merged <id> --commit <sha>`.
 - Push `main` to origin when the network allows.
 - Remove the worktree with `git worktree remove` once the branch is merged.

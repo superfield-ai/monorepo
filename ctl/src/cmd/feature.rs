@@ -231,6 +231,7 @@ pub(super) fn execute(
                         ),
                         None => println!("Adopted {} as merged at {} (on {}).", id, sha, trunk),
                     }
+                    super::build_output::release_feature(db, &id);
                     if let Some(code) = ci_exit.filter(|c| *c != 0) {
                         println!(
                             "  advisory: external CI exited {}; recorded as evidence, not a block.",

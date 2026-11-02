@@ -180,6 +180,7 @@ macro_rules! capability_families {
         #[allow(clippy::unneeded_struct_pattern)]
         pub fn required_capability(command: &Commands) -> Option<Capability> {
             match command {
+                Commands::BuildOutput { .. } => None,
                 Commands::FlakeAudit { command } => {
                     crate::cmd::flake_audit::required_capability(command)
                 }
