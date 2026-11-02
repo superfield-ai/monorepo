@@ -564,3 +564,16 @@ CREATE INDEX IF NOT EXISTS project_nodes_assertion_kind_idx
     ON nexum.project_nodes (assertion_kind)
     WHERE assertion_kind IS NOT NULL;
 
+
+-- ======================================================================
+-- workspace_id on every nexum table
+-- ======================================================================
+-- The master seed adds the tenant key in its row-level-security section. This seed has no row level security, so
+-- it adds the same nullable column here, and nexum.relations and nexum.page_revisions already carry theirs.
+ALTER TABLE nexum.corpora           ADD COLUMN IF NOT EXISTS workspace_id UUID;
+ALTER TABLE nexum.documents         ADD COLUMN IF NOT EXISTS workspace_id UUID;
+ALTER TABLE nexum.document_versions ADD COLUMN IF NOT EXISTS workspace_id UUID;
+ALTER TABLE nexum.blocks            ADD COLUMN IF NOT EXISTS workspace_id UUID;
+ALTER TABLE nexum.links             ADD COLUMN IF NOT EXISTS workspace_id UUID;
+ALTER TABLE nexum.entities          ADD COLUMN IF NOT EXISTS workspace_id UUID;
+ALTER TABLE nexum.job_queue         ADD COLUMN IF NOT EXISTS workspace_id UUID;
