@@ -1,7 +1,7 @@
 //! Superfield CLI — operator and agent commands.
 //!
-//! **Deprecated (owner decision, 2 November 2026).** This crate takes no new features and will be
-//! removed. See "Settled by the owner, 2 November 2026: the `sf-*` appliance crates are deprecated" in
+//! **Deprecated, 2 November 2026.** This crate takes no new features and will be
+//! removed. See "The `sf-*` appliance crates are deprecated, 2 November 2026" in
 //! `docs/engineering-strategy.md` section 3.
 //!
 //! This crate exposes the core CLI commands for both operators (humans managing
