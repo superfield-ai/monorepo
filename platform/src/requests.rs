@@ -153,6 +153,22 @@ pub struct SnapshotFile {
     pub path: String,
     pub size_bytes: u64,
     pub sha256: String,
+    /// The Git executable bit (mode 100755). Absent in manifests recorded before it was kept, which means false.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub executable: bool,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+impl SnapshotFile {
+    /// The line this file adds to the manifest digest. A file that is not executable adds the line it always
+    /// did, so a manifest recorded before the bit was kept still recomputes to its recorded digest.
+    pub fn digest_line(&self) -> String {
+        let x = if self.executable { ":x" } else { "" };
+        format!("{}:{}:{}{x}\n", self.path, self.size_bytes, self.sha256)
+    }
 }
 
 /// The authorized immutable source snapshot metadata and content manifest.
@@ -3202,253 +3218,7 @@ pub(crate) fn service_enabled(
     Ok(row[0].as_deref() == Some("t"))
 }
 
-/// Materialize or durably pin an authorized immutable source snapshot before accepting executable work.
-pub fn pin_and_materialize_snapshot(
-    root: &Path,
-    tenant: &str,
-    project_id: Option<&str>,
-    repo_name: &str,
-    commit_sha: &str,
-) -> Result<SnapshotManifest, (u16, Value)> {
-    let repo = root
-        .join("repos")
-        .join(tenant)
-        .join(format!("{repo_name}.git"));
-
-    // Verify commit exists and resolve tree SHA
-    let tree_out = Command::new("git")
-        .arg("--git-dir")
-        .arg(&repo)
-        .args(["rev-parse", "--verify", &format!("{commit_sha}^{{tree}}")])
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .output()
-        .map_err(|_| (500, json!({ "error": "git_exec_failed" })))?;
-    if !tree_out.status.success() {
-        return Err((422, json!({ "error": "commit_not_on_superfield_remote" })));
-    }
-    let tree_sha = String::from_utf8_lossy(&tree_out.stdout).trim().to_string();
-
-    // Inspect git tree entries using ls-tree -r -z -l
-    let ls_out = Command::new("git")
-        .arg("--git-dir")
-        .arg(&repo)
-        .args(["ls-tree", "-r", "-z", "-l", commit_sha])
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .output()
-        .map_err(|_| (500, json!({ "error": "git_exec_failed" })))?;
-    if !ls_out.status.success() {
-        return Err((422, json!({ "error": "invalid_commit_tree" })));
-    }
-
-    let mut files = Vec::new();
-    let mut file_contents = Vec::new();
-    let mut total_bytes: u64 = 0;
-
-    for chunk in ls_out.stdout.split(|&b| b == 0) {
-        if chunk.is_empty() {
-            continue;
-        }
-        let Some(tab_idx) = chunk.iter().position(|&b| b == b'\t') else {
-            continue;
-        };
-        let header_str = String::from_utf8_lossy(&chunk[..tab_idx]);
-        let path_str = String::from_utf8_lossy(&chunk[tab_idx + 1..]).to_string();
-
-        let parts: Vec<&str> = header_str.split_whitespace().collect();
-        if parts.len() < 3 {
-            continue;
-        }
-        let mode = parts[0];
-        let obj_type = parts[1];
-        let obj_sha = parts[2];
-
-        // 1. Submodule and network escape rejection
-        if mode == "160000"
-            || obj_type == "commit"
-            || path_str == ".gitmodules"
-            || path_str.ends_with("/.gitmodules")
-        {
-            return Err((
-                422,
-                json!({
-                    "error": "submodule_escape_rejected",
-                    "path": path_str
-                }),
-            ));
-        }
-
-        // 2. Traversal and malicious path rejection
-        if path_str.starts_with('/') || path_str.starts_with('\\') || path_str.contains('\\') {
-            return Err((
-                422,
-                json!({
-                    "error": "path_traversal_detected",
-                    "path": path_str
-                }),
-            ));
-        }
-        for comp in path_str.split('/') {
-            if comp == ".." || comp == "." || comp == ".git" {
-                return Err((
-                    422,
-                    json!({
-                        "error": "path_traversal_detected",
-                        "path": path_str
-                    }),
-                ));
-            }
-        }
-
-        // 3. Symlink escape rejection
-        if mode == "120000" {
-            let cat_out = Command::new("git")
-                .arg("--git-dir")
-                .arg(&repo)
-                .args(["cat-file", "blob", obj_sha])
-                .env("GIT_CONFIG_NOSYSTEM", "1")
-                .env("GIT_CONFIG_GLOBAL", "/dev/null")
-                .output()
-                .map_err(|_| (500, json!({ "error": "git_exec_failed" })))?;
-            let target = String::from_utf8_lossy(&cat_out.stdout).to_string();
-            if target.starts_with('/') || target.starts_with('\\') {
-                return Err((
-                    422,
-                    json!({
-                        "error": "symlink_escape_rejected",
-                        "path": path_str,
-                        "target": target
-                    }),
-                ));
-            }
-            let depth = path_str.split('/').count().saturating_sub(1);
-            let mut cur_depth = depth as isize;
-            for comp in target.split('/') {
-                if comp == ".." {
-                    cur_depth -= 1;
-                    if cur_depth < 0 {
-                        return Err((
-                            422,
-                            json!({
-                                "error": "symlink_escape_rejected",
-                                "path": path_str,
-                                "target": target
-                            }),
-                        ));
-                    }
-                } else if comp != "." && !comp.is_empty() {
-                    cur_depth += 1;
-                }
-            }
-            let sha256 = hex::encode(Sha256::digest(&cat_out.stdout));
-            total_bytes += cat_out.stdout.len() as u64;
-            files.push(SnapshotFile {
-                path: path_str.clone(),
-                size_bytes: cat_out.stdout.len() as u64,
-                sha256,
-            });
-            file_contents.push((path_str, cat_out.stdout));
-            continue;
-        }
-
-        // 4. Regular blob
-        let cat_out = Command::new("git")
-            .arg("--git-dir")
-            .arg(&repo)
-            .args(["cat-file", "blob", obj_sha])
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .output()
-            .map_err(|_| (500, json!({ "error": "git_exec_failed" })))?;
-        if !cat_out.status.success() {
-            return Err((500, json!({ "error": "git_cat_file_failed" })));
-        }
-
-        let sha256 = hex::encode(Sha256::digest(&cat_out.stdout));
-        total_bytes += cat_out.stdout.len() as u64;
-        files.push(SnapshotFile {
-            path: path_str.clone(),
-            size_bytes: cat_out.stdout.len() as u64,
-            sha256,
-        });
-        file_contents.push((path_str, cat_out.stdout));
-    }
-
-    // Bounded storage check
-    let (_, max_request, _) = crate::quota::artifact_limits();
-    if total_bytes > max_request {
-        return Err((
-            413,
-            json!({
-                "error": "quota_exceeded",
-                "limit": "snapshot_max_bytes"
-            }),
-        ));
-    }
-
-    // Build content manifest digest
-    files.sort_by(|a, b| a.path.cmp(&b.path));
-    let mut hasher = Sha256::new();
-    hasher.update(format!("tree:{tree_sha}\n"));
-    for f in &files {
-        hasher.update(format!("{}:{}:{}\n", f.path, f.size_bytes, f.sha256));
-    }
-    let manifest_digest = hex::encode(hasher.finalize());
-
-    // Durable git ref pin
-    let snapshot_id = uuid::Uuid::new_v4().to_string();
-    let pinned_ref = format!("refs/superfield/snapshots/{snapshot_id}");
-    let pin_out = Command::new("git")
-        .arg("--git-dir")
-        .arg(&repo)
-        .args(["update-ref", &pinned_ref, commit_sha])
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .output();
-    if !matches!(pin_out, Ok(o) if o.status.success()) {
-        return Err((500, json!({ "error": "git_pin_ref_failed" })));
-    }
-
-    // Materialize on disk with crash safety (write to .tmp- then atomic rename)
-    let snap_base = root.join("snapshots").join(tenant);
-    let snap_dir = snap_base.join(&snapshot_id);
-    let tmp_dir = snap_base.join(format!(".tmp-{}", snapshot_id));
-    if tmp_dir.exists() {
-        let _ = fs::remove_dir_all(&tmp_dir);
-    }
-    let tmp_files = tmp_dir.join("files");
-    fs::create_dir_all(&tmp_files).map_err(|_| dave::fail(500, "storage_failed"))?;
-
-    for (fpath, bytes) in &file_contents {
-        let dest = tmp_files.join(fpath);
-        if let Some(parent) = dest.parent() {
-            fs::create_dir_all(parent).map_err(|_| dave::fail(500, "storage_failed"))?;
-        }
-        fs::write(&dest, bytes).map_err(|_| dave::fail(500, "storage_failed"))?;
-    }
-
-    let manifest = SnapshotManifest {
-        snapshot_id: snapshot_id.clone(),
-        tenant_id: tenant.to_string(),
-        project_id: project_id.map(str::to_string),
-        repository: repo_name.to_string(),
-        commit_sha: commit_sha.to_string(),
-        tree_sha,
-        manifest_digest,
-        pinned_ref,
-        size_bytes: total_bytes,
-        files,
-    };
-    let manifest_bytes = serde_json::to_vec(&manifest)
-        .map_err(|_| dave::fail(500, "manifest_serialization_failed"))?;
-    fs::write(tmp_dir.join("manifest.json"), manifest_bytes)
-        .map_err(|_| dave::fail(500, "storage_failed"))?;
-
-    fs::rename(&tmp_dir, &snap_dir).map_err(|_| dave::fail(500, "storage_failed"))?;
-
-    Ok(manifest)
-}
+pub use crate::snapshot_admit::pin_and_materialize_snapshot;
 
 /// Whether a ref of the repository reaches `sha`.
 fn holds_commit(repo: &Path, sha: &str) -> bool {
