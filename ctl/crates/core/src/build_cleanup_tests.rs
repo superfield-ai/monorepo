@@ -343,3 +343,146 @@ fn refuses_a_merged_worktree_with_uncommitted_changes() {
     );
     let _ = std::fs::remove_dir_all(&base);
 }
+
+// ---- build-cleanup-tmp-target-dirs ----
+
+fn no_proc(_: &Path) -> Option<String> {
+    None
+}
+
+/// A cargo target dir `name` directly under `<home>/tmp`, files an hour old.
+fn tmp_target(home: &Path, name: &str) -> PathBuf {
+    let d = home.join("tmp").join(name);
+    std::fs::create_dir_all(d.join("debug")).unwrap();
+    std::fs::write(d.join("CACHEDIR.TAG"), "Signature: 8a477f597d28d172789f06886806bc55").unwrap();
+    let blob = d.join("debug/blob");
+    std::fs::write(&blob, vec![1u8; 8192]).unwrap();
+    age(&blob);
+    age(&d.join("CACHEDIR.TAG"));
+    d
+}
+
+#[test]
+fn tmp_sweep_dry_run_lists_bytes_per_dir_then_delete_removes() {
+    let home = scratch("tmp-sweep");
+    let a = tmp_target(&home, "cargo-target-a");
+    let b = tmp_target(&home, "b-target");
+    let tmp = home.join("tmp");
+    let (lines, ok) = sweep_tmp_targets(&home, &tmp, true, now(), &no_proc);
+    assert!(ok);
+    for d in [&a, &b] {
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("would remove") && l.contains(&d.display().to_string()) && l.contains(" bytes")),
+            "{lines:?}"
+        );
+        assert!(d.is_dir(), "a dry run deletes nothing");
+    }
+    let (lines, ok) = sweep_tmp_targets(&home, &tmp, false, now(), &no_proc);
+    assert!(ok, "{lines:?}");
+    assert!(!a.exists() && !b.exists());
+}
+
+#[test]
+fn tmp_sweep_never_touches_protected_or_foreign_folders() {
+    let home = scratch("tmp-protected");
+    let tmp = home.join("tmp");
+    let keep: Vec<PathBuf> = [
+        "claude-1003",
+        "my-keys-target",
+        "rm-target-lock-1",
+        "retarget-unit-noloader-9",
+    ]
+    .iter()
+    .map(|n| tmp_target(&home, n))
+    .collect();
+    // A folder that is not a cargo target stays too.
+    let plain = tmp.join("notes");
+    std::fs::create_dir_all(&plain).unwrap();
+    // A symlink to a target outside the home is never followed.
+    let outside = scratch("tmp-outside");
+    let foreign = tmp_target(&outside, "foreign-target");
+    std::os::unix::fs::symlink(&foreign, tmp.join("link-target")).unwrap();
+    // A tmp that is not directly under home is refused outright.
+    let other_tmp = outside.join("tmp");
+    let (lines, _) = sweep_tmp_targets(&home, &other_tmp, false, now(), &no_proc);
+    assert!(lines.iter().all(|l| !l.contains("removed foreign")), "{lines:?}");
+
+    let (lines, _) = sweep_tmp_targets(&home, &tmp, false, now(), &no_proc);
+    for d in keep.iter().chain([&plain, &foreign]) {
+        assert!(d.exists(), "{} was removed: {lines:?}", d.display());
+    }
+    assert!(foreign.join("debug/blob").is_file());
+    assert!(lines.iter().all(|l| !l.contains("claude-1003")), "{lines:?}");
+}
+
+#[test]
+fn tmp_sweep_names_a_path_it_cannot_remove() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = scratch("tmp-stuck");
+    let d = tmp_target(&home, "stuck-target");
+    // A read-only subdirectory stops its entries from being unlinked.
+    let sub = d.join("debug");
+    std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let (lines, ok) = sweep_tmp_targets(&home, &home.join("tmp"), false, now(), &no_proc);
+    std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o755)).unwrap();
+    if d.exists() {
+        assert!(!ok);
+        assert!(
+            lines.iter().any(|l| l.contains("could not remove") && l.contains(&d.display().to_string())),
+            "{lines:?}"
+        );
+    } else {
+        // Running as root: permissions do not bind, so nothing was stuck.
+        assert!(ok);
+    }
+}
+
+#[test]
+fn tmp_sweep_keeps_a_dir_a_live_cargo_process_uses() {
+    let home = scratch("tmp-live");
+    let d = tmp_target(&home, "live-target");
+    let live = |p: &Path| (p == d).then(|| "cargo pid 1 uses it".to_string());
+    let (lines, _) = sweep_tmp_targets(&home, &home.join("tmp"), false, now(), &live);
+    assert!(d.is_dir());
+    assert!(lines.iter().any(|l| l.contains("kept") && l.contains("pid 1")), "{lines:?}");
+}
+
+#[test]
+fn tmp_sweep_keeps_a_recently_written_dir() {
+    let home = scratch("tmp-recent");
+    let d = tmp_target(&home, "fresh-target");
+    std::fs::write(d.join("debug/new"), "x").unwrap();
+    let (_, _) = sweep_tmp_targets(&home, &home.join("tmp"), false, now(), &no_proc);
+    assert!(d.is_dir());
+}
+
+/// Defeat run: a held cargo lock keeps the dir, releasing it lets it go.
+#[test]
+fn tmp_sweep_defeat_run_held_lock_keeps_then_release_removes() {
+    let home = scratch("tmp-lock");
+    let d = tmp_target(&home, "locked-target");
+    let lock = d.join("debug/.cargo-lock");
+    std::fs::write(&lock, "").unwrap();
+    age(&lock);
+    let f = std::fs::File::open(&lock).unwrap();
+    f.lock().unwrap();
+    let tmp = home.join("tmp");
+    let (lines, _) = sweep_tmp_targets(&home, &tmp, false, now(), &no_proc);
+    assert!(d.is_dir(), "a held lock must keep the dir: {lines:?}");
+    assert!(lines.iter().any(|l| l.contains("is locked")), "{lines:?}");
+    f.unlock().unwrap();
+    drop(f);
+    let (lines, ok) = sweep_tmp_targets(&home, &tmp, false, now(), &no_proc);
+    assert!(ok, "{lines:?}");
+    assert!(!d.exists(), "released lock lets the sweep remove it");
+}
+
+#[test]
+fn protected_names() {
+    for n in ["claude-1", "x-KEY-y", "rm-target-lock-a", "retarget-unit-noloader-b", "superfield-worktrees"] {
+        assert!(tmp_name_is_protected(n), "{n}");
+    }
+    assert!(!tmp_name_is_protected("cargo-target-1"));
+}
