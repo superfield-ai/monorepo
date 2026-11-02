@@ -2,7 +2,7 @@
 
 Technical and implementation details for the Superfield appliance substrate. Product scope lives in [`prd.md`](./prd.md); the software required for the vision is derived from first principles in [`technical-requirements.md`](./technical-requirements.md); test strategy lives in [`testing.md`](./testing.md).
 
-> **Deprecated, 2 November 2026.** The `sf-*` crates and the `superfield` binary that this document describes are deprecated. They take no new features and will be removed. `nexum`, Sharp and fastenv are not deprecated. See "Settled by the owner, 2 November 2026: the `sf-*` appliance crates are deprecated" in [engineering-strategy.md](./engineering-strategy.md) section 3.
+> **Deprecated, 2 November 2026.** The `sf-*` crates and the `superfield` binary that this document describes are deprecated. They take no new features and will be removed. `nexum`, Sharp and fastenv are not deprecated. See "The `sf-*` appliance crates are deprecated, 2 November 2026" in [engineering-strategy.md](./engineering-strategy.md) section 3.
 
 > **Scope.** This document covers only components that carry forward into the appliance. The GitHub-based prototype orchestrator — GitOps control plane, planning/dev/doc loop internals, CLI command internals, GitHub App auth, control webapp implementation — was scaffolding used to prove the loop. Its designs are intentionally not documented here and must not be treated as appliance architecture; GitHub is never a requirement of the appliance (see `.agents/agent-warnings.md`). Prototype internals remain in git history.
 
