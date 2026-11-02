@@ -86,10 +86,10 @@ tar = "0.4"
 # The pkt-line encoder, so unit tests build Git requests and reports.
 gix-packetline = { version = "0.21.4", features = ["blocking-io"] }
 
-# The Stage 5 generated-surface checks: Melt validates and scopes a Chord surface, the demo adapter hands it to
-# Wham, and Wham's headless session draws it at a mobile and a desktop width. (melt-ui is a normal dependency.)
-melt-example-wham-demo = { path = "../melt/examples/wham-demo" }
-ui-core = { path = "../wham/crates/ui-core" }
-wham-test = { path = "../wham/crates/wham-test" }
+# The Stage 5 generated-surface checks: Melt validates and scopes a Chord surface, and the Alpine client of Melt's
+# reference web app (studio/chord-client-js) draws it in a real browser. The Chord server is studio's. The demo
+# renderer is plain HTML with Alpine.js. (melt-ui is a normal dependency.)
+melt-example-web-reference = { path = "../melt/examples/web-reference" }
+chord-server-rs = { path = "../studio/chord-server-rs" }
 # A websocket client for the Chrome DevTools Protocol, so a test drives a real browser.
 tungstenite = "0.29.0"

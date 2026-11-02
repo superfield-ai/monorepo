@@ -34,9 +34,9 @@ melt = ["wham", "anomaly", "ccsd", "fastenv", "studio"]
 # context (fastenv-job-telemetry). It reuses them and does not rewrite them.
 fastenv = ["anomaly"]
 # Platform is Melt's first customer. It may link Melt crates, never the other way round.
-# Its Stage 5 acceptance tests also draw a generated surface in Wham's headless session (ui-core, wham-test),
-# the renderer Melt's UI crate targets. Dev-dependencies only.
-platform = ["melt", "wham"]
+# Its Stage 5 acceptance tests draw a generated surface through the Alpine client of Melt's reference web app, and
+# serve it from studio's chord-server-rs (feature platform-demo-on-web-reference). Dev-dependencies only.
+platform = ["melt", "wham", "studio"]
 # core is the workspace root and any older Forge crate. The sf-* appliance crates were removed on 2 November 2026,
 # so no crate under crates/ maps to core now. The row stays for the root manifest.
 core = ["fastenv", "nexum", "sharp", "melt"]

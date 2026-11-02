@@ -1,44 +1,65 @@
 //! The Stage 5 generated-surface checks (`docs/engineering-strategy.md`, Stage 5 item 3; the
-//! `platform-app-hosting-acceptance` feature, M8). Platform declares a Chord spec for its repository list. Melt
-//! validates it against `runtimeVersion` 1 and scopes a surface to each actor's role. The demo adapter hands the
-//! scoped surface to Wham. Wham's headless session draws it at a mobile and at a desktop width. The test then reads
-//! what Wham drew, and acts through what Wham reported.
+//! `platform-app-hosting-acceptance` feature, M8, and `platform-demo-on-web-reference`). Platform declares a Chord
+//! spec for its repository list. Melt validates it against `runtimeVersion` 1 and scopes a surface to each actor's
+//! role. The scoped surface is then drawn by the Alpine client of the Melt reference web app
+//! (`melt/examples/web-reference`, which serves `studio/chord-client-js`) in a real headless Chromium, at a mobile
+//! and at a desktop width. The test signs in to the reference app as one actor, opens its Chord screen, reads what
+//! the browser drew, and acts through the drawn controls. The demo renderer is plain HTML with Alpine.js. The Wham
+//! path stays in `melt/examples/wham-demo` as research.
 //!
 //! 1. Schema: the spec passes the pinned validator. A spec with an unknown component, one with no version, and one
 //!    whose action names a capability outside the registry are rejected by the validator and by the service.
-//! 2. Action: a click on a drawn button reports the action id. The service applies it for a role that holds the grant.
-//! 3. Cross-actor: the editor and the viewer are served different surfaces. The viewer's Wham scene holds no control
-//!    the editor alone may use. The editor's page is refused for the viewer's offered set.
-//! 4. Accessibility: every control Wham drew has an accessible name, and the accessibility tree names it the same.
-//!    Every control is at least the minimum touch target.
-//! 5. Mobile and desktop: each class is served, drawn at its own width, and every widget stays inside the canvas.
+//! 2. Action: a click on a drawn button dispatches the action id in the browser. The service applies it for a role
+//!    that holds the grant.
+//! 3. Cross-actor: the operator, the editor and the viewer are served different surfaces. The viewer's page holds no
+//!    control the editor alone may use.
+//! 4. Accessibility: every control the browser drew has an accessible name and is at least the minimum touch target.
+//! 5. Mobile and desktop: each class is served, drawn at its own width, and nothing overflows the viewport.
 //! 6. Unprivileged: an action the role does not hold has no control on its surface. An event for it, forced past the
 //!    renderer, is denied by the service with the normative Chord reason. A denied action changes nothing.
+//! 7. Defeat run: a granted action dropped from the role is absent from the drawn page, and the browser check
+//!    reports it missing.
 //!
-//! The mapping from a scoped Chord node to a wire node is Platform's: which surfaces exist, and what a data table
-//! holds, is Platform policy. It runs here, in the test, over the spec's own nodes. Nothing is canned: the page Wham
+//! The Chord server the page connects to serves the role-scoped spec: its `surfaces` are the surfaces the service
+//! scoped for that role, and its documents are Platform's repository rows. Nothing is canned: the page the browser
 //! draws is built from the scoped surface the service returned.
+//!
+//! Needs `bun` (it builds the reference app's bundle) and a Chromium (`CDP_CHROME_BIN` or a Playwright build). A
+//! test fails and never skips when one is missing.
 
-use melt_example_wham_demo::{adapt, draw, AdaptError, Event, Offered, State};
-use melt_ui::wire::{Column, Node, Row};
+mod common;
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{Arc, OnceLock};
+
+use chord_server_rs::server::{serve as serve_chord, BuildOpts};
+use chord_server_rs::vamp::Contract;
+use common::chromium::Chromium;
+use melt_auth::authenticator::{apply, Authenticator, RevocationStore};
+use melt_auth::token::{generate_signing_key, Issuer, Verifier};
+use melt_core::Redacted;
+use melt_cred::kms::Kms;
+use melt_example_web_reference::dist::Dist;
+use melt_example_web_reference::{App, AppConfig, OutsideService, User};
+use melt_http::Server;
+use melt_pg::{ConnectOptions, Connection, Pool};
+use melt_runtime::testpg::{TestPg, DATABASE, USER};
+use melt_telemetry::client::{ClientTelemetry, ClientTelemetryConfig};
 use melt_ui::{
-    ActionError, Observation, RoleScopedSurface, SurfaceClass, UiService, UiServiceError,
-    Validator, WireMessage,
+    ActionError, Observation, RoleScopedSurface, SurfaceClass, UiService, UiServiceError, Validator,
 };
 use serde_json::{json, Value};
-use ui_core::ui::WidgetKind;
-use wham_test::{assert_accessible_label, click_at, FrameResult, Session, Size};
+use tokio::net::TcpListener;
+use tokio::sync::oneshot;
 
-/// A touch target no smaller than this passes (WCAG 2.2, target size minimum, in logical pixels).
-const MIN_TARGET: f32 = 24.0;
-const MOBILE: Size = Size {
-    width: 390,
-    height: 844,
-};
-const DESKTOP: Size = Size {
-    width: 1280,
-    height: 900,
-};
+/// A touch target no smaller than this passes (WCAG 2.2, target size minimum, in CSS pixels).
+const MIN_TARGET: f64 = 24.0;
+/// The viewport widths. The Chord client treats 720px and under as mobile.
+const MOBILE: (u32, u32) = (390, 844);
+const DESKTOP: (u32, u32) = (1280, 900);
+const PASSWORD: &str = "correct horse";
+const TENANT: &str = "tenant-a";
 
 /// Platform's repository list as a Chord spec.
 fn spec() -> Value {
@@ -61,7 +82,7 @@ fn spec() -> Value {
                     { "component": "heading", "props": { "text": "Repositories" } },
                     {
                         "component": "data-table",
-                        "bind": "Repository",
+                        "bind": "session.documents",
                         "props": { "columns": ["id", "name", "visibility"] }
                     },
                     { "component": "action", "action": "navigate", "props": { "label": "Open repository" } },
@@ -73,7 +94,7 @@ fn spec() -> Value {
                 "component": "stack",
                 "props": { "direction": "column" },
                 "children": [
-                    { "component": "data-table", "bind": "Repository", "props": { "columns": ["name"] } },
+                    { "component": "data-table", "bind": "session.documents", "props": { "columns": ["name"] } },
                     { "component": "action", "action": "navigate", "props": { "label": "Open repository" } },
                     { "component": "action", "action": "save", "props": { "label": "Save repository", "variant": "primary" } }
                 ]
@@ -92,93 +113,253 @@ fn spec() -> Value {
     })
 }
 
-/// Platform's rows for the table: the repositories one tenant owns.
-fn repositories() -> Vec<(&'static str, [&'static str; 3])> {
-    vec![
-        ("r1", ["r1", "blank", "private"]),
-        ("r2", ["r2", "second", "internal"]),
-    ]
-}
-
-/// Map a scoped Chord surface to the wire message Wham draws. Every node comes from the scoped surface, so a node
-/// the service pruned is not in the page.
-fn page(scoped: &RoleScopedSurface, title: &str) -> WireMessage {
-    let children = scoped.surface["children"].as_array().expect("children");
-    let mut title = title.to_string();
-    let mut nodes = Vec::new();
-    for c in children {
-        match c["component"].as_str().unwrap() {
-            "heading" => title = c["props"]["text"].as_str().unwrap().to_string(),
-            "data-table" => {
-                let columns: Vec<String> = c["props"]["columns"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .map(|v| v.as_str().unwrap().to_string())
-                    .collect();
-                let all = ["id", "name", "visibility"];
-                let pick: Vec<usize> = columns
-                    .iter()
-                    .map(|c| all.iter().position(|a| a == c).unwrap())
-                    .collect();
-                nodes.push(Node::Table {
-                    id: c["bind"].as_str().unwrap().to_lowercase(),
-                    columns: columns
-                        .iter()
-                        .map(|name| Column {
-                            id: name.clone(),
-                            label: name.clone(),
-                            sortable: false,
-                            filterable: false,
-                        })
-                        .collect(),
-                    rows: repositories()
-                        .into_iter()
-                        .map(|(id, cells)| Row {
-                            id: id.into(),
-                            cells: pick.iter().map(|i| cells[*i].to_string()).collect(),
-                        })
-                        .collect(),
-                    sort: None,
-                    filters: vec![],
-                });
-            }
-            "action" => nodes.push(Node::ActionButton {
-                id: c["action"].as_str().unwrap().to_string(),
-                label: c["props"]["label"].as_str().unwrap().to_string(),
-                primary: c["props"]["variant"] == "primary",
-            }),
-            other => panic!("Platform maps no component {other}"),
-        }
-    }
-    let msg = WireMessage::new(Node::Screen {
-        title,
-        children: nodes,
-    });
-    // The page crosses the wire as JSON, so the check reads it back through melt-ui's own validator.
-    WireMessage::from_json(&msg.to_json()).expect("a valid wire message")
-}
-
-fn offered(scoped: &RoleScopedSurface) -> Offered {
-    Offered::from_ids(scoped.offered_actions.iter().map(|a| a.name.as_str()))
-}
-
-/// Draw a scoped surface in Wham at `size`, and return the first frame with the session that drew it.
-fn drawn(
-    scoped: &RoleScopedSurface,
-    size: Size,
-) -> (Session, FrameResult, melt_example_wham_demo::Adapted, State) {
-    let adapted = adapt(&page(scoped, "Repositories"), &offered(scoped)).expect("wham adapts it");
-    let mut state = State::new(&adapted);
-    let mut session = Session::new(size);
-    let frame = session.next_frame(vec![], 0.0, |ui| {
-        draw(&adapted, &mut state, ui);
-    });
-    (session, frame, adapted, state)
+/// Platform's rows for the table: the repositories one tenant owns. They are the Chord server's documents, which
+/// the table binds as `session.documents`.
+fn repositories() -> Value {
+    json!({ "documents": [
+        { "id": "r1", "name": "blank", "visibility": "private" },
+        { "id": "r2", "name": "second", "visibility": "internal" }
+    ] })
 }
 
 fn service() -> UiService {
     UiService::new(spec()).expect("the spec is valid")
+}
+
+fn web_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../melt/examples/web-reference/web")
+}
+
+/// The reference app's bundle, built once per test binary with the command its documentation names.
+fn dist_dir() -> &'static Path {
+    static DIST: OnceLock<PathBuf> = OnceLock::new();
+    DIST.get_or_init(|| {
+        let out = Path::new(env!("CARGO_TARGET_TMPDIR")).join("platform-demo-dist");
+        let output = Command::new("bun")
+            .args(["--no-install", "tools/build.ts"])
+            .current_dir(web_dir())
+            .env("WEB_REFERENCE_OUT", &out)
+            .output()
+            .expect("bun must be on PATH to build the reference app's bundle");
+        assert!(
+            output.status.success(),
+            "the web build failed:\n{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        out
+    })
+}
+
+fn pg_options(pg: &TestPg) -> ConnectOptions {
+    ConnectOptions {
+        host: pg.host.into(),
+        port: pg.port,
+        user: USER.into(),
+        password: Redacted::new(pg.password.clone()),
+        database: DATABASE.into(),
+        timeout: Some(melt_runtime::testpg::CLIENT_TIMEOUT),
+        statement_timeout: None,
+    }
+}
+
+/// The spec the Chord server serves for `role`: Platform's spec, with each surface replaced by the surface the
+/// service scoped for that role. A control the role does not hold is not in the spec the browser receives.
+fn browser_spec(svc: &UiService, source: &Value, role: &str) -> Value {
+    let mut out = source.clone();
+    for (class, key) in [
+        (SurfaceClass::Desktop, "desktop"),
+        (SurfaceClass::Mobile, "mobile"),
+    ] {
+        let scoped: RoleScopedSurface = svc.serve_surface(role, class).unwrap();
+        out["surfaces"][key] = scoped.surface;
+    }
+    out
+}
+
+async fn serve(server: Server) -> (String, oneshot::Sender<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stop, stopped) = oneshot::channel::<()>();
+    tokio::spawn(async move {
+        server
+            .serve(listener, async {
+                let _ = stopped.await;
+            })
+            .await
+            .unwrap();
+    });
+    (format!("http://{addr}"), stop)
+}
+
+/// The reference app, signed in for by one actor who holds `role`, with a Chord server on `chord_spec`.
+struct Rig {
+    base: String,
+    _pg: TestPg,
+    _stops: Vec<oneshot::Sender<()>>,
+}
+
+async fn rig(chord_spec: Value, role: &str) -> Rig {
+    let pg = melt_runtime::testpg::start();
+    apply(&mut Connection::connect(&pg_options(&pg)).unwrap()).unwrap();
+    let pool = Pool::new(pg_options(&pg), 4);
+
+    let chord_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../studio/chord");
+    let contract = Contract::load(&chord_dir).unwrap();
+    let (addr, forever) = serve_chord(
+        "127.0.0.1",
+        0,
+        BuildOpts {
+            base_spec: chord_spec,
+            doc_seed: repositories(),
+            fixtures_dir: None,
+            chord_dir,
+            schema_json: contract.schema_json.clone(),
+            capabilities_json: contract.capabilities_json.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    tokio::spawn(forever);
+
+    // The app's outside service is not used by the Chord screen. It is configured because the app requires one.
+    let kms = Kms::new(vec![(1, [7u8; 32])]).unwrap();
+    let outside_url = "http://127.0.0.1:9".to_string();
+    let envelope = kms
+        .encrypt("platform-demo/outside", &outside_url, b"unused")
+        .unwrap();
+    let telemetry = Arc::new(
+        ClientTelemetry::new(ClientTelemetryConfig::new(
+            "http://127.0.0.1:9",
+            vec![(TENANT.into(), "unused-token".into())],
+        ))
+        .unwrap(),
+    );
+    let issuer = Issuer::new(generate_signing_key().unwrap(), "k1");
+    let keys = vec![("k1".to_string(), issuer.verifying_key())];
+    let cfg = AppConfig {
+        dist: Dist::load(dist_dir()).unwrap(),
+        chord_ws: format!("ws://{addr}/ws"),
+        chord_session: "platform-demo".into(),
+        users: vec![User {
+            name: "actor".into(),
+            password: Redacted::new(PASSWORD.into()),
+            chord_role: role.into(),
+        }],
+        kms: Arc::new(kms),
+        outside: OutsideService {
+            base_url: outside_url.clone(),
+            envelope,
+            key_id: "platform-demo/outside".into(),
+            context: outside_url,
+        },
+        tenant: TENANT.into(),
+        telemetry,
+        authenticator: Authenticator::new(Verifier::new(keys.clone()), RevocationStore::new(pool)),
+        issuer,
+        session_ttl_secs: 600,
+    };
+    let app = App::new(cfg, Verifier::new(keys)).unwrap();
+    let (base, stop) = serve(Server::new(app.router())).await;
+    Rig {
+        base,
+        _pg: pg,
+        _stops: vec![stop],
+    }
+}
+
+/// Open the reference app at `size`, sign in, open the Chord screen, and wait until the surface is drawn.
+fn open(rig: &Rig, size: (u32, u32)) -> Chromium {
+    let mut ch = Chromium::launch();
+    ch.call(
+        "Emulation.setDeviceMetricsOverride",
+        json!({ "width": size.0, "height": size.1, "deviceScaleFactor": 1, "mobile": false }),
+    );
+    ch.navigate(&format!("{}/", rig.base));
+    ch.wait_for(
+        "the sign-in form",
+        "!!document.querySelector('form[action=\"/api/login\"]')",
+    );
+    ch.eval(&format!(
+        "(() => {{ const f = document.querySelector('form'); f.username.value = 'actor'; \
+         f.password.value = '{PASSWORD}'; f.requestSubmit(); return 'ok'; }})()"
+    ));
+    ch.wait_for(
+        "the Home screen",
+        "document.querySelector('h1.screen-heading')?.textContent === 'Home'",
+    );
+    ch.eval("(location.hash = '#/chord', 'ok')");
+    ch.wait_for(
+        "the Chord screen",
+        "document.querySelector('h1.screen-heading')?.textContent === 'Chord surface'",
+    );
+    ch.wait_for(
+        "the surface to draw from the Chord server",
+        "window.__SF_STORE__?.online === true && document.querySelectorAll('[data-sf-component]').length > 2 \
+         && document.querySelectorAll('#app-surface td').length > 0",
+    );
+    ch
+}
+
+/// What the browser drew inside the Chord surface.
+const INSPECT: &str = "(() => { \
+    const host = document.querySelector('#app-surface'); \
+    const box = (e) => { const r = e.getBoundingClientRect(); return { w: r.width, h: r.height, x: r.left, right: r.right }; }; \
+    const name = (e) => (e.getAttribute('aria-label') || (e.labels && e.labels[0] && e.labels[0].textContent) || e.textContent || '').trim(); \
+    return { \
+      width: window.innerWidth, \
+      overflow: document.documentElement.scrollWidth - window.innerWidth, \
+      text: host.innerText, \
+      controls: [...host.querySelectorAll('button, input, textarea, select')].map((e) => ({ tag: e.tagName.toLowerCase(), name: name(e), ...box(e) })), \
+      tables: [...host.querySelectorAll('table')].map((t) => ({ label: t.getAttribute('aria-label') || '', \
+        headers: [...t.querySelectorAll('th')].map((x) => x.textContent), \
+        cells: [...t.querySelectorAll('td')].map((x) => x.textContent) })), \
+      diagnostics: window.__SF_DIAGNOSTICS__ || [] }; })()";
+
+struct Drawn(Value);
+
+impl Drawn {
+    fn read(ch: &mut Chromium) -> Drawn {
+        Drawn(ch.eval(INSPECT))
+    }
+    fn buttons(&self) -> Vec<String> {
+        self.0["controls"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|c| c["tag"] == "button")
+            .map(|c| c["name"].as_str().unwrap().to_string())
+            .collect()
+    }
+    fn text(&self) -> &str {
+        self.0["text"].as_str().unwrap()
+    }
+    /// The browser check: every label in `expected` is a drawn control. The error names the first one absent.
+    fn expect_controls(&self, expected: &[&str]) -> Result<(), String> {
+        let drawn = self.buttons();
+        for want in expected {
+            if !drawn.iter().any(|d| d == want) {
+                return Err(format!(
+                    "the browser drew no control named {want:?}; it drew {drawn:?}"
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Draw `role`'s scoped surface for `class` in a real browser and read it.
+async fn drawn_for(role: &str, class: SurfaceClass) -> (Chromium, Drawn, Rig) {
+    let svc = service();
+    let rig = rig(browser_spec(&svc, &spec(), role), role).await;
+    let size = if class == SurfaceClass::Desktop {
+        DESKTOP
+    } else {
+        MOBILE
+    };
+    let mut ch = open(&rig, size);
+    let drawn = Drawn::read(&mut ch);
+    (ch, drawn, rig)
 }
 
 #[test]
@@ -213,140 +394,125 @@ fn schema_the_spec_passes_and_a_broken_spec_is_rejected_by_the_validator_and_the
     assert!(UiService::new(unknown_capability).is_err());
 }
 
-#[test]
-fn action_a_click_on_a_drawn_button_reports_its_id_and_the_service_applies_it_for_the_role() {
-    let svc = service();
-    let editor = svc.serve_surface("editor", SurfaceClass::Desktop).unwrap();
-    let (mut session, first, adapted, mut state) = drawn(&editor, DESKTOP);
-    let save = first.widget("Save repository").expect("a save control");
-    assert_eq!(save.kind, WidgetKind::Button);
-    let at = save.rect.center();
-    let mut events = vec![];
-    session.next_frame(click_at(at), 16.0, |ui| {
-        events = draw(&adapted, &mut state, ui)
-    });
-    assert_eq!(events, vec![Event::Action("save".into())]);
+#[tokio::test(flavor = "multi_thread")]
+async fn action_a_click_on_a_drawn_button_dispatches_its_id_and_the_service_applies_it_for_the_role(
+) {
+    let (mut ch, drawn, _rig) = drawn_for("editor", SurfaceClass::Desktop).await;
+    drawn
+        .expect_controls(&["Save repository"])
+        .expect("the editor holds save");
+    // Record what the Chord client dispatches, then click the drawn button as a person would.
+    ch.eval(
+        "(() => { const rt = window.__SF_RUNTIME_INSTANCE__; window.__dispatched = []; const orig = rt.dispatch.bind(rt); \
+         rt.dispatch = (n, p) => { window.__dispatched.push(n); return orig(n, p); }; return 'ok'; })()",
+    );
+    ch.eval(
+        "(() => { [...document.querySelectorAll('#app-surface button')] \
+         .find((b) => b.getAttribute('aria-label') === 'Save repository').click(); return 'ok'; })()",
+    );
+    let dispatched = ch.eval("window.__dispatched");
+    assert_eq!(dispatched, json!(["save"]));
 
-    let Event::Action(id) = &events[0] else {
-        unreachable!()
-    };
+    let svc = service();
     let done = svc
-        .execute_action("editor", id, Some(&json!({ "name": "blank" })))
+        .execute_action("editor", "save", Some(&json!({ "name": "blank" })))
         .expect("the editor holds entity.save");
     assert!(done.applied);
     assert_eq!(done.capability, "entity.save");
 }
 
-#[test]
-fn cross_actor_each_actor_is_drawn_only_what_their_role_holds() {
-    let svc = service();
-    let operator = svc
-        .serve_surface("operator", SurfaceClass::Desktop)
-        .unwrap();
-    let editor = svc.serve_surface("editor", SurfaceClass::Desktop).unwrap();
-    let viewer = svc.serve_surface("viewer", SurfaceClass::Desktop).unwrap();
-
-    let (_, op_frame, _, _) = drawn(&operator, DESKTOP);
-    let (_, ed_frame, _, _) = drawn(&editor, DESKTOP);
-    let (_, vw_frame, _, _) = drawn(&viewer, DESKTOP);
-    let buttons = |f: &FrameResult| f.count_kind(WidgetKind::Button);
+#[tokio::test(flavor = "multi_thread")]
+async fn cross_actor_each_actor_is_drawn_only_what_their_role_holds() {
+    let mut seen = Vec::new();
+    for role in ["operator", "editor", "viewer"] {
+        let (_ch, drawn, _rig) = drawn_for(role, SurfaceClass::Desktop).await;
+        seen.push((role, drawn));
+    }
+    let buttons = |i: usize| seen[i].1.buttons();
     assert_eq!(
-        (buttons(&op_frame), buttons(&ed_frame), buttons(&vw_frame)),
-        (3, 2, 1)
+        (buttons(0).len(), buttons(1).len(), buttons(2).len()),
+        (3, 2, 1),
+        "{:?}",
+        seen.iter()
+            .map(|(r, d)| (*r, d.buttons()))
+            .collect::<Vec<_>>()
     );
-    assert!(op_frame.widget("Publish catalog").is_some());
-    assert!(ed_frame.widget("Publish catalog").is_none());
-    assert!(vw_frame.widget("Save repository").is_none());
-    assert!(!vw_frame.has_text("Save repository"));
-    assert!(vw_frame.widget("Open repository").is_some());
-
-    // The editor's page does not draw for the viewer: the viewer was not offered `save`, so Wham refuses it
-    // rather than drawing a control the viewer cannot use.
-    let err = adapt(&page(&editor, "Repositories"), &offered(&viewer))
-        .expect_err("save is not offered to the viewer");
-    assert_eq!(err, AdaptError::UnprivilegedAction("save".into()));
+    seen[0].1.expect_controls(&["Publish catalog"]).unwrap();
+    assert!(seen[1].1.expect_controls(&["Publish catalog"]).is_err());
+    assert!(seen[2].1.expect_controls(&["Save repository"]).is_err());
+    assert!(!seen[2].1.text().contains("Save repository"));
+    seen[2].1.expect_controls(&["Open repository"]).unwrap();
 }
 
-#[test]
-fn accessibility_every_control_has_a_name_in_the_tree_and_a_usable_target() {
-    let svc = service();
+#[tokio::test(flavor = "multi_thread")]
+async fn accessibility_every_control_has_a_name_and_a_usable_target() {
     for class in [SurfaceClass::Desktop, SurfaceClass::Mobile] {
-        let editor = svc.serve_surface("editor", class).unwrap();
-        let size = if class == SurfaceClass::Desktop {
-            DESKTOP
-        } else {
-            MOBILE
-        };
-        let (_, frame, _, _) = drawn(&editor, size);
-        let controls: Vec<_> = frame
-            .widgets
-            .iter()
-            .filter(|w| {
-                matches!(
-                    w.kind,
-                    WidgetKind::Button | WidgetKind::TextInput | WidgetKind::Select
-                )
-            })
-            .collect();
+        let (_ch, drawn, _rig) = drawn_for("editor", class).await;
+        let controls = drawn.0["controls"].as_array().unwrap();
         assert!(!controls.is_empty(), "{class:?} drew no control");
-        for w in controls {
+        for c in controls {
+            let name = c["name"].as_str().unwrap();
             assert!(
-                !w.label.trim().is_empty(),
-                "{class:?}: an unnamed {:?}",
-                w.kind
+                !name.trim().is_empty(),
+                "{class:?}: an unnamed {}",
+                c["tag"]
             );
-            assert_accessible_label(&frame, w.id, &w.label);
+            let (w, h) = (c["w"].as_f64().unwrap(), c["h"].as_f64().unwrap());
             assert!(
-                w.rect.h >= MIN_TARGET && w.rect.w >= MIN_TARGET,
-                "{class:?}: {:?} is {}x{}, under the {MIN_TARGET}px target",
-                w.label,
-                w.rect.w,
-                w.rect.h
+                w >= MIN_TARGET && h >= MIN_TARGET,
+                "{class:?}: {name:?} is {w}x{h}, under the {MIN_TARGET}px target"
             );
         }
+        for t in drawn.0["tables"].as_array().unwrap() {
+            assert!(
+                !t["label"].as_str().unwrap().trim().is_empty(),
+                "{class:?}: a table has no accessible name"
+            );
+        }
+        assert_eq!(drawn.0["diagnostics"], json!([]), "{class:?}");
     }
 }
 
-#[test]
-fn mobile_and_desktop_each_draw_their_own_surface_inside_their_own_canvas() {
-    let svc = service();
-    let desktop = svc.serve_surface("editor", SurfaceClass::Desktop).unwrap();
-    let mobile = svc.serve_surface("editor", SurfaceClass::Mobile).unwrap();
-    assert_eq!(desktop.surface_class, SurfaceClass::Desktop);
-    assert_eq!(mobile.surface_class, SurfaceClass::Mobile);
-
-    let (_, d, _, _) = drawn(&desktop, DESKTOP);
-    let (_, m, _, _) = drawn(&mobile, MOBILE);
+#[tokio::test(flavor = "multi_thread")]
+async fn mobile_and_desktop_each_draw_their_own_surface_inside_their_own_viewport() {
+    let (_d, desktop, _r1) = drawn_for("editor", SurfaceClass::Desktop).await;
+    let (_m, mobile, _r2) = drawn_for("editor", SurfaceClass::Mobile).await;
+    assert_eq!(desktop.0["width"], DESKTOP.0);
+    assert_eq!(mobile.0["width"], MOBILE.0);
     // Desktop carries the heading and all three data columns. Mobile carries the one column the spec names.
-    assert!(d.has_text("Repositories") && d.has_text("visibility"));
-    assert!(m.has_text("name") && !m.has_text("visibility"));
-    assert!(d.has_text("blank") && m.has_text("blank"));
-    for (name, frame, size) in [("desktop", &d, DESKTOP), ("mobile", &m, MOBILE)] {
+    assert!(desktop.text().contains("Repositories"));
+    let columns = |d: &Drawn| d.0["tables"][0]["headers"].clone();
+    assert_eq!(columns(&desktop), json!(["id", "name", "visibility"]));
+    assert_eq!(columns(&mobile), json!(["name"]));
+    for (name, d) in [("desktop", &desktop), ("mobile", &mobile)] {
+        assert!(d.0["tables"][0]["cells"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c == "blank"));
+        d.expect_controls(&["Save repository"]).unwrap();
         assert!(
-            frame.widget("Save repository").is_some(),
-            "{name}: no save control"
+            d.0["overflow"].as_i64().unwrap() <= 0,
+            "{name}: the page is wider than the viewport"
         );
-        for w in &frame.widgets {
+        for c in d.0["controls"].as_array().unwrap() {
             assert!(
-                w.rect.x >= -0.5 && w.rect.x + w.rect.w <= size.width as f32 + 0.5,
-                "{name}: {:?} ({:?}) leaves the {}px canvas: x={} w={}",
-                w.label,
-                w.kind,
-                size.width,
-                w.rect.x,
-                w.rect.w
+                c["x"].as_f64().unwrap() >= -0.5
+                    && c["right"].as_f64().unwrap() <= d.0["width"].as_f64().unwrap() + 0.5,
+                "{name}: {} leaves the viewport",
+                c["name"]
             );
         }
     }
 }
 
-#[test]
-fn unprivileged_an_action_the_role_lacks_has_no_control_and_is_denied_when_forced() {
-    let svc = service();
-    let viewer = svc.serve_surface("viewer", SurfaceClass::Desktop).unwrap();
-    let (_, frame, _, _) = drawn(&viewer, DESKTOP);
-    assert!(frame.widget("Save repository").is_none());
+#[tokio::test(flavor = "multi_thread")]
+async fn unprivileged_an_action_the_role_lacks_has_no_control_and_is_denied_when_forced() {
+    let (_ch, drawn, _rig) = drawn_for("viewer", SurfaceClass::Desktop).await;
+    assert!(drawn.expect_controls(&["Save repository"]).is_err());
+    assert!(!drawn.text().contains("Save repository"));
 
+    let svc = service();
     // Forced past the renderer, as a hostile client would send it: the service still refuses.
     let err = svc
         .execute_action("viewer", "save", Some(&json!({ "name": "Malicious edit" })))
@@ -369,4 +535,28 @@ fn unprivileged_an_action_the_role_lacks_has_no_control_and_is_denied_when_force
         svc.execute_action("intruder", "navigate", None),
         Err(ActionError::UnknownRole { .. })
     ));
+}
+
+/// Defeat run: drop a granted action from the role, and the browser check finds the control absent. The check
+/// passes on the real spec first, so the failure is the dropped grant and nothing else.
+#[tokio::test(flavor = "multi_thread")]
+async fn defeat_a_dropped_grant_is_absent_from_the_drawn_page_and_the_browser_check_says_so() {
+    let expected = ["Open repository", "Save repository"];
+
+    let (_ch, whole, _rig) = drawn_for("editor", SurfaceClass::Desktop).await;
+    whole
+        .expect_controls(&expected)
+        .expect("the real spec draws every granted control");
+
+    let mut dropped = spec();
+    dropped["roles"]["editor"] = json!(["navigate"]);
+    let svc = UiService::new(dropped.clone()).unwrap();
+    let rig = rig(browser_spec(&svc, &dropped, "editor"), "editor").await;
+    let mut ch = open(&rig, DESKTOP);
+    let defeated = Drawn::read(&mut ch);
+    let err = defeated
+        .expect_controls(&expected)
+        .expect_err("the browser check must find the dropped grant absent");
+    assert!(err.contains("Save repository"), "{err}");
+    assert!(!defeated.text().contains("Save repository"));
 }
