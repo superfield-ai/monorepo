@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Fail when a test in nexum or sf-db gets its database outside melt testpg, or skips.
 
-nexum's and sf-db's database tests get Postgres from melt testpg through sf_db::testdb, and no
+nexum's database tests get Postgres from melt testpg through nexum::testdb, sf-db's through sf_db::testdb, and no
 test skips (docs/architecture.md, "How a test gets a database"). This gate reads their test code
 and refuses what the old harness did:
 

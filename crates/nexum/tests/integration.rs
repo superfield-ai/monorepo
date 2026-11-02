@@ -1,7 +1,7 @@
 //! Integration tests for the `nexum` crate against a live Postgres instance.
 //!
 //! Each test gets its own database with the master seed applied, from melt
-//! testpg (`sf_db::testdb`), and loads the governed weights from
+//! testpg (`nexum::testdb`), and loads the governed weights from
 //! `NEXUM_MODEL_DIR`. No test skips: a cluster that cannot start, a failed
 //! seed, or missing weights fail the test by name. Each test still isolates its
 //! data via unique UUIDs and cleans up after itself.
@@ -30,12 +30,12 @@ use nexum::ai_link::process_ai_links;
 use nexum::dedup::content_hash;
 use nexum::embed::Embedder;
 use nexum::parse::Format;
+use nexum::testdb;
 use nexum::{
     edge_semantic_search, error_to_cause_chain, fulltext_search, graph_search, ingest_document,
     semantic_search, EdgeProbe, EdgeSemanticOptions, FullTextOptions, GraphOptions, IngestOptions,
     SemanticOptions,
 };
-use sf_db::testdb;
 use sqlx::PgPool;
 use uuid::Uuid;
 

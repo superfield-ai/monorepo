@@ -221,19 +221,15 @@ mod tests {
         assert_eq!(chain.decision.entity_type, "change");
     }
 
-    // ── Integration tests (a seeded database from sf_db::testdb) ─────────────
+    // ── Integration tests (a seeded database from crate::testdb) ─────────────
 
     /// A decision with a complete motivating chain resolves every hop.
     ///
-    /// Runs on a seeded database from `sf_db::testdb`.
+    /// Runs on a seeded database from `crate::testdb`.
     #[tokio::test]
     async fn decision_chain_resolves_full_chain_on_seeded_data() {
-        use sf_db::config::DbConfig;
-        use sf_db::pool::connect;
-
-        let db = sf_db::testdb::seeded();
-        let cfg = DbConfig::from_url(db.url()).expect("test database url");
-        let pool = connect(&cfg).await.expect("pool creation failed");
+        let db = crate::testdb::seeded();
+        let pool = db.pool().await;
 
         let decision_id = seed_full_decision_chain(&pool).await;
 
@@ -251,15 +247,11 @@ mod tests {
 
     /// A decision with no motivating error returns an empty-but-valid chain.
     ///
-    /// Runs on a seeded database from `sf_db::testdb`.
+    /// Runs on a seeded database from `crate::testdb`.
     #[tokio::test]
     async fn decision_chain_is_empty_but_valid_when_sparse() {
-        use sf_db::config::DbConfig;
-        use sf_db::pool::connect;
-
-        let db = sf_db::testdb::seeded();
-        let cfg = DbConfig::from_url(db.url()).expect("test database url");
-        let pool = connect(&cfg).await.expect("pool creation failed");
+        let db = crate::testdb::seeded();
+        let pool = db.pool().await;
 
         let decision_id = seed_bare_decision(&pool).await;
 
@@ -281,15 +273,11 @@ mod tests {
     /// An unknown id (or an entity of the wrong type) is reported, not silently
     /// returned as empty.
     ///
-    /// Runs on a seeded database from `sf_db::testdb`.
+    /// Runs on a seeded database from `crate::testdb`.
     #[tokio::test]
     async fn unknown_decision_id_is_not_found() {
-        use sf_db::config::DbConfig;
-        use sf_db::pool::connect;
-
-        let db = sf_db::testdb::seeded();
-        let cfg = DbConfig::from_url(db.url()).expect("test database url");
-        let pool = connect(&cfg).await.expect("pool creation failed");
+        let db = crate::testdb::seeded();
+        let pool = db.pool().await;
 
         let err = decision_to_requirement_chain(&pool, Uuid::new_v4())
             .await

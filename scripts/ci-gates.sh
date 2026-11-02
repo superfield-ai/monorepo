@@ -26,7 +26,7 @@
 # sharp runs in `ci`: it is git-backed, has no database and no postgres feature.
 # sf-db and nexum run in `ci` (nexum-architecture-and-test-harness). Their database
 # tests get Postgres from melt testpg on the digest-pinned pgvector image, with the
-# master seed applied by sf-db's harness (crates/sf-db/src/testdb.rs). nexum's
+# schema applied by each crate's own harness (crates/nexum/src/testdb.rs, crates/sf-db/src/testdb.rs). nexum's
 # embedding tests read the governed weights the CI image carries (NEXUM_MODEL_DIR).
 # None is #[ignore]d, none reads DATABASE_URL, and the "database test harness"
 # step below fails if one does.

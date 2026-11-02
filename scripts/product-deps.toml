@@ -55,6 +55,7 @@ platform = ["melt", "wham"]
 #   database test its Postgres from melt-runtime's testpg. Production builds leave it out
 #   (nexum-architecture-and-test-harness).
 core = ["fastenv", "nexum", "sharp", "melt"]
-# nexum links sf-db: it opens the shared substrate through sf-db's pool and config.
-nexum = ["core"]
+# nexum links melt for tests only: its `testpg` feature (src/testdb.rs) gets every database test its
+# Postgres from melt-runtime's testpg. It links no core crate (nexum-off-sf-db).
+nexum = ["melt"]
 # sharp links no Superfield crate, not even in dev-dependencies (git-backed-design.md §2.2).
