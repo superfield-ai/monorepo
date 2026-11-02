@@ -1501,7 +1501,7 @@ async fn test_oversized_head_is_refused_with_400() {
     .await;
     let mut tls = tls_over_tunnel(proxy_addr, &ca_pem, DEST_8443).await;
     let mut req = b"GET /v1/chat HTTP/1.1\r\nHost: api.example.test:8443\r\nX-Pad: ".to_vec();
-    req.extend(std::iter::repeat(b'a').take(70_000));
+    req.extend(std::iter::repeat_n(b'a', 70_000));
     req.extend_from_slice(b"\r\n\r\n");
     tls.write_all(&req).await.unwrap();
     let mut buf = vec![0u8; 1024];

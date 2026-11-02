@@ -1156,7 +1156,7 @@ mod tests {
     async fn a_head_with_no_terminator_is_capped_and_left_to_the_parser() {
         let c = cfg(4096, Duration::from_secs(5));
         let mut huge = b"GET / HTTP/1.1\r\nX: ".to_vec();
-        huge.extend(std::iter::repeat(b'a').take(MAX_HEAD_BYTES * 2));
+        huge.extend(std::iter::repeat_n(b'a', MAX_HEAD_BYTES * 2));
         let got = read_split(vec![huge], &c, true).await.unwrap();
         assert!(got.len() <= MAX_HEAD_BYTES, "read {} bytes", got.len());
         let conn = Connection {
