@@ -352,10 +352,11 @@ fn rebuild_span(s: &Value) -> Option<Value> {
     if name.is_empty() {
         return None;
     }
-    let kind = match s.get("kind").and_then(Value::as_u64) {
-        Some(k @ 1..=3) => k,
-        _ => 1,
-    };
+    let kind = s
+        .get("kind")
+        .and_then(Value::as_u64)
+        .filter(|k| (1..=3).contains(k))
+        .unwrap_or(1);
     let mut out = Map::new();
     out.insert("traceId".into(), json!(trace_id));
     out.insert("spanId".into(), json!(span_id));
@@ -398,10 +399,11 @@ fn rebuild_span(s: &Value) -> Option<Value> {
     }
     out.insert("attributes".into(), Value::Array(attributes));
     let status = s.get("status");
-    let code = match status.and_then(|v| v.get("code")).and_then(Value::as_u64) {
-        Some(c @ 0..=2) => c,
-        _ => 0,
-    };
+    let code = status
+        .and_then(|v| v.get("code"))
+        .and_then(Value::as_u64)
+        .filter(|c| (0..=2).contains(c))
+        .unwrap_or_default();
     let mut st = Map::new();
     st.insert("code".into(), json!(code));
     if let Some(m) = status
