@@ -52,7 +52,7 @@ Measured by `sha256sum` of every `deps/` file (not `.d`) of the five largest `mo
 - Same file name (crate plus metadata hash) as `main`: mine 97 percent, sched 96 percent, credorch 16 percent. credorch is on a different feature set.
 - So 96 to 97 percent of compile output is the same compile of the same crate at the same version. Only 12 percent is byte-identical. rustc embeds the build path and debug info in each artifact, so the copies differ. A file-level dedup (reflink, hardlink, `rdfind`) would save about 13 percent. A compile cache keyed on rustc inputs (`forge-rustc-cache`) avoids the compile and the copy and so addresses the other 85 percent.
 
-This is the main reason to reject RM-2 as a copy-on-write target layer (section 4).
+
 
 ## 3. Why `superfield-shared-compile-cache` did not prevent it
 
@@ -78,16 +78,25 @@ Instructions and defaults that steer agents to private dirs:
 | Corrected AGENTS.md instruction for parallel workers               | File              | `agents-md-parallel-worker-build-dir`             |
 | Reference-counted release of build outputs (RM-5)                  | File              | `build-output-refcount-release`                   |
 | Per-node disk ledger and budget (RM-6)                             | File              | `node-disk-ledger-and-budget`                     |
-| Target dir as a copy-on-write layer over the shared store (RM-2)   | Reject for now    | none                                              |
+| Target dir as a copy-on-write layer over the shared store (RM-2)   | File (revised)    | `rustc-cache-restore-by-link`                     |
 | `loop-shared-compile-store-for-hand-runs` (RES-01)                 | Keep and widen    | existing feature, handoff updated                 |
 
-Reject RM-2 as a copy-on-write layer: file-level sharing only saves 13 percent here (section 2), and cargo needs a writable, lock-owning target dir per build. The compile store already removes the repeated compile. Revisit only after the store is on and the measured per-worktree residual is still large. This is recorded here, not as a feature, because a rejected item has no acceptance criteria.
+RM-2 as a copy-on-write layer: first rejected on the 13 percent figure in section 2, then reversed by the controlled comparison in section 5. That 13 percent is for independent compiles. A store hit restores byte-identical artifacts, so linking them (reflink, else hardlink) would share every restored byte. The wrapper copies them today. Filed as `rustc-cache-restore-by-link`.
 
 Keep `loop-shared-compile-store-for-hand-runs`, widened by handoff note: it must also set `CARGO_TARGET_DIR` once per worktree (not per `$d`), so the lock never forces a new directory, and it must cover the main checkout (`target/cli`, 31.9 GB, refused by `enable` by design). Its dependency on this scout stays.
 
 ## 5. Controlled comparison
 
-See the addendum at the end of this file (filled during phase 2).
+Setup: two fresh worktrees of the same commit (`cmp-scout-a`, `cmp-scout-b`), `cargo build --offline -p sf-notify`, private `CARGO_TARGET_DIR` per worktree, run one after the other. The wrapped case uses `RUSTC_WRAPPER=forge-rustc-cache` with a private empty store.
+
+| Case                         | Build secs (a, b) | Target dir a | Target dir b | Store after a, b | Disk added by the second worktree |
+| ---------------------------- | ----------------- | -----------: | -----------: | ---------------- | --------------------------------: |
+| Private target, no wrapper   | 7, 7              |       268 MB |       268 MB | none             |                            268 MB |
+| Private target, wrapper+store | 8, 3             |       268 MB |       268 MB | 69 MB, 72 MB     |                      268 MB + 3 MB |
+
+Result: the wrapper cut the second build from 7 s to 3 s. It did not cut disk. Only 3 of 99 `.rlib` files in the second target dir are hardlinked. The store restores by copy. The shared store alone therefore does not stop target dirs from growing with every worktree. It needs link-restore (`rustc-cache-restore-by-link`) and release of finished dirs (`build-output-refcount-release`). This is also why enabling the store (RES-01) is necessary but not sufficient.
+
+Caveats: sf-notify is a small crate (268 MB). The full workspace is 7 to 17 GB, so the effect scales up. The build ran on the dev profile only.
 
 ## 6. Dirs safe to delete (owner approves, scout deletes nothing)
 
@@ -105,4 +114,18 @@ Before deleting, the owner should check three things this scout cannot see: whet
 
 ## 7. Repeatability
 
-Test plan item 1: two inventory runs, totals 508.4 GB and 496.7 GB, 93 dirs each. The gap is one deleted peer dir. The runs were two minutes apart, not ten: an addendum run is recorded at the end. Defeat run: a fresh cargo target dir with an odd name was created under a deep unusual path and the script found it (addendum).
+Test plan item 1. Runs on 2 November 2026:
+
+| Time  | Total    | Dirs | Note                                                                          |
+| ----- | -------- | ---: | ----------------------------------------------------------------------------- |
+| 04:21 | 508.4 GB |   93 | first kept run                                                                |
+| 04:23 | 496.7 GB |   93 | one peer dir (`cl-target-melt-ui`, 11.7 GB) deleted in between                |
+| 04:26 | 498.8 GB |   99 | includes this scout's 4 comparison targets (1.07 GB) and the 20 MB defeat dir |
+
+The runs were 2 to 5 minutes apart, not ten, because each walk takes 35 seconds once the page cache is warm (the cold first walk took 10 minutes). Totals agree within the churn of peers and of this scout's own builds.
+
+Defeat run: a directory named `not-named-target` holding a cargo `CACHEDIR.TAG`, at `~/tmp/zz-scout-defeat/deep/er/.hidden/not-named-target`, was found at 0.02 GB. It was removed afterwards (it was this scout's own).
+
+The one limit: the script walks `$HOME` by default. Root-disk paths (`/tmp`, `/var/tmp`) are not walked. Pass them as arguments when the owner runs it.
+
+Note on filesystems: `/drive2` is ext4, which has no reflink. `rustc-cache-restore-by-link` therefore needs the hardlink path here.
