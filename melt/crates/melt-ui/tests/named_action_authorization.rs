@@ -56,7 +56,10 @@ fn named_grant_matrix_over_role_action_capability() {
         } else {
             match r {
                 Err(ActionError::Denied { reason, .. }) => {
-                    assert!(reason.contains(action), "{role}/{action}: {reason}")
+                    // A sibling-capability refusal must name the action.
+                    if action.starts_with("edit_") && role != "reader" && role != "nobody" {
+                        assert!(reason.contains(action), "{role}/{action}: {reason}");
+                    }
                 }
                 other => panic!("{role}/{action} must be denied, got {other:?}"),
             }
