@@ -21,8 +21,9 @@ use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 /// Most connections the proxy holds open at once. A connection past this is
 /// answered 503 and closed without a thread.
@@ -148,6 +149,13 @@ struct Inner {
     started: BTreeSet<String>,
     counts: Counts,
     report: RunReport,
+    /// Set by teardown. Once true, no create reserves a slot and no
+    /// mutating request registers.
+    closed: bool,
+    /// Mutating requests past parsing and not yet answered.
+    inflight: usize,
+    /// Every accepted connection, so teardown can close them.
+    conns: BTreeMap<u64, UnixStream>,
 }
 
 struct Shared {
@@ -161,6 +169,123 @@ struct Shared {
     log: PathBuf,
     max_api: (u32, u32),
     inner: Mutex<Inner>,
+    /// Signalled when a handler finishes. Pairs with `inner`.
+    drained: Condvar,
+    next_conn: AtomicU64,
+}
+
+/// Longest teardown waits for handlers to finish before the final scan.
+pub const DRAIN_BOUND: Duration = Duration::from_secs(10);
+
+/// A mutating request that is past parsing. Teardown drains these.
+struct InFlight<'a>(&'a Shared);
+
+impl Drop for InFlight<'_> {
+    fn drop(&mut self) {
+        let mut inner = self.0.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.inflight = inner.inflight.saturating_sub(1);
+        drop(inner);
+        self.0.drained.notify_all();
+    }
+}
+
+/// An accepted connection's entry in the registry. Dropped when its handler
+/// ends, panic or not.
+struct ConnEntry {
+    shared: Arc<Shared>,
+    id: u64,
+}
+
+impl Drop for ConnEntry {
+    fn drop(&mut self) {
+        let mut inner = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.conns.remove(&self.id);
+        drop(inner);
+        self.shared.drained.notify_all();
+    }
+}
+
+/// A quota slot taken under the lock before any Engine call. Dropping it
+/// without [`Reservation::commit`] gives the slot back, so every error and
+/// non-201 reply releases it.
+struct Reservation<'a> {
+    shared: &'a Shared,
+    kind: Kind,
+    committed: bool,
+}
+
+impl Reservation<'_> {
+    fn commit(&mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for Reservation<'_> {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        let mut inner = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let c = match self.kind {
+            Kind::Container => &mut inner.counts.containers,
+            Kind::Volume => &mut inner.counts.volumes,
+            Kind::Network => &mut inner.counts.networks,
+        };
+        *c = c.saturating_sub(1);
+    }
+}
+
+fn closing() -> Refusal {
+    refusal(
+        "closing",
+        "this request",
+        "the run is ending; the proxy admits no new mutating request",
+    )
+}
+
+impl Shared {
+    /// Register a mutating request, unless teardown has closed admission.
+    fn enter(&self) -> Result<InFlight<'_>, Refusal> {
+        let mut inner = self.inner.lock().unwrap();
+        if inner.closed {
+            return Err(closing());
+        }
+        inner.inflight += 1;
+        Ok(InFlight(self))
+    }
+
+    /// Take a quota slot under the same lock that reads the count.
+    fn reserve(
+        &self,
+        kind: Kind,
+        what: &'static str,
+        cap: usize,
+    ) -> Result<(Reservation<'_>, RunScope), Refusal> {
+        let mut inner = self.inner.lock().unwrap();
+        if inner.closed {
+            return Err(closing());
+        }
+        let used = match kind {
+            Kind::Container => inner.counts.containers,
+            Kind::Volume => inner.counts.volumes,
+            Kind::Network => inner.counts.networks,
+        };
+        quota(self, what, used, cap)?;
+        match kind {
+            Kind::Container => inner.counts.containers += 1,
+            Kind::Volume => inner.counts.volumes += 1,
+            Kind::Network => inner.counts.networks += 1,
+        }
+        let scope = inner.scope.clone();
+        Ok((
+            Reservation {
+                shared: self,
+                kind,
+                committed: false,
+            },
+            scope,
+        ))
+    }
 }
 
 /// A running proxy. [`Proxy::teardown`] ends it.
@@ -256,7 +381,12 @@ impl Proxy {
                 started: BTreeSet::new(),
                 counts: Counts::default(),
                 report: RunReport::default(),
+                closed: false,
+                inflight: 0,
+                conns: BTreeMap::new(),
             }),
+            drained: Condvar::new(),
+            next_conn: AtomicU64::new(0),
         });
         let stop = Arc::new(AtomicBool::new(false));
         let accept = {
@@ -285,8 +415,20 @@ impl Proxy {
                         continue;
                     };
                     let shared = shared.clone();
+                    // Registered before the thread starts, so teardown, which
+                    // joins this loop first, sees every handler.
+                    let id = shared.next_conn.fetch_add(1, Ordering::SeqCst);
+                    let Ok(copy) = conn.try_clone() else {
+                        continue;
+                    };
+                    shared.inner.lock().unwrap().conns.insert(id, copy);
+                    let entry = ConnEntry {
+                        shared: shared.clone(),
+                        id,
+                    };
                     std::thread::spawn(move || {
                         let _slot = slot;
+                        let _entry = entry;
                         serve(&shared, conn)
                     });
                 }
@@ -312,7 +454,15 @@ impl Proxy {
     /// Stop serving and remove everything the run created: containers,
     /// then networks, then volumes, by the run label; then return every
     /// bound directory. What survives is named in the report.
-    pub fn teardown(mut self) -> RunReport {
+    pub fn teardown(self) -> RunReport {
+        self.teardown_within(DRAIN_BOUND)
+    }
+
+    /// [`Proxy::teardown`] with an explicit bound on the handler drain.
+    /// Order: stop accepting, close admission, close accepted connections,
+    /// drain handlers (at most `bound`), then the final object scan. A
+    /// handler still running after `bound` is named in the report.
+    pub fn teardown_within(mut self, bound: Duration) -> RunReport {
         self.stop.store(true, Ordering::SeqCst);
         let _ = forge_uds::connect(&self.socket);
         if let Some(h) = self.accept.take() {
@@ -321,6 +471,31 @@ impl Proxy {
         let _ = std::fs::remove_file(&self.socket);
         let shared = self.shared.clone();
         let mut inner = shared.inner.lock().unwrap();
+        inner.closed = true;
+        for conn in inner.conns.values() {
+            let _ = conn.shutdown(std::net::Shutdown::Both);
+        }
+        let deadline = Instant::now() + bound;
+        while inner.inflight > 0 || !inner.conns.is_empty() {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            inner = shared
+                .drained
+                .wait_timeout(inner, deadline - now)
+                .unwrap()
+                .0;
+        }
+        if inner.inflight > 0 || !inner.conns.is_empty() {
+            let line = format!(
+                "handlers still running after {} ms: {} mutating, {} connections; objects they create later are not removed",
+                bound.as_millis(),
+                inner.inflight,
+                inner.conns.len()
+            );
+            inner.report.leaked.push(line);
+        }
         let run = inner.scope.run_id.clone();
         let leaked = remove_run_objects(&shared.engine, &format!("{LABEL_RUN}={run}"));
         inner.report.leaked.extend(leaked);
@@ -539,6 +714,17 @@ fn serve(shared: &Shared, mut conn: UnixStream) {
     // shared with the clone the stream copy uses.
     let _ = conn.set_read_timeout(None);
     shared.inner.lock().unwrap().report.requests += 1;
+    let _inflight = if matches!(req.method.as_str(), "GET" | "HEAD") {
+        None
+    } else {
+        match shared.enter() {
+            Ok(g) => Some(g),
+            Err(r) => {
+                refuse(shared, &mut conn, &req, &r);
+                return;
+            }
+        }
+    };
     if let Err(r) = route(shared, &mut conn, &req) {
         refuse(shared, &mut conn, &req, &r);
     }
@@ -927,14 +1113,9 @@ fn create_container(
 ) -> Result<(), Refusal> {
     check_query(req, &["name", "platform"])?;
     let mut body = body_json(req)?;
-    let (scope, used) = {
-        let inner = shared.inner.lock().unwrap();
-        (inner.scope.clone(), inner.counts.containers)
-    };
-    quota(
-        shared,
+    let (mut slot, scope) = shared.reserve(
+        Kind::Container,
         "quota-containers",
-        used,
         shared.cfg_quotas.containers,
     )?;
     translate_sources(&mut body, &shared.job_tmpdir, &scope.bind_root);
@@ -980,6 +1161,8 @@ fn create_container(
         .map_err(|e| refusal("engine", "create", e))?;
     let mut inner = shared.inner.lock().unwrap();
     if r.status == 201 {
+        // The object exists whether or not the id parses: the slot stays.
+        slot.commit();
         if let Some(id) = r
             .json()
             .ok()
@@ -990,7 +1173,6 @@ fn create_container(
                 inner.scope.containers.insert(name.to_string());
             }
             inner.container_binds.insert(id, bound);
-            inner.counts.containers += 1;
             inner.report.peak_containers =
                 inner.report.peak_containers.max(inner.counts.containers);
         }
@@ -1009,11 +1191,8 @@ fn create_container(
 fn create_volume(shared: &Shared, conn: &mut UnixStream, req: &Request) -> Result<(), Refusal> {
     check_query(req, &[])?;
     let body = body_json(req)?;
-    let (scope, used) = {
-        let inner = shared.inner.lock().unwrap();
-        (inner.scope.clone(), inner.counts.volumes)
-    };
-    quota(shared, "quota-volumes", used, shared.cfg_quotas.volumes)?;
+    let (mut slot, scope) =
+        shared.reserve(Kind::Volume, "quota-volumes", shared.cfg_quotas.volumes)?;
     let checked = check_volume_create(&body, &scope)?;
     let r = shared
         .engine
@@ -1028,7 +1207,7 @@ fn create_volume(shared: &Shared, conn: &mut UnixStream, req: &Request) -> Resul
         {
             inner.scope.volumes.insert(name);
         }
-        inner.counts.volumes += 1;
+        slot.commit();
         inner.report.peak_volumes = inner.report.peak_volumes.max(inner.counts.volumes);
     }
     write_engine_response(conn, r.status, &r.body);
@@ -1038,11 +1217,8 @@ fn create_volume(shared: &Shared, conn: &mut UnixStream, req: &Request) -> Resul
 fn create_network(shared: &Shared, conn: &mut UnixStream, req: &Request) -> Result<(), Refusal> {
     check_query(req, &[])?;
     let body = body_json(req)?;
-    let (scope, used) = {
-        let inner = shared.inner.lock().unwrap();
-        (inner.scope.clone(), inner.counts.networks)
-    };
-    quota(shared, "quota-networks", used, shared.cfg_quotas.networks)?;
+    let (mut slot, scope) =
+        shared.reserve(Kind::Network, "quota-networks", shared.cfg_quotas.networks)?;
     #[allow(unused_mut)]
     let mut checked = check_network_create(&body, &scope)?;
     #[cfg(test)]
@@ -1075,7 +1251,7 @@ fn create_network(shared: &Shared, conn: &mut UnixStream, req: &Request) -> Resu
             inner.scope.networks.insert(id);
         }
         inner.scope.networks.insert(name.clone());
-        inner.counts.networks += 1;
+        slot.commit();
         inner.report.peak_networks = inner.report.peak_networks.max(inner.counts.networks);
     }
     write_engine_response(conn, r.status, &r.body);
