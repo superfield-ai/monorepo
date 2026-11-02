@@ -27,7 +27,17 @@ rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"]
 # `getuid`, to refuse a capture spool this process does not own. The same
 # version `ccsd-peercred` already pins.
 libc = "0.2"
+# The bounded request-head reader reads framing fields with httparse, the same
+# import `crates/fastenv` uses ("Buy versus build", step 5). ccsd does not link fastenv.
+httparse = "1.10"
+
+[features]
+# Test-only. Adds the plaintext upstream override to `ProxyConfig`. Only this
+# crate's own dev-dependency on itself turns it on. No binary and no default
+# build has it.
+test-plaintext-upstream = []
 
 [dev-dependencies]
+ccsd-core = { path = ".", features = ["test-plaintext-upstream"] }
 tempfile = { workspace = true }
 rustls-pemfile = "2"

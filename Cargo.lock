@@ -806,12 +806,14 @@ version = "0.1.0"
 name = "ccsd-core"
 version = "0.1.0"
 dependencies = [
+ "ccsd-core",
  "ccsd-peercred",
  "ccsd-protocol",
  "ccsd-scanner",
  "chacha20poly1305",
  "ciborium",
  "getrandom 0.4.3",
+ "httparse",
  "libc",
  "p256",
  "rcgen",
@@ -4720,14 +4722,19 @@ name = "melt-telemetry"
 version = "0.1.0"
 dependencies = [
  "anomaly",
+ "cdp-runner",
  "flate2",
+ "http",
  "libc",
+ "melt-auth",
  "melt-core",
  "melt-data",
+ "melt-http",
  "melt-pg",
  "melt-runtime",
  "serde_json",
  "tar",
+ "tokio",
  "tracing",
  "tracing-subscriber",
 ]
