@@ -41,6 +41,8 @@ No real rule text was sent. This establishes the redirect gap without external D
 
 ### PROD-03 — P1: Forge exposes localhost-only knowledge pages on all interfaces
 
+Forge is the PRD's name for the `sf-*` appliance and its `superfield` binary (`docs/prd.md`, glossary). Those crates are deprecated (engineering strategy section 3), so PROD-03, PROD-05 and PROD-06 are recorded and not fixed.
+
 **Location:** `crates/superfield/src/main.rs:270` and `:545`; `crates/sf-serve/src/lib.rs:137–139,182–187`; `crates/sf-serve/src/routes/pages.rs:22–28,115–119,163–168`; `crates/sf-db/src/page_query.rs:123–133`.
 
 Both `superfield serve` and the daemon default to `0.0.0.0:7000`. The page router is merged outside session middleware. Its security note and `docs/architecture.md:683` justify deferred authentication by saying the routes are localhost-only, but the listener does not enforce that restriction. A network peer able to reach the default listener can request PRD, architecture, plan and related knowledge pages without credentials.
@@ -146,4 +148,4 @@ Verified again at unchanged baseline `e9ff9464`. All six underlying defects rema
 
 The verifier reread actual call sites, router registrations, close cleanup, schema policies and data SQL. Re-executed `bun test ./blueprint/tests`: **171 passed, 0 failed, 632 expectations** (34.69 s), log `$HOME/tmp/products-verification-blueprint.log`. This rerun is separate from the original review's count; it does not add 171 distinct tests or reproduce the redirect by itself. Prior targeted reproductions remain historical evidence. No new Rust, database or browser execution was performed in this verification pass.
 
-Recommended feature sequence for this report: (1) align Melt named-action authorization and consumer regression vectors; (2) preserve Platform hosted/preview action denial in its delivery acceptance tests; (3) close Blueprint redirects when enabling grounded audits; (4) enforce Chord single-session lifecycle when enabling collaboration; (5) separately gate appliance networking and repair its tenant data path and write-role coverage. Steps 3–5 need not delay a Melt/Platform release that does not enable those products. This ordering is a review recommendation, not a planner mutation.
+First-pass sequence, superseded by the [README](README.md) remediation table, which does not fix the deprecated appliance (items 5 and PROD-05) at all. Recorded as written: (1) align Melt named-action authorization and consumer regression vectors; (2) preserve Platform hosted/preview action denial in its delivery acceptance tests; (3) close Blueprint redirects when enabling grounded audits; (4) enforce Chord single-session lifecycle when enabling collaboration; (5) separately gate appliance networking and repair its tenant data path and write-role coverage. Steps 3–5 need not delay a Melt/Platform release that does not enable those products. This ordering is a review recommendation, not a planner mutation.

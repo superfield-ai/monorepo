@@ -139,6 +139,8 @@ The delivery qualifications follow `platform/docs/architecture.md:372–387`: th
 
 ### Suggested owning features and order
 
+First-pass proposal. The [README](README.md) remediation table supersedes this order: it runs in the strategy's pick order, fixes PLAT-02 and PLAT-04 as one single-copy feature, refuses symlinks instead of restoring them, and replaces item 6 with the plain-HTML reference app.
+
 1. **Bound immutable source admission** (Platform, PLAT-02). Touch `platform/src/requests.rs` and snapshot tests. Reject oversized expanded trees and metadata before allocation, including repeated-blob paths; prove bounded process/memory behavior and unchanged valid source admission.
 2. **Preserve source execution semantics** (Platform, PLAT-04). Extend the snapshot representation and `platform/src/task_executor.rs` staging consistently. Depends on the source-admission contract in step 1; test execution of tracked executable scripts and reading accepted relative links, with escape rejection defeat cases. These can be one feature if changing the manifest once is simpler.
 3. **Retain runtime charges until verified cleanup** (FastEnv, PLAT-05). Touch recovery, wire-server reconciliation and reservation integration tests. Can proceed independently of steps 1–2. Inject both cleanup errors and nonempty-after-kill states; assert capacity remains unavailable and status remains unresolved until verified empty. Required before native execution acceptance.

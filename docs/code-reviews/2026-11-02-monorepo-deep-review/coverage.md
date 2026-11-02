@@ -60,10 +60,20 @@ The successful numbered test runs comprise 311 test executions without counting 
 
 Full workspace and CI-image gates, real database integration, native FastEnv grant/VM/kernel containment, complete proxy transport, browser/mobile/accessibility, real billing/credentials, deployment/recovery/restore, dependency vulnerability scan and comprehensive licensing/distribution audit were not executed. The individual reports preserve narrower code-inspection gaps. A green component suite does not cover a cross-boundary case merely because it touches the same product.
 
-The recorded evidence supports the sixteen findings and the named source-path assessments, with all broader readiness claims remaining unestablished.
+The recorded evidence supports the sixteen first-pass findings and the named source-path assessments, with all broader readiness claims remaining unestablished.
 
 ## Independent verification pass
 
-Rechecked all sixteen findings at the same revision. Reran 171 Blueprint tests, three CCSD/snapshot harness tests, one Anomaly scrub probe, and one ctl parser probe: 176 passing test executions in this pass. These repeat earlier evidence and do not add 176 distinct tests to the initial 311 count. No live database, deployed credential transport or Docker race execution was added.
+Rechecked all sixteen first-pass findings at the same revision. Reran 171 Blueprint tests, three CCSD/snapshot harness tests, one Anomaly scrub probe, and one ctl parser probe: 176 passing test executions in this pass. These repeat earlier evidence and do not add 176 distinct tests to the initial 311 count. No live database, deployed credential transport or Docker race execution was added.
 
 New source coverage traced Platform's named-action guard on preview/hosted routes, currently refused native credential activation, admitted collector topology, granted Docker CI wiring, and missing workspace ownership in graph writes. See the individual reports' verification sections and the finding index for changed classifications. The remaining coverage limits above still apply.
+
+## Second verification pass: reachability, product status and resource use
+
+Three independent verifiers, one per area report, reread every cited line at the same revision and checked each product's status in its own canonical documents. No test was executed in this pass. Disk was measured once on the host with `du` and `docker system df`. What it changed:
+
+- Every first-pass finding was confirmed in the code. None was discarded.
+- Severities were regraded by reachability. Five first-pass P1s became P2: the CCSD proxy is a non-deployable prototype, the Docker API lane is paused and reaches only the owner's own job, Blueprint's approved-upstream list ships empty, and the appliance is deprecated.
+- Three findings were added (RES-01, CTL-04, PROD-07) and three widened (PLAT-02, PLAT-05, PROD-04).
+- Five first-pass remedies were withdrawn. The [README](README.md) lists them with the reason for each.
+- Resource use was graded for the first time, against [docs/technical/code-aware-sdlc.md](../../technical/code-aware-sdlc.md). No per-job disk ledger exists, so only host-level figures are available.
