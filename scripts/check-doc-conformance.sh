@@ -120,24 +120,6 @@ assert_match "policy engine merge gate (autonomous vs approval) documented" \
 assert_absent "policy risk eval no longer claimed 'tracked separately'" \
   "policy risk evaluation .*tracked separately" "$ARCH"
 
-# 11. Outbound notification channel sf-notify: always-on approval alert,
-#     severity-gated signal alert, severity is NOT a runtime_signals column (#717).
-assert_match "sf-notify NotificationChannel seam documented" \
-  "NotificationChannel|sf-notify" "$ARCH"
-assert_match "sf-notify notify_awaiting_approval / notify_signal documented" \
-  "notify_awaiting_approval|notify_signal" "$ARCH"
-assert_match "sf-notify severity is a notification-layer concept, not a signal column" \
-  "not a signal-store column|not on Sharp.s .runtime_signals|notification-layer concept" "$ARCH"
-
-# 12. Read-only systems-of-record connector seam: Connector trait, per-workspace
-#     credentials, reference connector, structural read-only guarantee (#718).
-assert_match "sf-connector Connector seam documented" \
-  "sf-connector|Connector. trait" "$ARCH"
-assert_match "sf-connector read-only by construction documented" \
-  "read-only by construction|no .*write.*sync.* method|structural rather than" "$ARCH"
-assert_match "sf-connector per-workspace credentials documented" \
-  "ConnectorCredentials|per-workspace credential" "$ARCH"
-
 # --- crates/sf-loop/src/lib.rs ----------------------------------------------
 
 # 7. Loop header no longer says 'six' for the step count and references

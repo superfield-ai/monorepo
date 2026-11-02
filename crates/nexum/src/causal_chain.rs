@@ -271,19 +271,15 @@ mod tests {
         assert!(chain.code.is_some());
     }
 
-    // ── Integration tests (a seeded database from sf_db::testdb) ─────────────
+    // ── Integration tests (a seeded database from crate::testdb) ─────────────
 
     /// Full causal chain returns all hops on seeded data.
     ///
-    /// Runs on a seeded database from `sf_db::testdb`.
+    /// Runs on a seeded database from `crate::testdb`.
     #[tokio::test]
     async fn chain_query_returns_all_hops_on_seeded_data() {
-        use sf_db::config::DbConfig;
-        use sf_db::pool::connect;
-
-        let db = sf_db::testdb::seeded();
-        let cfg = DbConfig::from_url(db.url()).expect("test database url");
-        let pool = connect(&cfg).await.expect("pool creation failed");
+        let db = crate::testdb::seeded();
+        let pool = db.pool().await;
 
         // Seed a complete chain: error → session → user + requirement → code.
         let (error_id, _session_id, _user_id, _req_id, _code_id) = seed_complete_chain(&pool).await;
@@ -308,15 +304,11 @@ mod tests {
 
     /// A broken chain reports the missing hop rather than silently dropping it.
     ///
-    /// Runs on a seeded database from `sf_db::testdb`.
+    /// Runs on a seeded database from `crate::testdb`.
     #[tokio::test]
     async fn broken_chain_reports_missing_hop() {
-        use sf_db::config::DbConfig;
-        use sf_db::pool::connect;
-
-        let db = sf_db::testdb::seeded();
-        let cfg = DbConfig::from_url(db.url()).expect("test database url");
-        let pool = connect(&cfg).await.expect("pool creation failed");
+        let db = crate::testdb::seeded();
+        let pool = db.pool().await;
 
         // Seed an error with a session but no user, requirement, or code.
         let (error_id, _session_id) = seed_partial_chain_error_to_session(&pool).await;

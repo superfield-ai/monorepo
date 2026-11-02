@@ -377,10 +377,10 @@ mod tests {
         );
     }
 
-    /// Integration test: a seeded database from `sf_db::testdb` and the governed weights.
+    /// Integration test: a seeded database from `crate::testdb` and the governed weights.
     #[tokio::test]
     async fn process_ai_links_smoke() {
-        let db = sf_db::testdb::seeded();
+        let db = crate::testdb::seeded();
         let pool = db.pool().await;
         let embedder = Embedder::new().expect("embedder init failed");
 

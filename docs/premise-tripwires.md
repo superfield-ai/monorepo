@@ -25,7 +25,7 @@
 - **Today:** `Notifier::notify_awaiting_approval` dispatches unconditionally per change entering `awaiting-approval` (`architecture.md` §Outbound Notifications); batch review is the ratified primary Studio mode, but the dispatch and approval surface are per-change.
 - **Indicator:** awaiting-approval queue depth (count of changes in `ChangeState::AwaitingApproval`) and notifications per approver per day.
 - **Flip criterion (initial proposal):** median queue depth sustained above ~10 over a week, or per-change notifications arriving faster than the approver's observed session cadence clears them — the notification stream has become noise and the per-change surface a treadmill. Note the ICP's approver is one part-time person (review T-3), so this tripwire is expected to fire early; it should be instrumented from the first install.
-- **What gets re-implemented:** `sf-notify` dispatch policy (digest/summary instead of per-change), a batch approve/reject API, and the Studio batch-review surface presenting completed candidates side by side per PRD §5.
+- **What gets re-implemented:** notification dispatch policy (digest/summary instead of per-change), a batch approve/reject API, and the Studio batch-review surface presenting completed candidates side by side per PRD §5.
 
 ## Premise-regression tripwire — autonomy economics
 

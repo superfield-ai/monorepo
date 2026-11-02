@@ -238,51 +238,6 @@ cargo clippy -p sf-auth -p sf-serve --all-targets -- -D warnings
 
 ---
 
-## Outbound notification channel for approvals and high-severity signals (issue #717)
-
-PRD §7: a human is alerted when a change enters `awaiting-approval` or a
-high-severity runtime signal fires. The `sf-notify` crate provides the seam:
-`NotificationChannel` (Send+Sync transport trait) with a real `WebhookChannel`
-and a test `InMemoryChannel`; `Notifier` exposes `notify_awaiting_approval`
-(always dispatches) and `notify_signal` (dispatches iff `SignalSeverity::is_high`
-— High/Critical; Low/Medium suppressed). Severity is a notification-layer
-concept (NOT a column on `sharp.runtime_signals`) so the channel stays decoupled
-from the signal store and the policy engine (#716) — the policy decides WHEN,
-this crate SENDS.
-
-Verify (no DB — pure unit + doc tests; matches CI gates):
-
-```bash
-cargo test -p sf-notify
-cargo clippy -p sf-notify --all-targets -- -D warnings
-cargo fmt -p sf-notify -- --check
-```
-
----
-
-## Read-only systems-of-record connector seam (issue #718)
-
-The `sf-connector` crate is the read-only seam through which a Superfield app
-reads data from an external system of record (PRD US18/§7) without modifying or
-replacing it. `Connector` exposes only read verbs (`source_name`, `resources`,
-`query`, `fetch` — all `&self`); there is no `insert`/`update`/`delete`/`write`/
-`sync` method, and the `assert_read_only` marker plus the
-`connector_trait_exposes_only_read_methods` test fail compilation/`cargo test`
-if a write-shaped method is ever added. `ConnectorCredentials` are scoped to one
-`workspaces.id`; a credential for workspace A cannot bind to a connector for
-workspace B. The reference `InMemoryConnector` reads from an immutable
-`FakeSource` and never mutates it.
-
-Verify (no DB — pure-Rust unit/integration tests + CI gates):
-
-```bash
-cargo test -p sf-connector
-cargo clippy -p sf-connector --all-targets -- -D warnings
-cargo fmt -p sf-connector -- --check
-```
-
----
-
 ## Orchestrator analytics producers: work-slots, cost, plan/doc lanes, check-runs (#712)
 
 The gardening loop drives the orchestrator's observable surface. Running with an
@@ -332,7 +287,7 @@ loop's LLM call selects a wire provider via `SF_LLM_PROVIDER`: `anthropic`
 (default; `x-api-key`, top-level `system`, `content[0].text`) or
 `openai-compatible` (`Authorization: Bearer`, system-role message,
 `choices[0].message.content`), defaulting to OpenCode's free Big Pickle (GLM-4.6)
-endpoint/model and `OPENCODE_ZEN_API_KEY`. `crates/sf-eval` is the Tier-2 live
+endpoint/model and `OPENCODE_ZEN_API_KEY`. The removed `sf-eval` crate was the Tier-2 live
 runner: pure turn counting from a `gardening_cursor` sequence, project-graph +
 compiling-candidate graders, and `result.json` emission with `turns_to_acceptable`
 
@@ -346,7 +301,6 @@ Files:
 - `crates/sf-loop/src/agent.rs` / `lib.rs` — `LlmAgentExecutor::with_provider`,
   `LoopConfig.llm_provider`, provider-aware `from_env` defaults.
 - `crates/sf-serve/src/agent.rs` — `StudioProvider` mirror (no dep cycle).
-- `crates/sf-eval/{runner,graders,result}.rs` + `src/main.rs` (`sf-eval run`).
 - `docs/runtime-agent-selection.md` — model is `opencode/big-pickle`, NOT
   the retired `opencode/minimax-m2.5-free`.
 
@@ -354,8 +308,7 @@ Verify:
 
 ```bash
 cargo test -p sf-loop -- openai_compatible_request_uses_bearer_auth_and_parses_choices provider_defaults_to_anthropic
-cargo test -p sf-eval -- live_runner_emits_result_json_with_turns
-cargo clippy -p sf-loop -p sf-serve -p sf-eval --all-targets -- -D warnings
+cargo clippy -p sf-loop -p sf-serve --all-targets -- -D warnings
 ```
 
 ## Per-object hash-algorithm `algo` column on `sharp.objects` (issue #725)

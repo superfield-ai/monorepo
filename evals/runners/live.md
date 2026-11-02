@@ -1,8 +1,10 @@
 # Runner: live (Tier 2)
 
+> **Removed, 2 November 2026.** The `sf-eval` runner crate that this page describes is deleted (`sf-remove-unused-crates`). Read what follows as the design record. The scenario data and the Tier-2 gate scripts stay.
+
 > The engine that drives any scenario through the **real** appliance and a real
 > model, counting turns. This is the e2e-equivalent runner, implemented in
-> `crates/sf-eval` (binary + grader library). The GitHub Actions workflow that
+> the removed `sf-eval` crate (binary + grader library). The GitHub Actions workflow that
 > ran it is retired, and no forgectl job runs it (`evals/README.md`).
 
 ## What it does
@@ -101,7 +103,7 @@ For each discovered scenario it seeds the intent (`superfield garden
 <scenario>/seed/*.md --workspace-id <fresh-uuid>`) then re-invokes `sf-eval
 run` to observe it — "reset" is implicit in the fresh workspace id, so there is
 no shared state to clear between scenarios. One green/red
-[`ScenarioVerdict`](../../crates/sf-eval/src/corpus.rs) is recorded per
+`ScenarioVerdict` is recorded per
 scenario (red names the failing stage: `deterministic_floor`, `rungs`, `seed`,
 or `process_error`), aggregated into `<results-root>/corpus-result.json`
 (layered on top of, not replacing, each scenario's own per-scenario
@@ -113,10 +115,10 @@ loud — every scenario recorded red (`endpoint_unreachable`), never a skip.
 An empty or unreadable `--scenarios-root` likewise exits non-zero rather than
 vacuously passing. `--scenario-cmd` overrides the per-scenario execution
 command; production runs never set it, but it is how
-[`crates/sf-eval/tests/corpus_harness.rs`](../../crates/sf-eval/tests/corpus_harness.rs)
+the removed `sf-eval` crate
 exercises the driver hermetically (no live model or database) via the
 `green-scenario` / `red-scenario` fixtures at
-[`crates/sf-eval/tests/fixtures/corpus/`](../../crates/sf-eval/tests/fixtures/corpus/).
+the removed `sf-eval` crate.
 
 Nothing schedules this invocation. The nightly GitHub Actions workflow that
 booted the appliance and ran it is retired (docs/eval-design.md, "Tier 2").

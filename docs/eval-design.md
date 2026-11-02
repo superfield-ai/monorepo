@@ -1,5 +1,7 @@
 # Evaluating the Superfield Appliance
 
+> **Removed, 2 November 2026.** The `sf-eval` runner crate that this page describes is deleted (`sf-remove-unused-crates`). Read what follows as the design record. The scenario data and the Tier-2 gate scripts stay.
+
 This document describes how we evaluate the **AI processes** inside the
 Superfield appliance — the autonomous gardening loop that turns intent into
 shipped software. It is the design for our equivalent of an end-to-end test:
@@ -170,7 +172,7 @@ The hard part. Our defenses:
 ## Where it lives
 
 The [`evals/`](../evals/) tree (data + specs) plus the
-[`crates/sf-eval`](../crates/sf-eval/) crate — the Rust grader library + the
+the removed `sf-eval` crate — the Rust grader library + the
 `sf-eval` live-runner binary (issue #748). The tree separates three concepts —
 **scenarios** (data), **runners** (engines), **graders** (reusable checks) — so
 adding a scenario is a new dir, not new plumbing:
@@ -257,14 +259,14 @@ self-repair until the Tier-3 self-fix metric above records it (P-4).
 
 ## Component reference
 
-| Concept               | Where                                                               |
-| --------------------- | ------------------------------------------------------------------- |
-| Gardening loop        | `crates/sf-loop/src/lib.rs` (`GardeningLoop`)                       |
-| Agent executor seam   | `crates/sf-loop/src/agent.rs` (`LlmAgentExecutor` / `Fixture…`)     |
-| LLM provider wire     | `crates/sf-loop/src/provider.rs` (`LlmProvider`; `SF_LLM_PROVIDER`) |
-| Eval runner + graders | `crates/sf-eval` (`sf-eval run`, `evaluate_run`, graders)           |
-| Episode trace         | `sharp.episodes`, `sharp.episode_typed_artifacts`                   |
-| Merge gates           | `crates/sharp/src/{cargo_check,ast_equivalence,tier1}.rs`           |
-| Project graph / nodes | `nexum.project_nodes` (incl. unused `AcceptanceCriterion`)          |
-| Resume cursor         | `orchestrator.gardening_cursor`                                     |
-| User surface          | Studio `/studio/*`, `WS /studio/ws`                                 |
+| Concept               | Where                                                                |
+| --------------------- | -------------------------------------------------------------------- |
+| Gardening loop        | `crates/sf-loop/src/lib.rs` (`GardeningLoop`)                        |
+| Agent executor seam   | `crates/sf-loop/src/agent.rs` (`LlmAgentExecutor` / `Fixture…`)      |
+| LLM provider wire     | `crates/sf-loop/src/provider.rs` (`LlmProvider`; `SF_LLM_PROVIDER`)  |
+| Eval runner + graders | the removed `sf-eval` crate (`sf-eval run`, `evaluate_run`, graders) |
+| Episode trace         | `sharp.episodes`, `sharp.episode_typed_artifacts`                    |
+| Merge gates           | `crates/sharp/src/{cargo_check,ast_equivalence,tier1}.rs`            |
+| Project graph / nodes | `nexum.project_nodes` (incl. unused `AcceptanceCriterion`)           |
+| Resume cursor         | `orchestrator.gardening_cursor`                                      |
+| User surface          | Studio `/studio/*`, `WS /studio/ws`                                  |

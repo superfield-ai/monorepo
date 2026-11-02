@@ -26,7 +26,7 @@
 # sharp runs in `ci`: it is git-backed, has no database and no postgres feature.
 # sf-db and nexum run in `ci` (nexum-architecture-and-test-harness). Their database
 # tests get Postgres from melt testpg on the digest-pinned pgvector image, with the
-# master seed applied by sf-db's harness (crates/sf-db/src/testdb.rs). nexum's
+# schema applied by each crate's own harness (crates/nexum/src/testdb.rs, crates/sf-db/src/testdb.rs). nexum's
 # embedding tests read the governed weights the CI image carries (NEXUM_MODEL_DIR).
 # None is #[ignore]d, none reads DATABASE_URL, and the "database test harness"
 # step below fails if one does.
@@ -331,6 +331,8 @@ step "ci gate order"
 # The cheap tests step comes before the long gates, each step prints start and end markers, and the test runs fail
 # fast unless FORGE_CI_NO_FAIL_FAST is set (forgectl-ci-shows-progress-cheapest-first).
 check bash tests/ci-gates-order-selftest.sh
+check bash scripts/check-agents-build-dir.sh
+check bash tests/agents-build-dir-selftest.sh
 
 step "blocking stdio"
 # The gate's stdout stays blocking after prettier (bun) runs (`ci-gate-stdout-eagain-kills-full-runs`).

@@ -10,13 +10,13 @@
 //!   error → session → user → requirement → code in a single call
 //!   (`causal_chain` module, issue #382).
 //! - The **runtime-signal feeder** — projects a deployed app's errors and
-//!   health signals (`forge.runtime_signals`, read through sf-db) into `nexum.entities` /
+//!   health signals (`forge.runtime_signals`, read through `runtime_signal`) into `nexum.entities` /
 //!   `nexum.relations`, joined to the deployment that produced them, so an
 //!   agent can reach from a production signal to its requirement and code
 //!   (`runtime_signal_projection` module, issue #708).
 //!
 //! All operations run in-process against the shared Postgres instance via
-//! `sf-db` and the governed 384-dim embedding model via the in-crate
+//! the caller's pool and the governed 384-dim embedding model via the in-crate
 //! [`embed`] module (a pure-Rust `candle` BERT embedder).
 //!
 //! # Pipeline overview
@@ -25,7 +25,7 @@
 //! 2. **Dedup** — SHA-256 content hash each block (`dedup` module).
 //! 3. **Embed** — produce 384-dim vectors via [`embed::Embedder`] (`ingest` module).
 //! 4. **Store** — write blocks, version, and links to the shared Postgres pool
-//!    via `sf-db` (`ingest` module).
+//!    on the caller's pool (`ingest` module).
 //! 5. **Link** — extract structural citation links between blocks (`links` module).
 //!
 //! # Query overview
@@ -54,7 +54,10 @@ pub mod ingest;
 pub mod links;
 pub mod parse;
 pub mod query;
+pub mod runtime_signal;
 pub mod runtime_signal_projection;
+#[cfg(any(test, feature = "testpg"))]
+pub mod testdb;
 
 pub use ai_link::{classify_pair, process_ai_links, AiLinkError};
 pub use causal_chain::{error_to_cause_chain, CausalChain, CausalChainError, ChainNode};

@@ -4972,11 +4972,12 @@ dependencies = [
  "candle-nn",
  "candle-transformers",
  "hex",
+ "melt-runtime",
+ "nexum",
  "once_cell",
  "regex",
  "serde",
  "serde_json",
- "sf-db",
  "sha2 0.10.9",
  "sqlx",
  "sqlx-postgres",
@@ -6615,17 +6616,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "sf-connector"
-version = "0.1.0"
-dependencies = [
- "serde",
- "serde_json",
- "thiserror 1.0.69",
- "tokio",
- "uuid",
-]
-
-[[package]]
 name = "sf-db"
 version = "0.1.0"
 dependencies = [
@@ -6652,22 +6642,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "sf-eval"
-version = "0.1.0"
-dependencies = [
- "nexum",
- "serde",
- "serde_json",
- "sf-db",
- "sf-loop",
- "sqlx",
- "sqlx-postgres",
- "tempfile",
- "tokio",
- "uuid",
-]
-
-[[package]]
 name = "sf-loop"
 version = "0.1.0"
 dependencies = [
@@ -6685,21 +6659,6 @@ dependencies = [
  "tempfile",
  "thiserror 1.0.69",
  "tokio",
- "tracing",
- "uuid",
-]
-
-[[package]]
-name = "sf-notify"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "reqwest 0.12.28",
- "serde",
- "serde_json",
- "thiserror 1.0.69",
- "tokio",
- "tokio-test",
  "tracing",
  "uuid",
 ]
@@ -7506,17 +7465,6 @@ dependencies = [
  "pin-project-lite",
  "tokio",
  "tokio-util",
-]
-
-[[package]]
-name = "tokio-test"
-version = "0.4.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3f6d24790a10a7af737693a3e8f1d03faef7e6ca0cc99aae5066f533766de545"
-dependencies = [
- "futures-core",
- "tokio",
- "tokio-stream",
 ]
 
 [[package]]

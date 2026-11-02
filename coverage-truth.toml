@@ -45,10 +45,11 @@
 # ── How the values are derived (and re-verified by the check) ─────────────────
 # compiled_in_ci — every crate: the fast gate runs `cargo check --workspace
 #   --all-targets`, and every other mode but docs runs fast first.
-# migrated_in_ci — true for crates/sf-db only. `ci` runs sf-db's tests, and its
-#   test harness (crates/sf-db/src/testdb.rs) applies the master seed,
-#   crates/sf-db/seed/schema.sql, to every database a test gets from melt
-#   testpg. Every other unit is false.
+# migrated_in_ci — true for crates/sf-db and crates/nexum. `ci` runs their tests.
+#   sf-db's harness (crates/sf-db/src/testdb.rs) applies the master seed,
+#   crates/sf-db/seed/schema.sql, and nexum's (crates/nexum/src/testdb.rs) applies
+#   its own test schema, crates/nexum/seed/schema.sql, to every database a test
+#   gets from melt testpg. Every other unit is false.
 # tests_executed_in_ci — a crate is >0 iff `scripts/ci-gates.sh ci` runs its
 #   tests: crates/sharp, crates/sf-db, crates/nexum, and crates/fastenv through
 #   the `ci` package selector. Every other crate is 0. The older Forge crates
@@ -74,7 +75,7 @@ note = "fastenv-ci-regression-coverage: runnable unit and contract/integration t
 path = "crates/nexum"
 kind = "crate"
 compiled_in_ci = true
-migrated_in_ci = false
+migrated_in_ci = true
 tests_executed_in_ci = 79
 executed_by = "scripts/ci-gates.sh ci (the package selector in ci/select-packages.sh)"
 note = "nexum-architecture-and-test-harness: every test runs under plain `cargo test -p nexum`, none ignored. Database tests get a seeded pgvector database from melt testpg through sf_db::testdb, and embedding tests read the governed weights the CI image carries (NEXUM_MODEL_DIR, ci/Dockerfile). The seed is sf-db's, so the migration is counted on crates/sf-db. 79 = 65 unit, 11 integration, 3 weights probe."
@@ -89,14 +90,6 @@ note = "Compiled by `cargo check --workspace`; no CI gate runs its tests."
 
 [[unit]]
 path = "crates/sf-cli"
-kind = "crate"
-compiled_in_ci = true
-migrated_in_ci = false
-tests_executed_in_ci = 0
-note = "Compiled by `cargo check --workspace`; no CI gate runs its tests."
-
-[[unit]]
-path = "crates/sf-connector"
 kind = "crate"
 compiled_in_ci = true
 migrated_in_ci = false
@@ -121,28 +114,12 @@ tests_executed_in_ci = 0
 note = "Compiled by `cargo check --workspace`; no CI gate runs its tests."
 
 [[unit]]
-path = "crates/sf-eval"
-kind = "crate"
-compiled_in_ci = true
-migrated_in_ci = false
-tests_executed_in_ci = 0
-note = "Compiled by `cargo check --workspace`; no CI gate runs its tests. scripts/ci-gates.sh does run tests/eval-tier2-nightly-gate-selftest.sh, which checks the eval gate and aggregate scripts against sf-eval's corpus fixtures."
-
-[[unit]]
 path = "crates/sf-loop"
 kind = "crate"
 compiled_in_ci = true
 migrated_in_ci = false
 tests_executed_in_ci = 0
 note = "No CI gate runs its tests. The retired rust.yml rust-test-seam job ran 3 DB-gated sf-loop tests; that is a gap until a feature brings sf-loop into `ci`."
-
-[[unit]]
-path = "crates/sf-notify"
-kind = "crate"
-compiled_in_ci = true
-migrated_in_ci = false
-tests_executed_in_ci = 0
-note = "Compiled by `cargo check --workspace`; no CI gate runs its tests."
 
 [[unit]]
 path = "crates/sf-serve"

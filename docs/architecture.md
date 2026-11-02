@@ -39,10 +39,10 @@ Nexum is distinct from the Blueprint: where the Blueprint defines the rules agen
 nexum's and sf-db's tests run under plain `cargo test -p nexum` and `cargo test -p sf-db`, offline, as an unprivileged user, in the docker CI lane and on a developer host alike (`nexum-architecture-and-test-harness`). They split by need:
 
 - **Unit tests** need no database and no weights.
-- **Database tests** get Postgres from melt testpg, through `sf_db::testdb` (`crates/sf-db/src/testdb.rs`), and nowhere else. The cluster runs `PGVECTOR_IMAGE` (`melt/crates/melt-runtime/src/testpg.rs`): Postgres 16 with pgvector, pinned by digest, because the master seed creates the `vector` extension. It runs as a plain process of the test's user, or as a container under root. In the CI lane the image comes from the node registry, which serves it by digest as `pgvector/pgvector:pg16` (`.forgectl.yaml`, `ci.oci_registry`). A pull by tag is refused there, and testpg refuses a reference without a digest anywhere.
-  - `testdb::seeded()` hands each test its own database. The harness applies the master seed (`sf_db::seed_sql()`) once per test binary into a template, and every database is a copy, so no test replays the seed or sees another's rows.
-  - `testdb::Cluster` is a cluster of one test's own. A test that creates roles, or runs the seed itself, needs one: roles belong to the cluster, and two seeds in two databases of one cluster both alter `superfield_admin` and collide.
-  - `testdb::server_programs()` gives the same image's `initdb`, `pg_ctl`, `pg_basebackup`, and `psql`, for a test whose subject starts Postgres itself: the daemon's `LocalPostgresProvisioner`, and the replication test's hot standby.
+- **Database tests** get Postgres from melt testpg, through `nexum::testdb` (`crates/nexum/src/testdb.rs`, owned by nexum, which links no `sf-db`), and nowhere else. sf-db's tests keep `sf_db::testdb` until sf-db is removed. The cluster runs `PGVECTOR_IMAGE` (`melt/crates/melt-runtime/src/testpg.rs`): Postgres 16 with pgvector, pinned by digest, because the seed creates the `vector` extension. It runs as a plain process of the test's user, or as a container under root. In the CI lane the image comes from the node registry, which serves it by digest as `pgvector/pgvector:pg16` (`.forgectl.yaml`, `ci.oci_registry`). A pull by tag is refused there, and testpg refuses a reference without a digest anywhere.
+  - `testdb::seeded()` hands each test its own database. The harness applies nexum's own test schema (`crates/nexum/seed/schema.sql`: `public.workspaces`, `forge.runtime_signals`, and the `nexum` schema) once per test binary into a template, and every database is a copy, so no test replays the seed or sees another's rows. The appliance master seed stays the production schema. The test seed has no row level security, because the tests connect as the cluster superuser. The test `seed_has_the_nexum_tables` fails when a table nexum uses is missing from it.
+  - sf-db's `testdb::Cluster` is a cluster of one test's own. A test that creates roles, or runs the seed itself, needs one: roles belong to the cluster, and two seeds in two databases of one cluster both alter `superfield_admin` and collide.
+  - sf-db's `testdb::server_programs()` gives the same image's `initdb`, `pg_ctl`, `pg_basebackup`, and `psql`, for a test whose subject starts Postgres itself: the daemon's `LocalPostgresProvisioner`, and the replication test's hot standby.
 - **Embedding tests** read the governed weights from `NEXUM_MODEL_DIR` (see "Model weights" below). The CI image carries them. A missing file or a wrong digest fails the test by name.
 
 No test reads `DATABASE_URL`, no test is `#[ignore]`d, and no test starts a container with the Docker CLI or publishes a host port. A cluster that cannot start, a seed that fails, or missing weights fail the test, never skip it. `scripts/check-db-test-harness.py` enforces this in every gate mode. This replaces `ci/nexum-db-tests.sh`, which started a trust-auth superuser Postgres on a published host port from a floating tag, and sf-db's own Docker launcher.
@@ -108,7 +108,7 @@ Each component owns exactly one PostgreSQL schema. All tables, indexes, sequence
 
 **Schema creation is the first step of each component's migration sequence.** Migration runners call `CREATE SCHEMA IF NOT EXISTS <component>` before any `CREATE TABLE`.
 
-**Sharp has no schema.** Sharp's one store is git (`crates/sharp/docs/git-backed-design.md` §14), so the seed creates no `sharp` schema (schema version 4). A database seeded before then keeps its `sharp` tables and their rows untouched: the seed neither creates nor drops them. The one exception is `runtime_signals`, which sf-db owns. The seed moves an existing `sharp.runtime_signals` into `forge` with `ALTER TABLE ... SET SCHEMA`, so its rows stay in place, and keys new rows by the commit id of the deployed change. `sf_db::runtime_signal` is its only writer and reader.
+**Sharp has no schema.** Sharp's one store is git (`crates/sharp/docs/git-backed-design.md` §14), so the seed creates no `sharp` schema (schema version 4). A database seeded before then keeps its `sharp` tables and their rows untouched: the seed neither creates nor drops them. The one exception is `runtime_signals`, which sf-db owns. The seed moves an existing `sharp.runtime_signals` into `forge` with `ALTER TABLE ... SET SCHEMA`, so its rows stay in place, and keys new rows by the commit id of the deployed change. `sf_db::runtime_signal` is its writer and reader. nexum reads one signal by id through `nexum::runtime_signal::find` (`crates/nexum/src/runtime_signal.rs`), so nexum links no `sf-db` (`nexum-off-sf-db`).
 
 ### Table naming convention
 
@@ -222,33 +222,6 @@ The `crates/nexum/src/query.rs` module provides `graph_search` (a recursive CTE
 over `nexum.links`) and the hybrid search that composes it. Integration tests in
 `crates/nexum/tests/` verify multi-hop traversal against the testpg Postgres
 instance.
-
----
-
-## Outbound Notifications — `sf-notify`
-
-PRD §7 requires alerting a human when a change awaits approval or a runtime signal demands attention. The `crates/sf-notify` crate is that outbound seam — it owns _delivery_, not the decision of _when_ to alert. The governance/policy layer decides a change should await approval (see §Policy engine) or that a signal is worth a human's attention, then calls the `Notifier`.
-
-**Transport seam:** `NotificationChannel` is a `Send + Sync` transport trait returning a boxed future, mirroring the established trait-seam style elsewhere in the workspace (`sf_loop::agent::AgentExecutor`, `sf_db::provisioner::PostgresProvisioner`). Two implementations ship: `WebhookChannel` (the real transport) and `InMemoryChannel` (a test double that captures every dispatched `Notification` for assertions).
-
-**Dispatcher (`Notifier`):** turns the two product triggers into `Notification`s:
-
-- `Notifier::notify_awaiting_approval` — **always** dispatches. Reaching `awaiting-approval` (`sf_db::change::ChangeState::AwaitingApproval`) is itself the human-in-the-loop trigger, so there is no severity gate here.
-- `Notifier::notify_signal` — dispatches **only** for high-severity signals (`SignalSeverity::is_high`, i.e. `High` or `Critical`). A `Low`/`Medium` signal is dropped at the channel so a flood of routine production noise never pages a human.
-
-**Severity is a notification-layer concept, not a signal-store column.** `SignalSeverity` lives in `sf-notify`, not on sf-db's `forge.runtime_signals` table. A caller maps whatever it knows (signal kind, payload, policy verdict) to a `SignalSeverity` and passes it in; this keeps the channel decoupled from the signal store and is the only severity judgement the channel makes — richer routing belongs in the policy engine, not here.
-
----
-
-## Systems-of-Record Connector Seam — `sf-connector`
-
-PRD US18 / §7 ("read from systems of record") requires a new Superfield app to read data the enterprise already maintains in its existing systems of record (CRM, ERP, ticketing, …) _without modifying or replacing those systems_ (a PRD §Non-Goal). The `crates/sf-connector` crate defines that seam.
-
-**Read-only by construction.** The `Connector` trait (`Send + Sync`) exposes only read verbs — `query`, `fetch`, and the introspection helpers `source_name` / `resources`. There is deliberately **no** `insert` / `update` / `delete` / `write` / `sync` method anywhere in the trait, so the read-only guarantee is structural rather than merely documented; a `connector_seam` test asserts the trait exposes only read methods so a write-shaped addition is caught at compile/test time. Reads are on demand: an app calls `query`/`fetch` when it needs data and the seam returns the rows it read.
-
-**Per-workspace credentials.** `ConnectorCredentials` is scoped to exactly one workspace via `workspace_id` (keyed by `workspaces.id`, the same per-tenant key used across the substrate). There is no cross-workspace or global credential variant — a credential minted for workspace A can never be presented for workspace B, because the reference connector binds the credential's `workspace_id` at construction and the seam offers no way to retarget it. `CredentialKind` is a closed schema (`ApiKey`, `BasicAuth`, `OAuthBearer`) rather than an opaque blob, so the governance layer can reason about credential types per workspace without inspecting the secret material.
-
-**Reference connector.** `InMemoryConnector` holds an immutable in-memory `FakeSource` table set and serves reads from it; it never mutates its backing source on any call. It is the connector used by tests and by component crates that need the seam without a live external system.
 
 ---
 
