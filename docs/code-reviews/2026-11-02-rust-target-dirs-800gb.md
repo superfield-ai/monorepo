@@ -22,21 +22,21 @@ Findings:
 
 ## 2. Root-cause breakdown (second pass, 508.4 GB, 93 dirs)
 
-| Cause                                                                                     |       GB | Dirs | How measured                                              |
-| ----------------------------------------------------------------------------------------- | -------: | ---: | --------------------------------------------------------- |
-| `monorepo-ci-user-<name>` per-feature copies (AGENTS.md:35 command with a new `$d`)       |    102.9 |   15 | inventory, path pattern                                   |
-| Other ad hoc private dirs (`tgt-*`, `ct-*`, `cg/*`, `sched-*`, `melt-prov-ci`, `cargo-*`) |     99.9 |   43 | inventory                                                 |
-| Another repository (`atomica-aptos/target-baseline`)                                      |     90.6 |    1 | inventory, out of monorepo scope                          |
-| `~/tmp/cargo-target/<feature>` (one dir per feature, 2 to 14 GB)                          |     50.4 |    5 | inventory                                                 |
-| `forgectl run-ci` per-checkout targets under `~/.local/state/forgectl`                    |     41.5 |   10 | inventory                                                 |
-| `monorepo-ci-user/target` (the AGENTS.md:35 shared name)                                  |     40.4 |    1 | inventory                                                 |
-| Main checkout `target/cli` (the `.cargo/config.toml` default)                             |     31.9 |    1 | inventory                                                 |
-| Build variants inside `monorepo-ci-user` (`target-br`, `-mn`, `-sb`, `-sm`, `-wasm`, ...) |     22.5 |    7 | inventory                                                 |
-| `cl-target-*` private dirs from AGENTS.md:43 (cheap loop workers)                         |     11.7 |    1 | inventory (peers deleted the rest during this scout)      |
-| Monorepo worktree `target/cli`, branch merged                                             |      8.8 |    3 | inventory plus `git branch --merged main`                 |
-| Monorepo worktree `target/cli`, branch unmerged                                           |      3.0 |    4 | inventory                                                 |
-| Root-owned                                                                                |      4.7 |    2 | inventory                                                 |
-| Shared store `~/.cache/forge-rustc-cache` (RES-01)                                        |    0.001 |  n/a | `du`: 1.3 MB. Idle. It holds nothing worth the name.      |
+| Cause                                                                                     |    GB | Dirs | How measured                                         |
+| ----------------------------------------------------------------------------------------- | ----: | ---: | ---------------------------------------------------- |
+| `monorepo-ci-user-<name>` per-feature copies (AGENTS.md:35 command with a new `$d`)       | 102.9 |   15 | inventory, path pattern                              |
+| Other ad hoc private dirs (`tgt-*`, `ct-*`, `cg/*`, `sched-*`, `melt-prov-ci`, `cargo-*`) |  99.9 |   43 | inventory                                            |
+| Another repository (`atomica-aptos/target-baseline`)                                      |  90.6 |    1 | inventory, out of monorepo scope                     |
+| `~/tmp/cargo-target/<feature>` (one dir per feature, 2 to 14 GB)                          |  50.4 |    5 | inventory                                            |
+| `forgectl run-ci` per-checkout targets under `~/.local/state/forgectl`                    |  41.5 |   10 | inventory                                            |
+| `monorepo-ci-user/target` (the AGENTS.md:35 shared name)                                  |  40.4 |    1 | inventory                                            |
+| Main checkout `target/cli` (the `.cargo/config.toml` default)                             |  31.9 |    1 | inventory                                            |
+| Build variants inside `monorepo-ci-user` (`target-br`, `-mn`, `-sb`, `-sm`, `-wasm`, ...) |  22.5 |    7 | inventory                                            |
+| `cl-target-*` private dirs from AGENTS.md:43 (cheap loop workers)                         |  11.7 |    1 | inventory (peers deleted the rest during this scout) |
+| Monorepo worktree `target/cli`, branch merged                                             |   8.8 |    3 | inventory plus `git branch --merged main`            |
+| Monorepo worktree `target/cli`, branch unmerged                                           |   3.0 |    4 | inventory                                            |
+| Root-owned                                                                                |   4.7 |    2 | inventory                                            |
+| Shared store `~/.cache/forge-rustc-cache` (RES-01)                                        | 0.001 |  n/a | `du`: 1.3 MB. Idle. It holds nothing worth the name. |
 
 Reading:
 
@@ -51,8 +51,6 @@ Measured by `sha256sum` of every `deps/` file (not `.d`) of the five largest `mo
 - Byte-identical across dirs: 6.8 GB, 13 percent.
 - Same file name (crate plus metadata hash) as `main`: mine 97 percent, sched 96 percent, credorch 16 percent. credorch is on a different feature set.
 - So 96 to 97 percent of compile output is the same compile of the same crate at the same version. Only 12 percent is byte-identical. rustc embeds the build path and debug info in each artifact, so the copies differ. A file-level dedup (reflink, hardlink, `rdfind`) would save about 13 percent. A compile cache keyed on rustc inputs (`forge-rustc-cache`) avoids the compile and the copy and so addresses the other 85 percent.
-
-
 
 ## 3. Why `superfield-shared-compile-cache` did not prevent it
 
@@ -73,13 +71,13 @@ Instructions and defaults that steer agents to private dirs:
 
 ## 4. Remediation evaluation
 
-| Candidate                                                          | Verdict           | Plan feature                                      |
-| ------------------------------------------------------------------ | ----------------- | ------------------------------------------------- |
-| Corrected AGENTS.md instruction for parallel workers               | File              | `agents-md-parallel-worker-build-dir`             |
-| Reference-counted release of build outputs (RM-5)                  | File              | `build-output-refcount-release`                   |
-| Per-node disk ledger and budget (RM-6)                             | File              | `node-disk-ledger-and-budget`                     |
-| Target dir as a copy-on-write layer over the shared store (RM-2)   | File (revised)    | `rustc-cache-restore-by-link`                     |
-| `loop-shared-compile-store-for-hand-runs` (RES-01)                 | Keep and widen    | existing feature, handoff updated                 |
+| Candidate                                                        | Verdict        | Plan feature                          |
+| ---------------------------------------------------------------- | -------------- | ------------------------------------- |
+| Corrected AGENTS.md instruction for parallel workers             | File           | `agents-md-parallel-worker-build-dir` |
+| Reference-counted release of build outputs (RM-5)                | File           | `build-output-refcount-release`       |
+| Per-node disk ledger and budget (RM-6)                           | File           | `node-disk-ledger-and-budget`         |
+| Target dir as a copy-on-write layer over the shared store (RM-2) | File (revised) | `rustc-cache-restore-by-link`         |
+| `loop-shared-compile-store-for-hand-runs` (RES-01)               | Keep and widen | existing feature, handoff updated     |
 
 RM-2 as a copy-on-write layer: first rejected on the 13 percent figure in section 2, then reversed by the controlled comparison in section 5. That 13 percent is for independent compiles. A store hit restores byte-identical artifacts, so linking them (reflink, else hardlink) would share every restored byte. The wrapper copies them today. Filed as `rustc-cache-restore-by-link`.
 
@@ -89,10 +87,10 @@ Keep `loop-shared-compile-store-for-hand-runs`, widened by handoff note: it must
 
 Setup: two fresh worktrees of the same commit (`cmp-scout-a`, `cmp-scout-b`), `cargo build --offline -p sf-notify`, private `CARGO_TARGET_DIR` per worktree, run one after the other. The wrapped case uses `RUSTC_WRAPPER=forge-rustc-cache` with a private empty store.
 
-| Case                         | Build secs (a, b) | Target dir a | Target dir b | Store after a, b | Disk added by the second worktree |
-| ---------------------------- | ----------------- | -----------: | -----------: | ---------------- | --------------------------------: |
-| Private target, no wrapper   | 7, 7              |       268 MB |       268 MB | none             |                            268 MB |
-| Private target, wrapper+store | 8, 3             |       268 MB |       268 MB | 69 MB, 72 MB     |                      268 MB + 3 MB |
+| Case                          | Build secs (a, b) | Target dir a | Target dir b | Store after a, b | Disk added by the second worktree |
+| ----------------------------- | ----------------- | -----------: | -----------: | ---------------- | --------------------------------: |
+| Private target, no wrapper    | 7, 7              |       268 MB |       268 MB | none             |                            268 MB |
+| Private target, wrapper+store | 8, 3              |       268 MB |       268 MB | 69 MB, 72 MB     |                     268 MB + 3 MB |
 
 Result: the wrapper cut the second build from 7 s to 3 s. It did not cut disk. Only 3 of 99 `.rlib` files in the second target dir are hardlinked. The store restores by copy. The shared store alone therefore does not stop target dirs from growing with every worktree. It needs link-restore (`rustc-cache-restore-by-link`) and release of finished dirs (`build-output-refcount-release`). This is also why enabling the store (RES-01) is necessary but not sufficient.
 
