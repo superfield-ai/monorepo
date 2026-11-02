@@ -132,9 +132,11 @@ fn fake_engine(dir: &Path) -> (Fake, Engine) {
                     _ => "",
                 };
                 match (method.as_str(), coll, id) {
-                    ("GET", "version", _) => {
-                        reply(&mut conn, 200, &json!({"Version": "28.0.0", "ApiVersion": "1.48"}))
-                    }
+                    ("GET", "version", _) => reply(
+                        &mut conn,
+                        200,
+                        &json!({"Version": "28.0.0", "ApiVersion": "1.48"}),
+                    ),
                     ("POST", _, Some("create")) => {
                         let n = st.creates.fetch_add(1, Ordering::SeqCst);
                         st.gate.wait();
@@ -305,10 +307,7 @@ fn two_concurrent_creates_at_cap_one_forward_exactly_one() {
             "{kind}: both creates reached the engine at a cap of one"
         );
         fake.state.gate.open();
-        let mut statuses: Vec<u16> = threads
-            .into_iter()
-            .map(|t| t.join().unwrap().0)
-            .collect();
+        let mut statuses: Vec<u16> = threads.into_iter().map(|t| t.join().unwrap().0).collect();
         statuses.sort();
         assert_eq!(statuses, vec![201, 403], "{kind}");
         assert_eq!(fake.creates(), 1, "{kind}");
