@@ -175,14 +175,20 @@ fn check_references(html: &str, assets: &BTreeMap<String, Asset>) -> Result<(), 
             continue;
         };
         if target.contains("://") || target.starts_with("//") {
-            return Err(format!("{target}: an entry page loads a file from another origin"));
+            return Err(format!(
+                "{target}: an entry page loads a file from another origin"
+            ));
         }
         let name = target.trim_start_matches("./").trim_start_matches('/');
         if !assets.contains_key(name) {
-            return Err(format!("{name}: an entry page loads a file the bundle lacks"));
+            return Err(format!(
+                "{name}: an entry page loads a file the bundle lacks"
+            ));
         }
         if attr(tag, "integrity").is_none_or(|i| !i.starts_with("sha384-")) {
-            return Err(format!("{name}: the entry page has no integrity hash for it"));
+            return Err(format!(
+                "{name}: the entry page has no integrity hash for it"
+            ));
         }
     }
     Ok(())
@@ -213,10 +219,14 @@ mod tests {
             },
         );
         let bad = "<head><script type=\"module\" src=\"./index-390wstww.js\"></script></head>";
-        assert!(check_references(bad, &assets).unwrap_err().contains("integrity"));
+        assert!(check_references(bad, &assets)
+            .unwrap_err()
+            .contains("integrity"));
         let good = "<head><script type=\"module\" src=\"./index-390wstww.js\" integrity=\"sha384-x\"></script></head>";
         assert!(check_references(good, &assets).is_ok());
         let foreign = "<script src=\"https://cdn.example/x.js\" integrity=\"sha384-x\"></script>";
-        assert!(check_references(foreign, &assets).unwrap_err().contains("another origin"));
+        assert!(check_references(foreign, &assets)
+            .unwrap_err()
+            .contains("another origin"));
     }
 }

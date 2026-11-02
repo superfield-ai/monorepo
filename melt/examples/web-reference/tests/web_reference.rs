@@ -258,7 +258,8 @@ async fn start_app(dist: &Path, pg: Option<(&TestPg, &str)>) -> Env {
         ))
         .unwrap(),
     );
-    let exporter = pg.map(|_| Arc::new(to_otlp(&endpoint, TOKEN, ExporterConfig::default()).unwrap()));
+    let exporter =
+        pg.map(|_| Arc::new(to_otlp(&endpoint, TOKEN, ExporterConfig::default()).unwrap()));
 
     let issuer = Issuer::new(generate_signing_key().unwrap(), "k1");
     let keys = vec![("k1".to_string(), issuer.verifying_key())];
@@ -284,12 +285,8 @@ async fn start_app(dist: &Path, pg: Option<(&TestPg, &str)>) -> Env {
 
     let mut server = Server::new(app.router());
     if let Some(exporter) = exporter.clone() {
-        let resource = melt_telemetry::conventions::Resource::new(
-            "web-reference",
-            "0.1.0",
-            TENANT,
-            "melt",
-        );
+        let resource =
+            melt_telemetry::conventions::Resource::new("web-reference", "0.1.0", TENANT, "melt");
         server = server.on_span(Arc::new(move |s| {
             exporter.submit(melt_telemetry::model::Row::Span(s.to_row(&resource)));
         }));
@@ -400,7 +397,10 @@ async fn sign_in_failures_are_refused_and_the_page_is_policed() {
     let page = send(&env.base, Method::GET, "/", None, None).await;
     assert_eq!(page.status, 200);
     assert!(page.body.contains("<form"), "{}", page.body);
-    assert!(!page.body.contains("<script"), "the sign-in page loads no script");
+    assert!(
+        !page.body.contains("<script"),
+        "the sign-in page loads no script"
+    );
     assert!(page.body.contains("data-notice=\"hidden\""));
     let csp = &page.headers["content-security-policy"];
     assert!(csp.contains("script-src 'self'"), "{csp}");
@@ -417,7 +417,14 @@ async fn sign_in_failures_are_refused_and_the_page_is_policed() {
         assert_eq!(r.status, 401, "{path}");
     }
     // A made-up session is no session.
-    let r = send(&env.base, Method::GET, "/api/session", Some("forged.token.x"), None).await;
+    let r = send(
+        &env.base,
+        Method::GET,
+        "/api/session",
+        Some("forged.token.x"),
+        None,
+    )
+    .await;
     assert_eq!(r.status, 401);
 
     // A wrong password shows the notice and sets no cookie.
@@ -447,12 +454,16 @@ async fn sign_in_failures_are_refused_and_the_page_is_policed() {
     assert!(asset.headers["cache-control"].contains("immutable"));
     assert!(asset.headers["content-type"].starts_with("text/javascript"));
     assert_eq!(
-        send(&env.base, Method::GET, "/nothing-here.js", None, None).await.status,
+        send(&env.base, Method::GET, "/nothing-here.js", None, None)
+            .await
+            .status,
         404
     );
     // The CSP hash list is the build's, not served.
     assert_eq!(
-        send(&env.base, Method::GET, "/csp.json", None, None).await.status,
+        send(&env.base, Method::GET, "/csp.json", None, None)
+            .await
+            .status,
         404
     );
 }
@@ -527,7 +538,8 @@ fn vamp_vocabulary_gate_fails_on_an_unknown_component() {
 #[test]
 fn bundle_has_hashed_assets_integrity_and_no_test_code() {
     let dist = dist_dir();
-    Dist::load(dist).expect("the built bundle loads: entry pages, hashes, integrity on every reference");
+    Dist::load(dist)
+        .expect("the built bundle loads: entry pages, hashes, integrity on every reference");
     let names: Vec<String> = std::fs::read_dir(dist)
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
@@ -562,16 +574,26 @@ fn bundle_has_hashed_assets_integrity_and_no_test_code() {
             .expect("bun must be on PATH")
     };
     let ok = check(dist);
-    assert!(ok.status.success(), "{}", String::from_utf8_lossy(&ok.stderr));
+    assert!(
+        ok.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
 
     // Defeat run: a test-only string in a copy of the artifact fails the check.
     let bad = copy_dist("web-reference-dist-tainted");
-    let js = names.iter().find(|n| n.starts_with("index-") && n.ends_with(".js")).unwrap();
+    let js = names
+        .iter()
+        .find(|n| n.starts_with("index-") && n.ends_with(".js"))
+        .unwrap();
     let mut text = std::fs::read_to_string(bad.join(js)).unwrap();
     text.push_str("\nimport \"bun:test\";\n");
     std::fs::write(bad.join(js), text).unwrap();
     let failed = check(&bad);
-    assert!(!failed.status.success(), "the bundle check must fail on test code");
+    assert!(
+        !failed.status.success(),
+        "the bundle check must fail on test code"
+    );
     assert!(
         String::from_utf8_lossy(&failed.stderr).contains("test code reached the artifact"),
         "{}",
@@ -596,31 +618,47 @@ fn cargo_tree_for_the_example_has_no_wham_crate() {
         .current_dir(env!("CARGO_MANIFEST_DIR"))
         .output()
         .unwrap();
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let tree = String::from_utf8_lossy(&out.stdout);
     assert!(tree.contains("melt-http"), "the tree is real: {tree}");
     let wham: Vec<&str> = tree
         .lines()
         .map(|l| l.split_whitespace().next().unwrap_or(""))
-        .filter(|name| name.starts_with("wham") || ["ui-core", "ui-wasm", "wham-test"].contains(name))
+        .filter(|name| {
+            name.starts_with("wham") || ["ui-core", "ui-wasm", "wham-test"].contains(name)
+        })
         .collect();
     assert!(wham.is_empty(), "wham crates in the tree: {wham:?}");
 }
 
 #[test]
 fn readme_names_the_reference_app_and_does_not_link_wham_for_it() {
-    let readme = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../README.md")).unwrap();
+    let readme =
+        std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../README.md"))
+            .unwrap();
     let lines: Vec<&str> = readme
         .lines()
         .filter(|l| l.contains("examples/web-reference"))
         .collect();
-    assert!(!lines.is_empty(), "melt/README.md must name examples/web-reference");
     assert!(
-        lines.iter().any(|l| l.to_lowercase().contains("reference web ui")),
+        !lines.is_empty(),
+        "melt/README.md must name examples/web-reference"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.to_lowercase().contains("reference web ui")),
         "{lines:?}"
     );
     for l in lines {
-        assert!(!l.to_lowercase().contains("wham"), "wham on the app's line: {l}");
+        assert!(
+            !l.to_lowercase().contains("wham"),
+            "wham on the app's line: {l}"
+        );
     }
 }
 
@@ -629,7 +667,8 @@ fn readme_names_the_reference_app_and_does_not_link_wham_for_it() {
 
 fn browser() -> cdp_runner::BrowserSession {
     use cdp_runner::{BrowserSession, LaunchOptions};
-    let mut s = BrowserSession::open("about:blank", &LaunchOptions::default()).expect("open Chromium");
+    let mut s =
+        BrowserSession::open("about:blank", &LaunchOptions::default()).expect("open Chromium");
     s.set_call_timeout(Duration::from_secs(60));
     s
 }
@@ -657,7 +696,9 @@ fn go(s: &mut cdp_runner::BrowserSession, fragment: &str, heading: &str) -> Resu
     js(s, &format!("(location.hash = '{fragment}', 'ok')"))?;
     wait_js(
         s,
-        &format!("String(document.querySelector('h1.screen-heading')?.textContent === '{heading}')"),
+        &format!(
+            "String(document.querySelector('h1.screen-heading')?.textContent === '{heading}')"
+        ),
         &format!("the {heading} screen"),
     )
 }
@@ -674,7 +715,11 @@ fn journey(base: &str, app: &App) -> Result<Seen, String> {
     s.navigate(&format!("{base}/")).map_err(|e| e.to_string())?;
 
     // 1. Signed out: the sign-in page. Sign in as ada through the real form.
-    wait_js(&mut s, "String(!!document.querySelector('form[action=\"/api/login\"]'))", "the sign-in form")?;
+    wait_js(
+        &mut s,
+        "String(!!document.querySelector('form[action=\"/api/login\"]'))",
+        "the sign-in form",
+    )?;
     js(
         &mut s,
         "(() => { const f = document.querySelector('form'); \
@@ -687,8 +732,17 @@ fn journey(base: &str, app: &App) -> Result<Seen, String> {
         "String(document.querySelector('h1.screen-heading')?.textContent === 'Home')",
         "the Home screen",
     )
-    .map_err(|e| format!("{e}; Content-Security-Policy reports: {:?}", app.csp_reports()))?;
-    wait_js(&mut s, "String(document.body.innerText.includes('Signed in as ada'))", "the session on Home")?;
+    .map_err(|e| {
+        format!(
+            "{e}; Content-Security-Policy reports: {:?}",
+            app.csp_reports()
+        )
+    })?;
+    wait_js(
+        &mut s,
+        "String(document.body.innerText.includes('Signed in as ada'))",
+        "the session on Home",
+    )?;
 
     // The browser re-hashes every file the page loaded and checks the integrity attribute it holds.
     let integrity = js(
@@ -706,13 +760,18 @@ fn journey(base: &str, app: &App) -> Result<Seen, String> {
            return JSON.stringify({ n: tags.length, bad: out }); })()",
     )?;
     let integrity: Value = serde_json::from_str(&integrity).map_err(|e| e.to_string())?;
-    if integrity["n"].as_u64().unwrap_or(0) < 3 || !integrity["bad"].as_array().unwrap().is_empty() {
+    if integrity["n"].as_u64().unwrap_or(0) < 3 || !integrity["bad"].as_array().unwrap().is_empty()
+    {
         return Err(format!("integrity: {integrity}"));
     }
 
     // 3. The record screen: one record fetched through melt-cred. The page shows the public fields only.
     go(&mut s, "#/record", "Record")?;
-    wait_js(&mut s, "String(document.body.innerText.includes('Quarterly report'))", "the record")?;
+    wait_js(
+        &mut s,
+        "String(document.body.innerText.includes('Quarterly report'))",
+        "the record",
+    )?;
     let hidden = js(
         &mut s,
         &format!(
@@ -734,7 +793,11 @@ fn journey(base: &str, app: &App) -> Result<Seen, String> {
         "String(window.__SF_STORE__?.online === true && document.querySelectorAll('[data-sf-component]').length > 3)",
         "the Chord surface to draw from the Chord server",
     )?;
-    wait_js(&mut s, "String(document.body.innerText.includes('Project Charter'))", "the seeded documents")?;
+    wait_js(
+        &mut s,
+        "String(document.body.innerText.includes('Project Charter'))",
+        "the seeded documents",
+    )?;
     js(
         &mut s,
         &format!(
@@ -742,7 +805,8 @@ fn journey(base: &str, app: &App) -> Result<Seen, String> {
                t.value = '{EDIT}'; t.dispatchEvent(new Event('input', {{ bubbles: true }})); return 'ok'; }})()"
         ),
     )?;
-    s.click_element("button", "Save").map_err(|e| e.to_string())?;
+    s.click_element("button", "Save")
+        .map_err(|e| e.to_string())?;
     wait_js(
         &mut s,
         &format!("String(window.__SF_STORE__.data.documents.some(d => (d.body || '').includes('{EDIT}')))"),
@@ -751,7 +815,9 @@ fn journey(base: &str, app: &App) -> Result<Seen, String> {
     // Vamp's browser-side gates: no runtime diagnostics (unresolved binding, unknown component), nothing thrown.
     let diagnostics = js(&mut s, "JSON.stringify(window.__SF_DIAGNOSTICS__ || [])")?;
     if diagnostics != "[]" {
-        return Err(format!("the Chord runtime reported diagnostics: {diagnostics}"));
+        return Err(format!(
+            "the Chord runtime reported diagnostics: {diagnostics}"
+        ));
     }
 
     // 5. Back to Home, then an unknown fragment.
@@ -765,12 +831,19 @@ fn journey(base: &str, app: &App) -> Result<Seen, String> {
 
     // 7. Sign out from the page. The sign-in form comes back.
     go(&mut s, "#/", "Home")?;
-    s.click_element("button", "Sign out").map_err(|e| e.to_string())?;
-    wait_js(&mut s, "String(!!document.querySelector('form[action=\"/api/login\"]'))", "the sign-in form after sign out")?;
+    s.click_element("button", "Sign out")
+        .map_err(|e| e.to_string())?;
+    wait_js(
+        &mut s,
+        "String(!!document.querySelector('form[action=\"/api/login\"]'))",
+        "the sign-in form after sign out",
+    )?;
 
     let csp_reports = app.csp_reports();
     if !csp_reports.is_empty() {
-        return Err(format!("the browser reported Content-Security-Policy violations: {csp_reports:?}"));
+        return Err(format!(
+            "the browser reported Content-Security-Policy violations: {csp_reports:?}"
+        ));
     }
     Ok(Seen {
         csp_reports,
@@ -850,7 +923,10 @@ async fn browser_journey_signs_in_opens_every_screen_and_stores_the_spans() {
     );
     assert!(csp.contains("connect-src 'self' ws://127.0.0.1:"), "{csp}");
     assert!(entry.body.contains("integrity=\"sha384-"), "{}", entry.body);
-    assert!(!entry.body.contains("<script>"), "no inline script on the entry page");
+    assert!(
+        !entry.body.contains("<script>"),
+        "no inline script on the entry page"
+    );
     assert_eq!(entry.headers["cache-control"], "no-cache");
 
     // A viewer holds a session too, and the Chord screen is told that role.
@@ -888,22 +964,33 @@ async fn browser_journey_signs_in_opens_every_screen_and_stores_the_spans() {
     let rows = tokio::task::spawn_blocking(move || {
         exporter.flush(Duration::from_secs(10));
         wait_for_spans(&pg2, |rows| {
-            ["/api/session", "/api/record", "/api/chord"].iter().all(|p| {
-                !on_path(rows, "browser.api_call", p).is_empty()
-                    && !on_path(rows, "melt.http.request", p).is_empty()
-            }) && !named(rows, "browser.page_load").is_empty()
+            ["/api/session", "/api/record", "/api/chord"]
+                .iter()
+                .all(|p| {
+                    !on_path(rows, "browser.api_call", p).is_empty()
+                        && !on_path(rows, "melt.http.request", p).is_empty()
+                })
+                && !named(rows, "browser.page_load").is_empty()
                 && named(rows, "browser.navigation").len() >= 3
         })
     })
     .await
     .unwrap();
 
-    for name in ["browser.page_load", "browser.navigation", "browser.api_call"] {
+    for name in [
+        "browser.page_load",
+        "browser.navigation",
+        "browser.api_call",
+    ] {
         let found = named(&rows, name);
         assert!(!found.is_empty(), "no {name} span stored: {rows:#?}");
         for r in found {
             assert_eq!(cell(r, 1), TENANT, "{name} carries the session tenant");
-            assert!(cell(r, 6).contains("\"melt.tier\": \"client\""), "{name}: {}", cell(r, 6));
+            assert!(
+                cell(r, 6).contains("\"melt.tier\": \"client\""),
+                "{name}: {}",
+                cell(r, 6)
+            );
         }
     }
     assert!(
@@ -911,11 +998,16 @@ async fn browser_journey_signs_in_opens_every_screen_and_stores_the_spans() {
         "the page threw: {:?}",
         named(&rows, "browser.error")
     );
-    assert!(named(&rows, "browser.navigation").len() >= 3, "one per screen change");
+    assert!(
+        named(&rows, "browser.navigation").len() >= 3,
+        "one per screen change"
+    );
     // Every screen made its API call, and each browser call has a server span as its child in the same trace.
     for path in ["/api/session", "/api/record", "/api/chord"] {
         let browser = on_path(&rows, "browser.api_call", path);
-        let first = browser.first().unwrap_or_else(|| panic!("no browser span for {path}"));
+        let first = browser
+            .first()
+            .unwrap_or_else(|| panic!("no browser span for {path}"));
         let (trace, span) = (cell(first, 2), cell(first, 3));
         assert!(
             rows.iter().any(|r| cell(r, 0) == "melt.http.request"
@@ -946,7 +1038,10 @@ async fn defeat_runs_an_inline_script_and_a_changed_script_fail_the_journey() {
     let index = std::fs::read_to_string(inline.join("index.html")).unwrap();
     std::fs::write(
         inline.join("index.html"),
-        index.replace("</body>", "<script>window.__inline_ran = true;</script></body>"),
+        index.replace(
+            "</body>",
+            "<script>window.__inline_ran = true;</script></body>",
+        ),
     )
     .unwrap();
     let env = start_app(&inline, Some((&pg, &collector.endpoint()))).await;
@@ -957,7 +1052,9 @@ async fn defeat_runs_an_inline_script_and_a_changed_script_fail_the_journey() {
     })
     .await
     .unwrap();
-    let err = result.err().expect("the journey must fail with an inline script on the page");
+    let err = result
+        .err()
+        .expect("the journey must fail with an inline script on the page");
     assert!(err.contains("Content-Security-Policy"), "{err}");
     let reports = app.csp_reports();
     assert!(
@@ -981,7 +1078,9 @@ async fn defeat_runs_an_inline_script_and_a_changed_script_fail_the_journey() {
     let result = tokio::task::spawn_blocking(move || journey(&base, &app))
         .await
         .unwrap();
-    let err = result.err().expect("the journey must fail with a changed script");
+    let err = result
+        .err()
+        .expect("the journey must fail with a changed script");
     assert!(err.contains("Home screen"), "the app never started: {err}");
     drop(collector);
 }

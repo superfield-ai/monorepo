@@ -58,7 +58,15 @@ fn users(text: &str) -> Result<Vec<User>, String> {
         .collect()
 }
 
-fn build(config: &Config) -> Result<(Arc<App>, Option<Arc<melt_telemetry::exporter::OtlpExporter>>), String> {
+fn build(
+    config: &Config,
+) -> Result<
+    (
+        Arc<App>,
+        Option<Arc<melt_telemetry::exporter::OtlpExporter>>,
+    ),
+    String,
+> {
     let get = |k: &str| config.require(k).map_err(|e| e.to_string());
     let dist = Dist::load(Path::new(get("WEB_REFERENCE_DIST")?))?;
     let kms = melt_cred::keyfile::load(Path::new(get("WEB_REFERENCE_KEY_FILE")?))
@@ -131,7 +139,9 @@ async fn main() -> ExitCode {
     let resource = melt_telemetry::conventions::Resource::new(
         "web-reference",
         env!("CARGO_PKG_VERSION"),
-        config.require("WEB_REFERENCE_TELEMETRY_TENANT").unwrap_or("app"),
+        config
+            .require("WEB_REFERENCE_TELEMETRY_TENANT")
+            .unwrap_or("app"),
         "melt",
     );
     let mut server = Server::new(app.router());

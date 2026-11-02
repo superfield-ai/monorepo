@@ -304,9 +304,8 @@ impl App {
         let (Some(name), Some(password)) = (fields.get("username"), fields.get("password")) else {
             return self.page(StatusCode::BAD_REQUEST, self.cfg.dist.signin(true));
         };
-        if let Decision::Denied { retry_after } = self
-            .limiter
-            .check(&format!("login:{name}"), Instant::now())
+        if let Decision::Denied { retry_after } =
+            self.limiter.check(&format!("login:{name}"), Instant::now())
         {
             let mut res = self.page(StatusCode::TOO_MANY_REQUESTS, self.cfg.dist.signin(true));
             let secs = retry_after.as_secs().max(1).to_string();
@@ -359,9 +358,8 @@ impl App {
         let Some(claims) = self.claims(req) else {
             return self.problem(StatusCode::UNAUTHORIZED, "a session is required");
         };
-        let revoked = tokio::task::block_in_place(|| {
-            self.cfg.authenticator.revoke(&claims, "sign out")
-        });
+        let revoked =
+            tokio::task::block_in_place(|| self.cfg.authenticator.revoke(&claims, "sign out"));
         if let Err(AuthError::StoreUnavailable(_)) = revoked {
             return self.problem(StatusCode::SERVICE_UNAVAILABLE, "try again");
         }
@@ -407,14 +405,17 @@ impl App {
             return self.problem(StatusCode::UNAUTHORIZED, "a session is required");
         }
         let outside = &self.cfg.outside;
-        let secret = match self
-            .cfg
-            .kms
-            .decrypt(&outside.key_id, &outside.context, &outside.envelope)
-        {
-            Ok(s) => s,
-            Err(_) => return self.problem(StatusCode::BAD_GATEWAY, "the credential is unusable"),
-        };
+        let secret =
+            match self
+                .cfg
+                .kms
+                .decrypt(&outside.key_id, &outside.context, &outside.envelope)
+            {
+                Ok(s) => s,
+                Err(_) => {
+                    return self.problem(StatusCode::BAD_GATEWAY, "the credential is unusable")
+                }
+            };
         let Ok(secret) = String::from_utf8(secret.to_vec()) else {
             return self.problem(StatusCode::BAD_GATEWAY, "the credential is unusable");
         };
@@ -515,7 +516,10 @@ mod tests {
 
     #[test]
     fn origin_of_keeps_scheme_and_host() {
-        assert_eq!(origin_of("ws://127.0.0.1:7/ws").unwrap(), "ws://127.0.0.1:7");
+        assert_eq!(
+            origin_of("ws://127.0.0.1:7/ws").unwrap(),
+            "ws://127.0.0.1:7"
+        );
         assert!(origin_of("http://x/ws").is_err());
         assert!(origin_of("ws://").is_err());
     }
