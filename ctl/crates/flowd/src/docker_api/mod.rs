@@ -7,6 +7,8 @@
 //! what is refused by name. The transport half (socket, forwarding,
 //! teardown) builds on it.
 
+#[cfg(test)]
+mod admission_tests;
 pub mod binds;
 #[cfg(test)]
 mod binds_tests;
