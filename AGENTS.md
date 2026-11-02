@@ -29,7 +29,8 @@ bash scripts/ci-gates.sh fast        # before every commit, from the worktree
 
 ```sh
 docker build -t monorepo-ci -f ci/Dockerfile .
-d=$HOME/tmp/monorepo-ci-user && mkdir -p "$d/home" "$d/target"
+d=$HOME/tmp/monorepo-ci-user/$(basename "$PWD") && mkdir -p "$d/home" "$d/target"
+trap 'rm -rf "$d"' EXIT   # release the build dir when this shell ends
 g=$(git rev-parse --path-format=absolute --git-common-dir)
 docker run --rm --network none --user "$(id -u):$(id -g)" -v "$PWD:$PWD" -w "$PWD" -v "$g:$g:ro" \
   -v "$d:$d" -e HOME="$d/home" -e CARGO_TARGET_DIR="$d/target" \
@@ -40,7 +41,7 @@ docker run --rm --network none --user "$(id -u):$(id -g)" -v "$PWD:$PWD" -w "$PW
 - Merge into `main` with git from the main checkout, only after the gates pass. Then record it: `forgectl adopt-merged <id> --commit <sha>`.
 - Push `main` to origin when the network allows.
 - Remove the worktree with `git worktree remove` once the branch is merged.
-- Keep disk above 40 GB. Give a parallel worker a private `CARGO_TARGET_DIR` and delete it when done.
+- Keep disk above 40 GB. Every worker builds in `$HOME/tmp/monorepo-ci-user/<worktree name>`, the one root, derived from its worktree path. Never invent another dir name. The `trap` in the command above removes the dir when the shell ends. Remove it by hand with `rm -rf` on that path if the shell was killed. The shared compile store setup is `loop-shared-compile-store-for-hand-runs` in the plan.
 - Plan edits run with `FORGECTL_CAPS=spec,plan,replan`. Run `forgectl show-capabilities` to see what you hold.
 
 ## Harness defects
