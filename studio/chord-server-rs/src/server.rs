@@ -253,16 +253,21 @@ fn handle_join(
         .to_string();
     let seed_ref = obj.get("seed").and_then(Value::as_str);
 
-    let session = state.hub.get_or_create(session_id, seed_ref);
-    {
-        let mut session_guard = session.lock().expect("session mutex poisoned");
-        session_guard.join(ClientHandle {
+    // One membership per connection (PROD-04): the hub detaches the
+    // connection from its previous session, then joins the new one, under
+    // one registry lock.
+    let previous = joined.as_ref().map(|j| j.session_id.as_str());
+    let session = state.hub.join(
+        previous,
+        session_id,
+        seed_ref,
+        ClientHandle {
             conn_id,
             actor: Some(actor.to_string()),
             role,
             sender: tx.clone(),
-        });
-    }
+        },
+    );
     *joined = Some(Joined {
         session_id: session_id.to_string(),
         session,

@@ -134,6 +134,11 @@ export class SessionHub {
         client.send({ t: 'error', reason: 'bad-join' });
         return;
       }
+      // A connection holds ONE membership (PROD-04). Joining a different session
+      // first detaches it from the old one, so it never keeps receiving that
+      // session's state. Rejoining the same session keeps the single membership
+      // (the client set is a Set, so no duplicate) and rebinds actor/role below.
+      if (client.session && client.session.id !== msg.session) this.disconnect(client);
       // The ONLY place a role is asserted by the client (C5). It is bound to the
       // connection and never re-read from later op frames.
       client.sessionId = msg.session;
@@ -191,7 +196,10 @@ export class SessionHub {
     const session = client.session;
     if (!session) return;
     session.leave(client);
+    client.session = null;
+    client.sessionId = null;
     this.ext?.onLeave?.(client);
-    if (session.empty) this.sessions.delete(session.id);
+    // Only drop the session if the registry still maps this id to THIS session.
+    if (session.empty && this.sessions.get(session.id) === session) this.sessions.delete(session.id);
   }
 }

@@ -95,7 +95,14 @@ RUN cd /opt/blueprint-tooling \
     && bun install --frozen-lockfile \
     && chmod -R a+rX /opt/blueprint-tooling \
     && test -f node_modules/yaml/package.json
-ENV NODE_PATH=/opt/sharp-ts-bridge/node_modules:/opt/blueprint-tooling/node_modules
+# The Melt reference web app (melt/examples/web-reference/web) bundles with @alpinejs/csp, at the version its
+# bun.lock pins. Its tests run the bundle build under bun --no-install, so the package must resolve from here.
+COPY melt/examples/web-reference/web/package.json melt/examples/web-reference/web/bun.lock /opt/melt-web-reference/
+RUN cd /opt/melt-web-reference \
+    && bun install --frozen-lockfile --production \
+    && chmod -R a+rX /opt/melt-web-reference \
+    && test -f node_modules/@alpinejs/csp/package.json
+ENV NODE_PATH=/opt/sharp-ts-bridge/node_modules:/opt/blueprint-tooling/node_modules:/opt/melt-web-reference/node_modules
 
 # Prettier is installed here, at the version ci/prettier.version pins. The CI
 # job has no egress, so scripts/check-doc-prettier.sh runs this binary and never

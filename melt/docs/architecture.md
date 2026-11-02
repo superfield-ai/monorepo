@@ -74,6 +74,7 @@ wham is a Superfield library in this monorepo at `wham/` (its standalone reposit
 ## Examples
 
 - `examples/agent-graph`: linear, fan-out with join, and human-approval graphs on the `melt-flow` fixture adapters (advisory).
+- `examples/web-reference`: the reference web UI. A static Alpine.js bundle built to the Blueprint WEB rules (`web/`, built by `tools/build.ts`) and the Melt app that serves it and its `/api` on one origin (`src/`). It uses `melt-http`, `melt-auth` sessions, a `melt-cred` envelope for one outside call, `melt-telemetry`'s browser module and endpoint, and a Chord surface from `studio/chord-client-js` that Vamp checks. Tests: `tests/web_reference.rs`, in a real headless Chromium on real Postgres. It links no wham crate.
 - `examples/wham-demo`: adapts a melt-ui wire message to wham's models. One message renders in HTML and in wham, with a toggle. A headless test proves the wham scene.
 
 ## Open questions
