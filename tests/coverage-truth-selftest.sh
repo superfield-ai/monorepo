@@ -63,13 +63,13 @@ reject_case() {
 # ── Baseline: the real manifest must pass ─────────────────────────────────────
 pass_case "real-manifest" "$MANIFEST"
 
-# ── Tamper 1: remove a [[unit]] row (drop crates/sf-eval block) ───────────────
+# ── Tamper 1: remove a [[unit]] row (drop crates/sf-deploy block) ───────────────
 T1="$TMPDIR/removed-row.toml"
 awk '
   /^\[\[unit\]\]/ { block=""; capture=1 }
   capture {
     block = block $0 "\n"
-    if ($0 ~ /^path = "crates\/sf-eval"/) { drop=1 }
+    if ($0 ~ /^path = "crates\/sf-deploy"/) { drop=1 }
     if ($0 == "") {
       if (!drop) printf "%s", block
       capture=0; drop=0; block=""
