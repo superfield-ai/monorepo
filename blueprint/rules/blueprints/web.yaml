@@ -27,8 +27,10 @@ meta:
     deploy side, and signs a manifest that binds the ciphertext and every file by hash. A deploy agent
     verifies the signature before it decrypts or unpacks anything, refuses a bundle for another
     environment or one that is not newer than what it serves, and swaps the release in with one
-    rename or refuses and leaves service untouched. Rollback is a forward release. The documentation
-    says plainly what this protects and what it does not.
+    rename or refuses and leaves service untouched. A rollback re-applies a prior release artifact's
+    contents under the next version, signed and encrypted again, never rebuilt. The deploy agent takes
+    its decryption key from the key management service, never from an environment variable. The
+    documentation says plainly what this protects and what it does not.
 
     Development and tests keep the seam production has. A local static server does only what a host
     does, a mock API server answers from reviewed golden fixtures in a process of its own, and the
@@ -200,11 +202,11 @@ rules:
     type: threat
     description: >
       The deploy side's decryption private key is written to a file, passed on a command line, logged,
-      or inherited by a child process. Whoever reads it can decrypt every bundle encrypted to it,
-      including releases that are not yet public.
+      put in an environment variable, or inherited by a child process. Whoever reads it can decrypt
+      every bundle encrypted to it, including releases that are not yet public.
     links:
       - {target: 630f24955c59, rel: depends_on}  # WEB-P-013 key-custody-by-use
-      - {target: c5405114ce73, rel: depends_on}  # WEB-D-017 deploy-key-leaves-environment-first
+      - {target: c5405114ce73, rel: depends_on}  # WEB-D-017 fetch-key-from-key-service
     deprecated: false
 
   - number: WEB-T-013
@@ -439,16 +441,18 @@ rules:
     name: rollback-is-a-forward-release
     type: principle
     description: >
-      Rolling back means building the older source revision again and releasing it under the next
-      version, signed and encrypted like any release. No special rollback path exists, so every
-      release exercises the path a rollback takes, and the replay refusal never needs an exception.
+      Rolling back re-applies a prior release artifact as the next version. The prior bundle's
+      contents are taken from the artifact store, not rebuilt. They are stamped with the next version,
+      signed and encrypted like any release. The version check therefore never needs an exception, and
+      the rollback is the tested re-application that DEPLOY-C-045 requires.
     tradeoffs: |
-      A rollback takes a full pipeline run rather than a pointer change. Re-applying a prior artifact,
-      as a container rollback does (DEPLOY-C-045), would be a replay that the version check refuses
-      by design.
+      A rollback pays one signing and encryption step rather than a pointer change. Re-applying the
+      old bundle under its old version would be a replay that the version check refuses by design, so
+      the version is always new while the contents are the prior artifact's.
     links:
       - {target: b08792cb7a13, rel: mitigates}  # DEPLOY-T-009 previous-version-unavailable-for-rollback
       - {target: f49b58e24889, rel: depends_on}  # WEB-P-010 versions-only-increase
+      - {target: 11c0e2d55a91, rel: depends_on}  # DEPLOY-C-045 rollback-via-prior-release-artifact-tested
     deprecated: false
 
   - number: WEB-P-012
@@ -471,19 +475,19 @@ rules:
     description: >
       Each key half is only where it is used. The signing private half is reachable only by the
       pipeline's signing step and is never on the deploy side, in the repository, in logs, or in the
-      artifact store. The decryption private half reaches only the deploy agent, through its
-      environment, for one run, and is never written to a file, a command line, a log, or a child
-      process other than the decrypting step. The deploy side holds the signing public half on disk.
-      The pipeline holds the decryption public half. No decrypted bundle is ever written to the
-      artifact store.
+      artifact store. The decryption private half is held by the key management service (DATA-P-007)
+      and reaches the deploy agent over that service's local socket, in memory, for one run. It is
+      never in an environment variable, a file, a command line, a log, or a child process other than
+      the decrypting step. The deploy side holds the signing public half on disk. The pipeline holds
+      the decryption public half. No decrypted bundle is ever written to the artifact store.
     tradeoffs: |
-      Anything that can read the agent's process environment while it runs can read the decryption
-      key, so the secret store that supplies it and the deploy user are what to protect. In exchange
-      there is no key file on the deploy side to leak, back up, or forget. This is a deploy-time key
-      for one run, not a data-at-rest key, which DATA-P-007 keeps in a key management service.
+      The deploy agent cannot run while the key service is unavailable, which DATA-P-007 accepts as a
+      hard dependency. In exchange no key sits in a process environment or a file on the deploy side.
+      In a Melt app the key service is melt-cred.
     links:
       - {target: b01dc7218ecf, rel: mitigates}  # WEB-T-012 deploy-decryption-key-exposed
       - {target: 709e4ff311b5, rel: mitigates}  # WEB-T-005 unreleased-build-read-from-store
+      - {target: ed6163ae0eaf, rel: refines}  # DATA-P-007 keys-separate-from-data
       - {target: cccd2dd3451e, rel: mitigates}  # DEPLOY-T-006 secrets-committed-to-repo
     deprecated: false
 
@@ -995,11 +999,11 @@ rules:
     type: design_pattern
     description: >
       A deploy agent, run by the deploy user with no network access beyond the artifact store, performs
-      these steps in order and stops at the first failure: take the decryption key out of its
-      environment; fetch; verify the signature against the trusted key whose identifier the signature
+      these steps in order and stops at the first failure: fetch; verify the signature against the trusted key whose identifier the signature
       names; parse the manifest; check the target environment is its own; check the version is greater
       than the one in service, with none in service counting as zero; check the ciphertext hash;
-      confirm staging is memory-backed and private; decrypt into staging; check the archive's entries;
+      confirm staging is memory-backed and private; fetch the decryption key from the key management
+      service into memory; decrypt into staging and discard the key; check the archive's entries;
       unpack; check every file's size and hash; swap into service atomically; record the version;
       remove staging; log the result.
     links:
@@ -1068,16 +1072,20 @@ rules:
 
   - number: WEB-D-017
     hash: c5405114ce73
-    name: deploy-key-leaves-environment-first
+    name: fetch-key-from-key-service
     type: design_pattern
     description: >
-      The deploy agent's first act is to move the decryption key out of its environment into private
-      memory, so no child process inherits it. The decrypting step alone receives it, through a pipe
-      or a function call, never a file or an argument. An agent written as one program that starts no
-      child process at all is preferred over a script that calls helpers.
+      The deploy agent fetches the decryption private half from the key management service over the
+      service's local socket, only after the bundle's signature, environment, version, and ciphertext
+      hash have passed, and holds it in memory for that one run. No environment variable, file, or
+      argument ever carries the key. The decrypting step alone receives it, through a function call or
+      a pipe, and the agent discards it after decryption. An agent written as one program that starts
+      no child process at all is preferred over a script that calls helpers. In a Melt app the key
+      management service is melt-cred.
     links:
       - {target: b01dc7218ecf, rel: mitigates}  # WEB-T-012 deploy-decryption-key-exposed
       - {target: 630f24955c59, rel: refines}  # WEB-P-013 key-custody-by-use
+      - {target: ed6163ae0eaf, rel: implements}  # DATA-P-007 keys-separate-from-data
       - {target: b64df68f0ff9, rel: mitigates}  # ENV-T-011 mnemonic-leaked-to-child-process
     deprecated: false
 
@@ -1087,12 +1095,12 @@ rules:
     type: design_pattern
     description: >
       Each deploy refusal has a fixed name, and a triage table maps each name to its meaning and the
-      next action: no key in the environment, fetch, signature malformed, untrusted key with its
+      next action: fetch, signature malformed, untrusted key with its
       identifier, signature does not verify with the key identifier, manifest, environment, version,
-      ciphertext, staging not in memory, decrypt, archive entries, unpack, and contents. A bundle signed
+      ciphertext, staging not in memory, key service unavailable, decrypt, archive entries, unpack, and contents. A bundle signed
       by an unknown key and a bundle altered after signing are two different log lines, so a key change
       applied to the pipeline before the deploy side is never mistaken for tampering. A refused version
-      with a rollback intended points to a forward release.
+      with a rollback intended points to re-applying the prior artifact under the next version.
     links:
       - {target: d69a992372b2, rel: mitigates}  # TEST-T-009 failure-diagnosis
       - {target: e11b414ec08c, rel: refines}  # WEB-D-012 deploy-agent-step-order
@@ -1104,8 +1112,8 @@ rules:
     type: design_pattern
     description: >
       On object storage behind a CDN or an edge platform, the deploy agent runs in the operator's
-      deploy runner, whose environment receives the decryption key and whose memory-backed temporary
-      directory is staging. The served directory is the origin bucket or the platform's deployment,
+      deploy runner, which fetches the decryption key from the key management service over its local
+      socket and whose memory-backed temporary directory is staging. The served directory is the origin bucket or the platform's deployment,
       the swap is the platform's atomic activation of a new deployment, and the previous release's
       hashed assets stay in the origin. The contract for such hosts adds two terms: only the deploy
       runner's identity can write to the origin or create a deployment, and the origin's write log is
@@ -1558,8 +1566,9 @@ rules:
       The release pipeline holds the signing private key and the decryption public keys. It checks,
       builds, takes a version from the environment's counter, archives, encrypts, writes and signs the
       manifest, and publishes to the artifact store. The store holds ciphertext, signed manifests, and
-      counters only. The deploy side holds the trusted signing public keys on disk and receives the
-      decryption private key in the agent's environment for one run. Its agent fetches, verifies,
+      counters only. The deploy side holds the trusted signing public keys on disk. The key management
+      service holds the decryption private key and serves it to the agent over a local socket, in
+      memory, for one run. Its agent fetches, verifies,
       decrypts in memory-backed staging, checks, and swaps.
     diagram: |
       release pipeline                 artifact store            deploy side
@@ -1572,7 +1581,7 @@ rules:
         holds: signing private,        │   signature   │         │ atomic swap, record, log │
         decryption public              └───────────────┘         └──────────────────────────┘
                                                                    holds: signing public (disk),
-                                                                   decryption private (env, one run)
+                                                                   decryption private (key service, one run)
     links:
       - {target: 0cd242713f99, rel: refines}  # WEB-D-009 signed-encrypted-release-bundle
       - {target: e11b414ec08c, rel: refines}  # WEB-D-012 deploy-agent-step-order
@@ -1701,11 +1710,12 @@ rules:
     type: checklist
     description: >
       After release scenarios run, a test searches the deploy root, the artifact store, and every log
-      for either private key and finds neither. The deploy agent's child processes, if it has any, see
-      no decryption key in their environment.
+      for either private key and finds neither. The deploy agent's environment, and that of its child
+      processes if it has any, holds no decryption key, and the agent refuses as key service unavailable
+      when the service's socket is absent.
     links:
       - {target: 630f24955c59, rel: verifies}  # WEB-P-013 key-custody-by-use
-      - {target: c5405114ce73, rel: verifies}  # WEB-D-017 deploy-key-leaves-environment-first
+      - {target: c5405114ce73, rel: verifies}  # WEB-D-017 fetch-key-from-key-service
     deprecated: false
 
   - number: WEB-C-008
@@ -1735,9 +1745,10 @@ rules:
     name: first-deploy-and-forward-rollback-tested
     type: checklist
     description: >
-      A valid bundle of any version deploys onto an empty deploy root with no manual step. Releasing an
-      older source revision under the next version deploys, and offering the older bundle again is
-      refused at the version step.
+      A valid bundle of any version deploys onto an empty deploy root with no manual step. Re-applying a
+      prior release artifact's contents under the next version, signed and encrypted again, deploys and
+      serves files identical to the prior release, and offering the older bundle again under its old
+      version is refused at the version step.
     links:
       - {target: f49b58e24889, rel: verifies}  # WEB-P-010 versions-only-increase
       - {target: cd075c2877bb, rel: verifies}  # WEB-P-011 rollback-is-a-forward-release
@@ -2115,14 +2126,15 @@ rules:
 
   - number: WEB-X-019
     hash: 4ba25b06f5ea
-    name: deploy-key-in-file-or-child-env
+    name: deploy-key-in-env-file-or-argument
     type: antipattern
     description: >
-      Writing the deploy decryption key to a file, passing it as an argument, or leaving it exported
-      while the agent runs helper processes. Every helper, crash dump, or verbose wrapper becomes a place
+      Supplying the deploy decryption key in an environment variable, writing it to a file, passing it
+      as an argument, or letting a helper process inherit it, instead of fetching it from the key
+      management service. Every helper, crash dump, or verbose wrapper becomes a place
       the key can leak.
     links:
-      - {target: c5405114ce73, rel: contradicts}  # WEB-D-017 deploy-key-leaves-environment-first
+      - {target: c5405114ce73, rel: contradicts}  # WEB-D-017 fetch-key-from-key-service
       - {target: aef50bdb942c, rel: refines}  # ENV-X-013 mnemonic-in-child-env
     deprecated: false
 
@@ -2155,7 +2167,8 @@ rules:
     name: rollback-by-replay
     type: antipattern
     description: >
-      Rolling back by redeploying an older signed bundle, by lowering the served version, or by a special
+      Rolling back by redeploying an older signed bundle under its old version, by rebuilding old
+      source, by lowering the served version, or by a special
       path that skips the version check. Replay protection then has an exception, and the rollback path
       is exercised only in an emergency.
     links:

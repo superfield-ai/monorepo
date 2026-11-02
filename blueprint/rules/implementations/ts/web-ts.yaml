@@ -9,6 +9,9 @@ meta:
     same origin. For such a front end they take the place of the React (IMPL-ARCH-003), Tailwind
     (IMPL-ARCH-004), and Vitest (IMPL-TEST-001) bindings of the general TypeScript set. The in-house
     browser harness here takes the place of Vitest browser mode.
+    The precedent is melt/docs/engineering-plan.md, which treats another stack's implementation rules
+    as describing another implementation, and studio/package.json, which already uses alpinejs, with
+    studio/chord-client-js as the Alpine reference Chord client.
 
 rules:
   # ── Toolchain ────────────────────────────────────────────────────────────────
@@ -620,8 +623,10 @@ rules:
     type: implementation
     description: >
       `tools/release/deployAgent.ts` takes the artifact-store directory and deploy root on its command line,
-      reads the key from its decryption-key environment variable, deletes that variable before anything else,
-      starts no child process, and never writes the key anywhere. It confirms staging is `tmpfs` from
+      fetches the decryption key from the key management service's local socket (melt-cred in a Melt app)
+      only after the signature, environment, version, and ciphertext checks pass, holds it in memory for that
+      run, reads no key from an environment variable, starts no child process, and never writes the key
+      anywhere. It confirms staging is `tmpfs` from
       `/proc/mounts` after following a link, so a host may make staging a link into `/dev/shm`, and refuses
       when the mount table cannot be read. It copies the checked files to `releases/.incoming-<version>` and
       renames that to `releases/<version>`, and replaces the `current`, `previous`, and
@@ -629,7 +634,7 @@ rules:
       by key identifier.
     links:
       - {target: e11b414ec08c, rel: implements}  # WEB-D-012 deploy-agent-step-order
-      - {target: c5405114ce73, rel: implements}  # WEB-D-017 deploy-key-leaves-environment-first
+      - {target: c5405114ce73, rel: implements}  # WEB-D-017 fetch-key-from-key-service
       - {target: 24a3708b278e, rel: implements}  # WEB-D-014 memory-backed-staging-confirmed
       - {target: 33fd0dbf1156, rel: implements}  # WEB-D-016 symlink-swap-release-layout
     deprecated: false
