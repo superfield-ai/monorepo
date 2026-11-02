@@ -1,0 +1,222 @@
+//! `forgectl build-output`: register a feature's build output dir, release it
+//! when the feature is merged or abandoned and nothing has it open, list the
+//! ledger (`build-output-refcount-release`, RM-5). The rules and tests are
+//! `forge_core::build_output`. Nothing here frees by age.
+
+use crate::{CommandOutcome, Database};
+use clap::Subcommand;
+use forge_core::build_output::{self, FeatureState, Outcome, OwnerRecord};
+use std::path::{Path, PathBuf};
+
+#[derive(Subcommand, Debug)]
+pub enum BuildOutputCommands {
+    /// Record who owns a build output dir. Run it when the dir is created.
+    Register {
+        /// The feature the dir was built for.
+        feature: String,
+        /// The absolute path of the dir (a cargo target dir, for instance).
+        dir: PathBuf,
+        /// A worktree path, or `ci-user:<name>`.
+        #[arg(long)]
+        owner: String,
+        /// The ledger file. Default: `<worktrees root>/<repo>/build-outputs.jsonl`.
+        #[arg(long)]
+        ledger: Option<PathBuf>,
+    },
+    /// Free the registered dirs of merged or abandoned features that no
+    /// process has open. A dir with no record is reported as unowned and kept.
+    Release {
+        /// Only this feature's dirs. Default: every feature's.
+        feature: Option<String>,
+        /// Also report these dirs as unowned when the ledger has no record.
+        #[arg(long = "check")]
+        check: Vec<PathBuf>,
+        /// Also report each child of this dir that has no record as unowned.
+        #[arg(long)]
+        scan: Option<PathBuf>,
+        /// Say what would be freed. Change nothing.
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        ledger: Option<PathBuf>,
+    },
+    /// Show every record in the ledger.
+    List {
+        #[arg(long)]
+        ledger: Option<PathBuf>,
+    },
+}
+
+/// The default ledger: `<worktrees root>/<repo>/build-outputs.jsonl`.
+pub(crate) fn default_ledger() -> Option<PathBuf> {
+    let root = forge_core::build_cleanup::default_worktrees_root()?;
+    let r = forge_git::run(
+        "git",
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    );
+    if !r.exit_ok {
+        return None;
+    }
+    let scope = forge_core::build_cleanup::Scope::for_repo(&root, Path::new(r.stdout.trim()))?;
+    Some(scope.repo_dir.join(build_output::LEDGER_FILE))
+}
+
+fn state_of(db: &Database, id: &str) -> FeatureState {
+    use forge_core::FeatureStatus::{Merged, Wontfix};
+    match db.features.get(id) {
+        None => FeatureState::Unknown,
+        Some(f) if matches!(f.status, Merged | Wontfix) => FeatureState::Finished,
+        Some(_) => FeatureState::Active,
+    }
+}
+
+fn describe(o: &Outcome) -> String {
+    match o {
+        Outcome::Freed => "freed".into(),
+        Outcome::KeptActive => "kept: feature is not merged or abandoned".into(),
+        Outcome::KeptUnknownFeature => "kept: feature is not in the plan".into(),
+        Outcome::KeptInUse => "kept: a process has a file open under it".into(),
+        Outcome::Unowned => "unowned: no ledger record, left alone".into(),
+        Outcome::AlreadyGone => "gone: dir already absent, record dropped".into(),
+        Outcome::Refused(why) => format!("refused: {why}"),
+    }
+}
+
+/// Release one feature's dirs and print the result. Used by `adopt-merged`.
+/// A missing ledger is not an error: nothing was registered.
+pub(crate) fn release_feature(db: &Database, feature: &str) {
+    let Some(ledger) = default_ledger() else {
+        return;
+    };
+    match build_output::release(
+        &ledger,
+        Some(feature),
+        &[],
+        &|id| state_of(db, id),
+        &build_output::dir_in_use,
+        false,
+    ) {
+        Ok(lines) => {
+            for l in lines {
+                println!(
+                    "  build output {}: {}",
+                    l.dir.display(),
+                    describe(&l.outcome)
+                );
+            }
+        }
+        Err(e) => eprintln!("  build output release skipped: {e}"),
+    }
+}
+
+fn ledger_or_refuse(given: Option<PathBuf>) -> Result<PathBuf, CommandOutcome> {
+    given.or_else(default_ledger).ok_or_else(|| {
+        eprintln!("cannot find the ledger: run inside a repo or pass --ledger");
+        CommandOutcome::refused()
+    })
+}
+
+pub(crate) fn execute(db: &mut Database, command: BuildOutputCommands, now: u64) -> CommandOutcome {
+    match command {
+        BuildOutputCommands::Register {
+            feature,
+            dir,
+            owner,
+            ledger,
+        } => {
+            let ledger = match ledger_or_refuse(ledger) {
+                Ok(l) => l,
+                Err(o) => return o,
+            };
+            if !db.features.contains_key(&feature) {
+                eprintln!("feature {feature} is not in the plan");
+                return CommandOutcome::refused();
+            }
+            match build_output::register(
+                &ledger,
+                OwnerRecord {
+                    feature: feature.clone(),
+                    dir: dir.clone(),
+                    owner,
+                    created: now,
+                },
+            ) {
+                Ok(()) => {
+                    println!(
+                        "Registered {} for {feature} in {}.",
+                        dir.display(),
+                        ledger.display()
+                    );
+                    CommandOutcome::ok()
+                }
+                Err(e) => {
+                    eprintln!("{e}");
+                    CommandOutcome::refused()
+                }
+            }
+        }
+        BuildOutputCommands::Release {
+            feature,
+            mut check,
+            scan,
+            dry_run,
+            ledger,
+        } => {
+            let ledger = match ledger_or_refuse(ledger) {
+                Ok(l) => l,
+                Err(o) => return o,
+            };
+            if let Some(root) = scan {
+                if let Ok(rd) = std::fs::read_dir(&root) {
+                    check.extend(rd.flatten().filter(|e| e.path().is_dir()).map(|e| e.path()));
+                }
+            }
+            match build_output::release(
+                &ledger,
+                feature.as_deref(),
+                &check,
+                &|id| state_of(db, id),
+                &build_output::dir_in_use,
+                dry_run,
+            ) {
+                Ok(lines) => {
+                    for l in &lines {
+                        println!("{}: {}", l.dir.display(), describe(&l.outcome));
+                    }
+                    if dry_run {
+                        println!("Dry run. Nothing changed.");
+                    }
+                    CommandOutcome::ok()
+                }
+                Err(e) => {
+                    eprintln!("{e}");
+                    CommandOutcome::refused()
+                }
+            }
+        }
+        BuildOutputCommands::List { ledger } => {
+            let ledger = match ledger_or_refuse(ledger) {
+                Ok(l) => l,
+                Err(o) => return o,
+            };
+            match build_output::read_ledger(&ledger) {
+                Ok(records) => {
+                    for r in records {
+                        println!(
+                            "{}\t{}\t{}\t{}",
+                            r.feature,
+                            r.dir.display(),
+                            r.owner,
+                            r.created
+                        );
+                    }
+                    CommandOutcome::ok()
+                }
+                Err(e) => {
+                    eprintln!("{e}");
+                    CommandOutcome::refused()
+                }
+            }
+        }
+    }
+}
