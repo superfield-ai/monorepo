@@ -3,8 +3,7 @@
 //!
 //! A deployed app's errors and health signals are written to
 //! `forge.runtime_signals`, keyed by the commit id of the deployed change, by
-//! sf-db's writer (`sf_db::runtime_signal::record`). This module is the
-//! *feeder*: it reads
+//! the deployer. This module is the *feeder*: it reads
 //! one of those signals and projects it into the `nexum.entities` /
 //! `nexum.relations` property graph so an agent can join the signal to its
 //! deployment — and from there, via the existing causal-chain query
@@ -26,11 +25,11 @@
 //! cross-workspace read does not surface another tenant's signals (issue #708
 //! acceptance criterion).
 //!
-//! # Why nexum reads through sf-db
+//! # Why nexum owns the read
 //!
-//! sf-db owns `forge.runtime_signals` (`docs/adr-schema-boundary.md`), so the
-//! projection reads the signal through [`sf_db::runtime_signal::find`] and
-//! writes only nexum's own tables. nexum links no `sharp` code.
+//! `forge.runtime_signals` belongs to the appliance schema. nexum links no
+//! `sf-db` code, so the projection reads the signal through
+//! [`crate::runtime_signal::find`] and writes only nexum's own tables. nexum links no `sharp` code.
 //!
 //! See `docs/architecture.md` §Nexum and §Data Layer (three-table property
 //! graph), and `docs/prd.md` §5 (deploy-and-learn) / US14 / US15.
@@ -56,9 +55,9 @@ pub enum ProjectionError {
     #[error("database error: {0}")]
     Database(#[from] sqlx::Error),
 
-    /// Reading the signal through sf-db failed.
+    /// Reading the signal failed.
     #[error("runtime signal read failed: {0}")]
-    Signal(#[from] sf_db::RuntimeSignalError),
+    Signal(#[from] crate::runtime_signal::RuntimeSignalError),
 
     /// The runtime signal to project was not found in `forge.runtime_signals`.
     #[error("runtime signal not found: {0}")]
@@ -108,8 +107,8 @@ pub async fn project_runtime_signal(
     pool: &PgPool,
     signal_id: Uuid,
 ) -> Result<ProjectedSignal, ProjectionError> {
-    // 1. Read the source signal through sf-db, which owns the table.
-    let signal = sf_db::runtime_signal::find(pool, signal_id)
+    // 1. Read the source signal through nexum's own reader.
+    let signal = crate::runtime_signal::find(pool, signal_id)
         .await?
         .ok_or(ProjectionError::SignalNotFound(signal_id))?;
     let workspace_id = signal.workspace_id;
@@ -227,7 +226,7 @@ mod tests {
         assert!(err.to_string().contains(&id.to_string()));
     }
 
-    // ── Integration test (a seeded database from sf_db::testdb) ──────────────
+    // ── Integration test (a seeded database from crate::testdb) ──────────────
 
     /// An ingested runtime signal becomes a nexum entity joinable to its
     /// deployment id, scoped to its workspace.
@@ -238,15 +237,11 @@ mod tests {
     /// * signals carry workspace_id so a cross-workspace read does not surface
     ///   them.
     ///
-    /// Runs on a seeded database from `sf_db::testdb`.
+    /// Runs on a seeded database from `crate::testdb`.
     #[tokio::test]
     async fn signal_projects_to_entity_joinable_to_deployment() {
-        use sf_db::config::DbConfig;
-        use sf_db::pool::connect;
-
-        let db = sf_db::testdb::seeded();
-        let cfg = DbConfig::from_url(db.url()).expect("test database url");
-        let pool = connect(&cfg).await.expect("pool creation failed");
+        let db = crate::testdb::seeded();
+        let pool = db.pool().await;
 
         // Two workspaces: the signal belongs to ws_a only.
         let ws_a = insert_workspace(&pool).await;
@@ -328,23 +323,20 @@ mod tests {
         .expect("workspace insert failed")
     }
 
-    /// Record a crash signal through sf-db's writer, keyed by a commit id.
+    /// Record a crash signal with a plain insert, keyed by a commit id.
     #[allow(dead_code)]
     async fn insert_runtime_signal(pool: &PgPool, workspace_id: Uuid, deployment_id: &str) -> Uuid {
-        sf_db::runtime_signal::record(
-            pool,
-            sf_db::NewRuntimeSignal {
-                workspace_id,
-                commit_id: "0123456789abcdef0123456789abcdef01234567",
-                deployment_id: Some(deployment_id),
-                kind: sf_db::SignalKind::Crash,
-                source: "pod/api-server",
-                message: "OOMKilled",
-                payload: serde_json::json!({}),
-            },
+        sqlx::query_scalar(
+            "INSERT INTO forge.runtime_signals \
+                 (workspace_id, commit_id, deployment_id, signal_kind, source, message, payload) \
+             VALUES ($1, $2, $3, 'crash', 'pod/api-server', 'OOMKilled', '{}'::jsonb) \
+             RETURNING id",
         )
+        .bind(workspace_id)
+        .bind("0123456789abcdef0123456789abcdef01234567")
+        .bind(deployment_id)
+        .fetch_one(pool)
         .await
         .expect("runtime signal insert failed")
-        .id
     }
 }

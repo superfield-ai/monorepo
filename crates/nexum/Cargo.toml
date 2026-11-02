@@ -12,7 +12,6 @@ name = "nexum"
 path = "src/lib.rs"
 
 [dependencies]
-sf-db    = { workspace = true }
 sqlx     = { workspace = true }
 sqlx-postgres = { workspace = true }
 tokio    = { workspace = true }
@@ -31,8 +30,15 @@ candle-nn = "0.10"
 candle-transformers = "0.10"
 tokenizers = { version = "0.20", default-features = false, features = ["onig"] }
 
+# Test databases only (src/testdb.rs, the `testpg` feature). Production builds leave it out.
+melt-runtime = { path = "../../melt/crates/melt-runtime", optional = true }
+
+[features]
+testpg = ["dep:melt-runtime"]
+
 [dev-dependencies]
-# Database tests get Postgres from melt testpg through sf-db's test databases (sf_db::testdb).
-sf-db    = { workspace = true, features = ["testpg"] }
+# Database tests get Postgres from melt testpg through nexum's own test databases (src/testdb.rs).
+# The dev-dependency on itself turns the `testpg` feature on for nexum's tests.
+nexum    = { path = ".", features = ["testpg"] }
 tokio    = { workspace = true, features = ["full", "test-util"] }
 uuid     = { workspace = true }

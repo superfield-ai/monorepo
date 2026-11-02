@@ -2,7 +2,7 @@
 //!
 //! This is the main entry-point for ingesting a document into Nexum.
 //! It coordinates the other modules in this crate and writes to the shared
-//! database pool supplied by `sf-db`.
+//! database pool the caller supplies.
 //!
 //! # Database schema assumptions
 //!
@@ -509,15 +509,11 @@ mod tests {
 
     /// Integration test: ingest a fixture into a real Postgres instance.
     ///
-    /// Runs on a seeded database from `sf_db::testdb`.
+    /// Runs on a seeded database from `crate::testdb`.
     #[tokio::test]
     async fn ingest_fixture_block_and_link_parity() {
-        use sf_db::config::DbConfig;
-        use sf_db::pool::connect;
-
-        let db = sf_db::testdb::seeded();
-        let cfg = DbConfig::from_url(db.url()).expect("test database url");
-        let pool = connect(&cfg).await.expect("pool creation failed");
+        let db = crate::testdb::seeded();
+        let pool = db.pool().await;
         let embedder = crate::embed::Embedder::new().expect("embedder init failed");
 
         // Fixture content: 3 paragraphs, 1 citation ref.
@@ -551,15 +547,11 @@ mod tests {
 
     /// Integration test: re-ingesting the same content reuses block UUIDs.
     ///
-    /// Runs on a seeded database from `sf_db::testdb`.
+    /// Runs on a seeded database from `crate::testdb`.
     #[tokio::test]
     async fn reingest_reuses_block_ids() {
-        use sf_db::config::DbConfig;
-        use sf_db::pool::connect;
-
-        let db = sf_db::testdb::seeded();
-        let cfg = DbConfig::from_url(db.url()).expect("test database url");
-        let pool = connect(&cfg).await.expect("pool creation failed");
+        let db = crate::testdb::seeded();
+        let pool = db.pool().await;
         let embedder = crate::embed::Embedder::new().expect("embedder init failed");
 
         let workspace_id = setup_test_workspace(&pool).await;

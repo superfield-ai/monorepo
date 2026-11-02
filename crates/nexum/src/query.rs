@@ -1,7 +1,7 @@
 //! Nexum query layer — full-text, semantic (HNSW), graph, and hybrid.
 //!
 //! All four query modes run against the single shared Postgres instance via the
-//! `sf-db` pool.
+//! pool the caller supplies.
 //!
 //! # Query modes
 //!
@@ -759,19 +759,15 @@ mod tests {
         assert_eq!(lit, "ARRAY['stru''ct']");
     }
 
-    // ── Integration tests (a seeded database from sf_db::testdb) ──────────
+    // ── Integration tests (a seeded database from crate::testdb) ──────────
 
     /// Full-text search returns results for a known query on seeded data.
     ///
-    /// Runs on a seeded database from `sf_db::testdb`.
+    /// Runs on a seeded database from `crate::testdb`.
     #[tokio::test]
     async fn fulltext_returns_results_on_seeded_data() {
-        use sf_db::config::DbConfig;
-        use sf_db::pool::connect;
-
-        let db = sf_db::testdb::seeded();
-        let cfg = DbConfig::from_url(db.url()).expect("test database url");
-        let pool = connect(&cfg).await.expect("pool creation failed");
+        let db = crate::testdb::seeded();
+        let pool = db.pool().await;
 
         let workspace_id = seed_test_workspace(&pool).await;
         let corpus_id = seed_test_corpus(&pool, workspace_id).await;
@@ -809,15 +805,11 @@ mod tests {
 
     /// Semantic search returns results for a known query on seeded data.
     ///
-    /// Runs on a seeded database from `sf_db::testdb`.
+    /// Runs on a seeded database from `crate::testdb`.
     #[tokio::test]
     async fn semantic_returns_results_on_seeded_data() {
-        use sf_db::config::DbConfig;
-        use sf_db::pool::connect;
-
-        let db = sf_db::testdb::seeded();
-        let cfg = DbConfig::from_url(db.url()).expect("test database url");
-        let pool = connect(&cfg).await.expect("pool creation failed");
+        let db = crate::testdb::seeded();
+        let pool = db.pool().await;
         let embedder = Embedder::new().expect("embedder init failed");
 
         let workspace_id = seed_test_workspace(&pool).await;
@@ -859,15 +851,11 @@ mod tests {
 
     /// Graph traversal returns one-hop neighbours via recursive CTE.
     ///
-    /// Runs on a seeded database from `sf_db::testdb`.
+    /// Runs on a seeded database from `crate::testdb`.
     #[tokio::test]
     async fn graph_returns_one_hop_neighbours() {
-        use sf_db::config::DbConfig;
-        use sf_db::pool::connect;
-
-        let db = sf_db::testdb::seeded();
-        let cfg = DbConfig::from_url(db.url()).expect("test database url");
-        let pool = connect(&cfg).await.expect("pool creation failed");
+        let db = crate::testdb::seeded();
+        let pool = db.pool().await;
 
         let workspace_id = seed_test_workspace(&pool).await;
         let corpus_id = seed_test_corpus(&pool, workspace_id).await;
@@ -897,15 +885,11 @@ mod tests {
 
     /// Hybrid search combines semantic and graph results without duplicates.
     ///
-    /// Runs on a seeded database from `sf_db::testdb`.
+    /// Runs on a seeded database from `crate::testdb`.
     #[tokio::test]
     async fn hybrid_combines_semantic_and_graph_without_duplicates() {
-        use sf_db::config::DbConfig;
-        use sf_db::pool::connect;
-
-        let db = sf_db::testdb::seeded();
-        let cfg = DbConfig::from_url(db.url()).expect("test database url");
-        let pool = connect(&cfg).await.expect("pool creation failed");
+        let db = crate::testdb::seeded();
+        let pool = db.pool().await;
         let embedder = Embedder::new().expect("embedder init failed");
 
         let workspace_id = seed_test_workspace(&pool).await;
