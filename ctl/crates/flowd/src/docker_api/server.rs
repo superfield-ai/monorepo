@@ -476,7 +476,7 @@ impl Proxy {
             let _ = conn.shutdown(std::net::Shutdown::Both);
         }
         let deadline = Instant::now() + bound;
-        while inner.inflight > 0 || !inner.conns.is_empty() {
+        while inner.inflight > 0 {
             let now = Instant::now();
             if now >= deadline {
                 break;
@@ -487,12 +487,11 @@ impl Proxy {
                 .unwrap()
                 .0;
         }
-        if inner.inflight > 0 || !inner.conns.is_empty() {
+        if inner.inflight > 0 {
             let line = format!(
-                "handlers still running after {} ms: {} mutating, {} connections; objects they create later are not removed",
+                "handlers still running after {} ms: {} mutating; objects they create later are not removed",
                 bound.as_millis(),
-                inner.inflight,
-                inner.conns.len()
+                inner.inflight
             );
             inner.report.leaked.push(line);
         }
@@ -714,7 +713,11 @@ fn serve(shared: &Shared, mut conn: UnixStream) {
     // shared with the clone the stream copy uses.
     let _ = conn.set_read_timeout(None);
     shared.inner.lock().unwrap().report.requests += 1;
-    let _inflight = if matches!(req.method.as_str(), "GET" | "HEAD") {
+    // A wait or an attach lasts as long as its container, which teardown
+    // itself ends by removing it, so teardown cannot drain them first. Every
+    // other mutating request is quick and is drained.
+    let long_lived = req.path.ends_with("/wait") || req.path.ends_with("/attach");
+    let _inflight = if matches!(req.method.as_str(), "GET" | "HEAD") || long_lived {
         None
     } else {
         match shared.enter() {
