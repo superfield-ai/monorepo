@@ -16,6 +16,8 @@ The [Vamp harness](https://github.com/superfield-ai/studio/tree/main/vamp) check
 
 [Wham](https://github.com/superfield-ai/wham) is a Rust/WebAssembly canvas forms library with its own widget and accessibility model. It is a possible renderer or component source for specialized forms; it is not the Chord wire contract. A Wham-backed surface must still obey Platform action authority and pass equivalent executed checks.
 
+The demo renderer is plain HTML with Alpine.js, not Wham (owner, restated 2 November 2026). Platform's generated-surface acceptance (`platform/tests/stage5_surface.rs`) scopes the Chord surface to each role with Melt's UI service. It then draws that surface through the Alpine client of the Melt reference web app (`melt/examples/web-reference`) in a real headless Chromium, at a mobile and a desktop width, and checks the accessible labels, the touch targets, and the controls each role is shown. Platform no longer depends on Wham crates. The Wham path stays in `melt/examples/wham-demo` as research.
+
 ## Proposed Platform API catalog
 
 These operation names describe the intended agent-visible catalog. The catalog route, the surface routes and the operations that [the implemented catalog](#the-implemented-catalog) lists are served. The others are **not implemented** in the current Git development server. Every operation requires a scoped principal, schema validation, idempotency for writes, tenant binding, and an auditable result.
@@ -97,6 +99,6 @@ A bearer that is present decides: one that is not a claimed agent's session is r
 
 **Audit.** `surface.create`, `surface.preview`, `surface.browser_proof`, `surface.publish`, `surface.revoke`, `surface.action` and a refused `surface.serve` write rows. A refused owner proof writes `surface.owner_proof`. No key material or signature is written.
 
-**Not here.** The Studio Vamp harness (TypeScript) does not run, so its judge and ranking stages are absent. Wham is not a renderer of these pages. Entity writes, `surface.promote`, `studio.steer` and `studio.publish` stay unoffered. A browser audience is the paired browser that holds the `billing` role. No finer role exists yet.
+**Not here.** The Studio Vamp harness (TypeScript) does not run, so its judge and ranking stages are absent. Wham is not a renderer of these pages, and it is not the demo renderer. Entity writes, `surface.promote`, `studio.steer` and `studio.publish` stay unoffered. A browser audience is the paired browser that holds the `billing` role. No finer role exists yet.
 
 **Evidence.** `tests/surface_publication.rs` runs the real binary against Postgres and drives a real headless Chromium. It authors, previews, publishes, operates and revokes desktop and mobile surfaces as a member, the owner and a paired browser, with a second tenant and unauthenticated callers beside them. It restarts Platform and reads the versions and evidence back. Its defeat runs publish with schema validation alone, publish after the server checks alone, send a forged browser report, and force an action the role lacks. `src/surfaces.rs` has the unit defeat run of the role gate against an executor that skips authorization. The evidence is advisory: it runs under the developer's uid, not under a protected runner.

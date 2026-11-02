@@ -6906,6 +6906,7 @@ version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
  "bytes",
+ "chord-server-rs",
  "flate2",
  "getrandom 0.4.3",
  "gix-packetline 0.21.4",
@@ -6917,7 +6918,7 @@ dependencies = [
  "melt-core",
  "melt-cred",
  "melt-data",
- "melt-example-wham-demo",
+ "melt-example-web-reference",
  "melt-flow",
  "melt-http",
  "melt-pg",
@@ -6938,10 +6939,8 @@ dependencies = [
  "tar",
  "tokio",
  "tungstenite",
- "ui-core",
  "ureq",
  "uuid",
- "wham-test",
 ]
 
 [[package]]
