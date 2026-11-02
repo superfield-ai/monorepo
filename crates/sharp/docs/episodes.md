@@ -52,7 +52,7 @@ sharp task drift <episode-id>          # declared paths against writes
 sharp task redact <episode-id> 2 --reason secret
 ```
 
-`superfield episode start|touch|finish|drift|list [--repo <path>]` runs the same verbs from the `superfield` binary and needs no database (`crates/sf-cli/src/agent.rs`).
+`superfield episode start|touch|finish|drift|list [--repo <path>]` runs the same verbs from the `superfield` binary and needs no database (`crates/sf-cli/src/agent.rs` (deleted 2 November 2026)).
 
 There is no command-line verb for appending artifacts or links yet.
 
