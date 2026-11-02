@@ -1,0 +1,5 @@
+<h1 class="screen-heading" tabindex="-1">Home</h1>
+<p x-show="failed" class="error" role="alert" x-text="message"></p>
+<p x-show="signedIn">Signed in as <strong x-text="user"></strong>, role <span x-text="role"></span>.</p>
+<p>This page is plain HTML and Alpine.js, served by a Melt app. The record screen reads one record from an outside service through the server's stored credential. The Chord screen draws a surface from a Chord server.</p>
+<p><button type="button" @click="signOut">Sign out</button></p>

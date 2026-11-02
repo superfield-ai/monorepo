@@ -1,0 +1,63 @@
+@import "../../../../../studio/chord-client-js/styles.css";
+
+:root {
+  font-family: system-ui, sans-serif;
+  color: #1b1f24;
+  background: #ffffff;
+}
+body {
+  margin: 0;
+}
+.shell-header {
+  display: flex;
+  gap: 1.5rem;
+  align-items: center;
+  padding: 0.75rem 1rem;
+  border-bottom: 1px solid #d0d7de;
+}
+.shell-product {
+  margin: 0;
+  font-weight: 600;
+}
+.shell-nav ul {
+  display: flex;
+  gap: 1rem;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.shell-nav a[aria-current="page"] {
+  font-weight: 600;
+  text-decoration: none;
+}
+.shell-main {
+  padding: 1rem;
+}
+.screen-heading:focus {
+  outline: none;
+}
+.signin {
+  max-width: 24rem;
+  margin: 3rem auto;
+  padding: 0 1rem;
+}
+.signin label {
+  display: block;
+  margin: 0.75rem 0;
+}
+.signin input {
+  display: block;
+  width: 100%;
+  box-sizing: border-box;
+}
+.notice[data-notice="hidden"] {
+  display: none;
+}
+.notice[data-notice="shown"] {
+  padding: 0.5rem 0.75rem;
+  color: #82071e;
+  background: #ffebe9;
+}
+.error {
+  color: #82071e;
+}

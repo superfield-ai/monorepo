@@ -9,6 +9,7 @@ members = [
     "melt/crates/*",
     "melt/examples/agent-graph",
     "melt/examples/wham-demo",
+    "melt/examples/web-reference",
     "ccsd/crates/*",
     "wham/crates/wham-core",
     "wham/crates/wham-elements",

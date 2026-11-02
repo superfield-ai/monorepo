@@ -1,0 +1,11 @@
+<header class="shell-header">
+  <p class="shell-product" x-text="product"></p>
+  <nav class="shell-nav" aria-label="Screens">
+    <ul>
+      <template x-for="link in links" :key="link.href">
+        <li><a :href="link.href" :aria-current="link.current" x-text="link.label"></a></li>
+      </template>
+    </ul>
+  </nav>
+</header>
+<main class="shell-main" x-screen></main>
