@@ -11,6 +11,8 @@ pub struct Counts {
     pub misses: u64,
     pub hit_bytes: u64,
     pub stored_bytes: u64,
+    /// Files restored per method across the hits (the `restore` event field).
+    pub restored: crate::store::RestoreCounts,
     pub passthrough: BTreeMap<String, u64>,
 }
 
@@ -21,11 +23,18 @@ pub fn counts(log: &str) -> Counts {
         let mut f = line.split('\t');
         let (kind, detail, bytes) = (f.next(), f.next(), f.next());
         let source = f.nth(1);
+        let restore = f.next();
         let bytes: u64 = bytes.and_then(|b| b.parse().ok()).unwrap_or(0);
         match kind {
             Some("hit") => {
                 c.hits += 1;
                 c.hit_bytes += bytes;
+                if let Some(r) = restore {
+                    let r = crate::store::RestoreCounts::parse(r);
+                    c.restored.reflink += r.reflink;
+                    c.restored.hardlink += r.hardlink;
+                    c.restored.copy += r.copy;
+                }
                 if source == Some(crate::run::READ_ONLY_SOURCE) {
                     c.read_only_hits += 1;
                 }
@@ -107,6 +116,12 @@ pub fn report(dir: &Path) -> String {
         c.read_only_hits
     ));
     out.push_str(&format!("rustc_cache_misses {}\n", c.misses));
+    out.push_str(&format!("rustc_cache_restored_reflink {}\n", c.restored.reflink));
+    out.push_str(&format!(
+        "rustc_cache_restored_hardlink {}\n",
+        c.restored.hardlink
+    ));
+    out.push_str(&format!("rustc_cache_restored_copy {}\n", c.restored.copy));
     out.push_str(&format!("rustc_cache_hit_bytes {}\n", c.hit_bytes));
     out.push_str(&format!("rustc_cache_stored_bytes {}\n", c.stored_bytes));
     for (reason, n) in &c.passthrough {
@@ -135,6 +150,18 @@ mod tests {
     fn a_hit_from_the_read_only_store_is_counted_as_one() {
         let c = counts("hit\ta\t10\t7\tread-only\nhit\tb\t5\t7\nmiss\tc\t1\t7\n");
         assert_eq!((c.hits, c.read_only_hits, c.misses), (2, 1, 1));
+    }
+
+    #[test]
+    fn hits_report_how_they_were_restored() {
+        let c = counts(
+            "hit\ta\t10\t7\t-\treflink=0,hardlink=3,copy=1\nhit\tb\t5\t7\tread-only\treflink=2,hardlink=0,copy=0\n",
+        );
+        assert_eq!(
+            (c.restored.reflink, c.restored.hardlink, c.restored.copy),
+            (2, 3, 1)
+        );
+        assert_eq!(c.read_only_hits, 1);
     }
 
     #[test]
