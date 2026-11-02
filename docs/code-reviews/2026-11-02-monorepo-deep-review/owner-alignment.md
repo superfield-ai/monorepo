@@ -1,12 +1,12 @@
 # Alignment with the owner's requirements
 
-Added 2 November 2026, after an adversarial check of this review against the code and against owner decisions made the same day. This file supersedes the review's severities, remedies and remediation order wherever they conflict. The findings themselves stand. All sixteen were confirmed in the code.
+Added 2 November 2026, after an adversarial check of this review against the code and against the requirements already recorded in the canonical documents. The owner restated those requirements the same day. None of them is new. This file supersedes the review's severities, remedies and remediation order wherever they conflict. The findings themselves stand. All sixteen were confirmed in the code.
 
 ## The requirements this review answers to
 
-1. **Code-aware, resource-minimal SDLC.** [docs/technical/code-aware-sdlc.md](../../technical/code-aware-sdlc.md). Jobs are scoped by the code graph. A check runs once per input fingerprint. Trees, build outputs, images and volumes are copy-on-write. No loop step exists without an effect. Recorded in "Lead with code-aware branching, decided 2 November 2026", engineering strategy section 4.
+1. **Code-aware, resource-minimal SDLC.** [docs/technical/code-aware-sdlc.md](../../technical/code-aware-sdlc.md). Jobs are scoped by the code graph. A check runs once per input fingerprint. Trees, build outputs, images and volumes are copy-on-write. No loop step exists without an effect. It cites the earlier source of each requirement. "Lead with code-aware branching", engineering strategy section 4, points to it.
 2. **Instant-on, instant-off production.** Melt services are fastenv containers that start on demand and stop when idle (same specification, section 4).
-3. **The `sf-*` appliance crates are deprecated.** They take no features. Their defects are recorded and not fixed. They are removed by the `sf-deprecation` plan group (engineering strategy section 3, 2 November 2026).
+3. **The `sf-*` appliance crates are deprecated.** They take no features. Their defects are recorded and not fixed. They are removed by the `sf-deprecation` plan group (engineering strategy section 3, "The `sf-*` appliance crates are deprecated", which makes explicit the section 2 rule to read them as patterns only).
 4. **Demos run on plain HTML with Alpine.js.** Chord and Vamp are shown through `studio/chord-client-js` in a Melt reference app on the carbonext-web framework. Wham stays research. Plan group `web-reference`.
 5. **Planner only.** workctl and flowd are paused (engineering strategy section 4, 30 October 2026).
 6. **Buy versus build.** An inert, mature import beats a hand-written copy (engineering strategy section 3).
