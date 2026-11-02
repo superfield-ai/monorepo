@@ -16,13 +16,19 @@ unused-ok = ["flate2", "tar"]
 
 [dependencies]
 anomaly = { version = "0.1.0", path = "../../../anomaly/crates/anomaly" }
+melt-auth = { version = "0.1.0", path = "../melt-auth" }
 melt-core = { version = "0.1.0", path = "../melt-core" }
+melt-http = { version = "0.1.0", path = "../melt-http" }
+http = "1"
 melt-pg = { version = "0.1.0", path = "../melt-pg" }
 libc = "0.2"
 # preserve_order keeps `event` first on each line, as the hand-built lines did.
 serde_json = { version = "1", features = ["preserve_order"] }
 
 [dev-dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "net", "macros", "sync", "time"] }
+# wham's Chromium driver, as melt-ui's browser tests use it (allowed in scripts/product-deps.toml).
+cdp-runner = { version = "0.1.0", path = "../../../wham/crates/cdp-runner" }
 # The image builder shared with the melt-runtime tests (tests/runtime_spans.rs) writes OCI layers.
 flate2 = "1"
 tar = "0.4"
