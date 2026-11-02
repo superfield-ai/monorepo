@@ -89,7 +89,7 @@ fn defeat_deleted_record_leaves_dir_and_reports_unowned() {
     let merged = make_dir(&root, "merged");
     register(&ledger, rec("merged-f", &merged)).unwrap();
     std::fs::write(&ledger, "").unwrap(); // the record is deleted
-    let lines = release(&ledger, None, &[merged.clone()], &state, &|_| false, false).unwrap();
+    let lines = release(&ledger, None, std::slice::from_ref(&merged), &state, &|_| false, false).unwrap();
     assert!(merged.exists(), "no record means no ownership, so no delete");
     assert_eq!(lines.len(), 1);
     assert_eq!(lines[0].outcome, Outcome::Unowned);
@@ -137,12 +137,11 @@ fn register_refuses_relative_path_and_replaces_same_dir() {
 
 #[test]
 fn refuses_a_dir_that_holds_home() {
-    let root = scratch("home");
-    let ledger = root.join(LEDGER_FILE);
-    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap();
-    let parent = home.parent().unwrap().to_path_buf();
-    register(&ledger, rec("merged-f", &parent)).unwrap();
-    let lines = release(&ledger, None, &[], &state, &|_| false, false).unwrap();
-    assert!(matches!(lines[0].outcome, Outcome::Refused(_)));
-    assert!(home.exists());
+    // Calls the guard directly: a regression must not delete a real parent of home.
+    let home = Path::new("/home/someone");
+    assert!(unsafe_path(Path::new("/home"), Some(home)).is_some());
+    assert!(unsafe_path(home, Some(home)).is_some());
+    assert!(unsafe_path(Path::new("/"), None).is_some());
+    assert!(unsafe_path(Path::new("rel"), None).is_some());
+    assert!(unsafe_path(Path::new("/home/someone/tmp/t"), Some(home)).is_none());
 }
