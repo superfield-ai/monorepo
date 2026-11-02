@@ -2849,3 +2849,169 @@ mod real_process {
 
 #[allow(dead_code)]
 fn _keep(_: &mut dyn Write, _: Value) {}
+
+// ---- PLAT-05: capacity returns only on proven cleanup -------------------------
+
+#[derive(Clone, Copy, PartialEq)]
+enum KillMode {
+    /// The kill call succeeds and the members stay (an asynchronous kill that has not landed).
+    Succeeds,
+    /// The kill call itself errors.
+    Errors,
+    /// The kill works.
+    Works,
+}
+
+struct Stubborn {
+    inner: FakeProbe,
+    mode: KillMode,
+}
+
+impl ProcessProbe for Stubborn {
+    fn boot_id(&self) -> std::io::Result<String> {
+        self.inner.boot_id()
+    }
+    fn observe(&self, pid: u32) -> std::io::Result<Option<Observed>> {
+        self.inner.observe(pid)
+    }
+    fn pin(&self, pid: u32) -> std::io::Result<Option<Box<dyn Pin>>> {
+        self.inner.pin(pid)
+    }
+    fn cgroup_pids(&self, name: &str) -> std::io::Result<Vec<u32>> {
+        self.inner.cgroup_pids(name)
+    }
+    fn kill_cgroup(&self, name: &str) -> std::io::Result<()> {
+        match self.mode {
+            KillMode::Succeeds => Ok(()),
+            KillMode::Errors => Err(std::io::Error::other("cgroup.kill refused")),
+            KillMode::Works => self.inner.kill_cgroup(name),
+        }
+    }
+    fn list_reserved(&self) -> std::io::Result<Vec<String>> {
+        self.inner.list_reserved()
+    }
+}
+
+/// A running incarnation whose recorded process is gone while a child is still in its cgroup.
+fn gone_with_a_child(d: &Path, clk: &Arc<Clk>, w: &World) -> IncarnationId {
+    let (id, pid) = adoptable(d, clk, w);
+    {
+        let (j, _) = open(d, clk);
+        activate(&j, &id);
+    }
+    let child = 9100;
+    w.procs.lock().unwrap().remove(&pid);
+    w.procs.lock().unwrap().insert(
+        child,
+        Observed {
+            start_time: 1,
+            cgroup: format!("{CG}/{}", cgroup_name(&id)),
+        },
+    );
+    w.cgroups
+        .lock()
+        .unwrap()
+        .insert(cgroup_name(&id), vec![child]);
+    id
+}
+
+fn unresolved_stays_charged_across_restart(mode: KillMode) {
+    use fastenv::reservations::{DurableRecord, JournalRecord, Liveness};
+    let d = tmp();
+    let clk = clock();
+    let w = World::default();
+    let id = gone_with_a_child(d.path(), &clk, &w);
+    let probe = Stubborn {
+        inner: FakeProbe::new(&w),
+        mode,
+    };
+    let (j, _) = open(d.path(), &clk);
+    let rep = reconcile(&j, &probe).unwrap();
+    assert_eq!(rep.cleanup_pending.len(), 1, "the cleanup is pending");
+    assert!(rep.unresolved_cgroups.contains(&cgroup_name(&id)));
+    assert!(rep.exited_unobserved.is_empty(), "not reported terminated");
+    let v = j.incarnation(&id).unwrap();
+    assert_eq!(v.lifecycle, Lifecycle::Uncertain);
+    let rec = JournalRecord(Arc::new(j));
+    assert_eq!(
+        rec.liveness(P, &v.scope, &id),
+        Liveness::Unknown,
+        "unresolved is never free capacity"
+    );
+    drop(rec);
+    // A daemon restart keeps the state, and a still-stubborn host keeps it too.
+    let (j, _) = open(d.path(), &clk);
+    assert_eq!(j.incarnation(&id).unwrap().lifecycle, Lifecycle::Uncertain);
+    assert!(j.live_incarnations().iter().any(|i| i.id == id));
+    let rep = reconcile(&j, &probe).unwrap();
+    assert_eq!(rep.cleanup_pending.len(), 1);
+    assert_eq!(j.incarnation(&id).unwrap().lifecycle, Lifecycle::Uncertain);
+    // Positive evidence (the kill lands, the cgroup reads empty) resolves it once.
+    let good = Stubborn {
+        inner: FakeProbe::new(&w),
+        mode: KillMode::Works,
+    };
+    let rep = reconcile(&j, &good).unwrap();
+    assert!(rep.cleanup_pending.is_empty());
+    assert_eq!(j.incarnation(&id).unwrap().lifecycle, Lifecycle::Exited);
+    assert!(!j.live_incarnations().iter().any(|i| i.id == id));
+}
+
+#[test]
+fn a_kill_that_succeeds_while_members_remain_leaves_the_charge_and_the_state_unresolved() {
+    unresolved_stays_charged_across_restart(KillMode::Succeeds);
+}
+
+#[test]
+fn a_failing_kill_leaves_the_charge_and_the_state_unresolved() {
+    unresolved_stays_charged_across_restart(KillMode::Errors);
+}
+
+#[test]
+fn confirm_cleanup_is_confirmed_only_for_ok_true_and_an_empty_cgroup() {
+    let w = World::default();
+    let id = IncarnationId::parse(&uuid(900)).unwrap();
+    let name = cgroup_name(&id);
+    w.spawn(&id);
+    for (mode, want) in [
+        (KillMode::Succeeds, false), // Ok(false): a member outlived the grace
+        (KillMode::Errors, false),
+    ] {
+        let p = Stubborn {
+            inner: FakeProbe::new(&w),
+            mode,
+        };
+        assert!(matches!(confirm_cleanup(&p, &name), Cleanup::Pending(_)));
+        assert_eq!(confirm_cleanup(&p, &name).is_confirmed(), want);
+    }
+    let p = Stubborn {
+        inner: FakeProbe::new(&w),
+        mode: KillMode::Works,
+    };
+    assert_eq!(confirm_cleanup(&p, &name), Cleanup::Confirmed);
+    // A second call is also confirmed: an empty cgroup stays empty evidence.
+    assert_eq!(confirm_cleanup(&p, &name), Cleanup::Confirmed);
+}
+
+#[test]
+fn an_unresolved_orphan_cgroup_is_reported_so_the_inventory_counts_it() {
+    let d = tmp();
+    let clk = clock();
+    let w = World::default();
+    let orphan = format!("inc-{}", uuid(778));
+    w.procs.lock().unwrap().insert(
+        9201,
+        Observed {
+            start_time: 2,
+            cgroup: format!("{CG}/{orphan}"),
+        },
+    );
+    w.cgroups.lock().unwrap().insert(orphan.clone(), vec![9201]);
+    let (j, _) = open(d.path(), &clk);
+    let probe = Stubborn {
+        inner: FakeProbe::new(&w),
+        mode: KillMode::Succeeds,
+    };
+    let rep = reconcile(&j, &probe).unwrap();
+    assert_eq!(rep.unresolved_cgroups, vec![orphan]);
+}
