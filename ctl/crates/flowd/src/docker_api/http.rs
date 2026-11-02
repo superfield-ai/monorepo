@@ -226,10 +226,7 @@ pub fn read_request(stream: &mut UnixStream) -> Result<Request, String> {
 }
 
 /// [`read_request`] with an explicit deadline.
-pub fn read_request_within(
-    stream: &mut UnixStream,
-    deadline: Duration,
-) -> Result<Request, String> {
+pub fn read_request_within(stream: &mut UnixStream, deadline: Duration) -> Result<Request, String> {
     let reader = Deadlined {
         stream,
         deadline: Instant::now() + deadline,

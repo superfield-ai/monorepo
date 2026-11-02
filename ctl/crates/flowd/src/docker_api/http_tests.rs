@@ -2,9 +2,7 @@
 //! every refusal is explicit, and nothing panics
 //! (`ctl-docker-api-bounded-requests`).
 
-use super::http::{
-    read_request_from, read_request_within, MAX_BODY, MAX_CHUNK_LINE, MAX_HEAD,
-};
+use super::http::{read_request_from, read_request_within, MAX_BODY, MAX_CHUNK_LINE, MAX_HEAD};
 use super::server::ConnSlots;
 use std::io::{Cursor, Read, Write};
 use std::os::unix::net::UnixStream;
@@ -133,13 +131,16 @@ fn chunks_summing_past_the_body_cap_are_refused() {
 
 #[test]
 fn an_oversized_content_length_is_refused_before_any_body_is_read() {
+    let raw = format!("POST /x HTTP/1.1\r\nContent-Length: {}\r\n\r\n", usize::MAX);
+    let err = read_request_from(Cursor::new(raw.into_bytes())).unwrap_err();
+    assert!(
+        err.contains("bad Content-Length") || err.contains("over 1 MiB"),
+        "{err}"
+    );
     let raw = format!(
         "POST /x HTTP/1.1\r\nContent-Length: {}\r\n\r\n",
-        usize::MAX
+        MAX_BODY + 1
     );
-    let err = read_request_from(Cursor::new(raw.into_bytes())).unwrap_err();
-    assert!(err.contains("bad Content-Length") || err.contains("over 1 MiB"), "{err}");
-    let raw = format!("POST /x HTTP/1.1\r\nContent-Length: {}\r\n\r\n", MAX_BODY + 1);
     let err = read_request_from(Cursor::new(raw.into_bytes())).unwrap_err();
     assert!(err.contains("over 1 MiB"), "{err}");
 }
@@ -216,7 +217,10 @@ fn bad_paths_and_versions_are_still_refused() {
         "GET /a%00b HTTP/1.1\r\n\r\n",
         "GET /a HTTP/2.0\r\n\r\n",
     ] {
-        assert!(read_request_from(Cursor::new(raw.as_bytes().to_vec())).is_err(), "{raw}");
+        assert!(
+            read_request_from(Cursor::new(raw.as_bytes().to_vec())).is_err(),
+            "{raw}"
+        );
     }
 }
 
