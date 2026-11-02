@@ -395,7 +395,8 @@ fn schema_the_spec_passes_and_a_broken_spec_is_rejected_by_the_validator_and_the
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn action_a_click_on_a_drawn_button_dispatches_its_id_and_the_service_applies_it_for_the_role() {
+async fn action_a_click_on_a_drawn_button_dispatches_its_id_and_the_service_applies_it_for_the_role(
+) {
     let (mut ch, drawn, _rig) = drawn_for("editor", SurfaceClass::Desktop).await;
     drawn
         .expect_controls(&["Save repository"])
@@ -432,7 +433,9 @@ async fn cross_actor_each_actor_is_drawn_only_what_their_role_holds() {
         (buttons(0).len(), buttons(1).len(), buttons(2).len()),
         (3, 2, 1),
         "{:?}",
-        seen.iter().map(|(r, d)| (*r, d.buttons())).collect::<Vec<_>>()
+        seen.iter()
+            .map(|(r, d)| (*r, d.buttons()))
+            .collect::<Vec<_>>()
     );
     seen[0].1.expect_controls(&["Publish catalog"]).unwrap();
     assert!(seen[1].1.expect_controls(&["Publish catalog"]).is_err());
@@ -449,7 +452,11 @@ async fn accessibility_every_control_has_a_name_and_a_usable_target() {
         assert!(!controls.is_empty(), "{class:?} drew no control");
         for c in controls {
             let name = c["name"].as_str().unwrap();
-            assert!(!name.trim().is_empty(), "{class:?}: an unnamed {}", c["tag"]);
+            assert!(
+                !name.trim().is_empty(),
+                "{class:?}: an unnamed {}",
+                c["tag"]
+            );
             let (w, h) = (c["w"].as_f64().unwrap(), c["h"].as_f64().unwrap());
             assert!(
                 w >= MIN_TARGET && h >= MIN_TARGET,
@@ -537,7 +544,9 @@ async fn defeat_a_dropped_grant_is_absent_from_the_drawn_page_and_the_browser_ch
     let expected = ["Open repository", "Save repository"];
 
     let (_ch, whole, _rig) = drawn_for("editor", SurfaceClass::Desktop).await;
-    whole.expect_controls(&expected).expect("the real spec draws every granted control");
+    whole
+        .expect_controls(&expected)
+        .expect("the real spec draws every granted control");
 
     let mut dropped = spec();
     dropped["roles"]["editor"] = json!(["navigate"]);
