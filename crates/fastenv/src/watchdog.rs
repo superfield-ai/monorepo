@@ -258,7 +258,10 @@ pub enum WatchdogError {
     /// The kill did not prove the cgroup empty. No verdict is written and the
     /// enrollment stays, so the next pass retries. A job is never reported
     /// terminated while a member may still run.
-    CleanupPending { cgroup: String, reason: String },
+    CleanupPending {
+        cgroup: String,
+        reason: String,
+    },
 }
 
 impl std::fmt::Display for WatchdogError {
