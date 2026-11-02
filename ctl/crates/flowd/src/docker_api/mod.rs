@@ -19,6 +19,8 @@ mod egress_relay_tests;
 pub mod engine;
 pub mod http;
 #[cfg(test)]
+mod http_tests;
+#[cfg(test)]
 mod job_networks_tests;
 pub mod ownership;
 #[cfg(test)]

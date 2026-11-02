@@ -63,6 +63,9 @@ rustls = { version = "0.23", features = ["ring"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "io-util", "time"] }
 tokio-stream = "0.1"
 tempfile = "3"
+# `docker-api-bounded-requests`: the Docker API proxy parses a job's request head
+# with httparse, as crates/fastenv/src/relay.rs does for its CONNECT head.
+httparse = "1.10"
 
 [dev-dependencies]
 forge-test-skip = { path = "../test-skip" }
