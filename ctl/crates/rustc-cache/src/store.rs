@@ -20,10 +20,85 @@ pub const COMPRESSED_SUFFIX: &str = ".zst";
 pub const COMPRESS_MIN_BYTES: u64 = 16 * 1024;
 pub const COMPRESS_LEVEL: i32 = 3;
 
-fn compress_enabled() -> bool {
-    std::env::var("FORGE_RUSTC_CACHE_COMPRESS")
-        .map(|v| v != "0")
-        .unwrap_or(true)
+/// `rustc-cache-restore-by-link`: a compressed entry can only be restored
+/// by decompressing into a fresh file, which costs the target dir the full
+/// size of every artifact. Unset (auto), an entry is stored raw when the
+/// store and the target dir share a filesystem, so a restore links it and a
+/// second worktree adds almost nothing. When they are on different
+/// filesystems no link is possible, so compression saves the store's space.
+/// `FORGE_RUSTC_CACHE_COMPRESS=1` always compresses and `=0` never does.
+fn compress_enabled(store: &Path, out_dir: &Path) -> bool {
+    match std::env::var("FORGE_RUSTC_CACHE_COMPRESS").as_deref() {
+        Ok("0") => false,
+        Ok("1") => true,
+        _ => !same_device(store, out_dir),
+    }
+}
+
+fn same_device(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (std::fs::metadata(a), std::fs::metadata(b)) {
+        (Ok(x), Ok(y)) => x.dev() == y.dev(),
+        _ => false,
+    }
+}
+
+/// How one artifact reached the target dir.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Restored {
+    Reflink,
+    Hardlink,
+    Copy,
+    /// Decompressed from a `.zst` entry: a fresh file, same disk cost as a copy.
+    Decompress,
+}
+
+/// Per-build restore counts, the `restore` event field (`reflink=1,hardlink=2,copy=0`).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct RestoreCounts {
+    pub reflink: u64,
+    pub hardlink: u64,
+    pub copy: u64,
+}
+
+impl RestoreCounts {
+    pub fn add(&mut self, r: Restored) {
+        match r {
+            Restored::Reflink => self.reflink += 1,
+            Restored::Hardlink => self.hardlink += 1,
+            Restored::Copy | Restored::Decompress => self.copy += 1,
+        }
+    }
+
+    pub fn field(&self) -> String {
+        format!(
+            "reflink={},hardlink={},copy={}",
+            self.reflink, self.hardlink, self.copy
+        )
+    }
+
+    pub fn parse(field: &str) -> Self {
+        let mut c = RestoreCounts::default();
+        for kv in field.split(',') {
+            let Some((k, v)) = kv.split_once('=') else {
+                continue;
+            };
+            let v: u64 = v.parse().unwrap_or(0);
+            match k {
+                "reflink" => c.reflink += v,
+                "hardlink" => c.hardlink += v,
+                "copy" => c.copy += v,
+                _ => {}
+            }
+        }
+        c
+    }
+}
+
+/// `FORGE_RUSTC_CACHE_RESTORE=copy` turns linking off: every restore is a
+/// plain copy (the defeat run of `rustc-cache-restore-by-link`).
+fn link_enabled() -> bool {
+    std::env::var("FORGE_RUSTC_CACHE_RESTORE").as_deref() != Ok("copy")
 }
 
 /// The file in `entry` holding output `name`: compressed or raw.
@@ -82,6 +157,13 @@ impl Store {
         }
     }
 
+    /// Remove the entry for `key` (it was found untrustworthy).
+    pub fn invalidate(&self, key: &str) {
+        let dir = self.entry_dir(key);
+        let _ = make_writable_tree(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Store `files` (already written by rustc in `out_dir`) under `key`.
     /// Returns the bytes stored, or `Ok(0)` when another process stored the
     /// same key first.
@@ -113,7 +195,7 @@ impl Store {
             for name in &meta.outputs {
                 let from = source(name).unwrap_or_else(|| out_dir.join(name));
                 let len = std::fs::metadata(&from)?.len();
-                let to = if compress_enabled() && len >= COMPRESS_MIN_BYTES {
+                let to = if compress_enabled(&self.root, out_dir) && len >= COMPRESS_MIN_BYTES {
                     let to = tmp.join(format!("{name}{COMPRESSED_SUFFIX}"));
                     let mut src = std::fs::File::open(&from)?;
                     let dst = std::fs::File::create(&to)?;
@@ -169,47 +251,97 @@ fn make_writable_tree(dir: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Restore `name` from the entry into `out_dir`: hardlink when the store and
-/// the output share a filesystem mount, otherwise copy. The restored file's
-/// modification time is set to now so cargo's own freshness check, which the
-/// next build still runs, sees an output newer than its inputs; on a
-/// hardlink that is also the store file's last-use time.
-pub fn restore(entry: &Path, name: &str, out_dir: &Path) -> std::io::Result<()> {
+/// Restore `name` from the entry into `out_dir`: a reflink where the
+/// filesystem supports it, else a hardlink on one mount, else a copy. The
+/// restored file's modification time is set to now so cargo's own freshness
+/// check, which the next build still runs, sees an output newer than its
+/// inputs; on a hardlink that is also the store file's last-use time.
+///
+/// A hardlink shares the store file's inode, so the store file is read-only.
+/// If it is not (someone made it writable through a link), the entry is
+/// refused with `InvalidData` rather than handed out.
+pub fn restore(entry: &Path, name: &str, out_dir: &Path) -> std::io::Result<Restored> {
     restore_from(entry, name, out_dir, true)
 }
 
 /// [`restore`] from a store this process must never change
-/// (`ci-uses-host-compile-store`): always a fresh copy, never a hardlink,
-/// so nothing written to the output, its mode or its times reaches the
-/// store's file.
-pub fn restore_copy(entry: &Path, name: &str, out_dir: &Path) -> std::io::Result<()> {
+/// (`ci-uses-host-compile-store`): never a hardlink, so nothing written to
+/// the output, its mode or its times reaches the store's file. A reflink is
+/// allowed: it is a separate inode.
+pub fn restore_copy(entry: &Path, name: &str, out_dir: &Path) -> std::io::Result<Restored> {
     restore_from(entry, name, out_dir, false)
 }
 
-fn restore_from(entry: &Path, name: &str, out_dir: &Path, link: bool) -> std::io::Result<()> {
+/// Clone `from` into a new file `to` with `FICLONE`. Fails when the
+/// filesystem or the mount pair does not support it.
+fn reflink(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::os::unix::io::AsRawFd;
+    const FICLONE: libc::c_ulong = 0x4004_9409;
+    let src = std::fs::File::open(from)?;
+    let dst = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(to)?;
+    // SAFETY: both descriptors are open for the duration of the call.
+    let rc = unsafe { libc::ioctl(dst.as_raw_fd(), FICLONE, src.as_raw_fd()) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        let e = std::io::Error::last_os_error();
+        drop(dst);
+        let _ = std::fs::remove_file(to);
+        Err(e)
+    }
+}
+
+fn restore_from(
+    entry: &Path,
+    name: &str,
+    out_dir: &Path,
+    allow_hardlink: bool,
+) -> std::io::Result<Restored> {
     let to = out_dir.join(name);
     let _ = std::fs::remove_file(&to);
     let compressed = entry.join(format!("{name}{COMPRESSED_SUFFIX}"));
     if compressed.is_file() {
         // A compressed entry is decompressed into a fresh file: there is
-        // nothing to hardlink, and nothing a later in-place write could reach.
+        // nothing to link, and nothing a later in-place write could reach.
         let mut dec = zstd::stream::Decoder::new(std::fs::File::open(&compressed)?)?;
         let mut out = std::fs::File::create(&to)?;
         std::io::copy(&mut dec, &mut out)?;
         out.set_modified(std::time::SystemTime::now())?;
-        return Ok(());
+        return Ok(Restored::Decompress);
     }
     let from = entry.join(name);
-    if !link || std::fs::hard_link(&from, &to).is_err() {
+    let link = link_enabled();
+    if link && !std::fs::metadata(&from)?.permissions().readonly() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("store file {} is writable", from.display()),
+        ));
+    }
+    let how = if link && reflink(&from, &to).is_ok() {
+        Restored::Reflink
+    } else if link && allow_hardlink && std::fs::hard_link(&from, &to).is_ok() {
+        Restored::Hardlink
+    } else {
         std::fs::copy(&from, &to)?;
         let mut perm = std::fs::metadata(&to)?.permissions();
         #[allow(clippy::permissions_set_readonly_false)]
         perm.set_readonly(false);
         std::fs::set_permissions(&to, perm)?;
+        Restored::Copy
+    };
+    if how == Restored::Reflink {
+        // The clone is its own inode and may be read-only like its source.
+        let mut perm = std::fs::metadata(&to)?.permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        perm.set_readonly(false);
+        let _ = std::fs::set_permissions(&to, perm);
     }
     // Opened read-only on purpose: the owner may set the times through a
     // read-only descriptor, and a hardlinked store file cannot be opened for
     // write at all.
     let _ = std::fs::File::open(&to).and_then(|f| f.set_modified(std::time::SystemTime::now()));
-    Ok(())
+    Ok(how)
 }

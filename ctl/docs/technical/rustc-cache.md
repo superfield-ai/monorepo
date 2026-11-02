@@ -162,10 +162,33 @@ read-only, restores both `itoa` and the crate's own library from it
 own, and is wholly `Fresh` on the next build.
 
 Per-worktree target dirs stay, holding only what is cheap to regenerate:
-the restored libraries (hardlinks when uncompressed on one mount,
-decompressed copies otherwise), binaries, test harnesses and build-script
+the restored libraries (reflinks where the filesystem supports them, else
+hardlinks on one mount, else copies; see the next section), binaries, test harnesses and build-script
 outputs. Each worktree locks only its own target dir, so parallel builds
 never wait on each other; the store itself takes no lock to read or write.
+
+## Restore by link (`rustc-cache-restore-by-link`)
+
+A hit restores each artifact by the cheapest method that shares bytes:
+a reflink (`FICLONE`, its own inode), else a hardlink to the store file
+(one mount), else a copy. Each hit's event line carries a sixth field,
+`reflink=N,hardlink=N,copy=N` (a decompressed `.zst` counts as a copy), and
+`stats` reports `rustc_cache_restored_reflink`, `_hardlink` and `_copy`.
+`FORGE_RUSTC_CACHE_RESTORE=copy` turns linking off.
+
+Compression and linking exclude each other, so `FORGE_RUSTC_CACHE_COMPRESS`
+is now three-valued. Unset, an entry is stored raw when the store and the
+target dir share a filesystem (links are possible) and compressed when they
+do not. `1` always compresses, `0` never does. The trade is store size for
+target-dir size: with N worktrees the raw store plus N linked target dirs is
+smaller than N copied ones.
+
+Store files are read-only, so a write through a hardlinked artifact is
+refused. A `chmod` through the link would still reach the shared inode, so a
+hit that finds a writable store file refuses the entry, deletes it and
+recompiles. Measured on the scratch workspace in `tests/real_cargo.rs`: the
+second worktree adds under 10 percent of the first, and copy mode adds about
+the full size again.
 
 ## Paths that differ on two machines (`ci-host-store-keys-match-paths`)
 
