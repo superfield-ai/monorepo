@@ -682,7 +682,7 @@ describe("the upstream never follows a redirect", () => {
       });
       try {
         const backend = new OpenAIUpstream({ baseUrl: `http://127.0.0.1:${source.port}/v1`, model: "m", key: "k" });
-        const req: EngineRequest = { model: "m", system: [MARKER], turns: [{ role: "user", blocks: [{ type: "text", text: MARKER }] }], tools: [], tool_choice: "auto", parallel_tool_calls: false, max_tokens: 16, sampling: {} } as EngineRequest;
+        const req: EngineRequest = { model: "m", system: [MARKER], turns: [{ role: "user", blocks: [{ type: "text", text: MARKER }] }], tools: [], tool_choice: { type: "auto" }, parallel_tool_calls: false, max_tokens: 16, sampling: {} } as EngineRequest;
         let err: unknown;
         try {
           await backend.complete(req, new AbortController().signal);
