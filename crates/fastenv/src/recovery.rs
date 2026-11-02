@@ -26,7 +26,9 @@
 //   - Activation was in flight (`Activating`): the incarnation is `Uncertain`
 //     and its process is pinned and left running. The operator resolves it.
 //   - Process gone: the incarnation is `Exited` (`Unobserved`) or `Failed`. Any
-//     members left in its daemon-owned cgroup are killed by cgroup.
+//     members left in its daemon-owned cgroup are killed by cgroup, and the
+//     incarnation finishes only once the cgroup reads empty. Otherwise it is
+//     held `Uncertain` (cleanup-pending) and keeps its charge.
 //   - A cgroup under the reserved root that the journal does not know, or that
 //     a finished incarnation left running, is killed. A name that is not
 //     `inc-<uuid>` is reported and left alone.
@@ -115,8 +117,60 @@ pub fn kill_and_remove(probe: &dyn ProcessProbe, name: &str) -> io::Result<bool>
     Ok(true)
 }
 
+/// Whether the members of a daemon-owned cgroup are provably gone. Capacity
+/// returns only on `Confirmed`. Everything else is `Pending`: the charge stays,
+/// the state stays unresolved, and a later sweep retries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Cleanup {
+    /// The kill succeeded, the cgroup was read empty, and the directory is gone.
+    Confirmed,
+    /// Cleanup is not proven. The reason says why.
+    Pending(String),
+}
+
+impl Cleanup {
+    pub fn is_confirmed(&self) -> bool {
+        matches!(self, Cleanup::Confirmed)
+    }
+}
+
+/// The one cleanup every release goes through. `Confirmed` only when
+/// `kill_and_remove` returned `Ok(true)` and a fresh read finds the cgroup
+/// empty. A kill error, an `Ok(false)` and a kill that left members all come
+/// back `Pending`, so no caller can drop the result and free capacity.
+pub fn confirm_cleanup(probe: &dyn ProcessProbe, name: &str) -> Cleanup {
+    match kill_and_remove(probe, name) {
+        Ok(true) => match probe.cgroup_pids(name) {
+            Ok(left) if left.is_empty() => Cleanup::Confirmed,
+            Ok(left) => Cleanup::Pending(format!(
+                "cleanup-pending: {} member(s) remain in {name} after the kill",
+                left.len()
+            )),
+            Err(e) => Cleanup::Pending(format!(
+                "cleanup-pending: {name} could not be verified empty: {e}"
+            )),
+        },
+        Ok(false) => Cleanup::Pending(format!(
+            "cleanup-pending: a member of {name} outlived the grace"
+        )),
+        Err(e) => Cleanup::Pending(format!("cleanup-pending: {name} could not be killed: {e}")),
+    }
+}
+
+/// Remove the directory of a cgroup that should already be empty. `true` only
+/// when it held no member and the removal succeeded.
+pub fn remove_if_empty(probe: &dyn ProcessProbe, name: &str) -> bool {
+    matches!(probe.cgroup_pids(name), Ok(p) if p.is_empty()) && probe.remove_cgroup(name).is_ok()
+}
+
 #[derive(Default)]
 pub struct Report {
+    /// Incarnations held `Uncertain` because their cgroup is not proven empty.
+    /// Their charge stays, and the next restart's sweep retries.
+    pub cleanup_pending: Vec<(IncarnationId, String)>,
+    /// `inc-<uuid>` cgroups with no live owner that could not be proven empty.
+    /// The ledger inventory must count them as holders.
+    pub unresolved_cgroups: Vec<String>,
     /// Proven processes the daemon holds again.
     pub adopted: Vec<Adopted>,
     /// Never-activated processes killed through their pidfd.
@@ -259,8 +313,15 @@ fn finish_gone(
     // Members left behind in the daemon-owned cgroup belong to this incarnation.
     let name = cgroup_name(&inc.id);
     if !probe.cgroup_pids(&name)?.is_empty() {
-        probe.kill_cgroup(&name)?;
-        report.killed_cgroups.push(name);
+        report.killed_cgroups.push(name.clone());
+        if let Cleanup::Pending(why) = confirm_cleanup(probe, &name) {
+            // The kill is asynchronous. Until the cgroup reads empty the
+            // process may still hold what it was charged, so the incarnation
+            // is not finished and its charge is not released.
+            report.cleanup_pending.push((inc.id.clone(), why.clone()));
+            report.unresolved_cgroups.push(name);
+            return hold_uncertain(journal, inc, &why, report);
+        }
     }
     if is_activated(inc.lifecycle) {
         journal.transition(
@@ -392,8 +453,10 @@ fn sweep_cgroups(
         };
         if leaked && !probe.cgroup_pids(&name)?.is_empty() && !report.killed_cgroups.contains(&name)
         {
-            probe.kill_cgroup(&name)?;
-            report.killed_cgroups.push(name);
+            report.killed_cgroups.push(name.clone());
+            if !confirm_cleanup(probe, &name).is_confirmed() {
+                report.unresolved_cgroups.push(name);
+            }
         }
     }
     Ok(())

@@ -587,6 +587,12 @@ pub struct RecoveryView {
     /// Enrollment records this restart could not read, with the reason. Each is
     /// an unknown deadline, never a met one.
     pub deadlines_unknown: Vec<String>,
+    /// Incarnations held `Uncertain` because their cgroup is not proven empty.
+    /// Each keeps its charge until a later sweep reads the cgroup empty.
+    pub cleanup_pending: Vec<(IncarnationId, String)>,
+    /// `inc-<uuid>` cgroups that could not be proven empty and removed. The
+    /// ledger inventory counts each as a holder, so none is free capacity.
+    pub unresolved_cgroups: Vec<String>,
 }
 
 impl RecoveryView {
@@ -600,6 +606,8 @@ impl RecoveryView {
             foreign_pids_untouched: r.foreign_pids_untouched.clone(),
             killed_cgroups: r.killed_cgroups.clone(),
             unrecognized: r.unrecognized.clone(),
+            cleanup_pending: r.cleanup_pending.clone(),
+            unresolved_cgroups: r.unresolved_cgroups.clone(),
             ..RecoveryView::default()
         }
     }
@@ -751,11 +759,32 @@ impl Server {
 
         // Every incarnation the journal still holds in a charged phase, after
         // reconcile moved the rest.
-        let live: std::collections::BTreeSet<String> = journal
+        let mut live: std::collections::BTreeSet<String> = journal
             .live_incarnations()
             .iter()
             .map(|i| i.id.to_string())
             .collect();
+
+        // A reserved cgroup of an incarnation that is no longer live has had
+        // its members killed by reconcile. Remove the empty directory. One
+        // that cannot be proven empty and removed is unresolved: it counts as
+        // a holder below, so its charge is never freed on a guess.
+        for name in probe.list_reserved()? {
+            let Some(uuid) = name.strip_prefix("inc-") else {
+                continue;
+            };
+            let Ok(id) = IncarnationId::parse(uuid) else {
+                continue;
+            };
+            if !live.contains(id.as_str()) && !recovery::remove_if_empty(probe.as_ref(), &name) {
+                view.unresolved_cgroups.push(name);
+            }
+        }
+        for name in &view.unresolved_cgroups {
+            if let Some(uuid) = name.strip_prefix("inc-") {
+                live.insert(uuid.to_owned());
+            }
+        }
 
         // The capacity authority. Opening it expires every controller lease
         // the previous daemon handed out and preserves every replica
@@ -794,20 +823,6 @@ impl Server {
         }
         view.released_reservations = ledger.reconcile(&inventory, true)?;
         let reservations = Arc::new(reservations);
-
-        // A reserved cgroup of an incarnation that is no longer live has had
-        // its members killed by reconcile. Remove the empty directory.
-        for name in probe.list_reserved()? {
-            let Some(uuid) = name.strip_prefix("inc-") else {
-                continue;
-            };
-            let Ok(id) = IncarnationId::parse(uuid) else {
-                continue;
-            };
-            if !live.contains(id.as_str()) {
-                let _ = probe.remove_cgroup(&name);
-            }
-        }
 
         // Every deadline this domain previously admitted is re-checked before
         // the first reply. One the live watchdog acknowledges again was never
@@ -2053,8 +2068,12 @@ impl Server {
         self.close_barrier(inc);
         self.close_relay(inc);
         self.reap(inc);
-        let _ = recovery::kill_and_remove(self.probe.as_ref(), &name);
-        let _ = self.ledger.release(inc.as_str());
+        // The charge is given back only when the cgroup is proven empty. An
+        // unproven cleanup keeps it: the cgroup stays on disk as the durable
+        // evidence, and the next daemon's sweep retries and counts it as a holder.
+        if recovery::confirm_cleanup(self.probe.as_ref(), &name).is_confirmed() {
+            let _ = self.ledger.release(inc.as_str());
+        }
         self.jobs
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -3565,10 +3584,21 @@ fn reconcile_deadline(
     // Job policy: terminate. Members go by cgroup, by name, never by a PID read
     // from a file, so nothing outside this incarnation's own cgroup is touched.
     let name = cgroup_name(&inc);
-    let _ = recovery::kill_and_remove(probe, &name);
-    let _ = ledger.release(inc.as_str());
     let note = "the timed job's deadline had no live watchdog at restart; terminated by job policy";
     let current = journal.incarnation(&inc).map(|v| v.lifecycle);
+    if let recovery::Cleanup::Pending(why) = recovery::confirm_cleanup(probe, &name) {
+        // Not terminated until the cgroup reads empty. The charge stays, the
+        // enrollment stays, and the incarnation is held unresolved.
+        if let Some(l) = current {
+            if l != Lifecycle::Uncertain && crate::journal::can_transition(l, Lifecycle::Uncertain)
+            {
+                let _ = journal.transition(&inc, Lifecycle::Uncertain, None, Some(why.clone()));
+            }
+        }
+        view.deadlines_unknown.push(format!("{inc}: {why}"));
+        return;
+    }
+    let _ = ledger.release(inc.as_str());
     let moved = match current {
         Some(l) if crate::journal::can_transition(l, Lifecycle::Exited) => journal.transition(
             &inc,

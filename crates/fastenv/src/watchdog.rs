@@ -255,6 +255,10 @@ pub enum WatchdogError {
     },
     /// There is no live watchdog to enroll with.
     NoSupervision(String),
+    /// The kill did not prove the cgroup empty. No verdict is written and the
+    /// enrollment stays, so the next pass retries. A job is never reported
+    /// terminated while a member may still run.
+    CleanupPending { cgroup: String, reason: String },
 }
 
 impl std::fmt::Display for WatchdogError {
@@ -264,6 +268,9 @@ impl std::fmt::Display for WatchdogError {
                 write!(f, "another watchdog already holds {}", p.display())
             }
             WatchdogError::Io(e) => write!(f, "watchdog io: {e}"),
+            WatchdogError::CleanupPending { cgroup, reason } => {
+                write!(f, "cleanup of {cgroup} is not proven: {reason}")
+            }
             WatchdogError::Record { path, reason } => {
                 write!(f, "{} is not a watchdog record: {reason}", path.display())
             }
@@ -920,8 +927,16 @@ impl Supervisor {
         // Members of the daemon-owned cgroup go whether the pin held or not: the
         // cgroup is named, so this reaches no process outside it. The removal
         // waits, bounded, for the kill to take effect; a member that outlives
-        // the grace keeps its directory for the next daemon's sweep.
-        let _ = crate::recovery::kill_and_remove(self.probe.as_ref(), &e.cgroup);
+        // the grace is not reported terminated: the enrollment stays and the
+        // next pass retries it.
+        if let crate::recovery::Cleanup::Pending(reason) =
+            crate::recovery::confirm_cleanup(self.probe.as_ref(), &e.cgroup)
+        {
+            return Err(WatchdogError::CleanupPending {
+                cgroup: e.cgroup.clone(),
+                reason,
+            });
+        }
         let at = self.clock.now_ms();
         Ok(if pinned || !members_before.is_empty() {
             Verdict::Enforced {
