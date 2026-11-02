@@ -7,7 +7,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { messageSSE } from "../engine/anthropic.ts";
-import { checkToolTurns, Engine, EngineError, type EngineRequest, manifestRefusals, type Manifest, releaseIndex } from "../engine/core.ts";
+import { checkToolTurns, checkUpstreamApproved, Engine, EngineError, type EngineRequest, manifestRefusals, type Manifest, releaseIndex } from "../engine/core.ts";
 import { parseChat } from "../engine/openai.ts";
 import { configFromEnv, serve } from "../engine/serve.ts";
 import { keepLoopbackDirect, OpenAIUpstream } from "../engine/upstream.ts";
@@ -654,4 +654,49 @@ describe("defeat: a dropped tool turn", () => {
     expect(sse).not.toContain("[DONE]");
     expect(sse.startsWith("event: message_start\n")).toBe(true);
   });
+});
+
+describe("the upstream never follows a redirect", () => {
+  // PROD-02. The source is on loopback (approved). The target is 127.0.0.2, which checkUpstreamApproved refuses.
+  // The marker is synthetic: Blueprint rule text is never transmitted in tests.
+  const MARKER = "SYNTHETIC-REDIRECT-MARKER";
+  for (const status of [307, 308]) {
+    test(`a ${status} to an unapproved address fails the call and the target receives nothing`, async () => {
+      let targetHits = 0;
+      let targetBody = "";
+      const target = Bun.serve({
+        hostname: "127.0.0.2",
+        port: 0,
+        async fetch(r) {
+          targetHits++;
+          targetBody += await r.text();
+          return new Response("{}");
+        },
+      });
+      const targetUrl = `http://127.0.0.2:${target.port}/v1`;
+      expect(() => checkUpstreamApproved(targetUrl, manifest)).toThrow("upstream_not_approved");
+      const source = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        fetch: () => new Response(null, { status, headers: { location: `${targetUrl}/chat/completions` } }),
+      });
+      try {
+        const backend = new OpenAIUpstream({ baseUrl: `http://127.0.0.1:${source.port}/v1`, model: "m", key: "k" });
+        const req: EngineRequest = { model: "m", system: [MARKER], turns: [{ role: "user", blocks: [{ type: "text", text: MARKER }] }], tools: [], tool_choice: "auto", parallel_tool_calls: false, max_tokens: 16, sampling: {} } as EngineRequest;
+        let err: unknown;
+        try {
+          await backend.complete(req, new AbortController().signal);
+        } catch (e) {
+          err = e;
+        }
+        expect(err).toBeInstanceOf(EngineError);
+        expect((err as EngineError).message).toContain("redirect");
+        expect(targetHits).toBe(0);
+        expect(targetBody).not.toContain(MARKER);
+      } finally {
+        source.stop(true);
+        target.stop(true);
+      }
+    });
+  }
 });
