@@ -93,6 +93,7 @@ fn write_snapshot(root: &Path) -> String {
         path: "a.txt".into(),
         size_bytes: body.len() as u64,
         sha256: hex::encode(Sha256::digest(body)),
+        executable: false,
     };
     let tree = "9".repeat(40);
     let mut h = Sha256::new();
@@ -546,4 +547,51 @@ fn op_for_route(root: &Path, id: &str, operation: &str) -> Operation {
         policy_version: "task-policy/1".into(),
         params: json!({ "operation": operation }),
     }
+}
+
+#[test]
+fn the_staged_source_volume_shares_the_snapshot_files_and_keeps_the_executable_bit() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let (e, _) = env("stage-link");
+    let vols = e.root.join("vols");
+    let exec = TaskExecutor::new(
+        Arc::new(NativeJobs::new(Arc::new(e.provider.clone()), "tasks", SESSION).unwrap()),
+        e.root.clone(),
+        catalog(),
+    )
+    .with_volume_root(vols.clone());
+    let files_dir = e.root.join("snapshots").join(TENANT).join(SNAP).join("files");
+    fs::write(files_dir.join("run.sh"), "#!/bin/sh\n").unwrap();
+    fs::set_permissions(files_dir.join("run.sh"), fs::Permissions::from_mode(0o755)).unwrap();
+    let file = |p: &str, x: bool| SnapshotFile {
+        path: p.into(),
+        size_bytes: 0,
+        sha256: String::new(),
+        executable: x,
+    };
+    let files = vec![file("a.txt", false), file("run.sh", true)];
+    let mut rec: Record = serde_json::from_value(json!({
+        "operation_id": "op-stage", "request_id": "r", "tenant_id": TENANT, "project_id": "p",
+        "operation": "t", "commit_sha": "c", "manifest_digest": "d", "tool_version": "t",
+        "policy_version": "p", "image_digest": "i", "profile": "native-worker",
+        "credentials_mode": "none", "egress": [], "deadline_secs": 5, "created_unix": 0,
+        "incarnation": null, "started_unix": null, "cancel_requested": false,
+        "deadline_stopped": false, "finished": null
+    }))
+    .unwrap();
+    let def: TaskDef = serde_json::from_value(json!({
+        "image_repository": "r", "image_digest": "sha256:".to_string() + &"a".repeat(64),
+        "profile": "native-worker", "command": ["/x"], "memory_bytes": 1, "deadline_secs": 5,
+        "source_mount": "/workspace"
+    }))
+    .unwrap();
+    exec.stage(&mut rec, &def, &files_dir, &files).unwrap();
+    let staged = vols.join(rec.source_volume.as_ref().unwrap());
+    for name in ["a.txt", "run.sh"] {
+        let from = fs::metadata(files_dir.join(name)).unwrap();
+        let to = fs::metadata(staged.join(name)).unwrap();
+        assert_eq!(from.ino(), to.ino(), "{name} is one copy of the bytes");
+    }
+    let out = std::process::Command::new(staged.join("run.sh")).status().unwrap();
+    assert!(out.success(), "the staged run.sh executes");
 }

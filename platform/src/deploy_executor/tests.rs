@@ -143,6 +143,7 @@ fn digest_of_tree(files: &[(&str, &[u8])]) -> (Vec<SnapshotFile>, String, String
             path: (*p).into(),
             size_bytes: b.len() as u64,
             sha256: hex::encode(Sha256::digest(b)),
+            executable: false,
         })
         .collect();
     list.sort_by(|a, b| a.path.cmp(&b.path));
