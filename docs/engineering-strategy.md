@@ -232,6 +232,16 @@ What stays in force:
 
 What is paused until the postmortem's resume conditions hold: `workctl` (`run`, `work`, `loop`), `flowd` and its lanes, `forgectl run-ci`, `sync-all`, `check-merge-ready`, `merge-feature`, and the `develop-feature` flow. The rest of this section and section 5 describe that loop. Read them as the design and the history, not as the working rules, wherever they conflict with this paragraph.
 
+### Lead with code-aware branching, decided 2 November 2026
+
+Owner decision 2 November 2026. The development loop leads with code-aware branching of development, CI and merge jobs, and with a resource-minimal SDLC. [docs/technical/code-aware-sdlc.md](technical/code-aware-sdlc.md) is the specification. Where this section, section 5, the agentic development proposal or the workctl flow disagree with it, the specification wins. The owner's reasons: workctl created process that did not move code and stalled on repeated CI runs (`docs/postmortems/2026-10-30-workctl-dogfood.md`). Left alone, agents, Docker and Rust used about 1.4 TB of disk on this host for one project. Superfield must deliver where other agent development stacks and runtimes fail, which is resource use. Its SDLC is resource-minimal, and its production nodes run instant-on, instant-off containers in a microservice pattern. In short:
+
+- Jobs are scoped by the code graph: paths, then packages, then Sharp's symbols. A check runs once per distinct input fingerprint. Merges are symbol-aware.
+- File trees, build outputs, images and volumes are copy-on-write in the fastenv model. Nothing is duplicated per worktree, job or attempt. Cleanup is by reference, never by sweep.
+- A step that changes neither code nor merge evidence is removed. The driver is a thin dispatcher over forgectl. workctl stays paused until it meets the specification or is replaced.
+
+"Planner only, decided 30 October 2026" above still governs how work runs today. The specification governs what the loop is rebuilt into, and it ranks first among loop work.
+
 ### One plan
 
 This repository runs one forgectl instance with one plan, `~/superfield/monorepo.plan`. That plan is this repository's only tracker, and it holds ctl's work too. Until 22 October 2026 ctl ran its own instance and plan, `~/superfield/ctl.plan`. `ctl-import-plan-store` merged that plan's history into this one, and the old store is archived ("The ctl import" in section 3). A finding about the harness that comes out of this repository's loop is filed as a feature in this plan, in the `consumer-findings` group.
@@ -576,6 +586,8 @@ Pick order, replanned 18 October 2026 and replaced 20 October 2026. The owner de
 7. Sharp, at rank 700.
 8. `nexum-architecture-and-test-harness`, at rank 100000, between Sharp and Wham.
 9. Wham is wontfix under further notice. Owner decision 25 October 2026: every unfinished Wham feature (`wham-sdf-text`, `wham-mono-icon-set`) is set to wontfix. It was demoted to rank 1000000 on 24 October 2026. Reopen a feature with `forgectl reopen` when the owner says so.
+
+Owner decision 2 November 2026: go-to-market demos run on plain HTML with Alpine.js, not Wham, until Wham is proven to be more than research. Chord and Vamp are shown through `studio/chord-client-js` in a Melt reference app on the carbonext-web framework, with Melt telemetry and credentials. Plan group `web-reference` holds the work: `blueprint-carbonext-web-rules`, `melt-browser-client-telemetry`, `melt-web-reference-app` and `platform-demo-on-web-reference`. The Wham path in `melt/examples/wham-demo` stays as research.
 
 A lower rank is picked first. The CI band still holds `wham-data-table`, which the Wham gate needs, and two fixes for flaky test hosts. They keep the CI rank.
 

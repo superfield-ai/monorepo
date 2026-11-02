@@ -4,6 +4,8 @@ Status: **independent verification complete; material defects and substantial ve
 
 Reviewed revision: `e9ff94649812c1006965bc31faf8910bc24915da` (main at setup), 2 November 2026. Review work was performed in `/drive2/home/lucas/tmp/superfield-worktrees/monorepo/docs-outline`. Implementation was not changed.
 
+> **Superseded in part, 2 November 2026.** [Owner alignment](owner-alignment.md) revises the severities (four P1, twelve P2), the remedies and the remediation order below to match the owner's requirements: the [code-aware, resource-minimal SDLC](../../technical/code-aware-sdlc.md), the deprecated `sf-*` crates, and plain HTML demos. Read it first where they conflict.
+
 ## Assessment
 
 The sampled products have explicit ownership, protocol and dependency boundaries, but several implementations fail to preserve those boundaries across handoffs. We recorded **sixteen actionable findings: nine P1 and seven P2**, including authorization bypass, unapproved disclosure, plaintext credential forwarding, unauthenticated network access, unbounded daemon allocation, and cleanup/quota races. One finding is an already documented telemetry limitation. Exposure varies: some paths are development servers or unwired libraries, and these qualifications are preserved in the reports. This is sufficient to reject a blanket correctness/security conclusion for the baseline.
