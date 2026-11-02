@@ -1,5 +1,9 @@
 //! Superfield HTTP serving layer.
 //!
+//! **Deprecated, 2 November 2026.** This crate takes no new features and will be
+//! removed. See "The `sf-*` appliance crates are deprecated, 2 November 2026" in
+//! `docs/engineering-strategy.md` section 3.
+//!
 //! Exposes the app and control-panel APIs, with all requests passing through
 //! the unified auth/session layer ([`sf_auth`]).
 //!

@@ -1,5 +1,9 @@
 //! Superfield CLI — operator and agent commands.
 //!
+//! **Deprecated, 2 November 2026.** This crate takes no new features and will be
+//! removed. See "The `sf-*` appliance crates are deprecated, 2 November 2026" in
+//! `docs/engineering-strategy.md` section 3.
+//!
 //! This crate exposes the core CLI commands for both operators (humans managing
 //! the shared store) and agents (automated sessions recording Sharp episodes).
 //! The store commands talk to the shared Postgres instance through the `sf-db`

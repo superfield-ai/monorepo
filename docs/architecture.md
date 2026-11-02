@@ -2,6 +2,8 @@
 
 Technical and implementation details for the Superfield appliance substrate. Product scope lives in [`prd.md`](./prd.md); the software required for the vision is derived from first principles in [`technical-requirements.md`](./technical-requirements.md); test strategy lives in [`testing.md`](./testing.md).
 
+> **Deprecated, 2 November 2026.** The `sf-*` crates and the `superfield` binary that this document describes are deprecated. They take no new features and will be removed. `nexum`, Sharp and fastenv are not deprecated. See "The `sf-*` appliance crates are deprecated, 2 November 2026" in [engineering-strategy.md](./engineering-strategy.md) section 3.
+
 > **Scope.** This document covers only components that carry forward into the appliance. The GitHub-based prototype orchestrator — GitOps control plane, planning/dev/doc loop internals, CLI command internals, GitHub App auth, control webapp implementation — was scaffolding used to prove the loop. Its designs are intentionally not documented here and must not be treated as appliance architecture; GitHub is never a requirement of the appliance (see `.agents/agent-warnings.md`). Prototype internals remain in git history.
 
 ---
@@ -819,10 +821,12 @@ fastenv is the execution environment the whole appliance is built on. PRD §9 ma
 
 ### Workload isolation tiers
 
-fastenv is a host/control-plane plus project-VM system with three nested isolation tiers:
+> **Approved model (owner, 14 and 23 October 2026).** fastenv core is rootless and needs no VM. The Firecracker VM is an optional `fastenv-ext-vm` tier keyed per organization, one VM per org, not per project ([`crates/fastenv/docs/ext-vm-design.md`](../crates/fastenv/docs/ext-vm-design.md)). It is unsupported today, and Platform refuses multi-org hosting until `platform-org-vm-acceptance` observes real org VMs ([`platform/docs/architecture.md`](../platform/docs/architecture.md), "Org VM acceptance"). The tiers below are the pre-redesign design that the shipped smoke path follows.
+
+The pre-redesign fastenv is a host/control-plane plus VM system with three nested isolation tiers:
 
 1. **Host control plane** — the physical host runs the scheduler, Firecracker supervisor, secret broker, artifact validator, and policy monitors. It never executes project code directly. Named in code by `HostControlPlane` (current CLI routes through `LocalHostControlPlane`).
-2. **Project microVM** — each project gets one Firecracker microVM as the durable security boundary: one repo / tenant / project trust domain, with its own guest kernel, project-local caches, and network policy. A compromised project must not compromise the host or another project.
+2. **Org microVM (optional tier)** — in the approved model each organization gets one Firecracker microVM as its boundary, with its own guest kernel, volume, sockets and per-boot key, and no NIC. The pre-redesign design keyed it per project. A compromised org must not compromise the host or another org.
 3. **Agent container** — inside the VM, agent work runs in `crun` containers with overlayfs copy-on-write workspaces, private mount/PID namespaces, and restricted capabilities, so one agent cannot corrupt another's workspace or runtime state.
 
 The host/guest split is made explicit in code through the `boundary` module: `GuestRuntime` (workspace-engine primitives, `LocalGuestRuntime`) versus `HostControlPlane`. Trust boundaries, the filesystem layout, the policy model (network, secrets, eBPF, seccomp), and the security invariants are detailed in the canonical crate doc.

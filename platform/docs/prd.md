@@ -87,6 +87,7 @@ A customer may use any one-off service without Melt. A Melt application on manag
 | P19 | A customer whose spend passes their advance, or whose prepaid balance is used up, gets `402 Payment Required` from every billable service. The response names the amount owed and the billing page URL. One payment clears what is owed and may add a new prepaid balance. [Billing policy](billing.md#collecting-the-advance). |
 | P20 | Recovery after losing every enrolled agent key requires the organization's recovery keys. Support cannot bypass this requirement. Losing both the recovery keys and every enrolled agent key makes access unrecoverable. [Recovery and ownership policy](onboarding.md#organization-recovery-and-ownership). |
 | P21 | The person holding the organization's recovery keys is its owner and authorizes additional-agent enrollment. An ordinary agent session cannot authorize membership as the owner. [Recovery and ownership policy](onboarding.md#organization-recovery-and-ownership). |
+| P22 | Two organizations share a host only through the optional org VM tier: one VM per organization, with its own VM authority, ingress, queues, volumes and credential sessions, and no cross-org control socket, endpoint, layer, volume or secret, through normal operation and host and guest recovery. Until real org VMs pass that drill, a request for the tier is refused by name and multi-org hosting is unsupported. [Org VM acceptance](architecture.md#org-vm-acceptance). |
 
 ## Training permission
 

@@ -1,5 +1,9 @@
 //! Shared Postgres connection pool and typed config for Superfield component crates.
 //!
+//! **Deprecated, 2 November 2026.** This crate takes no new features and will be
+//! removed. See "The `sf-*` appliance crates are deprecated, 2 November 2026" in
+//! `docs/engineering-strategy.md` section 3.
+//!
 //! All component crates (Sharp, Nexum, auth, etc.) acquire database connections
 //! through this crate. One pool, one Postgres instance — components do not
 //! provision their own database access.

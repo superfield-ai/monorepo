@@ -399,7 +399,19 @@ the profile refuses with `OperatorConfiguration`, `Kvm` and `HostGuestTransport`
 - The graceful guest shutdown before a kill, the cgroup (no CPU or VMM-overhead bound), volume
   preallocation or quota, and the confinement of each VMM are not implemented. A VMM escape still
   defeats the isolation on a single-uid host, so multi-org hosting stays refused until
-  `platform-org-vm-acceptance` supplies the protected workload proof.
+  `platform-org-vm-acceptance` observes real org VMs running the two orgs' workloads.
 - Running workload containers in the guest, guest egress, and retention or deletion of an org volume
   (Platform) are not implemented.
 - The `org-vm` profile is still listed by no provider and not admitted by `Capabilities::admit`.
+
+## 8. Outcome of `platform-org-vm-acceptance`
+
+Written 1 November 2026. Advisory evidence: developer uid, fixture tier, host tier. The two-org drill
+(`platform/tests/org_vm_acceptance.rs`) runs Platform's two-tenant journeys and this tier's tests in sections 5
+and 7 at the same time, and judges the record against `ORG_VM_ACCEPTANCE`. The gate is closed. It refuses for two
+recorded reasons only: no real Firecracker VM per org was observed (both owner decisions in section 3 are still
+open, and on this host `/dev/kvm` is not open to the runner and no Firecracker binary is installed), and the VM
+layer is reached by a direct library call because no provider lists the profile. Platform now refuses a deploy
+manifest or policy that names `org-vm` by name (`deploy_profile_unsupported`), before any side effect. The
+record and the matrix are in `platform/docs/architecture.md`, "Org VM acceptance". This section is not a runtime
+claim.

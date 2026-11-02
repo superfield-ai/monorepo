@@ -405,7 +405,7 @@ The buy-versus-build step that decided it is step 1: the service runtime is fast
 
 **Production.** A production deployment needs an operator approval proof for the artifact digest in `PLATFORM_DEPLOY_APPROVALS_DIR/<digest>.proof`: a `melt-runbook` approval for action `attest`, step `prod:authorize-cutover`, environment `prod`, the policy's runbook name and `sha256:<digest>`, from a human with the `cutover` scope. An agent, delegated or twin token, an approval for another digest, an expired one or one without the scope is refused. It is verified at admission, so a refusal changes no route and starts nothing. It is verified again at promotion, and spent once there (`<data>/deployments/approvals-spent/`), so one approval authorizes one promotion. The master-seed and data-move policy (`docs/engineering-strategy.md`, "Database migration policy") holds: a schema version never goes down (`deploy_schema_downgrade`), a production schema change runs the master seed as a pre-rollout job before the new services start (`database.seed_command`, `deploy_seed_missing` without it), a failed seed stops the rollout, and `data_move` is `none` or `offline-worker` and nothing else.
 
-**Tenants.** A domain belongs to one organisation, and one application serves it (`deploy_domain_owned_by_another_org`, `deploy_domain_in_use`). A volume belongs to one project. A manifest may attach an existing volume by its provider name only if that project owns it (`deploy_volume_not_owned`, `deploy_volume_unknown`). The services get the commit, the artifact digest and the generation in their environment and nothing else: no tenant, token or secret. Customer code runs in the provider's service, never in the API or worker process. The provider deployment is the operator's `platform-apps`, apart from the task deployment.
+**Tenants.** A domain belongs to one organisation, and one application serves it (`deploy_domain_owned_by_another_org`, `deploy_domain_in_use`). A volume belongs to one project. A manifest may attach an existing volume by its provider name only if that project owns it (`deploy_volume_not_owned`, `deploy_volume_unknown`). The services get the commit, the artifact digest and the generation in their environment and nothing else: no tenant, token or secret. Customer code runs in the provider's service, never in the API or worker process. A manifest that names the org VM tier, as its `tier` or as a service `profile`, is refused by name (`deploy_profile_unsupported: <field>: profile:org-vm ... (missing profile:org-vm)`) before any policy check and before anything reaches the provider, and a deploy policy that offers `org-vm` does not load. No other tier is tried in its place. The provider deployment is the operator's `platform-apps`, apart from the task deployment.
 
 **Durable state and recovery.** The operation record (`<data>/deployments/ops/<operation_id>.json`) is written before the provider is called and after each step. The application record (`apps/`) holds the generations and the promoted one. Request IDs derive from a persisted session, so a restart or a lost reply resends the same requests and the provider starts nothing twice. A start whose reply was lost is never resent as new work: the executor adopts the incarnation the provider shows for that service, and a start that stays unknown past the readiness deadline fails `deploy_start_outcome_unknown`. Every stop names the exact incarnation taken from the observation.
 
@@ -501,7 +501,7 @@ Feature `platform-hosting-ui-product-acceptance`. Code: the contract `acceptance
 
 **Evidence class: advisory.** Developer uid, fixture tier, host tier. The owner decision of 31 October 2026 ("Protected proof is not required", `docs/engineering-strategy.md` section 4) makes that enough to accept. Nothing is labelled protected. The run writes `$CARGO_TARGET_TMPDIR/hosting-ui-acceptance-evidence.json` and prints it. The record carries the class, the commit and base, the cases with their test counts, the processes observed, and `not_run`. `executed_assertions` in the contract record is the count of tests that passed, not a count of assertions.
 
-**Single-org evidence only.** The optional multi-org VM release gate (`ORG_VM_ACCEPTANCE`, `platform-org-vm-acceptance`) stays a proposal that requires protected evidence. A test asserts the single-org run does not satisfy it.
+**Single-org evidence only.** The optional multi-org VM release gate (`ORG_VM_ACCEPTANCE`, `platform-org-vm-acceptance`) is a separate contract that needs one real Firecracker VM per org ([Org VM acceptance](#org-vm-acceptance)). A test asserts the single-org run does not satisfy it.
 
 **Recorded limits. What was not observed.** A real fastenv container for a customer app and a real route carrying traffic to it (the deploy journeys use the stateful native provider fixture and Platform's own route record). A database credential delivered to a deployed app (`platform-deploy-database-and-volumes`): the retained data is a project volume. A real task container run on the native server (`platform-task-native-real-run`). OCI artifacts pulled from a registry: artifacts are pinned digests with signed provenance. An out-of-process OTLP collector beside a real workload: the collector is Platform's own endpoint fed by test emitters. A second device or a real phone for the surface. The multi-org VM gate. Each is unsupported here, not passed.
 
@@ -514,6 +514,40 @@ Feature `platform-tasks-ci-acceptance`. Code: the contract `acceptance::TASKS_CI
 **Evidence class: advisory.** Developer uid, fixture tier, host tier. `receipt_evidence_class` returns protected only for a `protected` profile signed by an installed protected flowd that the run observed. None was observed, so every receipt here is advisory, including the fixture that says `protected` (its signer is a test key or the test's in-process flowd). A developer-profile receipt is accepted as advisory evidence that the adapter relays flowd's receipt untouched. Platform still ends a request with that receipt `ci_receipt_refused: receipt_developer_profile`, and no setting relaxes that check. The run writes `$CARGO_TARGET_TMPDIR/tasks-ci-acceptance-evidence.json` and prints it, with the head, base, provider, profile, host, cases, processes and `not_run`.
 
 **What was not observed.** No installed protected flowd, and not the node's flowd, workctl or a root launcher. No Platform CI request made green by a receipt from an installed flowd: Platform's executor in the CI journey is a test-process executor that signs with a test key, and the real flowd runs only in the adapter test. No real task container, source delivery, output files or credential modes (`platform-task-native-real-run`), and not the real fastenv server. No controller failure against a real melt-runtime control plane: restart and lost-reply faults are injected at the fixture provider and the worker. Each is unsupported here, not passed.
+
+## Org VM acceptance
+
+Feature `platform-org-vm-acceptance`. Code: the contract `acceptance::ORG_VM_ACCEPTANCE` in `platform/src/acceptance.rs` (version 1, `EvidencePolicy::AdvisoryAccepted`, owner decision 31 October 2026), the refusal `deploy_executor::ORG_VM_PROFILE`. Evidence: `platform/tests/org_vm_acceptance.rs`. Outcome recorded 1 November 2026: **the gate is closed, and multi-org hosting is unsupported.**
+
+**The approved model.** One Firecracker microVM per organization, FastEnv's optional `fastenv-ext-vm` tier (`docs/engineering-strategy.md`, "one container runtime", 23 October 2026; `crates/fastenv/docs/ext-vm-design.md`). It replaces the per-project VM of FastEnv's pre-redesign design. FastEnv core stays rootless and never needs `/dev/kvm`. Platform's admitted topology stays one organization per host and one organization per domain.
+
+**What the drill runs.** It builds every component, then starts all of them at once with `cargo test --exact` on each named test, so a renamed test fails by name. Two layers run side by side on the host:
+
+- Platform, through the public API with a real Platform binary, Postgres and `git`, two tenants in each journey: deployments with retained volumes and restart, queued tasks with source and output files, Git, telemetry, credential activations and receipts, artifact and secret denial, Git backup restore and owner recovery (`deploy_requests.rs`, `task_requests.rs`, `tenants.rs`, `customer_telemetry.rs`, `vision_acceptance.rs`, `git_backup.rs`).
+- FastEnv's org VM lifecycle and channel (`crates/fastenv/tests/org_vm.rs`, `org_vm_per_org.rs`), against a stand-in VMM: two orgs with distinct VMMs, volumes, canaries, sockets and per-boot keys; crash, adoption, reboot, a host supervisor restart and a replayed frame; prerequisite refusal before any side effect.
+
+**Defeat runs.** The components cross-wire one org's volume (by path, by copy, and held open by the running VMM), identity drive, key, channel, artifact digest and telemetry scope into the other's, and each check names it. The copied volume is caught only by the tenant canary (`ForeignCanary`). The contract defeats record a cross-wired tenant binding, a stand-in in place of a real VMM, a skipped case and a non-public path against an otherwise genuine run, and the contract refuses each.
+
+**Unsupported hosts stay refused.** Platform refuses the org VM tier by name in the manifest and the policy (`deploy_requests.rs`, `an_org_vm_tier_or_profile_is_refused_by_name_for_two_orgs_and_reaches_no_provider`, and the unit test in `deploy_executor/tests.rs`). FastEnv refuses a boot with missing `Kvm` and `OperatorConfiguration` before a file, a generation or a process exists, and never reports `HostGuestTransport` met.
+
+**Capability and refusal matrix.**
+
+| Capability | State | Evidence |
+| --- | --- | --- |
+| Two orgs' deployment, task and Git work, tenant-isolated on the native provider fixture | Observed at the fixture tier | The Platform components |
+| Two org VMs with separate VMM, volume, canary, sockets and authenticated channel | Observed against a stand-in VMM only | The fastenv components |
+| VM crash, adoption, reboot and supervisor restart keep each org's volume and leave the other org alone | Observed against a stand-in VMM only | The fastenv components |
+| Data restore | Observed for Git backups and retained project volumes, not for an org VM volume | `git_backup.rs`, `deploy_requests.rs` |
+| A real Firecracker VM per org, a guest kernel, KVM, the real vsock | Not observed. Refused | Owner decisions "the VMM" and "KVM access" are open (`ext-vm-design.md`, section 3) |
+| A customer workload inside an org VM | Not implemented. Refused | No provider lists `org-vm`. The guest has no workload runner |
+| Confinement of each VMM against a VMM escape | Not implemented | All VMMs run as one uid (`ext-vm-design.md`, section 5) |
+| A deployment or task that asks for `org-vm` | Refused by name before any side effect | `deploy_profile_unsupported` |
+
+**Why the gate refuses, exactly.** `acceptance::ORG_VM_GATE_OPEN_REASONS` holds two reasons, and the drill asserts the contract refuses for those and nothing else. (1) No real Firecracker VM per org was observed: each VM case names `firecracker-org-a` and `firecracker-org-b`, and a stand-in VMM is not one. (2) The VM layer is reached by a direct library call: no provider lists the profile, so no public Platform API reaches it. A new gap fails the drill by name. A reason that closes also fails it, so its removal is recorded here.
+
+**Evidence class: advisory.** Developer uid, fixture tier, host tier. Nothing is labelled protected. The run writes `$CARGO_TARGET_TMPDIR/org-vm-acceptance-evidence.json` and prints it, with the head, base, host probe (`/dev/kvm`, the Firecracker binary), each component's start time and result, the cases, the processes, the refusals and `not_run`. Each Platform journey starts its own Platform, so one Platform serving both orgs against org VMs is not observed.
+
+**What opens the gate.** The owner answers the two decisions in `ext-vm-design.md`. FastEnv boots a real guest with the agent, a workload runner and per-VMM confinement, and a provider lists `org-vm`. Then this drill runs the two orgs' Platform work inside their VMs, and the contract sees the real VMM processes through the public API. Until then this section is the outcome, and multi-org hosting is not offered.
 
 ## Integration contracts
 
@@ -535,7 +569,7 @@ Generated UI is also a request, not authority. Platform binds its Chord action n
 
 1. **OCI/Docker compatible:** accept an immutable image digest and run it under a documented isolation and network policy.
 2. **Postgres-backed:** provision a project-scoped database, issue credentials through CCSD, and bind migrations to an application release.
-3. **FastEnv native:** run a task or service using FastEnv's project VM boundary and lifecycle.
+3. **FastEnv native:** run a task or service on FastEnv's rootless containment and lifecycle. FastEnv's optional org VM tier, one Firecracker VM per organization, is unsupported today and refused by name ([Org VM acceptance](#org-vm-acceptance)).
 4. **Melt native:** consume Melt's application manifest, health and telemetry conventions, and package it into a supported runtime class.
 
 ## Running Platform on a host
@@ -546,7 +580,7 @@ The Stage 3 acceptance suite runs against a melt-deployed instance: `platform/te
 
 The deployment hands Platform its secrets as mounted files, never as environment variables. `PLATFORM_TOKEN_FILE` names the bootstrap token's file. `PLATFORM_DB_PASSWORD_FILE` names the database password's file, and a process refuses to start when it holds both the variable and its `_FILE` form. The other settings (`PLATFORM_BIND`, `PLATFORM_DATA_DIR`, `PLATFORM_DB_HOST`, `PLATFORM_DB_PORT`, `PLATFORM_DB_USER`, `PLATFORM_DB_NAME`, `PLATFORM_DB_TIMEOUT_SECS`) are plain environment variables. The `seed` command runs as a job before the edge starts. The data directory is a volume, so a release changes the code and keeps the repositories.
 
-These are product interfaces, not claims that the corresponding runtime is implemented here today. The target trust boundary follows FastEnv's project VM design. Customer code, build scripts, and tests never execute in the platform API process.
+These are product interfaces, not claims that the corresponding runtime is implemented here today. The target boundary between organizations on one host is FastEnv's org VM tier (`crates/fastenv/docs/ext-vm-design.md`), which is not implemented. Customer code, build scripts, and tests never execute in the platform API process.
 
 ### Database timeouts
 

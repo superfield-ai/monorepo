@@ -76,6 +76,13 @@ const CONTROL_PLANE_ENDPOINTS: &[&str] = &[
     "fastenv-socket",
     "ccsd",
 ];
+/// The optional org VM tier of fastenv (`crates/fastenv/docs/ext-vm-design.md`). No provider lists it and multi-org
+/// hosting is refused until `platform-org-vm-acceptance` observes it on real VMs (`platform/docs/architecture.md`,
+/// "Org VM acceptance"). A policy may not offer it and a manifest that asks for it is refused by name, before
+/// anything reaches the provider. It never falls back to another tier.
+pub const ORG_VM_PROFILE: &str = "org-vm";
+/// The refusal code of a request for the org VM tier.
+pub const ORG_VM_REFUSAL: &str = "deploy_profile_unsupported";
 /// The action, step and environment of the runbook gate that authorizes a production cutover.
 const APPROVAL_ACTION: &str = "attest";
 const APPROVAL_STEP: &str = "prod:authorize-cutover";
@@ -192,6 +199,11 @@ impl Policy {
         }
         if p.profiles.is_empty() {
             return Err(at("profiles must name at least one profile"));
+        }
+        if p.profiles.iter().any(|x| x == ORG_VM_PROFILE) {
+            return Err(at(&format!(
+                "profile {ORG_VM_PROFILE:?} cannot be offered: no provider lists the org VM tier and multi-org hosting is refused (platform-org-vm-acceptance)"
+            )));
         }
         if p.artifact_repositories.is_empty() {
             return Err(at("artifact_repositories must name at least one path"));
@@ -376,6 +388,20 @@ impl Manifest {
         let bad = |why: String| Err(format!("deploy_policy_refused: {why}"));
         if !is_label(&self.name) {
             return bad("name must be a lower-case label".into());
+        }
+        // The org VM tier is refused by name before any policy check, so no policy and no fallback admits it.
+        let org_vm_field = if self.tier == ORG_VM_PROFILE {
+            Some("tier".to_string())
+        } else {
+            self.services
+                .iter()
+                .find(|s| s.profile == ORG_VM_PROFILE)
+                .map(|s| format!("services.{}.profile", s.name))
+        };
+        if let Some(field) = org_vm_field {
+            return Err(format!(
+                "{ORG_VM_REFUSAL}: {field}: profile:{ORG_VM_PROFILE} is listed by no provider and multi-org org VM hosting is refused (missing profile:{ORG_VM_PROFILE})"
+            ));
         }
         if !policy.providers.contains(&self.provider) {
             return bad(format!("provider {:?} is not offered", self.provider));

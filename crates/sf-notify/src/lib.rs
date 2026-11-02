@@ -1,5 +1,9 @@
 //! Outbound notification channel for approvals and high-severity signals.
 //!
+//! **Deprecated, 2 November 2026.** This crate takes no new features and will be
+//! removed. See "The `sf-*` appliance crates are deprecated, 2 November 2026" in
+//! `docs/engineering-strategy.md` section 3.
+//!
 //! PRD §7 requires alerting a human when a change awaits approval or a runtime
 //! signal demands attention. This crate provides that outbound seam: a
 //! [`NotificationChannel`] transport trait, at least one concrete transport

@@ -1,0 +1,2213 @@
+meta:
+  domain: WEB
+  title: Static Web Front End Blueprint
+  version: 1
+  requires:
+    - ARCH
+    - ENV
+    - DEPLOY
+    - TEST
+    - UX
+  vision: |
+    A Superfield web front end is a static bundle: a directory of HTML, JavaScript, and CSS that a
+    browser loads and nothing else executes. The API is a separate program, reached only over HTTP
+    on the `/api` path of the page's own origin. In Superfield the host is the Melt app that serves
+    the bundle's files and the API on that one origin. The bundle does not know which host serves it
+    or where the API runs, and it carries no configuration, so the same bytes serve every
+    environment and what was tested is what ships.
+
+    The release artifact is a proof, not a folder. Its asset names carry a content hash, its entry
+    page carries an integrity hash for every script and stylesheet, the hashes of its inline scripts
+    are published beside it so the host can send a strict Content-Security-Policy, and the build that
+    made it checked that no test code reached it. Every location in the UI is the entry page plus a
+    URL fragment, so a host serves files and routes `/api` and needs no rewrite rule at any depth of
+    navigation or under any path prefix.
+
+    A release travels signed and encrypted. The pipeline archives the artifact, encrypts it to the
+    deploy side, and signs a manifest that binds the ciphertext and every file by hash. A deploy agent
+    verifies the signature before it decrypts or unpacks anything, refuses a bundle for another
+    environment or one that is not newer than what it serves, and swaps the release in with one
+    rename or refuses and leaves service untouched. A rollback re-applies a prior release artifact's
+    contents under the next version, signed and encrypted again, never rebuilt. The deploy agent takes
+    its decryption key from the key management service, never from an environment variable. The
+    documentation says plainly what this protects and what it does not.
+
+    Development and tests keep the seam production has. A local static server does only what a host
+    does, a mock API server answers from reviewed golden fixtures in a process of its own, and the
+    two meet only over HTTP. Every test runs in a real browser, on every engine, and the browser
+    decides every outcome. Code that runs only in the runtime is still tested from the browser,
+    through a closed list of control operations that perform and never judge.
+
+    Components render state and never fetch it. Stores own each data source's lifecycle, every API
+    response is validated before it enters state, failures reach the user as plain language, and
+    templates hold names, not logic, so the page needs neither `unsafe-eval` nor `unsafe-inline`.
+    The cost of ignoring this blueprint is a front end that is rebuilt per environment, trusts
+    whatever the artifact store hands it, tests a simulated page, and ships its own test hooks.
+
+rules:
+
+  # ── Threats ──────────────────────────────────────────────────────────────────
+
+  - number: WEB-T-001
+    hash: b665644a9a10
+    name: environment-values-compiled-into-bundle
+    type: threat
+    description: >
+      An API host, token, deployment path, or other environment-specific value is compiled into the
+      front-end bundle. Each environment then needs its own build, so the bundle that passed the tests
+      is not the bundle production serves, and any secret in it reaches every browser.
+    links:
+      - {target: 64111cde1a3b, rel: depends_on}  # WEB-P-002 one-bundle-every-environment
+      - {target: 8b632077fded, rel: depends_on}  # WEB-P-003 same-origin-relative-api-only
+      - {target: 33d38a0c9519, rel: depends_on}  # WEB-X-001 per-environment-front-end-builds
+    deprecated: false
+
+  - number: WEB-T-002
+    hash: 3644827ee758
+    name: substituted-or-injected-script
+    type: threat
+    description: >
+      A cache, CDN, proxy, or compromised host substitutes one of the page's scripts or stylesheets,
+      or an attacker injects an inline script or a script from another origin. The browser runs it
+      with the page's full authority over the user's session.
+    links:
+      - {target: 4a2477c4bcc2, rel: depends_on}  # WEB-P-006 client-integrity-complements-release-signing
+      - {target: bfe14949bdb3, rel: depends_on}  # WEB-P-007 works-under-strict-csp
+      - {target: c90c361ca772, rel: depends_on}  # WEB-D-008 strict-csp-baseline
+    deprecated: false
+
+  - number: WEB-T-003
+    hash: 7604802d3403
+    name: test-code-reaches-production-artifact
+    type: threat
+    description: >
+      Test helpers, an assertion library, a test-only export, or a test branch reaches the release
+      artifact. Private functions become reachable, the attack surface grows, and production
+      behaviour can change when a test path is taken. Review alone does not catch it.
+    links:
+      - {target: 656ee5cf4db7, rel: depends_on}  # WEB-P-008 test-code-absence-proved-by-the-build
+      - {target: 49062988626a, rel: depends_on}  # WEB-D-005 compile-time-test-gate
+      - {target: 80a3bff06f08, rel: depends_on}  # WEB-D-004 artifact-test-code-check
+    deprecated: false
+
+  - number: WEB-T-004
+    hash: 732205b8bf88
+    name: tampered-or-replayed-release
+    type: threat
+    description: >
+      The artifact store, a transit path, or anyone with write access to either alters a release
+      bundle, substitutes another one, or offers an older authentic one again. A host that installs
+      whatever it fetches serves code its pipeline never built for it.
+    links:
+      - {target: 6335d107f536, rel: depends_on}  # WEB-P-009 verify-before-decrypt
+      - {target: f49b58e24889, rel: depends_on}  # WEB-P-010 versions-only-increase
+      - {target: 0cd242713f99, rel: depends_on}  # WEB-D-009 signed-encrypted-release-bundle
+    deprecated: false
+
+  - number: WEB-T-005
+    hash: 709e4ff311b5
+    name: unreleased-build-read-from-store
+    type: threat
+    description: >
+      Anyone who can read the artifact store reads a build that is not yet public, such as an
+      embargoed feature. Users receive plaintext once a build is served, so this is the only
+      confidentiality a release bundle can offer, and it is lost if the store holds plaintext.
+    links:
+      - {target: 0cd242713f99, rel: depends_on}  # WEB-D-009 signed-encrypted-release-bundle
+      - {target: 630f24955c59, rel: depends_on}  # WEB-P-013 key-custody-by-use
+    deprecated: false
+
+  - number: WEB-T-006
+    hash: b71a74f5ce0a
+    name: deep-link-blank-page
+    type: threat
+    description: >
+      UI locations are paths, so a host must answer every UI path with the entry page. A user who
+      opens a deep link gets an entry page whose relative asset references resolve under that path,
+      the assets come back as the entry page or 404, and the page stays blank. The fix of absolute
+      asset references breaks deployment under a path prefix.
+    links:
+      - {target: fc7820c6331e, rel: depends_on}  # WEB-P-004 fragment-addressed-locations
+      - {target: 9147e386686e, rel: depends_on}  # WEB-X-003 path-routing-needs-host-rewrite
+    deprecated: false
+
+  - number: WEB-T-007
+    hash: ab00c8a2fd93
+    name: release-swap-breaks-open-pages
+    type: threat
+    description: >
+      A release swap removes the hashed assets of the release that was just serving, so a page loaded
+      a moment before the swap requests a script that no longer exists. Or the host caches the entry
+      page, so users keep loading the old release long after the swap.
+    links:
+      - {target: 956303c10b5e, rel: depends_on}  # WEB-D-002 content-hashed-assets-revalidated-entry
+      - {target: 2a2f49a68308, rel: depends_on}  # WEB-D-007 previous-release-assets-stay-servable
+    deprecated: false
+
+  - number: WEB-T-008
+    hash: 901c1d3497c6
+    name: half-written-release-served
+    type: threat
+    description: >
+      The web server reads a release while it is being copied into place, or a failed deploy leaves a
+      mix of old and new files in the served directory. Users get an entry page whose integrity hashes
+      do not match the assets beside it.
+    links:
+      - {target: 4e41d2e5bf05, rel: depends_on}  # WEB-P-012 failed-deploy-changes-nothing
+      - {target: 33fd0dbf1156, rel: depends_on}  # WEB-D-016 symlink-swap-release-layout
+    deprecated: false
+
+  - number: WEB-T-009
+    hash: ce1049c2e75a
+    name: unvalidated-api-response-rendered
+    type: threat
+    description: >
+      The UI trusts an API response because a type annotation says what it is. A response missing a
+      field or carrying the wrong type crashes a component or renders part of a bad response, and a
+      fixture of `{}` passes every check the build runs.
+    links:
+      - {target: e4bf6cbe302a, rel: depends_on}  # WEB-P-025 validate-every-response-at-run-time
+      - {target: 3bd5bd1ae350, rel: depends_on}  # WEB-D-023 fixtures-checked-against-ui-types
+    deprecated: false
+
+  - number: WEB-T-010
+    hash: bd86351b6bad
+    name: component-owns-network-access
+    type: threat
+    description: >
+      A component fetches its own data. It cannot be rendered with a fake data source, its tests pass
+      only by touching the network or by patching the page's globals, and loading, failure, retry,
+      and cancellation are reimplemented in every component that needs them.
+    links:
+      - {target: 01cb52153fba, rel: depends_on}  # WEB-P-023 components-are-presentational
+      - {target: 799eb9ba06f3, rel: depends_on}  # WEB-P-024 stores-own-data-lifecycle
+    deprecated: false
+
+  - number: WEB-T-011
+    hash: c6edd73869ab
+    name: template-mistake-passes-silently
+    type: threat
+    description: >
+      The UI library reports a misspelt binding or a getter that throws as a console warning and
+      keeps rendering. The test that rendered it passes or fails later at an unrelated assertion, so
+      a broken template reaches review green.
+    links:
+      - {target: f1076023eaed, rel: depends_on}  # WEB-P-028 template-mistakes-fail-their-test
+      - {target: 1b69991f3f96, rel: depends_on}  # WEB-P-027 logic-out-of-templates
+    deprecated: false
+
+  - number: WEB-T-012
+    hash: b01dc7218ecf
+    name: deploy-decryption-key-exposed
+    type: threat
+    description: >
+      The deploy side's decryption private key is written to a file, passed on a command line, logged,
+      put in an environment variable, or inherited by a child process. Whoever reads it can decrypt
+      every bundle encrypted to it, including releases that are not yet public.
+    links:
+      - {target: 630f24955c59, rel: depends_on}  # WEB-P-013 key-custody-by-use
+      - {target: c5405114ce73, rel: depends_on}  # WEB-D-017 fetch-key-from-key-service
+    deprecated: false
+
+  - number: WEB-T-013
+    hash: 668baf8a0fc3
+    name: unverified-text-written-to-deploy-log
+    type: threat
+    description: >
+      A deploy agent logs fields of a manifest before its signature verifies. A tampered manifest
+      writes newlines, terminal escapes, or a forged success line into the log operators read during
+      triage.
+    links:
+      - {target: 51d678a55018, rel: depends_on}  # WEB-D-013 log-nothing-unverified
+    deprecated: false
+
+  - number: WEB-T-014
+    hash: 114b372f0a97
+    name: decrypted-release-on-disk
+    type: threat
+    description: >
+      Staging for decryption silently lands on persistent disk because a memory-backed mount failed
+      or was never made. Plaintext of an unreleased build stays recoverable from free blocks after
+      staging is removed.
+    links:
+      - {target: 24a3708b278e, rel: depends_on}  # WEB-D-014 memory-backed-staging-confirmed
+    deprecated: false
+
+  - number: WEB-T-015
+    hash: 5c1eb334aec8
+    name: archive-entry-escapes-staging
+    type: threat
+    description: >
+      An archive entry with an absolute path, a parent-directory component, a link, or a device node
+      writes outside staging when the archive is unpacked. A pipeline bug is enough. No attacker is
+      needed.
+    links:
+      - {target: da84ded53eb9, rel: depends_on}  # WEB-D-015 archive-entries-checked-before-unpack
+    deprecated: false
+
+  - number: WEB-T-016
+    hash: 29e3e7431f44
+    name: serving-surface-writable-around-agent
+    type: threat
+    description: >
+      On object storage behind a CDN or an edge platform, the served files are writable by an
+      identity rather than by a directory the deploy agent controls. Anyone holding that identity
+      uploads files that never passed the agent, and signing and encryption then protect only the
+      artifact store.
+    links:
+      - {target: 35334c143d37, rel: depends_on}  # WEB-D-019 host-without-file-system-mapping
+      - {target: 746f6897e31d, rel: depends_on}  # WEB-P-016 state-the-limits-of-release-protection
+    deprecated: false
+
+  - number: WEB-T-017
+    hash: 3103f7613d4f
+    name: local-server-diverges-from-host
+    type: threat
+    description: >
+      The local server used in development and tests does more than a host does. It serves the entry
+      page for unknown paths, answers the API from its own code, or runs in development mode unless
+      told otherwise. Tests pass against behaviour production does not have, and production behaviour
+      is never tested.
+    links:
+      - {target: a94103542441, rel: depends_on}  # WEB-P-019 local-server-does-only-what-a-host-does
+      - {target: 75a6b75316d3, rel: depends_on}  # WEB-P-018 api-side-is-a-separate-process
+    deprecated: false
+
+  - number: WEB-T-018
+    hash: 19c5ff69b83b
+    name: isolated-test-reaches-network
+    type: threat
+    description: >
+      A unit or component test reaches the network through an API a page-level stub does not cover,
+      such as XMLHttpRequest, an injected image, a socket, or a dynamic import of a URL. The test
+      depends on whatever answers, and a component that fetches passes its tests.
+    links:
+      - {target: ed379449dd94, rel: depends_on}  # WEB-D-026 network-blocked-below-page-code
+    deprecated: false
+
+  # ── Principles ───────────────────────────────────────────────────────────────
+
+  - number: WEB-P-001
+    hash: e3b3bc0044ad
+    name: static-bundle-is-the-deliverable
+    type: principle
+    description: >
+      The front end's only deliverable is a directory of static files that needs no server-side code
+      to run. The API is a separate program, deployed on its own, reached only over HTTP. No local
+      server, mock, fixture, or tool is part of a release, and the front end's repository holds no
+      backend logic, database code, or business rules.
+    links:
+      - {target: 39e42948f441, rel: refines}  # ARCH-D-001 strict-runtime-separation
+      - {target: 743a3efd893b, rel: refines}  # ENV-D-001 immutable-release-artifact
+      - {target: 8a4c23247926, rel: mitigates}  # ARCH-T-001 server-code-in-browser-bundle
+    deprecated: false
+
+  - number: WEB-P-002
+    hash: 64111cde1a3b
+    name: one-bundle-every-environment
+    type: principle
+    description: >
+      The bundle has no configuration. It is the same bytes in development, test, staging, and
+      production, and the host alone decides where `/api` goes. A value that differs between
+      environments belongs to the host or the API, never to the bundle.
+    links:
+      - {target: b665644a9a10, rel: mitigates}  # WEB-T-001 environment-values-compiled-into-bundle
+      - {target: 743a3efd893b, rel: refines}  # ENV-D-001 immutable-release-artifact
+      - {target: b612fb97619b, rel: mitigates}  # ENV-X-005 environment-specific-config-branches
+    deprecated: false
+
+  - number: WEB-P-003
+    hash: 8b632077fded
+    name: same-origin-relative-api-only
+    type: principle
+    description: >
+      The UI calls only relative `/api/...` URLs on its own origin. It never names an API host, a
+      deployment path, a token, or a secret, and it builds no URL from data without a stated rule for
+      validating it. Same-origin calls keep CORS out of the design and let the host, or a local
+      upstream setting, swap the real API for a mock without touching the bundle.
+    links:
+      - {target: b665644a9a10, rel: mitigates}  # WEB-T-001 environment-values-compiled-into-bundle
+      - {target: 300c0e349c72, rel: refines}  # UX-A-002 api-first-client-agnostic
+    deprecated: false
+
+  - number: WEB-P-004
+    hash: fc7820c6331e
+    name: fragment-addressed-locations
+    type: principle
+    description: >
+      Every UI location is the entry page plus a URL fragment, such as `#/items/42`. No path other
+      than the entry page ever reaches the host for the UI. Relative asset references then always
+      resolve against the entry page's directory, the bundle works under any path prefix, the same
+      bundle serves every environment, and no host needs a rewrite rule. Each alternative gives up
+      one of these.
+    tradeoffs: |
+      Fragment URLs are less conventional than paths and are not sent to the server, so server-side
+      rendering and per-path previews are not possible. A static front end with a same-origin API
+      needs neither.
+    links:
+      - {target: b71a74f5ce0a, rel: mitigates}  # WEB-T-006 deep-link-blank-page
+      - {target: 64111cde1a3b, rel: depends_on}  # WEB-P-002 one-bundle-every-environment
+    deprecated: false
+
+  - number: WEB-P-005
+    hash: e6c952d86f91
+    name: hosting-contract-written-down
+    type: principle
+    description: >
+      What a host must do for the bundle to work and to stay authentic is a written contract, and
+      everything else is the host's decision. The host installs only a release its deploy agent has
+      verified, serves the artifact's files with the entry page at the root of the deployment path,
+      routes `/api/*` to the API preserving method, path, query, and body, caches hashed assets as
+      immutable and makes the entry page revalidate, keeps the previous release's hashed assets
+      servable, and sends a strict Content-Security-Policy with `X-Content-Type-Options: nosniff`.
+      TLS, compression, other headers, edge authentication, and distribution are the host's own.
+      Example (non-normative): in Superfield the Melt app that serves the front end meets this
+      contract and serves the API on the same origin.
+    links:
+      - {target: e3b3bc0044ad, rel: depends_on}  # WEB-P-001 static-bundle-is-the-deliverable
+      - {target: 3103f7613d4f, rel: mitigates}  # WEB-T-017 local-server-diverges-from-host
+    deprecated: false
+
+  - number: WEB-P-006
+    hash: 4a2477c4bcc2
+    name: client-integrity-complements-release-signing
+    type: principle
+    description: >
+      Signing a release protects the path from the pipeline to the host. Subresource integrity in the
+      entry page and a strict Content-Security-Policy from the host protect the path from the host to
+      the browser. Each is required, and neither replaces the other. Where the serving surface is
+      writable around the deploy agent, the client-side control is the one that remains.
+    links:
+      - {target: 3644827ee758, rel: mitigates}  # WEB-T-002 substituted-or-injected-script
+      - {target: 4d5e6f1a2b3c, rel: refines}  # DEPLOY-P-018 image-signing-and-verification
+    deprecated: false
+
+  - number: WEB-P-007
+    hash: bfe14949bdb3
+    name: works-under-strict-csp
+    type: principle
+    description: >
+      The artifact runs under a Content-Security-Policy that allows scripts and styles only from its
+      own origin and forbids `unsafe-eval` and `unsafe-inline`. The UI library is chosen so this
+      holds. A library build that evaluates attribute strings as code, and therefore needs
+      `unsafe-eval`, is ruled out.
+    links:
+      - {target: 3644827ee758, rel: mitigates}  # WEB-T-002 substituted-or-injected-script
+    deprecated: false
+
+  - number: WEB-P-008
+    hash: 656ee5cf4db7
+    name: test-code-absence-proved-by-the-build
+    type: principle
+    description: >
+      Tests may live beside the code they test and reach its private functions, and no test code
+      reaches the release artifact. The build proves the second mechanically on every run, by reading
+      the bundler's own report of what it included and by searching the output for markers that only
+      test code carries. A convention or a review is not proof.
+    links:
+      - {target: 7604802d3403, rel: mitigates}  # WEB-T-003 test-code-reaches-production-artifact
+      - {target: 13e1b783765f, rel: refines}  # TEST-P-009 deterministic-gates
+    deprecated: false
+
+  - number: WEB-P-009
+    hash: 6335d107f536
+    name: verify-before-decrypt
+    type: principle
+    description: >
+      Every release bundle is signed and encrypted. A deploy agent verifies the signature against its
+      trusted public keys before it decrypts, unpacks, or logs anything read from the bundle. An
+      unverified bundle is data to refuse, not code to inspect.
+    links:
+      - {target: 732205b8bf88, rel: mitigates}  # WEB-T-004 tampered-or-replayed-release
+      - {target: 4d5e6f1a2b3c, rel: refines}  # DEPLOY-P-018 image-signing-and-verification
+    deprecated: false
+
+  - number: WEB-P-010
+    hash: f49b58e24889
+    name: versions-only-increase
+    type: principle
+    description: >
+      A release version is an integer drawn from one counter per environment, kept outside the
+      pipeline's runners and incremented atomically once per release attempt. It never decreases and
+      never resets. A deploy agent accepts only a version greater than the one it serves, and no
+      version in service counts as zero, so the first deployment needs no manual step and a replayed
+      bundle is refused. The version is never derived from a package manifest.
+    links:
+      - {target: 732205b8bf88, rel: mitigates}  # WEB-T-004 tampered-or-replayed-release
+    deprecated: false
+
+  - number: WEB-P-011
+    hash: cd075c2877bb
+    name: rollback-is-a-forward-release
+    type: principle
+    description: >
+      Rolling back re-applies a prior release artifact as the next version. The prior bundle's
+      contents are taken from the artifact store, not rebuilt. They are stamped with the next version,
+      signed and encrypted like any release. The version check therefore never needs an exception, and
+      the rollback is the tested re-application that DEPLOY-C-045 requires.
+    tradeoffs: |
+      A rollback pays one signing and encryption step rather than a pointer change. Re-applying the
+      old bundle under its old version would be a replay that the version check refuses by design, so
+      the version is always new while the contents are the prior artifact's.
+    links:
+      - {target: b08792cb7a13, rel: mitigates}  # DEPLOY-T-009 previous-version-unavailable-for-rollback
+      - {target: f49b58e24889, rel: depends_on}  # WEB-P-010 versions-only-increase
+      - {target: 11c0e2d55a91, rel: depends_on}  # DEPLOY-C-045 rollback-via-prior-release-artifact-tested
+    deprecated: false
+
+  - number: WEB-P-012
+    hash: 4e41d2e5bf05
+    name: failed-deploy-changes-nothing
+    type: principle
+    description: >
+      A deploy agent stops at the first failed check and leaves the served directory and the recorded
+      version exactly as they were. The release in service changes only by one atomic swap after every
+      check has passed, so the web server never sees a half-written release.
+    links:
+      - {target: 901c1d3497c6, rel: mitigates}  # WEB-T-008 half-written-release-served
+      - {target: 123eab1a292b, rel: refines}  # DEPLOY-P-005 deployment-is-a-build-not-a-ceremony
+    deprecated: false
+
+  - number: WEB-P-013
+    hash: 630f24955c59
+    name: key-custody-by-use
+    type: principle
+    description: >
+      Each key half is only where it is used. The signing private half is reachable only by the
+      pipeline's signing step and is never on the deploy side, in the repository, in logs, or in the
+      artifact store. The decryption private half is held by the key management service (DATA-P-007)
+      and reaches the deploy agent over that service's local socket, in memory, for one run. It is
+      never in an environment variable, a file, a command line, a log, or a child process other than
+      the decrypting step. The deploy side holds the signing public half on disk. The pipeline holds
+      the decryption public half. No decrypted bundle is ever written to the artifact store.
+    tradeoffs: |
+      The deploy agent cannot run while the key service is unavailable, which DATA-P-007 accepts as a
+      hard dependency. In exchange no key sits in a process environment or a file on the deploy side.
+      In a Melt app the key service is melt-cred.
+    links:
+      - {target: b01dc7218ecf, rel: mitigates}  # WEB-T-012 deploy-decryption-key-exposed
+      - {target: 709e4ff311b5, rel: mitigates}  # WEB-T-005 unreleased-build-read-from-store
+      - {target: ed6163ae0eaf, rel: refines}  # DATA-P-007 keys-separate-from-data
+      - {target: cccd2dd3451e, rel: mitigates}  # DEPLOY-T-006 secrets-committed-to-repo
+    deprecated: false
+
+  - number: WEB-P-014
+    hash: 9d261c9fe31c
+    name: trusted-key-set-is-root-of-trust
+    type: principle
+    description: >
+      A deploy agent trusts only the signing public keys its deploy side supplied. It never trusts a
+      key fetched from the artifact store or found in a bundle, and a bundle never carries the key
+      that verifies it. Whoever can add a key to the trusted set can authorise releases, and the
+      documentation says so next to the procedure.
+    links:
+      - {target: 732205b8bf88, rel: mitigates}  # WEB-T-004 tampered-or-replayed-release
+    deprecated: false
+
+  - number: WEB-P-015
+    hash: 36d9c193af2a
+    name: key-changes-need-no-code-change
+    type: principle
+    description: >
+      Rotation, revocation, and replacement of keys belong to whoever operates the keys. The release
+      mechanism only makes them possible without a change to the front end's repository: an agent
+      accepts any key in a set of trusted signing keys, the pipeline encrypts one bundle to every key
+      in a recipient list, and removing a key from either set is all revoking it requires.
+    links:
+      - {target: 9d261c9fe31c, rel: refines}  # WEB-P-014 trusted-key-set-is-root-of-trust
+      - {target: 630f24955c59, rel: refines}  # WEB-P-013 key-custody-by-use
+    deprecated: false
+
+  - number: WEB-P-016
+    hash: 746f6897e31d
+    name: state-the-limits-of-release-protection
+    type: principle
+    description: >
+      The release mechanism's documentation states what it protects and what it does not, next to the
+      procedure. Signing protects the pipeline's output, the artifact store, and transit. Encryption
+      keeps unreleased builds unreadable in the store. Neither hides code from users, who receive
+      plaintext. Neither protects against root where the agent or the web server runs. Neither
+      protects a serving surface that identities other than the deploy agent can write.
+    links:
+      - {target: 29e3e7431f44, rel: mitigates}  # WEB-T-016 serving-surface-writable-around-agent
+    deprecated: false
+
+  - number: WEB-P-017
+    hash: a44201632c22
+    name: golden-fixtures-are-the-api-contract
+    type: principle
+    description: >
+      In the front end's repository the API contract is a set of reviewed golden fixtures, one file
+      per response. They are captured from the API or written to match it, reviewed like code, never
+      edited to make a test pass, and changed together with the tests that depend on them. The type
+      checker, the run-time guards, the mock API, and the end-to-end tests are all tied to them.
+    links:
+      - {target: 65d4d742b6e6, rel: refines}  # TEST-P-002 fixtures-are-files
+      - {target: 4211a13461f0, rel: refines}  # ARCH-D-004 type-safe-api-contracts
+      - {target: 5fc6e1e1a2da, rel: mitigates}  # TEST-T-003 fixture-accuracy
+    deprecated: false
+
+  - number: WEB-P-018
+    hash: 75a6b75316d3
+    name: api-side-is-a-separate-process
+    type: principle
+    description: >
+      The static side and the API side are separate operating-system processes in every environment,
+      development and tests included. The mock API server has its own entry point, configuration, and
+      port, and can run alone for anyone who needs the contract without the UI. The local static
+      server only routes `/api` to it. The two share no code at run time and meet only over HTTP.
+    links:
+      - {target: 3103f7613d4f, rel: mitigates}  # WEB-T-017 local-server-diverges-from-host
+      - {target: 0fa329015368, rel: refines}  # ARCH-P-001 boundaries-are-physical-not-conceptual
+    deprecated: false
+
+  - number: WEB-P-019
+    hash: a94103542441
+    name: local-server-does-only-what-a-host-does
+    type: principle
+    description: >
+      The local static server serves the entry page, the artifact's files, a health check, and the
+      `/api` route, and returns 404 for every other path. It runs in production mode unless its
+      development flag is set, and only the development script sets that flag. In production mode it
+      serves the build command's output byte for byte, with the hosting contract's headers. It holds
+      no business logic, serves no fixtures, and is not deployed.
+    links:
+      - {target: 3103f7613d4f, rel: mitigates}  # WEB-T-017 local-server-diverges-from-host
+      - {target: 9d33a458e91a, rel: refines}  # DEPLOY-P-002 no-incremental-hot-reloading-dev-servers
+    deprecated: false
+
+  - number: WEB-P-020
+    hash: c63a2b58027d
+    name: browser-decides-every-outcome
+    type: principle
+    description: >
+      All test code runs in a real browser, and the browser decides whether each test passes. The
+      runtime's test runner discovers, filters, times out, reports, and sets the exit code. It may
+      re-run a comparison the browser already failed, on the values the browser reported, only to
+      print its own diff. It never passes or fails a test on its own judgment.
+    links:
+      - {target: db116b037c86, rel: refines}  # TEST-P-003 test-on-target
+      - {target: 4276faad79f4, rel: mitigates}  # TEST-T-004 browser-fidelity
+    deprecated: false
+
+  - number: WEB-P-021
+    hash: f35babe13568
+    name: runtime-code-tested-from-the-browser
+    type: principle
+    description: >
+      Code that runs only in the runtime, such as the local servers, the build command, the import
+      check, the repository's tools, the reference deploy agent, and the harness's own runtime side,
+      has automated tests like the UI does. Those tests run in the browser. A browser test asks the
+      harness to perform a runtime operation and asserts on the plain data that comes back. The
+      runtime side performs and never judges.
+    links:
+      - {target: c63a2b58027d, rel: refines}  # WEB-P-020 browser-decides-every-outcome
+      - {target: 32ab573dc484, rel: mitigates}  # TEST-T-005 coverage-completeness
+    deprecated: false
+
+  - number: WEB-P-022
+    hash: 4aedb059bee0
+    name: every-engine-every-layer
+    type: principle
+    description: >
+      The whole suite, every layer, passes on the three browser engine families: Chromium, Firefox,
+      and WebKit. The everyday check may run one engine for speed. Continuous integration runs all
+      three.
+    links:
+      - {target: 4276faad79f4, rel: mitigates}  # TEST-T-004 browser-fidelity
+      - {target: db116b037c86, rel: refines}  # TEST-P-003 test-on-target
+    deprecated: false
+
+  - number: WEB-P-023
+    hash: 01cb52153fba
+    name: components-are-presentational
+    type: principle
+    description: >
+      Components render a store's view and call the store's methods. They never call the API client,
+      `fetch`, or any other network API. A component that does fails its tests mechanically, not by
+      review. A component's declared inputs are the only way it receives data.
+    links:
+      - {target: bd86351b6bad, rel: mitigates}  # WEB-T-010 component-owns-network-access
+    deprecated: false
+
+  - number: WEB-P-024
+    hash: 799eb9ba06f3
+    name: stores-own-data-lifecycle
+    type: principle
+    description: >
+      Each data source has one store behind an interface. The store owns loading, success, failure,
+      retry, and cancellation, is the only code that calls the API client, and exposes a read-only
+      view. Only the store's own methods write its view, and every write goes through the UI
+      library's reactivity. A test can hand a component a fake store with no other setup.
+    links:
+      - {target: bd86351b6bad, rel: mitigates}  # WEB-T-010 component-owns-network-access
+    deprecated: false
+
+  - number: WEB-P-025
+    hash: e4bf6cbe302a
+    name: validate-every-response-at-run-time
+    type: principle
+    description: >
+      Every API response is checked by a run-time guard against its declared type before it enters
+      state. A response that fails the guard is a failure. The UI never renders part of a bad
+      response, and no response is trusted through a bare type cast.
+    links:
+      - {target: ce1049c2e75a, rel: mitigates}  # WEB-T-009 unvalidated-api-response-rendered
+      - {target: 4211a13461f0, rel: refines}  # ARCH-D-004 type-safe-api-contracts
+    deprecated: false
+
+  - number: WEB-P-026
+    hash: 1fec6152a3a9
+    name: user-actionable-failure-kinds
+    type: principle
+    description: >
+      Failures are classified into kinds a user can act on: the server cannot be reached, the server
+      reported an error, or its reply cannot be read. The UI maps each kind to plain-language copy.
+      Status codes, endpoints, and parser messages never reach the screen. The raw error goes to the
+      console. A cancelled request is not a failure and is never classified as one.
+    links:
+      - {target: 35203c135464, rel: mitigates}  # WEB-X-014 raw-error-as-user-copy
+      - {target: 37d0664a0b4b, rel: refines}  # TEST-P-007 precise-failure
+    deprecated: false
+
+  - number: WEB-P-027
+    hash: 1b69991f3f96
+    name: logic-out-of-templates
+    type: principle
+    description: >
+      Templates stay parsable HTML and hold references, not expressions. A template reads named values
+      and calls named methods. Conditions, formatting, and derived values are getters on the
+      component's definition, where they are typed and unit-testable. Getters a template reads are
+      pure and cheap, with no side effects, fetches, or mutations.
+    links:
+      - {target: c6edd73869ab, rel: mitigates}  # WEB-T-011 template-mistake-passes-silently
+      - {target: bfe14949bdb3, rel: refines}  # WEB-P-007 works-under-strict-csp
+    deprecated: false
+
+  - number: WEB-P-028
+    hash: f1076023eaed
+    name: template-mistakes-fail-their-test
+    type: principle
+    description: >
+      A mistake inside a template, or inside a getter it reads, fails the test that triggered it. Where
+      the UI library reports such mistakes only as warnings, the harness promotes every such warning
+      raised during a test to that test's failure. Every name a template reads must exist on its
+      definition, and a check fails when one does not.
+    links:
+      - {target: c6edd73869ab, rel: mitigates}  # WEB-T-011 template-mistake-passes-silently
+      - {target: 37d0664a0b4b, rel: refines}  # TEST-P-007 precise-failure
+    deprecated: false
+
+  - number: WEB-P-029
+    hash: fb9b2bcf4736
+    name: render-data-as-text
+    type: principle
+    description: >
+      All user and API text is rendered as text, never as HTML. Markup enters the page only from
+      templates bundled with the release. Text read from the location, such as a route parameter, is
+      data like any other.
+    links:
+      - {target: 3644827ee758, rel: mitigates}  # WEB-T-002 substituted-or-injected-script
+    deprecated: false
+
+  - number: WEB-P-030
+    hash: 4129038620db
+    name: platform-split-type-boundary
+    type: principle
+    description: >
+      Browser code and runtime-side code cannot use each other's platform APIs, and the type checker
+      fails the build if either does. The type-check projects are split by platform, never by
+      production versus test, because an in-source test block is both. A module a browser test
+      imports must be pure enough for the browser project.
+    links:
+      - {target: 8a4c23247926, rel: mitigates}  # ARCH-T-001 server-code-in-browser-bundle
+      - {target: 13b949d1669d, rel: mitigates}  # ARCH-T-002 browser-code-on-server
+      - {target: 39e42948f441, rel: refines}  # ARCH-D-001 strict-runtime-separation
+    deprecated: false
+
+  - number: WEB-P-031
+    hash: d64ed7211b48
+    name: one-runtime-one-bundler
+    type: principle
+    description: >
+      One tool is the runtime, package manager, and script runner for everything in the front end's
+      repository, with no second runtime hidden inside a test or build tool. The same bundler builds
+      the application and the tests. No second bundler, second test framework, or compiler plugin
+      that transforms source is added. A bundler plugin that only resolves or synthesises modules is
+      not a compiler plugin. In-house glue is preferred over a second framework.
+    links:
+      - {target: 9be37f247b72, rel: refines}  # ARCH-P-003 dependencies-are-liabilities
+      - {target: c4b55c6bb7a0, rel: refines}  # ARCH-P-005 simplicity-scales-cleverness-does-not
+    deprecated: false
+
+  - number: WEB-P-032
+    hash: f1350ccb3dcf
+    name: configuration-owned-per-process
+    type: principle
+    description: >
+      Each local process reads all of its configuration, including its development flag, from
+      environment variables in one module of its own, validated at startup, and stops with a message
+      naming the variable on a bad value. No two processes read the same variable name, so one shared
+      environment file configures both without collision. Each variable is documented beside the code.
+      The reader takes the environment as a parameter and has no runtime-specific imports, so it is
+      tested in the browser.
+    links:
+      - {target: ab5db7cd8374, rel: refines}  # DEPLOY-C-018 env-vars-documented
+    deprecated: false
+
+  - number: WEB-P-033
+    hash: d21ed1511bf5
+    name: page-never-blank
+    type: principle
+    description: >
+      The entry page is never blank. It ships a loading placeholder that the application replaces, a
+      message for browsers without scripting, and a message that replaces the placeholder if the
+      application script fails to load.
+    links:
+      - {target: c4bfd726ae7b, rel: mitigates}  # DEPLOY-T-003 invisible-browser-errors
+    deprecated: false
+
+  - number: WEB-P-034
+    hash: 5d5bb7cbd174
+    name: every-rule-names-its-enforcement
+    type: principle
+    description: >
+      Every rule in the front end's instruction files and guides says what enforces it: the type
+      checker, a named test, a named check, or review only. A guarantee is stated as fact only when
+      something enforces it. Otherwise the guide says it is specified and not yet enforced, and names
+      the specification row that tracks it.
+    links:
+      - {target: 5a5affd33c3d, rel: mitigates}  # WEB-X-024 guarantee-stated-not-enforced
+      - {target: 13e1b783765f, rel: refines}  # TEST-P-009 deterministic-gates
+    deprecated: false
+
+  - number: WEB-P-035
+    hash: 82d8298c14dc
+    name: requirements-name-roles-not-products
+    type: principle
+    description: >
+      The front end's requirements name roles, such as the bundler, the UI library, the browser driver,
+      or the static host, never products. They carry stable IDs that are never renumbered or reused,
+      name the source of each need, and mark which rows can change the choice of a product. A separate
+      architecture document binds each role to a product. A separate specification records whether the
+      code honours each statement, so the target design and the state of the code never share a
+      document.
+    links:
+      - {target: 099bffc7e55a, rel: mitigates}  # UX-T-007 design-coupled-to-framework
+      - {target: e49ebcb9644c, rel: refines}  # UX-P-006 specifications-describe-needs-not-implementations
+    deprecated: false
+
+  # ── Design Patterns ──────────────────────────────────────────────────────────
+
+  - number: WEB-D-001
+    hash: cd7e92b28b91
+    name: single-build-command
+    type: design_pattern
+    description: >
+      One build command is the only way the release artifact is made. In order it bundles the entry
+      page with no compiler plugin and no configuration file, adds a subresource integrity hash to
+      every script and stylesheet the entry page references, publishes the hashes of the entry page's
+      inline scripts, checks the artifact for test code, and reports each output file's raw and
+      compressed size. Any failed step fails the command and leaves no artifact behind. The local
+      static server in production mode and the end-to-end tests serve exactly this output.
+    problem: |
+      When the artifact can be made several ways, the integrity hashes, the CSP hashes, and the test
+      code check each live in one of them, and what a developer serves locally is not what the host
+      serves.
+    solution: |
+      Put every step that turns sources into a release in one command and make every consumer use
+      it. A partial artifact is never left where something could serve it.
+    links:
+      - {target: 123eab1a292b, rel: refines}  # DEPLOY-P-005 deployment-is-a-build-not-a-ceremony
+      - {target: 656ee5cf4db7, rel: depends_on}  # WEB-P-008 test-code-absence-proved-by-the-build
+      - {target: 4a2477c4bcc2, rel: depends_on}  # WEB-P-006 client-integrity-complements-release-signing
+    deprecated: false
+
+  - number: WEB-D-002
+    hash: 956303c10b5e
+    name: content-hashed-assets-revalidated-entry
+    type: design_pattern
+    description: >
+      Every asset name carries a hash of its content, and the entry page keeps a stable name and
+      references its assets relatively as `./<name>-<hash>.<ext>`. The host serves hashed assets with
+      `Cache-Control: public, max-age=31536000, immutable` and the entry page with
+      `Cache-Control: no-cache`, so every load revalidates the entry page and a new release reaches
+      users on their next load.
+    links:
+      - {target: ab00c8a2fd93, rel: mitigates}  # WEB-T-007 release-swap-breaks-open-pages
+      - {target: fc7820c6331e, rel: depends_on}  # WEB-P-004 fragment-addressed-locations
+    deprecated: false
+
+  - number: WEB-D-003
+    hash: 2530d6358046
+    name: published-inline-script-hashes
+    type: design_pattern
+    description: >
+      The build command computes the SHA-256 of each inline script in the entry page and writes them
+      beside the artifact in a small machine-readable file. The host builds the script-src of its
+      Content-Security-Policy from that file, so it allows exactly those inline scripts and nothing
+      else. An entry page with no inline script publishes an empty list.
+    links:
+      - {target: bfe14949bdb3, rel: refines}  # WEB-P-007 works-under-strict-csp
+      - {target: cd7e92b28b91, rel: depends_on}  # WEB-D-001 single-build-command
+    deprecated: false
+
+  - number: WEB-D-004
+    hash: 80a3bff06f08
+    name: artifact-test-code-check
+    type: design_pattern
+    description: >
+      The build command's last check fails the build if any module the bundler reports as an input
+      sits in the tests area, or if any output file contains the test gate's import specifier, the
+      gate call, or a marker string that every bundle holding the test harness carries. The check
+      reads the bundler's own report of what it included, not the source tree.
+    links:
+      - {target: 7604802d3403, rel: mitigates}  # WEB-T-003 test-code-reaches-production-artifact
+      - {target: 656ee5cf4db7, rel: refines}  # WEB-P-008 test-code-absence-proved-by-the-build
+    deprecated: false
+
+  - number: WEB-D-005
+    hash: 49062988626a
+    name: compile-time-test-gate
+    type: design_pattern
+    description: >
+      An in-source test sits in a block guarded by a compile-time constant the bundler resolves, false
+      unless the test build enables it. Every other build path removes the block with everything it
+      imports. The block imports the harness and its helpers dynamically, inside the block, so they
+      are removed with it. One block per module sits at the end of the file. The application entry
+      module never contains the gate. The unit layer finds every module that contains it by scanning
+      the UI source, and never loads the entry module, so loading a module for its tests never starts
+      the application. In-source tests cover the module's own logic only.
+    problem: |
+      Tests of private functions need to live in the module, and JavaScript has no conditional
+      compilation. Exporting the functions for tests ships them. A hand-defined constant breaks
+      every build path that forgets to set it.
+    solution: |
+      Use a gate the bundler owns whose default is the production result, so a forgotten flag
+      produces a production build rather than a page that throws. Then prove the result with the
+      artifact check.
+    links:
+      - {target: 7604802d3403, rel: mitigates}  # WEB-T-003 test-code-reaches-production-artifact
+      - {target: 656ee5cf4db7, rel: refines}  # WEB-P-008 test-code-absence-proved-by-the-build
+    deprecated: false
+
+  - number: WEB-D-006
+    hash: e2b7df113113
+    name: import-boundary-check
+    type: design_pattern
+    description: >
+      A check that runs with every type check scans every production module's imports. It fails on a
+      static import that resolves into the tests area, on a dynamic import into the tests area from a
+      module with no test gate, on the gate inside the application entry module, and on any import
+      across the UI, local static server, and mock API server boundaries. It is its own step, not a
+      type-check project boundary, because a gated block legitimately imports from the tests area.
+    links:
+      - {target: 7604802d3403, rel: mitigates}  # WEB-T-003 test-code-reaches-production-artifact
+      - {target: 8d18897f8122, rel: refines}  # ARCH-C-002 web-no-server-imports
+      - {target: 1cdb71e31e9a, rel: refines}  # ARCH-C-003 server-no-browser-imports
+    deprecated: false
+
+  - number: WEB-D-007
+    hash: 2a2f49a68308
+    name: previous-release-assets-stay-servable
+    type: design_pattern
+    description: >
+      After a swap the host keeps the previous release's hashed assets servable. A request for a hashed
+      asset that the current release does not hold is answered from the previous release. Because the
+      entry page revalidates on every load, keeping one previous release is enough, and older releases
+      are pruned.
+    links:
+      - {target: ab00c8a2fd93, rel: mitigates}  # WEB-T-007 release-swap-breaks-open-pages
+      - {target: 956303c10b5e, rel: depends_on}  # WEB-D-002 content-hashed-assets-revalidated-entry
+    deprecated: false
+
+  - number: WEB-D-008
+    hash: c90c361ca772
+    name: strict-csp-baseline
+    type: design_pattern
+    description: >
+      The host sends a Content-Security-Policy no weaker than `default-src 'self'; script-src 'self'
+      <published inline hashes>; style-src 'self'; connect-src 'self'; img-src 'self';
+      object-src 'none'; base-uri 'none'; frame-ancestors 'self'` and `X-Content-Type-Options:
+      nosniff`. `frame-ancestors 'self'` forbids other sites from framing the UI while letting a
+      same-origin test page load it in a frame. With integrity hashes in the page, the browser refuses
+      substituted scripts and anything injected.
+    links:
+      - {target: 3644827ee758, rel: mitigates}  # WEB-T-002 substituted-or-injected-script
+      - {target: bfe14949bdb3, rel: refines}  # WEB-P-007 works-under-strict-csp
+      - {target: 2530d6358046, rel: depends_on}  # WEB-D-003 published-inline-script-hashes
+    deprecated: false
+
+  - number: WEB-D-009
+    hash: 0cd242713f99
+    name: signed-encrypted-release-bundle
+    type: design_pattern
+    description: >
+      The release pipeline runs in this order: check, build the artifact, take the next version,
+      archive the artifact reproducibly, encrypt the archive to every current decryption recipient,
+      write the manifest, sign the manifest, and publish the ciphertext, the manifest, and the
+      signature. The manifest binds the ciphertext by hash, so one signature verification
+      authenticates both. The signature identifies the key that made it. Nothing is published before
+      the signature exists, and nothing plaintext is published at all.
+    problem: |
+      A release travels through an artifact store and a network that the deploy side does not
+      control, and builds that are not yet public sit in that store.
+    solution: |
+      Encrypt so only the deploy side can read a bundle, and sign a manifest that names everything
+      inside it, so the deploy side can prove who built it, for which environment, and that nothing
+      changed on the way. The store then holds ciphertext, signed manifests, and counters only, and
+      a compromise of the store yields nothing readable and nothing deployable.
+    links:
+      - {target: 732205b8bf88, rel: mitigates}  # WEB-T-004 tampered-or-replayed-release
+      - {target: 709e4ff311b5, rel: mitigates}  # WEB-T-005 unreleased-build-read-from-store
+      - {target: 4d5e6f1a2b3c, rel: refines}  # DEPLOY-P-018 image-signing-and-verification
+      - {target: 75a275739d63, rel: refines}  # DEPLOY-P-021 release-publication-is-separate-from-rollout-authorization
+    deprecated: false
+
+  - number: WEB-D-010
+    hash: ac52130ae8c6
+    name: release-manifest
+    type: design_pattern
+    description: >
+      The manifest is a small document with a schema number, the release version, the build
+      identifier, the source revision, the target environment, the creation time, the file name and
+      hash of the encrypted archive, and the path, size, and hash of every regular file inside the
+      artifact. The list of files is complete, and the archive holds nothing else.
+    links:
+      - {target: 0cd242713f99, rel: refines}  # WEB-D-009 signed-encrypted-release-bundle
+      - {target: 5e6f1a2b3c4d, rel: refines}  # DEPLOY-D-006 deployment-audit-record
+    deprecated: false
+
+  - number: WEB-D-011
+    hash: 3da007516386
+    name: per-environment-version-counter
+    type: design_pattern
+    description: >
+      Each environment has one counter object in the artifact store. A release reads it with its
+      generation, writes the value plus one with a precondition on that generation, and retries when
+      a concurrent release wins the race. A release that fails after taking a number leaves a harmless
+      gap. A counter set too high by mistake is left alone. A lost counter is restored to the highest
+      version any deploy agent of that environment has recorded, never lower, and the restoration is
+      recorded in the counter's metadata.
+    links:
+      - {target: f49b58e24889, rel: refines}  # WEB-P-010 versions-only-increase
+    deprecated: false
+
+  - number: WEB-D-012
+    hash: e11b414ec08c
+    name: deploy-agent-step-order
+    type: design_pattern
+    description: >
+      A deploy agent, run by the deploy user with no network access beyond the artifact store, performs
+      these steps in order and stops at the first failure: fetch; verify the signature against the trusted key whose identifier the signature
+      names; parse the manifest; check the target environment is its own; check the version is greater
+      than the one in service, with none in service counting as zero; check the ciphertext hash;
+      confirm staging is memory-backed and private; fetch the decryption key from the key management
+      service into memory; decrypt into staging and discard the key; check the archive's entries;
+      unpack; check every file's size and hash; swap into service atomically; record the version;
+      remove staging; log the result.
+    links:
+      - {target: 6335d107f536, rel: refines}  # WEB-P-009 verify-before-decrypt
+      - {target: 4e41d2e5bf05, rel: refines}  # WEB-P-012 failed-deploy-changes-nothing
+      - {target: f49b58e24889, rel: depends_on}  # WEB-P-010 versions-only-increase
+    deprecated: false
+
+  - number: WEB-D-013
+    hash: 51d678a55018
+    name: log-nothing-unverified
+    type: design_pattern
+    description: >
+      Until the signature verifies, a deploy agent logs only where it fetched from, which step failed,
+      and the signing key's identifier, decoded, validated, and rendered as fixed-width hexadecimal by
+      the agent itself. It never logs text read from the bundle. After verification its log lines name
+      the manifest's version, build identifier, and signing key.
+    links:
+      - {target: 668baf8a0fc3, rel: mitigates}  # WEB-T-013 unverified-text-written-to-deploy-log
+      - {target: 41353c4858b0, rel: refines}  # DEPLOY-P-003 logs-are-for-machines-first
+    deprecated: false
+
+  - number: WEB-D-014
+    hash: 24a3708b278e
+    name: memory-backed-staging-confirmed
+    type: design_pattern
+    description: >
+      The host pre-mounts the staging directory on memory-backed storage, private to the deploy user.
+      Before decrypting, the agent confirms from the mount table that the mount covering staging, after
+      following any link, is memory-backed. Where it cannot read the mount table, or the mount is not
+      memory-backed, it refuses. Staging is removed after a successful swap and after every failure.
+    links:
+      - {target: 114b372f0a97, rel: mitigates}  # WEB-T-014 decrypted-release-on-disk
+    deprecated: false
+
+  - number: WEB-D-015
+    hash: da84ded53eb9
+    name: archive-entries-checked-before-unpack
+    type: design_pattern
+    description: >
+      Before anything is extracted, the agent lists the archive and refuses any entry that is not a
+      regular file or a directory, any absolute path, any path with a parent-directory component, and
+      any difference between the set of regular files and the manifest's file list. It then unpacks
+      without restoring owners or permissions and compares each extracted file's size and hash with
+      the manifest.
+    links:
+      - {target: 5c1eb334aec8, rel: mitigates}  # WEB-T-015 archive-entry-escapes-staging
+    deprecated: false
+
+  - number: WEB-D-016
+    hash: 33fd0dbf1156
+    name: symlink-swap-release-layout
+    type: design_pattern
+    description: >
+      The deploy root holds each release read-only in a directory named for its version, with the
+      manifest that authorised it beside it. A current pointer, a previous pointer, and a pointer to
+      the current manifest are symbolic links, each replaced by renaming a new link over it. A
+      release is first copied to an incoming directory on the same filesystem and renamed into place,
+      because a rename from memory-backed staging to disk is not possible. The web server's document
+      root is the current pointer. All releases but current and previous are pruned.
+    links:
+      - {target: 901c1d3497c6, rel: mitigates}  # WEB-T-008 half-written-release-served
+      - {target: 2a2f49a68308, rel: refines}  # WEB-D-007 previous-release-assets-stay-servable
+      - {target: 4e41d2e5bf05, rel: refines}  # WEB-P-012 failed-deploy-changes-nothing
+    deprecated: false
+
+  - number: WEB-D-017
+    hash: c5405114ce73
+    name: fetch-key-from-key-service
+    type: design_pattern
+    description: >
+      The deploy agent fetches the decryption private half from the key management service over the
+      service's local socket, only after the bundle's signature, environment, version, and ciphertext
+      hash have passed, and holds it in memory for that one run. No environment variable, file, or
+      argument ever carries the key. The decrypting step alone receives it, through a function call or
+      a pipe, and the agent discards it after decryption. An agent written as one program that starts
+      no child process at all is preferred over a script that calls helpers. In a Melt app the key
+      management service is melt-cred.
+    links:
+      - {target: b01dc7218ecf, rel: mitigates}  # WEB-T-012 deploy-decryption-key-exposed
+      - {target: 630f24955c59, rel: refines}  # WEB-P-013 key-custody-by-use
+      - {target: ed6163ae0eaf, rel: implements}  # DATA-P-007 keys-separate-from-data
+      - {target: b64df68f0ff9, rel: mitigates}  # ENV-T-011 mnemonic-leaked-to-child-process
+    deprecated: false
+
+  - number: WEB-D-018
+    hash: 8949002d77f2
+    name: named-refusals-with-triage
+    type: design_pattern
+    description: >
+      Each deploy refusal has a fixed name, and a triage table maps each name to its meaning and the
+      next action: fetch, signature malformed, untrusted key with its
+      identifier, signature does not verify with the key identifier, manifest, environment, version,
+      ciphertext, staging not in memory, key service unavailable, decrypt, archive entries, unpack, and contents. A bundle signed
+      by an unknown key and a bundle altered after signing are two different log lines, so a key change
+      applied to the pipeline before the deploy side is never mistaken for tampering. A refused version
+      with a rollback intended points to re-applying the prior artifact under the next version.
+    links:
+      - {target: d69a992372b2, rel: mitigates}  # TEST-T-009 failure-diagnosis
+      - {target: e11b414ec08c, rel: refines}  # WEB-D-012 deploy-agent-step-order
+    deprecated: false
+
+  - number: WEB-D-019
+    hash: 35334c143d37
+    name: host-without-file-system-mapping
+    type: design_pattern
+    description: >
+      On object storage behind a CDN or an edge platform, the deploy agent runs in the operator's
+      deploy runner, which fetches the decryption key from the key management service over its local
+      socket and whose memory-backed temporary directory is staging. The served directory is the origin bucket or the platform's deployment,
+      the swap is the platform's atomic activation of a new deployment, and the previous release's
+      hashed assets stay in the origin. The contract for such hosts adds two terms: only the deploy
+      runner's identity can write to the origin or create a deployment, and the origin's write log is
+      retained and reviewed.
+    links:
+      - {target: 29e3e7431f44, rel: mitigates}  # WEB-T-016 serving-surface-writable-around-agent
+      - {target: e11b414ec08c, rel: refines}  # WEB-D-012 deploy-agent-step-order
+    deprecated: false
+
+  - number: WEB-D-020
+    hash: bdfae9f7aa1a
+    name: flat-golden-fixture-naming
+    type: design_pattern
+    description: >
+      Golden fixtures live in one flat directory. A request maps to `<METHOD>.<segment>.<segment>.json`,
+      and the bare API root maps to `GET.index.json`. A path segment may contain only letters, digits,
+      underscore, and hyphen, and any other path is rejected with 400 before it reaches the file
+      system. A missing fixture returns 404 naming the file that was expected, an empty fixture is a
+      distinct error, and a found fixture is served with a response header naming its file.
+    links:
+      - {target: a44201632c22, rel: refines}  # WEB-P-017 golden-fixtures-are-the-api-contract
+      - {target: 65d4d742b6e6, rel: refines}  # TEST-P-002 fixtures-are-files
+    deprecated: false
+
+  - number: WEB-D-021
+    hash: c487787609b8
+    name: fixture-envelope
+    type: design_pattern
+    description: >
+      A fixture is either a plain JSON body served with 200, or an envelope recognised by a reserved
+      status key that gives the response's status, headers, and body. The mock serves an envelope with
+      its status and headers plus the JSON content type. End-to-end tests cover non-200 responses and
+      response headers through envelopes, and the fixture check validates an envelope's body like a
+      plain fixture.
+    links:
+      - {target: bdfae9f7aa1a, rel: refines}  # WEB-D-020 flat-golden-fixture-naming
+    deprecated: false
+
+  - number: WEB-D-022
+    hash: 7a80c8432e85
+    name: stateless-mock-refuses-the-unsupported
+    type: design_pattern
+    description: >
+      The mock API server answers each request from its fixture alone. It is stateless, so a write
+      followed by a read returns the read's fixture, never what was written. It rejects a request that
+      carries a query string with 400 and a message saying query strings are not supported, so a
+      screen that relies on one fails loudly instead of being answered as if it had none. A screen
+      that needs filtering or paging changes this rule first. Logic that belongs to the API is never
+      added to the mock.
+    links:
+      - {target: a44201632c22, rel: refines}  # WEB-P-017 golden-fixtures-are-the-api-contract
+      - {target: d32ec4d74c54, rel: mitigates}  # TEST-T-002 test-validity
+    deprecated: false
+
+  - number: WEB-D-023
+    hash: 3bd5bd1ae350
+    name: fixtures-checked-against-ui-types
+    type: design_pattern
+    description: >
+      Every golden fixture is checked against the response type the UI expects, at type-check time and
+      at run time by the same guard the API client uses. A new fixture is registered in that check
+      when it is added, and a fixture that drifts from the types fails both the type check and the
+      test.
+    links:
+      - {target: ce1049c2e75a, rel: mitigates}  # WEB-T-009 unvalidated-api-response-rendered
+      - {target: a44201632c22, rel: refines}  # WEB-P-017 golden-fixtures-are-the-api-contract
+      - {target: 7b451943ac8b, rel: refines}  # ARCH-C-011 integration-tests-validate-types
+    deprecated: false
+
+  - number: WEB-D-024
+    hash: aac92547b19d
+    name: review-only-fixture-refresh
+    type: design_pattern
+    description: >
+      A fixture-refresh tool sends, for each existing fixture whose method changes nothing on the
+      server, the request its name encodes to a running API, and writes each response over its
+      fixture, as an envelope where the status is not 200. It never replays a request that could
+      change data, never invents a fixture that does not exist, leaves a fixture untouched when its
+      response cannot be fetched or read, exits non-zero on any failure, and never commits. The diff
+      is reviewed like any other change to the contract.
+    links:
+      - {target: 135eccfbae17, rel: refines}  # TEST-D-001 golden-fixture-recording
+      - {target: cd574357727a, rel: refines}  # TEST-A-003 fixture-refresh-pipeline
+      - {target: a44201632c22, rel: depends_on}  # WEB-P-017 golden-fixtures-are-the-api-contract
+    deprecated: false
+
+  - number: WEB-D-025
+    hash: 3704bdb0767d
+    name: browser-test-layers
+    type: design_pattern
+    description: >
+      Browser tests are split into layers, each run in its own page. Unit covers pure modules, stores,
+      the API client, fixtures, template names, and private functions, with the network blocked.
+      Component covers one component rendered with a fake store, with the network blocked. End-to-end
+      covers the whole UI as the release artifact behind the local static server forwarding to the
+      mock API process. System covers runtime-side code through control operations. Harness covers the
+      harness itself. One command runs every layer with one output and one exit code, each layer can
+      run alone, and selecting layers stops the others from bundling or launching a browser.
+    links:
+      - {target: c63a2b58027d, rel: refines}  # WEB-P-020 browser-decides-every-outcome
+      - {target: 217845b40c8f, rel: refines}  # TEST-P-005 suite-independence
+    deprecated: false
+
+  - number: WEB-D-026
+    hash: ed379449dd94
+    name: network-blocked-below-page-code
+    type: design_pattern
+    description: >
+      In the unit and component layers the browser driver blocks every request outside the test page
+      and its bundle, below anything page code can replace. Whatever API made the request, the running
+      test fails naming the URL. Only the end-to-end layer reaches the mock API server.
+    links:
+      - {target: 19c5ff69b83b, rel: mitigates}  # WEB-T-018 isolated-test-reaches-network
+      - {target: 01cb52153fba, rel: refines}  # WEB-P-023 components-are-presentational
+    deprecated: false
+
+  - number: WEB-D-027
+    hash: e12c30a4f284
+    name: end-to-end-against-the-release-artifact
+    type: design_pattern
+    description: >
+      The end-to-end layer runs the build command into a temporary directory, starts the mock API
+      server as a separate process on a free port, and serves the artifact in production mode with the
+      hosting contract's headers, with `/api` forwarded to the mock. Tests load the app in a frame on
+      the same origin and call `/api` with plain `fetch`, so every test exercises forwarding as well as
+      the mock, takes the path a user's request takes through a host, and fails on a script the policy
+      blocks or an asset whose integrity hash does not match. Tests assert on golden fixture content.
+    links:
+      - {target: e9f7459b95e2, rel: mitigates}  # TEST-T-001 environment-parity
+      - {target: 75a6b75316d3, rel: depends_on}  # WEB-P-018 api-side-is-a-separate-process
+      - {target: cd7e92b28b91, rel: depends_on}  # WEB-D-001 single-build-command
+    deprecated: false
+
+  - number: WEB-D-028
+    hash: 3f2039c38e09
+    name: closed-control-operations
+    type: design_pattern
+    description: >
+      The test server of the system and harness layers offers a fixed list of named operations, such as
+      copying the sources into a temporary tree, running a named tool in a tree, starting or stopping a
+      named local server, starting a fake upstream, making an HTTP request to a local server the test
+      started, reading or writing a file in a tree, running the orchestrator on a fixture suite, and
+      running a named release scenario. Arguments name things from fixed lists or paths inside a tree
+      the test created, requests reach only the local machine, and no operation runs a command it was
+      sent. Each returns plain data and judges nothing. Every process and directory a test creates is
+      removed when the test ends, pass or fail. Operations exist only in the test server, never in the
+      shipped sources.
+    links:
+      - {target: f35babe13568, rel: refines}  # WEB-P-021 runtime-code-tested-from-the-browser
+      - {target: 2485ba0453b8, rel: mitigates}  # TEST-X-009 test-environment-shortcuts
+    deprecated: false
+
+  - number: WEB-D-029
+    hash: ae0d40aae677
+    name: between-test-page-reset
+    type: design_pattern
+    description: >
+      Tests in a layer share one page and run in order. After every test and its hooks, the harness
+      restores storage, the document title, the URL and its fragment, and history, and fails the test if
+      a replaced global such as `fetch` was left in place. A layer may ask for a fresh page per test.
+      An error raised while the layer loads fails the load, not the first test. An uncaught error
+      during a test fails that test, and one raised between tests names the test that had just
+      finished. The reset's known limits, such as listeners and timers a test leaves behind, are listed
+      in the testing guide.
+    links:
+      - {target: 217845b40c8f, rel: refines}  # TEST-P-005 suite-independence
+      - {target: 0917f9171c4c, rel: mitigates}  # TEST-T-007 test-reliability
+    deprecated: false
+
+  - number: WEB-D-030
+    hash: f6b17f15e9ff
+    name: source-mapped-browser-failure
+    type: design_pattern
+    description: >
+      A failure names the test as `<file> > <describe> > <test>` and carries a browser stack mapped
+      through the bundle's source map to source lines, with harness, dependency, and driver frames
+      removed for every engine's frame format. A failing test can be opened in a visible browser with
+      developer tools and source maps. Waiting polls a visible condition under the runner's timeout,
+      keeps polling in a hidden page, and never sleeps for a fixed time.
+    links:
+      - {target: d69a992372b2, rel: mitigates}  # TEST-T-009 failure-diagnosis
+      - {target: 37d0664a0b4b, rel: refines}  # TEST-P-007 precise-failure
+    deprecated: false
+
+  - number: WEB-D-031
+    hash: 3187515c559d
+    name: doubles-honour-cancellation
+    type: design_pattern
+    description: >
+      Test doubles that stand in for the network, such as a stubbed `fetch` or a fake API client, reject
+      a pending call with the cancellation exactly as the real one does when its signal aborts. A fake
+      API client is a plain object implementing the client's interface and is used only to test stores
+      and components. The client itself is tested against a stubbed `fetch`, and the end-to-end layer
+      exercises the real path to the mock.
+    links:
+      - {target: 1b3bbdf1be70, rel: refines}  # TEST-P-001 prefer-real-systems
+      - {target: d32ec4d74c54, rel: mitigates}  # TEST-T-002 test-validity
+    deprecated: false
+
+  - number: WEB-D-032
+    hash: c95e747ac57f
+    name: shell-route-table-router-store
+    type: design_pattern
+    description: >
+      The UI is a shell with a persistent header, a navigation landmark, and one main landmark that holds
+      one screen at a time. One route table lists every screen with its fragment pattern, component,
+      and title, and nothing else maps locations to screens. A fragment that matches no route shows a
+      not-found screen with a link to the first screen. One router store is the only code that reads
+      the location. Its view names the current screen, its parameters, and its title, and it follows
+      fragment changes, so links, reload, back, and forward all work through the browser's own history.
+      Changing screens replaces only the main landmark's content, and the screen name always comes from
+      the route table, never from the location.
+    links:
+      - {target: fc7820c6331e, rel: refines}  # WEB-P-004 fragment-addressed-locations
+      - {target: 6723c3820539, rel: refines}  # UX-D-002 single-path-navigation
+    deprecated: false
+
+  - number: WEB-D-033
+    hash: af8210bba590
+    name: screens-own-their-stores
+    type: design_pattern
+    description: >
+      A screen that needs data creates its stores from registered store factories when it is shown,
+      registers and loads them, and disposes them when another screen replaces it, which aborts any
+      request in flight. The old screen is torn down before the new screen creates its own. The last
+      screen's stores are disposed when the page is hidden for unload. Only screens create stores, and
+      only for themselves. Tests register fake factories, so a screen never builds a store from the API
+      client itself.
+    links:
+      - {target: 799eb9ba06f3, rel: refines}  # WEB-P-024 stores-own-data-lifecycle
+    deprecated: false
+
+  - number: WEB-D-034
+    hash: aebbe3ca31e2
+    name: accessible-navigation
+    type: design_pattern
+    description: >
+      Navigation sets the document title to name the screen and the product, marks the current link with
+      `aria-current="page"`, and moves focus to the new screen's heading, which is focusable by script.
+      Focus moves only after a navigation, not on first render. The main landmark holds exactly one
+      level-1 heading, the screen's. Text states use live-region roles, `status` for progress and
+      `alert` for failures, and tests find elements by role and text.
+    links:
+      - {target: c95e747ac57f, rel: refines}  # WEB-D-032 shell-route-table-router-store
+      - {target: e25d3654327e, rel: refines}  # UX-C-026 accessibility-structure-invariants-enforced
+    deprecated: false
+
+  - number: WEB-D-035
+    hash: 39ac7f314ef3
+    name: reference-screens
+    type: design_pattern
+    description: >
+      A new front end's shell carries three reference screens, so every pattern a real screen needs has a
+      working, tested example: a static screen at the first route, a screen that takes a parameter from
+      its location and renders it as text with a fallback when it is empty, and a screen that loads from
+      the API with loading, failure with retry, list, and empty states. Adding a screen means a route,
+      a component, its registration, a component test, and an end-to-end test that opens it by its
+      fragment.
+    links:
+      - {target: c95e747ac57f, rel: refines}  # WEB-D-032 shell-route-table-router-store
+      - {target: 1b3bbdf1be70, rel: depends_on}  # TEST-P-001 prefer-real-systems
+    deprecated: false
+
+  - number: WEB-D-036
+    hash: c027f47bd0ab
+    name: component-template-definition-pair
+    type: design_pattern
+    description: >
+      A component is a template file of parsable HTML and a definition file of behaviour, named for the
+      component. It is registered once and placed by name any number of times, each placement declaring
+      its inputs on the placing element. Where inputs are limited to strings, richer data is passed by
+      naming a store, never by a global or a closure. A component placed inside another's template is
+      initialised when its parent renders. Styles are global and scoped by convention: one class per
+      component, selectors prefixed by it, design tokens as CSS custom properties on the root.
+    links:
+      - {target: 1b69991f3f96, rel: depends_on}  # WEB-P-027 logic-out-of-templates
+      - {target: 01cb52153fba, rel: refines}  # WEB-P-023 components-are-presentational
+    deprecated: false
+
+  - number: WEB-D-037
+    hash: 53487c07ed71
+    name: store-view-lifecycle
+    type: design_pattern
+    description: >
+      A store starts in loading and calls nothing until it is asked to load. Starting a request cancels
+      the one in flight, and a cancelled request never changes the view. Retry returns the view to
+      loading and requests again. Disposing a store cancels its outstanding request. Moving a component
+      in the page never requests again; only an explicit retry does. Components read a store by name
+      each time and never hold a saved reference.
+    links:
+      - {target: 799eb9ba06f3, rel: refines}  # WEB-P-024 stores-own-data-lifecycle
+    deprecated: false
+
+  - number: WEB-D-038
+    hash: ae17604eab28
+    name: keyed-lists
+    type: design_pattern
+    description: >
+      Every rendered list is keyed by a stable identity, the item's id, so reordering keeps each entry's
+      DOM node and state. Every list, not only lists whose items carry focus or input.
+    links:
+      - {target: c027f47bd0ab, rel: refines}  # WEB-D-036 component-template-definition-pair
+    deprecated: false
+
+  - number: WEB-D-039
+    hash: b4d308f4e210
+    name: front-end-boot-sequence
+    type: design_pattern
+    description: >
+      The application entry module, in order, registers every component and the component directive
+      once, registers the router store and the store factories, and starts the UI library, which stamps
+      the shell over the loading placeholder. The shell stamps the current screen, and the screen
+      creates and loads the stores it needs. The entry module creates no data store itself and never
+      contains the test gate.
+    links:
+      - {target: af8210bba590, rel: depends_on}  # WEB-D-033 screens-own-their-stores
+      - {target: 49062988626a, rel: depends_on}  # WEB-D-005 compile-time-test-gate
+    deprecated: false
+
+  - number: WEB-D-040
+    hash: 31aaf3a265e2
+    name: one-way-data-flow
+    type: design_pattern
+    description: >
+      Data flows one way: `fetch` of a relative `/api` URL, the API client with its run-time guards and
+      classified errors, the store that owns the source's lifecycle, the store's registration in the UI
+      library's reactive layer, and the components that read its view through getters. The API client
+      is an interface with one implementation over `fetch`, and every call accepts a cancellation
+      signal and passes it through. A cancelled call rejects with the cancellation, not with a
+      classified failure.
+    links:
+      - {target: e4bf6cbe302a, rel: depends_on}  # WEB-P-025 validate-every-response-at-run-time
+      - {target: 799eb9ba06f3, rel: depends_on}  # WEB-P-024 stores-own-data-lifecycle
+      - {target: 8b632077fded, rel: depends_on}  # WEB-P-003 same-origin-relative-api-only
+    deprecated: false
+
+  - number: WEB-D-041
+    hash: 19ba39a48913
+    name: load-failure-fallback
+    type: design_pattern
+    description: >
+      The entry page ships a loading placeholder inside the application root, a no-script message, and
+      one inline capturing error listener that replaces the placeholder with a failure message if the
+      module script does not load. The listener must be inline, because it exists for the case where an
+      external script fails, and the build command publishes its hash. No other inline script is added.
+    links:
+      - {target: d21ed1511bf5, rel: refines}  # WEB-P-033 page-never-blank
+      - {target: 2530d6358046, rel: depends_on}  # WEB-D-003 published-inline-script-hashes
+    deprecated: false
+
+  - number: WEB-D-042
+    hash: 6d6852e77b75
+    name: deliberate-dependency-upgrade
+    type: design_pattern
+    description: >
+      A front-end dependency is upgraded on a branch, one dependency per change. Measure the build's
+      output sizes, read the changelog between the two versions for the surfaces the repository relies
+      on, upgrade through the package manager so it writes the range and the lockfile, run the full
+      continuous-integration check on every engine, measure again and explain any jump, run the smoke
+      checks the suite does not cover, update the docs whose commands or behaviour changed, and commit
+      with the version, the changelog items that mattered, and the checks run. Reverting the commit and
+      reinstalling from the lockfile rolls it back.
+    links:
+      - {target: 9be37f247b72, rel: refines}  # ARCH-P-003 dependencies-are-liabilities
+      - {target: 9f579d269f3e, rel: depends_on}  # TEST-P-006 local-ci-parity
+    deprecated: false
+
+  - number: WEB-D-043
+    hash: b0e5af241ffb
+    name: dependency-surface-map
+    type: design_pattern
+    description: >
+      For each dependency the toolchain relies on, the architecture records the surfaces the repository
+      uses, what to watch for in its changelog, and the extra verification an upgrade needs beyond the
+      suite. A dependency whose behaviour another rule depends on, such as how the UI library reports
+      template errors or how the bundler resolves the test gate, names that rule's test as the sensitive
+      one.
+    links:
+      - {target: 6d6852e77b75, rel: refines}  # WEB-D-042 deliberate-dependency-upgrade
+      - {target: 501ae96cc4e8, rel: refines}  # ARCH-C-005 dependency-justification-documented
+    deprecated: false
+
+  - number: WEB-D-044
+    hash: b5aef8a89abd
+    name: full-matrix-ci
+    type: design_pattern
+    description: >
+      Continuous integration runs on every push and every change proposal: a frozen install, the browser
+      install, every type-check project, the import check, the build command, and every test layer on
+      every engine, with a machine-readable report. It runs every engine even when one fails and then
+      exits non-zero, so one run shows every failure. A red run blocks a merge. The everyday local check
+      runs the type checks and every layer on one engine.
+    links:
+      - {target: 9f579d269f3e, rel: refines}  # TEST-P-006 local-ci-parity
+      - {target: 4aedb059bee0, rel: depends_on}  # WEB-P-022 every-engine-every-layer
+      - {target: 3450e2a1cbdb, rel: mitigates}  # TEST-T-006 merge-gating
+    deprecated: false
+
+  - number: WEB-D-045
+    hash: 8720b54dbf73
+    name: role-candidate-evaluation
+    type: design_pattern
+    description: >
+      When a product is chosen for a front-end role, each claim states its depth: built and run, spiked
+      once and removed, or assessed on paper, and only the first two carry measurements. Every candidate
+      builds the same screen, store, and tests. Hard requirements are scored first, and one hard miss
+      ends a candidate unless the owner changes the requirement. Every claim of checking gets a
+      negative check: introduce the mistake and record what fails. Count the in-house glue, measure
+      bundle size without gating on it unless a budget is set, check the toolchain seams for a second
+      runtime, checker, or plugin, throw inside a template to see whether the reported line is a source
+      line, list what was not tested, and record the decision with its accepted costs.
+    links:
+      - {target: 19ba825434e1, rel: refines}  # ARCH-D-002 buy-vs-diy-decision-framework
+      - {target: 82d8298c14dc, rel: depends_on}  # WEB-P-035 requirements-name-roles-not-products
+    deprecated: false
+
+  # ── Architectures ────────────────────────────────────────────────────────────
+
+  - number: WEB-A-001
+    hash: 97f029f995de
+    name: static-front-end-same-origin-api
+    type: architecture
+    description: >
+      The browser loads the static bundle from a host that serves its files and routes `/api` on the
+      same origin to the API. In development and tests a local static server plays the host, serving the
+      artifact or the development bundle and forwarding `/api` to an upstream, and a mock API server in
+      a process of its own answers `/api` from golden fixtures. The upstream may instead be a real API.
+      The fixtures are the contract between the two sides locally, as they are with the real API.
+    diagram: |
+      production
+        browser ──► host ─┬─ files      → entry page, <name>-<hash>.js, <name>-<hash>.css
+                          └─ /api/*     → API (separate program)
+
+      development and tests
+        browser ──► local static server ─┬─ files  → artifact (default) or dev bundle (dev flag)
+                                         ├─ /healthz
+                                         └─ /api/* → upstream ──► mock API server ── golden fixtures
+                                                       or a real API
+    links:
+      - {target: e3b3bc0044ad, rel: refines}  # WEB-P-001 static-bundle-is-the-deliverable
+      - {target: 75a6b75316d3, rel: refines}  # WEB-P-018 api-side-is-a-separate-process
+      - {target: e6c952d86f91, rel: depends_on}  # WEB-P-005 hosting-contract-written-down
+    deprecated: false
+
+  - number: WEB-A-002
+    hash: a8fc72db71e6
+    name: signed-release-path
+    type: architecture
+    description: >
+      The release pipeline holds the signing private key and the decryption public keys. It checks,
+      builds, takes a version from the environment's counter, archives, encrypts, writes and signs the
+      manifest, and publishes to the artifact store. The store holds ciphertext, signed manifests, and
+      counters only. The deploy side holds the trusted signing public keys on disk. The key management
+      service holds the decryption private key and serves it to the agent over a local socket, in
+      memory, for one run. Its agent fetches, verifies,
+      decrypts in memory-backed staging, checks, and swaps.
+    diagram: |
+      release pipeline                 artifact store            deploy side
+      ┌───────────────────────┐        ┌───────────────┐         ┌──────────────────────────┐
+      │ check, build          │        │ counters/<env>│         │ fetch                    │
+      │ next version (atomic) │ ◄────► │ releases/<env>│ ──────► │ verify signature         │
+      │ archive, encrypt      │ ─────► │   <version>/  │         │ env, version, ciphertext │
+      │ manifest, sign        │        │   ciphertext  │         │ decrypt in tmpfs staging │
+      └───────────────────────┘        │   manifest    │         │ check entries and files  │
+        holds: signing private,        │   signature   │         │ atomic swap, record, log │
+        decryption public              └───────────────┘         └──────────────────────────┘
+                                                                   holds: signing public (disk),
+                                                                   decryption private (key service, one run)
+    links:
+      - {target: 0cd242713f99, rel: refines}  # WEB-D-009 signed-encrypted-release-bundle
+      - {target: e11b414ec08c, rel: refines}  # WEB-D-012 deploy-agent-step-order
+      - {target: 630f24955c59, rel: depends_on}  # WEB-P-013 key-custody-by-use
+    deprecated: false
+
+  - number: WEB-A-003
+    hash: ab6abe61f092
+    name: browser-test-harness
+    type: architecture
+    description: >
+      The runtime's own test runner runs one orchestrator file per layer. The orchestrator bundles the
+      layer's browser test files with the application's bundler, starts the servers the layer needs,
+      launches a real browser through a driver used as a library, waits for the page to report its test
+      tree, mirrors the tree one to one as the runner's suites, tests, and hooks, and runs each test by
+      evaluating it in the page. A failure crosses back as plain data and is rethrown with a
+      source-mapped browser stack. The harness is owned code, extended rather than replaced, and its
+      known limits are listed in the testing guide.
+    diagram: |
+      test runner (runtime)                         browser page
+      ┌──────────────────────────────┐              ┌────────────────────────────────┐
+      │ <layer> orchestrator         │  bundle      │ registry: describe / it / hooks│
+      │  bundle tests + harness ─────┼────────────► │ runtime: manifest(), invoke(id)│
+      │  start servers (e2e: build,  │              │ expect (runner's matcher names)│
+      │   mock process, forwarding)  │  manifest    │                                │
+      │  mirror tree as suites ◄─────┼───────────── │                                │
+      │  each test: invoke(id) ──────┼────────────► │ runs test, decides outcome     │
+      │  rethrow with mapped stack ◄─┼───────────── │ outcome as plain data          │
+      └──────────────────────────────┘              └────────────────────────────────┘
+    links:
+      - {target: c63a2b58027d, rel: refines}  # WEB-P-020 browser-decides-every-outcome
+      - {target: 3704bdb0767d, rel: depends_on}  # WEB-D-025 browser-test-layers
+      - {target: f34f055c75c5, rel: refines}  # TEST-D-004 headless-browser-testing
+    deprecated: false
+
+  # ── Checklists ───────────────────────────────────────────────────────────────
+
+  - number: WEB-C-001
+    hash: c5484c0ecf67
+    name: artifact-holds-no-environment-value
+    type: checklist
+    description: >
+      A system test builds the artifact and verifies it holds exactly the entry page, the hashed assets,
+      and the inline-hash file, references its assets relatively, names no absolute URL other than
+      third-party documentation links, names no local address, and calls only relative `/api` paths.
+      Hard-coding an API host into a copy of the sources fails the test.
+    links:
+      - {target: 64111cde1a3b, rel: verifies}  # WEB-P-002 one-bundle-every-environment
+      - {target: 8b632077fded, rel: verifies}  # WEB-P-003 same-origin-relative-api-only
+    deprecated: false
+
+  - number: WEB-C-002
+    hash: 4119f3d3ad44
+    name: integrity-and-policy-checked-end-to-end
+    type: checklist
+    description: >
+      An end-to-end test checks the served entry page's headers, verifies every integrity hash against
+      the file served for it, and verifies every inline script's hash appears in the served policy.
+      Removing the integrity step from the build, or breaking an inline hash, fails the test.
+    links:
+      - {target: cd7e92b28b91, rel: verifies}  # WEB-D-001 single-build-command
+      - {target: 2530d6358046, rel: verifies}  # WEB-D-003 published-inline-script-hashes
+      - {target: c90c361ca772, rel: verifies}  # WEB-D-008 strict-csp-baseline
+    deprecated: false
+
+  - number: WEB-C-003
+    hash: e59008df4b18
+    name: build-refuses-test-code
+    type: checklist
+    description: >
+      A system test builds copies of the sources in which a production module imports a file from the
+      tests area, in which an output carries the harness marker, and in which bundling fails. Each
+      build fails and leaves no artifact.
+    links:
+      - {target: 80a3bff06f08, rel: verifies}  # WEB-D-004 artifact-test-code-check
+      - {target: cd7e92b28b91, rel: verifies}  # WEB-D-001 single-build-command
+    deprecated: false
+
+  - number: WEB-C-004
+    hash: a89faddf8940
+    name: import-check-negatives
+    type: checklist
+    description: >
+      A system test runs the import check over source trees holding a static import from the tests
+      area, an ungated dynamic import from it, a gated one, the gate in the entry module, and an import
+      across the UI and local server boundaries. Every case fails except the gated import.
+    links:
+      - {target: e2b7df113113, rel: verifies}  # WEB-D-006 import-boundary-check
+      - {target: 49062988626a, rel: verifies}  # WEB-D-005 compile-time-test-gate
+    deprecated: false
+
+  - number: WEB-C-005
+    hash: 0768d1df8e29
+    name: every-location-opens-by-fragment
+    type: checklist
+    description: >
+      An end-to-end test opens every screen by a fragment of the entry page, from a static server that
+      answers 404 for every other path, and follows a link, reloads, and goes back and forward, landing
+      each time on the screen the location names. An unknown fragment shows the not-found screen.
+    links:
+      - {target: fc7820c6331e, rel: verifies}  # WEB-P-004 fragment-addressed-locations
+      - {target: c95e747ac57f, rel: verifies}  # WEB-D-032 shell-route-table-router-store
+    deprecated: false
+
+  - number: WEB-C-006
+    hash: 8f725d58c0e1
+    name: deploy-refusals-tested
+    type: checklist
+    description: >
+      With keys generated for each test, a system test offers the reference deploy agent an altered
+      ciphertext, an altered manifest, a stranger's signature, another environment's bundle, a replay
+      of the served version, a lower version, a bundle encrypted to another key, and archives with a
+      link, an absolute path, a parent-directory path, an extra file, and a missing file. Each is
+      refused under its own name, and the served files' hashes, the current pointer, and the recorded
+      version are identical before and after. A bundle encrypted to two keys opens with either.
+    links:
+      - {target: e11b414ec08c, rel: verifies}  # WEB-D-012 deploy-agent-step-order
+      - {target: 4e41d2e5bf05, rel: verifies}  # WEB-P-012 failed-deploy-changes-nothing
+      - {target: 8949002d77f2, rel: verifies}  # WEB-D-018 named-refusals-with-triage
+      - {target: da84ded53eb9, rel: verifies}  # WEB-D-015 archive-entries-checked-before-unpack
+    deprecated: false
+
+  - number: WEB-C-007
+    hash: 7b845effe3e6
+    name: no-private-key-at-rest
+    type: checklist
+    description: >
+      After release scenarios run, a test searches the deploy root, the artifact store, and every log
+      for either private key and finds neither. The deploy agent's environment, and that of its child
+      processes if it has any, holds no decryption key, and the agent refuses as key service unavailable
+      when the service's socket is absent.
+    links:
+      - {target: 630f24955c59, rel: verifies}  # WEB-P-013 key-custody-by-use
+      - {target: c5405114ce73, rel: verifies}  # WEB-D-017 fetch-key-from-key-service
+    deprecated: false
+
+  - number: WEB-C-008
+    hash: 6a253d0c24c9
+    name: staging-memory-and-cleanup-tested
+    type: checklist
+    description: >
+      A release scenario with staging on persistent disk is refused as staging not in memory. Staging is
+      empty after every success and every refusal.
+    links:
+      - {target: 24a3708b278e, rel: verifies}  # WEB-D-014 memory-backed-staging-confirmed
+    deprecated: false
+
+  - number: WEB-C-009
+    hash: 0e43ddea03cf
+    name: forged-log-line-not-logged
+    type: checklist
+    description: >
+      A test alters a manifest so a field carries a forged log line. The deploy log then holds only the
+      refusal, with the fetch location, the step, and the key identifier.
+    links:
+      - {target: 51d678a55018, rel: verifies}  # WEB-D-013 log-nothing-unverified
+    deprecated: false
+
+  - number: WEB-C-010
+    hash: 95afd526f24c
+    name: first-deploy-and-forward-rollback-tested
+    type: checklist
+    description: >
+      A valid bundle of any version deploys onto an empty deploy root with no manual step. Re-applying a
+      prior release artifact's contents under the next version, signed and encrypted again, deploys and
+      serves files identical to the prior release, and offering the older bundle again under its old
+      version is refused at the version step.
+    links:
+      - {target: f49b58e24889, rel: verifies}  # WEB-P-010 versions-only-increase
+      - {target: cd075c2877bb, rel: verifies}  # WEB-P-011 rollback-is-a-forward-release
+    deprecated: false
+
+  - number: WEB-C-011
+    hash: 482ac3e79cc1
+    name: deployment-verified
+    type: checklist
+    description: >
+      After a deploy the current pointer names the expected version, the current manifest has the
+      expected source revision and build identifier, every served file's hash equals its manifest
+      entry, the entry page is served with `no-cache` and the expected Content-Security-Policy, the
+      page's integrity attributes match the served assets, and the last log line records the deployed
+      version, build, and key.
+    links:
+      - {target: e6c952d86f91, rel: verifies}  # WEB-P-005 hosting-contract-written-down
+      - {target: 33fd0dbf1156, rel: verifies}  # WEB-D-016 symlink-swap-release-layout
+      - {target: edd5ed9ab836, rel: refines}  # ENV-C-005 frontend-serving-release-bundle
+    deprecated: false
+
+  - number: WEB-C-012
+    hash: 32fb582942b0
+    name: fixtures-registered-and-checked
+    type: checklist
+    description: >
+      Every file in the golden fixture directory is registered in the fixture check, passes the type
+      check, and passes the run-time guard, and every endpoint the UI calls has an end-to-end test that
+      reaches its fixture through `/api`.
+    links:
+      - {target: 3bd5bd1ae350, rel: verifies}  # WEB-D-023 fixtures-checked-against-ui-types
+      - {target: a44201632c22, rel: verifies}  # WEB-P-017 golden-fixtures-are-the-api-contract
+    deprecated: false
+
+  - number: WEB-C-013
+    hash: ffff3e254acb
+    name: network-block-and-template-errors-proved
+    type: checklist
+    description: >
+      The harness layer runs fixture suites in which an XMLHttpRequest and an injected image each fail
+      their own test naming the blocked URL, a clean test passes, and binding a template to an undefined
+      name fails that test with the UI library's warning text.
+    links:
+      - {target: ed379449dd94, rel: verifies}  # WEB-D-026 network-blocked-below-page-code
+      - {target: f1076023eaed, rel: verifies}  # WEB-P-028 template-mistakes-fail-their-test
+    deprecated: false
+
+  - number: WEB-C-014
+    hash: 462f55129ac0
+    name: components-and-stores-fully-tested
+    type: checklist
+    description: >
+      Every reusable component has a component test that renders it with a fake store and covers its
+      failure states as well as success, and every store has unit tests of every state transition, every
+      failure kind, retry, and cancellation against a fake API client. Tests assert on what a user sees,
+      including measured layout where it matters, and never on component internals.
+    links:
+      - {target: 799eb9ba06f3, rel: verifies}  # WEB-P-024 stores-own-data-lifecycle
+      - {target: 53487c07ed71, rel: verifies}  # WEB-D-037 store-view-lifecycle
+      - {target: 01cb52153fba, rel: verifies}  # WEB-P-023 components-are-presentational
+    deprecated: false
+
+  - number: WEB-C-015
+    hash: 20144f0832df
+    name: platform-boundary-negative-check
+    type: checklist
+    description: >
+      Adding a runtime file API call to a component and a DOM call to a server file each fails the type
+      check, and both type-check projects run in every type check.
+    links:
+      - {target: 4129038620db, rel: verifies}  # WEB-P-030 platform-split-type-boundary
+    deprecated: false
+
+  - number: WEB-C-016
+    hash: 36d298dcb7ad
+    name: harness-tests-itself
+    type: checklist
+    description: >
+      The harness layer tests the assertion library, the registry, the source-map reader, and stack
+      remapping directly in the browser, and tests the orchestrator's reporting by running it on suites
+      of deliberately failing tests: exit codes, counts, the browser stack and its source line, the diff,
+      a failing hook, an uncaught asynchronous error, a load error, and stack frames in every engine's
+      format.
+    links:
+      - {target: f35babe13568, rel: verifies}  # WEB-P-021 runtime-code-tested-from-the-browser
+      - {target: f6b17f15e9ff, rel: verifies}  # WEB-D-030 source-mapped-browser-failure
+    deprecated: false
+
+  - number: WEB-C-017
+    hash: 6c77addece05
+    name: web-ui-change-review
+    type: checklist
+    description: >
+      A reviewer of a front-end change checks, in this order: every response passes a run-time guard and
+      touched fixtures are registered; loading, empty, error, and partial states each render with user
+      copy; components only read a store's view and call its methods; nothing else writes a view;
+      templates hold names only; stamped children are initialised; every list is keyed; what a
+      component starts, such as timers, listeners, and observers, is cleaned up; new inputs are
+      validated; UI locations are fragments; all user and API text is rendered as text; no inline
+      script, environment value, or data-built URL is added; selectors are scoped by a component class;
+      tests assert what a user sees, cover the failure path, never sleep, and name the bug they catch.
+    links:
+      - {target: 01cb52153fba, rel: verifies}  # WEB-P-023 components-are-presentational
+      - {target: fb9b2bcf4736, rel: verifies}  # WEB-P-029 render-data-as-text
+      - {target: 1b69991f3f96, rel: verifies}  # WEB-P-027 logic-out-of-templates
+    deprecated: false
+
+  - number: WEB-C-018
+    hash: 78943b8f4795
+    name: front-end-accessibility-review
+    type: checklist
+    description: >
+      Semantic HTML first, with landmarks and headings in order; `status` and `alert` live regions for
+      progress and failures; every interactive element keyboard reachable with a visible focus style and
+      a text label; images carry alternative text; the page is readable at 200 % zoom and in both colour
+      schemes, conveys nothing by colour alone, and lays out from 320 px to 1920 px without horizontal
+      scroll. Where no build-time check covers an item, review does.
+    links:
+      - {target: aebbe3ca31e2, rel: verifies}  # WEB-D-034 accessible-navigation
+      - {target: e25d3654327e, rel: refines}  # UX-C-026 accessibility-structure-invariants-enforced
+    deprecated: false
+
+  - number: WEB-C-019
+    hash: 8c4029c86f48
+    name: upgrade-smoke-checks
+    type: checklist
+    description: >
+      After a toolchain upgrade, by hand: start the mock API and the local static server, check both
+      health endpoints, load the UI through `/api` forwarding, and confirm the policy header with no
+      console violation; serve the artifact with an unrelated static file server and confirm the UI
+      renders and `/api` fails as expected, which proves the bundle is still host-agnostic; confirm
+      development mode reloads an edited template; open a failing test in a visible browser; break one
+      assertion and confirm the failure points at the test's source line.
+    links:
+      - {target: 6d6852e77b75, rel: verifies}  # WEB-D-042 deliberate-dependency-upgrade
+      - {target: e3b3bc0044ad, rel: verifies}  # WEB-P-001 static-bundle-is-the-deliverable
+    deprecated: false
+
+  - number: WEB-C-020
+    hash: 1a3368f4d79f
+    name: local-servers-behave-as-specified
+    type: checklist
+    description: >
+      System tests start both local servers from a copy of the sources: the static server serves the
+      build output byte for byte, refuses to start without it naming the build command, returns 404 for
+      unknown paths, forwards `/api` with method, path, query, and body intact, answers 502 for an
+      unreachable upstream and 504 for one that does not answer in time; the mock answers from fixtures,
+      rejects query strings and bad segments with 400, reports missing and empty fixtures distinctly;
+      each process stops with a message naming the variable on a bad configuration value.
+    links:
+      - {target: a94103542441, rel: verifies}  # WEB-P-019 local-server-does-only-what-a-host-does
+      - {target: 7a80c8432e85, rel: verifies}  # WEB-D-022 stateless-mock-refuses-the-unsupported
+      - {target: f1350ccb3dcf, rel: verifies}  # WEB-P-032 configuration-owned-per-process
+    deprecated: false
+
+  # ── Antipatterns ─────────────────────────────────────────────────────────────
+
+  - number: WEB-X-001
+    hash: 33d38a0c9519
+    name: per-environment-front-end-builds
+    type: antipattern
+    description: >
+      Building a separate front-end bundle per environment, or reading environment variables at build
+      time to fill in an API host or feature switch. The bundle tested is not the bundle served, and a
+      mistake in one environment's build is found only in that environment.
+    links:
+      - {target: 64111cde1a3b, rel: contradicts}  # WEB-P-002 one-bundle-every-environment
+      - {target: b612fb97619b, rel: refines}  # ENV-X-005 environment-specific-config-branches
+    deprecated: false
+
+  - number: WEB-X-002
+    hash: 276c33fcb641
+    name: cross-origin-api-from-the-bundle
+    type: antipattern
+    description: >
+      Pointing the UI at an API host on another origin and opening CORS to make it work. The bundle then
+      names a host, every environment needs its own value, and the browser's same-origin protections are
+      relaxed for the API.
+    links:
+      - {target: 8b632077fded, rel: contradicts}  # WEB-P-003 same-origin-relative-api-only
+    deprecated: false
+
+  - number: WEB-X-003
+    hash: 9147e386686e
+    name: path-routing-needs-host-rewrite
+    type: antipattern
+    description: >
+      Addressing UI locations as paths through the history API, which needs a host rule that answers
+      every UI path with the entry page. Relative asset references break at depth, absolute ones break
+      under a path prefix, and the host contract grows a rewrite rule each host implements differently.
+    links:
+      - {target: fc7820c6331e, rel: contradicts}  # WEB-P-004 fragment-addressed-locations
+    deprecated: false
+
+  - number: WEB-X-004
+    hash: 278b13ed143a
+    name: helpful-local-server
+    type: antipattern
+    description: >
+      Giving the local static server behaviour a host does not have: serving the entry page for unknown
+      paths, answering the API from fixtures itself, importing the mock, or defaulting to development
+      mode. Tests then pass against a server production does not run.
+    links:
+      - {target: a94103542441, rel: contradicts}  # WEB-P-019 local-server-does-only-what-a-host-does
+      - {target: 75a6b75316d3, rel: contradicts}  # WEB-P-018 api-side-is-a-separate-process
+    deprecated: false
+
+  - number: WEB-X-005
+    hash: 5e7b2d34df32
+    name: hand-defined-test-constant
+    type: antipattern
+    description: >
+      Marking test code with a constant every build must define, or with an environment check at run
+      time. A build path that forgets the definition produces a page that throws, or ships the test
+      branch. Use a gate the bundler owns that is false by default.
+    links:
+      - {target: 49062988626a, rel: contradicts}  # WEB-D-005 compile-time-test-gate
+    deprecated: false
+
+  - number: WEB-X-006
+    hash: e573b8c978af
+    name: test-only-export
+    type: antipattern
+    description: >
+      Exporting private functions, or a bag of them, so tests outside the module can reach them, or
+      stripping such an export with a compiler plugin. The functions ship to production, or the build
+      grows a transform.
+    links:
+      - {target: 656ee5cf4db7, rel: contradicts}  # WEB-P-008 test-code-absence-proved-by-the-build
+      - {target: d64ed7211b48, rel: contradicts}  # WEB-P-031 one-runtime-one-bundler
+    deprecated: false
+
+  - number: WEB-X-007
+    hash: 5c47e02d89df
+    name: static-import-in-test-block
+    type: antipattern
+    description: >
+      Importing the harness or a helper at the top of a module that holds a gated test block. A static
+      import is hoisted and bundled whatever the gate resolves to, so the test code ships.
+    links:
+      - {target: 49062988626a, rel: contradicts}  # WEB-D-005 compile-time-test-gate
+    deprecated: false
+
+  - number: WEB-X-008
+    hash: 4a9211ae18ab
+    name: page-stub-as-network-guard
+    type: antipattern
+    description: >
+      Replacing `fetch` in the page as the only guard against network access in isolated tests. It
+      catches one API. XMLHttpRequest, sockets, injected elements, and dynamic imports pass straight
+      through.
+    links:
+      - {target: ed379449dd94, rel: contradicts}  # WEB-D-026 network-blocked-below-page-code
+    deprecated: false
+
+  - number: WEB-X-009
+    hash: 096501a1ad9a
+    name: runner-side-assertions
+    type: antipattern
+    description: >
+      Running test logic or assertions in the runtime that orchestrates browser tests, or running a
+      runtime-side tool's tests outside the browser. The runtime then judges outcomes, and a second set
+      of test semantics grows beside the browser's.
+    links:
+      - {target: c63a2b58027d, rel: contradicts}  # WEB-P-020 browser-decides-every-outcome
+      - {target: f35babe13568, rel: contradicts}  # WEB-P-021 runtime-code-tested-from-the-browser
+    deprecated: false
+
+  - number: WEB-X-010
+    hash: 0c7547b9e734
+    name: second-bundler-for-tests
+    type: antipattern
+    description: >
+      Adding a test framework that brings its own bundler, runner, or runtime, so the tests are built
+      and run differently from the application. Two configurations drift, and a passing test proves
+      less about the shipped bundle.
+    links:
+      - {target: d64ed7211b48, rel: contradicts}  # WEB-P-031 one-runtime-one-bundler
+    deprecated: false
+
+  - number: WEB-X-011
+    hash: 9cc4046b68f3
+    name: evaluating-template-build
+    type: antipattern
+    description: >
+      Using a UI library build that evaluates attribute strings as JavaScript, or writing conditions and
+      formatting inside templates. The page needs `unsafe-eval`, logic sits where the type checker and
+      unit tests cannot reach it, and the strict policy cannot be sent.
+    links:
+      - {target: bfe14949bdb3, rel: contradicts}  # WEB-P-007 works-under-strict-csp
+      - {target: 1b69991f3f96, rel: contradicts}  # WEB-P-027 logic-out-of-templates
+    deprecated: false
+
+  - number: WEB-X-012
+    hash: 49a3f7feb0e5
+    name: component-fetches-its-own-data
+    type: antipattern
+    description: >
+      A component that imports the API client or calls `fetch` to load what it renders. It cannot be
+      tested with a fake store, and its tests either touch the network or patch globals.
+    links:
+      - {target: 01cb52153fba, rel: contradicts}  # WEB-P-023 components-are-presentational
+    deprecated: false
+
+  - number: WEB-X-013
+    hash: 0dbd2d60684b
+    name: view-written-from-outside-the-store
+    type: antipattern
+    description: >
+      Writing a store's view from a component, a helper, or a closure variable, or reading a store
+      through a saved reference. A write outside the store bypasses its lifecycle, and a write that does
+      not go through the reactive handle is never seen by the templates.
+    links:
+      - {target: 799eb9ba06f3, rel: contradicts}  # WEB-P-024 stores-own-data-lifecycle
+      - {target: 53487c07ed71, rel: contradicts}  # WEB-D-037 store-view-lifecycle
+    deprecated: false
+
+  - number: WEB-X-014
+    hash: 35203c135464
+    name: raw-error-as-user-copy
+    type: antipattern
+    description: >
+      Rendering an exception message, status code, endpoint, or parser output as the text a user reads.
+      The user gets nothing to act on, and internal detail leaks to the screen.
+    links:
+      - {target: 1fec6152a3a9, rel: contradicts}  # WEB-P-026 user-actionable-failure-kinds
+    deprecated: false
+
+  - number: WEB-X-015
+    hash: 9c59a15f7811
+    name: reload-on-reattach
+    type: antipattern
+    description: >
+      Starting a load whenever a component is attached to the page, so moving it in the DOM requests
+      again. Requests multiply with layout changes. Load when a screen is shown, and again only on an
+      explicit retry.
+    links:
+      - {target: 53487c07ed71, rel: contradicts}  # WEB-D-037 store-view-lifecycle
+    deprecated: false
+
+  - number: WEB-X-016
+    hash: 2b26bef1d7aa
+    name: data-rendered-as-html
+    type: antipattern
+    description: >
+      Inserting user or API text as HTML, or assigning data to an element's inner HTML. Any markup in the
+      data runs in the page.
+    links:
+      - {target: fb9b2bcf4736, rel: contradicts}  # WEB-P-029 render-data-as-text
+    deprecated: false
+
+  - number: WEB-X-017
+    hash: f19832807106
+    name: unkeyed-list
+    type: antipattern
+    description: >
+      Rendering a list without a stable key, or keying it by position. Reordering moves state, focus, and
+      input to the wrong item.
+    links:
+      - {target: ae17604eab28, rel: contradicts}  # WEB-D-038 keyed-lists
+    deprecated: false
+
+  - number: WEB-X-018
+    hash: 0908530d98e9
+    name: inspect-before-verify
+    type: antipattern
+    description: >
+      Decrypting, unpacking, or logging the contents of a release bundle before its signature verifies,
+      or skipping the archive entry check because the archive is signed. Unverified content gets the
+      chance to write files and log lines.
+    links:
+      - {target: 6335d107f536, rel: contradicts}  # WEB-P-009 verify-before-decrypt
+      - {target: 51d678a55018, rel: contradicts}  # WEB-D-013 log-nothing-unverified
+    deprecated: false
+
+  - number: WEB-X-019
+    hash: 4ba25b06f5ea
+    name: deploy-key-in-env-file-or-argument
+    type: antipattern
+    description: >
+      Supplying the deploy decryption key in an environment variable, writing it to a file, passing it
+      as an argument, or letting a helper process inherit it, instead of fetching it from the key
+      management service. Every helper, crash dump, or verbose wrapper becomes a place
+      the key can leak.
+    links:
+      - {target: c5405114ce73, rel: contradicts}  # WEB-D-017 fetch-key-from-key-service
+      - {target: aef50bdb942c, rel: refines}  # ENV-X-013 mnemonic-in-child-env
+    deprecated: false
+
+  - number: WEB-X-020
+    hash: c95a1d5abf64
+    name: silenced-staging-mount
+    type: antipattern
+    description: >
+      Mounting staging with an error that is discarded, so when the mount fails the plaintext lands on
+      disk and nothing says so. Require the host to provide the memory-backed mount and refuse without it.
+    links:
+      - {target: 24a3708b278e, rel: contradicts}  # WEB-D-014 memory-backed-staging-confirmed
+    deprecated: false
+
+  - number: WEB-X-021
+    hash: 3856986d3d45
+    name: lowering-the-version-counter
+    type: antipattern
+    description: >
+      Resetting the version counter, writing it lower to correct a jump, or deriving the version from a
+      package manifest. Every deploy side refuses releases until the counter passes the old value again,
+      and a hand edit is the same path an attacker would use.
+    links:
+      - {target: 3da007516386, rel: contradicts}  # WEB-D-011 per-environment-version-counter
+      - {target: f49b58e24889, rel: contradicts}  # WEB-P-010 versions-only-increase
+    deprecated: false
+
+  - number: WEB-X-022
+    hash: 6a02def504f5
+    name: rollback-by-replay
+    type: antipattern
+    description: >
+      Rolling back by redeploying an older signed bundle under its old version, by rebuilding old
+      source, by lowering the served version, or by a special
+      path that skips the version check. Replay protection then has an exception, and the rollback path
+      is exercised only in an emergency.
+    links:
+      - {target: cd075c2877bb, rel: contradicts}  # WEB-P-011 rollback-is-a-forward-release
+    deprecated: false
+
+  - number: WEB-X-023
+    hash: b0de4345a87f
+    name: trusting-a-shipped-key
+    type: antipattern
+    description: >
+      Verifying a bundle with a public key fetched from the artifact store or carried in the bundle, or
+      adding an unknown key to the trusted set to make a refused bundle deploy. Whoever controls the
+      store then authorises releases.
+    links:
+      - {target: 9d261c9fe31c, rel: contradicts}  # WEB-P-014 trusted-key-set-is-root-of-trust
+    deprecated: false
+
+  - number: WEB-X-024
+    hash: 5a5affd33c3d
+    name: guarantee-stated-not-enforced
+    type: antipattern
+    description: >
+      Writing in a guide or instruction file that a guarantee holds, such as "fixtures are the
+      contract" or "test code never ships", when no check, test, or type error enforces it. The
+      sentence is read as a fact, and the first realistic change breaks it unseen.
+    links:
+      - {target: 5d5bb7cbd174, rel: contradicts}  # WEB-P-034 every-rule-names-its-enforcement
+    deprecated: false
+
+  - number: WEB-X-025
+    hash: 5ceea99e3ae3
+    name: server-framework-for-a-static-ui
+    type: antipattern
+    description: >
+      Adopting a meta-framework that owns the server and the build, solving server rendering and search
+      indexing, for a front end that is a static bundle with a same-origin API. It brings server code
+      into the release, its own compiler and command line, and a second toolchain.
+    links:
+      - {target: e3b3bc0044ad, rel: contradicts}  # WEB-P-001 static-bundle-is-the-deliverable
+      - {target: d64ed7211b48, rel: contradicts}  # WEB-P-031 one-runtime-one-bundler
+    deprecated: false
