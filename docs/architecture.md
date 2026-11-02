@@ -58,6 +58,19 @@ over `nexum.links`) and the hybrid search that composes it. Integration tests in
 `crates/nexum/tests/` verify multi-hop traversal against the testpg Postgres
 instance.
 
+## Storage by component
+
+Stated once here. Each component's own document owns the detail.
+
+| Component | Where it stores state                                                                                                   | Owning document                                                                                  |
+| --------- | ----------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------ |
+| Nexum     | Postgres, schema `nexum`, with pgvector (`crates/nexum/Cargo.toml` takes `sqlx-postgres`).                              | This document, "Governed Embedding Standard".                                                    |
+| Sharp     | Git objects and refs, written through gitoxide. Sharp has no schema, no `sqlx`, and no vector columns.                  | [`crates/sharp/docs/git-backed-design.md`](../crates/sharp/docs/git-backed-design.md) section 14 |
+| Blueprint | Rule files and the compiled graph at `blueprint/rules/graph.yaml`, in this repository.                                  | [`blueprint/docs/`](../blueprint/docs)                                                           |
+| fastenv   | No Postgres dependency (`crates/fastenv/Cargo.toml`). Its workspace and deployment state are described in its own note. | [`crates/fastenv/docs/migration-note.md`](../crates/fastenv/docs/migration-note.md)              |
+
+The `sf-*` crates and their master seed are removed (2 November 2026), so `nexum` is the only Postgres schema the appliance code creates. An older database may keep retired `sharp` tables (git-backed-design section 14).
+
 ---
 
 ## Governed Embedding Standard
@@ -82,7 +95,7 @@ All vector columns across every store **must** use 384-dimensional vectors produ
 - Nexum has shipped `blocks.embedding vector(384)` with `sentence-transformers/all-MiniLM-L6-v2` as its production embedding layer. Standardising on the existing implementation avoids a re-embedding migration.
 - Local inference via candle (Rust) keeps all vector production inside the one-binary boundary. No external API key, no network call, no vendor dependency at inference time.
 - 384 dimensions provide adequate semantic resolution for document-block retrieval while keeping index size and query latency low.
-- A single vector space means a Sharp episode can join semantically to a Nexum block in one SQL query, without coordinate-system translation.
+- A single vector space keeps every vector store comparable without coordinate-system translation. Sharp holds no vectors: its episodes are git refs, not rows (see "Storage by component").
 
 Rejected alternatives:
 
@@ -116,9 +129,8 @@ Every vector column across all stores must match the governed standard. Current 
 | --------- | ------- | -------- | ---------------- | ------------------ | ------------------------------------------------------------------------------------------------ |
 | Nexum     | `nexum` | `blocks` | `embedding`      | 384                | Conforming — HNSW cosine index live                                                              |
 | Nexum     | `nexum` | `links`  | `edge_embedding` | 384                | Conforming — populated by `ai_link.rs` (`embed_edge` + INSERT); ANN search over it in `query.rs` |
-| Sharp     | `sharp` | —        | —                | —                  | No vector columns yet; pgvector not installed                                                    |
 
-When Sharp or any future component adds a vector column it **must** declare `vector(384)` and reference this section.
+When any future component adds a vector column it **must** declare `vector(384)` and reference this section.
 
 ### Adoption rule for new stores
 
@@ -207,7 +219,7 @@ Sharp manages Superfield's own Rust source (`crates/sharp`) as its primary dogfo
 | **Standby replication lag** | ≤ 30 seconds | Streaming replication to one hot standby                                 |
 | **Base backup frequency**   | Daily        | `pg_basebackup` snapshot to durable object storage                       |
 
-These are the minimum targets the shared Postgres instance must meet to satisfy the enterprise availability requirement in the PRD. They are the starting point; stricter targets require multi-region replication and are deferred until an enterprise deployment demands them.
+These are the minimum targets the Postgres instance that holds the `nexum` schema must meet to satisfy the enterprise availability requirement in the PRD. They are the starting point; stricter targets require multi-region replication and are deferred until an enterprise deployment demands them.
 
 ### Architecture
 
@@ -223,7 +235,7 @@ The reliability stack has three layers:
 
 ### Restore Procedure
 
-To recover the shared Postgres instance to time `T`:
+To recover the Postgres instance to time `T`:
 
 1. Stop traffic to the primary.
 2. Start a fresh Postgres instance with an empty `PGDATA` directory.
