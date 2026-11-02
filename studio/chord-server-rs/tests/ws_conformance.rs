@@ -325,3 +325,100 @@ async fn not_joined_and_bad_join_are_reported_without_binding_identity() {
     let reply3 = recv(&mut ws).await;
     assert_eq!(reply3, json!({ "t": "error", "reason": "not-joined" }));
 }
+
+/// Read the next text frame within `ms`, or `None` when the connection stays
+/// quiet (or closes) for that long.
+async fn recv_within(ws: &mut WsStream, ms: u64) -> Option<Value> {
+    match tokio::time::timeout(std::time::Duration::from_millis(ms), ws.next()).await {
+        Ok(Some(Ok(Message::Text(t)))) => Some(serde_json::from_str(&t).expect("JSON frame")),
+        _ => None,
+    }
+}
+
+/// PROD-04: drive the shared adversarial membership vector (data under
+/// `chord/conformance/vectors/membership/`) over real sockets. Each step names
+/// the exact ordered `state` frames every connection must receive; any extra
+/// frame on any connection fails the run.
+#[tokio::test]
+async fn single_session_membership_vector_holds_one_membership_per_connection() {
+    let vector = read_json(
+        &repo_root().join("chord/conformance/vectors/membership/single-session-membership.json"),
+    );
+    let steps = vector["steps"].as_array().expect("vector has steps");
+    assert!(!steps.is_empty(), "the vector must carry steps");
+
+    let addr = boot().await;
+    let mut conns: std::collections::BTreeMap<String, WsStream> = Default::default();
+
+    for (index, step) in steps.iter().enumerate() {
+        let name = step["conn"].as_str().expect("step.conn").to_string();
+        if !conns.contains_key(&name) {
+            conns.insert(name.clone(), connect(addr).await);
+        }
+        if step["close"] == json!(true) {
+            let mut ws = conns.remove(&name).expect("connection to close");
+            ws.close(None).await.expect("close");
+            // Drain the close handshake so the server sees the disconnect.
+            while recv_within(&mut ws, 200).await.is_some() {}
+        } else {
+            let ws = conns.get_mut(&name).expect("connection");
+            send(ws, step["send"].clone()).await;
+        }
+        for (who, frames) in step["expect"].as_object().expect("step.expect") {
+            let ws = conns.get_mut(who).expect("expected connection is open");
+            for want in frames.as_array().expect("expect list") {
+                let got = recv_within(ws, 3000).await.unwrap_or_else(|| {
+                    panic!("step {index}: {who} received no frame, wanted {want}")
+                });
+                assert_eq!(got["t"], "state", "step {index}: {who} got {got}");
+                assert_eq!(got["session"], want["session"], "step {index}: {who}");
+                assert_eq!(got["presence"], want["presence"], "step {index}: {who}");
+            }
+        }
+    }
+    for (who, ws) in conns.iter_mut() {
+        if let Some(extra) = recv_within(ws, 300).await {
+            panic!("{who} received an unexpected frame at the end: {extra}");
+        }
+    }
+}
+
+/// PROD-04: a final leave racing a join into the same session must not strand
+/// the joiner in a session the registry already dropped.
+#[tokio::test]
+async fn concurrent_final_leave_and_join_keeps_the_joiner_in_the_registered_session() {
+    let addr = boot().await;
+    for round in 0..40 {
+        let session = format!("race-{round}");
+        let mut first = connect(addr).await;
+        send(
+            &mut first,
+            json!({ "t": "join", "session": session, "actor": "first", "role": "editor" }),
+        )
+        .await;
+        recv(&mut first).await;
+
+        let mut joiner = connect(addr).await;
+        let join = serde_json::to_string(
+            &json!({ "t": "join", "session": session, "actor": "joiner", "role": "editor" }),
+        )
+        .unwrap();
+        let (_, _) = tokio::join!(first.close(None), send_raw(&mut joiner, &join));
+        let own = recv(&mut joiner).await;
+        assert_eq!(own["session"], json!(session));
+
+        // A later joiner must find the joiner in the SAME registered session.
+        let mut late = connect(addr).await;
+        send(
+            &mut late,
+            json!({ "t": "join", "session": session, "actor": "late", "role": "editor" }),
+        )
+        .await;
+        let seen = recv(&mut late).await;
+        let presence = seen["presence"].as_array().expect("presence");
+        assert!(
+            presence.contains(&json!("joiner")),
+            "round {round}: the joiner was stranded outside the registered session: {seen}"
+        );
+    }
+}
