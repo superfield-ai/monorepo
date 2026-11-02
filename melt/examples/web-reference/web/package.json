@@ -1,0 +1,20 @@
+{
+  "name": "melt-web-reference-web",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "The static Alpine.js bundle of the Melt reference web app. Built by tools/build.ts, served by melt-http.",
+  "scripts": {
+    "build": "bun tools/build.ts",
+    "typecheck": "tsc -p tsconfig.json && tsc -p tsconfig.tools.json",
+    "bundle-check": "bun tools/bundleCheck.ts"
+  },
+  "dependencies": {
+    "@alpinejs/csp": "3.15.12"
+  },
+  "devDependencies": {
+    "@types/alpinejs": "3.13.11",
+    "@types/bun": "latest",
+    "typescript": "5.9.3"
+  }
+}

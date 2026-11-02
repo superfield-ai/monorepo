@@ -4598,6 +4598,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "melt-example-web-reference"
+version = "0.1.0"
+dependencies = [
+ "cdp-runner",
+ "chord-server-rs",
+ "http",
+ "melt-auth",
+ "melt-core",
+ "melt-cred",
+ "melt-data",
+ "melt-http",
+ "melt-pg",
+ "melt-runtime",
+ "melt-telemetry",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "melt-example-wham-demo"
 version = "0.1.0"
 dependencies = [

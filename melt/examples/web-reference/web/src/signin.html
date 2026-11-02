@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Sign in - Melt reference app</title>
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <main class="signin">
+      <h1>Sign in</h1>
+      <p class="notice" data-notice="hidden">Sign-in failed. Check the name and the password.</p>
+      <form method="post" action="/api/login">
+        <label>Name <input name="username" autocomplete="username" required /></label>
+        <label>Password <input name="password" type="password" autocomplete="current-password" required /></label>
+        <button type="submit">Sign in</button>
+      </form>
+    </main>
+  </body>
+</html>
