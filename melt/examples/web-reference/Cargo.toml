@@ -29,4 +29,3 @@ melt-runtime = { version = "0.1.0", path = "../../crates/melt-runtime" }
 cdp-runner = { version = "0.1.0", path = "../../../wham/crates/cdp-runner" }
 # The Chord server and Vamp's publication checks, in the studio product (allowed in scripts/product-deps.toml).
 chord-server-rs = { path = "../../../studio/chord-server-rs" }
-tempfile = "3"

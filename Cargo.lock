@@ -4612,7 +4612,6 @@ dependencies = [
  "melt-runtime",
  "melt-telemetry",
  "serde_json",
- "tempfile",
  "tokio",
 ]
 
