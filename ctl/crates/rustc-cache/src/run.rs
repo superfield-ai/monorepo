@@ -84,6 +84,15 @@ fn event(store: &Path, line: &str) {
     );
 }
 
+/// [`event`] with trailing fields (fifth: source, `-` for the own store;
+/// sixth: how a hit was restored).
+fn event_tail(store: &Path, line: &str, tail: &str) {
+    record_event(
+        &events_path(store),
+        &format!("{line}\t{}\t{tail}", std::os::unix::process::parent_id()),
+    );
+}
+
 fn rustc_version(rustc: &OsStr) -> Option<String> {
     let out = Command::new(rustc).arg("-vV").output().ok()?;
     out.status
@@ -317,13 +326,23 @@ pub fn wrap(rustc: &OsStr, args: &[OsString]) -> i32 {
         .or_else(|| read_only.as_ref()?.lookup(&key).map(|f| (f, true)));
     if let Some(((meta, entry), from_read_only)) = found {
         let _ = std::fs::create_dir_all(&out_dir);
+        let mut how = store::RestoreCounts::default();
         let restored = meta.outputs.iter().try_for_each(|name| {
-            if from_read_only {
+            let r = if from_read_only {
                 store::restore_copy(&entry, name, &out_dir)
             } else {
                 store::restore(&entry, name, &out_dir)
-            }
+            }?;
+            how.add(r);
+            Ok::<(), std::io::Error>(())
         });
+        if let Err(e) = &restored {
+            if !from_read_only && e.kind() == std::io::ErrorKind::InvalidData {
+                // A writable store file may have been changed through a link:
+                // the entry cannot be trusted, so drop it and recompile.
+                store.invalidate(&key);
+            }
+        }
         if restored.is_ok() {
             localise_dep_info(&out_dir, &meta.outputs, &rewrites, &out_str);
             let bytes: u64 = meta
@@ -340,16 +359,21 @@ pub fn wrap(rustc: &OsStr, args: &[OsString]) -> i32 {
                 record_event(
                     &events_path(&store_dir),
                     &format!(
-                        "hit\t{}\t{bytes}\t{}\t{READ_ONLY_SOURCE}",
+                        "hit\t{}\t{bytes}\t{}\t{READ_ONLY_SOURCE}\t{}",
                         parsed.crate_name,
-                        std::os::unix::process::parent_id()
+                        std::os::unix::process::parent_id(),
+                        how.field()
                     ),
                 );
             } else {
                 // The entry's last use, for eviction: `meta.json`'s mtime.
                 let _ = std::fs::File::open(entry.join(store::META))
                     .and_then(|f| f.set_modified(std::time::SystemTime::now()));
-                event(&store_dir, &format!("hit\t{}\t{bytes}", parsed.crate_name));
+                event_tail(
+                    &store_dir,
+                    &format!("hit\t{}\t{bytes}", parsed.crate_name),
+                    &format!("-\t{}", how.field()),
+                );
             }
             // What rustc said, with this side's paths back in it.
             let say = |text: &str| rewrites.localise(text).replace(OUT_MARK, &out_str);

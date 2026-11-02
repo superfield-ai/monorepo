@@ -5,6 +5,7 @@ pub mod barrier;
 pub mod batches;
 pub mod bound;
 pub mod build_cleanup;
+pub mod build_output;
 pub mod cache;
 pub mod cache_budget;
 pub mod capability_names;

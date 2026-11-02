@@ -7,6 +7,7 @@
 use crate::{CommandOutcome, Commands, Database};
 
 mod barrier;
+pub(crate) mod build_output;
 mod completion;
 mod feature;
 pub(crate) mod flake_audit;
@@ -22,6 +23,9 @@ pub(super) fn execute(
     agent: Option<&str>,
     now: u64,
 ) -> CommandOutcome {
+    if let Commands::BuildOutput { command } = command {
+        return build_output::execute(db, command, now);
+    }
     if let Commands::FlakeAudit { command } = command {
         return flake_audit::execute(db, command, now);
     }

@@ -32,12 +32,16 @@ docker build -t monorepo-ci -f ci/Dockerfile .
 d=$HOME/tmp/monorepo-ci-user/$(basename "$PWD") && mkdir -p "$d/home" "$d/target"
 trap 'rm -rf "$d"' EXIT   # release the build dir when this shell ends
 g=$(git rev-parse --path-format=absolute --git-common-dir)
+store=$HOME/.cache/forge-rustc-cache && mkdir -p "$store"
 docker run --rm --network none --user "$(id -u):$(id -g)" -v "$PWD:$PWD" -w "$PWD" -v "$g:$g:ro" \
-  -v "$d:$d" -e HOME="$d/home" -e CARGO_TARGET_DIR="$d/target" \
+  -v "$d:$d" -e HOME="$d/home" -v "$d/target:/target" -e CARGO_TARGET_DIR=/target \
+  -v ~/.local/bin/forge-rustc-cache:/usr/local/bin/forge-rustc-cache:ro -e RUSTC_WRAPPER=/usr/local/bin/forge-rustc-cache \
+  -v "$store:$store" -e FORGE_RUSTC_CACHE_DIR="$store" \
   -v ~/.cargo/registry:/usr/local/cargo/registry:ro -v ~/.cargo/git:/usr/local/cargo/git:ro \
   monorepo-ci bash scripts/ci-gates.sh <mode>
 ```
 
+- Register the build dir when you create it: `forgectl build-output register <id> "$d" --owner "ci-user:$USER"`. `forgectl adopt-merged` then releases it. `forgectl build-output release` frees only merged or abandoned features' dirs that nothing has open, never by age. A dir with no record is reported as unowned and kept.
 - Merge into `main` with git from the main checkout, only after the gates pass. Then record it: `forgectl adopt-merged <id> --commit <sha>`.
 - Push `main` to origin when the network allows.
 - Remove the worktree with `git worktree remove` once the branch is merged.

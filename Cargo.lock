@@ -2182,6 +2182,7 @@ dependencies = [
 name = "forge-rustc-cache"
 version = "0.18.1"
 dependencies = [
+ "libc",
  "serde",
  "serde_json",
  "sha2 0.10.9",
