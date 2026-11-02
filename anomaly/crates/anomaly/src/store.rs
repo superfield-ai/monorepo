@@ -674,15 +674,31 @@ mod tests {
         let u = blocks[0].to_uppercase();
         // It only touches the spans primary key, only when it is the two-column legacy key, and it never
         // reads or writes rows.
-        assert!(u.contains("IF EXISTS (SELECT 1 FROM PG_CONSTRAINT"), "guarded");
-        assert!(u.contains("ARRAY_LENGTH(C.CONKEY, 1) = 2"), "legacy key only");
+        assert!(
+            u.contains("IF EXISTS (SELECT 1 FROM PG_CONSTRAINT"),
+            "guarded"
+        );
+        assert!(
+            u.contains("ARRAY_LENGTH(C.CONKEY, 1) = 2"),
+            "legacy key only"
+        );
         assert!(u.contains("DROP CONSTRAINT SPANS_PKEY"));
         assert!(u.contains("ADD PRIMARY KEY (TENANT, TRACE_ID, SPAN_ID)"));
-        for bad in ["DELETE ", "UPDATE ", "INSERT ", "TRUNCATE", "DROP TABLE", "DROP COLUMN"] {
+        for bad in [
+            "DELETE ",
+            "UPDATE ",
+            "INSERT ",
+            "TRUNCATE",
+            "DROP TABLE",
+            "DROP COLUMN",
+        ] {
             assert!(!u.contains(bad), "{bad}");
         }
         // Everything else in the seed has no DROP at all.
-        for sql in EPISODES_DDL.iter().filter(|s| !s.to_uppercase().starts_with("DO $$")) {
+        for sql in EPISODES_DDL
+            .iter()
+            .filter(|s| !s.to_uppercase().starts_with("DO $$"))
+        {
             assert!(!sql.to_uppercase().contains("DROP "), "{sql}");
         }
         // The fresh table and the insert agree on the key.
