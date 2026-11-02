@@ -1,5 +1,7 @@
 # Dev-Scout Findings: the Studio browser-smoke seams for the todo-app eval
 
+> Dated scout. The `sf-eval` crate it cites was deleted on 2 November 2026 (`sf-remove-unused-crates`).
+
 **Issue:** #829 (scout) — pins the five open questions blocking #815
 **Phase:** eval-browser-smoke
 **Scout date:** 2026-07-01
@@ -18,7 +20,7 @@ target that step must hit.
 
 > **Loud-skip invariant.** The current `skipped` verdict is not itself a
 > silent-skip violation — the browser leg is **observed, not gating** (see
-> `evals/scenarios/todo-app/acceptance.md` and `crates/sf-eval/src/result.rs`).
+> `evals/scenarios/todo-app/acceptance.md` and the removed `sf-eval` crate).
 > But #815 must not merely flip `skipped → pass` on a doc/lint surface: the flip
 > has to be produced by a step that actually drove the HTTP surface and wrote a
 > non-empty screenshot in CI (§3, §6). A `pass` with no executed capture is a
@@ -113,13 +115,13 @@ env var** (default `"skipped"`); flipping it is purely a matter of exporting
 `SF_EVAL_BROWSER_SMOKE=pass` (or `fail`) into the sf-eval step's environment. No
 sf-eval code change is needed.
 
-- `crates/sf-eval/src/main.rs:333`:
+- the removed `sf-eval` crate:
   `let browser_smoke = std::env::var("SF_EVAL_BROWSER_SMOKE").unwrap_or_else(|_| "skipped".into());`
   The comment there is explicit: "The browser smoke is driven **outside this
   binary**; record it as skipped here unless a verdict was supplied via the
   environment."
 - The value is threaded through `flush_result(...)` → `evaluate_run(...)` →
-  `RunResult.browser_smoke` (`crates/sf-eval/src/result.rs:97`), which is
+  `RunResult.browser_smoke` (the removed `sf-eval` crate), which is
   serialized into `result.json`. The observer reads the env **once at start** and
   stamps the same verdict into **every** flush (the up-front deterministic-floor
   flush and each poll), so the value is durable even if the process is later
@@ -129,7 +131,7 @@ sf-eval code change is needed.
   `echo "SF_EVAL_BROWSER_SMOKE=pass" >> "$GITHUB_ENV"`. Because `$GITHUB_ENV`
   propagates to **subsequent** steps, the producer step must run **before** the
   `Run the todo-app scenario` step (§5). The existing test
-  `crates/sf-eval/tests/live_runner.rs:51,86` already asserts a supplied `"pass"`
+  the removed `sf-eval` crate already asserts a supplied `"pass"`
   round-trips into `result.json`, so the observer contract is proven; #815 need
   only supply the env var.
 
@@ -141,14 +143,14 @@ sf-eval code change is needed.
 the `evals/results/todo-app/**` upload prefix that already retains artifacts for
 30 days.
 
-- The per-run artifact directory is `run_dir` in `crates/sf-eval/src/main.rs`:
+- The per-run artifact directory is `run_dir` in the removed `sf-eval` crate:
   `results_root.join(scenario).join(workspace_id.to_string())`, with
   `results_root = evals/results` (default), `scenario = todo-app`. This is the
   same dir `result.json`, `project-graph.md`, `candidate-*.json`, and `turns.json`
   land in.
 - **Workspace-id wiring — there is NO `SF_EVAL_WORKSPACE_ID`.** sf-eval resolves
   the workspace id from the **`WORKSPACE_ID`** env var **or** the
-  `--workspace-id` flag (`crates/sf-eval/src/main.rs:77,102`). The workflow sets
+  `--workspace-id` flag (the removed `sf-eval` crate). The workflow sets
   `WORKSPACE_ID: 00000000-0000-4000-8000-000000000748` and passes
   `--workspace-id "${WORKSPACE_ID}"` to both `garden` and `sf-eval run`. So the
   concrete run dir is

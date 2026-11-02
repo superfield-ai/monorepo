@@ -2,7 +2,7 @@
 # eval-tier2-nightly-gate.sh — the Tier-2 nightly eval gate (issue #864).
 #
 # Consumes a corpus-level result.json — the `CorpusResult` aggregate envelope
-# pinned by the dev-scout (issue #870, `crates/sf-eval/src/corpus.rs`):
+# pinned by the dev-scout (issue #870; the sf-eval crate that defined it is removed):
 #
 #   { "scenarios": [ { "scenario": "<name>", "green": <bool>,
 #                      "failing_stage": "<string-or-null>" }, ... ] }

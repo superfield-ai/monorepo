@@ -58,11 +58,12 @@ Remedy: run `forgectl cache enable` for the worktree folder. Pass the wrapper an
 
 These are not numbered findings. Each is filed so that nothing the reports flag is left only in prose.
 
-| Issue                                                                                                   | Where raised                                    | Plan feature                                              |
-| ------------------------------------------------------------------------------------------------------- | ----------------------------------------------- | --------------------------------------------------------- |
-| nexum runtime-signal graph insert reads before it inserts, with no uniqueness guard found. Unconfirmed. | products-review.md, Additional traced coverage  | `nexum-runtime-signal-concurrent-insert-scout`            |
-| Strategy status rows (ccsd, Blueprint) and architecture storage wording are stale against the code      | products-review.md, Leanness; verification pass | `docs-reconcile-status-tables-and-architecture-summaries` |
-| Platform calls melt-ui a pinned library                                                                 | verification pass                               | removed by `melt-ui-named-action-authorization`           |
+| Issue                                                                                                                                         | Where raised                                     | Plan feature                                              |
+| --------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------ | --------------------------------------------------------- |
+| nexum runtime-signal graph insert reads before it inserts, with no uniqueness guard found. Unconfirmed.                                       | products-review.md, Additional traced coverage   | `nexum-runtime-signal-concurrent-insert-scout`            |
+| Strategy status rows (ccsd, Blueprint) and architecture storage wording are stale against the code                                            | products-review.md, Leanness; verification pass  | `docs-reconcile-status-tables-and-architecture-summaries` |
+| Platform calls melt-ui a pinned library                                                                                                       | verification pass                                | removed by `melt-ui-named-action-authorization`           |
+| Rust target directories under `~/tmp` reached nearly 800 GB of duplicate compiles. A first glob measurement found 264 directories and 240 GB. | owner report, 2 November 2026; related to RES-01 | `scout-why-rust-target-dirs-reached-800gb`                |
 
 Verification gaps the reports list (live database journeys, protected host proof, browser and accessibility, restore, vulnerability scan) are limits of this review, not defects. Where a feature turns a capability on, its acceptance criteria carry the proof. They are not filed as separate work.
 
@@ -71,6 +72,7 @@ Verification gaps the reports list (live database journeys, protected host proof
 - `melt-browser-client-telemetry` depends on `anomaly-tenant-safe-scrubbed-telemetry`.
 - `melt-web-reference-app` depends on `melt-ui-named-action-authorization`, `melt-browser-client-telemetry` and `blueprint-web-rules`.
 - `ctl-docker-api-admission-and-teardown` depends on `ctl-docker-api-bounded-requests`.
+- `loop-shared-compile-store-for-hand-runs` depends on `scout-why-rust-target-dirs-reached-800gb`, which decides whether it is kept, widened or replaced.
 - `nexum-runtime-signal-concurrent-insert-scout` depends on `nexum-off-sf-db`.
 - `sf-remove-appliance-crates` depends on `nexum-off-sf-db` and `sf-remove-unused-crates`.
 

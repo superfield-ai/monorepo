@@ -10,7 +10,7 @@ inside-out evidence.
 
 Decisions below were locked in the product-owner brainstorm of 2026-08-13 and
 are presented as decisions, not options. Companion docs:
-[`architecture.md`](./architecture.md) (schema layout, sf-notify, daemon
+[`architecture.md`](./architecture.md) (schema layout, daemon
 lifecycle), [`eval-design.md`](./eval-design.md) (the episode trace as ledger).
 
 **Origin incident (Linear RM-54).** A two-day-old go-forward domain sat fully
@@ -99,7 +99,7 @@ legs, both mandatory —
    timestamps**, and the gap itself is recorded as a first-class observation.
    No observation is ever lost.
 2. **Out-of-band alerting.** A minimal alert channel with **independent
-   credentials** (sf-notify-style push/email) that does not traverse the
+   credentials** (push/email) that does not traverse the
    appliance. It fires on "appliance dark" and on unrecoverable probe
    verdicts. It is deliberately dumb — no templating stack, no dependency on
    appliance services — so it cannot share a failure mode with the thing it
@@ -159,8 +159,7 @@ nothing reads them until the model ships.
   region from the appliance).
 - Probe cadence economics — per-plane cadences vs. cost of RDAP/CT polling and
   headless-browser runs.
-- Whether the out-of-band channel reuses `sf-notify` or deliberately forks it
-  to keep credentials and code paths independent.
+- Whether the out-of-band channel keeps credentials and code paths independent of the appliance's notification code.
 - How journey scripts are authored and kept from drifting against the real
   frontend — likely tied to the e2e suite.
 

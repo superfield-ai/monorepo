@@ -72,7 +72,7 @@ The third pass changed fastenv, forge-ci, melt-runtime and superfield-platform. 
 ```sh
 export CARGO_TARGET_DIR=~/tmp/hero-target
 cargo check --offline -p fastenv -p forge-ci -p forge-workflow -p forgectl -p melt-cli -p melt-runtime -p nexum \
-  -p sf-auth -p sf-cli -p sf-db -p sf-eval -p sf-loop -p sf-serve -p superfield -p superfield-platform -p workctl --lib --bins
+  -p sf-auth -p sf-cli -p sf-db -p sf-loop -p sf-serve -p superfield -p superfield-platform -p workctl --lib --bins
 cargo check --offline -p fastenv --features docker --lib --bins
 cargo check --offline -p superfield-platform --example customer_work_review
 ```
@@ -83,7 +83,7 @@ The fourth pass merged main and changed forge-sandbox and superfield-platform. M
 export CARGO_TARGET_DIR=~/tmp/hero-target
 cargo check --offline -p fastenv -p forge-agent -p forge-ci -p forge-flowd -p forge-sandbox -p forge-workflow -p forgectl \
   -p melt-cli -p melt-example-wham-demo -p melt-http -p melt-runtime -p melt-ui -p nexum -p sf-auth -p sf-cli -p sf-db \
-  -p sf-eval -p sf-loop -p sf-serve -p superfield -p superfield-platform -p workctl --lib --bins
+  -p sf-loop -p sf-serve -p superfield -p superfield-platform -p workctl --lib --bins
 cargo check --offline -p fastenv --features docker --lib --bins
 cargo check --offline -p superfield-platform --example customer_work_review
 ```
