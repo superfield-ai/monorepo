@@ -565,6 +565,7 @@ pub fn scrub_row(row: &Row) -> Row {
             ..sp.clone()
         }),
         Row::Log(l) => Row::Log(LogRow {
+            severity_text: scrub_str(&l.severity_text),
             body: scrub_str(&l.body),
             attributes: scrub_value(&l.attributes),
             resource: scrub_value(&l.resource),
@@ -735,6 +736,30 @@ mod tests {
         let v = json!({"a": "mail ada@example.com, ssn 123-45-6789", "token": "x"});
         let once = scrub_value(&v);
         assert_eq!(scrub_value(&once), once);
+    }
+
+    #[test]
+    fn a_log_row_is_scrubbed_in_every_text_field() {
+        let secret = "ada@example.com";
+        let row = Row::Log(LogRow {
+            time_unix_nano: 1,
+            severity_number: 9,
+            severity_text: format!("INFO {secret}"),
+            body: format!("mail {secret}"),
+            trace_id: None,
+            span_id: None,
+            attributes: json!({"k": secret}),
+            resource: json!({"k": secret}),
+        });
+        let Row::Log(out) = scrub_row(&row) else {
+            panic!("a log stays a log")
+        };
+        let all = format!(
+            "{}|{}|{}|{}",
+            out.severity_text, out.body, out.attributes, out.resource
+        );
+        assert!(!all.contains(secret), "{all}");
+        assert_eq!(scrub_str("INFO"), "INFO", "a plain level survives");
     }
 
     #[test]

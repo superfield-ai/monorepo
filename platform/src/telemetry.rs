@@ -22,9 +22,8 @@
 //!   runs it for every enrolled tenant.
 //! - A store that is down answers the OTLP client 503 with `Retry-After` and writes nothing. It never fails a deploy.
 //!
-//! **Not covered here (recorded in `platform/docs/architecture.md`).** The `episodes` key is global
-//! `(trace_id, span_id)`: a tenant that could predict another's ids could pre-empt a write. The ids are random, and
-//! `anomaly` owns the key. Metrics carry `tenant.id` and `project` only (`deployment.id` is not an allowed metric label).
+//! **Not covered here (recorded in `platform/docs/architecture.md`).** The `episodes` span key is
+//! `(tenant, trace_id, span_id)`, so two tenants can hold the same OTLP ids and neither can pre-empt the other. Metrics carry `tenant.id` and `project` only (`deployment.id` is not an allowed metric label).
 
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
