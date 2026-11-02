@@ -1,14 +1,16 @@
 //! The `episodes` schema and batch writes (blueprint OBS-C-002, OBS-D-001, OBS-T-007).
 //!
 //! Tables use OTLP column names. Rows are scrubbed before they are written. Span inserts are idempotent
-//! on `(trace_id, span_id)`, so a retried batch cannot duplicate spans.
+//! on `(tenant, trace_id, span_id)`, so a retried batch cannot duplicate spans.
 //!
 //! Every row carries a `tenant` column, copied from the [`TENANT_KEY`] resource attribute. Rows an app writes
 //! about itself carry the empty tenant. Rows a collector receives carry the tenant its credential names, so
 //! one database can hold the telemetry of many tenants and each can be queried and pruned on its own.
 //!
 //! The DDL is one idempotent program: `CREATE ... IF NOT EXISTS` for new databases and
-//! `ADD COLUMN IF NOT EXISTS` so a database created before the tenant column converges to the same schema.
+//! `ADD COLUMN IF NOT EXISTS` so a database created before the tenant column converges to the same schema. A
+//! guarded block swaps the legacy `(trace_id, span_id)` primary key for one that starts with the tenant, so two
+//! tenants can store the same OTLP ids and a retry inside one tenant still deduplicates.
 //!
 //! `episodes.analysis_cursor` holds one row per named [analysis](crate::analysis) run: the key
 //! `(last_unix_nano, last_trace_id, last_span_id)` of the last span it counted, in span end order. The
@@ -104,9 +106,13 @@ pub const EPISODES_DDL: &[&str] = &[
         resource           JSONB NOT NULL DEFAULT '{}',
         events             JSONB NOT NULL DEFAULT '[]',
         tenant             TEXT NOT NULL DEFAULT '',
-        PRIMARY KEY (trace_id, span_id)
+        PRIMARY KEY (tenant, trace_id, span_id)
     )",
     "ALTER TABLE episodes.spans ADD COLUMN IF NOT EXISTS tenant TEXT NOT NULL DEFAULT ''",
+    // A database created before the tenant joined the key holds the primary key (trace_id, span_id). Swap it for
+    // (tenant, trace_id, span_id) in one statement. The test for this block is `ddl_key_swap_is_the_only_drop`.
+    // Rows are not read or rewritten: the stamped tenant column already holds each row's tenant.
+    "DO $$ BEGIN IF EXISTS (SELECT 1 FROM pg_constraint c WHERE c.conrelid = 'episodes.spans'::regclass AND c.contype = 'p' AND array_length(c.conkey, 1) = 2) THEN ALTER TABLE episodes.spans DROP CONSTRAINT spans_pkey; ALTER TABLE episodes.spans ADD PRIMARY KEY (tenant, trace_id, span_id); END IF; END $$",
     "CREATE INDEX IF NOT EXISTS spans_status_error ON episodes.spans (start_unix_nano) WHERE status_code = 2",
     "CREATE INDEX IF NOT EXISTS spans_start ON episodes.spans (start_unix_nano)",
     "CREATE INDEX IF NOT EXISTS spans_tenant_start ON episodes.spans (tenant, start_unix_nano)",
@@ -583,7 +589,7 @@ fn write_rows(
             "",
         ];
         let sql = format!(
-                "insert into episodes.spans (trace_id, span_id, parent_span_id, name, kind, start_unix_nano, end_unix_nano, status_code, status_message, attributes, resource, events, tenant) values {} on conflict (trace_id, span_id) do nothing",
+                "insert into episodes.spans (trace_id, span_id, parent_span_id, name, kind, start_unix_nano, end_unix_nano, status_code, status_message, attributes, resource, events, tenant) values {} on conflict (tenant, trace_id, span_id) do nothing",
                 placeholders(chunk.len(), SPAN_COLS, &casts)
             );
         written.spans += c.execute_params(&sql, &refs)?;
@@ -632,6 +638,10 @@ mod tests {
     fn ddl_is_idempotent_and_never_destructive() {
         for sql in EPISODES_DDL {
             let u = sql.to_uppercase();
+            if u.starts_with("DO $$") {
+                // The one allowed exception: see `ddl_key_swap_is_the_only_drop`.
+                continue;
+            }
             assert!(u.contains("IF NOT EXISTS"), "{sql}");
             assert!(!u.contains("DROP "), "{sql}");
             // The only ALTER allowed is the convergent, additive one.
@@ -652,6 +662,32 @@ mod tests {
         assert_eq!(tenant_of(&serde_json::json!({ "tenant.id": 7 })), "");
         assert_eq!(tenant_of(&serde_json::json!({})), "");
         assert_eq!(tenant_of(&serde_json::Value::Null), "");
+    }
+
+    #[test]
+    fn ddl_key_swap_is_the_only_drop() {
+        let blocks: Vec<&&str> = EPISODES_DDL
+            .iter()
+            .filter(|s| s.to_uppercase().starts_with("DO $$"))
+            .collect();
+        assert_eq!(blocks.len(), 1, "exactly one guarded block");
+        let u = blocks[0].to_uppercase();
+        // It only touches the spans primary key, only when it is the two-column legacy key, and it never
+        // reads or writes rows.
+        assert!(u.contains("IF EXISTS (SELECT 1 FROM PG_CONSTRAINT"), "guarded");
+        assert!(u.contains("ARRAY_LENGTH(C.CONKEY, 1) = 2"), "legacy key only");
+        assert!(u.contains("DROP CONSTRAINT SPANS_PKEY"));
+        assert!(u.contains("ADD PRIMARY KEY (TENANT, TRACE_ID, SPAN_ID)"));
+        for bad in ["DELETE ", "UPDATE ", "INSERT ", "TRUNCATE", "DROP TABLE", "DROP COLUMN"] {
+            assert!(!u.contains(bad), "{bad}");
+        }
+        // Everything else in the seed has no DROP at all.
+        for sql in EPISODES_DDL.iter().filter(|s| !s.to_uppercase().starts_with("DO $$")) {
+            assert!(!sql.to_uppercase().contains("DROP "), "{sql}");
+        }
+        // The fresh table and the insert agree on the key.
+        let ddl = EPISODES_DDL.join("\n");
+        assert!(ddl.contains("PRIMARY KEY (tenant, trace_id, span_id)"));
     }
 
     #[test]
