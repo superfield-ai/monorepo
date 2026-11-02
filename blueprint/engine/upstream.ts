@@ -120,12 +120,25 @@ export class OpenAIUpstream implements Backend {
     if (isLoopback(this.cfg.baseUrl)) keepLoopbackDirect();
     const headers: Record<string, string> = { "content-type": "application/json" };
     if (this.cfg.key) headers.authorization = `Bearer ${this.cfg.key}`;
-    const res = await fetch(`${this.cfg.baseUrl.replace(/\/$/, "")}/chat/completions`, {
-      method: "POST",
-      headers,
-      body: JSON.stringify(upstreamBody(req, this.cfg.model)),
-      signal,
-    });
+    // The approved set is the configured base URL alone (checkUpstreamApproved at startup), so a redirect would send
+    // the body, which carries rule text, to a destination nobody approved. redirect: "error" fails the call before
+    // a second request is made. The 3xx check below is the same refusal if a runtime hands one back anyway.
+    const redirectRefusal = (detail: string) => new EngineError("upstream", `the upstream answered with a redirect and the engine refuses to follow it (${detail}), because the target is not an approved upstream`);
+    let res: Response;
+    try {
+      res = await fetch(`${this.cfg.baseUrl.replace(/\/$/, "")}/chat/completions`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify(upstreamBody(req, this.cfg.model)),
+        signal,
+        redirect: "error",
+      });
+    } catch (e) {
+      const m = e instanceof Error ? `${e.name} ${e.message} ${String((e as { code?: unknown }).code ?? "")}` : String(e);
+      if (!signal.aborted && /redirect/i.test(m)) throw redirectRefusal("redirect refused");
+      throw e;
+    }
+    if (res.status >= 300 && res.status < 400) throw redirectRefusal(String(res.status));
     const text = await res.text();
     if (!res.ok) throw new EngineError("upstream", `the upstream answered ${res.status}`);
     let doc: unknown;

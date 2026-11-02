@@ -1,72 +1,72 @@
 {
   "format": "agent-evidence/1",
-  "recorded_at": "2026-10-29T01:41:21.365Z",
-  "commit": "65d2a6e6272811cda0209fc5b34f60dafa2822a6",
+  "recorded_at": "2026-11-02T21:50:05.498Z",
+  "commit": "b9c5ca21b8baf7bd1148c484c9bce642a8cb9629",
   "engine": {
     "engine": "blueprint-agent-v0",
     "model": "blueprint-agent-v0",
-    "index_sha256": "7ef25c040bff6465fd0b63f7adf2323430578e50625f06210061134d11799e20",
+    "index_sha256": "173393c68455057520a22369ccd87ba60bb6dedf9bb4bcd8a6666dfc76de0103",
     "upstream_model": "fake-upstream-model",
-    "model_version": "blueprint-agent-v0+fake-upstream-model@7ef25c040bff",
+    "model_version": "blueprint-agent-v0+fake-upstream-model@173393c68455",
     "upstream": "tests/fixtures/fake-upstream.ts: scripted, not a language model"
   },
   "clients": {
-    "claude-code": "2.1.312 (Claude Code)",
+    "claude-code": "2.1.316 (Claude Code)",
     "opencode": "1.19.4"
   },
   "client_workflows": [
     {
       "client": "claude-code",
-      "version": "2.1.312 (Claude Code)",
+      "version": "2.1.316 (Claude Code)",
       "workflow": "startup",
       "completed": true,
       "detail": "exit 0; 2 request(s) to /v1/messages, refusals the client recovered from: {\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"anthropic-beta advanced-tool-use-2025-11-20 is not su"
     },
     {
       "client": "claude-code",
-      "version": "2.1.312 (Claude Code)",
+      "version": "2.1.316 (Claude Code)",
       "workflow": "text",
       "completed": true,
       "detail": "Blueprint engine answer. [PROCESS-D-001]"
     },
     {
       "client": "claude-code",
-      "version": "2.1.312 (Claude Code)",
+      "version": "2.1.316 (Claude Code)",
       "workflow": "streaming",
       "completed": true,
       "detail": "1 streamed answer(s) parsed"
     },
     {
       "client": "claude-code",
-      "version": "2.1.312 (Claude Code)",
+      "version": "2.1.316 (Claude Code)",
       "workflow": "multi_turn",
       "completed": true,
       "detail": "exit 0; continued request carries the earlier assistant turn: true"
     },
     {
       "client": "claude-code",
-      "version": "2.1.312 (Claude Code)",
+      "version": "2.1.316 (Claude Code)",
       "workflow": "tool_round_trip",
       "completed": true,
       "detail": "exit 0; tool result sent back: true"
     },
     {
       "client": "claude-code",
-      "version": "2.1.312 (Claude Code)",
+      "version": "2.1.316 (Claude Code)",
       "workflow": "cancellation",
       "completed": true,
       "detail": "client exit 0; upstream call aborted: true"
     },
     {
       "client": "claude-code",
-      "version": "2.1.312 (Claude Code)",
+      "version": "2.1.316 (Claude Code)",
       "workflow": "errors",
       "completed": true,
       "detail": "wrong key: exit 1; unknown model: exit 1"
     },
     {
       "client": "claude-code",
-      "version": "2.1.312 (Claude Code)",
+      "version": "2.1.316 (Claude Code)",
       "workflow": "recovery",
       "completed": true,
       "detail": "while down: exit 1; after restart: exit 0"
