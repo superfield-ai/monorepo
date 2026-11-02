@@ -14,7 +14,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ccsd_protocol::request::{
-    self, AdapterSpec, ClientSupportEntry, Connection, ValidatedRequest, MAX_HEADERS, MAX_HEAD_BYTES,
+    self, AdapterSpec, ClientSupportEntry, Connection, ValidatedRequest, MAX_HEADERS,
+    MAX_HEAD_BYTES,
 };
 use ccsd_protocol::{check_length, Frame, Message, LENGTH_PREFIX_LEN};
 use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair, SanType};
@@ -168,16 +169,16 @@ async fn handle_connection(
     ca: Arc<PerRunCa>,
 ) {
     let deadline = Instant::now() + config.read_deadline;
-    let (mut buf, head_len) = match read_head(&mut client_stream, Vec::new(), &config, deadline).await
-    {
-        Ok(v) => v,
-        Err(failure) => {
-            if let Some(resp) = failure.response() {
-                let _ = client_stream.write_all(resp).await;
+    let (mut buf, head_len) =
+        match read_head(&mut client_stream, Vec::new(), &config, deadline).await {
+            Ok(v) => v,
+            Err(failure) => {
+                if let Some(resp) = failure.response() {
+                    let _ = client_stream.write_all(resp).await;
+                }
+                return;
             }
-            return;
-        }
-    };
+        };
 
     // Check if initial request is HTTP CONNECT
     if buf.starts_with(b"CONNECT ") {
@@ -329,7 +330,9 @@ fn framing_of(head: &[u8], config: &ProxyConfig) -> Framing {
         if cl.is_empty() || cl.len() > 10 || !cl.iter().all(u8::is_ascii_digit) {
             return Framing::Hand;
         }
-        let n = std::str::from_utf8(cl).ok().and_then(|s| s.parse::<usize>().ok());
+        let n = std::str::from_utf8(cl)
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok());
         return match n {
             Some(n) if n <= config.adapter_spec.max_body => Framing::Length(n),
             _ => Framing::Hand,
@@ -360,7 +363,12 @@ fn chunked_state(rest: &[u8], cap: usize) -> ChunkedState {
             None => {
                 return if b.len() > 9 {
                     ChunkedState::Invalid
-                } else if b.iter().all(u8::is_ascii_hexdigit) {
+                } else if b
+                    .strip_suffix(b"\r")
+                    .unwrap_or(b)
+                    .iter()
+                    .all(u8::is_ascii_hexdigit)
+                {
                     ChunkedState::NeedMore
                 } else {
                     ChunkedState::Invalid
@@ -531,17 +539,18 @@ async fn handle_connect_tunnel(
     // Read one HTTP request over TLS: a bounded head, then exactly the body
     // its framing names, whatever the number of TLS records.
     let deadline = Instant::now() + config.read_deadline;
-    let (mut req_buf, head_len) = match read_head(&mut tls_client, Vec::new(), &config, deadline).await
-    {
-        Ok(v) => v,
-        Err(failure) => {
-            if let Some(resp) = failure.response() {
-                let _ = tls_client.write_all(resp).await;
+    let (mut req_buf, head_len) =
+        match read_head(&mut tls_client, Vec::new(), &config, deadline).await {
+            Ok(v) => v,
+            Err(failure) => {
+                if let Some(resp) = failure.response() {
+                    let _ = tls_client.write_all(resp).await;
+                }
+                return;
             }
-            return;
-        }
-    };
-    if let Err(failure) = read_body(&mut tls_client, &mut req_buf, head_len, &config, deadline).await
+        };
+    if let Err(failure) =
+        read_body(&mut tls_client, &mut req_buf, head_len, &config, deadline).await
     {
         if let Some(resp) = failure.response() {
             let _ = tls_client.write_all(resp).await;
@@ -1108,14 +1117,21 @@ mod tests {
         let c = cfg(4096, Duration::from_secs(5));
         let t = Instant::now();
         read_split(vec![CL_REQ.to_vec()], &c, true).await.unwrap();
-        read_split(vec![CHUNKED_REQ.to_vec()], &c, true).await.unwrap();
+        read_split(vec![CHUNKED_REQ.to_vec()], &c, true)
+            .await
+            .unwrap();
         assert!(t.elapsed() < Duration::from_secs(2));
     }
 
     #[tokio::test]
     async fn short_deadline_on_a_stalled_head_is_a_timeout() {
         let c = cfg(4096, Duration::from_millis(150));
-        let r = read_split(vec![b"POST /v1/chat HTTP/1.1\r\nHost: a".to_vec()], &c, true).await;
+        let r = read_split(
+            vec![b"POST /v1/chat HTTP/1.1\r\nHost: a".to_vec()],
+            &c,
+            true,
+        )
+        .await;
         assert_eq!(r, Err(ReadFailure::Timeout));
     }
 
@@ -1127,7 +1143,9 @@ mod tests {
             read_split(vec![head], &c, true).await,
             Err(ReadFailure::Timeout)
         );
-        let chunked = b"POST /v1/chat HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhe".to_vec();
+        let chunked =
+            b"POST /v1/chat HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhe"
+                .to_vec();
         assert_eq!(
             read_split(vec![chunked], &c, true).await,
             Err(ReadFailure::Timeout)
@@ -1156,7 +1174,8 @@ mod tests {
         // canonical parser refuses it as too large.
         let got = read_split(vec![req.clone()], &c, true).await.unwrap();
         assert_eq!(got, req);
-        let mut chunked = b"POST /v1/chat HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+        let mut chunked =
+            b"POST /v1/chat HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
         chunked.extend_from_slice(b"ffff\r\n");
         let got = read_split(vec![chunked.clone()], &c, true).await.unwrap();
         assert_eq!(got, chunked);
@@ -1180,12 +1199,21 @@ mod tests {
 
     #[test]
     fn chunked_state_matches_the_canonical_rules() {
-        assert_eq!(chunked_state(b"5\r\nhello\r\n0\r\n\r\n", 100), ChunkedState::Complete(15));
+        assert_eq!(
+            chunked_state(b"5\r\nhello\r\n0\r\n\r\n", 100),
+            ChunkedState::Complete(15)
+        );
         assert_eq!(chunked_state(b"5\r\nhel", 100), ChunkedState::NeedMore);
         assert_eq!(chunked_state(b"0\r\n", 100), ChunkedState::NeedMore);
-        assert_eq!(chunked_state(b"0\r\nX: y\r\n\r\n", 100), ChunkedState::Invalid);
+        assert_eq!(
+            chunked_state(b"0\r\nX: y\r\n\r\n", 100),
+            ChunkedState::Invalid
+        );
         assert_eq!(chunked_state(b"zz\r\n", 100), ChunkedState::Invalid);
-        assert_eq!(chunked_state(b"5;ext\r\nhello\r\n", 100), ChunkedState::Invalid);
+        assert_eq!(
+            chunked_state(b"5;ext\r\nhello\r\n", 100),
+            ChunkedState::Invalid
+        );
         assert_eq!(chunked_state(b"5\r\nhelloXX", 100), ChunkedState::Invalid);
         assert_eq!(chunked_state(b"a\r\n", 5), ChunkedState::Invalid);
         assert_eq!(chunked_state(b"123456789012", 100), ChunkedState::Invalid);

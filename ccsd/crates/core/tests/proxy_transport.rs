@@ -1101,7 +1101,10 @@ async fn tls_over_tunnel(
         .with_root_certificates(roots)
         .with_no_client_auth();
     TlsConnector::from(Arc::new(cfg))
-        .connect(ServerName::try_from("api.example.test".to_string()).unwrap(), client)
+        .connect(
+            ServerName::try_from("api.example.test".to_string()).unwrap(),
+            client,
+        )
         .await
         .unwrap()
 }
@@ -1201,7 +1204,10 @@ async fn test_https_on_port_8443_is_tls_with_validated_certificate() {
     // A capture of the wire in front of the upstream never sees it in clear.
     let wire = wire.lock().unwrap();
     assert!(!wire.is_empty());
-    assert!(!contains(&wire, TEST_SECRET), "credential crossed the wire in clear");
+    assert!(
+        !contains(&wire, TEST_SECRET),
+        "credential crossed the wire in clear"
+    );
     assert!(!contains(&wire, b"hello"), "body crossed the wire in clear");
 }
 
@@ -1322,7 +1328,9 @@ async fn test_plaintext_upstream_only_behind_test_override_toward_loopback() {
     .unwrap();
     let mut buf = vec![0u8; 1024];
     let n = tls.read(&mut buf).await.unwrap();
-    assert!(std::str::from_utf8(&buf[..n]).unwrap().starts_with("HTTP/1.1 200 OK"));
+    assert!(std::str::from_utf8(&buf[..n])
+        .unwrap()
+        .starts_with("HTTP/1.1 200 OK"));
     assert_eq!(plain.received.lock().unwrap().len(), 1);
 
     // With the override and a non-loopback upstream, the request is refused
@@ -1434,9 +1442,11 @@ async fn test_split_ambiguous_framing_is_still_rejected() {
     )
     .await;
     let mut tls = tls_over_tunnel(proxy_addr, &ca_pem, DEST_8443).await;
-    tls.write_all(b"POST /v1/chat HTTP/1.1\r\nHost: api.example.test:8443\r\nContent-Length: 5\r\n")
-        .await
-        .unwrap();
+    tls.write_all(
+        b"POST /v1/chat HTTP/1.1\r\nHost: api.example.test:8443\r\nContent-Length: 5\r\n",
+    )
+    .await
+    .unwrap();
     tls.flush().await.unwrap();
     tokio::time::sleep(Duration::from_millis(30)).await;
     tls.write_all(b"Transfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n")
@@ -1464,7 +1474,9 @@ async fn test_stalled_head_hits_the_deadline_and_is_refused() {
     )
     .await;
     let mut tls = tls_over_tunnel(proxy_addr, &ca_pem, DEST_8443).await;
-    tls.write_all(b"POST /v1/chat HTTP/1.1\r\nHost: api.exa").await.unwrap();
+    tls.write_all(b"POST /v1/chat HTTP/1.1\r\nHost: api.exa")
+        .await
+        .unwrap();
     tls.flush().await.unwrap();
     let mut buf = vec![0u8; 1024];
     let n = tls.read(&mut buf).await.unwrap();
