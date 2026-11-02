@@ -1,5 +1,9 @@
 //! Evaluation harness for the autonomous gardening loop (issue #748).
 //!
+//! **Deprecated (owner decision, 2 November 2026).** This crate takes no new features and will be
+//! removed. See "Settled by the owner, 2 November 2026: the `sf-*` appliance crates are deprecated" in
+//! `docs/engineering-strategy.md` section 3.
+//!
 //! This is the Rust grader library + runner binary referenced by
 //! [`docs/eval-design.md`](../../../docs/eval-design.md) and the
 //! [`evals/`](../../../evals/) tree. It implements the **Tier-2 live runner**

@@ -1,5 +1,9 @@
 //! Read-only systems-of-record connector seam.
 //!
+//! **Deprecated (owner decision, 2 November 2026).** This crate takes no new features and will be
+//! removed. See "Settled by the owner, 2 November 2026: the `sf-*` appliance crates are deprecated" in
+//! `docs/engineering-strategy.md` section 3.
+//!
 //! A new Superfield app must be able to read data the enterprise already
 //! maintains in its existing systems of record (CRM, ERP, ticketing, …)
 //! *without modifying or replacing those systems*. This crate defines the

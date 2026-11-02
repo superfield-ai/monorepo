@@ -1,5 +1,9 @@
 //! Superfield deploy orchestration.
 //!
+//! **Deprecated (owner decision, 2 November 2026).** This crate takes no new features and will be
+//! removed. See "Settled by the owner, 2 November 2026: the `sf-*` appliance crates are deprecated" in
+//! `docs/engineering-strategy.md` section 3.
+//!
 //! Provisions and ships a build to a configured target environment, tracks
 //! deployment lifecycle state, and supports rollback to the prior version.
 //! The crate is intentionally self-contained and does not talk to Postgres
