@@ -94,3 +94,24 @@ The digest is the first 16 hex characters of the file's SHA-256, so a new build 
 Proof: `melt/crates/melt-ui/tests/serve_assets.rs`, on real loopback sockets. Defeat run, 13 October 2026: serving the wasm as `text/plain` fails the content-type assertion.
 
 Browser proof: `melt/crates/melt-ui/tests/browser_wasm.rs`. A real headless Chromium loads `GET /` from a `melt-http` server on loopback. The glue starts a hand-encoded wasm module with `WebAssembly.instantiateStreaming`, which accepts only `application/wasm`. The page then reports the outcome to a test route on the same server. The test finds Chromium through `CDP_CHROME_BIN`, which the CI image sets, or a Playwright build. It fails when it finds none and never skips. A second test serves the wasm as `text/plain` and asserts the browser refuses it. Defeat run, 19 October 2026: setting the asset's wasm content type to `text/plain` fails the browser test with `wasm-failed-TypeError`. This test launches the Chromium binary the CI image already carries for Platform. It is not the `anomaly::probe` Chromium journey, which is still pending.
+
+## Client telemetry
+
+A Melt page reports its own health with one module, `crates/melt-telemetry/assets/melt-telemetry.js`. Include it with `<script type="module" src="/telemetry/melt-telemetry.js"></script>`. It is plain JavaScript with no build step, no import, and no vendor SDK. The app serves it by mounting `melt_telemetry::client::ClientTelemetry` on its router.
+
+What it sends, as OTLP/HTTP JSON to `POST /telemetry/v1/traces` on the same origin:
+
+- `browser.page_load`: one root span per page, with the navigation type.
+- `browser.navigation`: a history or hash change inside the page.
+- `browser.api_call`: every same-origin `fetch`. The module adds a W3C `traceparent` header whose span id is the API span, so the server span of that call has the same trace id and takes the browser span as its parent. One trace then holds the page, the API call, and the server work.
+- `browser.error`: an uncaught error or an unhandled promise rejection, with `exception.type` and `exception.message`.
+
+What the endpoint does, because the browser is not trusted:
+
+- The session decides the tenant and the principal. The app passes a resolver to `mount`. An unknown session gets 401. The body's resource, tenant, and any attribute outside `ALLOWED_ATTRIBUTES` are dropped. The principal appears only as the salted `enduser.pseudo.id`. The tenant is the receiver credential the forward uses.
+- It reads at most 64 KiB (413 above that), keeps at most 64 spans of 16 attributes each, and limits each principal with a token bucket (429).
+- It scrubs the span name, the status message, and every attribute value with `scrub_str` before it forwards, and `url.path` carries no query string from the module.
+- It forwards the rebuilt body to the anomaly receiver, which stores it in `episodes` under the same scrub, validation, and retention as server spans. A receiver on plain http must be on loopback.
+
+Not built: the wham canvas renderer does not load this module, a `sendBeacon` fallback for browsers without `keepalive`, and sampling.
+
