@@ -333,6 +333,7 @@ step "ci gate order"
 check bash tests/ci-gates-order-selftest.sh
 check bash scripts/check-agents-build-dir.sh
 check bash tests/agents-build-dir-selftest.sh
+check bash scripts/check-node-disk-ledger.sh
 
 step "blocking stdio"
 # The gate's stdout stays blocking after prettier (bun) runs (`ci-gate-stdout-eagain-kills-full-runs`).
