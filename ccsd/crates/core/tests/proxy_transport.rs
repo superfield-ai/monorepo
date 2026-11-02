@@ -363,6 +363,8 @@ async fn test_e01_permitted_request_with_tls_and_core_authorization() {
         defeat_framing: false,
         defeat_destination: false,
         clock: Some(harness.clock()),
+        read_deadline: Duration::from_secs(5),
+        plaintext_upstream_for_test: false,
     };
 
     let proxy = ProxyServer::bind("127.0.0.1:0".parse().unwrap(), proxy_cfg, per_run_ca)
@@ -446,6 +448,8 @@ async fn test_framing_ambiguity_rejected_and_not_forwarded() {
         defeat_framing: false,
         defeat_destination: false,
         clock: Some(harness.clock()),
+        read_deadline: Duration::from_secs(5),
+        plaintext_upstream_for_test: false,
     };
 
     let proxy = ProxyServer::bind("127.0.0.1:0".parse().unwrap(), proxy_cfg, per_run_ca)
@@ -527,6 +531,8 @@ async fn test_defeat_run_framing_ambiguity_received_by_evil_observer() {
         defeat_framing: true, // Defeat active!
         defeat_destination: false,
         clock: Some(harness.clock()),
+        read_deadline: Duration::from_secs(5),
+        plaintext_upstream_for_test: false,
     };
 
     let proxy = ProxyServer::bind("127.0.0.1:0".parse().unwrap(), proxy_cfg, per_run_ca)
@@ -603,6 +609,8 @@ async fn test_destination_enforcement_and_defeat_run() {
         defeat_framing: false,
         defeat_destination: false,
         clock: Some(harness.clock()),
+        read_deadline: Duration::from_secs(5),
+        plaintext_upstream_for_test: false,
     };
 
     let proxy = ProxyServer::bind("127.0.0.1:0".parse().unwrap(), proxy_cfg, per_run_ca)
@@ -653,6 +661,8 @@ async fn test_destination_enforcement_and_defeat_run() {
         defeat_framing: false,
         defeat_destination: true, // Defeat destination check!
         clock: Some(harness_defeat.clock()),
+        read_deadline: Duration::from_secs(5),
+        plaintext_upstream_for_test: false,
     };
 
     let proxy_defeat = ProxyServer::bind(
@@ -734,6 +744,8 @@ async fn test_stale_monitoring_source_pauses_authorization() {
         defeat_framing: false,
         defeat_destination: false,
         clock: Some(harness.clock()),
+        read_deadline: Duration::from_secs(5),
+        plaintext_upstream_for_test: false,
     };
 
     let proxy = ProxyServer::bind("127.0.0.1:0".parse().unwrap(), proxy_cfg, per_run_ca)
@@ -846,6 +858,8 @@ async fn test_denied_session_is_refused() {
         defeat_framing: false,
         defeat_destination: false,
         clock: Some(harness.clock()),
+        read_deadline: Duration::from_secs(5),
+        plaintext_upstream_for_test: false,
     };
 
     let proxy = ProxyServer::bind("127.0.0.1:0".parse().unwrap(), proxy_cfg, per_run_ca)
@@ -935,6 +949,8 @@ async fn test_e09_tls_trust_failure_fails_closed() {
         defeat_framing: false,
         defeat_destination: false,
         clock: Some(harness.clock()),
+        read_deadline: Duration::from_secs(5),
+        plaintext_upstream_for_test: false,
     };
 
     let proxy = ProxyServer::bind("127.0.0.1:0".parse().unwrap(), proxy_cfg, per_run_ca)
@@ -1011,4 +1027,487 @@ fn test_supported_client_and_refusal_matrix_exposed() {
     let ssh_git = matrix.iter().find(|e| e.id == "E-12").unwrap();
     assert!(!ssh_git.supported);
     assert_eq!(ssh_git.http_status, 400);
+}
+
+// ---------------------------------------------------------------------------
+// HTTPS by scheme, never by port (PLAT-01) and request framing (PLAT-03)
+// ---------------------------------------------------------------------------
+
+const DEST_8443: &str = "api.example.test:8443";
+
+async fn start_proxy_for(
+    harness: &TestHarness,
+    dest: &str,
+    upstream_addr: SocketAddr,
+    upstream_roots: rustls::RootCertStore,
+    plaintext_for_test: bool,
+    read_deadline: Duration,
+) -> (SocketAddr, String) {
+    let per_run_ca = PerRunCa::generate().unwrap();
+    let ca_pem = per_run_ca.cert_pem().to_string();
+    let proxy_cfg = ProxyConfig {
+        core_socket: harness.core_socket.clone(),
+        session_id: harness.session_id,
+        vault_path: "/app/key".into(),
+        scopes: vec!["chat".into()],
+        incarnation_id: harness.incarnation_id,
+        secret: TEST_SECRET.to_vec(),
+        adapter_spec: test_adapter_spec(),
+        allowed_destinations: BTreeSet::from([dest.into()]),
+        upstream_ca_roots: upstream_roots,
+        upstream_addr_override: Some(upstream_addr),
+        max_buffer: 65536,
+        defeat_framing: false,
+        defeat_destination: false,
+        clock: Some(harness.clock()),
+        read_deadline,
+        plaintext_upstream_for_test: plaintext_for_test,
+    };
+    let proxy = ProxyServer::bind("127.0.0.1:0".parse().unwrap(), proxy_cfg, per_run_ca)
+        .await
+        .unwrap();
+    let addr = proxy.local_addr().unwrap();
+    tokio::spawn(proxy.run());
+    (addr, ca_pem)
+}
+
+fn roots_of(ca: &PerRunCa) -> rustls::RootCertStore {
+    let mut r = rustls::RootCertStore::empty();
+    r.add(CertificateDer::from(ca.cert_der().to_vec())).unwrap();
+    r
+}
+
+async fn tls_over_tunnel(
+    proxy_addr: SocketAddr,
+    ca_pem: &str,
+    dest: &str,
+) -> tokio_rustls::client::TlsStream<TcpStream> {
+    let mut client = TcpStream::connect(proxy_addr).await.unwrap();
+    client
+        .write_all(format!("CONNECT {dest} HTTP/1.1\r\nHost: {dest}\r\n\r\n").as_bytes())
+        .await
+        .unwrap();
+    let mut conn_resp = [0u8; 128];
+    let n = client.read(&mut conn_resp).await.unwrap();
+    assert!(std::str::from_utf8(&conn_resp[..n])
+        .unwrap()
+        .starts_with("HTTP/1.1 200 Connection Established"));
+    let mut roots = rustls::RootCertStore::empty();
+    let mut cursor = std::io::Cursor::new(ca_pem.as_bytes());
+    for cert in rustls_pemfile::certs(&mut cursor) {
+        roots.add(cert.unwrap()).unwrap();
+    }
+    let cfg = rustls::ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    TlsConnector::from(Arc::new(cfg))
+        .connect(
+            ServerName::try_from("api.example.test".to_string()).unwrap(),
+            client,
+        )
+        .await
+        .unwrap()
+}
+
+/// Forwards every connection to `target` and records the raw bytes both ways.
+async fn start_capturing_relay(target: SocketAddr) -> (SocketAddr, Arc<Mutex<Vec<u8>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let wire = Arc::new(Mutex::new(Vec::new()));
+    let w = Arc::clone(&wire);
+    tokio::spawn(async move {
+        loop {
+            let (mut a, _) = match listener.accept().await {
+                Ok(c) => c,
+                Err(_) => break,
+            };
+            let w = Arc::clone(&w);
+            tokio::spawn(async move {
+                let mut b = match TcpStream::connect(target).await {
+                    Ok(b) => b,
+                    Err(_) => return,
+                };
+                let (mut ar, mut aw) = a.split();
+                let (mut br, mut bw) = b.split();
+                let w1 = Arc::clone(&w);
+                let up = async {
+                    let mut buf = [0u8; 4096];
+                    loop {
+                        match ar.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                w1.lock().unwrap().extend_from_slice(&buf[..n]);
+                                if bw.write_all(&buf[..n]).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                };
+                let down = async {
+                    let mut buf = [0u8; 4096];
+                    loop {
+                        match br.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                w.lock().unwrap().extend_from_slice(&buf[..n]);
+                                if aw.write_all(&buf[..n]).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                };
+                tokio::join!(up, down);
+            });
+        }
+    });
+    (addr, wire)
+}
+
+fn contains(hay: &[u8], needle: &[u8]) -> bool {
+    hay.windows(needle.len()).any(|w| w == needle)
+}
+
+#[tokio::test]
+async fn test_https_on_port_8443_is_tls_with_validated_certificate() {
+    let harness = TestHarness::setup(false).await;
+    let upstream_ca = PerRunCa::generate().unwrap();
+    let (cert, key) = upstream_ca.issue_server_cert("api.example.test").unwrap();
+    let upstream = PlantedUpstream::start_tls(cert, key).await;
+    let (relay_addr, wire) = start_capturing_relay(upstream.addr).await;
+
+    let (proxy_addr, ca_pem) = start_proxy_for(
+        &harness,
+        DEST_8443,
+        relay_addr,
+        roots_of(&upstream_ca),
+        false,
+        Duration::from_secs(5),
+    )
+    .await;
+    let mut tls = tls_over_tunnel(proxy_addr, &ca_pem, DEST_8443).await;
+    tls.write_all(
+        b"POST /v1/chat HTTP/1.1\r\nHost: api.example.test:8443\r\nContent-Length: 5\r\n\r\nhello",
+    )
+    .await
+    .unwrap();
+    let mut buf = vec![0u8; 1024];
+    let n = tls.read(&mut buf).await.unwrap();
+    let resp = std::str::from_utf8(&buf[..n]).unwrap();
+    assert!(resp.starts_with("HTTP/1.1 200 OK"), "{resp}");
+
+    // The upstream decrypted the credential.
+    let received = upstream.received.lock().unwrap();
+    assert_eq!(received.len(), 1);
+    assert!(contains(&received[0], TEST_SECRET));
+    // A capture of the wire in front of the upstream never sees it in clear.
+    let wire = wire.lock().unwrap();
+    assert!(!wire.is_empty());
+    assert!(
+        !contains(&wire, TEST_SECRET),
+        "credential crossed the wire in clear"
+    );
+    assert!(!contains(&wire, b"hello"), "body crossed the wire in clear");
+}
+
+#[tokio::test]
+async fn test_plaintext_listener_on_8443_never_sees_the_credential() {
+    let harness = TestHarness::setup(false).await;
+    let plain = PlantedUpstream::start_plain().await;
+    let (proxy_addr, ca_pem) = start_proxy_for(
+        &harness,
+        DEST_8443,
+        plain.addr,
+        rustls::RootCertStore::empty(),
+        false,
+        Duration::from_secs(5),
+    )
+    .await;
+    let mut tls = tls_over_tunnel(proxy_addr, &ca_pem, DEST_8443).await;
+    tls.write_all(
+        b"POST /v1/chat HTTP/1.1\r\nHost: api.example.test:8443\r\nContent-Length: 2\r\n\r\nhi",
+    )
+    .await
+    .unwrap();
+    let mut buf = vec![0u8; 1024];
+    let n = tls.read(&mut buf).await.unwrap();
+    let resp = std::str::from_utf8(&buf[..n]).unwrap();
+    assert!(resp.starts_with("HTTP/1.1 502 Bad Gateway"), "{resp}");
+    for chunk in plain.received.lock().unwrap().iter() {
+        assert!(!contains(chunk, TEST_SECRET));
+        assert!(!contains(chunk, b"authorization"));
+    }
+}
+
+#[tokio::test]
+async fn test_untrusted_certificate_on_8443_is_refused() {
+    let harness = TestHarness::setup(false).await;
+    let mut params = CertificateParams::new(vec!["api.example.test".to_string()]).unwrap();
+    params.subject_alt_names = vec![SanType::DnsName("api.example.test".try_into().unwrap())];
+    let key = KeyPair::generate().unwrap();
+    let cert = params.self_signed(&key).unwrap();
+    let upstream = PlantedUpstream::start_tls(
+        CertificateDer::from(cert.der().to_vec()),
+        PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der())),
+    )
+    .await;
+    let (proxy_addr, ca_pem) = start_proxy_for(
+        &harness,
+        DEST_8443,
+        upstream.addr,
+        rustls::RootCertStore::empty(),
+        false,
+        Duration::from_secs(5),
+    )
+    .await;
+    let mut tls = tls_over_tunnel(proxy_addr, &ca_pem, DEST_8443).await;
+    tls.write_all(
+        b"POST /v1/chat HTTP/1.1\r\nHost: api.example.test:8443\r\nContent-Length: 2\r\n\r\nhi",
+    )
+    .await
+    .unwrap();
+    let mut buf = vec![0u8; 1024];
+    let n = tls.read(&mut buf).await.unwrap();
+    let resp = std::str::from_utf8(&buf[..n]).unwrap();
+    assert!(resp.contains("Upstream TLS trust failure"), "{resp}");
+    assert_eq!(upstream.received.lock().unwrap().len(), 0);
+}
+
+#[tokio::test]
+async fn test_direct_https_absolute_form_on_8443_uses_tls() {
+    let harness = TestHarness::setup(false).await;
+    let upstream_ca = PerRunCa::generate().unwrap();
+    let (cert, key) = upstream_ca.issue_server_cert("api.example.test").unwrap();
+    let upstream = PlantedUpstream::start_tls(cert, key).await;
+    let (proxy_addr, _) = start_proxy_for(
+        &harness,
+        DEST_8443,
+        upstream.addr,
+        roots_of(&upstream_ca),
+        false,
+        Duration::from_secs(5),
+    )
+    .await;
+    let mut client = TcpStream::connect(proxy_addr).await.unwrap();
+    // Head and body arrive in separate writes.
+    client
+        .write_all(b"POST https://api.example.test:8443/v1/chat HTTP/1.1\r\nHost: api.example.test:8443\r\nContent-Length: 5\r\n\r\n")
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    client.write_all(b"hello").await.unwrap();
+    let mut buf = vec![0u8; 1024];
+    let n = client.read(&mut buf).await.unwrap();
+    let resp = std::str::from_utf8(&buf[..n]).unwrap();
+    assert!(resp.starts_with("HTTP/1.1 200 OK"), "{resp}");
+    let received = upstream.received.lock().unwrap();
+    assert_eq!(received.len(), 1);
+    assert!(contains(&received[0], TEST_SECRET));
+}
+
+#[tokio::test]
+async fn test_plaintext_upstream_only_behind_test_override_toward_loopback() {
+    // With the override and a loopback upstream, plaintext works (the seam).
+    let harness = TestHarness::setup(false).await;
+    let plain = PlantedUpstream::start_plain().await;
+    let (proxy_addr, ca_pem) = start_proxy_for(
+        &harness,
+        DEST_8443,
+        plain.addr,
+        rustls::RootCertStore::empty(),
+        true,
+        Duration::from_secs(5),
+    )
+    .await;
+    let mut tls = tls_over_tunnel(proxy_addr, &ca_pem, DEST_8443).await;
+    tls.write_all(
+        b"POST /v1/chat HTTP/1.1\r\nHost: api.example.test:8443\r\nContent-Length: 2\r\n\r\nhi",
+    )
+    .await
+    .unwrap();
+    let mut buf = vec![0u8; 1024];
+    let n = tls.read(&mut buf).await.unwrap();
+    assert!(std::str::from_utf8(&buf[..n])
+        .unwrap()
+        .starts_with("HTTP/1.1 200 OK"));
+    assert_eq!(plain.received.lock().unwrap().len(), 1);
+
+    // With the override and a non-loopback upstream, the request is refused
+    // before the credential is injected: the session is never authorized.
+    let harness = TestHarness::setup(false).await;
+    let (proxy_addr, ca_pem) = start_proxy_for(
+        &harness,
+        DEST_8443,
+        "192.0.2.1:8443".parse().unwrap(),
+        rustls::RootCertStore::empty(),
+        true,
+        Duration::from_secs(5),
+    )
+    .await;
+    let mut tls = tls_over_tunnel(proxy_addr, &ca_pem, DEST_8443).await;
+    tls.write_all(
+        b"POST /v1/chat HTTP/1.1\r\nHost: api.example.test:8443\r\nContent-Length: 2\r\n\r\nhi",
+    )
+    .await
+    .unwrap();
+    let mut buf = vec![0u8; 1024];
+    let n = tls.read(&mut buf).await.unwrap();
+    let resp = std::str::from_utf8(&buf[..n]).unwrap();
+    assert!(resp.starts_with("HTTP/1.1 502 Bad Gateway"), "{resp}");
+    assert!(resp.contains("Refused: plaintext upstream"), "{resp}");
+    assert!(!resp.contains("SYNTHETIC"));
+}
+
+#[tokio::test]
+async fn test_split_connect_head_is_accepted_at_every_boundary() {
+    let harness = TestHarness::setup(false).await;
+    let upstream_ca = PerRunCa::generate().unwrap();
+    let (cert, key) = upstream_ca.issue_server_cert("api.example.test").unwrap();
+    let upstream = PlantedUpstream::start_tls(cert, key).await;
+    let (proxy_addr, _) = start_proxy_for(
+        &harness,
+        DEST_8443,
+        upstream.addr,
+        roots_of(&upstream_ca),
+        false,
+        Duration::from_secs(5),
+    )
+    .await;
+    let head = format!("CONNECT {DEST_8443} HTTP/1.1\r\nHost: {DEST_8443}\r\n\r\n");
+    for i in 1..head.len() {
+        let mut c = TcpStream::connect(proxy_addr).await.unwrap();
+        c.set_nodelay(true).unwrap();
+        c.write_all(&head.as_bytes()[..i]).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(3)).await;
+        c.write_all(&head.as_bytes()[i..]).await.unwrap();
+        let mut buf = [0u8; 128];
+        let n = c.read(&mut buf).await.unwrap();
+        assert!(
+            std::str::from_utf8(&buf[..n])
+                .unwrap()
+                .starts_with("HTTP/1.1 200 Connection Established"),
+            "split at {i}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_split_tls_records_head_and_body_are_accepted() {
+    let harness = TestHarness::setup(false).await;
+    let upstream_ca = PerRunCa::generate().unwrap();
+    let (cert, key) = upstream_ca.issue_server_cert("api.example.test").unwrap();
+    let upstream = PlantedUpstream::start_tls(cert, key).await;
+    let (proxy_addr, ca_pem) = start_proxy_for(
+        &harness,
+        DEST_8443,
+        upstream.addr,
+        roots_of(&upstream_ca),
+        false,
+        Duration::from_secs(5),
+    )
+    .await;
+    let mut tls = tls_over_tunnel(proxy_addr, &ca_pem, DEST_8443).await;
+    for part in [
+        &b"POST /v1/chat HTTP/1.1\r\nHost: api.exa"[..],
+        &b"mple.test:8443\r\nTransfer-Encoding: chunked\r\n\r\n"[..],
+        &b"5\r\nhel"[..],
+        &b"lo\r\n0\r\n\r\n"[..],
+    ] {
+        tls.write_all(part).await.unwrap();
+        tls.flush().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    let mut buf = vec![0u8; 1024];
+    let n = tls.read(&mut buf).await.unwrap();
+    let resp = std::str::from_utf8(&buf[..n]).unwrap();
+    assert!(resp.starts_with("HTTP/1.1 200 OK"), "{resp}");
+    let received = upstream.received.lock().unwrap();
+    assert_eq!(received.len(), 1);
+    assert!(contains(&received[0], TEST_SECRET));
+    assert!(received[0].ends_with(b"hello"));
+}
+
+#[tokio::test]
+async fn test_split_ambiguous_framing_is_still_rejected() {
+    let harness = TestHarness::setup(false).await;
+    let evil = PlantedUpstream::start_plain().await;
+    let (proxy_addr, ca_pem) = start_proxy_for(
+        &harness,
+        DEST_8443,
+        evil.addr,
+        rustls::RootCertStore::empty(),
+        false,
+        Duration::from_secs(5),
+    )
+    .await;
+    let mut tls = tls_over_tunnel(proxy_addr, &ca_pem, DEST_8443).await;
+    tls.write_all(
+        b"POST /v1/chat HTTP/1.1\r\nHost: api.example.test:8443\r\nContent-Length: 5\r\n",
+    )
+    .await
+    .unwrap();
+    tls.flush().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    tls.write_all(b"Transfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n")
+        .await
+        .unwrap();
+    let mut buf = vec![0u8; 1024];
+    let n = tls.read(&mut buf).await.unwrap();
+    assert!(std::str::from_utf8(&buf[..n])
+        .unwrap()
+        .starts_with("HTTP/1.1 400 Bad Request"));
+    assert_eq!(evil.received.lock().unwrap().len(), 0);
+}
+
+#[tokio::test]
+async fn test_stalled_head_hits_the_deadline_and_is_refused() {
+    let harness = TestHarness::setup(false).await;
+    let evil = PlantedUpstream::start_plain().await;
+    let (proxy_addr, ca_pem) = start_proxy_for(
+        &harness,
+        DEST_8443,
+        evil.addr,
+        rustls::RootCertStore::empty(),
+        false,
+        Duration::from_millis(400),
+    )
+    .await;
+    let mut tls = tls_over_tunnel(proxy_addr, &ca_pem, DEST_8443).await;
+    tls.write_all(b"POST /v1/chat HTTP/1.1\r\nHost: api.exa")
+        .await
+        .unwrap();
+    tls.flush().await.unwrap();
+    let mut buf = vec![0u8; 1024];
+    let n = tls.read(&mut buf).await.unwrap();
+    assert!(std::str::from_utf8(&buf[..n])
+        .unwrap()
+        .starts_with("HTTP/1.1 408 Request Timeout"));
+    assert_eq!(evil.received.lock().unwrap().len(), 0);
+}
+
+#[tokio::test]
+async fn test_oversized_head_is_refused_with_400() {
+    let harness = TestHarness::setup(false).await;
+    let evil = PlantedUpstream::start_plain().await;
+    let (proxy_addr, ca_pem) = start_proxy_for(
+        &harness,
+        DEST_8443,
+        evil.addr,
+        rustls::RootCertStore::empty(),
+        false,
+        Duration::from_secs(5),
+    )
+    .await;
+    let mut tls = tls_over_tunnel(proxy_addr, &ca_pem, DEST_8443).await;
+    let mut req = b"GET /v1/chat HTTP/1.1\r\nHost: api.example.test:8443\r\nX-Pad: ".to_vec();
+    req.extend(std::iter::repeat_n(b'a', 70_000));
+    req.extend_from_slice(b"\r\n\r\n");
+    tls.write_all(&req).await.unwrap();
+    let mut buf = vec![0u8; 1024];
+    let n = tls.read(&mut buf).await.unwrap();
+    assert!(std::str::from_utf8(&buf[..n])
+        .unwrap()
+        .starts_with("HTTP/1.1 400 Bad Request"));
+    assert_eq!(evil.received.lock().unwrap().len(), 0);
 }
