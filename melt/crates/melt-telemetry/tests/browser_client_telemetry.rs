@@ -93,7 +93,9 @@ fn page_response() -> melt_http::Response {
         header::CONTENT_TYPE,
         header::HeaderValue::from_static("text/html; charset=utf-8"),
     );
-    SetCookie::new(SESSION_COOKIE, SESSION).unwrap().apply(&mut res);
+    SetCookie::new(SESSION_COOKIE, SESSION)
+        .unwrap()
+        .apply(&mut res);
     res
 }
 
@@ -199,7 +201,9 @@ async fn chromium_page_reports_load_api_call_and_error_with_the_session_tenant()
     let pg = tokio::task::spawn_blocking(|| start()).await.unwrap();
     let pg = Arc::new(pg);
     let p2 = pg.clone();
-    let collector = tokio::task::spawn_blocking(move || start_collector(&p2)).await.unwrap();
+    let collector = tokio::task::spawn_blocking(move || start_collector(&p2))
+        .await
+        .unwrap();
     let endpoint = collector.endpoint();
 
     let telemetry = Arc::new(
@@ -226,17 +230,28 @@ async fn chromium_page_reports_load_api_call_and_error_with_the_session_tenant()
         let mut s = BrowserSession::open(&url, &LaunchOptions::default()).expect("open Chromium");
         s.set_call_timeout(Duration::from_secs(60));
         s.navigate(&url).expect("the page loads");
-        s.click_element("button", "Load orders").expect("click load");
-        s.wait_for("status", "loaded 3 orders", wait).expect("the API call finishes");
-        s.click_element("button", "Break page").expect("click break");
+        s.click_element("button", "Load orders")
+            .expect("click load");
+        s.wait_for("status", "loaded 3 orders", wait)
+            .expect("the API call finishes");
+        s.click_element("button", "Break page")
+            .expect("click break");
         s.wait_for("status", "broken", wait).unwrap();
-        s.click_element("button", "Forge tenant").expect("click forge");
-        s.wait_for("status", "forged 204", wait).expect("the forged body is accepted but rebuilt");
+        s.click_element("button", "Forge tenant")
+            .expect("click forge");
+        s.wait_for("status", "forged 204", wait)
+            .expect("the forged body is accepted but rebuilt");
         let _ = s.eval("window.meltTelemetry.flush().then(() => 'ok')");
         let rows = wait_for_spans(&pg2, |rows| {
-            ["browser.page_load", "browser.api_call", "browser.error", "forged.span", "melt.http.request"]
-                .iter()
-                .all(|n| !named(rows, n).is_empty())
+            [
+                "browser.page_load",
+                "browser.api_call",
+                "browser.error",
+                "forged.span",
+                "melt.http.request",
+            ]
+            .iter()
+            .all(|n| !named(rows, n).is_empty())
                 && named(rows, "melt.http.request").len() >= 2
         });
         drop(s);
@@ -253,14 +268,29 @@ async fn chromium_page_reports_load_api_call_and_error_with_the_session_tenant()
         assert!(!found.is_empty(), "no {name} span stored: {rows:#?}");
         for r in found {
             assert_eq!(cell(r, 1), A, "{name} carries the session tenant");
-            assert!(cell(r, 6).contains("\"melt.tier\": \"client\""), "{name}: {}", cell(r, 6));
+            assert!(
+                cell(r, 6).contains("\"melt.tier\": \"client\""),
+                "{name}: {}",
+                cell(r, 6)
+            );
         }
     }
     let error = named(&rows, "browser.error")[0];
     assert_eq!(cell(error, 7), "2", "the error span is an error span");
-    assert!(!cell(error, 5).contains("ada.lovelace"), "the email is scrubbed: {}", cell(error, 5));
-    assert!(cell(error, 5).contains("exception.type"), "{}", cell(error, 5));
-    assert!(!cell(named(&rows, "browser.api_call")[0], 5).contains("customer=ada"), "the query string is not sent");
+    assert!(
+        !cell(error, 5).contains("ada.lovelace"),
+        "the email is scrubbed: {}",
+        cell(error, 5)
+    );
+    assert!(
+        cell(error, 5).contains("exception.type"),
+        "{}",
+        cell(error, 5)
+    );
+    assert!(
+        !cell(named(&rows, "browser.api_call")[0], 5).contains("customer=ada"),
+        "the query string is not sent"
+    );
 
     // One trace holds the browser API span and the server span of the same call, joined by trace context.
     let api: Vec<_> = named(&rows, "browser.api_call")
@@ -271,23 +301,39 @@ async fn chromium_page_reports_load_api_call_and_error_with_the_session_tenant()
     let (trace, browser_span) = (cell(api[0], 2), cell(api[0], 3));
     let server_span = rows
         .iter()
-        .find(|r| cell(r, 0) == "melt.http.request" && cell(r, 2) == trace && cell(r, 4) == browser_span)
-        .unwrap_or_else(|| panic!("no server span is a child of the browser span in trace {trace}: {rows:#?}"));
-    assert!(cell(server_span, 5).contains("/api/orders"), "{}", cell(server_span, 5));
+        .find(|r| {
+            cell(r, 0) == "melt.http.request" && cell(r, 2) == trace && cell(r, 4) == browser_span
+        })
+        .unwrap_or_else(|| {
+            panic!("no server span is a child of the browser span in trace {trace}: {rows:#?}")
+        });
     assert!(
-        rows.iter().any(|r| cell(r, 0) == "browser.page_load" && cell(r, 2) == trace),
+        cell(server_span, 5).contains("/api/orders"),
+        "{}",
+        cell(server_span, 5)
+    );
+    assert!(
+        rows.iter()
+            .any(|r| cell(r, 0) == "browser.page_load" && cell(r, 2) == trace),
         "the page-load span is in the same trace"
     );
 
     // Defeat run: the page forged tenant B, a service name and a user. The stored span is the session's.
     let forged = named(&rows, "forged.span");
     assert_eq!(forged.len(), 1);
-    assert_eq!(cell(forged[0], 1), A, "the forged tenant field did not decide the tenant");
+    assert_eq!(
+        cell(forged[0], 1),
+        A,
+        "the forged tenant field did not decide the tenant"
+    );
     let all = format!("{} {}", cell(forged[0], 5), cell(forged[0], 6));
     for bad in ["tenant-b", "forged-service", "forged-user"] {
         assert!(!all.contains(bad), "{bad} reached the store: {all}");
     }
-    assert!(rows.iter().all(|r| cell(r, 1) != B), "tenant B stored nothing");
+    assert!(
+        rows.iter().all(|r| cell(r, 1) != B),
+        "tenant B stored nothing"
+    );
     drop(collector);
 }
 
@@ -299,7 +345,9 @@ async fn capturing_receiver() -> (String, Arc<Mutex<Vec<String>>>, oneshot::Send
         let sink = sink.clone();
         async move {
             let body = req.read_body(1 << 20).await.unwrap();
-            sink.lock().unwrap().push(String::from_utf8_lossy(&body).into_owned());
+            sink.lock()
+                .unwrap()
+                .push(String::from_utf8_lossy(&body).into_owned());
             melt_http::text(StatusCode::OK, "{}")
         }
     });
@@ -308,12 +356,23 @@ async fn capturing_receiver() -> (String, Arc<Mutex<Vec<String>>>, oneshot::Send
 }
 
 async fn post(base: &str, cookie: Option<&str>, ctype: &str, body: Vec<u8>) -> u16 {
-    let mut req = melt_http::request(Method::POST, &format!("{base}{TRACES_ROUTE}"), full(body)).unwrap();
-    req.headers_mut().insert(header::CONTENT_TYPE, header::HeaderValue::from_str(ctype).unwrap());
+    let mut req =
+        melt_http::request(Method::POST, &format!("{base}{TRACES_ROUTE}"), full(body)).unwrap();
+    req.headers_mut().insert(
+        header::CONTENT_TYPE,
+        header::HeaderValue::from_str(ctype).unwrap(),
+    );
     if let Some(c) = cookie {
-        req.headers_mut().insert(header::COOKIE, header::HeaderValue::from_str(c).unwrap());
+        req.headers_mut()
+            .insert(header::COOKIE, header::HeaderValue::from_str(c).unwrap());
     }
-    melt_http::Client::builder().build().send(req, None).await.unwrap().status().as_u16()
+    melt_http::Client::builder()
+        .build()
+        .send(req, None)
+        .await
+        .unwrap()
+        .status()
+        .as_u16()
 }
 
 fn span_body(name: &str) -> Vec<u8> {
@@ -326,7 +385,9 @@ fn span_body(name: &str) -> Vec<u8> {
     .into_bytes()
 }
 
-async fn endpoint_with_receiver(rate: Option<melt_auth::ratelimit::BucketConfig>) -> (String, Arc<Mutex<Vec<String>>>, Vec<oneshot::Sender<()>>) {
+async fn endpoint_with_receiver(
+    rate: Option<melt_auth::ratelimit::BucketConfig>,
+) -> (String, Arc<Mutex<Vec<String>>>, Vec<oneshot::Sender<()>>) {
     let (receiver, seen, stop_receiver) = capturing_receiver().await;
     let mut cfg = ClientTelemetryConfig::new(&receiver, vec![(A.into(), A_TOKEN.into())]);
     if let Some(rate) = rate {
@@ -346,11 +407,22 @@ async fn email_in_a_name_is_scrubbed() {
     let body = span_body(&name);
     // Control: the body the browser sends does hold the address, so this test can see a leak.
     assert!(String::from_utf8_lossy(&body).contains(EMAIL));
-    assert_eq!(post(&base, Some(COOKIE), "application/json", body).await, 204);
+    assert_eq!(
+        post(&base, Some(COOKIE), "application/json", body).await,
+        204
+    );
     let seen = seen.lock().unwrap();
     assert_eq!(seen.len(), 1, "the sanitized body reached the receiver");
-    assert!(!seen[0].contains("ada.lovelace"), "an email reached the receiver: {}", seen[0]);
-    assert!(seen[0].contains("open "), "the span is still forwarded: {}", seen[0]);
+    assert!(
+        !seen[0].contains("ada.lovelace"),
+        "an email reached the receiver: {}",
+        seen[0]
+    );
+    assert!(
+        seen[0].contains("open "),
+        "the span is still forwarded: {}",
+        seen[0]
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -358,22 +430,44 @@ async fn an_oversized_body_is_refused_and_not_forwarded() {
     let (base, seen, _stop) = endpoint_with_receiver(None).await;
     let big = span_body(&"x".repeat(DEFAULT_MAX_BODY + 1));
     assert!(big.len() > DEFAULT_MAX_BODY);
-    assert_eq!(post(&base, Some(COOKIE), "application/json", big).await, 413);
+    assert_eq!(
+        post(&base, Some(COOKIE), "application/json", big).await,
+        413
+    );
     assert!(seen.lock().unwrap().is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn no_session_and_wrong_content_type_are_refused() {
     let (base, seen, _stop) = endpoint_with_receiver(None).await;
-    assert_eq!(post(&base, None, "application/json", span_body("p")).await, 401);
-    assert_eq!(post(&base, Some("sid=forged"), "application/json", span_body("p")).await, 401);
-    assert_eq!(post(&base, Some(COOKIE), "text/plain", span_body("p")).await, 415);
+    assert_eq!(
+        post(&base, None, "application/json", span_body("p")).await,
+        401
+    );
+    assert_eq!(
+        post(
+            &base,
+            Some("sid=forged"),
+            "application/json",
+            span_body("p")
+        )
+        .await,
+        401
+    );
+    assert_eq!(
+        post(&base, Some(COOKIE), "text/plain", span_body("p")).await,
+        415
+    );
     assert!(seen.lock().unwrap().is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_burst_from_one_principal_is_rate_limited() {
-    let rate = melt_auth::ratelimit::BucketConfig { capacity: 3, refill_per_sec: 0.001, max_keys: 100 };
+    let rate = melt_auth::ratelimit::BucketConfig {
+        capacity: 3,
+        refill_per_sec: 0.001,
+        max_keys: 100,
+    };
     let (base, seen, _stop) = endpoint_with_receiver(Some(rate)).await;
     let mut codes = Vec::new();
     for _ in 0..6 {
@@ -393,7 +487,10 @@ async fn the_browser_module_is_served_as_javascript() {
         .await
         .unwrap();
     assert_eq!(res.status(), 200);
-    assert!(res.header("content-type").unwrap().starts_with("text/javascript"));
+    assert!(res
+        .header("content-type")
+        .unwrap()
+        .starts_with("text/javascript"));
     let body = res.bytes(1 << 20).await.unwrap();
     let js = String::from_utf8(body.to_vec()).unwrap();
     assert!(js.contains("traceparent") && js.contains("/telemetry/v1/traces"));

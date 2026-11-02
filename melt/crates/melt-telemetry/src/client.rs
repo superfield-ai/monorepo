@@ -210,7 +210,12 @@ impl ClientTelemetry {
         }
         let body = match req.read_body(self.max_body).await {
             Ok(b) => b,
-            Err(e) => return text(e.status().as_u16(), "request body is too large or unreadable"),
+            Err(e) => {
+                return text(
+                    e.status().as_u16(),
+                    "request body is too large or unreadable",
+                )
+            }
         };
         let clean = match self.sanitize(&who, &body) {
             Ok(c) => c,
@@ -261,7 +266,12 @@ impl ClientTelemetry {
                 .into_iter()
                 .flatten()
             {
-                for s in ss.get("spans").and_then(Value::as_array).into_iter().flatten() {
+                for s in ss
+                    .get("spans")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                {
                     if spans.len() >= MAX_SPANS {
                         break 'all;
                     }
@@ -274,13 +284,9 @@ impl ClientTelemetry {
         if spans.is_empty() {
             return Err(Refusal::new(400, "body holds no valid span"));
         }
-        let resource = conv::Resource::new(
-            "melt-browser",
-            &self.version,
-            &who.tenant,
-            &self.project,
-        )
-        .with_tier(conv::TIER_CLIENT);
+        let resource =
+            conv::Resource::new("melt-browser", &self.version, &who.tenant, &self.project)
+                .with_tier(conv::TIER_CLIENT);
         let pseudo = resource.pseudonymize(&who.principal);
         Ok(json!({ "resourceSpans": [{
             "resource": { "attributes": [
@@ -377,7 +383,10 @@ fn rebuild_span(s: &Value) -> Option<Value> {
             continue;
         }
         let value = kv.get("value");
-        if let Some(text) = value.and_then(|v| v.get("stringValue")).and_then(Value::as_str) {
+        if let Some(text) = value
+            .and_then(|v| v.get("stringValue"))
+            .and_then(Value::as_str)
+        {
             attributes.push(string_attr(key, &clean_text(text, MAX_TEXT)));
         } else if let Some(n) = value.and_then(|v| v.get("intValue")).and_then(|v| match v {
             Value::String(s) => s.parse::<i64>().ok(),
@@ -395,7 +404,10 @@ fn rebuild_span(s: &Value) -> Option<Value> {
     };
     let mut st = Map::new();
     st.insert("code".into(), json!(code));
-    if let Some(m) = status.and_then(|v| v.get("message")).and_then(Value::as_str) {
+    if let Some(m) = status
+        .and_then(|v| v.get("message"))
+        .and_then(Value::as_str)
+    {
         st.insert("message".into(), json!(clean_text(m, MAX_TEXT)));
     }
     out.insert("status".into(), Value::Object(st));
@@ -463,14 +475,20 @@ mod tests {
     #[test]
     fn a_body_over_the_cap_is_refused() {
         let big = vec![b' '; DEFAULT_MAX_BODY + 1];
-        assert_eq!(endpoint().sanitize(&session(), &big).unwrap_err().status, 413);
+        assert_eq!(
+            endpoint().sanitize(&session(), &big).unwrap_err().status,
+            413
+        );
     }
 
     #[test]
     fn malformed_spans_are_dropped() {
         let bad = json!({"traceId": "0".repeat(32)});
         assert_eq!(
-            endpoint().sanitize(&session(), &body("p", bad)).unwrap_err().status,
+            endpoint()
+                .sanitize(&session(), &body("p", bad))
+                .unwrap_err()
+                .status,
             400
         );
     }
