@@ -1,14 +1,16 @@
 # evals/
 
+> **Removed, 2 November 2026.** The `sf-eval` runner crate that this page describes is deleted (`sf-remove-unused-crates`). Read what follows as the design record. The scenario data and the Tier-2 gate scripts stay.
+
 Evaluations of the Superfield **AI processes** — the autonomous gardening loop
 that turns intent into software. This is the home of our equivalent of an
 end-to-end test: the artifacts that confirm a user is getting what they expect
 from running the appliance.
 
-> **Specs here, code in `crates/sf-eval`.** This tree holds the scenario data
+> **Specs here, code in the removed `sf-eval` crate.** This tree holds the scenario data
 > and the markdown specs for each runner/grader; the Rust grader library + the
 > `sf-eval` live-runner binary that execute them live in
-> [`crates/sf-eval`](../crates/sf-eval/) (issue #748). Run outputs land in
+> the removed `sf-eval` crate (issue #748). Run outputs land in
 > `results/` (gitignored). See [`docs/eval-design.md`](../docs/eval-design.md)
 > for the full design and the Tier 0–3 pyramid.
 
@@ -85,7 +87,7 @@ The Tier-2 corpus driver (docs/eval-design.md sequencing item 2, #863,
 `sf-eval corpus` — see below) runs **every** scenario under
 `evals/scenarios/`, not just `todo-app`. What counts as a discoverable
 scenario is a pinned contract, implemented as
-[`sf_eval::discover_scenarios`](../crates/sf-eval/src/corpus.rs) — a
+`sf_eval::discover_scenarios` — a
 directory under `evals/scenarios/` qualifies iff it has:
 
 - a `README.md` at the scenario root (the spec, as above),
@@ -99,20 +101,20 @@ scenario directory cannot quietly drop out of the corpus run. This is the
 layout the `icp-fidelity` scenario (#865) mirrors so it is enumerable by the
 same driver without a special case. A fixture corpus proving both a
 discoverable green and red scenario lives at
-[`crates/sf-eval/tests/fixtures/corpus/`](../crates/sf-eval/tests/fixtures/corpus/)
+the removed `sf-eval` crate
 for #864's nightly-workflow gate-script development.
 
 ## Corpus aggregate `result.json` envelope (Tier-2 corpus)
 
 Layered on top of (never replacing) the per-scenario `result.json` convention
 (issue #780), the corpus driver additionally emits one aggregate envelope with
-exactly one [`sf_eval::ScenarioVerdict`](../crates/sf-eval/src/corpus.rs) per
+exactly one `sf_eval::ScenarioVerdict` per
 enumerated scenario — `green`/`red`, with a `failing_stage` named whenever a
 scenario is red — and the harness process exits `0` iff every scenario is
 green. See
-[`crates/sf-eval/tests/fixtures/corpus/result.green.json`](../crates/sf-eval/tests/fixtures/corpus/result.green.json)
+the removed `sf-eval` crate
 and
-[`result.mixed.json`](../crates/sf-eval/tests/fixtures/corpus/result.mixed.json)
+`result.mixed.json`
 for example envelopes.
 
 ## Invoking the corpus driver (`sf-eval corpus`)
@@ -130,7 +132,7 @@ appliance and live model endpoint — seeds the scenario's intent and observes
 it through [`sf-eval run`](runners/live.md) (the existing Tier-2 live runner:
 deterministic floor, poll-and-grade, emit). "Reset" between scenarios is
 implicit: each scenario gets a fresh workspace id, so there is no shared state
-to clear. One [`ScenarioVerdict`](../crates/sf-eval/src/corpus.rs) is recorded
+to clear. One `ScenarioVerdict` is recorded
 per scenario — green, or red naming the failing stage
 (`deterministic_floor`, `rungs`, `seed`, `process_error`) — aggregated into
 `<results-root>/corpus-result.json`. The process exits `0` iff every scenario
@@ -142,10 +144,10 @@ live model endpoint **before** any scenario executes — unreachable fails the
 whole corpus loud (every scenario recorded red, `endpoint_unreachable`, no
 skip). `--scenario-cmd <path>` overrides the per-scenario execution command
 (used by the hermetic tests in
-[`crates/sf-eval/tests/corpus_harness.rs`](../crates/sf-eval/tests/corpus_harness.rs)
+the removed `sf-eval` crate
 to exercise the aggregation/exit-code/failing-stage/enumeration/unreachable-
 endpoint behaviour without a live model or database — see
-[`crates/sf-eval/src/corpus_runner.rs`](../crates/sf-eval/src/corpus_runner.rs)
+the removed `sf-eval` crate
 for the driver).
 
 Nothing schedules this invocation. The nightly GitHub Actions workflow that did

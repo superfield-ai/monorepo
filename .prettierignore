@@ -9,7 +9,6 @@ crates/fastenv/tests/fixtures/gha/
 # Test fixtures and templates whose content is asserted byte-for-byte or copied
 # verbatim by tests; formatting them would break the tests that depend on their
 # exact layout (issue #903).
-crates/sf-eval/tests/fixtures/corpus/
 tests/fixtures/
 
 # Dev-scout workproduct artifacts: temporary seam reports that gate implementation
