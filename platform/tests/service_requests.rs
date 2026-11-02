@@ -1836,7 +1836,8 @@ fn security_rejections_foreign_digests_malicious_paths_and_submodules() {
         &json!({ "repository": "app", "commit_sha": link_sha, "profile": "default" }),
     );
     assert_eq!(link_req.status, 422, "{}", link_req.body);
-    assert_eq!(link_req.json()["error"], "symlink_escape_rejected");
+    assert_eq!(link_req.json()["error"], "symlink_rejected");
+    assert_eq!(link_req.json()["path"], "evil_link");
 }
 
 /// Simulated crash during publication preserves snapshot and allows retry.

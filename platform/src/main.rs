@@ -39,6 +39,7 @@ mod release;
 mod requests;
 mod reviewed_dataset;
 mod seed;
+mod snapshot_admit;
 mod surfaces;
 mod task_executor;
 mod telemetry;

@@ -547,7 +547,12 @@ impl TaskExecutor {
                     if let Some(parent) = to.parent() {
                         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
                     }
-                    fs::copy(files_dir.join(&f.path), &to).map_err(|e| e.to_string())?;
+                    // One copy of the bytes: the staged file is a hard link to the retained snapshot's file, so it
+                    // shares the inode and the executable bit. Another filesystem cannot link, so only then copy.
+                    let from = files_dir.join(&f.path);
+                    if fs::hard_link(&from, &to).is_err() {
+                        fs::copy(&from, &to).map_err(|e| e.to_string())?;
+                    }
                 }
                 fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
                 fs::rename(&tmp, &dest).map_err(|e| e.to_string())?;

@@ -775,7 +775,7 @@ pub(crate) fn verify_snapshot(
     let mut hasher = Sha256::new();
     hasher.update(format!("tree:{}\n", m.tree_sha));
     for f in &files {
-        hasher.update(format!("{}:{}:{}\n", f.path, f.size_bytes, f.sha256));
+        hasher.update(f.digest_line());
     }
     if hex::encode(hasher.finalize()) != op.manifest_digest {
         return Err("snapshot manifest digest does not recompute".into());
