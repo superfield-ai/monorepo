@@ -74,9 +74,8 @@ fn start_collector(pg: &TestPg) -> Collector {
         (RETENTION_KEY, "1h".into()),
         (PRUNE_INTERVAL_KEY, "1h".into()),
     ];
-    let cfg =
-        CollectorConfig::from_config(&Config::from_pairs(pairs), &|_| Err("no file".into()))
-            .unwrap();
+    let cfg = CollectorConfig::from_config(&Config::from_pairs(pairs), &|_| Err("no file".into()))
+        .unwrap();
     Collector::start(cfg, |_| {}).unwrap()
 }
 
@@ -148,7 +147,10 @@ fn two_tenants_keep_the_same_trace_and_span_ids_and_each_reads_only_its_own() {
             "select tenant, name from episodes.spans order by tenant",
             &[]
         ),
-        vec![vec![cell(A), cell("a.first")], vec![cell(B), cell("b.first")]],
+        vec![
+            vec![cell(A), cell("a.first")],
+            vec![cell(B), cell("b.first")]
+        ],
         "tenant B's valid insert is not dropped by tenant A's earlier pair"
     );
     for (tenant, name) in [(A, "a.first"), (B, "b.first")] {
@@ -169,7 +171,10 @@ fn two_tenants_keep_the_same_trace_and_span_ids_and_each_reads_only_its_own() {
             "select tenant, name from episodes.spans order by tenant",
             &[]
         ),
-        vec![vec![cell(A), cell("a.first")], vec![cell(B), cell("b.first")]]
+        vec![
+            vec![cell(A), cell("a.first")],
+            vec![cell(B), cell("b.first")]
+        ]
     );
 }
 
@@ -179,8 +184,10 @@ fn a_database_with_the_legacy_key_converges_and_keeps_its_rows() {
     init_roles(&pg);
     // The schema as it was before the tenant joined the key, holding rows from two tenants.
     let mut a = admin(&pg);
+    // Recent times, so the collector's start-up prune keeps them.
+    let n = now();
     a.batch_execute(
-        "CREATE SCHEMA IF NOT EXISTS episodes;
+        &"CREATE SCHEMA IF NOT EXISTS episodes;
          CREATE TABLE episodes.spans (
             trace_id TEXT NOT NULL, span_id TEXT NOT NULL, parent_span_id TEXT, name TEXT NOT NULL,
             kind SMALLINT NOT NULL DEFAULT 0, start_unix_nano BIGINT NOT NULL, end_unix_nano BIGINT NOT NULL,
@@ -189,13 +196,17 @@ fn a_database_with_the_legacy_key_converges_and_keeps_its_rows() {
             events JSONB NOT NULL DEFAULT '[]', tenant TEXT NOT NULL DEFAULT '',
             PRIMARY KEY (trace_id, span_id));
          INSERT INTO episodes.spans (trace_id, span_id, name, start_unix_nano, end_unix_nano, tenant)
-            VALUES ('11111111111111111111111111111111', '1111111111111111', 'legacy.a', 1, 2, 'tenant-a'),
-                   ('22222222222222222222222222222222', '2222222222222222', 'legacy.b', 1, 2, 'tenant-b'),
-                   ('33333333333333333333333333333333', '3333333333333333', 'legacy.none', 1, 2, '')",
+            VALUES ('11111111111111111111111111111111', '1111111111111111', 'legacy.a', {n}, {n}, 'tenant-a'),
+                   ('22222222222222222222222222222222', '2222222222222222', 'legacy.b', {n}, {n}, 'tenant-b'),
+                   ('33333333333333333333333333333333', '3333333333333333', 'legacy.none', {n}, {n}, '')"
+            .replace("{n}", &n.to_string()),
     )
     .unwrap();
     let key = "select string_agg(a.attname, ',' order by array_position(c.conkey, a.attnum)) from pg_constraint c join pg_attribute a on a.attrelid = c.conrelid and a.attnum = any(c.conkey) where c.conrelid = 'episodes.spans'::regclass and c.contype = 'p'";
-    assert_eq!(rows(&pg, key, &[])[0][0].as_deref(), Some("trace_id,span_id"));
+    assert_eq!(
+        rows(&pg, key, &[])[0][0].as_deref(),
+        Some("trace_id,span_id")
+    );
 
     let admin_opts = opts(&pg, USER, &pg.password, "superfield_app");
     seed(&admin_opts, "app_rw").unwrap();
@@ -270,15 +281,17 @@ fn every_text_field_is_scrubbed_from_otlp_receive_to_persistence() {
     }]});
     post(&c, LOGS_PATH, A_TOKEN, &logs);
 
-    let stored = rows(
-        &pg,
-        "select severity_text from episodes.logs",
-        &[],
-    );
+    let stored = rows(&pg, "select severity_text from episodes.logs", &[]);
     assert_eq!(stored.len(), 1, "the log was stored");
     let severity = stored[0][0].clone().unwrap();
-    assert!(!severity.contains("example.com"), "severity_text: {severity}");
-    assert!(severity.starts_with("INFO"), "the level survives: {severity}");
+    assert!(
+        !severity.contains("example.com"),
+        "severity_text: {severity}"
+    );
+    assert!(
+        severity.starts_with("INFO"),
+        "the level survives: {severity}"
+    );
 
     // No text column of either table holds the address.
     for (table, cols) in [
