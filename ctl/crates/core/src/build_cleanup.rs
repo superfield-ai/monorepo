@@ -596,7 +596,10 @@ pub fn sweep_tmp_targets(
         }
         // Re-check just before deleting: a build may have started since.
         if let Some(why) = live(&t.dir).or_else(|| build_running(&t.dir, now)) {
-            lines.push(format!("  kept: build running ({why}): {}", t.dir.display()));
+            lines.push(format!(
+                "  kept: build running ({why}): {}",
+                t.dir.display()
+            ));
             continue;
         }
         match std::fs::remove_dir_all(&t.dir) {
