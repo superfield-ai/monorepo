@@ -1,22 +1,30 @@
 # Source inventory
 
-Snapshot: 2026-09-30. Counts come from parsing the files in Blueprint; they are not estimates of usable training examples.
+Snapshot: 2026-11-02. Counts come from parsing the files in Blueprint; they are not estimates of usable training examples.
 
 ## Canonical and supporting material
 
 | Source | Current contents | Intended dataset role |
 | --- | --- | --- |
-| `rules/blueprints/*.yaml` | 14 files, 889 rules | Canonical, stack-independent rule records. |
-| `rules/implementations/rs/*.yaml` | 12 files, 255 rules | Rust implementation records. `state-machine-rs.yaml` is also the orchestrator definition. Its `rules` list holds IMPL-SM-RS-001 to -010 for the state kinds and hard gates. |
-| `rules/implementations/ts/*.yaml` | 9 files, 250 rules | TypeScript implementation records. |
-| `rules/graph.yaml` | Generated index for 1,372 rule nodes and their edges | Derived lookup and provenance aid; do not count as independent examples. |
+| `rules/blueprints/*.yaml` | 15 files, 1,046 rules | Canonical, stack-independent rule records. |
+| `rules/implementations/rs/*.yaml` | 12 files, 258 rules | Rust implementation records. `state-machine-rs.yaml` is also the orchestrator definition. Its `rules` list holds IMPL-SM-RS-001 to -010 for the state kinds and hard gates. |
+| `rules/implementations/ts/*.yaml` | 10 files, 297 rules | TypeScript implementation records. |
+| `rules/graph.yaml` | Generated index for 1,601 rule nodes and their edges | Derived lookup and provenance aid; do not count as independent examples. |
 | `rules/changelog.yaml` | Rule change history | Version and deprecation context; not an answer label by itself. |
 | `examples/` | Workflow YAML, CI templates, hooks, and PR template | Candidate scenarios and artifacts after review; examples may restate rules and must be grouped with their source family during splitting. |
 | `development/` and `docs/technical/` | Interview, state-machine, and UX working documents | Context only until each document's authority and currency are reviewed. |
 
-The 1,372 rules comprise 129 threats, 121 principles, 140 design patterns, 32 architectures, 343 checklists, 116 antipatterns, and 491 implementation records. Four rules are marked deprecated. Rule links include `depends_on`, `mitigates`, `refines`, `verifies`, `contradicts`, `implements`, `violates`, and `triggers`.
+The 1,601 rules comprise 148 threats, 161 principles, 191 design patterns, 35 architectures, 369 checklists, 144 antipatterns, and 553 implementation records. Six rules are marked deprecated. Rule links include `depends_on`, `mitigates`, `refines`, `verifies`, `contradicts`, `implements`, `violates`, and `triggers`.
 
 The validator checks YAML parsing, duplicate hashes and numbers, link targets, and agreement between the rule sources and generated graph. After making its path repository-relative, `bun validate_rules.ts` passes all nine checks, including the rule record format check. It does not yet verify semantic correctness, source rights, label quality, or training split leakage. `rules/implementations/rs/state-machine-rs.yaml` carries both rule records (its `rules` list) and the orchestrator definition (its other top-level keys); exporters read only the `rules` list.
+
+## Imported sources
+
+| Source | Commit | Rules | Rights |
+| --- | --- | --- | --- |
+| A private static web front-end repository in the owner's org | `c6a87598` | `rules/blueprints/web.yaml` (domain WEB): 146 rules, being 18 threats, 35 principles, 45 design patterns, 3 architectures, 20 checklists, and 25 antipatterns. `rules/implementations/ts/web-ts.yaml` (domain IMPL-WEB): 45 implementation records. Changelog version 31. | The owner stated on 2 November 2026 that the source is the owner's private repository. |
+
+The WEB rules come from that repository's `docs/architecture.md`, `requirements.md`, `specification.md`, `testing.md`, `engineering-handbook.md`, `code-review-guide.md`, and `stack-experiments.md`. Its `docs/archive/` and `docs/code-reviews/` were read as context only, as the source of the rejected designs the antipatterns record. Product-specific content, the per-row status of its specification, and its dated experiment measurements were not imported. Rule text names neither the product nor the organisation.
 
 ## Provenance and use policy
 
