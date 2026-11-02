@@ -1,0 +1,11 @@
+<h1 class="screen-heading" tabindex="-1">Record</h1>
+<p x-show="loading">Loading the record...</p>
+<p x-show="failed" class="error" role="alert" x-text="message"></p>
+<dl x-show="loaded">
+  <dt>Id</dt>
+  <dd x-text="id"></dd>
+  <dt>Title</dt>
+  <dd x-text="title"></dd>
+  <dt>Status</dt>
+  <dd x-text="status"></dd>
+</dl>

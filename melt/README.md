@@ -23,6 +23,8 @@ Agents make software cheap to write. A vendor dependency now costs more than it 
 | Agent graphs | LangGraph, Temporal | `melt-flow` |
 | Web pages and server-driven UI | none, wham is the starting point | `melt-ui`, with [wham](../wham) as the exemplar wasm renderer in `examples/wham-demo` |
 
+**Reference web UI, 2 November 2026:** [`examples/web-reference`](examples/web-reference) is the reference web UI. It is a plain HTML and Alpine.js bundle built to the Blueprint WEB rules and served by `melt-http`, with `melt-auth` sessions, a `melt-cred` outside call, a Chord surface from `studio/chord-client-js` that Vamp checks, and browser and server telemetry in the `anomaly` store. Go-to-market demos start from it ([strategy](../docs/engineering-strategy.md)).
+
 ## Docs
 
 This README and the [plan](docs/plan.md) set Melt's direction. Only [decisions](docs/decisions.md) changes it. Each change there names the owner's decision and its date. Every other document follows these.

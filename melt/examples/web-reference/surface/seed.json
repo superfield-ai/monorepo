@@ -1,0 +1,62 @@
+{
+  "documents": [
+    {
+      "id": "d1",
+      "title": "Project Charter",
+      "body": "# Project Charter\n\n## Overview\nSuperfield Studio renders a declarative domain spec into a working, on-design business application.\n\n## Goals\n- Generate applications from intent\n- Grade quality and completeness separately\n\n## Risks\nLogic creeping into the spec; unbounded component vocabulary.\n",
+      "headings": [
+        {
+          "id": "h1",
+          "text": "Project Charter",
+          "level": 1
+        },
+        {
+          "id": "h2",
+          "text": "Overview",
+          "level": 2
+        },
+        {
+          "id": "h3",
+          "text": "Goals",
+          "level": 2
+        },
+        {
+          "id": "h4",
+          "text": "Risks",
+          "level": 2
+        }
+      ]
+    },
+    {
+      "id": "d2",
+      "title": "Meeting Notes",
+      "body": "# Meeting Notes\n\n## Attendees\nAlice and Bob.\n\n## Decisions\nFreeze the integration contracts before parallel work begins.\n\n## Action Items\n- Author the spec schema\n- Seed deterministic documents\n",
+      "headings": [
+        {
+          "id": "h5",
+          "text": "Meeting Notes",
+          "level": 1
+        },
+        {
+          "id": "h6",
+          "text": "Attendees",
+          "level": 2
+        },
+        {
+          "id": "h7",
+          "text": "Decisions",
+          "level": 2
+        },
+        {
+          "id": "h8",
+          "text": "Action Items",
+          "level": 2
+        }
+      ]
+    }
+  ],
+  "nav": {
+    "docId": "d1",
+    "headingId": null
+  }
+}
