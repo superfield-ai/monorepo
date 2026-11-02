@@ -61,7 +61,7 @@ The server builds a UI model per request and sends it over a small versioned wir
 - HTML renderer, `melt_ui::render_html`.
 - wham renderer, `examples/wham-demo`. The adapter refuses what wham cannot draw, and the HTML view stays (`docs/design/ui.md`).
 
-Both renderers are planned to emit client tier spans to `melt-telemetry`.
+Client tier telemetry is built for the HTML renderer and for any plain HTML page (`melt-telemetry::client`, `docs/design/ui.md`, "Client telemetry"). One browser module with no build step and no vendor SDK sends page-load, navigation, API-call and uncaught-error spans as OTLP/HTTP JSON to a same-origin endpoint on the Melt app. The endpoint takes the tenant and the principal from the session, rebuilds each span from an allowlist, scrubs every text field, bounds size and rate, and forwards to the anomaly receiver. A browser API span is the parent of the server span of the same call by W3C `traceparent`. The wham renderer does not emit spans yet. **Evidence:** `tests/browser_client_telemetry.rs` in `melt-telemetry` drives a real headless Chromium against Postgres.
 
 ## wham
 
@@ -81,7 +81,7 @@ wham is a Superfield library in this monorepo at `wham/` (its standalone reposit
 - Where do probes run so they count as external: another host, another cluster, or another region?
 - How does a probe definition express a multi-step browser journey?
 - Which cryptographic crates are the named exceptions for `melt-cred`, and who reviews that list?
-- Does the client tier mean browser, mobile, or CLI? wham answers browser first.
+- Does the client tier mean browser, mobile, or CLI? Browser is built (HTML pages). Mobile, CLI and the wham canvas are not.
 - Is the melt UI wire format JSON or a compact binary form? JSON is simpler to debug. Binary suits wasm.
 - Which parts of the melt UI model can wham's form model not express? The adapter in the demo answers this.
 - Does the demo depend on wham by path (`../wham`) forever, or by git tag once wham has releases?

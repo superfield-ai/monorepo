@@ -4720,14 +4720,19 @@ name = "melt-telemetry"
 version = "0.1.0"
 dependencies = [
  "anomaly",
+ "cdp-runner",
  "flate2",
+ "http",
  "libc",
+ "melt-auth",
  "melt-core",
  "melt-data",
+ "melt-http",
  "melt-pg",
  "melt-runtime",
  "serde_json",
  "tar",
+ "tokio",
  "tracing",
  "tracing-subscriber",
 ]

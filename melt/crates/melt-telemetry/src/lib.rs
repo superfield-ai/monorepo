@@ -6,11 +6,13 @@
 //! (`collector`, served by the `melt-collector` binary) that puts the `anomaly` OTLP/HTTP receiver on that driver.
 //! `store::trace_query` puts the `anomaly` cross-tier trace query on the same driver for `melt telemetry trace --raw`,
 //! and `store::agent` does the same for the agent commands (`top`, `findings`, `search`, `trace`, `explain`, `changes`, `metrics`).
+//! `client` is the browser tier: the same-origin endpoint and the browser module (`assets/melt-telemetry.js`).
 
 pub use anomaly::{
     agent, bridge, conventions, metrics, model, otlp, query, receiver, rollup, scrub, trace,
 };
 
+pub mod client;
 pub mod collector;
 pub mod exporter;
 pub mod hostmetrics;
