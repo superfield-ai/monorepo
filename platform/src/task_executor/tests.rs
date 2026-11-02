@@ -560,7 +560,12 @@ fn the_staged_source_volume_shares_the_snapshot_files_and_keeps_the_executable_b
         catalog(),
     )
     .with_volume_root(vols.clone());
-    let files_dir = e.root.join("snapshots").join(TENANT).join(SNAP).join("files");
+    let files_dir = e
+        .root
+        .join("snapshots")
+        .join(TENANT)
+        .join(SNAP)
+        .join("files");
     fs::write(files_dir.join("run.sh"), "#!/bin/sh\n").unwrap();
     fs::set_permissions(files_dir.join("run.sh"), fs::Permissions::from_mode(0o755)).unwrap();
     let file = |p: &str, x: bool| SnapshotFile {
@@ -592,6 +597,8 @@ fn the_staged_source_volume_shares_the_snapshot_files_and_keeps_the_executable_b
         let to = fs::metadata(staged.join(name)).unwrap();
         assert_eq!(from.ino(), to.ino(), "{name} is one copy of the bytes");
     }
-    let out = std::process::Command::new(staged.join("run.sh")).status().unwrap();
+    let out = std::process::Command::new(staged.join("run.sh"))
+        .status()
+        .unwrap();
     assert!(out.success(), "the staged run.sh executes");
 }

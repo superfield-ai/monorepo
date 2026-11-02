@@ -60,10 +60,7 @@ fn exec_failed() -> Refusal {
 }
 
 fn over(limit: &str) -> Refusal {
-    (
-        413,
-        json!({ "error": "quota_exceeded", "limit": limit }),
-    )
+    (413, json!({ "error": "quota_exceeded", "limit": limit }))
 }
 
 fn git(repo: &Path) -> Command {
@@ -264,7 +261,10 @@ fn preflight(listing: &[u8], limits: &Limits) -> Result<Vec<Entry>, Refusal> {
                 json!({ "error": "special_entry_rejected", "path": path_str, "mode": mode }),
             ));
         }
-        let size: u64 = parts.get(3).and_then(|s| s.parse().ok()).unwrap_or(u64::MAX);
+        let size: u64 = parts
+            .get(3)
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(u64::MAX);
         if limits.preflight {
             if entries.len() as u64 >= limits.max_entries {
                 return Err(over("snapshot_max_entries"));
@@ -550,7 +550,10 @@ mod tests {
         assert_eq!(status, 413);
         assert_eq!(body["limit"], "snapshot_max_bytes");
         assert_eq!(blobs, 0, "the preflight refuses before any blob is read");
-        assert!(grew < 32 * 1024, "peak grew {grew} KiB against a 128 MiB tree");
+        assert!(
+            grew < 32 * 1024,
+            "peak grew {grew} KiB against a 128 MiB tree"
+        );
         let snaps = f.root.join("snapshots").join(TENANT);
         assert!(
             !snaps.exists() || fs::read_dir(&snaps).unwrap().next().is_none(),
@@ -591,13 +594,19 @@ mod tests {
         l.max_entries = 10;
         let (r, blobs) = f.admit(&sha, &l);
         let (status, body) = r.unwrap_err();
-        assert_eq!((status, &body["limit"]), (413, &json!("snapshot_max_entries")));
+        assert_eq!(
+            (status, &body["limit"]),
+            (413, &json!("snapshot_max_entries"))
+        );
         assert_eq!(blobs, 0);
         let mut l = limits(1 << 20);
         l.max_listing_bytes = 100;
         let (r, blobs) = f.admit(&sha, &l);
         let (status, body) = r.unwrap_err();
-        assert_eq!((status, &body["limit"]), (413, &json!("snapshot_max_tree_bytes")));
+        assert_eq!(
+            (status, &body["limit"]),
+            (413, &json!("snapshot_max_tree_bytes"))
+        );
         assert_eq!(blobs, 0);
     }
 
@@ -622,7 +631,10 @@ mod tests {
             .join("files");
         let out = Command::new(dir.join("run.sh")).output().unwrap();
         assert_eq!(String::from_utf8_lossy(&out.stdout), "ok\n");
-        let mode = fs::metadata(dir.join("plain.txt")).unwrap().permissions().mode();
+        let mode = fs::metadata(dir.join("plain.txt"))
+            .unwrap()
+            .permissions()
+            .mode();
         assert_eq!(mode & 0o111, 0);
         // The digest covers the bit: the same content without it digests differently, and a manifest with
         // no executable file keeps the line format it always had.
@@ -678,7 +690,10 @@ mod tests {
         for (path, body) in &want {
             assert_eq!(&fs::read(dir.join(path)).unwrap(), body, "{path}");
         }
-        assert_eq!(m.size_bytes, want.values().map(|b| b.len() as u64).sum::<u64>());
+        assert_eq!(
+            m.size_bytes,
+            want.values().map(|b| b.len() as u64).sum::<u64>()
+        );
         assert!(f
             .root
             .join("snapshots")
