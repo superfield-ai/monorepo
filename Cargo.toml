@@ -1,15 +1,8 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/superfield",
-    "crates/sf-db",
-    "crates/sf-auth",
     "crates/sharp",
     "crates/nexum",
-    "crates/sf-cli",
-    "crates/sf-serve",
-    "crates/sf-loop",
-    "crates/sf-deploy",
     "crates/fastenv",
     # Imported products. Each directory stays a product; see LICENSE.md.
     "anomaly/crates/*",
@@ -73,17 +66,9 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/superfield-ai/monorepo"
 
 [workspace.dependencies]
-# shared crates
-sf-db = { path = "crates/sf-db" }
-sf-auth = { path = "crates/sf-auth" }
-
 # component crates
 sharp = { path = "crates/sharp" }
 nexum = { path = "crates/nexum" }
-sf-cli = { path = "crates/sf-cli" }
-sf-serve = { path = "crates/sf-serve" }
-sf-loop = { path = "crates/sf-loop" }
-sf-deploy = { path = "crates/sf-deploy" }
 fastenv = { path = "crates/fastenv" }
 
 # third-party deps shared across crates

@@ -12,7 +12,7 @@
 # record to $selection_json for the test report. A change that cannot be placed in a package selects them all, and so
 # does any trouble reading trunk. The selector and the list of documents come from trunk's commit, never from the
 # branch. CI_FULL=1 tests every package: the full run on trunk after merges is the backstop. CI_TRUNK names the trunk
-# ref (default main). It sets `selected`, `run_roundtrip`, `run_cdp` and `run_smoke`.
+# ref (default main). It sets `selected`, `run_roundtrip`, and `run_cdp`.
 #
 # Level three, the symbol graph (`ci-merge-runs-select-by-symbol-graph`), runs in shadow mode after a scoped answer:
 # `sharp symbol-selection` walks rust-analyzer's references from the changed items to the tests that reach them, and
@@ -43,8 +43,6 @@ for p in meta["packages"]:
     elif p["name"] in ("ui-core", "wham-core", "wham-elements", "wham-font", "wham-ui") and top == "wham":
         print(p["name"])
     elif p["name"] == "sharp" and os.path.dirname(rel) == os.path.join("crates", "sharp"):
-        print(p["name"])
-    elif p["name"] == "sf-db" and os.path.dirname(rel) == os.path.join("crates", "sf-db"):
         print(p["name"])
     elif p["name"] == "nexum" and os.path.dirname(rel) == os.path.join("crates", "nexum"):
         print(p["name"])
@@ -101,7 +99,6 @@ select_packages() {
   python3 ci/affected-packages.py --selftest
   run_roundtrip=1
   run_cdp=1
-  run_smoke=1
   selected=("${packages[@]}")
   selection_json=$(mktemp)
   # The trunk the selection is computed against. forgectl reads .forgectl.yaml from `trunk:` there, and so does this.
@@ -134,7 +131,7 @@ select_packages() {
         'include_(str|bytes)!\("[^"]*(docs/[^"]*|\.md)"\)' . | sed 's|^\./||' >"$pinned/readers" || true
       cargo metadata --format-version 1 >"$pinned/meta.json"
       local scope
-      scope=$(IFS=,; echo "${packages[*]},cdp-runner,superfield")
+      scope=$(IFS=,; echo "${packages[*]},cdp-runner")
       printf 'changed since %s: %s files; selector and document list from %s (%s)\n' \
         "${base:0:9}" "$(wc -l <"$changed_file")" "$trunk" "$(git rev-parse --short "$trunk")"
       if ! answer=$(python3 "$pinned/affected-packages.py" --metadata "$pinned/meta.json" --changed "$changed_file" \
@@ -153,11 +150,9 @@ select_packages() {
         selected=()
         run_roundtrip=0
         run_cdp=0
-        run_smoke=0
         for n in "${picked[@]}"; do
           [ -z "$n" ] && continue
           [ "$n" = cdp-runner ] && run_cdp=1
-          [ "$n" = superfield ] && run_smoke=1
           for p in "${packages[@]}"; do [ "$p" = "$n" ] && selected+=("$n"); done
         done
         skipped=()
@@ -183,7 +178,6 @@ for p in json.load(open(sys.argv[1]))["packages"]:
   if [ -n "$why" ]; then
     selected=("${packages[@]}")
     run_cdp=1
-    run_smoke=1
     echo "full run: $why"
     write_full_record "$why"
   fi
@@ -192,8 +186,8 @@ for p in json.load(open(sys.argv[1]))["packages"]:
   # step it never takes.
   run_roundtrip=0
   for n in "${selected[@]}"; do [ "$n" = superfield-platform ] && run_roundtrip=1; done
-  printf 'testing %s of %s packages (git round trip: %s, cdp-runner unit tests: %s, superfield smoke: %s)\n' \
-    "${#selected[@]}" "${#packages[@]}" "$run_roundtrip" "$run_cdp" "$run_smoke"
+  printf 'testing %s of %s packages (git round trip: %s, cdp-runner unit tests: %s)\n' \
+    "${#selected[@]}" "${#packages[@]}" "$run_roundtrip" "$run_cdp"
 }
 
 if [ "${BASH_SOURCE[0]}" = "$0" ]; then

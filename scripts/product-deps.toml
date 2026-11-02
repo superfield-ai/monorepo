@@ -15,19 +15,12 @@
 
 # Every crate directory under crates/ names its product here. A new crate with no
 # entry fails the lint. fastenv, sharp, and nexum are products in the strategy's
-# section 3 table. The strategy names no product for the other older Forge crates,
-# so they stay in "core".
+# section 3 table. A crate the strategy names no product for would
+# stay in "core".
 [crates]
 fastenv = "fastenv"
 nexum = "nexum"
 sharp = "sharp"
-sf-auth = "core"
-sf-cli = "core"
-sf-db = "core"
-sf-deploy = "core"
-sf-loop = "core"
-sf-serve = "core"
-superfield = "core"
 
 [allow]
 # melt-runtime links fastenv's library for the Backend interface and LocalProvider (owner decision,
@@ -42,17 +35,10 @@ fastenv = ["anomaly"]
 # Its Stage 5 acceptance tests also draw a generated surface in Wham's headless session (ui-core, wham-test),
 # the renderer Melt's UI crate targets. Dev-dependencies only.
 platform = ["melt", "wham"]
-# The core crates are the Forge applications that use the products.
-# - core links fastenv: superfield reads fastenv's deployment health.
-# - core links nexum: sf-serve and sf-cli ingest and query documents.
-#   superfield declares nexum but does not use it in source.
-# - core links sharp: sf-cli writes episode refs through sharp's task verb, and
-#   sf-loop uses semantic merge. superfield declares sharp but does not use it in source.
-# - core links melt for tests only: sf-db's `testpg` feature (src/testdb.rs) gets every
-#   database test its Postgres from melt-runtime's testpg. Production builds leave it out
-#   (nexum-architecture-and-test-harness).
+# core is the workspace root and any older Forge crate. The sf-* appliance crates were removed on 2 November 2026,
+# so no crate under crates/ maps to core now. The row stays for the root manifest.
 core = ["fastenv", "nexum", "sharp", "melt"]
 # nexum links melt for tests only: its `testpg` feature (src/testdb.rs) gets every database test its
-# Postgres from melt-runtime's testpg. It links no core crate (nexum-off-sf-db).
+# Postgres from melt-runtime's testpg. It links no core crate.
 nexum = ["melt"]
 # sharp links no Superfield crate, not even in dev-dependencies (git-backed-design.md §2.2).

@@ -40,8 +40,8 @@
 //! - [`error`]                  — shared error type and the exit-code mapping
 //!
 //! Sharp has no database. The legacy Postgres modules of §14 are deleted:
-//! episodes are the refs [`episode`] writes, runtime signals belong to sf-db
-//! (`docs/agent-harness-integration.md` §8), and sf-loop gates proposals with
+//! episodes are the refs [`episode`] writes, runtime signals belong to whatever deploys the app
+//! (`docs/agent-harness-integration.md` §8), and a caller gates proposals with
 //! [`semantic_merge`] directly. [`SharpError`] is listed in §10.1.
 //!
 //! # Subprocesses

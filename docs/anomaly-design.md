@@ -10,8 +10,8 @@ inside-out evidence.
 
 Decisions below were locked in the product-owner brainstorm of 2026-08-13 and
 are presented as decisions, not options. Companion docs:
-[`architecture.md`](./architecture.md) (schema layout, daemon
-lifecycle), [`eval-design.md`](./eval-design.md) (the episode trace as ledger).
+[`architecture.md`](./architecture.md) (the schema layout and daemon
+lifecycle sections were dropped on 2 November 2026 with the sf-* crates), [`eval-design.md`](./eval-design.md) (the episode trace as ledger).
 
 **Origin incident (Linear RM-54).** A two-day-old go-forward domain sat fully
 spoofable; the fix was applied by hand; two records went live malformed while

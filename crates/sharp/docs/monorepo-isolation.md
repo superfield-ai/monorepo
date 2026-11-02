@@ -469,7 +469,7 @@ Do not add composition graphs, workspace dependency relations, build-target sche
 language-specific fields to this core module.
 
 **Relation to `forge.changes`.** A Sharp change is separate from Superfield's change
-record, `forge.changes`, written by `sf_db::change` (`crates/sf-db/src/change.rs`). It
+record, `forge.changes`, written by `sf_db::change` (`crates/sf-db/src/change.rs` (deleted 2 November 2026)). It
 is neither that record nor a wrapper around it. A Sharp change is the id in the
 `Change:` trailer that every member commit carries
 ([`git-backed-design.md`](./git-backed-design.md) §5 and §11). It lives in git, in each

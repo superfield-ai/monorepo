@@ -255,7 +255,7 @@ runs only the hooks. No language server runs on this path.
 
 **The Rust library path** (`semantic_merge_rust` in `src/semantic_merge.rs`).
 sf-loop's code-change step calls it directly
-(`crates/sf-loop/src/steps/code_change_proposal.rs`). It asks rust-analyzer
+(`crates/sf-loop/src/steps/code_change_proposal.rs` (deleted 2 November 2026)). It asks rust-analyzer
 for the rename-location set of each touched symbol and rewrites the other
 side's references by whole word (`replace_whole_word`). A failed rename query
 falls through to text. A rust-analyzer that does not start aborts the merge.

@@ -118,7 +118,7 @@ pub fn inventory() -> Vec<Need> {
             workload: "testpg",
             protocol: Protocol::Tcp,
             endpoint: "Postgres wire protocol on a loopback TCP port",
-            user: "database tests (sf-db, nexum)",
+            user: "database tests (nexum)",
             source: "docs/engineering-strategy.md (melt testpg)",
             topology: None,
         },

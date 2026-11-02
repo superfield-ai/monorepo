@@ -57,7 +57,7 @@ ci:
     # `platform-ci-on-flowd`, owner decision of 24 October 2026: Platform's own lane, on the installed flowd. It
     # comes after `docs` so a Platform document-only diff still takes the cheaper docs profile (first match wins),
     # and before nothing else that could cover `platform/**`. The lane runs the checks `fast` runs, Platform's
-    # packages, platform/tests/git_roundtrip.sh and the `superfield noop` smoke. forgectl records `platform` as the
+    # packages and platform/tests/git_roundtrip.sh. forgectl records `platform` as the
     # profile on the result and, as a suffix, on flowd's ledger line. A diff that
     # touches platform/** and anything else runs `command`, which tests Platform's packages too.
     - name: platform
@@ -88,7 +88,7 @@ ci:
   # `ci-local-oci-registry`: the node registry images testpg and testmail pull through FORGE_OCI_REGISTRY, by the
   # names this node's flowd config gives them under oci_registry.images (ctl's docs/technical/ci-node-oci-registry.md).
   # A node that lacks one refuses the run by name. The pins live in melt-runtime src/testpg.rs and src/testmail.rs.
-  # pgvector/pgvector:pg16 is testpg's PGVECTOR_IMAGE, the cluster sf-db's and nexum's database tests run on
+  # pgvector/pgvector:pg16 is testpg's PGVECTOR_IMAGE, the cluster nexum's database tests run on
   # (nexum-architecture-and-test-harness).
   oci_registry:
     images:

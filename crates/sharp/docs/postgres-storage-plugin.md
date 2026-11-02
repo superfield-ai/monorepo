@@ -173,7 +173,7 @@ Index: `(repo_id, path)` — the hot analytics index.
 ## 5. Migrations and Conventions
 
 - Migration files live under `crates/sharp/migrations/000N_sharp_<name>.sql`,
-  applied in order by the runner (`crates/sf-db/src/migrate.rs`), which records
+  applied in order by the runner (`crates/sf-db/src/migrate.rs` (deleted 2 November 2026)), which records
   applied files and only runs pending ones. They are never re-run and never
   edited after release; a later change ALTERs an earlier table from a new
   migration file (e.g. `0005_sharp_refs_model.sql` and `0010_sharp_objects_algo.sql`).

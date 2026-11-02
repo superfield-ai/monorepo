@@ -42,7 +42,7 @@ Each part is **implemented**, with its module, or **specified**, meaning this pl
 | §8      | Git interop                                            | Implemented by construction; import and export retired        | `src/gitlib.rs`, `src/transport.rs`                                                     |
 | §9      | Episode library                                        | Implemented; a `replay()` driver is specified                 | `src/episode.rs`                                                                        |
 | §10     | Episode index and analytics queries                    | Specified                                                     | none                                                                                    |
-| §11     | Operator commands                                      | Implemented                                                   | `src/cli.rs`, `crates/sf-cli/src/agent.rs`                                              |
+| §11     | Operator commands                                      | Implemented                                                   | `src/cli.rs`, `crates/sf-cli/src/agent.rs` (deleted 2 November 2026)                    |
 | §13     | Metrics                                                | Specified                                                     | none                                                                                    |
 | §14.1   | Rust scenario corpus                                   | Implemented                                                   | `tests/scenarios.rs`                                                                    |
 | §14.3   | Performance benchmarks                                 | Specified                                                     | none                                                                                    |
@@ -368,7 +368,7 @@ gitoxide serializes blobs, trees, commits and tags, including tree-entry sort or
 
 ### 9.1 Library Boundary
 
-The library is the Rust module `src/episode.rs`. `src/task.rs` and the `sharp task` verbs use it, and so does `superfield episode` (`crates/sf-cli/src/agent.rs`). [`agent-harness-integration.md`](./agent-harness-integration.md) and [`episodes.md`](./episodes.md) document the API:
+The library is the Rust module `src/episode.rs`. `src/task.rs` and the `sharp task` verbs use it, and so does `superfield episode` (`crates/sf-cli/src/agent.rs` (deleted 2 November 2026)). [`agent-harness-integration.md`](./agent-harness-integration.md) and [`episodes.md`](./episodes.md) document the API:
 
 ```rust
 use sharp::episode::{self, ArtifactKind, EpisodeStatus, Provenance};

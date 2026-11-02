@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Fail when a test in nexum or sf-db gets its database outside melt testpg, or skips.
+"""Fail when a test in nexum gets its database outside melt testpg, or skips.
 
-nexum's database tests get Postgres from melt testpg through nexum::testdb, sf-db's through sf_db::testdb, and no
+nexum's database tests get Postgres from melt testpg through nexum::testdb, and no
 test skips (docs/architecture.md, "How a test gets a database"). This gate reads their test code
 and refuses what the old harness did:
 
@@ -21,7 +21,7 @@ import re
 import sys
 import tempfile
 
-CRATES = ("crates/nexum", "crates/sf-db")
+CRATES = ("crates/nexum",)
 
 RULES = [
     ("reads DATABASE_URL", re.compile(r"DATABASE_URL")),
@@ -77,14 +77,14 @@ def check(root):
     found = violations(root)
     if found:
         print(
-            "nexum's and sf-db's tests must get Postgres from melt testpg (sf_db::testdb) and never "
+            "nexum's tests must get Postgres from melt testpg (nexum::testdb) and never "
             "skip (docs/architecture.md, \"How a test gets a database\"):",
             file=sys.stderr,
         )
         for v in found:
             print(f"  {v}", file=sys.stderr)
         return 1
-    print("check-db-test-harness: nexum and sf-db tests use melt testpg and skip nothing")
+    print("check-db-test-harness: nexum tests use melt testpg and skip nothing")
     return 0
 
 
@@ -97,13 +97,13 @@ pub fn url() -> Option<String> { std::env::var("DATABASE_URL").ok() }
 mod tests {
     #[tokio::test]
     async fn uses_the_harness() {
-        let db = sf_db::testdb::seeded();
+        let db = nexum::testdb::seeded();
         let _pool = db.pool().await;
     }
 }
 """
 
-CLEAN_TEST = """use sf_db::testdb;
+CLEAN_TEST = """use nexum::testdb;
 
 #[tokio::test]
 async fn seeded() {

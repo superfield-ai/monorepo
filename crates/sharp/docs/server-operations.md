@@ -35,7 +35,7 @@ Every verb prints one JSON object on stdout. On failure it prints `{"error":{"ki
 
 ### 2.2 The `superfield` commands that touch Sharp
 
-The `superfield` binary (`crates/superfield/src/main.rs`) links Sharp as a library. Three of its commands concern Sharp. Only one of them still acts on it.
+The `superfield` binary (`crates/superfield/src/main.rs` (deleted 2 November 2026)) links Sharp as a library. Three of its commands concern Sharp. Only one of them still acts on it.
 
 | Command                                                           | Status                                                                                                                                                                                                       |
 | ----------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
@@ -47,7 +47,7 @@ The `superfield` binary (`crates/superfield/src/main.rs`) links Sharp as a libra
 
 ### 2.3 What the surface does not have
 
-No `/healthz`, `/readyz` or `/metrics` route exists, because there is no server. `crates/sf-serve` exposes no Sharp route. Sharp emits no metrics and writes no structured log beyond each verb's JSON reply.
+No `/healthz`, `/readyz` or `/metrics` route exists, because there is no server. `crates/sf-serve` (deleted 2 November 2026) exposes no Sharp route. Sharp emits no metrics and writes no structured log beyond each verb's JSON reply.
 
 ## 3. Deployment
 

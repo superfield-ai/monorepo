@@ -15,7 +15,7 @@ use crate::provider_migration::{ConsumerCutoverEvidence, Observed};
 //         those rows against the code; the rest is still a proposal. The inventory was read from `lib.rs` and is unverified and
 //         not exhaustive (plain.rs, translate.rs, users.rs and the rest are unclassified); it lists modules,
 //         not call sites, and each disposition is a proposal the feature confirms. Consumers outside the
-//         crate include melt-cli (`deploy.rs`, `image.rs`), sf-db's `testdb.rs` and Platform's tests.
+//         crate include melt-cli (`deploy.rs`, `image.rs`) and Platform's tests. sf-db's `testdb.rs` was a consumer until the sf-* appliance crates were removed.
 //         No code is removed or marked deprecated.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Disposition {

@@ -150,9 +150,9 @@ def selftest():
         assert check(tmp) == [], "removing the unlisted dependency must pass again"
 
         # The crates/ split: each crate directory names its product.
-        crates_map = '[crates]\nsf-db="core"\nsf-cli="core"\nsharp="sharp"\nfastenv="fastenv"\n'
-        write("crates/sf-db/Cargo.toml", '[package]\nname="sf-db"\n')
-        write("crates/sf-cli/Cargo.toml", '[package]\nname="sf-cli"\n[dependencies]\nsf-db={path="../sf-db"}\n')
+        crates_map = '[crates]\nalpha-db="core"\nalpha-cli="core"\nsharp="sharp"\nfastenv="fastenv"\n'
+        write("crates/alpha-db/Cargo.toml", '[package]\nname="alpha-db"\n')
+        write("crates/alpha-cli/Cargo.toml", '[package]\nname="alpha-cli"\n[dependencies]\nalpha-db={path="../alpha-db"}\n')
         write("crates/sharp/Cargo.toml", '[package]\nname="sharp"\n')
         write("crates/fastenv/Cargo.toml", '[package]\nname="fastenv"\n')
         write("scripts/product-deps.toml", '[allow]\nmelt=["wham"]\n' + crates_map)
@@ -161,9 +161,9 @@ def selftest():
         errs = check(tmp)
         assert len(errs) == 1 and "crates/stray" in errs[0], "a crate with no product named must fail"
         remove("crates/stray/Cargo.toml")
-        write("crates/sharp/Cargo.toml", '[package]\nname="sharp"\n[dev-dependencies]\nsf-db={path="../sf-db"}\n')
+        write("crates/sharp/Cargo.toml", '[package]\nname="sharp"\n[dev-dependencies]\nalpha-db={path="../alpha-db"}\n')
         errs = check(tmp)
-        assert len(errs) == 1 and "'sharp' links 'sf-db' from product 'core'" in errs[0], \
+        assert len(errs) == 1 and "'sharp' links 'alpha-db' from product 'core'" in errs[0], \
             "an unlisted link between crates/ products must fail"
         write("scripts/product-deps.toml", '[allow]\nmelt=["wham"]\nsharp=["core"]\n' + crates_map)
         assert check(tmp) == [], "a listed link between crates/ products must pass"
@@ -174,13 +174,13 @@ def selftest():
         # Workspace inheritance: the link belongs to the crate that inherits it.
         write("crates/fastenv/Cargo.toml", '[package]\nname="fastenv"\n')
         write("Cargo.toml", '[workspace]\nmembers=["crates/*"]\n[workspace.dependencies]\n'
-                            'sharp={path="crates/sharp"}\nsf-db={path="crates/sf-db"}\n')
+                            'sharp={path="crates/sharp"}\nalpha-db={path="crates/alpha-db"}\n')
         assert check(tmp) == [], "workspace.dependencies alone links nothing"
         write("crates/fastenv/Cargo.toml", '[package]\nname="fastenv"\n[dependencies]\nsharp.workspace=true\n')
         errs = check(tmp)
         assert len(errs) == 1 and "crates/fastenv" in errs[0] and "'fastenv' links 'sharp'" in errs[0], \
             "an inherited workspace dependency must be checked as a link"
-        write("crates/fastenv/Cargo.toml", '[package]\nname="fastenv"\n[target.x.build-dependencies]\nsf-db={workspace=true}\n')
+        write("crates/fastenv/Cargo.toml", '[package]\nname="fastenv"\n[target.x.build-dependencies]\nalpha-db={workspace=true}\n')
         assert len(check(tmp)) == 1, "an inherited target-specific dependency must be checked"
         write("crates/fastenv/Cargo.toml", '[package]\nname="fastenv"\n')
         write("Cargo.toml", '[workspace]\n[workspace.dependencies]\nx={path="../outside"}\n')

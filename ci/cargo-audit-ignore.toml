@@ -38,15 +38,6 @@ candle-core never calls either. Re-checked 19 October 2026: candle-core 0.11.0 s
 review_by = "2027-04-16"
 
 [[ignore]]
-id = "RUSTSEC-2025-0141"
-crate = "bincode"
-reason = """Unmaintained, not vulnerable. sf-cli's daemon encodes one StartupResult with \
-bincode::serde for its startup socket (crates/sf-cli/src/daemon.rs). No maintained bincode \
-release exists. The plan is to encode that message with serde_json, which sf-cli already uses, \
-and drop bincode from the workspace."""
-review_by = "2027-01-18"
-
-[[ignore]]
 id = "RUSTSEC-2024-0436"
 crate = "paste"
 reason = """Unmaintained, not vulnerable. paste is a proc macro that runs at build time only. It \
