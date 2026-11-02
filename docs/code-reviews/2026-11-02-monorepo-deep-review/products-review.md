@@ -2,6 +2,8 @@
 
 Baseline: `e9ff9464`, detached worktree `/drive2/home/lucas/tmp/superfield-worktrees/monorepo/docs-outline`. Reviewed 2 November 2026. No implementation changes.
 
+> **First-pass record.** Severities and remedies below are the first pass. The [finding index](findings.md) and the [README](README.md) carry the verified priorities, dispositions and remediation order, graded against the canonical requirements. Where they differ, those win.
+
 ## Findings
 
 ### PROD-01 — P2: Melt UI accepts ungranted actions sharing a capability
