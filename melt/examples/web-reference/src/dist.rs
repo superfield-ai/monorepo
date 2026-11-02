@@ -167,7 +167,8 @@ fn check_references(html: &str, assets: &BTreeMap<String, Asset>) -> Result<(), 
         let tag = &rest[..end];
         rest = &rest[end..];
         let is_script = tag.starts_with("<script");
-        let is_sheet = tag.starts_with("<link") && tag.contains("stylesheet");
+        let is_sheet = tag.starts_with("<link")
+            && (tag.contains("stylesheet") || tag.contains("modulepreload"));
         if !is_script && !is_sheet {
             continue;
         }

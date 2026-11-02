@@ -2,7 +2,7 @@
 // telemetry module, adds subresource integrity to both entry pages, publishes the CSP hash of every inline
 // script, and proves no test code reached the output. On any failure it leaves no output directory behind.
 import { readdir, rm } from "node:fs/promises";
-import { basename, join, relative, resolve } from "node:path";
+import { basename, dirname, join, relative, resolve } from "node:path";
 import { checkBundle } from "./bundleCheck.ts";
 
 export interface BuildOptions {
@@ -38,11 +38,17 @@ export async function buildArtifact(options: BuildOptions): Promise<BuildResult>
   }
 }
 
-/** The Chord client imports "alpinejs", the standard build, which compiles expressions with `new Function`. */
+/**
+ * One Alpine, and it is the CSP build. The Chord client imports "alpinejs", the standard build, which compiles
+ * directive expressions with `new Function` and so needs `unsafe-eval`. Both names resolve to the CSP build's
+ * ES module, so the page holds one Alpine and the policy needs no `unsafe-eval`.
+ */
 const useCspAlpine: Bun.BunPlugin = {
   name: "alpine-csp",
   setup(build) {
-    build.onResolve({ filter: /^alpinejs$/ }, () => ({ path: require.resolve("@alpinejs/csp") }));
+    build.onResolve({ filter: /^(alpinejs|@alpinejs\/csp)$/ }, () => ({
+      path: join(dirname(require.resolve("@alpinejs/csp")), "module.esm.js"),
+    }));
   },
 };
 
@@ -87,6 +93,14 @@ async function buildInto({ root, outdir, telemetry }: BuildOptions): Promise<Bui
   if (firstScript < 0) throw new Error("the index page loads no module to put the telemetry module before");
   index = `${index.slice(0, firstScript)}<script type="module" src="./${telemetryName}"></script>${index.slice(firstScript)}`;
 
+  // A chunk the app loads later, with `import()`, is fetched with no integrity hash unless the page names it. Name
+  // each one in a modulepreload link that carries the hash, and the browser checks the chunk against it.
+  const chunks = result.outputs.filter((o) => o.kind === "chunk").map((o) => basename(o.path)).sort();
+  const preloads = chunks
+    .map((name) => `<link rel="modulepreload" crossorigin href="./${name}">`)
+    .join("");
+  index = index.replace("</head>", `${preloads}</head>`);
+
   // No test code reached the artifact.
   await checkBundle({ root, outdir, inputs: Object.keys(result.metafile?.inputs ?? {}) });
 
@@ -125,11 +139,11 @@ async function dropEmptyScript(page: string, outdir: string): Promise<void> {
   await Bun.write(page, html.replace(tag[0], ""));
 }
 
-/** Adds `integrity` to `<script src>` and `<link rel="stylesheet" href>` tags that reference a local file. */
+/** Adds `integrity` to `<script src>`, `<link rel="stylesheet" href>` and `<link rel="modulepreload" href>` tags that reference a local file. */
 async function addIntegrity(html: string, outdir: string): Promise<string> {
   let out = html;
   for (const [tag, kind] of html.matchAll(/<(script|link)\b[^>]*>/g)) {
-    if (kind === "link" && !/\brel="?stylesheet"?/.test(tag)) continue;
+    if (kind === "link" && !/\brel="?(stylesheet|modulepreload)"?/.test(tag)) continue;
     const ref = /\b(?:src|href)=(?:"([^"]+)"|([^\s>]+))/.exec(tag);
     const target = ref?.[1] ?? ref?.[2];
     if (!target || /^[a-z]+:/i.test(target) || target.startsWith("//")) continue;

@@ -685,11 +685,32 @@ fn wait_js(s: &mut cdp_runner::BrowserSession, expr: &str, what: &str) -> Result
         }
         std::thread::sleep(Duration::from_millis(100));
     }
-    Err(format!("timed out waiting for {what} (last value: {last})"))
+    let context = s
+        .eval("location.href + ' | ' + document.body.innerText.replace(/\\s+/g, ' ').slice(0, 300) + ' | ' + performance.getEntriesByType('resource').map(e => e.name.split('/').pop() + ':' + e.responseStatus).join(',')")
+        .unwrap_or_default();
+    let imported = js_async(
+        s,
+        "import([...document.querySelectorAll('script[src]')].map(t => t.src).pop()).then(() => 'ok')",
+    )
+    .unwrap_or_default();
+    let session = js_async(s, "fetch('/api/session').then(r => r.status)").unwrap_or_default();
+    Err(format!(
+        "timed out waiting for {what} (last value: {last}; page: {context}; app module: {imported}; /api/session: {session})"
+    ))
 }
 
 fn js(s: &mut cdp_runner::BrowserSession, expr: &str) -> Result<String, String> {
     s.eval(expr)
+}
+
+/// Run a promise-returning expression and wait for its value. The runner's `eval` does not await promises, so the
+/// page keeps the settled value for the test to read.
+fn js_async(s: &mut cdp_runner::BrowserSession, promise: &str) -> Result<String, String> {
+    s.eval(&format!(
+        "(() => {{ window.__async = undefined; ({promise}).then(v => {{ window.__async = String(v); }}, e => {{ window.__async = 'rejected: ' + e; }}); return 'started'; }})()"
+    ))?;
+    wait_js(s, "String(window.__async !== undefined)", "an async step")?;
+    s.eval("window.__async")
 }
 
 fn go(s: &mut cdp_runner::BrowserSession, fragment: &str, heading: &str) -> Result<(), String> {
@@ -743,11 +764,19 @@ fn journey(base: &str, app: &App) -> Result<Seen, String> {
         "String(document.body.innerText.includes('Signed in as ada'))",
         "the session on Home",
     )?;
+    // An inline script on the page would have been refused by now, and the browser would have said so.
+    std::thread::sleep(Duration::from_millis(500));
+    let early = app.csp_reports();
+    if !early.is_empty() {
+        return Err(format!(
+            "the browser reported Content-Security-Policy violations: {early:?}"
+        ));
+    }
 
     // The browser re-hashes every file the page loaded and checks the integrity attribute it holds.
-    let integrity = js(
+    let integrity = js_async(
         &mut s,
-        "(async () => { const tags = [...document.querySelectorAll('script[src], link[rel=stylesheet]')]; \
+        "(async () => { const tags = [...document.querySelectorAll('script[src], link[rel=stylesheet], link[rel=modulepreload]')]; \
            const out = []; \
            for (const t of tags) { \
              const url = t.src || t.href; const want = t.getAttribute('integrity'); \
@@ -760,7 +789,7 @@ fn journey(base: &str, app: &App) -> Result<Seen, String> {
            return JSON.stringify({ n: tags.length, bad: out }); })()",
     )?;
     let integrity: Value = serde_json::from_str(&integrity).map_err(|e| e.to_string())?;
-    if integrity["n"].as_u64().unwrap_or(0) < 3 || !integrity["bad"].as_array().unwrap().is_empty()
+    if integrity["n"].as_u64().unwrap_or(0) < 6 || !integrity["bad"].as_array().unwrap().is_empty()
     {
         return Err(format!("integrity: {integrity}"));
     }
@@ -772,7 +801,7 @@ fn journey(base: &str, app: &App) -> Result<Seen, String> {
         "String(document.body.innerText.includes('Quarterly report'))",
         "the record",
     )?;
-    let hidden = js(
+    let hidden = js_async(
         &mut s,
         &format!(
             "(async () => {{ \
@@ -825,12 +854,18 @@ fn journey(base: &str, app: &App) -> Result<Seen, String> {
     go(&mut s, "#/nowhere", "Page not found")?;
 
     // 6. Send what telemetry has queued, give the reports a moment, and read the page.
-    js(&mut s, "window.meltTelemetry.flush().then(() => 'ok')")?;
+    js_async(&mut s, "window.meltTelemetry.flush()")?;
     std::thread::sleep(Duration::from_millis(500));
     let page_html = js(&mut s, "document.documentElement.outerHTML")?;
 
     // 7. Sign out from the page. The sign-in form comes back.
     go(&mut s, "#/", "Home")?;
+    // The session line fills in after the screen draws and moves the button, so wait for it before the click.
+    wait_js(
+        &mut s,
+        "String(document.body.innerText.includes('Signed in as ada'))",
+        "the session line on Home",
+    )?;
     s.click_element("button", "Sign out")
         .map_err(|e| e.to_string())?;
     wait_js(
@@ -1065,14 +1100,7 @@ async fn defeat_runs_an_inline_script_and_a_changed_script_fail_the_journey() {
     // Defeat run 2: a script changed after the build no longer matches its integrity hash. The browser refuses
     // to run it, the app never starts, and the journey fails.
     let tampered = copy_dist("web-reference-dist-tampered");
-    let name = std::fs::read_dir(&tampered)
-        .unwrap()
-        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-        .find(|n| n.starts_with("index-") && n.ends_with(".js"))
-        .unwrap();
-    let mut js = std::fs::read(tampered.join(&name)).unwrap();
-    js.extend_from_slice(b"\n;window.__tampered = true;\n");
-    std::fs::write(tampered.join(&name), js).unwrap();
+    append_to(&tampered, &entry_script(&tampered));
     let env = start_app(&tampered, Some((&pg, &collector.endpoint()))).await;
     let (base, app) = (env.base.clone(), env.app.clone());
     let result = tokio::task::spawn_blocking(move || journey(&base, &app))
@@ -1082,5 +1110,47 @@ async fn defeat_runs_an_inline_script_and_a_changed_script_fail_the_journey() {
         .err()
         .expect("the journey must fail with a changed script");
     assert!(err.contains("Home screen"), "the app never started: {err}");
+
+    // Defeat run 3: a chunk the app loads later is covered too, because the entry page names it with its hash.
+    // Changed after the build, it no longer matches, and the browser's own hash check in the journey says which.
+    let chunk = copy_dist("web-reference-dist-chunk");
+    append_to(&chunk, &chunk_named(&chunk, "runtime-"));
+    let env = start_app(&chunk, Some((&pg, &collector.endpoint()))).await;
+    let (base, app) = (env.base.clone(), env.app.clone());
+    let result = tokio::task::spawn_blocking(move || journey(&base, &app))
+        .await
+        .unwrap();
+    let err = result
+        .err()
+        .expect("the journey must fail with a changed chunk");
+    assert!(
+        err.contains("runtime-") && err.contains("does not match"),
+        "the changed chunk was named: {err}"
+    );
     drop(collector);
+}
+
+/// The file name of the app's entry script, from the entry page.
+fn entry_script(dist: &Path) -> String {
+    let index = std::fs::read_to_string(dist.join("index.html")).unwrap();
+    let at = index
+        .find("crossorigin src=\"./index-")
+        .expect("the entry script")
+        + "crossorigin src=\"./".len();
+    index[at..].split('"').next().unwrap().to_string()
+}
+
+fn chunk_named(dist: &Path, prefix: &str) -> String {
+    std::fs::read_dir(dist)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .find(|n| n.starts_with(prefix) && n.ends_with(".js"))
+        .unwrap_or_else(|| panic!("no {prefix} chunk"))
+}
+
+/// Change a file the way a bad deploy would: one more statement at the end.
+fn append_to(dist: &Path, name: &str) {
+    let mut bytes = std::fs::read(dist.join(name)).unwrap();
+    bytes.extend_from_slice(b"\n;window.__tampered = true;\n");
+    std::fs::write(dist.join(name), bytes).unwrap();
 }

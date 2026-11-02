@@ -26,8 +26,14 @@ export const homeScreen: Component = {
           this.message = describe(error);
         }
       },
-      async signOut() {
-        await api.signOut();
+      async signOut(this: { failed: boolean; message: string }) {
+        try {
+          await api.signOut();
+        } catch (error) {
+          this.failed = true;
+          this.message = describe(error);
+          return;
+        }
         location.reload();
       },
       destroy() {

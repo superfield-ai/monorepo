@@ -112,10 +112,12 @@ export const api: Api = {
   record: (signal) => get("/api/record", isOutsideRecord, signal),
   chord: (signal) => get("/api/chord", isChordConfig, signal),
   async signOut() {
+    let res: Response;
     try {
-      await fetch("/api/logout", { method: "POST" });
+      res = await fetch("/api/logout", { method: "POST" });
     } catch (error) {
       throw new ApiError("offline", "POST /api/logout could not reach the server", { cause: error });
     }
+    if (!res.ok) throw new ApiError("server", `POST /api/logout failed with status ${res.status}`);
   },
 };
