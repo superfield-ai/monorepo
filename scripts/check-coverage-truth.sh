@@ -205,7 +205,7 @@ for m in re.finditer(r'os\.path\.join\("crates",\s*"([A-Za-z0-9_-]+)"\)', select
 
 
 # A crate whose tests CI runs, and whose test harness applies its own seed to the database every test
-# gets (sf-db's src/testdb.rs, on melt testpg), is migrated in CI too.
+# gets (nexum's src/testdb.rs, on melt testpg), is migrated in CI too.
 for path in sorted(crate_executes_paths):
     harness = code_text(os.path.join(ROOT, path, "src", "testdb.rs"))
     if (

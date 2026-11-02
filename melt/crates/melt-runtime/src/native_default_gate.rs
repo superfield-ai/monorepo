@@ -282,7 +282,7 @@ fn helper(id: &str, profile: &crate::testrt::HelperProfile, user: &str, mounts: 
     use ProofKind::*;
     Consumer {
         id: id.into(),
-        what: format!("test helper `{}`; its dependents are sf-db's testdb, melt-data, melt-runbook and Platform test suites", profile.helper),
+        what: format!("test helper `{}`; its dependents are nexum's testdb, melt-data, melt-runbook and Platform test suites", profile.helper),
         user: user.into(),
         image: profile.image.clone(),
         mounts: mounts.into(),

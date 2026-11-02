@@ -63,13 +63,13 @@ reject_case() {
 # ── Baseline: the real manifest must pass ─────────────────────────────────────
 pass_case "real-manifest" "$MANIFEST"
 
-# ── Tamper 1: remove a [[unit]] row (drop crates/sf-deploy block) ───────────────
+# ── Tamper 1: remove a [[unit]] row (drop crates/fastenv block) ───────────────
 T1="$TMPDIR/removed-row.toml"
 awk '
   /^\[\[unit\]\]/ { block=""; capture=1 }
   capture {
     block = block $0 "\n"
-    if ($0 ~ /^path = "crates\/sf-deploy"/) { drop=1 }
+    if ($0 ~ /^path = "crates\/fastenv"/) { drop=1 }
     if ($0 == "") {
       if (!drop) printf "%s", block
       capture=0; drop=0; block=""
@@ -93,20 +93,20 @@ awk '
 ' "$MANIFEST" > "$T2"
 reject_case "falsified-nexum-count" "$T2"
 
-# ── Tamper 3: over-claim a crate as compiled-only-but-executed (sf-cli 0->3) ──
+# ── Tamper 3: over-claim migrated_in_ci on a crate with no seeded harness (fastenv false->true) ──
 T3="$TMPDIR/overclaim-crate.toml"
 awk '
-  /^path = "crates\/sf-cli"/ { incli=1 }
-  incli && /^tests_executed_in_ci = 0/ { sub(/= 0/, "= 3"); incli=0 }
+  /^path = "crates\/fastenv"/ { infast=1 }
+  infast && /^migrated_in_ci = false/ { sub(/= false/, "= true"); infast=0 }
   { print }
 ' "$MANIFEST" > "$T3"
-reject_case "overclaim-crate-executed" "$T3"
+reject_case "overclaim-crate-migrated" "$T3"
 
-# ── Tamper 4: lie about migrated_in_ci (deny sf-db's seed, which its harness applies) ──
+# ── Tamper 4: lie about migrated_in_ci (deny nexum's seed, which its harness applies) ──
 T4="$TMPDIR/falsified-migrated.toml"
 awk '
-  /^path = "crates\/sf-db"/ { insfdb=1 }
-  insfdb && /^migrated_in_ci = true/ { sub(/= true/, "= false"); insfdb=0 }
+  /^path = "crates\/nexum"/ { innex=1 }
+  innex && /^migrated_in_ci = true/ { sub(/= true/, "= false"); innex=0 }
   { print }
 ' "$MANIFEST" > "$T4"
 reject_case "falsified-migrated" "$T4"
@@ -122,21 +122,20 @@ done
 # ── A dropped test step must be caught ───────────────────────────────────────
 # check-coverage-truth.sh reads what CI runs from scripts/ci-gates.sh. These
 # cases feed it a SYNTHETIC gates script via CI_GATES_OVERRIDE (the real
-# manifest is untouched). The control keeps the sharp, sf-db, nexum, and fastenv selectors and must pass. It
+# manifest is untouched). The control keeps the sharp, nexum, and fastenv selectors and must pass. It
 # names clippy, not cargo check, because clippy --all-targets is what compiles every crate in the
 # real gates. The guard drops sharp's, so the crates/sharp row over-claims and must be rejected.
 SYNTH_KEEP="$TMPDIR/gates-keep.sh"
 {
   echo 'cargo clippy --workspace --all-targets -- -D warnings'
   echo 'elif p["name"] == "sharp" and os.path.dirname(rel) == os.path.join("crates", "sharp"):'
-  echo 'elif p["name"] == "sf-db" and os.path.dirname(rel) == os.path.join("crates", "sf-db"):'
   echo 'elif p["name"] == "nexum" and os.path.dirname(rel) == os.path.join("crates", "nexum"):'
   echo 'elif p["name"] == "fastenv" and os.path.dirname(rel) == os.path.join("crates", "fastenv"):'
 } > "$SYNTH_KEEP"
 if CI_GATES_OVERRIDE="$SYNTH_KEEP" bash "$CHECK" "$MANIFEST" >/dev/null 2>&1; then
-  echo "ok    [dropped-step:control] synthetic gates with the sharp, sf-db, nexum, and fastenv selectors pass"
+  echo "ok    [dropped-step:control] synthetic gates with the sharp, nexum, and fastenv selectors pass"
 else
-  echo "FAIL  [dropped-step:control] synthetic gates with the four selectors should pass but FAILED" >&2
+  echo "FAIL  [dropped-step:control] synthetic gates with the three selectors should pass but FAILED" >&2
   fail=1
 fi
 
@@ -144,7 +143,6 @@ SYNTH_DROP="$TMPDIR/gates-drop.sh"
 {
   echo 'cargo clippy --workspace --all-targets -- -D warnings'
   echo '# os.path.join("crates", "sharp") in a comment does not count'
-  echo 'elif p["name"] == "sf-db" and os.path.dirname(rel) == os.path.join("crates", "sf-db"):'
   echo 'elif p["name"] == "nexum" and os.path.dirname(rel) == os.path.join("crates", "nexum"):'
   echo 'elif p["name"] == "fastenv" and os.path.dirname(rel) == os.path.join("crates", "fastenv"):'
 } > "$SYNTH_DROP"
@@ -155,8 +153,8 @@ else
   echo "ok    [dropped-step] the crates/sharp row is rejected once the gates stop running it"
 fi
 
-# Gates that stop running nexum's and sf-db's tests, with the manifest still saying they run, are
-# an over-claim, and sf-db's seed is no longer applied by any harness CI runs. Both must be rejected.
+# Gates that stop running nexum's tests, with the manifest still saying they run, are
+# an over-claim, and nexum's seed is no longer applied by any harness CI runs. Both must be rejected.
 SYNTH_NEXUM="$TMPDIR/gates-nexum-dropped.sh"
 {
   echo 'cargo clippy --workspace --all-targets -- -D warnings'
@@ -164,10 +162,10 @@ SYNTH_NEXUM="$TMPDIR/gates-nexum-dropped.sh"
   echo 'elif p["name"] == "fastenv" and os.path.dirname(rel) == os.path.join("crates", "fastenv"):'
 } > "$SYNTH_NEXUM"
 if CI_GATES_OVERRIDE="$SYNTH_NEXUM" bash "$CHECK" "$MANIFEST" >/dev/null 2>&1; then
-  echo "FAIL  [nexum-dropped] the gates no longer run nexum's or sf-db's tests but the check PASSED" >&2
+  echo "FAIL  [nexum-dropped] the gates no longer run nexum's tests but the check PASSED" >&2
   fail=1
 else
-  echo "ok    [nexum-dropped] the nexum and sf-db rows are rejected once the gates stop running them"
+  echo "ok    [nexum-dropped] the nexum row is rejected once the gates stop running them"
 fi
 
 if [ "$fail" -ne 0 ]; then

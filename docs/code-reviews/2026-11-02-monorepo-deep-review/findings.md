@@ -25,10 +25,10 @@ Dispositions:
 | CTL-04  | P2       | Gate: `docker_api` lane          | A chunk size added without `checked_add` (`docker_api/http.rs:127`) panics the handler thread                       | new        | Below                                                                                                                    | `ctl-docker-api-bounded-requests`               |
 | PROD-02 | P2       | Gate: a remote approved upstream | Blueprint follows upstream redirects past the disclosure allowlist                                                  | P1 → P2    | [Products](products-review.md#prod-02--p1-blueprint-redirects-bypass-the-rule-disclosure-allowlist)                      | `blueprint-engine-refuses-upstream-redirects`   |
 | PROD-04 | P2       | Gate: collaborative Chord        | A rejoining connection keeps its old session subscription, in both the Rust and the TypeScript servers              | P2         | [Products](products-review.md#prod-04--p2-chord-rejoin-retains-the-former-session-subscription)                          | `chord-single-session-membership`               |
-| PROD-03 | P2       | Not fixed                        | The appliance serves knowledge pages without auth on all interfaces                                                 | P1 → P2    | [Products](products-review.md#prod-03--p1-forge-exposes-localhost-only-knowledge-pages-on-all-interfaces)                | none: removed by `sf-remove-appliance-crates`   |
-| PROD-06 | P2       | Not fixed                        | Viewer and Auditor sessions can create issues                                                                       | P1 → P2    | [Products](products-review.md#prod-06--p1-read-only-forge-roles-can-reach-issue-creation)                                | none: removed by `sf-remove-appliance-crates`   |
-| PROD-07 | P2       | Not fixed                        | `POST /studio/docs` has no write-role guard (`crates/sf-serve/src/routes/ingest.rs:432`)                            | new        | Below                                                                                                                    | none: removed by `sf-remove-appliance-crates`   |
-| PROD-05 | P2       | Not fixed                        | Appliance handlers discard the workspace transaction, then query an unscoped pool                                   | P1 → P2    | [Products](products-review.md#prod-05--p1-appliance-request-handlers-discard-workspace-transactions-before-querying)     | none: removed by `sf-remove-appliance-crates`   |
+| PROD-03 | P2       | Resolved by removal (sf-remove-appliance-crates) | The appliance serves knowledge pages without auth on all interfaces                                                 | P1 → P2    | [Products](products-review.md#prod-03--p1-forge-exposes-localhost-only-knowledge-pages-on-all-interfaces)                | none: removed by `sf-remove-appliance-crates`   |
+| PROD-06 | P2       | Resolved by removal (sf-remove-appliance-crates) | Viewer and Auditor sessions can create issues                                                                       | P1 → P2    | [Products](products-review.md#prod-06--p1-read-only-forge-roles-can-reach-issue-creation)                                | none: removed by `sf-remove-appliance-crates`   |
+| PROD-07 | P2       | Resolved by removal (sf-remove-appliance-crates) | `POST /studio/docs` has no write-role guard (`crates/sf-serve/src/routes/ingest.rs:432`)                            | new        | Below                                                                                                                    | none: removed by `sf-remove-appliance-crates`   |
+| PROD-05 | P2       | Resolved by removal (sf-remove-appliance-crates) | Appliance handlers discard the workspace transaction, then query an unscoped pool                                   | P1 → P2    | [Products](products-review.md#prod-05--p1-appliance-request-handlers-discard-workspace-transactions-before-querying)     | none: removed by `sf-remove-appliance-crates`   |
 
 ## Findings added by the verification pass
 
@@ -46,7 +46,7 @@ Remedy: run `forgectl cache enable` for the worktree folder. Pass the wrapper an
 
 ### PROD-07 — P2: document upload has no write guard
 
-`POST /studio/docs` (`crates/sf-serve/src/routes/ingest.rs:432`) runs `ingest_document` with no role check, like PROD-06. The appliance is deprecated, so this is not fixed.
+`POST /studio/docs` (`crates/sf-serve/src/routes/ingest.rs:432`) runs `ingest_document` with no role check, like PROD-06. Resolved by removal: `sf-serve` was deleted in `sf-remove-appliance-crates`. PROD-03, PROD-05 and PROD-06 are resolved the same way.
 
 ### Widened first-pass findings
 

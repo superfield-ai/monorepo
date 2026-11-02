@@ -45,13 +45,12 @@
 # ── How the values are derived (and re-verified by the check) ─────────────────
 # compiled_in_ci — every crate: the fast gate runs `cargo check --workspace
 #   --all-targets`, and every other mode but docs runs fast first.
-# migrated_in_ci — true for crates/sf-db and crates/nexum. `ci` runs their tests.
-#   sf-db's harness (crates/sf-db/src/testdb.rs) applies the master seed,
-#   crates/sf-db/seed/schema.sql, and nexum's (crates/nexum/src/testdb.rs) applies
-#   its own test schema, crates/nexum/seed/schema.sql, to every database a test
-#   gets from melt testpg. Every other unit is false.
+# migrated_in_ci — true for crates/nexum. `ci` runs its tests.
+#   nexum's harness (crates/nexum/src/testdb.rs) applies its own test schema,
+#   crates/nexum/seed/schema.sql, to every database a test gets from melt testpg.
+#   Every other unit is false.
 # tests_executed_in_ci — a crate is >0 iff `scripts/ci-gates.sh ci` runs its
-#   tests: crates/sharp, crates/sf-db, crates/nexum, and crates/fastenv through
+#   tests: crates/sharp, crates/nexum, and crates/fastenv through
 #   the `ci` package selector. Every other crate is 0. The older Forge crates
 #   stay out of `ci` on purpose (docs/engineering-strategy.md, "What CI does
 #   not cover").
@@ -60,7 +59,7 @@
 schema_version = 1
 generated_by = "scripts/check-coverage-truth.sh"
 
-# ── crates/* (13) ─────────────────────────────────────────────────────────────
+# ── crates/* (3) ─────────────────────────────────────────────────────────────
 
 [[unit]]
 path = "crates/fastenv"
@@ -78,56 +77,7 @@ compiled_in_ci = true
 migrated_in_ci = true
 tests_executed_in_ci = 79
 executed_by = "scripts/ci-gates.sh ci (the package selector in ci/select-packages.sh)"
-note = "nexum-architecture-and-test-harness: every test runs under plain `cargo test -p nexum`, none ignored. Database tests get a seeded pgvector database from melt testpg through sf_db::testdb, and embedding tests read the governed weights the CI image carries (NEXUM_MODEL_DIR, ci/Dockerfile). The seed is sf-db's, so the migration is counted on crates/sf-db. 79 = 65 unit, 11 integration, 3 weights probe."
-
-[[unit]]
-path = "crates/sf-auth"
-kind = "crate"
-compiled_in_ci = true
-migrated_in_ci = false
-tests_executed_in_ci = 0
-note = "Compiled by `cargo check --workspace`; no CI gate runs its tests."
-
-[[unit]]
-path = "crates/sf-cli"
-kind = "crate"
-compiled_in_ci = true
-migrated_in_ci = false
-tests_executed_in_ci = 0
-note = "Compiled by `cargo check --workspace`; no CI gate runs its tests."
-
-[[unit]]
-path = "crates/sf-db"
-kind = "crate"
-compiled_in_ci = true
-migrated_in_ci = true
-tests_executed_in_ci = 84
-executed_by = "scripts/ci-gates.sh ci (the package selector in ci/select-packages.sh)"
-note = "nexum-architecture-and-test-harness: every test runs under plain `cargo test -p sf-db`, none ignored. Database tests get Postgres from melt testpg on the digest-pinned pgvector image (sf_db::testdb), and the harness applies the master seed (crates/sf-db/seed/schema.sql) to every seeded database. The provisioner tests run the same image's server programs, and the replication test builds a real hot standby with pg_basebackup. 84 = 55 unit, 29 integration. The retired ci-migrate.yml's `superfield migrate` binary run is still not in CI: the seed it applies is."
-
-[[unit]]
-path = "crates/sf-deploy"
-kind = "crate"
-compiled_in_ci = true
-migrated_in_ci = false
-tests_executed_in_ci = 0
-note = "Compiled by `cargo check --workspace`; no CI gate runs its tests."
-
-[[unit]]
-path = "crates/sf-loop"
-kind = "crate"
-compiled_in_ci = true
-migrated_in_ci = false
-tests_executed_in_ci = 0
-note = "No CI gate runs its tests. The retired rust.yml rust-test-seam job ran 3 DB-gated sf-loop tests; that is a gap until a feature brings sf-loop into `ci`."
-
-[[unit]]
-path = "crates/sf-serve"
-kind = "crate"
-compiled_in_ci = true
-migrated_in_ci = false
-tests_executed_in_ci = 0
-note = "No CI gate runs its tests. The retired rust.yml rust-test-seam job ran 8 DB-gated sf-serve auth and RLS tests; that is a gap until a feature brings sf-serve into `ci`."
+note = "nexum-architecture-and-test-harness: every test runs under plain `cargo test -p nexum`, none ignored. Database tests get a seeded pgvector database from melt testpg through nexum's own testdb, and embedding tests read the governed weights the CI image carries (NEXUM_MODEL_DIR, ci/Dockerfile). 79 = 65 unit, 11 integration, 3 weights probe."
 
 [[unit]]
 path = "crates/sharp"
@@ -138,10 +88,3 @@ tests_executed_in_ci = 1
 executed_by = "scripts/ci-gates.sh ci"
 note = "The `ci` package selector names crates/sharp, so `cargo test` runs sharp with its default features. It is git-backed and needs no database. The count is a FLOOR (>0); the CI report holds the live count. The `postgres` feature's tests stay out (sharp-retire-postgres-modules). This run includes the compile-gate refusal proofs in tests/integration.rs and the tests/scenarios.rs corpus, which the retired rust.yml sharp-merge-guarantee job ran."
 
-[[unit]]
-path = "crates/superfield"
-kind = "crate"
-compiled_in_ci = true
-migrated_in_ci = false
-tests_executed_in_ci = 0
-note = "No CI gate runs its tests. The retired rust.yml ran the `superfield noop` smoke and 21 DB-gated daemon_loop_integration tests. `scripts/ci-gates.sh ci` now runs the noop smoke; the DB-gated tests are a gap until a feature brings superfield into `ci`."

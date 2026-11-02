@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # The monorepo's gates in one command.
 #
-#   scripts/ci-gates.sh fast   lints, dependency audit, doc checks, eval gate selftest, installer selftest, formatting, clippy, fastenv manifest gate, melt check (default)
+#   scripts/ci-gates.sh fast   lints, dependency audit, doc checks, eval gate selftest, appliance removal gate, formatting, clippy, fastenv manifest gate, melt check (default)
 #   scripts/ci-gates.sh docs   fast without rustfmt, clippy, and the fastenv manifest gate, plus the tests that read documents
 #   scripts/ci-gates.sh ctl    fast, plus ctl's tests only (the ctl CI profile)
 #   scripts/ci-gates.sh platform  fast, plus Platform's tests, git round trip and smoke only (the platform CI profile)
@@ -24,9 +24,9 @@
 # inside the run, and Chromium comes from CDP_CHROME_BIN. A missing launcher,
 # Docker, Postgres, or Chromium is a test failure.
 # sharp runs in `ci`: it is git-backed, has no database and no postgres feature.
-# sf-db and nexum run in `ci` (nexum-architecture-and-test-harness). Their database
+# nexum runs in `ci` (nexum-architecture-and-test-harness). Its database
 # tests get Postgres from melt testpg on the digest-pinned pgvector image, with the
-# schema applied by each crate's own harness (crates/nexum/src/testdb.rs, crates/sf-db/src/testdb.rs). nexum's
+# schema applied by the crate's own harness (crates/nexum/src/testdb.rs). nexum's
 # embedding tests read the governed weights the CI image carries (NEXUM_MODEL_DIR).
 # None is #[ignore]d, none reads DATABASE_URL, and the "database test harness"
 # step below fails if one does.
@@ -37,12 +37,11 @@
 # cdp-runner unit tests run in `ci`, and so do its browser tests (wham/crates/cdp-runner/tests/cdp.rs). They
 # need no database. The browser tests drive the CI image's Chromium and build ui-wasm with the image's
 # wasm32-unknown-unknown target and wasm-bindgen CLI (`ci-image-wasm-toolchain-for-browser-tests`).
-# The older Forge crates (crates/* apart from sharp, sf-db, nexum, and fastenv, the rest of wham, and studio apart
+# The older Forge crates (crates/* apart from sharp, nexum, and fastenv, the rest of wham, and studio apart
 # from chord-server-rs) are left out of `ci` on purpose. Their database tests return early, or are
 # #[ignore]d, when DATABASE_URL, initdb, or a pgvector image is absent, so a green run there
 # would not prove they ran. `full` still runs them on a developer host.
-# `ci` also runs platform/tests/git_roundtrip.sh and the `superfield noop`
-# smoke, and writes test counts to FORGECTL_CI_REPORT through
+# `ci` also runs platform/tests/git_roundtrip.sh, and writes test counts to FORGECTL_CI_REPORT through
 # ci/write-test-report.py.
 #
 # Memory: the `ci` lane runs in an 8g container. See the "cargo test" step for what bounds its peak
@@ -71,7 +70,7 @@
 # branch changes is under `platform/` and not a document alone. It runs every
 # check `fast` runs, then `cargo test` for Platform's packages (a selection
 # within them, by the same selector `ci` uses), platform/tests/git_roundtrip.sh
-# when superfield-platform is selected, and the `superfield noop` smoke. It runs
+# when superfield-platform is selected. It runs
 # no wham browser tests. forgectl records `platform` as the profile on the
 # result (`profile: platform`) and flowd appends `ci-profile=platform` to the
 # ledger line's workflow_source. The workflow digest is the same as `ci`'s.
@@ -225,8 +224,8 @@ check python3 scripts/check-product-deps.py --selftest
 check python3 scripts/check-product-deps.py
 
 step "database test harness"
-# nexum's and sf-db's tests get Postgres from melt testpg only, and skip nothing: no DATABASE_URL, no
-# #[ignore], no docker CLI, no published host port. It reads their test code and needs no build.
+# nexum's tests get Postgres from melt testpg only, and skip nothing: no DATABASE_URL, no
+# #[ignore], no docker CLI, no published host port. It reads its test code and needs no build.
 check python3 scripts/check-db-test-harness.py --selftest
 check python3 scripts/check-db-test-harness.py
 
@@ -358,10 +357,11 @@ step "ci ssh-keygen wrapper"
 check bash ci/ssh-keygen-nss-selftest.sh
 check bash ci/wasm-toolchain-selftest.sh
 
-step "installer checksum"
-# install.sh against a fake release on 127.0.0.1: a good binary installs, a
-# tampered one is refused, and a defeat run without the check installs it.
-check bash tests/install-selftest.sh
+step "appliance removal"
+# Nothing in CI, the scripts, the compose file or .forgectl.yaml may name the removed `superfield` binary or an
+# sf-* appliance crate (sf-remove-appliance-crates). The selftest leaves one such name behind and shows the gate fails.
+check bash tests/appliance-removal-selftest.sh
+check bash scripts/check-no-appliance-wiring.sh
 
 step "runner grant profile"
 # Inventory, verification, and receipt canary for the protected grant runner profile
@@ -616,13 +616,6 @@ if [ "$mode" = "ci" ] || [ "$mode" = "ctl" ] || [ "$mode" = "platform" ]; then
       bash platform/tests/git_roundtrip.sh
     fi
 
-    if [ "$run_smoke" = 1 ]; then
-      step "superfield smoke"
-      # The single binary starts and exits 0 before it opens a database.
-      cargo run -q -p superfield -- noop
-    else
-      echo "skipped: superfield smoke, not reachable from the change"
-    fi
   fi
 
   step "test report"

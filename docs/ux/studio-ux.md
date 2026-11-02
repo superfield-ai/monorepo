@@ -1,8 +1,8 @@
 > **STATUS: PARTIALLY SUPERSEDED (prototype-era)** — this spec was written
 > against the retired TypeScript/GitHub-synced prototype. Wherever this
-> document disagrees with the appliance, the route table in
-> [`docs/architecture.md`](../architecture.md) (§HTTP Routes) is
-> authoritative. In particular: GitHub sync (`POST /studio/sync/github`,
+> document disagrees with the appliance, the route table that
+> `docs/architecture.md` (§HTTP Routes) held until 2 November 2026 was
+> authoritative; it was dropped with the sf-* crates (see git history). In particular: GitHub sync (`POST /studio/sync/github`,
 > `GITHUB_TOKEN` + `GITHUB_REPO`, the sync-service and multi-repo language
 > below) is **not** part of the appliance, and the claims that the embedded
 > DB (`packages/db`) is the source of truth are prototype-era — Studio is

@@ -28,7 +28,7 @@
 //! # Why nexum owns the read
 //!
 //! `forge.runtime_signals` belongs to the appliance schema. nexum links no
-//! `sf-db` code, so the projection reads the signal through
+//! appliance code, so the projection reads the signal through
 //! [`crate::runtime_signal::find`] and writes only nexum's own tables. nexum links no `sharp` code.
 //!
 //! See `docs/architecture.md` §Nexum and §Data Layer (three-table property

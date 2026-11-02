@@ -1,8 +1,8 @@
 # Testing Framework
 
 The prototype-era TypeScript runtime spawned an agent CLI as a subprocess;
-the appliance instead calls the LLM through the `AgentExecutor` trait
-(see [`architecture.md`](architecture.md) §AgentExecutor trait). Real
+the appliance instead called the LLM through the `AgentExecutor` trait
+(removed with the sf-* crates on 2 November 2026). Real
 end-to-end tests against a live model — CLI or endpoint — are slow, expensive,
 non-deterministic, and require credentials in CI. This document describes the
 three-layer test strategy that keeps the codebase well-tested without paying
@@ -272,7 +272,7 @@ leaves out, is in [engineering-strategy.md](engineering-strategy.md) under
 
 nexum's and sf-db's tests run in `ci` under plain `cargo test`, with no test
 ignored. Their database tests get Postgres from melt testpg through
-`sf_db::testdb`, on a digest-pinned pgvector image with the master seed applied
+`nexum::testdb`, on a digest-pinned pgvector image with nexum's test schema applied
 by the harness. Their embedding tests read the governed weights from
 `NEXUM_MODEL_DIR`, which the CI image sets. No test reads `DATABASE_URL`. How a
 test gets a database is in [architecture.md](architecture.md), "How a test gets

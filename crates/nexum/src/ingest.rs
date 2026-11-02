@@ -32,12 +32,11 @@
 //! the control panel — running the *same* pipeline as the `superfield garden`
 //! CLI, with no CLI involvement.
 //!
-//! The route module that wires this is `crates/sf-serve/src/routes/ingest.rs`
-//! (a dev-scout no-op stub today; #673 fills it in). The contract the route
-//! depends on:
+//! The route module that wires this was `crates/sf-serve/src/routes/ingest.rs`,
+//! removed with the sf-* appliance crates. The contract a route depends on:
 //!
 //! - Build [`IngestOptions`] from the request body, stamping `workspace_id`
-//!   from the request's `sf_auth::AuthContext` (never from the body) so RLS
+//!   from the request's authenticated context (never from the body) so RLS
 //!   and per-workspace filters hold.
 //! - Supply a shared [`sqlx::PgPool`] and an [`crate::embed::Embedder`].
 //! - On success, [`IngestResult`] reports doc/version IDs and block/link counts;

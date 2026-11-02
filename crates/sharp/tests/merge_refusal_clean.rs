@@ -4,12 +4,12 @@
 //! directory (`docs/git-backed-design.md` §7). These tests hash the caller's
 //! workspace before and after a merge and require the hashes to match, for a
 //! refusal and for a success. A successful merge hands its files back in
-//! [`sharp::semantic_merge::MergeResult::files`], which is where sf-loop's
+//! [`sharp::semantic_merge::MergeResult::files`], which is where a caller's
 //! code-change step reads them.
 //!
 //! The hash covers every file except the gate's documented build cache:
 //! `<workspace_root>/target` for a plain directory, and `<git-dir>/sharp` for
-//! a git checkout. The git case mirrors sf-loop's code-change step, which
+//! a git checkout. The git case mirrors a caller's code-change step, which
 //! passes a real checkout and names files relative to it.
 
 use sha2::{Digest, Sha256};
@@ -144,7 +144,7 @@ async fn refused_merge_leaves_git_checkout_byte_identical() {
     let skip = [".git/sharp"];
     let before = tree_hash(dir.path(), &skip);
 
-    // sf-loop names the proposed file relative to the checkout.
+    // A caller names the proposed file relative to the checkout.
     let [base, ours, theirs] = versions(Path::new("src/main.rs"), BASE, BAD, BASE);
     let result = semantic_merge_rust(&base, &ours, &theirs, &options(dir.path())).await;
 
