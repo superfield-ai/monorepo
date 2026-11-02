@@ -6,8 +6,9 @@
 //! The second half needs no browser. It posts bodies to the same endpoint against a capturing receiver: a body
 //! over the cap, a body with an email address in a span name, a request with no session, and a burst.
 //! Defeat runs: take the `scrub_str` call out of `rebuild_span` (src/client.rs) and `email_in_a_name_is_scrubbed`
-//! fails. Copy the body's `resource` through instead of building it and
-//! `a_forged_tenant_never_reaches_the_store` fails.
+//! fails. Let every attribute through (skip the `ALLOWED_ATTRIBUTES` check) and the
+//! Chromium test fails on the forged `tenant-b` attribute. The row's tenant column stays the session's either way,
+//! because the receiver takes it from the credential.
 
 use melt_core::{Config, Redacted};
 use melt_data::init::{default_roles, run, InitPlan};
