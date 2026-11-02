@@ -212,8 +212,8 @@ fn a_database_with_the_legacy_key_converges_and_keeps_its_rows() {
         ),
         vec![
             vec![cell(A), cell("legacy.a")],
-            vec![cell(""), cell("legacy.none")],
             vec![cell(B), cell("legacy.b")],
+            vec![cell(""), cell("legacy.none")],
         ],
         "legacy rows keep their data and their stamped tenant"
     );
