@@ -2,6 +2,8 @@
 
 Baseline: `e9ff9464` (2026-11-02). Read-only implementation review; review documents are the only repository changes. Findings below concern the Docker compatibility proxy used by CI, even while the unattended development loop is paused.
 
+> **First-pass record.** Severities and remedies below are the first pass. The [finding index](findings.md) and the [README](README.md) carry the verified priorities, dispositions and remediation order, graded against the canonical requirements. Where they differ, those win.
+
 ## CTL-01 — P1: Accepted proxy requests can create resources after teardown
 
 **Status:** Confirmed control-flow defect; high confidence. The race has not been executed against a live Docker engine in this review.

@@ -2,6 +2,8 @@
 
 Baseline: `e9ff9464`, 2 November 2026. Focused source review with three executed reproduction tests; no deployment acceptance. Locations below are relative to the repository root.
 
+> **First-pass record.** Severities and remedies below are the first pass. The [finding index](findings.md) and the [README](README.md) carry the verified priorities, dispositions and remediation order, graded against the canonical requirements. Where they differ, those win.
+
 ## PLAT-01 — P1: CCSD sends credentials without TLS to HTTPS destinations on non-443 ports
 
 **Evidence:** `ccsd/crates/core/src/proxy.rs:480` selects TLS solely with `port == 443`. At lines 510–516 every other port receives the reconstructed request directly through `TcpStream::write_all`. Both CONNECT and direct proxy paths call this function after `vreq.reconstruct(&config.secret)` (lines 295 and 378). No later TLS wrapping occurs in the plain branch.
