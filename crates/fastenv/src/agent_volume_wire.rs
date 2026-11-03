@@ -1324,13 +1324,17 @@ mod tests {
         fs::write(tree.join(".env"), b"K=1").unwrap();
         assert_eq!(read_tree(&s, json!({})).unwrap_err(), "path-secret");
         fs::remove_file(tree.join(".env")).unwrap();
-        let _ = std::process::Command::new("mkfifo")
-            .arg(tree.join("f"))
-            .status();
-        if tree.join("f").exists() {
-            assert_eq!(read_tree(&s, json!({})).unwrap_err(), "read-special-file");
-            fs::remove_file(tree.join("f")).unwrap();
-        }
+        // A unix socket is a special file (bind makes no mknod call, which the namespace guardrail forbids).
+        // The socket path is bound through the directory's descriptor to stay under SUN_LEN.
+        let dirf = fs::File::open(&tree).unwrap();
+        let via = format!(
+            "/proc/self/fd/{}/sock",
+            std::os::fd::AsRawFd::as_raw_fd(&dirf)
+        );
+        let sock = std::os::unix::net::UnixListener::bind(via).unwrap();
+        assert_eq!(read_tree(&s, json!({})).unwrap_err(), "read-special-file");
+        drop(sock);
+        fs::remove_file(tree.join("sock")).unwrap();
         assert!(read_tree(&s, json!({})).is_ok());
         for (p, want) in [
             ("../x", "path-escape"),
