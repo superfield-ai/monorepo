@@ -61,13 +61,14 @@ pub fn connect_agent_host(
     probe: &Probe,
     scope: WireScope,
 ) -> Result<WireHost<UnixLines>, HostError> {
-    let features = crate::native_wire::launcher_features(&probe.launcher)
-        .map_err(HostError::Unavailable)?;
+    let features =
+        crate::native_wire::launcher_features(&probe.launcher).map_err(HostError::Unavailable)?;
     let token = probe
         .token
         .as_deref()
         .ok_or_else(|| HostError::Unavailable("no grant token".into()))?;
-    let io = UnixLines::connect(&probe.socket).map_err(|e| HostError::Unavailable(e.to_string()))?;
+    let io =
+        UnixLines::connect(&probe.socket).map_err(|e| HostError::Unavailable(e.to_string()))?;
     WireHost::connect(io, token, features, scope)
 }
 
@@ -180,7 +181,8 @@ impl<T: WireIo> NativeAgentHost for WireHost<T> {
         if bytes.len() as u64 != len || got != want {
             return Err(HostError::Unsupported {
                 field: "output-digest-mismatch".into(),
-                reason: "the output does not match its length and sha256, so it is not a reply".into(),
+                reason: "the output does not match its length and sha256, so it is not a reply"
+                    .into(),
             });
         }
         Ok(Some(bytes))

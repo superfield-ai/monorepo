@@ -274,8 +274,7 @@ mod tests {
 
     impl AgentSource for Script {
         fn endpoint(&self, name: &str) -> Option<(String, Vec<String>)> {
-            (name == "vendor")
-                .then(|| ("vendor_connect".into(), vec!["api.anthropic.com".into()]))
+            (name == "vendor").then(|| ("vendor_connect".into(), vec!["api.anthropic.com".into()]))
         }
         fn incarnation(
             &self,
@@ -306,14 +305,32 @@ mod tests {
     fn the_three_frames_answer_what_the_source_holds() {
         let s = Script::new();
         *s.pids.borrow_mut() = Ok(vec![41, 42]);
-        let e = serve(&s, "agent-user", "agent_endpoint", &req("agent_endpoint", "job")).unwrap();
+        let e = serve(
+            &s,
+            "agent-user",
+            "agent_endpoint",
+            &req("agent_endpoint", "job"),
+        )
+        .unwrap();
         assert_eq!(e["class"], "vendor_connect");
         assert_eq!(e["hosts"], json!(["api.anthropic.com"]));
-        let o = serve(&s, "agent-user", "agent_output", &req("agent_output", "job")).unwrap();
+        let o = serve(
+            &s,
+            "agent-user",
+            "agent_output",
+            &req("agent_output", "job"),
+        )
+        .unwrap();
         assert_eq!(o["bytes"], 17);
         assert_eq!(o["output_hex"], hex::encode(br#"{"result":"done"}"#));
         assert!(o["sha256"].as_str().unwrap().starts_with("sha256:"));
-        let i = serve(&s, "agent-user", "agent_inventory", &req("agent_inventory", "job")).unwrap();
+        let i = serve(
+            &s,
+            "agent-user",
+            "agent_inventory",
+            &req("agent_inventory", "job"),
+        )
+        .unwrap();
         assert_eq!(i["descendants"], json!([41, 42]));
         assert_eq!(i["complete"], true);
     }
@@ -337,7 +354,12 @@ mod tests {
     fn malformed_frames_are_refused_by_name() {
         let s = Script::new();
         assert_eq!(
-            code(serve(&s, "agent-user", "agent_output", &json!({"query": "agent_output"}))),
+            code(serve(
+                &s,
+                "agent-user",
+                "agent_output",
+                &json!({"query": "agent_output"})
+            )),
             "scope"
         );
         assert_eq!(
@@ -372,23 +394,40 @@ mod tests {
         };
         let r = req("agent_output", "job");
         *s.output.borrow_mut() = Some(big(true, false, MAX_OUTPUT_BYTES + 1));
-        assert_eq!(code(serve(&s, "agent-user", "agent_output", &r)), "output-too-large");
+        assert_eq!(
+            code(serve(&s, "agent-user", "agent_output", &r)),
+            "output-too-large"
+        );
         *s.output.borrow_mut() = Some(big(false, false, 3));
-        assert_eq!(code(serve(&s, "agent-user", "agent_output", &r)), "output-incomplete");
+        assert_eq!(
+            code(serve(&s, "agent-user", "agent_output", &r)),
+            "output-incomplete"
+        );
         *s.output.borrow_mut() = Some(big(true, true, 3));
-        assert_eq!(code(serve(&s, "agent-user", "agent_output", &r)), "output-has-gaps");
+        assert_eq!(
+            code(serve(&s, "agent-user", "agent_output", &r)),
+            "output-has-gaps"
+        );
         *s.output.borrow_mut() = Some(big(true, false, MAX_OUTPUT_BYTES));
         let ok = serve(&s, "agent-user", "agent_output", &r).unwrap();
         assert_eq!(ok["bytes"], MAX_OUTPUT_BYTES);
-        assert!(ok.to_string().len() < (1 << 20), "the reply fits the frame bound");
+        assert!(
+            ok.to_string().len() < (1 << 20),
+            "the reply fits the frame bound"
+        );
     }
 
     #[test]
     fn an_unreadable_inventory_is_an_error_never_an_empty_list() {
         let s = Script::new();
         *s.pids.borrow_mut() = Err("cgroup.procs: permission denied".into());
-        assert!(code(serve(&s, "agent-user", "agent_inventory", &req("agent_inventory", "job")))
-            .starts_with("failed:"));
+        assert!(code(serve(
+            &s,
+            "agent-user",
+            "agent_inventory",
+            &req("agent_inventory", "job")
+        ))
+        .starts_with("failed:"));
     }
 
     fn tree(tag: &str) -> PathBuf {
@@ -417,7 +456,8 @@ mod tests {
     #[test]
     fn defeat_run_a_leaf_only_inventory_misses_a_nested_survivor() {
         let d = tree("leaf");
-        let leaf = inventory_of_dir(&d, Lifecycle::Running, AgentDefeat::LeafOnlyInventory).unwrap();
+        let leaf =
+            inventory_of_dir(&d, Lifecycle::Running, AgentDefeat::LeafOnlyInventory).unwrap();
         assert_eq!(leaf, vec![10, 11], "the defeat must lose pid 12");
         let full = inventory_of_dir(&d, Lifecycle::Running, AgentDefeat::None).unwrap();
         assert!(full.contains(&12));
@@ -433,7 +473,10 @@ mod tests {
             Vec::<u32>::new()
         );
         for lc in [Lifecycle::Running, Lifecycle::Exited, Lifecycle::Uncertain] {
-            assert!(inventory_of_dir(&gone, lc, AgentDefeat::None).is_err(), "{lc:?}");
+            assert!(
+                inventory_of_dir(&gone, lc, AgentDefeat::None).is_err(),
+                "{lc:?}"
+            );
         }
         // Defeat: the switch makes an absent cgroup empty whatever the journal says.
         assert!(inventory_of_dir(&gone, Lifecycle::Running, AgentDefeat::AbsentIsEmpty).is_ok());

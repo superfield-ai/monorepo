@@ -349,9 +349,15 @@ fn the_endpoint_declaration_round_trips_with_its_class_and_hosts() {
 #[test]
 fn an_undeclared_endpoint_and_a_malformed_declaration_are_refused() {
     let d = Double::new(Knobs::new());
-    assert_eq!(refusal_field(d.host().endpoint("open-internet").unwrap_err()), "endpoint");
+    assert_eq!(
+        refusal_field(d.host().endpoint("open-internet").unwrap_err()),
+        "endpoint"
+    );
     // A declaration that names no hosts, and one that names another endpoint, observed nothing.
-    for bad in [json!({"name": "vendor", "class": "vendor_connect"}), json!({"name": "other", "class": "x", "hosts": []})] {
+    for bad in [
+        json!({"name": "vendor", "class": "vendor_connect"}),
+        json!({"name": "other", "class": "x", "hosts": []}),
+    ] {
         let h = Double::new(Knobs::new()).host();
         let reply = ok(bad);
         let err = endpoint_from(&h, reply).unwrap_err();
@@ -366,7 +372,9 @@ fn endpoint_from(_h: &WireHost<Double>, reply: Value) -> Result<EndpointDecl, Ho
         fn exchange(&mut self, line: &str) -> Result<String, WireIoError> {
             let v: Value = serde_json::from_str(line).unwrap();
             if v.get("hello").is_some() {
-                return Ok(ok(json!({"version": 1, "capabilities": caps(&Knobs::new())})).to_string());
+                return Ok(
+                    ok(json!({"version": 1, "capabilities": caps(&Knobs::new())})).to_string(),
+                );
             }
             Ok(self.0.clone())
         }
@@ -401,7 +409,10 @@ fn the_output_round_trips_with_its_length_and_digest() {
     assert_eq!(out.as_deref(), Some(&br#"{"result":"done"}"#[..]));
     let mut k = Knobs::new();
     k.output = Some(Vec::new());
-    assert_eq!(Double::new(k).host().output("job-1").unwrap(), Some(Vec::new()));
+    assert_eq!(
+        Double::new(k).host().output("job-1").unwrap(),
+        Some(Vec::new())
+    );
     let mut none = Knobs::new();
     none.output = None;
     assert_eq!(Double::new(none).host().output("job-1").unwrap(), None);
@@ -427,7 +438,9 @@ fn output_that_does_not_match_its_digest_or_length_is_refused_by_name() {
 fn an_answer_for_another_scope_is_unknown_never_the_output() {
     let mut k = Knobs::new();
     k.answer_other_scope = true;
-    assert!(is_unknown(Double::new(k).host().output("job-1").unwrap_err()));
+    assert!(is_unknown(
+        Double::new(k).host().output("job-1").unwrap_err()
+    ));
 }
 
 #[test]
@@ -459,7 +472,9 @@ fn a_malformed_reply_is_unknown_never_success() {
         fn exchange(&mut self, line: &str) -> Result<String, WireIoError> {
             let v: Value = serde_json::from_str(line).unwrap();
             if v.get("hello").is_some() {
-                return Ok(ok(json!({"version": 1, "capabilities": caps(&Knobs::new())})).to_string());
+                return Ok(
+                    ok(json!({"version": 1, "capabilities": caps(&Knobs::new())})).to_string(),
+                );
             }
             Ok("{not json".into())
         }
@@ -490,12 +505,16 @@ fn the_inventory_round_trips_before_and_after_removal() {
     // Remove needs a job, so create one through the lifecycle first.
     let out = run(&h);
     assert!(out.reply().is_some(), "{out:?}");
-    assert_eq!(h.descendants("job-1").unwrap_or_default(), Vec::<u32>::new());
+    assert_eq!(
+        h.descendants("job-1").unwrap_or_default(),
+        Vec::<u32>::new()
+    );
 }
 
 #[test]
 fn a_malformed_or_incomplete_inventory_is_unknown_never_empty() {
-    let cases: Vec<Box<dyn Fn(&mut Knobs)>> = vec![
+    type Tweak = Box<dyn Fn(&mut Knobs)>;
+    let cases: Vec<Tweak> = vec![
         Box::new(|k| k.inventory_override = Some(json!("none"))),
         Box::new(|k| k.inventory_override = Some(json!([1, "two"]))),
         Box::new(|k| k.inventory_override = Some(json!([4_294_967_296u64]))),
@@ -553,13 +572,27 @@ fn a_fake_provider_drives_a_turn_through_declare_output_and_inventory() {
     let out = run(&h);
     assert_eq!(out.reply(), Some(&br#"{"result":"done"}"#[..]), "{out:?}");
     let seen = d.seen();
-    for step in ["agent_endpoint", "agent_output", "remove", "agent_inventory"] {
+    for step in [
+        "agent_endpoint",
+        "agent_output",
+        "remove",
+        "agent_inventory",
+    ] {
         assert!(seen.iter().any(|s| s == step), "{step} in {seen:?}");
     }
     let pos = |s: &str| seen.iter().position(|x| x == s).unwrap();
-    assert!(pos("agent_endpoint") < pos("create"), "the endpoint is checked before the job exists");
-    assert!(pos("agent_output") < pos("remove"), "the output is read before removal");
-    assert!(pos("remove") < pos("agent_inventory"), "the inventory is read after removal");
+    assert!(
+        pos("agent_endpoint") < pos("create"),
+        "the endpoint is checked before the job exists"
+    );
+    assert!(
+        pos("agent_output") < pos("remove"),
+        "the output is read before removal"
+    );
+    assert!(
+        pos("remove") < pos("agent_inventory"),
+        "the inventory is read after removal"
+    );
 }
 
 /// Defeat run: remove the inventory frame. The turn must be refused, not reported done.
@@ -667,7 +700,9 @@ fn the_frames_cross_a_real_unix_socket() {
     let state = Double::new(Knobs::new());
     let served = state.clone();
     std::thread::spawn(move || {
-        let Ok((conn, _)) = listener.accept() else { return };
+        let Ok((conn, _)) = listener.accept() else {
+            return;
+        };
         let mut w = conn.try_clone().unwrap();
         for line in BufReader::new(conn).lines() {
             let Ok(line) = line else { return };
@@ -686,7 +721,10 @@ fn the_frames_cross_a_real_unix_socket() {
         },
     )
     .unwrap();
-    assert_eq!(h.endpoint(VENDOR_ENDPOINT).unwrap().class, VENDOR_ENDPOINT_CLASS);
+    assert_eq!(
+        h.endpoint(VENDOR_ENDPOINT).unwrap().class,
+        VENDOR_ENDPOINT_CLASS
+    );
     assert!(h.output("job-1").unwrap().is_some());
     assert_eq!(h.descendants("job-1").unwrap(), vec![41, 42]);
     let _ = std::fs::remove_dir_all(&dir);

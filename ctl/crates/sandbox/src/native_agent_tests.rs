@@ -368,7 +368,10 @@ fn a_selected_native_sandbox_is_refused_by_name_and_never_routed_to_docker() {
     assert_eq!(agent_route(&c, || Ok(())), Ok(AgentBackend::Fastenv));
     let unrun = turn_not_wired();
     assert_eq!(unrun.name, "native-agent-turn-not-wired");
-    assert!(unrun.to_string().contains("no fallback to Docker"), "{unrun}");
+    assert!(
+        unrun.to_string().contains("no fallback to Docker"),
+        "{unrun}"
+    );
 }
 
 /// Defeat run: a selected native sandbox that refuses falls back to Docker. The route test above must see Docker
