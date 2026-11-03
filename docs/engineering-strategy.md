@@ -207,6 +207,7 @@ Decided 1 October 2026 and written into Blueprint as `DATA-P-012` through `DATA-
 - **Schema only.** The seed never reads or rewrites row data. It runs as the pre-rollout Job, never at application startup. A column or table is removed only when it is empty. The seed checks first and aborts the rollout if it is not.
 - **Version in source.** The source declares one schema version. The seed records it in the same transaction. Every versioned operation refuses to run on a mismatch.
 - **Data moves are offline.** A background migration worker moves data in bounded keyset batches. It is versioned, journaled, resumable, throttled, and idempotent per batch. It holds a scoped, short-lived migration role. It is not an AI task worker, which still gets no database credentials.
+  - Decided 3 November 2026: the owner had no preference, so the built shape stands. A data move's journal table is created by an administrator step before the move runs, not by the seed. The migration role cannot create tables, and the seed aborts and rolls back while data blocks a schema change, so a journal table in the seed would never survive that case. `nexum.data_moves` (`crates/nexum/src/merge_deployment_nodes.rs`, `prepare_journal`) is the first instance. This is the written justification the first bullet asks for.
 
 This repository does not follow the policy yet. The follow-up work, each a feature in the owning plan group:
 
