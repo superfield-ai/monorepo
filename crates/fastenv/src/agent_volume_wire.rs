@@ -1270,6 +1270,10 @@ mod tests {
         // The agent edits the copy.
         fs::write(tree.join("src/a.txt"), b"hello edited").unwrap();
         fs::write(tree.join("new.txt"), b"new").unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(tree.join("src/a.txt"), fs::Permissions::from_mode(0o644)).unwrap();
+        }
         let r = read_tree(&s, json!({})).unwrap();
         let entries = r["entries"].as_array().unwrap();
         let paths: Vec<_> = entries
