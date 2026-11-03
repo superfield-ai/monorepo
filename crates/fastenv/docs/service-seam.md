@@ -2642,7 +2642,7 @@ Not implemented by this feature, and not observed:
   that read the endpoint declaration, the job's output and its descendant
   inventory ("The native agent host frames, as implemented" below). workctl
   still refuses a selected native agent sandbox by name, as
-  `native-agent-turn-not-wired`, because no volume is mounted into a job
+  `native-agent-turn-not-wired` (removed by `ctl-native-agent-turn-run`, which runs the turn), because no volume is mounted into a job
   (`ctl/docs/architecture.md`, "The native agent sandbox").
   `ctl-native-agent-volume-wire` added the frames that create, fill, remove and
   list the worktree copy and login home volumes ("The native agent volume
@@ -2714,6 +2714,10 @@ Feature `ctl-native-agent-turn-run`. Code: `crates/fastenv/src/wire_server.rs` (
 - **No write-back (resolved by `agent_volume_read`).** No frame read a volume. Edits the agent makes in the worktree copy cannot return to the real worktree.
 
 **What was not observed.** A mount of any volume inside a job, a real cgroup (a grandchild the job forks is not in the fixture's inventory), a live claude login and a model call through the relay.
+
+### The workctl turn against the real server, as observed
+
+Feature `ctl-native-agent-turn-run`. Evidence: `crates/fastenv/tests/wire_agent_job.rs::a_workctl_turn_runs_through_the_real_server_and_its_edits_read_back` (advisory developer-host evidence, same fixtures as above). It sends the frames ctl's `run_turn` sends, in its order, and the job argv `sh -c 'cd /workspace && exec "$@" < /workspace/.ctl-agent-prompt' ctl-agent-turn <vendor> ...`: a worktree copy, a login-role home, the prompt as a file, the synthetic login as the one admitted file, both volumes mounted, a scripted stand-in vendor that finds the login and reads the prompt on stdin, `agent_endpoint`, `agent_output` and `agent_inventory` for the ended job, the job's removal, the read-back of the edited copy through `agent_volume_read`, and both volume removals. Observed refusals by name: the login in the worktree copy and `.env` and `*.pem` (`path-secret`), `..` and an absolute path (`path-escape`), a symlink that leaves the volume (`symlink-escapes-volume`), and a read of the login home (`read-login-volume`). **Not observed:** a live claude login, a model call through the relay, a real mount namespace, and ctl's own client code against this server (ctl links no fastenv). The fixture launcher shares stdout and stderr in one stream.
 
 ### Agent job mounts and a job's own exit, as implemented
 
