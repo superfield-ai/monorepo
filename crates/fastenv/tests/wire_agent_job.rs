@@ -707,8 +707,8 @@ fn a_volume_the_grant_does_not_name_is_refused_by_name() {
         .start_with("exit 0", vols(false, false))
         .expect_err("an unnamed volume must be refused");
     assert!(
-        refused.contains("mounts"),
-        "the refusal names the mounts field: {refused}"
+        refused.contains("not-granted"),
+        "the gate refuses the unnamed volume: {refused}"
     );
     assert!(r.binds.lock().unwrap().is_empty(), "nothing was mounted");
 }

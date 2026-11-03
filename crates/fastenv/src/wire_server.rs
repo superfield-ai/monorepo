@@ -2700,10 +2700,19 @@ impl Server {
     /// own exit, and a job in any other state is left to whoever moved it. The cgroup directory stays for
     /// `remove`, which is what `agent_inventory` reads. Members the entrypoint left are killed by cgroup.
     fn record_own_exit(&self, inc: &IncarnationId, code: i32) {
-        let Some(view) = self.journal.incarnation(inc) else {
-            return;
+        // A job that exits at once can be reaped before `activate` returns, while the incarnation is still
+        // `Activating`. `activate` moves it to `Running` as its last step, so wait for that.
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        let lifecycle = loop {
+            let Some(view) = self.journal.incarnation(inc) else {
+                return;
+            };
+            if view.lifecycle != Lifecycle::Activating || std::time::Instant::now() >= deadline {
+                break view.lifecycle;
+            }
+            std::thread::sleep(Duration::from_millis(5));
         };
-        if view.lifecycle != Lifecycle::Running {
+        if lifecycle != Lifecycle::Running {
             return;
         }
         if self
