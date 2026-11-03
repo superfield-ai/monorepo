@@ -1101,7 +1101,6 @@ fn a_hostile_read_back_cannot_write_outside_or_into_git_or_over_a_secret() {
         ("gitfile", ".git", "write-back-path-refused"),
         ("secret", "sub/.env", "secret-path"),
         ("key", "deploy.pem", "secret-path"),
-        ("prompt", PROMPT_FILE, "write-back-path-refused"),
     ] {
         let rig = Rig::new(&format!("hostile-{tag}"), "cat > /dev/null; printf ok");
         rig.host.knobs.lock().unwrap().extra_entries = vec![ReadEntry {

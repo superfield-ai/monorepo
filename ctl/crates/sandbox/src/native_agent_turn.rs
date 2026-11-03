@@ -256,9 +256,6 @@ fn checked_rel(path: &str) -> Result<PathBuf, AgentRefusal> {
             _ => return Err(bad("has a component that is not a plain name")),
         }
     }
-    if p == Path::new(PROMPT_FILE) {
-        return Err(bad("is the prompt file"));
-    }
     if let Some(s) = secret_component(p) {
         return Err(refuse(
             "secret-path",
@@ -320,6 +317,10 @@ fn plan_write_back(
     let mut seen_files: BTreeSet<PathBuf> = BTreeSet::new();
     let mut changed_bytes = 0u64;
     for e in &entries {
+        // The prompt file is ours, put there for the job's stdin. It never goes back, whatever the job did to it.
+        if e.path == PROMPT_FILE {
+            continue;
+        }
         let rel = checked_rel(&e.path)?;
         no_symlink_on_way(root, &rel)?;
         let dest = root.join(&rel);

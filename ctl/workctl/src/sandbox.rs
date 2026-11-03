@@ -1948,7 +1948,15 @@ fn sandbox_for_vendor_ready(
         match native_agent_wrapper(db, &harness, login, workdir, env) {
             Ok((argv, lease)) => return Ok((Some(argv), lease)),
             Err(e) if !native_falls_back_to_docker() => return Err(e),
-            Err(_) => {}
+            // Only the defeat run gets here: the native failure is served by Docker with the switch cleared.
+            Err(_) => {
+                let mut cleared = db.sandbox.clone();
+                cleared.agent_backend.clear();
+                let (config, lease) =
+                    login_sandbox_config_for_run(&cleared, &harness, login, env, workdir)?;
+                let argv = sandbox_for_config_in(&config, Some(workdir), allow_unsandboxed, read_only)?;
+                return Ok((argv, lease));
+            }
         }
     }
     let (config, lease) =
