@@ -92,7 +92,11 @@ pub struct ChildServiceIntent {
 //         declared credential delivery and complete cancellation, after the recorded decision permits it.
 // Approach: Docker stays the default until `operator_switch_record` names the existing explicit operator
 //           switch; a refused native capability never falls back to raw credential files or the host.
-// Status: proposed scaffold; workctl is unchanged and nothing reads this type.
+// Status: implemented as `crate::native_agent` (the operator switch `SandboxConfig::agent_backend`, the request,
+//         its acceptance, the endpoint check and the turn over `NativeAgentHost`). This scaffold type itself is
+//         still not read. `crate::native_agent_wire` serves `NativeAgentHost` over the wire, and workctl still
+//         refuses a selected native sandbox by name (`native-agent-turn-not-wired`, no frame creates the
+//         volumes). A live vendor login through the relay is not observed.
 #[derive(Debug, Clone)]
 pub enum AgentCredentialDelivery {
     MonitoredProxy,

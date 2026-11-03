@@ -2136,6 +2136,7 @@ pub fn run_adapter_contract(b: &dyn Backend) -> Vec<VectorOutcome> {
             for o in &caps.operations {
                 if !MUTATION_OPS.contains(&o.as_str())
                     && !crate::nest_wire::NEST_OPERATIONS.contains(&o.as_str())
+                    && !crate::agent_wire::AGENT_QUERIES.contains(&o.as_str())
                 {
                     return Err(format!("operation {o:?} is not in the contract"));
                 }

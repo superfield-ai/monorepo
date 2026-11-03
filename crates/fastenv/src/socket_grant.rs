@@ -1024,6 +1024,10 @@ const READS: &[&str] = &[
     "operation",
     "nest_inventory",
     "nest_ready",
+    // The native agent host frames (`agent_wire`, `ctl-native-agent-host-wire`).
+    "agent_endpoint",
+    "agent_output",
+    "agent_inventory",
 ];
 
 /// Version 0 operations that name a fork and carry no scope.
@@ -1038,7 +1042,7 @@ const INCARNATION_SCOPED: &[&str] = &["logs"];
 /// `operation` names a request ID inside a durable client session, and the
 /// journal only ever returns a request of the presenting principal
 /// (`Journal::operation`), so a scope would add nothing to check.
-const SCOPELESS: &[&str] = &["capabilities", "operation"];
+const SCOPELESS: &[&str] = &["capabilities", "operation", "agent_endpoint"];
 
 /// Keys that would run a host command or name a host path or URL.
 const HOST_HOOK_KEYS: &[&str] = &[
@@ -1230,6 +1234,7 @@ fn v1_view(top: &serde_json::Map<String, Value>) -> Result<View, Refusal> {
         (None, Some("events")) => "events".to_owned(),
         (None, Some("logs")) => "logs".to_owned(),
         (None, Some(q @ ("nest_inventory" | "nest_ready"))) => q.to_owned(),
+        (None, Some(q @ ("agent_endpoint" | "agent_output" | "agent_inventory"))) => q.to_owned(),
         (None, _) => return Err(refuse("op", TOKEN_INVALID)),
     };
     scan_reserved(top)?;

@@ -1326,12 +1326,53 @@ fn sandbox_for_config_in(
             "a sandbox needs a working directory; --no-worktree cannot be sandboxed".to_string(),
         );
     };
+    agent_backend_is_docker(sandbox)?;
     report_unset_env(&sandbox.env);
     report_credential_exposure(sandbox);
     if read_only {
         docker_wrapper_read_only(sandbox, workdir).map(Some)
     } else {
         docker_wrapper_prepared(sandbox, workdir).map(Some)
+    }
+}
+
+/// `ctl-agent-sandbox-on-fastenv`: the agent sandbox switch. Docker, the
+/// default, is `Ok`. A selected `fastenv` is refused by name, naming the
+/// first missing native piece, and never falls back to Docker or the host
+/// (`forge_sandbox::native_agent::agent_route`). A ready provider has a
+/// `NativeAgentHost` (`ctl-native-agent-host-wire`) but workctl runs no turn
+/// on it yet, so it is refused as `native-agent-turn-not-wired`.
+fn agent_backend_is_docker(sandbox: &forge_core::SandboxConfig) -> Result<(), String> {
+    agent_backend_decision(sandbox, || {
+        forge_sandbox::native_agent::agent_readiness(
+            &forge_sandbox::native_wire::Probe::from_env(),
+        )
+    })
+}
+
+/// `agent_backend_is_docker` with the native readiness handed in.
+fn agent_backend_decision(
+    sandbox: &forge_core::SandboxConfig,
+    native_ready: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    use forge_sandbox::native_agent::{agent_route, turn_not_wired, AgentBackend};
+    match agent_route(sandbox, native_ready) {
+        Ok(AgentBackend::Docker) => Ok(()),
+        Ok(AgentBackend::Fastenv) => Err(turn_not_wired().to_string()),
+        Err(r) => Err(r.to_string()),
+    }
+}
+
+fn print_agent_backend(sandbox: &forge_core::SandboxConfig) {
+    match forge_sandbox::native_agent::selected_agent_backend(sandbox) {
+        Ok(forge_sandbox::native_agent::AgentBackend::Docker) => {
+            println!("Backend:     docker (the default)")
+        }
+        Ok(forge_sandbox::native_agent::AgentBackend::Fastenv) => println!(
+            "Backend:     fastenv, by the operator switch. A turn is refused by name until the \
+             native agent sandbox is ready; it never falls back to Docker or the host."
+        ),
+        Err(r) => println!("Backend:     {r}"),
     }
 }
 
@@ -1550,6 +1591,7 @@ fn execute_sandbox(db: &mut Database, command: SandboxCommands) -> CommandOutcom
             nested_containers,
             egress_hosts,
             cargo_registry,
+            agent_backend,
         } => {
             // Storing a secret in the database would persist it in plaintext and
             // leak it to anyone who can read the file. Names only.
@@ -1579,6 +1621,7 @@ fn execute_sandbox(db: &mut Database, command: SandboxCommands) -> CommandOutcom
                 nested_containers,
                 egress_hosts,
                 cargo_registry,
+                agent_backend: agent_backend.unwrap_or_default(),
                 ..Default::default()
             };
             // A credential in a container that cannot reach anything is a
@@ -1613,6 +1656,7 @@ fn execute_sandbox(db: &mut Database, command: SandboxCommands) -> CommandOutcom
                 report_credential_exposure(&db.sandbox);
             }
             print_build_access(&db.sandbox);
+            print_agent_backend(&db.sandbox);
             println!("\nThe image must contain the agent CLI. See docker/agent.Dockerfile");
             println!("for a reference image; you are expected to supply your own.");
             CommandOutcome::changed()
@@ -1635,6 +1679,7 @@ fn execute_sandbox(db: &mut Database, command: SandboxCommands) -> CommandOutcom
                 report_credential_exposure(&db.sandbox);
             }
             print_build_access(&db.sandbox);
+            print_agent_backend(&db.sandbox);
             println!(
                 "Git:         the shared git directory is never mounted; the container gets a \
                  copy, and what it commits is fetched back as a verified pack."
@@ -1845,6 +1890,8 @@ fn sandbox_for_vendor_in(
         }
         return sandbox_for_config_in(&db.sandbox, workdir, allow_unsandboxed, read_only).map(|s| (s, None));
     }
+    // Before any login is fetched: a selected native sandbox refuses here, by name.
+    agent_backend_is_docker(&db.sandbox)?;
     let Some(workdir) = workdir else {
         // Says why a sandbox needs a directory, exactly as before.
         return sandbox_for_config_in(&db.sandbox, None, allow_unsandboxed, read_only).map(|s| (s, None));

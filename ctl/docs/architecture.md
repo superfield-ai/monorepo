@@ -1388,6 +1388,7 @@ Sandboxing is documented under workctl because that is where the feature lives, 
 | Spawned | By | Runs where | Confined by | Inherits | Defeated by |
 |---|---|---|---|---|---|
 | Agent CLI (vendor) | `workctl work` / `loop` | Container | Docker, deny-by-default; the hidden `--debug-no-sandbox` is a debugging opt-out | Only variables named with `--env` | `workctl/src/tests/agent_sandbox.rs::agents_refuse_to_run_unconfined_by_default`, `workctl/src/tests/unattended.rs::an_unattended_run_refuses_no_sandbox_by_name`, `crates/sandbox/src/confine_tests.rs::docker_argv_applies_every_default_with_nothing_configured`, `workctl/src/tests/import_and_config.rs::forwarded_env_names_appear_as_bare_e_flags` |
+| Agent CLI (vendor), native opt-in | `workctl work` / `loop`, only after `workctl sandbox set --agent-backend fastenv` | Nowhere yet: every turn is refused by name (see "The native agent sandbox" below) | The switch itself: a selected `fastenv` is refused as `native-agent-not-ready` or `native-agent-turn-not-wired`, and never falls back to Docker or the host | Nothing: no turn runs | `workctl/src/tests/agent_sandbox.rs::a_selected_fastenv_agent_sandbox_refuses_by_name_with_no_docker_fallback`, `crates/sandbox/src/native_agent_tests.rs::a_selected_native_sandbox_is_refused_by_name_and_never_routed_to_docker`, `crates/sandbox/src/native_agent_tests.rs::defeat_run_falling_back_to_docker_when_native_refuses_is_caught` |
 | `ci_command` / `run:` step | `forgectl run-ci` / `sync-all` / `ci-exec` / workctl's flow engine, via `flowd`'s `run_step` (see "Per-step capability grants" below) | **Container** | Docker, deny-by-default; a host with none is refused by name, never run unconfined — and, unlike row 1, the actual `docker run` and the docker socket are flowd's, under flowd's own uid, not the caller's | Only variables named in `ci.env`, plus (`flowd-secrets`) a `secrets:` grant delivered as a file, never an inherited variable | `crates/workflow/src/tests/sync.rs::run_ci_refuses_by_name_when_no_image_is_configured_anywhere`, `crates/sandbox/src/confine_tests.rs::docker_argv_applies_every_default_with_nothing_configured`, `crates/ci/src/exec_tests.rs::run_commands_env_forwards_a_variable_to_the_command`, `crates/flowd/src/secrets.rs::write_secret_dir_writes_one_0400_file_per_secret`. That the docker socket is flowd's and not the caller's is protected only: see [`technical/daemon.md` §2](technical/daemon.md#2-boundary-claims-stated-precisely) |
 | Plan-store git plumbing | `forgectl` (every mutating command) | Host | Not confined, and deliberately so — these are forgectl's own calls with arguments forgectl chose, not untrusted input | Environment minus the six repository variables `plan/git.rs` clears | `crates/core/src/plan/tests/git.rs::an_inherited_git_dir_cannot_redirect_a_call` |
 | Code-repo git calls, including `ci-exec`'s throwaway worktree add/remove | `forge_git` | Host | Not confined, same reasoning — the worktree has to exist before the container that mounts it | The caller's environment, on purpose: these are meant to see the caller's repository | No guard: unconfined by design, for the reason under *Confined by* |
@@ -1402,6 +1403,54 @@ Docker is the sole mechanism, deliberately: one mechanism that is actually exerc
 Note what this choice used *not* to rest on. Before `ci-runs-unconfined`, the CI **examples** in this document showed an operator writing `docker run` inside their own command string — a convention among users of the tool rather than a property of the tool, since `forge_ci::run_ci_script_in` (via `exec::run_commands`) was `sh -c` on the host underneath it. That is no longer true: `run_commands` confines the command itself, through the same `forge_sandbox::confine` the agent sandbox calls, and an operator's `ci_command` no longer needs to know a container is involved at all.
 
 The cost is real and worth stating: **the image must contain whatever the command needs.** A CI image needs the project's own toolchain (`cargo`, `pytest`, `make`, …), exactly as an agent image needs the agent CLI's runtime, `node_modules`, and credentials — a host-installed binary will not run inside a stock image. `ci.image`/`sandbox.image` naming a project's own toolchain image, rather than each `ci_command` reaching for whatever the host happened to have installed, is what makes a green gate portable across machines. A cache mount for that toolchain's dependencies (Cargo's registry, `node_modules`, pip's wheel cache) is not optional ergonomics — see "What it costs" in [`technical/universal-isolation.md`](technical/universal-isolation.md) — and `ci.docker_args` in `.forgectl.yaml` is the escape hatch to add one: extra `docker run` flags inserted before the image, the CI-side twin of the agent sandbox's `--arg` below.
+
+### The native agent sandbox
+
+Feature `ctl-agent-sandbox-on-fastenv`. Owner decision of 1 November 2026, recorded in the monorepo's `docs/technical/runtime-architecture/10-ctl.md` ("Agent runtime decision"): Docker is the agent sandbox by default, fastenv is the optional agent sandbox behind an explicit operator switch, and development continues until it can replace Docker. Code: `crates/sandbox/src/native_agent.rs`, and the switch in `workctl/src/sandbox.rs` (`agent_backend_is_docker`).
+
+**The switch.** `SandboxConfig::agent_backend`, set only by `workctl sandbox set --agent-backend fastenv`. Empty and `docker` are Docker. Nothing sets it implicitly, and a later `sandbox set` without the flag returns to Docker. A selected `fastenv` is checked before any login is fetched and before any container exists. It is refused by name, and `--debug-no-sandbox` does not turn the refusal into an unconfined run.
+
+**The contract the native profile keeps** (`native_agent::build_request`, `accept`, `check_endpoint`, `run_native_agent_turn`):
+
+- Endpoints: the job's only egress is the relay endpoint `vendor` of class `vendor_connect` (the monorepo's `crates/fastenv/docs/service-seam.md`, "The vendor CONNECT class, as implemented"). The vendor CLI reaches it as `HTTPS_PROXY=http://127.0.0.1:3128`. Every host the vendor needs (its login profile's hosts and `--egress-host`) must be on the settled list, the Docker sandbox's own nine hosts. The provider's declaration of `vendor` must be of that class, declare no other host and declare every host needed. An operator approval of a wider endpoint does not widen it.
+- Worktree isolation: the job mounts exactly two volumes, its own worktree's isolated copy at `/workspace` and its private login home at `LOGIN_HOME`. A volume the operator approved for another worktree is refused by the native admission, and any extra mount by the acceptance.
+- Credential delivery: the one mode served is the private login copy. The vendor login file sits in the job's private login home, and the agent can read its own login, as in the Docker sandbox. The P10 agent-secret guarantee is not advertised.
+- Cancellation and child cleanup: the lifecycle is `native_ci::run_native_ci_job`, so cancel and the deadline stop the exact incarnation. After any started job ends, the job is removed and its descendant inventory must be empty. A survivor or an unreadable inventory is never a reply.
+
+**Capability and refusal matrix.** Every refusal is an `AgentRefusal` whose name is stable. None falls back to Docker, to the host or to a wider profile.
+
+| Request or state | Outcome | Name |
+|---|---|---|
+| No switch, or `docker` | Docker sandbox, unchanged | none |
+| An unknown switch value | Refused | `agent-backend-unknown` |
+| `fastenv`, native provider not ready | Refused, naming the first missing piece | `native-agent-not-ready` |
+| `fastenv`, provider ready (the server lists `agent_endpoint`, `agent_output`, `agent_inventory`) | Routes to the native host. workctl still refuses the turn: no wire frame creates the worktree and login volumes | `native-agent-turn-not-wired` |
+| `fastenv`, server lists no agent frame | Refused, naming the first frame it lacks | `native-agent-not-ready` |
+| Output over the bound, with a gap, or not ended; output that does not match its length and `sha256` | Not a reply | `output-too-large`, `output-has-gaps`, `output-incomplete`, `output-digest-mismatch` |
+| An inventory that is unreadable, incomplete, malformed or for another scope | Not a reply, never an empty list | none (`Cleanup::Unconfirmed`) |
+| A vendor with no login profile | Refused | `vendor-has-no-login-profile` |
+| A vendor host off the settled list (codex today) | Refused | `connect-host-not-settled` |
+| `--network` other than none, or a second egress endpoint | Refused | `broader-network` |
+| `--arg` or `--nested-containers` | Refused | `docker-only-setting` |
+| `--cargo-registry` | Refused | `host-mount-not-approved` |
+| An API key variable set, or any `--env` | Refused | `raw-key-client` |
+| Credential delivery by monitored proxy (P10) | Refused: ctl holds no binding or monitor proof | `monitored-proxy-not-proven` |
+| Another worktree's volume, or an extra mount | Refused | `native-admission`, `worktree-not-isolated` |
+| Provider endpoint of another class, wider than settled, or missing a host | Refused | `endpoint-class-not-vendor-connect`, `endpoint-wider-than-settled`, `endpoint-missing-host` |
+| Exit bound to a receipt, output read, subtree empty | A reply | none |
+| Cancel, deadline, survivor, unreadable inventory | Not a reply | none |
+| A live claude login and a model call through the relay | **Not observed** | none |
+
+Evidence is `crates/sandbox/src/native_agent_tests.rs` and two tests in `workctl/src/tests/agent_sandbox.rs`, against a provider double. Four defeat runs each weaken one guard and show its test catches it: `Defeat::FallBackToDocker` routes a refused native selection to Docker, `Defeat::RawCredentialFallback` copies the host's API key into the job, `Defeat::BroaderNetwork` skips the endpoint checks, and `Defeat::SkipChildInventory` reports a surviving child as clean. Evidence is advisory.
+
+**Implemented, ctl-native-agent-host-wire.** `crates/sandbox/src/native_agent_wire.rs` implements `NativeAgentHost` for the version 1 wire host: `agent_endpoint` (the endpoint declaration), `agent_output` (the job's output, bound by length and `sha256`), the `remove` mutation against the exact incarnation, and `agent_inventory` (the descendant inventory). `agent_readiness` requires the server to list all three frames. An answer for another scope, a malformed list and an incomplete inventory observe nothing, and nothing observed is never an empty subtree. The fastenv side is `crates/fastenv/src/agent_wire.rs` (monorepo), specified in `crates/fastenv/docs/service-seam.md`, "The native agent host frames, as implemented". Evidence is advisory: `crates/sandbox/src/native_agent_wire_tests.rs` (a server double, one real unix socket) and the fastenv tests `tests/wire_agent.rs` and the unit tests in `agent_wire.rs`. The defeat run `defeat_run_without_the_inventory_frame_the_turn_is_not_a_reply` removes the inventory frame and shows the turn is not a reply, and `defeat_run_a_leaf_only_inventory_misses_a_nested_survivor` shows the server's recursive walk is needed.
+
+**Not observed, and not implemented.**
+
+- A real sandboxed workctl turn on the pinned vendor image, with a live claude login, a model call through the relay, steer, cancel and restart, and hostile cross-worktree and secret vectors. This is a supervised step that has not run. No test here is reported as it.
+- Running a turn from workctl. A ready provider routes to the native host, and workctl refuses the turn as `native-agent-turn-not-wired`. `native_agent_volumes.rs` builds the two volumes against a provider trait, and no frame of the version 1 wire creates a volume, so no turn has its worktree or login home mounted. Docker stays the sandbox until that exists.
+- The real fastenv server answering the three frames for a running job. The frames are driven against a scripted source, real cgroup files and an idle server, never a job. The output they carry is the server's redacted public stream.
+- The P10 agent-secret guarantee and CCSD's monitored proxy.
 
 ### Nested containers
 

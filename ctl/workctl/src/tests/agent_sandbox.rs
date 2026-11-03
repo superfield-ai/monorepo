@@ -38,6 +38,87 @@
         );
     }
 
+    /// `ctl-agent-sandbox-on-fastenv`: Docker stays the agent sandbox until
+    /// the operator sets `--agent-backend fastenv`. A plain `sandbox set`
+    /// stores no switch, and the explicit one is stored as given.
+    #[test]
+    fn docker_stays_the_agent_sandbox_until_the_operator_switch_is_set() {
+        let set = |agent_backend: Option<&str>| SandboxCommands::Set {
+            image: "agent:1".into(),
+            docker_args: Vec::new(),
+            env: Vec::new(),
+            network: None,
+            cpus: None,
+            memory: None,
+            pids: None,
+            nested_containers: false,
+            egress_hosts: Vec::new(),
+            cargo_registry: false,
+            agent_backend: agent_backend.map(str::to_string),
+        };
+        let mut db = Database::new();
+        assert!(execute_sandbox(&mut db, set(None)).is_dirty());
+        assert_eq!(db.sandbox.agent_backend, "");
+        assert_eq!(
+            forge_sandbox::native_agent::selected_agent_backend(&db.sandbox),
+            Ok(forge_sandbox::native_agent::AgentBackend::Docker)
+        );
+        assert_eq!(agent_backend_is_docker(&db.sandbox), Ok(()));
+        assert!(execute_sandbox(&mut db, set(Some("fastenv"))).is_dirty());
+        assert_eq!(db.sandbox.agent_backend, "fastenv");
+        // Setting the sandbox again without the switch returns to Docker: the
+        // switch is never carried over implicitly.
+        assert!(execute_sandbox(&mut db, set(None)).is_dirty());
+        assert_eq!(db.sandbox.agent_backend, "");
+    }
+
+    /// A selected native agent sandbox refuses by name before any container
+    /// or login exists, and never falls back to Docker or the host.
+    #[test]
+    fn a_selected_fastenv_agent_sandbox_refuses_by_name_with_no_docker_fallback() {
+        let (_repo, wt) = repo_with_worktree("workctl-native-agent-switch-test");
+        let config = forge_core::SandboxConfig {
+            agent_backend: "fastenv".into(),
+            ..docker_sandbox("agent:1")
+        };
+        let err = sandbox_for_config(&config, Some(&wt), false).unwrap_err();
+        assert!(err.contains("agent sandbox 'fastenv' refused"), "{err}");
+        assert!(
+            err.contains("native-agent-not-ready") || err.contains("native-agent-turn-not-wired"),
+            "{err}"
+        );
+        assert!(err.contains("no fallback to Docker or to the host"), "{err}");
+        // `--debug-no-sandbox` does not turn the refusal into an unconfined run.
+        assert!(sandbox_for_config(&config, Some(&wt), true).is_err());
+        // The vendor path refuses before it looks for a login, so the error is
+        // the switch, never a missing login.
+        let mut db = Database::new();
+        db.sandbox = config;
+        let err = sandbox_for_vendor(&db, "claude", Some(&wt), false).unwrap_err();
+        assert!(err.contains("agent sandbox 'fastenv' refused"), "{err}");
+        assert!(!err.contains("login not found"), "{err}");
+    }
+
+    /// A ready native provider has a host now, and workctl still runs no turn
+    /// on it: the result is a refusal by name, never Docker and never the host.
+    #[test]
+    fn a_ready_fastenv_provider_is_refused_as_turn_not_wired_never_routed_to_docker() {
+        let config = forge_core::SandboxConfig {
+            agent_backend: "fastenv".into(),
+            ..docker_sandbox("agent:1")
+        };
+        let err = agent_backend_decision(&config, || Ok(())).unwrap_err();
+        assert!(err.contains("native-agent-turn-not-wired"), "{err}");
+        assert!(err.contains("no fallback to Docker or to the host"), "{err}");
+        assert!(!err.contains("native-agent-host-not-wired"), "{err}");
+        // Docker never asks the native provider.
+        let docker = docker_sandbox("agent:1");
+        assert_eq!(
+            agent_backend_decision(&docker, || panic!("Docker never asks native")),
+            Ok(())
+        );
+    }
+
     /// `sandboxed-cli-login`, wired: the claude vendor's sandbox gets the
     /// login mounted read-only into a private HOME, a missing login fails
     /// before work, and a harness with no profile is untouched.
@@ -867,6 +948,7 @@
                 nested_containers: false,
                 egress_hosts: Vec::new(),
                 cargo_registry: false,
+                agent_backend: None,
             },
         )
         .is_dirty();
@@ -910,6 +992,7 @@
                 nested_containers: true,
                 egress_hosts: Vec::new(),
                 cargo_registry: false,
+                agent_backend: None,
             },
         )
         .is_dirty();

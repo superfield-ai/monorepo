@@ -14,7 +14,8 @@
 //!   under [`VOLUME_PREFIX`], and [`reap_leftover_turn_volumes`] removes them at restart. A removal that fails is
 //!   an error, never a clean end.
 //!
-//! Not claimed: no frame of the version 1 wire creates a volume yet (`ctl-native-agent-host-wire`). The provider
+//! Not claimed: no frame of the version 1 wire creates a volume yet (`ctl-native-agent-host-wire` added the endpoint,
+//! output and inventory frames only), so workctl refuses a native turn as `native-agent-turn-not-wired`. The provider
 //! is a trait, exercised here against a double.
 use crate::LOGIN_HOME;
 use std::fs;

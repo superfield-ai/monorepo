@@ -1353,6 +1353,14 @@ pub struct SandboxConfig {
     /// the host already has. Empty mounts nothing.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub cargo_registry: String,
+    /// `ctl-agent-sandbox-on-fastenv`: the explicit operator switch for the
+    /// agent sandbox backend, set with `workctl sandbox set --agent-backend`.
+    /// Empty or `docker` is Docker, the default. `fastenv` asks for the
+    /// native agent sandbox (`forge_sandbox::native_agent`), which refuses
+    /// by name until it is ready and never falls back to Docker or the host.
+    /// Nothing sets this implicitly.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub agent_backend: String,
 }
 
 impl SandboxConfig {

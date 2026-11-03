@@ -614,6 +614,12 @@ enum SandboxCommands {
         /// build fetches nothing the host already has
         #[arg(long)]
         cargo_registry: bool,
+        /// The agent sandbox backend: `docker`, the default, or `fastenv`,
+        /// the optional native agent sandbox. An explicit operator switch:
+        /// nothing sets it for you, and a selected `fastenv` that cannot run
+        /// is refused by name and never falls back to Docker or the host
+        #[arg(long = "agent-backend", value_parser = ["docker", "fastenv"])]
+        agent_backend: Option<String>,
     },
     /// Show the policy, and the command it expands to for a directory
     Show {
