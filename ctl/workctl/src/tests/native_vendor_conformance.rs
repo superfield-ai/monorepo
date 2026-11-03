@@ -6,6 +6,25 @@
     //
     // The expected outcomes below are the vendor table's "native credential mode" column in ctl/docs/architecture.md.
 
+    /// Removes its directories when dropped, on every exit path including a panicking test.
+    struct VendorScratch(Vec<PathBuf>);
+
+    impl Drop for VendorScratch {
+        fn drop(&mut self) {
+            for d in &self.0 {
+                let _ = std::fs::remove_dir_all(d);
+            }
+        }
+    }
+
+    /// A repo with a worktree and a synthetic home, both removed when the guard drops.
+    fn vendor_scratch(tag: &str) -> (VendorScratch, PathBuf, PathBuf) {
+        let (repo, wt) = repo_with_worktree(&format!("workctl-vendor-{tag}"));
+        let home = vendor_home(tag);
+        let root = repo.parent().expect("the repo has a root").to_path_buf();
+        (VendorScratch(vec![root, home.clone()]), wt, home)
+    }
+
     /// A HOME with a synthetic, unexpired login for every harness that declares a login profile. Never real.
     fn vendor_home(tag: &str) -> PathBuf {
         let home = std::env::temp_dir().join(format!("workctl-vendor-home-{tag}-{}", std::process::id()));
@@ -46,8 +65,7 @@
     /// Every vendor gets its true outcome by name, and none is ever served by Docker or the host.
     #[test]
     fn each_vendor_gets_its_true_native_outcome_by_name_and_none_falls_back() {
-        let (_repo, wt) = repo_with_worktree("workctl-vendor-matrix");
-        let home = vendor_home("matrix");
+        let (_scratch, wt, home) = vendor_scratch("matrix");
         for (vendor, expected) in VENDOR_NATIVE_OUTCOMES {
             let got = native_outcome_of(vendor, &wt, &home, &[]);
             match (expected, got) {
@@ -79,8 +97,7 @@
     /// reaches the check, and the host-forwarded variable for the rest. The key never reaches a job.
     #[test]
     fn a_vendor_run_with_a_raw_key_is_refused_by_name_never_run() {
-        let (_repo, wt) = repo_with_worktree("workctl-vendor-rawkey");
-        let home = vendor_home("rawkey");
+        let (_scratch, wt, home) = vendor_scratch("rawkey");
         let err = native_outcome_of("claude", &wt, &home, &[("ANTHROPIC_API_KEY", "sk-test")]).unwrap_err();
         assert!(err.contains("never an API key"), "the login layer refuses the key first: {err}");
         let err = native_outcome_of("claude", &wt, &home, &[("ANTHROPIC_AUTH_TOKEN", "t-test")]).unwrap_err();
@@ -121,8 +138,7 @@
                 Ok(other) => Err(format!("{vendor}: served: {other:?}")),
             }
         }
-        let (_repo, wt) = repo_with_worktree("workctl-vendor-defeat");
-        let home = vendor_home("defeat");
+        let (_scratch, wt, home) = vendor_scratch("defeat");
         assert_eq!(no_silent_fallback("claude", &wt, &home), Ok(()));
         NATIVE_FALLS_BACK_TO_DOCKER.with(|d| d.set(true));
         let defeated = no_silent_fallback("claude", &wt, &home);
@@ -135,8 +151,7 @@
     /// the only thing the test leaves, removed here.
     #[test]
     fn the_vendor_outcomes_are_the_same_on_a_second_run() {
-        let (_repo, wt) = repo_with_worktree("workctl-vendor-twice");
-        let home = vendor_home("twice");
+        let (_scratch, wt, home) = vendor_scratch("twice");
         let pass = || -> Vec<String> {
             VENDOR_NATIVE_OUTCOMES
                 .iter()
