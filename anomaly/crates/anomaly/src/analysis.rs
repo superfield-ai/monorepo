@@ -42,16 +42,17 @@ pub const MAX_MESSAGE: usize = 200;
 /// Create the cursor row when it is missing. `$1` name.
 pub const CURSOR_INIT_SQL: &str = "insert into episodes.analysis_cursor (name, last_unix_nano) values ($1, 0) on conflict (name) do nothing";
 /// Read and lock the cursor row for the run. `$1` name.
-pub const CURSOR_LOCK_SQL: &str = "select last_unix_nano::text, last_trace_id, last_span_id from episodes.analysis_cursor where name = $1 for update";
-/// Move the cursor, only if it still holds the key the run started from. `$1` name, `$2..$4` new key,
-/// `$5..$7` old key.
-pub const CURSOR_ADVANCE_SQL: &str = "update episodes.analysis_cursor set last_unix_nano = $2::bigint, last_trace_id = $3, last_span_id = $4, updated_at = now() where name = $1 and last_unix_nano = $5::bigint and last_trace_id = $6 and last_span_id = $7";
-/// One page of spans after the key `$1..$3`, ending at or before `$4`, for tenant `$5` (null for all),
-/// at most `$6` rows. Every column is text. `has_parent` is `1` when the span is a root or its parent is
+pub const CURSOR_LOCK_SQL: &str = "select last_unix_nano::text, last_tenant, last_trace_id, last_span_id from episodes.analysis_cursor where name = $1 for update";
+/// Move the cursor, only if it still holds the key the run started from. `$1` name, `$2..$5` new key
+/// (end, tenant, trace, span), `$6..$9` old key.
+pub const CURSOR_ADVANCE_SQL: &str = "update episodes.analysis_cursor set last_unix_nano = $2::bigint, last_tenant = $3, last_trace_id = $4, last_span_id = $5, updated_at = now() where name = $1 and last_unix_nano = $6::bigint and last_tenant = $7 and last_trace_id = $8 and last_span_id = $9";
+/// One page of spans after the key `$1..$4` (end, tenant, trace, span), ending at or before `$5`, for tenant
+/// `$6` (null for all), at most `$7` rows. Every column is text, the span's own tenant is the last. A parent
+/// counts only inside the span's own tenant. `has_parent` is `1` when the span is a root or its parent is
 /// in the store, else `0`.
-pub const WINDOW_SQL: &str = "select s.trace_id, s.span_id, s.parent_span_id, s.name, s.kind::text, s.start_unix_nano::text, s.end_unix_nano::text, s.status_code::text, s.status_message, s.resource ->> 'service.name', case when s.parent_span_id is null or exists (select 1 from episodes.spans p where p.trace_id = s.trace_id and p.span_id = s.parent_span_id) then '1' else '0' end from episodes.spans s where (s.end_unix_nano, s.trace_id, s.span_id) > ($1::bigint, $2, $3) and s.end_unix_nano <= $4::bigint and ($5::text is null or s.tenant = $5::text) order by s.end_unix_nano, s.trace_id, s.span_id limit $6::bigint";
+pub const WINDOW_SQL: &str = "select s.trace_id, s.span_id, s.parent_span_id, s.name, s.kind::text, s.start_unix_nano::text, s.end_unix_nano::text, s.status_code::text, s.status_message, s.resource ->> 'service.name', case when s.parent_span_id is null or exists (select 1 from episodes.spans p where p.tenant = s.tenant and p.trace_id = s.trace_id and p.span_id = s.parent_span_id) then '1' else '0' end, s.tenant from episodes.spans s where (s.end_unix_nano, s.tenant, s.trace_id, s.span_id) > ($1::bigint, $2, $3, $4) and s.end_unix_nano <= $5::bigint and ($6::text is null or s.tenant = $6::text) order by s.end_unix_nano, s.tenant, s.trace_id, s.span_id limit $7::bigint";
 /// Columns [`WINDOW_SQL`] returns.
-pub const WINDOW_COLS: usize = 11;
+pub const WINDOW_COLS: usize = 12;
 
 #[derive(Debug, Clone)]
 pub struct AnalysisConfig {
@@ -131,6 +132,7 @@ impl AnalysisConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct CursorKey {
     pub end_unix_nano: i64,
+    pub tenant: String,
     pub trace_id: String,
     pub span_id: String,
 }
@@ -139,6 +141,7 @@ impl CursorKey {
     fn to_json(&self) -> Value {
         json!({
             "end_unix_nano": self.end_unix_nano,
+            "tenant": self.tenant,
             "trace_id": self.trace_id,
             "span_id": self.span_id,
         })
@@ -309,6 +312,7 @@ pub struct Analyzer {
 
 /// One span as the window query returns it.
 struct Scanned {
+    tenant: String,
     trace_id: String,
     span_id: String,
     name: String,
@@ -382,6 +386,7 @@ impl Analyzer {
                 WINDOW_SQL,
                 &[
                     Some(&end),
+                    Some(&key.tenant),
                     Some(&key.trace_id),
                     Some(&key.span_id),
                     Some(&upper_text),
@@ -394,6 +399,7 @@ impl Analyzer {
                 let span = parse_row(&row)?;
                 key = CursorKey {
                     end_unix_nano: span.end_unix_nano,
+                    tenant: span.tenant.clone(),
                     trace_id: span.trace_id.clone(),
                     span_id: span.span_id.clone(),
                 };
@@ -417,6 +423,7 @@ impl Analyzer {
         let mut c = self.db.session(self.wait)?;
         let from = CursorKey {
             end_unix_nano: from_unix_nano,
+            tenant: String::new(),
             trace_id: String::new(),
             span_id: String::new(),
         };
@@ -443,10 +450,11 @@ impl Analyzer {
         c.execute_params(CURSOR_INIT_SQL, &[Some(name)])?;
         let rows = c.query(CURSOR_LOCK_SQL, &[Some(name)])?;
         let from = match rows.first() {
-            Some(row) if row.len() == 3 => CursorKey {
+            Some(row) if row.len() == 4 => CursorKey {
                 end_unix_nano: text_i64(row[0].as_deref(), "last_unix_nano")?,
-                trace_id: row[1].clone().unwrap_or_default(),
-                span_id: row[2].clone().unwrap_or_default(),
+                tenant: row[1].clone().unwrap_or_default(),
+                trace_id: row[2].clone().unwrap_or_default(),
+                span_id: row[3].clone().unwrap_or_default(),
             },
             _ => {
                 return Err(AnalysisError::MalformedRow(format!(
@@ -467,9 +475,11 @@ impl Analyzer {
                 &[
                     Some(name),
                     Some(&new_end),
+                    Some(&key.tenant),
                     Some(&key.trace_id),
                     Some(&key.span_id),
                     Some(&old_end),
+                    Some(&from.tenant),
                     Some(&from.trace_id),
                     Some(&from.span_id),
                 ],
@@ -521,6 +531,7 @@ fn parse_row(row: &[Option<String>]) -> Result<Scanned, AnalysisError> {
         return Err(AnalysisError::MalformedRow("name too long".into()));
     }
     Ok(Scanned {
+        tenant: text(11, "tenant")?,
         trace_id: text(0, "trace_id")?,
         span_id: text(1, "span_id")?,
         name,
