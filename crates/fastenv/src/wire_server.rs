@@ -3763,6 +3763,15 @@ impl crate::agent_wire::AgentSource for ServerAgentSource<'_> {
         let Some(start) = pipeline.public_start(inc) else {
             return Ok(None);
         };
+        // Publication runs only for an open log stream. Without it a finished job's output sits unpublished in
+        // the spool and `read_public` reports an empty stream as ended. Publish to the cut first, until it stops
+        // moving, so the frame answers what the job printed and never a silently short reply.
+        loop {
+            let published = pipeline.publish(inc).map_err(|e| e.to_string())?;
+            if published.through_raw <= published.from_raw {
+                break;
+            }
+        }
         let mut cursor = start;
         let mut bytes = Vec::new();
         loop {

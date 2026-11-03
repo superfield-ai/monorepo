@@ -1453,7 +1453,7 @@ Evidence is `crates/sandbox/src/native_agent_tests.rs` and two tests in `workctl
 - Running a turn from workctl. A ready provider routes to the native host, and workctl refuses the turn as `native-agent-turn-not-wired`. The volumes now exist over the wire (below), but nothing mounts them into a job, so no turn has its worktree or login home mounted. Docker stays the sandbox until that exists.
 - ctl's `VolumeProvider` adapter against the real fastenv server in one process. ctl links no fastenv code. The adapter runs against a server double, and the real server is driven by hand-written frames in the monorepo.
 - File modes in the worktree copy: a copied file loses its executable bit.
-- The real fastenv server answering the three frames for a running job. The frames are driven against a scripted source, real cgroup files and an idle server, never a job. The output they carry is the server's redacted public stream.
+- The three frames for a running job are now observed against the real server (`crates/fastenv/tests/wire_agent_job.rs`, fixture cgroups and launcher, advisory). That run found and fixed an `agent_output` that answered an empty complete reply when no log stream was open. It also found what still blocks a turn: no `attest` receipt, no recorded natural exit, ctl's `limits.cpus: null` refused, no agent volume mounted into a job, no way to deliver the login file, and no write-back of the worktree copy. See `crates/fastenv/docs/service-seam.md`, "The native agent turn, as observed". The output the frames carry is the server's redacted public stream.
 - The P10 agent-secret guarantee and CCSD's monitored proxy.
 
 ### Nested containers

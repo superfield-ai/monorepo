@@ -2689,6 +2689,29 @@ Feature `ctl-native-agent-volume-wire`. Code: `crates/fastenv/src/agent_volume_w
 - A daemon that dies between `create` and the client's `finish` is covered only by the restart reaper, which a client must run. No daemon-side expiry exists.
 - No live claude login or model call crossed the relay.
 
+### The native agent turn, as observed
+
+Feature `ctl-native-agent-turn-run`. Code: `crates/fastenv/src/wire_server.rs` (`ServerAgentSource::output` now publishes before it reads). Evidence: `crates/fastenv/tests/wire_agent_job.rs`, advisory developer-host evidence (real in-process server, real unix socket, a forked `/bin/sh` the server prepares, activates, stops and removes, the real redacting log pipeline; the cgroup tree and the launcher are fixtures with no isolation).
+
+**Observed, for a running job.**
+
+- `agent_endpoint` answers the declared `vendor` endpoint. `agent_inventory` lists the running job's pid. `agent_output` of a running job is refused `output-incomplete`. After the job's output stream ends, `agent_output` answers the printed line bound by length and `sha256`. After `stop` and `remove`, the process is gone and the inventory is empty.
+- A scope the grant does not name is refused by the gate for both job frames. A server without `Config::agent` refuses both for a live job.
+- Cancel mid-turn (stop, then remove) leaves no process. Defeat run `defeat_run_skipping_child_cleanup_on_cancel_leaks_the_process` skips the cleanup and shows the same leak check reports the live process and the non-empty inventory.
+
+**A defect this run found and fixed.** Publication of the redacted public stream ran only for an open `logs` stream. With none open, a finished job's output stayed unpublished in the spool, and `agent_output` answered a complete reply of zero bytes. `ServerAgentSource::output` now publishes to the cut, until it stops moving, before it reads. `the_three_frames_answer_for_a_job_that_runs_prints_and_ends` failed on the old code and passes now.
+
+**Found, not fixed (each blocks a real native turn from workctl).**
+
+- **No receipt.** The server serves no `attest` ("Owner decision state": the receipt wire message is an open owner decision). ctl's runner reports a reply only for an exit bound to a receipt that verifies under an enrolled provider key. Against this server every turn is `Unknown`, never a reply. No operator command enrolls a provider key either.
+- **No natural exit.** The server records an exit only through `stop`. A job that exits by itself stays `running` in `snapshot`, with no `exit`. ctl's runner waits for `exited` until its wall clock passes.
+- **ctl's job spec is refused.** `native_wire.rs` sends `limits.cpus: null`, which the real server refuses at `prepare` as `limits.cpus: unbounded-limit`. ctl was never run against this server.
+- **No agent volume is mounted into a job.** `plan_mounts` binds only the operator's `Config::volumes`. A name under `ctl-agent-` is `unknown-volume`. The agent volumes of the volume frames are created and removed but never reach a job.
+- **The login cannot be delivered.** The volume frames refuse `.credentials.json` as `path-secret` in every volume, so the vendor login cannot be put into the login home. Admitting that one file in a login volume is a decision about a secret-bearing frame.
+- **No write-back.** No frame reads a volume. Edits the agent makes in the worktree copy cannot return to the real worktree.
+
+**What was not observed.** A mount of any volume inside a job, a real cgroup (a grandchild the job forks is not in the fixture's inventory), a live claude login and a model call through the relay.
+
 ### Datagram disposition, as recorded
 
 Feature `fastenv-network-datagrams`. **No datagram extension is implemented, and
