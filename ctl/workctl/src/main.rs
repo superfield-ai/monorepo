@@ -118,6 +118,7 @@ mod tests {
     include!("tests/json_verdict.rs");
     include!("tests/agent_loop.rs");
     include!("tests/agent_sandbox.rs");
+    include!("tests/native_vendor_conformance.rs");
     include!("tests/read_only_run.rs");
     include!("tests/credential_manager.rs");
     include!("tests/vendor_logins.rs");
