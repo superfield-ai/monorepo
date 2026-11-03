@@ -1212,7 +1212,10 @@ fn a_keyless_vendor_runs_a_native_turn_with_no_login_delivered() {
         panic!("not a reply: {o:?}");
     };
     assert_eq!(*exit_code, 0);
-    assert_eq!(fs::read_to_string(rig.wt.join("a.txt")).unwrap(), "hello\nedited\n");
+    assert_eq!(
+        fs::read_to_string(rig.wt.join("a.txt")).unwrap(),
+        "hello\nedited\n"
+    );
     assert_eq!(leak_check(&rig.host), Ok(()));
 }
 
@@ -1220,10 +1223,16 @@ fn a_keyless_vendor_runs_a_native_turn_with_no_login_delivered() {
 fn a_keyless_vendor_handed_a_login_is_refused_and_a_login_vendor_without_one_still_is() {
     let mut rig = Rig::new("keyless-login", KEYLESS_VENDOR);
     rig.profile = keyless_profile();
-    assert_eq!(refused_name(&rig.run(None, &sleep_a_little)), "login-path-not-served");
+    assert_eq!(
+        refused_name(&rig.run(None, &sleep_a_little)),
+        "login-path-not-served"
+    );
     let mut rig = Rig::new("login-empty", EDITING_VENDOR);
     rig.login = LoginBytes(Vec::new());
-    assert_eq!(refused_name(&rig.run(None, &sleep_a_little)), "login-missing");
+    assert_eq!(
+        refused_name(&rig.run(None, &sleep_a_little)),
+        "login-missing"
+    );
     assert_eq!(leak_check(&rig.host), Ok(()));
 }
 

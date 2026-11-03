@@ -656,7 +656,10 @@ fn run_turn_inner(
     if keyless && !t.login.0.is_empty() {
         return Err(refuse(
             "login-path-not-served",
-            format!("{} needs no login, and a login was handed to its turn", profile.vendor),
+            format!(
+                "{} needs no login, and a login was handed to its turn",
+                profile.vendor
+            ),
         ));
     }
     if !keyless && t.login.0.is_empty() {
