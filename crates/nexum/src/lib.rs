@@ -52,6 +52,7 @@ pub mod dedup;
 pub mod embed;
 pub mod ingest;
 pub mod links;
+pub mod merge_deployment_nodes;
 pub mod parse;
 pub mod query;
 pub mod runtime_signal;
