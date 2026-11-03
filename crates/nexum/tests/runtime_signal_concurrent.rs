@@ -1,18 +1,15 @@
-//! Scout: can concurrent first runtime signals for one new deployment create duplicate deployment nodes?
+//! Concurrent first runtime signals for one new deployment converge on one deployment node.
 //!
-//! `project_runtime_signal` reads `nexum.entities` for a `deployment` node and inserts one when absent. The
-//! transaction runs at READ COMMITTED and no unique index covers `(workspace_id, type, deployment_id)` on
-//! `nexum.entities`, so two writers can both read "absent" and both insert. These tests measure that on real
-//! PostgreSQL from melt testpg. Findings are recorded in docs/code-reviews/2026-11-02-monorepo-deep-review/
-//! products-review.md, "Nexum runtime-signal concurrent insert scout".
+//! `project_runtime_signal` inserts the deployment node with `ON CONFLICT DO NOTHING` against the partial unique
+//! index `deployment_entity_unique_idx` (seed/schema.sql) and re-selects. These tests run on real PostgreSQL from
+//! melt testpg. The scout that measured the earlier defect (40 of 40 rounds with duplicate nodes, up to 5 nodes)
+//! is recorded in docs/code-reviews/2026-11-02-monorepo-deep-review/products-review.md.
 //!
-//! * `concurrent_first_signals_create_duplicate_deployment_nodes` pins the measured defect: with the shipped
-//!   schema, concurrent first signals yield more than one deployment node for one deployment.
-//! * `unique_index_is_the_only_thing_that_would_hold_the_count_at_one` is the defeat run in reverse: it adds the
-//!   candidate unique index in the test database and shows the node count is one only because of that index.
-//!
-//! When a fix feature adds the constraint to `seed/schema.sql`, the first test is expected to fail and be
-//! inverted by that feature.
+//! * `concurrent_first_signals_leave_one_deployment_node` is the inverted scout: eight writers over forty rounds
+//!   leave one node, zero failed writers, and one relation target per deployment.
+//! * `seed_aborts_naming_duplicates_and_leaves_rows_unchanged` pins the seed guard: existing duplicates abort the
+//!   seed with a named count and no row is touched (Database migration policy: the seed never rewrites row data).
+//! * `clean_seed_rerun_is_a_noop` pins that a second seed run on a clean database succeeds.
 
 use nexum::runtime_signal_projection::project_runtime_signal;
 use nexum::testdb;
@@ -108,66 +105,123 @@ async fn one_round(pool: &PgPool, ws: Uuid) -> Round {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-async fn concurrent_first_signals_create_duplicate_deployment_nodes() {
+async fn concurrent_first_signals_leave_one_deployment_node() {
     let db = testdb::seeded();
     let pool = db.pool().await;
     let ws = insert_workspace(&pool).await;
 
-    let (mut dup_rounds, mut max_nodes, mut split_rounds) = (0, 0, 0);
-    for _ in 0..ROUNDS {
+    for round in 0..ROUNDS {
         let r = one_round(&pool, ws).await;
-        assert_eq!(
-            r.failed, 0,
-            "no writer may fail: the schema has no constraint to reject one"
-        );
-        assert_eq!(r.ok, WRITERS);
-        if r.deployment_nodes > 1 {
-            dup_rounds += 1;
-        }
-        if r.distinct_relation_targets > 1 {
-            split_rounds += 1;
-        }
-        max_nodes = max_nodes.max(r.deployment_nodes);
-    }
-    eprintln!(
-        "MEASURED: {dup_rounds}/{ROUNDS} rounds created duplicate deployment nodes \
-         (max {max_nodes} nodes for one deployment); {split_rounds}/{ROUNDS} rounds split observed_on relations \
-         across more than one node ({WRITERS} concurrent writers per round)"
-    );
-    assert!(
-        dup_rounds > 0,
-        "expected duplicate deployment nodes under {WRITERS} concurrent first signals over {ROUNDS} rounds"
-    );
-    assert!(
-        split_rounds > 0,
-        "duplicate nodes must split the observed_on relations"
-    );
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-async fn unique_index_is_the_only_thing_that_would_hold_the_count_at_one() {
-    let db = testdb::seeded();
-    let pool = db.pool().await;
-    // The candidate constraint, added only in this test database.
-    sqlx::query(
-        "CREATE UNIQUE INDEX deployment_entity_unique_idx ON nexum.entities \
-         (workspace_id, (properties ->> 'deployment_id')) WHERE type = 'deployment'",
-    )
-    .execute(&pool)
-    .await
-    .expect("add candidate index");
-    let ws = insert_workspace(&pool).await;
-
-    let mut losers = 0;
-    for _ in 0..ROUNDS {
-        let r = one_round(&pool, ws).await;
+        assert_eq!(r.failed, 0, "round {round}: no writer may fail");
+        assert_eq!(r.ok, WRITERS, "round {round}: every writer succeeds");
         assert_eq!(
             r.deployment_nodes, 1,
-            "with the index the node count is one"
+            "round {round}: exactly one deployment node"
         );
-        assert_eq!(r.distinct_relation_targets, 1.min(r.ok as i64));
-        assert!(r.ok >= 1, "at least one writer wins");
-        losers += r.failed;
+        assert_eq!(
+            r.distinct_relation_targets, 1,
+            "round {round}: one observed_on target per deployment"
+        );
     }
-    eprintln!("MEASURED with index: node count always 1; {losers} losing writes rejected (unique violation)");
+}
+
+/// Guard test: duplicates present when the seed runs abort it by name and nothing is rewritten.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn seed_aborts_naming_duplicates_and_leaves_rows_unchanged() {
+    let db = testdb::seeded();
+    let pool = db.pool().await;
+    let ws = insert_workspace(&pool).await;
+    // Reproduce a pre-fix database: no unique index, duplicate nodes, relations split across them.
+    sqlx::query("DROP INDEX nexum.deployment_entity_unique_idx")
+        .execute(&pool)
+        .await
+        .expect("drop index");
+    let mut nodes = Vec::new();
+    for _ in 0..3 {
+        let id: Uuid = sqlx::query_scalar(
+            "INSERT INTO nexum.entities (workspace_id, type, properties) \
+             VALUES ($1, 'deployment', '{\"deployment_id\": \"dup-1\"}') RETURNING id",
+        )
+        .bind(ws)
+        .fetch_one(&pool)
+        .await
+        .expect("dup node");
+        nodes.push(id);
+    }
+    for n in &nodes {
+        let sig: Uuid = sqlx::query_scalar(
+            "INSERT INTO nexum.entities (workspace_id, type, properties) \
+             VALUES ($1, 'runtime_signal', '{}') RETURNING id",
+        )
+        .bind(ws)
+        .fetch_one(&pool)
+        .await
+        .expect("signal node");
+        sqlx::query(
+            "INSERT INTO nexum.relations (workspace_id, source_id, target_id, type) \
+             VALUES ($1, $2, $3, 'observed_on')",
+        )
+        .bind(ws)
+        .bind(sig)
+        .bind(n)
+        .execute(&pool)
+        .await
+        .expect("relation");
+    }
+    let snapshot = |pool: PgPool| async move {
+        let e: Vec<(Uuid,)> = sqlx::query_as("SELECT id FROM nexum.entities ORDER BY id")
+            .fetch_all(&pool)
+            .await
+            .expect("entities");
+        let r: Vec<(Uuid, Uuid)> =
+            sqlx::query_as("SELECT source_id, target_id FROM nexum.relations ORDER BY source_id")
+                .fetch_all(&pool)
+                .await
+                .expect("relations");
+        (e, r)
+    };
+    let before = snapshot(pool.clone()).await;
+
+    let err = sqlx::raw_sql(testdb::seed_sql())
+        .execute(&pool)
+        .await
+        .expect_err("the seed must abort on duplicates");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("2 duplicate deployment node(s)"),
+        "named count missing: {msg}"
+    );
+    assert!(
+        msg.contains("nexum-merge-duplicate-deployment-nodes"),
+        "must name the merge feature: {msg}"
+    );
+    assert_eq!(
+        snapshot(pool.clone()).await,
+        before,
+        "rows and relations unchanged"
+    );
+    let idx: Option<String> =
+        sqlx::query_scalar("SELECT to_regclass('nexum.deployment_entity_unique_idx')::text")
+            .fetch_one(&pool)
+            .await
+            .expect("regclass");
+    assert!(idx.is_none(), "no index is created over duplicates");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn clean_seed_rerun_is_a_noop() {
+    let db = testdb::seeded();
+    let pool = db.pool().await;
+    for _ in 0..2 {
+        sqlx::raw_sql(testdb::seed_sql())
+            .execute(&pool)
+            .await
+            .expect("seed reruns on a clean database");
+    }
+    let idx: Option<String> =
+        sqlx::query_scalar("SELECT to_regclass('nexum.deployment_entity_unique_idx')::text")
+            .fetch_one(&pool)
+            .await
+            .expect("regclass");
+    assert!(idx.is_some(), "the unique index exists");
 }
