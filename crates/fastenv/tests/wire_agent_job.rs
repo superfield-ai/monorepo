@@ -552,14 +552,18 @@ fn defeat_run_without_the_agent_switch_the_job_frames_are_refused() {
 }
 
 /// ctl's job spec, the file `ctl/crates/sandbox/tests/fixtures/native_ci_job_spec.json` that ctl's own test pins to
-/// what `native_wire.rs` sends. Only the profile is changed: this rig serves `native-agent`. Limits, tier, image,
-/// network and credentials are ctl's, verbatim.
+/// what `native_wire.rs` sends. Two fields are changed. The profile, because this rig serves `native-agent`. And
+/// `limits.wall_clock_secs`, set to 0, because a timed job is refused at prepare as `watchdog-unavailable` unless a
+/// live domain watchdog holds the domain, and this rig runs none (a finding, recorded in the seam document). The
+/// memory, cpus, pids and disk bounds, the tier, image, network and credentials are ctl's, verbatim.
 fn ctl_spec() -> Value {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../ctl/crates/sandbox/tests/fixtures/native_ci_job_spec.json");
-    let mut spec: Value = serde_json::from_str(&std::fs::read_to_string(&path).expect("ctl's spec"))
-        .expect("ctl's spec is JSON");
+    let mut spec: Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).expect("ctl's spec"))
+            .expect("ctl's spec is JSON");
     spec["profile"] = json!("native-agent");
+    spec["limits"]["wall_clock_secs"] = json!(0);
     spec
 }
 

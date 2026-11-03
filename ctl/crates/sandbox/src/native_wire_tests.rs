@@ -6,8 +6,8 @@
 
 use super::*;
 use crate::native_ci::{
-    run_native_ci_job, test_keys, Defeat, EvidenceTier, NativeApproval, NativeCiOutcome, NativeCiRequest,
-    NativeGrant, NativeMount, NativeReceipt, RunEnv, DEFEAT, NATIVE_CI_PROFILE,
+    run_native_ci_job, test_keys, Defeat, EvidenceTier, NativeApproval, NativeCiOutcome,
+    NativeCiRequest, NativeGrant, NativeMount, NativeReceipt, RunEnv, DEFEAT, NATIVE_CI_PROFILE,
 };
 use std::collections::HashMap;
 use std::num::NonZeroU64;
@@ -706,7 +706,13 @@ fn every_limit_ctl_sends_is_bounded_even_when_the_request_names_no_pids() {
     let mut r = request("unused");
     r.pids = None;
     let l = limits_of(&r);
-    for key in ["memory_bytes", "cpus", "pids", "disk_bytes", "wall_clock_secs"] {
+    for key in [
+        "memory_bytes",
+        "cpus",
+        "pids",
+        "disk_bytes",
+        "wall_clock_secs",
+    ] {
         assert!(l[key].as_f64().is_some_and(|n| n > 0.0), "{key}: {l}");
     }
     assert_eq!(l["cpus"], json!(JOB_CPUS));
@@ -726,8 +732,13 @@ fn defeat_run_limits_cpus_null_is_refused_at_prepare_by_name() {
     let h = host(&s);
     let mut spec = h.spec(&request("exit 0 # nullcpus"));
     spec["limits"]["cpus"] = Value::Null;
-    h.submit("nullcpus", "create", None, json!({"op": "create", "spec": spec}))
-        .expect("create is recorded");
+    h.submit(
+        "nullcpus",
+        "create",
+        None,
+        json!({"op": "create", "spec": spec}),
+    )
+    .expect("create is recorded");
     let err = h
         .submit("nullcpus", "prepare", None, json!({"op": "prepare"}))
         .unwrap_err();
