@@ -258,6 +258,7 @@
             nested_containers: false,
             egress_hosts: Vec::new(),
             cargo_registry: false,
+            agent_backend: None,
         }
     }
 
@@ -330,6 +331,7 @@
             nested_containers: false,
             egress_hosts: Vec::new(),
             cargo_registry: false,
+            agent_backend: None,
         };
 
         let mut db = Database::new();

@@ -1436,6 +1436,7 @@ pub mod images;
 pub mod native_agent_volumes;
 #[cfg(test)]
 mod native_agent_volumes_tests;
+pub mod native_agent;
 pub mod native_ci;
 pub mod native_execution;
 pub mod native_nest_wire;

@@ -161,6 +161,7 @@
             nested_containers: false,
             egress_hosts: hosts.iter().map(|h| h.to_string()).collect(),
             cargo_registry: false,
+            agent_backend: None,
         };
         let mut db = Database::new();
         assert!(execute_sandbox(&mut db, set(&["Index.Crates.IO.", "static.crates.io"])).is_dirty());
