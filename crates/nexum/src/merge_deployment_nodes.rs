@@ -87,10 +87,15 @@ pub fn migration_role_sql(
             "a migration role lives from 1 minute to 24 hours".into(),
         ));
     }
+    if password.contains("$mig$") {
+        return Err(MoveError::Invalid("password may not contain $mig$".into()));
+    }
     let pw = password.replace('\'', "''");
     Ok(format!(
-        "CREATE ROLE {role} LOGIN PASSWORD '{pw}' VALID UNTIL (now() + interval '{valid_for_minutes} minutes')
-            NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT;
+        "DO $mig$ BEGIN
+            EXECUTE format('CREATE ROLE {role} LOGIN PASSWORD %L VALID UNTIL %L NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT',
+                           '{pw}', (now() + interval '{valid_for_minutes} minutes')::text);
+         END $mig$;
          GRANT USAGE ON SCHEMA nexum TO {role};
          GRANT SELECT, DELETE ON nexum.entities TO {role};
          GRANT SELECT, DELETE ON nexum.corpus_access TO {role};
@@ -184,18 +189,20 @@ pub async fn run_batch_in(
         let Some((survivor, extras)) = ids.split_first() else {
             continue;
         };
-        repointed += sqlx::query("UPDATE nexum.relations SET source_id = $1 WHERE source_id = ANY($2)")
-            .bind(survivor)
-            .bind(extras)
-            .execute(&mut **tx)
-            .await?
-            .rows_affected() as i64;
-        repointed += sqlx::query("UPDATE nexum.relations SET target_id = $1 WHERE target_id = ANY($2)")
-            .bind(survivor)
-            .bind(extras)
-            .execute(&mut **tx)
-            .await?
-            .rows_affected() as i64;
+        repointed +=
+            sqlx::query("UPDATE nexum.relations SET source_id = $1 WHERE source_id = ANY($2)")
+                .bind(survivor)
+                .bind(extras)
+                .execute(&mut **tx)
+                .await?
+                .rows_affected() as i64;
+        repointed +=
+            sqlx::query("UPDATE nexum.relations SET target_id = $1 WHERE target_id = ANY($2)")
+                .bind(survivor)
+                .bind(extras)
+                .execute(&mut **tx)
+                .await?
+                .rows_affected() as i64;
         sqlx::query(
             "INSERT INTO nexum.corpus_access (entity_id, corpus_id, scopes)
              SELECT $1, corpus_id, scopes FROM nexum.corpus_access WHERE entity_id = ANY($2)

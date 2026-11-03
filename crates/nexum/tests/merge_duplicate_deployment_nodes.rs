@@ -112,11 +112,12 @@ async fn snapshot(pool: &PgPool) -> (Vec<Uuid>, Vec<(Uuid, Uuid)>) {
         .fetch_all(pool)
         .await
         .expect("entities");
-    let r: Vec<(Uuid, Uuid)> =
-        sqlx::query_as("SELECT source_id, target_id FROM nexum.relations ORDER BY source_id, target_id")
-            .fetch_all(pool)
-            .await
-            .expect("relations");
+    let r: Vec<(Uuid, Uuid)> = sqlx::query_as(
+        "SELECT source_id, target_id FROM nexum.relations ORDER BY source_id, target_id",
+    )
+    .fetch_all(pool)
+    .await
+    .expect("relations");
     (e, r)
 }
 
@@ -128,10 +129,15 @@ async fn merge_is_idempotent_and_unblocks_the_seed() {
     seed_duplicates(&pool, ws, &["dep-a", "dep-b", "dep-c"], 3).await;
     assert_eq!(duplicates(&pool).await, 6);
     // The guard blocks the seed while duplicates exist.
-    assert!(sqlx::raw_sql(testdb::seed_sql()).execute(&pool).await.is_err());
+    assert!(sqlx::raw_sql(testdb::seed_sql())
+        .execute(&pool)
+        .await
+        .is_err());
 
     prepare_journal(&pool).await.expect("journal");
-    let p = run_until_done(&pool, 2, Duration::from_millis(1)).await.expect("move");
+    let p = run_until_done(&pool, 2, Duration::from_millis(1))
+        .await
+        .expect("move");
     assert_eq!(p.state, "done");
     assert_eq!(p.nodes_removed, 6);
     assert_eq!(p.relations_repointed, 6);
@@ -160,7 +166,9 @@ async fn merge_is_idempotent_and_unblocks_the_seed() {
     let before = snapshot(&pool).await;
     let again = run_batch(&pool, 2).await.expect("second run");
     assert_eq!(again, p);
-    let fresh_run = run_until_done(&pool, 2, Duration::from_millis(1)).await.expect("third");
+    let fresh_run = run_until_done(&pool, 2, Duration::from_millis(1))
+        .await
+        .expect("third");
     assert_eq!(fresh_run, p);
     assert_eq!(snapshot(&pool).await, before);
 
@@ -186,7 +194,10 @@ async fn killed_mid_batch_then_resumed_reaches_the_same_end_state() {
     prepare_journal(&pool).await.unwrap();
 
     let first = run_batch(&pool, 1).await.unwrap();
-    assert_eq!((first.state.as_str(), first.groups_done, first.batches), ("running", 1, 1));
+    assert_eq!(
+        (first.state.as_str(), first.groups_done, first.batches),
+        ("running", 1, 1)
+    );
     let after_first = snapshot(&pool).await;
 
     // Kill the step mid-batch: the work runs, then the transaction is dropped before commit.
@@ -195,11 +206,21 @@ async fn killed_mid_batch_then_resumed_reaches_the_same_end_state() {
         let inside = run_batch_in(&mut tx, 1).await.unwrap();
         assert_eq!(inside.groups_done, 2);
     }
-    assert_eq!(snapshot(&pool).await, after_first, "rolled-back batch left data unchanged");
-    assert_eq!(progress(&pool).await.unwrap().unwrap(), first, "journal rolled back with it");
+    assert_eq!(
+        snapshot(&pool).await,
+        after_first,
+        "rolled-back batch left data unchanged"
+    );
+    assert_eq!(
+        progress(&pool).await.unwrap().unwrap(),
+        first,
+        "journal rolled back with it"
+    );
 
     // Resume to the end, and compare with an uninterrupted run on a copy of the same data.
-    let resumed = run_until_done(&pool, 1, Duration::from_millis(1)).await.unwrap();
+    let resumed = run_until_done(&pool, 1, Duration::from_millis(1))
+        .await
+        .unwrap();
     assert_eq!(resumed.state, "done");
     assert_eq!(resumed.groups_done, 4);
     assert_eq!(resumed.nodes_removed, 4);
@@ -211,10 +232,22 @@ async fn killed_mid_batch_then_resumed_reaches_the_same_end_state() {
     let ws2 = workspace(&pool2).await;
     seed_duplicates(&pool2, ws2, &["k-1", "k-2", "k-3", "k-4"], 2).await;
     prepare_journal(&pool2).await.unwrap();
-    let straight = run_until_done(&pool2, 1, Duration::from_millis(1)).await.unwrap();
+    let straight = run_until_done(&pool2, 1, Duration::from_millis(1))
+        .await
+        .unwrap();
     assert_eq!(
-        (straight.state, straight.groups_done, straight.nodes_removed, straight.relations_repointed),
-        (resumed.state, resumed.groups_done, resumed.nodes_removed, resumed.relations_repointed)
+        (
+            straight.state,
+            straight.groups_done,
+            straight.nodes_removed,
+            straight.relations_repointed
+        ),
+        (
+            resumed.state,
+            resumed.groups_done,
+            resumed.nodes_removed,
+            resumed.relations_repointed
+        )
     );
     assert_eq!(shape(&pool).await, shape(&pool2).await);
 }
@@ -253,14 +286,28 @@ async fn scoped_role_can_run_the_move_and_nothing_else() {
         .connect(&role_url)
         .await
         .expect("role connects");
-    let p = run_until_done(&rp, 1, Duration::from_millis(1)).await.expect("role runs the move");
+    let p = run_until_done(&rp, 1, Duration::from_millis(1))
+        .await
+        .expect("role runs the move");
     assert_eq!(p.nodes_removed, 2);
     assert_eq!(duplicates(&admin).await, 0);
     // Nothing else: no DDL, no unrelated writes.
-    assert!(sqlx::query("CREATE TABLE nexum.nope (x int)").execute(&rp).await.is_err());
-    assert!(sqlx::query("DELETE FROM nexum.relations").execute(&rp).await.is_err());
-    assert!(sqlx::query("UPDATE nexum.entities SET type = 'x'").execute(&rp).await.is_err());
-    assert!(sqlx::query("SELECT 1 FROM nexum.documents").fetch_all(&rp).await.is_err());
+    assert!(sqlx::query("CREATE TABLE nexum.nope (x int)")
+        .execute(&rp)
+        .await
+        .is_err());
+    assert!(sqlx::query("DELETE FROM nexum.relations")
+        .execute(&rp)
+        .await
+        .is_err());
+    assert!(sqlx::query("UPDATE nexum.entities SET type = 'x'")
+        .execute(&rp)
+        .await
+        .is_err());
+    assert!(sqlx::query("SELECT 1 FROM nexum.documents")
+        .fetch_all(&rp)
+        .await
+        .is_err());
     rp.close().await;
 
     sqlx::raw_sql(&format!("DROP OWNED BY {role}; DROP ROLE {role};"))
@@ -295,6 +342,10 @@ async fn defeat_skipping_the_repoint_leaves_a_dangling_relation() {
     .execute(&pool)
     .await
     .expect("broken merge without repoint");
-    assert_eq!(dangling(&pool).await, 1, "the checker sees the relation left on a deleted node");
+    assert_eq!(
+        dangling(&pool).await,
+        1,
+        "the checker sees the relation left on a deleted node"
+    );
     assert_eq!(MOVE_ID, "001_merge_duplicate_deployment_nodes");
 }
