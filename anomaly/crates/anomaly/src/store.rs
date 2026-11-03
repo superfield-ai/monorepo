@@ -13,8 +13,10 @@
 //! tenants can store the same OTLP ids and a retry inside one tenant still deduplicates.
 //!
 //! `episodes.analysis_cursor` holds one row per named [analysis](crate::analysis) run: the key
-//! `(last_unix_nano, last_trace_id, last_span_id)` of the last span it counted, in span end order. The
-//! `spans_end_key` index serves that keyset scan.
+//! `(last_unix_nano, last_tenant, last_trace_id, last_span_id)` of the last span it counted, in span end order.
+//! The tenant is in the key because two tenants may hold identical ids and end times. The `spans_end_tenant_key`
+//! index serves that keyset scan. A cursor row from before the tenant joined the key converges with the empty
+//! tenant: the seed rewrites no row, so a run counts again only the spans at that one end instant.
 
 use crate::model::{series_key, LogRow, MetricRow, Row, SpanRow, TENANT_KEY};
 use crate::rollup::{self, Pending};
@@ -133,13 +135,16 @@ pub const EPISODES_DDL: &[&str] = &[
     "CREATE INDEX IF NOT EXISTS logs_time ON episodes.logs (time_unix_nano)",
     "CREATE INDEX IF NOT EXISTS logs_tenant_time ON episodes.logs (tenant, time_unix_nano)",
     "CREATE INDEX IF NOT EXISTS spans_end_key ON episodes.spans (end_unix_nano, trace_id, span_id)",
+    "CREATE INDEX IF NOT EXISTS spans_end_tenant_key ON episodes.spans (end_unix_nano, tenant, trace_id, span_id)",
     "CREATE TABLE IF NOT EXISTS episodes.analysis_cursor (
         name            TEXT PRIMARY KEY,
         last_unix_nano  BIGINT NOT NULL,
+        last_tenant     TEXT NOT NULL DEFAULT '',
         last_trace_id   TEXT NOT NULL DEFAULT '',
         last_span_id    TEXT NOT NULL DEFAULT '',
         updated_at      TIMESTAMPTZ NOT NULL DEFAULT now()
     )",
+    "ALTER TABLE episodes.analysis_cursor ADD COLUMN IF NOT EXISTS last_tenant TEXT NOT NULL DEFAULT ''",
     "ALTER TABLE episodes.analysis_cursor ADD COLUMN IF NOT EXISTS last_trace_id TEXT NOT NULL DEFAULT ''",
     "ALTER TABLE episodes.analysis_cursor ADD COLUMN IF NOT EXISTS last_span_id TEXT NOT NULL DEFAULT ''",
     "CREATE TABLE IF NOT EXISTS episodes.error_rollups (

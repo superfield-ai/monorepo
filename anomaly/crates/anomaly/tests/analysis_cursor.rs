@@ -83,13 +83,15 @@ impl Session for FakeSession<'_> {
             let name = params[0].unwrap();
             let new = CursorKey {
                 end_unix_nano: params[1].unwrap().parse().unwrap(),
-                trace_id: params[2].unwrap().into(),
-                span_id: params[3].unwrap().into(),
+                tenant: params[2].unwrap().into(),
+                trace_id: params[3].unwrap().into(),
+                span_id: params[4].unwrap().into(),
             };
             let old = CursorKey {
-                end_unix_nano: params[4].unwrap().parse().unwrap(),
-                trace_id: params[5].unwrap().into(),
-                span_id: params[6].unwrap().into(),
+                end_unix_nano: params[5].unwrap().parse().unwrap(),
+                tenant: params[6].unwrap().into(),
+                trace_id: params[7].unwrap().into(),
+                span_id: params[8].unwrap().into(),
             };
             return Ok(match t.cursors.get_mut(name) {
                 Some(cur) if *cur == old => {
@@ -119,6 +121,7 @@ impl Session for FakeSession<'_> {
             }
             return Ok(vec![vec![
                 Some(cur.end_unix_nano.to_string()),
+                Some(cur.tenant),
                 Some(cur.trace_id),
                 Some(cur.span_id),
             ]]);
@@ -132,22 +135,29 @@ impl Session for FakeSession<'_> {
                 params[0].unwrap().parse::<i64>().unwrap(),
                 params[1].unwrap().to_string(),
                 params[2].unwrap().to_string(),
+                params[3].unwrap().to_string(),
             );
-            let upper: i64 = params[3].unwrap().parse().unwrap();
-            let tenant = params[4].map(str::to_string);
-            let limit: usize = params[5].unwrap().parse().unwrap();
+            let upper: i64 = params[4].unwrap().parse().unwrap();
+            let tenant = params[5].map(str::to_string);
+            let limit: usize = params[6].unwrap().parse().unwrap();
             let mut page: Vec<&SpanRow> = t
                 .spans
                 .iter()
                 .filter(|s| {
-                    (s.end_unix_nano, s.trace_id.clone(), s.span_id.clone()) > after
+                    (
+                        s.end_unix_nano,
+                        tenant_of(s),
+                        s.trace_id.clone(),
+                        s.span_id.clone(),
+                    ) > after
                         && s.end_unix_nano <= upper
                         && tenant.as_ref().is_none_or(|w| tenant_of(s) == *w)
                 })
                 .collect();
             page.sort_by(|a, b| {
-                (a.end_unix_nano, &a.trace_id, &a.span_id).cmp(&(
+                (a.end_unix_nano, tenant_of(a), &a.trace_id, &a.span_id).cmp(&(
                     b.end_unix_nano,
+                    tenant_of(b),
                     &b.trace_id,
                     &b.span_id,
                 ))
@@ -178,6 +188,7 @@ impl Session for FakeSession<'_> {
                             .and_then(|v| v.as_str())
                             .map(String::from),
                         Some(if has_parent { "1" } else { "0" }.to_string()),
+                        Some(tenant_of(s)),
                     ];
                     assert_eq!(row.len(), WINDOW_COLS);
                     row
@@ -359,6 +370,7 @@ fn produces_error_clusters_latency_outliers_orphan_calls_and_a_deduplicated_uniq
         a.to,
         CursorKey {
             end_unix_nano: 21 * S + 50 * MS,
+            tenant: String::new(),
             trace_id: format!("{:032x}", 30),
             span_id: format!("{:016x}", 1),
         }
@@ -660,10 +672,15 @@ fn a_bad_configuration_is_refused_before_the_database_is_touched() {
 #[test]
 fn the_seed_carries_the_cursor_key_and_the_app_role_can_run_the_cursor() {
     let ddl = EPISODES_DDL.join("\n");
+    assert!(ddl.contains("last_tenant     TEXT NOT NULL DEFAULT ''"));
     assert!(ddl.contains("last_trace_id   TEXT NOT NULL DEFAULT ''"));
+    assert!(ddl.contains("ADD COLUMN IF NOT EXISTS last_tenant"));
     assert!(ddl.contains("ADD COLUMN IF NOT EXISTS last_trace_id"));
     assert!(ddl.contains("ADD COLUMN IF NOT EXISTS last_span_id"));
     assert!(ddl.contains("spans_end_key ON episodes.spans (end_unix_nano, trace_id, span_id)"));
+    assert!(ddl.contains(
+        "spans_end_tenant_key ON episodes.spans (end_unix_nano, tenant, trace_id, span_id)"
+    ));
     let grants = grant_sql("app_rw").unwrap().join("\n");
     assert!(grants.contains("SELECT, INSERT, UPDATE ON episodes.analysis_cursor"));
     assert!(grants.contains("SELECT, INSERT, DELETE ON episodes.spans"));

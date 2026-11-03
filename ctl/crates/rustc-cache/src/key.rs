@@ -150,9 +150,203 @@ pub fn compute(
     // The environment a compilation read is left raw for the same reason as
     // `--env-set`: its value is what `env!` puts in the output.
     for e in env {
-        h.field("env", e.as_bytes());
+        match out_dir_value(e).and_then(|v| out_dir_field(v, inputs, rw)) {
+            Some(f) => h.field("env-out-dir", f.as_bytes()),
+            None => h.field("env", e.as_bytes()),
+        }
     }
     Ok(h.finish())
+}
+
+/// `FORGE_RUSTC_CACHE_OUT_DIR=path` keys `OUT_DIR` by its path again, the way
+/// this wrapper did before `ctl-rustc-cache-out-dir-content-key`.
+pub const OUT_DIR_ENV: &str = "FORGE_RUSTC_CACHE_OUT_DIR";
+
+fn out_dir_value(e: &str) -> Option<&str> {
+    if std::env::var_os(OUT_DIR_ENV).is_some_and(|v| v == "path") {
+        return None;
+    }
+    e.strip_prefix("OUT_DIR=")
+}
+
+/// The key field for `OUT_DIR=<value>` when its path may be left out, else
+/// `None` (the raw `NAME=value` is keyed, so the crate misses on a new path).
+///
+/// The path may be left out only when all of these hold; any doubt is a miss:
+/// 1. the value lies under the build directory, so `--remap-path-prefix`
+///    already turns every path rustc embeds for it into `/forge/target/...`;
+/// 2. the crate's own inputs name `OUT_DIR` at least once, and every
+///    occurrence is `include!`, `include_str!` or `include_bytes!` of
+///    `concat!(env!("OUT_DIR"), "literal")`, so the value locates a file and
+///    never becomes data in the output (`env!("OUT_DIR").len()` would);
+/// 3. the directory holds only regular files and directories, which are
+///    hashed whole (names and bytes, unnormalised: a build script that
+///    writes an absolute path into its output changes the hash and misses).
+fn out_dir_field(value: &str, inputs: &[String], rw: &Rewrites) -> Option<String> {
+    let token = rw.normalise(value);
+    if !token.starts_with(crate::paths::TARGET) || token == value {
+        return None;
+    }
+    let mut seen = false;
+    for path in inputs {
+        let bytes = std::fs::read(path).ok()?;
+        match out_dir_uses(&bytes) {
+            Uses::None => {}
+            Uses::OnlyIncludes => seen = true,
+            Uses::Other => return None,
+        }
+    }
+    if !seen {
+        return None;
+    }
+    let content = tree_digest(Path::new(value)).ok()?;
+    Some(format!("{token}\0{content}"))
+}
+
+/// Sorted relative names and bytes of every file under `dir`; `Err` on a
+/// symlink or any other non-regular entry.
+pub fn tree_digest(dir: &Path) -> std::io::Result<String> {
+    fn walk(dir: &Path, rel: &str, h: &mut Hasher) -> std::io::Result<()> {
+        let mut names: Vec<_> = std::fs::read_dir(dir)?
+            .map(|e| e.map(|e| e.file_name().to_string_lossy().into_owned()))
+            .collect::<Result<_, _>>()?;
+        names.sort();
+        for n in names {
+            let path = dir.join(&n);
+            let ty = std::fs::symlink_metadata(&path)?.file_type();
+            let name = format!("{rel}/{n}");
+            if ty.is_dir() {
+                h.field("dir", name.as_bytes());
+                walk(&path, &name, h)?;
+            } else if ty.is_file() {
+                h.field("file", name.as_bytes());
+                h.field("digest", file_digest(&path)?.as_bytes());
+            } else {
+                return Err(std::io::Error::other("not a regular file"));
+            }
+        }
+        Ok(())
+    }
+    let mut h = Hasher::new();
+    walk(dir, "", &mut h)?;
+    Ok(h.finish())
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Uses {
+    None,
+    OnlyIncludes,
+    Other,
+}
+
+/// Classify every occurrence of `OUT_DIR` in one input file.
+fn out_dir_uses(src: &[u8]) -> Uses {
+    const NEEDLE: &[u8] = b"OUT_DIR";
+    let mut found = false;
+    let mut from = 0;
+    while let Some(at) = src[from..].windows(NEEDLE.len()).position(|w| w == NEEDLE) {
+        let at = from + at;
+        from = at + NEEDLE.len();
+        found = true;
+        if !is_include_of_out_dir(src, at) {
+            return Uses::Other;
+        }
+    }
+    if found {
+        Uses::OnlyIncludes
+    } else {
+        Uses::None
+    }
+}
+
+fn skip_ws_back(s: &[u8], mut i: usize) -> usize {
+    while i > 0 && s[i - 1].is_ascii_whitespace() {
+        i -= 1;
+    }
+    i
+}
+
+fn skip_ws(s: &[u8], mut i: usize) -> usize {
+    while i < s.len() && s[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    i
+}
+
+/// Whether the `OUT_DIR` at `at` is exactly
+/// `include*!(concat!(env!("OUT_DIR"), "literal"))`.
+fn is_include_of_out_dir(s: &[u8], at: usize) -> bool {
+    // Backwards: `"` before, then `env!(`, `concat!(`, `include*!(`.
+    if at == 0 || s[at - 1] != b'"' {
+        return false;
+    }
+    let mut i = skip_ws_back(s, at - 1);
+    let step = |i: &mut usize, name: &[&[u8]]| -> bool {
+        // expects `<ident>!(` ending at *i (after whitespace)
+        if *i == 0 || s[*i - 1] != b'(' {
+            return false;
+        }
+        let j = skip_ws_back(s, *i - 1);
+        if j == 0 || s[j - 1] != b'!' {
+            return false;
+        }
+        let k = skip_ws_back(s, j - 1);
+        let mut st = k;
+        while st > 0 && (s[st - 1].is_ascii_alphanumeric() || s[st - 1] == b'_') {
+            st -= 1;
+        }
+        // The identifier must stand alone (no `::path` prefix, no longer name).
+        if st > 0 && (s[st - 1] == b':' || s[st - 1] == b'.') {
+            return false;
+        }
+        if !name.contains(&&s[st..k]) {
+            return false;
+        }
+        *i = skip_ws_back(s, st);
+        true
+    };
+    if !step(&mut i, &[b"env"]) {
+        return false;
+    }
+    if !step(&mut i, &[b"concat"]) {
+        return false;
+    }
+    if !step(&mut i, &[b"include", b"include_str", b"include_bytes"]) {
+        return false;
+    }
+    // Forwards: `"` `)` `,` `"literal"` `)` `)`.
+    let mut j = at + b"OUT_DIR".len();
+    if s.get(j) != Some(&b'"') {
+        return false;
+    }
+    j = skip_ws(s, j + 1);
+    if s.get(j) != Some(&b')') {
+        return false;
+    }
+    j = skip_ws(s, j + 1);
+    if s.get(j) != Some(&b',') {
+        return false;
+    }
+    j = skip_ws(s, j + 1);
+    if s.get(j) != Some(&b'"') {
+        return false;
+    }
+    j += 1;
+    while j < s.len() && s[j] != b'"' {
+        if s[j] == b'\\' {
+            return false;
+        }
+        j += 1;
+    }
+    if j >= s.len() {
+        return false;
+    }
+    j = skip_ws(s, j + 1);
+    if s.get(j) != Some(&b')') {
+        return false;
+    }
+    j = skip_ws(s, j + 1);
+    s.get(j) == Some(&b')')
 }
 
 #[cfg(test)]
@@ -383,5 +577,135 @@ mod tests {
         .unwrap();
         assert_ne!(key, same.key(&rw), "a changed extern hit");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    const INCLUDE: &str = "include!(concat!(env!(\"OUT_DIR\"), \"/gen.rs\"));\n";
+
+    /// A machine whose crate reads `OUT_DIR`, with a build-script output of
+    /// `generated` there. Returns the key under that machine's own roots.
+    fn out_dir_key(root: &Path, checkout: &str, source: &str, generated: &str) -> String {
+        let m = machine(root, "cargo", checkout, source);
+        let out = m.checkout.join("target/debug/build/dep-abc/out");
+        std::fs::create_dir_all(&out).unwrap();
+        std::fs::write(out.join("gen.rs"), generated).unwrap();
+        out_dir_key_env(&m, &format!("OUT_DIR={}", out.display()))
+    }
+
+    fn out_dir_key_env(m: &Machine, env: &str) -> String {
+        let crate::args::Verdict::Cacheable(p) = crate::args::parse(&m.args) else {
+            panic!("not cacheable")
+        };
+        compute(
+            &p,
+            "rustc 1.99.1 (58cf8f9c3)",
+            &m.dep,
+            std::slice::from_ref(&m.input),
+            &[env.to_string()],
+            &m.rewrites(),
+        )
+        .expect("a key")
+    }
+
+    /// The same crate and the same build script output under two build
+    /// directories is one key, and every change that matters is another.
+    #[test]
+    fn out_dir_is_keyed_by_content_so_a_second_worktree_hits() {
+        let dir = std::env::temp_dir().join(format!("forge-rc-key-outdir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let gen = "pub fn g() {}";
+        let a = out_dir_key(&dir.join("a"), "wt/one", INCLUDE, gen);
+        let b = out_dir_key(&dir.join("b"), "other/wt/two", INCLUDE, gen);
+        assert_eq!(a, b, "same output under another build dir must hit");
+
+        // Defeat: one changed byte of build script output.
+        let c = out_dir_key(&dir.join("c"), "wt/three", INCLUDE, "pub fn h() {}");
+        assert_ne!(a, c, "changed OUT_DIR content hit");
+
+        // Defeat: an absolute path written into the output is not normalised.
+        let p1 = out_dir_key(&dir.join("p1"), "wt/one", INCLUDE, "// /home/x/wt1");
+        let p2 = out_dir_key(&dir.join("p2"), "wt/two", INCLUDE, "// /home/x/wt2");
+        assert_ne!(p1, p2, "an embedded path in OUT_DIR content hit");
+
+        // Defeat: an extra file in OUT_DIR changes the key.
+        let m = machine(&dir.join("d"), "cargo", "wt/four", INCLUDE);
+        let out = m.checkout.join("target/debug/build/dep-abc/out");
+        std::fs::create_dir_all(&out).unwrap();
+        std::fs::write(out.join("gen.rs"), gen).unwrap();
+        let env = format!("OUT_DIR={}", out.display());
+        let before = out_dir_key_env(&m, &env);
+        std::fs::write(out.join("extra"), "x").unwrap();
+        assert_ne!(before, out_dir_key_env(&m, &env), "an added file hit");
+
+        // Defeat: another env var the crate reads still decides the key.
+        let crate::args::Verdict::Cacheable(parsed) = crate::args::parse(&m.args) else {
+            panic!()
+        };
+        let with = |extra: &str| {
+            compute(
+                &parsed,
+                "rustc 1.99.1 (58cf8f9c3)",
+                &m.dep,
+                std::slice::from_ref(&m.input),
+                &[env.clone(), extra.to_string()],
+                &m.rewrites(),
+            )
+            .unwrap()
+        };
+        assert_ne!(with("FOO=1"), with("FOO=2"), "a changed env var hit");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// When the OUT_DIR value could reach the output as data, or the path
+    /// cannot be shown to be inside the build directory, the path stays in
+    /// the key: a new location misses.
+    #[test]
+    fn out_dir_stays_path_keyed_when_the_value_could_be_data() {
+        let dir = std::env::temp_dir().join(format!("forge-rc-key-outpath-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let gen = "pub fn g() {}";
+        for source in [
+            "pub const L: usize = env!(\"OUT_DIR\").len();\n",
+            "pub const P: &str = env!(\"OUT_DIR\");\n",
+            "pub const P: Option<&str> = option_env!(\"OUT_DIR\");\n",
+            "include!(concat!(env!(\"OUT_DIR\"), \"/gen.rs\"));\npub const P: &str = env!(\"OUT_DIR\");\n",
+            "include!(concat!(env!(\"OUT_DIR\"), \"/a\", \"b\"));\n",
+            "// OUT_DIR is mentioned in a comment\n",
+            "pub fn v() {}\n",
+        ] {
+            let a = out_dir_key(&dir.join("a"), "wt/one", source, gen);
+            let b = out_dir_key(&dir.join("b"), "wt/two", source, gen);
+            assert_ne!(a, b, "a path-dependent OUT_DIR hit for {source:?}");
+        }
+        // An OUT_DIR outside the build directory is never normalised.
+        let m = machine(&dir.join("o"), "cargo", "wt/one", INCLUDE);
+        let outside = dir.join("o/elsewhere/out");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("gen.rs"), gen).unwrap();
+        let k1 = out_dir_key_env(&m, &format!("OUT_DIR={}", outside.display()));
+        let outside2 = dir.join("o/elsewhere2/out");
+        std::fs::create_dir_all(&outside2).unwrap();
+        std::fs::write(outside2.join("gen.rs"), gen).unwrap();
+        let k2 = out_dir_key_env(&m, &format!("OUT_DIR={}", outside2.display()));
+        assert_ne!(k1, k2, "an OUT_DIR outside the build dir hit");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_include_of_concat_env_out_dir_is_a_safe_use() {
+        let ok = |s: &str| out_dir_uses(s.as_bytes());
+        assert_eq!(ok("fn f() {}"), Uses::None);
+        assert_eq!(
+            ok("include!(concat!(env!(\"OUT_DIR\"), \"/p.rs\"));"),
+            Uses::OnlyIncludes
+        );
+        assert_eq!(
+            ok("include_str!( concat! (\n env!( \"OUT_DIR\" ) ,\n \"/p.txt\" ) )"),
+            Uses::OnlyIncludes
+        );
+        assert_eq!(ok("env!(\"OUT_DIR\")"), Uses::Other);
+        assert_eq!(ok("concat!(env!(\"OUT_DIR\"), \"/p\")"), Uses::Other);
+        assert_eq!(ok("foo!(concat!(env!(\"OUT_DIR\"), \"/p\"))"), Uses::Other);
+        assert_eq!(ok("x::env!(\"OUT_DIR\")"), Uses::Other);
+        assert_eq!(ok("let OUT_DIR = 1;"), Uses::Other);
     }
 }
