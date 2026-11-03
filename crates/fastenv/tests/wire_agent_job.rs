@@ -15,7 +15,14 @@
 // network namespace is claimed. The cgroup holds the one pid the fixture placed, so a grandchild the job forks is
 // NOT in its inventory here. That is the real cgroup's job and is not observed at this tier.
 //
+// Mounts (feature `fastenv-agent-job-mounts-and-exit`): the launcher fixture says it mounts, records the binds the
+// server handed it, and "mounts" each by rewriting its target path in the job's argv to the host source path. That
+// proves which host directory the server chose, read-write or read-only, and nothing about a mount namespace: no
+// mount happens here. Mounting inside a real namespaced job needs a grant-tier host and was not run.
+//
 // Defeat runs:
+//   - `defeat_run_recording_the_exit_only_through_stop_leaves_a_self_exit_running`: with the supervisor off a job
+//     that exits by itself stays `running` with no exit.
 //   - `defeat_run_skipping_child_cleanup_on_cancel_leaks_the_process`: a cancel that never removes the job leaves
 //     the process alive and the inventory non-empty, and the leak check this file uses catches it.
 //   - `defeat_run_without_the_agent_switch_the_job_frames_are_refused`: a server with `Config::agent` off refuses
@@ -28,7 +35,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use fastenv::launcher::barrier::host_boot_id;
@@ -58,6 +65,8 @@ fn uuid(n: u64) -> String {
 /// A fixture launcher with no isolation. See the file header.
 struct CapturingHold {
     dir: PathBuf,
+    /// Every bind the server handed `prepare_mounted`, as (source, target, read_only).
+    binds: Arc<Mutex<Vec<(PathBuf, PathBuf, bool)>>>,
 }
 
 impl HoldLauncher for CapturingHold {
@@ -68,6 +77,40 @@ impl HoldLauncher for CapturingHold {
     fn sentinel(&self, tag: &str) -> (String, PathBuf) {
         let p = self.dir.join(format!("sentinel-{tag}"));
         (p.display().to_string(), p)
+    }
+
+    fn mounts_job_root_and_volumes(&self) -> bool {
+        true
+    }
+
+    fn prepare_mounted(
+        &self,
+        argv: &[String],
+        barrier: OwnedFd,
+        job_ends: Vec<OwnedFd>,
+        agent: &fastenv::relay::AgentSpec,
+        mounts: &fastenv::launcher::barrier::JobMounts,
+    ) -> std::io::Result<Held> {
+        if mounts.root.is_some() {
+            return Err(std::io::Error::other("the fixture mounts no image root"));
+        }
+        let mut rewritten = argv.to_vec();
+        let mut binds: Vec<_> = mounts.binds.iter().collect();
+        // The longest target first, so `/workspace/x` is not rewritten by `/workspace`.
+        binds.sort_by_key(|b| std::cmp::Reverse(b.target.as_os_str().len()));
+        for b in binds {
+            self.binds
+                .lock()
+                .unwrap()
+                .push((b.source.clone(), b.target.clone(), b.read_only));
+            for a in rewritten.iter_mut() {
+                *a = a.replace(
+                    &b.target.display().to_string(),
+                    &b.source.display().to_string(),
+                );
+            }
+        }
+        self.prepare_relayed(&rewritten, barrier, job_ends, agent)
     }
 
     fn prepare(&self, argv: &[String], barrier: OwnedFd) -> std::io::Result<Held> {
@@ -153,12 +196,23 @@ impl HoldLauncher for CapturingHold {
 
 struct Rig {
     _tmp: tempfile::TempDir,
+    state: PathBuf,
+    binds: Arc<Mutex<Vec<(PathBuf, PathBuf, bool)>>>,
     sock: PathBuf,
     token: String,
     next: std::cell::Cell<u64>,
 }
 
 fn rig(agent: bool) -> Rig {
+    rig_with(agent, &[], false)
+}
+
+/// `mounts` are the agent volume names the grant names. `no_natural_exit` is the defeat of the exit supervisor.
+fn rig_with(agent: bool, mounts: &[&str], no_natural_exit: bool) -> Rig {
+    rig_full(agent, true, mounts, no_natural_exit)
+}
+
+fn rig_full(agent: bool, agent_volumes: bool, mounts: &[&str], no_natural_exit: bool) -> Rig {
     let base = PathBuf::from(std::env::var_os("HOME").expect("HOME")).join("tmp");
     std::fs::create_dir_all(&base).unwrap();
     let tmp = tempfile::Builder::new()
@@ -175,6 +229,10 @@ fn rig(agent: bool) -> Rig {
         &host.reported_root(),
     );
     cfg.agent = agent;
+    cfg.agent_volumes = agent_volumes;
+    if no_natural_exit {
+        cfg.defeat = wire_server::Defeat::NoNaturalExit;
+    }
     cfg.profiles = vec!["native-agent".into()];
     cfg.relay = Some(Arc::new(
         Declarations::load(vec![Declared {
@@ -200,9 +258,14 @@ fn rig(agent: bool) -> Rig {
         monitoring: Monitoring::Declared,
         redactor: Redactor::new(Fingerprints::new([7u8; 32])),
     });
+    let state = tmp.path().join("state");
+    let binds = Arc::new(Mutex::new(Vec::new()));
     let server = wire_server::Server::open(
         cfg,
-        Arc::new(CapturingHold { dir: job }),
+        Arc::new(CapturingHold {
+            dir: job,
+            binds: Arc::clone(&binds),
+        }),
         Box::new(host.probe()),
     )
     .unwrap();
@@ -240,12 +303,16 @@ fn rig(agent: bool) -> Rig {
             "agent_endpoint",
             "agent_output",
             "agent_inventory",
+            "agent_volume_create",
+            "agent_volume_put",
+            "agent_volume_remove",
+            "agent_volume_list",
         ]),
         deployments: set(&[DEPLOYMENT]),
         services: set(&[JOB]),
         images: set(&[&digest()]),
         endpoints: BTreeSet::new(),
-        mounts: BTreeSet::new(),
+        mounts: set(mounts),
         tiers: set(&["grant"]),
         profiles: set(&["native-agent"]),
         ceilings: [
@@ -274,6 +341,8 @@ fn rig(agent: bool) -> Rig {
     Rig {
         token: issued.token.expose().to_owned(),
         _tmp: tmp,
+        state,
+        binds,
         sock,
         next: std::cell::Cell::new(100),
     }
@@ -319,7 +388,7 @@ impl Rig {
         }
     }
 
-    fn spec(&self, command: &str) -> Value {
+    fn spec_with(&self, command: &str, volumes: Value) -> Value {
         json!({
             "image": {"repository": "acme/agent", "digest": digest()},
             "command": ["/bin/sh", "-c", command],
@@ -327,26 +396,52 @@ impl Rig {
             "limits": {"memory_bytes": 256u64 << 20, "cpus": 1.0, "pids": 64,
                        "disk_bytes": 64u64 << 20, "wall_clock_secs": 0},
             "tier": "grant", "profile": "native-agent",
-            "credentials": {"mode": "none"}, "volumes": [], "files": [], "readiness": null,
+            "credentials": {"mode": "none"}, "volumes": volumes, "files": [], "readiness": null,
         })
     }
 
     /// create, prepare, activate. Returns the incarnation and the held pid.
     fn start(&self, command: &str) -> (String, u32) {
+        self.start_with(command, json!([])).expect("start")
+    }
+
+    /// As `start`, with `volumes` in the spec. An `Err` is the refusal text of the first step that refused.
+    fn start_with(&self, command: &str, volumes: Value) -> Result<(String, u32), String> {
         self.mutate(
             None,
             None,
-            json!({"op": "create", "spec": self.spec(command)}),
-        )
-        .expect("create");
-        let prepared = self
-            .mutate(Some(1), None, json!({"op": "prepare"}))
-            .expect("prepare");
+            json!({"op": "create", "spec": self.spec_with(command, volumes)}),
+        )?;
+        let prepared = self.mutate(Some(1), None, json!({"op": "prepare"}))?;
         let inc = prepared["incarnation"].as_str().unwrap().to_owned();
         let activated = self
             .mutate(Some(1), Some(&inc), json!({"op": "activate"}))
             .expect("activate");
-        (inc, activated["pid"].as_u64().unwrap() as u32)
+        Ok((inc, activated["pid"].as_u64().unwrap() as u32))
+    }
+
+    /// The snapshot row of the job's scope.
+    fn row(&self) -> Value {
+        let v = self.call(json!({"protocol": 1, "query": "snapshot", "scope": scope()}));
+        v["result"]["services"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .find(|s| s["scope"] == scope())
+            .unwrap_or(Value::Null)
+    }
+
+    fn volume_create(&self, name: &str) {
+        let v = self.frame_with(
+            json!({"query": "agent_volume_create", "name": name, "quota_bytes": 1 << 20}),
+        );
+        assert_eq!(v["ok"], true, "{v}");
+    }
+
+    fn frame_with(&self, mut v: Value) -> Value {
+        v["protocol"] = json!(1);
+        self.call(v)
     }
 
     fn frame(&self, q: &str) -> Value {
@@ -454,9 +549,7 @@ fn the_three_frames_answer_for_a_job_that_runs_prints_and_ends() {
         "a running job's output is not a reply: {live_out}"
     );
 
-    // After its output stream ends: the output is the redacted public stream, bound by length and digest. The
-    // server records no natural exit (the lifecycle stays `running` until a `stop`), which is a finding, not a
-    // property this test relies on.
+    // After its output stream ends: the output is the redacted public stream, bound by length and digest.
     r.wait_for("the output stream to end", |r| {
         r.frame("agent_output")["ok"] == json!(true)
     });
@@ -477,15 +570,229 @@ fn the_three_frames_answer_for_a_job_that_runs_prints_and_ends() {
         .unwrap()
         .starts_with("sha256:"));
 
-    assert_eq!(
-        r.lifecycle(),
-        "running",
-        "the server did not record the job's natural exit"
+    // The job ended by itself. Its exit is recorded without a `stop`, and the frames report an ended job.
+    assert!(
+        exit_recorded(&r, Duration::from_secs(30)),
+        "the job's own exit was not recorded: {}",
+        r.row()
     );
-    // A stop records the exit. After removal the incarnation is `removed`, the cgroup is gone, and the inventory
-    // is empty.
-    cancel(&r, &inc, true);
+    assert_eq!(r.row()["exit"], json!({"code": 0}));
+    let ended = r.frame("agent_inventory");
+    assert_eq!(ended["ok"], true, "{ended}");
+    assert_eq!(ended["result"]["lifecycle"], "exited", "{ended}");
+    // No stop: the exited incarnation is removed directly, and nothing is left.
+    r.mutate(Some(1), Some(&inc), json!({"op": "remove"}))
+        .expect("remove");
     assert_eq!(leak_check(&r, pid), Ok(()));
+}
+
+/// True once the job's scope reads `exited` with a recorded exit, within `within`.
+fn exit_recorded(r: &Rig, within: Duration) -> bool {
+    let deadline = Instant::now() + within;
+    loop {
+        let row = r.row();
+        if row["lifecycle"] == "exited" && !row["exit"].is_null() {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+const WT: &str = "ctl-agent-turn1-worktree";
+const LOGIN: &str = "ctl-agent-turn1-login";
+
+fn vols(wt_ro: bool, login_ro: bool) -> Value {
+    json!([
+        {"name": WT, "path": "/workspace", "read_only": wt_ro},
+        {"name": LOGIN, "path": "/login", "read_only": login_ro},
+    ])
+}
+
+fn tree_of(r: &Rig, name: &str) -> PathBuf {
+    fastenv::agent_volume_wire::tree_dir(
+        &fastenv::agent_volume_wire::store_root(&r.state),
+        PRINCIPAL,
+        name,
+    )
+    .unwrap_or_else(|| panic!("{name} has no tree"))
+}
+
+#[test]
+fn a_job_writes_into_the_worktree_copy_and_login_home_and_its_exit_is_recorded() {
+    let r = rig_with(true, &[WT, LOGIN], false);
+    r.volume_create(WT);
+    r.volume_create(LOGIN);
+    let seed = r.frame_with(
+        json!({"query": "agent_volume_put", "name": WT, "path": "seed.txt",
+        "kind": "file", "offset": 0, "data_hex": "6869"}),
+    );
+    assert_eq!(seed["ok"], true, "{seed}");
+
+    let (inc, _pid) = r
+        .start_with(
+            &format!(
+                "cat /workspace/seed.txt > /workspace/out.txt; echo changed >> /workspace/out.txt; \
+                 echo token > /login/home.txt; echo {REPLY}; exit 3"
+            ),
+            vols(false, false),
+        )
+        .expect("start with both agent volumes");
+
+    // The server chose the principal's own trees, read-write.
+    let binds = r.binds.lock().unwrap().clone();
+    assert_eq!(binds.len(), 2, "{binds:?}");
+    let wt = tree_of(&r, WT);
+    let login = tree_of(&r, LOGIN);
+    assert!(binds.contains(&(wt.clone(), PathBuf::from("/workspace"), false)));
+    assert!(binds.contains(&(login.clone(), PathBuf::from("/login"), false)));
+
+    // The job exited by itself with code 3. The exit is recorded with no stop.
+    assert!(
+        exit_recorded(&r, Duration::from_secs(30)),
+        "the job's own exit was not recorded: {}",
+        r.row()
+    );
+    assert_eq!(r.row()["exit"], json!({"code": 3}));
+    assert_eq!(
+        std::fs::read_to_string(wt.join("out.txt")).unwrap(),
+        "hichanged\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(login.join("home.txt")).unwrap(),
+        "token\n"
+    );
+
+    // agent_output and agent_inventory report the ended job.
+    r.wait_for("the output stream to end", |r| {
+        r.frame("agent_output")["ok"] == json!(true)
+    });
+    let inv = r.frame("agent_inventory");
+    assert_eq!(inv["result"]["lifecycle"], "exited", "{inv}");
+
+    // Removing the job leaves the volumes, which the turn then removes through the frames.
+    r.mutate(Some(1), Some(&inc), json!({"op": "remove"}))
+        .expect("remove");
+    assert!(
+        wt.is_dir() && login.is_dir(),
+        "a job's removal keeps the data"
+    );
+    for n in [WT, LOGIN] {
+        let v = r.frame_with(json!({"query": "agent_volume_remove", "name": n}));
+        assert_eq!(v["result"]["removed"], true, "{v}");
+    }
+}
+
+#[test]
+fn a_read_only_mount_is_bound_read_only() {
+    let r = rig_with(true, &[WT, LOGIN], false);
+    r.volume_create(WT);
+    r.volume_create(LOGIN);
+    r.start_with("exit 0", vols(false, true)).expect("start");
+    let binds = r.binds.lock().unwrap().clone();
+    assert!(binds.contains(&(tree_of(&r, WT), PathBuf::from("/workspace"), false)));
+    assert!(binds.contains(&(tree_of(&r, LOGIN), PathBuf::from("/login"), true)));
+    assert!(exit_recorded(&r, Duration::from_secs(30)));
+}
+
+#[test]
+fn a_volume_the_grant_does_not_name_is_refused_by_name() {
+    // The grant names the worktree copy only. Another turn's login home exists but is not named.
+    let r = rig_with(true, &[WT], false);
+    r.volume_create(WT);
+    r.volume_create(LOGIN);
+    let refused = r
+        .start_with("exit 0", vols(false, false))
+        .expect_err("an unnamed volume must be refused");
+    assert!(
+        refused.contains("not-granted"),
+        "the gate refuses the unnamed volume: {refused}"
+    );
+    assert!(r.binds.lock().unwrap().is_empty(), "nothing was mounted");
+}
+
+#[test]
+fn a_foreign_or_unknown_volume_is_refused_as_unknown_volume() {
+    // The grant names both volumes, so the gate admits them. One belongs to another principal, one is nowhere.
+    let r = rig_with(true, &[WT, LOGIN], false);
+    r.volume_create(WT);
+    let store = fastenv::agent_volume_wire::VolumeStore::new(
+        fastenv::agent_volume_wire::store_root(&r.state),
+        fastenv::agent_volume_wire::VolumeDefeat::None,
+    );
+    store
+        .serve(
+            "someone-else",
+            "agent_volume_create",
+            &json!({"name": LOGIN, "quota_bytes": 1024}),
+        )
+        .expect("another principal makes a volume of that name");
+    let refused = r
+        .start_with("exit 0", vols(false, false))
+        .expect_err("a foreign volume must be refused");
+    assert!(
+        refused.contains("unknown-volume") && refused.contains(LOGIN),
+        "{refused}"
+    );
+    assert!(r.binds.lock().unwrap().is_empty(), "nothing was mounted");
+    // A name nobody made is refused the same way.
+    let r2 = rig_with(true, &[WT], false);
+    let refused = r2
+        .start_with(
+            "exit 0",
+            json!([{"name": WT, "path": "/workspace", "read_only": false}]),
+        )
+        .expect_err("an absent volume must be refused");
+    assert!(refused.contains("unknown-volume"), "{refused}");
+}
+
+#[test]
+fn a_daemon_without_the_volume_frames_mounts_no_agent_volume() {
+    // `Config::agent_volumes` off: the name is not served, even when the volume is on disk.
+    let r = rig_full(true, false, &[WT], false);
+    let store = fastenv::agent_volume_wire::VolumeStore::new(
+        fastenv::agent_volume_wire::store_root(&r.state),
+        fastenv::agent_volume_wire::VolumeDefeat::None,
+    );
+    store
+        .serve(
+            PRINCIPAL,
+            "agent_volume_create",
+            &json!({"name": WT, "quota_bytes": 1024}),
+        )
+        .expect("the volume exists on disk");
+    let refused = r
+        .start_with(
+            "exit 0",
+            json!([{"name": WT, "path": "/workspace", "read_only": false}]),
+        )
+        .expect_err("a daemon without the frames serves no agent volume");
+    assert!(refused.contains("unknown-volume"), "{refused}");
+    assert!(r.binds.lock().unwrap().is_empty());
+}
+
+/// Defeat run: with the exit supervisor off, the exit is recorded only through `stop`. A job that exits by itself
+/// stays `running` with no exit, so the check the tests above rely on reports it.
+#[test]
+fn defeat_run_recording_the_exit_only_through_stop_leaves_a_self_exit_running() {
+    let r = rig_with(true, &[WT, LOGIN], true);
+    r.volume_create(WT);
+    r.volume_create(LOGIN);
+    let (inc, _pid) = r
+        .start_with("echo done; exit 0", vols(false, false))
+        .expect("start");
+    assert!(
+        !exit_recorded(&r, Duration::from_secs(3)),
+        "the defeated server must not record the self-exit: {}",
+        r.row()
+    );
+    assert_eq!(r.row()["lifecycle"], "running");
+    assert!(r.row()["exit"].is_null());
+    // Only a stop records it.
+    cancel(&r, &inc, true);
+    assert_eq!(r.row()["lifecycle"], "removed");
 }
 
 #[test]

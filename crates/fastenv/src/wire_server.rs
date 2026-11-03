@@ -168,6 +168,9 @@ pub enum CrashPoint {
 pub enum Defeat {
     #[default]
     None,
+    /// Record a job's exit only through `stop`: the supervisor that records a job's own exit is not
+    /// started, so a job that exits by itself stays `running` with no exit.
+    NoNaturalExit,
     /// Drop durable request verification: the journal forgets a repeated
     /// request ID (`journal::Defeat::DisableDedup`) and the server stops
     /// returning the stored operation for one. A caller that lost a reply and
@@ -546,6 +549,8 @@ pub struct Server {
     /// Slots, prepared records and durable receipt consumption. `None` serves no `ccsd-proxy` job.
     activation: Option<Arc<Activation>>,
     jobs: Mutex<BTreeMap<String, Job>>,
+    /// This server, for the thread that records a job's own exit. Weak: a job never keeps a dropped server alive.
+    me: std::sync::Weak<Server>,
     /// One exporter per incarnation whose spec granted `collector`.
     telemetry: Mutex<BTreeMap<String, Arc<RuntimeTelemetry>>>,
     /// The volume grants each live incarnation holds, as the fence returned them at `prepare`.
@@ -718,6 +723,7 @@ impl Server {
                 | Defeat::RelayNoEndpointBinding
                 | Defeat::RelayNoExpiryCheck
                 | Defeat::NoMountVerification
+                | Defeat::NoNaturalExit
                 | Defeat::SharedLogOffsets => crate::journal::Defeat::None,
             };
         }
@@ -958,7 +964,8 @@ impl Server {
         let log_source = logs
             .as_ref()
             .map(|p| Arc::new(LogSource::new(Arc::clone(&journal), Arc::clone(p))));
-        Ok(Arc::new(Server {
+        Ok(Arc::new_cyclic(|me| Server {
+            me: me.clone(),
             journal,
             auth,
             ledger,
@@ -1904,7 +1911,7 @@ impl Server {
         // The job's root and volume binds are decided and verified before anything is charged or
         // launched. A tampered tree, a missing mount point or a launcher that cannot mount refuses
         // here, so no code of the image runs.
-        let mounts = match self.plan_mounts(&incarnation, &spec) {
+        let mounts = match self.plan_mounts(&ticket.principal, &incarnation, &spec) {
             Ok(m) => m,
             Err(refusal) => {
                 self.telemetry_refused(&incarnation, &refusal);
@@ -2633,6 +2640,7 @@ impl Server {
             }
         }
         let _ = self.ledger.set_phase(inc.as_str(), Phase::Running);
+        self.supervise_own_exit(&inc);
         // Readiness, through the declared health endpoint and its scoped
         // paths, once the entrypoint is running. A spec with no readiness
         // probe reports none: a readiness that was not measured is never
@@ -2654,6 +2662,74 @@ impl Server {
             result,
             lifecycle: Some((inc, Lifecycle::Running, None)),
         })
+    }
+
+    /// Start the thread that records a job's own exit. It takes the job's reaper, so it blocks until the
+    /// launcher's process ends, whatever ended it. It holds the server weakly: a dropped server is not kept alive
+    /// by a running job.
+    fn supervise_own_exit(&self, inc: &IncarnationId) {
+        #[cfg(debug_assertions)]
+        if self.cfg.defeat == Defeat::NoNaturalExit {
+            return;
+        }
+        let reap = self
+            .jobs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get_mut(inc.as_str())
+            .and_then(|j| j.reap.take());
+        let Some(reap) = reap else {
+            return;
+        };
+        let me = self.me.clone();
+        let owned = inc.clone();
+        let spawned = std::thread::Builder::new()
+            .name("fastenv-exit".to_owned())
+            .spawn(move || {
+                let code = reap();
+                if let Some(server) = me.upgrade() {
+                    server.record_own_exit(&owned, code);
+                }
+            });
+        if let Err(e) = spawned {
+            tracing::warn!(incarnation = %inc, error = %e, "no thread records this job's own exit");
+        }
+    }
+
+    /// The job ended and was reaped. Record its exit when nothing else has: a job `stop` is ending records its
+    /// own exit, and a job in any other state is left to whoever moved it. The cgroup directory stays for
+    /// `remove`, which is what `agent_inventory` reads. Members the entrypoint left are killed by cgroup.
+    fn record_own_exit(&self, inc: &IncarnationId, code: i32) {
+        // A job that exits at once can be reaped before `activate` returns, while the incarnation is still
+        // `Activating`. `activate` moves it to `Running` as its last step, so wait for that.
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        let lifecycle = loop {
+            let Some(view) = self.journal.incarnation(inc) else {
+                return;
+            };
+            if view.lifecycle != Lifecycle::Activating || std::time::Instant::now() >= deadline {
+                break view.lifecycle;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        if lifecycle != Lifecycle::Running {
+            return;
+        }
+        if self
+            .journal
+            .transition(inc, Lifecycle::Exited, Some(ExitView::Code(code)), None)
+            .is_err()
+        {
+            // Another path moved the incarnation first. It records the exit.
+            return;
+        }
+        let _ = self.probe.kill_cgroup(&cgroup_name(inc));
+        self.close_relay(inc);
+        let _ = self.ledger.release(inc.as_str());
+        // The process was reaped, so the writer is proven over and its volumes detach. The data stays.
+        self.detach_volumes(inc, &Proven);
+        let _ = self.deadlines.release(inc);
+        self.release_held(inc);
     }
 
     fn do_stop(
@@ -2939,7 +3015,12 @@ impl Server {
     /// A spec that names a volume on a daemon with none is refused by name: a mount that cannot be
     /// served is never silently dropped.
     fn check_volumes_named(&self, spec: &ServiceSpec) -> Result<(), Refusal> {
-        if spec.volumes.is_empty() || self.cfg.volumes.is_some() {
+        // An agent volume (`ctl-agent-`) is served by the agent store, never by the operator's volumes.
+        let operator = spec
+            .volumes
+            .iter()
+            .any(|m| !crate::agent_volume_wire::is_agent_volume_name(&m.name));
+        if !operator || self.cfg.volumes.is_some() {
             return Ok(());
         }
         Err(Refusal::new(
@@ -2967,7 +3048,11 @@ impl Server {
             ticket.scope.service_id.as_str()
         );
         let life = JournalLiveness(&self.journal);
-        for m in &spec.volumes {
+        for m in spec
+            .volumes
+            .iter()
+            .filter(|m| !crate::agent_volume_wire::is_agent_volume_name(&m.name))
+        {
             let access = if m.read_only {
                 Access::ReadOnly
             } else {
@@ -3042,7 +3127,12 @@ impl Server {
     /// spec's path, read-only exactly when the spec says so. A job needing any mount on a launcher
     /// that mounts nothing is refused as unsupported: it is never started in the launcher's own
     /// root or without its volume.
-    fn plan_mounts(&self, inc: &IncarnationId, spec: &ServiceSpec) -> Result<JobMounts, Refusal> {
+    fn plan_mounts(
+        &self,
+        principal: &str,
+        inc: &IncarnationId,
+        spec: &ServiceSpec,
+    ) -> Result<JobMounts, Refusal> {
         let refuse =
             |field: &str, reason: String, cap: &str| Refusal::new(field, &reason, Some(cap));
         let mut mounts = JobMounts::default();
@@ -3055,8 +3145,47 @@ impl Server {
                 .job_root(inc.as_str(), verify)
                 .map_err(|e| refuse("image", e, "image-admission"))?;
         }
+        // An agent volume (`ctl-agent-`) is the presenting principal's own, found in the agent store by the
+        // principal the gate named. A name that is not in that principal's store, or another principal's, is
+        // `unknown-volume`, and a daemon without the volume frames serves none. The grant named the volume at
+        // `create` (the gate checks `mounts`), so an unnamed volume never reaches here.
+        for m in spec
+            .volumes
+            .iter()
+            .filter(|m| crate::agent_volume_wire::is_agent_volume_name(&m.name))
+        {
+            let bad = |why: &str| {
+                refuse(
+                    "volumes",
+                    format!("mount-refused: {}: {why}", m.name),
+                    "volumes",
+                )
+            };
+            if !self.cfg.agent_volumes {
+                return Err(bad("unknown-volume"));
+            }
+            let source = crate::agent_volume_wire::tree_dir(
+                &crate::agent_volume_wire::store_root(&self.cfg.dir),
+                principal,
+                &m.name,
+            )
+            .ok_or_else(|| bad("unknown-volume"))?;
+            let target = PathBuf::from(&m.path);
+            if let Some(root) = &mounts.root {
+                check_mount_point(root, &target).map_err(|w| bad(&w))?;
+            }
+            mounts.binds.push(crate::ns::Bind {
+                source,
+                target,
+                read_only: m.read_only,
+            });
+        }
         if let Some(vols) = &self.cfg.volumes {
-            for m in &spec.volumes {
+            for m in spec
+                .volumes
+                .iter()
+                .filter(|m| !crate::agent_volume_wire::is_agent_volume_name(&m.name))
+            {
                 let bad = |why: &str| {
                     refuse(
                         "volumes",

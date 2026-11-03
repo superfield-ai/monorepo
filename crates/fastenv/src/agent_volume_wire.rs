@@ -772,6 +772,27 @@ pub fn store_root(dir: &Path) -> PathBuf {
     dir.join("agent-volumes")
 }
 
+/// True for a name in the agent volume namespace. The server routes such a name to the agent store only,
+/// never to the operator's volumes.
+pub fn is_agent_volume_name(name: &str) -> bool {
+    name.starts_with(VOLUME_PREFIX)
+}
+
+/// The data directory of `principal`'s volume `name` under the store `root`, for a job mount. `None` for a
+/// name that is not a valid agent volume name, a volume that principal does not hold (another principal's
+/// volume is `None`, never found), and a tree that is not a real directory (a symlink is refused).
+pub fn tree_dir(root: &Path, principal: &str, name: &str) -> Option<PathBuf> {
+    if !valid_name_chars(name) {
+        return None;
+    }
+    let tree = root
+        .join(hex::encode(Sha256::digest(principal.as_bytes())))
+        .join(name)
+        .join("tree");
+    let meta = fs::symlink_metadata(&tree).ok()?;
+    (meta.is_dir() && !meta.file_type().is_symlink()).then_some(tree)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
