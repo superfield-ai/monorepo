@@ -2704,13 +2704,25 @@ Feature `ctl-native-agent-turn-run`. Code: `crates/fastenv/src/wire_server.rs` (
 **Found, not fixed (each blocks a real native turn from workctl).**
 
 - **No receipt.** The server serves no `attest` ("Owner decision state": the receipt wire message is an open owner decision). ctl's runner reports a reply only for an exit bound to a receipt that verifies under an enrolled provider key. Against this server every turn is `Unknown`, never a reply. No operator command enrolls a provider key either.
-- **No natural exit.** The server records an exit only through `stop`. A job that exits by itself stays `running` in `snapshot`, with no `exit`. ctl's runner waits for `exited` until its wall clock passes.
+- **No natural exit.** Fixed by `fastenv-agent-job-mounts-and-exit` (below). The server recorded an exit only through `stop`, so a job that exited by itself stayed `running` in `snapshot` with no `exit`.
 - **ctl's job spec is refused.** `native_wire.rs` sends `limits.cpus: null`, which the real server refuses at `prepare` as `limits.cpus: unbounded-limit`. ctl was never run against this server.
-- **No agent volume is mounted into a job.** `plan_mounts` binds only the operator's `Config::volumes`. A name under `ctl-agent-` is `unknown-volume`. The agent volumes of the volume frames are created and removed but never reach a job.
+- **No agent volume is mounted into a job.** Fixed by `fastenv-agent-job-mounts-and-exit` (below). `plan_mounts` bound only the operator's `Config::volumes`, and a name under `ctl-agent-` was `unknown-volume`.
 - **The login cannot be delivered.** The volume frames refuse `.credentials.json` as `path-secret` in every volume, so the vendor login cannot be put into the login home. Admitting that one file in a login volume is a decision about a secret-bearing frame.
 - **No write-back.** No frame reads a volume. Edits the agent makes in the worktree copy cannot return to the real worktree.
 
 **What was not observed.** A mount of any volume inside a job, a real cgroup (a grandchild the job forks is not in the fixture's inventory), a live claude login and a model call through the relay.
+
+### Agent job mounts and a job's own exit, as implemented
+
+Feature `fastenv-agent-job-mounts-and-exit`. Code: `crates/fastenv/src/wire_server.rs` (`plan_mounts`, `check_volumes_named`, `attach_volumes`, `supervise_own_exit`, `record_own_exit`), `crates/fastenv/src/agent_volume_wire.rs` (`tree_dir`, `is_agent_volume_name`). Evidence: `crates/fastenv/tests/wire_agent_job.rs`, advisory developer-host evidence.
+
+- **Agent volumes mount into a job.** A spec volume whose name starts with `ctl-agent-` is routed to the agent store only, never to the operator's `Config::volumes`. `plan_mounts` finds it under the presenting principal's own store (`tree_dir`) and binds its `tree/` at the spec's path, read-only exactly when the spec says so. The grant names the volume first: the gate refuses a `create` whose `volumes[].name` is not in the grant's `mounts`. A volume of another principal, a volume nobody made, a name under a daemon without `Config::agent_volumes` and a `tree` that is a symlink are each refused at `prepare` as `mount-refused: <name>: unknown-volume`. Nothing is charged and no code runs.
+- **Not enforced.** Two live jobs of one principal that name the same writable agent volume are not fenced against each other. ctl creates each turn's volumes under names it never reuses. Operator volumes keep their exclusive-writer fence.
+- **A job's own exit is recorded.** After `activate` a thread takes the job's reaper and blocks until the launcher's process ends. When the incarnation is still `running` it moves it to `exited` with `exit: {code: N}` (a signal death is code 128 plus the signal), kills what the entrypoint left by cgroup, closes the relay, releases the charge and detaches volumes. The data stays. The cgroup directory stays for `remove`, so `agent_inventory` answers `exited` and `agent_output` answers the ended stream without a `stop`. A job `stop` is ending is recorded by `stop`. A stop after a self exit is refused by the journal as an incarnation state, and `remove` follows an exited job directly.
+
+**What ran.** `wire_agent_job.rs`: a job that writes into the worktree copy and the login home and exits 3, with the principal's trees bound read-write, the files on disk, the exit recorded and both frames answering; a read-only bind; a volume the grant does not name; a volume of another principal and an absent one; a daemon without the volume frames; the earlier three-frame test now ending by itself and removed without a stop. Defeat run `defeat_run_recording_the_exit_only_through_stop_leaves_a_self_exit_running`: with the supervisor off the job stays `running` with no exit.
+
+**What was not observed.** No mount happened. The launcher fixture records the binds and rewrites the target path in the job's argv to the host path. Mounting inside a real namespaced job needs a grant-tier host and was not run. On the fixture the cgroup file keeps the dead pid, so `agent_inventory` of an exited job lists it. A real cgroup lists nothing.
 
 ### Datagram disposition, as recorded
 
