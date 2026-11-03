@@ -114,7 +114,6 @@ fn vols(wt_ro: bool, login_ro: bool) -> Value {
     ])
 }
 
-
 #[test]
 fn a_job_writes_into_the_worktree_copy_and_login_home_and_its_exit_is_recorded() {
     let r = rig_with(true, &[WT, LOGIN], false);
@@ -413,7 +412,6 @@ fn defeat_run_ctl_spec_with_null_cpus_is_refused_at_prepare_by_name() {
 const TURN_WT: &str = "ctl-agent-tturn-wt";
 const TURN_HOME: &str = "ctl-agent-tturn-home";
 const SYNTHETIC_LOGIN: &str = "{\"synthetic\":\"not-a-login-7f3a\"}";
-
 
 #[test]
 fn a_workctl_turn_runs_through_the_real_server_and_its_edits_read_back() {

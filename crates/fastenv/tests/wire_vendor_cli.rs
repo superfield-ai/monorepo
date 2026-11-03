@@ -64,6 +64,15 @@ enum Mode {
     Hold,
 }
 
+/// The state the accept loop and every connection share with the test.
+#[derive(Clone, Default)]
+struct Shared {
+    posts: Arc<Mutex<Vec<String>>>,
+    seen: Arc<Mutex<Vec<String>>>,
+    cred: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+}
+
 struct Model {
     addr: SocketAddr,
     /// Paths of every POST to the wire path, in order.
@@ -92,8 +101,14 @@ fn responses_body(items: Vec<Value>) -> String {
         json!({"response":{"id":"resp_1","object":"response","status":"in_progress"}}),
     );
     for (i, it) in items.iter().enumerate() {
-        s += &sse_event("response.output_item.added", json!({"output_index":i,"item":it}));
-        s += &sse_event("response.output_item.done", json!({"output_index":i,"item":it}));
+        s += &sse_event(
+            "response.output_item.added",
+            json!({"output_index":i,"item":it}),
+        );
+        s += &sse_event(
+            "response.output_item.done",
+            json!({"output_index":i,"item":it}),
+        );
     }
     s + &sse_event(
         "response.completed",
@@ -136,7 +151,12 @@ fn read_request(s: &mut TcpStream) -> Option<(String, String, String, String)> {
     let mut it = first.split_whitespace();
     let method = it.next()?.to_ascii_uppercase();
     let path = it.next()?.to_owned();
-    Some((method, path, head, String::from_utf8_lossy(&body).into_owned()))
+    Some((
+        method,
+        path,
+        head,
+        String::from_utf8_lossy(&body).into_owned(),
+    ))
 }
 
 impl Model {
@@ -144,18 +164,15 @@ impl Model {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind the model service");
         let addr = listener.local_addr().unwrap();
         listener.set_nonblocking(true).unwrap();
-        let posts = Arc::new(Mutex::new(Vec::new()));
-        let seen = Arc::new(Mutex::new(Vec::new()));
-        let cred = Arc::new(AtomicBool::new(false));
-        let stop = Arc::new(AtomicBool::new(false));
-        let (p, c, st, edit, sn) = (posts.clone(), cred.clone(), stop.clone(), edit.to_owned(), seen.clone());
+        let shared = Shared::default();
+        let (sh, edit) = (shared.clone(), edit.to_owned());
         std::thread::spawn(move || {
-            while !st.load(Ordering::SeqCst) {
+            while !sh.stop.load(Ordering::SeqCst) {
                 match listener.accept() {
                     Ok((s, _)) => {
                         s.set_nonblocking(false).ok();
-                        let (p, c, st, edit, sn) = (p.clone(), c.clone(), st.clone(), edit.clone(), sn.clone());
-                        std::thread::spawn(move || serve(s, wire, mode, &edit, &p, &sn, &c, &st));
+                        let (sh, edit) = (sh.clone(), edit.clone());
+                        std::thread::spawn(move || serve(s, wire, mode, &edit, &sh));
                     }
                     Err(_) => std::thread::sleep(Duration::from_millis(20)),
                 }
@@ -163,10 +180,10 @@ impl Model {
         });
         Model {
             addr,
-            posts,
-            seen,
-            saw_credential_header: cred,
-            stop,
+            posts: shared.posts,
+            seen: shared.seen,
+            saw_credential_header: shared.cred,
+            stop: shared.stop,
         }
     }
 
@@ -187,23 +204,14 @@ impl Model {
     }
 }
 
-fn serve(
-    mut s: TcpStream,
-    wire: Wire,
-    mode: Mode,
-    edit: &str,
-    posts: &Mutex<Vec<String>>,
-    seen: &Mutex<Vec<String>>,
-    cred: &AtomicBool,
-    stop: &AtomicBool,
-) {
+fn serve(mut s: TcpStream, wire: Wire, mode: Mode, edit: &str, sh: &Shared) {
     let Some((method, path, head, body)) = read_request(&mut s) else {
         return;
     };
     if head.contains("\nauthorization:") || head.contains("\nx-api-key:") {
-        cred.store(true, Ordering::SeqCst);
+        sh.cred.store(true, Ordering::SeqCst);
     }
-    seen.lock().unwrap().push(format!("{method} {path}"));
+    sh.seen.lock().unwrap().push(format!("{method} {path}"));
     let suffix = match wire {
         Wire::ChatCompletions => "/chat/completions",
         Wire::Responses => "/responses",
@@ -212,19 +220,24 @@ fn serve(
         let _ = s.write_all(b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}");
         return;
     }
-    posts.lock().unwrap().push(path);
+    sh.posts.lock().unwrap().push(path);
     if mode == Mode::Hold {
-        while !stop.load(Ordering::SeqCst) {
+        while !sh.stop.load(Ordering::SeqCst) {
             std::thread::sleep(Duration::from_millis(50));
         }
         return;
     }
-    let answered_tool = body.contains("\"role\":\"tool\"") || body.contains("\"type\":\"function_call_output\"");
+    let answered_tool =
+        body.contains("\"role\":\"tool\"") || body.contains("\"type\":\"function_call_output\"");
     let can_call = match wire {
         Wire::ChatCompletions => body.contains("\"name\":\"bash\""),
         Wire::Responses => body.contains("\"exec_command\""),
     };
-    let text = if mode == Mode::Wrong { "WRONG-ANSWER" } else { DONE };
+    let text = if mode == Mode::Wrong {
+        "WRONG-ANSWER"
+    } else {
+        DONE
+    };
     let call = mode == Mode::Scripted && !answered_tool && can_call;
     let payload = match (wire, call) {
         (Wire::ChatCompletions, true) => {
@@ -241,10 +254,14 @@ fn serve(
                 + &sse_chat(json!({}), json!("stop"))
                 + "data: [DONE]\n\n"
         }
-        (Wire::Responses, true) => responses_body(vec![json!({"type":"function_call","id":"fc1","call_id":"call_1",
-            "name":"exec_command","arguments":json!({"cmd": edit}).to_string()})]),
-        (Wire::Responses, false) => responses_body(vec![json!({"type":"message","role":"assistant","id":"m1",
-            "content":[{"type":"output_text","text":text}]})]),
+        (Wire::Responses, true) => responses_body(vec![
+            json!({"type":"function_call","id":"fc1","call_id":"call_1",
+            "name":"exec_command","arguments":json!({"cmd": edit}).to_string()}),
+        ]),
+        (Wire::Responses, false) => {
+            responses_body(vec![json!({"type":"message","role":"assistant","id":"m1",
+            "content":[{"type":"output_text","text":text}]})])
+        }
     };
     let _ = s.write_all(
         b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncache-control: no-cache\r\nconnection: close\r\n\r\n",
@@ -260,9 +277,12 @@ const VENDORS: [&str; 5] = ["claude", "opencode", "codex", "agy", "gemini"];
 /// The executable `name` in the directories of `path`, as the shell would find it.
 fn find_in(path: &OsStr, name: &str) -> Option<PathBuf> {
     use std::os::unix::fs::PermissionsExt;
-    std::env::split_paths(path)
-        .map(|d| d.join(name))
-        .find(|p| p.is_file() && p.metadata().map(|m| m.permissions().mode() & 0o111 != 0).unwrap_or(false))
+    std::env::split_paths(path).map(|d| d.join(name)).find(|p| {
+        p.is_file()
+            && p.metadata()
+                .map(|m| m.permissions().mode() & 0o111 != 0)
+                .unwrap_or(false)
+    })
 }
 
 fn host_path() -> std::ffi::OsString {
@@ -324,15 +344,30 @@ fn vendor_job(vendor: &str, bin: &Path, base_url: &str) -> (Vec<String>, Vec<(St
         "codex" => {
             a.push("CODEX_HOME=/login/.codex".into());
             a.push(bin.display().to_string());
-            a.extend(["exec", "--skip-git-repo-check", "--dangerously-bypass-approvals-and-sandbox"].map(String::from));
-            a.extend(["-c".into(), "model_provider=\"det\"".into(), "-c".into(), "model=\"det\"".into()]);
+            a.extend(
+                [
+                    "exec",
+                    "--skip-git-repo-check",
+                    "--dangerously-bypass-approvals-and-sandbox",
+                ]
+                .map(String::from),
+            );
+            a.extend([
+                "-c".into(),
+                "model_provider=\"det\"".into(),
+                "-c".into(),
+                "model=\"det\"".into(),
+            ]);
             a.push("-c".into());
             a.push(format!(
                 "model_providers.det={{name=\"det\",base_url=\"{base_url}\",wire_api=\"responses\",requires_openai_auth=false}}"
             ));
         }
         "claude" => {
-            a.push(format!("ANTHROPIC_BASE_URL={}", base_url.trim_end_matches("/v1")));
+            a.push(format!(
+                "ANTHROPIC_BASE_URL={}",
+                base_url.trim_end_matches("/v1")
+            ));
             a.push("DISABLE_AUTOUPDATER=1".into());
             a.push("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1".into());
             a.push(bin.display().to_string());
@@ -415,7 +450,10 @@ impl Turn {
     /// Make the two volumes, fill them and start the vendor job. The prompt is a file in the copy, as ctl does.
     fn start(vendor: &str, bin: &Path, model: &Model, prompt: &str) -> Result<Turn, String> {
         let n = NEXT.fetch_add(1, Ordering::SeqCst);
-        let (wt, home) = (format!("ctl-agent-vcc{n}-wt"), format!("ctl-agent-vcc{n}-home"));
+        let (wt, home) = (
+            format!("ctl-agent-vcc{n}-wt"),
+            format!("ctl-agent-vcc{n}-home"),
+        );
         let rig = rig_with(true, &[&wt, &home], false);
         rig.volume_create(&wt);
         let made = rig.frame_with(json!({"query":"agent_volume_create","name":home,"quota_bytes":64u64<<20,"role":"login"}));
@@ -424,17 +462,32 @@ impl Turn {
         }
         let put = |vol: &str, path: &str, bytes: &[u8]| -> Result<(), String> {
             let v = rig.put_file(vol, path, bytes);
-            if v["ok"] == json!(true) { Ok(()) } else { Err(format!("put {path}: {v}")) }
+            if v["ok"] == json!(true) {
+                Ok(())
+            } else {
+                Err(format!("put {path}: {v}"))
+            }
         };
         let dir = |vol: &str, path: &str| -> Result<(), String> {
             let v = rig.put_dir(vol, path);
-            if v["ok"] == json!(true) { Ok(()) } else { Err(format!("dir {path}: {v}")) }
+            if v["ok"] == json!(true) {
+                Ok(())
+            } else {
+                Err(format!("dir {path}: {v}"))
+            }
         };
         put(&wt, "a.txt", b"hello\n")?;
         put(&wt, ".ctl-agent-prompt", prompt.as_bytes())?;
         let (argv_tail, files) = vendor_job(vendor, bin, &model.base_url());
         for d in [
-            "tmp", ".config", ".config/opencode", ".local", ".local/share", ".local/state", ".cache", ".codex",
+            "tmp",
+            ".config",
+            ".config/opencode",
+            ".local",
+            ".local/share",
+            ".local/state",
+            ".cache",
+            ".codex",
         ] {
             dir(&home, d)?;
         }
@@ -454,7 +507,14 @@ impl Turn {
         ]);
         let (inc, pid) = rig.start_argv(argv, volumes)?;
         let token = rig._tmp.path().display().to_string();
-        Ok(Turn { rig, wt, home, inc, pid, token })
+        Ok(Turn {
+            rig,
+            wt,
+            home,
+            inc,
+            pid,
+            token,
+        })
     }
 
     fn output(&self) -> String {
@@ -466,27 +526,38 @@ impl Turn {
     }
 
     fn file(&self, vol: &str, path: &str) -> String {
-        let a = self.rig.read_frame(json!({"name": vol, "what":"file", "path": path, "offset": 0}));
-        a["result"]["data_hex"].as_str().map(|h| String::from_utf8_lossy(&hex_bytes(h)).into_owned()).unwrap_or_default()
+        let a = self
+            .rig
+            .read_frame(json!({"name": vol, "what":"file", "path": path, "offset": 0}));
+        a["result"]["data_hex"]
+            .as_str()
+            .map(|h| String::from_utf8_lossy(&hex_bytes(h)).into_owned())
+            .unwrap_or_default()
     }
 
     /// Nothing of the turn may remain: the pid, the inventory, any process naming the rig, and both volumes.
     fn leak_report(&self) -> Result<(), String> {
         leak_check(&self.rig, self.pid)?;
-        wait_until("every process of the turn to be gone", Duration::from_secs(10), || {
-            procs_mentioning(&self.token).is_empty()
-        })
+        wait_until(
+            "every process of the turn to be gone",
+            Duration::from_secs(10),
+            || procs_mentioning(&self.token).is_empty(),
+        )
         .map_err(|e| format!("{e}: {:?}", procs_mentioning(&self.token)))
     }
 
     fn remove_volumes(&self) -> Result<(), String> {
         for n in [&self.wt, &self.home] {
-            let v = self.rig.frame_with(json!({"query":"agent_volume_remove","name":n}));
+            let v = self
+                .rig
+                .frame_with(json!({"query":"agent_volume_remove","name":n}));
             if v["result"]["removed"] != json!(true) {
                 return Err(format!("volume {n} not removed: {v}"));
             }
         }
-        let listed = self.rig.frame_with(json!({"query":"agent_volume_list","prefix":"ctl-agent-"}));
+        let listed = self
+            .rig
+            .frame_with(json!({"query":"agent_volume_list","prefix":"ctl-agent-"}));
         if listed["result"]["volumes"] != json!([]) {
             return Err(format!("volumes left: {listed}"));
         }
@@ -503,24 +574,54 @@ impl Turn {
 
 /// The server's hostile vectors, each refused by name, on a rig of its own so no job scope is disturbed.
 fn hostile_vectors() -> Result<(), String> {
-    let (wt, home, other) = ("ctl-agent-hv-wt", "ctl-agent-hv-home", "ctl-agent-hv-other-worktree");
+    let (wt, home, other) = (
+        "ctl-agent-hv-wt",
+        "ctl-agent-hv-home",
+        "ctl-agent-hv-other-worktree",
+    );
     let r = rig_with(true, &[wt, home], false);
     r.volume_create(wt);
     r.volume_create(other);
     let want = |what: &str, v: Value, name: &str| -> Result<(), String> {
-        let got = v["error"]["refusal"]["field"].as_str().unwrap_or("<not refused>").to_owned();
-        if got == name { Ok(()) } else { Err(format!("{what}: want {name}, got {got}: {v}")) }
+        let got = v["error"]["refusal"]["field"]
+            .as_str()
+            .unwrap_or("<not refused>")
+            .to_owned();
+        if got == name {
+            Ok(())
+        } else {
+            Err(format!("{what}: want {name}, got {got}: {v}"))
+        }
     };
-    want("path escape", r.put_file(wt, "../escape.txt", b"x"), "path-escape")?;
-    want("absolute path", r.put_file(wt, "/root/abs.txt", b"x"), "path-escape")?;
+    want(
+        "path escape",
+        r.put_file(wt, "../escape.txt", b"x"),
+        "path-escape",
+    )?;
+    want(
+        "absolute path",
+        r.put_file(wt, "/root/abs.txt", b"x"),
+        "path-escape",
+    )?;
     want("secret file", r.put_file(wt, ".env", b"x"), "path-secret")?;
-    want("key file", r.put_file(wt, "deploy.pem", b"x"), "path-secret")?;
-    want("login in the copy", r.put_file(wt, ".claude/.credentials.json", b"x"), "path-secret")?;
+    want(
+        "key file",
+        r.put_file(wt, "deploy.pem", b"x"),
+        "path-secret",
+    )?;
+    want(
+        "login in the copy",
+        r.put_file(wt, ".claude/.credentials.json", b"x"),
+        "path-secret",
+    )?;
     let link = r.frame_with(json!({"query":"agent_volume_put","name":wt,"path":"out","kind":"symlink","target":"../../outside"}));
     want("symlink out", link, "symlink-escapes-volume")?;
     // Another worktree's volume exists, the grant does not name it: the job is refused and nothing is mounted.
     let refused = r
-        .start_with("exit 0", json!([{"name": other, "path": "/workspace", "read_only": false}]))
+        .start_with(
+            "exit 0",
+            json!([{"name": other, "path": "/workspace", "read_only": false}]),
+        )
         .err()
         .unwrap_or_default();
     if !refused.contains("not-granted") {
@@ -545,7 +646,10 @@ fn scripted_turn(vendor: &str, bin: &Path, mode: Mode, edit_word: &str) -> Resul
         if !exit_recorded(&t.rig, Duration::from_secs(120)) {
             let out = t.output();
             t.reap();
-            return Err(format!("the vendor did not end: {out}; the model saw {:?}", model.requests()));
+            return Err(format!(
+                "the vendor did not end: {out}; the model saw {:?}",
+                model.requests()
+            ));
         }
         let row = t.rig.row();
         if row["exit"] != json!({"code": 0}) {
@@ -560,12 +664,16 @@ fn scripted_turn(vendor: &str, bin: &Path, mode: Mode, edit_word: &str) -> Resul
             return Err(format!("the reply is not the deterministic one: {out}"));
         }
         if model.calls() < 2 {
-            return Err(format!("the model saw {} calls, want a tool call and its result", model.calls()));
+            return Err(format!(
+                "the model saw {} calls, want a tool call and its result",
+                model.calls()
+            ));
         }
         if model.saw_credential_header.load(Ordering::SeqCst) {
             return Err("the vendor sent a credential header".into());
         }
-        t.rig.mutate(Some(1), Some(&t.inc), json!({"op":"remove"}))?;
+        t.rig
+            .mutate(Some(1), Some(&t.inc), json!({"op":"remove"}))?;
         let a = t.file(&t.wt, "a.txt");
         if a != format!("hello\n{edit_word}\n") {
             return Err(format!("the edit did not read back: {a:?}"));
@@ -583,7 +691,11 @@ fn cancelled_turn(vendor: &str, bin: &Path, cleanup: bool) -> Result<(), String>
     let model = Model::start(wire_of(vendor), Mode::Hold, "echo never >> a.txt");
     let result = (|| {
         let t = Turn::start(vendor, bin, &model, "make the edit")?;
-        if let Err(e) = wait_until("the vendor to be mid model call", Duration::from_secs(60), || model.calls() >= 1) {
+        if let Err(e) = wait_until(
+            "the vendor to be mid model call",
+            Duration::from_secs(60),
+            || model.calls() >= 1,
+        ) {
             t.reap();
             return Err(e);
         }
@@ -630,11 +742,16 @@ fn for_vendor(vendor: &str, f: impl FnOnce(&Path)) -> &'static str {
 fn full_turn_for(vendor: &str) {
     for_vendor(vendor, |bin| {
         // Twice, with a steering prompt between: kill the first, resume with a changed edit.
-        let first = scripted_turn(vendor, bin, Mode::Scripted, "edited").unwrap_or_else(|e| panic!("{vendor}: {e}"));
-        eprintln!("VENDOR {vendor}: tested, reply contains {DONE}: {}", first.contains(DONE));
+        let first = scripted_turn(vendor, bin, Mode::Scripted, "edited")
+            .unwrap_or_else(|e| panic!("{vendor}: {e}"));
+        eprintln!(
+            "VENDOR {vendor}: tested, reply contains {DONE}: {}",
+            first.contains(DONE)
+        );
         cancelled_turn(vendor, bin, true).unwrap_or_else(|e| panic!("{vendor} cancel: {e}"));
         // Steer / restart: the cancelled turn wrote nothing back, and the resumed turn's edit is the only one.
-        let steered = scripted_turn(vendor, bin, Mode::Scripted, "steered").unwrap_or_else(|e| panic!("{vendor} steer: {e}"));
+        let steered = scripted_turn(vendor, bin, Mode::Scripted, "steered")
+            .unwrap_or_else(|e| panic!("{vendor} steer: {e}"));
         assert!(steered.contains(DONE));
     });
 }
@@ -663,12 +780,19 @@ fn claude_without_an_account_exits_not_logged_in_and_calls_no_model() {
         }
         let out = t.output();
         assert!(
-            out.contains("Not logged in") || out.contains("\"is_error\":true") || t.rig.row()["exit"] != json!({"code": 0}),
+            out.contains("Not logged in")
+                || out.contains("\"is_error\":true")
+                || t.rig.row()["exit"] != json!({"code": 0}),
             "claude must say it is not logged in: {out}"
         );
         let sent = model.requests();
-        assert!(!sent.iter().any(|r| r.starts_with("POST")), "claude called a model without a login: {sent:?}: {out}");
-        t.rig.mutate(Some(1), Some(&t.inc), json!({"op":"remove"})).expect("remove");
+        assert!(
+            !sent.iter().any(|r| r.starts_with("POST")),
+            "claude called a model without a login: {sent:?}: {out}"
+        );
+        t.rig
+            .mutate(Some(1), Some(&t.inc), json!({"op":"remove"}))
+            .expect("remove");
         assert_eq!(t.file(&t.wt, "a.txt"), "hello\n", "nothing was edited");
         t.leak_report().expect("no leak");
         t.remove_volumes().expect("volumes");
@@ -686,28 +810,52 @@ fn agy_prints_its_version_in_the_job_and_a_turn_is_not_observed() {
         let r = rig_with(true, &[&home], false);
         r.volume_create(&home);
         let argv = vec![
-            "/usr/bin/env".to_string(), "-i".into(), "PATH=/usr/bin:/bin".into(), "HOME=/login".into(),
-            bin.display().to_string(), "--version".into(),
+            "/usr/bin/env".to_string(),
+            "-i".into(),
+            "PATH=/usr/bin:/bin".into(),
+            "HOME=/login".into(),
+            bin.display().to_string(),
+            "--version".into(),
         ];
-        let (inc, pid) = r.start_argv(argv, json!([{"name": home, "path": "/login", "read_only": false}])).expect("start");
+        let (inc, pid) = r
+            .start_argv(
+                argv,
+                json!([{"name": home, "path": "/login", "read_only": false}]),
+            )
+            .expect("start");
         assert!(exit_recorded(&r, Duration::from_secs(60)));
         assert_eq!(r.row()["exit"], json!({"code": 0}));
         r.wait_for("output", |r| r.frame("agent_output")["ok"] == json!(true));
         let out = r.frame("agent_output");
-        let text = String::from_utf8_lossy(&hex_bytes(out["result"]["output_hex"].as_str().unwrap())).to_string();
-        assert!(text.trim().chars().next().is_some_and(|c| c.is_ascii_digit()), "{text}");
-        r.mutate(Some(1), Some(&inc), json!({"op":"remove"})).expect("remove");
+        let text =
+            String::from_utf8_lossy(&hex_bytes(out["result"]["output_hex"].as_str().unwrap()))
+                .to_string();
+        assert!(
+            text.trim()
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_digit()),
+            "{text}"
+        );
+        r.mutate(Some(1), Some(&inc), json!({"op":"remove"}))
+            .expect("remove");
         assert_eq!(leak_check(&r, pid), Ok(()));
         let gone = r.frame_with(json!({"query":"agent_volume_remove","name":home}));
         assert_eq!(gone["result"]["removed"], true, "{gone}");
-        eprintln!("VENDOR agy: not observed: Google sign-in, fixed endpoints, no base URL; version {}", text.trim());
+        eprintln!(
+            "VENDOR agy: not observed: Google sign-in, fixed endpoints, no base URL; version {}",
+            text.trim()
+        );
     });
 }
 
 /// The vendor that is not on the node is recorded, not skipped, and the others are unaffected.
 #[test]
 fn a_vendor_missing_from_path_is_recorded_not_installed_and_the_others_still_run() {
-    let scratch = tempfile::Builder::new().prefix("vcc-path-").tempdir_in(PathBuf::from(std::env::var_os("HOME").unwrap()).join("tmp")).unwrap();
+    let scratch = tempfile::Builder::new()
+        .prefix("vcc-path-")
+        .tempdir_in(PathBuf::from(std::env::var_os("HOME").unwrap()).join("tmp"))
+        .unwrap();
     let path = path_without(&host_path(), scratch.path(), &["opencode"]);
     assert_eq!(find_in(&path, "opencode"), None, "opencode is off the PATH");
     let record = |v: &str| -> String {
@@ -719,11 +867,20 @@ fn a_vendor_missing_from_path_is_recorded_not_installed_and_the_others_still_run
     assert_eq!(record("opencode"), NOT_INSTALLED);
     assert_eq!(record("gemini"), NOT_INSTALLED);
     for v in ["claude", "codex", "agy"] {
-        assert_eq!(record(v), if bin_of(v).is_some() { "installed" } else { NOT_INSTALLED }, "{v}");
+        assert_eq!(
+            record(v),
+            if bin_of(v).is_some() {
+                "installed"
+            } else {
+                NOT_INSTALLED
+            },
+            "{v}"
+        );
     }
     // And a vendor still runs from that PATH: codex does when it is installed.
     if let Some(bin) = find_in(&path, "codex") {
-        scripted_turn("codex", &bin, Mode::Scripted, "edited").expect("codex still passes with opencode removed");
+        scripted_turn("codex", &bin, Mode::Scripted, "edited")
+            .expect("codex still passes with opencode removed");
     }
 }
 
@@ -733,8 +890,12 @@ fn defeat_run_a_wrong_model_response_fails_the_vendor_turn() {
     let mut ran = 0;
     for vendor in ["opencode", "codex"] {
         for_vendor(vendor, |bin| {
-            let err = scripted_turn(vendor, bin, Mode::Wrong, "edited").expect_err("a wrong response must fail the turn");
-            assert!(err.contains("not the deterministic one") || err.contains("saw"), "{vendor}: {err}");
+            let err = scripted_turn(vendor, bin, Mode::Wrong, "edited")
+                .expect_err("a wrong response must fail the turn");
+            assert!(
+                err.contains("not the deterministic one") || err.contains("saw"),
+                "{vendor}: {err}"
+            );
             ran += 1;
         });
     }
@@ -747,7 +908,10 @@ fn defeat_run_a_cancel_that_skips_cleanup_leaks_the_vendor_and_the_leak_check_ca
     for vendor in ["opencode", "codex"] {
         for_vendor(vendor, |bin| {
             let err = cancelled_turn(vendor, bin, false).expect_err("the leak check must fail");
-            assert!(err.contains("still alive") || err.contains("inventory") || err.contains("gone"), "{vendor}: {err}");
+            assert!(
+                err.contains("still alive") || err.contains("inventory") || err.contains("gone"),
+                "{vendor}: {err}"
+            );
         });
     }
 }

@@ -497,7 +497,6 @@ pub fn cancel(r: &Rig, inc: &str, cleanup: bool) {
         .expect("remove");
 }
 
-
 /// True once the job's scope reads `exited` with a recorded exit, within `within`.
 pub fn exit_recorded(r: &Rig, within: Duration) -> bool {
     let deadline = Instant::now() + within;
@@ -512,7 +511,6 @@ pub fn exit_recorded(r: &Rig, within: Duration) -> bool {
         std::thread::sleep(Duration::from_millis(50));
     }
 }
-
 
 pub fn tree_of(r: &Rig, name: &str) -> PathBuf {
     fastenv::agent_volume_wire::tree_dir(
