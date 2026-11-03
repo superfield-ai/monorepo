@@ -1336,33 +1336,6 @@ fn sandbox_for_config_in(
     }
 }
 
-/// `ctl-agent-sandbox-on-fastenv`: the agent sandbox switch. Docker, the
-/// default, is `Ok`. A selected `fastenv` is refused by name, naming the
-/// first missing native piece, and never falls back to Docker or the host
-/// (`forge_sandbox::native_agent::agent_route`). A ready provider has a
-/// `NativeAgentHost` (`ctl-native-agent-host-wire`) but workctl runs no turn
-/// on it yet, so it is refused as `native-agent-turn-not-wired`.
-fn agent_backend_is_docker(sandbox: &forge_core::SandboxConfig) -> Result<(), String> {
-    agent_backend_decision(sandbox, || {
-        forge_sandbox::native_agent::agent_readiness(
-            &forge_sandbox::native_wire::Probe::from_env(),
-        )
-    })
-}
-
-/// `agent_backend_is_docker` with the native readiness handed in.
-fn agent_backend_decision(
-    sandbox: &forge_core::SandboxConfig,
-    native_ready: impl FnOnce() -> Result<(), String>,
-) -> Result<(), String> {
-    use forge_sandbox::native_agent::{agent_route, turn_not_wired, AgentBackend};
-    match agent_route(sandbox, native_ready) {
-        Ok(AgentBackend::Docker) => Ok(()),
-        Ok(AgentBackend::Fastenv) => Err(turn_not_wired().to_string()),
-        Err(r) => Err(r.to_string()),
-    }
-}
-
 fn print_agent_backend(sandbox: &forge_core::SandboxConfig) {
     match forge_sandbox::native_agent::selected_agent_backend(sandbox) {
         Ok(forge_sandbox::native_agent::AgentBackend::Docker) => {
@@ -1870,36 +1843,19 @@ fn sandbox_for_vendor_in(
     allow_unsandboxed: bool,
     read_only: bool,
 ) -> Result<(Option<Vec<String>>, Option<forge_agent::credentials::FetchedLogin>), String> {
-    let env = &forge_agent::credentials::process_env;
-    let (harness, login) = login_identity(db, vendor_id);
-    let login = login.as_deref();
-    if forge_agent::presets::auth_profile(&harness).is_none() {
-        return sandbox_for_config_in(&db.sandbox, workdir, allow_unsandboxed, read_only).map(|s| (s, None));
-    }
-    if !db.sandbox.is_configured() {
-        if allow_unsandboxed {
-            // Refuses a manager source by name: no confined mount to put it in.
-            let profile = forge_agent::credentials::auth_profile_for(&harness, login, env)?
-                .expect("a harness with a preset profile resolves one");
-            let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-            forge_sandbox::check_login(&profile, &home, now)?;
-        }
-        return sandbox_for_config_in(&db.sandbox, workdir, allow_unsandboxed, read_only).map(|s| (s, None));
-    }
-    // Before any login is fetched: a selected native sandbox refuses here, by name.
-    agent_backend_is_docker(&db.sandbox)?;
-    let Some(workdir) = workdir else {
-        // Says why a sandbox needs a directory, exactly as before.
-        return sandbox_for_config_in(&db.sandbox, None, allow_unsandboxed, read_only).map(|s| (s, None));
-    };
-    let (config, lease) =
-        login_sandbox_config_for_run(&db.sandbox, &harness, login, env, workdir)?;
-    let argv = sandbox_for_config_in(&config, Some(workdir), allow_unsandboxed, read_only)?;
-    Ok((argv, lease))
+    sandbox_for_vendor_ready(
+        db,
+        vendor_id,
+        workdir,
+        allow_unsandboxed,
+        read_only,
+        &forge_agent::credentials::process_env,
+        &|| {
+            forge_sandbox::native_agent::agent_readiness(
+                &forge_sandbox::native_wire::Probe::from_env(),
+            )
+        },
+    )
 }
 
 /// [`sandbox_for_vendor`] for every vendor a policy names, so a failover hop

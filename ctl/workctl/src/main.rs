@@ -15,6 +15,7 @@ include!("harness_flow.rs");
 include!("feature_flow.rs");
 include!("prompt_context.rs");
 include!("sandbox.rs");
+include!("native_agent_turn.rs");
 include!("read_only_sandbox.rs");
 include!("forge_binary.rs");
 include!("governance.rs");
@@ -28,6 +29,13 @@ include!("work_stop.rs");
 include!("context_adapter.rs");
 include!("unattended.rs");
 fn main() {
+    // `ctl-native-agent-turn-run`: the native agent turn wrapper is a process of its own, it reads no plan store.
+    {
+        let mut args = std::env::args().skip(1);
+        if args.next().as_deref() == Some(NATIVE_TURN_SUBCOMMAND) {
+            std::process::exit(native_turn_main(args.collect()));
+        }
+    }
     // Stderr, for the same reason forgectl does it: callers parse stdout.
     forge_core::print_version_banner("workctl", env!("CARGO_PKG_VERSION"));
     refuse_retired_no_sandbox_flag(std::env::args().skip(1));

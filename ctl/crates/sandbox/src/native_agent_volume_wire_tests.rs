@@ -137,7 +137,9 @@ fn handle(fx: &mut Fx, line: &str) -> Option<Value> {
             } else {
                 name
             };
-            ok(json!({"name": answered, "quota_bytes": quota}))
+            // The server echoes the role it made the volume in, `worktree` when none was asked for.
+            ok(json!({"name": answered, "quota_bytes": quota,
+                "role": v["role"].as_str().unwrap_or("worktree")}))
         }
         "agent_volume_put" => {
             if let Some(f) = fx.k.refuse_put {

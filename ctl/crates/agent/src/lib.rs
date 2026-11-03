@@ -334,6 +334,9 @@ pub fn invoke_resumed(
     invoke_argv(vendor, args, prompt, opts)
 }
 
+mod native_wrapper;
+use native_wrapper::{confirm_native_stopped, end_child, is_native_wrapper};
+
 fn invoke_argv(
     vendor: &RegisteredVendor,
     args: Vec<String>,
@@ -452,10 +455,10 @@ fn invoke_argv(
                 let cancelled = cancel.as_ref().is_some_and(|c| c.is_requested());
                 let expired = deadline.is_some_and(|d| Instant::now() >= d);
                 if cancelled || expired {
-                    let _ = child.kill();
-                    let status = child
-                        .wait()
-                        .map_err(|e| format!("failed to reap vendor: {}", e))?;
+                    // A native wrapper is asked to stop first (SIGTERM) so it can stop its job and remove its
+                    // volumes. Everything else, and a wrapper that does not stop, is killed.
+                    let status = end_child(&mut child, is_native_wrapper(&argv))?;
+                    confirm_native_stopped(&argv, &status, cancel.as_deref())?;
                     // Killing `docker run` only kills the client. The
                     // daemon can keep its container and every process in
                     // it alive, including an agent editing the worktree.
@@ -482,6 +485,7 @@ fn invoke_argv(
         // A wrapper that failed while its container was still active must
         // not leave a writer behind for the policy's next retry.
         confirm_stopped(&program, &argv, cancel.as_deref())?;
+        confirm_native_stopped(&argv, &status, cancel.as_deref())?;
     }
 
     if timed_out {

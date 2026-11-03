@@ -307,6 +307,7 @@ fn rig_full(agent: bool, agent_volumes: bool, mounts: &[&str], no_natural_exit: 
             "agent_volume_put",
             "agent_volume_remove",
             "agent_volume_list",
+            "agent_volume_read",
         ]),
         deployments: set(&[DEPLOYMENT]),
         services: set(&[JOB]),
@@ -905,4 +906,226 @@ fn defeat_run_ctl_spec_with_null_cpus_is_refused_at_prepare_by_name() {
         .expect_err("prepare must refuse an unbounded cpus");
     assert!(err.contains("limits.cpus"), "{err}");
     assert!(err.contains("unbounded-limit"), "{err}");
+}
+
+// ---- the job shape of a workctl native turn (`ctl-native-agent-turn-run`) ----------------------------------------
+//
+// ctl links no fastenv, so this drives the frames ctl's `native_agent_turn::run_turn` sends, in its order, by hand:
+// a worktree copy and a login-role home, the prompt as a file in the copy, the login as the one file the login home
+// admits, the job argv `sh -c 'cd /workspace && exec "$@" < prompt' ctl-agent-turn <vendor> ...`, the three frames,
+// the read-back of the copy, and the removals. The vendor is a scripted stand-in shell script. The login is a
+// synthetic string, never a real credential. The live claude login turn is the owner's supervised step.
+
+const TURN_WT: &str = "ctl-agent-tturn-wt";
+const TURN_HOME: &str = "ctl-agent-tturn-home";
+const SYNTHETIC_LOGIN: &str = "{\"synthetic\":\"not-a-login-7f3a\"}";
+
+fn hex_of(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+impl Rig {
+    fn put_file(&self, vol: &str, path: &str, bytes: &[u8]) -> Value {
+        self.frame_with(
+            json!({"query": "agent_volume_put", "name": vol, "path": path,
+            "kind": "file", "offset": 0, "data_hex": hex_of(bytes)}),
+        )
+    }
+
+    fn put_dir(&self, vol: &str, path: &str) -> Value {
+        self.frame_with(
+            json!({"query": "agent_volume_put", "name": vol, "path": path, "kind": "dir"}),
+        )
+    }
+
+    /// As `start_with`, with an exact argv in place of `sh -c`.
+    fn start_argv(&self, argv: Vec<String>, volumes: Value) -> Result<(String, u32), String> {
+        let mut spec = self.spec_with("true", volumes);
+        spec["command"] = json!(argv);
+        self.mutate(None, None, json!({"op": "create", "spec": spec}))?;
+        let prepared = self.mutate(Some(1), None, json!({"op": "prepare"}))?;
+        let inc = prepared["incarnation"].as_str().unwrap().to_owned();
+        let activated = self
+            .mutate(Some(1), Some(&inc), json!({"op": "activate"}))
+            .expect("activate");
+        Ok((inc, activated["pid"].as_u64().unwrap() as u32))
+    }
+
+    fn read_frame(&self, body: Value) -> Value {
+        let mut v = json!({"query": "agent_volume_read"});
+        for (k, x) in body.as_object().unwrap() {
+            v[k] = x.clone();
+        }
+        self.frame_with(v)
+    }
+}
+
+#[test]
+fn a_workctl_turn_runs_through_the_real_server_and_its_edits_read_back() {
+    let r = rig_with(true, &[TURN_WT, TURN_HOME], false);
+    // 1. The two volumes, as `prepare_turn_volumes` makes them: a worktree copy, then a login-role home.
+    r.volume_create(TURN_WT);
+    let made = r.frame_with(json!({"query": "agent_volume_create", "name": TURN_HOME,
+        "quota_bytes": 1 << 20, "role": "login"}));
+    assert_eq!(made["result"]["role"], "login", "{made}");
+    // 2. The worktree copy's files, the prompt as a file, and the login as the one file the login home admits.
+    assert_eq!(r.put_file(TURN_WT, "a.txt", b"hello\n")["ok"], true);
+    assert_eq!(r.put_file(TURN_WT, "gone.txt", b"bye\n")["ok"], true);
+    assert_eq!(
+        r.put_file(TURN_WT, ".ctl-agent-prompt", b"fix the bug")["ok"],
+        true
+    );
+    assert_eq!(r.put_dir(TURN_HOME, ".claude")["ok"], true);
+    assert_eq!(
+        r.put_file(
+            TURN_HOME,
+            ".claude/.credentials.json",
+            SYNTHETIC_LOGIN.as_bytes()
+        )["ok"],
+        true
+    );
+    // 3. The hostile vectors, each refused by name by the real server.
+    let login_dir_in_copy = r.put_dir(TURN_WT, ".claude");
+    assert_eq!(login_dir_in_copy["ok"], true, "{login_dir_in_copy}");
+    let v = r.put_file(TURN_WT, ".claude/.credentials.json", b"x");
+    assert_eq!(
+        refusal_name(&v),
+        "path-secret",
+        "the login is not admitted in the copy: {v}"
+    );
+    assert_eq!(
+        refusal_name(&r.put_file(TURN_WT, "../escape.txt", b"x")),
+        "path-escape"
+    );
+    assert_eq!(
+        refusal_name(&r.put_file(TURN_WT, "/root/abs.txt", b"x")),
+        "path-escape"
+    );
+    assert_eq!(
+        refusal_name(&r.put_file(TURN_WT, ".env", b"x")),
+        "path-secret"
+    );
+    assert_eq!(
+        refusal_name(&r.put_file(TURN_WT, "deploy.pem", b"x")),
+        "path-secret"
+    );
+    let link = r.frame_with(
+        json!({"query": "agent_volume_put", "name": TURN_WT, "path": "out",
+        "kind": "symlink", "target": "../../outside"}),
+    );
+    assert_eq!(refusal_name(&link), "symlink-escapes-volume", "{link}");
+    // The login home is never read back.
+    let read_login = r.read_frame(json!({"name": TURN_HOME, "what": "tree"}));
+    assert_eq!(
+        refusal_name(&read_login),
+        "read-login-volume",
+        "{read_login}"
+    );
+
+    // 4. The job, with ctl's argv shape. The stand-in checks the login file is where the vendor looks for it,
+    // reads the prompt from stdin, edits the copy and prints a reply. It prints no byte of the login.
+    let script = r._tmp.path().join("stand-in-vendor");
+    std::fs::write(
+        &script,
+        "#!/bin/sh\nprompt=$(cat)\n[ -s \"$1\" ] || exit 9\necho edited >> a.txt\nrm -f gone.txt\n\
+         mkdir -p new && echo \"$prompt\" > new/sub.txt\nprintf '{\"result\":\"done\"}'\n",
+    )
+    .unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let argv = vec![
+        "/bin/sh".to_string(),
+        "-c".to_string(),
+        "cd /workspace && exec \"$@\" < /workspace/.ctl-agent-prompt".to_string(),
+        "ctl-agent-turn".to_string(),
+        script.display().to_string(),
+        "/login/.claude/.credentials.json".to_string(),
+    ];
+    let volumes = json!([
+        {"name": TURN_WT, "path": "/workspace", "read_only": false},
+        {"name": TURN_HOME, "path": "/login", "read_only": false},
+    ]);
+    let (inc, pid) = r.start_argv(argv, volumes).expect("the turn's job starts");
+    assert_eq!(r.binds.lock().unwrap().len(), 2, "both volumes were bound");
+
+    // 5. The three frames for the ended job.
+    let e = r.call(json!({"protocol": 1, "query": "agent_endpoint", "name": "vendor"}));
+    assert_eq!(e["result"]["class"], "vendor_connect", "{e}");
+    assert!(exit_recorded(&r, Duration::from_secs(30)), "{}", r.row());
+    assert_eq!(
+        r.row()["exit"],
+        json!({"code": 0}),
+        "the stand-in found the login and exited 0"
+    );
+    r.wait_for("the output stream to end", |r| {
+        r.frame("agent_output")["ok"] == json!(true)
+    });
+    let out = r.frame("agent_output");
+    let hex = out["result"]["output_hex"].as_str().unwrap();
+    let bytes: Vec<u8> = (0..hex.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+        .collect();
+    let text = String::from_utf8_lossy(&bytes).to_string();
+    assert!(text.contains("\"result\":\"done\""), "{text}");
+    assert!(
+        !text.contains("not-a-login-7f3a"),
+        "the login is in no output: {text}"
+    );
+    let inv = r.frame("agent_inventory");
+    assert_eq!(inv["result"]["lifecycle"], "exited", "{inv}");
+
+    // 6. The job is removed, then the copy is read back: the edit, the new file and the deletion are there.
+    r.mutate(Some(1), Some(&inc), json!({"op": "remove"}))
+        .expect("remove");
+    let tree = r.read_frame(json!({"name": TURN_WT, "what": "tree"}));
+    assert_eq!(tree["ok"], true, "{tree}");
+    let entries = tree["result"]["entries"].as_array().unwrap().clone();
+    let paths: Vec<&str> = entries
+        .iter()
+        .map(|e| e["path"].as_str().unwrap())
+        .collect();
+    assert!(
+        paths.contains(&"a.txt") && paths.contains(&"new/sub.txt"),
+        "{paths:?}"
+    );
+    assert!(
+        !paths.contains(&"gone.txt"),
+        "the deletion shows: {paths:?}"
+    );
+    let a = r.read_frame(json!({"name": TURN_WT, "what": "file", "path": "a.txt", "offset": 0}));
+    assert_eq!(a["result"]["data_hex"], hex_of(b"hello\nedited\n"), "{a}");
+    let sub =
+        r.read_frame(json!({"name": TURN_WT, "what": "file", "path": "new/sub.txt", "offset": 0}));
+    assert_eq!(sub["result"]["data_hex"], hex_of(b"fix the bug\n"), "{sub}");
+    // No byte of the login is anywhere in the worktree copy.
+    let wt = tree_of(&r, TURN_WT);
+    fn contains_login(dir: &Path) -> bool {
+        std::fs::read_dir(dir).unwrap().flatten().any(|e| {
+            let p = e.path();
+            if p.is_dir() {
+                contains_login(&p)
+            } else {
+                std::fs::read_to_string(&p)
+                    .unwrap_or_default()
+                    .contains("not-a-login-7f3a")
+            }
+        })
+    }
+    assert!(
+        !contains_login(&wt),
+        "the login never reaches the worktree copy"
+    );
+
+    // 7. Cleanup: both volumes are removed over the frames, and nothing of the job is left.
+    for n in [TURN_WT, TURN_HOME] {
+        let v = r.frame_with(json!({"query": "agent_volume_remove", "name": n}));
+        assert_eq!(v["result"]["removed"], true, "{v}");
+    }
+    assert!(!wt.exists());
+    let listed = r.frame_with(json!({"query": "agent_volume_list", "prefix": "ctl-agent-"}));
+    assert_eq!(listed["result"]["volumes"], json!([]), "{listed}");
+    assert_eq!(leak_check(&r, pid), Ok(()));
 }

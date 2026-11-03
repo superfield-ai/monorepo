@@ -84,7 +84,7 @@
         let err = sandbox_for_config(&config, Some(&wt), false).unwrap_err();
         assert!(err.contains("agent sandbox 'fastenv' refused"), "{err}");
         assert!(
-            err.contains("native-agent-not-ready") || err.contains("native-agent-turn-not-wired"),
+            err.contains("native-agent-not-ready") || err.contains("vendor-has-no-login-profile"),
             "{err}"
         );
         assert!(err.contains("no fallback to Docker or to the host"), "{err}");
@@ -99,23 +99,217 @@
         assert!(!err.contains("login not found"), "{err}");
     }
 
-    /// A ready native provider has a host now, and workctl still runs no turn
-    /// on it: the result is a refusal by name, never Docker and never the host.
-    #[test]
-    fn a_ready_fastenv_provider_is_refused_as_turn_not_wired_never_routed_to_docker() {
-        let config = forge_core::SandboxConfig {
+    /// The image a native turn runs is pinned by digest.
+    const PINNED: &str =
+        "registry.example/agent@sha256:00000000000000000000000000000000000000000000000000000000000000aa";
+
+    fn native_config() -> forge_core::SandboxConfig {
+        forge_core::SandboxConfig {
             agent_backend: "fastenv".into(),
-            ..docker_sandbox("agent:1")
+            ..docker_sandbox(PINNED)
+        }
+    }
+
+    /// A HOME holding a synthetic claude login that has not expired. Never a real credential.
+    fn native_home(tag: &str) -> PathBuf {
+        let home = std::env::temp_dir().join(format!("workctl-native-home-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(home.join(".claude")).unwrap();
+        std::fs::write(
+            home.join(".claude/.credentials.json"),
+            r#"{"claudeAiOauth":{"expiresAt":99999999999999}}"#,
+        )
+        .unwrap();
+        home
+    }
+
+    fn env_of(home: &Path, extra: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+        let home = home.display().to_string();
+        let extra: Vec<(String, String)> = extra.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        move |name: &str| {
+            if name == "HOME" {
+                return Some(home.clone());
+            }
+            extra.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone())
+        }
+    }
+
+    fn vendor_wrapper(
+        db: &Database,
+        wt: &PathBuf,
+        env: &dyn Fn(&str) -> Option<String>,
+        ready: &dyn Fn() -> Result<(), String>,
+        read_only: bool,
+    ) -> Result<Option<Vec<String>>, String> {
+        sandbox_for_vendor_ready(db, "claude", Some(wt), false, read_only, env, ready).map(|(argv, _)| argv)
+    }
+
+    /// With the switch set and a ready provider the turn runs native: the wrapper is workctl's own native turn,
+    /// the vendor command is spliced in at `{cmd}`, and nothing in it is Docker. The login's path is in the
+    /// argv and its bytes are not.
+    #[test]
+    fn a_ready_fastenv_provider_runs_the_turn_natively_never_on_docker() {
+        let (_repo, wt) = repo_with_worktree("workctl-native-turn-route");
+        let home = native_home("route");
+        let mut db = Database::new();
+        db.sandbox = native_config();
+        let env = env_of(&home, &[]);
+        let argv = vendor_wrapper(&db, &wt, &env, &|| Ok(()), false).unwrap().expect("a wrapper");
+        assert_eq!(argv[1], NATIVE_TURN_SUBCOMMAND);
+        assert!(argv.iter().all(|a| a != "docker" && a != "run"), "{argv:?}");
+        assert!(
+            !std::path::Path::new(&argv[0]).file_name().is_some_and(|n| n == "docker"),
+            "{argv:?}"
+        );
+        let (program, full) = forge_sandbox::apply_sandbox(&argv, "claude", &["-p".to_string()]).unwrap();
+        assert!(!program.ends_with("docker"));
+        assert_eq!(&full[full.len() - 2..], ["claude", "-p"]);
+        let text = argv.join(" ");
+        assert!(text.contains(".claude/.credentials.json"), "the login's path: {text}");
+        assert!(!text.contains("expiresAt"), "no login bytes in an argv: {text}");
+        // The wrapper reads its own arguments back to the same job.
+        let parsed = parse_native_turn_args(&full[1..]).unwrap();
+        assert_eq!(parsed.vendor_argv, ["claude", "-p"]);
+        assert_eq!(parsed.config.agent_backend, "fastenv");
+        assert_eq!(parsed.config.image, PINNED);
+        assert_eq!(parsed.profile.credential_paths, [".claude/.credentials.json"]);
+        assert_eq!(parsed.profile.vendor, "claude");
+        assert_eq!(parsed.wall_clock_secs, NATIVE_TURN_WALL_CLOCK_SECS);
+        assert!(parsed.journal.ends_with(NATIVE_TURN_JOURNAL_DIR), "{:?}", parsed.journal);
+    }
+
+    /// Docker is the default: with the switch unset the turn is the Docker wrapper and the native provider is
+    /// never asked.
+    #[test]
+    fn docker_stays_the_default_until_the_operator_switch_is_set() {
+        let (_repo, wt) = repo_with_worktree("workctl-native-turn-default");
+        let home = native_home("default");
+        let mut db = Database::new();
+        db.sandbox = docker_sandbox("agent:1");
+        let env = env_of(&home, &[]);
+        let argv = vendor_wrapper(&db, &wt, &env, &|| panic!("Docker never asks native"), false)
+            .unwrap()
+            .expect("a wrapper");
+        assert_eq!(argv[0], "docker", "{argv:?}");
+        assert!(!argv.iter().any(|a| a == NATIVE_TURN_SUBCOMMAND), "{argv:?}");
+        // `docker` named explicitly is Docker too.
+        db.sandbox.agent_backend = "docker".into();
+        let argv = vendor_wrapper(&db, &wt, &env, &|| panic!("Docker never asks native"), false)
+            .unwrap()
+            .expect("a wrapper");
+        assert_eq!(argv[0], "docker");
+    }
+
+    /// Every native refusal is the result, by name, and none is served by Docker or the host.
+    #[test]
+    fn a_native_failure_is_refused_by_name_and_never_falls_back_to_docker() {
+        let (_repo, wt) = repo_with_worktree("workctl-native-turn-nofallback");
+        let home = native_home("nofallback");
+        let ready = || Ok(());
+        let check = |db: &Database, env: &dyn Fn(&str) -> Option<String>, name: &str| {
+            let err = vendor_wrapper(db, &wt, env, &ready, false).unwrap_err();
+            assert!(err.contains(name), "{name}: {err}");
+            assert!(err.contains("no fallback to Docker or to the host"), "{name}: {err}");
         };
-        let err = agent_backend_decision(&config, || Ok(())).unwrap_err();
-        assert!(err.contains("native-agent-turn-not-wired"), "{err}");
-        assert!(err.contains("no fallback to Docker or to the host"), "{err}");
-        assert!(!err.contains("native-agent-host-not-wired"), "{err}");
-        // Docker never asks the native provider.
-        let docker = docker_sandbox("agent:1");
+        let env = env_of(&home, &[]);
+        // Not ready.
+        let mut db = Database::new();
+        db.sandbox = native_config();
+        let err = vendor_wrapper(&db, &wt, &env, &|| Err("missing piece: installed launcher".into()), false)
+            .unwrap_err();
+        assert!(err.contains("native-agent-not-ready") && err.contains("no fallback"), "{err}");
+        // An image that is a tag, not a pin.
+        db.sandbox.image = "agent:1".into();
+        check(&db, &env, "image-not-pinned");
+        // A broader network.
+        let mut db = Database::new();
+        db.sandbox = native_config();
+        db.sandbox.network = "bridge".into();
+        check(&db, &env, "broader-network");
+        // A raw key in the caller's environment.
+        let mut db = Database::new();
+        db.sandbox = native_config();
+        let keyed = env_of(&home, &[("ANTHROPIC_API_KEY", "sk-test")]);
+        check(&db, &keyed, "raw-key-client");
+        // A forwarded variable.
+        db.sandbox.env = vec!["GITHUB_TOKEN".into()];
+        check(&db, &env, "raw-key-client");
+        // A docker-only setting and a host mount.
+        let mut db = Database::new();
+        db.sandbox = native_config();
+        db.sandbox.nested_containers = true;
+        check(&db, &env, "docker-only-setting");
+        db.sandbox.nested_containers = false;
+        db.sandbox.cargo_registry = "/home/x/.cargo".into();
+        check(&db, &env, "host-mount-not-approved");
+        // A host the relay does not settle.
+        let mut db = Database::new();
+        db.sandbox = native_config();
+        db.sandbox.egress_hosts = vec!["evil.example".into()];
+        check(&db, &env, "connect-host-not-settled");
+        // A read-only review run.
+        let mut db = Database::new();
+        db.sandbox = native_config();
+        let err = vendor_wrapper(&db, &wt, &env, &ready, true).unwrap_err();
+        assert!(err.contains("read-only-not-served") && err.contains("no fallback"), "{err}");
+        // A missing login refuses before the wrapper exists.
+        let empty = std::env::temp_dir().join(format!("workctl-native-nologin-{}", std::process::id()));
+        std::fs::create_dir_all(&empty).unwrap();
+        let err = vendor_wrapper(&db, &wt, &env_of(&empty, &[]), &ready, false).unwrap_err();
+        assert!(err.contains("login not found"), "{err}");
+        // The main checkout is not a linked worktree.
+        let (repo, _) = repo_with_worktree("workctl-native-turn-main");
+        let err = vendor_wrapper(&db, &repo, &env, &ready, false).unwrap_err();
+        assert!(err.contains("main checkout"), "{err}");
+    }
+
+    /// Defeat run: route to Docker when the native turn fails. The no-fallback test above must see the Docker
+    /// wrapper come back for a config that selected fastenv, which is the silent fallback it exists to refuse.
+    #[test]
+    fn defeat_run_falling_back_to_docker_on_a_native_failure_is_caught() {
+        let (_repo, wt) = repo_with_worktree("workctl-native-turn-defeat");
+        let home = native_home("defeat");
+        let env = env_of(&home, &[]);
+        let mut db = Database::new();
+        db.sandbox = native_config();
+        db.sandbox.image = "agent:1".into();
+        let err = vendor_wrapper(&db, &wt, &env, &|| Ok(()), false).unwrap_err();
+        assert!(err.contains("image-not-pinned"), "{err}");
+        NATIVE_FALLS_BACK_TO_DOCKER.with(|d| d.set(true));
+        let defeated = vendor_wrapper(&db, &wt, &env, &|| Ok(()), false);
+        NATIVE_FALLS_BACK_TO_DOCKER.with(|d| d.set(false));
+        // With the guard off, the same native refusal is served by Docker: the no-fallback test would fail.
+        let argv = defeated.expect("the defeat serves the turn").expect("a wrapper");
+        assert_eq!(argv[0], "docker", "{argv:?}");
+    }
+
+    /// The wrapper's exit codes say what the caller needs: the vendor's own code, a refusal, a cancel that was
+    /// shown cleaned up, and a cleanup nobody could confirm.
+    #[test]
+    fn the_wrapper_maps_each_turn_outcome_to_an_exit_code() {
+        use forge_sandbox::native_agent_turn::{
+            NotReply, TurnOutcome, EXIT_CANCELLED, EXIT_CLEANUP_UNCONFIRMED, EXIT_NOT_A_REPLY, EXIT_REFUSED,
+        };
+        let reply = |code| TurnOutcome::Reply {
+            exit_code: code,
+            stdout: Vec::new(),
+            tier: forge_sandbox::native_ci::EvidenceTier::Advisory,
+            written: Vec::new(),
+            deleted: Vec::new(),
+        };
+        assert_eq!(native_turn_report(reply(0)), 0);
+        assert_eq!(native_turn_report(reply(3)), 3);
+        let not = |why, confirmed| TurnOutcome::NotReply {
+            why,
+            detail: "d".into(),
+            cleanup_confirmed: confirmed,
+        };
+        assert_eq!(native_turn_report(not(NotReply::Cancelled, true)), EXIT_CANCELLED);
+        assert_eq!(native_turn_report(not(NotReply::Cancelled, false)), EXIT_CLEANUP_UNCONFIRMED);
+        assert_eq!(native_turn_report(not(NotReply::Unreliable, true)), EXIT_NOT_A_REPLY);
         assert_eq!(
-            agent_backend_decision(&docker, || panic!("Docker never asks native")),
-            Ok(())
+            native_turn_report(TurnOutcome::Refused(forge_sandbox::native_agent::no_vendor_profile())),
+            EXIT_REFUSED
         );
     }
 
