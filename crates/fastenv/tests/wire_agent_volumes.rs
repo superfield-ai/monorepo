@@ -501,13 +501,23 @@ fn read(sock: &Path, token: &str, body: Value) -> Value {
 }
 
 fn refusal_of(v: &Value) -> String {
-    v["error"]["refusal"]["field"].as_str().unwrap_or("").to_owned()
+    v["error"]["refusal"]["field"]
+        .as_str()
+        .unwrap_or("")
+        .to_owned()
 }
 
 fn deliver_login(sock: &Path, token: &str, vol: &str) -> Value {
     let d = put(sock, token, vol, ".claude", "dir", json!({}));
     assert_eq!(d["ok"], true, "{d}");
-    put(sock, token, vol, LOGIN_PATH, "file", file_chunk(0, FAKE_LOGIN))
+    put(
+        sock,
+        token,
+        vol,
+        LOGIN_PATH,
+        "file",
+        file_chunk(0, FAKE_LOGIN),
+    )
 }
 
 #[test]
@@ -521,23 +531,43 @@ fn the_login_file_lands_only_in_the_login_volume_over_the_wire() {
     put(s, t, WT, ".claude", "dir", json!({}));
     let v = put(s, t, WT, LOGIN_PATH, "file", file_chunk(0, FAKE_LOGIN));
     assert_eq!(refusal_of(&v), "path-secret", "{v}");
-    assert!(!principal_dir(&r.state).join(WT).join("tree").join(LOGIN_PATH).exists());
+    assert!(!principal_dir(&r.state)
+        .join(WT)
+        .join("tree")
+        .join(LOGIN_PATH)
+        .exists());
     // The login home takes it, byte for byte, as the delivery step wrote it.
     let v = deliver_login(s, t, HOME_VOL);
     assert_eq!(v["ok"], true, "{v}");
     assert_eq!(
-        std::fs::read(principal_dir(&r.state).join(HOME_VOL).join("tree").join(LOGIN_PATH)).unwrap(),
+        std::fs::read(
+            principal_dir(&r.state)
+                .join(HOME_VOL)
+                .join("tree")
+                .join(LOGIN_PATH)
+        )
+        .unwrap(),
         FAKE_LOGIN
     );
     // Every other secret stays refused in the login home.
-    for p in [".credentials.json", ".claude/id_rsa", ".claude/.env", ".ssh", ".aws"] {
+    for p in [
+        ".credentials.json",
+        ".claude/id_rsa",
+        ".claude/.env",
+        ".ssh",
+        ".aws",
+    ] {
         let v = put(s, t, HOME_VOL, p, "file", file_chunk(0, b"x"));
         assert_eq!(refusal_of(&v), "path-secret", "{p}: {v}");
     }
     // The login home is never read back.
     let v = read(s, t, json!({"name": HOME_VOL, "what": "tree"}));
     assert_eq!(refusal_of(&v), "read-login-volume", "{v}");
-    let v = read(s, t, json!({"name": HOME_VOL, "what": "file", "path": LOGIN_PATH}));
+    let v = read(
+        s,
+        t,
+        json!({"name": HOME_VOL, "what": "file", "path": LOGIN_PATH}),
+    );
     assert_eq!(refusal_of(&v), "read-login-volume", "{v}");
 }
 
@@ -555,10 +585,17 @@ fn an_edit_in_the_copy_reads_back_with_matching_sha256() {
     assert_eq!(v["ok"], true, "{v}");
     let entries = v["result"]["entries"].as_array().unwrap();
     let a = entries.iter().find(|e| e["path"] == "src/a.txt").unwrap();
-    assert_eq!(a["sha256"], hex::encode(Sha256::digest(b"edited by the agent")));
+    assert_eq!(
+        a["sha256"],
+        hex::encode(Sha256::digest(b"edited by the agent"))
+    );
     assert_eq!(a["size"], 19);
     assert!(entries.iter().any(|e| e["path"] == "src/new.rs"));
-    let f = read(s, t, json!({"name": WT, "what": "file", "path": "src/a.txt"}));
+    let f = read(
+        s,
+        t,
+        json!({"name": WT, "what": "file", "path": "src/a.txt"}),
+    );
     let bytes = hex::decode(f["result"]["data_hex"].as_str().unwrap()).unwrap();
     assert_eq!(hex::encode(Sha256::digest(&bytes)), a["sha256"]);
 }
@@ -582,6 +619,10 @@ fn a_symlink_and_an_oversize_tree_are_refused_by_name_on_read() {
     assert_eq!(refusal_of(&v), "path-secret", "{v}");
     // The frame is a read: it must be granted by name.
     let narrow = rig(true, &["capabilities", "agent_volume_list"]);
-    let v = read(&narrow.sock, &narrow.token, json!({"name": WT, "what": "tree"}));
+    let v = read(
+        &narrow.sock,
+        &narrow.token,
+        json!({"name": WT, "what": "tree"}),
+    );
     assert_eq!(v["error"]["kind"], "refused", "{v}");
 }

@@ -721,15 +721,19 @@ impl WireIo for ReadDouble {
         }
         self.sent.lock().unwrap().push(v.clone());
         let r = match (v["query"].as_str().unwrap(), v["what"].as_str()) {
-            ("agent_volume_create", _) => ok(json!({"name": v["name"], "quota_bytes": v["quota_bytes"],
-                "role": v["role"].as_str().unwrap_or("worktree")})),
+            ("agent_volume_create", _) => {
+                ok(json!({"name": v["name"], "quota_bytes": v["quota_bytes"],
+                "role": v["role"].as_str().unwrap_or("worktree")}))
+            }
             ("agent_volume_put", _) => ok(json!({"name": v["name"], "path": v["path"]})),
             ("agent_volume_read", Some("tree")) => ok(self.pages.lock().unwrap().remove(0)),
             ("agent_volume_read", Some("file")) => {
                 let off = v["offset"].as_u64().unwrap() as usize;
                 let end = (off + 4).min(self.file.len());
-                ok(json!({"data_hex": crate::native_ci::hex(&self.file[off..end]),
-                    "complete": end == self.file.len()}))
+                ok(
+                    json!({"data_hex": crate::native_ci::hex(&self.file[off..end]),
+                    "complete": end == self.file.len()}),
+                )
             }
             other => panic!("{other:?}"),
         };
@@ -797,5 +801,8 @@ fn the_copy_reads_back_across_pages_and_a_file_is_checked_against_its_sha256() {
 fn a_page_that_does_not_advance_is_refused() {
     let p = json!({"entries": [], "complete": false, "next": "a"});
     let (h, _) = read_host(vec![p.clone(), p.clone(), p], b"");
-    assert_eq!(refusal_name(h.read_tree("ctl-agent-t-wt")), "volume-provider-malformed");
+    assert_eq!(
+        refusal_name(h.read_tree("ctl-agent-t-wt")),
+        "volume-provider-malformed"
+    );
 }

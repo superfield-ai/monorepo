@@ -544,7 +544,10 @@ impl VolumeStore {
         if bytes > meta.quota {
             return Err(refuse(
                 "volume-quota-exceeded",
-                &format!("the copy holds {bytes} bytes, over the {} byte quota", meta.quota),
+                &format!(
+                    "the copy holds {bytes} bytes, over the {} byte quota",
+                    meta.quota
+                ),
             ));
         }
         found.sort_by(|a, b| a.0.cmp(&b.0));
@@ -573,8 +576,10 @@ impl VolumeStore {
                 if complete {
                     next = Value::Null;
                 }
-                Ok(json!({"name": name, "what": "tree", "entries": out, "complete": complete,
-                    "next": next, "total_entries": found.len(), "total_bytes": bytes}))
+                Ok(
+                    json!({"name": name, "what": "tree", "entries": out, "complete": complete,
+                    "next": next, "total_entries": found.len(), "total_bytes": bytes}),
+                )
             }
             Some("file") => {
                 let path = req
@@ -592,19 +597,24 @@ impl VolumeStore {
                                 &format!("the file has {size} bytes, the read is at {offset}"),
                             ));
                         }
-                        let mut f = fs::File::open(tree.join(path))
-                            .map_err(|e| failed("the file", e))?;
+                        let mut f =
+                            fs::File::open(tree.join(path)).map_err(|e| failed("the file", e))?;
                         f.seek(SeekFrom::Start(offset))
                             .map_err(|e| failed("the file", e))?;
                         let want = (*size - offset).min(MAX_CHUNK_BYTES as u64) as usize;
                         let mut buf = vec![0u8; want];
                         f.read_exact(&mut buf).map_err(|e| failed("the file", e))?;
-                        Ok(json!({"name": name, "what": "file", "path": path, "offset": offset,
+                        Ok(
+                            json!({"name": name, "what": "file", "path": path, "offset": offset,
                             "size": size, "data_hex": hex::encode(&buf),
-                            "complete": offset + want as u64 >= *size}))
+                            "complete": offset + want as u64 >= *size}),
+                        )
                     }
                     Some(_) => Err(refuse("read-not-file", &format!("{path:?} is not a file"))),
-                    None => Err(refuse("read-path-absent", &format!("{path:?} is not in the copy"))),
+                    None => Err(refuse(
+                        "read-path-absent",
+                        &format!("{path:?} is not in the copy"),
+                    )),
                 }
             }
             _ => Err(refuse("what", "a read names `tree` or `file`")),
@@ -663,7 +673,9 @@ enum TreeItem {
 impl TreeItem {
     fn describe(&self, rel: &str, tree: &Path) -> Result<Value, VolumeFail> {
         Ok(match self {
-            TreeItem::Dir { mode } => json!({"path": rel, "kind": "dir", "mode": format!("{mode:o}")}),
+            TreeItem::Dir { mode } => {
+                json!({"path": rel, "kind": "dir", "mode": format!("{mode:o}")})
+            }
             TreeItem::File { size, mode } => {
                 use std::io::Read;
                 let mut f = fs::File::open(tree.join(rel)).map_err(|e| failed("the file", e))?;
@@ -697,11 +709,21 @@ fn walk(
         let entry = entry.map_err(|e| failed("the copy is unreadable", e))?;
         let file_name = entry.file_name();
         let Some(n) = file_name.to_str() else {
-            return Err(refuse("path-escape", "an entry name in the copy is not UTF-8"));
+            return Err(refuse(
+                "path-escape",
+                "an entry name in the copy is not UTF-8",
+            ));
         };
-        let path = if rel.is_empty() { n.to_owned() } else { format!("{rel}/{n}") };
+        let path = if rel.is_empty() {
+            n.to_owned()
+        } else {
+            format!("{rel}/{n}")
+        };
         if path.len() > MAX_PATH_BYTES {
-            return Err(refuse("path-escape", "an entry path in the copy is over 4096 bytes"));
+            return Err(refuse(
+                "path-escape",
+                "an entry path in the copy is over 4096 bytes",
+            ));
         }
         if is_secret_name(n) {
             return Err(refuse(
@@ -722,7 +744,13 @@ fn walk(
             walk(&entry.path(), &path, out, bytes)?;
         } else if ft.is_file() {
             *bytes = bytes.saturating_add(m.len());
-            out.push((path, TreeItem::File { size: m.len(), mode }));
+            out.push((
+                path,
+                TreeItem::File {
+                    size: m.len(),
+                    mode,
+                },
+            ));
         } else {
             return Err(refuse(
                 "read-special-file",
@@ -1158,7 +1186,14 @@ mod tests {
         }
         // A symlink at an ordinary path may not point at the login file.
         assert_eq!(
-            put(&s, LOGIN, "l", "symlink", json!({"target": LOGIN_FILE_PATH})).unwrap_err(),
+            put(
+                &s,
+                LOGIN,
+                "l",
+                "symlink",
+                json!({"target": LOGIN_FILE_PATH})
+            )
+            .unwrap_err(),
             "path-secret"
         );
         let _ = fs::remove_dir_all(&d);
@@ -1170,7 +1205,13 @@ mod tests {
         login_vol(&s);
         put_login(&s, LOGIN).unwrap();
         assert_eq!(
-            call(&s, "p", "agent_volume_read", json!({"name": LOGIN, "what": "tree"})).unwrap_err(),
+            call(
+                &s,
+                "p",
+                "agent_volume_read",
+                json!({"name": LOGIN, "what": "tree"})
+            )
+            .unwrap_err(),
             "read-login-volume"
         );
         assert_eq!(
@@ -1214,15 +1255,27 @@ mod tests {
     fn the_copy_reads_back_with_sizes_modes_and_sha256_after_an_edit() {
         let (s, d) = made("rb", 4096);
         put(&s, N, "src", "dir", json!({})).unwrap();
-        put(&s, N, "src/a.txt", "file", json!({"offset": 0, "data_hex": hex::encode("hello")}))
-            .unwrap();
-        let tree = d.join(hex::encode(Sha256::digest(b"p"))).join(N).join("tree");
+        put(
+            &s,
+            N,
+            "src/a.txt",
+            "file",
+            json!({"offset": 0, "data_hex": hex::encode("hello")}),
+        )
+        .unwrap();
+        let tree = d
+            .join(hex::encode(Sha256::digest(b"p")))
+            .join(N)
+            .join("tree");
         // The agent edits the copy.
         fs::write(tree.join("src/a.txt"), b"hello edited").unwrap();
         fs::write(tree.join("new.txt"), b"new").unwrap();
         let r = read_tree(&s, json!({})).unwrap();
         let entries = r["entries"].as_array().unwrap();
-        let paths: Vec<_> = entries.iter().map(|e| e["path"].as_str().unwrap()).collect();
+        let paths: Vec<_> = entries
+            .iter()
+            .map(|e| e["path"].as_str().unwrap())
+            .collect();
         assert_eq!(paths, ["new.txt", "src", "src/a.txt"]);
         assert_eq!(r["complete"], true);
         let a = &entries[2];
@@ -1248,12 +1301,18 @@ mod tests {
     #[test]
     fn a_read_refuses_symlinks_secrets_specials_and_oversize_trees_by_name() {
         let (s, d) = made("rbref", 8);
-        let tree = d.join(hex::encode(Sha256::digest(b"p"))).join(N).join("tree");
+        let tree = d
+            .join(hex::encode(Sha256::digest(b"p")))
+            .join(N)
+            .join("tree");
         fs::write(tree.join("a"), b"1234").unwrap();
         assert!(read_tree(&s, json!({})).is_ok());
         // Over the quota: the agent grew the copy.
         fs::write(tree.join("big"), b"123456789").unwrap();
-        assert_eq!(read_tree(&s, json!({})).unwrap_err(), "volume-quota-exceeded");
+        assert_eq!(
+            read_tree(&s, json!({})).unwrap_err(),
+            "volume-quota-exceeded"
+        );
         fs::remove_file(tree.join("big")).unwrap();
         std::os::unix::fs::symlink("/nonexistent/target", tree.join("l")).unwrap();
         assert_eq!(read_tree(&s, json!({})).unwrap_err(), "read-symlink");
@@ -1261,21 +1320,40 @@ mod tests {
         fs::write(tree.join(".env"), b"K=1").unwrap();
         assert_eq!(read_tree(&s, json!({})).unwrap_err(), "path-secret");
         fs::remove_file(tree.join(".env")).unwrap();
-        let _ = std::process::Command::new("mkfifo").arg(tree.join("f")).status();
+        let _ = std::process::Command::new("mkfifo")
+            .arg(tree.join("f"))
+            .status();
         if tree.join("f").exists() {
             assert_eq!(read_tree(&s, json!({})).unwrap_err(), "read-special-file");
             fs::remove_file(tree.join("f")).unwrap();
         }
         assert!(read_tree(&s, json!({})).is_ok());
-        for (p, want) in [("../x", "path-escape"), ("/abs/path", "path-escape"), (".env", "path-secret"), ("nope", "read-path-absent")] {
+        for (p, want) in [
+            ("../x", "path-escape"),
+            ("/abs/path", "path-escape"),
+            (".env", "path-secret"),
+            ("nope", "read-path-absent"),
+        ] {
             assert_eq!(
-                call(&s, "p", "agent_volume_read", json!({"name": N, "what": "file", "path": p})).unwrap_err(),
+                call(
+                    &s,
+                    "p",
+                    "agent_volume_read",
+                    json!({"name": N, "what": "file", "path": p})
+                )
+                .unwrap_err(),
                 want,
                 "{p}"
             );
         }
         assert_eq!(
-            call(&s, "p", "agent_volume_read", json!({"name": N, "what": "x"})).unwrap_err(),
+            call(
+                &s,
+                "p",
+                "agent_volume_read",
+                json!({"name": N, "what": "x"})
+            )
+            .unwrap_err(),
             "what"
         );
         let _ = fs::remove_dir_all(&d);
