@@ -18,7 +18,7 @@
 //! * a `runtime_signal` entity carries the signal's id, commit id, kind,
 //!   source, message, and originating `deployment_id` in its `properties`;
 //! * a `deployment` entity is keyed by `deployment_id` (one per deployment per
-//!   workspace, reused across signals);
+//!   workspace, enforced by a unique index, reused across signals);
 //! * an `observed_on` relation joins the signal to its deployment.
 //!
 //! Both entities and the relation carry the signal's `workspace_id`, so a
@@ -119,41 +119,39 @@ pub async fn project_runtime_signal(
     let mut tx = pool.begin().await?;
 
     // 2. Upsert the deployment entity (one per deployment_id per workspace).
-    //    A deployment node is reused across many signals, so we look it up
-    //    first and only create it when absent.
-    let existing_deploy: Option<Uuid> = sqlx::query_scalar(
+    //    `deployment_entity_unique_idx` (seed/schema.sql) makes the node unique, so the
+    //    insert is ON CONFLICT DO NOTHING and the id is re-selected. Concurrent first
+    //    signals all succeed and converge on one node.
+    sqlx::query(
+        r#"
+        INSERT INTO nexum.entities (workspace_id, type, properties)
+        VALUES ($1, $2, $3)
+        ON CONFLICT (workspace_id, (properties ->> 'deployment_id')) WHERE type = 'deployment'
+        DO NOTHING
+        "#,
+    )
+    .bind(workspace_id)
+    .bind(DEPLOYMENT_ENTITY_TYPE)
+    .bind(json!({ "deployment_id": deployment_id }))
+    .execute(&mut *tx)
+    .await?;
+
+    // At READ COMMITTED the re-select sees the winner's row once its insert commits, because
+    // the conflicting insert waited for it.
+    let deployment_entity_id: Uuid = sqlx::query_scalar(
         r#"
         SELECT id
         FROM   nexum.entities
         WHERE  workspace_id = $1
           AND  type = $2
           AND  properties ->> 'deployment_id' = $3
-        LIMIT 1
         "#,
     )
     .bind(workspace_id)
     .bind(DEPLOYMENT_ENTITY_TYPE)
     .bind(&deployment_id)
-    .fetch_optional(&mut *tx)
+    .fetch_one(&mut *tx)
     .await?;
-
-    let deployment_entity_id = match existing_deploy {
-        Some(id) => id,
-        None => {
-            sqlx::query_scalar(
-                r#"
-                INSERT INTO nexum.entities (workspace_id, type, properties)
-                VALUES ($1, $2, $3)
-                RETURNING id
-                "#,
-            )
-            .bind(workspace_id)
-            .bind(DEPLOYMENT_ENTITY_TYPE)
-            .bind(json!({ "deployment_id": deployment_id }))
-            .fetch_one(&mut *tx)
-            .await?
-        }
-    };
 
     // 3. Insert the runtime_signal entity, carrying the signal's identity and
     //    its deployment_id so the node is joinable to the deployment by value.
