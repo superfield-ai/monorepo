@@ -3,7 +3,7 @@
 
 [package]
 name = "forgectl"
-version = "0.18.1"
+version = "0.19.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 # `forgectl-tests-fewer-binaries`: tests/*.rs are modules of three test
