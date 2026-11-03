@@ -102,7 +102,7 @@ fn worktree_a() -> PathBuf {
     PathBuf::from("/srv/worktrees/a")
 }
 
-fn good_request() -> NativeAgentRequest {
+pub(crate) fn good_request() -> NativeAgentRequest {
     let c = switched();
     let p = claude_profile();
     let wt = worktree_a();
@@ -110,7 +110,7 @@ fn good_request() -> NativeAgentRequest {
 }
 
 /// The volumes the operator approved for worktree `a` only.
-fn approval() -> NativeApproval {
+pub(crate) fn approval() -> NativeApproval {
     NativeApproval {
         mounts: vec![
             NativeMount {
@@ -363,8 +363,12 @@ fn a_selected_native_sandbox_is_refused_by_name_and_never_routed_to_docker() {
         not_ready.to_string().contains("no fallback to Docker"),
         "{not_ready}"
     );
-    let ready = agent_route(&c, || Ok(())).unwrap_err();
-    assert_eq!(ready.name, "native-agent-host-not-wired");
+    // A ready provider has a host over the wire now. It routes to fastenv, never to Docker, and the caller must
+    // run the turn or refuse it by name.
+    assert_eq!(agent_route(&c, || Ok(())), Ok(AgentBackend::Fastenv));
+    let unrun = turn_not_wired();
+    assert_eq!(unrun.name, "native-agent-turn-not-wired");
+    assert!(unrun.to_string().contains("no fallback to Docker"), "{unrun}");
 }
 
 /// Defeat run: a selected native sandbox that refuses falls back to Docker. The route test above must see Docker

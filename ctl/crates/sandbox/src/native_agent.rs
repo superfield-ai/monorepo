@@ -28,11 +28,13 @@
 //!   stop the exact incarnation. After any started job ends, the job is removed and its descendant inventory must
 //!   be empty. A survivor or an unconfirmed inventory is never a reply ([`Cleanup`]).
 //!
+//! The `NativeAgentHost` over the version 1 wire is `native_agent_wire.rs`: frames for the endpoint declaration, the
+//! job's output and its descendant inventory, with the fastenv side in the monorepo's `agent_wire.rs`. A ready
+//! provider therefore routes to [`AgentBackend::Fastenv`], and workctl still refuses the turn by name
+//! ([`turn_not_wired`]) because no wire frame creates the two volumes yet.
+//!
 //! What this file does not claim, and was not observed: a real workctl turn on the pinned vendor image with a live
-//! claude login and model call through the relay. The version 1 wire adapter (`native_wire.rs`) serves no
-//! [`NativeAgentHost`]: ctl speaks no frame for the endpoint declaration, the job's output or its descendant
-//! inventory. So a ready provider is still refused as `native-agent-host-not-wired`, and the live parity run is a
-//! supervised step that has not run.
+//! claude login and model call through the relay. That live parity run is a supervised step that has not run.
 
 use crate::native_ci::{
     run_native_ci_job, HostError, NativeApproval, NativeCiHost, NativeCiOutcome, NativeCiRequest,
@@ -122,8 +124,9 @@ pub fn selected_agent_backend(config: &SandboxConfig) -> Result<AgentBackend, Ag
 
 /// What workctl may do for a run under this config: `Ok(Docker)` runs the Docker sandbox exactly as before. A
 /// selected native sandbox is decided by `native_ready`, the native readiness check, and is refused by name when
-/// it is not ready. A ready provider is refused too, as `native-agent-host-not-wired`, because no native agent host
-/// adapter exists yet. Nothing here returns Docker for a config that selected fastenv.
+/// it is not ready. A ready provider is `Ok(Fastenv)`: its `NativeAgentHost` exists (`native_agent_wire`), and the
+/// caller must run the turn on it or refuse by name ([`turn_not_wired`]). Nothing here returns Docker for a config
+/// that selected fastenv, and a caller must never treat `Ok(Fastenv)` as `Ok(Docker)`.
 pub fn agent_route(
     config: &SandboxConfig,
     native_ready: impl FnOnce() -> Result<(), String>,
@@ -139,12 +142,7 @@ pub fn agent_route(
                          native provider is not ready: {piece}"
                     ),
                 ),
-                Ok(()) => refusal(
-                    "native-agent-host-not-wired",
-                    "the provider is ready, and ctl's version 1 wire adapter serves no native agent host: it \
-                     speaks no frame for the vendor endpoint declaration, the job's output or its descendant \
-                     inventory, so the turn was not run. Clear the switch to use the Docker sandbox",
-                ),
+                Ok(()) => return Ok(AgentBackend::Fastenv),
             };
             #[cfg(test)]
             if defeat() == Defeat::FallBackToDocker {
@@ -153,6 +151,18 @@ pub fn agent_route(
             Err(why)
         }
     }
+}
+
+/// The refusal for a ready native provider that workctl cannot yet run a turn on. The host exists, and no frame
+/// of the version 1 wire creates the worktree volume or the login home volume yet, so a turn has no mounts.
+/// Docker is not used instead.
+pub fn turn_not_wired() -> AgentRefusal {
+    refusal(
+        "native-agent-turn-not-wired",
+        "the provider is ready and ctl's NativeAgentHost serves it, but workctl does not yet run a turn on it: \
+         the worktree volume and the login home volume have no wire frame that creates them, so the turn was not \
+         run. Clear the switch to use the Docker sandbox",
+    )
 }
 
 /// The native readiness of the installed provider for an agent job: the CI readiness, then the agent profile and
@@ -178,6 +188,9 @@ pub fn agent_readiness(probe: &crate::native_wire::Probe) -> Result<(), String> 
         return Err(format!(
             "missing piece: the relay endpoint `{VENDOR_ENDPOINT}` of class `{VENDOR_ENDPOINT_CLASS}`"
         ));
+    }
+    if let Err(piece) = crate::native_agent_wire::agent_host_support(&ready.capabilities) {
+        return Err(format!("missing piece: {piece}"));
     }
     Ok(())
 }
@@ -691,4 +704,4 @@ fn defeat() -> Defeat {
 
 #[cfg(test)]
 #[path = "native_agent_tests.rs"]
-mod native_agent_tests;
+pub(crate) mod native_agent_tests;

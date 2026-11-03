@@ -1042,7 +1042,7 @@ const INCARNATION_SCOPED: &[&str] = &["logs"];
 /// `operation` names a request ID inside a durable client session, and the
 /// journal only ever returns a request of the presenting principal
 /// (`Journal::operation`), so a scope would add nothing to check.
-const SCOPELESS: &[&str] = &["capabilities", "operation"];
+const SCOPELESS: &[&str] = &["capabilities", "operation", "agent_endpoint"];
 
 /// Keys that would run a host command or name a host path or URL.
 const HOST_HOOK_KEYS: &[&str] = &[

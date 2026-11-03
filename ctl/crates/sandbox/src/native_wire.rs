@@ -260,7 +260,7 @@ impl WireCapabilities {
 }
 
 /// An error reply, as the adapter understands it.
-fn error_of(reply: &Value) -> HostError {
+pub(crate) fn error_of(reply: &Value) -> HostError {
     let e = reply.get("error");
     let msg = e
         .and_then(|e| e.get("message"))
@@ -364,7 +364,7 @@ impl<T: WireIo> WireHost<T> {
         &self.launcher_features
     }
 
-    fn scope_value(&self, service: &str) -> Value {
+    pub(crate) fn scope_value(&self, service: &str) -> Value {
         json!({ "deployment_id": self.scope.deployment_id, "service_id": label(service) })
     }
 
@@ -462,6 +462,17 @@ impl<T: WireIo> WireHost<T> {
                 "{purpose} reply has state {other:?}"
             ))),
         }
+    }
+
+    /// The `remove` mutation against the exact incarnation `observe` named.
+    pub(crate) fn submit_remove(&self, job_id: &str, incarnation: &str) -> Result<(), HostError> {
+        self.submit(
+            job_id,
+            &format!("remove-{incarnation}"),
+            Some(incarnation),
+            json!({ "op": "remove" }),
+        )
+        .map(|_| ())
     }
 
     fn spec(&self, r: &NativeCiRequest) -> Value {

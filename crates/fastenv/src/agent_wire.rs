@@ -113,8 +113,7 @@ pub fn serve(
             .get("name")
             .and_then(Value::as_str)
             .ok_or_else(|| refuse("name", "an endpoint query names the endpoint"))?;
-        // The scope is checked by the gate. It is parsed here so a malformed one is refused by name.
-        scope_of(req)?;
+        // The declaration is the operator's, not a job's, so the frame names no scope.
         let (class, hosts) = source
             .endpoint(name)
             .ok_or_else(|| AgentFail::NotFound(format!("no endpoint {name:?} is declared")))?;

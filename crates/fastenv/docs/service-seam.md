@@ -2638,12 +2638,30 @@ Not implemented by this feature, and not observed:
   ctl's side (`ctl/crates/sandbox/src/native_agent.rs`): a native agent job
   is granted only the `vendor` endpoint, sets `HTTPS_PROXY` to the loopback
   port 3128, and refuses a provider declaration of another class or of a host
-  off the settled list. No ctl wire frame reads the endpoint declaration, the
-  job's output or its descendant inventory, so workctl refuses a selected
-  native agent sandbox by name (`ctl/docs/architecture.md`, "The native agent
+  off the settled list. `ctl-native-agent-host-wire` added the three frames
+  that read the endpoint declaration, the job's output and its descendant
+  inventory ("The native agent host frames, as implemented" below). workctl
+  still refuses a selected native agent sandbox by name, as
+  `native-agent-turn-not-wired`, because no frame creates the worktree and
+  login home volumes (`ctl/docs/architecture.md`, "The native agent
   sandbox"). No live claude login or model call has crossed the relay.
 - A wire-level defeat switch. `Defeat::ConnectAnyHost` is a `relay::Defeat` in a
   debug build and has no `wire_server::Defeat` counterpart.
+
+### The native agent host frames, as implemented
+
+Feature `ctl-native-agent-host-wire`. Code: `crates/fastenv/src/agent_wire.rs`, the dispatch in `wire_server.rs` (`agent_query`, `ServerAgentSource`, `Config::agent`), the gate entries in `socket_grant.rs`. The client is `ctl/crates/sandbox/src/native_agent_wire.rs`. Evidence: `crates/fastenv/tests/wire_agent.rs` (real server, real socket, no job) and the unit tests in `agent_wire.rs` (a scripted source and real cgroup files). Evidence is advisory.
+
+- **Three read frames, on the existing authenticated channel.** `agent_endpoint` is `{protocol, query, name, token}` and names no scope, because the declaration is the operator's. `agent_output` and `agent_inventory` are `{protocol, query, scope, token}`. They are their own request family like `nest_inventory`: no `Mutation`, dispatched before the envelope is decoded. The gate lists all three in its read table, `agent_endpoint` is scope-less, and a grant must name the operation.
+- **`agent_endpoint`** answers `{name, class, hosts}` from the operator's relay table, `hosts` being the CONNECT hosts of a `connect` target (empty for any other target). A name the table does not declare is `not_found`. Nothing a caller sends adds to it.
+- **`agent_output`** answers `{scope, incarnation, bytes, sha256, output_hex}`. The bytes are the **redacted public stream** of the log pipeline, read to its end. The raw spool stays reachable only through the monitor: a reply is never the unredacted bytes, so a vendor reply that carries a planted secret shape arrives redacted. A daemon with no log capture has no output (`not_found`). Output over `MAX_OUTPUT_BYTES` (448 KiB, since hex doubles it under the 1 MiB frame bound) is refused `output-too-large`, output whose capture recorded a gap is refused `output-has-gaps`, and output whose stream has not ended is refused `output-incomplete`. Nothing is truncated.
+- **`agent_inventory`** answers `{scope, incarnation, lifecycle, descendants, complete}`: every pid in the incarnation's cgroup and in every cgroup below it, read at call time. An unreadable file, a tree deeper than 64 and a list over 65536 pids are errors, never a short list. A cgroup directory that is gone is an empty list only for an incarnation the journal records as `removed`, so a job whose cgroup vanished while it was running or exited is `failed`, not "no descendants".
+- **Scoped to the principal.** The journal's newest incarnation of the scope that belongs to the presenting principal is the one answered. An incarnation of another principal is `not_found: no such scope`, the same as one that does not exist.
+- **Capabilities.** `Capabilities::operations` lists the three names only when the daemon is configured with `Config::agent`. Without it each is refused by name (`query:agent_output`) with no effect, and ctl's readiness names the first missing frame.
+
+**What ran.** `wire_agent.rs`: the capability report with and without the switch, the declared endpoint over a real socket, an undeclared name, a scope with no job, a scope and an operation outside the grant, and the switch defeat run. `agent_wire.rs` unit tests: all three frames against a scripted source, other-principal and unknown-scope answers, malformed requests, oversize, incomplete and gapped output, an unreadable inventory, the recursive cgroup walk, and the defeat run in which a leaf-only inventory misses a nested survivor.
+
+**What was not observed.** No job ran, so the output and inventory of a real incarnation through the real server are not observed. The cgroup tree here is files in a directory, not a kernel. The adapter was not run against this server in one process, because that needs ctl to link fastenv (rule 3). No frame creates a volume, so the worktree and login home volumes of a native agent turn do not exist through the wire. No live claude login or model call crossed the relay.
 
 ### Datagram disposition, as recorded
 

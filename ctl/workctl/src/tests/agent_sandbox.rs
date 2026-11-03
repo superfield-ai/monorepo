@@ -84,7 +84,7 @@
         let err = sandbox_for_config(&config, Some(&wt), false).unwrap_err();
         assert!(err.contains("agent sandbox 'fastenv' refused"), "{err}");
         assert!(
-            err.contains("native-agent-not-ready") || err.contains("native-agent-host-not-wired"),
+            err.contains("native-agent-not-ready") || err.contains("native-agent-turn-not-wired"),
             "{err}"
         );
         assert!(err.contains("no fallback to Docker or to the host"), "{err}");
@@ -97,6 +97,26 @@
         let err = sandbox_for_vendor(&db, "claude", Some(&wt), false).unwrap_err();
         assert!(err.contains("agent sandbox 'fastenv' refused"), "{err}");
         assert!(!err.contains("login not found"), "{err}");
+    }
+
+    /// A ready native provider has a host now, and workctl still runs no turn
+    /// on it: the result is a refusal by name, never Docker and never the host.
+    #[test]
+    fn a_ready_fastenv_provider_is_refused_as_turn_not_wired_never_routed_to_docker() {
+        let config = forge_core::SandboxConfig {
+            agent_backend: "fastenv".into(),
+            ..docker_sandbox("agent:1")
+        };
+        let err = agent_backend_decision(&config, || Ok(())).unwrap_err();
+        assert!(err.contains("native-agent-turn-not-wired"), "{err}");
+        assert!(err.contains("no fallback to Docker or to the host"), "{err}");
+        assert!(!err.contains("native-agent-host-not-wired"), "{err}");
+        // Docker never asks the native provider.
+        let docker = docker_sandbox("agent:1");
+        assert_eq!(
+            agent_backend_decision(&docker, || panic!("Docker never asks native")),
+            Ok(())
+        );
     }
 
     /// `sandboxed-cli-login`, wired: the claude vendor's sandbox gets the

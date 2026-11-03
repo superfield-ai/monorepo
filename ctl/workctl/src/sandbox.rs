@@ -1339,14 +1339,28 @@ fn sandbox_for_config_in(
 /// `ctl-agent-sandbox-on-fastenv`: the agent sandbox switch. Docker, the
 /// default, is `Ok`. A selected `fastenv` is refused by name, naming the
 /// first missing native piece, and never falls back to Docker or the host
-/// (`forge_sandbox::native_agent::agent_route`).
+/// (`forge_sandbox::native_agent::agent_route`). A ready provider has a
+/// `NativeAgentHost` (`ctl-native-agent-host-wire`) but workctl runs no turn
+/// on it yet, so it is refused as `native-agent-turn-not-wired`.
 fn agent_backend_is_docker(sandbox: &forge_core::SandboxConfig) -> Result<(), String> {
-    use forge_sandbox::native_agent::{agent_readiness, agent_route};
-    agent_route(sandbox, || {
-        agent_readiness(&forge_sandbox::native_wire::Probe::from_env())
+    agent_backend_decision(sandbox, || {
+        forge_sandbox::native_agent::agent_readiness(
+            &forge_sandbox::native_wire::Probe::from_env(),
+        )
     })
-    .map(|_| ())
-    .map_err(|r| r.to_string())
+}
+
+/// `agent_backend_is_docker` with the native readiness handed in.
+fn agent_backend_decision(
+    sandbox: &forge_core::SandboxConfig,
+    native_ready: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    use forge_sandbox::native_agent::{agent_route, turn_not_wired, AgentBackend};
+    match agent_route(sandbox, native_ready) {
+        Ok(AgentBackend::Docker) => Ok(()),
+        Ok(AgentBackend::Fastenv) => Err(turn_not_wired().to_string()),
+        Err(r) => Err(r.to_string()),
+    }
 }
 
 fn print_agent_backend(sandbox: &forge_core::SandboxConfig) {

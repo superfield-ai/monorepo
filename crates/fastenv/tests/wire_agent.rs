@@ -155,11 +155,15 @@ impl Rig {
             .collect()
     }
 
+    /// The frame as ctl writes it: `agent_endpoint` names the endpoint and no scope, the other two name the
+    /// job's scope.
     fn query(&self, q: &str, service: &str) -> Value {
+        if q == "agent_endpoint" {
+            return self.call(json!({"protocol": 1, "query": q, "name": "vendor"}));
+        }
         self.call(json!({
             "protocol": 1, "query": q,
             "scope": {"deployment_id": DEPLOYMENT, "service_id": service},
-            "name": "vendor",
         }))
     }
 }
@@ -188,10 +192,7 @@ fn a_configured_server_lists_the_three_frames_and_serves_the_declared_endpoint()
 #[test]
 fn a_name_the_relay_table_does_not_declare_is_not_found() {
     let r = rig(true, &ALL);
-    let v = r.call(json!({
-        "protocol": 1, "query": "agent_endpoint",
-        "scope": {"deployment_id": DEPLOYMENT, "service_id": JOB}, "name": "open-internet",
-    }));
+    let v = r.call(json!({"protocol": 1, "query": "agent_endpoint", "name": "open-internet"}));
     assert_eq!(v["ok"], false, "{v}");
     assert_eq!(v["error"]["kind"], "not_found", "{v}");
 }
