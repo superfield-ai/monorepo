@@ -308,6 +308,15 @@ Tests: `key.rs` (`out_dir_is_keyed_by_content_so_a_second_worktree_hits`,
 (`a_second_build_dir_with_the_same_build_script_output_hits`,
 `a_changed_build_script_output_misses_and_path_keying_does_not_cross_dirs`).
 
+Measured 3 November 2026 (rustc wrapper built from this change, scratch
+package depending on `serde` with `derive` and `thiserror` 2, offline, one
+store, three target dirs at different paths):
+
+| keying | second dir | third dir |
+| --- | --- | --- |
+| path (`FORGE_RUSTC_CACHE_OUT_DIR=path`) | 8 hits, 3 misses: serde_core, serde, thiserror | not run |
+| content (default) | 11 hits, 0 misses | 11 hits, 0 misses |
+
 ## Budget and eviction
 
 - Budget: `FORGE_RUSTC_CACHE_BUDGET` (for example `40G`), else the `budget`
