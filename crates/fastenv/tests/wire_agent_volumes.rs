@@ -153,8 +153,9 @@ impl Rig {
     }
 }
 
-const ALL: [&str; 5] = [
+const ALL: [&str; 6] = [
     "capabilities",
+    "agent_volume_read",
     "agent_volume_create",
     "agent_volume_put",
     "agent_volume_remove",
@@ -259,7 +260,7 @@ fn make_turn(sock: &Path, token: &str) {
 }
 
 #[test]
-fn a_configured_server_lists_the_four_frames() {
+fn a_configured_server_lists_the_volume_frames() {
     let r = rig(true, &ALL);
     let ops = r.operations();
     for q in fastenv::agent_volume_wire::AGENT_VOLUME_QUERIES {
@@ -474,4 +475,113 @@ fn defeat_run_skipping_the_reaper_leaks_the_volumes_of_a_killed_client() {
     // Only now clean up, so the rig leaves nothing.
     reap(&r.sock, &r.token);
     assert!(on_disk(&r.state).is_empty());
+}
+
+// ---- the login home and the read-back (feature `native-agent-volume-login-and-readback`) --------------------
+//
+// The fake login below is a synthetic string. No test here reads a host credential file or reports a live login.
+
+const FAKE_LOGIN: &[u8] = b"{\"synthetic\":\"not-a-login\"}";
+const LOGIN_PATH: &str = ".claude/.credentials.json";
+
+fn create_login(sock: &Path, token: &str, name: &str) -> Value {
+    call_at(
+        sock,
+        token,
+        json!({"protocol": 1, "query": "agent_volume_create", "name": name, "quota_bytes": 1 << 20, "role": "login"}),
+    )
+}
+
+fn read(sock: &Path, token: &str, body: Value) -> Value {
+    let mut v = json!({"protocol": 1, "query": "agent_volume_read"});
+    for (k, x) in body.as_object().unwrap() {
+        v[k] = x.clone();
+    }
+    call_at(sock, token, v)
+}
+
+fn refusal_of(v: &Value) -> String {
+    v["error"]["refusal"]["field"].as_str().unwrap_or("").to_owned()
+}
+
+fn deliver_login(sock: &Path, token: &str, vol: &str) -> Value {
+    let d = put(sock, token, vol, ".claude", "dir", json!({}));
+    assert_eq!(d["ok"], true, "{d}");
+    put(sock, token, vol, LOGIN_PATH, "file", file_chunk(0, FAKE_LOGIN))
+}
+
+#[test]
+fn the_login_file_lands_only_in_the_login_volume_over_the_wire() {
+    let r = rig(true, &ALL);
+    let (s, t) = (&r.sock, &r.token);
+    assert_eq!(create(s, t, WT, 1 << 20)["ok"], true);
+    let made = create_login(s, t, HOME_VOL);
+    assert_eq!(made["result"]["role"], "login", "{made}");
+    // The worktree copy refuses the login, and nothing of it is on the disk.
+    put(s, t, WT, ".claude", "dir", json!({}));
+    let v = put(s, t, WT, LOGIN_PATH, "file", file_chunk(0, FAKE_LOGIN));
+    assert_eq!(refusal_of(&v), "path-secret", "{v}");
+    assert!(!principal_dir(&r.state).join(WT).join("tree").join(LOGIN_PATH).exists());
+    // The login home takes it, byte for byte, as the delivery step wrote it.
+    let v = deliver_login(s, t, HOME_VOL);
+    assert_eq!(v["ok"], true, "{v}");
+    assert_eq!(
+        std::fs::read(principal_dir(&r.state).join(HOME_VOL).join("tree").join(LOGIN_PATH)).unwrap(),
+        FAKE_LOGIN
+    );
+    // Every other secret stays refused in the login home.
+    for p in [".credentials.json", ".claude/id_rsa", ".claude/.env", ".ssh", ".aws"] {
+        let v = put(s, t, HOME_VOL, p, "file", file_chunk(0, b"x"));
+        assert_eq!(refusal_of(&v), "path-secret", "{p}: {v}");
+    }
+    // The login home is never read back.
+    let v = read(s, t, json!({"name": HOME_VOL, "what": "tree"}));
+    assert_eq!(refusal_of(&v), "read-login-volume", "{v}");
+    let v = read(s, t, json!({"name": HOME_VOL, "what": "file", "path": LOGIN_PATH}));
+    assert_eq!(refusal_of(&v), "read-login-volume", "{v}");
+}
+
+#[test]
+fn an_edit_in_the_copy_reads_back_with_matching_sha256() {
+    use sha2::{Digest, Sha256};
+    let r = rig(true, &ALL);
+    let (s, t) = (&r.sock, &r.token);
+    make_turn(s, t);
+    // The agent edits the copy on the disk, where a mounted job would.
+    let tree = principal_dir(&r.state).join(WT).join("tree");
+    std::fs::write(tree.join("src/a.txt"), b"edited by the agent").unwrap();
+    std::fs::write(tree.join("src/new.rs"), b"fn main() {}").unwrap();
+    let v = read(s, t, json!({"name": WT, "what": "tree"}));
+    assert_eq!(v["ok"], true, "{v}");
+    let entries = v["result"]["entries"].as_array().unwrap();
+    let a = entries.iter().find(|e| e["path"] == "src/a.txt").unwrap();
+    assert_eq!(a["sha256"], hex::encode(Sha256::digest(b"edited by the agent")));
+    assert_eq!(a["size"], 19);
+    assert!(entries.iter().any(|e| e["path"] == "src/new.rs"));
+    let f = read(s, t, json!({"name": WT, "what": "file", "path": "src/a.txt"}));
+    let bytes = hex::decode(f["result"]["data_hex"].as_str().unwrap()).unwrap();
+    assert_eq!(hex::encode(Sha256::digest(&bytes)), a["sha256"]);
+}
+
+#[test]
+fn a_symlink_and_an_oversize_tree_are_refused_by_name_on_read() {
+    let r = rig(true, &ALL);
+    let (s, t) = (&r.sock, &r.token);
+    assert_eq!(create(s, t, WT, 16)["ok"], true);
+    let tree = principal_dir(&r.state).join(WT).join("tree");
+    std::fs::write(tree.join("big"), vec![b'x'; 17]).unwrap();
+    let v = read(s, t, json!({"name": WT, "what": "tree"}));
+    assert_eq!(refusal_of(&v), "volume-quota-exceeded", "{v}");
+    std::fs::remove_file(tree.join("big")).unwrap();
+    std::os::unix::fs::symlink("/nonexistent/target", tree.join("l")).unwrap();
+    let v = read(s, t, json!({"name": WT, "what": "tree"}));
+    assert_eq!(refusal_of(&v), "read-symlink", "{v}");
+    std::fs::remove_file(tree.join("l")).unwrap();
+    std::fs::write(tree.join(".env"), b"K=1").unwrap();
+    let v = read(s, t, json!({"name": WT, "what": "tree"}));
+    assert_eq!(refusal_of(&v), "path-secret", "{v}");
+    // The frame is a read: it must be granted by name.
+    let narrow = rig(true, &["capabilities", "agent_volume_list"]);
+    let v = read(&narrow.sock, &narrow.token, json!({"name": WT, "what": "tree"}));
+    assert_eq!(v["error"]["kind"], "refused", "{v}");
 }

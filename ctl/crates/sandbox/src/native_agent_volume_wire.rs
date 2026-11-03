@@ -53,7 +53,7 @@ pub const REQUIRED_VOLUME_OPERATIONS: [&str; 4] = [
 pub const CHUNK_BYTES: usize = 256 * 1024;
 
 /// The refusal names the server uses that this file passes through unchanged.
-pub const SERVER_REFUSALS: [&str; 16] = [
+pub const SERVER_REFUSALS: [&str; 24] = [
     "volume-name",
     "volume-quota",
     "volume-exists",
@@ -70,6 +70,15 @@ pub const SERVER_REFUSALS: [&str; 16] = [
     "symlink-escapes-volume",
     "offset-mismatch",
     "chunk-too-large",
+    // The login home and the read-back (`native-agent-volume-login-and-readback`).
+    "volume-role",
+    "read-login-volume",
+    "read-symlink",
+    "read-special-file",
+    "read-not-file",
+    "read-path-absent",
+    "what",
+    "path",
 ];
 
 /// `Ok` when the server lists every frame the volumes need. `Err` names the first one it does not.
@@ -224,6 +233,155 @@ impl<T: WireIo> WireHost<T> {
             return Err(changed(format!("is {offset} bytes, listed as {size}")));
         }
         Ok(())
+    }
+}
+
+/// The path the vendor login takes inside a login-home volume. The server admits the login file at this exact path
+/// in a login-role volume and refuses it everywhere else.
+pub const LOGIN_FILE_PATH: &str = ".claude/.credentials.json";
+
+/// One entry of a worktree copy read back from the server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReadEntry {
+    pub path: String,
+    /// `dir` or `file`. A symlink is refused by the server, never listed.
+    pub kind: String,
+    pub size: u64,
+    /// Octal permission bits, as the server reports them.
+    pub mode: String,
+    /// Lower hex sha256 of a file's bytes. Empty for a directory.
+    pub sha256: String,
+}
+
+fn sha256_of(bytes: &[u8]) -> String {
+    use ring::digest;
+    crate::native_ci::hex(digest::digest(&digest::SHA256, bytes).as_ref())
+}
+
+impl<T: WireIo> WireHost<T> {
+    /// Make the login-home volume: empty, role `login`, the only role that admits the vendor login file.
+    pub fn create_login_volume(&self, name: &str, quota_bytes: u64) -> Result<(), VolumeRefusal> {
+        let r = self.volume_query(
+            "agent_volume_create",
+            json!({"name": name, "quota_bytes": quota_bytes, "role": "login"}),
+        )?;
+        if r.get("name").and_then(Value::as_str) != Some(name)
+            || r.get("quota_bytes").and_then(Value::as_u64) != Some(quota_bytes)
+            || r.get("role").and_then(Value::as_str) != Some("login")
+        {
+            return Err(malformed(
+                "agent_volume_create",
+                "does not name the login volume, quota and role that were asked about",
+            ));
+        }
+        Ok(())
+    }
+
+    /// The owner-run delivery step puts the vendor login into the login home. `login` is the bytes that step
+    /// holds. This reads no host file and keeps no copy. No error here carries the bytes.
+    pub fn deliver_login_file(&self, name: &str, login: &[u8]) -> Result<(), VolumeRefusal> {
+        self.put(name, ".claude", "dir", json!({}))?;
+        let mut offset = 0u64;
+        let mut chunks = login.chunks(CHUNK_BYTES);
+        let first: &[u8] = chunks.next().unwrap_or(&[]);
+        for chunk in std::iter::once(first).chain(chunks) {
+            self.put(
+                name,
+                LOGIN_FILE_PATH,
+                "file",
+                json!({"offset": offset, "data_hex": crate::native_ci::hex(chunk)}),
+            )?;
+            offset += chunk.len() as u64;
+        }
+        Ok(())
+    }
+
+    /// Read the worktree copy back as a file tree, every page. A page that does not continue is an error.
+    pub fn read_tree(&self, name: &str) -> Result<Vec<ReadEntry>, VolumeRefusal> {
+        let mut out: Vec<ReadEntry> = Vec::new();
+        let mut after: Option<String> = None;
+        loop {
+            let mut frame = json!({"name": name, "what": "tree"});
+            if let Some(a) = &after {
+                frame["after"] = json!(a);
+            }
+            let r = self.volume_query("agent_volume_read", frame)?;
+            let bad = |what: &str| malformed("agent_volume_read", what);
+            let entries = r
+                .get("entries")
+                .and_then(Value::as_array)
+                .ok_or_else(|| bad("lists no entries"))?;
+            for e in entries {
+                let text = |k: &str| e.get(k).and_then(Value::as_str).map(str::to_string);
+                let kind = text("kind").ok_or_else(|| bad("has an entry with no kind"))?;
+                if kind != "dir" && kind != "file" {
+                    return Err(bad("has an entry that is not a dir or a file"));
+                }
+                out.push(ReadEntry {
+                    path: text("path").ok_or_else(|| bad("has an entry with no path"))?,
+                    size: e.get("size").and_then(Value::as_u64).unwrap_or(0),
+                    mode: text("mode").ok_or_else(|| bad("has an entry with no mode"))?,
+                    sha256: text("sha256").unwrap_or_default(),
+                    kind,
+                });
+            }
+            match r.get("complete").and_then(Value::as_bool) {
+                Some(true) => return Ok(out),
+                Some(false) => {
+                    let next = r
+                        .get("next")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| bad("is incomplete and names no next path"))?;
+                    if after.as_deref().is_some_and(|a| a >= next) {
+                        return Err(bad("does not advance"));
+                    }
+                    after = Some(next.to_string());
+                }
+                None => return Err(bad("does not say whether it is complete")),
+            }
+        }
+    }
+
+    /// Read one file of the copy in chunks and check its length and sha256 against the listing.
+    pub fn read_file(&self, name: &str, entry: &ReadEntry) -> Result<Vec<u8>, VolumeRefusal> {
+        let bad = |what: &str| malformed("agent_volume_read", what);
+        let mut bytes: Vec<u8> = Vec::new();
+        loop {
+            let r = self.volume_query(
+                "agent_volume_read",
+                json!({"name": name, "what": "file", "path": entry.path, "offset": bytes.len()}),
+            )?;
+            let data = r
+                .get("data_hex")
+                .and_then(Value::as_str)
+                .ok_or_else(|| bad("carries no data"))?;
+            let chunk = if data.is_empty() {
+                Vec::new()
+            } else {
+                crate::native_ci::unhex(data).ok_or_else(|| bad("carries data that is not hex"))?
+            };
+            let done = r.get("complete").and_then(Value::as_bool);
+            if chunk.is_empty() && done != Some(true) {
+                return Err(bad("does not advance"));
+            }
+            bytes.extend_from_slice(&chunk);
+            if bytes.len() as u64 > entry.size {
+                return Err(refusal(
+                    "read-changed",
+                    format!("{} grew past its listed {} bytes", entry.path, entry.size),
+                ));
+            }
+            if done == Some(true) {
+                break;
+            }
+        }
+        if bytes.len() as u64 != entry.size || sha256_of(&bytes) != entry.sha256 {
+            return Err(refusal(
+                "read-changed",
+                format!("{} does not match its listed size and sha256", entry.path),
+            ));
+        }
+        Ok(bytes)
     }
 }
 

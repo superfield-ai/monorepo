@@ -1033,6 +1033,7 @@ const READS: &[&str] = &[
     "agent_volume_put",
     "agent_volume_remove",
     "agent_volume_list",
+    "agent_volume_read",
 ];
 
 /// Version 0 operations that name a fork and carry no scope.
@@ -1055,6 +1056,7 @@ const SCOPELESS: &[&str] = &[
     "agent_volume_put",
     "agent_volume_remove",
     "agent_volume_list",
+    "agent_volume_read",
 ];
 
 /// Keys that would run a host command or name a host path or URL.
@@ -1254,7 +1256,8 @@ fn v1_view(top: &serde_json::Map<String, Value>) -> Result<View, Refusal> {
                 q @ ("agent_volume_create"
                 | "agent_volume_put"
                 | "agent_volume_remove"
-                | "agent_volume_list"),
+                | "agent_volume_list"
+                | "agent_volume_read"),
             ),
         ) => q.to_owned(),
         (None, _) => return Err(refuse("op", TOKEN_INVALID)),
