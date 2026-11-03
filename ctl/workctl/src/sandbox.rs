@@ -1336,39 +1336,6 @@ fn sandbox_for_config_in(
     }
 }
 
-/// `ctl-agent-sandbox-on-fastenv`: the agent sandbox switch. Docker, the
-/// default, is `Ok(Docker)`. A selected `fastenv` is refused by name, naming the
-/// first missing native piece, and never falls back to Docker or the host
-/// (`forge_sandbox::native_agent::agent_route`). A ready provider is
-/// `Ok(Fastenv)` and the caller runs the turn on it
-/// (`ctl-native-agent-turn-run`, `native_agent_turn.rs`).
-fn agent_backend_choice(
-    sandbox: &forge_core::SandboxConfig,
-) -> Result<forge_sandbox::native_agent::AgentBackend, String> {
-    agent_backend_decision(sandbox, || {
-        forge_sandbox::native_agent::agent_readiness(
-            &forge_sandbox::native_wire::Probe::from_env(),
-        )
-    })
-}
-
-/// `agent_backend_choice` with the native readiness handed in.
-fn agent_backend_decision(
-    sandbox: &forge_core::SandboxConfig,
-    native_ready: impl FnOnce() -> Result<(), String>,
-) -> Result<forge_sandbox::native_agent::AgentBackend, String> {
-    forge_sandbox::native_agent::agent_route(sandbox, native_ready).map_err(|r| r.to_string())
-}
-
-/// For a caller that has no vendor login profile to build a native turn from:
-/// `Ok` only for Docker. A selected native sandbox is refused by name.
-fn agent_backend_is_docker(sandbox: &forge_core::SandboxConfig) -> Result<(), String> {
-    match agent_backend_choice(sandbox)? {
-        forge_sandbox::native_agent::AgentBackend::Docker => Ok(()),
-        forge_sandbox::native_agent::AgentBackend::Fastenv => Err(native_without_vendor_profile()),
-    }
-}
-
 fn print_agent_backend(sandbox: &forge_core::SandboxConfig) {
     match forge_sandbox::native_agent::selected_agent_backend(sandbox) {
         Ok(forge_sandbox::native_agent::AgentBackend::Docker) => {
@@ -1889,80 +1856,6 @@ fn sandbox_for_vendor_in(
             )
         },
     )
-}
-
-/// Whether a native failure is served by Docker instead. Never, except in the defeat run that shows the
-/// no-silent-fallback test catches it.
-fn native_falls_back_to_docker() -> bool {
-    #[cfg(test)]
-    {
-        NATIVE_FALLS_BACK_TO_DOCKER.with(|d| d.get())
-    }
-    #[cfg(not(test))]
-    {
-        false
-    }
-}
-
-/// [`sandbox_for_vendor_in`] with the environment and the native readiness handed in, so a test decides both.
-fn sandbox_for_vendor_ready(
-    db: &Database,
-    vendor_id: &str,
-    workdir: Option<&PathBuf>,
-    allow_unsandboxed: bool,
-    read_only: bool,
-    env: &dyn Fn(&str) -> Option<String>,
-    native_ready: &dyn Fn() -> Result<(), String>,
-) -> Result<(Option<Vec<String>>, Option<forge_agent::credentials::FetchedLogin>), String> {
-    let (harness, login) = login_identity(db, vendor_id);
-    let login = login.as_deref();
-    if forge_agent::presets::auth_profile(&harness).is_none() {
-        return sandbox_for_config_in(&db.sandbox, workdir, allow_unsandboxed, read_only).map(|s| (s, None));
-    }
-    if !db.sandbox.is_configured() {
-        if allow_unsandboxed {
-            // Refuses a manager source by name: no confined mount to put it in.
-            let profile = forge_agent::credentials::auth_profile_for(&harness, login, env)?
-                .expect("a harness with a preset profile resolves one");
-            let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-            forge_sandbox::check_login(&profile, &home, now)?;
-        }
-        return sandbox_for_config_in(&db.sandbox, workdir, allow_unsandboxed, read_only).map(|s| (s, None));
-    }
-    // Before any login is fetched: a selected native sandbox refuses here, by name, or runs the turn natively.
-    let backend = agent_backend_decision(&db.sandbox, native_ready)?;
-    let Some(workdir) = workdir else {
-        // Says why a sandbox needs a directory, exactly as before.
-        return sandbox_for_config_in(&db.sandbox, None, allow_unsandboxed, read_only).map(|s| (s, None));
-    };
-    if backend == forge_sandbox::native_agent::AgentBackend::Fastenv {
-        if read_only {
-            return Err(forge_sandbox::native_agent::read_only_not_served().to_string());
-        }
-        // The wrapper that runs the turn on the native provider. A refusal is the result: it is never served by
-        // Docker or by the host.
-        match native_agent_wrapper(db, &harness, login, workdir, env) {
-            Ok((argv, lease)) => return Ok((Some(argv), lease)),
-            Err(e) if !native_falls_back_to_docker() => return Err(e),
-            // Only the defeat run gets here: the native failure is served by Docker with the switch cleared.
-            Err(_) => {
-                let mut cleared = db.sandbox.clone();
-                cleared.agent_backend.clear();
-                let (config, lease) =
-                    login_sandbox_config_for_run(&cleared, &harness, login, env, workdir)?;
-                let argv = sandbox_for_config_in(&config, Some(workdir), allow_unsandboxed, read_only)?;
-                return Ok((argv, lease));
-            }
-        }
-    }
-    let (config, lease) =
-        login_sandbox_config_for_run(&db.sandbox, &harness, login, env, workdir)?;
-    let argv = sandbox_for_config_in(&config, Some(workdir), allow_unsandboxed, read_only)?;
-    Ok((argv, lease))
 }
 
 /// [`sandbox_for_vendor`] for every vendor a policy names, so a failover hop
