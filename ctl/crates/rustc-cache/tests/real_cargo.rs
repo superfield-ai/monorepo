@@ -814,3 +814,63 @@ fn a_linked_artifact_cannot_be_overwritten_and_a_tampered_entry_is_rejected() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// `ctl-rustc-cache-out-dir-content-key`: a crate that includes its build
+/// script's output is keyed by that output's content, not by where the
+/// build directory sits.
+fn out_dir_workspace(ws: &Path, generated: &str) {
+    write(
+        &ws.join("Cargo.toml"),
+        "[package]\nname = \"fout\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write(
+        &ws.join("build.rs"),
+        &format!(
+            "fn main() {{\n    let out = std::env::var(\"OUT_DIR\").unwrap();\n    std::fs::write(format!(\"{{out}}/gen.rs\"), {generated:?}).unwrap();\n}}\n"
+        ),
+    );
+    write(
+        &ws.join("src/lib.rs"),
+        "include!(concat!(env!(\"OUT_DIR\"), \"/gen.rs\"));\n",
+    );
+}
+
+#[test]
+fn a_second_build_dir_with_the_same_build_script_output_hits() {
+    let dir = scratch("outdir-hit");
+    let (ws, store) = (dir.join("ws"), dir.join("store"));
+    out_dir_workspace(&ws, "pub fn g() -> u32 { 3 }\n");
+    let cold = build(&ws, &dir.join("t1"), Some(&store), &[]);
+    assert_eq!(cold.misses, vec!["fout"], "hits {:?}", cold.hits);
+    let warm = build(&ws, &dir.join("t2"), Some(&store), &[]);
+    assert_eq!(warm.hits, vec!["fout"], "misses {:?}", warm.misses);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Defeat: a changed build script output misses, and keying on the path
+/// again (`FORGE_RUSTC_CACHE_OUT_DIR=path`) makes the cross-directory build
+/// miss, which is what the hit test above guards.
+#[test]
+fn a_changed_build_script_output_misses_and_path_keying_does_not_cross_dirs() {
+    let dir = scratch("outdir-defeat");
+    let (ws, store) = (dir.join("ws"), dir.join("store"));
+    out_dir_workspace(&ws, "pub fn g() -> u32 { 3 }\n");
+    let cold = build(&ws, &dir.join("t1"), Some(&store), &[]);
+    assert_eq!(cold.misses, vec!["fout"]);
+
+    out_dir_workspace(&ws, "pub fn g() -> u32 { 4 }\n");
+    let changed = build(&ws, &dir.join("t2"), Some(&store), &[]);
+    assert_eq!(changed.misses, vec!["fout"], "hits {:?}", changed.hits);
+
+    let path_keyed = &[("FORGE_RUSTC_CACHE_OUT_DIR", "path")];
+    let a = build(&ws, &dir.join("t3"), Some(&store), path_keyed);
+    assert_eq!(a.misses, vec!["fout"], "hits {:?}", a.hits);
+    let b = build(&ws, &dir.join("t4"), Some(&store), path_keyed);
+    assert_eq!(
+        b.misses,
+        vec!["fout"],
+        "path keying crossed dirs: {:?}",
+        b.hits
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

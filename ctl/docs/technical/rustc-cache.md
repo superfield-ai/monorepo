@@ -232,7 +232,8 @@ Three things deliberately do *not* move:
   `env-dep` lines) and of `--env-set`. Those reach the output as literals
   through `env!`, so a key that ignored where they point would hand the
   restoring side the other side's path. A crate that reads an absolute path
-  out of the environment keeps a path-dependent key and simply misses.
+  out of the environment keeps a path-dependent key and simply misses. The
+  one exception is `OUT_DIR`, below.
 - The dep-info run that lists the inputs to digest gets no mapping: its
   paths have to be the ones on this disk.
 - The dep-info *output*. Cargo reads it the moment the wrapper exits to
@@ -253,6 +254,59 @@ added to rustc. Normalised keys carry one extra field (`paths.rs`'s `RULES`)
 so the two key spaces never mix, which also means an existing store's
 entries are not read by a wrapper that normalises — the first build after
 this landed is cold.
+
+### OUT_DIR is keyed by content (`ctl-rustc-cache-out-dir-content-key`)
+
+Before: `OUT_DIR=<abs path>` was an `env-dep` line hashed raw, so every crate
+with a build script (serde_core, serde, thiserror) missed in a second
+worktree. The path protects against exactly one thing: the value of
+`OUT_DIR` reaching the output as data (`env!("OUT_DIR")` is a string literal
+in the emitted code, so a restored entry would carry the other side's path).
+
+The key now hashes `OUT_DIR` as the build-directory token plus the path
+below it (`/forge/target/debug/build/<pkg>-<hash>/out`) plus a digest of the
+directory's content, **only when all four conditions hold**. Otherwise the
+raw `NAME=value` is keyed, as before, and a new location misses.
+
+1. The value lies under the build directory, so the path rustc embeds for it
+   (spans, debuginfo, `file!()`) is already rewritten to the token by
+   `--remap-path-prefix`. A value outside it, or with remapping off
+   (`FORGE_RUSTC_CACHE_REMAP=0`), stays raw.
+2. The crate's own input files name `OUT_DIR` at least once, and every
+   occurrence, anywhere in any input, is exactly
+   `include!`/`include_str!`/`include_bytes!(concat!(env!("OUT_DIR"), "literal"))`.
+   Then the value only locates a file, whose content is hashed (rule 3) and
+   whose path in the output is the token. Any other use (`env!("OUT_DIR")`
+   alone, `.len()`, `option_env!`, a second `concat!` argument, a mention in
+   a comment, a macro from another crate that expands to it, so no
+   occurrence in the crate's own files) is "other" and misses. This is a
+   lexical check, so it errs towards a miss, never a hit.
+3. The directory holds only regular files and directories. Every relative
+   name and every file's bytes are hashed, raw. A symlink or any other entry
+   keeps the path in the key. A build script that writes an absolute path
+   into its output therefore changes the hash and misses when that path
+   differs: nothing inside `OUT_DIR` is normalised.
+4. Everything else the build script influences is still in the key through
+   its own channel: `cargo:rustc-cfg` and `rustc-link-*` are arguments,
+   `cargo:rustc-env` is another `env-dep` line (raw), a native search dir is
+   hashed by content, and the rustc version, target and flags are fields.
+
+Why equal keys mean equal output: the output is a function of the sources,
+the arguments, the env values, the compiler, and the files read through
+`OUT_DIR`. All are in the key except the `OUT_DIR` path itself, and rule 2
+shows that path is never data, while rule 1 shows the path rustc records is
+the same token on both sides. The restored dep-info is localised back, so
+cargo sees this side's `OUT_DIR`.
+
+`FORGE_RUSTC_CACHE_OUT_DIR=path` keys `OUT_DIR` by path again (the
+pre-change behaviour). Entries keyed before this change are not read for
+such crates: the first build after it is a miss for them.
+
+Tests: `key.rs` (`out_dir_is_keyed_by_content_so_a_second_worktree_hits`,
+`out_dir_stays_path_keyed_when_the_value_could_be_data`,
+`only_include_of_concat_env_out_dir_is_a_safe_use`) and `tests/real_cargo.rs`
+(`a_second_build_dir_with_the_same_build_script_output_hits`,
+`a_changed_build_script_output_misses_and_path_keying_does_not_cross_dirs`).
 
 ## Budget and eviction
 
