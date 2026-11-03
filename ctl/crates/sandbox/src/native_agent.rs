@@ -154,6 +154,24 @@ pub fn agent_route(
     }
 }
 
+/// The refusal for a selected native sandbox reached with no vendor login profile (a run that names no vendor).
+pub fn no_vendor_profile() -> AgentRefusal {
+    refusal(
+        "vendor-has-no-login-profile",
+        "the vendor declares no login profile, so the hosts it needs are unknown",
+    )
+}
+
+/// The refusal for a read-only review run on the native sandbox. The turn's worktree copy is written back, so a
+/// read-only run is not served.
+pub fn read_only_not_served() -> AgentRefusal {
+    refusal(
+        "read-only-not-served",
+        "a read-only review run is not served by the native agent sandbox: its worktree copy is written back. \
+         Clear the switch to review on the Docker sandbox",
+    )
+}
+
 /// The native readiness of the installed provider for an agent job: the CI readiness, then the agent profile and
 /// the vendor endpoint. The first missing piece is the error.
 pub fn agent_readiness(probe: &crate::native_wire::Probe) -> Result<(), String> {

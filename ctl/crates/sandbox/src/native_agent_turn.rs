@@ -47,6 +47,18 @@ use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 
+/// The first argument of workctl's native turn wrapper (`workctl native-agent-turn ...`). `forge-agent` reads it to
+/// stop the wrapper with SIGTERM, not SIGKILL, so the wrapper can stop its job and remove its volumes.
+pub const NATIVE_TURN_SUBCOMMAND: &str = "native-agent-turn";
+/// The wrapper's exit code when it could not show its job and volumes removed (`EX_TEMPFAIL`).
+pub const EXIT_CLEANUP_UNCONFIRMED: i32 = 75;
+/// The wrapper's exit code for a turn cancelled and shown cleaned up (128 + SIGINT, the shell's convention).
+pub const EXIT_CANCELLED: i32 = 130;
+/// The wrapper's exit code for a refusal by name (`EX_CONFIG`).
+pub const EXIT_REFUSED: i32 = 78;
+/// The wrapper's exit code for a turn that started and is not a reply (`EX_SOFTWARE`).
+pub const EXIT_NOT_A_REPLY: i32 = 70;
+
 /// The prompt file in the worktree copy. It is never written back.
 pub const PROMPT_FILE: &str = ".ctl-agent-prompt";
 /// The most changed bytes a turn writes back.
