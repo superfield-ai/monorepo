@@ -37,6 +37,38 @@ struct Rig {
     token: String,
     /// `Config::dir`: the volumes live under `<state>/agent-volumes`.
     state: std::path::PathBuf,
+    server: Arc<wire_server::Server>,
+}
+
+fn peer_of(pid: u32) -> Peer {
+    let seen = fastenv::recovery::observe_proc(Path::new("/proc"), pid)
+        .unwrap()
+        .unwrap();
+    // SAFETY: getuid cannot fail.
+    let uid = unsafe { libc::getuid() };
+    Peer {
+        uid,
+        pid,
+        start_time: seen.start_time,
+        cgroup: seen.cgroup,
+    }
+}
+
+fn grant_of(granted: &[&str]) -> Grant {
+    let set = |v: &[&str]| -> BTreeSet<String> { v.iter().map(|s| s.to_string()).collect() };
+    Grant {
+        ops: set(granted),
+        deployments: set(&[DEPLOYMENT]),
+        services: set(&[JOB]),
+        images: BTreeSet::new(),
+        endpoints: BTreeSet::new(),
+        mounts: BTreeSet::new(),
+        tiers: BTreeSet::new(),
+        profiles: BTreeSet::new(),
+        ceilings: Default::default(),
+        mutation_budget: None,
+        delegate: false,
+    }
 }
 
 fn rig(volumes: bool, granted: &[&str]) -> Rig {
@@ -65,18 +97,7 @@ fn rig(volumes: bool, granted: &[&str]) -> Rig {
         Box::new(host.probe()),
     )
     .unwrap();
-    let pid = std::process::id();
-    let seen = fastenv::recovery::observe_proc(Path::new("/proc"), pid)
-        .unwrap()
-        .unwrap();
-    // SAFETY: getuid cannot fail.
-    let uid = unsafe { libc::getuid() };
-    let peer = Peer {
-        uid,
-        pid,
-        start_time: seen.start_time,
-        cgroup: seen.cgroup,
-    };
+    let peer = peer_of(std::process::id());
     server
         .authority()
         .enroll(Enrollment::controller(
@@ -85,23 +106,9 @@ fn rig(volumes: bool, granted: &[&str]) -> Rig {
             &host_boot_id().unwrap(),
         ))
         .unwrap();
-    let set = |v: &[&str]| -> BTreeSet<String> { v.iter().map(|s| s.to_string()).collect() };
-    let grant = Grant {
-        ops: set(granted),
-        deployments: set(&[DEPLOYMENT]),
-        services: set(&[JOB]),
-        images: BTreeSet::new(),
-        endpoints: BTreeSet::new(),
-        mounts: BTreeSet::new(),
-        tiers: BTreeSet::new(),
-        profiles: BTreeSet::new(),
-        ceilings: Default::default(),
-        mutation_budget: None,
-        delegate: false,
-    };
     let issued = server
         .authority()
-        .issue_root(PRINCIPAL, "job-wire-agent", grant, None, None)
+        .issue_root(PRINCIPAL, "job-wire-agent", grant_of(granted), None, None)
         .expect("issue the caller's token");
     let sock = tmp.path().join("s");
     let listener = fastenv::service::bind(&sock).expect("bind the socket");
@@ -112,6 +119,7 @@ fn rig(volumes: bool, granted: &[&str]) -> Rig {
     Rig {
         token: issued.token.expose().to_owned(),
         state: tmp.path().join("state"),
+        server,
         _tmp: tmp,
         sock,
     }
@@ -353,22 +361,37 @@ fn defeat_run_a_server_without_the_switch_lists_nothing_and_refuses_each_frame()
     assert_eq!(create(&on.sock, &on.token, WT, 10)["ok"], true);
 }
 
-/// The client process. A parent test spawns the test binary on this test with `FE_VOLUME_CHILD` set. It creates
-/// both volumes and then waits to be killed, the way a ctl process dies in the middle of a turn. Without the
-/// variable it does nothing.
+/// The client process. A parent test spawns the test binary on this test with `FE_VOLUME_CHILD` set to the
+/// socket path and the file the token will appear in. The daemon admits only an enrolled peer process, so the
+/// parent enrolls this process under the principal first. It creates both volumes and then waits to be killed,
+/// the way a ctl process dies in the middle of a turn. Without the variable it does nothing.
 #[test]
 fn client_process_for_the_kill_test() {
     let Ok(spec) = std::env::var("FE_VOLUME_CHILD") else {
         return;
     };
-    let (sock, token) = spec.split_once('\n').expect("sock and token");
-    make_turn(Path::new(sock), token);
+    let (sock, token_file) = spec.split_once('\n').expect("sock and token file");
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    let token = loop {
+        if let Ok(t) = std::fs::read_to_string(token_file) {
+            if t.ends_with('\n') {
+                break t.trim().to_owned();
+            }
+        }
+        assert!(std::time::Instant::now() < deadline, "no token arrived");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    make_turn(Path::new(sock), &token);
     std::thread::sleep(Duration::from_secs(600));
 }
 
-/// Spawn the client, wait until its volumes are on disk, then SIGKILL it. No cleanup frame ever runs.
+/// Spawn the client, enroll it, wait until its volumes are on disk, then SIGKILL it. No cleanup frame ever
+/// runs. Afterwards the test process is enrolled again: it is the restarted client.
 fn kill_a_client_mid_turn(r: &Rig) {
     let exe = std::env::current_exe().unwrap();
+    let log = r.state.join("client.log");
+    let token_file = r.state.join("client.token");
+    let out = std::fs::File::create(&log).unwrap();
     let mut child = std::process::Command::new(exe)
         .args([
             "--exact",
@@ -378,12 +401,27 @@ fn kill_a_client_mid_turn(r: &Rig) {
         ])
         .env(
             "FE_VOLUME_CHILD",
-            format!("{}\n{}", r.sock.display(), r.token),
+            format!("{}\n{}", r.sock.display(), token_file.display()),
         )
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
+        .stdout(out.try_clone().unwrap())
+        .stderr(out)
         .spawn()
         .unwrap();
+    let boot = host_boot_id().unwrap();
+    r.server
+        .authority()
+        .enroll(Enrollment::controller(
+            PRINCIPAL,
+            &peer_of(child.id()),
+            &boot,
+        ))
+        .unwrap();
+    let issued = r
+        .server
+        .authority()
+        .issue_root(PRINCIPAL, "job-wire-child", grant_of(&ALL), None, None)
+        .expect("issue the client's token");
+    std::fs::write(&token_file, format!("{}\n", issued.token.expose())).unwrap();
     let deadline = std::time::Instant::now() + Duration::from_secs(60);
     while on_disk(&r.state) != [HOME_VOL, WT] {
         assert!(
@@ -392,12 +430,21 @@ fn kill_a_client_mid_turn(r: &Rig) {
         );
         assert!(
             child.try_wait().unwrap().is_none(),
-            "the client ended on its own"
+            "the client ended on its own: {}",
+            std::fs::read_to_string(&log).unwrap_or_default()
         );
         std::thread::sleep(Duration::from_millis(50));
     }
     child.kill().unwrap();
     child.wait().unwrap();
+    r.server
+        .authority()
+        .enroll(Enrollment::controller(
+            PRINCIPAL,
+            &peer_of(std::process::id()),
+            &boot,
+        ))
+        .unwrap();
 }
 
 #[test]

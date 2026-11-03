@@ -32,6 +32,8 @@ struct Knobs {
     list_other_prefix: bool,
     /// Fail to reply to a remove, as a server that died would.
     drop_reply_on_remove: bool,
+    /// Refuse every put with this name, as a server whose volume filled would.
+    refuse_put: Option<&'static str>,
 }
 
 impl Knobs {
@@ -43,6 +45,7 @@ impl Knobs {
             list_foreign_name: false,
             list_other_prefix: false,
             drop_reply_on_remove: false,
+            refuse_put: None,
         }
     }
     fn without(mut self, op: &str) -> Knobs {
@@ -137,6 +140,9 @@ fn handle(fx: &mut Fx, line: &str) -> Option<Value> {
             ok(json!({"name": answered, "quota_bytes": quota}))
         }
         "agent_volume_put" => {
+            if let Some(f) = fx.k.refuse_put {
+                return Some(refused(f));
+            }
             let Some(vol) = fx.vols.get_mut(&name) else {
                 return Some(refused("volume-absent"));
             };
@@ -167,7 +173,12 @@ fn handle(fx: &mut Fx, line: &str) -> Option<Value> {
                 }
                 "file" => {
                     let off = v["offset"].as_u64().unwrap();
-                    let data = crate::native_ci::unhex(v["data_hex"].as_str().unwrap()).unwrap();
+                    let hex = v["data_hex"].as_str().unwrap();
+                    let data = if hex.is_empty() {
+                        vec![]
+                    } else {
+                        crate::native_ci::unhex(hex).unwrap()
+                    };
                     assert!(data.len() <= CHUNK_BYTES, "a chunk is within the bound");
                     if vol.used + data.len() as u64 > vol.quota {
                         return Some(refused("volume-quota-exceeded"));
@@ -250,7 +261,7 @@ impl Double {
 
 impl WireIo for Double {
     fn exchange(&mut self, line: &str) -> Result<String, WireIoError> {
-        match handle(&mut self.0.lock().unwrap(), line) {
+        match handle(&mut self.0.lock().unwrap_or_else(|p| p.into_inner()), line) {
             Some(r) => Ok(r.to_string()),
             None => Err(WireIoError {
                 sent: true,
@@ -447,7 +458,8 @@ fn a_malformed_answer_is_refused_never_trusted() {
         refusal_name(Double::new(k).host().create_volume("ctl-agent-t-wt", 5)),
         "volume-provider-malformed"
     );
-    let cases: [(fn(&mut Knobs), &str); 3] = [
+    type Turn = fn(&mut Knobs);
+    let cases: [(Turn, &str); 3] = [
         (|k| k.list_incomplete = true, "an incomplete list"),
         (|k| k.list_foreign_name = true, "a name off the prefix"),
         (|k| k.list_other_prefix = true, "a list for another prefix"),
@@ -583,11 +595,13 @@ fn a_panic_mid_turn_removes_both_volumes_over_the_wire() {
 #[test]
 fn a_failed_import_removes_what_was_created() {
     let t = Tree::new("fail-import");
-    let d = Double::new(Knobs::new());
+    let mut k = Knobs::new();
+    k.refuse_put = Some("volume-quota-exceeded");
+    let d = Double::new(k);
     let h = d.host();
-    // A quota below the worktree's size: the server refuses the file and the turn must leave nothing.
+    // The server refuses the first entry: the turn must leave nothing, and the refusal keeps its name.
     assert_eq!(
-        refusal_name(prepare_turn_volumes(&h, &t.req("turn1", 4))),
+        refusal_name(prepare_turn_volumes(&h, &t.req("turn1", 1 << 20))),
         "volume-quota-exceeded"
     );
     assert!(d.names().is_empty(), "leaked: {:?}", d.names());
