@@ -134,7 +134,7 @@ fn read_request(s: &mut TcpStream) -> Option<(String, String, String, String)> {
     }
     let first = head.lines().next()?.to_owned();
     let mut it = first.split_whitespace();
-    let method = it.next()?.to_owned();
+    let method = it.next()?.to_ascii_uppercase();
     let path = it.next()?.to_owned();
     Some((method, path, head, String::from_utf8_lossy(&body).into_owned()))
 }
@@ -545,7 +545,7 @@ fn scripted_turn(vendor: &str, bin: &Path, mode: Mode, edit_word: &str) -> Resul
         if !exit_recorded(&t.rig, Duration::from_secs(120)) {
             let out = t.output();
             t.reap();
-            return Err(format!("the vendor did not end: {out}"));
+            return Err(format!("the vendor did not end: {out}; the model saw {:?}", model.requests()));
         }
         let row = t.rig.row();
         if row["exit"] != json!({"code": 0}) {
@@ -689,14 +689,17 @@ fn agy_prints_its_version_in_the_job_and_a_turn_is_not_observed() {
             "/usr/bin/env".to_string(), "-i".into(), "PATH=/usr/bin:/bin".into(), "HOME=/login".into(),
             bin.display().to_string(), "--version".into(),
         ];
-        let (_inc, pid) = r.start_argv(argv, json!([{"name": home, "path": "/login", "read_only": false}])).expect("start");
+        let (inc, pid) = r.start_argv(argv, json!([{"name": home, "path": "/login", "read_only": false}])).expect("start");
         assert!(exit_recorded(&r, Duration::from_secs(60)));
         assert_eq!(r.row()["exit"], json!({"code": 0}));
         r.wait_for("output", |r| r.frame("agent_output")["ok"] == json!(true));
         let out = r.frame("agent_output");
         let text = String::from_utf8_lossy(&hex_bytes(out["result"]["output_hex"].as_str().unwrap())).to_string();
         assert!(text.trim().chars().next().is_some_and(|c| c.is_ascii_digit()), "{text}");
+        r.mutate(Some(1), Some(&inc), json!({"op":"remove"})).expect("remove");
         assert_eq!(leak_check(&r, pid), Ok(()));
+        let gone = r.frame_with(json!({"query":"agent_volume_remove","name":home}));
+        assert_eq!(gone["result"]["removed"], true, "{gone}");
         eprintln!("VENDOR agy: not observed: Google sign-in, fixed endpoints, no base URL; version {}", text.trim());
     });
 }
