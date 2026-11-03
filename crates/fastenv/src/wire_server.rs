@@ -382,6 +382,10 @@ pub struct Config {
     /// The nesting frames (`nest_wire`). `None` serves none of them and lists none of them in its
     /// capabilities: a client sees nesting as unsupported by name.
     pub nest: Option<Arc<crate::nest_wire::NestService>>,
+    /// The native agent host frames (`agent_wire`): the vendor endpoint declaration, a job's output and its
+    /// descendant inventory. `false` serves none of them and lists none of them in its capabilities: a client
+    /// sees the native agent host as unsupported by name.
+    pub agent: bool,
     /// A test hook. `None` in every served configuration.
     pub crash_at: Option<CrashPoint>,
     /// Which operation `crash_at` fires for. `None` is every operation.
@@ -471,6 +475,7 @@ impl Config {
             readiness_wait_ms: 10_000,
             storage: StorageCapability::PROVEN_TODAY,
             nest: None,
+            agent: false,
             crash_at: None,
             crash_op: None,
             #[cfg(debug_assertions)]
@@ -884,6 +889,13 @@ impl Server {
                 .map(String::from)
                 .into_iter()
                 .chain(cfg.nest.iter().flat_map(|n| n.operations()))
+                .chain(
+                    cfg.agent
+                        .then_some(crate::agent_wire::AGENT_QUERIES)
+                        .into_iter()
+                        .flatten()
+                        .map(String::from),
+                )
                 .collect(),
             // Only what something can carry is advertised. With no relay
             // table configured the ingress and readiness lists are empty, and
@@ -1146,6 +1158,9 @@ impl Server {
             Some("snapshot") => return self.query_snapshot(principal, req),
             Some(q) if crate::nest_wire::is_nest_query(q) => {
                 return self.nest_query(principal, q, req)
+            }
+            Some(q) if crate::agent_wire::is_agent_query(q) => {
+                return self.agent_query(principal, q, req)
             }
             // A stream is not a request with a reply. `serve_connection`
             // dispatches the two stream opens before they reach here, so a
@@ -1586,6 +1601,35 @@ impl Server {
         match nest.query(principal, query, name) {
             Ok(v) => json!({"ok": true, "result": v}),
             Err(f) => Self::nest_fail(f),
+        }
+    }
+
+    // ---- the native agent host frames ---------------------------------------------
+
+    fn agent_query(&self, principal: &str, query: &str, req: &Value) -> Value {
+        use crate::agent_wire::AgentFail;
+        if !self.cfg.agent {
+            return refusal_reply(&Refusal::new(
+                "query",
+                &format!("{query:?} is not a query this server serves"),
+                Some(&format!("query:{query}")),
+            ));
+        }
+        let source = ServerAgentSource {
+            journal: &self.journal,
+            cgroup_root: &self.cfg.cgroup_root,
+            relay: self.cfg.relay.as_deref(),
+            logs: self.logs.as_deref(),
+        };
+        match crate::agent_wire::serve(&source, principal, query, req) {
+            Ok(v) => json!({"ok": true, "result": v}),
+            Err(AgentFail::Refused(r)) => refusal_reply(&r),
+            Err(AgentFail::NotFound(m)) => {
+                json!({"ok": false, "error": {"kind": "not_found", "message": m}})
+            }
+            Err(AgentFail::Failed(m)) => {
+                json!({"ok": false, "error": {"kind": "failed", "message": m}})
+            }
         }
     }
 
@@ -3636,6 +3680,81 @@ fn write_line(w: &mut impl Write, v: &Value) -> io::Result<()> {
     let mut out = serde_json::to_string(v).map_err(io::Error::other)?;
     out.push('\n');
     w.write_all(out.as_bytes())
+}
+
+/// What the daemon knows, as `agent_wire` reads it: the relay table, the journal, the cgroup tree and the log
+/// pipeline's redacted public stream.
+struct ServerAgentSource<'a> {
+    journal: &'a Journal,
+    cgroup_root: &'a std::path::Path,
+    relay: Option<&'a relay::Declarations>,
+    logs: Option<&'a Pipeline>,
+}
+
+impl crate::agent_wire::AgentSource for ServerAgentSource<'_> {
+    fn endpoint(&self, name: &str) -> Option<(String, Vec<String>)> {
+        let d = self.relay?.get(name)?;
+        let hosts = match &d.to {
+            relay::Target::Connect { hosts, .. } => hosts.clone(),
+            _ => vec![],
+        };
+        Some((d.class.name().to_owned(), hosts))
+    }
+
+    fn incarnation(
+        &self,
+        principal: &str,
+        scope: &crate::backend::Scope,
+    ) -> Option<(crate::backend::IncarnationId, crate::backend::Lifecycle)> {
+        self.journal
+            .all_incarnations()
+            .into_iter()
+            .filter(|v| v.principal == principal && &v.scope == scope)
+            .max_by_key(|v| v.generation)
+            .map(|v| (v.id, v.lifecycle))
+    }
+
+    fn output(
+        &self,
+        inc: &crate::backend::IncarnationId,
+    ) -> Result<Option<crate::agent_wire::CapturedOutput>, String> {
+        let Some(pipeline) = self.logs else {
+            return Ok(None);
+        };
+        let Some(start) = pipeline.public_start(inc) else {
+            return Ok(None);
+        };
+        let mut cursor = start;
+        let mut bytes = Vec::new();
+        loop {
+            let batch = pipeline
+                .read_public(&cursor, 64 << 10)
+                .map_err(|e| e.to_string())?;
+            bytes.extend_from_slice(batch.text.as_bytes());
+            let ended = batch.end_of_stream;
+            let advanced = batch.through != cursor.position;
+            cursor.position = batch.through;
+            if ended || !advanced || bytes.len() > crate::agent_wire::MAX_OUTPUT_BYTES {
+                return Ok(Some(crate::agent_wire::CapturedOutput {
+                    bytes,
+                    complete: ended,
+                    gaps: !pipeline.gaps(inc).is_empty(),
+                }));
+            }
+        }
+    }
+
+    fn descendants(
+        &self,
+        inc: &crate::backend::IncarnationId,
+        lifecycle: crate::backend::Lifecycle,
+    ) -> Result<Vec<u32>, String> {
+        crate::agent_wire::inventory_of_dir(
+            &self.cgroup_root.join(crate::journal::cgroup_name(inc)),
+            lifecycle,
+            crate::agent_wire::AgentDefeat::None,
+        )
+    }
 }
 
 fn refusal_reply(r: &Refusal) -> Value {

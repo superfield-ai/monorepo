@@ -58,6 +58,7 @@ pub mod manifest;
 pub mod mount_path;
 // ns — the fastenv-ns launcher: namespaces, mounts, Landlock, seccomp.
 pub mod native_foundation;
+pub mod agent_wire;
 pub mod nest_wire;
 pub mod ns;
 // org_vm — bounded prototype of the optional fastenv-ext-vm org VM profile (fastenv-ext-vm-design).
