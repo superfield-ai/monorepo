@@ -699,3 +699,110 @@ fn defeat_run_skipping_the_reaper_leaks_a_dead_turns_volumes() {
     reap_leftover_turn_volumes(&connect(&path)).unwrap();
     assert!(d.names().is_empty());
 }
+
+// ---- the login home and the read-back (`native-agent-volume-login-and-readback`) ---------------------------------
+
+/// A double for the two new frame shapes only. It answers the documented frames and records what it was sent.
+#[derive(Clone)]
+struct ReadDouble {
+    sent: Arc<Mutex<Vec<Value>>>,
+    /// Pages of tree entries to answer, in order.
+    pages: Arc<Mutex<Vec<Value>>>,
+    file: Vec<u8>,
+}
+
+impl WireIo for ReadDouble {
+    fn exchange(&mut self, line: &str) -> Result<String, WireIoError> {
+        let v: Value = serde_json::from_str(line).unwrap();
+        if v.get("hello").is_some() {
+            let mut k = Knobs::new();
+            k.ops.push("agent_volume_read");
+            return Ok(ok(json!({"version": 1, "capabilities": caps(&k)})).to_string());
+        }
+        self.sent.lock().unwrap().push(v.clone());
+        let r = match (v["query"].as_str().unwrap(), v["what"].as_str()) {
+            ("agent_volume_create", _) => {
+                ok(json!({"name": v["name"], "quota_bytes": v["quota_bytes"],
+                "role": v["role"].as_str().unwrap_or("worktree")}))
+            }
+            ("agent_volume_put", _) => ok(json!({"name": v["name"], "path": v["path"]})),
+            ("agent_volume_read", Some("tree")) => ok(self.pages.lock().unwrap().remove(0)),
+            ("agent_volume_read", Some("file")) => {
+                let off = v["offset"].as_u64().unwrap() as usize;
+                let end = (off + 4).min(self.file.len());
+                ok(
+                    json!({"data_hex": crate::native_ci::hex(&self.file[off..end]),
+                    "complete": end == self.file.len()}),
+                )
+            }
+            other => panic!("{other:?}"),
+        };
+        Ok(r.to_string())
+    }
+}
+
+fn read_host(pages: Vec<Value>, file: &[u8]) -> (WireHost<ReadDouble>, Arc<Mutex<Vec<Value>>>) {
+    let sent = Arc::new(Mutex::new(vec![]));
+    let io = ReadDouble {
+        sent: Arc::clone(&sent),
+        pages: Arc::new(Mutex::new(pages)),
+        file: file.to_vec(),
+    };
+    let h = WireHost::connect(
+        io,
+        TOKEN,
+        vec![],
+        WireScope {
+            deployment_id: "monorepo".into(),
+        },
+    )
+    .unwrap();
+    (h, sent)
+}
+
+#[test]
+fn the_login_is_delivered_only_to_the_login_path_of_a_login_role_volume() {
+    let (h, sent) = read_host(vec![], b"");
+    h.create_login_volume("ctl-agent-t-home", 1 << 20).unwrap();
+    h.deliver_login_file("ctl-agent-t-home", b"synthetic-not-a-login")
+        .unwrap();
+    let sent = sent.lock().unwrap();
+    assert_eq!(sent[0]["role"], "login");
+    assert_eq!(sent[1]["path"], ".claude");
+    assert_eq!(sent[2]["path"], LOGIN_FILE_PATH);
+    assert_eq!(
+        sent[2]["data_hex"],
+        crate::native_ci::hex(b"synthetic-not-a-login")
+    );
+}
+
+#[test]
+fn the_copy_reads_back_across_pages_and_a_file_is_checked_against_its_sha256() {
+    let body = b"edited bytes".to_vec();
+    let sum = sha256_of(&body);
+    let page1 = json!({"entries": [{"path": "a", "kind": "dir", "mode": "755"}], "complete": false, "next": "a"});
+    let page2 = json!({"entries": [{"path": "a/f", "kind": "file", "size": 12, "mode": "644", "sha256": sum}],
+        "complete": true, "next": null});
+    let (h, sent) = read_host(vec![page1, page2], &body);
+    let tree = h.read_tree("ctl-agent-t-wt").unwrap();
+    assert_eq!(tree.len(), 2);
+    assert_eq!(sent.lock().unwrap()[1]["after"], "a");
+    assert_eq!(h.read_file("ctl-agent-t-wt", &tree[1]).unwrap(), body);
+    // Defeat: a listing whose sha256 is not the bytes' is refused.
+    let mut wrong = tree[1].clone();
+    wrong.sha256 = "00".repeat(32);
+    assert_eq!(
+        refusal_name(h.read_file("ctl-agent-t-wt", &wrong)),
+        "read-changed"
+    );
+}
+
+#[test]
+fn a_page_that_does_not_advance_is_refused() {
+    let p = json!({"entries": [], "complete": false, "next": "a"});
+    let (h, _) = read_host(vec![p.clone(), p.clone(), p], b"");
+    assert_eq!(
+        refusal_name(h.read_tree("ctl-agent-t-wt")),
+        "volume-provider-malformed"
+    );
+}

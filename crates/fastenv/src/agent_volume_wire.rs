@@ -37,12 +37,23 @@ use sha2::{Digest, Sha256};
 use crate::backend::Refusal;
 
 /// The volume queries, in the order of the frames.
-pub const AGENT_VOLUME_QUERIES: [&str; 4] = [
+pub const AGENT_VOLUME_QUERIES: [&str; 5] = [
     "agent_volume_create",
     "agent_volume_put",
     "agent_volume_remove",
     "agent_volume_list",
+    "agent_volume_read",
 ];
+/// The one secret path a login-home volume admits: the vendor login, as the owner-run delivery step writes it
+/// (`ctl/crates/agent/src/presets.rs`, `credential_paths`). Exact, case-sensitive, a `file` only. No other
+/// secret path is admitted in any volume, and this one is refused in a worktree-copy volume.
+pub const LOGIN_FILE_PATH: &str = ".claude/.credentials.json";
+/// The volume roles. A worktree copy is the default.
+pub const ROLE_WORKTREE: &str = "worktree";
+pub const ROLE_LOGIN: &str = "login";
+/// The most tree entries one `agent_volume_read` answer carries, and the byte estimate that also stops a page.
+pub const MAX_READ_ENTRIES: usize = 1000;
+pub const MAX_READ_PAGE_BYTES: usize = 512 * 1024;
 /// Every volume name starts with this, so a restart can find the ones a dead turn left.
 pub const VOLUME_PREFIX: &str = "ctl-agent-";
 /// The largest quota a volume can be created with (the worktree copy bound).
@@ -69,6 +80,9 @@ pub enum VolumeDefeat {
     None,
     /// `agent_volume_list` lists nothing, so a restart reaper finds no leftover.
     ListNothing,
+    /// The login file is admitted in every volume, so the worktree copy takes it too. Shows the role check is
+    /// load-bearing.
+    AdmitLoginEverywhere,
 }
 
 /// Why a frame was not served.
@@ -135,6 +149,12 @@ fn valid_name_chars(name: &str) -> bool {
 /// Split a volume-relative path into components. `..`, an absolute path, an empty or `.` component, a NUL and
 /// a secret name are each refused by name.
 fn components_of(path: &str) -> Result<Vec<String>, VolumeFail> {
+    components_checked(path, false)
+}
+
+/// As `components_of`. `login_file` skips the secret check for the path `LOGIN_FILE_PATH` and for nothing else.
+fn components_checked(path: &str, login_file: bool) -> Result<Vec<String>, VolumeFail> {
+    let login_file = login_file && path == LOGIN_FILE_PATH;
     if path.is_empty() || path.len() > MAX_PATH_BYTES || path.contains('\0') {
         return Err(refuse(
             "path-escape",
@@ -153,7 +173,7 @@ fn components_of(path: &str) -> Result<Vec<String>, VolumeFail> {
             c if c.len() > 255 => {
                 return Err(refuse("path-escape", "a component is over 255 bytes"))
             }
-            c if is_secret_name(c) => {
+            c if is_secret_name(c) && !login_file => {
                 return Err(refuse(
                     "path-secret",
                     &format!("{path:?} names a secret `{c}`; it is never stored in a volume"),
@@ -170,6 +190,7 @@ struct Meta {
     quota: u64,
     used: u64,
     entries: u64,
+    login: bool,
 }
 
 impl Meta {
@@ -187,12 +208,15 @@ impl Meta {
             quota: n("quota")?,
             used: n("used")?,
             entries: n("entries")?,
+            // A record without a role is a worktree copy: the login role is never implied.
+            login: v.get("role").and_then(Value::as_str) == Some(ROLE_LOGIN),
         })
     }
 
     fn write(&self, vol: &Path) -> Result<(), VolumeFail> {
         let tmp = vol.join("meta.json.tmp");
-        let body = json!({"quota": self.quota, "used": self.used, "entries": self.entries});
+        let body = json!({"quota": self.quota, "used": self.used, "entries": self.entries,
+            "role": if self.login { ROLE_LOGIN } else { ROLE_WORKTREE }});
         fs::write(&tmp, body.to_string()).map_err(|e| failed("the volume's record", e))?;
         fs::rename(&tmp, vol.join("meta.json")).map_err(|e| failed("the volume's record", e))
     }
@@ -256,6 +280,7 @@ impl VolumeStore {
             "agent_volume_create" => self.create(principal, req),
             "agent_volume_put" => self.put(principal, req),
             "agent_volume_remove" => self.remove(principal, req),
+            "agent_volume_read" => self.read(principal, req),
             _ => self.list(principal, req),
         }
     }
@@ -272,6 +297,17 @@ impl VolumeStore {
                 &format!("a quota of {quota} bytes is not 1 to {MAX_VOLUME_BYTES}"),
             ));
         }
+        let login = match req.get("role") {
+            None => false,
+            Some(Value::String(r)) if r == ROLE_WORKTREE => false,
+            Some(Value::String(r)) if r == ROLE_LOGIN => true,
+            Some(other) => {
+                return Err(refuse(
+                    "volume-role",
+                    &format!("{other} is not `{ROLE_WORKTREE}` or `{ROLE_LOGIN}`"),
+                ))
+            }
+        };
         if self.names(principal)?.len() >= MAX_VOLUMES {
             return Err(refuse(
                 "volume-limit",
@@ -297,6 +333,7 @@ impl VolumeStore {
                 quota,
                 used: 0,
                 entries: 0,
+                login,
             }
             .write(&vol)
         });
@@ -305,7 +342,8 @@ impl VolumeStore {
             let _ = fs::remove_dir_all(&vol);
             return Err(e);
         }
-        Ok(json!({"name": name, "quota_bytes": quota}))
+        Ok(json!({"name": name, "quota_bytes": quota,
+            "role": if login { ROLE_LOGIN } else { ROLE_WORKTREE }}))
     }
 
     fn put(&self, principal: &str, req: &Value) -> Result<Value, VolumeFail> {
@@ -318,12 +356,19 @@ impl VolumeStore {
             .get("path")
             .and_then(Value::as_str)
             .ok_or_else(|| refuse("path", "a put names the entry path"))?;
-        let comps = components_of(path)?;
+        let mut meta = Meta::read(&vol)?;
         let kind = req
             .get("kind")
             .and_then(Value::as_str)
             .ok_or_else(|| refuse("kind", "a put names the entry kind"))?;
-        let mut meta = Meta::read(&vol)?;
+        // The login file is admitted only in a login-home volume, only as a file, only at its exact path.
+        #[allow(unused_mut)]
+        let mut admit_login = meta.login;
+        #[cfg(debug_assertions)]
+        if self.defeat == VolumeDefeat::AdmitLoginEverywhere {
+            admit_login = true;
+        }
+        let comps = components_checked(path, admit_login && kind == "file")?;
         let tree = vol.join("tree");
         // Every parent must already exist as a real directory. A symlink on the way is never followed.
         let mut parent = tree.clone();
@@ -468,6 +513,114 @@ impl VolumeStore {
         Ok(json!({"name": name, "path": path, "used_bytes": meta.used, "entries": meta.entries}))
     }
 
+    /// `agent_volume_read`: the worktree copy back out, so ctl can return the agent's edits. Two modes.
+    /// `what: "tree"` answers a page of the sorted file tree with kind, size, mode and sha256, after `after`.
+    /// `what: "file"` answers one chunk of one regular file. Both validate the whole tree first and refuse by
+    /// name: a login-home volume (the login is never read back), a symlink, a special file, a secret path, a
+    /// path that escapes, a tree over the volume's byte quota or entry bound. Nothing is skipped or clamped.
+    fn read(&self, principal: &str, req: &Value) -> Result<Value, VolumeFail> {
+        let name = Self::name_of(req)?;
+        let vol = self.principal_dir(principal).join(&name);
+        if !vol.is_dir() {
+            return Err(refuse("volume-absent", &format!("{name} does not exist")));
+        }
+        let meta = Meta::read(&vol)?;
+        if meta.login {
+            return Err(refuse(
+                "read-login-volume",
+                "a login-home volume is never read back",
+            ));
+        }
+        let tree = vol.join("tree");
+        let mut found: Vec<(String, TreeItem)> = Vec::new();
+        let mut bytes = 0u64;
+        walk(&tree, "", &mut found, &mut bytes)?;
+        if found.len() as u64 > MAX_ENTRIES {
+            return Err(refuse(
+                "volume-entries-exceeded",
+                &format!("the copy holds {} entries, over {MAX_ENTRIES}", found.len()),
+            ));
+        }
+        if bytes > meta.quota {
+            return Err(refuse(
+                "volume-quota-exceeded",
+                &format!(
+                    "the copy holds {bytes} bytes, over the {} byte quota",
+                    meta.quota
+                ),
+            ));
+        }
+        found.sort_by(|a, b| a.0.cmp(&b.0));
+        match req.get("what").and_then(Value::as_str) {
+            Some("tree") => {
+                let after = req.get("after").and_then(Value::as_str);
+                let mut out = Vec::new();
+                let mut size = 0usize;
+                let mut complete = true;
+                let mut next = Value::Null;
+                for (rel, item) in found
+                    .iter()
+                    .filter(|(rel, _)| after.is_none_or(|a| rel.as_str() > a))
+                {
+                    if !out.is_empty()
+                        && (out.len() >= MAX_READ_ENTRIES || size >= MAX_READ_PAGE_BYTES)
+                    {
+                        complete = false;
+                        break;
+                    }
+                    let entry = item.describe(rel, &tree)?;
+                    size += entry.to_string().len();
+                    next = json!(rel);
+                    out.push(entry);
+                }
+                if complete {
+                    next = Value::Null;
+                }
+                Ok(
+                    json!({"name": name, "what": "tree", "entries": out, "complete": complete,
+                    "next": next, "total_entries": found.len(), "total_bytes": bytes}),
+                )
+            }
+            Some("file") => {
+                let path = req
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| refuse("path", "a file read names the path"))?;
+                components_of(path)?;
+                let offset = req.get("offset").and_then(Value::as_u64).unwrap_or(0);
+                match found.iter().find(|(rel, _)| rel == path) {
+                    Some((_, TreeItem::File { size, .. })) => {
+                        use std::io::{Read, Seek, SeekFrom};
+                        if offset > *size {
+                            return Err(refuse(
+                                "offset-mismatch",
+                                &format!("the file has {size} bytes, the read is at {offset}"),
+                            ));
+                        }
+                        let mut f =
+                            fs::File::open(tree.join(path)).map_err(|e| failed("the file", e))?;
+                        f.seek(SeekFrom::Start(offset))
+                            .map_err(|e| failed("the file", e))?;
+                        let want = (*size - offset).min(MAX_CHUNK_BYTES as u64) as usize;
+                        let mut buf = vec![0u8; want];
+                        f.read_exact(&mut buf).map_err(|e| failed("the file", e))?;
+                        Ok(
+                            json!({"name": name, "what": "file", "path": path, "offset": offset,
+                            "size": size, "data_hex": hex::encode(&buf),
+                            "complete": offset + want as u64 >= *size}),
+                        )
+                    }
+                    Some(_) => Err(refuse("read-not-file", &format!("{path:?} is not a file"))),
+                    None => Err(refuse(
+                        "read-path-absent",
+                        &format!("{path:?} is not in the copy"),
+                    )),
+                }
+            }
+            _ => Err(refuse("what", "a read names `tree` or `file`")),
+        }
+    }
+
     fn remove(&self, principal: &str, req: &Value) -> Result<Value, VolumeFail> {
         let name = Self::name_of(req)?;
         let vol = self.principal_dir(principal).join(&name);
@@ -509,6 +662,109 @@ impl VolumeStore {
             .collect();
         Ok(json!({"prefix": prefix, "volumes": volumes, "complete": true}))
     }
+}
+
+/// What the walk found at one path. Symlinks and special files never get this far: they are refused.
+enum TreeItem {
+    Dir { mode: u32 },
+    File { size: u64, mode: u32 },
+}
+
+impl TreeItem {
+    fn describe(&self, rel: &str, tree: &Path) -> Result<Value, VolumeFail> {
+        Ok(match self {
+            TreeItem::Dir { mode } => {
+                json!({"path": rel, "kind": "dir", "mode": format!("{mode:o}")})
+            }
+            TreeItem::File { size, mode } => {
+                use std::io::Read;
+                let mut f = fs::File::open(tree.join(rel)).map_err(|e| failed("the file", e))?;
+                let mut h = Sha256::new();
+                let mut buf = vec![0u8; 64 * 1024];
+                loop {
+                    let n = f.read(&mut buf).map_err(|e| failed("the file", e))?;
+                    if n == 0 {
+                        break;
+                    }
+                    h.update(&buf[..n]);
+                }
+                json!({"path": rel, "kind": "file", "size": size, "mode": format!("{mode:o}"),
+                    "sha256": hex::encode(h.finalize())})
+            }
+        })
+    }
+}
+
+/// Walk the copy without following a link. A symlink, a special file, a secret name, a name that is not UTF-8
+/// and a path past the bound are each refused by name.
+fn walk(
+    dir: &Path,
+    rel: &str,
+    out: &mut Vec<(String, TreeItem)>,
+    bytes: &mut u64,
+) -> Result<(), VolumeFail> {
+    use std::os::unix::fs::PermissionsExt;
+    let rd = fs::read_dir(dir).map_err(|e| failed("the copy is unreadable", e))?;
+    for entry in rd {
+        let entry = entry.map_err(|e| failed("the copy is unreadable", e))?;
+        let file_name = entry.file_name();
+        let Some(n) = file_name.to_str() else {
+            return Err(refuse(
+                "path-escape",
+                "an entry name in the copy is not UTF-8",
+            ));
+        };
+        let path = if rel.is_empty() {
+            n.to_owned()
+        } else {
+            format!("{rel}/{n}")
+        };
+        if path.len() > MAX_PATH_BYTES {
+            return Err(refuse(
+                "path-escape",
+                "an entry path in the copy is over 4096 bytes",
+            ));
+        }
+        if is_secret_name(n) {
+            return Err(refuse(
+                "path-secret",
+                &format!("{path:?} names a secret `{n}`; it is never read back"),
+            ));
+        }
+        let m = fs::symlink_metadata(entry.path()).map_err(|e| failed("the copy", e))?;
+        let ft = m.file_type();
+        let mode = m.permissions().mode() & 0o7777;
+        if ft.is_symlink() {
+            return Err(refuse(
+                "read-symlink",
+                &format!("{path:?} is a symlink; a symlink is never read back"),
+            ));
+        } else if ft.is_dir() {
+            out.push((path.clone(), TreeItem::Dir { mode }));
+            walk(&entry.path(), &path, out, bytes)?;
+        } else if ft.is_file() {
+            *bytes = bytes.saturating_add(m.len());
+            out.push((
+                path,
+                TreeItem::File {
+                    size: m.len(),
+                    mode,
+                },
+            ));
+        } else {
+            return Err(refuse(
+                "read-special-file",
+                &format!("{path:?} is not a file, a directory or a symlink"),
+            ));
+        }
+        if out.len() as u64 > MAX_ENTRIES {
+            return Err(refuse(
+                "volume-entries-exceeded",
+                &format!("the copy holds more than {MAX_ENTRIES} entries"),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// The root of a store under `Config::dir`. Exposed for tests that inspect the disk.
@@ -846,6 +1102,267 @@ mod tests {
             )
             .unwrap_err(),
             "volume-limit"
+        );
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    const LOGIN: &str = "ctl-agent-t1-home";
+    const FAKE_LOGIN: &[u8] = b"{\"fake\":\"not-a-real-login\"}";
+
+    fn login_vol(s: &VolumeStore) {
+        call(
+            s,
+            "p",
+            "agent_volume_create",
+            json!({"name": LOGIN, "quota_bytes": 4096, "role": "login"}),
+        )
+        .unwrap();
+    }
+
+    fn put_login(s: &VolumeStore, vol: &str) -> Result<Value, String> {
+        let mut r = put(s, vol, ".claude", "dir", json!({}));
+        if r.is_ok() {
+            r = put(
+                s,
+                vol,
+                LOGIN_FILE_PATH,
+                "file",
+                json!({"offset": 0, "data_hex": hex::encode(FAKE_LOGIN)}),
+            );
+        }
+        r
+    }
+
+    /// The isolation property: the login lands in the login volume and is refused in the worktree volume.
+    fn login_isolation_holds(s: &VolumeStore) -> bool {
+        login_vol(s);
+        put_login(s, LOGIN).is_ok() && put_login(s, N).err().as_deref() == Some("path-secret")
+    }
+
+    #[test]
+    fn the_login_file_lands_only_in_the_login_volume() {
+        let (s, d) = made("login", 4096);
+        assert!(login_isolation_holds(&s));
+        let tree = d.join(hex::encode(Sha256::digest(b"p")));
+        assert_eq!(
+            fs::read(tree.join(LOGIN).join("tree").join(LOGIN_FILE_PATH)).unwrap(),
+            FAKE_LOGIN
+        );
+        assert!(!tree.join(N).join("tree/.claude/.credentials.json").exists());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn every_other_secret_path_stays_refused_in_both_volumes() {
+        let (s, d) = made("othersec", 4096);
+        login_vol(&s);
+        for vol in [N, LOGIN] {
+            put(&s, vol, ".claude", "dir", json!({})).unwrap();
+            for p in [
+                ".credentials.json",
+                ".claude/.Credentials.json",
+                ".claude/credentials.json",
+                ".claude/.env",
+                ".claude/id_rsa",
+                ".ssh",
+                ".aws",
+                ".netrc",
+                "x.pem",
+            ] {
+                assert_eq!(
+                    put(&s, vol, p, "file", json!({"offset": 0, "data_hex": "00"})).unwrap_err(),
+                    "path-secret",
+                    "{vol} {p}"
+                );
+            }
+            // The login path as a directory or a symlink is not the login file.
+            for kind in ["dir", "symlink"] {
+                assert_eq!(
+                    put(&s, vol, LOGIN_FILE_PATH, kind, json!({"target": "x"})).unwrap_err(),
+                    "path-secret",
+                    "{vol} {kind}"
+                );
+            }
+        }
+        // A symlink at an ordinary path may not point at the login file.
+        assert_eq!(
+            put(
+                &s,
+                LOGIN,
+                "l",
+                "symlink",
+                json!({"target": LOGIN_FILE_PATH})
+            )
+            .unwrap_err(),
+            "path-secret"
+        );
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_login_volume_is_never_read_back_and_a_bad_role_is_refused() {
+        let (s, d) = made("noread", 4096);
+        login_vol(&s);
+        put_login(&s, LOGIN).unwrap();
+        assert_eq!(
+            call(
+                &s,
+                "p",
+                "agent_volume_read",
+                json!({"name": LOGIN, "what": "tree"})
+            )
+            .unwrap_err(),
+            "read-login-volume"
+        );
+        assert_eq!(
+            call(
+                &s,
+                "p",
+                "agent_volume_create",
+                json!({"name": "ctl-agent-r", "quota_bytes": 1, "role": "root"})
+            )
+            .unwrap_err(),
+            "volume-role"
+        );
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// Defeat run: with the role check removed the login is admitted in the worktree volume too, and the
+    /// isolation property fails.
+    #[test]
+    fn defeat_run_admitting_the_login_everywhere_breaks_isolation() {
+        let (s, d) = made("defl", 4096);
+        assert!(login_isolation_holds(&s));
+        let _ = fs::remove_dir_all(&d);
+        let (_, d2) = made("defl2", 4096);
+        let bad = VolumeStore::new(d2.clone(), VolumeDefeat::AdmitLoginEverywhere);
+        assert!(
+            !login_isolation_holds(&bad),
+            "the defeat must let the worktree volume take the login"
+        );
+        let _ = fs::remove_dir_all(&d2);
+    }
+
+    fn read_tree(s: &VolumeStore, extra: Value) -> Result<Value, String> {
+        let mut v = json!({"name": N, "what": "tree"});
+        for (k, x) in extra.as_object().unwrap() {
+            v[k] = x.clone();
+        }
+        call(s, "p", "agent_volume_read", v)
+    }
+
+    #[test]
+    fn the_copy_reads_back_with_sizes_modes_and_sha256_after_an_edit() {
+        let (s, d) = made("rb", 4096);
+        put(&s, N, "src", "dir", json!({})).unwrap();
+        put(
+            &s,
+            N,
+            "src/a.txt",
+            "file",
+            json!({"offset": 0, "data_hex": hex::encode("hello")}),
+        )
+        .unwrap();
+        let tree = d
+            .join(hex::encode(Sha256::digest(b"p")))
+            .join(N)
+            .join("tree");
+        // The agent edits the copy.
+        fs::write(tree.join("src/a.txt"), b"hello edited").unwrap();
+        fs::write(tree.join("new.txt"), b"new").unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(tree.join("src/a.txt"), fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        let r = read_tree(&s, json!({})).unwrap();
+        let entries = r["entries"].as_array().unwrap();
+        let paths: Vec<_> = entries
+            .iter()
+            .map(|e| e["path"].as_str().unwrap())
+            .collect();
+        assert_eq!(paths, ["new.txt", "src", "src/a.txt"]);
+        assert_eq!(r["complete"], true);
+        let a = &entries[2];
+        assert_eq!(a["size"], 12);
+        assert_eq!(a["sha256"], hex::encode(Sha256::digest(b"hello edited")));
+        assert_eq!(a["mode"], "644");
+        assert_eq!(entries[1]["kind"], "dir");
+        let f = call(
+            &s,
+            "p",
+            "agent_volume_read",
+            json!({"name": N, "what": "file", "path": "src/a.txt", "offset": 6}),
+        )
+        .unwrap();
+        assert_eq!(f["data_hex"], hex::encode("edited"));
+        assert_eq!(f["complete"], true);
+        // A page cursor continues after a path.
+        let p = read_tree(&s, json!({"after": "src"})).unwrap();
+        assert_eq!(p["entries"].as_array().unwrap().len(), 1);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_read_refuses_symlinks_secrets_specials_and_oversize_trees_by_name() {
+        let (s, d) = made("rbref", 8);
+        let tree = d
+            .join(hex::encode(Sha256::digest(b"p")))
+            .join(N)
+            .join("tree");
+        fs::write(tree.join("a"), b"1234").unwrap();
+        assert!(read_tree(&s, json!({})).is_ok());
+        // Over the quota: the agent grew the copy.
+        fs::write(tree.join("big"), b"123456789").unwrap();
+        assert_eq!(
+            read_tree(&s, json!({})).unwrap_err(),
+            "volume-quota-exceeded"
+        );
+        fs::remove_file(tree.join("big")).unwrap();
+        std::os::unix::fs::symlink("/nonexistent/target", tree.join("l")).unwrap();
+        assert_eq!(read_tree(&s, json!({})).unwrap_err(), "read-symlink");
+        fs::remove_file(tree.join("l")).unwrap();
+        fs::write(tree.join(".env"), b"K=1").unwrap();
+        assert_eq!(read_tree(&s, json!({})).unwrap_err(), "path-secret");
+        fs::remove_file(tree.join(".env")).unwrap();
+        // A unix socket is a special file (bind makes no mknod call, which the namespace guardrail forbids).
+        // The socket path is bound through the directory's descriptor to stay under SUN_LEN.
+        let dirf = fs::File::open(&tree).unwrap();
+        let via = format!(
+            "/proc/self/fd/{}/sock",
+            std::os::fd::AsRawFd::as_raw_fd(&dirf)
+        );
+        let sock = std::os::unix::net::UnixListener::bind(via).unwrap();
+        assert_eq!(read_tree(&s, json!({})).unwrap_err(), "read-special-file");
+        drop(sock);
+        fs::remove_file(tree.join("sock")).unwrap();
+        assert!(read_tree(&s, json!({})).is_ok());
+        for (p, want) in [
+            ("../x", "path-escape"),
+            ("/abs/path", "path-escape"),
+            (".env", "path-secret"),
+            ("nope", "read-path-absent"),
+        ] {
+            assert_eq!(
+                call(
+                    &s,
+                    "p",
+                    "agent_volume_read",
+                    json!({"name": N, "what": "file", "path": p})
+                )
+                .unwrap_err(),
+                want,
+                "{p}"
+            );
+        }
+        assert_eq!(
+            call(
+                &s,
+                "p",
+                "agent_volume_read",
+                json!({"name": N, "what": "x"})
+            )
+            .unwrap_err(),
+            "what"
         );
         let _ = fs::remove_dir_all(&d);
     }
