@@ -272,13 +272,21 @@ socket that speaks the documented frames and runs the job's command as a real ch
   receipt green when the check is removed.
 - **The attest frame is ctl's proposal.** fastenv serves no `attest` and has no receipt wire message (seam document,
   "Owner decision state": open). The adapter asks `{"query":"attest","incarnation":...}` only when the server lists
-  `attest` among its operations, and a server without it makes every run `Unknown`. The frame is exercised only
-  against the fixture.
+  `attest` among its operations. A server without it makes every run `Unknown` when a provider key is enrolled.
+  With no key enrolled the observed exit of the exact incarnation is accepted and the evidence is
+  `EvidenceTier::Advisory`, never protected (owner decision, 31 October 2026; feature
+  `ctl-native-wire-limits-and-unattested-runner`). A receipt that is served is checked in full, so a forged or
+  partial receipt stays `Unknown` by name. The frame is exercised only against the fixture.
+- **Every limit is bounded.** `native_wire::limits_of` sends `cpus` (`JOB_CPUS`), `pids` (`DEFAULT_PIDS` when the
+  request names none), memory and disk above zero. The real server refuses `limits.cpus: null` at `prepare` as
+  `unbounded-limit`. `tests/fixtures/native_ci_job_spec.json` pins the spec, and fastenv's `wire_agent_job.rs`
+  drives that file through create and prepare on the real in-process server (advisory evidence).
 - **When `backend_available(Fastenv)` is true.** `native_wire::readiness` is the only authority. It returns true only
   when the adapter is compiled in, the installed launcher at `/usr/local/libexec/fastenv/fastenv-ns` lists `barrier`
   and `map-user`, a grant token is provided (`FASTENV_GRANT_TOKEN_FILE`), and a server on `FASTENV_SOCKET` (default
   `/var/lib/fastenv/service/fastenv.sock`) negotiates version 1 and lists `create`, `prepare`, `activate`, `stop`,
-  `remove`, the profile `native-worker`, the tier `grant`, a hard disk bound, volume mounts and `attest`. Otherwise
+  `remove`, the profile `native-worker`, the tier `grant`, a hard disk bound and volume mounts. `attest` is not required: without it `Ready::attested` is false and every
+  run is advisory. Otherwise
   the refusal text of `missing_message` names the first missing piece. On the development host the answer is false:
   the installed server serves version 0 only and no operator command issues a token.
 - **A ready backend is still not an argv.** `confine_ci` answers a selected `fastenv` with

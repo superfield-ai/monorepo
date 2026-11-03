@@ -6,8 +6,8 @@
 
 use super::*;
 use crate::native_ci::{
-    run_native_ci_job, test_keys, Defeat, NativeApproval, NativeCiOutcome, NativeCiRequest,
-    NativeGrant, NativeMount, NativeReceipt, RunEnv, DEFEAT, NATIVE_CI_PROFILE,
+    run_native_ci_job, test_keys, Defeat, EvidenceTier, NativeApproval, NativeCiOutcome,
+    NativeCiRequest, NativeGrant, NativeMount, NativeReceipt, RunEnv, DEFEAT, NATIVE_CI_PROFILE,
 };
 use std::collections::HashMap;
 use std::num::NonZeroU64;
@@ -28,6 +28,8 @@ static NEXT: AtomicU32 = AtomicU32::new(0);
 enum FxReceipt {
     Good,
     Forged,
+    /// A receipt object with fields missing.
+    Partial,
 }
 
 struct Svc {
@@ -164,9 +166,13 @@ fn handle(fx: &mut Fx, line: &str) -> Value {
             let profile = svc.spec["profile"].as_str().unwrap_or("");
             let digest = svc.spec["image"]["digest"].as_str().unwrap_or("");
             let r = NativeReceipt::seal(&fx.sha, inc, profile, digest, fx.epoch, code as i32);
+            if fx.receipt == FxReceipt::Partial {
+                return ok(json!({"receipt": {"version": 1, "exit_code": code}}));
+            }
             let r = match fx.receipt {
                 FxReceipt::Good => r.signed_by(test_keys::KEY_ID, test_keys::provider_pair()),
                 FxReceipt::Forged => r.signed_by(test_keys::KEY_ID, test_keys::stranger_pair()),
+                FxReceipt::Partial => unreachable!("answered above"),
             };
             return ok(json!({"receipt": serde_json::from_slice::<Value>(&r.to_bytes()).unwrap()}));
         }
@@ -195,6 +201,19 @@ fn handle(fx: &mut Fx, line: &str) -> Value {
             json!({"generation": 1})
         }
         Some("prepare") => {
+            // The real server's rule (`quota::admission::workload_request`): every bound present, finite and
+            // above zero, or the workload is refused as `unbounded-limit`, naming the field.
+            if let Some(svc) = fx.services.get(&sid) {
+                let l = &svc.spec["limits"];
+                for key in ["memory_bytes", "cpus", "pids", "disk_bytes"] {
+                    if !l[key].as_f64().is_some_and(|n| n.is_finite() && n > 0.0) {
+                        return refused(
+                            &format!("limits.{key}"),
+                            "unbounded-limit: a workload must declare a limit above zero",
+                        );
+                    }
+                }
+            }
             fx.incarnations += 1;
             let inc = format!("00000000-0000-0000-0000-{:012}", fx.incarnations);
             let Some(svc) = fx.services.get_mut(&sid) else {
@@ -347,6 +366,33 @@ fn approval() -> NativeApproval {
         endpoints: vec!["registry".into()],
         provider_key: Some(test_keys::provider_key()),
     }
+}
+
+/// An approval with no provider key enrolled: the operator asked for no attestation.
+fn approval_unattested() -> NativeApproval {
+    NativeApproval {
+        provider_key: None,
+        ..approval()
+    }
+}
+
+fn run_with(
+    approval: &NativeApproval,
+    host: &WireHost<UnixLines>,
+    req: &NativeCiRequest,
+) -> NativeCiOutcome {
+    let now = now_secs;
+    let pause = || std::thread::sleep(Duration::from_millis(20));
+    run_native_ci_job(
+        host,
+        req,
+        approval,
+        &RunEnv {
+            now_secs: &now,
+            pause: &pause,
+            cancelled: &never,
+        },
+    )
 }
 
 fn now_secs() -> u64 {
@@ -627,6 +673,148 @@ fn a_server_that_serves_no_attest_can_never_make_a_run_green() {
     assert!(!out.is_green());
 }
 
+// ---- limits against the server's bound rule ----------------------------------------------------------------
+
+/// The request the golden spec file `tests/fixtures/native_ci_job_spec.json` is made from. fastenv's
+/// `wire_agent_job.rs` reads the same file and drives it through create and prepare on the real in-process server.
+fn golden_request() -> NativeCiRequest {
+    NativeCiRequest {
+        image_digest: format!("sha256:{}", "e".repeat(64)),
+        command: vec!["/bin/sh".into(), "-c".into(), "exec sleep 600".into()],
+        env: vec![],
+        mounts: vec![],
+        egress: vec![],
+        ..request("unused")
+    }
+}
+
+#[test]
+fn the_job_spec_is_the_golden_file_the_real_server_test_drives() {
+    let s = serve(true, true);
+    let spec = host(&s).spec(&golden_request());
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/native_ci_job_spec.json");
+    let golden: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(
+        spec, golden,
+        "ctl's job spec drifted from the file the real server accepts at prepare; update both on purpose"
+    );
+}
+
+#[test]
+fn every_limit_ctl_sends_is_bounded_even_when_the_request_names_no_pids() {
+    let mut r = request("unused");
+    r.pids = None;
+    let l = limits_of(&r);
+    for key in [
+        "memory_bytes",
+        "cpus",
+        "pids",
+        "disk_bytes",
+        "wall_clock_secs",
+    ] {
+        assert!(l[key].as_f64().is_some_and(|n| n > 0.0), "{key}: {l}");
+    }
+    assert_eq!(l["cpus"], json!(JOB_CPUS));
+}
+
+#[test]
+fn a_job_with_bounded_limits_is_accepted_at_prepare() {
+    let s = serve(true, true);
+    let out = run_real(&host(&s), &request("exit 0 # bounded"), &never);
+    assert!(out.is_green(), "{out:?}");
+}
+
+/// Defeat run: the old spec, `limits.cpus: null`, is refused at prepare by field name.
+#[test]
+fn defeat_run_limits_cpus_null_is_refused_at_prepare_by_name() {
+    let s = serve(true, true);
+    let h = host(&s);
+    let mut spec = h.spec(&request("exit 0 # nullcpus"));
+    spec["limits"]["cpus"] = Value::Null;
+    h.submit(
+        "nullcpus",
+        "create",
+        None,
+        json!({"op": "create", "spec": spec}),
+    )
+    .expect("create is recorded");
+    let err = h
+        .submit("nullcpus", "prepare", None, json!({"op": "prepare"}))
+        .unwrap_err();
+    assert!(
+        matches!(&err, HostError::Unsupported { field, reason }
+            if field == "limits.cpus" && reason.contains("unbounded-limit")),
+        "{err:?}"
+    );
+}
+
+// ---- an unattested run is advisory ---------------------------------------------------------------------------
+
+fn tier_of(o: &NativeCiOutcome) -> EvidenceTier {
+    match o {
+        NativeCiOutcome::Passed(e) | NativeCiOutcome::Failed { evidence: e, .. } => e.tier,
+        other => panic!("no evidence: {other:?}"),
+    }
+}
+
+#[test]
+fn a_server_with_no_attest_and_no_enrolled_key_gives_advisory_evidence_never_protected() {
+    let s = serve(false, true);
+    let out = run_with(&approval_unattested(), &host(&s), &request("exit 0 # adv"));
+    assert!(out.is_green(), "{out:?}");
+    assert_eq!(tier_of(&out), EvidenceTier::Advisory);
+    assert_eq!(tier_of(&out).label(), "advisory");
+    assert!(!format!("{out:?}").to_lowercase().contains("protected"));
+    let failed = run_with(&approval_unattested(), &host(&s), &request("exit 3 # adv"));
+    assert!(
+        matches!(&failed, NativeCiOutcome::Failed { code: 3, .. }),
+        "{failed:?}"
+    );
+    assert_eq!(tier_of(&failed), EvidenceTier::Advisory);
+}
+
+/// Defeat run: with the label forced, an unattested job claims the stronger tier, and the tier assertion above
+/// would fail.
+#[test]
+fn defeat_run_labelling_an_unattested_job_attested_fails_the_tier_test() {
+    let g = DefeatGuard::set(Defeat::LabelUnattestedAttested);
+    let s = serve(false, true);
+    let out = run_with(&approval_unattested(), &host(&s), &request("exit 0 # lab"));
+    drop(g);
+    assert_ne!(tier_of(&out), EvidenceTier::Advisory, "{out:?}");
+}
+
+#[test]
+fn a_signed_receipt_is_attested_and_a_missing_one_with_a_key_enrolled_is_unknown() {
+    let s = serve(true, true);
+    let out = run_real(&host(&s), &request("exit 0 # att"), &never);
+    assert_eq!(tier_of(&out), EvidenceTier::Attested);
+    let s2 = serve(false, true);
+    let out = run_real(&host(&s2), &request("exit 0 # keyed"), &never);
+    assert!(matches!(out, NativeCiOutcome::Unknown(_)), "{out:?}");
+}
+
+#[test]
+fn a_forged_or_partial_receipt_is_still_refused_by_name_with_no_key_enrolled() {
+    let s = serve(true, true);
+    s.state.lock().unwrap().receipt = FxReceipt::Forged;
+    let out = run_with(&approval_unattested(), &host(&s), &request("exit 0 # f"));
+    assert!(
+        matches!(&out, NativeCiOutcome::Unknown(m) if m.contains("not authenticated")),
+        "{out:?}"
+    );
+    let s = serve(true, true);
+    s.state.lock().unwrap().receipt = FxReceipt::Partial;
+    for a in [approval_unattested(), approval()] {
+        let out = run_with(&a, &host(&s), &request("exit 0 # p"));
+        assert!(
+            matches!(&out, NativeCiOutcome::Unknown(m) if m.contains("receipt lacks")),
+            "{out:?}"
+        );
+    }
+}
+
 #[test]
 fn a_reply_that_does_not_answer_the_request_sent_is_unknown() {
     let s = serve(true, true);
@@ -705,14 +893,15 @@ fn readiness_is_ok_only_with_every_piece_and_names_the_missing_one_otherwise() {
         },
         "`map-user`",
     );
+    // `attest` is not required (owner decision, 31 October 2026): the backend is ready and advisory only.
     let no_attest = serve(false, true);
-    miss(
-        &Probe {
-            socket: no_attest.path.clone(),
-            ..probe.clone()
-        },
-        "attest",
-    );
+    let advisory = readiness(&Probe {
+        socket: no_attest.path.clone(),
+        ..probe.clone()
+    })
+    .expect("a server with no attest is ready for advisory evidence");
+    assert!(!advisory.attested);
+    assert!(ready.attested);
     let no_volumes = serve(true, false);
     miss(
         &Probe {

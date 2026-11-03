@@ -25,6 +25,12 @@
 //! under the operator-enrolled provider key ([`ProviderKey`], carried by [`NativeApproval`]) authenticates the
 //! provider. No enrolled key, a key id that differs, and a forged signature are never green.
 //!
+//! **An unattested run is advisory.** Owner decision, 31 October 2026: protected proof is not required. When the
+//! provider serves no receipt and no provider key is enrolled, the observed exit of the exact incarnation is
+//! accepted and the evidence is labelled [`EvidenceTier::Advisory`]. It is never labelled protected. A receipt
+//! that is served is still checked in full: a partial, replayed or forged receipt is `Unknown` by name, and with
+//! a key enrolled a missing receipt is `Unknown` too.
+//!
 //! The adapter to fastenv's version 1 wire protocol is `native_wire.rs`. What this file does not claim: a real
 //! toolchain image on the native server and a real kill of the controller process. See the design document,
 //! "Not observed".
@@ -379,9 +385,32 @@ pub enum NativeCiOutcome {
     Cancelled { started: bool, stopped: bool },
 }
 
+/// The tier a native run's evidence is recorded at (owner decision, 31 October 2026: protected proof is not
+/// required, a record names its true tier). There is deliberately no `Protected` variant here: this adapter
+/// cannot prove a protected runner, so it can never label evidence that way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EvidenceTier {
+    /// The exit is bound to a receipt that verifies under the enrolled provider key.
+    Attested,
+    /// The provider observed the exact incarnation's exit and served no receipt. Advisory evidence.
+    Advisory,
+}
+
+impl EvidenceTier {
+    /// The word a run record carries.
+    pub fn label(self) -> &'static str {
+        match self {
+            EvidenceTier::Attested => "attested",
+            EvidenceTier::Advisory => "advisory",
+        }
+    }
+}
+
 /// The exact facts a green or failed run is bound to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NativeCiEvidence {
+    /// How the exit was proved. An unattested run is `Advisory`, never anything stronger.
+    pub tier: EvidenceTier,
     pub sha: String,
     pub incarnation: String,
     pub profile: String,
@@ -457,6 +486,8 @@ pub(crate) enum Defeat {
     AcceptAnySignature,
     /// Skip the approved mount and endpoint check.
     RelaxScope,
+    /// Label an unattested run as attested.
+    LabelUnattestedAttested,
 }
 
 #[cfg(test)]
@@ -727,7 +758,12 @@ fn settled(
             Some(HostExit::Unobserved) | None => {
                 #[cfg(test)]
                 if defeat() == Defeat::GreenFromMissingExit {
-                    return Some(NativeCiOutcome::Passed(evidence(request, incarnation, 0)));
+                    return Some(NativeCiOutcome::Passed(evidence(
+                        request,
+                        incarnation,
+                        0,
+                        EvidenceTier::Attested,
+                    )));
                 }
                 NativeCiOutcome::Unknown("the job ended and the provider observed no exit".into())
             }
@@ -735,8 +771,14 @@ fn settled(
     }
 }
 
-fn evidence(request: &NativeCiRequest, incarnation: &str, code: i32) -> NativeCiEvidence {
+fn evidence(
+    request: &NativeCiRequest,
+    incarnation: &str,
+    code: i32,
+    tier: EvidenceTier,
+) -> NativeCiEvidence {
     NativeCiEvidence {
+        tier,
         sha: request.sha.clone(),
         incarnation: incarnation.into(),
         profile: request.profile.clone(),
@@ -758,6 +800,28 @@ fn bound_exit(
     let bytes = match host.receipt(incarnation) {
         Ok(Some(b)) => b,
         Ok(None) => return NativeCiOutcome::Unknown("the exit has no receipt".into()),
+        // The provider serves no receipt at all. With no provider key enrolled the operator asked for no
+        // attestation, so the observed exit of the exact incarnation is advisory evidence (owner decision,
+        // 31 October 2026). With a key enrolled a receipt is required, so a provider that stops serving one
+        // cannot downgrade the run.
+        Err(HostError::Unsupported { field, .. })
+            if field == "receipt" && approval.provider_key.is_none() =>
+        {
+            #[cfg(test)]
+            let tier = if defeat() == Defeat::LabelUnattestedAttested {
+                EvidenceTier::Attested
+            } else {
+                EvidenceTier::Advisory
+            };
+            #[cfg(not(test))]
+            let tier = EvidenceTier::Advisory;
+            let evidence = evidence(request, incarnation, code, tier);
+            return if code == 0 {
+                NativeCiOutcome::Passed(evidence)
+            } else {
+                NativeCiOutcome::Failed { code, evidence }
+            };
+        }
         Err(e) => return NativeCiOutcome::Unknown(format!("the receipt could not be read: {e:?}")),
     };
     let receipt = match NativeReceipt::parse(&bytes) {
@@ -776,7 +840,7 @@ fn bound_exit(
     if let Some(why) = receipt.authenticate(key) {
         return NativeCiOutcome::Unknown(why);
     }
-    let evidence = evidence(request, incarnation, code);
+    let evidence = evidence(request, incarnation, code, EvidenceTier::Attested);
     if code == 0 {
         NativeCiOutcome::Passed(evidence)
     } else {

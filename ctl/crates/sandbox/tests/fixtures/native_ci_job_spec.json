@@ -1,0 +1,13 @@
+{
+  "image": { "repository": "registry.example/ci", "digest": "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee" },
+  "command": ["/bin/sh", "-c", "exec sleep 600"],
+  "env": {},
+  "network": { "egress": [], "ingress": [] },
+  "limits": { "memory_bytes": 4294967296, "cpus": 2.0, "pids": 512, "disk_bytes": 8589934592, "wall_clock_secs": 30 },
+  "tier": "grant",
+  "profile": "native-worker",
+  "credentials": { "mode": "none" },
+  "volumes": [],
+  "files": [],
+  "readiness": null
+}

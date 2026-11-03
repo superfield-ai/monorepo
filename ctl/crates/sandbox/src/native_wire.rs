@@ -18,7 +18,11 @@
 //! - `receipt` asks the server to `attest` the exit. fastenv serves no `attest` yet (seam document, "Owner
 //!   decision state": the receipt wire message is an open owner decision). The frame used here is ctl's proposal
 //!   and is exercised only against the fixture server. Against a server that does not advertise `attest` the
-//!   answer is `Unsupported`, which the runner turns into `Unknown`, never green.
+//!   answer is `Unsupported`. With a provider key enrolled the runner turns that into `Unknown`, never green.
+//!   With none enrolled the observed exit is advisory evidence (owner decision, 31 October 2026), labelled so.
+//! - `spec` sends every limit bounded (`limits_of`): the real server refuses a null `limits.cpus` at `prepare`
+//!   as `unbounded-limit`. `tests/fixtures/native_ci_job_spec.json` is the spec fastenv's own test drives through
+//!   create and prepare on the real server.
 //!
 //! The scheme of a frame that carries a secret: the grant token is read from a file by the caller and is never
 //! logged, never put in an error and never put in an outcome.
@@ -475,7 +479,7 @@ impl<T: WireIo> WireHost<T> {
         .map(|_| ())
     }
 
-    fn spec(&self, r: &NativeCiRequest) -> Value {
+    pub(crate) fn spec(&self, r: &NativeCiRequest) -> Value {
         let env: serde_json::Map<String, Value> = r
             .env
             .iter()
@@ -486,13 +490,7 @@ impl<T: WireIo> WireHost<T> {
             "command": r.command,
             "env": env,
             "network": { "egress": r.egress, "ingress": [] },
-            "limits": {
-                "memory_bytes": r.memory_bytes,
-                "cpus": Value::Null,
-                "pids": r.pids,
-                "disk_bytes": r.storage_bytes,
-                "wall_clock_secs": r.wall_clock_secs,
-            },
+            "limits": limits_of(r),
             "tier": "grant",
             "profile": r.profile,
             "credentials": { "mode": "none" },
@@ -503,6 +501,23 @@ impl<T: WireIo> WireHost<T> {
             "readiness": Value::Null,
         })
     }
+}
+
+/// CPUs a native job is given. The real server admits a workload only with every bound above zero
+/// (`limits.cpus: unbounded-limit` otherwise), so no limit is ever sent as null.
+pub const JOB_CPUS: f64 = 2.0;
+/// Process bound when the request names none. See [`JOB_CPUS`].
+pub const DEFAULT_PIDS: u64 = 1024;
+
+/// The `limits` object of a job spec: every bound present and above zero.
+pub fn limits_of(r: &NativeCiRequest) -> Value {
+    json!({
+        "memory_bytes": r.memory_bytes,
+        "cpus": JOB_CPUS,
+        "pids": r.pids.filter(|n| *n > 0).unwrap_or(DEFAULT_PIDS),
+        "disk_bytes": r.storage_bytes,
+        "wall_clock_secs": r.wall_clock_secs,
+    })
 }
 
 fn map_lifecycle(s: &str) -> HostPhase {
@@ -700,6 +715,8 @@ pub fn launcher_features(launcher: &Path) -> Result<Vec<String>, String> {
 /// What a ready backend proved.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Ready {
+    /// The server serves `attest`. When false every run is advisory evidence.
+    pub attested: bool,
     pub launcher_features: Vec<String>,
     pub capabilities: WireCapabilities,
 }
@@ -768,10 +785,10 @@ pub fn readiness(probe: &Probe) -> Result<Ready, String> {
             "missing piece: volume mounts (the server's capabilities do not report them)".into(),
         );
     }
-    if !caps.lists("attest") {
-        return Err("missing piece: attest (the server serves no provider-signed receipt)".into());
-    }
+    // `attest` is not required (owner decision, 31 October 2026): a server that serves none runs jobs whose
+    // evidence is advisory. `Ready::attested` says which tier the backend can offer.
     Ok(Ready {
+        attested: caps.lists("attest"),
         launcher_features: features,
         capabilities: caps,
     })
