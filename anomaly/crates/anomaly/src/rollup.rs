@@ -434,9 +434,10 @@ pub const PRUNE_SQL: &str = "delete from episodes.error_rollups where bucket_min
 pub const PRUNE_TENANT_SQL: &str =
     "delete from episodes.error_rollups where tenant = $1 and bucket_min < $2::bigint";
 
-/// The raw error spans after the key `($1, $2)` in `(trace_id, span_id)` order, `$3` at most. Columns are those
-/// of the trace query's span select.
-pub const REBUILD_SPANS_SQL: &str = "select trace_id, span_id, parent_span_id, name, kind::text, start_unix_nano::text, end_unix_nano::text, status_code::text, status_message, attributes::text, resource::text, events::text from episodes.spans where (trace_id, span_id) > ($1, $2) and (status_code = 2 or events @> '[{\"name\": \"exception\"}]'::jsonb) order by trace_id, span_id limit $3::bigint";
+/// The raw error spans after the key `($1, $2, $3)` in `(tenant, trace_id, span_id)` order, the order of the
+/// primary key, `$4` at most. Columns are those of the trace query's span select, then the row's tenant. The
+/// tenant is part of the key because two tenants may hold the same trace and span ids.
+pub const REBUILD_SPANS_SQL: &str = "select trace_id, span_id, parent_span_id, name, kind::text, start_unix_nano::text, end_unix_nano::text, status_code::text, status_message, attributes::text, resource::text, events::text, tenant from episodes.spans where (tenant, trace_id, span_id) > ($1, $2, $3) and (status_code = 2 or events @> '[{\"name\": \"exception\"}]'::jsonb) order by tenant, trace_id, span_id limit $4::bigint";
 /// The raw ERROR or higher logs after id `$1`, `$2` at most. The id comes first, then the trace query's log columns.
 pub const REBUILD_LOGS_SQL: &str = "select id::text, time_unix_nano::text, severity_number::text, severity_text, body, trace_id, span_id, attributes::text, resource::text from episodes.logs where id > $1::bigint and severity_number >= 17 order by id limit $2::bigint";
 
@@ -453,16 +454,21 @@ pub fn rebuild(c: &mut dyn Session) -> Result<Rebuilt, StoreError> {
     c.execute_params(CLEAR_SQL, &[])?;
     let mut out = Rebuilt::default();
     let limit = REBUILD_PAGE.to_string();
-    let (mut trace, mut span) = (String::new(), String::new());
+    let (mut tenant, mut trace, mut span) = (String::new(), String::new(), String::new());
     loop {
         let rows = c.query(
             REBUILD_SPANS_SQL,
-            &[Some(&trace), Some(&span), Some(&limit)],
+            &[Some(&tenant), Some(&trace), Some(&span), Some(&limit)],
         )?;
         let got = rows.len();
         let mut pending = Pending::default();
-        for row in rows {
+        for mut row in rows {
+            let row_tenant = row
+                .pop()
+                .flatten()
+                .ok_or_else(|| StoreError::new(None, "span row without tenant"))?;
             let s = parse_span(&row).map_err(|e| StoreError::new(None, e.to_string()))?;
+            tenant = row_tenant;
             trace = s.trace_id.clone();
             span = s.span_id.clone();
             pending.add_span(&s);

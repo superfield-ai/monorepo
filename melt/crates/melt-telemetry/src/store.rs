@@ -89,6 +89,15 @@ pub fn metric_query(pool: Pool) -> anomaly::metrics::MetricQuery {
     anomaly::metrics::MetricQuery::new(Box::new(PgDatabase(pool)))
 }
 
+/// The analysis cursor on `melt-pg`. `pool` connects as the app role, which reads spans and reads, inserts, and
+/// updates the cursor row.
+pub fn analyzer(
+    pool: Pool,
+    config: anomaly::analysis::AnalysisConfig,
+) -> Result<anomaly::analysis::Analyzer, anomaly::analysis::AnalysisError> {
+    anomaly::analysis::Analyzer::new(Box::new(PgDatabase(pool)), config)
+}
+
 /// The agent reading surface (`melt telemetry top|findings|search|trace|explain|changes`) on `melt-pg`. `pool`
 /// connects as a role that may read `episodes`. `now_unix_nano` ends every window of the run.
 pub fn agent(pool: Pool, now_unix_nano: i64) -> anomaly::agent::Agent {

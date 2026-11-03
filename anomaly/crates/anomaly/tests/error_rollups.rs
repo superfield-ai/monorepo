@@ -77,6 +77,14 @@ fn is_error(s: &SpanRow) -> bool {
     rollup::is_error_span(s)
 }
 
+fn tenant_col(s: &SpanRow) -> String {
+    s.resource
+        .get("tenant.id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string()
+}
+
 fn span_cols(s: &SpanRow) -> Vec<Option<String>> {
     vec![
         Some(s.trace_id.clone()),
@@ -91,6 +99,7 @@ fn span_cols(s: &SpanRow) -> Vec<Option<String>> {
         Some(s.attributes.to_string()),
         Some(s.resource.to_string()),
         Some(s.events.to_string()),
+        Some(tenant_col(s)),
     ]
 }
 
@@ -344,14 +353,20 @@ impl Session for Sess<'_> {
             return Ok(out);
         }
         if sql == REBUILD_SPANS_SQL {
-            let key = (p[0].unwrap().to_string(), p[1].unwrap().to_string());
-            let limit: usize = p[2].unwrap().parse().unwrap();
+            let key = (
+                p[0].unwrap().to_string(),
+                p[1].unwrap().to_string(),
+                p[2].unwrap().to_string(),
+            );
+            let limit: usize = p[3].unwrap().parse().unwrap();
             let mut spans: Vec<&SpanRow> = st
                 .spans
                 .iter()
-                .filter(|s| is_error(s) && (s.trace_id.clone(), s.span_id.clone()) > key)
+                .filter(|s| {
+                    is_error(s) && (tenant_col(s), s.trace_id.clone(), s.span_id.clone()) > key
+                })
                 .collect();
-            spans.sort_by_key(|s| (s.trace_id.clone(), s.span_id.clone()));
+            spans.sort_by_key(|s| (tenant_col(s), s.trace_id.clone(), s.span_id.clone()));
             let out: Vec<_> = spans.into_iter().take(limit).map(span_cols).collect();
             st.raw_rows_read += out.len();
             return Ok(out);
@@ -763,16 +778,20 @@ fn defeat_a_raw_scan_reads_rows_in_proportion_to_volume() {
         ingest(&store, &hot(n, 30));
         let mut s = Sess(&fake);
         let mut total = 0;
-        let (mut t, mut sp) = (String::new(), String::new());
+        let (mut tn, mut t, mut sp) = (String::new(), String::new(), String::new());
         loop {
             let rows = s
-                .query(REBUILD_SPANS_SQL, &[Some(&t), Some(&sp), Some("5000")])
+                .query(
+                    REBUILD_SPANS_SQL,
+                    &[Some(&tn), Some(&t), Some(&sp), Some("5000")],
+                )
                 .unwrap();
             total += rows.len();
             match rows.last() {
                 Some(last) if rows.len() == 5000 => {
                     t = last[0].clone().unwrap();
                     sp = last[1].clone().unwrap();
+                    tn = last[12].clone().unwrap();
                 }
                 _ => break,
             }
