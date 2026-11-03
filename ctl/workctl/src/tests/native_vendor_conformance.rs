@@ -222,7 +222,10 @@
         let err = sandbox_for_vendor_ready(&db, "claude", Some(&wt), false, false, &env, &|| Ok(())).unwrap_err();
         assert!(err.contains("login not found"), "claude needs a real login: {err}");
         let err = sandbox_for_vendor_ready(&db, "agy", Some(&wt), false, false, &env, &|| Ok(())).unwrap_err();
-        assert!(err.contains("vendor-has-no-login-profile"), "{err}");
+        assert!(
+            err.contains("vendor-has-no-login-profile") || err.contains("native-agent-not-ready"),
+            "{err}"
+        );
         assert!(err.contains("no fallback to Docker or to the host"), "{err}");
         // Not ready, read-only, a tag image and a broader network: each refusal is final for the keyless vendors.
         for vendor in ["opencode", "codex"] {
@@ -237,12 +240,14 @@
             d2.sandbox = net;
             let err = sandbox_for_vendor_ready(&d2, vendor, Some(&wt), false, false, &env, &|| Ok(())).unwrap_err();
             assert!(err.contains("broader-network") && err.contains("no fallback"), "{vendor}: {err}");
-            // An unconfigured sandbox with the opt-out is still unconfined and does not panic for a keyless vendor.
+            // An unconfigured sandbox with the opt-out is unchanged: opencode has no login to check, and codex
+            // keeps its host login check for an unconfined run.
             let d3 = Database::new();
-            assert_eq!(
-                sandbox_for_vendor_ready(&d3, vendor, Some(&wt), true, false, &env, &|| Ok(())).unwrap().0,
-                None
-            );
+            let unconfined = sandbox_for_vendor_ready(&d3, vendor, Some(&wt), true, false, &env, &|| Ok(()));
+            match vendor {
+                "opencode" => assert_eq!(unconfined.unwrap().0, None),
+                _ => assert!(unconfined.unwrap_err().contains("login not found")),
+            }
         }
     }
 

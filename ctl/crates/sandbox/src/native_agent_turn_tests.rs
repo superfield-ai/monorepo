@@ -1182,7 +1182,7 @@ fn the_image_must_be_pinned_by_digest() {
 const KEYLESS_VENDOR: &str = r#"
 prompt=$(cat)
 [ ! -e "$HOME/.claude/.credentials.json" ] || { echo login-present; exit 9; }
-[ "$CODEX_HOME" = "/home/forge-login/.codex" ] || { echo bad-home; exit 8; }
+[ "$CODEX_HOME" = "$HOME/.codex" ] || { echo bad-home; exit 8; }
 [ "$HTTPS_PROXY" = "http://127.0.0.1:3128" ] || { echo bad-proxy; exit 7; }
 echo "edited" >> a.txt
 printf '{"result":"done"}'
