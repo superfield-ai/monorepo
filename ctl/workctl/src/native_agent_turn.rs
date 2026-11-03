@@ -18,6 +18,8 @@
 /// The wrapper's subcommand, handled before the CLI parses.
 const NATIVE_TURN_SUBCOMMAND: &str = forge_sandbox::native_agent_turn::NATIVE_TURN_SUBCOMMAND;
 /// Beside the sandbox scratch trees, under the repository's shared git directory.
+/// The wrapper flag for a keyless vendor: no login file is read or delivered.
+const NATIVE_TURN_NO_LOGIN: &str = "--no-login";
 const NATIVE_TURN_JOURNAL_DIR: &str = "forge-native-turns";
 /// The job's wall clock. A shorter bound comes from the caller's own timeout, which sends SIGTERM.
 const NATIVE_TURN_WALL_CLOCK_SECS: u64 = 3600;
@@ -115,7 +117,7 @@ fn native_wrapper_argv(
     config: &forge_core::SandboxConfig,
     profile: &forge_sandbox::AuthProfile,
     workdir: &Path,
-    login_file: &Path,
+    login_file: Option<&Path>,
     journal: &Path,
     host_env: &dyn Fn(&str) -> Option<String>,
 ) -> Result<Vec<String>, String> {
@@ -125,17 +127,31 @@ fn native_wrapper_argv(
         config, profile, workdir, &repo, &digest, host_env,
     ))
     .map_err(|r| r.to_string())?;
-    if !login_file.is_absolute() {
-        return Err("native turn: the login file is not an absolute path".to_string());
-    }
+    // A profile with a credential file needs its login file. A keyless profile has none, and says so.
+    let login_args = match (login_file, profile.credential_paths.is_empty()) {
+        (Some(f), false) if f.is_absolute() => {
+            vec!["--login-file".to_string(), f.display().to_string()]
+        }
+        (Some(_), false) => {
+            return Err("native turn: the login file is not an absolute path".to_string())
+        }
+        (None, true) => vec![NATIVE_TURN_NO_LOGIN.to_string()],
+        (Some(_), true) => {
+            return Err(format!("native turn: {} needs no login, and one was named", profile.vendor))
+        }
+        (None, false) => {
+            return Err(format!("native turn: {} needs a login file", profile.vendor))
+        }
+    };
     let config_json = serde_json::to_string(config).map_err(|e| e.to_string())?;
-    Ok(vec![
+    let mut argv = vec![
         exe.display().to_string(),
         NATIVE_TURN_SUBCOMMAND.to_string(),
         "--worktree".to_string(),
         workdir.display().to_string(),
-        "--login-file".to_string(),
-        login_file.display().to_string(),
+    ];
+    argv.extend(login_args);
+    argv.extend([
         "--journal".to_string(),
         journal.display().to_string(),
         "--wall-clock-secs".to_string(),
@@ -146,7 +162,8 @@ fn native_wrapper_argv(
         config_json,
         "--".to_string(),
         forge_sandbox::CMD_PLACEHOLDER.to_string(),
-    ])
+    ]);
+    Ok(argv)
 }
 
 /// The refusal for a selected native sandbox where there is no vendor login profile to run it with.
@@ -175,26 +192,47 @@ fn native_agent_wrapper(
     // A missing or expired login refuses before any job, volume or network exists.
     forge_sandbox::check_login(&prepared.profile, &home, now_secs())?;
     let login_file = prepared.profile.host_credential_path(0, &home);
+    native_wrapper_for(db, &prepared.profile, Some(&login_file), workdir, env).map(|a| (a, prepared.fetched))
+}
+
+/// `workctl-native-vendor-login-profiles`: the native wrapper for a vendor that needs no account (opencode,
+/// codex). Nothing is fetched and no login file is read. A raw key still refuses by name.
+fn native_keyless_wrapper(
+    db: &Database,
+    profile: &forge_sandbox::AuthProfile,
+    workdir: &Path,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Result<Vec<String>, String> {
+    native_wrapper_for(db, profile, None, workdir, env)
+}
+
+fn native_wrapper_for(
+    db: &Database,
+    profile: &forge_sandbox::AuthProfile,
+    login_file: Option<&Path>,
+    workdir: &Path,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Result<Vec<String>, String> {
     let iso = GitIsolation::plan(workdir)?;
     let journal = Path::new(&iso.common).join(NATIVE_TURN_JOURNAL_DIR);
     let exe = std::env::current_exe().map_err(|e| format!("cannot find workctl itself: {e}"))?;
-    let argv = native_wrapper_argv(
+    native_wrapper_argv(
         &exe,
         &db.sandbox,
-        &prepared.profile,
+        profile,
         Path::new(&iso.worktree),
-        &login_file,
+        login_file,
         &journal,
         env,
-    )?;
-    Ok((argv, prepared.fetched))
+    )
 }
 
 // ---- the wrapper process ----------------------------------------------------------------------------
 
 struct NativeTurnArgs {
     worktree: PathBuf,
-    login_file: PathBuf,
+    /// `None` is a keyless vendor: no login is read or delivered.
+    login_file: Option<PathBuf>,
     journal: PathBuf,
     wall_clock_secs: u64,
     profile: forge_sandbox::AuthProfile,
@@ -205,12 +243,17 @@ struct NativeTurnArgs {
 fn parse_native_turn_args(args: &[String]) -> Result<NativeTurnArgs, String> {
     let mut it = args.iter();
     let (mut worktree, mut login_file, mut journal) = (None, None, None);
+    let mut no_login = false;
     let (mut wall, mut profile, mut config) = (None, None, None);
     let mut vendor_argv = Vec::new();
     while let Some(a) = it.next() {
         if a == "--" {
             vendor_argv = it.by_ref().cloned().collect();
             break;
+        }
+        if a == NATIVE_TURN_NO_LOGIN {
+            no_login = true;
+            continue;
         }
         let value = it
             .next()
@@ -242,7 +285,12 @@ fn parse_native_turn_args(args: &[String]) -> Result<NativeTurnArgs, String> {
     let need = |what: &str| format!("native turn: {what} is required");
     Ok(NativeTurnArgs {
         worktree: worktree.ok_or_else(|| need("--worktree"))?,
-        login_file: login_file.ok_or_else(|| need("--login-file"))?,
+        login_file: match (login_file, no_login) {
+            (Some(_), true) => return Err("native turn: --login-file and --no-login together".to_string()),
+            (Some(f), false) => Some(f),
+            (None, true) => None,
+            (None, false) => return Err(need("--login-file")),
+        },
         journal: journal.ok_or_else(|| need("--journal"))?,
         wall_clock_secs: wall.ok_or_else(|| need("--wall-clock-secs"))?,
         profile: profile.ok_or_else(|| need("--profile-json"))?,
@@ -276,10 +324,13 @@ fn native_turn_main(args: Vec<String>) -> i32 {
         }
     };
     // The login bytes are read here, by the delivery step, and are never printed or put in an argv.
-    let login = match std::fs::File::open(&a.login_file)
-        .map_err(|e| format!("native turn: cannot open the login file {}: {e}", a.login_file.display()))
-        .and_then(|f| read_bounded_input(f, NATIVE_TURN_MAX_LOGIN_BYTES, "the login file"))
-    {
+    let login_read = match &a.login_file {
+        None => Ok(Vec::new()),
+        Some(path) => std::fs::File::open(path)
+            .map_err(|e| format!("native turn: cannot open the login file {}: {e}", path.display()))
+            .and_then(|f| read_bounded_input(f, NATIVE_TURN_MAX_LOGIN_BYTES, "the login file")),
+    };
+    let login = match login_read {
         Ok(b) => turn::LoginBytes(b),
         Err(e) => {
             eprintln!("{e}");
@@ -497,11 +548,14 @@ fn sandbox_for_vendor_ready(
 ) -> Result<(Option<Vec<String>>, Option<forge_agent::credentials::FetchedLogin>), String> {
     let (harness, login) = login_identity(db, vendor_id);
     let login = login.as_deref();
-    if forge_agent::presets::auth_profile(&harness).is_none() {
+    // opencode and codex also have a keyless profile for the native sandbox (`native_keyless_profile`).
+    let keyless = forge_agent::presets::native_keyless_profile(&harness);
+    let has_login_profile = forge_agent::presets::auth_profile(&harness).is_some();
+    if !has_login_profile && keyless.is_none() {
         return sandbox_for_config_in(&db.sandbox, workdir, allow_unsandboxed, read_only).map(|s| (s, None));
     }
     if !db.sandbox.is_configured() {
-        if allow_unsandboxed {
+        if allow_unsandboxed && has_login_profile {
             // Refuses a manager source by name: no confined mount to put it in.
             let profile = forge_agent::credentials::auth_profile_for(&harness, login, env)?
                 .expect("a harness with a preset profile resolves one");
@@ -520,9 +574,26 @@ fn sandbox_for_vendor_ready(
         // Says why a sandbox needs a directory, exactly as before.
         return sandbox_for_config_in(&db.sandbox, None, allow_unsandboxed, read_only).map(|s| (s, None));
     };
+    if backend == forge_sandbox::native_agent::AgentBackend::Docker && !has_login_profile {
+        // opencode on Docker: no login profile there, exactly as before.
+        return sandbox_for_config_in(&db.sandbox, Some(workdir), allow_unsandboxed, read_only).map(|s| (s, None));
+    }
     if backend == forge_sandbox::native_agent::AgentBackend::Fastenv {
         if read_only {
             return Err(forge_sandbox::native_agent::read_only_not_served().to_string());
+        }
+        if let Some(profile) = &keyless {
+            // No account: the native wrapper has no login to fetch, read or deliver. A refusal is the result.
+            // The defeat run serves the failure on Docker instead, with the switch cleared.
+            return match native_keyless_wrapper(db, profile, workdir, env) {
+                Ok(argv) => Ok((Some(argv), None)),
+                Err(e) if !native_falls_back_to_docker() => Err(e),
+                Err(_) => {
+                    let mut cleared = db.sandbox.clone();
+                    cleared.agent_backend.clear();
+                    sandbox_for_config_in(&cleared, Some(workdir), allow_unsandboxed, read_only).map(|s| (s, None))
+                }
+            };
         }
         // The wrapper that runs the turn on the native provider. A refusal is the result: it is never served by
         // Docker or by the host.

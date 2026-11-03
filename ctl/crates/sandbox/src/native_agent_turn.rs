@@ -641,7 +641,10 @@ fn run_turn_inner(
             "the vendor declares no login profile",
         )
     })?;
-    if profile.credential_paths != [LOGIN_FILE_PATH.to_string()] {
+    // A keyless profile (no credential file) has no login to deliver: opencode and codex against a keyless model
+    // service. Any other profile keeps the one admitted login file.
+    let keyless = profile.credential_paths.is_empty();
+    if !keyless && profile.credential_paths != [LOGIN_FILE_PATH.to_string()] {
         return Err(refuse(
             "login-path-not-served",
             format!(
@@ -650,7 +653,13 @@ fn run_turn_inner(
             ),
         ));
     }
-    if t.login.0.is_empty() {
+    if keyless && !t.login.0.is_empty() {
+        return Err(refuse(
+            "login-path-not-served",
+            format!("{} needs no login, and a login was handed to its turn", profile.vendor),
+        ));
+    }
+    if !keyless && t.login.0.is_empty() {
         return Err(refuse(
             "login-missing",
             "the vendor login to deliver is empty; sign in with the vendor CLI on the host",
@@ -704,10 +713,12 @@ fn run_turn_inner(
         ));
     }
     // The login goes in as bytes the caller holds. Nothing here reads a host file or logs the bytes.
-    if let Err(e) = host.deliver_login(&vols.login_volume, &t.login.0) {
-        let removed = vols.finish(TurnEnd::Failed).is_ok();
-        drop_record(removed);
-        return Err(of_volume(e));
+    if !keyless {
+        if let Err(e) = host.deliver_login(&vols.login_volume, &t.login.0) {
+            let removed = vols.finish(TurnEnd::Failed).is_ok();
+            drop_record(removed);
+            return Err(of_volume(e));
+        }
     }
     if let Some(prompt) = t.prompt {
         if let Err(e) = host.put_bytes(&vols.worktree_volume, PROMPT_FILE, prompt) {

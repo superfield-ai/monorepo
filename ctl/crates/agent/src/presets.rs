@@ -205,6 +205,47 @@ pub fn auth_profile(harness: &str) -> Option<forge_sandbox::AuthProfile> {
     }
 }
 
+/// `workctl-native-vendor-login-profiles`: the login profile the NATIVE agent sandbox runs a harness with when
+/// the harness needs no account. Only opencode and codex have one: each ran a scripted turn in the native job
+/// against a keyless loopback model service (`crates/fastenv/tests/wire_vendor_cli.rs` in the monorepo, the vendor
+/// table in `docs/architecture.md`). The profile has no credential file, so there is no login to deliver, and no
+/// egress host, so the job needs no CONNECT host and the empty list is settled. The environment is what the
+/// conformance suite gave each vendor: every config, data and cache directory inside the private login home, and
+/// the vendor's own updater off. Every API key variable stays listed, so a set key is refused as `raw-key-client`.
+/// claude and agy have none: claude needs a real login (its own profile), agy needs a real account and has no
+/// base-URL setting. Docker never uses this profile.
+pub fn native_keyless_profile(harness: &str) -> Option<forge_sandbox::AuthProfile> {
+    let home = forge_sandbox::LOGIN_HOME;
+    let (api_key_env, env): (&[&str], Vec<(String, String)>) = match harness {
+        "opencode" => (
+            &["OPENCODE_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY"],
+            vec![
+                ("XDG_CONFIG_HOME".into(), format!("{home}/.config")),
+                ("XDG_DATA_HOME".into(), format!("{home}/.local/share")),
+                ("XDG_CACHE_HOME".into(), format!("{home}/.cache")),
+                ("XDG_STATE_HOME".into(), format!("{home}/.local/state")),
+                ("OPENCODE_DISABLE_AUTOUPDATE".into(), "1".into()),
+            ],
+        ),
+        "codex" => (
+            &["OPENAI_API_KEY"],
+            vec![("CODEX_HOME".into(), format!("{home}/.codex"))],
+        ),
+        _ => return None,
+    };
+    Some(forge_sandbox::AuthProfile {
+        vendor: harness.into(),
+        credential_paths: Vec::new(),
+        api_key_env: api_key_env.iter().map(|s| s.to_string()).collect(),
+        egress_hosts: Vec::new(),
+        expiry_json_path: Vec::new(),
+        login_hint: String::new(),
+        host_credential_files: Vec::new(),
+        container_env: env,
+        source_note: String::new(),
+    })
+}
+
 pub fn find(id: &str) -> Option<&'static Preset> {
     PRESETS.iter().find(|p| p.id == id)
 }

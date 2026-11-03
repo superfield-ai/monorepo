@@ -1176,3 +1176,72 @@ fn the_image_must_be_pinned_by_digest() {
         );
     }
 }
+
+// ---- a keyless vendor (workctl-native-vendor-login-profiles) ----------------------------------------------------
+
+const KEYLESS_VENDOR: &str = r#"
+prompt=$(cat)
+[ ! -e "$HOME/.claude/.credentials.json" ] || { echo login-present; exit 9; }
+[ "$CODEX_HOME" = "/home/forge-login/.codex" ] || { echo bad-home; exit 8; }
+[ "$HTTPS_PROXY" = "http://127.0.0.1:3128" ] || { echo bad-proxy; exit 7; }
+echo "edited" >> a.txt
+printf '{"result":"done"}'
+"#;
+
+fn keyless_profile() -> AuthProfile {
+    AuthProfile {
+        vendor: "codex".into(),
+        credential_paths: Vec::new(),
+        api_key_env: vec!["OPENAI_API_KEY".into()],
+        egress_hosts: Vec::new(),
+        expiry_json_path: Vec::new(),
+        login_hint: String::new(),
+        host_credential_files: Vec::new(),
+        container_env: vec![("CODEX_HOME".into(), format!("{LOGIN_HOME}/.codex"))],
+        source_note: String::new(),
+    }
+}
+
+#[test]
+fn a_keyless_vendor_runs_a_native_turn_with_no_login_delivered() {
+    let mut rig = Rig::new("keyless", KEYLESS_VENDOR);
+    rig.profile = keyless_profile();
+    rig.login = LoginBytes(Vec::new());
+    let o = rig.run(None, &sleep_a_little);
+    let TurnOutcome::Reply { exit_code, .. } = &o else {
+        panic!("not a reply: {o:?}");
+    };
+    assert_eq!(*exit_code, 0);
+    assert_eq!(fs::read_to_string(rig.wt.join("a.txt")).unwrap(), "hello\nedited\n");
+    assert_eq!(leak_check(&rig.host), Ok(()));
+}
+
+#[test]
+fn a_keyless_vendor_handed_a_login_is_refused_and_a_login_vendor_without_one_still_is() {
+    let mut rig = Rig::new("keyless-login", KEYLESS_VENDOR);
+    rig.profile = keyless_profile();
+    assert_eq!(refused_name(&rig.run(None, &sleep_a_little)), "login-path-not-served");
+    let mut rig = Rig::new("login-empty", EDITING_VENDOR);
+    rig.login = LoginBytes(Vec::new());
+    assert_eq!(refused_name(&rig.run(None, &sleep_a_little)), "login-missing");
+    assert_eq!(leak_check(&rig.host), Ok(()));
+}
+
+#[test]
+fn a_keyless_vendor_with_a_raw_key_set_is_refused_as_raw_key_client() {
+    let mut rig = Rig::new("keyless-rawkey", KEYLESS_VENDOR);
+    rig.profile = keyless_profile();
+    rig.login = LoginBytes(Vec::new());
+    let env = |n: &str| (n == "OPENAI_API_KEY").then(|| "sk-test".to_string());
+    let now = || 0u64;
+    let pause = sleep_a_little;
+    let cancelled = || false;
+    let renv = RunEnv {
+        now_secs: &now,
+        pause: &pause,
+        cancelled: &cancelled,
+    };
+    let o = run_turn(&rig.host, &rig.spec(&env, None), &renv);
+    assert_eq!(refused_name(&o), "raw-key-client");
+    assert_eq!(leak_check(&rig.host), Ok(()));
+}
