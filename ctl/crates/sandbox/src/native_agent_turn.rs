@@ -36,8 +36,7 @@ use crate::native_agent_volumes::{
     VolumeRefusal,
 };
 use crate::native_ci::{
-    EvidenceTier, HostObservation, HostPhase, NativeApproval, NativeCiOutcome,
-    RunEnv,
+    EvidenceTier, HostObservation, HostPhase, NativeApproval, NativeCiOutcome, RunEnv,
 };
 use crate::STABLE_WORKDIR;
 use ring::digest;
@@ -223,10 +222,7 @@ fn base_hashes(manifest: &TreeManifest) -> Result<BTreeMap<PathBuf, String>, Age
     for e in &manifest.entries {
         if let EntryKind::File { .. } = e.kind {
             let h = sha256_file(&manifest.root.join(&e.rel)).map_err(|err| {
-                refuse(
-                    "worktree-unreadable",
-                    format!("{}: {err}", e.rel.display()),
-                )
+                refuse("worktree-unreadable", format!("{}: {err}", e.rel.display()))
             })?;
             out.insert(e.rel.clone(), h);
         }
@@ -281,7 +277,10 @@ fn no_symlink_on_way(root: &Path, rel: &Path) -> Result<(), AgentRefusal> {
             Ok(m) if m.file_type().is_symlink() => {
                 return Err(refuse(
                     "write-back-path-refused",
-                    format!("{} is a symlink on the way into the worktree", cur.display()),
+                    format!(
+                        "{} is a symlink on the way into the worktree",
+                        cur.display()
+                    ),
                 ))
             }
             Ok(_) => {}
@@ -325,18 +324,19 @@ fn plan_write_back(
         no_symlink_on_way(root, &rel)?;
         let dest = root.join(&rel);
         match e.kind.as_str() {
-            "dir" => {
-                match fs::symlink_metadata(&dest) {
-                    Ok(m) if !m.is_dir() => {
-                        return Err(refuse(
-                            "write-back-path-refused",
-                            format!("{} is a directory in the copy and not on the host", rel.display()),
-                        ))
-                    }
-                    Ok(_) => {}
-                    Err(_) => plan.dirs.push(rel),
+            "dir" => match fs::symlink_metadata(&dest) {
+                Ok(m) if !m.is_dir() => {
+                    return Err(refuse(
+                        "write-back-path-refused",
+                        format!(
+                            "{} is a directory in the copy and not on the host",
+                            rel.display()
+                        ),
+                    ))
                 }
-            }
+                Ok(_) => {}
+                Err(_) => plan.dirs.push(rel),
+            },
             "file" => {
                 seen_files.insert(rel.clone());
                 let current = match fs::symlink_metadata(&dest) {
@@ -346,7 +346,10 @@ fn plan_write_back(
                     Ok(_) => {
                         return Err(refuse(
                             "write-back-path-refused",
-                            format!("{} is a file in the copy and not on the host", rel.display()),
+                            format!(
+                                "{} is a file in the copy and not on the host",
+                                rel.display()
+                            ),
                         ))
                     }
                     Err(_) => None,
@@ -382,8 +385,7 @@ fn plan_write_back(
                     ));
                 }
                 let bytes = host.read_file(volume, e).map_err(of_volume)?;
-                let mode = u32::from_str_radix(e.mode.trim_start_matches("0o"), 8)
-                    .unwrap_or(0o644)
+                let mode = u32::from_str_radix(e.mode.trim_start_matches("0o"), 8).unwrap_or(0o644)
                     & 0o755;
                 plan.files.push((rel, bytes, mode | 0o600));
             }
@@ -422,9 +424,8 @@ fn plan_write_back(
 }
 
 fn apply_plan(root: &Path, plan: &Plan) -> Result<(Vec<String>, Vec<String>), AgentRefusal> {
-    let io = |p: &Path, e: std::io::Error| {
-        refuse("write-back-failed", format!("{}: {e}", p.display()))
-    };
+    let io =
+        |p: &Path, e: std::io::Error| refuse("write-back-failed", format!("{}: {e}", p.display()));
     for d in &plan.dirs {
         fs::create_dir_all(root.join(d)).map_err(|e| io(&root.join(d), e))?;
     }
@@ -434,7 +435,9 @@ fn apply_plan(root: &Path, plan: &Plan) -> Result<(Vec<String>, Vec<String>), Ag
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent).map_err(|e| io(parent, e))?;
         }
-        let keep = fs::metadata(&dest).ok().map(|m| m.permissions().mode() & 0o7777);
+        let keep = fs::metadata(&dest)
+            .ok()
+            .map(|m| m.permissions().mode() & 0o7777);
         let tmp = dest.with_extension(format!("ctl-turn-{}", std::process::id()));
         let mut f = fs::OpenOptions::new()
             .write(true)
@@ -577,7 +580,15 @@ fn reap_one(host: &dyn TurnProvider, rec: &TurnRecord, pause: &dyn Fn()) -> Resu
         let mut ended = false;
         for _ in 0..100 {
             match host.observe(&rec.job_id) {
-                Ok(o) if matches!(o.phase, HostPhase::Exited | HostPhase::Failed | HostPhase::Removed | HostPhase::Absent) => {
+                Ok(o)
+                    if matches!(
+                        o.phase,
+                        HostPhase::Exited
+                            | HostPhase::Failed
+                            | HostPhase::Removed
+                            | HostPhase::Absent
+                    ) =>
+                {
                     ended = true;
                     break;
                 }
@@ -800,12 +811,18 @@ fn not_reply(job: &NativeCiOutcome, cleanup: &Cleanup) -> TurnOutcome {
     };
     match cleanup {
         Cleanup::Clean | Cleanup::NotStarted => {}
-        Cleanup::Survivors(p) => detail.push_str(&format!("; processes {p:?} survived the removal")),
+        Cleanup::Survivors(p) => {
+            detail.push_str(&format!("; processes {p:?} survived the removal"))
+        }
         Cleanup::Unconfirmed(m) => detail.push_str(&format!("; cleanup is not confirmed: {m}")),
     }
     let unconfirmed = matches!(cleanup, Cleanup::Survivors(_) | Cleanup::Unconfirmed(_));
     TurnOutcome::NotReply {
-        why: if unconfirmed { NotReply::Unconfirmed } else { why },
+        why: if unconfirmed {
+            NotReply::Unconfirmed
+        } else {
+            why
+        },
         detail,
         cleanup_confirmed: false,
     }

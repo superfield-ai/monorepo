@@ -555,7 +555,8 @@ fn invoke_argv(
 /// Whether the wrapper is workctl's native agent turn (`ctl-native-agent-turn-run`): it runs the vendor in a
 /// fastenv job and owns that job and its volumes.
 fn is_native_wrapper(argv: &[String]) -> bool {
-    argv.first().map(String::as_str) == Some(forge_sandbox::native_agent_turn::NATIVE_TURN_SUBCOMMAND)
+    argv.first().map(String::as_str)
+        == Some(forge_sandbox::native_agent_turn::NATIVE_TURN_SUBCOMMAND)
 }
 
 /// How long a native wrapper gets to stop its job and remove its volumes after SIGTERM.
@@ -563,7 +564,10 @@ const NATIVE_STOP_WAIT: Duration = Duration::from_secs(90);
 
 /// End the child. A native wrapper gets SIGTERM and a bounded wait first, because killing it would orphan its job
 /// and its volumes. Anything else, and a wrapper that does not exit in time, is killed.
-fn end_child(child: &mut std::process::Child, native: bool) -> Result<std::process::ExitStatus, String> {
+fn end_child(
+    child: &mut std::process::Child,
+    native: bool,
+) -> Result<std::process::ExitStatus, String> {
     if native {
         let sent = Command::new("kill")
             .args(["-TERM", &child.id().to_string()])

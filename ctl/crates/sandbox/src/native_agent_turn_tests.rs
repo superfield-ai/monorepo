@@ -8,10 +8,10 @@
 use super::*;
 use crate::native_agent::{CredentialDelivery, EndpointDecl, VENDOR_CONNECT_HOSTS};
 use crate::native_agent_volumes::{self as vols, EntryKind};
+use crate::native_ci::NativeCiHost;
 use crate::native_ci::{
     HostCapabilities, HostError, HostExit, HostPhase, NativeCiRequest, NativeGrant,
 };
-use crate::native_ci::NativeCiHost;
 use crate::{AuthProfile, LOGIN_HOME};
 use forge_core::SandboxConfig;
 use std::collections::HashMap;
@@ -305,13 +305,19 @@ impl VolumeProvider for FsHost {
     fn create_volume(&self, name: &str, _quota: u64) -> Result<(), VolumeRefusal> {
         self.volumes_created.fetch_add(1, Ordering::SeqCst);
         fs::create_dir_all(self.tree(name)).unwrap();
-        self.roles.lock().unwrap().insert(name.into(), "worktree".into());
+        self.roles
+            .lock()
+            .unwrap()
+            .insert(name.into(), "worktree".into());
         Ok(())
     }
     fn create_login_volume(&self, name: &str, _quota: u64) -> Result<(), VolumeRefusal> {
         self.volumes_created.fetch_add(1, Ordering::SeqCst);
         fs::create_dir_all(self.tree(name)).unwrap();
-        self.roles.lock().unwrap().insert(name.into(), "login".into());
+        self.roles
+            .lock()
+            .unwrap()
+            .insert(name.into(), "login".into());
         Ok(())
     }
     fn import_tree(&self, name: &str, tree: &vols::TreeManifest) -> Result<(), VolumeRefusal> {
@@ -381,7 +387,9 @@ impl TurnProvider for FsHost {
                         kind: "file".into(),
                         size: bytes.len() as u64,
                         mode: "644".into(),
-                        sha256: crate::native_ci::hex(digest::digest(&digest::SHA256, &bytes).as_ref()),
+                        sha256: crate::native_ci::hex(
+                            digest::digest(&digest::SHA256, &bytes).as_ref(),
+                        ),
                     });
                 }
             }
@@ -590,10 +598,17 @@ fn a_native_turn_runs_the_vendor_on_the_copy_and_brings_the_edits_back() {
         panic!("not a reply: {o:?}");
     };
     assert_eq!(*exit_code, 0);
-    assert_eq!(*tier, EvidenceTier::Advisory, "no receipt: advisory, never attested");
+    assert_eq!(
+        *tier,
+        EvidenceTier::Advisory,
+        "no receipt: advisory, never attested"
+    );
     assert!(String::from_utf8_lossy(stdout).contains("\"result\":\"done\""));
     // The edits came back: a changed file, a new one in a new directory, and a deletion.
-    assert_eq!(fs::read_to_string(rig.wt.join("a.txt")).unwrap(), "hello\nedited\n");
+    assert_eq!(
+        fs::read_to_string(rig.wt.join("a.txt")).unwrap(),
+        "hello\nedited\n"
+    );
     assert_eq!(
         fs::read_to_string(rig.wt.join("new/sub.txt")).unwrap(),
         "fix the bug\n",
@@ -612,13 +627,19 @@ fn a_native_turn_runs_the_vendor_on_the_copy_and_brings_the_edits_back() {
     assert!(rig.host.saw_login_in_job.load(Ordering::SeqCst));
     // Nothing is left: no process, no volume, no journal record.
     assert_eq!(leak_check(&rig.host), Ok(()));
-    assert_eq!(fs::read_dir(&rig.journal).map(|d| d.count()).unwrap_or(0), 0);
+    assert_eq!(
+        fs::read_dir(&rig.journal).map(|d| d.count()).unwrap_or(0),
+        0
+    );
 }
 
 #[test]
 fn the_job_request_mounts_exactly_two_volumes_and_one_endpoint_and_no_secret() {
     let rig = Rig::new("shape", EDITING_VENDOR);
-    assert!(matches!(rig.run(None, &sleep_a_little), TurnOutcome::Reply { .. }));
+    assert!(matches!(
+        rig.run(None, &sleep_a_little),
+        TurnOutcome::Reply { .. }
+    ));
     let seen = rig.host.seen.lock().unwrap().clone();
     assert_eq!(seen.len(), 1);
     let r = &seen[0];
@@ -626,8 +647,14 @@ fn the_job_request_mounts_exactly_two_volumes_and_one_endpoint_and_no_secret() {
     assert_eq!(paths, [STABLE_WORKDIR, LOGIN_HOME]);
     assert_eq!(r.egress, vec!["vendor".to_string()]);
     assert_eq!(r.profile, "native-agent");
-    assert!(r.env.iter().any(|(k, v)| k == "HTTPS_PROXY" && v == "http://127.0.0.1:3128"));
-    assert!(r.env.iter().all(|(k, _)| !k.contains("API_KEY") && !k.contains("TOKEN")));
+    assert!(r
+        .env
+        .iter()
+        .any(|(k, v)| k == "HTTPS_PROXY" && v == "http://127.0.0.1:3128"));
+    assert!(r
+        .env
+        .iter()
+        .all(|(k, _)| !k.contains("API_KEY") && !k.contains("TOKEN")));
     // Neither the prompt nor the login is in the argv or the environment.
     let all = format!("{:?} {:?}", r.command, r.env);
     assert!(!all.contains("fix the bug"), "{all}");
@@ -640,7 +667,10 @@ fn the_job_request_mounts_exactly_two_volumes_and_one_endpoint_and_no_secret() {
 #[test]
 fn a_vendor_that_exits_nonzero_is_still_a_reply_and_its_edits_still_return() {
     let rig = Rig::new("nonzero", &EDITING_VENDOR.replace("${VENDOR_EXIT:-0}", "3"));
-    let TurnOutcome::Reply { exit_code, written, .. } = rig.run(None, &sleep_a_little) else {
+    let TurnOutcome::Reply {
+        exit_code, written, ..
+    } = rig.run(None, &sleep_a_little)
+    else {
         panic!("a non-zero vendor exit is a reply");
     };
     assert_eq!(exit_code, 3);
@@ -655,18 +685,36 @@ fn no_prompt_gives_the_vendor_an_empty_stdin() {
     let now = || 0u64;
     let never = || false;
     let pause = || sleep_a_little();
-    let env = RunEnv { now_secs: &now, pause: &pause, cancelled: &never };
+    let env = RunEnv {
+        now_secs: &now,
+        pause: &pause,
+        cancelled: &never,
+    };
     let o = run_turn(&rig.host, &rig.spec(&no_env, None), &env);
-    assert!(matches!(&o, TurnOutcome::Reply { stdout, .. } if stdout == b"ok"), "{o:?}");
+    assert!(
+        matches!(&o, TurnOutcome::Reply { stdout, .. } if stdout == b"ok"),
+        "{o:?}"
+    );
     assert!(!rig.host.tree("ctl-agent-t1-wt").exists());
 }
 
 // ---- refusals, by name, before any volume or job -------------------------------------------------------------------
 
 fn assert_untouched(rig: &Rig) {
-    assert_eq!(rig.host.volumes_created.load(Ordering::SeqCst), 0, "a volume was made");
-    assert_eq!(rig.host.jobs_started.load(Ordering::SeqCst), 0, "a job was started");
-    assert_eq!(fs::read_dir(&rig.journal).map(|d| d.count()).unwrap_or(0), 0);
+    assert_eq!(
+        rig.host.volumes_created.load(Ordering::SeqCst),
+        0,
+        "a volume was made"
+    );
+    assert_eq!(
+        rig.host.jobs_started.load(Ordering::SeqCst),
+        0,
+        "a job was started"
+    );
+    assert_eq!(
+        fs::read_dir(&rig.journal).map(|d| d.count()).unwrap_or(0),
+        0
+    );
 }
 
 #[test]
@@ -675,7 +723,11 @@ fn hostile_vectors_are_refused_by_name_before_any_side_effect() {
     let rig = Rig::new("raw", EDITING_VENDOR);
     let with_key = |n: &str| (n == "ANTHROPIC_API_KEY").then(|| "sk-test".to_string());
     let (now, never, pause) = (|| 0u64, || false, || ());
-    let env = RunEnv { now_secs: &now, pause: &pause, cancelled: &never };
+    let env = RunEnv {
+        now_secs: &now,
+        pause: &pause,
+        cancelled: &never,
+    };
     let o = run_turn(&rig.host, &rig.spec(&with_key, Some(b"p")), &env);
     assert_eq!(refused_name(&o), "raw-key-client");
     assert_untouched(&rig);
@@ -708,33 +760,54 @@ fn hostile_vectors_are_refused_by_name_before_any_side_effect() {
     fs::create_dir_all(&other).unwrap();
     let mut spec = rig.spec(&no_env, Some(b"p"));
     spec.job.worktree = &other;
-    assert_eq!(refused_name(&run_turn(&rig.host, &spec, &env)), "cross-worktree-path");
+    assert_eq!(
+        refused_name(&run_turn(&rig.host, &spec, &env)),
+        "cross-worktree-path"
+    );
     spec.job.worktree = &rig.root;
-    assert_eq!(refused_name(&run_turn(&rig.host, &spec, &env)), "cross-worktree-path");
+    assert_eq!(
+        refused_name(&run_turn(&rig.host, &spec, &env)),
+        "cross-worktree-path"
+    );
     assert_untouched(&rig);
 
     // A path with `..` in it.
     let dotted = rig.root.join("a/../a");
     spec.job.worktree = &dotted;
     let name = refused_name(&run_turn(&rig.host, &spec, &env));
-    assert!(name == "worktree-not-isolated" || name == "cross-worktree-path", "{name}");
+    assert!(
+        name == "worktree-not-isolated" || name == "cross-worktree-path",
+        "{name}"
+    );
     assert_untouched(&rig);
 
     // Broader network, docker-only settings, a vendor with no profile, an unsettled host, a monitored proxy.
     let mut rig = Rig::new("net", EDITING_VENDOR);
     rig.config.network = "bridge".into();
-    assert_eq!(refused_name(&run_turn(&rig.host, &rig.spec(&no_env, Some(b"p")), &env)), "broader-network");
+    assert_eq!(
+        refused_name(&run_turn(&rig.host, &rig.spec(&no_env, Some(b"p")), &env)),
+        "broader-network"
+    );
     let mut rig2 = Rig::new("hosts", EDITING_VENDOR);
     rig2.profile.egress_hosts.push("evil.example".into());
-    assert_eq!(refused_name(&run_turn(&rig2.host, &rig2.spec(&no_env, Some(b"p")), &env)), "connect-host-not-settled");
+    assert_eq!(
+        refused_name(&run_turn(&rig2.host, &rig2.spec(&no_env, Some(b"p")), &env)),
+        "connect-host-not-settled"
+    );
     let rig3 = Rig::new("monitored", EDITING_VENDOR);
     let mut spec3 = rig3.spec(&no_env, Some(b"p"));
     spec3.job.credential = CredentialDelivery::MonitoredProxy;
-    assert_eq!(refused_name(&run_turn(&rig3.host, &spec3, &env)), "monitored-proxy-not-proven");
+    assert_eq!(
+        refused_name(&run_turn(&rig3.host, &spec3, &env)),
+        "monitored-proxy-not-proven"
+    );
     let rig4 = Rig::new("noprofile", EDITING_VENDOR);
     let mut spec4 = rig4.spec(&no_env, Some(b"p"));
     spec4.job.profile = None;
-    assert_eq!(refused_name(&run_turn(&rig4.host, &spec4, &env)), "vendor-has-no-login-profile");
+    assert_eq!(
+        refused_name(&run_turn(&rig4.host, &spec4, &env)),
+        "vendor-has-no-login-profile"
+    );
     for r in [&rig, &rig2, &rig3, &rig4] {
         assert_untouched(r);
     }
@@ -742,10 +815,16 @@ fn hostile_vectors_are_refused_by_name_before_any_side_effect() {
     // A login path the native login home does not admit, and an empty login.
     let mut rig5 = Rig::new("loginpath", EDITING_VENDOR);
     rig5.profile.credential_paths = vec![".codex/auth.json".into()];
-    assert_eq!(refused_name(&run_turn(&rig5.host, &rig5.spec(&no_env, Some(b"p")), &env)), "login-path-not-served");
+    assert_eq!(
+        refused_name(&run_turn(&rig5.host, &rig5.spec(&no_env, Some(b"p")), &env)),
+        "login-path-not-served"
+    );
     let mut rig6 = Rig::new("nologin", EDITING_VENDOR);
     rig6.login = LoginBytes(Vec::new());
-    assert_eq!(refused_name(&run_turn(&rig6.host, &rig6.spec(&no_env, Some(b"p")), &env)), "login-missing");
+    assert_eq!(
+        refused_name(&run_turn(&rig6.host, &rig6.spec(&no_env, Some(b"p")), &env)),
+        "login-missing"
+    );
     assert_untouched(&rig5);
     assert_untouched(&rig6);
 }
@@ -755,12 +834,20 @@ fn the_login_goes_only_to_the_login_volume_and_is_never_in_a_message() {
     let rig = Rig::new("loginonly", EDITING_VENDOR);
     // Delivering to a worktree-role volume is refused by name, with no byte of the login in the refusal.
     rig.host.create_volume("ctl-agent-x-wt", 1 << 20).unwrap();
-    let err = rig.host.deliver_login("ctl-agent-x-wt", LOGIN_MARK.as_bytes()).unwrap_err();
+    let err = rig
+        .host
+        .deliver_login("ctl-agent-x-wt", LOGIN_MARK.as_bytes())
+        .unwrap_err();
     assert_eq!(err.name, "path-secret");
     assert!(!err.to_string().contains(LOGIN_MARK));
     assert!(!format!("{:?}", rig.login).contains(LOGIN_MARK));
     // A whole turn: the login is in no stdout, and the worktree volume never held it.
-    let TurnOutcome::Reply { stdout, written, .. } = rig.run(None, &sleep_a_little) else { panic!() };
+    let TurnOutcome::Reply {
+        stdout, written, ..
+    } = rig.run(None, &sleep_a_little)
+    else {
+        panic!()
+    };
     assert!(!String::from_utf8_lossy(&stdout).contains(LOGIN_MARK));
     assert!(written.iter().all(|w| !w.contains("credentials")));
     for e in fs::read_dir(&rig.wt).unwrap().flatten() {
@@ -775,23 +862,47 @@ const SLEEPING_VENDOR: &str = "cat > /dev/null; sleep 300 & sleep 300 & wait";
 
 #[test]
 fn cancel_mid_turn_leaves_no_process_no_volume_and_writes_nothing_back() {
-    let rig = Rig::new("cancel", &format!("echo changed >> a.txt; {SLEEPING_VENDOR}"));
+    let rig = Rig::new(
+        "cancel",
+        &format!("echo changed >> a.txt; {SLEEPING_VENDOR}"),
+    );
     let o = rig.run(Some(5), &sleep_a_little);
-    let TurnOutcome::NotReply { why, cleanup_confirmed, .. } = &o else {
+    let TurnOutcome::NotReply {
+        why,
+        cleanup_confirmed,
+        ..
+    } = &o
+    else {
         panic!("a cancelled turn is not a reply: {o:?}");
     };
     assert_eq!(*why, NotReply::Cancelled);
     assert!(*cleanup_confirmed, "{o:?}");
     assert_eq!(leak_check(&rig.host), Ok(()));
-    assert_eq!(fs::read_to_string(rig.wt.join("a.txt")).unwrap(), "hello\n", "no partial edit came back");
-    assert_eq!(fs::read_dir(&rig.journal).map(|d| d.count()).unwrap_or(0), 0);
+    assert_eq!(
+        fs::read_to_string(rig.wt.join("a.txt")).unwrap(),
+        "hello\n",
+        "no partial edit came back"
+    );
+    assert_eq!(
+        fs::read_dir(&rig.journal).map(|d| d.count()).unwrap_or(0),
+        0
+    );
 }
 
 #[test]
 fn cancel_before_the_job_starts_still_removes_both_volumes() {
     let rig = Rig::new("cancel0", SLEEPING_VENDOR);
     let o = rig.run(Some(0), &sleep_a_little);
-    assert!(matches!(&o, TurnOutcome::NotReply { why: NotReply::Cancelled, .. }), "{o:?}");
+    assert!(
+        matches!(
+            &o,
+            TurnOutcome::NotReply {
+                why: NotReply::Cancelled,
+                ..
+            }
+        ),
+        "{o:?}"
+    );
     assert_eq!(rig.host.jobs_started.load(Ordering::SeqCst), 0);
     assert_eq!(leak_check(&rig.host), Ok(()));
 }
@@ -807,9 +918,19 @@ fn defeat_run_skipping_child_cleanup_on_cancel_leaks_and_the_leak_test_fails() {
         k.skip_kill_on_stop = true;
     }
     let o = rig.run(Some(5), &sleep_a_little);
-    let TurnOutcome::NotReply { why, cleanup_confirmed, detail } = &o else { panic!("{o:?}") };
+    let TurnOutcome::NotReply {
+        why,
+        cleanup_confirmed,
+        detail,
+    } = &o
+    else {
+        panic!("{o:?}")
+    };
     assert_eq!(*why, NotReply::Unconfirmed, "{detail}");
-    assert!(!*cleanup_confirmed, "a surviving child is never a confirmed cleanup");
+    assert!(
+        !*cleanup_confirmed,
+        "a surviving child is never a confirmed cleanup"
+    );
     assert!(detail.contains("survived"), "{detail}");
     let err = leak_check(&rig.host).unwrap_err();
     assert!(err.contains("still alive"), "{err}");
@@ -832,14 +953,19 @@ fn defeat_run_a_job_removed_without_killing_its_children_is_caught_by_the_leak_c
         build_request(&spec).unwrap()
     };
     rig.host.create_volume("ctl-agent-d-wt", 1 << 20).unwrap();
-    rig.host.create_login_volume("ctl-agent-d-home", 1 << 20).unwrap();
+    rig.host
+        .create_login_volume("ctl-agent-d-home", 1 << 20)
+        .unwrap();
     let id = request.job.job_id();
     rig.host.start(&id, &request.job).unwrap();
     // The cancel path: remove, then the inventory.
     rig.host.remove(&id).unwrap();
     let left = rig.host.descendants(&id).unwrap();
     assert!(!left.is_empty(), "the defeat leaves processes");
-    assert!(leak_check(&rig.host).is_err(), "the leak check catches them");
+    assert!(
+        leak_check(&rig.host).is_err(),
+        "the leak check catches them"
+    );
     // Undefeated, the same sequence leaves nothing.
     rig.host.knobs.lock().unwrap().skip_kill_on_remove = false;
     rig.host.remove(&id).unwrap();
@@ -857,7 +983,16 @@ fn defeat_run_cancel_that_skips_volume_removal_leaves_volumes_and_the_leak_test_
     vols::DEFEAT.with(|d| d.set(vols::Defeat::SkipRemoveOnCancel));
     let o = rig.run(Some(5), &sleep_a_little);
     vols::DEFEAT.with(|d| d.set(vols::Defeat::None));
-    assert!(matches!(o, TurnOutcome::NotReply { why: NotReply::Cancelled, .. }), "{o:?}");
+    assert!(
+        matches!(
+            o,
+            TurnOutcome::NotReply {
+                why: NotReply::Cancelled,
+                ..
+            }
+        ),
+        "{o:?}"
+    );
     let err = leak_check(&rig.host).unwrap_err();
     assert!(err.contains("volumes"), "{err}");
 }
@@ -866,8 +1001,12 @@ fn defeat_run_cancel_that_skips_volume_removal_leaves_volumes_and_the_leak_test_
 fn a_dead_controllers_turn_is_stopped_and_removed_at_restart_and_a_live_ones_is_not() {
     let rig = Rig::new("restart", SLEEPING_VENDOR);
     // A turn that was running when its controller died: volumes, a live job, a record naming a pid that is gone.
-    rig.host.create_volume("ctl-agent-dead-wt", 1 << 20).unwrap();
-    rig.host.create_login_volume("ctl-agent-dead-home", 1 << 20).unwrap();
+    rig.host
+        .create_volume("ctl-agent-dead-wt", 1 << 20)
+        .unwrap();
+    rig.host
+        .create_login_volume("ctl-agent-dead-home", 1 << 20)
+        .unwrap();
     let no_env = |_: &str| None;
     let mut spec = rig.spec(&no_env, None).job;
     spec.worktree_volume = "ctl-agent-dead-wt".into();
@@ -887,7 +1026,9 @@ fn a_dead_controllers_turn_is_stopped_and_removed_at_restart_and_a_live_ones_is_
         start_ticks: proc_start_ticks(me).unwrap() + 1, // a different start time: the pid was reused
     };
     // A second record whose controller is this live process.
-    rig.host.create_volume("ctl-agent-live-wt", 1 << 20).unwrap();
+    rig.host
+        .create_volume("ctl-agent-live-wt", 1 << 20)
+        .unwrap();
     let live = TurnRecord {
         turn_id: "live".into(),
         job_id: "ci-live".into(),
@@ -900,8 +1041,15 @@ fn a_dead_controllers_turn_is_stopped_and_removed_at_restart_and_a_live_ones_is_
     write_record(&rig.journal, &live).unwrap();
     let cleaned = reap_dead_turns(&rig.host, &rig.journal, &sleep_a_little).unwrap();
     assert_eq!(cleaned, vec!["dead".to_string()]);
-    assert!(rig.host.live_pids().is_empty(), "the dead turn's processes are gone");
-    assert_eq!(rig.host.volumes_left(), vec!["ctl-agent-live-wt".to_string()], "only the live turn's volume remains");
+    assert!(
+        rig.host.live_pids().is_empty(),
+        "the dead turn's processes are gone"
+    );
+    assert_eq!(
+        rig.host.volumes_left(),
+        vec!["ctl-agent-live-wt".to_string()],
+        "only the live turn's volume remains"
+    );
     assert!(record_path(&rig.journal, "live").exists());
     assert!(!record_path(&rig.journal, "dead").exists());
 }
@@ -918,12 +1066,28 @@ fn a_host_edit_made_during_the_turn_is_not_overwritten_and_nothing_is_written() 
         sleep_a_little();
     };
     let o = rig.run(None, &pause);
-    let TurnOutcome::NotReply { why, detail, cleanup_confirmed } = &o else { panic!("{o:?}") };
+    let TurnOutcome::NotReply {
+        why,
+        detail,
+        cleanup_confirmed,
+    } = &o
+    else {
+        panic!("{o:?}")
+    };
     assert_eq!(*why, NotReply::Unconfirmed);
     assert!(detail.contains("worktree-changed-during-turn"), "{detail}");
-    assert!(*cleanup_confirmed, "the job and volumes are still shown gone");
-    assert_eq!(fs::read_to_string(rig.wt.join("a.txt")).unwrap(), "host edit\n");
-    assert!(rig.wt.join("gone.txt").exists(), "no deletion was applied either");
+    assert!(
+        *cleanup_confirmed,
+        "the job and volumes are still shown gone"
+    );
+    assert_eq!(
+        fs::read_to_string(rig.wt.join("a.txt")).unwrap(),
+        "host edit\n"
+    );
+    assert!(
+        rig.wt.join("gone.txt").exists(),
+        "no deletion was applied either"
+    );
     assert!(!rig.wt.join("new").exists());
     assert_eq!(leak_check(&rig.host), Ok(()));
 }
@@ -948,7 +1112,9 @@ fn a_hostile_read_back_cannot_write_outside_or_into_git_or_over_a_secret() {
             sha256: "00".repeat(32),
         }];
         let o = rig.run(None, &sleep_a_little);
-        let TurnOutcome::NotReply { why, detail, .. } = &o else { panic!("{tag}: {o:?}") };
+        let TurnOutcome::NotReply { why, detail, .. } = &o else {
+            panic!("{tag}: {o:?}")
+        };
         assert_eq!(*why, NotReply::Unconfirmed, "{tag}");
         assert!(detail.contains(expect), "{tag}: {detail}");
         assert!(!rig.dir.join("escaped.txt").exists(), "{tag}");
@@ -983,7 +1149,9 @@ fn a_symlink_on_the_way_into_the_worktree_is_refused_at_write_back() {
         sha256: "00".repeat(32),
     }];
     let o = rig.run(None, &pause);
-    let TurnOutcome::NotReply { detail, .. } = &o else { panic!("{o:?}") };
+    let TurnOutcome::NotReply { detail, .. } = &o else {
+        panic!("{o:?}")
+    };
     assert!(detail.contains("symlink"), "{detail}");
     assert!(!outside.join("planted.txt").exists());
 }
@@ -995,7 +1163,17 @@ fn the_image_must_be_pinned_by_digest() {
         split_pinned_image(&format!("registry.example/agent@{digest}")),
         Ok(("registry.example/agent".to_string(), digest))
     );
-    for bad in ["agent:1", "agent", "agent@sha256:abc", "@sha256:00", "agent@md5:00"] {
-        assert_eq!(split_pinned_image(bad).unwrap_err().name, "image-not-pinned", "{bad}");
+    for bad in [
+        "agent:1",
+        "agent",
+        "agent@sha256:abc",
+        "@sha256:00",
+        "agent@md5:00",
+    ] {
+        assert_eq!(
+            split_pinned_image(bad).unwrap_err().name,
+            "image-not-pinned",
+            "{bad}"
+        );
     }
 }

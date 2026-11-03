@@ -926,12 +926,16 @@ fn hex_of(b: &[u8]) -> String {
 
 impl Rig {
     fn put_file(&self, vol: &str, path: &str, bytes: &[u8]) -> Value {
-        self.frame_with(json!({"query": "agent_volume_put", "name": vol, "path": path,
-            "kind": "file", "offset": 0, "data_hex": hex_of(bytes)}))
+        self.frame_with(
+            json!({"query": "agent_volume_put", "name": vol, "path": path,
+            "kind": "file", "offset": 0, "data_hex": hex_of(bytes)}),
+        )
     }
 
     fn put_dir(&self, vol: &str, path: &str) -> Value {
-        self.frame_with(json!({"query": "agent_volume_put", "name": vol, "path": path, "kind": "dir"}))
+        self.frame_with(
+            json!({"query": "agent_volume_put", "name": vol, "path": path, "kind": "dir"}),
+        )
     }
 
     /// As `start_with`, with an exact argv in place of `sh -c`.
@@ -967,27 +971,56 @@ fn a_workctl_turn_runs_through_the_real_server_and_its_edits_read_back() {
     // 2. The worktree copy's files, the prompt as a file, and the login as the one file the login home admits.
     assert_eq!(r.put_file(TURN_WT, "a.txt", b"hello\n")["ok"], true);
     assert_eq!(r.put_file(TURN_WT, "gone.txt", b"bye\n")["ok"], true);
-    assert_eq!(r.put_file(TURN_WT, ".ctl-agent-prompt", b"fix the bug")["ok"], true);
+    assert_eq!(
+        r.put_file(TURN_WT, ".ctl-agent-prompt", b"fix the bug")["ok"],
+        true
+    );
     assert_eq!(r.put_dir(TURN_HOME, ".claude")["ok"], true);
     assert_eq!(
-        r.put_file(TURN_HOME, ".claude/.credentials.json", SYNTHETIC_LOGIN.as_bytes())["ok"],
+        r.put_file(
+            TURN_HOME,
+            ".claude/.credentials.json",
+            SYNTHETIC_LOGIN.as_bytes()
+        )["ok"],
         true
     );
     // 3. The hostile vectors, each refused by name by the real server.
     let login_dir_in_copy = r.put_dir(TURN_WT, ".claude");
     assert_eq!(login_dir_in_copy["ok"], true, "{login_dir_in_copy}");
     let v = r.put_file(TURN_WT, ".claude/.credentials.json", b"x");
-    assert_eq!(refusal_name(&v), "path-secret", "the login is not admitted in the copy: {v}");
-    assert_eq!(refusal_name(&r.put_file(TURN_WT, "../escape.txt", b"x")), "path-escape");
-    assert_eq!(refusal_name(&r.put_file(TURN_WT, "/root/abs.txt", b"x")), "path-escape");
-    assert_eq!(refusal_name(&r.put_file(TURN_WT, ".env", b"x")), "path-secret");
-    assert_eq!(refusal_name(&r.put_file(TURN_WT, "deploy.pem", b"x")), "path-secret");
-    let link = r.frame_with(json!({"query": "agent_volume_put", "name": TURN_WT, "path": "out",
-        "kind": "symlink", "target": "../../outside"}));
+    assert_eq!(
+        refusal_name(&v),
+        "path-secret",
+        "the login is not admitted in the copy: {v}"
+    );
+    assert_eq!(
+        refusal_name(&r.put_file(TURN_WT, "../escape.txt", b"x")),
+        "path-escape"
+    );
+    assert_eq!(
+        refusal_name(&r.put_file(TURN_WT, "/root/abs.txt", b"x")),
+        "path-escape"
+    );
+    assert_eq!(
+        refusal_name(&r.put_file(TURN_WT, ".env", b"x")),
+        "path-secret"
+    );
+    assert_eq!(
+        refusal_name(&r.put_file(TURN_WT, "deploy.pem", b"x")),
+        "path-secret"
+    );
+    let link = r.frame_with(
+        json!({"query": "agent_volume_put", "name": TURN_WT, "path": "out",
+        "kind": "symlink", "target": "../../outside"}),
+    );
     assert_eq!(refusal_name(&link), "symlink-escapes-volume", "{link}");
     // The login home is never read back.
     let read_login = r.read_frame(json!({"name": TURN_HOME, "what": "tree"}));
-    assert_eq!(refusal_name(&read_login), "read-login-volume", "{read_login}");
+    assert_eq!(
+        refusal_name(&read_login),
+        "read-login-volume",
+        "{read_login}"
+    );
 
     // 4. The job, with ctl's argv shape. The stand-in checks the login file is where the vendor looks for it,
     // reads the prompt from stdin, edits the copy and prints a reply. It prints no byte of the login.
@@ -1058,7 +1091,10 @@ fn a_workctl_turn_runs_through_the_real_server_and_its_edits_read_back() {
         paths.contains(&"a.txt") && paths.contains(&"new/sub.txt"),
         "{paths:?}"
     );
-    assert!(!paths.contains(&"gone.txt"), "the deletion shows: {paths:?}");
+    assert!(
+        !paths.contains(&"gone.txt"),
+        "the deletion shows: {paths:?}"
+    );
     let a = r.read_frame(json!({"name": TURN_WT, "what": "file", "path": "a.txt", "offset": 0}));
     assert_eq!(a["result"]["data_hex"], hex_of(b"hello\nedited\n"), "{a}");
     let sub =
