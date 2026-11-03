@@ -14,8 +14,8 @@
 //!   under [`VOLUME_PREFIX`], and [`reap_leftover_turn_volumes`] removes them at restart. A removal that fails is
 //!   an error, never a clean end.
 //!
-//! Not claimed: nothing mounts these volumes into a job yet, so workctl refuses a native turn as
-//! `native-agent-turn-not-wired`. The provider is a trait. `native_agent_volume_wire.rs`
+//! `native_agent_turn.rs` (`ctl-native-agent-turn-run`) mounts these volumes into the turn's job, reads the
+//! worktree copy back and removes both. The provider is a trait. `native_agent_volume_wire.rs`
 //! (`ctl-native-agent-volume-wire`) implements it over the version 1 wire. The tests here use a double.
 use crate::LOGIN_HOME;
 use std::fs;
@@ -57,6 +57,11 @@ fn refuse(name: &'static str, detail: impl Into<String>) -> VolumeRefusal {
 /// What the provider offers for volumes. Removing an absent volume is `Ok`.
 pub trait VolumeProvider {
     fn create_volume(&self, name: &str, quota_bytes: u64) -> Result<(), VolumeRefusal>;
+    /// Make the login home: empty, in the role that alone admits the vendor login file. A provider with no
+    /// roles makes an ordinary volume, which then refuses the login file by name when it is delivered.
+    fn create_login_volume(&self, name: &str, quota_bytes: u64) -> Result<(), VolumeRefusal> {
+        self.create_volume(name, quota_bytes)
+    }
     fn import_tree(&self, name: &str, tree: &TreeManifest) -> Result<(), VolumeRefusal>;
     fn remove_volume(&self, name: &str) -> Result<(), VolumeRefusal>;
     fn list_volumes(&self, prefix: &str) -> Result<Vec<String>, VolumeRefusal>;
@@ -134,7 +139,7 @@ fn is_secret_name(name: &str) -> bool {
         || n.ends_with(".pfx")
 }
 
-fn secret_component(path: &Path) -> Option<String> {
+pub(crate) fn secret_component(path: &Path) -> Option<String> {
     path.components().find_map(|c| match c {
         Component::Normal(s) => {
             let s = s.to_string_lossy();
@@ -365,7 +370,7 @@ pub fn prepare_turn_volumes<'p>(
     // From here `vols` removes whatever exists if a step fails, because its drop runs.
     provider.create_volume(&vols.worktree_volume, req.max_bytes.max(1))?;
     provider.import_tree(&vols.worktree_volume, &manifest)?;
-    provider.create_volume(&vols.login_volume, LOGIN_VOLUME_BYTES)?;
+    provider.create_login_volume(&vols.login_volume, LOGIN_VOLUME_BYTES)?;
     Ok(vols)
 }
 

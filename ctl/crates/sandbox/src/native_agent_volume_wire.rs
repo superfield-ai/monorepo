@@ -296,6 +296,29 @@ impl<T: WireIo> WireHost<T> {
         Ok(())
     }
 
+    /// Put one small file into a volume, in chunks. Used for the turn's prompt, which is bytes the caller holds.
+    /// A path that exists, or any path the server refuses, is refused by the server by name.
+    pub fn put_bytes_file(
+        &self,
+        name: &str,
+        path: &str,
+        bytes: &[u8],
+    ) -> Result<(), VolumeRefusal> {
+        let mut offset = 0u64;
+        let mut chunks = bytes.chunks(CHUNK_BYTES);
+        let first: &[u8] = chunks.next().unwrap_or(&[]);
+        for chunk in std::iter::once(first).chain(chunks) {
+            self.put(
+                name,
+                path,
+                "file",
+                json!({"offset": offset, "data_hex": crate::native_ci::hex(chunk)}),
+            )?;
+            offset += chunk.len() as u64;
+        }
+        Ok(())
+    }
+
     /// Read the worktree copy back as a file tree, every page. A page that does not continue is an error.
     pub fn read_tree(&self, name: &str) -> Result<Vec<ReadEntry>, VolumeRefusal> {
         let mut out: Vec<ReadEntry> = Vec::new();
@@ -395,6 +418,10 @@ fn utf8<'a>(p: &'a Path, what: &str) -> Result<&'a str, VolumeRefusal> {
 }
 
 impl<T: WireIo> VolumeProvider for WireHost<T> {
+    fn create_login_volume(&self, name: &str, quota_bytes: u64) -> Result<(), VolumeRefusal> {
+        WireHost::create_login_volume(self, name, quota_bytes)
+    }
+
     fn create_volume(&self, name: &str, quota_bytes: u64) -> Result<(), VolumeRefusal> {
         let r = self.volume_query(
             "agent_volume_create",

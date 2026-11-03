@@ -1434,6 +1434,7 @@ pub mod identity;
 // Hero Pass synthesis proposals (inert; see docs/prototypes/hero-pass/coverage.md).
 pub mod images;
 pub mod native_agent;
+pub mod native_agent_turn;
 pub mod native_agent_volume_wire;
 pub mod native_agent_volumes;
 #[cfg(test)]
