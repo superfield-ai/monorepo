@@ -2642,9 +2642,12 @@ Not implemented by this feature, and not observed:
   that read the endpoint declaration, the job's output and its descendant
   inventory ("The native agent host frames, as implemented" below). workctl
   still refuses a selected native agent sandbox by name, as
-  `native-agent-turn-not-wired`, because no frame creates the worktree and
-  login home volumes (`ctl/docs/architecture.md`, "The native agent
-  sandbox"). No live claude login or model call has crossed the relay.
+  `native-agent-turn-not-wired`, because no volume is mounted into a job
+  (`ctl/docs/architecture.md`, "The native agent sandbox").
+  `ctl-native-agent-volume-wire` added the frames that create, fill, remove and
+  list the worktree copy and login home volumes ("The native agent volume
+  frames, as implemented" below). No live claude login or model call has
+  crossed the relay.
 - A wire-level defeat switch. `Defeat::ConnectAnyHost` is a `relay::Defeat` in a
   debug build and has no `wire_server::Defeat` counterpart.
 
@@ -2661,7 +2664,30 @@ Feature `ctl-native-agent-host-wire`. Code: `crates/fastenv/src/agent_wire.rs`, 
 
 **What ran.** `wire_agent.rs`: the capability report with and without the switch, the declared endpoint over a real socket, an undeclared name, a scope with no job, a scope and an operation outside the grant, and the switch defeat run. `agent_wire.rs` unit tests: all three frames against a scripted source, other-principal and unknown-scope answers, malformed requests, oversize, incomplete and gapped output, an unreadable inventory, the recursive cgroup walk, and the defeat run in which a leaf-only inventory misses a nested survivor.
 
-**What was not observed.** No job ran, so the output and inventory of a real incarnation through the real server are not observed. The cgroup tree here is files in a directory, not a kernel. The adapter was not run against this server in one process, because that needs ctl to link fastenv (rule 3). No frame creates a volume, so the worktree and login home volumes of a native agent turn do not exist through the wire. No live claude login or model call crossed the relay.
+**What was not observed.** No job ran, so the output and inventory of a real incarnation through the real server are not observed. The cgroup tree here is files in a directory, not a kernel. The adapter was not run against this server in one process, because that needs ctl to link fastenv (rule 3). The volumes are the next section. No live claude login or model call crossed the relay.
+
+### The native agent volume frames, as implemented
+
+Feature `ctl-native-agent-volume-wire`. Code: `crates/fastenv/src/agent_volume_wire.rs`, the dispatch in `wire_server.rs` (`agent_volume_query`, `Config::agent_volumes`), the gate entries in `socket_grant.rs`. The client is `ctl/crates/sandbox/src/native_agent_volume_wire.rs`, a `VolumeProvider` for `ctl/crates/sandbox/src/native_agent_volumes.rs`. Evidence: `crates/fastenv/tests/wire_agent_volumes.rs` (real server, real socket, real directory, a client process that is killed), the unit tests in `agent_volume_wire.rs`, and `native_agent_volume_wire_tests.rs` on ctl's side (a server double). Evidence is advisory.
+
+- **Four frames, on the existing authenticated channel.** Each is `{protocol, query, token, ...}` in the request family of `agent_endpoint`: no `Mutation`, dispatched before the envelope is decoded, named in the gate's read table, scope-less, and a grant must name the operation. A volume belongs to the presenting principal and to nothing else, so no scope is sent.
+- **`agent_volume_create`** is `{name, quota_bytes}` and answers `{name, quota_bytes}`. A name must be `ctl-agent-` then letters, digits, `-` or `_` (`volume-name`). A quota of zero or over 4 GiB is `volume-quota`, never clamped. A volume that exists is `volume-exists`: a name is never reused. A principal holds at most 64 (`volume-limit`). A half-made volume is removed before the refusal returns.
+- **`agent_volume_put`** is `{name, path, kind}` plus `offset` and `data_hex` for a `file`, or `target` for a `symlink`. It answers `{name, path, used_bytes, entries}`. A file arrives in chunks of at most 256 KiB, each at the length the file has reached (`offset-mismatch`, `chunk-too-large`), and a first chunk for a path that exists is `path-exists`. A directory comes before what is in it (`parent-absent`). The path is refused by name when it is absolute or has an empty, `.` or `..` component (`path-escape`), names a secret (`path-secret`: the list `native_agent_volumes.rs` keeps) or passes through a symlink already in the volume (`path-through-symlink`). A symlink target is the worktree-relative path inside the volume. It is stored as a relative link and refused when it leaves the volume (`symlink-escapes-volume`) or names a secret. A byte total over the quota is `volume-quota-exceeded` and an entry count over 200000 is `volume-entries-exceeded`, each refused before the write.
+- **`agent_volume_remove`** is `{name}` and answers `{name, removed}`. An absent volume, or one of another principal, is `removed: false`. A volume that cannot be removed is a `failed` error, never a clean answer.
+- **`agent_volume_list`** is `{prefix}` and answers `{prefix, volumes, complete: true}` for the presenting principal's volumes under the prefix. The prefix must itself start with `ctl-agent-`. This frame with `agent_volume_remove` is the restart reaper (`reap_leftover_turn_volumes`). The client treats a list that is incomplete, malformed, off the prefix or for another prefix as an error, because an empty list reads as "nothing left".
+- **Storage.** `<Config::dir>/agent-volumes/<sha256 of the principal>/<name>/` holds `meta.json` (quota, bytes used, entries) and `tree/`. Volumes are durable: a daemon restart finds them again.
+- **Capabilities.** `Capabilities::operations` lists the four names only when the daemon is configured with `Config::agent_volumes`. Without it each is refused by name (`query:agent_volume_create`) with no effect. ctl's `volume_host_support` names the first missing frame.
+
+**What ran.** `wire_agent_volumes.rs`: the capability report; both volumes created, filled, listed, read back from the disk and removed on a normal end; refusals by name over the wire (oversize quota, malformed frame, bad name, `..` and absolute paths, a secret, a symlink that leaves the volume, a byte total over the quota) with nothing written; an operation outside the grant; a client process killed with SIGKILL after it made both volumes, a new connection that lists and removes them, and the disk empty after. Defeat runs: `defeat_run_a_server_without_the_switch_lists_nothing_and_refuses_each_frame`, and `defeat_run_skipping_the_reaper_leaks_the_volumes_of_a_killed_client` (without the reaper both volumes stay on the disk). ctl side: every frame round trip, a file in ordered chunks, a file that changes after it was listed, refusals by name, malformed answers, a missing frame, cleanup on a completed, failed and cancelled end, a panic, a failed import, a removal that got no reply, and a dead turn reaped over a real unix socket with a defeat run.
+
+**What was not observed.**
+
+- ctl's adapter was not run against this server in one process, because that needs ctl to link fastenv (rule 3). The real-server tests send the same frames by hand.
+- No volume is mounted into a job. Nothing observes a job reading or writing a volume, so the worktree copy and login home are created and removed but unused.
+- File modes are not carried: a copied file is `0644` and the executable bit is lost.
+- A quota is a byte count the server enforces before it writes. It is not a filesystem quota, so a writer that bypasses the frames is not bounded by it.
+- A daemon that dies between `create` and the client's `finish` is covered only by the restart reaper, which a client must run. No daemon-side expiry exists.
+- No live claude login or model call crossed the relay.
 
 ### Datagram disposition, as recorded
 

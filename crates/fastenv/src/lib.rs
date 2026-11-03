@@ -57,6 +57,7 @@ pub mod layer_cache;
 pub mod manifest;
 pub mod mount_path;
 // ns — the fastenv-ns launcher: namespaces, mounts, Landlock, seccomp.
+pub mod agent_volume_wire;
 pub mod agent_wire;
 pub mod native_foundation;
 pub mod nest_wire;

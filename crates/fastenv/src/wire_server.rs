@@ -386,6 +386,10 @@ pub struct Config {
     /// descendant inventory. `false` serves none of them and lists none of them in its capabilities: a client
     /// sees the native agent host as unsupported by name.
     pub agent: bool,
+    /// The native agent volume frames (`agent_volume_wire`): create, fill, remove and list the volumes of a
+    /// native agent turn, under `<dir>/agent-volumes`. `false` serves none of them and lists none of them in its
+    /// capabilities: a client sees the volumes as unsupported by name.
+    pub agent_volumes: bool,
     /// A test hook. `None` in every served configuration.
     pub crash_at: Option<CrashPoint>,
     /// Which operation `crash_at` fires for. `None` is every operation.
@@ -476,6 +480,7 @@ impl Config {
             storage: StorageCapability::PROVEN_TODAY,
             nest: None,
             agent: false,
+            agent_volumes: false,
             crash_at: None,
             crash_op: None,
             #[cfg(debug_assertions)]
@@ -896,6 +901,13 @@ impl Server {
                         .flatten()
                         .map(String::from),
                 )
+                .chain(
+                    cfg.agent_volumes
+                        .then_some(crate::agent_volume_wire::AGENT_VOLUME_QUERIES)
+                        .into_iter()
+                        .flatten()
+                        .map(String::from),
+                )
                 .collect(),
             // Only what something can carry is advertised. With no relay
             // table configured the ingress and readiness lists are empty, and
@@ -1161,6 +1173,9 @@ impl Server {
             }
             Some(q) if crate::agent_wire::is_agent_query(q) => {
                 return self.agent_query(principal, q, req)
+            }
+            Some(q) if crate::agent_volume_wire::is_agent_volume_query(q) => {
+                return self.agent_volume_query(principal, q, req)
             }
             // A stream is not a request with a reply. `serve_connection`
             // dispatches the two stream opens before they reach here, so a
@@ -1628,6 +1643,30 @@ impl Server {
                 json!({"ok": false, "error": {"kind": "not_found", "message": m}})
             }
             Err(AgentFail::Failed(m)) => {
+                json!({"ok": false, "error": {"kind": "failed", "message": m}})
+            }
+        }
+    }
+
+    // ---- the native agent volume frames --------------------------------------------
+
+    fn agent_volume_query(&self, principal: &str, query: &str, req: &Value) -> Value {
+        use crate::agent_volume_wire::VolumeFail;
+        if !self.cfg.agent_volumes {
+            return refusal_reply(&Refusal::new(
+                "query",
+                &format!("{query:?} is not a query this server serves"),
+                Some(&format!("query:{query}")),
+            ));
+        }
+        let store = crate::agent_volume_wire::VolumeStore::new(
+            crate::agent_volume_wire::store_root(&self.cfg.dir),
+            crate::agent_volume_wire::VolumeDefeat::None,
+        );
+        match store.serve(principal, query, req) {
+            Ok(v) => json!({"ok": true, "result": v}),
+            Err(VolumeFail::Refused(r)) => refusal_reply(&r),
+            Err(VolumeFail::Failed(m)) => {
                 json!({"ok": false, "error": {"kind": "failed", "message": m}})
             }
         }
