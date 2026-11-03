@@ -187,7 +187,7 @@ fn defeat_the_rebuild_keyset_without_the_tenant_skips_a_span() {
     let old = REBUILD_SPANS_SQL
         .replace(
             "(tenant, trace_id, span_id) > ($1, $2, $3)",
-            "(trace_id, span_id) > ($2, $3)",
+            "(trace_id, span_id) > ($2, $3) and $1::text is not null",
         )
         .replace(
             "order by tenant, trace_id, span_id",

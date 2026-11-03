@@ -215,20 +215,37 @@ impl Session for Sess<'_> {
                 .collect());
         }
         if sql == WINDOW_SQL {
-            let key = (num(0), p[1].unwrap().to_string(), p[2].unwrap().to_string());
+            let key = (
+                num(0),
+                p[1].unwrap().to_string(),
+                p[2].unwrap().to_string(),
+                p[3].unwrap().to_string(),
+            );
             let mut v: Vec<&SpanRow> = st
                 .spans
                 .iter()
                 .filter(|s| {
-                    (s.end_unix_nano, s.trace_id.clone(), s.span_id.clone()) > key
-                        && s.end_unix_nano <= num(3)
-                        && tenant_ok(p[4], &s.resource)
+                    (
+                        s.end_unix_nano,
+                        tenant_of(&s.resource),
+                        s.trace_id.clone(),
+                        s.span_id.clone(),
+                    ) > key
+                        && s.end_unix_nano <= num(4)
+                        && tenant_ok(p[5], &s.resource)
                 })
                 .collect();
-            v.sort_by_key(|s| (s.end_unix_nano, s.trace_id.clone(), s.span_id.clone()));
+            v.sort_by_key(|s| {
+                (
+                    s.end_unix_nano,
+                    tenant_of(&s.resource),
+                    s.trace_id.clone(),
+                    s.span_id.clone(),
+                )
+            });
             return Ok(v
                 .into_iter()
-                .take(num(5) as usize)
+                .take(num(6) as usize)
                 .map(|s| {
                     let has_parent = s.parent_span_id.as_ref().is_none_or(|pp| {
                         st.spans
@@ -247,6 +264,7 @@ impl Session for Sess<'_> {
                         s.status_message.clone(),
                         Some(service(&s.resource)),
                         Some(if has_parent { "1" } else { "0" }.into()),
+                        Some(tenant_of(&s.resource)),
                     ]
                 })
                 .collect());
