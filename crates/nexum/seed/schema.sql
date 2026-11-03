@@ -577,3 +577,36 @@ ALTER TABLE nexum.blocks            ADD COLUMN IF NOT EXISTS workspace_id UUID;
 ALTER TABLE nexum.links             ADD COLUMN IF NOT EXISTS workspace_id UUID;
 ALTER TABLE nexum.entities          ADD COLUMN IF NOT EXISTS workspace_id UUID;
 ALTER TABLE nexum.job_queue         ADD COLUMN IF NOT EXISTS workspace_id UUID;
+
+-- ======================================================================
+-- One deployment node per deployment per workspace
+-- ======================================================================
+-- project_runtime_signal creates deployment nodes with INSERT ... ON CONFLICT DO NOTHING against this index.
+-- Database migration policy (docs/engineering-strategy.md): the seed is schema only and never rewrites row data.
+-- Existing duplicate deployment nodes therefore abort the rollout here, before the index, with a named error.
+-- The offline merge of those duplicates is the plan feature nexum-merge-duplicate-deployment-nodes.
+DO $$
+DECLARE
+    duplicate_nodes BIGINT;
+BEGIN
+    IF to_regclass('nexum.deployment_entity_unique_idx') IS NULL THEN
+        SELECT COALESCE(SUM(n - 1), 0) INTO duplicate_nodes
+        FROM (
+            SELECT count(*) AS n
+            FROM   nexum.entities
+            WHERE  type = 'deployment' AND workspace_id IS NOT NULL
+            GROUP  BY workspace_id, properties ->> 'deployment_id'
+            HAVING count(*) > 1
+        ) dup;
+        IF duplicate_nodes > 0 THEN
+            RAISE EXCEPTION
+                'nexum seed aborted: % duplicate deployment node(s) in nexum.entities block the unique index '
+                'deployment_entity_unique_idx; merge them with the offline data move '
+                'nexum-merge-duplicate-deployment-nodes, then rerun the seed', duplicate_nodes;
+        END IF;
+    END IF;
+END $$;
+
+CREATE UNIQUE INDEX IF NOT EXISTS deployment_entity_unique_idx
+    ON nexum.entities (workspace_id, (properties ->> 'deployment_id'))
+    WHERE type = 'deployment';
