@@ -31,7 +31,7 @@
 //! The `NativeAgentHost` over the version 1 wire is `native_agent_wire.rs`: frames for the endpoint declaration, the
 //! job's output and its descendant inventory, with the fastenv side in the monorepo's `agent_wire.rs`. A ready
 //! provider therefore routes to [`AgentBackend::Fastenv`], and workctl still refuses the turn by name
-//! ([`turn_not_wired`]) because no wire frame creates the two volumes yet.
+//! ([`turn_not_wired`]) because nothing mounts the two volumes (`native_agent_volume_wire.rs` creates them) into a job yet.
 //!
 //! What this file does not claim, and was not observed: a real workctl turn on the pinned vendor image with a live
 //! claude login and model call through the relay. That live parity run is a supervised step that has not run.
@@ -153,15 +153,16 @@ pub fn agent_route(
     }
 }
 
-/// The refusal for a ready native provider that workctl cannot yet run a turn on. The host exists, and no frame
-/// of the version 1 wire creates the worktree volume or the login home volume yet, so a turn has no mounts.
+/// The refusal for a ready native provider that workctl cannot yet run a turn on. The host exists and the volumes
+/// can be created over the version 1 wire, but nothing mounts the worktree volume or the login home volume into a job
+/// yet, so a turn has no mounts.
 /// Docker is not used instead.
 pub fn turn_not_wired() -> AgentRefusal {
     refusal(
         "native-agent-turn-not-wired",
         "the provider is ready and ctl's NativeAgentHost serves it, but workctl does not yet run a turn on it: \
-         the worktree volume and the login home volume have no wire frame that creates them, so the turn was not \
-         run. Clear the switch to use the Docker sandbox",
+         the worktree volume and the login home volume are created over the wire but not yet mounted into a job, \
+         so the turn was not run. Clear the switch to use the Docker sandbox",
     )
 }
 
