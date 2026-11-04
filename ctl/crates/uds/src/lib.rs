@@ -27,6 +27,8 @@ use std::path::{Path, PathBuf};
 /// Longest path `sun_path` takes: 108 bytes less the terminating NUL.
 pub const MAX_SUN_PATH: usize = 107;
 
+pub mod test_socket;
+
 /// Maximum frame size for length-prefixed descriptor frames (16 MiB).
 pub const MAX_FD_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
@@ -261,16 +263,14 @@ mod tests {
 
     #[test]
     fn a_short_path_is_used_as_given() {
-        let dir = std::env::temp_dir().join(format!("uds-{}-s", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("s.sock");
-        let _ = std::fs::remove_file(&path);
+        let dir = test_socket::SocketDir::new("s.sock").unwrap_or_else(|e| panic!("{e}"));
+        let path = dir.socket("s.sock");
         assert!(path.as_os_str().len() <= MAX_SUN_PATH);
         let listener = bind(&path).unwrap();
         let addr = listener.local_addr().unwrap();
         assert_eq!(addr.as_pathname(), Some(path.as_path()));
         connect(&path).unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
+        drop(dir);
     }
 
     #[test]

@@ -27,3 +27,5 @@ ureq = { version = "2", default-features = false, features = ["tls"] }
 # The optional Docker backend and its conformance harness (feature `docker`, off by default in fastenv).
 # Only the tests of this crate turn it on: no melt binary links it.
 fastenv = { version = "0.1.0", path = "../../../crates/fastenv", features = ["docker"] }
+# Short per-test socket directories (`unix-socket-path-too-long-in-worktrees`).
+melt-test = { version = "0.1.0", path = "../melt-test" }

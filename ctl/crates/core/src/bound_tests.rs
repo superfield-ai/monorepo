@@ -1,6 +1,7 @@
 //! `bound`'s unit tests, kept beside it so `bound.rs` stays navigable.
 
 use super::*;
+use forge_uds::test_socket::SocketDir;
 use std::io::{Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream as StdUnixStream};
 use std::path::PathBuf;
@@ -26,15 +27,22 @@ fn serve_once(
     })
 }
 
-/// Returns the scratch directory alongside the socket path so the
+/// Returns the socket directory alongside the socket path so the
 /// caller can bind the latter to a local variable for the rest of the
 /// test — dropping the former (removing the directory, per
-/// [`ScratchDir`]'s own `Drop`) deletes the socket file too, so it must
-/// outlive every use of the path this function returns.
-fn scratch_socket(name: &str) -> (ScratchDir, PathBuf) {
-    let dir = ScratchDir::new(name);
-    let socket_path = dir.join("flowd.sock");
+/// [`SocketDir`]'s own `Drop`) deletes the socket file too, so it must
+/// outlive every use of the path this function returns. The directory is
+/// short whatever the worktree or `$TMPDIR` path
+/// (`unix-socket-path-too-long-in-worktrees`).
+fn scratch_socket() -> (SocketDir, PathBuf) {
+    let dir = socket_dir();
+    let socket_path = dir.socket("flowd.sock");
     (dir, socket_path)
+}
+
+/// A short per-test directory for a socket the test binds with `std`.
+fn socket_dir() -> SocketDir {
+    SocketDir::new("flowd.sock").unwrap_or_else(|e| panic!("{e}"))
 }
 
 fn args<'a>(
@@ -64,7 +72,7 @@ fn args<'a>(
 
 #[test]
 fn run_step_turns_a_refused_response_into_a_refusal_error() {
-    let (_scratch, socket_path) = scratch_socket("refused");
+    let (_scratch, socket_path) = scratch_socket();
     let handle = serve_once(&socket_path, |_req| wire::RunStepResponse::Refused {
         reason: "step 'fetch' declares capability 'network', which is not granted".to_string(),
         fix: Some("add to /etc/flowd/config.yaml: ...".to_string()),
@@ -93,7 +101,7 @@ fn run_step_turns_a_refused_response_into_a_refusal_error() {
 
 #[test]
 fn run_step_turns_a_ran_response_into_a_ran_step() {
-    let (_scratch, socket_path) = scratch_socket("ran");
+    let (_scratch, socket_path) = scratch_socket();
     let handle = serve_once(&socket_path, |req| {
         assert_eq!(req.step_id, "fetch");
         assert_eq!(req.commands, vec!["true".to_string()]);
@@ -138,7 +146,7 @@ fn run_step_turns_a_ran_response_into_a_ran_step() {
 
 #[test]
 fn run_step_turns_an_error_response_into_a_flowd_error() {
-    let (_scratch, socket_path) = scratch_socket("error");
+    let (_scratch, socket_path) = scratch_socket();
     let handle = serve_once(&socket_path, |_req| wire::RunStepResponse::Error {
         error_kind: "docker".to_string(),
         message: "docker daemon unreachable".to_string(),
@@ -216,7 +224,7 @@ fn dry_run_args<'a>(sandbox: &'a SandboxConfig) -> DryRunArgs<'a> {
 
 #[test]
 fn dry_run_sends_the_flag_true_and_never_sends_run_step_with_it_unset() {
-    let (_scratch, socket_path) = scratch_socket("dry-run-flag");
+    let (_scratch, socket_path) = scratch_socket();
     let handle = serve_once(&socket_path, |req| {
         assert!(req.dry_run, "dry_run must ask for dry_run: true");
         assert!(
@@ -246,7 +254,7 @@ fn dry_run_sends_the_flag_true_and_never_sends_run_step_with_it_unset() {
 
 #[test]
 fn dry_run_turns_a_would_run_response_into_a_would_run_outcome() {
-    let (_scratch, socket_path) = scratch_socket("dry-run-would-run");
+    let (_scratch, socket_path) = scratch_socket();
     let handle = serve_once(&socket_path, |_req| wire::RunStepResponse::WouldRun {
         sandbox: SandboxConfig {
             image: "ci:1".to_string(),
@@ -269,7 +277,7 @@ fn dry_run_turns_a_would_run_response_into_a_would_run_outcome() {
 
 #[test]
 fn dry_run_turns_a_refused_response_into_a_refusal_error_with_flowds_own_reason() {
-    let (_scratch, socket_path) = scratch_socket("dry-run-refused");
+    let (_scratch, socket_path) = scratch_socket();
     let handle = serve_once(&socket_path, |_req| wire::RunStepResponse::Refused {
         reason: "step 'fetch' declares capability 'network', which is not granted".to_string(),
         fix: Some("add to /etc/flowd/config.yaml: ...".to_string()),
@@ -291,7 +299,7 @@ fn dry_run_turns_a_refused_response_into_a_refusal_error_with_flowds_own_reason(
 
 #[test]
 fn dry_run_never_causes_a_ran_response_and_refuses_one_as_a_protocol_error() {
-    let (_scratch, socket_path) = scratch_socket("dry-run-unexpected-ran");
+    let (_scratch, socket_path) = scratch_socket();
     let handle = serve_once(&socket_path, |_req| wire::RunStepResponse::Ran {
         exit_code: Some(0),
         stdout: String::new(),
@@ -354,7 +362,7 @@ fn serve_gate_once(
 
 #[test]
 fn gate_turns_a_done_response_into_a_gate_outcome() {
-    let (_scratch, socket_path) = scratch_socket("gate-done");
+    let (_scratch, socket_path) = scratch_socket();
     let handle = serve_gate_once(&socket_path, |req| {
         assert_eq!(req.command, "merge-feature");
         assert_eq!(req.project, "ctl");
@@ -381,7 +389,7 @@ fn gate_turns_a_done_response_into_a_gate_outcome() {
 
 #[test]
 fn gate_turns_a_refused_response_into_a_refusal_error() {
-    let (_scratch, socket_path) = scratch_socket("gate-refused");
+    let (_scratch, socket_path) = scratch_socket();
     let handle = serve_gate_once(&socket_path, |_req| wire::GateResponse::Refused {
         reason: "no policy entry for uid 1000".to_string(),
         fix: Some("add to /etc/flowd/policy.yaml: ...".to_string()),
@@ -410,7 +418,7 @@ fn gate_turns_a_refused_response_into_a_refusal_error() {
 
 #[test]
 fn gate_turns_an_error_response_into_a_flowd_error() {
-    let (_scratch, socket_path) = scratch_socket("gate-error");
+    let (_scratch, socket_path) = scratch_socket();
     let handle = serve_gate_once(&socket_path, |_req| wire::GateResponse::Error {
         error_kind: "internal".to_string(),
         message: "trunk moved: rejected".to_string(),
@@ -693,8 +701,8 @@ fn no_binary_anywhere_resolves_to_none() {
 
 #[test]
 fn claim_unix_socket_recovers_a_stale_socket_file_left_by_a_crashed_process() {
-    let dir = ScratchDir::new("claim-stale");
-    let socket_path = dir.join("flowd.sock");
+    let dir = socket_dir();
+    let socket_path = dir.socket("flowd.sock");
     {
         // Bind once, then drop without unlinking — `UnixListener`'s
         // `Drop` does not remove the path, which is exactly what
@@ -721,8 +729,8 @@ fn claim_unix_socket_recovers_a_stale_socket_file_left_by_a_crashed_process() {
 
 #[test]
 fn claim_unix_socket_does_not_clobber_a_live_socket() {
-    let dir = ScratchDir::new("claim-live");
-    let socket_path = dir.join("flowd.sock");
+    let dir = socket_dir();
+    let socket_path = dir.socket("flowd.sock");
     let live = UnixListener::bind(&socket_path).unwrap();
 
     let result = claim_unix_socket(&socket_path);
@@ -752,8 +760,8 @@ fn claim_unix_socket_does_not_clobber_a_live_socket() {
 
 #[test]
 fn claim_unix_socket_race_exactly_one_of_many_wins() {
-    let dir = ScratchDir::new("claim-race");
-    let socket_path = std::sync::Arc::new(dir.join("flowd.sock"));
+    let dir = socket_dir();
+    let socket_path = std::sync::Arc::new(dir.socket("flowd.sock"));
 
     let handles: Vec<_> = (0..8)
         .map(|_| {
@@ -817,7 +825,7 @@ fn write_frame_refuses_a_payload_over_max_frame_bytes_before_writing() {
 /// `Unreachable`.
 #[test]
 fn an_oversized_request_is_refused_client_side_before_any_execution() {
-    let (_scratch, socket_path) = scratch_socket("oversized-request");
+    let (_scratch, socket_path) = scratch_socket();
     // A real listener exists — so connect() succeeds and the only way
     // `run_step` can fail is its own pre-write size refusal, not an
     // unreachable socket.
@@ -886,7 +894,7 @@ fn an_oversized_request_is_refused_client_side_before_any_execution() {
 /// test pins that the classification no longer collapses the two.
 #[test]
 fn run_step_read_failure_after_a_successful_write_is_protocol_not_unreachable() {
-    let (_scratch, socket_path) = scratch_socket("read-failure");
+    let (_scratch, socket_path) = scratch_socket();
     let listener = UnixListener::bind(&socket_path).unwrap();
     std::thread::spawn(move || {
         let (mut conn, _addr) = listener.accept().unwrap();
@@ -933,7 +941,7 @@ fn run_step_read_failure_after_a_successful_write_is_protocol_not_unreachable() 
 #[test]
 fn a_run_carries_the_callers_traceparent_to_flowd_and_an_old_frame_still_parses() {
     let valid = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
-    let (_scratch, socket_path) = scratch_socket("traceparent");
+    let (_scratch, socket_path) = scratch_socket();
     let handle = serve_once(&socket_path, move |req| {
         assert_eq!(
             req.traceparent.as_deref(),
@@ -967,7 +975,7 @@ fn a_run_carries_the_callers_traceparent_to_flowd_and_an_old_frame_still_parses(
     // And an untraced run — the default this crate's other tests all use —
     // sends no traceparent at all, so flowd cannot mistake one run's trace
     // for another's.
-    let (_scratch, untraced_socket) = scratch_socket("traceparent-none");
+    let (_scratch, untraced_socket) = scratch_socket();
     let untraced_handle = serve_once(&untraced_socket, |req| {
         assert_eq!(
             req.traceparent, None,

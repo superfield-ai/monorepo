@@ -4928,6 +4928,7 @@ dependencies = [
  "libc",
  "melt-core",
  "melt-pg",
+ "melt-test",
  "oci-spec",
  "rustls",
  "seccompiler",
