@@ -263,12 +263,12 @@ A request for a tier, profile, mode, field or protocol the provider has not
 proven is refused before side effects, naming the field, the reason and the
 missing capability. No provider falls back to a weaker one.
 
-The version 1 server (`wire_server.rs`) does not declare `incarnation_env`.
-Its launcher (`launcher/ns_hold.rs`) starts a job with fastenv-ns's own
-environment, `PATH` and `HOME`, so a spec's `env` and `files` do not reach the
-job either. The server accepts them today and does not refuse them, which
-`docs/design/deploy.md` ("The typical app profile on the native provider")
-records as the gaps `env-delivery` and `file-delivery`.
+The version 1 server (`wire_server.rs`) delivers a spec's `env` and `files` to
+the job, and declares `incarnation_env`, exactly where its launcher delivers
+them. With a launcher that does not, it refuses a spec that sets either field by
+name (`env-delivery`, `file-delivery`, `incarnation-env`) before any side
+effect. It never accepts a field and drops it. See "Job env and files, as
+delivered".
 
 ### Responsibility boundaries
 
@@ -937,6 +937,70 @@ fastenv-ns from this commit (`scripts/build-fastenv-ns.sh`, then `scripts/fasten
 then to run `FASTENV_HOST_GRANT=1 cargo test -p fastenv --test grant_host` and record the head, the kernel and the
 launcher build here. Until then the criterion's grant-host run is open. Even then the tree is a harness stand-in,
 not a layer-cache tree that `LiveImageAdmission` expanded.
+
+### Job env and files, as delivered
+
+Feature `fastenv-server-delivers-job-env-and-files` (`crates/fastenv/src/wire_server.rs`,
+`launcher/barrier.rs`, `launcher/ns_hold.rs`). Before it, the server accepted a spec's `env` and `files` and the
+launcher started every job with `PATH` and `HOME` only, which broke the refuse-by-name rule above.
+
+**The seam.** `HoldLauncher` gains `delivers_env()`, `delivers_files()` and `prepare_delivered(.., &JobDelivery)`.
+The defaults are `false` and a refusal of a non-empty delivery, so a launcher that delivers nothing says so.
+`JobDelivery` holds the environment entries and the files (`DeliveredFile`: path, content, mode). The server builds
+it at `prepare`: the spec's `env`, then the incarnation it just allocated under the name in `incarnation_env`, then
+each file with its mode, `0400` when the spec names none (`DEFAULT_FILE_MODE`, the docker adapter's default).
+
+**Admission.** `Capabilities::incarnation_env` is `launcher.delivers_env()`. In `mutate`, after `Capabilities::admit`
+and before the journal records anything, `admit_delivery` refuses a `create` or `replace` spec:
+
+| Refused                                                                                   | Field             | Missing capability |
+| ----------------------------------------------------------------------------------------- | ----------------- | ------------------ |
+| `env` set, launcher does not deliver env                                                  | `env`             | `env-delivery`     |
+| `incarnation_env` set, launcher does not deliver env (by `Capabilities::admit`)            | `incarnation_env` | `incarnation-env`  |
+| `files` set, launcher does not deliver files                                              | `files`           | `file-delivery`    |
+| An env name that is empty or holds `=` or NUL, or a value that holds NUL                   | `env`             | none               |
+| A file path that is not absolute and clean (`.`, `..`, empty part, NUL, `/` itself)        | `files.path`      | none               |
+| A file under `/proc`, `/sys`, `/dev` or `/tmp` (the launcher mounts those after the files) | `files.path`      | none               |
+| A file path named twice, or one that is, holds or lies under a volume's path               | `files.path`      | none               |
+| A file mode with bits beyond `0777`                                                       | `files.mode`      | none               |
+
+At `prepare`, a job whose root is a pinned image tree needs each file path to be a plain file of the tree already,
+with plain directories above it (`check_file_point`). The launcher binds onto it and never creates one, because that
+would change the verified tree. A missing one is refused as `files.path` (`file-delivery`) before anything is
+charged or launched.
+
+**The launcher.** `NsHold` delivers both, on every installed fastenv-ns, because neither needs a launcher feature.
+The job's environment is fastenv-ns's own (`ns::RunSpec`), so `NsHold::job_env` sets exactly `PATH`, `HOME` and each
+delivered variable on the fastenv-ns process. A delivered `PATH` or `HOME` replaces the default. Nothing of the
+daemon's own environment is inherited. fastenv-ns is static, so no variable reaches a loader (G-5). Each file is
+written with its mode into a fresh `0700` directory under the launcher's `scratch` (`files-<pid>-<n>`), never inside
+the job's root, and bound read-only at its path after every other bind. The directory is removed when the job is
+reaped, or at once when the launch fails. A file whose path is, holds or lies under another bind's target (the
+operator's `host_binds`, the scratch-root `/workspace`, a volume) fails the launch rather than being written into
+that bind's source. The bound file keeps its inode's owner, the daemon's uid, which the job's user namespace maps
+to the job's own uid, so a `0400` file is readable by the job and by nobody else in it.
+
+Decided from canon, not by the owner: env reaches the job through fastenv-ns's environment, not a new launcher
+flag, because `ns::RunSpec` already defines the job's environment as the launcher's own and a new flag would need a
+reinstall of the root-owned launcher. Files are read-only binds, as the docker adapter mounts them, because a
+pinned root is never written and a scratch root is discarded. A file the job may write is not offered.
+
+**What ran, on the developer host with the grant (installed launcher listing `barrier map-user nest-scope`).**
+
+| Case (`crates/fastenv/tests/job_delivery.rs` unless named)                                     | Result                                                                                   |
+| ---------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------- |
+| `grant_host_the_real_launcher_delivers_env_and_a_0400_file_to_the_job`                         | ran with `FASTENV_HOST_GRANT=1` on the installed launcher: the job saw both, mode 400, read-only, nothing inherited |
+| `grant_host_defeat_run_a_launcher_that_drops_env_leaves_the_job_without_it`                    | ran: with `DeliveryDefeat::DropEnv` the job saw neither variable                         |
+| `a_spec_whose_env_or_files_the_launcher_cannot_deliver_is_refused_by_name_with_no_side_effect` | ran, fixture launcher: refused by field, no generation allocated                         |
+| `defeat_run_accept_and_drop_admits_env_and_files_the_launcher_cannot_deliver`                  | ran: with `Defeat::AcceptAndDropDelivery` the same specs are accepted and prepared        |
+| `the_server_hands_a_delivering_launcher_the_env_the_incarnation_and_the_files`                 | ran, recording double: the env, the allocated incarnation and both files with their modes |
+| `an_env_or_file_entry_that_cannot_be_delivered_as_asked_is_refused_by_field`                   | ran                                                                                      |
+| `ns_hold` unit tests for `job_env` and the file binds                                          | ran                                                                                      |
+
+Not run: the whole path through `fastenv serve` with a real image. The pinned-root half needs a launcher that lists
+`pinned-root`, which the installed one does not, so a delivered file in a pinned tree is unobserved on a kernel. The
+real-launcher test uses a scratch root. Melt's typical profile on the real server is also not run here: its relay
+and pinned-root steps need a reinstalled launcher.
 
 ### Layer cache, as implemented
 

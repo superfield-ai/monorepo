@@ -218,6 +218,69 @@ pub trait HoldLauncher: Send + Sync {
             self.name()
         )))
     }
+
+    /// True only for a launcher that puts `JobDelivery::env` in the job's process environment
+    /// (`fastenv-server-delivers-job-env-and-files`). The default is `false`: the server then refuses a
+    /// spec that sets `env` or `incarnation_env` by name, before any side effect, and never accepts it
+    /// and drops it.
+    fn delivers_env(&self) -> bool {
+        false
+    }
+
+    /// True only for a launcher that puts each `JobDelivery::files` entry at its path, with its mode,
+    /// read-only inside the job. The default is `false`, and the server refuses a spec that sets
+    /// `files` by name.
+    fn delivers_files(&self) -> bool {
+        false
+    }
+
+    /// As `prepare_mounted`, with `delivery` handed to the job. An empty delivery is the plain mounted
+    /// launch. The default refuses a non-empty one rather than start the job without it.
+    fn prepare_delivered(
+        &self,
+        argv: &[String],
+        barrier: OwnedFd,
+        job_ends: Vec<OwnedFd>,
+        agent: &crate::relay::AgentSpec,
+        mounts: &JobMounts,
+        delivery: &JobDelivery,
+    ) -> io::Result<Held> {
+        if delivery.is_empty() {
+            return self.prepare_mounted(argv, barrier, job_ends, agent, mounts);
+        }
+        Err(io::Error::other(format!(
+            "launcher {} delivers no job environment or file, so it cannot start a job that sets one",
+            self.name()
+        )))
+    }
+}
+
+/// What the server hands a job besides its command: its environment and its files, decided and checked
+/// by the server before the launch (`fastenv-server-delivers-job-env-and-files`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct JobDelivery {
+    /// Each name and value the job's process environment holds, in addition to the launcher's own
+    /// `PATH` and `HOME`, which a name here replaces. The incarnation the provider allocated is one
+    /// entry here when the spec named `incarnation_env`.
+    pub env: Vec<(String, String)>,
+    /// Each file the job sees at `path`, read-only, with `content` and the permission bits `mode`.
+    pub files: Vec<DeliveredFile>,
+}
+
+/// One file of a [`JobDelivery`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeliveredFile {
+    /// Where the job sees it. Absolute and clean (the server checked it).
+    pub path: PathBuf,
+    pub content: Vec<u8>,
+    /// Permission bits only, at most `0o777`.
+    pub mode: u32,
+}
+
+impl JobDelivery {
+    pub fn is_empty(&self) -> bool {
+        self.env.is_empty() && self.files.is_empty()
+    }
 }
 
 /// What the server asks a launcher to mount, decided and verified by the server before the launch.

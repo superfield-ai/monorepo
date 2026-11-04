@@ -105,7 +105,9 @@ use crate::backend::{
 use crate::journal::{
     cgroup_name, Begin, Completed, Journal, JournalError, Options, Outcome, ProcessIdentity, Ticket,
 };
-use crate::launcher::barrier::{ActivationGrant, Barrier, Held, HoldLauncher, JobMounts};
+use crate::launcher::barrier::{
+    ActivationGrant, Barrier, DeliveredFile, Held, HoldLauncher, JobDelivery, JobMounts,
+};
 use crate::log_pipeline::{self, Monitoring, Pipeline, PipelineError};
 use crate::quota::admission::{DiskGuarantee, DomainConfig, Ledger, Phase, StorageCapability};
 use crate::quota::volume::{Access, JournalLiveness, Life, Liveness, Volumes};
@@ -242,6 +244,9 @@ pub enum Defeat {
     /// root of a job that is then launched. The writer-fence half of the defeat run is
     /// `quota::volume::VolumeDefeat::NoFencing` on the operator's `Volumes`.
     NoMountVerification,
+    /// Accept a spec's `env` and `files` whatever the launcher delivers, and launch the job without
+    /// them: the accept-and-drop this feature removed (`fastenv-server-delivers-job-env-and-files`).
+    AcceptAndDropDelivery,
 }
 
 /// Image admission as the server needs it: authorize, pin and verify an image for one incarnation.
@@ -723,6 +728,7 @@ impl Server {
                 | Defeat::RelayNoEndpointBinding
                 | Defeat::RelayNoExpiryCheck
                 | Defeat::NoMountVerification
+                | Defeat::AcceptAndDropDelivery
                 | Defeat::NoNaturalExit
                 | Defeat::SharedLogOffsets => crate::journal::Defeat::None,
             };
@@ -950,7 +956,10 @@ impl Server {
             events: true,
             logs: logs.is_some(),
             bounds: Bounds::default(),
-            incarnation_env: false,
+            // The incarnation is one more variable of the job's environment, so it is declared exactly
+            // where the launcher delivers that environment, and never otherwise
+            // (`fastenv-server-delivers-job-env-and-files`).
+            incarnation_env: launcher.delivers_env(),
         };
 
         let activation = match &cfg.activation {
@@ -1733,6 +1742,19 @@ impl Server {
         if let Err(r) = self.caps.admit(env) {
             return refusal_reply(&r);
         }
+        // A spec's env and files reach the job or the spec is refused here, by field, before any side
+        // effect. The server never accepts a field it would drop.
+        if let Mutation::Create { spec } | Mutation::Replace { spec } = &env.body {
+            #[cfg(debug_assertions)]
+            let skip = self.cfg.defeat == Defeat::AcceptAndDropDelivery;
+            #[cfg(not(debug_assertions))]
+            let skip = false;
+            if !skip {
+                if let Err(r) = admit_delivery(spec, self.launcher.as_ref()) {
+                    return refusal_reply(&r);
+                }
+            }
+        }
         // A session is durable, and `begin` refuses an unopened one. Opening is
         // idempotent for the principal that owns it, so a caller that lost its
         // reply and reconnected keeps its retry window.
@@ -2382,9 +2404,24 @@ impl Server {
             Some(p) => (p.job_ends, p.agent, Some(p.relay)),
             None => (Vec::new(), relay::AgentSpec::default(), None),
         };
+        #[cfg(debug_assertions)]
+        let delivery = if self.cfg.defeat == Defeat::AcceptAndDropDelivery {
+            JobDelivery::default()
+        } else {
+            job_delivery(inc, spec)
+        };
+        #[cfg(not(debug_assertions))]
+        let delivery = job_delivery(inc, spec);
         let held: Held = self
             .launcher
-            .prepare_mounted(&spec.command, read, job_ends, &agent_spec, mounts)
+            .prepare_delivered(
+                &spec.command,
+                read,
+                job_ends,
+                &agent_spec,
+                mounts,
+                &delivery,
+            )
             .map_err(|e| {
                 if let Some(r) = relay.take() {
                     r.close();
@@ -3214,6 +3251,16 @@ impl Server {
                 });
             }
         }
+        // A file a pinned tree is to show must already be a plain file of the tree: the launcher binds
+        // onto it and never creates one, because that would change the verified tree. A missing one is
+        // refused here, before anything is charged or launched, rather than failing inside the setup.
+        if let Some(root) = &mounts.root {
+            for f in &spec.files {
+                check_file_point(root, Path::new(&f.path)).map_err(|w| {
+                    refuse("files.path", format!("file-refused: {w}"), "file-delivery")
+                })?;
+            }
+        }
         mounts
             .check_shape()
             .map_err(|e| refuse("volumes", format!("mount-refused: {e}"), "volumes"))?;
@@ -3668,6 +3715,170 @@ impl Server {
 /// A presented receipt and what it must say, once checked.
 /// `target` must name a real directory under `root`, reached without a symlink, so a bind
 /// cannot be steered outside the tree and the tree is never written to make a mount point.
+/// The environment and files a launch hands the job: the spec's `env`, the incarnation under the name
+/// the spec chose in `incarnation_env`, and the spec's `files` with the default mode `0400`.
+/// `admit_delivery` already refused anything here the launcher cannot deliver.
+fn job_delivery(inc: &IncarnationId, spec: &ServiceSpec) -> JobDelivery {
+    let mut env: Vec<(String, String)> = spec
+        .env
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    if let Some(name) = &spec.incarnation_env {
+        env.push((name.clone(), inc.to_string()));
+    }
+    JobDelivery {
+        env,
+        files: spec
+            .files
+            .iter()
+            .map(|f| DeliveredFile {
+                path: PathBuf::from(&f.path),
+                content: f.content.clone().into_bytes(),
+                mode: f.mode.unwrap_or(DEFAULT_FILE_MODE),
+            })
+            .collect(),
+    }
+}
+
+/// The mode a delivered file has when the spec names none: readable by the job's own user only.
+pub const DEFAULT_FILE_MODE: u32 = 0o400;
+
+/// The top-level directories a delivered file may not name. The launcher mounts `/proc`, `/dev` and
+/// `/tmp` after the files, which would hide a file there, and `/sys` is never the job's.
+const FILE_PATH_RESERVED: [&str; 4] = ["proc", "sys", "dev", "tmp"];
+
+/// Refuse, by field and before any side effect, an `env` or `files` this daemon's launcher cannot
+/// deliver, and an entry no launcher could deliver as asked. `incarnation_env` is refused by
+/// `Capabilities::admit`, which declares it only where the launcher delivers the environment.
+fn admit_delivery(spec: &ServiceSpec, launcher: &dyn HoldLauncher) -> Result<(), Refusal> {
+    if !spec.env.is_empty() && !launcher.delivers_env() {
+        return Err(Refusal::new(
+            "env",
+            &format!(
+                "launcher {} delivers no job environment, so env cannot reach the job",
+                launcher.name()
+            ),
+            Some("env-delivery"),
+        ));
+    }
+    for (k, v) in &spec.env {
+        if k.is_empty() || k.contains(['=', '\0']) || v.contains('\0') {
+            return Err(Refusal::new(
+                "env",
+                &format!(
+                    "environment entry {k:?} cannot be delivered: a name is non-empty with no '=' \
+                     or NUL, and a value holds no NUL"
+                ),
+                None,
+            ));
+        }
+    }
+    if !spec.files.is_empty() && !launcher.delivers_files() {
+        return Err(Refusal::new(
+            "files",
+            &format!(
+                "launcher {} delivers no job file, so files cannot reach the job",
+                launcher.name()
+            ),
+            Some("file-delivery"),
+        ));
+    }
+    let mut seen: Vec<&Path> = Vec::new();
+    for f in &spec.files {
+        let path = Path::new(&f.path);
+        let bad = |why: &str| {
+            Refusal::new(
+                "files.path",
+                &format!("file {:?} cannot be delivered: {why}", f.path),
+                None,
+            )
+        };
+        if !file_path_is_clean(&f.path) {
+            return Err(bad(
+                "a file path is absolute, below the root, with no '.', '..', empty part or NUL",
+            ));
+        }
+        let top = f.path[1..].split('/').next().unwrap_or("");
+        if FILE_PATH_RESERVED.contains(&top) {
+            return Err(bad(
+                "proc, sys, dev and tmp at the root are the launcher's own mounts",
+            ));
+        }
+        if seen.contains(&path) {
+            return Err(bad("it is named twice"));
+        }
+        seen.push(path);
+        for v in &spec.volumes {
+            let vp = Path::new(&v.path);
+            if path.starts_with(vp) || vp.starts_with(path) {
+                return Err(bad(&format!(
+                    "it overlaps the volume mounted at {}",
+                    v.path
+                )));
+            }
+        }
+        if let Some(mode) = f.mode {
+            if mode & !0o777 != 0 {
+                return Err(Refusal::new(
+                    "files.mode",
+                    &format!(
+                        "file {:?} asks for mode {mode:o}: only permission bits, at most 0777, \
+                         are delivered",
+                        f.path
+                    ),
+                    None,
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Absolute, below the root, with only plain parts: no `.`, `..`, empty part, NUL, or trailing `/`.
+fn file_path_is_clean(p: &str) -> bool {
+    p.len() > 1
+        && p.len() <= 4096
+        && p.starts_with('/')
+        && !p.contains('\0')
+        && p[1..]
+            .split('/')
+            .all(|c| !c.is_empty() && c != "." && c != "..")
+}
+
+/// A delivered file's path in a pinned tree: every parent a plain directory of the tree and the last
+/// part a plain file of it. Nothing is created.
+fn check_file_point(root: &Path, target: &Path) -> Result<(), String> {
+    use std::path::Component;
+    let parts: Vec<_> = target.components().collect();
+    let mut at = root.to_path_buf();
+    for (i, c) in parts.iter().enumerate() {
+        match c {
+            Component::RootDir => {}
+            Component::Normal(n) => {
+                at.push(n);
+                let last = i + 1 == parts.len();
+                let md = std::fs::symlink_metadata(&at).map_err(|_| {
+                    format!(
+                        "{} is not in the image, and a pinned tree is never written",
+                        target.display()
+                    )
+                })?;
+                let plain = if last { md.is_file() } else { md.is_dir() };
+                if md.file_type().is_symlink() || !plain {
+                    return Err(format!(
+                        "{} is not a plain {} of the image",
+                        target.display(),
+                        if last { "file" } else { "directory path" }
+                    ));
+                }
+            }
+            _ => return Err(format!("the file path {} is not clean", target.display())),
+        }
+    }
+    Ok(())
+}
+
 fn check_mount_point(root: &Path, target: &Path) -> Result<(), String> {
     use std::path::Component;
     let mut at = root.to_path_buf();

@@ -352,6 +352,14 @@ argv"), stated without docker.
 | Run record | `sandbox: {backend, uid, gid}` in ctl's `StepResultFile`, plus fastenv's tier name `grant` ([prd.md](prd.md) RL-10) |
 | Trace id   | `trace_id` in the run record, the trace id of the `TRACEPARENT` the caller passed                                   |
 
+The "nothing inherited" environment holds for a service job of the version 1
+server too. Its launcher sets on fastenv-ns exactly `PATH`, `HOME` and the
+spec's `env` (plus the incarnation under `incarnation_env`), and fastenv-ns
+hands its own environment to the job. A spec's `files` are read-only binds of
+daemon-written files. A launcher that cannot deliver either makes the server
+refuse the field by name. See "Job env and files, as delivered" in
+[service-seam.md](service-seam.md) (`fastenv-server-delivers-job-env-and-files`).
+
 #### Trace context
 
 The caller passes a W3C `traceparent`. The job sees it as `TRACEPARENT`, with
