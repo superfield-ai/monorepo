@@ -119,7 +119,7 @@ fn run_delivered(defeat: Option<fastenv::launcher::ns_hold::DeliveryDefeat>) -> 
     let script = "{ echo \"greeting=$GREETING\"; echo \"incarnation=$MELT_INCARNATION_ID\"; \
                   echo \"mode=$(stat -c %a /srv/secrets/db)\"; echo \"content=$(cat /srv/secrets/db)\"; \
                   (echo x > /srv/secrets/db) 2>/dev/null; echo \"write=$?\"; \
-                  echo \"inherited=${FASTENV_DELIVERY_PROBE:-none}\"; } > /workspace/seen";
+                  echo \"inherited=${FASTENV_HOST_GRANT:-none}\"; } > /workspace/seen";
     let argv: Vec<String> = ["/bin/sh", "-c", script].map(String::from).to_vec();
 
     let mut fds = [0i32; 2];
@@ -172,8 +172,7 @@ fn grant_host_the_real_launcher_delivers_env_and_a_0400_file_to_the_job() {
     if !grant_host(name) {
         return;
     }
-    // A variable of this process's own: the job must not see it.
-    std::env::set_var("FASTENV_DELIVERY_PROBE", "leaked");
+    // This process holds FASTENV_HOST_GRANT=1 (the test runs only then): the job must not see it.
     let seen = run_delivered(None);
     assert_eq!(seen.code, 0, "the job failed: {}", seen.report);
     let r = &seen.report;

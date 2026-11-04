@@ -953,16 +953,16 @@ each file with its mode, `0400` when the spec names none (`DEFAULT_FILE_MODE`, t
 **Admission.** `Capabilities::incarnation_env` is `launcher.delivers_env()`. In `mutate`, after `Capabilities::admit`
 and before the journal records anything, `admit_delivery` refuses a `create` or `replace` spec:
 
-| Refused                                                                                   | Field             | Missing capability |
-| ----------------------------------------------------------------------------------------- | ----------------- | ------------------ |
-| `env` set, launcher does not deliver env                                                  | `env`             | `env-delivery`     |
+| Refused                                                                                    | Field             | Missing capability |
+| ------------------------------------------------------------------------------------------ | ----------------- | ------------------ |
+| `env` set, launcher does not deliver env                                                   | `env`             | `env-delivery`     |
 | `incarnation_env` set, launcher does not deliver env (by `Capabilities::admit`)            | `incarnation_env` | `incarnation-env`  |
-| `files` set, launcher does not deliver files                                              | `files`           | `file-delivery`    |
+| `files` set, launcher does not deliver files                                               | `files`           | `file-delivery`    |
 | An env name that is empty or holds `=` or NUL, or a value that holds NUL                   | `env`             | none               |
 | A file path that is not absolute and clean (`.`, `..`, empty part, NUL, `/` itself)        | `files.path`      | none               |
 | A file under `/proc`, `/sys`, `/dev` or `/tmp` (the launcher mounts those after the files) | `files.path`      | none               |
 | A file path named twice, or one that is, holds or lies under a volume's path               | `files.path`      | none               |
-| A file mode with bits beyond `0777`                                                       | `files.mode`      | none               |
+| A file mode with bits beyond `0777`                                                        | `files.mode`      | none               |
 
 At `prepare`, a job whose root is a pinned image tree needs each file path to be a plain file of the tree already,
 with plain directories above it (`check_file_point`). The launcher binds onto it and never creates one, because that
@@ -987,15 +987,15 @@ pinned root is never written and a scratch root is discarded. A file the job may
 
 **What ran, on the developer host with the grant (installed launcher listing `barrier map-user nest-scope`).**
 
-| Case (`crates/fastenv/tests/job_delivery.rs` unless named)                                     | Result                                                                                   |
-| ---------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------- |
+| Case (`crates/fastenv/tests/job_delivery.rs` unless named)                                     | Result                                                                                                              |
+| ---------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------- |
 | `grant_host_the_real_launcher_delivers_env_and_a_0400_file_to_the_job`                         | ran with `FASTENV_HOST_GRANT=1` on the installed launcher: the job saw both, mode 400, read-only, nothing inherited |
-| `grant_host_defeat_run_a_launcher_that_drops_env_leaves_the_job_without_it`                    | ran: with `DeliveryDefeat::DropEnv` the job saw neither variable                         |
-| `a_spec_whose_env_or_files_the_launcher_cannot_deliver_is_refused_by_name_with_no_side_effect` | ran, fixture launcher: refused by field, no generation allocated                         |
-| `defeat_run_accept_and_drop_admits_env_and_files_the_launcher_cannot_deliver`                  | ran: with `Defeat::AcceptAndDropDelivery` the same specs are accepted and prepared        |
-| `the_server_hands_a_delivering_launcher_the_env_the_incarnation_and_the_files`                 | ran, recording double: the env, the allocated incarnation and both files with their modes |
-| `an_env_or_file_entry_that_cannot_be_delivered_as_asked_is_refused_by_field`                   | ran                                                                                      |
-| `ns_hold` unit tests for `job_env` and the file binds                                          | ran                                                                                      |
+| `grant_host_defeat_run_a_launcher_that_drops_env_leaves_the_job_without_it`                    | ran: with `DeliveryDefeat::DropEnv` the job saw neither variable                                                    |
+| `a_spec_whose_env_or_files_the_launcher_cannot_deliver_is_refused_by_name_with_no_side_effect` | ran, fixture launcher: refused by field, no generation allocated                                                    |
+| `defeat_run_accept_and_drop_admits_env_and_files_the_launcher_cannot_deliver`                  | ran: with `Defeat::AcceptAndDropDelivery` the same specs are accepted and prepared                                  |
+| `the_server_hands_a_delivering_launcher_the_env_the_incarnation_and_the_files`                 | ran, recording double: the env, the allocated incarnation and both files with their modes                           |
+| `an_env_or_file_entry_that_cannot_be_delivered_as_asked_is_refused_by_field`                   | ran                                                                                                                 |
+| `ns_hold` unit tests for `job_env` and the file binds                                          | ran                                                                                                                 |
 
 Not run: the whole path through `fastenv serve` with a real image. The pinned-root half needs a launcher that lists
 `pinned-root`, which the installed one does not, so a delivered file in a pinned tree is unobserved on a kernel. The
