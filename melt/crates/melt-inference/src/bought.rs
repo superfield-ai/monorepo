@@ -1,0 +1,181 @@
+//! The bought adapter: rig-core's Anthropic Messages codec behind [`Provider`]. Built only with the
+//! `bought-adapter` feature. This is the one module that names the crate (`melt/docs/decisions.md`, 2026-11-04,
+//! option D, a provisional exception).
+//!
+//! rig-core is used narrowly, as a codec. `Wire::encode` builds the request and `decode_reply` reads the reply from
+//! bytes already in hand. rig never sends anything: its `HttpClientExt` transport, agents, vector stores, tools and
+//! loaders are not used, and with `default-features = false` no reqwest or TLS is compiled. The transport is the
+//! client's melt-http path, like every other adapter's.
+//!
+//! The key never reaches rig. The codec is built with an empty key, its `x-api-key` header is dropped from the
+//! encoded request, and the client adds the real key as a sensitive header.
+//!
+//! Batches use the default Message Batches methods of [`Provider`] over this codec's single-call bodies: rig has no
+//! batch support. Citations are not declared: rig's decoding of non-streaming citations was not verified, so a
+//! citations request is refused with `UnsupportedMode`.
+
+use rig_core::completion::message::{Document as RigDocument, DocumentData, Message, UserContent};
+use rig_core::completion::{CompletionRequest, CompletionResponse};
+use rig_core::message::AssistantContent;
+use rig_core::providers::anthropic::{AnthropicConfig, Messages};
+use rig_core::wire::{decode_reply, Body, Mode, Wire, WireFrame};
+
+use crate::accounting::Usage;
+use crate::error::InferenceError;
+use crate::provider::{Auth, Capabilities, Decoded, Provider, WireRequest};
+use crate::request::{InferenceRequest, RequestMode};
+
+/// The header rig puts the key in. The client sets it, never rig.
+const KEY_HEADER: &str = "x-api-key";
+
+#[derive(Debug, Clone)]
+pub struct RigProvider {
+    wire: Messages,
+}
+
+impl RigProvider {
+    /// The Anthropic Messages codec for `model`. The base URL is the client's, so rig's own is never used.
+    pub fn anthropic(model: &str) -> RigProvider {
+        RigProvider {
+            wire: AnthropicConfig::new("").completion(model),
+        }
+    }
+
+    fn to_rig(req: &InferenceRequest) -> Result<CompletionRequest, InferenceError> {
+        let mut content: Vec<UserContent> = req
+            .documents
+            .iter()
+            .map(|d| {
+                UserContent::Document(RigDocument {
+                    data: DocumentData::Text(d.text.clone()),
+                    media_type: None,
+                    additional_params: d.title.as_ref().map(|t| serde_json::json!({ "title": t })),
+                })
+            })
+            .collect();
+        content.push(UserContent::text(req.prompt.clone()));
+        let mut rig = CompletionRequest::new(Message::User { content }).model(req.model.clone());
+        if let Some(system) = &req.system {
+            rig = rig.preamble(system.clone());
+        }
+        rig.max_tokens = Some(req.max_output_tokens);
+        if let RequestMode::Structured(schema) = &req.mode {
+            let schema = rig_core::schemars::Schema::try_from(schema.clone()).map_err(|_| {
+                InferenceError::InvalidRequest(
+                    "the output schema is not a JSON Schema object".into(),
+                )
+            })?;
+            rig.output_schema = Some(schema);
+        }
+        Ok(rig)
+    }
+}
+
+fn usage_of(r: &CompletionResponse) -> Usage {
+    let u = &r.usage;
+    let cache_read = u.cached_input_tokens.unwrap_or(0);
+    let cache_write = u.cache_creation_input_tokens.unwrap_or(0);
+    Usage {
+        input_tokens: u
+            .input_tokens
+            .unwrap_or(0)
+            .saturating_sub(cache_read)
+            .saturating_sub(cache_write),
+        output_tokens: u.output_tokens.unwrap_or(0),
+        cache_read_input_tokens: cache_read,
+        cache_creation_input_tokens: cache_write,
+    }
+}
+
+impl Provider for RigProvider {
+    fn name(&self) -> &'static str {
+        "rig-anthropic"
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            structured: true,
+            citations: false,
+            batches: true,
+        }
+    }
+
+    fn auth(&self) -> Auth {
+        Auth::Header(KEY_HEADER)
+    }
+
+    fn encode_call(&self, req: &InferenceRequest) -> Result<WireRequest, InferenceError> {
+        if req.mode == RequestMode::Citations {
+            return Err(InferenceError::UnsupportedMode {
+                provider: self.name(),
+                mode: req.mode.name(),
+            });
+        }
+        let encoded = self
+            .wire
+            .encode(Self::to_rig(req)?, Mode::Unary)
+            .map_err(|e| InferenceError::InvalidRequest(format!("rig could not encode: {e}")))?;
+        let (parts, body) = encoded.request.into_parts();
+        let body = match body {
+            Body::Bytes(b) => b,
+            Body::Multipart(_) => {
+                return Err(InferenceError::InvalidRequest(
+                    "rig encoded a multipart body".into(),
+                ))
+            }
+        };
+        let headers = parts
+            .headers
+            .iter()
+            .filter(|(k, _)| k.as_str() != KEY_HEADER)
+            .filter_map(|(k, v)| {
+                v.to_str()
+                    .ok()
+                    .map(|v| (k.as_str().to_string(), v.to_string()))
+            })
+            .collect();
+        Ok(WireRequest {
+            path: parts.uri.path().to_string(),
+            headers,
+            body,
+        })
+    }
+
+    fn decode_call(&self, req: &InferenceRequest, body: &[u8]) -> Result<Decoded, InferenceError> {
+        let rig = Self::to_rig(req)?;
+        let r = decode_reply(
+            &self.wire,
+            &rig,
+            Mode::Unary,
+            [WireFrame::Bytes(body.to_vec())],
+        )
+        .map_err(|e| {
+            InferenceError::MalformedResponse(format!("rig could not decode: {:?}", e.kind()))
+        })?;
+        let text = r
+            .choice
+            .iter()
+            .filter_map(|c| match c {
+                AssistantContent::Text(t) => Some(t.text.as_str()),
+                _ => None,
+            })
+            .collect::<String>();
+        Ok(Decoded {
+            id: None,
+            text,
+            citations: Vec::new(),
+            usage: usage_of(&r),
+            stop_reason: None,
+        })
+    }
+
+    fn batch_headers(&self) -> Vec<(String, String)> {
+        vec![
+            ("content-type".into(), "application/json".into()),
+            (
+                "anthropic-version".into(),
+                self.wire.provider.version.clone(),
+            ),
+        ]
+    }
+}

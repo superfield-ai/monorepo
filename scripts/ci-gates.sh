@@ -436,6 +436,11 @@ step "melt check"
 # conformance ledger is valid. It reads files only, so it needs no git directory.
 melt_check() { (cd melt && cargo run -q -p melt-cli -- check); }
 check melt_check
+# melt-inference pins every dependency exactly, keeps a permissive licence and a deps.md line for each crate it
+# brings, and keeps reqwest, native-tls, OpenSSL, aws-lc-sys and a second hyper major out of its tree, with the
+# bought adapter on and off (melt/docs/decisions.md, 2026-11-04). Offline: cargo tree and cargo metadata only.
+check bash scripts/check-melt-inference-deps.sh
+check bash tests/melt-inference-deps-selftest.sh
 
 step "blueprint gates"
 # Blueprint's own gate (blueprint/ci/gates.sh): rule validation, the retired terms
