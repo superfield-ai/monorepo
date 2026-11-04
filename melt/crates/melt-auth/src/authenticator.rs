@@ -293,6 +293,12 @@ impl Authenticator {
     /// Authenticate a bearer token for an ordinary request. Delegated tokens are refused here: they are
     /// single use and go through [`Authenticator::authenticate_delegated`].
     pub fn authenticate(&self, token: &str) -> Result<Principal, AuthError> {
+        self.authenticate_claims(token).map(Principal::from_claims)
+    }
+
+    /// [`Authenticator::authenticate`], returning the verified claims. A caller that may later revoke the
+    /// token, such as a session logout, needs its `jti` and expiry.
+    pub fn authenticate_claims(&self, token: &str) -> Result<Claims, AuthError> {
         let claims = self.verify(token)?;
         if claims.kind == TokenKind::Delegated {
             return Err(AuthError::Forbidden(
@@ -314,7 +320,7 @@ impl Authenticator {
                     .insert(claims.jti.clone(), Instant::now());
             }
         }
-        Ok(Principal::from_claims(claims))
+        Ok(claims)
     }
 
     /// Authenticate and consume a delegated token for one specific task. It works once. A token for another

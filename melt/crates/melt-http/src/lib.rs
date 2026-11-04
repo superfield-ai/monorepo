@@ -30,8 +30,10 @@ pub use hyper::body::Incoming;
 pub use blocking::{Dispatch, DispatchError};
 pub use body::{read_limited, BodyLimitError};
 pub use client::{request, Client, ClientBuilder, ClientError, ClientResponse};
-pub use cookie::{cookie_roles, parse_cookies, SetCookie};
-pub use middleware::{bearer_auth, rate_limit, Span, SpanObserver};
+pub use cookie::{
+    clear_session_cookie, cookie_roles, parse_cookies, set_session_cookie, SetCookie,
+};
+pub use middleware::{bearer_auth, rate_limit, session_auth, session_logout, Span, SpanObserver};
 pub use multipart::{
     boundary_from_content_type, Event, Multipart, MultipartError, MultipartLimits, Parser, PartHead,
 };
@@ -80,7 +82,7 @@ pub struct Ctx {
     pub request_id: String,
     pub trace: TraceContext,
     pub peer: Option<SocketAddr>,
-    /// Set by `bearer_auth` after the token verifies.
+    /// Set by `bearer_auth` or `session_auth` after the token verifies.
     pub claims: Option<melt_auth::token::Claims>,
     /// Roles of the caller. Filled by `cookie_roles`, empty otherwise. Routes tagged with
     /// `Router::require` need their permission here.

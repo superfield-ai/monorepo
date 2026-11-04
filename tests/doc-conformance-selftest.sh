@@ -62,6 +62,11 @@ if [ ! -f "$FASTENV_EBPF" ]; then
 fi
 printf '\nThe core profile requires fastenv-ext-ebpf.\n\neBPF is the primary isolation boundary.\n' >> "$FASTENV_EBPF"
 
+# Plant the melt-auth status regression (melt-auth-browser-session-login): the
+# architecture row says passkeys and cookies are pending again.
+MELT_ARCH="$TMP_TREE/melt/docs/architecture.md"
+sed -i 's/^| `melt-auth` | partial | .*/| `melt-auth` | partial | JWTs, revocation. Passkeys and cookies are pending. |/' "$MELT_ARCH"
+
 # Run the conformance script against the temp tree.
 echo "Running scripts/check-doc-conformance.sh against regressed temp tree..."
 set +e
@@ -88,6 +93,8 @@ grep -F "todo-app README stale banner removed" "$TMP/out.txt" >/dev/null
 grep -F "todo-app README names unauthenticated placeholder surface" "$TMP/out.txt" >/dev/null
 grep -F "fastenv core never requires the eBPF extension" "$TMP/out.txt" >/dev/null
 grep -F "fastenv eBPF is never the primary isolation boundary" "$TMP/out.txt" >/dev/null
+grep -F "FAIL  melt-auth status does not say passkeys or cookies are pending" "$TMP/out.txt" >/dev/null
+grep -F "FAIL  melt-auth status names the session and passkey modules" "$TMP/out.txt" >/dev/null
 
 # The failure output must name the regressed phrasing.
 grep -iE "Documentation only|no runner code|exists yet" "$TMP/out.txt" >/dev/null

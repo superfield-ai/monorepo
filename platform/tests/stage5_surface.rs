@@ -36,12 +36,13 @@ use std::sync::{Arc, OnceLock};
 use chord_server_rs::server::{serve as serve_chord, BuildOpts};
 use chord_server_rs::vamp::Contract;
 use common::chromium::Chromium;
-use melt_auth::authenticator::{apply, Authenticator, RevocationStore};
+use melt_auth::authenticator::{apply, RevocationStore};
+use melt_auth::session::Sessions;
 use melt_auth::token::{generate_signing_key, Issuer, Verifier};
 use melt_core::Redacted;
 use melt_cred::kms::Kms;
 use melt_example_web_reference::dist::Dist;
-use melt_example_web_reference::{App, AppConfig, OutsideService, User};
+use melt_example_web_reference::{App, AppConfig, OutsideService, User, SESSION_COOKIE};
 use melt_http::Server;
 use melt_pg::{ConnectOptions, Connection, Pool};
 use melt_runtime::testpg::{TestPg, DATABASE, USER};
@@ -255,11 +256,12 @@ async fn rig(chord_spec: Value, role: &str) -> Rig {
         },
         tenant: TENANT.into(),
         telemetry,
-        authenticator: Authenticator::new(Verifier::new(keys.clone()), RevocationStore::new(pool)),
-        issuer,
-        session_ttl_secs: 600,
+        sessions: Sessions::new(issuer, Verifier::new(keys), RevocationStore::new(pool), 600)
+            .unwrap()
+            .with_cookie_name(SESSION_COOKIE)
+            .unwrap(),
     };
-    let app = App::new(cfg, Verifier::new(keys)).unwrap();
+    let app = App::new(cfg).unwrap();
     let (base, stop) = serve(Server::new(app.router())).await;
     Rig {
         base,

@@ -18,6 +18,8 @@ melt-pg = { version = "0.1.0", path = "../melt-pg" }
 p256 = { version = "0.14.0", features = ["ecdsa"] }
 serde_json = "1"
 uuid = { version = "1.26.1", features = ["v4"] }
+# WebAuthn ceremony verification, bought (docs/decisions.md, 2026-11-04, passkeys). Exact pin.
+webauthn_rp = { version = "=0.3.0", default-features = false, features = ["bin", "serde", "serializable_server_state"] }
 zeroize = "1.9.0"
 
 [dev-dependencies]
