@@ -257,10 +257,18 @@ the profile is unsupported.
 | `credentials.mode`  | `none`, `file`, `ccsd-proxy`                                                                         | `ccsd-proxy` is served only by a daemon with an enrolled CCSD receipt issuer, as a fail-closed activation gate ("Credential activation, as implemented"). `file` is refused by the native server                           |
 | `network.egress`    | Names of operator-declared endpoints, for example `queue-api`, `collector`                           | Empty unless explicitly granted. Collector egress is never automatic                                                                                                                                                       |
 | `limits.disk_bytes` | With a declared `hard` or `observed` capability                                                      | `observed` never claims a hard bound                                                                                                                                                                                       |
+| `incarnation_env`   | An environment name, `[A-Z_][A-Z0-9_]*`, not also set in `env`                                       | The provider hands the job the incarnation it allocated at `prepare` under this name. Admitted only with `Capabilities::incarnation_env`, else refused as `incarnation-env`. Absent from the encoding when unset, so older specs keep their digest. Feature `melt-native-provider-typical-app-profile` |
 
 A request for a tier, profile, mode, field or protocol the provider has not
 proven is refused before side effects, naming the field, the reason and the
 missing capability. No provider falls back to a weaker one.
+
+The version 1 server (`wire_server.rs`) does not declare `incarnation_env`.
+Its launcher (`launcher/ns_hold.rs`) starts a job with fastenv-ns's own
+environment, `PATH` and `HOME`, so a spec's `env` and `files` do not reach the
+job either. The server accepts them today and does not refuse them, which
+`docs/design/deploy.md` ("The typical app profile on the native provider")
+records as the gaps `env-delivery` and `file-delivery`.
 
 ### Responsibility boundaries
 
