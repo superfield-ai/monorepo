@@ -674,6 +674,15 @@ impl Runtime {
         if let Some(old) = old {
             // Sampling ends before the container does.
             drop(old.sampler);
+            // A bridged service's peers resolve its name to the old container until now. The new one is healthy, so
+            // the name moves to it first, and the old one then drains. A failure here still stops the old one: its
+            // cleanup rewrites the policy and the hosts files with the same tools, and reports the host's refusal.
+            if old.container.network() == Network::Bridge {
+                let _ = old.container.retire_name();
+                // A peer that looked the name up just before the move still connects to the old address. It gets
+                // this long to do so before the old one is asked to stop.
+                sleep(NAME_SETTLE);
+            }
             let mut stop = self
                 .telemetry
                 .span("stop", parent)
@@ -925,6 +934,10 @@ fn wait_healthy(c: &Container, check: &HealthCheck) -> std::result::Result<(), S
         sleep(check.interval);
     }
 }
+
+/// How long a replaced bridged container keeps serving after its name moved to its replacement, before `SIGTERM`
+/// (docs/decisions.md, 4 Nov 2026).
+const NAME_SETTLE: Duration = Duration::from_millis(500);
 
 /// Peers only mean something on the bridge, and each one must be a name a service can carry.
 fn validate_peers(spec: &ServiceSpec) -> Result<()> {

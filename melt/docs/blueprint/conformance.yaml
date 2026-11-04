@@ -317,7 +317,7 @@ rules:
 - {hash: 54bdaf625e7e, id: ENV-C-004, kind: checklist, status: pending, note: ""}
 - {hash: edd5ed9ab836, id: ENV-C-005, kind: checklist, status: pending, note: ""}
 - {hash: 6e3989b7d23e, id: ENV-C-006, kind: checklist, status: pending, note: ""}
-- {hash: 453adad8b9a9, id: ENV-C-007, kind: checklist, status: pending, note: "pending until melt-oci-launcher and melt deploy: melt-runtime publishes no host port for the database and its network policy lets only frontend and job containers reach it. Was marked at manifest level by melt manifests, removed 2026-10-09"}
+- {hash: 453adad8b9a9, id: ENV-C-007, kind: checklist, status: pending, note: "pending until a root host runs melt-cli tests/deploy_bridge.rs: melt deploy names network: bridge and peers (root tier), the bridged database has no host route and only its named peers reach it. Was marked at manifest level by melt manifests, removed 2026-10-09"}
 - {hash: 1d0d5a6c0fde, id: ENV-C-008, kind: checklist, status: pending, note: ""}
 - {hash: 223b1f507440, id: ENV-C-009, kind: checklist, status: pending, note: ""}
 - {hash: 1dd18f5de28f, id: ENV-C-010, kind: checklist, status: pending, note: ""}
@@ -1321,7 +1321,7 @@ rules:
 - {hash: ab32dbdcf326, id: WORKER-C-003, kind: checklist, status: pending, note: ""}
 - {hash: f594ba0a6011, id: WORKER-C-004, kind: checklist, status: framework, note: "a delegated token presented for the wrong task is Forbidden and not consumed; tested"}
 - {hash: 52b3c6dd312d, id: WORKER-C-005, kind: checklist, status: framework, note: "delegated tokens are single use through an atomic insert; a replay or race has one winner; tested with 16 racing threads"}
-- {hash: bf7fc36b1d50, id: WORKER-C-006, kind: checklist, status: pending, note: "pending until melt-oci-launcher and melt deploy: melt-runtime gives the worker a default-deny network policy with no route to the database port. melt-worker already refuses to start with a database setting. Was marked at manifest level by melt manifests, removed 2026-10-09"}
+- {hash: bf7fc36b1d50, id: WORKER-C-006, kind: checklist, status: pending, note: "pending until a root host runs melt-cli tests/deploy_bridge.rs: a bridged worker that does not name the database has no route to it (default deny on the bridge). melt-worker already refuses to start with a database setting. Was marked at manifest level by melt manifests, removed 2026-10-09"}
 - {hash: fb9c8615723a, id: WORKER-C-007, kind: checklist, status: framework, note: "melt-worker::spawn runs programs with separate arguments, refuses shells however spelled, clears the environment, caps output, and kills on timeout; mutation-tested"}
 - {hash: 69e1235be7de, id: WORKER-C-008, kind: checklist, status: framework, note: "worker audit records hold SHA-256 hashes of input and output, never the data; tested by decrypting the stored record"}
 - {hash: 24b901f01525, id: WORKER-C-009, kind: checklist, status: pending, note: ""}
