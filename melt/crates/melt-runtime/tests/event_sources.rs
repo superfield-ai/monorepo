@@ -36,11 +36,6 @@ impl Fixture {
     fn count(&self) -> usize {
         self.tasks.borrow().len()
     }
-    fn keys(&self) -> Vec<String> {
-        let mut k: Vec<_> = self.tasks.borrow().keys().map(|k| k.1.clone()).collect();
-        k.sort();
-        k
-    }
 }
 
 impl EnqueueApi for Fixture {
@@ -74,17 +69,6 @@ impl EnqueueApi for NoDedupe<'_> {
     }
 }
 
-fn sched(id: &str, tz: &str, spec: &str, missed: MissedPolicy) -> ScheduleConfig {
-    ScheduleConfig {
-        source_id: id.into(),
-        agent_type: "render".into(),
-        job_type: "tick".into(),
-        timezone: tz.into(),
-        spec: spec.into(),
-        missed,
-    }
-}
-
 // ---- hmac -----------------------------------------------------------------------------------------
 
 #[test]
@@ -110,83 +94,43 @@ fn hmac_matches_rfc_4231_vectors() {
 // ---- refusal before publication ------------------------------------------------------------------
 
 #[test]
-fn unsupported_triggers_timezones_and_specs_are_refused_before_any_state() {
-    assert!(check_kind("schedule").is_ok());
+fn unsupported_triggers_are_refused_before_any_state() {
     assert!(check_kind("webhook").is_ok());
     assert!(check_kind("database_event").is_ok());
     for k in ["cron", "websocket", "email", "file_watch", ""] {
         assert!(check_kind(k).is_err(), "{k}");
     }
-    assert_eq!(parse_timezone("UTC"), Ok(0));
-    assert_eq!(parse_timezone("+05:30"), Ok(19_800));
-    assert_eq!(parse_timezone("-08:00"), Ok(-28_800));
-    for tz in [
-        "America/New_York",
-        "EST",
-        "+15:00",
-        "+14:30",
-        "+5:30",
-        "+05:60",
-        "",
-    ] {
-        assert!(parse_timezone(tz).is_err(), "{tz}");
-    }
-    assert_eq!(
-        parse_spec("every 300s"),
-        Ok(ScheduleSpec::Every { secs: 300 })
-    );
-    assert_eq!(
-        parse_spec("daily 03:30"),
-        Ok(ScheduleSpec::DailyAt {
-            hour: 3,
-            minute: 30
-        })
-    );
-    for s in [
-        "*/5 * * * *",
-        "every 0s",
-        "every 5m",
-        "daily 24:00",
-        "daily 3:30",
-        "weekly",
-    ] {
-        assert!(parse_spec(s).is_err(), "{s}");
-    }
-    // Nothing is created for a refused schedule.
-    let d = dir();
-    let e = ScheduleSource::open(
-        &d,
-        sched("s1", "Europe/Paris", "every 60s", MissedPolicy::Skip),
-        0,
-    );
-    assert!(matches!(e, Err(SourceError::Refused(_))));
-    let e = ScheduleSource::open(&d, sched("s1", "UTC", "0 * * * *", MissedPolicy::Skip), 0);
-    assert!(matches!(e, Err(SourceError::Refused(_))));
-    let e = ScheduleSource::open(
-        &d,
-        sched(
-            "s1",
-            "UTC",
-            "every 60s",
-            MissedPolicy::CatchUp { max: 1001 },
-        ),
-        0,
-    );
-    assert!(matches!(e, Err(SourceError::Refused(_))));
-    assert_eq!(std::fs::read_dir(&d).unwrap().count(), 0);
 }
 
 #[test]
-fn intents_are_checked_as_a_set_before_publication() {
-    let ok = TriggerIntent::Schedule {
+fn the_schedule_kind_is_refused_and_names_the_queue_schedule_api() {
+    let e = check_kind("schedule").unwrap_err();
+    assert_eq!(e.trigger, "schedule");
+    assert!(e.reason.contains("Queue::create_schedule"), "{}", e.reason);
+    assert!(e.reason.contains("retired"), "{}", e.reason);
+    let intent = TriggerIntent::Schedule {
         timezone: "UTC".into(),
         missed_runs: MissedRuns::Skip,
         source_id: "nightly".into(),
     };
-    let bad_tz = TriggerIntent::Schedule {
-        timezone: "Mars/Olympus".into(),
-        missed_runs: MissedRuns::Skip,
-        source_id: "nightly2".into(),
+    let e = check_intent(&intent).unwrap_err();
+    assert_eq!(e.reason, SCHEDULE_RETIRED);
+    // A valid webhook beside it does not let the set through.
+    let hook = TriggerIntent::Webhook {
+        source_id: "hook".into(),
+        authenticated_sender: "fp-sender".into(),
+        max_burst: NonZeroU64::new(5).unwrap(),
+    };
+    assert!(check_intent(&hook).is_ok());
+    assert!(check_intents(&[hook, intent]).is_err());
+}
+
+#[test]
+fn intents_are_checked_as_a_set_before_publication() {
+    let ok = TriggerIntent::Webhook {
+        source_id: "hook".into(),
+        authenticated_sender: "fp-sender".into(),
+        max_burst: NonZeroU64::new(5).unwrap(),
     };
     let no_auth = TriggerIntent::Webhook {
         source_id: "hook".into(),
@@ -198,189 +142,25 @@ fn intents_are_checked_as_a_set_before_publication() {
         durable_cursor: "not-a-number".into(),
     };
     assert!(check_intent(&ok).is_ok());
-    assert!(check_intent(&bad_tz).is_err());
     assert!(check_intent(&no_auth).is_err());
     assert!(check_intent(&bad_cursor).is_err());
-    assert!(check_intents(&[ok.clone(), bad_tz]).is_err());
-    assert!(MissedPolicy::from_intent(&MissedRuns::CatchUp {
-        max: NonZeroU64::new(5000).unwrap()
-    })
-    .is_err());
-    assert_eq!(
-        MissedPolicy::from_intent(&MissedRuns::CatchUp {
-            max: NonZeroU64::new(3).unwrap()
-        }),
-        Ok(MissedPolicy::CatchUp { max: 3 })
-    );
-}
-
-// ---- schedule --------------------------------------------------------------------------------------
-
-#[test]
-fn schedule_fires_on_the_boundary_second_and_not_before() {
-    let d = dir();
-    let q = Fixture::default();
-    let mut s = ScheduleSource::open(
-        &d,
-        sched("every5", "UTC", "every 300s", MissedPolicy::Skip),
-        1000,
-    )
-    .unwrap();
-    assert_eq!(s.cursor(), 1000);
-    // 1199: the next boundary is 1200.
-    assert!(s.run(1199, &q).unwrap().fired.is_empty());
-    assert_eq!(s.run(1200, &q).unwrap().fired, vec![1200]);
-    assert_eq!(q.keys(), vec!["schedule:every5:1200"]);
-    // Running again at the same second queues nothing.
-    assert!(s.run(1200, &q).unwrap().fired.is_empty());
-    assert_eq!(q.count(), 1);
-    assert_eq!(s.run(1500, &q).unwrap().fired, vec![1500]);
-    assert_eq!(q.count(), 2);
-}
-
-#[test]
-fn a_new_source_does_not_back_fill_before_its_registration() {
-    let d = dir();
-    let q = Fixture::default();
-    let mut s = ScheduleSource::open(
-        &d,
-        sched(
-            "fresh",
-            "UTC",
-            "every 60s",
-            MissedPolicy::CatchUp { max: 50 },
-        ),
-        10_000,
-    )
-    .unwrap();
-    let r = s.run(10_000, &q).unwrap();
-    assert!(r.fired.is_empty());
-    assert_eq!(q.count(), 0);
-}
-
-#[test]
-fn missed_interval_across_restart_skip_policy_queues_one_task() {
-    let d = dir();
-    let q = Fixture::default();
-    let cfg = sched("skip", "UTC", "every 100s", MissedPolicy::Skip);
-    {
-        let mut s = ScheduleSource::open(&d, cfg.clone(), 1000).unwrap();
-        assert_eq!(s.run(1100, &q).unwrap().fired, vec![1100]);
-    }
-    // The process is down from 1100 to 1750: boundaries 1200..=1700 are missed (6 of them).
-    let mut s = ScheduleSource::open(&d, cfg, 99_999).unwrap(); // `now` is ignored: the cursor is durable
-    assert_eq!(s.cursor(), 1100);
-    let r = s.run(1750, &q).unwrap();
-    assert_eq!(r.fired, vec![1700]);
-    assert_eq!(r.dropped, 5);
-    assert_eq!(q.count(), 2);
-    // Nothing more on a repeat.
-    assert!(s.run(1750, &q).unwrap().fired.is_empty());
-    assert_eq!(q.count(), 2);
-}
-
-#[test]
-fn missed_interval_catch_up_is_bounded_and_oldest_first() {
-    let d = dir();
-    let q = Fixture::default();
-    let cfg = sched(
-        "catch",
-        "UTC",
-        "every 100s",
-        MissedPolicy::CatchUp { max: 3 },
-    );
-    ScheduleSource::open(&d, cfg.clone(), 1000).unwrap();
-    let mut s = ScheduleSource::open(&d, cfg, 0).unwrap();
-    let r = s.run(1750, &q).unwrap(); // missed 1100..=1700, seven of them
-    assert_eq!(r.fired, vec![1500, 1600, 1700]);
-    assert_eq!(r.dropped, 4);
-    assert_eq!(q.count(), 3);
-}
-
-#[test]
-fn daily_schedule_uses_the_fixed_offset() {
-    let d = dir();
-    let q = Fixture::default();
-    // 03:30 at +02:00 is 01:30 UTC. Day 0 = 1970-01-01. Start just before it on day 1.
-    let start = 86_400 + 5_400 - 10;
-    let mut s = ScheduleSource::open(
-        &d,
-        sched("daily", "+02:00", "daily 03:30", MissedPolicy::Skip),
-        start,
-    )
-    .unwrap();
-    assert!(s.run(start + 9, &q).unwrap().fired.is_empty());
-    assert_eq!(s.run(start + 10, &q).unwrap().fired, vec![86_400 + 5_400]);
-    // The next one is a day later, not an hour later.
-    assert!(s.run(86_400 + 5_400 + 86_399, &q).unwrap().fired.is_empty());
-    assert_eq!(
-        s.run(2 * 86_400 + 5_400, &q).unwrap().fired,
-        vec![2 * 86_400 + 5_400]
-    );
-    // A negative offset, with the instant before the epoch's first local day boundary.
-    let mut n = ScheduleSource::open(
-        &d,
-        sched("dailyw", "-08:00", "daily 00:00", MissedPolicy::Skip),
-        0,
-    )
-    .unwrap();
-    assert_eq!(n.run(28_800, &q).unwrap().fired, vec![28_800]);
-}
-
-#[test]
-fn failed_enqueue_keeps_the_cursor_and_the_retry_queues_once() {
-    let d = dir();
-    let q = Fixture::default();
-    let mut s = ScheduleSource::open(
-        &d,
-        sched("flaky", "UTC", "every 10s", MissedPolicy::Skip),
-        0,
-    )
-    .unwrap();
-    *q.fail.borrow_mut() = true;
-    assert!(matches!(s.run(10, &q), Err(SourceError::Enqueue(_))));
-    assert_eq!(s.cursor(), 0);
-    *q.fail.borrow_mut() = false;
-    assert_eq!(s.run(10, &q).unwrap().fired, vec![10]);
-    assert_eq!(q.count(), 1);
-}
-
-#[test]
-fn crash_between_enqueue_and_cursor_write_queues_one_task() {
-    let d = dir();
-    let q = Fixture::default();
-    let cfg = sched("crash", "UTC", "every 10s", MissedPolicy::Skip);
-    let mut s = ScheduleSource::open(&d, cfg.clone(), 0).unwrap();
-    s.cursor_mut().set_write_failure(true);
-    assert!(matches!(s.run(10, &q), Err(SourceError::State(_))));
-    assert_eq!(
-        q.count(),
-        1,
-        "the task was enqueued before the cursor write failed"
-    );
-    drop(s);
-    let mut s = ScheduleSource::open(&d, cfg, 0).unwrap();
-    assert_eq!(s.cursor(), 0);
-    let r = s.run(10, &q).unwrap();
-    assert_eq!(r.already_queued, vec![10]);
-    assert_eq!(q.count(), 1, "one queued logical task per source key");
+    assert!(check_intents(&[ok.clone(), bad_cursor]).is_err());
 }
 
 #[test]
 fn unreadable_or_foreign_cursor_state_is_an_error_never_reset() {
     let d = dir();
     std::fs::write(d.join("source-bad.json"), b"not json").unwrap();
-    let e = ScheduleSource::open(&d, sched("bad", "UTC", "every 10s", MissedPolicy::Skip), 0);
+    let e = DatabaseEventSource::open(&d, dbcfg("bad", 10));
     assert!(matches!(e, Err(SourceError::State(_))));
     assert_eq!(
         std::fs::read(d.join("source-bad.json")).unwrap(),
         b"not json"
     );
-    // A schedule cursor is not reusable as a database-event cursor.
-    ScheduleSource::open(
-        &d,
-        sched("shared", "UTC", "every 10s", MissedPolicy::Skip),
-        0,
+    // A cursor recorded for another kind is not reusable as a database-event cursor.
+    std::fs::write(
+        d.join("source-shared.json"),
+        br#"{"kind":"webhook","cursor":0}"#,
     )
     .unwrap();
     let e = DatabaseEventSource::open(&d, dbcfg("shared", 10));
@@ -723,7 +503,6 @@ fn out_of_order_feed_is_refused_and_a_write_failure_stops_the_pump() {
 #[test]
 fn defeat_without_durable_idempotency_every_source_duplicates_work() {
     // With the real key and a deduplicating queue: one task per source key.
-    let d = dir();
     let good = Fixture::default();
     let body = b"{}";
     let sig = sign_webhook(SECRET, 1000, "dup", body);
@@ -741,16 +520,7 @@ fn defeat_without_durable_idempotency_every_source_duplicates_work() {
     }
     assert_eq!(base.count(), 3, "defeat run: duplicate tasks per delivery");
 
-    // Schedule crash/replay and database replay duplicate the same way.
-    let base = Fixture::default();
-    let bad = NoDedupe(&base, RefCell::new(0));
-    let cfg = sched("dd", "UTC", "every 10s", MissedPolicy::Skip);
-    let mut s = ScheduleSource::open(&d, cfg.clone(), 0).unwrap();
-    s.cursor_mut().set_write_failure(true);
-    let _ = s.run(10, &bad);
-    let mut s = ScheduleSource::open(&d, cfg, 0).unwrap();
-    s.run(10, &bad).unwrap();
-    assert_eq!(base.count(), 2);
+    // Database replay duplicates the same way.
     let base = Fixture::default();
     let bad = NoDedupe(&base, RefCell::new(0));
     let mut s = DatabaseEventSource::open(&dir(), dbcfg("dd", 100)).unwrap();

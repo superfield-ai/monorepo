@@ -1,4 +1,4 @@
-//! Bounded schedule, webhook and database-event adapters that enqueue through the application API.
+//! Bounded webhook and database-event adapters that enqueue through the application API.
 //!
 //! Plan: melt-scheduler-event-sources. Contract: `docs/design/scheduler.md`, section "Event sources".
 //!
@@ -6,18 +6,22 @@
 //!   [`EnqueueApi`]. The controller scales workers from the queue as before, so these sources reach a
 //!   worker only through the queue.
 //! - The queue deduplicates on `(agent_type, idempotency_key)`. Every key here is derived from the source
-//!   identity and the event identity (`schedule:<source>:<instant>`, `webhook:<source>:<delivery>`,
-//!   `dbevent:<source>:<seq>`), so a restart, a retried delivery or a replayed event cannot queue a second
-//!   task. Cursors are an optimisation and a bound. They are not the dedupe authority.
+//!   identity and the event identity (`webhook:<source>:<delivery>`, `dbevent:<source>:<seq>`), so a retried
+//!   delivery or a replayed event cannot queue a second task. Cursors are an optimisation and a bound. They
+//!   are not the dedupe authority.
 //! - Webhook senders are authenticated by HMAC-SHA256 before anything else. A database-event feed is
 //!   authenticated by the identity of its peer before it is read.
-//! - Unsupported shapes are refused by the `parse_*` and `check_*` functions, before any state is created.
+//! - Unsupported shapes are refused by the `check_*` functions, before any state is created.
+//! - Recurring schedules are not an event source. The schedule kind is retired here (plan:
+//!   melt-queue-schedule-sweep). A schedule is a `cron_schedules` row a person writes through the melt-queue
+//!   schedule API (`melt_queue::Queue::create_schedule`), and the API server's sweep fires it with the
+//!   person's identity (blueprint TQ-P-006, TQ-D-010). See `docs/decisions.md`.
 //!
 //! Evidence is advisory: fixture queue API and in-memory feeds in `tests/event_sources.rs`, and the real
-//! `melt-queue` over Postgres in `melt-queue/tests/event_sources.rs`. No real webhook listener, timer or
-//! database listener process exists. The caller owns the clock, the listener and the timer.
+//! `melt-queue` over Postgres in `melt-queue/tests/event_sources.rs`. No real webhook listener or
+//! database listener process exists. The caller owns the clock and the listener.
 
-use crate::scheduler::{MissedRuns, TriggerIntent};
+use crate::scheduler::TriggerIntent;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest as _, Sha256};
@@ -78,13 +82,19 @@ pub fn valid_source_id(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
-/// A trigger kind name, as an operator would write it. Only three are supported.
+/// Why a schedule trigger is refused. Recurring schedules live in the queue, not here.
+pub const SCHEDULE_RETIRED: &str = "schedule triggers are retired: a person creates a schedule row through \
+the melt-queue schedule API (Queue::create_schedule) and the API server sweep fires it (TQ-P-006, TQ-D-010)";
+
+/// A trigger kind name, as an operator would write it. Two are supported. `schedule` is refused with a
+/// message that points at the queue schedule API.
 pub fn check_kind(kind: &str) -> Result<(), Refused> {
     match kind {
-        "schedule" | "webhook" | "database_event" => Ok(()),
+        "webhook" | "database_event" => Ok(()),
+        "schedule" => refuse("schedule", SCHEDULE_RETIRED),
         other => refuse(
             other,
-            "unsupported trigger kind; supported: schedule, webhook, database_event",
+            "unsupported trigger kind; supported: webhook, database_event",
         ),
     }
 }
@@ -92,16 +102,7 @@ pub fn check_kind(kind: &str) -> Result<(), Refused> {
 /// Validates the existing intent shapes. An intent that cannot be honoured is refused before publication.
 pub fn check_intent(t: &TriggerIntent) -> Result<(), Refused> {
     match t {
-        TriggerIntent::Schedule {
-            timezone,
-            source_id,
-            ..
-        } => {
-            if !valid_source_id(source_id) {
-                return refuse("schedule", "invalid source_id");
-            }
-            parse_timezone(timezone).map(|_| ())
-        }
+        TriggerIntent::Schedule { .. } => refuse("schedule", SCHEDULE_RETIRED),
         TriggerIntent::Webhook {
             source_id,
             authenticated_sender,
@@ -136,91 +137,6 @@ pub fn check_intent(t: &TriggerIntent) -> Result<(), Refused> {
 /// Every intent must pass before any is published.
 pub fn check_intents(all: &[TriggerIntent]) -> Result<(), Refused> {
     all.iter().try_for_each(check_intent)
-}
-
-// ---- schedule: timezone and spec -------------------------------------------------------------------
-
-/// Supported timezones: `UTC`, `Z`, and fixed offsets `+HH:MM` / `-HH:MM` (to 14 hours). A named zone has
-/// daylight saving rules and needs a timezone database, which is not a dependency: it is refused, never
-/// guessed. Returns the offset from UTC in seconds.
-pub fn parse_timezone(tz: &str) -> Result<i64, Refused> {
-    if tz == "UTC" || tz == "Z" {
-        return Ok(0);
-    }
-    let b = tz.as_bytes();
-    if b.len() == 6 && (b[0] == b'+' || b[0] == b'-') && b[3] == b':' {
-        if let (Ok(h), Ok(m)) = (tz[1..3].parse::<i64>(), tz[4..6].parse::<i64>()) {
-            if h <= 14 && m < 60 && (h < 14 || m == 0) {
-                let s = h * 3600 + m * 60;
-                return Ok(if b[0] == b'-' { -s } else { s });
-            }
-        }
-        return refuse("schedule", format!("timezone offset out of range: {tz}"));
-    }
-    refuse(
-        "schedule",
-        format!(
-            "timezone {tz:?} unsupported: only UTC and fixed offsets (no daylight saving rules)"
-        ),
-    )
-}
-
-/// `every <n>s` (aligned to the Unix epoch) or `daily HH:MM` (local time in the source's fixed offset).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ScheduleSpec {
-    Every { secs: u64 },
-    DailyAt { hour: u8, minute: u8 },
-}
-
-pub fn parse_spec(s: &str) -> Result<ScheduleSpec, Refused> {
-    if let Some(n) = s.strip_prefix("every ").and_then(|r| r.strip_suffix('s')) {
-        return match n.parse::<u64>() {
-            Ok(secs) if (1..=31_536_000).contains(&secs) => Ok(ScheduleSpec::Every { secs }),
-            _ => refuse("schedule", "interval must be 1 to 31536000 seconds"),
-        };
-    }
-    if let Some(t) = s.strip_prefix("daily ") {
-        if t.len() == 5 && t.as_bytes()[2] == b':' {
-            if let (Ok(hour), Ok(minute)) = (t[..2].parse::<u8>(), t[3..].parse::<u8>()) {
-                if hour < 24 && minute < 60 {
-                    return Ok(ScheduleSpec::DailyAt { hour, minute });
-                }
-            }
-        }
-        return refuse("schedule", "daily time must be HH:MM, 00:00 to 23:59");
-    }
-    refuse(
-        "schedule",
-        format!(
-            "schedule {s:?} unsupported: use `every <n>s` or `daily HH:MM` (no cron expressions)"
-        ),
-    )
-}
-
-/// Hard bound on tasks one run may enqueue, whatever the policy says.
-pub const MAX_CATCH_UP: u64 = 1000;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MissedPolicy {
-    /// Fire only the most recent missed instant. Older ones are counted and dropped.
-    Skip,
-    /// Fire the most recent `max` missed instants, oldest first. Older ones are counted and dropped.
-    CatchUp { max: u64 },
-}
-
-impl MissedPolicy {
-    pub fn from_intent(m: &MissedRuns) -> Result<MissedPolicy, Refused> {
-        match m {
-            MissedRuns::Skip => Ok(MissedPolicy::Skip),
-            MissedRuns::CatchUp { max } => {
-                if max.get() > MAX_CATCH_UP {
-                    refuse("schedule", format!("catch-up max exceeds {MAX_CATCH_UP}"))
-                } else {
-                    Ok(MissedPolicy::CatchUp { max: max.get() })
-                }
-            }
-        }
-    }
 }
 
 // ---- durable cursor --------------------------------------------------------------------------------
@@ -368,134 +284,6 @@ fn send(
         payload,
         idempotency_key: key,
     })
-}
-
-// ---- schedule source -------------------------------------------------------------------------------
-
-#[derive(Debug, Clone)]
-pub struct ScheduleConfig {
-    pub source_id: String,
-    pub agent_type: String,
-    pub job_type: String,
-    pub timezone: String,
-    pub spec: String,
-    pub missed: MissedPolicy,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ScheduleRun {
-    /// Instants (Unix seconds) enqueued this run, oldest first.
-    pub fired: Vec<u64>,
-    /// Of those, instants the queue already held.
-    pub already_queued: Vec<u64>,
-    /// Missed instants dropped by the policy.
-    pub dropped: u64,
-}
-
-#[derive(Debug)]
-pub struct ScheduleSource {
-    cfg: ScheduleConfig,
-    offset: i64,
-    spec: ScheduleSpec,
-    cursor: Cursor,
-}
-
-impl ScheduleSource {
-    /// Validates everything, then opens or creates the durable cursor. A new source starts at `now`: it
-    /// never back-fills instants from before it was registered.
-    pub fn open(dir: &Path, cfg: ScheduleConfig, now: u64) -> Result<ScheduleSource, SourceError> {
-        if !valid_source_id(&cfg.source_id) {
-            return Err(refuse::<()>("schedule", "invalid source_id")
-                .unwrap_err()
-                .into());
-        }
-        let offset = parse_timezone(&cfg.timezone)?;
-        let spec = parse_spec(&cfg.spec)?;
-        if let MissedPolicy::CatchUp { max } = cfg.missed {
-            if max == 0 || max > MAX_CATCH_UP {
-                return Err(refuse::<()>("schedule", "catch-up max must be 1 to 1000")
-                    .unwrap_err()
-                    .into());
-            }
-        }
-        let cursor = Cursor::open(dir, &cfg.source_id, "schedule", now)?;
-        Ok(ScheduleSource {
-            cfg,
-            offset,
-            spec,
-            cursor,
-        })
-    }
-
-    pub fn cursor(&self) -> u64 {
-        self.cursor.get()
-    }
-
-    pub fn cursor_mut(&mut self) -> &mut Cursor {
-        &mut self.cursor
-    }
-
-    fn period_phase(&self) -> (i128, i128) {
-        match self.spec {
-            ScheduleSpec::Every { secs } => (secs as i128, 0),
-            ScheduleSpec::DailyAt { hour, minute } => {
-                (86_400, hour as i128 * 3600 + minute as i128 * 60)
-            }
-        }
-    }
-
-    /// Instants `t` with `cursor < t <= now`: `t = k * period + phase - offset` for integer `k`.
-    fn due(&self, now: u64) -> Option<(i128, i128, i128, i128)> {
-        let (period, phase) = self.period_phase();
-        let off = self.offset as i128;
-        let lo = self.cursor.get() as i128 + 1; // first candidate
-        let hi = now as i128;
-        let k_first = (lo + off - phase + period - 1).div_euclid(period);
-        let k_last = (hi + off - phase).div_euclid(period);
-        if k_last < k_first {
-            None
-        } else {
-            Some((k_first, k_last, period, phase - off))
-        }
-    }
-
-    /// One pass. Enqueues the instants the policy keeps, then advances the cursor past every due instant.
-    /// If any enqueue fails, the cursor is not moved and the next run repeats the same keys, which the queue
-    /// deduplicates. A cursor that cannot be written is an error after the enqueues, and a repeat is safe.
-    pub fn run(&mut self, now: u64, api: &dyn EnqueueApi) -> Result<ScheduleRun, SourceError> {
-        let mut out = ScheduleRun::default();
-        let Some((k_first, k_last, period, shift)) = self.due(now) else {
-            return Ok(out);
-        };
-        let total = (k_last - k_first + 1) as u128;
-        let keep = match self.cfg.missed {
-            MissedPolicy::Skip => 1u128,
-            MissedPolicy::CatchUp { max } => max as u128,
-        }
-        .min(total);
-        out.dropped = (total - keep) as u64;
-        let start = k_last - keep as i128 + 1;
-        for k in start..=k_last {
-            let t = (k * period + shift) as u64;
-            let key = format!("schedule:{}:{t}", self.cfg.source_id);
-            let r = send(
-                api,
-                &self.cfg.agent_type,
-                &self.cfg.job_type,
-                "schedule",
-                &self.cfg.source_id,
-                key,
-                json!({ "instant": t }),
-            )?;
-            out.fired.push(t);
-            if !r.created {
-                out.already_queued.push(t);
-            }
-        }
-        let newest = (k_last * period + shift) as u64;
-        self.cursor.advance(newest)?;
-        Ok(out)
-    }
 }
 
 // ---- webhook source --------------------------------------------------------------------------------

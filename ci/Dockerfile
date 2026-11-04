@@ -70,7 +70,12 @@ RUN apt-get update \
 ENV CDP_CHROME_BIN=/usr/bin/chromium
 
 # Bun runs prettier for the document format check and Sharp's tsserver bridge.
-# ci/bun.version pins the version the repository is developed against.
+# ci/bun.version pins the version the repository is developed against, 1.4.4
+# since 4 November 2026. Developers use that same bun on the host: a newer bun
+# writes a bun.lock lockfileVersion the pinned bun cannot read, and the
+# --frozen-lockfile installs below fail.
+# ci/check-bun-lockfile-version.sh fails the gate on such a lock before any image
+# build (`ci-image-bun-lockfile-version`).
 COPY ci/bun.version /opt/bun/bun.version
 RUN curl -fsSL https://bun.sh/install \
         | BUN_INSTALL=/usr/local bash -s "bun-v$(cat /opt/bun/bun.version)" \

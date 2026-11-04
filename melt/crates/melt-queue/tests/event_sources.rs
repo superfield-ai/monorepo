@@ -2,7 +2,9 @@
 //!
 //! This is the `EnqueueApi` adapter over `Queue::enqueue`. It lives here because `melt-queue` dev-depends
 //! on `melt-runtime`, so `melt-runtime` cannot hold it. Evidence class: ADVISORY (developer-host rootless
-//! Postgres of `melt-runtime::testpg`, no protected profile, no webhook listener or timer process).
+//! Postgres of `melt-runtime::testpg`, no protected profile, no webhook listener process). Recurring
+//! schedules are not an event source: they are `cron_schedules` rows fired by the sweep, tested in
+//! `tests/schedules.rs`.
 
 use melt_core::Redacted;
 use melt_data::init::{default_roles_for, run, InitPlan};
@@ -156,23 +158,6 @@ fn one_queued_task_per_source_key_on_the_real_queue() {
     );
     assert_eq!(env.count(), 1);
 
-    // Schedule: a crash after the enqueue and before the cursor write, then a restart.
-    let cfg = ScheduleConfig {
-        source_id: "tick".into(),
-        agent_type: "render".into(),
-        job_type: "tick".into(),
-        timezone: "UTC".into(),
-        spec: "every 10s".into(),
-        missed: MissedPolicy::Skip,
-    };
-    let mut s = ScheduleSource::open(&dir, cfg.clone(), 0).unwrap();
-    s.cursor_mut().set_write_failure(true);
-    assert!(s.run(10, &api).is_err());
-    assert_eq!(env.count(), 2);
-    let mut s = ScheduleSource::open(&dir, cfg, 0).unwrap();
-    assert_eq!(s.run(10, &api).unwrap().already_queued, vec![10]);
-    assert_eq!(env.count(), 2);
-
     // Database events: replay after reconnect.
     let log: Vec<DbEvent> = (1..=5)
         .map(|seq| DbEvent {
@@ -194,6 +179,6 @@ fn one_queued_task_per_source_key_on_the_real_queue() {
     d.pump(&mut feed, &api).unwrap();
     d.pump(&mut feed, &api).unwrap();
     assert_eq!(d.cursor(), 5);
-    assert_eq!(env.count(), 7);
+    assert_eq!(env.count(), 6);
     let _ = std::fs::remove_dir_all(&dir);
 }

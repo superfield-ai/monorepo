@@ -235,12 +235,23 @@ step "no run-time downloads"
 check python3 scripts/check-ci-offline.py --selftest
 check python3 scripts/check-ci-offline.py
 
+step "bun lockfile version"
+# `ci-image-bun-lockfile-version`: every committed bun.lock is a lockfileVersion the bun in ci/bun.version reads.
+# ci/Dockerfile installs those locks with --frozen-lockfile, so a lock a newer host bun wrote breaks the image build.
+# This reads the files only and fails here first, in every mode.
+check bash ci/check-bun-lockfile-version.sh --selftest
+check bash ci/check-bun-lockfile-version.sh
+
 step "dependency audit"
 # cargo audit on Cargo.lock, offline, at the cargo-audit version and advisory-db revision ci/Dockerfile
 # pins. It reads the lockfile only, so it runs in every mode. A missing or stale database, an expired
 # or unused entry in ci/cargo-audit-ignore.toml, and any unreviewed advisory fail.
 check python3 scripts/check-cargo-audit.py --selftest
 check python3 scripts/check-cargo-audit.py
+# melt-auth's bought passkey verifier keeps the filters it was chosen by: no OpenSSL, native-tls,
+# aws-lc, or HTTP client in its tree, an exact pin, and a deps.md line per new crate.
+check bash scripts/check-melt-auth-deps.sh
+check bash tests/melt-auth-deps-selftest.sh
 
 step "coverage truth"
 check bash scripts/check-coverage-truth.sh

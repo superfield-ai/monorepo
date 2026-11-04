@@ -18,8 +18,8 @@ RUN apt-get update \
 # bun from its pinned release zip, checked against the sha256 that release
 # publishes in SHASUMS256.txt. Bump BUN_VERSION with ci/bun.version, and
 # BUN_SHA256 with it.
-ARG BUN_VERSION=1.3.14
-ARG BUN_SHA256=951ee2aee855f08595aeec6225226a298d3fea83a3dcd6465c09cbccdf7e848f
+ARG BUN_VERSION=1.4.4
+ARG BUN_SHA256=bf8ccbfb2b0b80159e0f9a6d15c55317add8077534dbc6130a3edb52fccb395c
 COPY ci/bun.version /opt/bun/bun.version
 RUN test "$(cat /opt/bun/bun.version)" = "${BUN_VERSION}" \
     && curl -fsSL -o /opt/bun/bun.zip \

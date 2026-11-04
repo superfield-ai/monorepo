@@ -13,9 +13,12 @@
 //!   the task after someone else took it (TQ-T-001).
 //! - A registered worker claims only while its registry row says `accepting`. Draining closes that gate atomically (registry.rs).
 //! - Inserting a pending task notifies the channel for its agent type. Polling stays the source of truth (TQ-P-005, TQ-X-004).
+//! - A recurring schedule is a `cron_schedules` row a person writes. The API server's sweep fires it with that
+//!   person's `created_by` on the task, once per window (schedules.rs, TQ-P-006, TQ-D-010).
 
 pub mod api;
 pub mod registry;
+pub mod schedules;
 pub mod views;
 
 use melt_core::{ActorKind, AuditEntry, AuditResult};
@@ -65,6 +68,11 @@ pub const QUEUE_DDL: &[&str] = &[
     "CREATE OR REPLACE TRIGGER task_queue_notify_trg AFTER INSERT OR UPDATE OF status ON task_queue FOR EACH ROW EXECUTE FUNCTION task_queue_notify()",
     registry::REGISTRY_DDL,
     registry::REGISTRY_INDEX_DDL,
+    // The person a scheduled task acts for (TQ-P-006). Null for a task enqueued directly. Added, not created,
+    // so a database that already holds task_queue gains it on the next apply.
+    "ALTER TABLE task_queue ADD COLUMN IF NOT EXISTS created_by TEXT",
+    schedules::SCHEDULE_DDL,
+    schedules::SCHEDULE_INDEX_DDL,
 ];
 
 /// Layer-two DDL. Run as the admin in the app database. The app role gets the default table privileges from
@@ -324,6 +332,7 @@ impl TryFrom<&str> for SweepOutcome {
 pub struct Queue {
     pool: Pool,
     wait: Duration,
+    sweep_hooks: schedules::SweepHooks,
 }
 
 impl Queue {
@@ -332,6 +341,7 @@ impl Queue {
         Queue {
             pool,
             wait: Duration::from_secs(5),
+            sweep_hooks: schedules::SweepHooks::default(),
         }
     }
 

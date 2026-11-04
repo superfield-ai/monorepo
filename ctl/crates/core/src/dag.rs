@@ -1644,6 +1644,30 @@ pub fn touchpoint_findings(f: &Feature) -> Vec<String> {
     findings
 }
 
+/// The advisory `validate-feature` prints beside its findings when a specced
+/// feature declares touchpoints yet still carries `parallel_safe=false`.
+///
+/// `add-feature` stores false unless `--parallel-safe true` is passed, so most
+/// records hold the default nobody chose, and `forgectl next` then hands out
+/// one feature per call. Declared touchpoints are the evidence the scheduler
+/// needs to run the feature beside others, so that is the case worth naming.
+/// It is advice, not a finding: false is a legitimate answer for Migrate and
+/// Contract work, so it never joins [`touchpoint_findings`] or the audit, and
+/// it never changes the exit status. Same status window as
+/// [`touchpoint_findings`]: nothing for `Proposed` or done records.
+pub fn parallel_safe_advisory(f: &Feature) -> Option<String> {
+    if f.status == FeatureStatus::Proposed || f.status.is_done() {
+        return None;
+    }
+    if f.parallel_safe || f.expected_touchpoints.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "advisory: parallel_safe=false with declared touchpoints; if this is additive Expand work, run `forgectl set-parallel-safe {} --safe true` (Expand-Migrate-Contract, ctl/docs/architecture.md)",
+        f.id
+    ))
+}
+
 pub fn audit_features(
     features: &HashMap<String, Feature>,
     groups: &HashMap<String, Group>,
