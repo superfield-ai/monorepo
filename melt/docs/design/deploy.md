@@ -1,6 +1,6 @@
 # Deploy: `melt deploy`
 
-Status: built by `melt-manifests-deploy`. Step ordering (`after`) built by `melt-deploy-job-ordering`. Code: `crates/melt-cli/src/deploy.rs`. Tests: `crates/melt-cli/tests/deploy.rs` (the hello-service, on the unprivileged tier as an ordinary user), `crates/melt-cli/tests/deploy_postgres.rs` (the pinned Postgres image as a workload, "Postgres as a workload"), and `platform/tests/deploy.rs` (Platform and Postgres, with a real Git round trip).
+Status: built by `melt-manifests-deploy`. Step ordering (`after`) built by `melt-deploy-job-ordering`. The snapshot before a migration and `melt deploy restore` built by `melt-deploy-snapshot-before-migration` ("Snapshot before a migration"). Code: `crates/melt-cli/src/deploy.rs` and `crates/melt-cli/src/deploy/snapshot.rs`. Tests: `crates/melt-cli/tests/deploy.rs` (the hello-service, on the unprivileged tier as an ordinary user), `crates/melt-cli/tests/deploy_postgres.rs` (the pinned Postgres image as a workload, "Postgres as a workload"), and `platform/tests/deploy.rs` (Platform and Postgres, with a real Git round trip).
 
 `melt deploy` runs one release on one host. It starts each workload as a digest-pinned OCI image on `melt-runtime` (`docs/design/runtime.md`). It needs no Kubernetes and no Docker daemon. The owner decided on 9 October 2026 that Melt targets neither (`docs/decisions.md`).
 
@@ -9,9 +9,10 @@ Status: built by `melt-manifests-deploy`. Step ordering (`after`) built by `melt
 - `melt deploy <spec.yaml>` rolls the release out and exits. The containers keep running, so the next command adopts them.
 - `melt deploy status <spec.yaml>` prints the recorded release, and each service's health, process, current digest, and previous digest.
 - `melt deploy stop <spec.yaml>` stops every service the spec names. Volumes, secrets, and records stay.
+- `melt deploy restore <spec.yaml> <label>` returns the spec's database to a labeled snapshot ("Snapshot before a migration"). It touches the database alone.
 - `melt deploy import-compose <compose.yaml>` and `melt deploy export-compose <spec.yaml>` convert between Compose and a spec, and print a mapping report ("Compose ramp, as implemented"). They touch no host.
 
-Exit codes: 0 when the release runs or nothing needed to change, 1 when the release failed and the last good release was restored, 2 when the spec or the host was refused before anything changed.
+Exit codes: 0 when the release runs or nothing needed to change, 1 when the release failed and the last good release was restored, 2 when the spec or the host was refused before anything changed. `melt deploy restore` exits 0 when the database is back at the snapshot, 1 when the restore started and failed (the database is the one it found), and 2 when it was refused before the database was touched, such as for a label that names no snapshot.
 
 ## The spec
 
@@ -79,6 +80,36 @@ services:
 - A job that fails stops the run. If no service has been started or replaced yet, no service changed. If one was, the run rolls back as for an unhealthy service (step 5 of "One run") and exits 1.
 - The spec is refused (exit 2, before the host is touched) for a name that is not in the spec, a step that names itself, a name repeated in one `after`, and a cycle. A cycle error lists the path, such as `seed -> postgres -> seed`, where each name runs after the next.
 
+## Snapshot before a migration
+
+Built by `melt-deploy-snapshot-before-migration` (4 November 2026), for Blueprint DEPLOY-P-017 and DEPLOY-C-034. Code: `crates/melt-cli/src/deploy/snapshot.rs`. Tests: `crates/melt-cli/tests/deploy_postgres.rs` (`snapshot_then_failing_migration_then_restore`, `snapshot_failure_blocks_the_job`, and the defeat run `defeat_snapshot_restore_fails_without_the_snapshot_step`, on real Postgres), and the `deploy::tests` unit tests.
+
+```yaml
+snapshot:
+  service: postgres # the database service
+  before: seed # or [seed, ..]: the jobs it guards
+  pg_bin: /usr/lib/postgresql/16/bin # pg_dump, pg_restore and psql in the service's image
+  timeout_secs: 600 # each tool container, 600 by default
+```
+
+- The database service has a `pg` health check. The snapshot connects with the port, user, database and `password_secret` that check names, so that role must read every table and create databases: the admin role the seed job uses. The service is on `network: host`, because the tool reaches it on 127.0.0.1.
+- Each guarded job waits for the database by `after`, directly or through another step, so the database is healthy when the snapshot is taken.
+- The spec is refused (exit 2, before the host is touched) for an unknown field, a service that is not in the spec, a service without a `pg` health check, a database off the host network, a `before` name that is not a job, a guarded job that does not wait for the database, a relative `pg_bin`, and `provider: fastenv`. The tool container is named `<service>-snapshot`, and a job or service of that name is refused.
+- A spec without `snapshot` runs, logs and fingerprints as before. The section is in no service's fingerprint, so adding it redeploys nothing.
+
+What a run does. Right before the first guarded job of the run, `melt deploy` runs `pg_dump -Fc` from the database service's image, as the service's user, on the host network, into `<root>/deploy/snapshots/<label>/dump`. The password reaches the tool through a `PGPASSFILE` written for that run, mode 0600, and removed after it. It then reads the dump back with `pg_restore --list` and checks its header. Only then does it write `snapshot.json` (label, release, service, database, image, guarded job, start and verified times in milliseconds, dump size and sha256). A label with a `snapshot.json` is a whole, verified snapshot. The label is `<release>-<UTC time as YYYYMMDDTHHMMSSZ>`, with `-2`, `-3` added if a label is taken. The run prints `snapshot <label>: taken before job <job>` and the restore command, and the line in `deployments.jsonl` for the run carries `"snapshot": "<label>"`. A run that took none writes the line it always did.
+
+A snapshot that cannot be taken or checked stops the run as a failed job does: the job does not run, and the run exits 1. When no service has been started or replaced yet, no service changed. The partial directory is removed, so no label without a record is left. A guarded job that fails after the snapshot is reported with the label to restore.
+
+`melt deploy restore <spec.yaml> <label>`:
+
+1. Refuses, exit 2, a spec without `snapshot`, a label that names no snapshot (`no snapshot labeled <label>`), a snapshot of another service or database, and a dump whose size or sha256 differs from its record. The database service must be running and healthy.
+2. Builds the snapshot in a new database, `melt_restore`, created from `template0` with the owner, encoding and locale of the current one, and runs `pg_restore --single-transaction --exit-on-error` into it.
+3. Only once that has finished, drops the current database `WITH (FORCE)`, which ends its connections, and renames `melt_restore` to its name. A restore that fails before this step leaves the database as it found it, and exits 1.
+4. Appends `outcome: restored` (or `restore-failed`) with the label to `deployments.jsonl`.
+
+A restore returns the database alone. Images and configuration are what `melt deploy` of a release restores. The operator order after a failed migration is: restore the label the run printed, then `melt deploy` the release that matches that schema.
+
 ## Postgres as a workload
 
 Built by `melt-deploy-postgres-workload` (19 October 2026), for Platform, which runs with Postgres beside it (`platform/docs/architecture.md`, "Running Platform on a host"). Test: `crates/melt-cli/tests/deploy_postgres.rs`, on the unprivileged tier as an ordinary user, with the image `testpg` pins.
@@ -145,7 +176,7 @@ services:
 
 1. Parse and check the spec. Open the runtime. Make sure every image is in its store, verified by digest: imported from its `layout`, or pulled from its registry over TLS that trusts the host's CA bundle (`SSL_CERT_FILE` or the usual paths).
 2. Copy the secrets and make the volumes. Work out each service's fingerprint: a hash of its whole configuration and of each secret's contents. A service changed when its fingerprint is not the one recorded for the last release, or when it does not run healthy on its digest. If nothing changed, the run ends here with "nothing to change". It starts no job, writes no record, and touches no container. This is how the same release twice changes nothing, and how a service that died is repaired by running its release again.
-3. Run each job to the end. A job that fails or runs too long stops the run. With no `after`, every job runs before any service changes, so a failed job changes no service.
+3. Run each job to the end. With `snapshot`, the first guarded job is preceded by a labeled snapshot of the database, and a snapshot that cannot be taken stops the run like a failed job ("Snapshot before a migration"). A job that fails or runs too long stops the run. With no `after`, every job runs before any service changes, so a failed job changes no service.
 4. Roll out the changed services in order (the order of "Ordering: `after`"). A service on a private network or on the bridge starts beside the old one, and the old one keeps serving until the new one is healthy. On the bridge the peers keep resolving the service's name to the old container while the new one starts. Once the new one is healthy, the name moves to it, the old one keeps its links for half a second so a request already resolved can connect, and then it gets `SIGTERM`. A bad release never gets the name, so its rollback drops no request either. A service on the host network stops first, because the new container would fight the old one for its ports. On the unprivileged tier every service is on the host network, because the tier has no network namespace, so every replaced service stops first there.
 5. Check every service again. If one failed to become healthy, or is unhealthy after the rollout, the run rolls back: each service it replaced is deployed again from the configuration recorded for the last release, and a service that was new in this release is stopped. The exit code is 1.
 6. On success, write `<root>/deploy/current.json` (the release, and each service's fingerprint and spec entry) by atomic replace, and append a line to `<root>/deploy/deployments.jsonl`. Leave the containers running.
@@ -174,12 +205,13 @@ Neither file holds a secret.
 
 - `network: bridge` and `peers` are built for the root tier only. The unprivileged tier, which every ordinary user gets, refuses them, so there the services that talk to each other (the API edge and Postgres) still run on the host network, the database listens on 127.0.0.1 only, and a replaced service stops before its successor starts. A rootless bridge (`passt`, `slirp4netns`) is not built. The root-tier proof (`crates/melt-cli/tests/deploy_bridge.rs`) has not run on a root host yet, so DEPLOY-C-030, ENV-C-007, and WORKER-C-006 stay pending in the ledger. ENV-C-021 needs separate hosts as well (the single-host bullet below).
 - Platform's Git worker is a child of the API edge, one image and one container. A separate worker workload needs a Platform change.
-- A rollback restores images and configuration. It cannot undo what a new image did to a volume or to the database schema. A schema change goes through the seed job and the migration policy (`docs/engineering-plan.md`, M2).
+- A rollback restores images and configuration. It cannot undo what a new image did to a volume or to the database schema. A schema change goes through the seed job and the migration policy (`docs/engineering-plan.md`, M2). With `snapshot`, the operator returns the database to the snapshot taken before the seed job with `melt deploy restore` ("Snapshot before a migration"). The rollback never restores it on its own.
+- The snapshot is a logical `pg_dump` of the one database the `pg` health check names, kept on the same host under `<root>/deploy/snapshots/`. Other databases of the cluster, roles, and database-level settings (`ALTER DATABASE ... SET`, grants on the database) are not in it. An ICU-locale database is restored with the libc locale of the current one. Nothing removes old snapshots, there is no off-host copy, and no periodic backup. The label carries the release, and the spec has no environment name to add, so DEPLOY-C-034 stays pending in the ledger. The native provider (`provider: fastenv`) has no snapshot step and refuses the section.
 - A secret that rotates changes the fingerprint, so the service is redeployed. A rollback to an older release reads the current secret files.
 - A service the spec no longer names keeps running. `melt deploy stop` only stops services in the spec it is given.
 - `melt deploy` creates no schedule. A `schedule` or `schedules` key is an unknown field and is refused before the host is touched. A recurring task is a `cron_schedules` row a person writes through the queue schedule API, fired by the API server's sweep with that person's identity (`docs/design/scheduler.md`, "Recurring schedules", blueprint TQ-P-006 and TQ-X-007).
 - `melt deploy` is single host today (`docs/decisions.md`, 2026-11-04 "Melt stays single-host"). Rolling replace and worker scaling both act on one host. The direction for availability above one host is two or more frontend instances on separate `melt-runtime` hosts (ENV-C-021). It is not built, no plan feature builds it, and the owner has not yet chosen how it is built.
-- Worker scaling is built for the native provider only ("Worker scaling"). Scheduled jobs and a labeled snapshot before a migration (M9) are not built as deployment configuration. The schedule, webhook and database-event adapters exist as a library (`melt-runtime/src/event_sources.rs`, `docs/design/scheduler.md` "Event sources"). Nothing in `melt deploy` configures or runs them: their syntax, timer, listener and secret storage are owned here and are not built.
+- Worker scaling is built for the native provider only ("Worker scaling"). Scheduled jobs are not built as deployment configuration. The labeled snapshot before a migration (M9) is built for the legacy launcher ("Snapshot before a migration"). The schedule, webhook and database-event adapters exist as a library (`melt-runtime/src/event_sources.rs`, `docs/design/scheduler.md` "Event sources"). Nothing in `melt deploy` configures or runs them: their syntax, timer, listener and secret storage are owned here and are not built.
 
 ## Exporting a deploy's telemetry
 

@@ -63,6 +63,8 @@ Step ids are `<env>:<name>`, and the prefix must match the step's `env:` label. 
 | `prod:rollback-eager` | run, `if: failure()` | prod, `role:cutover` | on any health failure after cutover, restore the prior digest at once, then park in `blocked` | DEPLOY-P-016, DEPLOY-X-007 |
 | `prod:report` | gate | prod | a human files the rollout report | PROCESS-D-004 |
 
+`melt deploy` takes the labeled snapshot that `prod:backup-snapshot` and `stage:backup-restore-proof` name when its spec has a `snapshot` section, and `melt deploy restore <spec.yaml> <label>` restores it (`docs/design/deploy.md`, "Snapshot before a migration"). No step of the catalog reads that snapshot yet: the checks still take their evidence from the runbook's own records.
+
 Ordering the validator enforces: inside each environment the `after` edges in the catalog (for example a migration cannot run before a human authorizes it, and the stage report needs the rollback rehearsal). Across environments, every step of `stage` must come after every `ci` step, and every step of `prod` after every `stage` step, including steps an author adds.
 
 Every step writes an audit record (timestamp, operator, tag, environment, phase, outcome, duration, digest) to the `runbook_events` table and to `episodes` (DEPLOY-D-006, DEPLOY-C-035). "Where runbook state lives" below says how.
