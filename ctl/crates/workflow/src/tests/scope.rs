@@ -47,7 +47,7 @@ fn scoped_db(name: &str, manifest: &str) -> (Database, PathBuf, PathBuf) {
             layer: forge_core::config::Layer::Project,
         },
         ci_command: forge_core::config::Resolved {
-            value: "touch ran-default".to_string(),
+            value: "echo ran-default".to_string(),
             layer: forge_core::config::Layer::Project,
         },
         flowd_socket: forge_core::config::Resolved {
@@ -206,9 +206,8 @@ fn run_ci_runs_the_touched_group_and_its_dependent_and_records_why() {
         return;
     }
     let _guard = lock_cwd();
-    let manifest = "ci:\\n  command: touch ran-default\\n  groups:\\n    - group: core\\n      command: touch ran-core\\n    - group: web\\n      command: touch ran-web\\n";
+    let manifest = "ci:\\n  command: echo ran-default\\n  groups:\\n    - group: core\\n      command: echo ran-core\\n    - group: web\\n      command: echo ran-web\\n";
     let (mut db, repo, store) = scoped_db("forge-workflow-scope-e2e", manifest);
-    let wt = repo.join("../wt-x");
     let previous = std::env::current_dir().unwrap();
     std::env::set_current_dir(&repo).unwrap();
     let msg = run_ci(&mut db, "x");
@@ -216,9 +215,9 @@ fn run_ci_runs_the_touched_group_and_its_dependent_and_records_why() {
     let msg = msg.unwrap();
     assert!(msg.contains("ci=PASS"), "{msg}");
     assert!(msg.contains("depends on core"), "{msg}");
-    assert!(wt.join("ran-core").exists());
-    assert!(wt.join("ran-web").exists());
-    assert!(!wt.join("ran-default").exists());
+    assert!(ci_printed(&db, "x", "ran-core"), "{msg}");
+    assert!(ci_printed(&db, "x", "ran-web"), "{msg}");
+    assert!(!ci_printed(&db, "x", "ran-default"), "{msg}");
     verify_recorded_selection(&db, "x").expect("recorded selection matches");
     let sha = db.features["x"].branch_sha.clone().unwrap();
     let key = forge_core::plan::results::ResultKey {
@@ -229,7 +228,7 @@ fn run_ci_runs_the_touched_group_and_its_dependent_and_records_why() {
     };
     let record = forge_core::plan::results::read_step_result(&store, &key, "ci").unwrap();
     let commands: Vec<&str> = record.selection.iter().map(|s| s.command.as_str()).collect();
-    assert_eq!(commands, ["touch ran-core", "touch ran-web"]);
+    assert_eq!(commands, ["echo ran-core", "echo ran-web"]);
     assert!(record.selection.iter().all(|s| !s.reason.is_empty()));
     let _ = std::fs::remove_dir_all(repo.parent().unwrap());
 }
@@ -241,7 +240,7 @@ fn run_ci_runs_the_default_when_the_diff_touches_no_group() {
         return;
     }
     let _guard = lock_cwd();
-    let manifest = "ci:\\n  command: touch ran-default\\n  groups:\\n    - group: core\\n      command: touch ran-core\\n";
+    let manifest = "ci:\\n  command: echo ran-default\\n  groups:\\n    - group: core\\n      command: echo ran-core\\n";
     let (mut db, repo, _store) = scoped_db("forge-workflow-scope-default", manifest);
     let wt = repo.join("../wt-x");
     sh(
@@ -266,8 +265,8 @@ fn run_ci_runs_the_default_when_the_diff_touches_no_group() {
     std::env::set_current_dir(&previous).unwrap();
     let msg = msg.unwrap();
     assert!(msg.contains("ci=PASS"), "{msg}");
-    assert!(wt.join("ran-default").exists());
-    assert!(!wt.join("ran-core").exists());
+    assert!(ci_printed(&db, "x", "ran-default"), "{msg}");
+    assert!(!ci_printed(&db, "x", "ran-core"), "{msg}");
     let _ = std::fs::remove_dir_all(repo.parent().unwrap());
 }
 
@@ -275,7 +274,7 @@ fn run_ci_runs_the_default_when_the_diff_touches_no_group() {
 
 // Written with `std::fs::write`, not through `printf '...'`: the commands
 // carry single quotes of their own.
-const PROFILED_MANIFEST: &str = "ci:\n  command: touch ran-full && printf '{\"collected\":9,\"executed\":9}' > \"$FORGECTL_CI_REPORT\"\n  profiles:\n    - name: docs\n      when_only: [\"docs/**\"]\n      command: touch ran-docs && printf '{\"collected\":3,\"executed\":3}' > \"$FORGECTL_CI_REPORT\"\n";
+const PROFILED_MANIFEST: &str = "ci:\n  command: echo ran-full && printf '{\"collected\":9,\"executed\":9}' > \"$FORGECTL_CI_REPORT\"\n  profiles:\n    - name: docs\n      when_only: [\"docs/**\"]\n      command: echo ran-docs && printf '{\"collected\":3,\"executed\":3}' > \"$FORGECTL_CI_REPORT\"\n";
 
 /// A repository whose trunk carries [`PROFILED_MANIFEST`] and whose feature
 /// branch changes exactly `files` (created as one-line text files); no group
@@ -315,7 +314,7 @@ fn profiled_db(name: &str, files: &[&str]) -> (Database, PathBuf, PathBuf) {
         ci_command: forge_core::config::Resolved {
             // The full command as the manifest states it: the sync path reads it
             // from the resolved config, the profiles from trunk's file.
-            value: "touch ran-full && printf '{\"collected\":9,\"executed\":9}' > \"$FORGECTL_CI_REPORT\""
+            value: "echo ran-full && printf '{\"collected\":9,\"executed\":9}' > \"$FORGECTL_CI_REPORT\""
                 .to_string(),
             layer: forge_core::config::Layer::Project,
         },
@@ -349,7 +348,6 @@ fn a_docs_only_branch_runs_the_docs_profile_and_records_it_with_its_own_test_cou
     let _guard = lock_cwd();
     let (mut db, repo, store) =
         profiled_db("forge-workflow-profile-docs", &["docs/a.md", "docs/deep/b.md"]);
-    let wt = repo.join("../wt-x");
     let previous = std::env::current_dir().unwrap();
     std::env::set_current_dir(&repo).unwrap();
     let msg = run_ci(&mut db, "x");
@@ -357,8 +355,8 @@ fn a_docs_only_branch_runs_the_docs_profile_and_records_it_with_its_own_test_cou
     let msg = msg.unwrap();
     assert!(msg.contains("ci=PASS"), "{msg}");
     assert!(msg.contains("profile=docs"), "{msg}");
-    assert!(wt.join("ran-docs").exists(), "the light command ran");
-    assert!(!wt.join("ran-full").exists(), "the full command did not");
+    assert!(ci_printed(&db, "x", "ran-docs"), "the light command ran: {msg}");
+    assert!(!ci_printed(&db, "x", "ran-full"), "the full command did not: {msg}");
     let record = recorded_ci(&db, &store);
     assert_eq!(record.profile.as_deref(), Some("docs"));
     // `flowd-ci-sandbox-without-docker`: the recorded run names its tier.
@@ -379,7 +377,6 @@ fn a_branch_touching_docs_and_anything_else_runs_the_full_command() {
     let _guard = lock_cwd();
     let (mut db, repo, store) =
         profiled_db("forge-workflow-profile-mixed", &["docs/a.md", "src/lib.rs"]);
-    let wt = repo.join("../wt-x");
     let previous = std::env::current_dir().unwrap();
     std::env::set_current_dir(&repo).unwrap();
     let msg = run_ci(&mut db, "x");
@@ -387,8 +384,8 @@ fn a_branch_touching_docs_and_anything_else_runs_the_full_command() {
     let msg = msg.unwrap();
     assert!(msg.contains("ci=PASS"), "{msg}");
     assert!(!msg.contains("profile="), "{msg}");
-    assert!(wt.join("ran-full").exists());
-    assert!(!wt.join("ran-docs").exists());
+    assert!(ci_printed(&db, "x", "ran-full"), "{msg}");
+    assert!(!ci_printed(&db, "x", "ran-docs"), "{msg}");
     let record = recorded_ci(&db, &store);
     assert_eq!(record.profile, None);
     assert_eq!(record.tests_executed, 9);

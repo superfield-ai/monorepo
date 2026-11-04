@@ -1132,11 +1132,21 @@ fn pick_wave(db: &Database, ctx: &PickCtx, free: usize) -> Vec<String> {
         }
     };
     for id in db.ready_ordered(Some(ctx.caller), ctx.now) {
-        let admitted = !ctx.held.contains(&id)
-            && !ctx.running.contains(&id)
-            && candidate_admitted(db, &id, ctx.now, ctx.needs_operator, ctx.retry_state, ctx.execs, ctx.parking);
+        let in_flight = ctx.held.contains(&id) || ctx.running.contains(&id);
+        let admitted =
+            !in_flight && candidate_admitted(db, &id, ctx.now, ctx.needs_operator, ctx.retry_state, ctx.execs, ctx.parking);
         if !admitted {
             hide(&mut view, &id);
+        }
+        // The hidden claim keeps the selector from offering the feature. Only
+        // work in flight may also occupy its files: `select_batch` drops any
+        // candidate whose touchpoints meet a claimed feature's, so a parked or
+        // operator-held feature that kept its declaration would starve every
+        // feature overlapping it, though nothing of it is running.
+        if !admitted && !in_flight {
+            if let Some(f) = view.get_mut(&id) {
+                f.expected_touchpoints.clear();
+            }
         }
     }
 

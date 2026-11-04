@@ -5,12 +5,13 @@
 //! image with Linux namespaces, cgroup v2 limits, and an overlay root, checks its health, replaces it with a new
 //! digest, and rolls back to the previous one. There is no daemon and no other runtime binary.
 //!
-//! Direction since the owner decision of 23 October 2026 (`melt/docs/decisions.md`): fastenv is the one container
-//! launcher in the monorepo, and this launcher moves into it. [`LocalProvider`] wraps a [`Runtime`] behind
-//! `fastenv::backend::Backend` as the migration shim (`stop`, `snapshot`, and a bounded `logs` only). The `Native`
-//! and `Docker` providers and the scheduler are designs with no code yet. The Melt-side client of the native
-//! service, [`native`], is implemented and opt-in (`docs/design/deploy.md`, "Native deployment client, as
-//! implemented"). `docs/design/runtime.md` ("Provider contract") has the rest. `melt-runtime` keeps deploys, health checks, rollback, and
+//! Direction since the owner decision of 23 October 2026 (`melt/docs/decisions.md`): `melt-runtime` starts
+//! containers through a fastenv provider. The owner decision of 1 November 2026 amends it: Melt keeps both launchers. This
+//! launcher stays the default, and [`LocalProvider`] wraps a [`Runtime`] behind `fastenv::backend::Backend`
+//! (`stop`, `snapshot`, and a bounded `logs` only). The native fastenv provider is opt-in and experimental. Its
+//! Melt-side client, [`native`], and the scheduler's `NativeLauncher` ([`scheduler_launcher`]) are implemented
+//! (`docs/design/deploy.md`, "Native deployment client, as implemented"). The Docker backend lives in fastenv,
+//! off by default. `docs/design/runtime.md` ("Provider contract") has the rest. `melt-runtime` keeps deploys, health checks, rollback, and
 //! service records.
 //!
 //! `testpg` and `testmail` are test helpers that start Postgres and Greenmail through this launcher, with a
