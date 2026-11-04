@@ -675,10 +675,7 @@ fn a_bad_spec_is_refused_before_anything_is_touched() {
 /// leaves the app database's `cron_schedules` and `task_queue` empty.
 #[test]
 fn deploy_creates_no_schedule() {
-    use melt_core::Redacted;
-    use melt_data::init::{default_roles_for, run, InitPlan};
-    use melt_pg::{ConnectOptions, Connection};
-    use melt_runtime::testpg::{shared, Scope, DATABASE, USER};
+    use melt_runtime::testpg::shared;
 
     let h = Host::new("dep-nosched");
     let v1 = h.image("v1");
@@ -700,27 +697,10 @@ fn deploy_creates_no_schedule() {
         assert!(!h.root().join("deploy").exists(), "{key}: touched the host");
     }
 
-    // The app database, with the queue schema a Melt app's API server applies.
-    let pg = shared().scope();
-    let opts = |pg: &Scope, user: &str, pw: &str, db: &str| ConnectOptions {
-        host: pg.host.into(),
-        port: pg.port,
-        user: user.into(),
-        password: Redacted::new(pw.into()),
-        database: db.into(),
-        timeout: Some(melt_runtime::testpg::CLIENT_TIMEOUT),
-        statement_timeout: None,
-    };
-    run(&InitPlan {
-        admin: opts(&pg, USER, &pg.password, DATABASE),
-        roles: default_roles_for(&pg.suffix)
-            .into_iter()
-            .map(|r| (r, Redacted::new("pw".to_string())))
-            .collect(),
-    })
-    .unwrap();
-    let app =
-        || Connection::connect(&opts(&pg, USER, &pg.password, &pg.name("superfield_app"))).unwrap();
+    // The app database, with the queue schema a Melt app's API server applies. A database of its own on the
+    // shared cluster: no roles are needed to count rows.
+    let db = shared().database();
+    let app = || db.connect();
     melt_queue::apply(&mut app()).unwrap();
 
     let first = h.deploy(&spec);
