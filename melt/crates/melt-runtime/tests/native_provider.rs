@@ -385,7 +385,7 @@ impl Backend for Fake {
                     incarnation: Some(i.id.clone()),
                     lifecycle: i.lifecycle,
                     health: i.health,
-                    exit: i.exit.clone(),
+                    exit: i.exit,
                     note: None,
                 },
                 None => ServiceView {
