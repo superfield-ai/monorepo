@@ -3045,9 +3045,7 @@ mod tests {
             "unknown.yaml",
             &snap_text("    network: host\n", &SNAP.replace("}\n", ", label: x}\n")),
         );
-        assert!(cli(&[bad])
-            .unwrap_err()
-            .contains("unknown field label"));
+        assert!(cli(&[bad]).unwrap_err().contains("unknown field label"));
         let missing = write(
             "missing.yaml",
             &snap_text(
