@@ -1,0 +1,115 @@
+//! One span row per operation, held to `anomaly::conventions`, and one ERROR log row per failed operation.
+//!
+//! Attributes are counts, names and micro-units. No prompt, document text, quote, response text, header or key is
+//! ever an attribute: a failed span's `exception.message` is the error's `Display`, which carries none of them
+//! (`crate::error`), and it is scrubbed besides.
+
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use anomaly::conventions as conv;
+use anomaly::model::{LogRow, SpanRow};
+use serde_json::{json, Map, Value};
+
+use crate::error::InferenceError;
+
+/// Receives every span row the client emits.
+pub type SpanSink = Arc<dyn Fn(SpanRow) + Send + Sync>;
+/// Receives every log row the client emits.
+pub type LogSink = Arc<dyn Fn(LogRow) + Send + Sync>;
+
+pub const OPERATION: &str = "superfield.inference.operation";
+pub const PROVIDER: &str = "gen_ai.provider.name";
+pub const MODEL: &str = "gen_ai.request.model";
+pub const MODE: &str = "superfield.inference.mode";
+pub const INPUT_TOKENS: &str = "gen_ai.usage.input_tokens";
+pub const OUTPUT_TOKENS: &str = "gen_ai.usage.output_tokens";
+pub const RESERVED_MICROS: &str = "superfield.inference.reserved_micros";
+pub const SETTLED_MICROS: &str = "superfield.inference.settled_micros";
+pub const RELEASED_MICROS: &str = "superfield.inference.released_micros";
+pub const ATTEMPTS: &str = "superfield.inference.attempts";
+pub const ITEMS: &str = "superfield.inference.items";
+pub const OVER_CAP: &str = "superfield.inference.over_cap";
+
+fn now_nanos() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos().min(i64::MAX as u128) as i64)
+}
+
+fn hex(bytes: usize) -> String {
+    anomaly::trace::random_hex(bytes).unwrap_or_else(|| "1".repeat(bytes * 2))
+}
+
+/// An open span. Fill in attributes, then `finish` it once.
+pub(crate) struct OpenSpan {
+    pub name: &'static str,
+    pub trace_id: String,
+    pub span_id: String,
+    start: i64,
+    pub attrs: Map<String, Value>,
+}
+
+impl OpenSpan {
+    pub fn start(name: &'static str, operation: &str, provider: &str) -> OpenSpan {
+        let mut attrs = Map::new();
+        attrs.insert(OPERATION.into(), json!(operation));
+        attrs.insert(PROVIDER.into(), json!(provider));
+        OpenSpan {
+            name,
+            trace_id: hex(16),
+            span_id: hex(8),
+            start: now_nanos(),
+            attrs,
+        }
+    }
+
+    pub fn set(&mut self, key: &str, v: impl Into<Value>) {
+        self.attrs.insert(key.into(), v.into());
+    }
+
+    /// The row, and an ERROR log row when the operation failed.
+    #[track_caller]
+    pub fn finish(
+        mut self,
+        resource: &conv::Resource,
+        err: Option<&InferenceError>,
+    ) -> (SpanRow, Option<LogRow>) {
+        let end = now_nanos().max(self.start);
+        let mut log = None;
+        if let Some(e) = err {
+            let message = e.to_string();
+            let mut failure = conv::exception(anomaly::code_function!(), e.kind(), &message);
+            failure.extend(resource.error_dimensions(None));
+            self.attrs.extend(failure.clone());
+            let mut log_attrs = failure;
+            log_attrs.insert(conv::EVENT.into(), json!("inference.failed"));
+            log_attrs.insert(OPERATION.into(), self.attrs[OPERATION].clone());
+            log = Some(LogRow {
+                time_unix_nano: end,
+                severity_number: 17,
+                severity_text: "ERROR".into(),
+                body: format!("{} failed: {}", self.name, e.kind()),
+                trace_id: Some(self.trace_id.clone()),
+                span_id: Some(self.span_id.clone()),
+                attributes: Value::Object(log_attrs),
+                resource: resource.to_json(),
+            });
+        }
+        let row = SpanRow {
+            trace_id: self.trace_id,
+            span_id: self.span_id,
+            parent_span_id: None,
+            name: self.name.to_string(),
+            kind: 3,
+            start_unix_nano: self.start,
+            end_unix_nano: end,
+            status_code: if err.is_some() { 2 } else { 1 },
+            status_message: err.map(|e| e.kind().to_string()),
+            attributes: Value::Object(self.attrs),
+            resource: resource.to_json(),
+            events: json!([]),
+        };
+        (row, log)
+    }
+}
