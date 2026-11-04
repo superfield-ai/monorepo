@@ -1462,6 +1462,8 @@ fn write_recorded(spec: &Spec, rec: &Recorded) -> Result<(), String> {
     fs::rename(&tmp, dir.join("current.json")).map_err(|e| format!("current.json: {e}"))
 }
 
+/// The line of a run that took no snapshot. The deploy itself calls [`log_run_with`] for every outcome.
+#[cfg(test)]
 fn log_run(spec: &Spec, tier: Tier, outcome: &str, changed: &[String], reason: Option<&str>) {
     log_run_with(spec, tier, outcome, changed, reason, None)
 }
