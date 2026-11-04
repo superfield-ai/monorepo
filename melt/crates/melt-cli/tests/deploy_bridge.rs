@@ -10,8 +10,9 @@
 //!
 //! It needs root with CAP_SYS_ADMIN and CAP_NET_ADMIN, cgroup v2, overlayfs, and the host's `ip`, `nsenter`, and
 //! `nft`. As an ordinary user it fails with that cause, and never skips. Run it as root on a host that opts in:
-//!   sudo -E cargo test -p melt-cli --test deploy_bridge
-//! ci/not-run-in-ci.tsv lists it, because the CI job never runs as root.
+//!   sudo -E cargo test -p melt-cli --features root-tier --test deploy_bridge
+//! The `root-tier` feature builds it, so an ordinary `cargo test -p melt-cli` (the docs and ci profiles, as an
+//! ordinary user) does not. ci/not-run-in-ci.tsv lists it, because the CI job never runs as root.
 //!
 //! Defeat run: change `API_NETWORK` to `host`. The client can no longer resolve or reach the api by name, so the
 //! reachability and zero-drop assertions fail.
