@@ -705,6 +705,34 @@ pub fn independent_layers() -> Vec<String> {
             (Some("2"), None) => out.push("an outer seccomp filter (mode 2)".to_owned()),
             _ => {}
         }
+        // The kernel's own capability checks. A process of an ordinary user
+        // on a plain host has no outer filter and no LSM profile, and the
+        // mount family, `chroot`, `setns` and `bpf` are still EPERM unconfined
+        // because the process holds no CAP_SYS_ADMIN. That is a layer, read
+        // from `CapEff`, not assumed from the uid.
+        if let Some(eff) = field("CapEff:").and_then(|v| u64::from_str_radix(&v, 16).ok()) {
+            const CAP_SYS_ADMIN: u32 = 21;
+            if eff & (1 << CAP_SYS_ADMIN) == 0 {
+                out.push(format!(
+                    "the kernel's capability checks: this process holds no CAP_SYS_ADMIN \
+                     (CapEff {eff:016x})"
+                ));
+            }
+        }
+    }
+    // Kernel switches that refuse a call to an unprivileged process.
+    if let Some(v) = read("/proc/sys/kernel/unprivileged_bpf_disabled") {
+        if v != "0" {
+            out.push(format!("unprivileged_bpf_disabled {v}"));
+        }
+    }
+    if read("/proc/sys/vm/unprivileged_userfaultfd").as_deref() == Some("0") {
+        out.push("unprivileged_userfaultfd 0".to_owned());
+    }
+    if let Some(v) = read("/proc/sys/kernel/io_uring_disabled") {
+        if v != "0" {
+            out.push(format!("io_uring_disabled {v}"));
+        }
     }
     // An LSM profile on this process.
     match read("/proc/self/attr/current").as_deref() {

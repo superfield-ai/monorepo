@@ -691,6 +691,16 @@ other:
   names the outer seccomp filter and `docker-default (enforce)` as the layers
   observed. A call denied with the rule dropped and no observed layer is a
   failure, not a pass: then the run can say nothing about what denies it.
+- On a plain developer host, outside the agent sandbox, there is no outer
+  seccomp filter and the LSM label is `unconfined`. The mount family, `chroot`
+  and `bpf` are still EPERM unconfined, because an ordinary user's process
+  holds no CAP_SYS_ADMIN. `independent_layers` reads that from `CapEff`, and
+  reads `unprivileged_bpf_disabled`, `unprivileged_userfaultfd` and
+  `io_uring_disabled` too. Before it did, the run failed on such a host with
+  "no independent layer was observed" (`tests-flaky-under-load-round-two`,
+  4 November 2026, kernel `6.8.0-147-generic`, uid 1003). Calls such as
+  `setns(-1)` fail unconfined with EBADF, not EPERM. The layer list is
+  per host, not per call, so their verdict still names these layers.
 
 The method has its own control, so a host that blocks everything cannot pass by
 being unable to see anything: a filter that denies `getppid` must deny it, and
