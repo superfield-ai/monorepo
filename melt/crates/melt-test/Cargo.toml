@@ -1,6 +1,6 @@
 [package]
 name = "melt-test"
-description = "Golden fixtures recorded from live traffic, drift and staleness checks, replay, and the no-mocks lint."
+description = "Golden fixtures recorded from live traffic, drift and staleness checks, replay, the no-mocks lint, and a software passkey authenticator."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -8,4 +8,20 @@ repository.workspace = true
 
 [dependencies]
 anomaly = { version = "0.1.0", path = "../../../anomaly/crates/anomaly" }
+# The software passkey authenticator (`webauthn`): ES256 key, SHA-256 of the client data, base64url, credential id.
+base64 = "0.23.1"
+getrandom = "0.4.3"
+p256 = { version = "0.14.0", features = ["ecdsa"] }
 serde_json = "1"
+sha2 = "0.11.0"
+
+[dev-dependencies]
+# tests/webauthn.rs: a melt-http server with melt-auth passkeys on a real Postgres.
+melt-auth = { version = "0.1.0", path = "../melt-auth" }
+melt-core = { version = "0.1.0", path = "../melt-core" }
+melt-cred = { version = "0.1.0", path = "../melt-cred" }
+melt-data = { version = "0.1.0", path = "../melt-data" }
+melt-http = { version = "0.1.0", path = "../melt-http" }
+melt-pg = { version = "0.1.0", path = "../melt-pg" }
+melt-runtime = { version = "0.1.0", path = "../melt-runtime" }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "macros", "io-util", "time", "sync"] }

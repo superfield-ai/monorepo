@@ -223,13 +223,26 @@ impl Runtime {
     /// why each tier did not work. As root, the root tier's checks apply as before: cgroup v2, a controller, and a
     /// root directory overlayfs can use.
     pub fn open(config: RuntimeConfig) -> Result<Runtime> {
-        let chosen = unpriv::choose(
+        Self::open_on(config, Self::choose_tier()?)
+    }
+
+    /// The tier [`Runtime::open`] would choose on this host, probed the same way. It opens nothing and writes
+    /// nothing, so `melt deploy plan` can check a spec against the tier without touching the runtime root.
+    pub fn probe_tier() -> Result<Tier> {
+        Self::choose_tier().map(|c| c.tier)
+    }
+
+    fn choose_tier() -> Result<unpriv::Chosen> {
+        unpriv::choose(
             sys::geteuid(),
             unpriv::cap_from_env().map_err(Error::Host)?,
             unpriv::probe_rootless,
             unpriv::probe_unprivileged,
         )
-        .map_err(Error::Host)?;
+        .map_err(Error::Host)
+    }
+
+    fn open_on(config: RuntimeConfig, chosen: unpriv::Chosen) -> Result<Runtime> {
         let tier = chosen.tier;
         let mut access = Access::Root;
         let mut cgroup_root = config.cgroup_root.clone();

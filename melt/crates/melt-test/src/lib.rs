@@ -5,12 +5,16 @@
 //! notices when the live API's shape has drifted from what was recorded, refuses fixtures older than 30 days,
 //! replays them, and lints test code for the doubles the blueprint forbids.
 //!
+//! `webauthn` is a software passkey authenticator. It is not a double: it signs with a real key, and the server
+//! under test verifies it with the production verifier. Apps use it to test their passkey routes over HTTP.
+//!
 //! Not built yet: HTTP interception at the transport (waits on the `melt-http` decision) and the scheduled refresh job.
 
 pub mod fixtures;
 pub mod lint;
 pub mod shape;
 pub mod socket;
+pub mod webauthn;
 
 pub use fixtures::{check_dir, record, Fixture, Problem, Recorded, Replay};
 pub use shape::{drift, shape_of, Drift};
