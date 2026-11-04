@@ -3,7 +3,7 @@
 #
 #   melt/ci/build-consumer-image-test.sh [<commit-ish>]
 #
-# Runs build-consumer-image.sh with `--at <sha>` for a commit that is no branch or tag tip (HEAD~1 of this checkout by
+# Runs build-consumer-image.sh with `--at <sha>`, a commit named by its sha and not by a ref (HEAD~1 of this checkout by
 # default). A stub `docker` first on PATH stands in for the image build: it checks the staged context, that the bare
 # repository's tag names the sha and holds its history, and that `MELT_COMMIT` is the sha, then prints an id. No image
 # is built. The defeat run, by hand: put `git clone --bare --single-branch --branch "$ref"` back and this test fails,
@@ -13,7 +13,7 @@ set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(git -C "$here" rev-parse --show-toplevel)
 sha=$(git -C "$repo" rev-parse --verify "${1:-HEAD~1}^{commit}")
-tag=melt/v2099.01.01-at-sha-test
+tag=melt/v2099.01.01-atsha
 
 base=${MELT_CI_TEST_DIR:-$HOME/tmp/melt-consumer-image-test}
 mkdir -p "$base"
