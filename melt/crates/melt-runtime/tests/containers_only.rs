@@ -32,7 +32,12 @@ const HOST_PG_PORT: &str = "5432";
 
 /// Hosts that put `HOST_PG_PORT` on the machine the tests run on. A port right after one of these is always a host
 /// reference, even inside a health probe.
-const HOST_NAMES: [&str; 4] = ["localhost:", "127.0.0.1:", "host.docker.internal:", "[::1]:"];
+const HOST_NAMES: [&str; 4] = [
+    "localhost:",
+    "127.0.0.1:",
+    "host.docker.internal:",
+    "[::1]:",
+];
 
 /// True when the `HOST_PG_PORT` that comes right after `head` is the `port:` of a `health:` probe in a service spec,
 /// such as `health: {kind: pg, port: 5432}`. That probe reaches the container's own Postgres, not a Postgres on the
