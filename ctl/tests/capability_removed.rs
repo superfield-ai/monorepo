@@ -155,7 +155,7 @@ fn plan_edit_commands_run_under_every_caps_value() {
             (false, vec!["add-feature", "b", "work b", "feature/b"]),
             (false, vec!["add-feature", "c", "work c", "feature/c"]),
             (true, vec!["set-criteria", "a", "--criterion", "it works"]),
-            (true, vec!["add-dependency", "a", "b"]),
+            (true, vec!["add-dependency", "a", "--depends-on", "b"]),
             (true, vec!["bump-now", "a"]),
             (false, vec!["set-status", "b", "wontfix"]),
             (true, vec!["reopen", "b"]),
