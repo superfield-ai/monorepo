@@ -1,0 +1,142 @@
+//! The reference adapter: the Messages-shaped JSON wire that the local test double serves, written in Melt with
+//! serde. It is the adapter the conformance suite always runs, and the one whose exact request bytes the tests pin.
+//! It is not a shipped vendor adapter. Which vendor adapter Melt ships is recorded in `melt/docs/decisions.md`
+//! (2026-11-04).
+//!
+//! The body is serialized from structs, so its key order is the field order below whatever map type serde_json
+//! is built with.
+
+use serde::Serialize;
+use serde_json::Value;
+
+use crate::error::InferenceError;
+use crate::provider::{
+    decode_messages, malformed, Auth, Capabilities, Decoded, Provider, WireRequest,
+};
+use crate::request::{InferenceRequest, RequestMode};
+
+#[derive(Debug, Clone, Default)]
+pub struct ReferenceProvider;
+
+#[derive(Serialize)]
+struct Body<'a> {
+    model: &'a str,
+    max_tokens: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    system: Option<&'a str>,
+    messages: [Message<'a>; 1],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    output_config: Option<OutputConfig<'a>>,
+}
+
+#[derive(Serialize)]
+struct Message<'a> {
+    role: &'static str,
+    content: Vec<Part<'a>>,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum Part<'a> {
+    Document {
+        source: TextSource<'a>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        title: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        citations: Option<Enabled>,
+    },
+    Text {
+        text: &'a str,
+    },
+}
+
+#[derive(Serialize)]
+struct TextSource<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    media_type: &'static str,
+    data: &'a str,
+}
+
+#[derive(Serialize)]
+struct Enabled {
+    enabled: bool,
+}
+
+#[derive(Serialize)]
+struct OutputConfig<'a> {
+    format: Format<'a>,
+}
+
+#[derive(Serialize)]
+struct Format<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    schema: &'a Value,
+}
+
+pub const MESSAGES_PATH: &str = "/v1/messages";
+
+impl Provider for ReferenceProvider {
+    fn name(&self) -> &'static str {
+        "reference"
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            structured: true,
+            citations: true,
+            batches: true,
+        }
+    }
+
+    fn auth(&self) -> Auth {
+        Auth::Bearer
+    }
+
+    fn encode_call(&self, req: &InferenceRequest) -> Result<WireRequest, InferenceError> {
+        let cite = req.mode == RequestMode::Citations;
+        let mut content: Vec<Part<'_>> = req
+            .documents
+            .iter()
+            .map(|d| Part::Document {
+                source: TextSource {
+                    kind: "text",
+                    media_type: "text/plain",
+                    data: &d.text,
+                },
+                title: d.title.as_deref(),
+                citations: cite.then_some(Enabled { enabled: true }),
+            })
+            .collect();
+        content.push(Part::Text { text: &req.prompt });
+        let output_config = match &req.mode {
+            RequestMode::Structured(schema) => Some(OutputConfig {
+                format: Format {
+                    kind: "json_schema",
+                    schema,
+                },
+            }),
+            _ => None,
+        };
+        let body = Body {
+            model: &req.model,
+            max_tokens: req.max_output_tokens,
+            system: req.system.as_deref(),
+            messages: [Message {
+                role: "user",
+                content,
+            }],
+            output_config,
+        };
+        Ok(WireRequest {
+            path: MESSAGES_PATH.to_string(),
+            headers: vec![("content-type".into(), "application/json".into())],
+            body: serde_json::to_vec(&body).map_err(|e| malformed(&e))?,
+        })
+    }
+
+    fn decode_call(&self, _req: &InferenceRequest, body: &[u8]) -> Result<Decoded, InferenceError> {
+        decode_messages(body)
+    }
+}

@@ -1,11 +1,14 @@
-//! Built-in middleware: request ids and spans (always on, see `Server`), bearer auth, rate limiting.
+//! Built-in middleware: request ids and spans (always on, see `Server`), bearer auth, browser session
+//! cookies, rate limiting.
 
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use anomaly::conventions as conv;
 use anomaly::model::SpanRow;
+use melt_auth::authenticator::AuthError;
 use melt_auth::ratelimit::{Decision, RateLimiter};
+use melt_auth::session::Sessions;
 use melt_auth::token::Verifier;
 
 use crate::{
@@ -249,4 +252,72 @@ pub fn rate_limit(limiter: Arc<RateLimiter>) -> Middleware {
             }),
         }
     })
+}
+
+/// Require a browser session cookie (`melt_auth::session`). The token in the cookie is checked for signature,
+/// expiry, class, and revocation on every request, off the async workers. A request without a valid,
+/// unrevoked `User` session gets 401 and never reaches the handler. If the revocation store cannot be
+/// reached the request gets 503: it is denied, never allowed. On success `ctx.claims` holds the session's
+/// claims, so a handler sees the subject and scopes.
+///
+/// `public` lists exact paths that pass without a session, such as the sign-in routes. Health endpoints
+/// never reach a layer.
+pub fn session_auth(sessions: Arc<Sessions>, public: &[&str]) -> Middleware {
+    let public: Vec<String> = public.iter().map(|p| p.to_string()).collect();
+    Arc::new(move |mut req: Request, next: Next| -> BoxFuture<Response> {
+        if public.iter().any(|p| p == req.path()) {
+            return next.run(req);
+        }
+        let Some(token) = req.cookie(sessions.cookie_name()) else {
+            return Box::pin(async { session_unauthorized() });
+        };
+        let sessions = sessions.clone();
+        Box::pin(async move {
+            let checked = tokio::task::spawn_blocking(move || sessions.authenticate(&token)).await;
+            let claims = match checked {
+                Ok(Ok(claims)) => claims,
+                Ok(Err(AuthError::StoreUnavailable(_))) | Err(_) => {
+                    return text(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "authentication unavailable",
+                    )
+                }
+                Ok(Err(_)) => return session_unauthorized(),
+            };
+            let sub = claims.sub.clone();
+            req.ctx.claims = Some(claims);
+            let mut res = next.run(req).await;
+            res.extensions_mut().insert(Subject(sub));
+            res
+        })
+    })
+}
+
+fn session_unauthorized() -> Response {
+    text(StatusCode::UNAUTHORIZED, "unauthorized")
+}
+
+/// A sign-out handler for a route behind [`session_auth`]: it revokes the session the request carries and
+/// answers 204 with a cookie that clears it. A request with no session gets 401. If the revocation cannot
+/// be recorded the answer is 503 and the cookie is kept, so the person can try again.
+pub fn session_logout(
+    sessions: Arc<Sessions>,
+) -> impl Fn(Request) -> BoxFuture<Response> + Send + Sync + 'static {
+    move |req: Request| -> BoxFuture<Response> {
+        let sessions = sessions.clone();
+        Box::pin(async move {
+            let Some(claims) = req.ctx.claims.clone() else {
+                return session_unauthorized();
+            };
+            let s = sessions.clone();
+            match tokio::task::spawn_blocking(move || s.revoke(&claims)).await {
+                Ok(Ok(())) => {}
+                _ => return text(StatusCode::SERVICE_UNAVAILABLE, "try again"),
+            }
+            let mut res = http::Response::new(crate::empty());
+            *res.status_mut() = StatusCode::NO_CONTENT;
+            crate::cookie::clear_session_cookie(&mut res, &sessions);
+            res
+        })
+    }
 }

@@ -248,6 +248,10 @@ step "dependency audit"
 # or unused entry in ci/cargo-audit-ignore.toml, and any unreviewed advisory fail.
 check python3 scripts/check-cargo-audit.py --selftest
 check python3 scripts/check-cargo-audit.py
+# melt-auth's bought passkey verifier keeps the filters it was chosen by: no OpenSSL, native-tls,
+# aws-lc, or HTTP client in its tree, an exact pin, and a deps.md line per new crate.
+check bash scripts/check-melt-auth-deps.sh
+check bash tests/melt-auth-deps-selftest.sh
 
 step "coverage truth"
 check bash scripts/check-coverage-truth.sh
@@ -264,6 +268,10 @@ check bash scripts/check-ccsd-design-findings.sh
 check bash tests/ccsd-design-findings-selftest.sh
 check bash scripts/check-melt-doc-authority.sh
 check bash tests/melt-doc-authority-selftest.sh
+# Melt's docs keep one reconciled statement on melt-auth sessions, the launcher default
+# (2026-11-01), and the framework claim (melt-docs-reconcile-auth-runtime-framework).
+check bash scripts/check-melt-doc-reconcile.sh
+check bash tests/melt-doc-reconcile-selftest.sh
 check bash scripts/check-melt-review-disposition.sh
 check bash tests/melt-review-disposition-selftest.sh
 check bash scripts/check-fastenv-design.sh
@@ -432,6 +440,11 @@ step "melt check"
 # conformance ledger is valid. It reads files only, so it needs no git directory.
 melt_check() { (cd melt && cargo run -q -p melt-cli -- check); }
 check melt_check
+# melt-inference pins every dependency exactly, keeps a permissive licence and a deps.md line for each crate it
+# brings, and keeps reqwest, native-tls, OpenSSL, aws-lc-sys and a second hyper major out of its tree, with the
+# bought adapter on and off (melt/docs/decisions.md, 2026-11-04). Offline: cargo tree and cargo metadata only.
+check bash scripts/check-melt-inference-deps.sh
+check bash tests/melt-inference-deps-selftest.sh
 
 step "blueprint gates"
 # Blueprint's own gate (blueprint/ci/gates.sh): rule validation, the retired terms

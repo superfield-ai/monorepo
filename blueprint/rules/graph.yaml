@@ -1,6 +1,6 @@
 corpus_version: 1
 generated: '2026-03-14T00:00:00Z'
-rule_count: 1601
+rule_count: 1602
 nodes:
   8a4c23247926: [ARCH-T-001, server-code-in-browser-bundle, threat, ARCH, blueprints/arch]
   13b949d1669d: [ARCH-T-002, browser-code-on-server, threat, ARCH, blueprints/arch]
@@ -1101,6 +1101,7 @@ nodes:
   34f28745aa52: [IMPL-AUTH-RS-022, passkey-credential-struct, implementation, IMPL-AUTH-RS, implementations/rs/auth-rs]
   2b3a1c72b047: [IMPL-AUTH-RS-023, token-payload-struct, implementation, IMPL-AUTH-RS, implementations/rs/auth-rs]
   10b234431b18: [IMPL-AUTH-RS-024, dep-webauthn-rs, implementation, IMPL-AUTH-RS, implementations/rs/auth-rs]
+  a3a161b0b196: [IMPL-AUTH-RS-032, dep-webauthn-rp, implementation, IMPL-AUTH-RS, implementations/rs/auth-rs]
   ec86c48b3c46: [IMPL-AUTH-RS-025, dep-jwt-diy-rustcrypto, implementation, IMPL-AUTH-RS, implementations/rs/auth-rs]
   3fd1fcd283fd: [IMPL-AUTH-RS-026, dep-bip39-crate, implementation, IMPL-AUTH-RS, implementations/rs/auth-rs]
   3e8b9e900c24: [IMPL-AUTH-RS-027, dep-no-auth-saas, implementation, IMPL-AUTH-RS, implementations/rs/auth-rs]
@@ -3786,6 +3787,7 @@ edges:
 - [2b3a1c72b047, implements, 7a27eb77385c]
 - [2b3a1c72b047, implements, 47fb0e2f6869]
 - [10b234431b18, implements, 91782768755f]
+- [a3a161b0b196, implements, 91782768755f]
 - [ec86c48b3c46, implements, 7a27eb77385c]
 - [3fd1fcd283fd, implements, 583a1a04f43b]
 - [3e8b9e900c24, implements, 701fb5c194b8]
