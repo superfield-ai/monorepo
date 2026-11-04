@@ -82,7 +82,7 @@ A BLOCKED worker: leave the claim and worktree in place. Tell the user the featu
 
 ## Rules
 
-- A worker that makes no commit in two ticks gets a status message (SendMessage). After four ticks, release its claim.
+- A worker that makes no commit in two ticks gets a status message (SendMessage). A worker in the test loop commits nothing while long runs go, so its reply to that message counts as life and resets the count. Release its claim only after four ticks with neither a commit nor a reply.
 - A login or quota error in a worker's reply is not a BLOCKED feature. Stop the loop and tell the user. Do not release claims for it.
 - Keep disk above 40 GB. A worker that builds with cargo builds in `$HOME/tmp/monorepo-ci-user/<worktree name>` (the one root, named after its worktree, per root AGENTS.md), never another dir name, and releases it with the `trap` in the AGENTS.md command, or `rm -rf` on that path if the shell was killed.
 - Never use `pkill` or `pgrep -f`. Stop by exact PID.
