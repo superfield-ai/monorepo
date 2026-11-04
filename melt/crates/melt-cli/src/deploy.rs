@@ -43,6 +43,7 @@ use melt_runtime::{
 use serde_json::{json, Map, Value};
 use sha2::{Digest as _, Sha256};
 
+pub(crate) mod plan;
 mod snapshot;
 
 /// Where a service sees its secrets.
@@ -1289,6 +1290,46 @@ impl Workload {
         Ok(s)
     }
 
+    /// The bytes of one secret file, checked as a deploy checks it: a regular file of at most
+    /// [`MAX_SECRET_BYTES`]. Reads only.
+    fn read_secret(&self, name: &str, from: &Path) -> Result<Vec<u8>, String> {
+        let meta = fs::symlink_metadata(from).map_err(|e| {
+            format!(
+                "{}: secret {name}: cannot read {}: {e}",
+                self.name,
+                from.display()
+            )
+        })?;
+        if !meta.is_file() || meta.len() > MAX_SECRET_BYTES {
+            return Err(format!(
+                "{}: secret {name}: {} must be a regular file of at most {MAX_SECRET_BYTES} bytes",
+                self.name,
+                from.display()
+            ));
+        }
+        fs::read(from).map_err(|e| format!("{}: secret {name}: {}: {e}", self.name, from.display()))
+    }
+
+    /// The SHA-256 of each secret, as [`Workload::prepare`] returns them, without copying a secret or making a
+    /// directory. `melt deploy plan` works out the fingerprint with it. Every unreadable secret is named.
+    fn secret_hashes(&self) -> Result<BTreeMap<String, String>, Vec<String>> {
+        let mut hashes = BTreeMap::new();
+        let mut refusals = Vec::new();
+        for (name, from) in &self.secrets {
+            match self.read_secret(name, from) {
+                Ok(bytes) => {
+                    hashes.insert(name.clone(), hex(&Sha256::digest(&bytes)));
+                }
+                Err(e) => refusals.push(e),
+            }
+        }
+        if refusals.is_empty() {
+            Ok(hashes)
+        } else {
+            Err(refusals)
+        }
+    }
+
     /// Give the workload its host directories: each volume, and the secrets directory with a copy of each secret,
     /// owned by the workload's user and readable by nobody else. Returns the SHA-256 of each secret, which goes into
     /// the fingerprint so a rotated secret redeploys the service.
@@ -1323,22 +1364,7 @@ impl Workload {
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))
             .map_err(|e| format!("{}: {}: {e}", self.name, dir.display()))?;
         for (name, from) in &self.secrets {
-            let meta = fs::symlink_metadata(from).map_err(|e| {
-                format!(
-                    "{}: secret {name}: cannot read {}: {e}",
-                    self.name,
-                    from.display()
-                )
-            })?;
-            if !meta.is_file() || meta.len() > MAX_SECRET_BYTES {
-                return Err(format!(
-                    "{}: secret {name}: {} must be a regular file of at most {MAX_SECRET_BYTES} bytes",
-                    self.name,
-                    from.display()
-                ));
-            }
-            let bytes = fs::read(from)
-                .map_err(|e| format!("{}: secret {name}: {}: {e}", self.name, from.display()))?;
+            let bytes = self.read_secret(name, from)?;
             hashes.insert(name.clone(), hex(&Sha256::digest(&bytes)));
             let to = dir.join(name);
             let tmp = dir.join(format!(".{name}.new"));
@@ -2059,16 +2085,22 @@ pub fn cli(args: &[String]) -> Result<(i32, String), String> {
     ) {
         return crate::compose::cli(args);
     }
-    let usage = "usage: melt deploy <spec.yaml> | melt deploy status <spec.yaml> | melt deploy stop <spec.yaml> | melt deploy restore <spec.yaml> <snapshot label>";
+    let usage = "usage: melt deploy <spec.yaml> | melt deploy plan <spec.yaml> | melt deploy status <spec.yaml> | melt deploy stop <spec.yaml> | melt deploy restore <spec.yaml> <snapshot label>";
     let (sub, file, label) = match args {
         [file] => ("deploy", file, None),
-        [sub, file] if matches!(sub.as_str(), "status" | "stop") => (sub.as_str(), file, None),
+        [sub, file] if matches!(sub.as_str(), "plan" | "status" | "stop") => {
+            (sub.as_str(), file, None)
+        }
         [sub, file, label] if sub == "restore" => ("restore", file, Some(label.as_str())),
         _ => return Err(usage.into()),
     };
     let text = fs::read_to_string(file).map_err(|e| format!("cannot read {file}: {e}"))?;
     let spec = Spec::parse(&text)?;
     match sub {
+        "plan" => {
+            let r = plan::plan(&spec)?;
+            Ok((r.code, join(r.lines)))
+        }
         "status" => Ok((0, join(status(&spec)?))),
         "stop" => Ok((0, join(stop(&spec)?))),
         "restore" => {
