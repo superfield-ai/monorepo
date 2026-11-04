@@ -1,9 +1,9 @@
 //! `bound`'s unit tests, kept beside it so `bound.rs` stays navigable.
 
 use super::*;
+use forge_uds::test_socket::SocketDir;
 use std::io::{Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream as StdUnixStream};
-use forge_uds::test_socket::SocketDir;
 use std::path::PathBuf;
 
 /// A minimal fake flowd: accepts exactly one connection, reads one

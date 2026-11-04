@@ -157,7 +157,10 @@ mod tests {
     #[test]
     fn no_base_is_refused_by_name() {
         let err = SocketDir::under(&[], "flowd.sock").unwrap_err();
-        assert!(err.contains(HELPER) && err.contains("no base directory"), "{err}");
+        assert!(
+            err.contains(HELPER) && err.contains("no base directory"),
+            "{err}"
+        );
     }
 
     #[test]
