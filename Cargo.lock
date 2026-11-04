@@ -4677,6 +4677,7 @@ dependencies = [
  "melt-data",
  "melt-pg",
  "melt-runtime",
+ "melt-test",
  "p256 0.14.0",
  "serde_json",
  "sha2 0.11.0",
@@ -4823,9 +4824,7 @@ name = "melt-http"
 version = "0.1.0"
 dependencies = [
  "anomaly",
- "base64 0.23.1",
  "bytes",
- "getrandom 0.4.3",
  "http",
  "http-body-util",
  "hyper",
@@ -4837,10 +4836,10 @@ dependencies = [
  "melt-data",
  "melt-pg",
  "melt-runtime",
+ "melt-test",
  "p256 0.14.0",
  "rustls",
  "serde_json",
- "sha2 0.11.0",
  "tokio",
  "tokio-rustls",
  "uuid",
@@ -4968,7 +4967,19 @@ name = "melt-test"
 version = "0.1.0"
 dependencies = [
  "anomaly",
+ "base64 0.23.1",
+ "getrandom 0.4.3",
+ "melt-auth",
+ "melt-core",
+ "melt-cred",
+ "melt-data",
+ "melt-http",
+ "melt-pg",
+ "melt-runtime",
+ "p256 0.14.0",
  "serde_json",
+ "sha2 0.11.0",
+ "tokio",
 ]
 
 [[package]]
