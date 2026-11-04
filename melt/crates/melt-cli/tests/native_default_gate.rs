@@ -48,7 +48,8 @@ fn a_bad_argument_is_a_usage_error() {
 // ---- the typical app profile row (feature melt-native-provider-typical-app-profile) -----------------------------
 
 use melt_runtime::native_default_gate::{
-    evaluate, today, ProofKind, Provider, Refusal, Tier, TYPICAL_REAL_RUN,
+    evaluate, inventory_for, today, today_for, DeliveryDeclared, ProofKind, Provider, Refusal, Tier,
+    NATIVE_DELIVERY, TYPICAL_REAL_RUN,
 };
 
 const TYPICAL: &str = "melt-typical-app-profile";
@@ -104,10 +105,17 @@ fn the_matrix_names_the_typical_profile_with_its_mapping_gaps_closed_and_its_tie
     for closed in ["jobs", "user", "ports", "network"] {
         assert!(!fields.contains(&closed), "{closed} is closed: {fields:?}");
     }
-    // What the real server does not deliver stays named.
-    for open in ["env", "secrets", "env.MELT_INCARNATION_ID"] {
-        assert!(fields.contains(&open), "{open}: {fields:?}");
+    // The real server declares incarnation_env, and with it env delivery, so both close
+    // (melt-native-gaps-after-fastenv-delivery). No capability declares file delivery, so secrets stay named.
+    assert_eq!(i.delivery, NATIVE_DELIVERY);
+    for closed in ["env", "env.MELT_INCARNATION_ID"] {
+        assert!(!fields.contains(&closed), "{closed} is declared: {fields:?}");
     }
+    assert!(fields.contains(&"secrets"), "{fields:?}");
+    assert!(
+        out.contains("native delivery declared: env true, files false, incarnation_env true"),
+        "{out}"
+    );
     // No real-server run is recorded, so its best native tier is Fixture or Unit.
     assert!(TYPICAL_REAL_RUN.is_none());
     assert!(row
@@ -182,4 +190,54 @@ fn defeat_run_removing_the_real_server_proof_of_the_typical_profile_is_refused_a
         evaluate(&j).refusals.as_slice(),
         [Refusal::ProfileUnsupported { consumer, .. }] if consumer == TYPICAL
     ));
+}
+
+// ---- delivery gaps follow the provider's declaration (feature melt-native-gaps-after-fastenv-delivery) -----------
+
+fn typical_capabilities(declared: &DeliveryDeclared) -> Vec<String> {
+    inventory_for(declared)
+        .into_iter()
+        .find(|c| c.id == TYPICAL)
+        .unwrap()
+        .gaps
+        .into_iter()
+        .map(|g| g.capability)
+        .collect()
+}
+
+#[test]
+fn a_provider_that_declares_delivery_has_no_delivery_gap_on_the_typical_row() {
+    let all = DeliveryDeclared {
+        env: true,
+        files: true,
+        incarnation_env: true,
+    };
+    let c = typical_capabilities(&all);
+    for d in ["env-delivery", "file-delivery", "incarnation-env"] {
+        assert!(!c.contains(&d.to_string()), "{d}: {c:?}");
+    }
+    // The mounts stay, and the row stays refused with Fixture and Unit proofs.
+    assert!(c.contains(&"image-tree-mount".to_string()), "{c:?}");
+    let v = evaluate(&today_for(&all));
+    assert!(v.refusals.iter().any(|r| matches!(
+        r,
+        Refusal::WeakerTier { consumer, .. } if consumer == TYPICAL
+    )));
+}
+
+#[test]
+fn defeat_run_a_provider_without_the_delivery_capability_still_shows_the_three_gaps() {
+    let c = typical_capabilities(&DeliveryDeclared::NONE);
+    for d in ["env-delivery", "file-delivery", "incarnation-env"] {
+        assert!(c.contains(&d.to_string()), "{d}: {c:?}");
+    }
+    let v = evaluate(&today_for(&DeliveryDeclared::NONE));
+    let Some(Refusal::ProfileUnsupported { gaps, .. }) = v.refusals.iter().find(
+        |r| matches!(r, Refusal::ProfileUnsupported { consumer, .. } if consumer == TYPICAL),
+    ) else {
+        panic!("{:?}", v.refusals)
+    };
+    for d in ["env-delivery", "file-delivery", "incarnation-env"] {
+        assert!(gaps.iter().any(|g| g.capability == d), "{d}: {gaps:?}");
+    }
 }
