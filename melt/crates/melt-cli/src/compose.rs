@@ -1066,6 +1066,12 @@ pub fn export_with(spec: &Spec, tamper: impl Fn(&mut Value)) -> Exported {
             "a telemetry export. Compose has no runtime that emits deploy spans, so exporting would drop it",
         );
     }
+    if spec.snapshot.is_some() {
+        rep.refuse(
+            "snapshot",
+            "a database snapshot before a guarded job. Compose has no step that runs before a job, so exporting would drop it",
+        );
+    }
     let name_ok = !spec.release.is_empty()
         && spec
             .release
