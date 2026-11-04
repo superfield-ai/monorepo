@@ -6,6 +6,7 @@
 //! batch has a manifest, and reconciliation can prove nothing went missing.
 
 pub mod csv;
+pub mod http;
 pub mod imap;
 pub mod reconcile;
 pub mod runner;
