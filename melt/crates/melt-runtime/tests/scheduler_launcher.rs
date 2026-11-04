@@ -57,6 +57,8 @@ struct Inner {
     /// `op:service` for every mutation that took effect.
     log: Vec<String>,
     stops: Vec<String>,
+    /// The grace each stop asked the provider for, in stop order.
+    stop_graces: Vec<u64>,
     next: u64,
     fail_snapshot: bool,
     /// List every incarnation under a name as its own view, in start order (the real provider's per-incarnation
@@ -227,7 +229,7 @@ impl Backend for Dbl {
                     _ => fail(env, "not prepared"),
                 }
             }
-            Mutation::Stop { .. } => {
+            Mutation::Stop { grace_secs } => {
                 let want = env.incarnation.clone().unwrap();
                 match g
                     .svcs
@@ -237,6 +239,7 @@ impl Backend for Dbl {
                     Some(i) if i.lifecycle == Lifecycle::Running => {
                         i.lifecycle = Lifecycle::Exited;
                         g.stops.push(want.to_string());
+                        g.stop_graces.push(*grace_secs);
                         g.log.push(format!("stop:{name}"));
                         ok(json!({"incarnation": want.to_string()}))
                     }
@@ -845,4 +848,51 @@ fn defeat_run_reading_only_the_first_view_leaves_the_orphan_unseen() {
     l.set_defeat(LauncherDefeat::None);
     assert_eq!(l.reconcile_orphans().len(), 1);
     assert_eq!(e.dbl.lifecycle_of(&bound), Some(Lifecycle::Running));
+}
+
+// Feature `melt-deploy-worker-scaling`: a scale-down drains one replica of several. The stop that follows the drain
+// names that replica's exact incarnation, with the launcher's stop grace, and leaves its sibling running.
+#[test]
+fn launcher_stop_names_the_exact_incarnation_during_drain() {
+    let e = Env::new();
+    let epoch = e.acquire(SESSION_A);
+    let l = e.launcher(OrphanPolicy::Report);
+    let r1 = e.reserve(SESSION_A, epoch, REQ1);
+    let r2 = e.reserve(SESSION_A, epoch, REQ2);
+    let inc1 = l.start(&r1).expect("first replica started");
+    let inc2 = l.start(&r2).expect("second replica started");
+    for (r, inc) in [(&r1, &inc1), (&r2, &inc2)] {
+        e.bind(SESSION_A, epoch, r, inc);
+        e.auth
+            .set_replica_state(
+                &who(SESSION_A),
+                NonZeroU64::new(epoch).unwrap(),
+                &r.id,
+                ReplicaState::Running,
+                Some(inc),
+            )
+            .unwrap();
+    }
+    e.auth
+        .set_replica_state(
+            &who(SESSION_A),
+            NonZeroU64::new(epoch).unwrap(),
+            &r1.id,
+            ReplicaState::Draining,
+            Some(&inc1),
+        )
+        .unwrap();
+    l.stop(&inc1).expect("the drained replica stops");
+    assert_eq!(e.dbl.stops(), vec![inc1.to_string()]);
+    assert_eq!(
+        e.dbl.g().stop_graces,
+        vec![1],
+        "the launcher's configured stop grace"
+    );
+    assert_eq!(e.dbl.lifecycle_of(&inc1), Some(Lifecycle::Exited));
+    assert_eq!(
+        e.dbl.lifecycle_of(&inc2),
+        Some(Lifecycle::Running),
+        "the sibling keeps running"
+    );
 }

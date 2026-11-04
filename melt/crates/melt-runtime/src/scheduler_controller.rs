@@ -547,6 +547,8 @@ pub enum Defeat {
     CountRunningOnly,
     /// Never renew or re-acquire: keep acting on the first epoch.
     NoFence,
+    /// Treat every drain's grace as already expired: force a drain with live claims at once.
+    NoDrainGrace,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -1076,7 +1078,12 @@ impl<C: ControllerClient, Q: QueueApi, L: Launcher> Scheduler<C, Q, L> {
                 .drain_started_ms
                 .get(&rep.id)
                 .unwrap_or(&now);
-            let expired = now.saturating_sub(started) >= self.cfg.drain_grace_ms;
+            #[allow(unused_mut)]
+            let mut expired = now.saturating_sub(started) >= self.cfg.drain_grace_ms;
+            #[cfg(any(test, debug_assertions))]
+            if self.defeat == Defeat::NoDrainGrace {
+                expired = true;
+            }
             match self.queue.finish_drain(&rep.id, inc.as_str(), false) {
                 Ok(_) | Err(QueueRefusal::UnknownWorker) => {
                     // Zero live claims (or the worker never registered): intentional, not a crash.
