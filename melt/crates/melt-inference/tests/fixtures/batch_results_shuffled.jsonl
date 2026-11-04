@@ -1,0 +1,4 @@
+{"custom_id":"doc-3","result":{"type":"succeeded","message":{"id":"msg_d3","type":"message","role":"assistant","model":"model-a","content":[{"type":"text","text":"third document"}],"stop_reason":"end_turn","stop_sequence":null,"usage":{"input_tokens":30,"output_tokens":7}}}}
+{"custom_id":"doc-0","result":{"type":"succeeded","message":{"id":"msg_d0","type":"message","role":"assistant","model":"model-a","content":[{"type":"text","text":"first document"}],"stop_reason":"end_turn","stop_sequence":null,"usage":{"input_tokens":10,"output_tokens":4}}}}
+{"custom_id":"doc-2","result":{"type":"errored","error":{"type":"invalid_request_error","message":"document too long"}}}
+{"custom_id":"doc-1","result":{"type":"succeeded","message":{"id":"msg_d1","type":"message","role":"assistant","model":"model-a","content":[{"type":"text","text":"second document"}],"stop_reason":"end_turn","stop_sequence":null,"usage":{"input_tokens":20,"output_tokens":5}}}}
