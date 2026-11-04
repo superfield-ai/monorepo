@@ -31,12 +31,13 @@ fn socket_base() -> PathBuf {
     d
 }
 
+// Fields drop in order: the server stops before its directory is removed.
 struct Rig {
-    _dir: tempfile::TempDir,
+    server: ServerHandle,
     store: Arc<LeaseStore>,
     clock: ManualClock,
-    server: ServerHandle,
     log: Arc<Mutex<Vec<String>>>,
+    _dir: tempfile::TempDir,
 }
 
 impl Rig {

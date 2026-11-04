@@ -148,6 +148,7 @@ impl LeaseServer {
     pub fn spawn(self) -> io::Result<ServerHandle> {
         let stop = Arc::new(AtomicBool::new(false));
         let path = self.path.clone();
+        let listener_fd = self.listener.as_raw_fd();
         let flag = stop.clone();
         let thread = std::thread::Builder::new()
             .name("melt-cred-socket".into())
@@ -155,6 +156,7 @@ impl LeaseServer {
         Ok(ServerHandle {
             stop,
             path,
+            listener_fd,
             thread: Some(thread),
         })
     }
@@ -165,7 +167,11 @@ impl LeaseServer {
             if stop.load(Ordering::SeqCst) {
                 break;
             }
-            let Ok(stream) = conn else { continue };
+            let Ok(stream) = conn else {
+                // A shut-down listener fails every accept. Stop instead of spinning.
+                std::thread::sleep(Duration::from_millis(10));
+                continue;
+            };
             if active.fetch_add(1, Ordering::SeqCst) >= self.opts.max_connections {
                 active.fetch_sub(1, Ordering::SeqCst);
                 continue;
@@ -192,6 +198,8 @@ impl LeaseServer {
 pub struct ServerHandle {
     stop: Arc<AtomicBool>,
     path: PathBuf,
+    /// The listening socket, owned by the accept thread, which stays alive until joined below.
+    listener_fd: std::os::fd::RawFd,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -207,8 +215,12 @@ impl ServerHandle {
     fn stop_now(&mut self) {
         if let Some(t) = self.thread.take() {
             self.stop.store(true, Ordering::SeqCst);
-            // Wake the blocking accept so it sees the flag.
-            let _ = UnixStream::connect(&self.path);
+            // Wake the blocking accept so it sees the flag. `shutdown(2)` works even when the socket file is gone;
+            // the accept thread still owns the descriptor, so it cannot have been closed or reused.
+            // SAFETY: the descriptor is open until the accept thread, joined below, drops the listener.
+            unsafe {
+                libc::shutdown(self.listener_fd, libc::SHUT_RDWR);
+            }
             let _ = t.join();
             let _ = fs::remove_file(&self.path);
         }
