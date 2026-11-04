@@ -263,7 +263,7 @@
 
     /// `flowd-gate-authority`: merge authority moved entirely behind flowd's
     /// own `/etc/flowd/policy.yaml`. `merge_feature` used to pre-check a
-    /// local `granted_gate` (computed from `$FORGECTL_CAPS`) before ever
+    /// local `granted_gate` (computed from the caller's environment) before ever
     /// spawning the forge subprocess — `workctl-continuous-loop` criterion
     /// 9's point, that merge authority must come from the operator's own
     /// configuration and never something workctl grants itself. That

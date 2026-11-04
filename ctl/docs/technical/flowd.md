@@ -66,8 +66,8 @@ unreadable by the agent's uid. It is the only member of the `docker` group
 that the CI/flow path uses; the agent's uid is removed from it.
 
 flowd **performs** privileged actions; it does not return permissions. A
-daemon that answers "yes, you may" to uid `lucas` is `$FORGECTL_CAPS` with
-extra steps, because `SO_PEERCRED` cannot tell the operator's shell from an
+daemon that answers "yes, you may" to uid `lucas` is a self-settable
+environment variable with extra steps, because `SO_PEERCRED` cannot tell the operator's shell from an
 agent's shell under the same uid. What it can do is hold the things that
 must never exist inside that uid — secret plaintext, push credentials, the
 docker socket — and act with them itself under operator policy.
@@ -118,8 +118,8 @@ something has drifted.
   output scrubbing, gate-family execution, the gate audit log. Per-node.
   No plan model, no DAG, no scheduling.
 - **forgectl** stays a stateless CLI over the plan model. `spec`, `plan`
-  and `replan` remain local, gated by `$FORGECTL_CAPS` as today — they are
-  the agent's legitimate work and reshaping a plan an agent can already
+  and `replan` remain local — they are the agent's legitimate work, and
+  since 4 November 2026 forgectl gates none of them and reshaping a plan an agent can already
   edit by hand is not what a boundary is for. The `gate` family becomes
   `Gate` requests. `ci-exec`/`ci-worker` send `RunStep`. No loop, no sleep,
   no daemon in forgectl. When flowd is not running, every command that
@@ -129,7 +129,8 @@ something has drifted.
 - **workctl** stays the agent loop and worker lifecycle. Its `run` steps
   reach flowd through the same `RunExecutor` seam forgectl uses; its merge
   path calls `forgectl merge-feature`, which sends `Gate`; the
-  `.env("FORGECTL_CAPS", "gate")` self-grant in `governance.rs` is deleted.
+  self-grant of `gate` through the capability variable in `governance.rs`
+  is deleted.
   workctl never links flowd's server side and never opens the socket
   directly — the boundary stays one hop wide.
 
@@ -186,7 +187,7 @@ features carry the full criteria; this is the delta from the module plan:
    it when it builds the container. Otherwise as written.
 5. **`ci.workflow` executor** — unchanged; it goes through the same seam.
 6. **`flowd-gate-authority`** — new: the `Gate` request, the policy file,
-   the audit log, `$FORGECTL_CAPS` no longer granting `gate`, workctl's
+   the audit log, the capability variable no longer granting `gate`, workctl's
    self-grant deleted. This is `capability-grants.md`'s Option 3.
 
 ### Installation and operation
@@ -862,7 +863,7 @@ without workctl needing to know `flowd` exists.
 above, prompt-step secrets are cut from this proposal's scope entirely, so
 workctl gains no new direct dependency on `bound.rs` and no new call site.
 workctl's existing subprocess boundary to `forgectl` (`governance.rs`'s
-five call sites, and `merge-feature`'s `FORGECTL_CAPS=gate` self-grant) is
+five call sites, and `merge-feature`'s self-grant of `gate`) is
 an unrelated mechanism — a different gate, for a different purpose
 (gating forgectl's own subcommands, not step confinement) — and this
 proposal does not touch it.
@@ -949,7 +950,7 @@ a later one landing to be correct on its own.
 | **Per-node standalone daemon / supervisor with a status socket** | *Reversed in part 2026-09-03: the daemon is adopted (see the revision section); the status socket is still rejected.* Original reasoning: Directly contradicts multimaster-forge.md's explicit "no daemon, no API" stance and its stated preference for pull-based, isomorphic nodes over any central or per-node service surface. Its docker-label-plus-`docker ps`-reconciliation idea for `worker.rs`'s slot-peek race is genuinely worth having — kept on the shelf as a separately scoped fix (see [Open questions](#open-questions-and-risks)), deliberately decoupled from this decision. |
 | **"Embedded flowd" (module + optional in-process supervisor relocating `worker.rs`'s loop)** | The resolution logic is what this proposal keeps; the optional supervisor wasn't justified by either named gap and is exactly the kind of feature that drifts toward daemon shape over time. Its explicit written non-goal — never let the optional supervisor grow a status socket "just for observability" — is adopted here as a standing guard regardless. |
 | **Journal / `JournalingRunner` (decorator over `StepRunner`, `ExecutionRecord`/replay)** | Solves execution-outcome durability, a different problem (that's `workctl-resumable-workers`' problem, not this one). If a journaling capability is ever built, it should coordinate with that specced feature up front rather than land independently — noted, not built here. |
-| **Reuse `FORGECTL_CAPS` (env-var gate) for secret/capability grants** | Already rejected for capabilities, for a reason that applies identically to secrets: that gate reads the *current process's own* environment, reachable by a step running inside the very container it's meant to bound. Never reconsidered. |
+| **Reuse forgectl's env-var capability gate for secret/capability grants** | Already rejected for capabilities, for a reason that applies identically to secrets: that gate reads the *current process's own* environment, reachable by a step running inside the very container it's meant to bound. Never reconsidered. |
 
 ## Open questions and risks
 
@@ -1178,9 +1179,10 @@ that is noted inline.
 - No schema/format-version mechanism for committed YAML — the `secrets:`
   rollout is handled by an operational runbook step in this proposal, not
   a new versioning primitive.
-- ~~No change to `FORGECTL_CAPS` or workctl's `merge-feature` self-grant~~ —
+- ~~No change to the capability variable or workctl's `merge-feature` self-grant~~ —
   **superseded 2026-09-03**: the `gate` family moves behind flowd
-  (`flowd-gate-authority`); `spec`/`plan`/`replan` stay on `$FORGECTL_CAPS`.
+  (`flowd-gate-authority`); `spec`/`plan`/`replan` stayed on the variable
+  until they were removed on 4 November 2026.
 - No fix for `worker.rs`'s slot-peek race — tracked as a separate, shelved
   idea, not this proposal's problem.
 - No GitHub Actions secrets-store integration, `uses:`-shim secret

@@ -80,7 +80,6 @@ fn forgectl(dir: &Path, home: &Path, store: &Path, args: &[&str]) -> Output {
         .current_dir(dir)
         .env("HOME", home)
         .env("XDG_CONFIG_HOME", home.join("config"))
-        .env_remove("FORGECTL_CAPS")
         .env_remove("FORGECTL_AGENT")
         .env_remove("FORGECTL_TRUNK")
         .env_remove("FORGECTL_CI_COMMAND")
@@ -101,9 +100,8 @@ fn own_uid() -> u32 {
 
 /// A real, in-process flowd (`flowd-gate-authority`) whose `policy.yaml`
 /// grants `commands` to this test process's own uid, on a scratch socket —
-/// returns that socket's path. `$FORGECTL_CAPS` can no longer grant `gate`
-/// at all, so a gate-family command under test needs a real flowd answering
-/// "yes" instead of an env var.
+/// returns that socket's path. A gate-family command under test needs a real
+/// flowd answering "yes".
 fn start_scratch_flowd_granting(commands: &[&str]) -> PathBuf {
     let dir = {
         sweep_dead_scratch_dirs_6d4092b0();
@@ -159,11 +157,9 @@ fn start_scratch_flowd_granting(commands: &[&str]) -> PathBuf {
 
 /// [`forgectl`], pointed at a real scratch flowd (`start_scratch_flowd_granting`)
 /// that grants `set-default-branch` to this process's own uid — the gate
-/// authority `set-default-branch` needs since `gate-sha-binding`, now that
-/// `flowd-gate-authority` moved it entirely off `$FORGECTL_CAPS`. A separate
-/// function rather than a parameter on `forgectl` so every other call in
-/// this file keeps running under the default grant, matching the
-/// `forgectl_replan` pattern in `tests/plan_archive.rs`.
+/// authority `set-default-branch` needs since `gate-sha-binding`
+/// (`flowd-gate-authority`). A separate function rather than a parameter on
+/// `forgectl` so every other call in this file runs with no flowd at all.
 fn forgectl_gate(dir: &Path, home: &Path, store: &Path, args: &[&str]) -> Output {
     let socket = start_scratch_flowd_granting(&["set-default-branch"]);
     let config_dir = home.join("config").join("forgectl");
@@ -180,7 +176,6 @@ fn forgectl_gate(dir: &Path, home: &Path, store: &Path, args: &[&str]) -> Output
         .current_dir(dir)
         .env("HOME", home)
         .env("XDG_CONFIG_HOME", home.join("config"))
-        .env_remove("FORGECTL_CAPS")
         .env_remove("FORGECTL_AGENT")
         .env_remove("FORGECTL_TRUNK")
         .env_remove("FORGECTL_CI_COMMAND")
@@ -407,7 +402,6 @@ fn an_env_var_beats_the_committed_file() {
         .env("HOME", &home)
         .env("XDG_CONFIG_HOME", home.join("config"))
         .env("FORGECTL_TRUNK", "envish")
-        .env_remove("FORGECTL_CAPS")
         .env("FORGECTL_NODE_KEY_PATH", support::absent_node_key())
         .output()
         .expect("the forgectl binary must be runnable");
@@ -439,15 +433,10 @@ fn the_operator_file_supplies_the_default_agent_identity() {
     .unwrap();
     let repo = repo(&root, "proj");
 
-    // `show-capabilities` names the caller, and the caller's identity is the
+    // `node show` names the caller, and the caller's identity is the
     // `agent_name` key — which is how a global-only key becomes observable
     // without inventing a command to print it.
-    let out = forgectl(
-        &repo,
-        &home,
-        &root.join("proj.plan"),
-        &["show-capabilities"],
-    );
+    let out = forgectl(&repo, &home, &root.join("proj.plan"), &["node", "show"]);
     assert!(
         stdout(&out).contains("operator-agent"),
         "the operator file must supply the default agent identity: {}",

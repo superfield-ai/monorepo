@@ -20,7 +20,6 @@ fn forgectl(root: &Path, args: &[&str]) -> Output {
         .arg(root.join("proj.plan"))
         .args(["node", "executor-trust"])
         .args(args)
-        .env_remove("FORGECTL_CAPS")
         .env_remove("FORGECTL_AGENT")
         .env_remove("FORGECTL_DB")
         .env_remove("FORGECTL_RECEIPT_KEY")

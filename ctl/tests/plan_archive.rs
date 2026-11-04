@@ -33,10 +33,9 @@ fn scratch(name: &str) -> PathBuf {
 /// Run `forgectl --db <store> <args…>` with a clean environment, standing beside
 /// the store rather than wherever `cargo test` was launched.
 ///
-/// `FORGECTL_CAPS` and `FORGECTL_AGENT` are unset rather than inherited: a
-/// capability refusal prints nothing these tests are about, and one inherited
-/// from the developer's own shell would make them pass or fail for a reason
-/// that has nothing to do with the archive.
+/// `FORGECTL_AGENT` is unset rather than inherited: one inherited from the
+/// developer's own shell would make these pass or fail for a reason that has
+/// nothing to do with the archive.
 ///
 /// The working directory is the same kind of inherited input, and it bit for
 /// real: `select-next` refuses when the trunk of the repository the process is
@@ -53,7 +52,6 @@ fn forgectl(store: &Path, args: &[&str]) -> Output {
         .arg("--db")
         .arg(store)
         .args(args)
-        .env_remove("FORGECTL_CAPS")
         .env_remove("FORGECTL_AGENT")
         .env("FORGECTL_NODE_KEY_PATH", support::absent_node_key())
         .output()
@@ -68,19 +66,15 @@ fn beside(store: &Path) -> &Path {
         .expect("every store here sits inside a scratch directory")
 }
 
-/// [`forgectl`] with the `replan` capability granted, which `reopen` requires.
-///
-/// Granted here rather than in `forgectl` itself so that every other command in
-/// this file keeps running under the default grant, and so that the one
-/// command that puts work back into the selectable set is visibly the one
-/// that needs the capability.
+/// [`forgectl`] for `reopen`, the one command in this file that puts work back
+/// into the selectable set. It needed the `replan` capability until 4 November
+/// 2026; it is kept separate so those call sites stay easy to find.
 fn forgectl_replan(store: &Path, args: &[&str]) -> Output {
     crate::support::forgectl()
         .current_dir(beside(store))
         .arg("--db")
         .arg(store)
         .args(args)
-        .env("FORGECTL_CAPS", "spec,plan,replan")
         .env_remove("FORGECTL_AGENT")
         .env("FORGECTL_NODE_KEY_PATH", support::absent_node_key())
         .output()
@@ -151,10 +145,7 @@ fn start_scratch_flowd_granting(commands: &[&str]) -> PathBuf {
 
 /// [`forgectl`], pointed at a real scratch flowd that grants `set-ci` and
 /// `import` to this process's own uid — the gate authority those commands
-/// need since `gate-sha-binding`, now entirely off `$FORGECTL_CAPS`
-/// (`flowd-gate-authority`). Kept separate for the same reason
-/// [`forgectl_replan`] is: every other command in this file keeps running
-/// under the default grant.
+/// need since `gate-sha-binding` (`flowd-gate-authority`).
 fn forgectl_gate(store: &Path, args: &[&str]) -> Output {
     let socket = start_scratch_flowd_granting(&["set-ci", "import"]);
     let xdg_config_home = beside(store).join("xdg-config-gate");
@@ -170,7 +161,6 @@ fn forgectl_gate(store: &Path, args: &[&str]) -> Output {
         .arg("--db")
         .arg(store)
         .args(args)
-        .env_remove("FORGECTL_CAPS")
         .env_remove("FORGECTL_AGENT")
         .env("XDG_CONFIG_HOME", &xdg_config_home)
         .env("FORGECTL_NODE_KEY_PATH", support::absent_node_key())
@@ -766,34 +756,17 @@ fn the_plan_views_never_render_an_archived_group() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// **`reopen` is a reshaping of the plan, so it needs `replan`.**
-///
-/// `set-status` is ungated because it is forward-only and takes only
-/// `wontfix`: an agent can drop work from the plan and can never put it back.
-/// `reopen` is precisely that inverse — a human's decision not to do something,
-/// undone — so leaving it ungated would hand every agent a way around the one
-/// rule the capability system exists to keep.
+/// **`reopen` runs for any caller.** It needed `replan` until forgectl's
+/// capability families were removed on 4 November 2026; the plan's git
+/// history is what records the reversal now.
 #[test]
-fn reopening_a_feature_requires_the_replan_capability() {
+fn reopening_a_feature_needs_no_capability() {
     let (root, store) = store_with_an_archive("reopen-caps");
     let archived = archived_feature(&store);
-
-    let refused = forgectl(&store, &["reopen", "dropped"]);
-    assert_eq!(refused.status.code(), Some(3), "a capability refusal is 3");
-    let said = String::from_utf8_lossy(&refused.stderr);
-    assert!(
-        said.contains("'replan' capability"),
-        "and it has to say which one:\n{}",
-        said
-    );
-    assert!(
-        archived.exists(),
-        "and nothing may have moved: {}",
-        archived.display()
-    );
+    assert!(archived.exists(), "the fixture archived nothing");
 
     ok_replan(&store, &["reopen", "dropped"]);
-    assert!(!archived.exists(), "granted, it goes through");
+    assert!(!archived.exists(), "the reopen goes through");
 
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -889,7 +862,6 @@ fn ensure_worktree_reads_an_archived_features_real_branch_name() {
         .arg("--db")
         .arg(&store)
         .args(["ensure-worktree", "dropped"])
-        .env_remove("FORGECTL_CAPS")
         .env_remove("FORGECTL_AGENT")
         .env("HOME", &root)
         .env("FORGECTL_NODE_KEY_PATH", support::absent_node_key())

@@ -43,7 +43,6 @@ fn forgectl(store: &Path, args: &[&str]) -> Output {
         .arg("--db")
         .arg(store)
         .args(args)
-        .env_remove("FORGECTL_CAPS")
         .env_remove("FORGECTL_AGENT")
         .env("FORGECTL_NODE_KEY_PATH", support::absent_node_key())
         .output()
@@ -165,40 +164,6 @@ fn a_wrong_id_is_reported_before_an_empty_statement() {
         !said.contains("Problem must not be empty"),
         "the operator was sent to fix the argument that matters less: {}",
         said
-    );
-
-    let _ = std::fs::remove_dir_all(&root);
-}
-
-/// Criterion 2, at the process boundary: `set-problem` is a spec edit, so a
-/// caller holding some other capability is refused, exits 3, and is told what
-/// to grant.
-#[test]
-fn a_caller_without_the_spec_capability_is_refused() {
-    let (root, store) = store_with_a_stale_problem("caps");
-
-    let out = crate::support::forgectl()
-        .arg("--db")
-        .arg(&store)
-        .args(["set-problem", "aa", "the branch is gone"])
-        .env("FORGECTL_CAPS", "plan")
-        .env_remove("FORGECTL_AGENT")
-        .env("FORGECTL_NODE_KEY_PATH", support::absent_node_key())
-        .output()
-        .expect("the forgectl binary must be runnable");
-    let said = String::from_utf8_lossy(&out.stderr).into_owned() + &stdout(&out);
-    assert_eq!(out.status.code(), Some(3), "{}", said);
-    assert!(
-        said.contains("set-problem") && said.contains("spec"),
-        "the refusal names neither the command nor the capability: {}",
-        said
-    );
-
-    let shown = stdout(&forgectl(&store, &["show-feature", "aa"]));
-    assert!(
-        shown.contains("Problem: the branch is merely stale"),
-        "a refused caller still edited the spec: {}",
-        shown
     );
 
     let _ = std::fs::remove_dir_all(&root);

@@ -24,7 +24,6 @@ fn forgectl(dir: &Path, args: &[&str]) -> Output {
         .env("HOME", dir.join("home"))
         .env("XDG_CACHE_HOME", dir.join("home/xdg"))
         .env("FORGECTL_NODE_KEY_PATH", dir.join("node.key"))
-        .env_remove("FORGECTL_CAPS")
         .env_remove("FORGECTL_AGENT")
         .env_remove("FORGECTL_DB")
         .env_remove("FORGE_RUSTC_CACHE_BUDGET")

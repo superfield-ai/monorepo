@@ -1,10 +1,14 @@
 //! `flowd-gate-authority`, proven at the CLI boundary: the real `forgectl`
 //! binary, a real (in-process) flowd, real scratch git repositories.
 //!
-//! This file's first test is this feature's own test plan, verbatim:
-//! "`FORGECTL_CAPS=all forgectl merge-feature <ready-feature>` with no flowd
-//! policy refuses with `EXIT_CAPABILITY`; the same command with the policy
-//! in place merges and the audit line is written."
+//! This file's first test is this feature's own test plan:
+//! "`forgectl merge-feature <ready-feature>` with no flowd policy refuses
+//! with `EXIT_CAPABILITY`; the same command with the policy in place merges
+//! and the audit line is written."
+//!
+//! `forgectl-remove-capabilities` (4 November 2026) removed forgectl's own
+//! `spec`/`plan`/`replan` families. The gate family is the one classifier
+//! left, and the classifier tests below are its proof.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -15,7 +19,6 @@ use support::lib_helpers::{seed_passing_run, start_scratch_flowd_granting, xdg_c
 const EXIT_CAPABILITY: i32 = 3;
 const EXIT_FAILED: i32 = 1;
 const EXIT_REFUSED: i32 = 6;
-const EXIT_USAGE: i32 = 2;
 
 fn scratch(name: &str) -> PathBuf {
     let root = {
@@ -148,10 +151,10 @@ fn head_sha(repo: &Path, branch: &str) -> String {
 
 /// The test plan's own headline line, both halves.
 #[test]
-fn caps_all_with_no_flowd_policy_refuses_and_the_same_command_with_policy_merges() {
+fn no_flowd_policy_refuses_and_the_same_command_with_policy_merges() {
     let (root, repo, store) = ready_repo("headline");
 
-    // Half one: FORGECTL_CAPS=all, a flowd running but with NO policy
+    // Half one: a flowd running but with NO policy
     // entries at all — refuses with EXIT_CAPABILITY, naming the
     // policy.yaml entry to add.
     let (no_policy_socket, _log_root) = start_scratch_flowd_granting(&[], None);
@@ -161,7 +164,6 @@ fn caps_all_with_no_flowd_policy_refuses_and_the_same_command_with_policy_merges
         .arg("--db")
         .arg(&store)
         .args(["merge-feature", "auth"])
-        .env("FORGECTL_CAPS", "all")
         .env_remove("FORGECTL_AGENT")
         .env("XDG_CONFIG_HOME", &no_policy_xdg)
         .output()
@@ -199,7 +201,6 @@ fn caps_all_with_no_flowd_policy_refuses_and_the_same_command_with_policy_merges
         .arg("--db")
         .arg(&store)
         .args(["merge-feature", "auth", "--no-push"])
-        .env("FORGECTL_CAPS", "all")
         .env_remove("FORGECTL_AGENT")
         .env("XDG_CONFIG_HOME", &policy_xdg)
         .output()
@@ -231,7 +232,7 @@ fn caps_all_with_no_flowd_policy_refuses_and_the_same_command_with_policy_merges
 /// time — `merge-feature` without `--no-push`, a real bare "origin" it
 /// pushes to, and the run-ledger precondition seeded first.
 #[test]
-fn caps_all_with_policy_and_a_passing_run_pushes_a_real_merge() {
+fn policy_and_a_passing_run_pushes_a_real_merge() {
     let (root, repo, store) = ready_repo("headline-push");
     let sha = head_sha(&repo, "feature/auth");
     let workflow_hash = forge_core::config::Config::default().ci_cost_workflow_hash();
@@ -252,7 +253,6 @@ fn caps_all_with_policy_and_a_passing_run_pushes_a_real_merge() {
         .arg("--db")
         .arg(&store)
         .args(["merge-feature", "auth"])
-        .env("FORGECTL_CAPS", "all")
         .env_remove("FORGECTL_AGENT")
         .env("XDG_CONFIG_HOME", &xdg)
         .output()
@@ -314,41 +314,142 @@ fn the_refusal_path_is_exercised_once_for_each_gate_family_command() {
             args,
             stderr(&out)
         );
+        assert!(
+            !stderr(&out).contains("FORGECTL_CAPS") && !stdout(&out).contains("FORGECTL_CAPS"),
+            "{:?}'s refusal must not name the retired capability variable: {}",
+            args,
+            stderr(&out)
+        );
     }
 
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// `FORGECTL_CAPS=gate` is a retired, rejected token — exit 2 — not a
-/// working grant, at the real CLI boundary (the parser-level proof already
-/// lives in `tests/capability_gating.rs`).
+/// The flowd refusal for a gate-family command names the policy file beside
+/// flowd's `--config`, never a fixed root `etc` path, because a user-mode
+/// flowd loads a file somewhere else (`flowd-messages-name-loaded-config`).
 #[test]
-fn forgectl_caps_gate_is_rejected_at_the_cli_boundary() {
-    let (root, repo, store) = ready_repo("caps-gate-retired");
-    let out = crate::support::forgectl()
-        .current_dir(&repo)
-        .arg("--db")
-        .arg(&store)
-        .args(["set-ci", "auth", "--green", "true"])
-        .env("FORGECTL_CAPS", "gate")
-        .env_remove("FORGECTL_AGENT")
-        .env_remove("XDG_CONFIG_HOME")
-        .output()
-        .expect("the forgectl binary must be runnable");
-    assert_eq!(
-        out.status.code(),
-        Some(EXIT_USAGE),
-        "stdout:\n{}\nstderr:\n{}",
-        stdout(&out),
-        stderr(&out)
+fn gate_hints_never_name_a_fixed_root_policy_path() {
+    let (root, repo, store) = ready_repo("gate-hints");
+    let (socket, _log_root) = start_scratch_flowd_granting(&[], None);
+    let xdg = xdg_config_home_for(&socket);
+    let out = forgectl(
+        &repo,
+        &store,
+        Some(&xdg),
+        &["set-ci", "auth", "--green", "true"],
     );
-    assert!(
-        stderr(&out).contains("no longer recognizes 'gate'"),
-        "{}",
-        stderr(&out)
-    );
-
+    assert_eq!(out.status.code(), Some(EXIT_CAPABILITY), "{}", stderr(&out));
+    let text = stderr(&out);
+    assert!(!text.contains("/etc/flowd"), "{}", text);
+    assert!(text.contains("policy.yaml"), "{}", text);
+    assert!(!text.contains("FORGECTL_CAPS"), "{}", text);
     let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Every gate-family command, and only those, is decided by flowd. Renamed
+/// from `caps_gate_commands_are_never_granted_by_forgectl_caps`: with the
+/// capability families gone, the classifier is the whole of the claim.
+#[test]
+fn gate_commands_are_decided_by_flowd_only() {
+    use support::lib_helpers::{gate_commands, is_gate_command, Commands, PrCommands};
+
+    let gate_cmds = vec![
+        Commands::SetCi {
+            id: "a".into(),
+            green: Some(true),
+            collected: None,
+            executed: None,
+        },
+        Commands::MergeFeature {
+            id: "a".into(),
+            no_push: false,
+        },
+        Commands::AdoptMerged {
+            id: "a".into(),
+            commit: "c28b560".into(),
+            ci_exit: None,
+            replace: None,
+        },
+        Commands::SetDefaultBranch {
+            branch: "trunkish".into(),
+        },
+        Commands::Import {
+            path: Some(PathBuf::from("backup.json")),
+            force: true,
+        },
+        Commands::Pr {
+            command: PrCommands::Merge {
+                id: "a".into(),
+                no_push: false,
+            },
+        },
+    ];
+    for cmd in &gate_cmds {
+        assert!(is_gate_command(cmd), "{:?} must be gate-family", cmd);
+    }
+    assert!(!is_gate_command(&Commands::Pr {
+        command: PrCommands::List
+    }));
+    assert_eq!(
+        gate_commands(),
+        vec![
+            "set-ci",
+            "merge-feature",
+            "adopt-merged",
+            "release-tag",
+            "set-default-branch",
+            "import",
+        ]
+    );
+    // The commands the removed families used to gate are plain commands now.
+    // The helper lists the gate family too; those are classified by name.
+    let gate_names = gate_commands();
+    let mut plain = 0;
+    for cmd in support::lib_helpers::every_gated_command() {
+        let name = support::lib_helpers::command_name(&cmd);
+        assert_eq!(
+            is_gate_command(&cmd),
+            gate_names.contains(&name),
+            "{:?} is classified against its name",
+            cmd
+        );
+        plain += usize::from(!gate_names.contains(&name));
+    }
+    assert!(
+        plain > 20,
+        "the helper listed only {plain} non-gate commands"
+    );
+}
+
+/// The classifier is complete: every gate command it names is a subcommand
+/// clap accepts, and the read-only and reality-recording commands are not
+/// gate-family. The match itself is exhaustive, so a new command is a compile
+/// error until it is classified.
+#[test]
+fn the_gate_classifier_names_only_real_subcommands() {
+    use clap::CommandFactory;
+    use support::lib_helpers::{gate_commands, is_gate_command, Cli, Commands};
+
+    let accepted: std::collections::BTreeSet<String> = Cli::command()
+        .get_subcommands()
+        .map(|c| c.get_name().to_string())
+        .collect();
+    for name in gate_commands() {
+        assert!(accepted.contains(&name), "`{}` is not a subcommand", name);
+    }
+    for cmd in [
+        Commands::ShowReady,
+        Commands::StatusSummary,
+        Commands::ShowFeature { id: "a".into() },
+        Commands::CheckClean,
+        Commands::SyncAll { id: "a".into() },
+        Commands::CheckMergeReady { id: "a".into() },
+        Commands::IdleWork,
+        Commands::ShowChecklist { id: "a".into() },
+    ] {
+        assert!(!is_gate_command(&cmd), "{:?} must not be gate-family", cmd);
+    }
 }
 
 /// `merge-feature` with flowd running, policy granted, but no run-ledger

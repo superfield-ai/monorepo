@@ -61,16 +61,11 @@ fn snapshot(root: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
 }
 
 fn run(root: &Path, args: &[&str]) -> Output {
-    run_caps(root, None, args)
-}
-
-fn run_caps(root: &Path, caps: Option<&str>, args: &[&str]) -> Output {
     let mut cmd = crate::support::forgectl();
     cmd.current_dir(root.join("work"))
         .arg("--db")
         .arg(root.join("store.plan"))
         .args(args)
-        .env_remove("FORGECTL_CAPS")
         .env_remove("FORGECTL_AGENT")
         .env_remove("FORGECTL_TRUNK")
         .env_remove("FORGECTL_DB")
@@ -81,9 +76,6 @@ fn run_caps(root: &Path, caps: Option<&str>, args: &[&str]) -> Output {
         .env("TMPDIR", root.join("tmp"))
         .env("FORGECTL_STATE_DIR", root.join("state"))
         .env("FORGECTL_NODE_KEY_PATH", support::absent_node_key());
-    if let Some(c) = caps {
-        cmd.env("FORGECTL_CAPS", c);
-    }
     cmd.output().expect("the forgectl binary must be runnable")
 }
 
@@ -249,18 +241,11 @@ fn preview_and_write_cannot_be_combined() {
 }
 
 #[test]
-fn it_is_ungated_so_the_read_only_posture_can_run_it() {
+fn it_is_ungated_and_runs_for_any_caller() {
     let root = scratch("ungated");
     let wf = put(&root, "ci.yml", LEGACY);
-    // Empty `$FORGECTL_CAPS` grants nothing.
-    let o = run_caps(&root, Some(""), &["workflow-convert", &wf, "--preview"]);
+    let o = run(&root, &["workflow-convert", &wf, "--preview"]);
     assert!(o.status.success(), "{}", err(&o));
-    let caps = out(&run_caps(&root, Some(""), &["show-capabilities"]));
-    let line = caps.lines().find(|l| l.contains("workflow-convert"));
-    assert!(
-        line.is_none(),
-        "an ungated command is not listed under a capability:\n{caps}"
-    );
     let _ = std::fs::remove_dir_all(root);
 }
 

@@ -1,65 +1,3 @@
-/// Print the caller's capabilities and the commands each one gates.
-fn print_capabilities(granted: &[Capability], agent: Option<&str>, raw: Option<&str>) {
-    match agent {
-        Some(name) if !name.is_empty() => println!("Caller: agent '{}'", name),
-        _ => println!("Caller: no identity supplied"),
-    }
-    println!("{}", caps_env_line(raw));
-    println!();
-    for cap in EVERY_FAMILY {
-        let marker = if *cap == Capability::Gate {
-            GATE_MARKER
-        } else {
-            held_marker(granted, *cap)
-        };
-        println!("  {} {:<7} {}", marker, cap.as_str(), cap.summary());
-        for line in wrap_commands(&cap.commands(), 14, 88) {
-            println!("{}", line);
-        }
-    }
-    println!();
-    println!("Grant more with FORGECTL_CAPS=spec,plan,replan (or FORGECTL_CAPS=all).");
-    println!(
-        "gate ({}) is never granted by this variable — flowd checks the policy.yaml beside its --config (`flowd --help` shows the default) \
-         on every request. Ask the operator to add an entry there.",
-        GATE_MARKER
-    );
-}
-
-/// Answer `show-capabilities`, wherever the word was typed.
-///
-/// The granted set is a fact about the process's environment rather than about
-/// the plan, which is why `run()` answers this one before the store is even
-/// located: "what am I allowed to do?" should still answer in a repository
-/// whose store is missing or unreadable. That short-circuit used to be the
-/// *only* handling, and `execute_command`'s arm was
-/// `unreachable!("show-capabilities is handled by main")` — true of `run()`
-/// and false of `run_shell`, which dispatches whatever the prompt parses. So
-/// typing the word at the prompt, a word the shell's own help advertises,
-/// aborted the process and took every unsaved mutation in the session with it.
-///
-/// Reading `$FORGECTL_CAPS` again here, rather than threading the parsed set
-/// down through ninety dispatch arms that have no use for it, is not a
-/// shortcut: the environment is where the value lives, nothing this process
-/// does can change it, and both callers therefore get one answer from one
-/// implementation.
-fn show_capabilities(agent: Option<&str>) -> CommandOutcome {
-    let raw = std::env::var("FORGECTL_CAPS").ok();
-    match parse_caps(raw.as_deref()) {
-        Ok(granted) => {
-            print_capabilities(&granted, agent, raw.as_deref());
-            CommandOutcome::ok()
-        }
-        // `run()` exits 2 on this same parse long before dispatch, so this is
-        // the shell's case alone. Reporting the reason beats reporting a grant
-        // list computed from a value that did not parse.
-        Err(e) => {
-            println!("{}", e);
-            CommandOutcome::refused()
-        }
-    }
-}
-
 // --- Shell ---
 
 /// The `help` the shell prints, derived from the clap parser it feeds every
@@ -92,13 +30,6 @@ pub fn shell_help() -> String {
     out.push('\n');
     out.push_str("'exit' or 'quit' ends the session. '<command> --help' lists the options\n");
     out.push_str("collapsed into [opts] above, and '--db' is supplied for you.\n");
-    // The family description comes off `Capability`, not out of a third
-    // hand-written sentence about the same boundary: this one said
-    // "dependencies, nesting, parallelism, bump", and `group-add-child` —
-    // nesting — has never needed `replan`.
-    out.push_str("The 'replan' capability covers commands that\n");
-    out.push_str(Capability::Replan.summary());
-    out.push_str(".\nRun show-capabilities for the full list and the ones you hold.\n");
     out
 }
 
@@ -207,12 +138,7 @@ fn arg_value_name(arg: &clap::Arg) -> String {
 /// What survives to the exit code is only an unsaved mutation still sitting in
 /// memory when the session ends, which is exactly the thing a scripted caller
 /// needs to hear about.
-fn run_shell(
-    db: &mut Database,
-    db_path: &Path,
-    granted: &[Capability],
-    agent: Option<&str>,
-) -> i32 {
+fn run_shell(db: &mut Database, db_path: &Path, agent: Option<&str>) -> i32 {
     println!("forgectl shell. Type 'help' for commands, 'exit' to quit.");
     // Every line is re-parsed as a fresh argv, so a `--trunk` given to `forgectl
     // --trunk x shell` has to be handed back in or the REPL silently drops it
@@ -272,19 +198,12 @@ fn run_shell(
                         .chain(args),
                 ) {
                     Ok(cli) => {
-                        // The shell inherits the process's capabilities: entering it
-                        // is not an escape hatch around the gate. Gate-family
-                        // commands go to flowd instead — see `run`'s own
-                        // comment on the same split.
+                        // Entering the shell is not an escape hatch around
+                        // flowd: gate-family commands go to flowd here exactly
+                        // as `run` sends them.
                         if let Err(failure) = gate_precheck(&cli.command, db.config()) {
                             println!("{}", failure.message());
                             continue;
-                        }
-                        if required_capability(&cli.command) != Some(Capability::Gate) {
-                            if let Err(msg) = check_capability(&cli.command, granted, agent) {
-                                println!("{}", msg);
-                                continue;
-                            }
                         }
                         let outcome = execute_command(db, cli.command, agent, now_secs());
                         // A refusal inside the shell is reported on the line
@@ -492,7 +411,7 @@ pub fn run() {
         return;
     }
     let cli = Cli::parse();
-    // Ahead of capability parsing and config resolution both — neither is
+    // Ahead of config resolution — it is not
     // meaningful for a forced ssh command reached from wherever sshd happens
     // to start it (rarely a git repo, and never necessarily this project's
     // own checkout): `--node`/`--repo` are the whole of its input, the same
@@ -521,20 +440,14 @@ pub fn run() {
             path,
         ));
     }
-    let raw_caps = std::env::var("FORGECTL_CAPS").ok();
-    let granted = match parse_caps(raw_caps.as_deref()) {
-        Ok(caps) => caps,
-        Err(e) => {
-            eprintln!("Error: {}", e);
-            std::process::exit(2);
-        }
-    };
+    // The retired capability variable decides nothing. A stale script that
+    // still sets it is told so once, and the command carries on.
+    warn_if_stale_caps();
     // Resolved before the store is located, because `plan_path` is one of the
     // keys it answers: `--db` and `$FORGECTL_DB` are its flag and environment
-    // layers, and `.forgectl.yaml` may name it too. Exit 2 is the code
-    // `parse_caps` already uses for bad input, and it fires before anything is
-    // read or written, so a misplaced key leaves no plan store behind exactly
-    // as a refused capability does.
+    // layers, and `.forgectl.yaml` may name it too. Exit 2 is the code for
+    // unparseable configuration, and it fires before anything is read or
+    // written, so a misplaced key leaves no plan store behind.
     let flags = forge_core::config::Overrides {
         trunk: cli.trunk.clone(),
         plan_path: cli.db.clone(),
@@ -562,41 +475,18 @@ pub fn run() {
     let caller = forge_core::node::caller_identity(&config);
     let agent = Some(caller.id.clone());
     // Checked before the database is loaded: a refused command must not create
-    // or touch the plan store, so that a capability-less caller leaves no
-    // trace — no bootstrap, no commit, no store where there was none.
+    // or touch the plan store, so that a refused caller leaves no trace — no
+    // bootstrap, no commit, no store where there was none.
     //
-    // `flowd-gate-authority`: a gate-family command never reaches
-    // `check_capability` at all — `$FORGECTL_CAPS` cannot grant `gate` any
-    // more, so calling it here would always refuse before flowd is ever
-    // asked. `gate_precheck` sends the flowd round trip instead, for the
-    // four commands (`set-ci`, `set-default-branch`, `import`)
+    // `flowd-gate-authority`: `gate_precheck` sends the flowd round trip for
+    // the gate-family commands (`set-ci`, `set-default-branch`, `import`)
     // whose request needs nothing the plan store would add; `merge-feature`
     // is deliberately left alone here (see `gate_precheck`'s own doc
     // comment) and resolved inside `cmd::completion`'s own arm, once the
-    // store is loaded and its request can be built.
+    // store is loaded and its request can be built. Nothing else is gated.
     if let Err(failure) = gate_precheck(&cli.command, &config) {
         eprintln!("{}", failure.message());
         std::process::exit(failure.exit_code());
-    }
-    if required_capability(&cli.command) != Some(Capability::Gate) {
-        if let Err(msg) = check_capability(&cli.command, &granted, agent.as_deref()) {
-            eprintln!("{}", msg);
-            std::process::exit(3);
-        }
-    }
-
-    // Answered before the database is touched: "what am I allowed to do?" is a
-    // question about the environment, and it should still answer on a repo whose
-    // database is missing or unreadable.
-    if matches!(cli.command, Commands::ShowCapabilities) {
-        // Its outcome is honoured the way the dispatch tail below honours
-        // every other one, even though the only non-zero code it can produce
-        // needs a `$FORGECTL_CAPS` that `parse_caps` above already refused.
-        let outcome = show_capabilities(agent.as_deref());
-        if !outcome.succeeded() {
-            std::process::exit(outcome.exit_code());
-        }
-        return;
     }
     // Handled before the normal load: importing is exactly how a database that
     // the running binary cannot read (a schema mismatch, most often) gets
@@ -720,7 +610,7 @@ pub fn run() {
     };
 
     if matches!(cli.command, Commands::Shell) {
-        let code = run_shell(&mut db, &db_path, &granted, agent.as_deref());
+        let code = run_shell(&mut db, &db_path, agent.as_deref());
         if code != 0 {
             std::process::exit(code);
         }

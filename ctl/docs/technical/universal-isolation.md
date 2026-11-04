@@ -162,10 +162,11 @@ those alternatives were considered and rejected on purpose:
   `SandboxConfig`'s docker arguments out of committed config — is what
   refuses a project file that tries to set `capability_grants:`, by name, at
   parse time.
-- **Not an environment variable.** `FORGECTL_CAPS` (`src/fragments/capabilities.rs`)
-  already gates forgectl's *own* subcommands this way, and it is a known
-  weak spot precisely because it is read from the calling process's own
-  environment — trivially self-settable by whatever is doing the calling.
+- **Not an environment variable.** forgectl once gated its *own*
+  subcommands with one, and it was a known weak spot precisely because it
+  was read from the calling process's own environment — trivially
+  self-settable by whatever was doing the calling. It was removed on
+  4 November 2026 for exactly that reason.
   A grant that decides what a *confined, untrusted* step's container gets
   must not be reachable the same way; a config key an operator writes to a
   file on disk is.

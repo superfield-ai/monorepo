@@ -1386,7 +1386,6 @@ pub(super) fn execute(
             );
             CommandOutcome::ok()
         }
-        Commands::ShowCapabilities => show_capabilities(agent),
         // `run()` exits on this arm directly for an ordinary invocation —
         // the same optimization `CiExec` gets, and for the same reason
         // (`run_git_serve` reads no plan config to answer). `forgectl shell`

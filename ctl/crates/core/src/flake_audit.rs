@@ -687,8 +687,7 @@ impl FlakeAudit {
     }
 
     /// Renew an expired or expiring audit: a fresh flaky grade and a new
-    /// expiry. The CLI gates this on the authority that changes assurance
-    /// commitments (`replan`).
+    /// expiry. It changes an assurance commitment.
     pub fn renew(&mut self, receipt: Receipt, expires: &str, now: u64) -> Result<String, String> {
         if self.state != State::Skipped {
             return Err(format!(

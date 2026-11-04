@@ -8,16 +8,14 @@
 //! boundary ("it does not read your CI command's output for structure"): a
 //! receipt is a declared shape, like the CI report.
 //!
-//! Capabilities: `open`, `grade` and `recheck` record evidence and add work,
-//! so they are `plan`. `renew` and `retire` change an assurance commitment —
-//! a skip kept past its expiry, or an obligation dropped — so they are
-//! `replan`. `show` and `list` are ungated.
+//! No subcommand is gated: forgectl gates no plan edit (owner decision,
+//! 4 November 2026). `renew` and `retire` still change an assurance
+//! commitment — a skip kept past its expiry, or an obligation dropped — and
+//! the plan's git history is where that change shows.
 
 use crate::{CommandOutcome, Database};
 use clap::Subcommand;
 use forge_core::flake_audit::{self, FlakeAudit, OpenRequest, Opening, Outcome, Receipt};
-
-use crate::Capability;
 
 #[derive(Subcommand, Debug)]
 pub enum FlakeAuditCommands {
@@ -83,19 +81,6 @@ pub enum FlakeAuditCommands {
     Show { id: String },
     /// Every audit, open first.
     List,
-}
-
-/// The capability one `flake-audit` subcommand needs.
-pub(crate) fn required_capability(command: &FlakeAuditCommands) -> Option<Capability> {
-    match command {
-        FlakeAuditCommands::Open { .. }
-        | FlakeAuditCommands::Grade { .. }
-        | FlakeAuditCommands::Recheck { .. } => Some(Capability::Plan),
-        FlakeAuditCommands::Renew { .. } | FlakeAuditCommands::Retire { .. } => {
-            Some(Capability::Replan)
-        }
-        FlakeAuditCommands::Show { .. } | FlakeAuditCommands::List => None,
-    }
 }
 
 fn read_receipt(path: &std::path::Path) -> Result<Receipt, String> {

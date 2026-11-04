@@ -479,7 +479,7 @@ pub struct PushConfig {
 }
 
 /// `/etc/flowd/policy.yaml` (`flowd-gate-authority`, §5.2) — the only source
-/// of gate authority; `$FORGECTL_CAPS` is never consulted for it.
+/// of gate authority; nothing in the caller's environment is consulted for it.
 #[derive(Debug, Clone, Deserialize)]
 pub struct PolicyConfig {
     #[serde(default)]

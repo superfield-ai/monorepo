@@ -12,7 +12,7 @@
 //! shape the harness is now looking for.
 //!
 //! `flowd-gate-authority`: `merge-feature`'s gate authority and its real
-//! push are flowd's now, not `$FORGECTL_CAPS` — so the "a real merge
+//! push are flowd's now — so the "a real merge
 //! actually happens" half of this file spins up a real, in-process flowd
 //! (`forge_flowd::server`, a dev-dependency) with a scratch
 //! policy/push configuration granting this test process's own uid, and
@@ -156,16 +156,14 @@ impl Drop for ScratchFlowd {
 }
 
 /// Exactly the argv `workctl::merge_feature` builds, so what this measures is
-/// what the harness will actually see. No `$FORGECTL_CAPS` at all: this file
-/// tests the merge *contract* — the exit-code and stdout shape a real merge
-/// or a real refusal produces — not the capability gate itself, which
-/// `caps_*` tests in `src/lib.rs` already cover, and this specific call
-/// exercises the readiness refusal, which flowd is never even asked about.
+/// what the harness will actually see. This file tests the merge *contract* —
+/// the exit-code and stdout shape a real merge or a real refusal produces —
+/// and this specific call exercises the readiness refusal, which flowd is
+/// never even asked about.
 fn merge_feature(store: &Path, feature_id: &str) -> Output {
     Command::new(forgectl())
         .args(["merge-feature", feature_id, "--db"])
         .arg(store)
-        .env_remove("FORGECTL_CAPS")
         .env_remove("FORGECTL_AGENT")
         .output()
         .expect("the forgectl binary must be runnable")
@@ -182,18 +180,14 @@ fn announces_a_merge(stdout: &str, feature_id: &str) -> bool {
 /// Run `forgectl --db <store> <args…>` from `dir`, so the git-facing commands see
 /// the repository this test built rather than the one it is running inside.
 ///
-/// `spec,plan` rather than the unset default: this fixture also runs
-/// `set-criteria` (needs `spec`). `set-ci`/`merge-feature` are
-/// gate-family and no longer take anything from `$FORGECTL_CAPS` at all
-/// (`flowd-gate-authority`) — `flowd` (when `flowd_xdg` names one) is what
-/// grants those.
+/// `set-ci`/`merge-feature` are gate-family (`flowd-gate-authority`):
+/// `flowd` (when `flowd_xdg` names one) is what grants those.
 fn forgectl_in(dir: &Path, store: &Path, flowd_xdg: Option<&Path>, args: &[&str]) -> Output {
     let mut cmd = Command::new(forgectl());
     cmd.current_dir(dir)
         .arg("--db")
         .arg(store)
         .args(args)
-        .env("FORGECTL_CAPS", "spec,plan")
         .env_remove("FORGECTL_AGENT");
     if let Some(xdg) = flowd_xdg {
         cmd.env("XDG_CONFIG_HOME", xdg);
@@ -358,7 +352,6 @@ fn the_forge_refuses_a_feature_that_is_not_ready_in_a_way_the_harness_can_see() 
         .arg("--db")
         .arg(&store)
         .args(["add-feature", "auth", "users cannot log in", "feature/auth"])
-        .env_remove("FORGECTL_CAPS")
         .env_remove("FORGECTL_AGENT")
         .output()
         .expect("the forgectl binary must be runnable");
@@ -399,7 +392,6 @@ fn the_forge_refuses_a_feature_that_is_not_ready_in_a_way_the_harness_can_see() 
         .arg("--db")
         .arg(&store)
         .args(["check-merge-ready", "auth"])
-        .env_remove("FORGECTL_CAPS")
         .env_remove("FORGECTL_AGENT")
         .output()
         .expect("the forgectl binary must be runnable");

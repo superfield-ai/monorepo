@@ -37,7 +37,6 @@ fn forgectl(root: &Path, repo: &Path, args: &[&str]) -> Output {
         .current_dir(repo)
         .env("HOME", root)
         .env("XDG_CONFIG_HOME", root.join("config"))
-        .env_remove("FORGECTL_CAPS")
         .env_remove("FORGECTL_AGENT")
         .env_remove("FORGECTL_TRUNK")
         .env_remove("FORGECTL_DB")
