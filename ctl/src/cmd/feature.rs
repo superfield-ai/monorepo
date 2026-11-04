@@ -12,6 +12,9 @@ pub(super) fn supports(command: &Commands) -> bool {
             | Commands::SetCi { .. }
             | Commands::AddDependency { .. }
             | Commands::RemoveDependency { .. }
+            | Commands::AddExternalDependency { .. }
+            | Commands::RemoveExternalDependency { .. }
+            | Commands::ResolveExternalDependency { .. }
             | Commands::SetParallelSafe { .. }
             | Commands::SetParallelGroup { .. }
             | Commands::SetKind { .. }
@@ -114,6 +117,7 @@ pub(super) fn execute(
                 bumped_now: false,
                 priority_rank: 0,
                 barriers: Vec::new(),
+                external_dependencies: Vec::new(),
                 claimed_by: None,
                 claim_override: None,
                 claimed_at: None,
@@ -417,6 +421,105 @@ pub(super) fn execute(
             }
         },
 
+        Commands::AddExternalDependency { feature, on } => {
+            let dep = match forge_core::ExternalDependency::new(&on) {
+                Ok(dep) => dep,
+                Err(why) => {
+                    println!("{}", why);
+                    return CommandOutcome::refused();
+                }
+            };
+            match db.get_feature_mut(&feature) {
+                Some(f) => {
+                    if f.external_dependencies
+                        .iter()
+                        .any(|e| e.reference == dep.reference)
+                    {
+                        println!("{} already depends on external {}", feature, dep.reference);
+                        return CommandOutcome::ok();
+                    }
+                    println!(
+                        "{} now depends on external {} (unresolved)",
+                        feature, dep.reference
+                    );
+                    f.external_dependencies.push(dep);
+                    CommandOutcome::changed()
+                }
+                None => {
+                    println!("Feature {} not found", feature);
+                    CommandOutcome::refused()
+                }
+            }
+        }
+
+        Commands::RemoveExternalDependency { feature, on } => match db.get_feature_mut(&feature) {
+            Some(f) => {
+                let on = on.trim();
+                let len = f.external_dependencies.len();
+                f.external_dependencies.retain(|e| e.reference != on);
+                if f.external_dependencies.len() == len {
+                    println!("{} does not depend on external {}", feature, on);
+                    CommandOutcome::ok()
+                } else {
+                    println!("Removed external dependency {} from {}", on, feature);
+                    CommandOutcome::changed()
+                }
+            }
+            None => {
+                println!("Feature {} not found", feature);
+                CommandOutcome::refused()
+            }
+        },
+
+        Commands::ResolveExternalDependency {
+            feature,
+            on,
+            evidence,
+        } => {
+            // An empty resolution would read as met with nothing to show for
+            // it, so a dependency nobody can prove met never passes silently.
+            let evidence = evidence.trim();
+            if evidence.is_empty() {
+                println!(
+                    "resolve-external-dependency needs --evidence naming what shows {} is met \
+                     (a merge commit, a tag, a link); empty evidence is refused",
+                    on.trim()
+                );
+                return CommandOutcome::refused();
+            }
+            match db.get_feature_mut(&feature) {
+                Some(f) => {
+                    let on = on.trim();
+                    match f
+                        .external_dependencies
+                        .iter_mut()
+                        .find(|e| e.reference == on)
+                    {
+                        Some(dep) => {
+                            dep.evidence = Some(evidence.to_string());
+                            println!(
+                                "Resolved external dependency {} of {}: {}",
+                                on, feature, evidence
+                            );
+                            CommandOutcome::changed()
+                        }
+                        None => {
+                            println!(
+                                "{} has no external dependency {}; add it with \
+                                 add-external-dependency first",
+                                feature, on
+                            );
+                            CommandOutcome::refused()
+                        }
+                    }
+                }
+                None => {
+                    println!("Feature {} not found", feature);
+                    CommandOutcome::refused()
+                }
+            }
+        }
+
         Commands::SetParallelSafe { id, safe } => match db.get_feature_mut(&id) {
             Some(f) => {
                 f.parallel_safe = safe;
@@ -700,6 +803,15 @@ pub(super) fn execute(
                     println!("  Agent Handoff: {}", f.agent_handoff);
                     if !f.dependencies.is_empty() {
                         println!("  Dependencies: {}", f.dependencies.join(", "));
+                    }
+                    if !f.external_dependencies.is_empty() {
+                        println!("  External dependencies:");
+                        for e in &f.external_dependencies {
+                            match &e.evidence {
+                                Some(ev) => println!("    {} (resolved: {})", e.reference, ev),
+                                None => println!("    {} (unresolved)", e.reference),
+                            }
+                        }
                     }
                     if !f.barriers.is_empty() {
                         let open = db.open_barriers(&id);
@@ -1060,4 +1172,14 @@ fn print_checklist(checklist: &[forge_core::ChecklistGroup], indent: &str) {
 /// Is `sha` a full 40-hex git commit sha.
 fn is_commit_sha(sha: &str) -> bool {
     sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// `external-dependency-unresolved: <ref>, <ref>` for a feature that waits on
+/// another plan's features with no recorded evidence, so the merge gate names
+/// what it waits on (`forgectl-external-plan-dependency`). `None` when there
+/// is nothing unresolved.
+pub(crate) fn external_dependency_line(db: &Database, feature_id: &str) -> Option<String> {
+    let f = db.features.get(feature_id)?;
+    let open = forge_core::unresolved_external_dependencies(f);
+    (!open.is_empty()).then(|| format!("external-dependency-unresolved: {}", open.join(", ")))
 }

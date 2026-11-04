@@ -1,4 +1,4 @@
-format_version: 4
+format_version: 5
 id: 'plan-file-format'
 problem: |-
   The plan is one opaque binary blob.
@@ -9,6 +9,10 @@ risk: 8
 priority_rank: -2
 barriers:
 - 'after-storage'
+external_dependencies:
+- ref: 'web:login-page'
+- ref: 'melt:deploy-api'
+  evidence: 'melt merged deploy-api at 1f2e3d'
 spec_quality: 'good'
 adhoc: true
 bumped_now: true

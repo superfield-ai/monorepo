@@ -426,6 +426,18 @@ A project's committed `.forgectl.yaml` declares `forge_protocol_version` — not
 
 Adding a feature dependency that would create a cycle is rejected (`has_cycle`, a DFS from the dependent feature through its transitive dependency graph). The same DFS shape exists for groups — `has_group_depends_cycle` over `Group.depends_on` edges, and `has_group_containment_cycle` over `Group` nesting itself (a group cannot contain itself, directly or transitively) — but group mutations don't preventively reject a cycle; `validate-group`/`audit-groups` is what surfaces one, matching how feature-dependency cycles are only ever caught by `validate-feature`, not blocked at `add-dependency` time. The one exception is direct self-containment (`group-add-child a a`), rejected inline since it's a free check and never legitimate.
 
+### External dependencies
+
+`add-dependency` takes only an id this plan holds. A feature that waits on a feature of *another* plan or repo (a backend in this plan whose UI lives in a separate web repo's plan, say) records it with `add-external-dependency <feature> --on <plan-or-repo>:<feature-id>` (`forgectl-external-plan-dependency`). The ref is stored in the feature file's `external_dependencies` list, each entry `ref` plus optional `evidence`, a key added at format version 5 and omitted when empty.
+
+forgectl never reads the other plan. An entry stays unresolved until someone runs `resolve-external-dependency <feature> --on <ref> --evidence <text>` with the evidence that the other feature landed, such as its merge commit or tag. Empty evidence is refused, so a dependency nobody can prove met never passes silently. While any entry is unresolved:
+
+- `dag::feature_deps_closed` is false, so `ready_features`, `ready_ordered`, `select_next`, `next` and `show --ready` leave the feature out, and it cannot start stacked.
+- `view::waits_on` names each ref as `external:<ref>`, so `show` prints `waits on: external:<ref>` and `next` prints `SKIP (blocked) <id>: waits on external:<ref>`.
+- `check-merge-ready` reports `external-dependency-unresolved` and prints a line naming the refs. `merge-feature` refuses with exit 6 on the same reason.
+
+The plan merge driver unions the list by `ref`, so refs added on two branches both survive, and a ref one side resolved keeps its evidence. Out of scope: resolving a ref automatically by reading another plan, cross-plan cycle detection, and making `check-merge-ready` enforce same-plan dependencies.
+
 ### Derived group parents
 
 There is no stored parent pointer (no `Phase.release_id` equivalent). A group's parent(s) are derived on demand by scanning `Database.groups` for any group whose `children` lists it — `Database::group_parents`. `group-add-child`/`group-remove-child` only ever touch the child list on one side, so there's no bidirectional link to keep in sync (the old `Phase.release_id`/`Release.phase_ids` pair required exactly that, in both `release-add-phase` and `release-remove-phase`).
@@ -582,6 +594,9 @@ flowd is the one system-level daemon in this system — a per-node process, its 
 | `set-ci <id> [--green] [--collected N] [--executed N]` | yes | Update CI state (all args optional, omit keeps current). Needs `gate`: a green stamp is a claim, not a record of git/CI reality on its own |
 | `add-dependency <feature> --depends-on <dep>` | yes | Declare feature dependency (rejects cycles) |
 | `remove-dependency <feature> --depends-on <dep>` | yes | Remove a feature dependency |
+| `add-external-dependency <feature> --on <plan-or-repo>:<feature-id>` | yes | Declare a dependency on a feature of another plan or repo. A ref with no colon or an empty part is refused. See [External dependencies](#external-dependencies) |
+| `remove-external-dependency <feature> --on <ref>` | yes | Drop an external dependency |
+| `resolve-external-dependency <feature> --on <ref> --evidence <text>` | yes | Mark an external dependency met, with the evidence that shows it. Empty evidence is refused |
 | `set-parallel-safe <id> --safe <true\|false>` | yes | Set parallel_safe flag (default: false) |
 | `set-parallel-group <id> --group <name\|none>` | yes | Set parallel group membership |
 | `set-kind <id> <feature\|dev-scout\|chore>` | yes | Change feature kind |
@@ -753,6 +768,7 @@ Work is supposed to reach trunk through a feature branch, never by accumulating 
 | `docs-ci-needed` | `ci_head_sha != branch_sha`, but `sync-branch` recorded `ci_code_sha`: the head moved past a green only by clean trunk merges whose delta the `docs` profile takes (`ci-green-survives-docs-only-trunk-merge`). The code stays covered by that green, and `run-ci` runs the `docs` profile alone on the merged head |
 | `no-branch` | `branch_sha` is None |
 | `branch-not-mergeable` | `mergeable == false` (only when branch is linked) |
+| `external-dependency-unresolved` | An entry in `external_dependencies` has no recorded evidence. The output names each unresolved ref. See [External dependencies](#external-dependencies) |
 
 ## Flow control
 

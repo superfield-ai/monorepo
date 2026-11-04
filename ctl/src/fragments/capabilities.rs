@@ -101,6 +101,9 @@ gate_family! {
     ungated: [
         AddDependency,
         RemoveDependency,
+        AddExternalDependency,
+        RemoveExternalDependency,
+        ResolveExternalDependency,
         SetParallelSafe,
         SetParallelGroup,
         GroupRemoveFeature,

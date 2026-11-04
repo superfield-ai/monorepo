@@ -76,6 +76,16 @@
             risk: 8,
             priority_rank: -2,
             barriers: vec!["after-storage".to_string()],
+            external_dependencies: vec![
+                crate::types::ExternalDependency {
+                    reference: "web:login-page".to_string(),
+                    evidence: None,
+                },
+                crate::types::ExternalDependency {
+                    reference: "melt:deploy-api".to_string(),
+                    evidence: Some("melt merged deploy-api at 1f2e3d".to_string()),
+                },
+            ],
             expected_touchpoints: vec![
                 "crates/core/src/db.rs".to_string(),
                 "crates/core/src/plan/".to_string(),
@@ -473,7 +483,7 @@
         assert!(parsed.completion_guessed);
 
         let old = text
-            .replace("format_version: 4", "format_version: 1")
+            .replace("format_version: 5", "format_version: 1")
             .replace("completion_guessed: true\n", "");
         let upgraded = match read_feature_file(&old).unwrap() {
             FileRead::Upgraded(file) => file,
@@ -743,13 +753,13 @@
 
     /// The same guarantee for a file already at the *current* format
     /// version, which is the ordinary case right after upgrading to this
-    /// feature: every existing feature file has `format_version: 4` already
+    /// feature: every existing feature file has the current `format_version` already
     /// and simply has never had a `checklist:` key written. `#[serde(default)]`
     /// on [`FeatureFileV1::checklist`] is what makes this parse as
     /// `FileRead::Current` rather than falling back to the v0 ancestor.
     #[test]
     fn a_current_version_file_with_no_checklist_key_still_reads_its_criteria() {
-        let text = "format_version: 4\n\
+        let text = "format_version: 5\n\
                     id: 'old-feature'\n\
                     problem: 'a feature that predates the checklist key'\n\
                     branch_name: 'feature/old-feature'\n\
@@ -787,7 +797,7 @@
         let mut text =
             yaml::emit(&FeatureFileV1::from_feature(&populated_feature(), None).unwrap())
                 .unwrap()
-                .replace("format_version: 4", "format_version: 99");
+                .replace("format_version: 5", "format_version: 99");
         text.push_str("owner: 'someone'\nblast_radius: 4\n");
 
         match read_feature_file(&text).unwrap() {
@@ -861,7 +871,7 @@
         // The same file at a version this build owns is corruption, and still
         // refuses. "Skip it" is a licence a newer version earns, not one that
         // bad syntax earns.
-        let ours = text.replace("format_version: 99", "format_version: 4");
+        let ours = text.replace("format_version: 99", "format_version: 5");
         assert!(
             read_feature_file(&ours).is_err(),
             "a merge key at our own version is corruption, not a skip"
@@ -873,7 +883,7 @@
     /// next save would write out as the truth.
     #[test]
     fn a_corrupt_file_at_our_own_version_is_an_error() {
-        let err = read_feature_file("format_version: 4\nid: 'x'\nrisk: [1, 2\n").unwrap_err();
+        let err = read_feature_file("format_version: 5\nid: 'x'\nrisk: [1, 2\n").unwrap_err();
         assert!(
             err.contains("-->") && err.contains('^'),
             "the caret diagnostic must survive verbatim:\n{}",
@@ -889,7 +899,7 @@
         let text = yaml::emit(&PlanFile::from_database(&db)).unwrap();
         assert_eq!(
             text,
-            "format_version: 4\nci_command: 'cargo test --workspace'\ndefault_branch: 'trunk'\n"
+            "format_version: 5\nci_command: 'cargo test --workspace'\ndefault_branch: 'trunk'\n"
         );
 
         let mut back = Database::new();
@@ -1045,7 +1055,7 @@
         assert!(text.contains("priority_rank: 7\n"), "{text}");
 
         let newer = text
-            .replace("format_version: 4", "format_version: 99")
+            .replace("format_version: 5", "format_version: 99")
             .replace("priority_rank: 7\n", "priority_rank: 7\nblast_radius: 2\n");
         match read_feature_file(&newer).unwrap() {
             FileRead::Newer {
@@ -1104,7 +1114,7 @@
         let text = yaml::emit(&file).unwrap();
         assert_eq!(
             text,
-            "format_version: 4\nid: 'after-storage'\nname: 'after the storage phase'\n\
+            "format_version: 5\nid: 'after-storage'\nname: 'after the storage phase'\n\
              prerequisites:\n- 'alpha'\n- 'zeta'\ncondition: 'all-complete'\n"
         );
         let read = match read_barrier_file(&text).unwrap() {
@@ -1116,7 +1126,7 @@
         // New -> old: a later version with keys this build has no name for
         // still loads here, and the store will not rewrite it.
         let newer = text
-            .replace("format_version: 4", "format_version: 99")
+            .replace("format_version: 5", "format_version: 99")
             .replace("condition: 'all-complete'\n", "condition: 'all-complete'\nphase: 2\n");
         match read_barrier_file(&newer).unwrap() {
             FileRead::Newer {
@@ -1187,7 +1197,7 @@
         let file = FeatureFileV1::from_feature(&feature, None).unwrap();
         let text = yaml::emit(&file).unwrap();
         assert!(text.contains("barriers:\n- 'm1'\n- 'm2'\n"), "{text}");
-        let newer = text.replace("format_version: 4", "format_version: 99");
+        let newer = text.replace("format_version: 5", "format_version: 99");
         match read_feature_file(&newer).unwrap() {
             FileRead::Newer { file, .. } => {
                 assert_eq!(

@@ -1209,6 +1209,7 @@ impl Database {
             bumped_now: false,
             priority_rank: 0,
             barriers: Vec::new(),
+            external_dependencies: Vec::new(),
             claimed_by: None,
             claim_override: None,
             claimed_at: None,
