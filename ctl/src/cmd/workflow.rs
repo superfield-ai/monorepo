@@ -1050,7 +1050,7 @@ pub(super) fn execute(
             );
             CommandOutcome::ok()
         }
-        Commands::BootstrapCi { command } => bootstrap_ci(db, &command),
+        Commands::BootstrapCi { command, include } => bootstrap_ci(db, &command, &include),
         _ => unreachable!("workflow command dispatcher called for another domain"),
     }
 }
@@ -1059,11 +1059,17 @@ pub(super) fn execute(
 /// that marks the commit as a bootstrap rather than a gated merge.
 pub(crate) const BOOTSTRAP_TRAILER: &str = "Forgectl-Bootstrap: first-ci-config";
 
-/// `bootstrap-ci <command>`: land a new repository's first CI config on trunk
-/// (`consumer-first-gate`). The gate is pinned to trunk's CI definition, so a
-/// repository with none has nothing to pin to. This refuses the moment trunk
-/// already has a `ci.command`, so it cannot be used to replace a pinned one.
-fn bootstrap_ci(db: &mut Database, command: &str) -> CommandOutcome {
+/// `bootstrap-ci <command> [--include <path>]...`: land a new repository's
+/// first CI config on trunk (`consumer-first-gate`). The gate is pinned to
+/// trunk's CI definition, so a repository with none has nothing to pin to.
+/// This refuses the moment trunk already has a `ci.command`, so it cannot be
+/// used to replace a pinned one.
+///
+/// `bootstrap-ci-lands-script-and-trunk`: the files the command needs (the
+/// script it runs, say) land in the same commit through `--include`, so trunk
+/// never names a script it lacks. The trunk it ran on is written to the file's
+/// `trunk` key rather than left empty.
+fn bootstrap_ci(db: &mut Database, command: &str, include: &[String]) -> CommandOutcome {
     if command.trim().is_empty() {
         eprintln!("bootstrap-ci needs a non-empty CI command.");
         return CommandOutcome::refused();
@@ -1071,6 +1077,13 @@ fn bootstrap_ci(db: &mut Database, command: &str) -> CommandOutcome {
     let Some(root) = db.config().project_root.clone() else {
         eprintln!("bootstrap-ci edits .forgectl.yaml at the repository root: run it inside the repository.");
         return CommandOutcome::refused();
+    };
+    let included = match bootstrap_include_paths(&root, include) {
+        Ok(paths) => paths,
+        Err(why) => {
+            eprintln!("bootstrap-ci refused: {}", why);
+            return CommandOutcome::refused();
+        }
     };
     let trunk = db.effective_default_branch().to_string();
     let git = |args: &[&str]| {
@@ -1097,8 +1110,16 @@ fn bootstrap_ci(db: &mut Database, command: &str) -> CommandOutcome {
         );
         return CommandOutcome::refused();
     }
-    let dirty = git(&["status", "--porcelain"]);
-    if !dirty.stdout.trim().is_empty() {
+    // The included files are the one change a bootstrap is allowed to find:
+    // they are what it commits. Anything else is someone's unfinished work.
+    let excludes: Vec<String> = included
+        .iter()
+        .map(|p| format!(":(exclude,literal){}", p))
+        .collect();
+    let mut status_args = vec!["status", "--porcelain", "--untracked-files=all", "--", "."];
+    status_args.extend(excludes.iter().map(String::as_str));
+    let dirty = git(&status_args);
+    if !dirty.exit_ok || !dirty.stdout.trim().is_empty() {
         eprintln!("bootstrap-ci needs a clean trunk checkout: commit or stash first.");
         return CommandOutcome::refused();
     }
@@ -1117,23 +1138,44 @@ fn bootstrap_ci(db: &mut Database, command: &str) -> CommandOutcome {
             return CommandOutcome::refused();
         }
     }
-    let path =
-        match forge_core::config::update_project(&root, |p| p.ci.command = command.to_string()) {
-            Ok(path) => path,
-            Err(e) => {
-                eprintln!("Error: {}", e);
-                return CommandOutcome::failed();
-            }
-        };
-    let add = git(&["add", name]);
-    let commit = git(&[
-        "commit",
-        "-m",
-        "bootstrap: first CI config",
-        "-m",
-        BOOTSTRAP_TRAILER,
-    ]);
-    if !add.exit_ok || !commit.exit_ok {
+    for script in bootstrap_named_scripts(command) {
+        let on_trunk = git(&["cat-file", "-e", &format!("{}:{}", trunk, script)]).exit_ok;
+        let covered = included
+            .iter()
+            .any(|p| p == &script || script.starts_with(&format!("{}/", p)));
+        if !on_trunk && !covered {
+            eprintln!(
+                "bootstrap-ci warning: the CI command names '{script}', which is not on trunk \
+                 '{trunk}' and not in --include. Every feature's CI fails until it lands; pass \
+                 --include {script} to commit it with the config."
+            );
+        }
+    }
+    let path = match forge_core::config::update_project(&root, |p| {
+        p.ci.command = command.to_string();
+        p.trunk = trunk.clone();
+    }) {
+        Ok(path) => path,
+        Err(e) => {
+            eprintln!("Error: {}", e);
+            return CommandOutcome::failed();
+        }
+    };
+    let mut add_args = vec!["add", "--", name];
+    add_args.extend(included.iter().map(String::as_str));
+    let add = git(&add_args);
+    let commit = if add.exit_ok {
+        git(&[
+            "commit",
+            "-m",
+            "bootstrap: first CI config",
+            "-m",
+            BOOTSTRAP_TRAILER,
+        ])
+    } else {
+        add
+    };
+    if !commit.exit_ok {
         eprintln!(
             "bootstrap-ci wrote {} but could not commit it: {}",
             path.display(),
@@ -1142,11 +1184,80 @@ fn bootstrap_ci(db: &mut Database, command: &str) -> CommandOutcome {
         return CommandOutcome::failed();
     }
     let sha = git(&["rev-parse", "HEAD"]).stdout.trim().to_string();
+    let with = if included.is_empty() {
+        String::new()
+    } else {
+        format!(" with {}", included.join(", "))
+    };
     println!(
-        "Bootstrapped trunk '{}' with CI command '{}' in {} ({}). Marked: {}",
-        trunk, command, name, sha, BOOTSTRAP_TRAILER
+        "Bootstrapped trunk '{}' with CI command '{}' in {}{} ({}). Marked: {}",
+        trunk, command, name, with, sha, BOOTSTRAP_TRAILER
     );
     CommandOutcome::ok()
+}
+
+/// Each `--include` path as a repository-relative path, or why it is refused:
+/// it must exist, and it must resolve inside the repository (symlinks
+/// followed), never to the repository root itself or into `.git`.
+fn bootstrap_include_paths(
+    root: &std::path::Path,
+    include: &[String],
+) -> Result<Vec<String>, String> {
+    let root = std::fs::canonicalize(root)
+        .map_err(|e| format!("cannot resolve the repository root: {}", e))?;
+    let cwd = std::env::current_dir().map_err(|e| format!("cannot read the cwd: {}", e))?;
+    let mut out = Vec::new();
+    for raw in include {
+        let given = std::path::Path::new(raw);
+        let joined = if given.is_absolute() {
+            given.to_path_buf()
+        } else {
+            cwd.join(given)
+        };
+        let real = std::fs::canonicalize(&joined)
+            .map_err(|_| format!("--include '{}' does not exist.", raw))?;
+        let rel = match real.strip_prefix(&root) {
+            Ok(rel) if !rel.as_os_str().is_empty() => rel,
+            _ => return Err(format!("--include '{}' is outside the repository.", raw)),
+        };
+        if rel.components().next() == Some(std::path::Component::Normal(".git".as_ref())) {
+            return Err(format!("--include '{}' is inside .git.", raw));
+        }
+        let rel = rel.to_string_lossy().replace('\\', "/");
+        if !out.contains(&rel) {
+            out.push(rel);
+        }
+    }
+    Ok(out)
+}
+
+/// The repository-relative paths a CI command names: each word with a `/` in
+/// it that is not absolute, not a flag, not a URL and not a parent-relative
+/// path, with any `./` prefix and surrounding quotes taken off. A heuristic for
+/// a warning, never a refusal.
+fn bootstrap_named_scripts(command: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for word in command.split(|c: char| c.is_whitespace() || ";&|()".contains(c)) {
+        let word = word.trim_matches(|c| c == '\'' || c == '"');
+        let word = word.strip_prefix("./").unwrap_or(word);
+        if word.is_empty()
+            || !word.contains('/')
+            || word.starts_with('/')
+            || word.starts_with('-')
+            || word.starts_with('~')
+            || word.starts_with("..")
+            || word.contains("://")
+            || word.contains('$')
+            || word.contains('=')
+            || word.ends_with('/')
+        {
+            continue;
+        }
+        if !out.iter().any(|w| w == word) {
+            out.push(word.to_string());
+        }
+    }
+    out
 }
 
 /// `lease-batch --json`'s whole output: one object naming the overall

@@ -1151,6 +1151,18 @@ the evidence that marks the commit as a bootstrap rather than a gated merge.
 After it, trunk has a CI definition and every later change goes through the
 normal gate.
 
+The first config lands with what it needs. `--include <path>`, repeatable,
+commits each named file or directory in the same bootstrap commit as
+`.forgectl.yaml`, so a command such as `bash scripts/ci-gates.sh ci` never sits
+on a trunk that lacks `scripts/ci-gates.sh`. A relative path resolves against
+the current directory. A path that does not exist, or that resolves outside the
+repository or into `.git`, is refused before anything is written. The included
+files are the only changes the clean-checkout check lets through. When the
+command names a repository-relative script that is neither on trunk nor
+included, `bootstrap-ci` prints a warning naming it and still commits. The file
+also records the trunk the bootstrap ran on in its `trunk` key, never `''`.
+`bootstrap-ci-lands-script-and-trunk` added both.
+
 ### 9.3 Trust rotation (`trust-rotation`)
 
 Implemented in `crates/flowd-client/src/trust.rs` (client) and the `trust:` block of `config.yaml` (`crates/flowd/src/config.rs`).

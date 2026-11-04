@@ -1271,6 +1271,9 @@ pub enum Commands {
     BootstrapCi {
         #[arg(allow_hyphen_values = true)]
         command: String,
+        /// A file the command needs, committed in the same bootstrap commit (repeatable)
+        #[arg(long = "include", value_name = "PATH")]
+        include: Vec<String>,
     },
     /// Show the current CI command
     ShowCiCommand,

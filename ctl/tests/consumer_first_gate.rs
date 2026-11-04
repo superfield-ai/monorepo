@@ -239,6 +239,9 @@ fn unknown_flags(section: &str) -> Vec<String> {
                     || installer.contains(&format!("{flag}=*)"))
                     || flowd_main.contains(&format!("\"{flag}\""))
                     || cli.contains(&format!("{field}: bool"))
+                    // A valued flag clap names explicitly, such as
+                    // `bootstrap-ci --include <path>`.
+                    || cli.contains(&format!("long = \"{}\"", flag.trim_start_matches("--")))
             }
         };
         if !known {
