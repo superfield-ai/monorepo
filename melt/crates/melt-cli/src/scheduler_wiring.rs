@@ -372,6 +372,14 @@ pub fn run_scaled(
         let authority = deps.authority(&cfg)?;
         let w = wire(cfg, authority, deps.backend(), deps.queue()?, deps.clock())
             .map_err(|e| format!("services.{service}.scale: {e}"))?;
+        #[cfg(test)]
+        let w = {
+            let mut w = w;
+            if let Some(d) = tests::TEST_DEFEAT.with(|d| d.get()) {
+                w.scheduler.set_defeat(d);
+            }
+            w
+        };
         wired.push((service, w));
     }
     let lines = Mutex::new(Vec::new());
@@ -459,7 +467,9 @@ pub struct RecordingBackend {
 }
 
 impl Backend for RecordingBackend {
-    fn capabilities(&self) -> Result<fastenv::backend::Capabilities, fastenv::backend::BackendError> {
+    fn capabilities(
+        &self,
+    ) -> Result<fastenv::backend::Capabilities, fastenv::backend::BackendError> {
         self.inner.capabilities()
     }
     fn submit(
@@ -555,7 +565,11 @@ impl fastenv::reservations::DurableRecord for ProviderRecord {
     ) -> fastenv::reservations::Liveness {
         use fastenv::backend::Lifecycle as L;
         use fastenv::reservations::Liveness;
-        let Some(r) = self.seen.scope_of(inc.as_str()).filter(|r| replica_of(scope, r)) else {
+        let Some(r) = self
+            .seen
+            .scope_of(inc.as_str())
+            .filter(|r| replica_of(scope, r))
+        else {
             return Liveness::Unknown;
         };
         let Ok(snap) = self.backend.snapshot(&r) else {
@@ -1475,6 +1489,329 @@ mod tests {
         assert!(
             dbl.running().is_empty(),
             "the exact incarnation was stopped"
+        );
+    }
+
+    // ---- melt deploy with scale: the loop over the double and the stub (feature melt-deploy-worker-scaling) ----
+
+    thread_local! {
+        /// A controller protection to turn off in the loops `run_scaled` wires on this thread. Defeat runs only.
+        pub(super) static TEST_DEFEAT: std::cell::Cell<Option<melt_runtime::scheduler_controller::Defeat>> =
+            const { std::cell::Cell::new(None) };
+    }
+
+    struct TestDeps {
+        dbl: Dbl,
+        addr: std::net::SocketAddr,
+        client_id: Identity,
+        trust: melt_quic::Trust,
+    }
+
+    impl ScaleDeps for TestDeps {
+        fn authority(&self, cfg: &WireConfig) -> Result<Arc<Reservations>, String> {
+            // The production authority, over the double's durable record.
+            open_authority(cfg, Arc::new(self.dbl.clone()), self.clock())
+        }
+        fn backend(&self) -> Arc<dyn Backend> {
+            Arc::new(self.dbl.clone())
+        }
+        fn queue(&self) -> Result<QuicControllerClient, String> {
+            QuicControllerClient::connect(
+                self.addr,
+                "localhost",
+                &self.client_id,
+                &self.trust,
+                "tenant_a",
+            )
+            .map_err(|e| e.to_string())
+        }
+        fn clock(&self) -> Arc<dyn Clock> {
+            Arc::new(fastenv::journal::SystemClock)
+        }
+    }
+
+    fn scaled_spec(root: &Path, scale: &str) -> crate::deploy::Spec {
+        crate::deploy::Spec::parse(&format!(
+            "release: r1\nprovider: fastenv\ntier: grant\nfastenv: {{socket: /srv/fastenv.sock, token_file: /srv/fastenv.token, deployment: shop}}\nqueue_api: {{address: '127.0.0.1:1', server_name: localhost, tenant: tenant_a, ca_file: /srv/ca.pem, cert_file: /srv/c.pem, key_file: /srv/c.key}}\nruntime:\n  root: {}\n  cgroup: /sys/fs/cgroup/melt\nservices:\n  - name: render\n    image: acme/worker:1@sha256:{}\n    entrypoint: [/worker]\n    profile: native-worker\n{scale}",
+            root.display(),
+            "a".repeat(64)
+        ))
+        .unwrap()
+    }
+
+    /// Fast reconcile timings. Scale bounds and drain grace stay as the spec mapped them.
+    fn fast(c: &mut WireConfig) {
+        c.scale.reconcile_interval_ms = 50;
+        c.scale.renew_every_ms = 100;
+        c.scale.stale_after_ms = 10_000;
+        c.scale.budgets.launch_ms = 1_000;
+        c.scale.budgets.ready_ms = 5_000;
+    }
+
+    fn row(id: &str, inc: &str) -> Value {
+        json!({"worker_id": id, "incarnation": inc, "state": "accepting", "slots": 1, "free_slots": 1,
+               "report_age_secs": 0, "reported_claims": []})
+    }
+
+    /// Workers: each running replica registers under its replica ID and incarnation, keeps the state the queue
+    /// gave it, and leaves the registry when its process is gone. `idle` lists every running replica once set.
+    fn workers(
+        st: Arc<Mutex<StubState>>,
+        dbl: Dbl,
+        idle: Arc<AtomicBool>,
+        stop: Arc<AtomicBool>,
+    ) -> std::thread::JoinHandle<()> {
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::SeqCst) {
+                let running = dbl.running();
+                {
+                    let mut g = st.lock().unwrap();
+                    g.workers.retain(|w| {
+                        running.iter().any(|(id, inc)| {
+                            w["worker_id"] == *id && w["incarnation"] == inc.as_str()
+                        })
+                    });
+                    for (id, inc) in &running {
+                        if !g.workers.iter().any(|w| w["worker_id"] == *id) {
+                            g.workers.push(row(id, inc.as_str()));
+                        }
+                    }
+                    g.idle = if idle.load(Ordering::SeqCst) {
+                        running.iter().map(|(id, _)| id.clone()).collect()
+                    } else {
+                        Vec::new()
+                    };
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        })
+    }
+
+    #[test]
+    fn melt_deploy_with_scale_raises_replicas_to_max_on_backlog_and_lowers_them_to_min_when_idle() {
+        let pki = Pki::new();
+        let (server_id, ctrl) = (pki.issue("server"), pki.issue("controller"));
+        let stb = stub(&pki, &ctrl, &server_id);
+        let dbl = Dbl::default();
+        let deps = TestDeps {
+            dbl: dbl.clone(),
+            addr: stb.server.local_addr(),
+            client_id: ctrl,
+            trust: pki.trust(),
+        };
+        let dir = tmp("melt-deploy-scale");
+        let spec = scaled_spec(&dir.0, "    scale: {min: 1, max: 3, idle_after_secs: 1}\n");
+        stb.state.lock().unwrap().pending = 10;
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let idle = Arc::new(AtomicBool::new(false));
+        let w = workers(
+            Arc::clone(&stb.state),
+            dbl.clone(),
+            Arc::clone(&idle),
+            Arc::clone(&stop),
+        );
+
+        let peak = AtomicU64::new(0);
+        let ready = Mutex::new(BTreeSet::new());
+        let released = Mutex::new(Vec::new());
+        let events = Mutex::new(Vec::new());
+        let observe = |svc: &str, r: &TickReport, _: &[OrphanFinding]| {
+            events.lock().unwrap().extend(event_lines(svc, r));
+            peak.fetch_max(dbl.running().len() as u64, Ordering::SeqCst);
+            ready.lock().unwrap().extend(r.ready.iter().cloned());
+            if ready.lock().unwrap().len() >= 3 && peak.load(Ordering::SeqCst) == 3 {
+                // The backlog is served: the queue empties and every worker reports idle.
+                stb.state.lock().unwrap().pending = 0;
+                idle.store(true, Ordering::SeqCst);
+            }
+            released.lock().unwrap().extend(r.released.iter().cloned());
+            if released.lock().unwrap().len() >= 2 {
+                stop.store(true, Ordering::SeqCst);
+            }
+        };
+        let lines = crate::native_deploy::run_scaled(&spec, &deps, &stop, &observe, fast).unwrap();
+        stop.store(true, Ordering::SeqCst);
+        w.join().unwrap();
+        let events = events.into_inner().unwrap();
+        assert_eq!(
+            peak.load(Ordering::SeqCst),
+            3,
+            "the backlog raised the replica set to max: {events:?}"
+        );
+        assert_eq!(
+            dbl.running().len(),
+            1,
+            "idle lowered the replica set to min: {events:?}"
+        );
+        assert_eq!(released.into_inner().unwrap().len(), 2);
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.starts_with("render: scheduler loop stopped after")),
+            "{lines:?}"
+        );
+        // The drains went over the authenticated transport, each naming an incarnation the launcher started.
+        let g = stb.state.lock().unwrap();
+        let drains: Vec<&Value> = g
+            .calls
+            .iter()
+            .filter(|(op, _)| op == "worker.drain")
+            .map(|(_, b)| b)
+            .collect();
+        assert_eq!(drains.len(), 2, "{events:?}");
+        assert!(drains
+            .iter()
+            .all(|b| b["incarnation"].as_str().unwrap().starts_with("22222222-")));
+    }
+
+    struct DrainRun {
+        /// From the drain beginning to the forced finish, as the loop observed them.
+        gap_ms: u128,
+        forced: Vec<(String, Vec<String>)>,
+        /// The replica's process was running at every pass between the drain and the forced finish.
+        held_while_claimed: bool,
+        stopped_after_forced: bool,
+        running_after: usize,
+    }
+
+    const GRACE_SECS: u64 = 2;
+
+    fn drain_with_a_live_claim(
+        defeat: Option<melt_runtime::scheduler_controller::Defeat>,
+    ) -> DrainRun {
+        let pki = Pki::new();
+        let (server_id, ctrl) = (pki.issue("server"), pki.issue("controller"));
+        let stb = stub(&pki, &ctrl, &server_id);
+        let dbl = Dbl::default();
+        let deps = TestDeps {
+            dbl: dbl.clone(),
+            addr: stb.server.local_addr(),
+            client_id: ctrl,
+            trust: pki.trust(),
+        };
+        let dir = tmp("melt-deploy-drain");
+        let spec = scaled_spec(&dir.0, &format!("    scale: {{min: 0, max: 1, idle_after_secs: 1}}\n    drain_grace: {GRACE_SECS}\n"));
+        stb.state.lock().unwrap().pending = 1;
+        let stop = Arc::new(AtomicBool::new(false));
+        let idle = Arc::new(AtomicBool::new(false));
+        let w = workers(
+            Arc::clone(&stb.state),
+            dbl.clone(),
+            Arc::clone(&idle),
+            Arc::clone(&stop),
+        );
+
+        struct Seen {
+            drain_at: Option<std::time::Instant>,
+            forced_at: Option<std::time::Instant>,
+            forced: Vec<(String, Vec<String>)>,
+            held: bool,
+            stopped_after_forced: bool,
+        }
+        let seen = Mutex::new(Seen {
+            drain_at: None,
+            forced_at: None,
+            forced: vec![],
+            held: true,
+            stopped_after_forced: false,
+        });
+        let observe = |_: &str, r: &TickReport, _: &[OrphanFinding]| {
+            let now = std::time::Instant::now();
+            let mut s = seen.lock().unwrap();
+            if !r.ready.is_empty() {
+                // The worker took a task and still holds it when it is judged idle: a live claim at drain time.
+                let mut g = stb.state.lock().unwrap();
+                g.pending = 0;
+                g.claims = vec!["t9".into()];
+                idle.store(true, Ordering::SeqCst);
+            }
+            if !r.draining.is_empty() {
+                s.drain_at = Some(now);
+            }
+            if s.drain_at.is_some()
+                && s.forced_at.is_none()
+                && r.forced.is_empty()
+                && dbl.running().is_empty()
+            {
+                s.held = false;
+            }
+            if !r.forced.is_empty() {
+                s.forced_at = Some(now);
+                s.forced.extend(r.forced.iter().cloned());
+            }
+            if !r.stopped.is_empty() && s.forced_at.is_some() {
+                s.stopped_after_forced = true;
+            }
+            if !r.released.is_empty() {
+                stop.store(true, Ordering::SeqCst);
+            }
+        };
+        TEST_DEFEAT.with(|d| d.set(defeat));
+        crate::native_deploy::run_scaled(&spec, &deps, &stop, &observe, fast).unwrap();
+        TEST_DEFEAT.with(|d| d.set(None));
+        stop.store(true, Ordering::SeqCst);
+        w.join().unwrap();
+        let s = seen.into_inner().unwrap();
+        DrainRun {
+            gap_ms: s
+                .forced_at
+                .unwrap()
+                .duration_since(s.drain_at.unwrap())
+                .as_millis(),
+            forced: s.forced,
+            held_while_claimed: s.held,
+            stopped_after_forced: s.stopped_after_forced,
+            running_after: dbl.running().len(),
+        }
+    }
+
+    /// The grace assertion of the drain test: never forced before `drain_grace`. The observation of the drain can
+    /// trail the drain's own clock reading by a pass, so a 100 ms margin is allowed.
+    fn grace_held(r: &DrainRun) -> bool {
+        r.gap_ms + 100 >= u128::from(GRACE_SECS) * 1000
+    }
+
+    #[test]
+    fn a_drain_with_a_live_claim_is_not_forced_before_drain_grace_and_is_forced_after_it() {
+        let r = drain_with_a_live_claim(None);
+        assert!(
+            grace_held(&r),
+            "forced {} ms after the drain began, before drain_grace",
+            r.gap_ms
+        );
+        assert!(
+            r.held_while_claimed,
+            "nothing is stopped under a live claim before the grace"
+        );
+        assert_eq!(r.forced.len(), 1);
+        assert!(
+            r.forced[0].0.starts_with("replica/shop/render/"),
+            "{:?}",
+            r.forced
+        );
+        assert_eq!(
+            r.forced[0].1,
+            vec!["t9".to_owned()],
+            "the abandoned claims are the ones reported"
+        );
+        assert!(
+            r.stopped_after_forced,
+            "the replica is stopped only after the forced finish"
+        );
+        assert_eq!(r.running_after, 0, "the replica set is at min");
+    }
+
+    #[test]
+    fn defeat_run_without_the_drain_grace_wait_a_live_claim_is_abandoned_early() {
+        let r = drain_with_a_live_claim(Some(
+            melt_runtime::scheduler_controller::Defeat::NoDrainGrace,
+        ));
+        assert_eq!(r.forced.len(), 1, "the claim is still abandoned");
+        assert!(
+            !grace_held(&r),
+            "with the grace removed the forced drain came {} ms after the drain began, so the grace assertion fails",
+            r.gap_ms
         );
     }
 }

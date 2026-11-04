@@ -620,10 +620,7 @@ fn parse_scale(what: &str, v: &Value) -> Result<ScaleSpec, String> {
         return Err(format!("{what} scale: max must be at least 1"));
     }
     if s.min > s.max {
-        return Err(format!(
-            "{what} scale: min {} exceeds max {}",
-            s.min, s.max
-        ));
+        return Err(format!("{what} scale: min {} exceeds max {}", s.min, s.max));
     }
     if s.slots_per_replica == Some(0) || s.idle_after_secs == Some(0) {
         return Err(format!(
@@ -649,9 +646,9 @@ fn parse_queue_api(v: &Value) -> Result<QueueApiConn, String> {
     let mut qf = Fields::new("queue_api", v)?;
     let address = qf.required("address")?;
     let c = QueueApiConn {
-        address: address
-            .parse()
-            .map_err(|_| format!("queue_api: address {address:?} must be an IP address and port"))?,
+        address: address.parse().map_err(|_| {
+            format!("queue_api: address {address:?} must be an IP address and port")
+        })?,
         server_name: qf.required("server_name")?,
         tenant: qf.required("tenant")?,
         ca_file: PathBuf::from(qf.required("ca_file")?),
@@ -2372,5 +2369,159 @@ mod tests {
         assert!(cli(&["/nonexistent/spec.yaml".into()])
             .unwrap_err()
             .contains("cannot read"));
+    }
+
+    // ---- worker scaling: `scale` and `drain_grace` (feature melt-deploy-worker-scaling) ------------------------
+
+    const QUEUE_API: &str = "queue_api: {address: '127.0.0.1:7443', server_name: api.internal, tenant: tenant_a, ca_file: /srv/ca.pem, cert_file: /srv/ctl.pem, key_file: /srv/ctl.key}\n";
+
+    fn scaled_text(top: &str, service_extra: &str) -> String {
+        format!(
+            "release: r1\n{top}runtime:\n  root: /srv/melt\n  cgroup: /sys/fs/cgroup/melt\nservices:\n  - name: render\n    image: registry.example/render:1@{DIGEST}\n    entrypoint: [/worker]\n{service_extra}"
+        )
+    }
+
+    fn native_top() -> String {
+        format!("provider: fastenv\ntier: grant\nfastenv: {{socket: /srv/fastenv.sock, token_file: /srv/fastenv.token, deployment: shop}}\n{QUEUE_API}")
+    }
+
+    #[test]
+    fn scale_and_drain_grace_parse_with_provider_fastenv_and_tier_grant() {
+        let s = Spec::parse(&scaled_text(
+            &native_top(),
+            "    profile: native-worker\n    scale: {agent_type: render_jobs, min: 1, max: 4, slots_per_replica: 2, idle_after_secs: 90}\n    drain_grace: 45\n",
+        ))
+        .unwrap();
+        let w = &s.services[0];
+        assert_eq!(
+            w.native.scale,
+            Some(ScaleSpec {
+                agent_type: Some("render_jobs".into()),
+                min: 1,
+                max: 4,
+                slots_per_replica: Some(2),
+                idle_after_secs: Some(90),
+            })
+        );
+        assert_eq!(w.native.drain_grace_secs, Some(45));
+        let q = s.queue_api.as_ref().unwrap();
+        assert_eq!(q.address, "127.0.0.1:7443".parse().unwrap());
+        assert_eq!(q.tenant, "tenant_a");
+        assert_eq!(q.server_name, "api.internal");
+
+        // min defaults to 0, the other keys to the scheduler's defaults.
+        let s = Spec::parse(&scaled_text(
+            &native_top(),
+            "    profile: native-worker\n    scale: {max: 2}\n",
+        ))
+        .unwrap();
+        let sc = s.services[0].native.scale.as_ref().unwrap();
+        assert_eq!((sc.min, sc.max, sc.agent_type.as_deref()), (0, 2, None));
+        assert_eq!(s.services[0].native.drain_grace_secs, None);
+    }
+
+    #[test]
+    fn scale_or_drain_grace_without_provider_fastenv_is_refused_by_field_name() {
+        let e = Spec::parse(&scaled_text("", "    scale: {min: 0, max: 2}\n")).unwrap_err();
+        assert!(e.contains("scale needs provider: fastenv"), "{e}");
+        assert!(e.contains("service render"), "{e}");
+        assert!(!e.contains("drain_grace"), "{e}");
+
+        let e = Spec::parse(&scaled_text("", "    drain_grace: 30\n")).unwrap_err();
+        assert!(e.contains("drain_grace needs provider: fastenv"), "{e}");
+
+        let e = Spec::parse(&scaled_text(
+            QUEUE_API,
+            "    scale: {min: 0, max: 2}\n    drain_grace: 30\n",
+        ))
+        .unwrap_err();
+        assert!(e.contains("scale needs provider: fastenv"), "{e}");
+    }
+
+    #[test]
+    fn unknown_scale_keys_and_impossible_bounds_are_refused() {
+        for (extra, want) in [
+            (
+                "    scale: {min: 0, max: 2, burst: 9}\n",
+                "service render scale: unknown field burst",
+            ),
+            ("    scale: {min: 3, max: 2}\n", "min 3 exceeds max 2"),
+            ("    scale: {min: 0}\n", "max is required"),
+            ("    scale: {max: 0}\n", "max must be at least 1"),
+            ("    scale: {max: 2, slots_per_replica: 0}\n", "above zero"),
+            ("    scale: {max: 2, agent_type: 'a b'}\n", "agent_type"),
+            (
+                "    scale: {max: 2}\n    drain_grace: 0\n",
+                "drain_grace must be at least 1",
+            ),
+            (
+                "    scale: {max: 2}\n    drain_grace: soon\n",
+                "drain_grace must be a whole number",
+            ),
+            ("    scale: [1, 2]\n", "scale must be a mapping"),
+        ] {
+            let e = Spec::parse(&scaled_text(
+                &native_top(),
+                &format!("    profile: native-worker\n{extra}"),
+            ))
+            .unwrap_err();
+            assert!(e.contains(want), "{extra:?}: {e}");
+        }
+    }
+
+    #[test]
+    fn drain_grace_needs_scale_and_scale_and_queue_api_need_each_other() {
+        let native_no_queue = "provider: fastenv\ntier: grant\nfastenv: {socket: /srv/fastenv.sock, token_file: /srv/fastenv.token, deployment: shop}\n";
+        let e = Spec::parse(&scaled_text(
+            native_no_queue,
+            "    profile: native-worker\n    drain_grace: 30\n",
+        ))
+        .unwrap_err();
+        assert!(e.contains("drain_grace needs scale"), "{e}");
+
+        let e = Spec::parse(&scaled_text(
+            native_no_queue,
+            "    profile: native-worker\n    scale: {max: 2}\n",
+        ))
+        .unwrap_err();
+        assert!(e.contains("needs a queue_api section"), "{e}");
+
+        let e =
+            Spec::parse(&scaled_text(&native_top(), "    profile: native-worker\n")).unwrap_err();
+        assert!(
+            e.contains("queue_api section needs a service with scale"),
+            "{e}"
+        );
+
+        let bad = native_top().replace("/srv/ca.pem", "ca.pem");
+        let e = Spec::parse(&scaled_text(
+            &bad,
+            "    profile: native-worker\n    scale: {max: 2}\n",
+        ))
+        .unwrap_err();
+        assert!(e.contains("absolute"), "{e}");
+    }
+
+    #[test]
+    fn a_job_cannot_scale() {
+        let text = format!(
+            "{}jobs:\n  - name: seed\n    image: registry.example/render:1@{DIGEST}\n    scale: {{max: 2}}\n",
+            native_top()
+        );
+        let e = Spec::parse(&scaled_text(
+            &text,
+            "    profile: native-worker\n    scale: {max: 2}\n",
+        ))
+        .unwrap_err();
+        assert!(e.contains("a job has no native provider fields"), "{e}");
+    }
+
+    #[test]
+    fn a_spec_without_scale_parses_exactly_as_before() {
+        let s = Spec::parse(&spec_text("")).unwrap();
+        assert!(s.queue_api.is_none());
+        assert!(s.services[0].native.scale.is_none());
+        assert!(s.services[0].native.drain_grace_secs.is_none());
+        assert_eq!(s.services[0].native, NativeFields::default());
     }
 }

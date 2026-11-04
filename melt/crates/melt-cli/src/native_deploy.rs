@@ -226,7 +226,11 @@ pub fn scale_config(w: &Workload) -> Option<ScaleConfig> {
 
 /// Where the scheduler of one scaled service keeps its restart budget, ledger and controller epochs.
 pub fn scheduler_dir(spec: &Spec, service: &str) -> PathBuf {
-    let deployment = spec.fastenv.as_ref().map(|c| c.deployment.as_str()).unwrap_or("-");
+    let deployment = spec
+        .fastenv
+        .as_ref()
+        .map(|c| c.deployment.as_str())
+        .unwrap_or("-");
     spec.root
         .join("native")
         .join(format!("{deployment}.scheduler"))
@@ -235,7 +239,11 @@ pub fn scheduler_dir(spec: &Spec, service: &str) -> PathBuf {
 
 /// The file `melt deploy stop` writes to ask the running scheduler loops of a deployment to stop.
 pub fn stop_request(spec: &Spec) -> PathBuf {
-    let deployment = spec.fastenv.as_ref().map(|c| c.deployment.as_str()).unwrap_or("-");
+    let deployment = spec
+        .fastenv
+        .as_ref()
+        .map(|c| c.deployment.as_str())
+        .unwrap_or("-");
     spec.root
         .join("native")
         .join(format!("{deployment}.scheduler"))
@@ -248,20 +256,29 @@ fn session_id(deployment: &str, service: &str) -> String {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let d = Sha256::digest(format!("{deployment}/{service}/{}/{nanos}", std::process::id()));
+    let d = Sha256::digest(format!(
+        "{deployment}/{service}/{}/{nanos}",
+        std::process::id()
+    ));
     let mut b = [0u8; 16];
     b.copy_from_slice(&d[..16]);
     b[6] = (b[6] & 0x0f) | 0x40;
     b[8] = (b[8] & 0x3f) | 0x80;
     let h: String = b.iter().map(|x| format!("{x:02x}")).collect();
-    format!("{}-{}-{}-{}-{}", &h[0..8], &h[8..12], &h[12..16], &h[16..20], &h[20..32])
+    format!(
+        "{}-{}-{}-{}-{}",
+        &h[0..8],
+        &h[8..12],
+        &h[12..16],
+        &h[16..20],
+        &h[20..32]
+    )
 }
 
 /// The scheduler wiring of every scaled service of a native spec. Every refusal is returned at once.
 pub fn wire_configs(spec: &Spec) -> Result<Vec<WireConfig>, Vec<String>> {
-    let selection =
-        melt_runtime::native::select(spec.provider.as_deref(), spec.tier.as_deref())
-            .map_err(|e| vec![format!("provider: {e}")])?;
+    let selection = melt_runtime::native::select(spec.provider.as_deref(), spec.tier.as_deref())
+        .map_err(|e| vec![format!("provider: {e}")])?;
     let Selection::Native { tier, .. } = &selection else {
         return Err(vec!["scale: needs provider: fastenv and tier: grant".into()]);
     };
@@ -460,7 +477,9 @@ pub fn stop(spec: &Spec) -> Result<Vec<String>, String> {
     fs::write(&path, b"stop\n").map_err(|e| format!("cannot write {}: {e}", path.display()))?;
     let mut lines: Vec<String> = scaled
         .iter()
-        .map(|s| format!("{s}: the scheduler loop was asked to stop; its replicas stay as they are"))
+        .map(|s| {
+            format!("{s}: the scheduler loop was asked to stop; its replicas stay as they are")
+        })
         .collect();
     if spec.services.len() > scaled.len() {
         lines.push("unscaled native services are not stopped: the native provider stops only an exact incarnation, never by service name".into());
@@ -635,5 +654,124 @@ mod tests {
             RollbackClaim::Data
         );
         assert!(Spec::parse(&text(NATIVE_TOP, "    rollback: everything\n")).is_err());
+    }
+
+    // ---- worker scaling (feature melt-deploy-worker-scaling) ---------------------------------------------------
+
+    const QUEUE_API: &str = "queue_api: {address: '127.0.0.1:7443', server_name: api.internal, tenant: tenant_a, ca_file: /srv/ca.pem, cert_file: /srv/ctl.pem, key_file: /srv/ctl.key}\n";
+
+    fn scaled(svc_extra: &str) -> Spec {
+        Spec::parse(&format!(
+            "release: r1\n{NATIVE_TOP}{QUEUE_API}runtime:\n  root: /srv/melt\n  cgroup: /sys/fs/cgroup/melt\nservices:\n  - name: web\n    image: registry.example/web:1@{DIGEST}\n    entrypoint: [/web]\n    health: {{kind: tcp, port: 8080}}\n    profile: native-service\n  - name: render\n    image: registry.example/render:1@{DIGEST}\n    entrypoint: [/worker]\n    profile: native-worker\n    egress: [queue-api]\n{svc_extra}"
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn spec_scale_maps_to_the_wire_and_scale_config_field_by_field() {
+        let s = scaled(
+            "    memory_mb: 256\n    pids: 48\n    scale: {agent_type: render_jobs, min: 1, max: 4, slots_per_replica: 3, idle_after_secs: 90}\n    drain_grace: 45\n",
+        );
+        let cfgs = wire_configs(&s).unwrap();
+        assert_eq!(cfgs.len(), 1, "only the scaled service is wired");
+        let c = &cfgs[0];
+        assert!(matches!(c.selection, Selection::Native { ref tier, .. } if tier == "grant"));
+        assert_eq!(c.service, "render");
+        assert_eq!(c.deployment, "shop");
+        assert_eq!(c.principal, SCHEDULER_PRINCIPAL);
+        assert_eq!(c.generation, 1);
+        assert!(fastenv::backend::SessionId::parse(&c.session).is_ok());
+        assert_eq!(c.orphans, OrphanPolicy::Report);
+        assert_eq!(
+            c.state_dir,
+            PathBuf::from("/srv/melt/native/shop.scheduler/render")
+        );
+        let k = &c.scale;
+        assert_eq!(k.agent_type, "render_jobs");
+        assert_eq!((k.min, k.max), (1, 4));
+        assert_eq!(k.slots_per_replica, 3);
+        assert_eq!(k.idle_after_ms, 90_000);
+        assert_eq!(
+            k.drain_grace_ms, 45_000,
+            "drain_grace maps to drain_grace_ms"
+        );
+        assert_eq!(
+            crate::scheduler_wiring::launcher_stop_grace_secs(k),
+            45,
+            "drain_grace maps to the launcher's stop_grace_secs"
+        );
+        assert_eq!(k.memory_bytes, 256 * MIB);
+        assert_eq!(k.pids, 48);
+        // The template is the service's own native mapping.
+        assert_eq!(c.template.profile, "native-worker");
+        assert_eq!(c.template.command, vec!["/worker"]);
+        assert_eq!(c.template.network.egress, vec!["queue-api"]);
+        assert_eq!(c.template.tier, "grant");
+
+        // Defaults: agent type is the service name, the scheduler's own defaults for the rest.
+        let s = scaled("    scale: {max: 2}\n");
+        let k = &wire_configs(&s).unwrap()[0].scale;
+        let d = ScaleConfig::new("render", 0, 2);
+        assert_eq!(k.agent_type, "render");
+        assert_eq!(
+            (
+                k.min,
+                k.slots_per_replica,
+                k.idle_after_ms,
+                k.drain_grace_ms,
+                k.memory_bytes,
+                k.pids
+            ),
+            (
+                d.min,
+                d.slots_per_replica,
+                d.idle_after_ms,
+                d.drain_grace_ms,
+                d.memory_bytes,
+                d.pids
+            )
+        );
+        assert_eq!(crate::scheduler_wiring::launcher_stop_grace_secs(k), 30);
+    }
+
+    #[test]
+    fn a_scaled_service_is_left_to_the_scheduler_and_never_deployed_by_name() {
+        let s = scaled("    scale: {max: 2}\n");
+        let d = desired(&s).unwrap();
+        let names: Vec<&str> = d.services.iter().map(|x| x.name.as_str()).collect();
+        assert_eq!(names, vec!["web"]);
+        // A scaled service with a field the native provider cannot map is still refused by name.
+        let s = scaled("    scale: {max: 2}\n    user: '1000'\n");
+        assert!(desired(&s)
+            .unwrap_err()
+            .iter()
+            .any(|r| r.starts_with("services.render.user")));
+        assert!(wire_configs(&s)
+            .err()
+            .unwrap()
+            .iter()
+            .any(|r| r.starts_with("services.render.user")));
+    }
+
+    #[test]
+    fn stop_asks_the_loop_to_stop_and_an_unscaled_native_spec_stays_refused() {
+        let dir = std::env::temp_dir().join(format!("melt-scale-stop-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut s = scaled("    scale: {max: 2}\n");
+        s.root = dir.clone();
+        let lines = stop(&s).unwrap();
+        assert!(stop_request(&s).exists());
+        assert!(lines
+            .iter()
+            .any(|l| l.starts_with("render: the scheduler loop was asked to stop")));
+        assert!(lines
+            .iter()
+            .any(|l| l.contains("unscaled native services are not stopped")));
+        let _ = fs::remove_dir_all(&dir);
+
+        let plain = Spec::parse(&text(NATIVE_TOP, "    profile: native-service\n")).unwrap();
+        assert!(stop(&plain)
+            .unwrap_err()
+            .contains("stops only an exact incarnation"));
     }
 }
