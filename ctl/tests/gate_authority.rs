@@ -416,7 +416,10 @@ fn gate_commands_are_decided_by_flowd_only() {
         );
         plain += usize::from(!gate_names.contains(&name));
     }
-    assert!(plain > 20, "the helper listed only {plain} non-gate commands");
+    assert!(
+        plain > 20,
+        "the helper listed only {plain} non-gate commands"
+    );
 }
 
 /// The classifier is complete: every gate command it names is a subcommand
