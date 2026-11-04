@@ -257,7 +257,7 @@ fn main() -> ExitCode {
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage: melt new <name> [--backend-only] | melt new --adopt <dir> [--name <name>] [--backend-only] | melt check [--strict] | melt init-host --port N --out DIR [flags] | melt deploy [status|stop] <spec.yaml> | melt deploy import-compose|export-compose <file> | melt native-default-gate [--base SHA] | melt migrate seed|check|status [--file db/seed.json] | melt prune report --port N [flags] | melt doctor [dir] | melt lint-tests [dir] | melt fixtures check [dir] | melt new-upgrade <name> | melt runbook validate <file> | melt runbook emit <name> | melt runbook todo <step-id> | melt runbook step|gate|attest|status | melt telemetry top|findings|search|trace|explain|changes|metrics (see melt/docs/debugging.md)"
+        "usage: melt new <name> [--backend-only] [--ci github|forgectl] | melt new --adopt <dir> [--name <name>] [--backend-only] [--ci github|forgectl] | melt check [--strict] | melt init-host --port N --out DIR [flags] | melt deploy [status|stop] <spec.yaml> | melt deploy import-compose|export-compose <file> | melt native-default-gate [--base SHA] | melt migrate seed|check|status [--file db/seed.json] | melt prune report --port N [flags] | melt doctor [dir] | melt lint-tests [dir] | melt fixtures check [dir] | melt new-upgrade <name> | melt runbook validate <file> | melt runbook emit <name> | melt runbook todo <step-id> | melt runbook step|gate|attest|status | melt telemetry top|findings|search|trace|explain|changes|metrics (see melt/docs/debugging.md)"
     );
     ExitCode::from(2)
 }
@@ -302,11 +302,16 @@ fn run_runbook(sub: &str, rest: &[String]) -> ExitCode {
 
 /// Reads `--melt-git <url>`, and `--melt-tag <tag>` or `--melt-rev <sha>`, after the app name. With no pin flag the
 /// default is `new::DEFAULT_MELT_TAG`. Anything else is refused.
-fn new_source(rest: &[String]) -> Result<new::MeltSource, String> {
+fn new_source(rest: &[String]) -> Result<(new::MeltSource, new::CiMode), String> {
     let mut melt = new::MeltSource::default();
+    let mut ci = new::CiMode::default();
     let mut it = rest.iter();
     while let Some(flag) = it.next() {
         let slot = match flag.as_str() {
+            "--ci" => {
+                ci = new::CiMode::parse(it.next().ok_or("--ci needs a value")?)?;
+                continue;
+            }
             "--melt-git" => &mut melt.git,
             "--melt-tag" | "--melt-rev" => {
                 let value = it.next().cloned().ok_or(format!("{flag} needs a value"))?;
@@ -321,7 +326,7 @@ fn new_source(rest: &[String]) -> Result<new::MeltSource, String> {
         };
         *slot = it.next().cloned().ok_or(format!("{flag} needs a value"))?;
     }
-    Ok(melt)
+    Ok((melt, ci))
 }
 
 /// The valid_name rule, quoted in every name error.
@@ -388,7 +393,7 @@ fn run_new(rest: &[String]) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let melt = match new_source(&parsed.source) {
+    let (melt, ci) = match new_source(&parsed.source) {
         Ok(m) => m,
         Err(e) => {
             eprintln!("error: {e}");
@@ -401,7 +406,7 @@ fn run_new(rest: &[String]) -> ExitCode {
                 eprintln!("error: {NAME_RULE}");
                 return ExitCode::from(2);
             }
-            match new::generate_with(Path::new(name), name, &melt, parsed.backend_only) {
+            match new::generate_with(Path::new(name), name, &melt, parsed.backend_only, ci) {
                 Ok(()) => {
                     println!("created {name}");
                     lock_new_app(Path::new(name));
@@ -413,14 +418,26 @@ fn run_new(rest: &[String]) -> ExitCode {
                 }
             }
         }
-        (None, Some(dir)) => adopt(dir, parsed.app_name.as_deref(), &melt, parsed.backend_only),
+        (None, Some(dir)) => adopt(
+            dir,
+            parsed.app_name.as_deref(),
+            &melt,
+            parsed.backend_only,
+            ci,
+        ),
         (None, None) => usage(),
     }
 }
 
 /// `melt new --adopt <dir>`: the name is `--name` or the directory's own name (`.` and a trailing slash resolve).
 /// It writes no `Cargo.lock`: the adopted repo may hold its own, so the closing line tells the user to make one.
-fn adopt(dir: &str, name: Option<&str>, melt: &new::MeltSource, backend_only: bool) -> ExitCode {
+fn adopt(
+    dir: &str,
+    name: Option<&str>,
+    melt: &new::MeltSource,
+    backend_only: bool,
+    ci: new::CiMode,
+) -> ExitCode {
     let root = Path::new(dir);
     if !root.is_dir() {
         eprintln!("error: --adopt {dir}: not an existing directory");
@@ -443,7 +460,7 @@ fn adopt(dir: &str, name: Option<&str>, melt: &new::MeltSource, backend_only: bo
         eprintln!("error: app name `{name}` is invalid: {NAME_RULE}; pass --name <name>");
         return ExitCode::from(2);
     }
-    match new::adopt(root, &name, melt, backend_only) {
+    match new::adopt(root, &name, melt, backend_only, ci) {
         Ok(skipped) => {
             println!("adopted {dir} as {name}");
             if !skipped.is_empty() {
@@ -489,9 +506,28 @@ mod tests {
             let dir =
                 std::env::temp_dir().join(format!("melt-new-flags-{tag}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
-            let melt = new_source(&args(flags)).unwrap();
-            new::generate(&dir.join("demo"), "demo", &melt).unwrap();
+            let (melt, ci) = new_source(&args(flags)).unwrap();
+            new::generate_with(&dir.join("demo"), "demo", &melt, false, ci).unwrap();
             dir
+        }
+
+        /// Every file under `root`, by relative path, with its bytes.
+        fn tree(root: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+            let mut out = Vec::new();
+            let mut stack = vec![root.to_path_buf()];
+            while let Some(dir) = stack.pop() {
+                for entry in std::fs::read_dir(&dir).unwrap() {
+                    let path = entry.unwrap().path();
+                    if path.is_dir() {
+                        stack.push(path);
+                    } else {
+                        let bytes = std::fs::read(&path).unwrap();
+                        out.push((path.strip_prefix(root).unwrap().to_path_buf(), bytes));
+                    }
+                }
+            }
+            out.sort();
+            out
         }
 
         fn core_manifest(dir: &Path) -> String {
@@ -550,6 +586,45 @@ mod tests {
         fn a_pin_flag_without_a_value_is_refused() {
             assert!(new_source(&args(&["--melt-rev"])).is_err());
             assert!(new_source(&args(&["--melt-tag"])).is_err());
+        }
+
+        /// No `--ci` and `--ci github` write byte-identical trees with the GitHub workflows, and doctor finds no error in
+        /// either.
+        #[test]
+        fn no_ci_flag_and_ci_github_write_the_same_tree() {
+            let plain = scaffold("ci-none", &[]);
+            let github = scaffold("ci-github", &["--ci", "github"]);
+            let (a, b) = (tree(&plain.join("demo")), tree(&github.join("demo")));
+            assert!(!a.is_empty());
+            assert!(a.iter().any(|(p, _)| p.starts_with(".github/workflows")
+                && p.extension().is_some_and(|e| e == "yml")));
+            assert!(a == b, "the two trees differ");
+            for dir in [&plain, &github] {
+                let bin = dir.join("bin");
+                std::fs::create_dir_all(&bin).unwrap();
+                for t in ["git", "cargo", "docker"] {
+                    std::fs::write(bin.join(t), "").unwrap();
+                }
+                let errors: Vec<String> = crate::doctor::check(&dir.join("demo"), &[bin])
+                    .into_iter()
+                    .filter(|f| f.level == crate::doctor::Level::Error)
+                    .map(|f| f.message)
+                    .collect();
+                assert_eq!(errors, Vec::<String>::new(), "{}", dir.display());
+            }
+            let _ = std::fs::remove_dir_all(&plain);
+            let _ = std::fs::remove_dir_all(&github);
+        }
+
+        #[test]
+        fn the_ci_flag_takes_github_or_forgectl_only() {
+            assert_eq!(
+                new_source(&args(&["--ci", "forgectl"])).unwrap().1,
+                new::CiMode::Forgectl
+            );
+            assert_eq!(new_source(&args(&[])).unwrap().1, new::CiMode::Github);
+            assert!(new_source(&args(&["--ci", "bogus"])).is_err());
+            assert!(new_source(&args(&["--ci"])).is_err());
         }
     }
 }

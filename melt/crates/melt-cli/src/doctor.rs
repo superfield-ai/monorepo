@@ -1,6 +1,8 @@
 //! `melt doctor`: check that a repository has the process machinery the blueprint asks for (PROCESS-C-003 to C-006,
 //! C-020 to C-024, C-028 to C-031). It reads files. It cannot see GitHub, so whether the ruleset is applied and whether
 //! each check name has run once (C-022, C-024, C-031) is reported as a reminder, never as a pass.
+//! A tree with `.forgectl.yaml` is a forgectl-mode app (`melt new --ci forgectl`): doctor checks the forgectl config and
+//! its gate script in place of `.github/`, and refuses any GitHub workflow file there.
 
 use serde_json::Value;
 use std::fs;
@@ -21,6 +23,19 @@ pub const CHECKS: &[(&str, &str)] = &[
     ("issue-checklist", "pr-issue-checklist.yml"),
     ("conflicts", "pr-conflicts.yml"),
     ("single-issue", "pr-single-issue.yml"),
+];
+
+/// A forgectl-mode app's config, and the gate script its `ci.command` must run.
+pub const FORGECTL_CONFIG: &str = ".forgectl.yaml";
+pub const GATE_SCRIPT: &str = "scripts/ci-gates.sh";
+
+/// The checks a forgectl-mode gate script runs, each with the cargo command its GitHub workflow runs.
+pub const GATE_CHECKS: &[(&str, &str)] = &[
+    ("build", "cargo build --workspace"),
+    ("lint", "cargo clippy --workspace --all-targets"),
+    ("format", "cargo fmt --all -- --check"),
+    ("unit", "cargo test --workspace --lib"),
+    ("integration", "cargo test --workspace --tests"),
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -231,16 +246,76 @@ fn check_next_prompt(root: &Path, out: &mut Out) {
     }
 }
 
-/// Check a repository at `root`. `path_dirs` are the directories searched for tools.
-pub fn check(root: &Path, path_dirs: &[PathBuf]) -> Vec<Finding> {
-    let mut out = Out(Vec::new());
-    for tool in ["git", "cargo", "docker"] {
-        if !has_tool(tool, path_dirs) {
-            out.error(format!("{tool} is not on the PATH"));
+fn is_executable(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::metadata(path).is_ok_and(|m| m.permissions().mode() & 0o111 != 0)
+    }
+    #[cfg(not(unix))]
+    {
+        path.is_file()
+    }
+}
+
+/// Forgectl mode: `.forgectl.yaml` parses and its `ci.command` runs the gate script, the gate script is executable and
+/// runs every check, and no GitHub workflow file sits beside them.
+fn check_forgectl(root: &Path, out: &mut Out) {
+    let rel = FORGECTL_CONFIG;
+    match read(root, rel) {
+        None => out.error(format!("{rel} cannot be read")),
+        Some(text) if text.trim().is_empty() => out.error(format!(
+            "{rel} is empty, so forgectl has no ci.command to run"
+        )),
+        Some(text) => match yaml(&text) {
+            None => out.error(format!("{rel} is not valid YAML")),
+            Some(config) => match config.pointer("/ci/command").and_then(Value::as_str) {
+                None => out.error(format!("{rel} has no ci.command, so forgectl runs no gate")),
+                Some(cmd) if !cmd.split_whitespace().any(|w| w == GATE_SCRIPT) => out.error(
+                    format!("{rel}: ci.command is {cmd:?}, which does not run {GATE_SCRIPT}"),
+                ),
+                Some(_) => {}
+            },
+        },
+    }
+    let gate = root.join(GATE_SCRIPT);
+    match read(root, GATE_SCRIPT) {
+        None => out.error(format!(
+            "{GATE_SCRIPT} is missing, so ci.command has no gate to run"
+        )),
+        Some(text) => {
+            if !is_executable(&gate) {
+                out.error(format!("{GATE_SCRIPT} is not executable"));
+            }
+            for (check, command) in GATE_CHECKS {
+                if !text.contains(command) {
+                    out.error(format!(
+                        "{GATE_SCRIPT} does not run `{command}`, so the {check} check is missing"
+                    ));
+                }
+            }
         }
     }
+    let workflows = ".github/workflows";
+    let mut found: Vec<String> = fs::read_dir(root.join(workflows))
+        .into_iter()
+        .flatten()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    if !found.is_empty() {
+        found.sort();
+        out.error(format!(
+            "{workflows} holds {} in a forgectl-mode app; CI runs through {rel} only, so remove them",
+            found.join(", ")
+        ));
+    }
+}
+
+/// GitHub mode: every workflow, the merge queue, the ruleset, and the pull request template.
+fn check_github(root: &Path, out: &mut Out) {
     for (check, file) in CHECKS {
-        check_workflow(root, check, file, &mut out);
+        check_workflow(root, check, file, out);
     }
     let rel = ".github/workflows/merge-queue.yml";
     match read(root, rel).as_deref().and_then(yaml) {
@@ -248,7 +323,7 @@ pub fn check(root: &Path, path_dirs: &[PathBuf]) -> Vec<Finding> {
         Some(_) => out.error(format!("{rel} does not run on merge_group")),
         None => out.error(format!("{rel} is missing or not valid YAML")),
     }
-    check_ruleset(root, &mut out);
+    check_ruleset(root, out);
     match read(root, ".github/PULL_REQUEST_TEMPLATE.md") {
         None => out.error(".github/PULL_REQUEST_TEMPLATE.md is missing"),
         Some(t) => {
@@ -260,9 +335,27 @@ pub fn check(root: &Path, path_dirs: &[PathBuf]) -> Vec<Finding> {
             }
         }
     }
+}
+
+/// Check a repository at `root`. `path_dirs` are the directories searched for tools.
+pub fn check(root: &Path, path_dirs: &[PathBuf]) -> Vec<Finding> {
+    let mut out = Out(Vec::new());
+    for tool in ["git", "cargo", "docker"] {
+        if !has_tool(tool, path_dirs) {
+            out.error(format!("{tool} is not on the PATH"));
+        }
+    }
+    let forgectl = root.join(FORGECTL_CONFIG).exists();
+    if forgectl {
+        check_forgectl(root, &mut out);
+    } else {
+        check_github(root, &mut out);
+    }
     check_hooks(root, &mut out);
     check_next_prompt(root, &mut out);
-    out.warn("this cannot see GitHub: confirm the ruleset is applied and every check name has run once (PROCESS-C-022, C-024, C-031)");
+    if !forgectl {
+        out.warn("this cannot see GitHub: confirm the ruleset is applied and every check name has run once (PROCESS-C-022, C-024, C-031)");
+    }
     out.0
 }
 
@@ -617,6 +710,140 @@ mod tests {
                     && f.message.contains("next-prompt.md does not exist"))
         );
         cleanup(&root);
+    }
+
+    fn forgectl_app(tag: &str) -> (PathBuf, Vec<PathBuf>) {
+        let root = scratch(tag).join("demo");
+        crate::new::generate_with(
+            &root,
+            "demo",
+            &crate::new::MeltSource::default(),
+            false,
+            crate::new::CiMode::Forgectl,
+        )
+        .unwrap();
+        fs::write(root.join("next-prompt.md"), "Do the next thing.\n").unwrap();
+        let bin = fake_bin(&root);
+        (root, bin)
+    }
+
+    #[test]
+    fn a_forgectl_app_passes_with_no_error_and_no_github_reminder() {
+        let (root, bin) = forgectl_app("fg-clean");
+        let found = check(&root, &bin);
+        assert_eq!(errors(&found), Vec::<String>::new());
+        assert!(
+            !found
+                .iter()
+                .any(|f| f.message.contains("cannot see GitHub")),
+            "{found:?}"
+        );
+        cleanup(&root);
+    }
+
+    /// Breaks one forgectl-mode file and expects exactly one error naming the defect. Defeat run: put the file back
+    /// as it was and expect no error again, so the error came from that defect and nothing else.
+    fn forgectl_breaks(tag: &str, rel: &str, edit: impl Fn(&Path), want: &str) {
+        let (root, bin) = forgectl_app(tag);
+        let path = root.join(rel);
+        let saved = fs::read(&path).ok();
+        #[cfg(unix)]
+        let mode = fs::metadata(&path).ok().map(|m| m.permissions());
+        edit(&root);
+        let e = errors(&check(&root, &bin));
+        assert!(
+            e.iter().any(|m| m.contains(want)),
+            "wanted {want:?} in {e:?}"
+        );
+        assert_eq!(e.len(), 1, "one defect gives one error: {e:?}");
+        if path.is_dir() {
+            fs::remove_dir_all(&path).unwrap();
+        } else if path.exists() {
+            fs::remove_file(&path).unwrap();
+        }
+        if let Some(bytes) = saved {
+            fs::write(&path, bytes).unwrap();
+            #[cfg(unix)]
+            fs::set_permissions(&path, mode.unwrap()).unwrap();
+        }
+        assert_eq!(
+            errors(&check(&root, &bin)),
+            Vec::<String>::new(),
+            "restoring {rel} clears the error"
+        );
+        cleanup(&root);
+    }
+
+    #[test]
+    fn each_forgectl_defect_is_reported_once_and_by_name() {
+        forgectl_breaks(
+            "fg-nogate",
+            GATE_SCRIPT,
+            |r| fs::remove_file(r.join(GATE_SCRIPT)).unwrap(),
+            "scripts/ci-gates.sh is missing",
+        );
+        forgectl_breaks(
+            "fg-empty",
+            FORGECTL_CONFIG,
+            |r| fs::write(r.join(FORGECTL_CONFIG), "").unwrap(),
+            ".forgectl.yaml is empty",
+        );
+        forgectl_breaks(
+            "fg-elsewhere",
+            FORGECTL_CONFIG,
+            |r| {
+                rewrite(
+                    r,
+                    FORGECTL_CONFIG,
+                    "bash scripts/ci-gates.sh",
+                    "bash scripts/other.sh",
+                )
+            },
+            "does not run scripts/ci-gates.sh",
+        );
+        forgectl_breaks(
+            "fg-nocommand",
+            FORGECTL_CONFIG,
+            |r| fs::write(r.join(FORGECTL_CONFIG), "format_version: 1\n").unwrap(),
+            "has no ci.command",
+        );
+        forgectl_breaks(
+            "fg-badyaml",
+            FORGECTL_CONFIG,
+            |r| fs::write(r.join(FORGECTL_CONFIG), "ci: [unclosed").unwrap(),
+            ".forgectl.yaml is not valid YAML",
+        );
+        forgectl_breaks(
+            "fg-nolint",
+            GATE_SCRIPT,
+            |r| rewrite(r, GATE_SCRIPT, "cargo clippy", "true clippy"),
+            "the lint check is missing",
+        );
+        #[cfg(unix)]
+        forgectl_breaks(
+            "fg-noexec",
+            GATE_SCRIPT,
+            |r| {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(r.join(GATE_SCRIPT), fs::Permissions::from_mode(0o644)).unwrap()
+            },
+            "is not executable",
+        );
+    }
+
+    #[test]
+    fn a_github_workflow_in_a_forgectl_app_is_an_error() {
+        for (tag, file) in [("fg-wf1", "rust-build.yml"), ("fg-wf2", "anything.txt")] {
+            forgectl_breaks(
+                tag,
+                ".github",
+                |r| {
+                    fs::create_dir_all(r.join(".github/workflows")).unwrap();
+                    fs::write(r.join(".github/workflows").join(file), "on: push\n").unwrap();
+                },
+                &format!(".github/workflows holds {file}"),
+            );
+        }
     }
 
     #[test]

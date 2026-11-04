@@ -174,6 +174,7 @@ Neither file holds a secret.
 - A rollback restores images and configuration. It cannot undo what a new image did to a volume or to the database schema. A schema change goes through the seed job and the migration policy (`docs/engineering-plan.md`, M2).
 - A secret that rotates changes the fingerprint, so the service is redeployed. A rollback to an older release reads the current secret files.
 - A service the spec no longer names keeps running. `melt deploy stop` only stops services in the spec it is given.
+- `melt deploy` creates no schedule. A `schedule` or `schedules` key is an unknown field and is refused before the host is touched. A recurring task is a `cron_schedules` row a person writes through the queue schedule API, fired by the API server's sweep with that person's identity (`docs/design/scheduler.md`, "Recurring schedules", blueprint TQ-P-006 and TQ-X-007).
 - One host. Two frontend instances on separate hosts (ENV-C-021) need more than this.
 - Scheduled jobs and a labeled snapshot before a migration (M9) are not built as deployment configuration. The schedule, webhook and database-event adapters exist as a library (`melt-runtime/src/event_sources.rs`, `docs/design/scheduler.md` "Event sources"). Nothing in `melt deploy` configures or runs them: their syntax, timer, listener and secret storage are owned here and are not built.
 

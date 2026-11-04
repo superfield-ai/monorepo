@@ -1,0 +1,1103 @@
+//! The HTTP API source adapter (blueprint ETL-A-001, ETL-P-001, ETL-P-004, ETL-D-005, ETL-D-006, ETL-X-006).
+//!
+//! The protocol is `melt_http::Client`, the pooled hyper client melt already has (`docs/decisions.md`, 2026-11-04,
+//! melt-etl reads HTTP APIs through melt-http). melt writes only the layer that maps the ETL `Source` trait onto a
+//! paged JSON API:
+//!
+//! - The list endpoint answers `GET <list_url>?after=<position>&limit=<n>` (plus `after_tie=<tie>` when the API
+//!   orders ties by a numeric field) with a JSON array of elements in ascending order. The cursor is the element's
+//!   integer sort position, never a page number or an opaque page token (ETL-X-006).
+//! - Identity is the collection's epoch as the API reports it: a response header, a field of an identity endpoint,
+//!   or a fixed label when the API has no reset notion. It is read at the start of a run and checked again on every
+//!   list response, the HTTP twin of the IMAP adapter's UIDVALIDITY check (ETL-P-004). A change mid-run is
+//!   `SourceError::Contract` and nothing of the changed page is returned.
+//! - The item id is `<identity>:<api id>`, each part escaped like a stream key, so the sink's unique key absorbs a
+//!   re-read (ETL-D-005) and an id that repeats under a new identity is a new item.
+//! - The adapter holds no cursor. `fetch_after` is a pure function of its `after` argument and the API's state. It
+//!   sends only `GET`, never an acknowledge or delete, so the API is never advanced ahead of the journal (ETL-P-001).
+//! - Transport errors, timeouts, HTTP 429 and 5xx are retried inside one call, with backoff doubling from
+//!   `backoff_base` up to `backoff_cap`, honouring `Retry-After` capped by the same cap, at most `max_attempts`
+//!   tries. When the bound is spent the call is `SourceError::Unavailable`. Any other status, a body over
+//!   `max_response_bytes`, or a body that is not a JSON array fails at once, with no retry.
+//! - An element that cannot be used (not an object, no usable id or position, over `max_item_bytes`) is
+//!   `Fetched::Bad`, so the runner's `Config.poison` decides whether to quarantine it or halt (ETL-D-006). A whole
+//!   page that cannot be used is never a poison item.
+//!
+//! Overlap (`Config.overlap`) counts positions, because `Cursor::back` subtracts positions and zeroes the tie. It
+//! suits an API whose position is dense or a stable integer order. An API whose position is sparse, such as a
+//! timestamp, must use a small overlap. `HttpApiConfig::max_overlap` bounds it, and a Melt app calls
+//! `HttpApiSource::check_runner_config` before `Runner::run`.
+//!
+//! An element with no usable position has no place in the order of its own. It is placed just after the element
+//! before it: the previous element's position, with the tie raised by one for each such element in a row. It is
+//! never given a position of its own invention. Without a tie field the API ignores ties, so a later page that
+//! starts at such a cursor returns those elements again, and the ones at or before `after` are skipped there.
+//!
+//! The source is blocking, like `melt-pg` and the IMAP adapter. Each `HttpApiSource` owns a single-threaded tokio
+//! runtime and blocks on it, so it must be called from a blocking thread, never from inside an async task.
+
+use crate::runner::{escape_component, Config};
+use crate::source::{Cursor, Fetched, Item, Source, SourceError};
+use melt_core::Redacted;
+use melt_http::{Bytes, Client, ClientError, Method};
+use serde_json::value::RawValue;
+use serde_json::Value;
+use std::fmt;
+use std::net::IpAddr;
+use std::time::Duration;
+
+/// The hard ceiling on `HttpApiConfig::max_overlap`, in positions.
+pub const MAX_OVERLAP_CEILING: i64 = 10_000;
+/// The largest page the adapter asks for, the runner's own batch ceiling.
+pub const MAX_PAGE_SIZE: usize = 5_000;
+
+/// Where the collection's identity (the epoch) comes from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IdentitySource {
+    /// The API has no reset notion. The label is the epoch for ever, so a reset of the API cannot be detected.
+    Fixed(String),
+    /// A response header the API sets on every list response. `identity()` reads it from a one-item list probe.
+    Header(String),
+    /// `GET url` answers a JSON object whose `field` holds the identity, as a string or an integer. It is read at
+    /// the start of a run and again after every list response.
+    Endpoint { url: String, field: String },
+}
+
+pub struct HttpApiConfig {
+    /// A label for the stream, used in the stream key. Not a URL and not a credential.
+    pub name: String,
+    /// The list endpoint. `after`, `limit` and, with a tie field, `after_tie` are appended as query parameters.
+    pub list_url: String,
+    pub bearer: Option<Redacted<String>>,
+    /// The certificate authorities trusted for `https`, as PEM. There are no system roots.
+    pub trust_pem: Option<Vec<u8>>,
+    pub identity: IdentitySource,
+    /// The element field that holds the API's stable id (a string or an integer).
+    pub id_field: String,
+    /// The element field that holds the non-negative integer sort position.
+    pub position_field: String,
+    /// The element field that holds a non-negative integer tie-breaker, when the API orders ties by one.
+    pub tie_field: Option<String>,
+    /// The most elements asked for in one request.
+    pub page_size: usize,
+    /// The deadline for one request, body included.
+    pub timeout: Duration,
+    /// Tries per request, the first included.
+    pub max_attempts: u32,
+    pub backoff_base: Duration,
+    /// The longest wait between two tries, for the doubling backoff and for `Retry-After` alike.
+    pub backoff_cap: Duration,
+    pub max_response_bytes: usize,
+    /// Largest element accepted. A bigger one is a bad item, and its raw bytes are kept only up to this size.
+    pub max_item_bytes: usize,
+    /// The largest `Config.overlap` this source accepts, in positions. At most `MAX_OVERLAP_CEILING`.
+    pub max_overlap: i64,
+}
+
+impl HttpApiConfig {
+    /// Defaults for everything but the stream name, the list URL and the identity.
+    pub fn new(name: &str, list_url: &str, identity: IdentitySource) -> HttpApiConfig {
+        HttpApiConfig {
+            name: name.into(),
+            list_url: list_url.into(),
+            bearer: None,
+            trust_pem: None,
+            identity,
+            id_field: "id".into(),
+            position_field: "position".into(),
+            tie_field: None,
+            page_size: 100,
+            timeout: Duration::from_secs(30),
+            max_attempts: 5,
+            backoff_base: Duration::from_millis(200),
+            backoff_cap: Duration::from_secs(30),
+            max_response_bytes: 16 * 1024 * 1024,
+            max_item_bytes: 1024 * 1024,
+            max_overlap: 0,
+        }
+    }
+
+    /// Refuses a config the adapter cannot run safely.
+    pub fn check(&self) -> Result<(), String> {
+        if self.name.is_empty() {
+            return Err("name must not be empty".into());
+        }
+        let trusted = self.trust_pem.is_some();
+        check_url("list_url", &self.list_url, trusted)?;
+        if self.list_url.contains('#') {
+            return Err("list_url must not have a fragment".into());
+        }
+        match &self.identity {
+            IdentitySource::Fixed(label) if label.is_empty() => {
+                return Err("the fixed identity label must not be empty".into())
+            }
+            IdentitySource::Header(h) if h.is_empty() => {
+                return Err("the identity header name must not be empty".into())
+            }
+            IdentitySource::Endpoint { url, field } => {
+                check_url("the identity endpoint", url, trusted)?;
+                if field.is_empty() {
+                    return Err("the identity field must not be empty".into());
+                }
+            }
+            _ => {}
+        }
+        if self.id_field.is_empty()
+            || self.position_field.is_empty()
+            || self.tie_field.as_deref() == Some("")
+        {
+            return Err("the id, position and tie field names must not be empty".into());
+        }
+        if self.page_size == 0 || self.page_size > MAX_PAGE_SIZE {
+            return Err(format!("page_size must be 1 to {MAX_PAGE_SIZE}"));
+        }
+        if self.timeout.is_zero() {
+            return Err("timeout must be more than zero".into());
+        }
+        if self.max_attempts == 0 {
+            return Err("max_attempts must be at least 1".into());
+        }
+        if self.backoff_cap < self.backoff_base {
+            return Err("backoff_cap must not be less than backoff_base".into());
+        }
+        if self.max_response_bytes == 0 || self.max_item_bytes == 0 {
+            return Err("max_response_bytes and max_item_bytes must be more than zero".into());
+        }
+        if !(0..=MAX_OVERLAP_CEILING).contains(&self.max_overlap) {
+            return Err(format!("max_overlap must be 0 to {MAX_OVERLAP_CEILING}"));
+        }
+        Ok(())
+    }
+}
+
+impl fmt::Debug for HttpApiConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HttpApiConfig")
+            .field("name", &self.name)
+            .field("list_url", &self.list_url)
+            .field("bearer", &self.bearer)
+            .field("trusted", &self.trust_pem.is_some())
+            .field("identity", &self.identity)
+            .field("page_size", &self.page_size)
+            .field("max_attempts", &self.max_attempts)
+            .field("max_overlap", &self.max_overlap)
+            .finish_non_exhaustive()
+    }
+}
+
+fn is_loopback(host: &str) -> bool {
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    host == "localhost" || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Plain `http` goes only to a loopback host, so a bearer token never crosses a network in the clear. `https` needs
+/// the caller's PEM authority.
+fn check_url(what: &str, url: &str, trusted: bool) -> Result<(), String> {
+    if url.is_empty() {
+        return Err(format!("{what} must not be empty"));
+    }
+    let req = melt_http::request(Method::GET, url, melt_http::empty())
+        .map_err(|_| format!("{what} is not a usable URL"))?;
+    let uri = req.uri();
+    let Some(host) = uri.host().filter(|h| !h.is_empty()) else {
+        return Err(format!("{what} has no host"));
+    };
+    match uri.scheme_str() {
+        Some("https") if trusted => Ok(()),
+        Some("https") => Err(format!(
+            "{what} is https, so the config needs trust_pem: there are no system roots"
+        )),
+        Some("http") if is_loopback(host) => Ok(()),
+        Some("http") => Err(format!(
+            "{what} is plain http to {host:?}, which is not loopback, so the bearer token would cross a network in the clear. Use https with trust_pem"
+        )),
+        _ => Err(format!("{what} needs an http or https scheme")),
+    }
+}
+
+/// The wait before retry number `retry` (1 is the first retry): `base` doubled each time, never above `cap`.
+pub fn backoff(base: Duration, cap: Duration, retry: u32) -> Duration {
+    let factor = 1u32
+        .checked_shl(retry.saturating_sub(1))
+        .unwrap_or(u32::MAX);
+    base.saturating_mul(factor).min(cap)
+}
+
+/// `Retry-After` in delta seconds. An HTTP date, or anything else, is ignored and the backoff applies.
+pub fn parse_retry_after(value: &str) -> Option<Duration> {
+    value.trim().parse::<u64>().ok().map(Duration::from_secs)
+}
+
+/// The wait before retry number `retry`: the server's `Retry-After` when it gave one, else the backoff. Either way
+/// never more than `cap`, so a server cannot park the run.
+pub fn retry_delay(
+    base: Duration,
+    cap: Duration,
+    retry: u32,
+    retry_after: Option<&str>,
+) -> Duration {
+    match retry_after.and_then(parse_retry_after) {
+        Some(d) => d.min(cap),
+        None => backoff(base, cap, retry),
+    }
+}
+
+/// `<identity>:<api id>`, each part escaped so neither can forge the separator.
+pub fn item_id(identity: &str, api_id: &str) -> String {
+    format!(
+        "{}:{}",
+        escape_component(identity),
+        escape_component(api_id)
+    )
+}
+
+/// The id of an element that has no usable id of its own, built from where it sits.
+pub fn synthetic_id(identity: &str, position: Option<i64>, cursor: Cursor) -> String {
+    match position {
+        Some(p) => format!("{}:pos{p}", escape_component(identity)),
+        None => format!(
+            "{}:pos{}.{}",
+            escape_component(identity),
+            cursor.position,
+            cursor.tie
+        ),
+    }
+}
+
+/// An identity value as the API reported it. Absent, empty or not UTF-8 is never an epoch.
+pub fn identity_value(what: &str, value: Option<&[u8]>) -> Result<String, SourceError> {
+    let Some(bytes) = value else {
+        return Err(SourceError::Unavailable(format!("{what} is absent")));
+    };
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return Err(SourceError::Unavailable(format!("{what} is not UTF-8")));
+    };
+    if text.trim().is_empty() {
+        return Err(SourceError::Unavailable(format!("{what} is empty")));
+    }
+    Ok(text.to_string())
+}
+
+fn identity_from_json(body: &[u8], field: &str) -> Result<String, SourceError> {
+    let what = format!("identity field {field:?}");
+    let doc: Value = serde_json::from_slice(body).map_err(|e| {
+        SourceError::Unavailable(format!(
+            "the identity response is not JSON (line {}, column {})",
+            e.line(),
+            e.column()
+        ))
+    })?;
+    let text = match doc.get(field) {
+        Some(Value::String(s)) => Some(s.clone()),
+        Some(Value::Number(n)) if n.is_i64() || n.is_u64() => Some(n.to_string()),
+        _ => None,
+    };
+    identity_value(&what, text.as_deref().map(str::as_bytes))
+}
+
+/// The bound on `Config.overlap`.
+pub fn check_overlap(max_overlap: i64, overlap: i64) -> Result<(), String> {
+    if overlap > max_overlap {
+        return Err(format!(
+            "Config.overlap {overlap} is more than this source's max_overlap {max_overlap}"
+        ));
+    }
+    Ok(())
+}
+
+/// What one element is, before it gets its cursor.
+struct Parsed {
+    api_id: Option<String>,
+    position: Result<i64, String>,
+    tie: Result<i64, String>,
+    problem: Option<String>,
+}
+
+fn int_field(obj: &serde_json::Map<String, Value>, field: &str) -> Result<Option<i64>, String> {
+    match obj.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(n)) => match n.as_i64() {
+            Some(v) if v >= 0 => Ok(Some(v)),
+            _ => Err(format!("field {field:?} is not a non-negative integer")),
+        },
+        Some(_) => Err(format!("field {field:?} is not a non-negative integer")),
+    }
+}
+
+fn parse_element(raw: &[u8], cfg: &Classify) -> Parsed {
+    let obj = match serde_json::from_slice::<Value>(raw) {
+        Ok(Value::Object(o)) => o,
+        _ => {
+            return Parsed {
+                api_id: None,
+                position: Err("the element is not a JSON object".into()),
+                tie: Ok(0),
+                problem: Some("the element is not a JSON object".into()),
+            }
+        }
+    };
+    let api_id = match obj.get(&cfg.id_field) {
+        Some(Value::String(s)) if !s.is_empty() => Some(s.clone()),
+        Some(Value::Number(n)) if n.is_i64() || n.is_u64() => Some(n.to_string()),
+        _ => None,
+    };
+    let position = match int_field(&obj, &cfg.position_field) {
+        Ok(Some(p)) => Ok(p),
+        Ok(None) => Err(format!("field {:?} is missing", cfg.position_field)),
+        Err(e) => Err(e),
+    };
+    let tie = match &cfg.tie_field {
+        None => Ok(0),
+        Some(t) => int_field(&obj, t).map(|v| v.unwrap_or(0)),
+    };
+    let mut problems = Vec::new();
+    if api_id.is_none() {
+        problems.push(format!(
+            "field {:?} is missing or not a usable id",
+            cfg.id_field
+        ));
+    }
+    if let Err(e) = &position {
+        problems.push(e.clone());
+    }
+    if let Err(e) = &tie {
+        problems.push(e.clone());
+    }
+    if raw.len() > cfg.max_item_bytes {
+        problems.push(format!(
+            "the element is {} bytes, over max_item_bytes {}",
+            raw.len(),
+            cfg.max_item_bytes
+        ));
+    }
+    Parsed {
+        api_id,
+        position,
+        tie,
+        problem: if problems.is_empty() {
+            None
+        } else {
+            Some(problems.join("; "))
+        },
+    }
+}
+
+/// The parts of the config that classify a page.
+pub struct Classify {
+    pub id_field: String,
+    pub position_field: String,
+    pub tie_field: Option<String>,
+    pub max_item_bytes: usize,
+}
+
+impl Classify {
+    fn of(cfg: &HttpApiConfig) -> Classify {
+        Classify {
+            id_field: cfg.id_field.clone(),
+            position_field: cfg.position_field.clone(),
+            tie_field: cfg.tie_field.clone(),
+            max_item_bytes: cfg.max_item_bytes,
+        }
+    }
+}
+
+/// Turn one page of raw elements into fetched items, strictly after `after` and in order, or a contract error.
+/// `limit` is what was asked for, so a full page that held nothing new is told apart from the end of the stream.
+pub fn classify_page(
+    identity: &str,
+    elements: &[&[u8]],
+    after: Cursor,
+    limit: usize,
+    cfg: &Classify,
+) -> Result<Vec<Fetched>, SourceError> {
+    // Without a tie field the API knows nothing of ties, so placed elements count from the position's own tie 0.
+    let mut anchor = if cfg.tie_field.is_none() {
+        Cursor::new(after.position, 0)
+    } else {
+        after
+    };
+    let mut placed = 0i64;
+    let mut prev = after;
+    let mut out = Vec::with_capacity(elements.len());
+    for raw in elements {
+        let p = parse_element(raw, cfg);
+        let position = p.position.as_ref().ok().copied();
+        let cursor = match (position, &p.tie) {
+            (Some(pos), Ok(tie)) => {
+                anchor = Cursor::new(pos, *tie);
+                placed = 0;
+                anchor
+            }
+            (Some(pos), Err(_)) => {
+                anchor = Cursor::new(pos, 0);
+                placed = 0;
+                anchor
+            }
+            (None, _) => {
+                placed += 1;
+                Cursor::new(anchor.position, anchor.tie.saturating_add(placed))
+            }
+        };
+        let id = match &p.api_id {
+            Some(api) => item_id(identity, api),
+            None => synthetic_id(identity, position, cursor),
+        };
+        if position.is_none() && cursor <= after {
+            // Placed at or before the cursor: the runner has already moved past it on an earlier page.
+            continue;
+        }
+        if cursor <= prev {
+            return Err(SourceError::Contract(format!(
+                "item {id} has cursor {cursor}, which is not after {prev}"
+            )));
+        }
+        prev = cursor;
+        out.push(match p.problem {
+            None => Fetched::Ok(Item {
+                id,
+                cursor,
+                payload: raw.to_vec(),
+            }),
+            Some(reason) => Fetched::Bad {
+                id,
+                cursor,
+                reason,
+                raw: Some(raw[..raw.len().min(cfg.max_item_bytes)].to_vec()),
+            },
+        });
+    }
+    if out.is_empty() && !elements.is_empty() && elements.len() >= limit {
+        return Err(SourceError::Contract(format!(
+            "a full page after {after} held only elements already passed"
+        )));
+    }
+    Ok(out)
+}
+
+/// One response that came back usable.
+struct Got {
+    identity_header: Option<Vec<u8>>,
+    body: Bytes,
+}
+
+enum Try {
+    Again {
+        why: String,
+        retry_after: Option<String>,
+    },
+    Fatal(SourceError),
+}
+
+pub struct HttpApiSource {
+    cfg: HttpApiConfig,
+    // Declared before the runtime, so the pool is dropped while the runtime still exists.
+    client: Client,
+    /// The epoch learned by the last `identity()`. Not a cursor: the adapter keeps no position.
+    identity: Option<String>,
+    rt: tokio::runtime::Runtime,
+}
+
+impl fmt::Debug for HttpApiSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HttpApiSource")
+            .field("cfg", &self.cfg)
+            .field("client", &self.client)
+            .field("identity", &self.identity)
+            .finish()
+    }
+}
+
+impl HttpApiSource {
+    pub fn new(cfg: HttpApiConfig) -> Result<HttpApiSource, String> {
+        cfg.check()?;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .enable_time()
+            .build()
+            .map_err(|e| format!("the HTTP runtime did not start: {e}"))?;
+        let mut builder = Client::builder()
+            .timeout(cfg.timeout)
+            .connect_timeout(cfg.timeout.min(Duration::from_secs(10)));
+        if let Some(pem) = &cfg.trust_pem {
+            builder = builder
+                .trust_pem(pem)
+                .map_err(|e| format!("trust_pem: {e}"))?;
+        }
+        if let Some(token) = &cfg.bearer {
+            builder = builder.bearer(token.expose().clone());
+        }
+        let client = {
+            let _guard = rt.enter();
+            builder.build()
+        };
+        Ok(HttpApiSource {
+            cfg,
+            client,
+            identity: None,
+            rt,
+        })
+    }
+
+    /// Refuses a runner config whose overlap is more than this source allows. Call it before `Runner::run`.
+    pub fn check_runner_config(&self, cfg: &Config) -> Result<(), String> {
+        check_overlap(self.cfg.max_overlap, cfg.overlap)
+    }
+
+    fn list_url(&self, after: Option<Cursor>, limit: usize) -> String {
+        let sep = if self.cfg.list_url.contains('?') {
+            '&'
+        } else {
+            '?'
+        };
+        let limit = limit.clamp(1, self.cfg.page_size);
+        match after {
+            None => format!("{}{sep}limit={limit}", self.cfg.list_url),
+            Some(a) => {
+                let mut url = format!(
+                    "{}{sep}after={}&limit={limit}",
+                    self.cfg.list_url,
+                    a.position.max(0)
+                );
+                if self.cfg.tie_field.is_some() {
+                    url.push_str(&format!("&after_tie={}", a.tie.max(0)));
+                }
+                url
+            }
+        }
+    }
+
+    /// One GET with the retry bound. Only GET is ever sent.
+    fn get(&self, url: &str, what: &str) -> Result<Got, SourceError> {
+        let header = match &self.cfg.identity {
+            IdentitySource::Header(h) => Some(h.as_str()),
+            _ => None,
+        };
+        let mut last = String::new();
+        for attempt in 1..=self.cfg.max_attempts {
+            let once =
+                self.rt
+                    .block_on(once(&self.client, url, header, self.cfg.max_response_bytes));
+            match once {
+                Ok(got) => return Ok(got),
+                Err(Try::Fatal(e)) => {
+                    return Err(match e {
+                        SourceError::Unavailable(m) => {
+                            SourceError::Unavailable(format!("{what}: {m}"))
+                        }
+                        other => other,
+                    })
+                }
+                Err(Try::Again { why, retry_after }) => {
+                    last = why;
+                    if attempt < self.cfg.max_attempts {
+                        std::thread::sleep(retry_delay(
+                            self.cfg.backoff_base,
+                            self.cfg.backoff_cap,
+                            attempt,
+                            retry_after.as_deref(),
+                        ));
+                    }
+                }
+            }
+        }
+        Err(SourceError::Unavailable(format!(
+            "{what} failed {} times, the retry bound: {last}",
+            self.cfg.max_attempts
+        )))
+    }
+
+    fn read_identity(&self) -> Result<String, SourceError> {
+        match &self.cfg.identity {
+            IdentitySource::Fixed(label) => Ok(label.clone()),
+            IdentitySource::Header(h) => {
+                let got = self.get(&self.list_url(None, 1), "the identity probe")?;
+                identity_value(
+                    &format!("identity header {h:?}"),
+                    got.identity_header.as_deref(),
+                )
+            }
+            IdentitySource::Endpoint { url, field } => {
+                let got = self.get(url, "the identity request")?;
+                identity_from_json(&got.body, field)
+            }
+        }
+    }
+
+    fn check_epoch(&self, known: &str, now: &str) -> Result<(), SourceError> {
+        if known != now {
+            return Err(SourceError::Contract(format!(
+                "the collection identity changed from {known:?} to {now:?} during the run"
+            )));
+        }
+        Ok(())
+    }
+
+    /// One list page, checked against the epoch learned at the start, as raw elements.
+    fn page(
+        &mut self,
+        after: Cursor,
+        limit: usize,
+    ) -> Result<(String, Vec<Box<RawValue>>), SourceError> {
+        let known = match &self.identity {
+            Some(k) => k.clone(),
+            None => self.identity()?,
+        };
+        let got = self.get(&self.list_url(Some(after), limit), "the list request")?;
+        match &self.cfg.identity {
+            IdentitySource::Fixed(_) => {}
+            IdentitySource::Header(h) => {
+                let now = identity_value(
+                    &format!("identity header {h:?} on the list response"),
+                    got.identity_header.as_deref(),
+                )?;
+                self.check_epoch(&known, &now)?;
+            }
+            IdentitySource::Endpoint { .. } => {
+                // Read after the page: a change before or during the list call shows here, so a page from a new
+                // stream is never returned under the old epoch.
+                let now = self.read_identity()?;
+                self.check_epoch(&known, &now)?;
+            }
+        }
+        let elements: Vec<Box<RawValue>> = serde_json::from_slice(&got.body).map_err(|e| {
+            SourceError::Unavailable(format!(
+                "the list response is not a JSON array of elements (line {}, column {})",
+                e.line(),
+                e.column()
+            ))
+        })?;
+        Ok((known, elements))
+    }
+
+    fn classified(&mut self, after: Cursor, limit: usize) -> Result<Vec<Fetched>, SourceError> {
+        let (identity, elements) = self.page(after, limit)?;
+        let raws: Vec<&[u8]> = elements.iter().map(|e| e.get().as_bytes()).collect();
+        classify_page(
+            &identity,
+            &raws,
+            after,
+            limit.clamp(1, self.cfg.page_size),
+            &Classify::of(&self.cfg),
+        )
+    }
+}
+
+async fn once(
+    client: &Client,
+    url: &str,
+    identity_header: Option<&str>,
+    max_bytes: usize,
+) -> Result<Got, Try> {
+    let resp = client.get(url, None).await.map_err(|e| match e {
+        ClientError::Timeout | ClientError::Transport(_) => Try::Again {
+            why: e.to_string(),
+            retry_after: None,
+        },
+        other => Try::Fatal(SourceError::Unavailable(other.to_string())),
+    })?;
+    let status = resp.status().as_u16();
+    if status == 429 || (500..600).contains(&status) {
+        return Err(Try::Again {
+            why: format!("HTTP {status}"),
+            retry_after: resp.header("retry-after").map(str::to_owned),
+        });
+    }
+    if !(200..300).contains(&status) {
+        return Err(Try::Fatal(SourceError::Unavailable(format!(
+            "HTTP {status}, which is not retried"
+        ))));
+    }
+    let identity_header = identity_header.and_then(|h| {
+        resp.response
+            .headers()
+            .get(h)
+            .map(|v| v.as_bytes().to_vec())
+    });
+    let body = resp.bytes(max_bytes).await.map_err(|e| match e {
+        ClientError::TooLarge => Try::Fatal(SourceError::Unavailable(format!(
+            "the response body is over max_response_bytes {max_bytes}"
+        ))),
+        ClientError::Timeout | ClientError::Transport(_) => Try::Again {
+            why: e.to_string(),
+            retry_after: None,
+        },
+        other => Try::Fatal(SourceError::Unavailable(other.to_string())),
+    })?;
+    Ok(Got {
+        identity_header,
+        body,
+    })
+}
+
+impl Source for HttpApiSource {
+    fn key(&self) -> String {
+        format!("http:{}", escape_component(&self.cfg.name))
+    }
+
+    fn identity(&mut self) -> Result<String, SourceError> {
+        self.identity = None;
+        let id = self.read_identity()?;
+        self.identity = Some(id.clone());
+        Ok(id)
+    }
+
+    fn fetch_after(&mut self, after: Cursor, limit: usize) -> Result<Vec<Fetched>, SourceError> {
+        self.classified(after, limit)
+    }
+
+    fn enumerate_after(
+        &mut self,
+        after: Cursor,
+        limit: usize,
+    ) -> Result<Vec<(String, Cursor)>, SourceError> {
+        Ok(self
+            .classified(after, limit)?
+            .into_iter()
+            .map(|f| (f.id().to_string(), f.cursor()))
+            .collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cfg(url: &str) -> HttpApiConfig {
+        HttpApiConfig::new("docs", url, IdentitySource::Fixed("v1".into()))
+    }
+
+    fn classify() -> Classify {
+        Classify {
+            id_field: "id".into(),
+            position_field: "position".into(),
+            tie_field: None,
+            max_item_bytes: 64,
+        }
+    }
+
+    #[test]
+    fn config_check_refuses_what_cannot_run_safely() {
+        assert!(cfg("http://127.0.0.1:8080/items").check().is_ok());
+        assert!(cfg("http://localhost/items").check().is_ok());
+        assert!(cfg("http://[::1]:9/items").check().is_ok());
+        let refused = |c: HttpApiConfig, needle: &str| {
+            let e = c.check().expect_err(needle);
+            assert!(e.contains(needle), "{e:?} should name {needle:?}");
+        };
+        refused(cfg(""), "must not be empty");
+        refused(cfg("ftp://127.0.0.1/items"), "http or https");
+        refused(cfg("http://api.example.com/items"), "not loopback");
+        refused(cfg("https://api.example.com/items"), "trust_pem");
+        refused(
+            HttpApiConfig {
+                page_size: 0,
+                ..cfg("http://127.0.0.1/items")
+            },
+            "page_size",
+        );
+        refused(
+            HttpApiConfig {
+                timeout: Duration::ZERO,
+                ..cfg("http://127.0.0.1/items")
+            },
+            "timeout",
+        );
+        refused(
+            HttpApiConfig {
+                max_attempts: 0,
+                ..cfg("http://127.0.0.1/items")
+            },
+            "max_attempts",
+        );
+        refused(
+            HttpApiConfig {
+                max_overlap: MAX_OVERLAP_CEILING + 1,
+                ..cfg("http://127.0.0.1/items")
+            },
+            "max_overlap",
+        );
+        refused(
+            HttpApiConfig::new(
+                "docs",
+                "http://127.0.0.1/items",
+                IdentitySource::Fixed("".into()),
+            ),
+            "label",
+        );
+        refused(
+            HttpApiConfig::new(
+                "docs",
+                "http://127.0.0.1/items",
+                IdentitySource::Endpoint {
+                    url: "http://api.example.com/id".into(),
+                    field: "v".into(),
+                },
+            ),
+            "not loopback",
+        );
+        let trusted = HttpApiConfig {
+            trust_pem: Some(b"pem".to_vec()),
+            ..cfg("https://api.example.com/items")
+        };
+        assert!(
+            trusted.check().is_ok(),
+            "https with a PEM authority is allowed"
+        );
+        let plain_with_pem = HttpApiConfig {
+            trust_pem: Some(b"pem".to_vec()),
+            ..cfg("http://api.example.com/items")
+        };
+        assert!(
+            plain_with_pem.check().is_err(),
+            "a PEM authority does not make plain http safe"
+        );
+    }
+
+    #[test]
+    fn keys_escape_the_name_and_item_ids_carry_the_identity() {
+        let s = HttpApiSource::new(HttpApiConfig {
+            name: "a:b|c%".into(),
+            ..cfg("http://127.0.0.1/items")
+        })
+        .unwrap();
+        assert_eq!(s.key(), "http:a%3Ab%7Cc%25");
+        assert_eq!(item_id("v1", "42"), "v1:42");
+        assert_ne!(item_id("v1", "42"), item_id("v2", "42"));
+        assert_ne!(item_id("a:b", "c"), item_id("a", "b:c"));
+        assert_eq!(synthetic_id("v1", Some(7), Cursor::new(7, 0)), "v1:pos7");
+        assert_eq!(synthetic_id("v1", None, Cursor::new(7, 1)), "v1:pos7.1");
+    }
+
+    #[test]
+    fn backoff_doubles_to_the_cap() {
+        let base = Duration::from_millis(100);
+        let cap = Duration::from_millis(1000);
+        let got: Vec<u128> = (1..=6).map(|r| backoff(base, cap, r).as_millis()).collect();
+        assert_eq!(got, [100, 200, 400, 800, 1000, 1000]);
+        assert_eq!(backoff(base, cap, 200), cap, "a huge retry count saturates");
+    }
+
+    #[test]
+    fn retry_after_is_honoured_and_capped() {
+        let base = Duration::from_millis(100);
+        let cap = Duration::from_secs(5);
+        assert_eq!(retry_delay(base, cap, 1, Some("2")), Duration::from_secs(2));
+        assert_eq!(retry_delay(base, cap, 1, Some("3600")), cap);
+        assert_eq!(
+            retry_delay(base, cap, 2, Some("Wed, 21 Oct 2015 07:28:00 GMT")),
+            Duration::from_millis(200),
+            "an HTTP date falls back to the backoff"
+        );
+        assert_eq!(retry_delay(base, cap, 3, None), Duration::from_millis(400));
+        assert_eq!(parse_retry_after(" 7 "), Some(Duration::from_secs(7)));
+        assert_eq!(parse_retry_after("-1"), None);
+    }
+
+    #[test]
+    fn identity_values_are_never_empty_absent_or_binary() {
+        assert_eq!(identity_value("h", Some(b"gen-7")).unwrap(), "gen-7");
+        for bad in [
+            None,
+            Some(&b""[..]),
+            Some(&b"  "[..]),
+            Some(&b"\xff\xfe"[..]),
+        ] {
+            assert!(matches!(
+                identity_value("h", bad),
+                Err(SourceError::Unavailable(_))
+            ));
+        }
+        assert_eq!(
+            identity_from_json(br#"{"generation": 12}"#, "generation").unwrap(),
+            "12"
+        );
+        assert_eq!(
+            identity_from_json(br#"{"generation": "g-3"}"#, "generation").unwrap(),
+            "g-3"
+        );
+        for bad in [
+            &br#"{"generation": ""}"#[..],
+            br#"{}"#,
+            b"nope",
+            br#"{"generation": null}"#,
+        ] {
+            assert!(matches!(
+                identity_from_json(bad, "generation"),
+                Err(SourceError::Unavailable(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn elements_classify_into_good_and_bad() {
+        let els: Vec<&[u8]> = vec![
+            br#"{"id":"a","position":1}"#,
+            br#"{"position":2}"#,
+            br#"{"id":"c","position":"x"}"#,
+            br#"{"id":"d","position":4,"blob":"0123456789012345678901234567890123456789012345678901234567890"}"#,
+            br#"{"id":5,"position":5}"#,
+            br#"[1,2]"#,
+            br#"{"id":"g","position":7}"#,
+        ];
+        let got = classify_page("v1", &els, Cursor::START, 100, &classify()).unwrap();
+        assert_eq!(got.len(), 7);
+        assert!(
+            matches!(&got[0], Fetched::Ok(i) if i.id == "v1:a" && i.cursor == Cursor::new(1, 0) && i.payload == els[0])
+        );
+        assert!(
+            matches!(&got[1], Fetched::Bad { id, cursor, reason, .. } if id == "v1:pos2" && *cursor == Cursor::new(2, 0) && reason.contains("\"id\""))
+        );
+        assert!(
+            matches!(&got[2], Fetched::Bad { id, cursor, reason, .. } if id == "v1:c" && *cursor == Cursor::new(2, 1) && reason.contains("\"position\"")),
+            "no usable position: placed just after the previous element, {:?}",
+            got[2]
+        );
+        match &got[3] {
+            Fetched::Bad {
+                id, reason, raw, ..
+            } => {
+                assert_eq!(id, "v1:d");
+                assert!(reason.contains("max_item_bytes"));
+                assert_eq!(raw.as_deref(), Some(&els[3][..64]), "raw is truncated");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(&got[4], Fetched::Ok(i) if i.id == "v1:5"));
+        assert!(
+            matches!(&got[5], Fetched::Bad { id, cursor, .. } if id == "v1:pos5.1" && *cursor == Cursor::new(5, 1))
+        );
+        assert!(matches!(&got[6], Fetched::Ok(i) if i.cursor == Cursor::new(7, 0)));
+    }
+
+    #[test]
+    fn placed_elements_already_passed_are_skipped_on_the_next_page() {
+        let els: Vec<&[u8]> = vec![br#"{"id":"x"}"#, br#"{"id":"b","position":6}"#];
+        let got = classify_page("v1", &els, Cursor::new(5, 1), 100, &classify()).unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].id(), "v1:b");
+        let only: Vec<&[u8]> = vec![br#"{"id":"x"}"#];
+        assert!(
+            classify_page("v1", &only, Cursor::new(5, 1), 100, &classify())
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            matches!(
+                classify_page("v1", &only, Cursor::new(5, 1), 1, &classify()),
+                Err(SourceError::Contract(_))
+            ),
+            "a full page of passed elements is not the end of the stream"
+        );
+    }
+
+    #[test]
+    fn order_violations_are_contract_errors() {
+        for (els, after) in [
+            (
+                vec![
+                    &br#"{"id":"a","position":3}"#[..],
+                    br#"{"id":"b","position":2}"#,
+                ],
+                Cursor::START,
+            ),
+            (
+                vec![
+                    &br#"{"id":"a","position":3}"#[..],
+                    br#"{"id":"b","position":3}"#,
+                ],
+                Cursor::START,
+            ),
+            (vec![&br#"{"id":"a","position":3}"#[..]], Cursor::new(3, 0)),
+            (vec![&br#"{"id":"a","position":2}"#[..]], Cursor::new(3, 0)),
+        ] {
+            assert!(matches!(
+                classify_page("v1", &els, after, 100, &classify()),
+                Err(SourceError::Contract(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn the_bearer_token_never_shows_in_debug_output() {
+        let s = HttpApiSource::new(HttpApiConfig {
+            bearer: Some(Redacted::new("tok-SECRET-123".into())),
+            ..cfg("http://127.0.0.1/items")
+        })
+        .unwrap();
+        let shown = format!("{s:?}");
+        assert!(!shown.contains("tok-SECRET-123"), "{shown}");
+        assert!(shown.contains("HttpApiSource"));
+    }
+
+    #[test]
+    fn the_adapter_asks_with_the_cursor_it_was_given() {
+        let s = HttpApiSource::new(cfg("http://127.0.0.1/items?kind=doc")).unwrap();
+        assert_eq!(
+            s.list_url(Some(Cursor::new(42, 3)), 10),
+            "http://127.0.0.1/items?kind=doc&after=42&limit=10"
+        );
+        let tied = HttpApiSource::new(HttpApiConfig {
+            tie_field: Some("seq".into()),
+            ..cfg("http://127.0.0.1/items")
+        })
+        .unwrap();
+        assert_eq!(
+            tied.list_url(Some(Cursor::new(42, 3)), 1000),
+            "http://127.0.0.1/items?after=42&limit=100&after_tie=3"
+        );
+    }
+}
+
+#[cfg(test)]
+mod overlap {
+    use super::*;
+
+    fn source(max_overlap: i64) -> HttpApiSource {
+        HttpApiSource::new(HttpApiConfig {
+            max_overlap,
+            ..HttpApiConfig::new(
+                "docs",
+                "http://127.0.0.1/items",
+                IdentitySource::Fixed("v1".into()),
+            )
+        })
+        .unwrap()
+    }
+
+    fn with_overlap(overlap: i64) -> Config {
+        Config {
+            overlap,
+            ..Config::new("k")
+        }
+    }
+
+    #[test]
+    fn the_runner_overlap_is_bounded_by_max_overlap() {
+        let s = source(5);
+        assert!(s.check_runner_config(&with_overlap(0)).is_ok());
+        assert!(s.check_runner_config(&with_overlap(5)).is_ok());
+        let e = s.check_runner_config(&with_overlap(6)).unwrap_err();
+        assert!(e.contains("max_overlap"), "{e}");
+    }
+
+    #[test]
+    fn the_default_allows_no_overlap() {
+        let s = source(0);
+        assert!(s.check_runner_config(&with_overlap(0)).is_ok());
+        assert!(s.check_runner_config(&with_overlap(1)).is_err());
+    }
+
+    #[test]
+    fn the_ceiling_is_a_named_constant() {
+        assert!(HttpApiSource::new(HttpApiConfig {
+            max_overlap: MAX_OVERLAP_CEILING,
+            ..HttpApiConfig::new("d", "http://127.0.0.1/i", IdentitySource::Fixed("v".into()))
+        })
+        .is_ok());
+        assert!(HttpApiSource::new(HttpApiConfig {
+            max_overlap: MAX_OVERLAP_CEILING + 1,
+            ..HttpApiConfig::new("d", "http://127.0.0.1/i", IdentitySource::Fixed("v".into()))
+        })
+        .is_err());
+    }
+}

@@ -46,10 +46,13 @@ pub trait SchedulerAuthority {
 //         idempotent enqueue through the application API.
 // Approach: authenticate the source first, then enqueue once per durable source key; timezone and
 //           missed-run policy are explicit. Unsupported triggers refuse before publication.
-// Status: built as a library in `event_sources.rs` (advisory evidence). No timer, webhook listener or
+// Status: built as a library in `event_sources.rs` (advisory evidence). No webhook listener or
 //         database listener process exists, and `TriggerIntent` here is only the validated input shape.
+//         The `Schedule` shape is retired (plan: melt-queue-schedule-sweep): `check_intent` refuses it
+//         and points at the melt-queue schedule API, whose rows the API server sweep fires (TQ-D-010).
 #[derive(Debug, Clone)]
 pub enum TriggerIntent {
+    /// Retired. Refused before publication by `event_sources::check_intent`.
     Schedule {
         timezone: String,
         missed_runs: MissedRuns,
