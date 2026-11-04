@@ -1565,6 +1565,21 @@ fn one_stalled_reader_is_bounded_while_another_completes() {
     let opened = stalled.reply();
     assert_eq!(opened["ok"], json!(true), "{opened}");
     let stalled_at = Instant::now();
+    // The stalled reader resumes reading only once its stream has certainly
+    // ended, so what it holds is what one stalled reader cost, not what it
+    // was served while it drained. It resumes on its own thread, inside the
+    // server's END_GRACE (2 s) after the deadline: a stream that has ended
+    // goes on trying to deliver its end frame for that long and then closes
+    // the connection, so a reader that resumes later sees only the close.
+    // Resuming after the second reader finished, as this test did, put the
+    // resume past the grace whenever that read took over about 2 s, which
+    // under load it did, and the end frame was never delivered.
+    let stalled_reader = std::thread::spawn(move || {
+        while stalled_at.elapsed() < stalled_deadline + Duration::from_millis(500) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        stalled.drain(4096, Duration::from_secs(10))
+    });
     std::thread::sleep(Duration::from_millis(300));
 
     // While it stalls, another reader reads the same output to the end.
@@ -1595,13 +1610,8 @@ fn one_stalled_reader_is_bounded_while_another_completes() {
     assert_eq!(snap.services.len(), 1);
 
     // The stalled stream is bounded: it ends at its own deadline, and what it
-    // buffered is finite. It is read only after it has certainly ended, so
-    // what it holds is what one stalled reader cost, not what it was served
-    // while it was draining.
-    while stalled_at.elapsed() < stalled_deadline + Duration::from_millis(500) {
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    let frames = stalled.drain(4096, Duration::from_secs(10));
+    // buffered is finite.
+    let frames = stalled_reader.join().expect("the stalled reader's thread");
     let end = frames
         .last()
         .cloned()
@@ -1634,6 +1644,9 @@ fn one_stalled_reader_is_bounded_while_another_completes() {
     // (`tests-flaky-under-load-round-two`: "caller already holds 3 open
     // streams"), so a refusal by stream-limit is retried until the release
     // lands, within a bound. Any other answer, or no release in time, fails.
+    // The retry is the correct client: the release happens on the server's
+    // thread after the last byte it writes, so no frame the client reads can
+    // order it, and the cancel below waits for its release the same way.
     let mut open = Vec::new();
     for i in 0..3 {
         let released_by = Instant::now() + Duration::from_secs(5);
