@@ -39,6 +39,19 @@ pub(crate) struct Lease {
     pub name: String,
     pub address: Ipv4Addr,
     pub peers: Vec<String>,
+    /// The order in which leases were taken on this bridge, one more than the highest held. A lease from before the
+    /// field existed reads as 0, the oldest.
+    #[serde(default)]
+    pub serial: u64,
+    /// Set just before the container is stopped, after its replacement is healthy. A retiring container keeps its
+    /// links, so the requests it holds finish, but its name resolves to the replacement.
+    #[serde(default)]
+    pub retiring: bool,
+}
+
+/// The serial of a lease taken now.
+pub(crate) fn next_serial(taken: &[(String, Lease)]) -> u64 {
+    taken.iter().map(|(_, l)| l.serial + 1).max().unwrap_or(0)
 }
 
 /// The names of one runtime root's bridge, table, and subnet. A hash of the containers directory picks them, so two
@@ -238,16 +251,47 @@ pub(crate) fn policy(bridge: &Bridge, all: &[(String, Lease)]) -> String {
     s
 }
 
-/// The hosts file for one container: its own name, and each peer it is linked to.
+/// The hosts file for one container: its own name, and each peer it is linked to, one address per name.
+///
+/// While a service is replaced, two containers hold its name. The name resolves to the one that is not retiring,
+/// and of those to the oldest, so a replacement that is still starting gets no traffic. Once it is healthy the old
+/// one is marked retiring and the name moves to the replacement before the old one is stopped
+/// (docs/design/runtime.md, "Bridge network").
 pub(crate) fn hosts(all: &[(String, Lease)], me: usize) -> String {
     let mut s = String::from("127.0.0.1 localhost\n::1 localhost ip6-localhost ip6-loopback\n");
     s.push_str(&format!("{} {}\n", all[me].1.address, all[me].1.name));
+    let mut chosen: std::collections::BTreeMap<&str, &Lease> = std::collections::BTreeMap::new();
     for (j, other) in all.iter().enumerate() {
-        if j != me && linked(&all[me], other) {
-            s.push_str(&format!("{} {}\n", other.1.address, other.1.name));
+        if j == me || other.1.name == all[me].1.name || !linked(&all[me], other) {
+            continue;
         }
+        let rank = |l: &Lease| (l.retiring, l.serial);
+        chosen
+            .entry(other.1.name.as_str())
+            .and_modify(|held| {
+                if rank(&other.1) < rank(held) {
+                    *held = &other.1;
+                }
+            })
+            .or_insert(&other.1);
+    }
+    for (name, lease) in chosen {
+        s.push_str(&format!("{} {name}\n", lease.address));
     }
     s
+}
+
+/// Mark the container in `dir` as retiring and rewrite every hosts file, so its name resolves to its replacement.
+/// A container with no lease is not bridged, and nothing changes. The caller holds [`lock`].
+pub(crate) fn retire(bridge: &Bridge, containers: &Path, dir: &Path) -> Result<()> {
+    let Ok(bytes) = fs::read(dir.join(LEASE)) else {
+        return Ok(());
+    };
+    let mut lease: Lease = serde_json::from_slice(&bytes)
+        .map_err(|e| Error::Host(format!("{} is not a lease: {e}", dir.display())))?;
+    lease.retiring = true;
+    write_lease(dir, &lease)?;
+    sync(bridge, containers)
 }
 
 /// Write the lease of a container that is about to start. The caller holds [`lock`].
@@ -304,6 +348,8 @@ mod tests {
                 name: name.into(),
                 address: Ipv4Addr::new(10, 7, 9, host),
                 peers: peers.iter().map(|p| p.to_string()).collect(),
+                serial: host as u64,
+                retiring: false,
             },
         )
     }
@@ -394,5 +440,49 @@ mod tests {
         let db = hosts(&all, 1);
         assert!(db.contains("10.7.9.2 app\n"), "a link is two ways");
         assert!(!db.contains("stranger"));
+    }
+
+    #[test]
+    fn a_replaced_name_resolves_to_the_old_container_until_it_retires_then_to_the_new_one() {
+        // db is replaced: the old one (serial 3) serves, the new one (serial 5) is starting.
+        let mut all = vec![
+            lease("app", 2, &["db"]),
+            lease("db", 3, &[]),
+            lease("db", 5, &[]),
+        ];
+        all[2].0 = "db-new-id".into();
+        let app = hosts(&all, 0);
+        assert!(app.contains("10.7.9.3 db\n"), "{app}");
+        assert!(!app.contains("10.7.9.5"), "a starting replacement gets no traffic: {app}");
+        // Listed the other way round, the same name still resolves to the oldest.
+        let mut flipped = all.clone();
+        flipped.swap(1, 2);
+        assert!(hosts(&flipped, 0).contains("10.7.9.3 db\n"));
+        // The replacement is healthy: the old one retires, and the name moves before it stops.
+        all[1].1.retiring = true;
+        let app = hosts(&all, 0);
+        assert!(app.contains("10.7.9.5 db\n"), "{app}");
+        assert!(!app.contains("10.7.9.3"), "{app}");
+        // The retiring container keeps its links, so the requests it holds can finish.
+        let br = Bridge {
+            name: "mlt".into(),
+            table: "mlt_t".into(),
+            octets: [7, 9],
+        };
+        let script = policy(&br, &all);
+        let (a, old) = (hex_mac(mac("app-id")), hex_mac(mac("db-id")));
+        assert!(script.contains(&format!("ether saddr {a} ether daddr {old} accept")));
+        // Each copy of db names itself, never the other copy.
+        assert!(hosts(&all, 2).contains("10.7.9.5 db\n"));
+        assert!(!hosts(&all, 2).contains("10.7.9.3"));
+    }
+
+    #[test]
+    fn a_lease_from_before_serials_reads_as_the_oldest_and_the_next_serial_is_one_more() {
+        let old: Lease =
+            serde_json::from_str(r#"{"name":"db","address":"10.7.9.3","peers":[]}"#).unwrap();
+        assert_eq!((old.serial, old.retiring), (0, false));
+        assert_eq!(next_serial(&[]), 0);
+        assert_eq!(next_serial(&[lease("a", 2, &[]), lease("b", 7, &[])]), 8);
     }
 }

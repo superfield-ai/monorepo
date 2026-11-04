@@ -632,6 +632,62 @@ fn a_host_network_service_stops_first_and_a_bad_release_gets_its_old_container_b
     h.stop(&r2);
 }
 
+/// The unprivileged tier cannot make a bridge. A release that names one is refused by name before any service is
+/// touched: a first release starts nothing, and a later one leaves the running release serving on its old pid.
+#[test]
+fn a_bridge_on_the_unprivileged_tier_is_refused_by_name_before_any_service_is_touched() {
+    let h = Host::new("dep-bridge");
+    let (v1, v2) = (h.image("v1"), h.image("v2"));
+    let bridged = |d: &Digest, peers: &str| {
+        format!(
+            "{}{}",
+            h.entry("web", d, "", &format!("    network: bridge\n{peers}")),
+            h.healthy("web")
+        )
+    };
+    let reason = "network: bridge needs the root tier, and this host gives the unprivileged tier";
+
+    // A first release that names the bridge starts nothing and records nothing.
+    let first = h.spec("r0", "", &bridged(&v1, ""));
+    let run = h.deploy(&first);
+    assert_eq!(run.code, 2, "{}", run.all());
+    assert!(run.err.contains(reason), "{}", run.all());
+    assert!(run.err.contains("bridged: web"), "{}", run.all());
+    assert!(
+        !h.root().join("deploy").exists(),
+        "a refused bridge wrote a release record"
+    );
+    assert_eq!(h.service(&first, "web").0, "stopped");
+
+    // A running release is left alone: same digest, same pid, still serving, still the recorded release.
+    let r1 = h.spec("r1", "", &h.good("web", &v1));
+    let run = h.deploy(&r1);
+    assert_eq!(run.code, 0, "{}", run.all());
+    let pid = h.service(&r1, "web").1["pid"].clone();
+    let worker = format!(
+        "  - name: worker\n    image: hello@{v2}\n    layout: {}\n    env: {{PORT: '{}'}}\n    network: bridge\n    peers: [web]\n{}",
+        h.layout().display(),
+        h.port("worker"),
+        h.healthy("worker")
+    );
+    let r2 = h.spec("r2", "", &format!("{}{worker}", bridged(&v2, "")));
+    let run = h.deploy(&r2);
+    assert_eq!(run.code, 2, "{}", run.all());
+    assert!(run.err.contains(reason), "{}", run.all());
+    assert!(run.err.contains("bridged: web, worker"), "{}", run.all());
+    let (state, kv) = h.service(&r1, "web");
+    assert_eq!(state, "healthy");
+    assert_eq!(kv["current"], v1.to_string());
+    assert_eq!(kv["pid"], pid, "the running service was touched");
+    assert_eq!(h.version("web"), "v1");
+    assert_eq!(h.recorded_release(), "r1");
+    assert!(
+        h.log().iter().all(|l| l["release"] != "r2"),
+        "a refused run is not a run that did something"
+    );
+    h.stop(&r1);
+}
+
 #[test]
 fn a_bad_spec_is_refused_before_anything_is_touched() {
     let h = Host::new("dep-refuse");

@@ -367,6 +367,8 @@ pub(crate) fn launch(
                     name: spec.hostname.clone(),
                     address,
                     peers: spec.peers.clone(),
+                    serial: net::next_serial(&taken),
+                    retiring: false,
                 },
             )?;
             net::attach(&bridge, &spec.id, pid, address)?;
@@ -1232,6 +1234,18 @@ impl Container {
 
     pub fn network(&self) -> Network {
         self.network
+    }
+
+    /// Move a bridged container's name to its replacement before it is stopped: its peers' hosts files name the
+    /// replacement from now on, while the links stay, so connections it holds can finish. Any other network has
+    /// nothing to move.
+    pub(crate) fn retire_name(&self) -> Result<()> {
+        if self.network != Network::Bridge {
+            return Ok(());
+        }
+        let _net = net::lock();
+        let containers = self.dir.parent().unwrap_or(&self.dir);
+        net::retire(&net::bridge(containers), containers, &self.dir)
     }
 
     /// The address of a bridged container, from its lease. None for any other network.
