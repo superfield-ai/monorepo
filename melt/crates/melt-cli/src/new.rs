@@ -1,5 +1,5 @@
 //! `melt new <name>`: writes the blueprint layout for a new app (ARCH-A-001, IMPL-ARCH-RS-011).
-//! M0 scope: layout, docs stubs, toolchain pin, ledger. CI and rulesets arrive in M10. The deploy spec for `melt deploy`
+//! M0 scope: layout, docs stubs, toolchain pin, ledger. CI is GitHub Actions by default, or forgectl with `--ci forgectl`. The deploy spec for `melt deploy`
 //! on melt-runtime arrives in M9.
 
 use std::fs;
@@ -64,6 +64,29 @@ const WORKFLOWS: [(&str, &str); 13] = [
 ];
 const RULESET: &str = include_str!("../templates/ruleset.json");
 const PR_TEMPLATE: &str = include_str!("../templates/PULL_REQUEST_TEMPLATE.md");
+/// `--ci forgectl`: forgectl's repository config and the gate script its `ci.command` runs, in place of `.github/`.
+const FORGECTL_CONFIG: &str = include_str!("../templates/forgectl.yaml");
+const CI_GATES: &str = include_str!("../templates/ci-gates.sh");
+
+/// Where a generated app runs its CI. `Github` writes `.github/` (workflows, ruleset, pull request template) and is the
+/// default. `Forgectl` writes `.forgectl.yaml` and `scripts/ci-gates.sh` and no `.github/` path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CiMode {
+    #[default]
+    Github,
+    Forgectl,
+}
+
+impl CiMode {
+    /// The value of `--ci`. Anything other than `github` or `forgectl` is refused.
+    pub fn parse(value: &str) -> Result<CiMode, String> {
+        match value {
+            "github" => Ok(CiMode::Github),
+            "forgectl" => Ok(CiMode::Forgectl),
+            other => Err(format!("--ci must be github or forgectl, not {other:?}")),
+        }
+    }
+}
 const CRATES: [(&str, &str, &str, &[&str]); 5] = [
     (
         "core",
@@ -193,7 +216,12 @@ fn crates(
 }
 
 /// Every file the scaffold writes, as (path relative to the app root, body), in write order.
-fn files(name: &str, melt: &MeltSource, backend_only: bool) -> io::Result<Vec<(String, String)>> {
+fn files(
+    name: &str,
+    melt: &MeltSource,
+    backend_only: bool,
+    ci: CiMode,
+) -> io::Result<Vec<(String, String)>> {
     let crates = crates(backend_only);
     let mut out: Vec<(String, String)> = Vec::new();
     let mut add = |rel: String, body: String| out.push((rel, body));
@@ -268,14 +296,22 @@ fn files(name: &str, melt: &MeltSource, backend_only: bool) -> io::Result<Vec<(S
     add("docs/dependencies.md".into(), dependency_doc());
     add("docs/blueprint/conformance.yaml".into(), LEDGER.into());
     add(".superfield/.gitkeep".into(), String::new());
-    for (file, text) in WORKFLOWS {
-        add(format!(".github/workflows/{file}"), text.into());
+    match ci {
+        CiMode::Github => {
+            for (file, text) in WORKFLOWS {
+                add(format!(".github/workflows/{file}"), text.into());
+            }
+            add(".github/ruleset.json".into(), RULESET.into());
+            add(
+                ".github/PULL_REQUEST_TEMPLATE.md".into(),
+                PR_TEMPLATE.into(),
+            );
+        }
+        CiMode::Forgectl => {
+            add(".forgectl.yaml".into(), FORGECTL_CONFIG.into());
+            add("scripts/ci-gates.sh".into(), CI_GATES.into());
+        }
     }
-    add(".github/ruleset.json".into(), RULESET.into());
-    add(
-        ".github/PULL_REQUEST_TEMPLATE.md".into(),
-        PR_TEMPLATE.into(),
-    );
     let starter = crate::runbook::emit("upgrade").map_err(io::Error::other)?;
     add("runbooks/upgrade.yaml".into(), starter);
     Ok(out)
@@ -285,16 +321,18 @@ fn files(name: &str, melt: &MeltSource, backend_only: bool) -> io::Result<Vec<(S
 /// read it, so the binary leaves it out.
 #[cfg(test)]
 pub fn scaffold_paths(backend_only: bool) -> Vec<String> {
-    let mut paths: Vec<String> = files("demo", &MeltSource::default(), backend_only)
-        .expect("the starter runbook always renders")
-        .into_iter()
-        .map(|(rel, _)| rel)
-        .collect();
+    let mut paths: Vec<String> =
+        files("demo", &MeltSource::default(), backend_only, CiMode::Github)
+            .expect("the starter runbook always renders")
+            .into_iter()
+            .map(|(rel, _)| rel)
+            .collect();
     paths.sort();
     paths
 }
 
-/// Writes `body` at `rel` unless a file or directory already sits there. Returns whether it wrote.
+/// Writes `body` at `rel` unless a file or directory already sits there. Returns whether it wrote. A `.sh` file is
+/// written executable, so forgectl's `ci.command` can run the gate script.
 fn write_missing(root: &Path, rel: &str, body: &str) -> io::Result<bool> {
     let p = root.join(rel);
     if p.symlink_metadata().is_ok() {
@@ -303,22 +341,37 @@ fn write_missing(root: &Path, rel: &str, body: &str) -> io::Result<bool> {
     if let Some(dir) = p.parent() {
         fs::create_dir_all(dir)?;
     }
-    fs::write(p, body)?;
+    fs::write(&p, body)?;
+    if rel.ends_with(".sh") {
+        make_executable(&p)?;
+    }
     Ok(true)
+}
+
+#[cfg(unix)]
+fn make_executable(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755))
+}
+
+#[cfg(not(unix))]
+fn make_executable(_: &Path) -> io::Result<()> {
+    Ok(())
 }
 
 /// The default scaffold, which the tests call. The binary calls `generate_with`.
 #[cfg(test)]
 pub fn generate(root: &Path, name: &str, melt: &MeltSource) -> io::Result<()> {
-    generate_with(root, name, melt, false)
+    generate_with(root, name, melt, false, CiMode::Github)
 }
 
-/// `melt new <name> [--backend-only]`.
+/// `melt new <name> [--backend-only] [--ci github|forgectl]`.
 pub fn generate_with(
     root: &Path,
     name: &str,
     melt: &MeltSource,
     backend_only: bool,
+    ci: CiMode,
 ) -> io::Result<()> {
     if root.exists() {
         return Err(io::Error::new(
@@ -326,7 +379,7 @@ pub fn generate_with(
             format!("{} already exists", root.display()),
         ));
     }
-    for (rel, body) in files(name, melt, backend_only)? {
+    for (rel, body) in files(name, melt, backend_only, ci)? {
         write_missing(root, &rel, &body)?;
     }
     Ok(())
@@ -339,6 +392,7 @@ pub fn adopt(
     name: &str,
     melt: &MeltSource,
     backend_only: bool,
+    ci: CiMode,
 ) -> io::Result<Vec<String>> {
     if !root.is_dir() {
         return Err(io::Error::new(
@@ -347,7 +401,7 @@ pub fn adopt(
         ));
     }
     let mut skipped = Vec::new();
-    for (rel, body) in files(name, melt, backend_only)? {
+    for (rel, body) in files(name, melt, backend_only, ci)? {
         if !write_missing(root, &rel, &body)? {
             skipped.push(rel);
         }
@@ -627,7 +681,7 @@ mod tests {
         expected.retain(|p| p != "crates/web/Cargo.toml" && p != "crates/web/src/lib.rs");
         assert_eq!(scaffold_paths(true), expected);
         let root = scratch("paths-backend").join("demo");
-        generate_with(&root, "demo", &MeltSource::default(), true).unwrap();
+        generate_with(&root, "demo", &MeltSource::default(), true, CiMode::Github).unwrap();
         assert_eq!(walk(&root), scaffold_paths(true));
         let ws = fs::read_to_string(root.join("Cargo.toml")).unwrap();
         assert!(!ws.contains("crates/web"), "{ws}");
@@ -644,7 +698,7 @@ mod tests {
         fs::create_dir_all(root.join("docs")).unwrap();
         fs::write(root.join("Cargo.toml"), "mine\n").unwrap();
         fs::write(root.join("docs/prd.md"), "my prd\n").unwrap();
-        let skipped = adopt(&root, "acme", &MeltSource::default(), false).unwrap();
+        let skipped = adopt(&root, "acme", &MeltSource::default(), false, CiMode::Github).unwrap();
         assert_eq!(skipped, ["Cargo.toml", "docs/prd.md"]);
         assert_eq!(
             fs::read_to_string(root.join("Cargo.toml")).unwrap(),
@@ -656,7 +710,7 @@ mod tests {
         );
         assert_eq!(walk(&root), scaffold_paths(false));
         assert!(!root.join("Cargo.lock").exists());
-        let again = adopt(&root, "acme", &MeltSource::default(), false).unwrap();
+        let again = adopt(&root, "acme", &MeltSource::default(), false, CiMode::Github).unwrap();
         let mut again_sorted = again.clone();
         again_sorted.sort();
         assert_eq!(again_sorted, scaffold_paths(false));
@@ -666,12 +720,74 @@ mod tests {
     #[test]
     fn adopt_refuses_a_missing_dir_and_a_file() {
         let base = scratch("adopt-refuse");
-        assert!(adopt(&base.join("missing"), "acme", &MeltSource::default(), false).is_err());
+        assert!(adopt(
+            &base.join("missing"),
+            "acme",
+            &MeltSource::default(),
+            false,
+            CiMode::Github
+        )
+        .is_err());
         fs::create_dir_all(&base).unwrap();
         fs::write(base.join("file"), "x").unwrap();
-        assert!(adopt(&base.join("file"), "acme", &MeltSource::default(), false).is_err());
+        assert!(adopt(
+            &base.join("file"),
+            "acme",
+            &MeltSource::default(),
+            false,
+            CiMode::Github
+        )
+        .is_err());
         assert!(!base.join("missing").exists());
         let _ = fs::remove_dir_all(&base);
+    }
+
+    /// `--ci forgectl` writes the forgectl config and an executable gate script, and no `.github` path at all.
+    #[test]
+    fn forgectl_mode_writes_the_gate_and_no_github_path() {
+        let root = scratch("forgectl").join("demo");
+        generate_with(
+            &root,
+            "demo",
+            &MeltSource::default(),
+            false,
+            CiMode::Forgectl,
+        )
+        .unwrap();
+        for p in [
+            ".forgectl.yaml",
+            "scripts/ci-gates.sh",
+            "Cargo.toml",
+            "runbooks/upgrade.yaml",
+        ] {
+            assert!(root.join(p).exists(), "{p}");
+        }
+        assert!(!root.join(".github").exists());
+        let config = fs::read_to_string(root.join(".forgectl.yaml")).unwrap();
+        assert!(config.contains("scripts/ci-gates.sh"), "{config}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(root.join("scripts/ci-gates.sh"))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(
+                mode & 0o111,
+                0o111,
+                "gate script is not executable: {mode:o}"
+            );
+        }
+        let _ = fs::remove_dir_all(root.parent().unwrap());
+    }
+
+    #[test]
+    fn ci_mode_parses_two_values_only() {
+        assert_eq!(CiMode::parse("github"), Ok(CiMode::Github));
+        assert_eq!(CiMode::parse("forgectl"), Ok(CiMode::Forgectl));
+        for bad in ["", "bogus", "GitHub", "gh"] {
+            assert!(CiMode::parse(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]
