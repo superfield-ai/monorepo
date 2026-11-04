@@ -162,7 +162,34 @@ export class YamlError extends Error {
   override name = "YAMLError";
 }
 
+// One parse per distinct text per process. validate_rules.ts reads every rule file four times (its own load,
+// retired_terms.ts's safeLoad and ruleFieldMarks, rule_paths.ts), and `bun test` runs those checks on the same
+// catalog in one process many times over. Parsing is most of their CPU, so under a loaded host the repeats
+// pushed tests past bun's 5 s timeout (blueprint-evaluate-baselines-timeout-under-load). The parsed Document is
+// never handed out: safeLoad copies it with toJS and ruleFieldMarks only reads it, so a cached one is never
+// changed. A text that fails to parse throws before it is stored. The cache holds at most PARSE_CACHE_BYTES of
+// text (the whole catalog is about 2 MB), dropping the oldest entries first.
+const PARSE_CACHE_BYTES = 16 * 1024 * 1024;
+const parsed = new Map<string, Document.Parsed>();
+let parsedBytes = 0;
+
 function parse(text: string): Document.Parsed {
+  const hit = parsed.get(text);
+  if (hit) return hit;
+  const doc = parseUncached(text);
+  if (text.length <= PARSE_CACHE_BYTES) {
+    parsed.set(text, doc);
+    parsedBytes += text.length;
+    for (const [old] of parsed) {
+      if (parsedBytes <= PARSE_CACHE_BYTES) break;
+      parsed.delete(old);
+      parsedBytes -= old.length;
+    }
+  }
+  return doc;
+}
+
+function parseUncached(text: string): Document.Parsed {
   const doc = parseDocument(text, {
     schema: "failsafe",
     customTags: TAGS as never,

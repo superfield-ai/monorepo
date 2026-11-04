@@ -70,6 +70,7 @@ fn build_current_workctl() -> PathBuf {
             args.push("--release");
         }
         let status = Command::new(env!("CARGO"))
+            .current_dir(repo_dir())
             .args(&args)
             .status()
             .expect("failed to run cargo build");
@@ -87,6 +88,7 @@ fn build_current_workctl() -> PathBuf {
             clean.push("--release");
         }
         let status = Command::new(env!("CARGO"))
+            .current_dir(repo_dir())
             .args(&clean)
             .status()
             .expect("failed to run cargo clean");
@@ -126,8 +128,20 @@ fn expected_sha() -> String {
     }
 }
 
+/// The checkout this test binary was built from. Every child this file
+/// starts runs here, never in the process cwd: other tests of the `binary`
+/// target `set_current_dir` into scratch repositories (`in_dir`,
+/// `in_clean_trunk`), and cwd is process-wide, so a `git rev-parse` that
+/// inherited it read a scratch repo's HEAD whenever the scheduler
+/// interleaved the two (`tests-flaky-under-load`).
+fn repo_dir() -> &'static std::path::Path {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+}
+
 fn run_git(args: &[&str]) -> String {
     let out = Command::new("git")
+        .arg("-C")
+        .arg(repo_dir())
         .args(args)
         .output()
         .expect("git must be runnable");
@@ -148,6 +162,7 @@ fn run_git(args: &[&str]) -> String {
 /// `forge_core::print_version_banner`).
 fn version_output(bin: &std::path::Path) -> String {
     let out = Command::new(bin)
+        .current_dir(repo_dir())
         .arg("--version")
         .output()
         .unwrap_or_else(|e| panic!("failed to run {}: {e}", bin.display()));
