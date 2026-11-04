@@ -380,10 +380,11 @@ fn the_real_wire_client_runs_a_job_against_the_fixture_server() {
 
 /// A deploy with one seed job and the service that follows it, driven by `native::Deployer` against this fixture.
 /// The job ends only when the test says so, the way a real seed job exits by itself.
-fn seed_then_web(d: &Dbl, code: i32) -> (Result<melt_runtime::native::Report, String>, Vec<String>) {
-    use fastenv::backend::{
-        Credentials, DeploymentId, ImageRef, Limits, NetworkSpec, ServiceSpec,
-    };
+fn seed_then_web(
+    d: &Dbl,
+    code: i32,
+) -> (Result<melt_runtime::native::Report, String>, Vec<String>) {
+    use fastenv::backend::{Credentials, DeploymentId, ImageRef, Limits, NetworkSpec, ServiceSpec};
     use melt_runtime::native::*;
     let spec = |cmd: &str| ServiceSpec {
         image: ImageRef {
@@ -463,7 +464,11 @@ fn a_seed_job_runs_to_completion_before_the_service_after_it_starts() {
         "web started while the seed job ran: {while_running:?}"
     );
     let r = out.unwrap();
-    assert!(r.lines.contains(&"job seed: ran to exit 0".to_string()), "{:?}", r.lines);
+    assert!(
+        r.lines.contains(&"job seed: ran to exit 0".to_string()),
+        "{:?}",
+        r.lines
+    );
     let e = d.effects();
     let at = |x: &str| e.iter().position(|y| y == x).unwrap();
     assert!(at("activate:seed") < at("create:web"), "{e:?}");

@@ -165,7 +165,11 @@ impl Desired {
         self.jobs
             .iter()
             .map(|j| RunStep::Job(j.name.clone()))
-            .chain(self.services.iter().map(|s| RunStep::Service(s.name.clone())))
+            .chain(
+                self.services
+                    .iter()
+                    .map(|s| RunStep::Service(s.name.clone())),
+            )
             .collect()
     }
 }
@@ -774,7 +778,9 @@ impl<'a> Deployer<'a> {
                 .filter(|v| v.incarnation.as_ref() == Some(&inc));
             if let Some(v) = v {
                 match (v.lifecycle, &v.exit) {
-                    (Lifecycle::Exited | Lifecycle::Removed, Some(ExitView::Code(0))) => break Ok(()),
+                    (Lifecycle::Exited | Lifecycle::Removed, Some(ExitView::Code(0))) => {
+                        break Ok(())
+                    }
                     (Lifecycle::Exited | Lifecycle::Removed, Some(ExitView::Code(c))) => {
                         break Err(format!("exited with code {c}"))
                     }
@@ -1376,7 +1382,9 @@ impl<'a> Deployer<'a> {
                         .zip(&job_plan)
                         .find(|(j, _)| j.name == n)
                     else {
-                        return Err(DeployError::Io(format!("run order names an unknown job {n}")));
+                        return Err(DeployError::Io(format!(
+                            "run order names an unknown job {n}"
+                        )));
                     };
                     if !run_jobs {
                         report

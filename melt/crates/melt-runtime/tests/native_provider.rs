@@ -298,9 +298,12 @@ impl Backend for Fake {
                             s.incs[pos].lifecycle = Lifecycle::Running;
                         } else {
                             s.incs[pos].lifecycle = Lifecycle::Exited;
-                            s.incs[pos].exit = Some(ExitView::Code(
-                                if cmd.iter().any(|a| a == "fail") { 3 } else { 0 },
-                            ));
+                            s.incs[pos].exit =
+                                Some(ExitView::Code(if cmd.iter().any(|a| a == "fail") {
+                                    3
+                                } else {
+                                    0
+                                }));
                         }
                     } else {
                         s.incs[pos].lifecycle = Lifecycle::Running;
@@ -1026,7 +1029,10 @@ fn the_typical_profile_runs_the_seed_job_to_completion_before_the_api_is_ready()
 
     // The record names the secret files by digest only. Loading it restores their bytes.
     let text = std::fs::read_to_string(state_path(&dir)).unwrap();
-    assert!(!text.contains(SECRET), "a secret reached the record: {text}");
+    assert!(
+        !text.contains(SECRET),
+        "a secret reached the record: {text}"
+    );
     let st = State::load(&state_path(&dir)).unwrap().unwrap();
     assert_eq!(st.services["api"].desired.spec.files[0].content, SECRET);
     assert_eq!(
@@ -1104,10 +1110,7 @@ fn every_unsupported_field_of_the_typical_profile_is_refused_at_once_with_no_mut
     plain.typical = false;
     let e = deployer(&f, &dir, opts()).reconcile(&want).unwrap_err();
     let fields = refused_fields(&e);
-    for want in [
-        "jobs.seed.credentials.mode",
-        "services.api.network.ingress",
-    ] {
+    for want in ["jobs.seed.credentials.mode", "services.api.network.ingress"] {
         assert!(fields.iter().any(|x| x == want), "{want}: {fields:?}");
     }
     assert_eq!(f.mutations(), 0, "a refusal changes nothing: {:?}", f.log());

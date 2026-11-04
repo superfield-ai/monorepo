@@ -557,7 +557,11 @@ fn incarnation_env_is_admitted_only_where_the_provider_declares_it() {
     // The caller may not write the name itself, nor ask for a name that is not one.
     for bad in ["melt-inc", "", "1ABC"] {
         let e = exposure_env(&|s| s.incarnation_env = Some(bad.into()));
-        assert_eq!(with.admit(&e).unwrap_err().field, "incarnation_env", "{bad:?}");
+        assert_eq!(
+            with.admit(&e).unwrap_err().field,
+            "incarnation_env",
+            "{bad:?}"
+        );
     }
     let clash = exposure_env(&|s| {
         s.incarnation_env = Some("MELT_INCARNATION_ID".into());

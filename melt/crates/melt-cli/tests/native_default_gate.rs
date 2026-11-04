@@ -93,7 +93,11 @@ fn the_matrix_names_the_typical_profile_with_its_mapping_gaps_closed_and_its_tie
     assert_eq!(code, 1, "{out}");
     assert!(out.contains(&format!("refused: {TYPICAL}:")), "{out}");
     let i = today();
-    let row = i.consumers.iter().find(|c| c.id == TYPICAL).expect("the row exists");
+    let row = i
+        .consumers
+        .iter()
+        .find(|c| c.id == TYPICAL)
+        .expect("the row exists");
     let fields: Vec<&str> = row.gaps.iter().map(|g| g.field.as_str()).collect();
     // Closed in Melt: jobs map, secrets map to files, the worker's incarnation is asked for, user stays refused
     // by the mapping and is not a profile need.
@@ -115,7 +119,12 @@ fn the_matrix_names_the_typical_profile_with_its_mapping_gaps_closed_and_its_tie
 #[test]
 fn defeat_run_a_fixture_proof_of_the_typical_profile_is_refused_as_weaker_tier() {
     let mut i = only_typical_can_refuse();
-    i.consumers.iter_mut().find(|c| c.id == TYPICAL).unwrap().gaps.clear();
+    i.consumers
+        .iter_mut()
+        .find(|c| c.id == TYPICAL)
+        .unwrap()
+        .gaps
+        .clear();
     let v = evaluate(&i);
     assert!(!v.accepted());
     for r in &v.refusals {

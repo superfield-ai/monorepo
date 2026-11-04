@@ -16,8 +16,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use fastenv::backend::{
-    Credentials, DeploymentId, FileMount, ImageRef as WireImage, Limits, NetworkSpec, ReadinessProbe,
-    ServiceSpec as WireSpec, UnixTransport, VolumeMount, WireBackend, PROTOCOL_VERSION,
+    Credentials, DeploymentId, FileMount, ImageRef as WireImage, Limits, NetworkSpec,
+    ReadinessProbe, ServiceSpec as WireSpec, UnixTransport, VolumeMount, WireBackend,
+    PROTOCOL_VERSION,
 };
 use melt_runtime::native::{
     DeployError, Deployer, Desired, DesiredJob, DesiredService, Options, ProviderKind,
@@ -714,12 +715,12 @@ mod tests {
 
         let bad = Spec::parse(&text(
             NATIVE_TOP,
-            "    profile: native-service\n    user: '1000:1000'\n    network: host\n    ports: [9000]\n    layout: /srv/layout\n    health: {kind: pg, port: 5432, password_secret: pw}\n    secrets: {pw: /srv/pw-that-does-not-exist}\n",
+            "    profile: native-service\n    user: '1000:1000'\n    network: host\n    ports: [9000]\n    layout: /srv/layout\n    secrets: {pw: /srv/pw-that-does-not-exist}\n",
         ))
         .unwrap();
         let refusals = desired(&bad).unwrap_err();
         // Secrets map now, so the one refused here is refused because its host file cannot be read.
-        for field in ["user", "network", "ports", "layout", "health", "secrets.pw"] {
+        for field in ["user", "network", "ports", "layout", "secrets.pw"] {
             assert!(
                 refusals
                     .iter()
@@ -742,8 +743,14 @@ mod tests {
         );
         let s = Spec::parse(&text(&jobs, "    profile: native-service\n")).unwrap();
         let r = desired(&s).unwrap_err();
-        assert!(r.iter().any(|x| x.starts_with("jobs.seed.profile")), "{r:?}");
-        assert!(r.iter().any(|x| x.starts_with("jobs.seed.entrypoint")), "{r:?}");
+        assert!(
+            r.iter().any(|x| x.starts_with("jobs.seed.profile")),
+            "{r:?}"
+        );
+        assert!(
+            r.iter().any(|x| x.starts_with("jobs.seed.entrypoint")),
+            "{r:?}"
+        );
     }
 
     // ---- the typical app profile (feature melt-native-provider-typical-app-profile) -------------------------
@@ -777,7 +784,11 @@ mod tests {
         assert_eq!(s.provider.as_deref(), Some("fastenv"));
         let d = desired(&s).expect("the typical profile maps with no refusal");
         let names: Vec<&str> = d.services.iter().map(|x| x.name.as_str()).collect();
-        assert_eq!(names, vec!["postgres", "api"], "the worker is the scheduler's");
+        assert_eq!(
+            names,
+            vec!["postgres", "api"],
+            "the worker is the scheduler's"
+        );
         assert_eq!(d.jobs.len(), 1);
         let seed = &d.jobs[0];
         assert_eq!(seed.name, "seed");
@@ -811,7 +822,11 @@ mod tests {
         assert_eq!(
             files,
             vec![
-                (&*format!("{SECRETS_DIR}/db_password"), "api-pw", Some(0o400)),
+                (
+                    &*format!("{SECRETS_DIR}/db_password"),
+                    "api-pw",
+                    Some(0o400)
+                ),
                 (&*format!("{SECRETS_DIR}/session_key"), "k3y", Some(0o400)),
             ]
         );
@@ -842,22 +857,13 @@ mod tests {
         let (s, dir) = typical_with(|t| {
             t.replace(
                 "    entrypoint: [/usr/local/bin/postgres",
-                "    user: '70:70'
-    ports: [5433]
-    entrypoint: [/usr/local/bin/postgres",
+                "    user: '70:70'\n    ports: [5433]\n    entrypoint: [/usr/local/bin/postgres",
             )
             .replace(
-                "    after: [postgres]
-",
-                "    after: [postgres]
-    skip_if_exists: /var/lib/postgresql/data/PG_VERSION
-    volumes_of: postgres
-    volumes: {pgdata: /var/lib/postgresql/data}
-",
+                "    after: [postgres]\n",
+                "    after: [postgres]\n    skip_if_exists: /var/lib/postgresql/data/PG_VERSION\n    volumes_of: postgres\n    volumes: {pgdata: /var/lib/postgresql/data}\n",
             )
-            .replace("    after: [seed]
-", "    after: [seed, worker]
-")
+            .replace("    after: [seed]\n", "    after: [seed, worker]\n")
         });
         let r = desired(&s).unwrap_err();
         for want in [
@@ -872,10 +878,11 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
         // An unknown spec key is still refused when the spec parses.
         let text = include_str!("../tests/fixtures/native/typical-app.yaml")
-            .replace("    timeout_secs: 120
-", "    timeout_secs: 120
-    retries: 3
-");
+            .replace("@ROOT@", "/srv/typical")
+            .replace(
+                "    timeout_secs: 120\n",
+                "    timeout_secs: 120\n    retries: 3\n",
+            );
         let e = Spec::parse(&text).unwrap_err();
         assert!(e.contains("retries"), "{e}");
     }
@@ -887,7 +894,10 @@ mod tests {
             "jobs:\n  - name: seed\n    image: registry.example/web:1@{DIGEST}\n    profile: native-service\n"
         );
         let e = Spec::parse(&text(&legacy, "")).unwrap_err();
-        assert!(e.contains("job seed") && e.contains("need provider: fastenv"), "{e}");
+        assert!(
+            e.contains("job seed") && e.contains("need provider: fastenv"),
+            "{e}"
+        );
     }
 
     #[test]

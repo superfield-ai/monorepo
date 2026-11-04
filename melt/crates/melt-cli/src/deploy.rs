@@ -620,8 +620,17 @@ fn parse_workload(entry: &Value, job: bool) -> Result<Workload, String> {
     if native.drain_grace_secs == Some(0) {
         return Err(format!("{what}: drain_grace must be at least 1 second"));
     }
-    if job && native.is_set() {
-        return Err(format!("{what}: a job has no native provider fields"));
+    // A native job (feature melt-native-provider-typical-app-profile) names its profile, credential mode and
+    // egress like a service. It cannot scale, drain, roll back or take ingress.
+    if job
+        && (native.scale.is_some()
+            || native.drain_grace_secs.is_some()
+            || native.rollback.is_some()
+            || !native.ingress.is_empty())
+    {
+        return Err(format!(
+            "{what}: a job has no native provider fields but profile, credentials and egress"
+        ));
     }
     f.done()?;
     if let Some(skip) = &skip_if_exists {

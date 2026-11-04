@@ -319,12 +319,7 @@ pub fn inventory() -> Vec<Consumer> {
     // What the real version 1 server does not deliver into a job, though the spec carries it: its launcher
     // starts the job with fastenv-ns's own environment (`launcher/ns_hold.rs`), so `env` never reaches the job,
     // `files` are never written, and it does not declare `incarnation_env`.
-    let delivery = || {
-        vec![
-            gap("env", "env-delivery"),
-            gap("secrets", "file-delivery"),
-        ]
-    };
+    let delivery = || vec![gap("env", "env-delivery"), gap("secrets", "file-delivery")];
     let app_gaps = || {
         let mut g = image_and_volume();
         g.extend(delivery());
