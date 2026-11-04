@@ -51,8 +51,9 @@ check() { # check <root> <pin>
 }
 
 selftest() {
-  local work
-  work=$(mktemp -d "${TMPDIR:-$HOME/tmp}/bun-lockfile-selftest.XXXXXX")
+  local work base=${TMPDIR:-$HOME/tmp}
+  mkdir -p "$base"
+  work=$(mktemp -d "$base/bun-lockfile-selftest.XXXXXX")
   trap 'rm -rf "$work"' RETURN
   fixture() { # fixture <dir> <lockfileVersion>...
     local dir=$1 v i=0
