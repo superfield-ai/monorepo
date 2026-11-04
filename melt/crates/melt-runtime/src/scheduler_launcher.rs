@@ -20,10 +20,13 @@
 //!   incarnation, or reports it. It is never silently ignored.
 //! - An unobserved answer is `Unknown`, never `Known(None)`. A provider error that may have applied the request
 //!   is `LaunchError::Unknown` and the capacity stays held.
-//! - Not supported, and refused by name: a template that sets `MELT_WORKER_ID`, `MELT_AGENT_TYPE` or
-//!   `MELT_INCARNATION_ID` (the launcher owns the first two, and the incarnation is allocated by the provider
-//!   after the spec is fixed, so it cannot be delivered to the job). Image tree and volume data inside the job
-//!   are not mounted by the provider yet, so a template that needs them is refused by the provider.
+//! - The launcher owns `MELT_WORKER_ID`, `MELT_AGENT_TYPE` and `MELT_INCARNATION_ID`, and a template that sets
+//!   one, or sets `incarnation_env`, is refused. The incarnation is allocated by the provider at `prepare`, after
+//!   the spec is fixed, so every replica spec asks the provider to hand it over: `incarnation_env:
+//!   MELT_INCARNATION_ID` (feature `melt-native-provider-typical-app-profile`). A provider that does not declare
+//!   `Capabilities::incarnation_env` refuses the create by name (`incarnation-env`), and the start fails. It
+//!   never starts a worker that cannot register. Image tree and volume data inside the job are not mounted by
+//!   the provider yet, so a template that needs them is refused by the provider.
 //!
 //! Evidence: `crates/melt-runtime/tests/scheduler_launcher.rs` runs the real `fastenv::reservations::Reservations`
 //! authority against a stateful provider double. That is advisory developer-host evidence. No real container ran.
@@ -189,12 +192,17 @@ impl NativeLauncher {
                 return Err(format!(
                     "template env {owned} is refused: the launcher owns it{}",
                     if owned == ENV_INCARNATION_ID {
-                        " (the provider allocates the incarnation after the spec is fixed, so it cannot be delivered to the job: unsupported)"
+                        " (the provider allocates the incarnation after the spec is fixed; the launcher asks the provider to deliver it through incarnation_env, and a written value is unsupported)"
                     } else {
                         ""
                     }
                 ));
             }
+        }
+        if let Some(other) = &cfg.template.incarnation_env {
+            return Err(format!(
+                "template incarnation_env {other} is refused: the launcher owns it and always asks for {ENV_INCARNATION_ID}"
+            ));
         }
         Ok(NativeLauncher {
             backend,
@@ -558,6 +566,9 @@ impl Launcher for NativeLauncher {
         spec.env.insert(ENV_WORKER_ID.into(), replica.id.clone());
         spec.env
             .insert(ENV_AGENT_TYPE.into(), self.cfg.agent_type.clone());
+        // The provider fills it at prepare, with the incarnation it allocates. A provider that cannot is refused
+        // by name at create, so no worker starts that could not register.
+        spec.incarnation_env = Some(ENV_INCARNATION_ID.into());
 
         // 1. Create the service, unless a prior attempt already did.
         let mut generation = existing.as_ref().and_then(|v| v.generation);

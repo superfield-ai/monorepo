@@ -278,6 +278,7 @@ fn caps_of(g: &Inner) -> Capabilities {
         events: false,
         logs: true,
         bounds: Bounds::default(),
+        incarnation_env: false,
     }
 }
 

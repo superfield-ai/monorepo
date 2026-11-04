@@ -550,6 +550,7 @@ fn spec(digest: &str) -> ServiceSpec {
         volumes: vec![],
         files: vec![],
         readiness: None,
+        incarnation_env: None,
     }
 }
 

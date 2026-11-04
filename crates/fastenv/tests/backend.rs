@@ -32,6 +32,7 @@ fn caps() -> Capabilities {
         events: false,
         logs: false,
         bounds: Bounds::default(),
+        incarnation_env: false,
     }
 }
 
@@ -539,6 +540,46 @@ fn ingress_and_readiness_are_admitted_only_in_the_model_the_provider_declares() 
 /// `network_admission` is absent from a version 1 capabilities line a peer
 /// wrote before this field existed. It decodes as `None`, the model that
 /// carries nothing, so an old peer is never read as exposing a job.
+/// `incarnation_env` asks the provider to hand the job the incarnation it
+/// allocated. A provider that does not declare it refuses the request by name
+/// (`incarnation-env`), a provider that does admits it, and a spec that does
+/// not ask encodes exactly as before, so its digest does not move.
+#[test]
+fn incarnation_env_is_admitted_only_where_the_provider_declares_it() {
+    let ask = exposure_env(&|s| s.incarnation_env = Some("MELT_INCARNATION_ID".into()));
+    let r = caps().admit(&ask).unwrap_err();
+    assert_eq!(r.field, "incarnation_env");
+    assert_eq!(r.missing_capability.as_deref(), Some("incarnation-env"));
+
+    let mut with = caps();
+    with.incarnation_env = true;
+    with.admit(&ask).unwrap();
+    // The caller may not write the name itself, nor ask for a name that is not one.
+    for bad in ["melt-inc", "", "1ABC"] {
+        let e = exposure_env(&|s| s.incarnation_env = Some(bad.into()));
+        assert_eq!(
+            with.admit(&e).unwrap_err().field,
+            "incarnation_env",
+            "{bad:?}"
+        );
+    }
+    let clash = exposure_env(&|s| {
+        s.incarnation_env = Some("MELT_INCARNATION_ID".into());
+        s.env.insert("MELT_INCARNATION_ID".into(), "forged".into());
+    });
+    assert_eq!(with.admit(&clash).unwrap_err().field, "incarnation_env");
+
+    // Unset, the field is absent from the encoding, and a provider that never
+    // heard of it decodes as not delivering it.
+    let plain = exposure_env(&|_| {});
+    let text = serde_json::to_string(&plain).unwrap();
+    assert!(!text.contains("incarnation_env"), "{text}");
+    let v = serde_json::to_value(caps()).unwrap();
+    assert!(v.get("incarnation_env").is_none(), "{v}");
+    let c: Capabilities = serde_json::from_value(v).unwrap();
+    assert!(!c.incarnation_env);
+}
+
 #[test]
 fn capabilities_without_a_network_model_decode_as_carrying_nothing() {
     let mut v = serde_json::to_value(caps()).unwrap();

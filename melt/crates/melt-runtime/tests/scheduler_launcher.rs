@@ -65,6 +65,11 @@ struct Inner {
     /// record). Off, the double lists one view per name, the running latest.
     multi_view: bool,
     unknown_on: Option<&'static str>,
+    /// The provider says it cannot hand a job its incarnation (the real version 1 server today).
+    no_incarnation_env: bool,
+    /// The environment each prepared incarnation would see, by incarnation: the spec's `env` plus the
+    /// incarnation itself under `incarnation_env`, as a provider that declares it delivers.
+    delivered: BTreeMap<String, BTreeMap<String, String>>,
 }
 
 #[derive(Clone, Default)]
@@ -103,6 +108,9 @@ impl Dbl {
             lifecycle: Lifecycle::Running,
         });
         id
+    }
+    fn delivered(&self, inc: &IncarnationId) -> BTreeMap<String, String> {
+        self.g().delivered[&inc.to_string()].clone()
     }
     fn spec_of(&self, service: &str) -> ServiceSpec {
         self.g().svcs[service].spec.clone().unwrap()
@@ -146,6 +154,7 @@ fn caps() -> Capabilities {
         events: false,
         logs: false,
         bounds: Bounds::default(),
+        incarnation_env: true,
     }
 }
 
@@ -159,10 +168,12 @@ fn fail(req: &Envelope, why: &str) -> Operation {
 
 impl Backend for Dbl {
     fn capabilities(&self) -> Result<Capabilities, BackendError> {
-        Ok(caps())
+        let mut c = caps();
+        c.incarnation_env = !self.g().no_incarnation_env;
+        Ok(c)
     }
     fn submit(&self, env: &Envelope) -> Result<Operation, BackendError> {
-        caps().admit(env)?;
+        self.capabilities()?.admit(env)?;
         let mut g = self.g();
         let key = (env.session.to_string(), env.request.to_string());
         let digest = env.body_digest();
@@ -208,6 +219,12 @@ impl Backend for Dbl {
                 g.next += 1;
                 let id = IncarnationId::parse(&uuid(g.next)).unwrap();
                 g.log.push(format!("prepare:{name}"));
+                let spec = g.svcs[&name].spec.clone().unwrap();
+                let mut seen = spec.env.clone();
+                if let Some(var) = &spec.incarnation_env {
+                    seen.insert(var.clone(), id.to_string());
+                }
+                g.delivered.insert(id.to_string(), seen);
                 g.svcs.get_mut(&name).unwrap().incs.push(Inc {
                     id: id.clone(),
                     lifecycle: Lifecycle::Prepared,
@@ -453,6 +470,7 @@ impl Env {
                     volumes: vec![],
                     files: vec![],
                     readiness: None,
+                    incarnation_env: None,
                 },
                 orphans: policy,
                 stop_grace_secs: 1,
@@ -528,6 +546,9 @@ fn start_binds_the_reservation_and_every_later_call_names_the_incarnation() {
     assert_eq!(spec.env[ENV_WORKER_ID], r.id);
     assert_eq!(spec.env[ENV_AGENT_TYPE], SVC);
     assert!(!spec.env.contains_key(ENV_INCARNATION_ID));
+    // The incarnation is not written by the launcher: the provider hands over the one it allocated.
+    assert_eq!(spec.incarnation_env.as_deref(), Some(ENV_INCARNATION_ID));
+    assert_eq!(e.dbl.delivered(&inc)[ENV_INCARNATION_ID], inc.to_string());
 
     // Before the authority binds the incarnation, nothing resolves it.
     assert!(matches!(l.liveness(&inc), Observed::Unknown { .. }));
@@ -615,6 +636,44 @@ fn the_launcher_owns_its_environment_and_refuses_an_incarnation_it_cannot_delive
             assert!(err.contains("unsupported"), "{err}");
         }
     }
+}
+
+/// `MELT_INCARNATION_ID` reaches the worker only through a provider that declares it delivers the incarnation.
+/// One that does not refuses the create by name, so no worker starts that could never register.
+#[test]
+fn the_incarnation_reaches_the_worker_only_where_the_provider_delivers_it() {
+    let e = Env::new();
+    let epoch = e.acquire(SESSION_A);
+    let l = e.launcher(OrphanPolicy::Report);
+    let r = e.reserve(SESSION_A, epoch, REQ1);
+    let inc = l.start(&r).expect("started");
+    let seen = e.dbl.delivered(&inc);
+    assert_eq!(seen[ENV_INCARNATION_ID], inc.to_string());
+    assert_eq!(seen[ENV_WORKER_ID], r.id);
+
+    let e = Env::new();
+    e.dbl.g().no_incarnation_env = true;
+    let epoch = e.acquire(SESSION_A);
+    let l = e.launcher(OrphanPolicy::Report);
+    let r = e.reserve(SESSION_A, epoch, REQ1);
+    match l.start(&r) {
+        Err(LaunchError::Failed(w)) => assert!(w.contains("incarnation"), "{w}"),
+        other => panic!("expected a named refusal, got {other:?}"),
+    }
+    assert!(e.dbl.log().is_empty(), "a refused start mutates nothing");
+
+    // A template that names its own incarnation variable is refused: the launcher owns it.
+    let mut cfg = l.cfg_clone();
+    cfg.template.incarnation_env = Some("OTHER_ID".into());
+    let auth = Arc::new(ReservationsAuthority {
+        reservations: Arc::clone(&e.auth),
+        principal: PRINCIPAL.into(),
+        deployment: DeploymentId::parse(DEP).unwrap(),
+    });
+    let err = NativeLauncher::new(Arc::new(e.dbl.clone()), auth, cfg)
+        .err()
+        .expect("refused");
+    assert!(err.contains("incarnation_env"), "{err}");
 }
 
 #[test]

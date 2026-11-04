@@ -184,6 +184,7 @@ fn spec(lines: usize, per_line_ms: u64) -> ServiceSpec {
         volumes: vec![],
         files: vec![],
         readiness: None,
+        incarnation_env: None,
     }
 }
 
