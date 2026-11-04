@@ -22,7 +22,8 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
-use melt_auth::authenticator::{Authenticator, RevocationStore};
+use melt_auth::authenticator::RevocationStore;
+use melt_auth::session::Sessions;
 use melt_auth::token::{generate_signing_key, Issuer, Verifier};
 use melt_core::{Config, Redacted};
 use melt_example_web_reference::dist::Dist;
@@ -94,7 +95,14 @@ fn build(
     let issuer = Issuer::new(key, KID);
     let keys = vec![(KID.to_string(), issuer.verifying_key())];
     let pool = Pool::new(melt_telemetry::collector::db_options(config)?, 8);
-    let authenticator = Authenticator::new(Verifier::new(keys.clone()), RevocationStore::new(pool));
+    let sessions = Sessions::new(
+        issuer,
+        Verifier::new(keys),
+        RevocationStore::new(pool),
+        SESSION_TTL_SECS,
+    )
+    .and_then(|s| s.with_cookie_name(melt_example_web_reference::SESSION_COOKIE))
+    .map_err(|e| e.to_string())?;
 
     let cfg = AppConfig {
         dist,
@@ -108,11 +116,9 @@ fn build(
         outside,
         tenant,
         telemetry,
-        issuer,
-        authenticator,
-        session_ttl_secs: SESSION_TTL_SECS,
+        sessions,
     };
-    Ok((App::new(cfg, Verifier::new(keys))?, Some(exporter)))
+    Ok((App::new(cfg)?, Some(exporter)))
 }
 
 #[tokio::main(flavor = "multi_thread")]

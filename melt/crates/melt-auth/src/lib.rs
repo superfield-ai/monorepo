@@ -10,7 +10,7 @@
 //! `support_recovery` (M-of-N operator approval, a waiting period, and a cancel window for the person).
 //! `purge` (one maintenance pass for expired ledger, token, and grant rows).
 //! `challenge` (one-time ES256 proof-of-possession challenges for a named P-256 key, single use across processes).
-//! Not built yet: passkeys and cookies.
+//! `session` (browser sessions: a signed user token in an HttpOnly, Secure, SameSite=Strict cookie, revocation checked on every request).
 
 pub mod agents;
 pub mod authenticator;
@@ -18,6 +18,7 @@ pub mod challenge;
 pub mod mnemonic;
 pub mod purge;
 pub mod ratelimit;
+pub mod session;
 pub mod recovery;
 pub mod recovery_flow;
 pub mod support_recovery;
