@@ -23,5 +23,7 @@ webauthn_rp = { version = "=0.3.0", default-features = false, features = ["bin",
 zeroize = "1.9.0"
 
 [dev-dependencies]
+# The software passkey authenticator tests/passkey.rs drives (`melt_test::webauthn`).
+melt-test = { version = "0.1.0", path = "../melt-test" }
 sha2 = "0.11.0"
 melt-runtime = { version = "0.1.0", path = "../melt-runtime" }

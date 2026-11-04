@@ -2,8 +2,6 @@
 //! `melt_auth::session`, a protected route, logout, and passkey sign-in, against a Postgres revocation store.
 
 mod common;
-#[path = "../../melt-auth/tests/support/soft_authenticator.rs"]
-mod soft_authenticator;
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -23,7 +21,7 @@ use melt_http::{
 };
 use melt_pg::{ConnectOptions, Connection, Pool};
 use melt_runtime::testpg::{shared, Scope, DATABASE, USER};
-use soft_authenticator::SoftAuthenticator;
+use melt_test::webauthn::{self as soft_authenticator, SoftAuthenticator};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
