@@ -281,7 +281,9 @@ fn files(name: &str, melt: &MeltSource, backend_only: bool) -> io::Result<Vec<(S
     Ok(out)
 }
 
-/// Every path the scaffold writes, sorted. `tests/golden/scaffold-paths.txt` holds the default list.
+/// Every path the scaffold writes, sorted. `tests/golden/scaffold-paths.txt` holds the default list. Only the tests
+/// read it, so the binary leaves it out.
+#[cfg(test)]
 pub fn scaffold_paths(backend_only: bool) -> Vec<String> {
     let mut paths: Vec<String> = files("demo", &MeltSource::default(), backend_only)
         .expect("the starter runbook always renders")
@@ -305,7 +307,8 @@ fn write_missing(root: &Path, rel: &str, body: &str) -> io::Result<bool> {
     Ok(true)
 }
 
-/// `melt new <name>`: writes the whole scaffold into a new directory and refuses an existing one.
+/// The default scaffold, which the tests call. The binary calls `generate_with`.
+#[cfg(test)]
 pub fn generate(root: &Path, name: &str, melt: &MeltSource) -> io::Result<()> {
     generate_with(root, name, melt, false)
 }
