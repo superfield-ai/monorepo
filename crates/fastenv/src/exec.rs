@@ -858,18 +858,11 @@ mod tests {
     /// pipe, not isolation.
     #[test]
     fn a_setup_failure_on_the_status_fd_is_read_back() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = TempDir::new().unwrap();
-        let script = dir.path().join("ns.sh");
-        std::fs::write(
-            &script,
-            format!(
-                "#!/bin/sh\necho '{} 1' >&3\nexit 125\n",
-                Step::UidMapWrite as u8
-            ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let script = stand_in(
+            &dir,
+            &format!("echo '{} 1' >&3\nexit 125", Step::UidMapWrite as u8),
+        );
         let spec = run_spec(
             Path::new("/r"),
             &["true".to_owned()],
@@ -885,16 +878,9 @@ mod tests {
     /// The launcher gets exactly the job env and no inherited variable.
     #[test]
     fn the_launcher_inherits_no_environment() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = TempDir::new().unwrap();
         let out = dir.path().join("env.txt");
-        let script = dir.path().join("ns.sh");
-        std::fs::write(
-            &script,
-            format!("#!/bin/sh\n/usr/bin/env > {}\n", out.display()),
-        )
-        .unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let script = stand_in(&dir, &format!("/usr/bin/env > {}", out.display()));
         let spec = run_spec(
             Path::new("/r"),
             &["true".to_owned()],
@@ -915,7 +901,6 @@ mod tests {
     /// PATH and HOME, and no other inherited variable.
     #[test]
     fn the_job_sees_traceparent_and_nothing_else_inherited() {
-        use std::os::unix::fs::PermissionsExt;
         let trace = JobTrace::new(
             "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
             "run-1",
@@ -925,13 +910,7 @@ mod tests {
         .unwrap();
         let dir = TempDir::new().unwrap();
         let out = dir.path().join("env.txt");
-        let script = dir.path().join("ns.sh");
-        std::fs::write(
-            &script,
-            format!("#!/bin/sh\n/usr/bin/env > {}\n", out.display()),
-        )
-        .unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let script = stand_in(&dir, &format!("/usr/bin/env > {}", out.display()));
         let spec = run_spec(
             Path::new("/r"),
             &["true".to_owned()],
@@ -962,11 +941,31 @@ mod tests {
     }
 
     /// A stand-in launcher: a shell script run in place of fastenv-ns. It
-    /// tests the watchdog, not isolation.
+    /// tests the watchdog and the status pipe, not isolation.
+    ///
+    /// The script that is executed is never open for writing in this
+    /// process. Tests run on parallel threads, and a fork on any of them
+    /// copies every descriptor this process holds at that instant. If the
+    /// script's write descriptor were among them, the child would hold it
+    /// until its own exec or exit, and an exec of the script in that window
+    /// fails with ETXTBSY. O_CLOEXEC does not help, because the child holds
+    /// the copy until it execs, and a rename does not help, because the
+    /// kernel counts writers on the inode, not the name. So this process
+    /// writes only a source file, which nothing executes, and a `cp` child
+    /// writes the script. The only writer of the script is that `cp`, a
+    /// single-threaded process that forks nothing, and it has exited before
+    /// this returns.
     fn stand_in(dir: &TempDir, body: &str) -> PathBuf {
         use std::os::unix::fs::PermissionsExt;
+        let source = dir.path().join("ns.sh.source");
         let script = dir.path().join("ns.sh");
-        std::fs::write(&script, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::write(&source, format!("#!/bin/sh\n{body}\n")).unwrap();
+        let copied = std::process::Command::new("cp")
+            .arg(&source)
+            .arg(&script)
+            .status()
+            .unwrap();
+        assert!(copied.success(), "cp of the stand-in script: {copied}");
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
         script
     }
@@ -976,6 +975,42 @@ mod tests {
         let t = Instant::now();
         let (code, _, stopped) = launch(script, &spec, &job_env(&[], None), watch).unwrap();
         (code, stopped, t.elapsed())
+    }
+
+    /// A stand-in runs at once while other threads fork, every time. Each
+    /// fork copies the descriptors this process holds at that instant, so a
+    /// script written here would be busy (ETXTBSY) whenever a fork landed in
+    /// its write window and the child had not yet exec'd.
+    #[test]
+    fn a_stand_in_runs_at_once_while_other_threads_fork() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        let stop = Arc::new(AtomicBool::new(false));
+        let forkers: Vec<_> = (0..4)
+            .map(|_| {
+                let stop = Arc::clone(&stop);
+                std::thread::spawn(move || {
+                    while !stop.load(Ordering::Relaxed) {
+                        let _ = std::process::Command::new("true").status();
+                    }
+                })
+            })
+            .collect();
+        let mut busy = 0;
+        for _ in 0..200 {
+            let dir = TempDir::new().unwrap();
+            let script = stand_in(&dir, "exit 0");
+            match std::process::Command::new(&script).status() {
+                Ok(s) => assert!(s.success(), "{s}"),
+                Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) => busy += 1,
+                Err(e) => panic!("the stand-in did not start: {e}"),
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+        for f in forkers {
+            f.join().unwrap();
+        }
+        assert_eq!(busy, 0, "{busy} of 200 stand-ins were busy at exec");
     }
 
     #[test]
