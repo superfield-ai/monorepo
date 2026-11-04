@@ -65,6 +65,73 @@ Tests in `tests/refusal.rs`: 100 sends of a slow 16 MiB body each get the typed 
 
 `Router::require(permission)` tags the route added last. When `ctx.roles` lacks the permission, the router answers 403 before the handler runs. A route with no tag is open. The match is exact, with no wildcard.
 
+## Refusal bodies
+
+Every refusal melt-http answers itself is `application/json` with the body `{"error": "<reason>"}`. A JSON client then parses each one the same way. The refusals and their reasons:
+
+- `bearer_auth` and `session_auth` (and `session_logout` with no session): 401, `unauthorized`. `bearer_auth` also sends `WWW-Authenticate: Bearer`.
+- `bearer_auth` with a scope the token lacks, and `Router::require`: 403, `forbidden`.
+- The router, for a path no route matches: 404, `not found`.
+
+The reason is fixed per status, so a caller still cannot tell which check failed (AUTH-C-032). `melt_http::refusal(status, reason)` builds this answer for a handler that wants the same shape. Other answers keep their own shape: the 405, the 429 from `rate_limit`, the 503s, and the typed 400 and 413 for bodies stay `text/plain`. A handler's own answers are the handler's choice.
+
+## Testing passkey sign-in
+
+`melt_test::webauthn::SoftAuthenticator` is the supported passkey test helper for apps. It is a software authenticator and browser in one. It holds a real P-256 key, reads the server's options JSON, and returns the registration or assertion JSON a browser would post. An app adds `melt-test` as a dev-dependency, pinned the way `new.md` (Pinning) pins every melt line, at the same tag as its other melt crates. Its tests then drive the app's own HTTP passkey routes with it, against the real `melt_auth::passkey` verifier and a real Postgres. Nothing on the server side is replaced. The helper exists from the first `melt/v*` tag cut after this section was written, so `melt/v2026.11.03` does not hold it.
+
+```toml
+[dev-dependencies]
+melt-test = { git = "<the melt git source>", tag = "<the app's melt tag>", version = "0.1.0" }
+```
+
+```rust
+use melt_test::webauthn::SoftAuthenticator;
+
+let mut a = SoftAuthenticator::new("https://app.example.test", "example.test");
+let response = a.register(&options_json_from_register_begin);
+// POST `response` to the app's register-finish route, then later:
+let response = a.assert(&options_json_from_assert_begin);
+```
+
+Its public fields play a misbehaving client: another `origin` or `rp_id`, a `counter` that goes back, `flags` without user verification, another attestation `fmt`, or `tamper_signature`. melt-auth's `tests/passkey.rs`, melt-http's `tests/session_cookie.rs`, and melt-test's own `tests/webauthn.rs` all use this one copy. `tests/webauthn.rs` registers and signs in through a melt-http server using only `melt_test::webauthn`, and checks that an assertion signed by another key gets no sign-in.
+
+Defeat run, 4 November 2026: with the helper signing each assertion with a fresh key in place of its own, `an_app_registers_and_signs_in_over_http_with_only_the_public_helper` fails at sign-in (401, not 200).
+
+## First passkey enrollment
+
+A person an operator provisioned has no session and no passkey yet. An open registration route would let anyone enroll a passkey for that subject. So a first enrollment needs a first-enrollment grant from an operator. `melt_auth::passkey` holds the grant. `melt_runbook::auth::issue_enrollment_grant` is the operator path that issues it.
+
+1. The operator proves who they are with the runbook operator proof (`docs/design/runbooks.md`, Attestation): a human `melt-auth` user token and an approval bound to `enrollment_target(subject, env)`. Both must carry the `passkey:enroll` scope. An agent, delegated, or twin token is refused. So is an approval for another subject.
+2. `Passkeys::issue_enrollment_grant` stores the grant and returns its text once. The operator hands it to the person out of band.
+3. The app's public enroll routes call `Passkeys::begin_enrollment(subject, grant)`, then `Passkeys::finish_enrollment(subject, grant, response)`. Begin checks the grant and does not use it. Finish uses it.
+4. The person signs in with the new passkey through the usual assertion routes.
+
+The rules the grant keeps:
+
+- **Single use.** Finish runs in one transaction. It locks the grant row, checks it, locks the subject, takes the ceremony, verifies the response, stores the credential, and marks the grant used. A refusal rolls all of it back. Two racing finishes with one grant serialize on the row lock, so exactly one stores a credential.
+- **Short lived.** At most `MAX_ENROLLMENT_GRANT_SECS`, 900 seconds. A longer request is clamped. Zero is refused.
+- **Bound to one subject.** A grant presented for another subject is refused and stays usable for its own subject.
+- **Stored as a hash.** The grant is `<id>.<secret>`: a random 128-bit row id and a random 256-bit secret. `passkey_enrollment_grants` keeps only the SHA-256 of the secret. The check compares it in constant time with `subtle`.
+- **Never logged.** The grant text lives in `Redacted` and never appears in `Debug` output. The issue writes an audit row with the operator, the subject, and the expiry, never the grant. Every enroll outcome writes a `passkey.enroll` audit row with its reason.
+- **First passkey only.** A subject that already holds a passkey is refused unless the operator issued the grant with `allow_existing`.
+
+Each refusal has a named reason in `Refusal`. A client sees only 401.
+
+| Grant presented | Refusal |
+| --- | --- |
+| none, or blank | `GrantMissing` |
+| malformed, never issued, or a wrong secret | `GrantUnknown` |
+| already used | `GrantUsed` |
+| past its expiry | `GrantExpired` |
+| issued for another subject | `GrantForAnotherUser` |
+| the subject holds a passkey, and `allow_existing` is off | `AlreadyEnrolled` |
+
+`Passkeys::purge_expired_grants(now)` removes expired grant rows. No `melt` command issues a grant yet. An app calls `issue_enrollment_grant` from its own operator route.
+
+Tests: `crates/melt-auth/tests/enrollment.rs` covers the accept path through sign-in, each refusal above with a fixed clock for expiry, the hash at rest, and a race of two finishes with one grant over five rounds. `crates/melt-http/tests/session_cookie.rs` (`an_operator_grant_enrolls_a_first_passkey_over_http_and_it_signs_in`) enrolls over HTTP with `SoftAuthenticator`, then signs in. `crates/melt-runbook/tests/enrollment_grant.rs` covers the operator path and its refusals.
+
+Defeat runs, 4 November 2026: with the step that marks the grant used removed, `a_reused_grant_is_refused` fails because the second enrollment succeeds. With the subject check removed, `a_grant_for_another_subject_is_refused` fails because alice enrolls with bob's grant.
+
 ## Client
 
 `melt_http::Client` is `hyper-util`'s pooled client over `hyper-rustls`. Melt's layer sets `traceparent`, `x-request-id`, and the bearer token. One deadline covers the whole call. Trust is the authorities the caller passes as PEM, with no system roots. The detail is in `docs/decisions.md`, 2026-10-09, melt-http's client.
@@ -85,6 +152,7 @@ The tests live in `crates/melt-http/tests`. They run on real loopback sockets wi
 
 - `http.rs`: routing, auth, rate limiting, request ids and trace context, streaming bodies, TLS, and HTTP/2 over ALPN.
 - `http.rs` also covers cookies and the 403 guard. Defeat run, 14 October 2026: with the guard disabled, `wrong_role_gets_403_and_the_handler_never_runs` fails.
+- `refusal_bodies.rs`: each refusal above answers `application/json` with the parsed `error` field: the router 404 and 403, and the bearer 401 and 403. The session 401 needs a revocation store, so `session_cookie.rs` checks its content type and body, with no cookie and with forged cookies, against the testpg Postgres. Defeat run, 4 November 2026: with `text()` on both 403 paths, `the_router_403_is_json` and `the_bearer_401_and_the_middleware_403_are_json` fail on content type (`text/plain; charset=utf-8`, not `application/json`).
 - `client.rs`: the client against melt-http's own server.
 - `multipart.rs`: a two-part fixture at chunk sizes 1 to 1000, the streaming reader, boundary parsing, malformed and truncated bodies, and the body, part, and count limits. `http.rs` also holds the `413` tests for `read_body` and for a multipart upload.
 - `timeouts.rs`: stalled clients. A raw socket that sends nothing is closed after the handshake timeout, while a real TLS client is served. A half-sent hello is closed. A TLS client that sends no request is closed after the header read timeout. A plain client that sends nothing, or half a head, is closed. A flood of 32 stalled sockets against a cap of 8 evicts the oldest 25, and a real client behind the flood is still served.

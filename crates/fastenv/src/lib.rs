@@ -118,6 +118,9 @@ pub mod watchdog;
 // barrier (service-seam.md, "The version 1 lifecycle server, as implemented").
 pub mod wire_serve;
 pub mod wire_server;
+// throwaway — a rootless version 1 server a test starts on a private socket and root, and tears down
+// on drop (service-seam.md, "A throwaway server for tests").
+pub mod throwaway;
 pub mod wire_streams;
 
 // parity_check is declared in main.rs only because it references crate::Cli.

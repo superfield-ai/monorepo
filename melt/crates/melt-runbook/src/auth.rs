@@ -10,9 +10,15 @@
 //! 2. An ES256-signed [`ApprovalClaims`] envelope bound to the authenticated operator (`sub`, `jti`),
 //!    a unique single-use `approval_id`, and the exact [`ApprovalTarget`] (`action`, `runbook`,
 //!    `digest`, `step`, `env`) with an explicit expiration window (`iat`..`exp`).
+//!
+//! The same path issues first-enrollment passkey grants ([`issue_enrollment_grant`]): a provisioned person with
+//! no passkey gets one single-use grant only after a human operator holding [`ENROLLMENT_SCOPE`] proves an
+//! approval bound to that person ([`enrollment_target`]). Design: `melt/docs/design/http.md`, First passkey
+//! enrollment.
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
+use melt_auth::passkey::{EnrollmentGrant, GrantRequest, PasskeyError, Passkeys};
 use melt_auth::token::{IssueRequest, Issuer, TokenError, TokenKind, Verifier};
 use melt_cred::keyfile;
 use p256::ecdsa::signature::{Signer, Verifier as _};
@@ -426,6 +432,71 @@ impl OperatorVerifier {
             expires_at: approval.exp.min(token_claims.exp),
         })
     }
+}
+
+/// The approval action that lets an operator issue a first-enrollment passkey grant.
+pub const ENROLLMENT_ACTION: &str = "issue-enrollment-grant";
+/// The scope an operator's token and approval must both carry to issue a first-enrollment grant.
+pub const ENROLLMENT_SCOPE: &str = "passkey:enroll";
+
+/// The approval target for a first-enrollment grant: bound to one subject in one environment. The subject sits
+/// in `digest`, so an approval for one person verifies for no other.
+pub fn enrollment_target(subject: &str, env: &str) -> ApprovalTarget {
+    ApprovalTarget {
+        action: ENROLLMENT_ACTION.into(),
+        runbook: "passkey-enrollment".into(),
+        digest: format!("subject:{subject}"),
+        step: "first-enrollment".into(),
+        env: env.into(),
+    }
+}
+
+/// What the operator asks for: who to enroll, how long the grant lives, and whether a person who already holds
+/// a passkey may enroll another with it.
+#[derive(Debug, Clone)]
+pub struct EnrollmentGrantRequest<'a> {
+    pub subject: &'a str,
+    pub env: &'a str,
+    pub ttl_secs: u64,
+    pub allow_existing: bool,
+}
+
+/// Why no grant was issued.
+#[derive(Debug)]
+pub enum EnrollmentGrantError {
+    /// The operator proof was refused, or lacks [`ENROLLMENT_SCOPE`].
+    Auth(AuthRefusal),
+    /// The passkey store refused or failed to issue the grant.
+    Passkey(PasskeyError),
+}
+
+/// Issue a first-enrollment passkey grant for `req.subject`, after verifying the operator's `melt-auth` proof
+/// against [`enrollment_target`] at `now`. Only a human user token whose verified scopes include
+/// [`ENROLLMENT_SCOPE`] may issue one. The grant text is returned once and is never logged here.
+pub fn issue_enrollment_grant(
+    verifier: &OperatorVerifier,
+    proof: Option<&str>,
+    now: u64,
+    passkeys: &Passkeys,
+    req: &EnrollmentGrantRequest<'_>,
+) -> Result<EnrollmentGrant, EnrollmentGrantError> {
+    let verified = verifier
+        .verify(proof, now, &enrollment_target(req.subject, req.env))
+        .map_err(EnrollmentGrantError::Auth)?;
+    if !verified.scopes.iter().any(|s| s == ENROLLMENT_SCOPE) {
+        return Err(EnrollmentGrantError::Auth(AuthRefusal {
+            verified_principal: Some(verified.approver),
+            reason: format!("issuing an enrollment grant needs the {ENROLLMENT_SCOPE} scope"),
+        }));
+    }
+    passkeys
+        .issue_enrollment_grant(&GrantRequest {
+            subject: req.subject,
+            operator: &verified.approver,
+            ttl_secs: req.ttl_secs,
+            allow_existing: req.allow_existing,
+        })
+        .map_err(EnrollmentGrantError::Passkey)
 }
 
 #[cfg(test)]

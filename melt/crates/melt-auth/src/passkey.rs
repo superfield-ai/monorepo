@@ -21,20 +21,37 @@
 //! Counter policy: a stored counter above zero must be exceeded. A counter of zero reported again is
 //! accepted, because synced passkeys always send zero (`SignatureCounterEnforcement::Fail`).
 //!
-//! Who may start a registration is the caller's decision: a signed-in session adding a passkey, or an
-//! enrollment step the app trusts. A successful assertion returns the subject, and the caller issues the
+//! Who may start a registration is the caller's decision: a signed-in session adding a passkey uses
+//! [`Passkeys::begin_registration`] and [`Passkeys::finish_registration`]. A provisioned user with no session
+//! and no passkey enrolls through a first-enrollment grant instead ([`Passkeys::begin_enrollment`] and
+//! [`Passkeys::finish_enrollment`]). A successful assertion returns the subject, and the caller issues the
 //! session cookie through [`crate::session::Sessions::issue`], the same path every login takes.
+//!
+//! First-enrollment grants (`melt/docs/design/http.md`, First passkey enrollment):
+//!
+//! - An operator path issues one with [`Passkeys::issue_enrollment_grant`]. It is bound to one subject and
+//!   lives at most [`MAX_ENROLLMENT_GRANT_SECS`].
+//! - The grant is `<id>.<secret>`: a random 128-bit id that selects the row, and a random 256-bit secret.
+//!   `passkey_enrollment_grants` keeps only the SHA-256 of the secret, and the check compares it in constant
+//!   time. The grant text is returned once, inside [`Redacted`], and never reaches a log or an audit row.
+//! - Finishing an enrollment runs in one transaction: lock the grant row, check it, lock the subject, take the
+//!   ceremony, verify the response, store the credential, and mark the grant used. Two racing finishes with one
+//!   grant serialize on the row lock, so exactly one stores a credential.
+//! - A subject that already holds a passkey is refused unless the operator issued the grant with
+//!   `allow_existing`.
 
 use crate::ratelimit::{Decision, LoginGuard};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
-use melt_core::{ActorKind, AuditEntry, AuditResult};
+use melt_core::{ActorKind, AuditEntry, AuditResult, Redacted};
 use melt_data::audit::{AuditError, AuditLog};
-use melt_pg::{PgError, Pool};
+use melt_pg::{Connection, PgError, Pool, Rows, Transaction};
+use sha2::{Digest, Sha256};
 use std::fmt;
 use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use subtle::ConstantTimeEq;
 use webauthn_rp::bin::{Decode, Encode};
 use webauthn_rp::request::auth::{
     AllowedCredentials, AuthenticationVerificationOptions, SignatureCounterEnforcement,
@@ -80,6 +97,17 @@ pub const PASSKEY_DDL: &[&str] = &[
         expires_at  BIGINT NOT NULL
     )",
     "CREATE INDEX IF NOT EXISTS passkey_ceremonies_expires ON passkey_ceremonies (expires_at)",
+    // First-enrollment grants. `verifier` is the SHA-256 of the secret, in hex. The secret itself is never stored.
+    "CREATE TABLE IF NOT EXISTS passkey_enrollment_grants (
+        grant_id        TEXT PRIMARY KEY,
+        verifier        TEXT NOT NULL,
+        subject         TEXT NOT NULL,
+        allow_existing  BOOLEAN NOT NULL,
+        issued_by       TEXT NOT NULL,
+        expires_at      BIGINT NOT NULL,
+        used_at         BIGINT
+    )",
+    "CREATE INDEX IF NOT EXISTS passkey_enrollment_grants_expires ON passkey_enrollment_grants (expires_at)",
 ];
 
 pub fn apply(admin: &mut melt_pg::Connection) -> Result<(), PgError> {
@@ -91,6 +119,8 @@ pub fn apply(admin: &mut melt_pg::Connection) -> Result<(), PgError> {
 
 /// Longest a registration or assertion challenge lives.
 pub const MAX_CEREMONY_SECS: u64 = 300;
+/// Longest a first-enrollment grant lives. An operator may ask for less, never more.
+pub const MAX_ENROLLMENT_GRANT_SECS: u64 = 900;
 /// Largest accepted response body, before any parsing.
 pub const MAX_RESPONSE_BYTES: usize = 16 * 1024;
 
@@ -126,6 +156,18 @@ pub enum Refusal {
     CounterRace,
     /// The bought verifier refused the response. The text is its error, for the log and the audit row.
     Ceremony(String),
+    /// An enrollment presented no first-enrollment grant.
+    GrantMissing,
+    /// The grant is malformed, was never issued, or its secret does not match.
+    GrantUnknown,
+    /// The grant was already used to enroll a passkey.
+    GrantUsed,
+    /// The grant is past its expiry.
+    GrantExpired,
+    /// The grant was issued for another subject.
+    GrantForAnotherUser,
+    /// The subject already holds a passkey, and the grant does not allow another.
+    AlreadyEnrolled,
 }
 
 #[derive(Debug)]
@@ -191,6 +233,116 @@ fn unb64(text: &str) -> Option<Vec<u8>> {
 /// A ceremony row's key: the challenge as 32 lowercase hex digits.
 fn challenge_key(challenge: u128) -> String {
     format!("{challenge:032x}")
+}
+
+/// One statement runner over a plain connection or an open transaction, so a ceremony can be taken in either.
+trait Exec {
+    fn run(&mut self, sql: &str, params: &[Option<&str>]) -> Result<Rows, PgError>;
+}
+
+impl Exec for Connection {
+    fn run(&mut self, sql: &str, params: &[Option<&str>]) -> Result<Rows, PgError> {
+        self.query(sql, params)
+    }
+}
+
+impl Exec for Transaction<'_> {
+    fn run(&mut self, sql: &str, params: &[Option<&str>]) -> Result<Rows, PgError> {
+        self.query(sql, params)
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The stored verifier of a grant secret: SHA-256, in hex.
+fn grant_verifier(secret: &[u8]) -> String {
+    hex(&Sha256::digest(secret))
+}
+
+/// What an operator path asks for when it issues a first-enrollment grant.
+#[derive(Debug, Clone)]
+pub struct GrantRequest<'a> {
+    /// The provisioned subject the grant enrolls a passkey for.
+    pub subject: &'a str,
+    /// The authenticated operator who issues it, for the audit row.
+    pub operator: &'a str,
+    /// How long the grant lives. Zero is refused. More than [`MAX_ENROLLMENT_GRANT_SECS`] is clamped.
+    pub ttl_secs: u64,
+    /// Accept the enrollment even when the subject already holds a passkey.
+    pub allow_existing: bool,
+}
+
+/// A first-enrollment grant, as issued. Hand [`EnrollmentGrant::expose`] to the person once, out of band. The
+/// grant text never appears in `Debug` output.
+pub struct EnrollmentGrant {
+    token: Redacted<String>,
+    subject: String,
+    expires_at: u64,
+    allow_existing: bool,
+}
+
+impl EnrollmentGrant {
+    /// The grant text the enrollment routes take. Never log it.
+    pub fn expose(&self) -> &str {
+        self.token.expose()
+    }
+
+    /// The subject the grant is bound to.
+    pub fn subject(&self) -> &str {
+        &self.subject
+    }
+
+    /// When the grant expires, in seconds since the Unix epoch.
+    pub fn expires_at(&self) -> u64 {
+        self.expires_at
+    }
+
+    /// Whether the grant enrolls a subject that already holds a passkey.
+    pub fn allows_existing(&self) -> bool {
+        self.allow_existing
+    }
+}
+
+impl fmt::Debug for EnrollmentGrant {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EnrollmentGrant")
+            .field("token", &self.token)
+            .field("subject", &self.subject)
+            .field("expires_at", &self.expires_at)
+            .field("allow_existing", &self.allow_existing)
+            .finish()
+    }
+}
+
+/// A presented grant, split into its row id and its secret.
+struct PresentedGrant {
+    id: String,
+    secret: Vec<u8>,
+}
+
+/// Split a presented grant. Nothing, or only spaces, is missing. Anything else that is not `<32 hex>.<secret>`
+/// is unknown, so a malformed grant and a forged one look the same.
+fn parse_grant(grant: Option<&str>) -> Result<PresentedGrant, PasskeyError> {
+    let Some(text) = grant.map(str::trim).filter(|t| !t.is_empty()) else {
+        return Err(refused(Refusal::GrantMissing));
+    };
+    let (id, secret) = text.split_once('.').ok_or(refused(Refusal::GrantUnknown))?;
+    if id.len() != 32
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return Err(refused(Refusal::GrantUnknown));
+    }
+    let secret = unb64(secret)
+        .filter(|s| s.len() == 32)
+        .ok_or(refused(Refusal::GrantUnknown))?;
+    Ok(PresentedGrant {
+        id: id.to_string(),
+        secret,
+    })
 }
 
 /// A stored credential, as read for one assertion.
@@ -370,11 +522,12 @@ impl Passkeys {
     /// belongs to `subject` and has not expired.
     fn take_ceremony(
         &self,
+        db: &mut impl Exec,
         challenge: u128,
         kind: &str,
         subject: &str,
     ) -> Result<Vec<u8>, PasskeyError> {
-        let r = self.pool.get(self.wait)?.query(
+        let r = db.run(
             "delete from passkey_ceremonies where challenge = $1 and kind = $2 returning subject, state, expires_at::text",
             &[Some(&challenge_key(challenge)), Some(kind)],
         )?;
@@ -450,8 +603,20 @@ impl Passkeys {
         let challenge = registration
             .challenge()
             .map_err(|_| refused(Refusal::Malformed))?;
-        let state = self.take_ceremony(challenge.0, "register", subject)?;
-        let server = RegistrationServerState::<16>::decode(state.as_slice())
+        let mut db = self.pool.get(self.wait)?;
+        let state = self.take_ceremony(&mut *db, challenge.0, "register", subject)?;
+        self.store_credential(&mut *db, subject, &registration, &state)
+    }
+
+    /// Verify a registration against its taken ceremony state and store the credential. Returns its id.
+    fn store_credential(
+        &self,
+        db: &mut impl Exec,
+        subject: &str,
+        registration: &Registration,
+        state: &[u8],
+    ) -> Result<String, PasskeyError> {
+        let server = RegistrationServerState::<16>::decode(state)
             .map_err(|e| PasskeyError::Internal(format!("{e:?}")))?;
         let allowed = [self.origin.as_str()];
         let options = RegistrationVerificationOptions::<&str, &str> {
@@ -459,7 +624,7 @@ impl Passkeys {
             ..RegistrationVerificationOptions::default()
         };
         let credential = server
-            .verify(&self.rp_id, &registration, &options)
+            .verify(&self.rp_id, registration, &options)
             .map_err(|e| refused(Refusal::Ceremony(format!("{e:?}"))))?;
         let (id, transports, _user, static_state, dynamic_state, _metadata) =
             credential.into_parts();
@@ -472,7 +637,7 @@ impl Passkeys {
         let dynamic = b64(&dynamic_state.encode().unwrap_or_else(|e| match e {}));
         let count = dynamic_state.sign_count.to_string();
         let now = (self.clock)().to_string();
-        let r = self.pool.get(self.wait)?.query(
+        let r = db.run(
             "insert into passkey_credentials (credential_id, subject, transports, public_key, dynamic_state, sign_count, created_at) values ($1, $2, $3::smallint, $4, $5, $6::bigint, $7::bigint) on conflict (credential_id) do nothing",
             &[Some(&id_text), Some(subject), Some(&transports), Some(&public_key), Some(&dynamic), Some(&count), Some(&now)],
         )?;
@@ -573,7 +738,12 @@ impl Passkeys {
         let challenge = authentication
             .challenge()
             .map_err(|_| refused(Refusal::Malformed))?;
-        let state = self.take_ceremony(challenge.0, "assert", subject)?;
+        let state = self.take_ceremony(
+            &mut *self.pool.get(self.wait)?,
+            challenge.0,
+            "assert",
+            subject,
+        )?;
         let server = NonDiscoverableAuthenticationServerState::decode(state.as_slice())
             .map_err(|e| PasskeyError::Internal(format!("{e:?}")))?;
         let id_text = b64(authentication
@@ -627,6 +797,222 @@ impl Passkeys {
             return Err(refused(Refusal::CounterRace));
         }
         Ok(())
+    }
+
+    // ---- first-enrollment grants ----
+
+    /// Issue a first-enrollment grant for `req.subject`. Call it only from an operator path that has already
+    /// authenticated `req.operator`, such as `melt_runbook::auth::issue_enrollment_grant`. The issue is audited
+    /// without the grant text. A grant that cannot be audited is withdrawn and refused.
+    pub fn issue_enrollment_grant(
+        &self,
+        req: &GrantRequest<'_>,
+    ) -> Result<EnrollmentGrant, PasskeyError> {
+        Username::try_from(req.subject)
+            .map_err(|_| PasskeyError::Config("the subject is not a valid WebAuthn user name"))?;
+        if req.operator.trim().is_empty() {
+            return Err(PasskeyError::Config(
+                "a grant needs the operator who issues it",
+            ));
+        }
+        if req.ttl_secs == 0 {
+            return Err(PasskeyError::Config(
+                "a grant must live at least one second",
+            ));
+        }
+        let ttl = req.ttl_secs.min(MAX_ENROLLMENT_GRANT_SECS);
+        let mut id = [0u8; 16];
+        let mut secret = zeroize::Zeroizing::new([0u8; 32]);
+        getrandom::fill(&mut id)
+            .and_then(|()| getrandom::fill(&mut secret[..]))
+            .map_err(|_| PasskeyError::Internal("no randomness for a grant".into()))?;
+        let id = hex(&id);
+        let expires_at = (self.clock)().saturating_add(ttl);
+        let expires_text = expires_at.to_string();
+        let allow = if req.allow_existing { "true" } else { "false" };
+        self.pool.get(self.wait)?.query(
+            "insert into passkey_enrollment_grants (grant_id, verifier, subject, allow_existing, issued_by, expires_at) values ($1, $2, $3, $4::boolean, $5, $6::bigint)",
+            &[Some(&id), Some(&grant_verifier(&secret[..])), Some(req.subject), Some(allow), Some(req.operator), Some(&expires_text)],
+        )?;
+        let audited = self.audit.record(&AuditEntry {
+            action: "passkey.enrollment_grant".into(),
+            actor_id: req.operator.into(),
+            actor_kind: ActorKind::User,
+            resource_type: "passkey".into(),
+            resource_id: req.subject.into(),
+            result: AuditResult::Allowed,
+            justification: Some(format!(
+                "expires at {expires_at}, existing passkeys {}",
+                if req.allow_existing {
+                    "allowed"
+                } else {
+                    "refused"
+                }
+            )),
+            on_behalf_of: None,
+        });
+        if let Err(e) = audited {
+            self.pool.get(self.wait)?.query(
+                "delete from passkey_enrollment_grants where grant_id = $1",
+                &[Some(&id)],
+            )?;
+            return Err(PasskeyError::AuditUnavailable(e));
+        }
+        Ok(EnrollmentGrant {
+            token: Redacted::new(format!("{id}.{}", b64(&secret[..]))),
+            subject: req.subject.to_string(),
+            expires_at,
+            allow_existing: req.allow_existing,
+        })
+    }
+
+    /// Check a presented grant for `subject` at `now`. `lock` holds the grant row until the transaction ends.
+    /// The secret is checked first, in constant time, so nothing about a grant leaks to a caller without it.
+    fn check_grant(
+        &self,
+        db: &mut impl Exec,
+        grant: &PresentedGrant,
+        subject: &str,
+        now: u64,
+        lock: bool,
+    ) -> Result<(), PasskeyError> {
+        let sql = if lock {
+            "select verifier, subject, allow_existing::text, expires_at::text, used_at::text from passkey_enrollment_grants where grant_id = $1 for update"
+        } else {
+            "select verifier, subject, allow_existing::text, expires_at::text, used_at::text from passkey_enrollment_grants where grant_id = $1"
+        };
+        let r = db.run(sql, &[Some(&grant.id)])?;
+        let row = r.rows.first().ok_or(refused(Refusal::GrantUnknown))?;
+        let field = |i: usize| row.get(i).and_then(|v| v.as_deref());
+        let stored = field(0).unwrap_or("");
+        let presented = grant_verifier(&grant.secret);
+        if !bool::from(presented.as_bytes().ct_eq(stored.as_bytes())) {
+            return Err(refused(Refusal::GrantUnknown));
+        }
+        if field(4).is_some() {
+            return Err(refused(Refusal::GrantUsed));
+        }
+        let expires_at: u64 = field(3)
+            .and_then(|t| t.parse().ok())
+            .ok_or(refused(Refusal::GrantUnknown))?;
+        if now >= expires_at {
+            return Err(refused(Refusal::GrantExpired));
+        }
+        if field(1) != Some(subject) {
+            return Err(refused(Refusal::GrantForAnotherUser));
+        }
+        if field(2) != Some("true") {
+            let held = db.run(
+                "select exists (select 1 from passkey_credentials where subject = $1)::text",
+                &[Some(subject)],
+            )?;
+            if held.rows.first().and_then(|r| r[0].as_deref()) == Some("true") {
+                return Err(refused(Refusal::AlreadyEnrolled));
+            }
+        }
+        Ok(())
+    }
+
+    fn audit_enrollment(
+        &self,
+        subject: &str,
+        out: &Result<String, PasskeyError>,
+    ) -> Result<(), AuditError> {
+        let (result, note) = match out {
+            Ok(id) => (AuditResult::Allowed, Some(format!("credential {id}"))),
+            Err(e) => (AuditResult::Denied, Some(describe(e))),
+        };
+        self.audit_entry("passkey.enroll", subject, result, note)
+    }
+
+    /// Start a first enrollment for `subject` with the grant an operator issued. The grant is checked, not used.
+    /// Returns the `PublicKeyCredentialCreationOptions` JSON. A refusal is audited.
+    pub fn begin_enrollment(
+        &self,
+        subject: &str,
+        grant: Option<&str>,
+    ) -> Result<String, PasskeyError> {
+        let out = parse_grant(grant).and_then(|g| {
+            let mut db = self.pool.get(self.wait)?;
+            self.check_grant(&mut *db, &g, subject, (self.clock)(), false)
+        });
+        if let Err(e) = out {
+            let refusal: Result<String, PasskeyError> = Err(e);
+            // A refused start is audited best effort: nothing was granted, so a lost audit row refuses nothing more.
+            let _ = self.audit_enrollment(subject, &refusal);
+            return refusal;
+        }
+        self.begin_registration(subject)
+    }
+
+    /// Finish a first enrollment. The grant is checked and used in the same transaction that stores the
+    /// credential, so it enrolls one passkey, once, for its subject. Returns the new credential id. Every
+    /// outcome is audited.
+    pub fn finish_enrollment(
+        &self,
+        subject: &str,
+        grant: Option<&str>,
+        response: &[u8],
+    ) -> Result<String, PasskeyError> {
+        let out = self.enroll(subject, grant, response);
+        let audited = self.audit_enrollment(subject, &out);
+        match (out, audited) {
+            (Ok(id), Ok(())) => Ok(id),
+            (Ok(_), Err(e)) => Err(PasskeyError::AuditUnavailable(e)),
+            (Err(e), _) => Err(e),
+        }
+    }
+
+    fn enroll(
+        &self,
+        subject: &str,
+        grant: Option<&str>,
+        response: &[u8],
+    ) -> Result<String, PasskeyError> {
+        let grant = parse_grant(grant)?;
+        if response.len() > MAX_RESPONSE_BYTES {
+            return Err(refused(Refusal::Malformed));
+        }
+        let registration: Registration =
+            serde_json::from_slice(response).map_err(|_| refused(Refusal::Malformed))?;
+        let challenge = registration
+            .challenge()
+            .map_err(|_| refused(Refusal::Malformed))?;
+        let now = (self.clock)();
+        let used_at = now.to_string();
+        let mut db = self.pool.get(self.wait)?;
+        db.transaction(|tx| {
+            self.check_grant(tx, &grant, subject, now, true)?;
+            // One enrollment per subject at a time, so two grants cannot both pass the existing-passkey check.
+            tx.query(
+                "select 1 from passkey_users where subject = $1 for update",
+                &[Some(subject)],
+            )?;
+            let state = self.take_ceremony(tx, challenge.0, "register", subject)?;
+            let id = self.store_credential(tx, subject, &registration, &state)?;
+            let used = tx.query(
+                "update passkey_enrollment_grants set used_at = $2::bigint where grant_id = $1 and used_at is null",
+                &[Some(&grant.id), Some(&used_at)],
+            )?;
+            if used.affected() != Some(1) {
+                return Err(refused(Refusal::GrantUsed));
+            }
+            Ok(id)
+        })
+    }
+
+    /// Remove grants that expired before `now`. An expired grant can never enroll, so nothing is lost.
+    pub fn purge_expired_grants(&self, now: u64) -> Result<usize, PgError> {
+        let n = now.to_string();
+        Ok(self
+            .pool
+            .get(self.wait)?
+            .query(
+                "delete from passkey_enrollment_grants where expires_at < $1::bigint",
+                &[Some(&n)],
+            )?
+            .affected()
+            .unwrap_or(0) as usize)
     }
 
     /// Remove ceremonies that expired before `now`. They can no longer finish, so nothing is lost.

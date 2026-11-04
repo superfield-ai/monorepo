@@ -158,6 +158,19 @@ pub fn stream(body: Incoming) -> Body {
     body.map_err(|e| Box::new(e) as BoxError).boxed()
 }
 
+/// A refusal melt-http answers itself (401, 403, 404): `application/json` with body `{"error": "<reason>"}`,
+/// so a JSON client parses every refusal the same way. See `docs/design/http.md`.
+pub fn refusal(status: StatusCode, reason: &str) -> Response {
+    let body = serde_json::json!({ "error": reason }).to_string();
+    let mut res = http::Response::new(full(body));
+    *res.status_mut() = status;
+    res.headers_mut().insert(
+        header::CONTENT_TYPE,
+        header::HeaderValue::from_static("application/json"),
+    );
+    res
+}
+
 pub fn text(status: StatusCode, msg: &str) -> Response {
     let mut res = http::Response::new(full(msg.to_string()));
     *res.status_mut() = status;
