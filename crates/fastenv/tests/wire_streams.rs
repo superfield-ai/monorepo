@@ -1330,31 +1330,59 @@ fn retention_and_rotation_are_explicit_gaps_and_never_other_bytes() {
     drop(logs);
 
     // Another reader drives publication to the end of the run, which prunes
-    // the public segments the first position is in.
-    let (ahead, _) = c
-        .log_stream(
-            &inc,
-            LogCursor {
-                segment: 0,
-                offset: 0,
-            },
-            None,
-            StreamRequest {
-                buffer: 32,
-                deadline: Duration::from_secs(20),
-            },
-        )
-        .expect("open the second log stream");
-    // Read to the run's last line, so publication is finished. Stopping
-    // short let the workload publish on and prune again after the gap below
-    // was read, so the position it named was itself gone by the time it was
-    // resumed (`tests-flaky-under-load-round-two`: under load the resume got
-    // `public-pruned` with an earliest one segment further on).
-    let (text, gaps) = read_until(&ahead, "line-200 ", Duration::from_secs(30));
-    drop(ahead);
+    // the public segments the first position is in. It reads to the last
+    // line publication will release while the workload sleeps: the daemon
+    // here holds back the last FASTENV_WS_OVERLAP (64) bytes of a capture
+    // that is still open, which is all of line-200 and the end of line-199,
+    // so line-198 is the last one published. Once it is read, nothing is
+    // left to publish and nothing more is pruned. (Waiting for line-200, as
+    // `tests-flaky-under-load-round-two` did, never ended: it ran out its
+    // 30 s, or stopped at a gap with publication still running.)
+    //
+    // Under load the workload can outrun this reader by more than the 1024
+    // byte public bound between two of its turns. Retention then prunes the
+    // reader's own position, and its stream ends with a public-pruned gap.
+    // The protocol's answer to that gap is to resume at the earliest position
+    // it names, which is what a client does. Stopping at that gap left
+    // publication unfinished, so the workload published on and pruned the
+    // position the gap below names before it was resumed.
+    const LAST_PUBLISHED: &str = "line-198 ";
+    let mut text = String::new();
+    let mut from = LogCursor {
+        segment: 0,
+        offset: 0,
+    };
+    let until = Instant::now() + Duration::from_secs(30);
+    while Instant::now() < until && !text.contains(LAST_PUBLISHED) {
+        let (ahead, _) = c
+            .log_stream(
+                &inc,
+                from,
+                None,
+                StreamRequest {
+                    buffer: 32,
+                    deadline: Duration::from_secs(20),
+                },
+            )
+            .expect("open the second log stream");
+        loop {
+            match ahead.next(Duration::from_millis(100)) {
+                Next::Item(StreamItem::Item(chunk)) => text.push_str(&chunk.text),
+                Next::Item(StreamItem::LogGap { kind, earliest, .. }) => {
+                    assert_eq!(kind, "public-pruned", "the only gap here is retention");
+                    from = earliest;
+                }
+                Next::Item(_) | Next::Idle => {}
+                Next::End(_) => break,
+            }
+            if text.contains(LAST_PUBLISHED) || Instant::now() >= until {
+                break;
+            }
+        }
+    }
     assert!(
-        !text.is_empty(),
-        "the second reader was served the retained stream: {gaps:?}"
+        text.contains(LAST_PUBLISHED),
+        "the second reader read publication to its end"
     );
 
     // The position the first reader held is behind retention now. It is
@@ -1538,6 +1566,21 @@ fn one_stalled_reader_is_bounded_while_another_completes() {
     let opened = stalled.reply();
     assert_eq!(opened["ok"], json!(true), "{opened}");
     let stalled_at = Instant::now();
+    // The stalled reader resumes reading only once its stream has certainly
+    // ended, so what it holds is what one stalled reader cost, not what it
+    // was served while it drained. It resumes on its own thread, inside the
+    // server's END_GRACE (2 s) after the deadline: a stream that has ended
+    // goes on trying to deliver its end frame for that long and then closes
+    // the connection, so a reader that resumes later sees only the close.
+    // Resuming after the second reader finished, as this test did, put the
+    // resume past the grace whenever that read took over about 2 s, which
+    // under load it did, and the end frame was never delivered.
+    let stalled_reader = std::thread::spawn(move || {
+        while stalled_at.elapsed() < stalled_deadline + Duration::from_millis(500) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        stalled.drain(4096, Duration::from_secs(10))
+    });
     std::thread::sleep(Duration::from_millis(300));
 
     // While it stalls, another reader reads the same output to the end.
@@ -1568,13 +1611,8 @@ fn one_stalled_reader_is_bounded_while_another_completes() {
     assert_eq!(snap.services.len(), 1);
 
     // The stalled stream is bounded: it ends at its own deadline, and what it
-    // buffered is finite. It is read only after it has certainly ended, so
-    // what it holds is what one stalled reader cost, not what it was served
-    // while it was draining.
-    while stalled_at.elapsed() < stalled_deadline + Duration::from_millis(500) {
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    let frames = stalled.drain(4096, Duration::from_secs(10));
+    // buffered is finite.
+    let frames = stalled_reader.join().expect("the stalled reader's thread");
     let end = frames
         .last()
         .cloned()
@@ -1607,6 +1645,9 @@ fn one_stalled_reader_is_bounded_while_another_completes() {
     // (`tests-flaky-under-load-round-two`: "caller already holds 3 open
     // streams"), so a refusal by stream-limit is retried until the release
     // lands, within a bound. Any other answer, or no release in time, fails.
+    // The retry is the correct client: the release happens on the server's
+    // thread after the last byte it writes, so no frame the client reads can
+    // order it, and the cancel below waits for its release the same way.
     let mut open = Vec::new();
     for i in 0..3 {
         let released_by = Instant::now() + Duration::from_secs(5);

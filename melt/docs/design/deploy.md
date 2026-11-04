@@ -82,7 +82,7 @@ services:
 
 ## Snapshot before a migration
 
-Built by `melt-deploy-snapshot-before-migration` (4 November 2026), for Blueprint DEPLOY-P-017 and DEPLOY-C-034. Code: `crates/melt-cli/src/deploy/snapshot.rs`. Tests: `crates/melt-cli/tests/deploy_postgres.rs` (`snapshot_then_failing_migration_then_restore`, `snapshot_failure_blocks_the_job`, and the defeat run `defeat_snapshot_restore_fails_without_the_snapshot_step`, on real Postgres), and the `deploy::tests` unit tests.
+Built by `melt-deploy-snapshot-before-migration` (4 November 2026), for Blueprint DEPLOY-P-017 and DEPLOY-C-034. Code: `crates/melt-cli/src/deploy/snapshot.rs`. Tests: `crates/melt-cli/tests/deploy_postgres.rs` (`snapshot_then_failing_migration_then_restore`, `snapshot_failure_blocks_the_job`, and the defeat run `defeat_snapshot_restore_fails_without_the_snapshot_step`, on real Postgres), and the `deploy::tests` unit tests. `crates/melt-cli/tests/deploy_snapshot_root.rs` covers the root tier, where the tool containers run as the service's numeric user. It is built by the `root-tier` feature, listed in `ci/not-run-in-ci.tsv`, and runs as root on a host that opts in: `sudo -E cargo test -p melt-cli --features root-tier --test deploy_snapshot_root`.
 
 ```yaml
 snapshot:
