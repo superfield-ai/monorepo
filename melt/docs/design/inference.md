@@ -1,0 +1,98 @@
+# melt-inference
+
+`melt-inference` is a provider-neutral client for model APIs. A Melt app uses it to send single calls and batches, to keep spend under a cap, and to check that quoted evidence is really in the source. It is built on `melt-http`, which supplies request ids, trace propagation, bearer tokens and deadlines. The vendor decision is in `docs/decisions.md`, 2026-11-04.
+
+## Shape
+
+```text
+InferenceClient
+  melt_http::Client      the only transport
+  Provider               a codec: request -> bytes, bytes -> decoded response
+  CredentialSource       where the key comes from
+  Ledger                 the in-process spend ledger (reserve, settle, release)
+  ClientConfig           base URL, cap, rates, retry policy, span and log sinks
+```
+
+Modules, each under `crates/melt-inference/src/`:
+
+- `request.rs`: `InferenceRequest` with one `mode` field (`Text`, `Structured(schema)`, `Citations`), plain-text `Document` blocks, and `RequestSpec`, the flat form that can name both citations and a schema and is checked at run time.
+- `provider.rs`: the `Provider` trait, `Capabilities`, `WireRequest`, and the Message Batches methods written once as trait defaults over each item's single-call body.
+- `reference.rs`: the reference adapter. It writes the Messages-shaped JSON the local test double serves. The tests pin its exact bytes.
+- `bought.rs`: the rig-core adapter, behind the optional `bought-adapter` feature. It is the only module that names rig-core.
+- `client.rs`: the call path, retries, batches, `structured_grounded`, `adopt_batch`.
+- `cap.rs` and `accounting.rs`: the ledger and integer micro-unit pricing.
+- `grounding.rs`: `check_quotes`. `citations.rs`: the `Citation` type.
+- `credential.rs`: `ApiKey`, `CredentialSource`, and the interim `SealedFileSource`.
+- `span.rs`: one span row per operation and one ERROR log row per failure.
+
+## The call path
+
+Every call and every batch submission takes the same steps in this order:
+
+1. Check the request. An empty model or a zero output limit is invalid. A mode the provider does not declare returns `UnsupportedMode`. A `RequestSpec` that asks for citations and a structured output together returns `CitationsWithStructuredOutput`.
+2. Encode it with the provider.
+3. Reserve the estimate in the ledger, in one critical section. A refusal returns `CapRefused` and sends nothing.
+4. Load the key from the credential source. A failure releases the reservation.
+5. Send through `melt-http` with the retry budget. The span's trace context is passed to `melt-http`, so the HTTP request is a child of the inference span.
+6. Decode the 2xx body with the provider.
+7. Settle at the reported usage and release the rest. A send or decode failure releases the reservation unspent.
+8. Emit one span row, and one ERROR log row when the operation failed.
+
+Nothing before step 4 touches the key, and nothing before step 5 touches the network.
+
+## Providers
+
+A provider is a codec. It never sends anything. `encode_call` returns a path, headers without the key, and body bytes. `decode_call` reads a 2xx body. `auth` says where the client puts the key: `Bearer`, through `melt-http`'s bearer layer, or a named header marked sensitive. A bought crate therefore cannot bring its own HTTP client, TLS stack or retry policy.
+
+Batches follow the Message Batches shape: `POST {root}` with `{"requests":[{"custom_id","params"}]}`, `GET {root}/{id}` until `processing_status` is `ended`, `GET {root}/{id}/results` as JSON lines, and `POST {root}/{id}/cancel`. The default trait methods write and read this shape around each item's single-call body, so an adapter that encodes single calls gets batches from them. No library that passes the transport filter covers batches, so Melt writes this part under every option.
+
+The conformance suite (`tests/conformance.rs`) is generic over `Provider`. It runs for the reference adapter always, and for the rig-core adapter when the `bought-adapter` feature is on. It checks meaning (path, key header, typed parts, decoded output, refusals, a batch round trip), not exact bytes, because a bought codec's key order changes with its releases. Exact bytes are pinned for the reference adapter in `tests/request_shape.rs` and `tests/citations.rs`.
+
+## Retries and errors
+
+429, 5xx, timeouts and transport failures are retried with doubling backoff, at most `RetryPolicy::max_attempts` times. A `retry-after` in seconds replaces the backoff, capped at `max_delay`. Any other 4xx returns `Rejected` at once. A malformed body returns `MalformedResponse` at once, because the call may have been billed. Each outcome is its own variant of `InferenceError`, carrying the attempt count where it applies.
+
+No error carries a response body, a prompt, document text or the key. A JSON parse error is described by category and position only, because serde_json's own message can quote its input.
+
+## Credentials
+
+`CredentialSource::load` returns an `ApiKey`, which zeroes its memory on drop and prints as `<redacted>`. The interim `SealedFileSource` reads master keys through `melt_cred::keyfile` and an envelope written by `melt_cred::kms` from a second file. Both files must be private to their owner: a missing file or one that group or world can read is refused. When melt-cred's leases land, a lease source replaces this one behind the same trait.
+
+## Telemetry
+
+Each operation emits exactly one span row: `melt.inference.call` (with the mode as an attribute, so a citations call is one of these), `melt.inference.batch.submit`, `.batch.poll`, `.batch.cancel`, `.batch.settle` and `.batch.adopt`. Attributes are names, counts and micro-units: `gen_ai.provider.name`, `gen_ai.request.model`, `gen_ai.usage.input_tokens`, `gen_ai.usage.output_tokens`, and `superfield.inference.reserved_micros`, `settled_micros`, `released_micros`, `attempts`, `items`, `over_cap`. No prompt, document text, quote, response text or header is ever an attribute. A failed operation adds the exception attributes and the error dimensions, and emits one ERROR log row. Every row passes `anomaly::conventions::check_span` or `check_log` in `tests/telemetry.rs`.
+
+## Accounting
+
+Rates are micro-units per million tokens for input, output, cache reads and cache writes. A cost sums every term first, then divides by a million and rounds up once. An estimate is the input estimate at the input rate plus the request's maximum output tokens at the output rate. The input estimate is the caller's, or one token per three bytes of every text the request carries, which over-reserves for English text.
+
+## Grounding and spend
+
+### Quote grounding
+
+`grounding::check_quotes(source, output, quote_paths)` is a pure function. The caller names the quote fields of a structured output as JSON pointers, on the request's `quote_paths`. One normalization is applied, identically, to the source and to every quote: every run of Unicode whitespace becomes one space, and leading and trailing whitespace is trimmed. Nothing else is folded. Case, punctuation, curly versus straight quotes and Unicode composition forms all stay significant. A quote is grounded only if its normalized text is a non-empty exact substring of the normalized source. Each pointer gets one entry: `Grounded` with the byte offset into the normalized source, or `Ungrounded` with the pointer, the quote and a reason (`NotFound`, `Empty`, `NotAString`, `PointerMissing`). A pointer that selects an array reports each element under its own indexed pointer.
+
+`InferenceClient::structured_grounded` returns the output unchanged with its report. A response with an ungrounded quote is `Ok`, with the failing entries visible. The client never drops, rewrites or retries because of a failed quote, and the call's usage is settled either way. The caller decides whether to reject.
+
+### Citations and structured output are separate modes
+
+The request has one `mode` field, so citations and a structured output cannot both be set through `InferenceRequest`. `RequestSpec`, the flat form a caller fills in or deserializes, can name both, and `RequestSpec::build` refuses the pair with `InferenceError::CitationsWithStructuredOutput` before any spend reservation, credential load or network traffic. Its message names both options and says to send two requests. There is no combined mode and no fallback that drops one. A caller who wants both runs two requests, and the ledger prices them separately. A provider that does not declare a mode returns `UnsupportedMode`, a different error, so the two cases cannot be confused. In `Citations` mode the documents are sent with citations enabled and the response decodes into text plus `Citation { document_index, cited_text, location }` entries.
+
+### Spend reservation lifecycle
+
+1. Reserve. At submit the client estimates each item and, in one critical section, checks `estimate + already_reserved + spent <= cap`. If not, it returns `CapRefused` with all four numbers and sends nothing. Single calls take the same path, so a call made while a batch holds a reservation counts that reservation.
+2. Settle. When results arrive each item is settled at the usage the provider reported. Its reservation is removed and its actual cost is added to spent. Failed, errored, canceled and expired items settle at what the provider reported, zero when none.
+3. Release. The unused remainder of each reservation returns to the headroom. When a batch is settled, nothing stays reserved for it.
+4. Overrun. When an item's actual cost passes its reservation, the actual cost is recorded as spent and the result carries an `OverCap` flag. It is never hidden and never clipped. Later submissions are refused only by the normal cap rule.
+5. Cancel and drop. Cancel releases after the provider confirms the batch ended, and settles the items that already ran. A dropped handle keeps its hold so the cap stays conservative, and `outstanding_reservations()` lists it by batch id with its reserved amount.
+
+The ledger and its reservations are in process memory only. A batch can run at the provider for up to a day. Without a durable ledger, a process that restarts and does not adopt its batch handles can pass the cap. To close that gap inside this scope, a `BatchHandle` serializes to a small record (the provider batch id, the micro-units reserved per item, and the submit time). The app stores it however it likes and calls `InferenceClient::adopt_batch` after a restart. Adoption re-registers the reservation and refuses with `CapRefused` when it would pass the cap. The app, not Melt, owns that durability. Open question for the owner: should Melt own a durable reservation store for batches, which would reopen the out-of-scope durable ledger and need a migration, or should batch submission be refused unless the app supplies a persistence callback?
+
+## Dropped
+
+- Streaming token output. Calls read the whole body.
+- A shipped vendor adapter other than the provisional rig-core one. The reference adapter is for the test double.
+- Citations through the rig-core adapter. Its non-streaming citation decoding was not verified, so it does not declare the mode.
+- A durable spend ledger and any migration.
+- Unicode composition folding in grounding, and any automatic retry or repair of an ungrounded quote.
+- melt-cred leases, socket and audit. The sealed file is the interim source.

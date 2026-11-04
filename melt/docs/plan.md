@@ -34,6 +34,7 @@ melt is a reference implementation, not a framework. A melt app owns its whole s
 | ETL | Airbyte, Fivetran | IMAP, source adapter trait | blueprint etl rules | `melt-etl` |
 | Agent graphs | LangGraph, Temporal | flowd wire protocol | ctl flowd and workctl | `melt-flow` |
 | HTTP server and client | axum, actix, reqwest | HTTP/1.1, HTTP/2 | none, melt buys `hyper` and `hyper-util`'s client and writes the layers above | `melt-http` |
+| Model inference client | Anthropic SDK, OpenAI SDK | HTTP and JSON through `melt-http`, behind a provider-neutral `Provider` trait | none; rig-core's codec is a provisional exception behind a feature (`docs/decisions.md`, 2026-11-04) | `melt-inference` |
 | Web pages and server-driven UI | none, wham is the starting point | HTTP, HTML, WebAssembly, a melt UI wire format | wham as the exemplar wasm renderer | `melt-ui`, `examples/wham-demo` |
 
 The table grows. Any vendor product or hosted service a melt app would reach for gets a row. The buy-versus-build procedure in `docs/engineering-strategy.md` section 3 decides whether melt builds the replacement or buys a library under a layer it writes.

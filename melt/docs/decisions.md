@@ -4,6 +4,36 @@ This is the only place Melt's direction changes. `README.md` and `docs/plan.md` 
 
 Every other entry records one non-obvious engineering choice inside that direction: date, choice, alternatives, reason.
 
+## 2026-11-04: melt-inference keeps a provider-neutral seam and imports rig-core provisionally (plan rule 2)
+
+Status: owner decision, 4 November 2026 (the decision session of feature `melt-inference-client`). It changes direction under plan rule 2, "Keep protocols, drop vendors": the Claude Messages and Message Batches APIs are a vendor API, so where vendor wire code lives is an explicit ruling.
+Options: (A) the vendor adapter lives in the consuming app; (B) a recorded Claude exception inside Melt, with a thin wire of Melt's own on melt-http; (C) an OpenAI-compatible adapter; (D) a provisional import of an open-source multi-vendor inference crate behind the Provider trait, which the owner chose on 4 November 2026 as a way to proceed until the problem space is better understood.
+Chosen: option D. The crate is `rig-core`, pinned exactly at `=0.46.0` with `default-features = false`, with `rig-http` 0.46.0 beside it. It is an owner-directed provisional exception to the vendor-SDK refusal in the buy-versus-build procedure (step 4 of `docs/engineering-strategy.md` section 3). Step 6, the framework refusal, is waived for it too: rig-core compiles its agent, vector-store, tool and loader modules in, and Melt never calls them.
+Review trigger: a second consumer adopts melt-inference, or the crate fails the Provider conformance suite, whichever comes first. A rig-core minor release that Melt must take for a fix also reopens this entry, because rig ships breaking changes as minor bumps.
+How it is kept swappable: `crates/melt-inference/src/bought.rs` is the only module that names the crate, and it compiles only with the optional cargo feature `bought-adapter`, which is off by default. rig-core is used as a codec: `Wire::encode` builds the request and `decode_reply` reads the reply from bytes already received. rig never sends anything. The transport is always melt-http, and the key never reaches rig. The Provider conformance suite (`crates/melt-inference/tests/conformance.rs`) runs for the reference adapter always and for the rig-core adapter with the feature on.
+Evaluation order (owner direction, 4 November 2026): rig-core and similar multi-vendor Rust libraries were investigated first, before building a thin layer or choosing an Anthropic-specific crate. Then other multi-vendor libraries, then Anthropic-specific unofficial crates, then a thin layer of Melt's own as the fallback. Each candidate was judged against the transport filter (the Melt HTTP stack is hyper with hyper-rustls on ring, and plan.md drops reqwest) and then run through the same conformance suite.
+rig-core: version tried: 0.46.0 (released 31 October 2026); reqwest off and melt-http transport: yes, `default-features = false` leaves no reqwest, TLS, tokio or hyper in its tree, and Melt's client sends what rig's codec encodes over melt-http; Anthropic coverage: Messages yes, Message Batches no, document blocks yes, structured output yes; outcome: adopted, as a codec only behind `bought-adapter`, because it is the one multi-vendor crate that passes the transport filter (procedure step 5 for the codec, with the owner's exception to steps 4 and 6). Batches, the ledger, the citations refusal and the credential handoff stay Melt code on melt-http.
+Other candidates: genai, llm, swiftide, langchain-rust, ollama-rs and the Anthropic-specific crates (misanthropic, claudius, crimson-crab, adk-anthropic, anthropic-ai-sdk) each need reqwest, which plan.md drops, so each fails the transport filter. siumai-protocol-anthropic is a codec with no HTTP and no batches, a beta release, and stays the fallback codec-only candidate. If rig-core fails the conformance suite, the fallback is option B without a new ruling.
+Tests: `cargo test -p melt-inference --features bought-adapter --test conformance`; `crates/melt-inference/tests/structure.rs` holds the seam; `bash scripts/check-melt-inference-deps.sh` holds the pins, licences, `docs/deps.md` lines and the dependency tree.
+Consequence: Melt carries an Anthropic-shaped wire in two places, the bought codec and the reference adapter the test double speaks. Neither owns a transport. A second vendor is a second codec behind the same trait.
+
+## 2026-11-04: melt-inference grounding and spend
+
+Status: engineering choices inside the owner decision above, for feature `melt-inference-client`. The open questions in the feature's handoff were settled from canon: each takes the default the handoff proposed, because the feature's scope excludes a durable ledger and any migration, and nothing in `docs/plan.md` or the design rules asks for more. The owner may change any of them here.
+
+### Quote grounding
+
+`grounding::check_quotes` applies one normalization to the source and to each quote: every run of Unicode whitespace becomes one space, and leading and trailing whitespace is trimmed. Case, punctuation, curly versus straight quotes and Unicode composition stay significant, so no unicode-normalization crate is added. The caller names quote fields as an explicit list of JSON pointers. A schema annotation is a later convenience. An ungrounded quote is returned in the report, never dropped, rewritten or retried, and usage is settled either way.
+
+### Citations and structured output are separate modes
+
+The request has one `mode` field. `RequestSpec::build` refuses citations with a structured output as `InferenceError::CitationsWithStructuredOutput`, before any reservation, credential load or traffic. There is no combined mode. A provider without a mode returns `UnsupportedMode` instead.
+
+### Spend reservation lifecycle
+
+Reserve all items in one critical section, settle each at its reported usage, release the rest, flag an overrun with `OverCap` and refuse later work only by the normal cap rule. Cancel releases after the provider confirms. A dropped handle keeps its hold. The ledger is in process memory only. Without a durable ledger, a process that restarts and does not adopt its batch handles can pass the cap. The durable-ledger question takes option (a): the app stores each serialized `BatchHandle` record and calls `adopt_batch` after a restart, which refuses when adoption would pass the cap. Options (b), a durable reservation store in melt-inference with a migration, and (c), refusing batches unless the app supplies a persistence callback, wait for the owner.
+Tests: `crates/melt-inference/tests/grounding.rs`, `citations.rs` and `batch_spend.rs`. `cargo test -p melt-test --test docs_structure` fails if this section or its design-doc twin loses a heading or the restart-gap sentence.
+
 ## 2026-11-04: melt-etl reads HTTP APIs through melt-http, with a position cursor and a retry bound inside the adapter
 
 Status: engineering choice inside the owner's direction (the melt-etl framework). Feature `melt-etl-http-api-source`. It changes no direction.
