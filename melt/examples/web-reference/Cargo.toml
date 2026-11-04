@@ -1,6 +1,6 @@
 [package]
 name = "melt-example-web-reference"
-description = "Example: the reference web UI. A plain HTML and Alpine.js bundle served by melt-http with melt-auth sessions, a melt-cred outside call, a Chord surface and browser telemetry."
+description = "Example: the reference web UI. A plain HTML and Alpine.js bundle served by melt-http. It signs users in with the browser session cookie from melt_auth::session and makes a melt-cred outside call. It serves a Chord surface and sends browser telemetry."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
