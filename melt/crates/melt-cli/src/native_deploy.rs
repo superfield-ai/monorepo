@@ -21,7 +21,7 @@ use fastenv::backend::{
     PROTOCOL_VERSION,
 };
 use melt_runtime::native::{
-    DeployError, Deployer, Desired, DesiredJob, DesiredService, Options, ProviderKind,
+    Action, DeployError, Deployer, Desired, DesiredJob, DesiredService, Options, ProviderKind,
     RollbackClaim, RunStep, Selection, State,
 };
 use melt_runtime::scheduler_controller::{ScaleConfig, TickReport};
@@ -29,6 +29,7 @@ use melt_runtime::scheduler_launcher::{OrphanFinding, OrphanPolicy};
 use melt_runtime::Probe;
 use sha2::{Digest, Sha256};
 
+use crate::deploy::plan::{refused, Reach};
 use crate::deploy::{Report, Spec, Step, Workload};
 use crate::scheduler_wiring::{
     ProductionDeps, RecordingBackend, ScaleDeps, SeenIncarnations, WireConfig,
@@ -562,6 +563,107 @@ pub fn deploy(spec: &Spec) -> Result<Report, String> {
     Ok(report)
 }
 
+/// `melt deploy plan` on a native spec: the deploy's own preflight, then one line per workload. It maps the spec,
+/// reads the job token and the deployment record, and asks the provider for its capabilities and a snapshot of each
+/// workload. It sends no mutation and writes no file (`crate::deploy::plan`). `reach` is the defeat run's switch:
+/// `Apply` runs the deploy's reconcile instead of its preflight.
+pub fn plan(spec: &Spec, reach: Reach) -> Result<Report, String> {
+    let want = match desired(spec) {
+        Ok(d) => d,
+        Err(rs) => return Ok(refused(rs)),
+    };
+    let scaled = spec.services.iter().any(|w| w.native.scale.is_some());
+    if scaled {
+        if let Err(rs) = wire_configs(spec) {
+            return Ok(refused(rs));
+        }
+    }
+    let backend = connect(spec)?;
+    if reach == Reach::Apply {
+        return reconcile(spec, &backend, &want);
+    }
+    let path = State::path_for(&spec.root, &want.deployment);
+    let state = State::load(&path)?;
+    let d = Deployer::new(&backend, path, options(spec));
+    let preflight = d
+        .preflight(&want, state.as_ref())
+        .and_then(|services| Ok((services, d.plan_jobs(&want, state.as_ref())?)));
+    let (services, jobs) = match preflight {
+        Ok(p) => p,
+        Err(DeployError::Refused(rs)) => {
+            return Ok(refused(rs.iter().map(|r| r.to_string()).collect()))
+        }
+        Err(DeployError::Drift(m)) => return Ok(refused(vec![m])),
+        Err(e) => return Err(e.to_string()),
+    };
+    // Jobs run only when some service changes, as `Deployer::reconcile` decides.
+    let any_change = services.iter().any(|p| p.action != Action::Adopt);
+    let mut lines = vec![format!(
+        "plan for release {} on the native provider fastenv, tier {}. Nothing was changed.",
+        spec.release, want.tier
+    )];
+    for step in want.steps() {
+        lines.push(match step {
+            RunStep::Service(n) => {
+                let p = services
+                    .iter()
+                    .find(|p| p.name == n)
+                    .expect("planned from the desired list");
+                let (action, why) = match &p.action {
+                    Action::Adopt => ("keep", "it runs as desired"),
+                    Action::Create => ("create", "the provider does not know it"),
+                    Action::Activate => (
+                        "replace",
+                        "its recorded spec has a prepared incarnation to activate",
+                    ),
+                    Action::NewIncarnation => ("replace", "the same spec needs a new process"),
+                    Action::ReplaceSpec { .. } => ("replace", "its spec changed"),
+                };
+                format!("{n}: {action} ({why})")
+            }
+            RunStep::Job(n) => {
+                let p = jobs
+                    .iter()
+                    .find(|p| p.name == n)
+                    .expect("planned from the desired list");
+                match (any_change, &p.action) {
+                    (false, _) => format!("job {n}: keep (not run, no service changed)"),
+                    (true, Action::Create) => {
+                        format!("job {n}: create (runs once, a service changes)")
+                    }
+                    (true, Action::ReplaceSpec { .. }) => {
+                        format!("job {n}: replace (its spec changed, it runs once)")
+                    }
+                    (true, _) => format!("job {n}: replace (a new incarnation runs once)"),
+                }
+            }
+        });
+    }
+    for w in &spec.services {
+        if let Some(s) = &w.native.scale {
+            lines.push(format!(
+                "{}: create (scaled: melt deploy runs its scheduler loop, min {}, max {})",
+                w.name, s.min, s.max
+            ));
+        }
+    }
+    if let Some(st) = &state {
+        for name in st.services.keys() {
+            let named = spec
+                .jobs
+                .iter()
+                .chain(&spec.services)
+                .any(|w| &w.name == name);
+            if !named {
+                lines.push(format!(
+                    "{name}: keep (the spec no longer names it; melt deploy leaves it running)"
+                ));
+            }
+        }
+    }
+    Ok(Report { code: 0, lines })
+}
+
 /// `melt deploy stop` on a native spec: ask the running scheduler loops to stop. Unscaled native services stay
 /// refused, as before: the native provider stops only an exact incarnation, never by service name.
 pub fn stop(spec: &Spec) -> Result<Vec<String>, String> {
@@ -1031,5 +1133,191 @@ mod tests {
         assert!(stop(&plain)
             .unwrap_err()
             .contains("stops only an exact incarnation"));
+    }
+
+    // ---- melt deploy plan on the native provider (feature melt-deploy-plan-dry-run) ---------------------------
+    //
+    // Evidence class: ADVISORY (fixture). The provider is `native_job_fixture::FixtureProvider`, served on a unix
+    // socket, so the real wire client and the real `Deployer` preflight run. No fastenv server ran.
+
+    use crate::deploy::plan::tree_digest;
+    use melt_runtime::native_job_fixture::{serve, FixtureProvider};
+
+    /// A served fixture provider, a job token, and a native spec with one job and two services under a fresh
+    /// directory. The runtime root is `<dir>/melt`, and the socket and token sit beside it, not in it.
+    struct Served {
+        dir: PathBuf,
+        provider: FixtureProvider,
+    }
+
+    impl Served {
+        fn new(tag: &str) -> Served {
+            let dir =
+                std::env::temp_dir().join(format!("melt-native-plan-{}-{tag}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(dir.join("melt")).unwrap();
+            fs::write(dir.join("fastenv.token"), "job-token\n").unwrap();
+            let provider = FixtureProvider::new();
+            serve(&dir.join("fastenv.sock"), Arc::new(provider.clone())).unwrap();
+            Served { dir, provider }
+        }
+
+        fn root(&self) -> PathBuf {
+            self.dir.join("melt")
+        }
+
+        fn spec(&self, api_extra: &str) -> Spec {
+            Spec::parse(&self.text(api_extra)).unwrap()
+        }
+
+        fn text(&self, api_extra: &str) -> String {
+            let d = self.dir.display();
+            format!(
+                "release: r1\nprovider: fastenv\ntier: grant\nfastenv: {{socket: {d}/fastenv.sock, token_file: {d}/fastenv.token, deployment: plan}}\nruntime:\n  root: {d}/melt\n  cgroup: /sys/fs/cgroup/melt\njobs:\n  - name: seed\n    image: registry.example/app:1@{DIGEST}\n    entrypoint: [/task, exit, '0']\n    profile: native-service\n    after: [db]\nservices:\n  - name: db\n    image: registry.example/db:1@{DIGEST}\n    entrypoint: [/db]\n    profile: native-service\n  - name: api\n    image: registry.example/app:1@{DIGEST}\n    entrypoint: [/app, serve]\n    profile: native-service\n    after: [seed]\n{api_extra}"
+            )
+        }
+    }
+
+    impl Drop for Served {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn body(r: &Report) -> Vec<&str> {
+        r.lines[1..].iter().map(String::as_str).collect()
+    }
+
+    #[test]
+    fn a_native_plan_names_create_then_keep_then_replace_and_sends_no_mutation() {
+        let s = Served::new("actions");
+        let first = s.spec("");
+        let r = plan(&first, Reach::ReadOnly).unwrap();
+        assert_eq!(r.code, 0, "{:?}", r.lines);
+        assert!(
+            r.lines[0].contains("native provider fastenv, tier grant"),
+            "{}",
+            r.lines[0]
+        );
+        assert_eq!(
+            body(&r),
+            [
+                "db: create (the provider does not know it)",
+                "job seed: create (runs once, a service changes)",
+                "api: create (the provider does not know it)",
+            ]
+        );
+        assert!(
+            s.provider.effects().is_empty(),
+            "plan mutated: {:?}",
+            s.provider.effects()
+        );
+
+        // Deploy it, then plan the same release: every service keeps and the job does not run.
+        let d = deploy(&first).unwrap();
+        assert_eq!(d.code, 0, "{:?}", d.lines);
+        let effects = s.provider.effects();
+        let same = plan(&first, Reach::ReadOnly).unwrap();
+        assert_eq!(same.code, 0, "{:?}", same.lines);
+        assert_eq!(
+            body(&same),
+            [
+                "db: keep (it runs as desired)",
+                "job seed: keep (not run, no service changed)",
+                "api: keep (it runs as desired)",
+            ]
+        );
+        // A changed setting replaces api alone, and the job runs again.
+        let changed = plan(&s.spec("    env: {MODE: two}\n"), Reach::ReadOnly).unwrap();
+        assert_eq!(changed.code, 0, "{:?}", changed.lines);
+        assert_eq!(
+            body(&changed),
+            [
+                "db: keep (it runs as desired)",
+                "job seed: replace (a new incarnation runs once)",
+                "api: replace (its spec changed)",
+            ]
+        );
+        // A recorded workload the spec no longer names keeps running.
+        let mut fewer = s.spec("");
+        fewer.services.retain(|w| w.name != "api");
+        let r = plan(&fewer, Reach::ReadOnly).unwrap();
+        assert_eq!(
+            r.lines.last().unwrap(),
+            "api: keep (the spec no longer names it; melt deploy leaves it running)"
+        );
+        assert_eq!(s.provider.effects(), effects, "plan mutated the provider");
+    }
+
+    #[test]
+    fn an_invalid_native_spec_exits_nonzero_naming_each_refusal() {
+        let s = Served::new("invalid");
+        // Mapping refusals: every unmappable field at once.
+        let bad = s.spec("    user: '1000'\n    network: host\n");
+        let r = plan(&bad, Reach::ReadOnly).unwrap();
+        assert_eq!(r.code, 2, "{:?}", r.lines);
+        let refused: Vec<&String> = r
+            .lines
+            .iter()
+            .filter(|l| l.starts_with("refused: "))
+            .collect();
+        assert!(
+            refused.iter().any(|l| l.contains("services.api.user")),
+            "{refused:?}"
+        );
+        assert!(
+            refused.iter().any(|l| l.contains("services.api.network")),
+            "{refused:?}"
+        );
+        assert_eq!(r.lines.last().unwrap(), "nothing was changed");
+        // Preflight refusals: a profile the provider does not prove, on a service and on the job.
+        let unproven = Spec::parse(
+            &s.text("")
+                .replace("profile: native-service", "profile: native-unproven"),
+        )
+        .unwrap();
+        let r = plan(&unproven, Reach::ReadOnly).unwrap();
+        assert_eq!(r.code, 2, "{:?}", r.lines);
+        for name in ["services.db", "services.api", "jobs.seed"] {
+            assert!(
+                r.lines
+                    .iter()
+                    .any(|l| l.starts_with("refused: ") && l.contains(name)),
+                "{name} not refused: {:?}",
+                r.lines
+            );
+        }
+        assert!(s.provider.effects().is_empty());
+    }
+
+    #[test]
+    fn a_native_plan_leaves_the_runtime_root_byte_identical() {
+        let s = Served::new("root");
+        let first = s.spec("");
+        assert_eq!(deploy(&first).unwrap().code, 0);
+        let before = tree_digest(&s.root());
+        for spec in [first, s.spec("    env: {MODE: two}\n")] {
+            let r = plan(&spec, Reach::ReadOnly).unwrap();
+            assert_eq!(r.code, 0, "{:?}", r.lines);
+        }
+        assert_eq!(
+            tree_digest(&s.root()),
+            before,
+            "plan wrote under the runtime root"
+        );
+    }
+
+    /// The defeat run: a native plan that calls the apply path (the deploy's reconcile) writes the deployment
+    /// record, and the root test sees it.
+    #[test]
+    fn defeat_a_native_plan_that_calls_the_apply_path_fails_the_root_test() {
+        let s = Served::new("defeat");
+        let before = tree_digest(&s.root());
+        plan(&s.spec(""), Reach::Apply).unwrap();
+        assert_ne!(
+            tree_digest(&s.root()),
+            before,
+            "the root test did not catch a plan that called the apply path"
+        );
     }
 }
