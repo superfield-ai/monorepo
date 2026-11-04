@@ -1020,7 +1020,9 @@ mod tests {
             "{with}"
         );
         // The fetch comes after the copies, and nothing turns the network back on after it.
-        let fetch = with.find("&& CARGO_NET_OFFLINE=false cargo fetch --locked").unwrap();
+        let fetch = with
+            .find("&& CARGO_NET_OFFLINE=false cargo fetch --locked")
+            .unwrap();
         assert!(with.find("COPY Cargo.toml").unwrap() < fetch);
         assert_eq!(with.matches("CARGO_NET_OFFLINE=false").count(), 1);
         assert!(!with.contains("__IMAGE__"));

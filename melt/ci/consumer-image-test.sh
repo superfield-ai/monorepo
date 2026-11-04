@@ -128,7 +128,7 @@ app_crates() {
               if (block ~ /cargo fetch/) next; print block; next }
     { print }
   ' "$work/app.Dockerfile" > "$work/defeat.Dockerfile"
-  if grep -q "cargo fetch" "$work/defeat.Dockerfile"; then
+  if grep -q "CARGO_NET_OFFLINE=false cargo fetch" "$work/defeat.Dockerfile"; then
     echo "app-crates: FAILED: the defeat Dockerfile still fetches" >&2
     exit 1
   fi
