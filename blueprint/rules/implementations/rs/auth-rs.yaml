@@ -27,8 +27,12 @@ rules:
     type: implementation
     description: >
       Passkey-first authentication via WebAuthn (FIDO2). Server stores the
-      public key and credential ID only; no password hash exists. Uses the
-      webauthn-rs crate for FIDO2 protocol handling.
+      public key and credential ID only; no password hash exists. FIDO2
+      protocol handling is bought, never hand-written. The verifier crate must
+      carry a permissive licence (MIT or Apache-2.0, no licence exception),
+      verify the relying party (relying-party id hash, origin, challenge, and
+      signature over the authenticator data), and enforce the signature
+      counter. Melt uses webauthn_rp for this (melt/docs/decisions.md).
     links:
       - {target: 91782768755f, rel: implements}  # AUTH-D-001 passkey-authentication
       - {target: 24cd299b632f, rel: implements}  # AUTH-P-001 passkey-first-password-never
