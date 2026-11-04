@@ -1,6 +1,6 @@
 [package]
 name = "melt-cred"
-description = "Envelope encryption with key versions and rotation, Shamir key splitting, and a key assembly session. Leases and a local socket are pending."
+description = "Envelope encryption with key versions and rotation, Shamir key splitting, and a key assembly session, and leases served over a local socket."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
