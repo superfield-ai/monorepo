@@ -234,7 +234,11 @@ fn root_tier_snapshot_runs_its_tools_as_the_service_user_and_restores_a_failed_m
     let (code, out, err) = h.melt(&[]);
     assert_eq!(code, 1, "{out}{err}");
     assert!(out.contains("no service was changed"), "{out}");
-    assert_ne!(state(port), before, "the failed migration changed the schema");
+    assert_ne!(
+        state(port),
+        before,
+        "the failed migration changed the schema"
+    );
     let label = label_in(&out).unwrap_or_else(|| panic!("no snapshot in the failed run:\n{out}"));
     assert_ne!(label, first);
     let dir = h.root.join("deploy/snapshots").join(&label);
