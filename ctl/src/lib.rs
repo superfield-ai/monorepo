@@ -288,6 +288,27 @@ pub enum Commands {
         #[arg(short = 'd', long = "depends-on")]
         depends_on: String,
     },
+    /// Record that a feature waits on `<plan-or-repo>:<feature-id>` in another
+    /// plan. It is not ready and does not merge until resolved.
+    AddExternalDependency {
+        feature: String,
+        #[arg(long = "on")]
+        on: String,
+    },
+    /// Drop an external dependency recorded with `add-external-dependency`.
+    RemoveExternalDependency {
+        feature: String,
+        #[arg(long = "on")]
+        on: String,
+    },
+    /// Mark an external dependency met, with non-empty evidence.
+    ResolveExternalDependency {
+        feature: String,
+        #[arg(long = "on")]
+        on: String,
+        #[arg(long)]
+        evidence: String,
+    },
     /// `--safe` takes an explicit true/false: clearing the flag has to be
     /// expressible, and clap's default `bool` action is a valueless SetTrue.
     SetParallelSafe {

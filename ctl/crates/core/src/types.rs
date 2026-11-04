@@ -118,6 +118,14 @@ pub struct Feature {
     /// feature ids, never a group, so editing groups cannot change this gate.
     #[serde(default)]
     pub barriers: Vec<String>,
+    /// Dependencies on features of *another* plan or repo, written
+    /// `<plan-or-repo>:<feature-id>` (`forgectl-external-plan-dependency`).
+    /// forgectl cannot read the other plan, so an entry stays unresolved
+    /// until someone records evidence with `resolve-external-dependency`.
+    /// Until then the feature is not ready and does not merge. See
+    /// [`ExternalDependency`].
+    #[serde(default)]
+    pub external_dependencies: Vec<ExternalDependency>,
     pub expected_touchpoints: Vec<String>,
     pub test_surfaces: Vec<String>,
 
@@ -274,6 +282,62 @@ pub struct QueueEntry {
     pub expected_trunk_parent: Option<String>,
 }
 
+/// One dependency on a feature in another plan or repo.
+///
+/// `reference` is `<plan-or-repo>:<feature-id>`, checked by
+/// [`ExternalDependency::parse_reference`]. `evidence` is `None` while the
+/// dependency is unresolved. It is set only by `resolve-external-dependency`,
+/// which refuses an empty string, so a resolved entry always says why.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExternalDependency {
+    #[serde(rename = "ref")]
+    pub reference: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<String>,
+}
+
+impl ExternalDependency {
+    /// An unresolved dependency on `reference`, after checking its syntax.
+    pub fn new(reference: &str) -> Result<Self, String> {
+        Self::parse_reference(reference)?;
+        Ok(ExternalDependency {
+            reference: reference.trim().to_string(),
+            evidence: None,
+        })
+    }
+
+    /// Split `<plan-or-repo>:<feature-id>` into its two parts. A ref with no
+    /// colon, or with either part empty or padded with whitespace, is refused.
+    pub fn parse_reference(reference: &str) -> Result<(&str, &str), String> {
+        let reference = reference.trim();
+        let Some((plan, feature)) = reference.split_once(':') else {
+            return Err(format!(
+                "external dependency '{reference}' must be written <plan-or-repo>:<feature-id>"
+            ));
+        };
+        if plan.trim().is_empty() || feature.trim().is_empty() {
+            return Err(format!(
+                "external dependency '{reference}' has an empty part: write \
+                 <plan-or-repo>:<feature-id> with both parts named"
+            ));
+        }
+        if plan != plan.trim() || feature != feature.trim() || feature.contains(':') {
+            return Err(format!(
+                "external dependency '{reference}' must be written <plan-or-repo>:<feature-id> \
+                 with one colon and no spaces around it"
+            ));
+        }
+        Ok((plan, feature))
+    }
+
+    /// Whether evidence has been recorded for this dependency.
+    pub fn is_resolved(&self) -> bool {
+        self.evidence
+            .as_deref()
+            .is_some_and(|e| !e.trim().is_empty())
+    }
+}
+
 /// Advisory CI evidence for a feature merged outside forgectl.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AdoptedCiEvidence {
@@ -416,6 +480,7 @@ impl Feature {
             risk: 0,
             priority_rank: 0,
             barriers: Vec::new(),
+            external_dependencies: Vec::new(),
             expected_touchpoints: Vec::new(),
             test_surfaces: Vec::new(),
             branch_sha: None,

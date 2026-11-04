@@ -872,3 +872,173 @@ fn command_name_matches_the_clap_spelling() {
         "set-group-scout-feature"
     );
 }
+
+// --- `forgectl-external-plan-dependency` ---
+
+fn add_external(db: &mut Database, feature: &str, on: &str) -> CommandOutcome {
+    execute_command(
+        db,
+        Commands::AddExternalDependency {
+            feature: feature.to_string(),
+            on: on.to_string(),
+        },
+        None,
+        0,
+    )
+}
+
+fn resolve_external(db: &mut Database, feature: &str, on: &str, evidence: &str) -> CommandOutcome {
+    execute_command(
+        db,
+        Commands::ResolveExternalDependency {
+            feature: feature.to_string(),
+            on: on.to_string(),
+            evidence: evidence.to_string(),
+        },
+        None,
+        0,
+    )
+}
+
+/// Add, resolve and remove round trip: each step lands, exits 0, and the
+/// feature's readiness follows the ref.
+#[test]
+fn external_dependency_add_resolve_remove_round_trip() {
+    let mut db = Database::new();
+    db.add_feature(make_feature("ui"));
+
+    let added = add_external(&mut db, "ui", "web:login-page");
+    assert_eq!(added.exit_code(), 0);
+    assert!(added.is_dirty());
+    let deps = &db.features["ui"].external_dependencies;
+    assert_eq!(deps.len(), 1);
+    assert_eq!(deps[0].reference, "web:login-page");
+    assert_eq!(deps[0].evidence, None);
+    assert!(!db.ready_features().contains(&"ui".to_string()));
+
+    // Adding the same ref twice is a no-op, not a duplicate.
+    let again = add_external(&mut db, "ui", "web:login-page");
+    assert_eq!(again.exit_code(), 0);
+    assert!(!again.is_dirty());
+    assert_eq!(db.features["ui"].external_dependencies.len(), 1);
+
+    let resolved = resolve_external(&mut db, "ui", "web:login-page", "web merged it at abc123");
+    assert_eq!(resolved.exit_code(), 0);
+    assert!(resolved.is_dirty());
+    assert_eq!(
+        db.features["ui"].external_dependencies[0]
+            .evidence
+            .as_deref(),
+        Some("web merged it at abc123")
+    );
+    assert!(db.ready_features().contains(&"ui".to_string()));
+
+    let removed = execute_command(
+        &mut db,
+        Commands::RemoveExternalDependency {
+            feature: "ui".to_string(),
+            on: "web:login-page".to_string(),
+        },
+        None,
+        0,
+    );
+    assert_eq!(removed.exit_code(), 0);
+    assert!(removed.is_dirty());
+    assert!(db.features["ui"].external_dependencies.is_empty());
+}
+
+/// A ref without a colon, or with an empty part, is refused with a nonzero
+/// exit and leaves the feature unchanged. So is an unknown feature.
+#[test]
+fn external_dependency_malformed_ref_is_refused() {
+    let mut db = Database::new();
+    db.add_feature(make_feature("ui"));
+    for bad in ["login-page", ":login-page", "web:", ":", "", "  "] {
+        let out = add_external(&mut db, "ui", bad);
+        assert_eq!(out.exit_code(), EXIT_REFUSED, "{bad:?} must be refused");
+        assert!(!out.is_dirty(), "{bad:?}");
+    }
+    assert!(db.features["ui"].external_dependencies.is_empty());
+    assert_eq!(
+        add_external(&mut db, "nope", "web:x").exit_code(),
+        EXIT_REFUSED
+    );
+}
+
+/// Empty evidence is refused, so an unresolvable dependency never passes
+/// silently; resolving a ref the feature does not carry is refused too.
+#[test]
+fn external_dependency_resolve_with_empty_evidence_is_refused() {
+    let mut db = Database::new();
+    db.add_feature(make_feature("ui"));
+    assert_eq!(add_external(&mut db, "ui", "web:login-page").exit_code(), 0);
+    for empty in ["", "   ", "\n"] {
+        let out = resolve_external(&mut db, "ui", "web:login-page", empty);
+        assert_eq!(out.exit_code(), EXIT_REFUSED, "{empty:?}");
+        assert!(!out.is_dirty());
+    }
+    assert_eq!(db.features["ui"].external_dependencies[0].evidence, None);
+    assert!(!db.ready_features().contains(&"ui".to_string()));
+    assert_eq!(
+        resolve_external(&mut db, "ui", "web:other", "e").exit_code(),
+        EXIT_REFUSED
+    );
+}
+
+/// Same-plan `add-dependency` still refuses an id the plan does not hold,
+/// which is why a cross-plan dependency needs its own command.
+#[test]
+fn external_dependency_same_plan_add_dependency_is_unchanged() {
+    let mut db = Database::new();
+    db.add_feature(make_feature("a"));
+    db.add_feature(make_feature("b"));
+    let out = execute_command(
+        &mut db,
+        Commands::AddDependency {
+            feature: "a".to_string(),
+            depends_on: "web:login-page".to_string(),
+        },
+        None,
+        0,
+    );
+    assert_eq!(out.exit_code(), EXIT_REFUSED);
+    assert!(db.features["a"].external_dependencies.is_empty());
+    let out = execute_command(
+        &mut db,
+        Commands::AddDependency {
+            feature: "a".to_string(),
+            depends_on: "b".to_string(),
+        },
+        None,
+        0,
+    );
+    assert_eq!(out.exit_code(), 0);
+    assert_eq!(db.features["a"].dependencies, vec!["b".to_string()]);
+}
+
+/// The binary parses the commands: `--on` is the ref, `--evidence` the proof.
+#[test]
+fn external_dependency_commands_parse_at_the_cli() {
+    let cli = Cli::try_parse_from([
+        "forgectl",
+        "resolve-external-dependency",
+        "ui",
+        "--on",
+        "web:login-page",
+        "--evidence",
+        "abc",
+    ])
+    .expect("the command must parse");
+    match cli.command {
+        Commands::ResolveExternalDependency {
+            feature,
+            on,
+            evidence,
+        } => {
+            assert_eq!(feature, "ui");
+            assert_eq!(on, "web:login-page");
+            assert_eq!(evidence, "abc");
+        }
+        other => panic!("{other:?}"),
+    }
+}

@@ -182,7 +182,7 @@
     /// The project settings every fixture store carries. `trunk` rather than
     /// `main` so that a `plan.yaml` that was actually read is distinguishable
     /// from one that was not.
-    const PLAN_YAML: &str = "format_version: 4\n\
+    const PLAN_YAML: &str = "format_version: 5\n\
                              ci_command: 'cargo test --workspace'\n\
                              default_branch: 'trunk'\n";
 
@@ -211,7 +211,7 @@
     /// own writer could only ever prove the writer and the reader agree.
     fn feature_file(id: &str, extra: &str) -> String {
         format!(
-            "format_version: 4\n\
+            "format_version: 5\n\
              id: '{id}'\n\
              problem: 'the problem with {id}'\n\
              branch_name: 'feature/{id}'\n\
@@ -236,7 +236,7 @@
 
     fn group_file(id: &str) -> String {
         format!(
-            "format_version: 4\n\
+            "format_version: 5\n\
              id: '{id}'\n\
              name: 'Group {id}'\n\
              goal: 'the goal of {id}'\n\
@@ -429,7 +429,7 @@
             &store,
             "features/futuristic.yaml",
             &feature_file("futuristic", "blast_radius: 3\nowner: 'a later forgectl'\n")
-                .replace("format_version: 4", "format_version: 99"),
+                .replace("format_version: 5", "format_version: 99"),
         );
 
         let (db, state) = load(&store).expect("a newer file must load, never refuse");
@@ -511,7 +511,7 @@
         put(
             &store,
             "features/broken.yaml",
-            "format_version: 4\nid: 'broken'\nrisk: [1, 2\n",
+            "format_version: 5\nid: 'broken'\nrisk: [1, 2\n",
         );
 
         let err = load(&store).expect_err("damage must refuse the load");
@@ -574,7 +574,7 @@
         put(
             &store,
             "barriers/after-a.yaml",
-            "format_version: 4\nid: 'after-a'\nname: 'after a'\nprerequisites:\n- 'a'\n\
+            "format_version: 5\nid: 'after-a'\nname: 'after a'\nprerequisites:\n- 'a'\n\
              condition: 'all-complete'\n",
         );
 
@@ -828,6 +828,7 @@
             bumped_now: false,
             priority_rank: 0,
             barriers: Vec::new(),
+            external_dependencies: Vec::new(),
             spec_quality: None,
             branch_sha: None,
             merge_commit: None,
@@ -1543,7 +1544,7 @@
 
         let path = store.join("features/a.yaml");
         let written = std::fs::read_to_string(&path).unwrap();
-        let newer = written.replace("format_version: 4", "format_version: 99");
+        let newer = written.replace("format_version: 5", "format_version: 99");
         std::fs::write(&path, &newer).unwrap();
 
         let mut db = Database::load(&store).expect("a newer file must still load");
@@ -1921,3 +1922,68 @@ fn sweep_dead_scratch_dirs_c37bc80a() {
         }
     }
 }
+
+    // --- External dependencies (`forgectl-external-plan-dependency`) ---
+
+    /// A feature file written before format version 5 has no
+    /// `external_dependencies` key. It loads, upgraded, waiting on nothing
+    /// outside the plan, which is what every feature did before the key.
+    #[test]
+    fn external_dependency_roundtrip_an_older_file_loads_with_none() {
+        let store = scratch("external-older");
+        put(&store, "plan.yaml", PLAN_YAML);
+        put(
+            &store,
+            "features/old.yaml",
+            &feature_file("old", "").replace("format_version: 5", "format_version: 4"),
+        );
+        let (db, state) = load(&store).expect("a v4 file must upgrade forward");
+        assert_eq!(state.upgraded, 1, "the file is read through the ancestor");
+        assert!(db.features["old"].external_dependencies.is_empty());
+        assert_eq!(db.ready_features(), vec!["old".to_string()]);
+        let _ = std::fs::remove_dir_all(&store);
+    }
+
+    /// A save writes the refs and their evidence, and a reload reads both back.
+    #[test]
+    fn external_dependency_roundtrip_save_and_reload_keeps_the_field() {
+        let _guard = lock_process_env();
+        let root = save_scratch("external-save");
+        let store = root.join("proj.plan");
+
+        let mut db = Database::new();
+        db.default_branch = NO_TRUNK.to_string();
+        let mut f = feature("ui");
+        f.external_dependencies = vec![
+            crate::types::ExternalDependency::new("web:login-page").unwrap(),
+            crate::types::ExternalDependency {
+                reference: "melt:deploy-api".to_string(),
+                evidence: Some("merged at 1f2e3d".to_string()),
+            },
+        ];
+        db.add_feature(f);
+        db.add_feature(feature("plain"));
+        db.save(&store).expect("the save must land");
+
+        let text = std::fs::read_to_string(store.join("features/ui.yaml")).unwrap();
+        assert!(
+            text.contains("external_dependencies:\n- ref: 'web:login-page'\n"),
+            "{text}"
+        );
+        let plain = std::fs::read_to_string(store.join("features/plain.yaml")).unwrap();
+        assert!(
+            !plain.contains("external_dependencies"),
+            "a feature with none writes no key:\n{plain}"
+        );
+
+        let db = Database::load(&store).expect("the store must load");
+        let back = &db.features["ui"].external_dependencies;
+        assert_eq!(back.len(), 2);
+        assert_eq!(back[0].reference, "web:login-page");
+        assert_eq!(back[0].evidence, None);
+        assert_eq!(back[1].reference, "melt:deploy-api");
+        assert_eq!(back[1].evidence.as_deref(), Some("merged at 1f2e3d"));
+        assert!(!db.ready_features().contains(&"ui".to_string()));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }

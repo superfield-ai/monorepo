@@ -55,6 +55,8 @@ mod config_layering;
 mod dirty_worktree_kept;
 #[path = "evidence_reuse_cli.rs"]
 mod evidence_reuse_cli;
+#[path = "external_dependency_merge_gate.rs"]
+mod external_dependency_merge_gate;
 #[path = "flake_audit_command.rs"]
 mod flake_audit_command;
 #[path = "flowd_v2_platform_qualification.rs"]
