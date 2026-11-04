@@ -1050,7 +1050,11 @@ pub(super) fn execute(
             );
             CommandOutcome::ok()
         }
-        Commands::BootstrapCi { command, include } => bootstrap_ci(db, &command, &include),
+        Commands::BootstrapCi {
+            command,
+            include,
+            image,
+        } => bootstrap_ci(db, &command, &include, image.as_deref()),
         _ => unreachable!("workflow command dispatcher called for another domain"),
     }
 }
@@ -1069,7 +1073,17 @@ pub(crate) const BOOTSTRAP_TRAILER: &str = "Forgectl-Bootstrap: first-ci-config"
 /// script it runs, say) land in the same commit through `--include`, so trunk
 /// never names a script it lacks. The trunk it ran on is written to the file's
 /// `trunk` key rather than left empty.
-fn bootstrap_ci(db: &mut Database, command: &str, include: &[String]) -> CommandOutcome {
+///
+/// `consumer-melt-ci-image`: a config with no image is one `run-ci` cannot
+/// run ("no CI image configured"), so the bootstrap refuses unless `--image`
+/// supplies one, which it writes to `ci.image`, or a layer already sets
+/// `ci.image` or `sandbox.image`.
+fn bootstrap_ci(
+    db: &mut Database,
+    command: &str,
+    include: &[String],
+    image: Option<&str>,
+) -> CommandOutcome {
     if command.trim().is_empty() {
         eprintln!("bootstrap-ci needs a non-empty CI command.");
         return CommandOutcome::refused();
@@ -1151,9 +1165,22 @@ fn bootstrap_ci(db: &mut Database, command: &str, include: &[String]) -> Command
             );
         }
     }
+    let image = image.map(str::trim).filter(|i| !i.is_empty());
+    if image.is_none() && db.effective_ci_image().trim().is_empty() {
+        eprintln!(
+            "bootstrap-ci refused: no CI image would be set. Neither ci.image nor sandbox.image is \
+             set in any config layer, so run-ci would refuse every feature with 'no CI image \
+             configured'. Pass --image <name@sha256:digest> to write ci.image (a Melt app names \
+             its tag's image from melt/docs/design/consumer-ci.md)."
+        );
+        return CommandOutcome::refused();
+    }
     let path = match forge_core::config::update_project(&root, |p| {
         p.ci.command = command.to_string();
         p.trunk = trunk.clone();
+        if let Some(image) = image {
+            p.ci.image = image.to_string();
+        }
     }) {
         Ok(path) => path,
         Err(e) => {

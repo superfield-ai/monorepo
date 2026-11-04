@@ -72,7 +72,12 @@ fn text(b: &[u8]) -> String {
 fn bootstrap_ci_lands_a_marked_commit_once() {
     let root = scratch("bootstrap");
     let repo = consumer(&root);
-    let out = forgectl(&repo, &root, &["bootstrap-ci", "cargo test"]);
+    let out = forgectl(&repo, &root, &[
+            "bootstrap-ci",
+            "--image",
+            "ghcr.io/example/ci@sha256:0000000000000000000000000000000000000000000000000000000000000001",
+            "cargo test",
+        ]);
     assert!(
         out.status.success(),
         "{}{}",
