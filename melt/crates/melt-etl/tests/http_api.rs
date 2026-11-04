@@ -49,6 +49,9 @@ struct Req {
     auth: Option<String>,
 }
 
+/// (hidden sort key, raw element) pairs.
+type Items = Vec<(i64, String)>;
+
 #[derive(Default)]
 struct State {
     /// (hidden sort key, raw element). Served in this order, those with key > after.
@@ -62,7 +65,7 @@ struct State {
     log: Vec<Req>,
     lists: usize,
     /// On list request number n (1-based), switch to this identity and these items before serving.
-    switch: Option<(usize, Vec<u8>, Vec<(i64, String)>)>,
+    switch: Option<(usize, Vec<u8>, Items)>,
     ignore_after: bool,
 }
 
