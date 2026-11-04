@@ -23,6 +23,8 @@ mod backup;
 mod backup_command;
 #[path = "binary_version_stamp.rs"]
 mod binary_version_stamp;
+#[path = "bootstrap_ci.rs"]
+mod bootstrap_ci;
 #[path = "capability_gating.rs"]
 mod capability_gating;
 #[path = "capability_surfaces.rs"]
