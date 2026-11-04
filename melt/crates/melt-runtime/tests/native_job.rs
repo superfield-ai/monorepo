@@ -375,3 +375,110 @@ fn the_real_wire_client_runs_a_job_against_the_fixture_server() {
     );
     drop(dir);
 }
+
+// ---- the seed job of a native deploy (feature melt-native-provider-typical-app-profile) -------------------------
+
+/// A deploy with one seed job and the service that follows it, driven by `native::Deployer` against this fixture.
+/// The job ends only when the test says so, the way a real seed job exits by itself.
+fn seed_then_web(d: &Dbl, code: i32) -> (Result<melt_runtime::native::Report, String>, Vec<String>) {
+    use fastenv::backend::{
+        Credentials, DeploymentId, ImageRef, Limits, NetworkSpec, ServiceSpec,
+    };
+    use melt_runtime::native::*;
+    let spec = |cmd: &str| ServiceSpec {
+        image: ImageRef {
+            repository: "registry.example/app".into(),
+            digest: format!("sha256:{}", "ab".repeat(32)),
+        },
+        command: vec![cmd.into()],
+        env: BTreeMap::new(),
+        network: NetworkSpec::default(),
+        limits: Limits::default(),
+        tier: "grant".into(),
+        profile: "native-worker".into(),
+        credentials: Credentials {
+            mode: "none".into(),
+        },
+        volumes: vec![],
+        files: vec![],
+        readiness: None,
+        incarnation_env: None,
+    };
+    let want = Desired {
+        release: "r1".into(),
+        provider: ProviderKind::Fastenv,
+        tier: "grant".into(),
+        deployment: DeploymentId::parse("tasks").unwrap(),
+        services: vec![DesiredService {
+            name: "web".into(),
+            spec: spec("/web"),
+            rollback: RollbackClaim::Code,
+        }],
+        jobs: vec![DesiredJob {
+            name: "seed".into(),
+            spec: spec("/seed"),
+            timeout: std::time::Duration::from_secs(10),
+        }],
+        order: vec![],
+    };
+    let dir = std::env::temp_dir().join(format!(
+        "melt-native-seed-{}-{code}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let opts = Options {
+        health_deadline: std::time::Duration::from_secs(5),
+        poll: std::time::Duration::from_millis(5),
+        stop_grace_secs: 1,
+        ..Options::default()
+    };
+    let backend = d.clone();
+    let path = dir.join("record.json");
+    let run = std::thread::spawn(move || {
+        Deployer::new(&backend, path, opts)
+            .reconcile(&want)
+            .map_err(|e| e.to_string())
+    });
+    // The job runs. Nothing after it has started while it runs.
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !d.effects().contains(&"activate:seed".to_string()) {
+        assert!(std::time::Instant::now() < until, "{:?}", d.effects());
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    let while_running = d.effects();
+    d.finish("seed", code);
+    let out = run.join().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    (out, while_running)
+}
+
+#[test]
+fn a_seed_job_runs_to_completion_before_the_service_after_it_starts() {
+    let d = Dbl::new();
+    let (out, while_running) = seed_then_web(&d, 0);
+    assert!(
+        !while_running.iter().any(|e| e.ends_with(":web")),
+        "web started while the seed job ran: {while_running:?}"
+    );
+    let r = out.unwrap();
+    assert!(r.lines.contains(&"job seed: ran to exit 0".to_string()), "{:?}", r.lines);
+    let e = d.effects();
+    let at = |x: &str| e.iter().position(|y| y == x).unwrap();
+    assert!(at("activate:seed") < at("create:web"), "{e:?}");
+    assert_eq!(d.live(), vec!["web".to_string()]);
+}
+
+#[test]
+fn a_failing_seed_job_fails_the_deploy_by_name_and_starts_nothing_after_it() {
+    let d = Dbl::new();
+    let (out, _) = seed_then_web(&d, 3);
+    let e = out.unwrap_err();
+    assert!(e.contains("job seed: exited with code 3"), "{e}");
+    assert!(
+        !d.effects().iter().any(|x| x.ends_with(":web")),
+        "{:?}",
+        d.effects()
+    );
+}

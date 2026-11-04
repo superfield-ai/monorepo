@@ -21,8 +21,8 @@ use std::time::Duration;
 
 use fastenv::backend::*;
 use melt_runtime::native::{
-    select, Defeat, DeployError, Deployer, Desired, DesiredService, Options, Phase, ProviderKind,
-    RollbackClaim, Selection, State,
+    select, Defeat, DeployError, Deployer, Desired, DesiredJob, DesiredService, Options, Phase,
+    ProviderKind, RollbackClaim, RunStep, Selection, State,
 };
 use melt_runtime::{LocalProvider, Runtime, RuntimeConfig};
 use serde_json::{json, Value};
@@ -40,6 +40,7 @@ struct Inc {
     lifecycle: Lifecycle,
     health: HealthState,
     exclusive: bool,
+    exit: Option<ExitView>,
 }
 
 #[derive(Default)]
@@ -61,6 +62,9 @@ struct Inner {
 struct Fake {
     inner: Mutex<Inner>,
     ops: Vec<String>,
+    /// The typical app profile's provider: the relay network model with its declared ingress and health
+    /// endpoints, both native profiles, and incarnation delivery.
+    typical: bool,
 }
 
 fn uuid(n: u64) -> String {
@@ -78,11 +82,19 @@ impl Fake {
         Fake {
             inner: Mutex::new(Inner::default()),
             ops,
+            typical: false,
+        }
+    }
+
+    fn typical() -> Fake {
+        Fake {
+            typical: true,
+            ..Fake::new(true)
         }
     }
 
     fn caps(&self) -> Capabilities {
-        Capabilities {
+        let mut c = Capabilities {
             provider: "test-double".into(),
             backend_version: 1,
             protocol_versions: vec![PROTOCOL_VERSION],
@@ -101,7 +113,27 @@ impl Fake {
             logs: false,
             bounds: Bounds::default(),
             incarnation_env: false,
+        };
+        if self.typical {
+            c.profiles.push("native-worker".into());
+            c.egress_endpoints.push("postgres".into());
+            c.network_admission = NetworkAdmission::Relay;
+            c.ingress_endpoints = vec!["api".into()];
+            c.health_endpoints = vec![
+                fastenv::relay::HealthEndpoint {
+                    name: "api-health".into(),
+                    port: 8080,
+                    paths: vec!["/healthz".into()],
+                },
+                fastenv::relay::HealthEndpoint {
+                    name: "pg-health".into(),
+                    port: 5432,
+                    paths: vec!["/".into()],
+                },
+            ];
+            c.incarnation_env = true;
         }
+        c
     }
 
     fn mutations(&self) -> usize {
@@ -239,6 +271,7 @@ impl Backend for Fake {
                         lifecycle: Lifecycle::Prepared,
                         health: HealthState::Unobserved,
                         exclusive,
+                        exit: None,
                     });
                     g.next = n;
                     ok(json!({"incarnation": id.to_string()}))
@@ -257,12 +290,26 @@ impl Backend for Fake {
                         return Ok(failed(env, "not prepared"));
                     }
                     let unhealthy = bad(s, s.incs[pos].gen);
-                    s.incs[pos].lifecycle = Lifecycle::Running;
-                    s.incs[pos].health = if unhealthy {
-                        HealthState::Unhealthy
+                    // A job command (`/app seed ..`) runs to its exit at once: `fail` exits 3, `hang` never
+                    // exits, anything else exits 0.
+                    let cmd = s.gens[s.incs[pos].gen as usize - 1].command.clone();
+                    if cmd.iter().any(|a| a == "seed") {
+                        if cmd.iter().any(|a| a == "hang") {
+                            s.incs[pos].lifecycle = Lifecycle::Running;
+                        } else {
+                            s.incs[pos].lifecycle = Lifecycle::Exited;
+                            s.incs[pos].exit = Some(ExitView::Code(
+                                if cmd.iter().any(|a| a == "fail") { 3 } else { 0 },
+                            ));
+                        }
                     } else {
-                        HealthState::Healthy
-                    };
+                        s.incs[pos].lifecycle = Lifecycle::Running;
+                        s.incs[pos].health = if unhealthy {
+                            HealthState::Unhealthy
+                        } else {
+                            HealthState::Healthy
+                        };
+                    }
                     ok(json!({"incarnation": want.to_string()}))
                 }
                 Mutation::Stop { .. } => {
@@ -335,7 +382,7 @@ impl Backend for Fake {
                     incarnation: Some(i.id.clone()),
                     lifecycle: i.lifecycle,
                     health: i.health,
-                    exit: None,
+                    exit: i.exit.clone(),
                     note: None,
                 },
                 None => ServiceView {
@@ -422,6 +469,8 @@ fn desired(services: Vec<DesiredService>) -> Desired {
         tier: "grant".into(),
         deployment: DeploymentId::parse(DEPLOYMENT).unwrap(),
         services,
+        jobs: vec![],
+        order: vec![],
     }
 }
 
@@ -888,4 +937,194 @@ fn defeat_run_stale_stop_target_is_detected_as_a_wrong_incarnation_stop() {
         running, 1,
         "and the unhealthy original was not the one reported stopped"
     );
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The typical app profile (feature melt-native-provider-typical-app-profile)
+// ---------------------------------------------------------------------------------------------------------------
+//
+// The same profile as `melt-cli/tests/fixtures/native/typical-app.yaml`, built by hand because this crate does not
+// link melt-cli: Postgres with a durable volume, a seed job after it, the api after the seed job, secrets as files.
+// The worker is the scheduler's (`scheduler_launcher.rs`,
+// `the_incarnation_reaches_the_worker_only_where_the_provider_delivers_it`).
+
+const SECRET: &str = "s3cret-bytes-never-in-the-record";
+
+fn secret(path: &str) -> FileMount {
+    FileMount {
+        path: path.into(),
+        content: SECRET.into(),
+        mode: Some(0o400),
+    }
+}
+
+fn typical_desired(seed_args: &[&str]) -> Desired {
+    let mut pg = wire_spec('c', true);
+    pg.command = vec!["/usr/local/bin/postgres".into()];
+    pg.volumes[0].name = "pgdata".into();
+    pg.readiness = Some(ReadinessProbe::Tcp { port: 5432 });
+    pg.files = vec![secret("/secrets/db_admin_password")];
+    let mut seed = wire_spec('a', false);
+    seed.command = ["/app", "seed"]
+        .iter()
+        .chain(seed_args)
+        .map(|s| s.to_string())
+        .collect();
+    seed.network.egress = vec!["postgres".into()];
+    seed.limits.wall_clock_secs = Some(1);
+    seed.files = vec![secret("/secrets/db_admin_password")];
+    let mut api = wire_spec('a', false);
+    api.command = vec!["/app".into(), "serve".into()];
+    api.network.egress = vec!["postgres".into()];
+    api.network.ingress = vec!["api".into()];
+    api.readiness = Some(ReadinessProbe::Http {
+        port: 8080,
+        path: "/healthz".into(),
+    });
+    api.files = vec![secret("/secrets/db_password")];
+    let mut d = desired(vec![svc("postgres", pg), svc("api", api)]);
+    d.jobs = vec![DesiredJob {
+        name: "seed".into(),
+        spec: seed,
+        timeout: Duration::from_millis(300),
+    }];
+    d.order = vec![
+        RunStep::Service("postgres".into()),
+        RunStep::Job("seed".into()),
+        RunStep::Service("api".into()),
+    ];
+    d
+}
+
+fn position(log: &[String], entry: &str) -> usize {
+    log.iter()
+        .position(|l| l == entry)
+        .unwrap_or_else(|| panic!("{entry} not in {log:?}"))
+}
+
+#[test]
+fn the_typical_profile_runs_the_seed_job_to_completion_before_the_api_is_ready() {
+    let f = Fake::typical();
+    let dir = TempDir::new("typical");
+    let want = typical_desired(&[]);
+    let r = deployer(&f, &dir, opts()).reconcile(&want).unwrap();
+    let log = f.log();
+    // Postgres is healthy, then the seed job runs to its exit, and only then is the api created.
+    assert!(position(&log, "activate:postgres") < position(&log, "activate:seed"));
+    assert!(position(&log, "activate:seed") < position(&log, "create:api"));
+    let line = |want: &str| {
+        r.lines
+            .iter()
+            .position(|l| l == want)
+            .unwrap_or_else(|| panic!("{want} not in {:?}", r.lines))
+    };
+    assert!(line("postgres: healthy") < line("job seed: ran to exit 0"));
+    assert!(line("job seed: ran to exit 0") < line("api: healthy"));
+    assert_eq!(f.running("postgres").len(), 1);
+    assert_eq!(f.running("api").len(), 1);
+    assert!(f.running("seed").is_empty(), "the job exited");
+
+    // The record names the secret files by digest only. Loading it restores their bytes.
+    let text = std::fs::read_to_string(state_path(&dir)).unwrap();
+    assert!(!text.contains(SECRET), "a secret reached the record: {text}");
+    let st = State::load(&state_path(&dir)).unwrap().unwrap();
+    assert_eq!(st.services["api"].desired.spec.files[0].content, SECRET);
+    assert_eq!(
+        st.services["api"].desired.digest,
+        melt_runtime::native::spec_digest(&want.services[1].spec)
+    );
+
+    // The same release again adopts everything and runs no job.
+    let before = f.mutations();
+    let r = deployer(&f, &dir, opts()).reconcile(&want).unwrap();
+    assert_eq!(f.mutations(), before, "{:?}", f.log());
+    assert!(r
+        .lines
+        .contains(&"job seed: not run, no service changed".to_string()));
+}
+
+#[test]
+fn a_failing_seed_job_fails_the_deploy_by_name_and_the_api_never_starts() {
+    let f = Fake::typical();
+    let dir = TempDir::new("typical-fail");
+    let e = deployer(&f, &dir, opts())
+        .reconcile(&typical_desired(&["fail"]))
+        .unwrap_err();
+    match &e {
+        DeployError::Failed { reason, .. } => {
+            assert_eq!(reason, "job seed: exited with code 3", "{e}")
+        }
+        other => panic!("expected a failed deploy, got {other}"),
+    }
+    let log = f.log();
+    assert!(!log.iter().any(|l| l.ends_with(":api")), "{log:?}");
+    // Postgres was new in this release, so it is rolled back.
+    assert!(f.running("postgres").is_empty(), "{log:?}");
+
+    // A job that does not exit in time is stopped by its exact incarnation and named.
+    let f = Fake::typical();
+    let dir = TempDir::new("typical-hang");
+    let e = deployer(&f, &dir, opts())
+        .reconcile(&typical_desired(&["hang"]))
+        .unwrap_err();
+    assert!(
+        e.to_string().contains("job seed: did not exit within"),
+        "{e}"
+    );
+    assert_eq!(f.wrong_stops(), 0);
+    assert!(f.running("seed").is_empty());
+}
+
+#[test]
+fn the_typical_profile_adopts_and_replaces_an_unhealthy_api_running_the_job_again() {
+    let f = Fake::typical();
+    let dir = TempDir::new("typical-repair");
+    let want = typical_desired(&[]);
+    deployer(&f, &dir, opts()).reconcile(&want).unwrap();
+    let old = f.running("api");
+    f.sicken("api");
+    let r = deployer(&f, &dir, opts()).reconcile(&want).unwrap();
+    assert!(r.adopted.contains(&"postgres".to_string()));
+    assert!(r.changed.contains(&"api".to_string()));
+    assert!(r.lines.contains(&"job seed: ran to exit 0".to_string()));
+    let now = f.running("api");
+    assert_eq!(now.len(), 1);
+    assert_ne!(now, old, "a new incarnation replaced the unhealthy one");
+    assert_eq!(f.wrong_stops(), 0);
+}
+
+#[test]
+fn every_unsupported_field_of_the_typical_profile_is_refused_at_once_with_no_mutation() {
+    let f = Fake::typical();
+    let dir = TempDir::new("typical-refuse");
+    let mut want = typical_desired(&[]);
+    want.jobs[0].spec.credentials.mode = "ccsd-proxy".into();
+    want.services[1].spec.network.ingress = vec!["admin".into()];
+    let mut plain = Fake::new(true);
+    plain.typical = false;
+    let e = deployer(&f, &dir, opts()).reconcile(&want).unwrap_err();
+    let fields = refused_fields(&e);
+    for want in [
+        "jobs.seed.credentials.mode",
+        "services.api.network.ingress",
+    ] {
+        assert!(fields.iter().any(|x| x == want), "{want}: {fields:?}");
+    }
+    assert_eq!(f.mutations(), 0, "a refusal changes nothing: {:?}", f.log());
+    assert!(!state_path(&dir).exists());
+    // A provider that does not deliver the incarnation refuses the request for it by name.
+    let e = deployer(&plain, &dir, opts())
+        .reconcile(&desired(vec![svc("api", {
+            let mut s = wire_spec('a', false);
+            s.incarnation_env = Some("MELT_INCARNATION_ID".into());
+            s
+        })]))
+        .unwrap_err();
+    match &e {
+        DeployError::Refused(rs) => assert!(rs
+            .iter()
+            .any(|r| r.missing_capability.as_deref() == Some("incarnation-env"))),
+        other => panic!("{other}"),
+    }
+    assert_eq!(plain.mutations(), 0);
 }
