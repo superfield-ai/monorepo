@@ -665,6 +665,11 @@ pub(super) fn execute(
                     println!("  {}: {}", id, i);
                 }
             }
+            // Advice, not an issue: printed after the verdict so "validated
+            // OK" still means the record is complete.
+            if let Some(advice) = forge_core::parallel_safe_advisory(&db.features[&id]) {
+                println!("  {}: {}", id, advice);
+            }
             // Exit 0 either way, like `check-merge-ready` and the audits: this
             // reports on a record, it does not gate anything, and
             // `/forgectl:add` and `/forgectl:spec` both run it expecting a

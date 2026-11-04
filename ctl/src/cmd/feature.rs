@@ -53,6 +53,7 @@ pub(super) fn execute(
             risk,
             touchpoints,
             test_surfaces,
+            parallel_safe,
         } => {
             // The id becomes the name of a file in the plan store, so it is
             // checked here — before anything is added — to give a human the
@@ -96,7 +97,9 @@ pub(super) fn execute(
                 test_plan,
                 agent_handoff,
                 dependencies: Vec::new(),
-                parallel_safe: false,
+                // `--parallel-safe`, default false: flipping the default would
+                // change the meaning of every feature added without it.
+                parallel_safe,
                 parallel_group: None,
                 kind,
                 risk,

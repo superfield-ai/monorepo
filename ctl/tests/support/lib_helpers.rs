@@ -433,6 +433,7 @@ pub fn every_gated_command() -> Vec<Commands> {
             risk: 5,
             touchpoints: vec![],
             test_surfaces: vec![],
+            parallel_safe: false,
         },
         Commands::AddGroup {
             id: "g".into(),
