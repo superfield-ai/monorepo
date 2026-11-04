@@ -277,7 +277,10 @@ pub fn session_auth(sessions: Arc<Sessions>, public: &[&str]) -> Middleware {
             let claims = match checked {
                 Ok(Ok(claims)) => claims,
                 Ok(Err(AuthError::StoreUnavailable(_))) | Err(_) => {
-                    return text(StatusCode::SERVICE_UNAVAILABLE, "authentication unavailable")
+                    return text(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "authentication unavailable",
+                    )
                 }
                 Ok(Err(_)) => return session_unauthorized(),
             };

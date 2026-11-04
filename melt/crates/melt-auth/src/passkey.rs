@@ -229,7 +229,9 @@ impl Passkeys {
             .ok_or(PasskeyError::Config("the origin must be https://"))?;
         let host = host.split(':').next().unwrap_or("");
         if host.is_empty() || host.contains('/') {
-            return Err(PasskeyError::Config("the origin must be scheme and host only"));
+            return Err(PasskeyError::Config(
+                "the origin must be scheme and host only",
+            ));
         }
         // The relying-party id must be the origin's host or a registrable suffix of it.
         if host != config.rp_id && !host.ends_with(&format!(".{}", config.rp_id)) {
@@ -252,7 +254,9 @@ impl Passkeys {
     /// Shorten the ceremony lifetime. Longer than [`MAX_CEREMONY_SECS`] is clamped. Zero is refused.
     pub fn with_ceremony_secs(mut self, secs: u64) -> Result<Passkeys, PasskeyError> {
         if secs == 0 {
-            return Err(PasskeyError::Config("a ceremony must live at least one second"));
+            return Err(PasskeyError::Config(
+                "a ceremony must live at least one second",
+            ));
         }
         self.ceremony_secs = secs.min(MAX_CEREMONY_SECS);
         Ok(self)
@@ -352,7 +356,9 @@ impl Passkeys {
         subject: &str,
         state: &[u8],
     ) -> Result<(), PasskeyError> {
-        let expires_at = (self.clock)().saturating_add(self.ceremony_secs).to_string();
+        let expires_at = (self.clock)()
+            .saturating_add(self.ceremony_secs)
+            .to_string();
         self.pool.get(self.wait)?.query(
             "insert into passkey_ceremonies (challenge, kind, subject, state, expires_at) values ($1, $2, $3, $4, $5::bigint)",
             &[Some(&challenge_key(challenge)), Some(kind), Some(subject), Some(&b64(state)), Some(&expires_at)],
@@ -372,10 +378,7 @@ impl Passkeys {
             "delete from passkey_ceremonies where challenge = $1 and kind = $2 returning subject, state, expires_at::text",
             &[Some(&challenge_key(challenge)), Some(kind)],
         )?;
-        let row = r
-            .rows
-            .first()
-            .ok_or(refused(Refusal::UnknownChallenge))?;
+        let row = r.rows.first().ok_or(refused(Refusal::UnknownChallenge))?;
         let field = |i: usize| row.get(i).and_then(|v| v.as_deref()).unwrap_or("");
         if field(0) != subject {
             return Err(refused(Refusal::ChallengeForAnotherUser));
@@ -409,8 +412,8 @@ impl Passkeys {
         let (server, client) = options
             .start_ceremony()
             .map_err(|e| PasskeyError::Internal(format!("{e:?}")))?;
-        let json = serde_json::to_string(&client)
-            .map_err(|e| PasskeyError::Internal(e.to_string()))?;
+        let json =
+            serde_json::to_string(&client).map_err(|e| PasskeyError::Internal(e.to_string()))?;
         let state = server
             .encode()
             .map_err(|e| PasskeyError::Internal(format!("{e:?}")))?;
@@ -420,7 +423,11 @@ impl Passkeys {
 
     /// Finish a registration with the browser's `RegistrationResponseJSON`. Returns the new credential id,
     /// base64url. Every outcome is audited.
-    pub fn finish_registration(&self, subject: &str, response: &[u8]) -> Result<String, PasskeyError> {
+    pub fn finish_registration(
+        &self,
+        subject: &str,
+        response: &[u8],
+    ) -> Result<String, PasskeyError> {
         let out = self.register(subject, response);
         let (result, note) = match &out {
             Ok(id) => (AuditResult::Allowed, Some(format!("credential {id}"))),
@@ -457,7 +464,10 @@ impl Passkeys {
         let (id, transports, _user, static_state, dynamic_state, _metadata) =
             credential.into_parts();
         let id_text = b64(id.encode().unwrap_or_else(|e| match e {}));
-        let transports = transports.encode().unwrap_or_else(|e| match e {}).to_string();
+        let transports = transports
+            .encode()
+            .unwrap_or_else(|e| match e {})
+            .to_string();
         let public_key = b64(&static_state.encode().unwrap_or_else(|e| match e {}));
         let dynamic = b64(&dynamic_state.encode().unwrap_or_else(|e| match e {}));
         let count = dynamic_state.sign_count.to_string();
@@ -482,15 +492,16 @@ impl Passkeys {
         for d in self.descriptors(subject)? {
             allowed.push(d.into());
         }
-        let mut options = NonDiscoverableCredentialRequestOptions::second_factor(&self.rp_id, allowed)
-            .map_err(|_| refused(Refusal::NoCredentials))?;
+        let mut options =
+            NonDiscoverableCredentialRequestOptions::second_factor(&self.rp_id, allowed)
+                .map_err(|_| refused(Refusal::NoCredentials))?;
         options.options().user_verification = UserVerificationRequirement::Required;
         options.options().timeout = self.timeout_ms();
         let (server, client) = options
             .start_ceremony()
             .map_err(|e| PasskeyError::Internal(format!("{e:?}")))?;
-        let json = serde_json::to_string(&client)
-            .map_err(|e| PasskeyError::Internal(e.to_string()))?;
+        let json =
+            serde_json::to_string(&client).map_err(|e| PasskeyError::Internal(e.to_string()))?;
         let state = server
             .encode()
             .map_err(|e| PasskeyError::Internal(format!("{e:?}")))?;
@@ -565,7 +576,10 @@ impl Passkeys {
         let state = self.take_ceremony(challenge.0, "assert", subject)?;
         let server = NonDiscoverableAuthenticationServerState::decode(state.as_slice())
             .map_err(|e| PasskeyError::Internal(format!("{e:?}")))?;
-        let id_text = b64(authentication.raw_id().encode().unwrap_or_else(|e| match e {}));
+        let id_text = b64(authentication
+            .raw_id()
+            .encode()
+            .unwrap_or_else(|e| match e {}));
         let stored = self
             .credential(&id_text)?
             .ok_or(refused(Refusal::UnknownCredential))?;
@@ -577,9 +591,13 @@ impl Passkeys {
             .map_err(|e| PasskeyError::Internal(format!("{e:?}")))?;
         let dynamic_state = DynamicState::decode(stored.dynamic_state)
             .map_err(|e| PasskeyError::Internal(format!("{e:?}")))?;
-        let mut credential =
-            AuthenticatedCredential::new(authentication.raw_id(), &handle, static_state, dynamic_state)
-                .map_err(|e| PasskeyError::Internal(format!("{e:?}")))?;
+        let mut credential = AuthenticatedCredential::new(
+            authentication.raw_id(),
+            &handle,
+            static_state,
+            dynamic_state,
+        )
+        .map_err(|e| PasskeyError::Internal(format!("{e:?}")))?;
         let allowed = [self.origin.as_str()];
         let options = AuthenticationVerificationOptions::<&str, &str> {
             allowed_origins: &allowed,

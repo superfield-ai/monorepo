@@ -193,11 +193,16 @@ fn registration_stores_the_credential_its_public_key_and_its_counter() {
     let options = pk.begin_registration("alice").unwrap();
     let parsed: Value = serde_json::from_str(&options).unwrap();
     assert_eq!(parsed["rp"]["id"], RP_ID);
-    assert_eq!(parsed["authenticatorSelection"]["userVerification"], "required");
+    assert_eq!(
+        parsed["authenticatorSelection"]["userVerification"],
+        "required"
+    );
     assert!(parsed["timeout"].as_u64().unwrap() <= MAX_CEREMONY_SECS * 1000);
     // The challenge is bound to alice and lives at most 300 seconds.
     assert_eq!(
-        env.scalar("select subject || ':' || (expires_at - 1800000000)::text from passkey_ceremonies"),
+        env.scalar(
+            "select subject || ':' || (expires_at - 1800000000)::text from passkey_ceremonies"
+        ),
         format!("alice:{MAX_CEREMONY_SECS}")
     );
 
@@ -213,9 +218,15 @@ fn registration_stores_the_credential_its_public_key_and_its_counter() {
     let parts: Vec<&str> = row.split('|').collect();
     assert_eq!(parts[0], "alice");
     assert_eq!(parts[1], "7");
-    assert!(parts[2].parse::<usize>().unwrap() > 40, "a stored public key: {row}");
+    assert!(
+        parts[2].parse::<usize>().unwrap() > 40,
+        "a stored public key: {row}"
+    );
     // The ceremony row is gone: a challenge works once.
-    assert_eq!(env.scalar("select count(*)::text from passkey_ceremonies"), "0");
+    assert_eq!(
+        env.scalar("select count(*)::text from passkey_ceremonies"),
+        "0"
+    );
     assert!(env
         .audit_actions()
         .contains(&"passkey.register:alice:allowed".to_string()));
@@ -228,7 +239,8 @@ fn a_registration_challenge_works_once() {
     let mut a = authenticator();
     let options = pk.begin_registration("alice").unwrap();
     let response = a.register(&options);
-    pk.finish_registration("alice", response.as_bytes()).unwrap();
+    pk.finish_registration("alice", response.as_bytes())
+        .unwrap();
     assert_eq!(
         refusal(pk.finish_registration("alice", response.as_bytes())),
         Refusal::UnknownChallenge
@@ -383,7 +395,8 @@ fn a_replayed_assertion_challenge_is_refused() {
     a.increment = false;
     let options = pk.begin_assertion("alice", IP).unwrap();
     let response = a.assert(&options);
-    pk.finish_assertion("alice", IP, response.as_bytes()).unwrap();
+    pk.finish_assertion("alice", IP, response.as_bytes())
+        .unwrap();
     assert_eq!(
         refusal(pk.finish_assertion("alice", IP, response.as_bytes())),
         Refusal::UnknownChallenge
@@ -396,7 +409,8 @@ fn an_expired_assertion_challenge_is_refused() {
     let pk = env.passkeys();
     let mut a = enrolled(&pk, "alice");
     let options = pk.begin_assertion("alice", IP).unwrap();
-    env.clock.store(NOW + MAX_CEREMONY_SECS + 1, Ordering::SeqCst);
+    env.clock
+        .store(NOW + MAX_CEREMONY_SECS + 1, Ordering::SeqCst);
     assert_eq!(
         refusal(pk.finish_assertion("alice", IP, a.assert(&options).as_bytes())),
         Refusal::ChallengeExpired
@@ -515,7 +529,10 @@ fn a_credential_that_belongs_to_another_user_is_refused() {
 fn a_subject_with_no_passkey_cannot_start_an_assertion() {
     let env = Env::new();
     let pk = env.passkeys();
-    assert_eq!(refusal(pk.begin_assertion("nobody", IP)), Refusal::NoCredentials);
+    assert_eq!(
+        refusal(pk.begin_assertion("nobody", IP)),
+        Refusal::NoCredentials
+    );
 }
 
 #[test]

@@ -32,7 +32,8 @@ use melt_auth::token::Claims;
 use melt_core::Redacted;
 use melt_cred::kms::Kms;
 use melt_http::{
-    clear_session_cookie, full, header, set_session_cookie, Client, Request, Response, Router, StatusCode,
+    clear_session_cookie, full, header, set_session_cookie, Client, Request, Response, Router,
+    StatusCode,
 };
 use melt_telemetry::client::{ClientTelemetry, Session};
 use serde_json::{json, Value};

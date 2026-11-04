@@ -80,7 +80,10 @@ impl Reply {
 fn dechunk(mut raw: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
     loop {
-        let eol = raw.windows(2).position(|w| w == b"\r\n").expect("chunk size");
+        let eol = raw
+            .windows(2)
+            .position(|w| w == b"\r\n")
+            .expect("chunk size");
         let size =
             usize::from_str_radix(std::str::from_utf8(&raw[..eol]).unwrap().trim(), 16).unwrap();
         raw = &raw[eol + 2..];
@@ -118,7 +121,14 @@ async fn call(
     let split = raw.windows(4).position(|w| w == b"\r\n\r\n").expect("head");
     let head = std::str::from_utf8(&raw[..split]).unwrap();
     let mut lines = head.split("\r\n");
-    let status = lines.next().unwrap().split(' ').nth(1).unwrap().parse().unwrap();
+    let status = lines
+        .next()
+        .unwrap()
+        .split(' ')
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
     let headers: Vec<(String, String)> = lines
         .map(|l| {
             let (k, v) = l.split_once(':').unwrap();
@@ -129,7 +139,11 @@ async fn call(
     let chunked = headers
         .iter()
         .any(|(k, v)| k.eq_ignore_ascii_case("transfer-encoding") && v.contains("chunked"));
-    let body = if chunked { dechunk(rest) } else { rest.to_vec() };
+    let body = if chunked {
+        dechunk(rest)
+    } else {
+        rest.to_vec()
+    };
     Reply {
         status,
         headers,
@@ -387,7 +401,10 @@ async fn the_cookie_opens_a_protected_route_with_its_subject_and_scopes() {
     let (srv, _, _) = serve(&env).await;
     let token = login(srv.addr, "alice").await.session();
     let r = call(srv.addr, "GET", "/me", "t", Some(&token), "").await;
-    assert_eq!((r.status, r.body.as_str()), (200, "alice|orders:read,orders:write"));
+    assert_eq!(
+        (r.status, r.body.as_str()),
+        (200, "alice|orders:read,orders:write")
+    );
     srv.stop().await;
 }
 
@@ -439,12 +456,20 @@ async fn missing_forged_and_wrong_cookies_get_401_and_never_reach_the_handler() 
     ] {
         let r = call(srv.addr, "GET", "/me", "t", Some(token), "").await;
         assert_eq!(r.status, 401, "{name}");
-        assert_eq!(r.body, "unauthorized", "{name}: every refusal looks the same");
+        assert_eq!(
+            r.body, "unauthorized",
+            "{name}: every refusal looks the same"
+        );
     }
     assert_eq!(reached.load(Ordering::SeqCst), 0, "the handler never ran");
 
     // The good cookie still works, so the refusals were about the tokens.
-    assert_eq!(call(srv.addr, "GET", "/me", "t", Some(&good), "").await.status, 200);
+    assert_eq!(
+        call(srv.addr, "GET", "/me", "t", Some(&good), "")
+            .await
+            .status,
+        200
+    );
     assert_eq!(reached.load(Ordering::SeqCst), 1);
     srv.stop().await;
 }
@@ -454,9 +479,19 @@ async fn an_expired_session_gets_401() {
     let env = Env::new().await;
     let (srv, _, reached) = serve(&env).await;
     let token = login(srv.addr, "alice").await.session();
-    assert_eq!(call(srv.addr, "GET", "/me", "t", Some(&token), "").await.status, 200);
+    assert_eq!(
+        call(srv.addr, "GET", "/me", "t", Some(&token), "")
+            .await
+            .status,
+        200
+    );
     env.clock.store(NOW + TTL + 31, Ordering::SeqCst);
-    assert_eq!(call(srv.addr, "GET", "/me", "t", Some(&token), "").await.status, 401);
+    assert_eq!(
+        call(srv.addr, "GET", "/me", "t", Some(&token), "")
+            .await
+            .status,
+        401
+    );
     assert_eq!(reached.load(Ordering::SeqCst), 1);
     srv.stop().await;
 }
@@ -466,16 +501,29 @@ async fn logout_revokes_the_session_and_clears_the_cookie() {
     let env = Env::new().await;
     let (srv, _, _) = serve(&env).await;
     let token = login(srv.addr, "alice").await.session();
-    assert_eq!(call(srv.addr, "GET", "/me", "t", Some(&token), "").await.status, 200);
+    assert_eq!(
+        call(srv.addr, "GET", "/me", "t", Some(&token), "")
+            .await
+            .status,
+        200
+    );
 
     let out = call(srv.addr, "POST", "/logout", "t", Some(&token), "").await;
     assert_eq!(out.status, 204);
     let clear = out.set_cookie().expect("a clearing cookie");
-    assert!(clear.starts_with(&format!("{DEFAULT_COOKIE_NAME}=;")), "{clear}");
+    assert!(
+        clear.starts_with(&format!("{DEFAULT_COOKIE_NAME}=;")),
+        "{clear}"
+    );
     assert!(clear.contains("Max-Age=0"), "{clear}");
 
     // The old cookie value is refused on the very next request: revocation is checked every time.
-    assert_eq!(call(srv.addr, "GET", "/me", "t", Some(&token), "").await.status, 401);
+    assert_eq!(
+        call(srv.addr, "GET", "/me", "t", Some(&token), "")
+            .await
+            .status,
+        401
+    );
     // And it is recorded in Postgres, so every process refuses it.
     let rows = tokio::task::spawn_blocking({
         let pool = env.pool();
@@ -492,7 +540,12 @@ async fn logout_revokes_the_session_and_clears_the_cookie() {
     .unwrap();
     assert_eq!(rows.as_deref(), Some("1"));
     // A second logout with the revoked cookie has no session to end.
-    assert_eq!(call(srv.addr, "POST", "/logout", "t", Some(&token), "").await.status, 401);
+    assert_eq!(
+        call(srv.addr, "POST", "/logout", "t", Some(&token), "")
+            .await
+            .status,
+        401
+    );
     srv.stop().await;
 }
 
@@ -502,12 +555,33 @@ async fn logout_revokes_the_session_and_clears_the_cookie() {
 async fn enroll(addr: std::net::SocketAddr) -> SoftAuthenticator {
     let token = login(addr, "alice").await.session();
     let mut a = SoftAuthenticator::new(ORIGIN, RP_ID);
-    let options = call(addr, "POST", "/passkey/register/begin", "t", Some(&token), "").await;
+    let options = call(
+        addr,
+        "POST",
+        "/passkey/register/begin",
+        "t",
+        Some(&token),
+        "",
+    )
+    .await;
     assert_eq!(options.status, 200, "{}", options.body);
     let response = a.register(&options.body);
-    let done = call(addr, "POST", "/passkey/register/finish", "t", Some(&token), &response).await;
+    let done = call(
+        addr,
+        "POST",
+        "/passkey/register/finish",
+        "t",
+        Some(&token),
+        &response,
+    )
+    .await;
     assert_eq!(done.status, 200, "{}", done.body);
-    assert_eq!(call(addr, "POST", "/logout", "t", Some(&token), "").await.status, 204);
+    assert_eq!(
+        call(addr, "POST", "/logout", "t", Some(&token), "")
+            .await
+            .status,
+        204
+    );
     a
 }
 
@@ -517,11 +591,26 @@ async fn a_passkey_assertion_issues_the_session_cookie_through_the_same_login_pa
     let (srv, _, _) = serve(&env).await;
     let mut a = enroll(srv.addr).await;
 
-    let options = call(srv.addr, "POST", "/passkey/assert/begin?user=alice", "t", None, "").await;
+    let options = call(
+        srv.addr,
+        "POST",
+        "/passkey/assert/begin?user=alice",
+        "t",
+        None,
+        "",
+    )
+    .await;
     assert_eq!(options.status, 200, "{}", options.body);
     let response = a.assert(&options.body);
-    let signed_in =
-        call(srv.addr, "POST", "/passkey/assert/finish?user=alice", "t", None, &response).await;
+    let signed_in = call(
+        srv.addr,
+        "POST",
+        "/passkey/assert/finish?user=alice",
+        "t",
+        None,
+        &response,
+    )
+    .await;
     assert_eq!(signed_in.status, 200, "{}", signed_in.body);
     let cookie = signed_in.set_cookie().expect("a session cookie");
     for want in ["HttpOnly", "Secure", "SameSite=Strict", "Path=/"] {
@@ -531,8 +620,15 @@ async fn a_passkey_assertion_issues_the_session_cookie_through_the_same_login_pa
     assert_eq!((me.status, me.body.as_str()), (200, "alice|orders:read"));
 
     // The same response again is a replay: no second cookie.
-    let again =
-        call(srv.addr, "POST", "/passkey/assert/finish?user=alice", "t", None, &response).await;
+    let again = call(
+        srv.addr,
+        "POST",
+        "/passkey/assert/finish?user=alice",
+        "t",
+        None,
+        &response,
+    )
+    .await;
     assert_eq!(again.status, 401);
     assert!(again.set_cookie().is_none());
     srv.stop().await;
@@ -544,7 +640,15 @@ async fn a_passkey_assertion_from_another_origin_issues_no_cookie() {
     let (srv, _, _) = serve(&env).await;
     let mut a = enroll(srv.addr).await;
     a.origin = "https://evil.example".into();
-    let options = call(srv.addr, "POST", "/passkey/assert/begin?user=alice", "t", None, "").await;
+    let options = call(
+        srv.addr,
+        "POST",
+        "/passkey/assert/begin?user=alice",
+        "t",
+        None,
+        "",
+    )
+    .await;
     let r = call(
         srv.addr,
         "POST",

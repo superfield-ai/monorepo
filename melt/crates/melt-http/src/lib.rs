@@ -33,9 +33,7 @@ pub use client::{request, Client, ClientBuilder, ClientError, ClientResponse};
 pub use cookie::{
     clear_session_cookie, cookie_roles, parse_cookies, set_session_cookie, SetCookie,
 };
-pub use middleware::{
-    bearer_auth, rate_limit, session_auth, session_logout, Span, SpanObserver,
-};
+pub use middleware::{bearer_auth, rate_limit, session_auth, session_logout, Span, SpanObserver};
 pub use multipart::{
     boundary_from_content_type, Event, Multipart, MultipartError, MultipartLimits, Parser, PartHead,
 };

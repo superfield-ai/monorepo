@@ -73,7 +73,9 @@ impl SoftAuthenticator {
     }
 
     fn client_data(&self, kind: &str, options: &Value) -> Vec<u8> {
-        let challenge = options["challenge"].as_str().expect("options carry a challenge");
+        let challenge = options["challenge"]
+            .as_str()
+            .expect("options carry a challenge");
         // The field order is the one the spec's serialization algorithm fixes.
         format!(
             r#"{{"type":"{kind}","challenge":"{challenge}","origin":"{}","crossOrigin":false}}"#,
@@ -107,8 +109,8 @@ impl SoftAuthenticator {
     /// The public key as DER SubjectPublicKeyInfo, for the response's `publicKey`.
     fn spki(&self) -> Vec<u8> {
         let mut out = vec![
-            0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08,
-            0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00,
+            0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06,
+            0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00,
         ];
         out.extend_from_slice(&self.point());
         out

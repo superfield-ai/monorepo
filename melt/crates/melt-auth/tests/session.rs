@@ -106,7 +106,13 @@ fn the_cookie_is_hardened_and_lives_no_longer_than_the_token() {
     let s = env.sessions();
     let session = s.issue("alice", &[]).unwrap();
     let header = s.set_cookie_header(&session);
-    for part in ["HttpOnly", "Secure", "SameSite=Strict", "Path=/", "Max-Age=900"] {
+    for part in [
+        "HttpOnly",
+        "Secure",
+        "SameSite=Strict",
+        "Path=/",
+        "Max-Age=900",
+    ] {
         assert!(header.contains(part), "{header} lacks {part}");
     }
     assert!(header.starts_with(&format!("{DEFAULT_COOKIE_NAME}={}", session.token)));
@@ -118,7 +124,12 @@ fn the_cookie_is_hardened_and_lives_no_longer_than_the_token() {
 fn the_lifetime_is_capped_at_one_hour() {
     let env = Env::new();
     assert!(matches!(
-        Sessions::new(env.issuer(), env.verifier(), env.store(), SESSION_MAX_TTL_SECS + 1),
+        Sessions::new(
+            env.issuer(),
+            env.verifier(),
+            env.store(),
+            SESSION_MAX_TTL_SECS + 1
+        ),
         Err(SessionError::Config(_))
     ));
     assert!(matches!(
@@ -127,7 +138,10 @@ fn the_lifetime_is_capped_at_one_hour() {
     ));
     let s = env.sessions_with(env.store(), SESSION_MAX_TTL_SECS);
     let session = s.issue("alice", &[]).unwrap();
-    assert_eq!(session.claims.exp - session.claims.iat, SESSION_MAX_TTL_SECS);
+    assert_eq!(
+        session.claims.exp - session.claims.iat,
+        SESSION_MAX_TTL_SECS
+    );
     assert!(session.max_age_secs <= SESSION_MAX_TTL_SECS);
 }
 
@@ -137,7 +151,10 @@ fn a_session_expires_at_its_lifetime() {
     let s = env.sessions();
     let session = s.issue("alice", &[]).unwrap();
     env.clock.store(NOW + 900 + 31, Ordering::SeqCst);
-    assert!(matches!(s.authenticate(&session.token), Err(AuthError::Expired)));
+    assert!(matches!(
+        s.authenticate(&session.token),
+        Err(AuthError::Expired)
+    ));
 }
 
 #[test]
@@ -147,10 +164,16 @@ fn a_revoked_session_is_refused_on_the_next_request() {
     let session = s.issue("alice", &[]).unwrap();
     let claims = s.authenticate(&session.token).unwrap();
     s.revoke(&claims).unwrap();
-    assert!(matches!(s.authenticate(&session.token), Err(AuthError::Revoked)));
+    assert!(matches!(
+        s.authenticate(&session.token),
+        Err(AuthError::Revoked)
+    ));
     // Another process sharing the store sees it at once: the session never trusts a cache.
     let other = env.sessions();
-    assert!(matches!(other.authenticate(&session.token), Err(AuthError::Revoked)));
+    assert!(matches!(
+        other.authenticate(&session.token),
+        Err(AuthError::Revoked)
+    ));
 }
 
 #[test]
@@ -161,7 +184,10 @@ fn only_a_user_token_is_a_session() {
         .issuer()
         .issue(&IssueRequest::new(TokenKind::Agent, "bot", 900, NOW))
         .unwrap();
-    assert!(matches!(s.authenticate(&agent), Err(AuthError::Unauthenticated)));
+    assert!(matches!(
+        s.authenticate(&agent),
+        Err(AuthError::Unauthenticated)
+    ));
 }
 
 #[test]
@@ -172,7 +198,10 @@ fn a_token_signed_by_another_key_is_refused() {
     let (token, _) = stranger
         .issue(&IssueRequest::new(TokenKind::User, "alice", 900, NOW))
         .unwrap();
-    assert!(matches!(s.authenticate(&token), Err(AuthError::Unauthenticated)));
+    assert!(matches!(
+        s.authenticate(&token),
+        Err(AuthError::Unauthenticated)
+    ));
 }
 
 #[test]

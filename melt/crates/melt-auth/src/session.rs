@@ -125,7 +125,9 @@ impl Sessions {
     /// Use another cookie name, such as an app's existing one.
     pub fn with_cookie_name(mut self, name: &str) -> Result<Sessions, SessionError> {
         if !valid_cookie_name(name) {
-            return Err(SessionError::Config("the cookie name is not a cookie token"));
+            return Err(SessionError::Config(
+                "the cookie name is not a cookie token",
+            ));
         }
         self.cookie_name = name.to_string();
         Ok(self)
@@ -150,7 +152,8 @@ impl Sessions {
 
     /// Issue a session for `sub`, a subject the caller has already verified. The token is `User` class.
     pub fn issue(&self, sub: &str, scopes: &[&str]) -> Result<Session, SessionError> {
-        let req = IssueRequest::new(TokenKind::User, sub, self.ttl_secs, (self.clock)()).scopes(scopes);
+        let req =
+            IssueRequest::new(TokenKind::User, sub, self.ttl_secs, (self.clock)()).scopes(scopes);
         let (token, claims) = self.issuer.issue(&req).map_err(SessionError::Issue)?;
         let max_age_secs = claims.exp.saturating_sub(claims.iat).min(self.ttl_secs);
         Ok(Session {
