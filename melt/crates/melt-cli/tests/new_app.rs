@@ -59,6 +59,14 @@ fn cargo(app: &Path, args: &[&str]) -> std::process::Output {
 fn scaffolded_app_builds_locked_and_passes_deny() {
     let dir = scratch("build");
     let app = scaffold(&dir);
+    // The deploy spec and the first-deploy guide are part of every generated app.
+    for p in [
+        "deploy/deploy.yaml",
+        "deploy/database.yaml",
+        "docs/deploy.md",
+    ] {
+        assert!(app.join(p).is_file(), "{p} is missing");
+    }
 
     let build = cargo(&app, &["build", "--locked"]);
     assert!(
@@ -247,6 +255,7 @@ fn backend_only_scaffold_has_no_web_crate() {
     assert!(!tc.contains("wasm32"), "{tc}");
     let arch = std::fs::read_to_string(app.join("docs/architecture.md")).unwrap();
     assert!(!arch.lines().any(|l| l.contains("crates/web")), "{arch}");
+    assert!(app.join("deploy/deploy.yaml").is_file());
     let mut walked = tree(&app);
     walked.retain(|p| p != "Cargo.lock");
     assert_eq!(walked, backend_paths());

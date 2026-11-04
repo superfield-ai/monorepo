@@ -25,6 +25,19 @@ Every melt dependency line names a git source, an exact `rev` or `tag`, and the 
 
 Every `melt/v*` tag has a section in `melt/CHANGELOG.md` that names its commit, its evidence tier, and what changed. A test fails when a tag has no section or a section names no tag. To cut a release, tag a trunk commit, add its section, and move `DEFAULT_MELT_TAG` to it in one change. The first tag, `melt/v2026.11.03`, was cut by hand without the sandboxed gate, so its evidence tier is advisory.
 
+## The deploy spec
+
+Feature `melt-new-deploy-spec-scaffold`. Every app gets two deploy specs and a guide. Templates: `melt-cli/templates/deploy.yaml`, `deploy-database.yaml` and `deploy-guide.md`.
+
+- `deploy/deploy.yaml` is the whole release. Its `after` edges fix the order: the `initdb` job, then the `postgres` service, then the `seed` job, then `server`, then `worker`. The seed job runs `melt migrate seed` as the admin role. The worker talks to the server API only and holds no database setting.
+- `deploy/database.yaml` is the database alone, step 1 of the first deploy. Its `initdb` and `postgres` entries are the same as the full spec's, so the full deploy leaves the database alone.
+- `docs/deploy.md` is the first deploy end to end: build the images, write the admin password file, deploy the database, run `melt init-host`, write the worker credential, deploy the whole release. `melt init-host` is a host command, so it is a step of the guide, not of a spec.
+- No secret value is in a spec. Every secret is a host file path, mounted at `/run/secrets/<name>` and named by a `_FILE` variable. The seed job reads its password through `MELT_DB_PASSWORD_FILE`.
+- The Limits of `docs/design/deploy.md` hold: every workload is on the host network, and every address is 127.0.0.1 on one host.
+- The app images carry a 64-zero placeholder digest until the operator builds them. The Postgres image is the one `testpg` pins.
+
+Evidence: the `new::` unit tests of `melt-cli` parse the generated spec with `deploy::Spec::parse`, derive its order, and check its secrets and network. A defeat test removes each `after` edge in turn and expects the order check to fail. No `melt deploy` ran against a host.
+
 ## What the app gets
 
 - A self-contained workspace with `publish = false` and `unsafe_code = "forbid"` for every crate.

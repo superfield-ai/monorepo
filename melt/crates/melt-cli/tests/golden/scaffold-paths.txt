@@ -27,9 +27,12 @@ crates/web/src/lib.rs
 crates/worker/Cargo.toml
 crates/worker/src/lib.rs
 deny.toml
+deploy/database.yaml
+deploy/deploy.yaml
 docs/architecture.md
 docs/blueprint/conformance.yaml
 docs/dependencies.md
+docs/deploy.md
 docs/prd.md
 runbooks/upgrade.yaml
 rust-toolchain.toml
