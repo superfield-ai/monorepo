@@ -183,6 +183,20 @@ assert_absent "fastenv core never requires the eBPF extension" \
 assert_absent "fastenv eBPF is never the primary isolation boundary" \
   "eBPF is the primary isolation boundary" "$FASTENV_EBPF"
 
+# --- melt/docs: melt-auth status (melt-auth-browser-session-login) ------------
+
+# Browser session cookies and passkeys are built. The melt-auth status line in
+# the architecture table and the AUTH row of the blueprint triage must not say
+# they are pending, and the architecture row names both modules.
+MELT_ARCH="melt/docs/architecture.md"
+MELT_TRIAGE="melt/docs/blueprint/triage.md"
+assert_absent "melt-auth status does not say passkeys or cookies are pending" \
+  "^\| .melt-auth. \|.*(passkeys|cookies)[^|]*(pending|not built)" "$MELT_ARCH"
+assert_match "melt-auth status names the session and passkey modules" \
+  "^\| .melt-auth. \|.*browser session cookies.*passkeys .*webauthn_rp" "$MELT_ARCH"
+assert_absent "melt triage AUTH row does not list passkeys and cookies as open" \
+  "^\| AUTH \|[^|]*\|[^|]*\| Passkeys and cookies\." "$MELT_TRIAGE"
+
 # ----------------------------------------------------------------------------
 
 if [ "$fail" -ne 0 ]; then
