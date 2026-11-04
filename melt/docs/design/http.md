@@ -85,6 +85,8 @@ let response = a.assert(&options_json_from_assert_begin);
 
 Its public fields play a misbehaving client: another `origin` or `rp_id`, a `counter` that goes back, `flags` without user verification, another attestation `fmt`, or `tamper_signature`. melt-auth's `tests/passkey.rs`, melt-http's `tests/session_cookie.rs`, and melt-test's own `tests/webauthn.rs` all use this one copy. `tests/webauthn.rs` registers and signs in through a melt-http server using only `melt_test::webauthn`, and checks that an assertion signed by another key gets no sign-in.
 
+Defeat run, 4 November 2026: with the helper signing each assertion with a fresh key in place of its own, `an_app_registers_and_signs_in_over_http_with_only_the_public_helper` fails at sign-in (401, not 200).
+
 ## Client
 
 `melt_http::Client` is `hyper-util`'s pooled client over `hyper-rustls`. Melt's layer sets `traceparent`, `x-request-id`, and the bearer token. One deadline covers the whole call. Trust is the authorities the caller passes as PEM, with no system roots. The detail is in `docs/decisions.md`, 2026-10-09, melt-http's client.
