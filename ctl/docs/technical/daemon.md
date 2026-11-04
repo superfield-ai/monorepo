@@ -1164,6 +1164,14 @@ included, `bootstrap-ci` prints a warning naming it and still commits. The file
 also records the trunk the bootstrap ran on in its `trunk` key, never `''`.
 `bootstrap-ci-lands-script-and-trunk` added both.
 
+The first config also names an image. `run-ci` refuses any feature when neither
+`ci.image` nor `sandbox.image` is set, and there is no unconfined fallback. So
+`bootstrap-ci` refuses, naming `ci.image`, when no config layer sets either key,
+and writes and commits nothing. `--image <name@sha256:digest>` supplies one,
+which it writes to `ci.image`. An operator layer that already sets
+`sandbox.image` needs no flag. A Melt app copies its tag's image from
+`melt/docs/design/consumer-ci.md`. `consumer-melt-ci-image` added this.
+
 ### 9.3 Trust rotation (`trust-rotation`)
 
 Implemented in `crates/flowd-client/src/trust.rs` (client) and the `trust:` block of `config.yaml` (`crates/flowd/src/config.rs`).
