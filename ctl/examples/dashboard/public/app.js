@@ -289,7 +289,7 @@ function paintDetail() {
     ${st === "block"
       ? `<div class="dsec"><h4>Needs a human</h4><div class="note-body">No acceptance criteria and no
            test plan, so there is nothing for an agent to build against or verify. Writing them is a spec
-           act, which the plan withholds behind <code>FORGECTL_CAPS=replan</code>.</div></div>`
+           act, and a person makes that call.</div></div>`
       : ""}
     ${claim.expired
       ? `<div class="dsec"><h4>Reclaimable Work</h4><div class="note-body">This feature was claimed by <code title="${esc(claim.holder)}">${esc(shortAgentId(claim.holder))}</code>, but its lease expired ${formatDuration(claim.secsAgo)} ago. Any worker or agent may reclaim and start this feature immediately.</div></div>`

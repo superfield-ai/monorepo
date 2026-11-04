@@ -314,8 +314,8 @@ pub enum SaveOutcome {
 /// things and none of them is free. `1` is `tree-status`'s *dirty trunk* —
 /// `plugins/forgectl/scripts/trunk-clean-check.sh` matches it exactly
 /// and blocks the session on it — as well as the import and load failures.
-/// `2` is an unparseable `FORGECTL_CAPS`. `3` is a capability refusal, which
-/// the workflow skill documents by number. `128` is `tree-status`'s "the
+/// `2` is unparseable arguments or configuration. `3` is a flowd gate refusal,
+/// which the workflow skill documents by number. `128` is `tree-status`'s "the
 /// question does not apply here". Folding a save failure into `1` would make
 /// "the plan did not save" indistinguishable from "trunk has uncommitted
 /// work", which is the kind of collision that turns an exit code back into no

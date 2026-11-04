@@ -16,8 +16,8 @@
 //! |------|---------|
 //! | 0 | The command did what it was asked, **or** answered the question it was asked — including when the answer is "no". |
 //! | 1 | [`EXIT_FAILED`] — the command tried and the operation failed unexpectedly: git refused, a subprocess died, a file would not open. |
-//! | 2 | [`EXIT_USAGE`] — the tool could not start: unparseable arguments, `FORGECTL_CAPS` or configuration. Nothing was read and nothing was written. |
-//! | 3 | [`EXIT_CAPABILITY`] — the caller does not hold the capability the command needs. Checked before the store is touched. |
+//! | 2 | [`EXIT_USAGE`] — the tool could not start: unparseable arguments or configuration. Nothing was read and nothing was written. |
+//! | 3 | [`EXIT_CAPABILITY`] — flowd's gate policy refused a gate-family command (`set-ci`, `merge-feature`, `import`, ...). Nothing in forgectl gates plan edits. |
 //! | 4 | [`EXIT_SAVE_REFUSED`] — the work happened in memory and the store refused the write. Running the same command again is the fix. |
 //! | 5 | [`EXIT_SAVE_FAILED`] — the work happened in memory and the write failed. Running it again will not help. |
 //! | 6 | [`EXIT_REFUSED`] — the command started, checked, and correctly refused. A precondition was not met and **nothing was done**. |
@@ -84,7 +84,9 @@ pub const EXIT_FAILED: i32 = 1;
 /// The invocation itself was unusable, so no operation was ever attempted.
 pub const EXIT_USAGE: i32 = 2;
 
-/// The caller does not hold the capability this command needs.
+/// flowd's gate policy refused a gate-family command. The name predates the
+/// removal of forgectl's own capability families (4 November 2026); flowd's
+/// refusal is the only thing that exits 3 now.
 pub const EXIT_CAPABILITY: i32 = 3;
 
 /// The operation was correctly refused and nothing was done.

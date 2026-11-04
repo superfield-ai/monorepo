@@ -16,11 +16,15 @@
 //! - A handler gets a [`Cancel`] it can poll. It is set when the claim is lost and when the drain grace expires.
 //!   Cancellation does not undo effects, and the report names abandoned work without claiming otherwise.
 //! - Audit records carry SHA-256 hashes of input and output, never the data (WORKER-D-005, WORKER-X-008).
+//! - A handler that makes a large file hands it to the API server with [`PayloadOut::put_payload`]: one streamed
+//!   call under the live claim token, never held whole, retried from byte zero after a transient failure. The
+//!   task row stays small (docs/design/scheduler.md, "Worker payload handoff").
 
-use crate::config::WorkerConfig;
+use crate::config::{PayloadRetry, WorkerConfig};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+use std::io::{Read, Seek, SeekFrom};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -131,6 +135,23 @@ pub struct AuditRecord {
     pub status: String,
 }
 
+/// What a handler names when it hands over a payload. One payload per name per task.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PayloadMeta {
+    /// The app's label, such as `document`: `[a-z0-9][a-z0-9_.-]{0,63}`.
+    pub name: String,
+}
+
+/// The API server's answer to a payload it stored.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PayloadReceipt {
+    pub length: u64,
+    pub sha256: String,
+    /// The payload was already committed under this task and name, by an earlier send whose reply was lost or by
+    /// an earlier attempt. The stored bytes are those of the first commit.
+    pub already_committed: bool,
+}
+
 /// The worker's only view of the world: the API server.
 pub trait Api: Send + Sync {
     fn claim(
@@ -194,6 +215,128 @@ pub trait Api: Send + Sync {
     fn reconnect_recovery(&self) -> bool {
         true
     }
+
+    /// Send one payload of `length` bytes with SHA-256 `sha256` under the claim `token`, streaming `body` once.
+    /// `Transient` means it may be sent again from byte zero. Called through [`PayloadOut::put_payload`].
+    fn put_payload(
+        &self,
+        _task_id: &str,
+        _token: &str,
+        _meta: &PayloadMeta,
+        _length: u64,
+        _sha256: &str,
+        _body: &mut dyn Read,
+    ) -> Result<PayloadReceipt, ApiError> {
+        Err(ApiError::Unsupported("payload handoff".into()))
+    }
+}
+
+/// A running handler's way to hand a large result to the API server. It holds the task's claim token, so the
+/// handler never sees it.
+pub struct PayloadOut<'a> {
+    api: &'a dyn Api,
+    task: &'a Task,
+    cancel: &'a Cancel,
+    retry: PayloadRetry,
+}
+
+impl<'a> PayloadOut<'a> {
+    pub fn new(
+        api: &'a dyn Api,
+        task: &'a Task,
+        cancel: &'a Cancel,
+        retry: PayloadRetry,
+    ) -> PayloadOut<'a> {
+        PayloadOut {
+            api,
+            task,
+            cancel,
+            retry,
+        }
+    }
+
+    /// Stream everything `reader` holds to the API server as this task's payload `meta.name`. The reader is read
+    /// once to hash it and once per attempt, from the start, in chunks: it is never held whole. A transient failure
+    /// is retried from byte zero up to `retry.attempts` in all. A refusal (lost claim, over the bound, already
+    /// stored with other bytes) is returned at once. A cancel stops the stream and the API server stores nothing.
+    pub fn put_payload<R: Read + Seek>(
+        &self,
+        meta: &PayloadMeta,
+        reader: &mut R,
+    ) -> Result<PayloadReceipt, ApiError> {
+        let (length, sha256) =
+            hash_reader(reader).map_err(|e| ApiError::Rejected(format!("payload reader: {e}")))?;
+        let mut backoff = Duration::from_millis(self.retry.first_backoff_ms);
+        let mut attempt = 1;
+        loop {
+            if self.cancel.is_requested() {
+                return Err(ApiError::Rejected("payload cancelled".into()));
+            }
+            reader
+                .seek(SeekFrom::Start(0))
+                .map_err(|e| ApiError::Rejected(format!("payload reader: {e}")))?;
+            let mut body = CancelRead {
+                inner: &mut *reader,
+                cancel: self.cancel,
+            };
+            match self.api.put_payload(
+                &self.task.id,
+                &self.task.token,
+                meta,
+                length,
+                &sha256,
+                &mut body,
+            ) {
+                Err(ApiError::Transient(_)) if attempt < self.retry.attempts => {
+                    attempt += 1;
+                    let end = Instant::now() + backoff;
+                    while Instant::now() < end && !self.cancel.is_requested() {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    backoff = (backoff * 2).min(Duration::from_secs(5));
+                }
+                other => return other,
+            }
+        }
+    }
+}
+
+/// Ends the body with an error once the handler is cancelled, so the API server sees an incomplete stream.
+struct CancelRead<'a, R: Read> {
+    inner: &'a mut R,
+    cancel: &'a Cancel,
+}
+
+impl<R: Read> Read for CancelRead<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.cancel.is_requested() {
+            return Err(std::io::Error::other("cancelled"));
+        }
+        self.inner.read(buf)
+    }
+}
+
+fn hash_reader<R: Read + Seek>(reader: &mut R) -> std::io::Result<(u64, String)> {
+    reader.seek(SeekFrom::Start(0))?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut length = 0u64;
+    loop {
+        let n = match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        hasher.update(&buf[..n]);
+        length += n as u64;
+    }
+    let sha = hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    Ok((length, sha))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -213,6 +356,12 @@ pub trait Handler: Send + Sync {
     /// that can stop early checks `cancel.is_requested()`. Stopping does not undo an effect it already caused.
     fn handle_cancellable(&self, task: &Task, _cancel: &Cancel) -> Outcome {
         self.handle(task)
+    }
+
+    /// Run with a cancellation context and a way to hand large results to the API server. The default ignores
+    /// `out`, so existing handlers keep working.
+    fn handle_with_output(&self, task: &Task, cancel: &Cancel, _out: &PayloadOut<'_>) -> Outcome {
+        self.handle_cancellable(task, cancel)
     }
 }
 
@@ -342,11 +491,23 @@ pub struct Worker<A: Api + 'static, H: Handler + 'static> {
     cfg: WorkerConfig,
     api: Arc<A>,
     handler: Arc<H>,
+    payload_retry: PayloadRetry,
 }
 
 impl<A: Api + 'static, H: Handler + 'static> Worker<A, H> {
     pub fn new(cfg: WorkerConfig, api: Arc<A>, handler: Arc<H>) -> Worker<A, H> {
-        Worker { cfg, api, handler }
+        Worker {
+            cfg,
+            api,
+            handler,
+            payload_retry: PayloadRetry::default(),
+        }
+    }
+
+    /// How handlers' `put_payload` retries a transient failure (default [`PayloadRetry::default`]).
+    pub fn with_payload_retry(mut self, retry: PayloadRetry) -> Worker<A, H> {
+        self.payload_retry = retry;
+        self
     }
 
     /// Claim and run tasks until `stop` fires or the API closes the claim gate, then drain. Returns what happened.
@@ -469,18 +630,19 @@ impl<A: Api + 'static, H: Handler + 'static> Worker<A, H> {
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
                         .insert(task.id.clone(), held.clone());
-                    let (api, handler, cfg, report, active) = (
+                    let (api, handler, cfg, report, active, retry) = (
                         self.api.clone(),
                         self.handler.clone(),
                         self.cfg.clone(),
                         report.clone(),
                         active.clone(),
+                        self.payload_retry,
                     );
                     std::thread::spawn(move || {
                         // Dropped last: the claim stays in the activity report until the permit is back.
                         let _permit = permit;
                         let _tracked = Tracked(active, task.id.clone());
-                        let result = process(&*api, &*handler, &cfg, &task, &held);
+                        let result = process(&*api, &*handler, &cfg, retry, &task, &held);
                         let mut r = report.lock().unwrap_or_else(|p| p.into_inner());
                         if held.cancel.is_requested() {
                             r.cancelled += 1;
@@ -790,6 +952,7 @@ fn process<A: Api, H: Handler>(
     api: &A,
     handler: &H,
     cfg: &WorkerConfig,
+    retry: PayloadRetry,
     task: &Task,
     held: &Held,
 ) -> Processed {
@@ -820,8 +983,9 @@ fn process<A: Api, H: Handler>(
                 }
             }
         });
+        let out = PayloadOut::new(api, task, cancel, retry);
         let r = catch_unwind(AssertUnwindSafe(|| {
-            handler.handle_cancellable(task, cancel)
+            handler.handle_with_output(task, cancel, &out)
         }));
         finished.store(true, Ordering::SeqCst);
         r
@@ -996,7 +1160,14 @@ mod tests {
             Outcome::Done(vec![])
         };
         assert!(matches!(
-            process(&api, &handler, &cfg, &task, &Held::default()),
+            process(
+                &api,
+                &handler,
+                &cfg,
+                PayloadRetry::default(),
+                &task,
+                &Held::default()
+            ),
             Processed::Completed
         ));
         assert!(api.0.load(Ordering::SeqCst) >= 2);

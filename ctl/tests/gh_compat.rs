@@ -97,7 +97,6 @@ fn native_pr_merge_obeys_gated_merge() {
     // process races every other thread's getenv and can corrupt the heap.
     let out = crate::support::forgectl()
         .args(["pr", "merge", "non-existent-feature"])
-        .env("FORGECTL_CAPS", "all")
         .output()
         .expect("run forgectl");
     assert!(!out.status.success());

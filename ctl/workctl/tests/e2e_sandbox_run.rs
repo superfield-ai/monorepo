@@ -554,7 +554,6 @@ impl Fixture {
         cmd.env("XDG_CONFIG_HOME", &self.xdg)
             .env("FORGECTL_STATE_DIR", &self.state_dir)
             .env("HOME", &self.root)
-            .env_remove("FORGECTL_CAPS")
             .env_remove("FORGECTL_AGENT")
             .env_remove("WORKCTL_DEBUG_UNATTENDED_NO_SANDBOX")
             .env_remove("CLAUDE_CONFIG_DIR")
@@ -569,7 +568,6 @@ impl Fixture {
             .arg(&self.store)
             .args(args);
         self.base_env(&mut cmd);
-        cmd.env("FORGECTL_CAPS", "spec,plan");
         let out = cmd.output().expect("forgectl must be runnable");
         assert!(
             out.status.success(),

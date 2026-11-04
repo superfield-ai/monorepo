@@ -3,7 +3,7 @@
 //! work now, in flowd's own private clone, never a `git merge`/`git push`
 //! this process runs itself. See `tests/gate_authority.rs` for the CLI-level
 //! (real `forgectl` subprocess) proof of the same mechanism, including the
-//! `FORGECTL_CAPS=all` defeat test the feature's own test plan names first.
+//! defeat test the feature's own test plan names first.
 
 use crate::support;
 use support::lib_helpers::*;

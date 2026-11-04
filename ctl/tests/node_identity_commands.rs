@@ -47,7 +47,6 @@ fn forgectl(root: &Path, agent: Option<&str>, args: &[&str]) -> Output {
         .arg("--db")
         .arg(store_of(root))
         .args(args)
-        .env_remove("FORGECTL_CAPS")
         .env_remove("FORGECTL_AGENT")
         .env_remove("FORGECTL_TRUNK")
         .env_remove("FORGECTL_DB")

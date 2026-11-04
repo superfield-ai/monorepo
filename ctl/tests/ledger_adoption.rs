@@ -38,7 +38,6 @@ fn forgectl(repo: &Path, xdg: &Path, args: &[&str]) -> Output {
         .arg(repo.join("proj.plan"))
         .args(args)
         .env_remove("FORGECTL_AGENT")
-        .env_remove("FORGECTL_CAPS")
         .env("XDG_CONFIG_HOME", xdg)
         .output()
         .expect("the forgectl binary must be runnable")

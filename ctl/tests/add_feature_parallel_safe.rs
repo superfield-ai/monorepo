@@ -26,7 +26,6 @@ fn forgectl(store: &Path, args: &[&str]) -> Output {
         .arg("--db")
         .arg(store)
         .args(args)
-        .env_remove("FORGECTL_CAPS")
         .env_remove("FORGECTL_AGENT")
         .env("FORGECTL_NODE_KEY_PATH", support::absent_node_key())
         .output()

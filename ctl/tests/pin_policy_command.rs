@@ -70,7 +70,6 @@ fn pin(root: &Path, repo: &Path, extra: &[&str]) -> Output {
             "registry-token=v7",
         ])
         .args(extra)
-        .env_remove("FORGECTL_CAPS")
         .env_remove("FORGECTL_AGENT")
         .env("FORGECTL_NODE_KEY_PATH", support::absent_node_key())
         .output()

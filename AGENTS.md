@@ -47,7 +47,6 @@ docker run --rm --network none --user "$(id -u):$(id -g)" -v "$PWD:$PWD" -w "$PW
 - Push `main` to origin when the network allows.
 - Remove the worktree with `git worktree remove` once the branch is merged.
 - Keep disk above 40 GB. Every worker builds in `$HOME/tmp/monorepo-ci-user/<worktree name>`, the one root, derived from its worktree path. Never invent another dir name. The `trap` in the command above removes the dir when the shell ends. Remove it by hand with `rm -rf` on that path if the shell was killed. The shared compile store setup is `loop-shared-compile-store-for-hand-runs` in the plan.
-- Plan edits run with `FORGECTL_CAPS=spec,plan,replan`. Run `forgectl show-capabilities` to see what you hold.
 
 ## Harness defects
 
@@ -72,7 +71,7 @@ The rows about flowd, the agent sandbox, and who merges describe the paused loop
 | Advisory evidence, status, skipped tests, and failed backups   | "Rules that keep the loop honest" in section 4         |
 | What the `fast` and `ci` gates run, and what CI skips          | "What CI evidence covers" in section 4                 |
 | Who merges, and what the owner decides                         | "Roles" in section 4                                   |
-| What each forgectl capability allows, and who grants `gate`    | "Capabilities" in section 4                            |
+| Why forgectl gates no plan edit, and who grants `gate`         | "Capabilities" in section 4                            |
 | ctl binaries on `PATH`, flowd, and worktree paths              | "Running the loop unattended" in section 5             |
 | The agent sandbox: image, egress list, and limits              | "Running the loop unattended" in section 5             |
 | Handoffs and the five questions every feature answers          | Section 7                                              |

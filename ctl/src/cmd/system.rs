@@ -483,8 +483,8 @@ pub(super) fn execute(
 
         Commands::Shell => {
             // `run()` never reaches this: it starts the session itself, ahead
-            // of dispatch, because `run_shell` needs the store path and the
-            // granted set that only `run()` is holding. What does reach it is
+            // of dispatch, because `run_shell` needs the store path that
+            // only `run()` is holding. What does reach it is
             // the word `shell` typed at a shell prompt, and a session nested
             // inside a session would read the outer one's stdin and owe an
             // exit code the outer one has nowhere to report.

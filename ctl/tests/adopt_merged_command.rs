@@ -36,23 +36,13 @@ fn git(dir: &Path, args: &[&str]) -> String {
 
 /// Run forgectl against `store`. `xdg` names the global config that points it
 /// at a flowd; `None` leaves the node naming none.
-fn forgectl(
-    repo: &Path,
-    store: &Path,
-    caps: Option<&str>,
-    xdg: Option<&Path>,
-    args: &[&str],
-) -> Output {
+fn forgectl(repo: &Path, store: &Path, xdg: Option<&Path>, args: &[&str]) -> Output {
     let mut cmd = crate::support::forgectl();
     cmd.current_dir(repo)
         .arg("--db")
         .arg(store)
         .args(args)
-        .env_remove("FORGECTL_CAPS")
         .env_remove("FORGECTL_AGENT");
-    if let Some(c) = caps {
-        cmd.env("FORGECTL_CAPS", c);
-    }
     match xdg {
         Some(x) => cmd.env("XDG_CONFIG_HOME", x),
         None => cmd.env_remove("XDG_CONFIG_HOME"),
@@ -90,19 +80,12 @@ fn setup(name: &str) -> (PathBuf, PathBuf, PathBuf, String, String) {
     git(&repo, &["checkout", "-q", "main"]);
     let store = root.join("proj.plan");
     for (id, branch) in [("ext", "ext"), ("dependent", "dep")] {
-        let o = forgectl(
-            &repo,
-            &store,
-            Some("plan"),
-            None,
-            &["add-feature", id, "work", branch],
-        );
+        let o = forgectl(&repo, &store, None, &["add-feature", id, "work", branch]);
         assert!(o.status.success(), "add-feature: {}", out(&o));
     }
     let o = forgectl(
         &repo,
         &store,
-        Some("replan"),
         None,
         &["add-dependency", "dependent", "--depends-on", "ext"],
     );
@@ -121,7 +104,6 @@ fn adopt_merged_refuses_an_off_trunk_sha_and_adopts_one_on_trunk() {
     let refused = forgectl(
         &repo,
         &store,
-        None,
         x,
         &["adopt-merged", "ext", "--commit", &off_trunk],
     );
@@ -137,7 +119,6 @@ fn adopt_merged_refuses_an_off_trunk_sha_and_adopts_one_on_trunk() {
     let unknown = forgectl(
         &repo,
         &store,
-        None,
         x,
         &["adopt-merged", "ghost", "--commit", &on_trunk],
     );
@@ -156,7 +137,6 @@ fn adopt_merged_refuses_an_off_trunk_sha_and_adopts_one_on_trunk() {
     let adopted = forgectl(
         &repo,
         &store,
-        None,
         x,
         &[
             "adopt-merged",
@@ -171,26 +151,14 @@ fn adopt_merged_refuses_an_off_trunk_sha_and_adopts_one_on_trunk() {
     assert!(out(&adopted).contains("advisory"), "{}", out(&adopted));
 
     let evidence = format!("CI evidence: adopted: external CI exit 2 (advisory) at {on_trunk}");
-    let shown = out(&forgectl(
-        &repo,
-        &store,
-        None,
-        None,
-        &["show-feature", "ext"],
-    ));
+    let shown = out(&forgectl(&repo, &store, None, &["show-feature", "ext"]));
     assert!(shown.contains("Status: merged"), "{shown}");
     assert!(shown.contains(&evidence), "{shown}");
 
     // A sync rewrites the feature's ci_* facts and saves; the adopted
     // evidence lives in its own field and must survive it.
-    let synced = forgectl(&repo, &store, None, None, &["sync-branch", "ext"]);
-    let shown = out(&forgectl(
-        &repo,
-        &store,
-        None,
-        None,
-        &["show-feature", "ext"],
-    ));
+    let synced = forgectl(&repo, &store, None, &["sync-branch", "ext"]);
+    let shown = out(&forgectl(&repo, &store, None, &["show-feature", "ext"]));
     assert!(
         shown.contains(&evidence),
         "sync-branch cleared the evidence:\n{}\n{shown}",
@@ -201,7 +169,6 @@ fn adopt_merged_refuses_an_off_trunk_sha_and_adopts_one_on_trunk() {
         &repo,
         &store,
         None,
-        None,
         &["check-merge-ready", "ext"],
     ));
     assert!(ready.contains("already-done"), "{ready}");
@@ -209,23 +176,22 @@ fn adopt_merged_refuses_an_off_trunk_sha_and_adopts_one_on_trunk() {
     let again = forgectl(
         &repo,
         &store,
-        None,
         x,
         &["adopt-merged", "ext", "--commit", &on_trunk],
     );
     assert!(again.status.success(), "idempotent: {}", out(&again));
 
-    let status = forgectl(&repo, &store, None, None, &["set-status", "ext", "merged"]);
+    let status = forgectl(&repo, &store, None, &["set-status", "ext", "merged"]);
     assert_eq!(status.status.code(), Some(EXIT_REFUSED), "{}", out(&status));
 
-    let next = out(&forgectl(&repo, &store, None, None, &["select-next"]));
+    let next = out(&forgectl(&repo, &store, None, &["select-next"]));
     assert!(next.contains("dependent"), "dependent unblocks: {next}");
 
     let _ = std::fs::remove_dir_all(root);
 }
 
-/// No grant, no adoption: flowd's policy decides, `FORGECTL_CAPS=all` does
-/// not, and the refusal names the `policy.yaml` entry to add. The plan is
+/// No grant, no adoption: flowd's policy decides, and the refusal names the
+/// `policy.yaml` entry to add. The plan is
 /// untouched either way.
 #[test]
 fn adopt_merged_refuses_without_a_flowd_grant() {
@@ -237,7 +203,6 @@ fn adopt_merged_refuses_without_a_flowd_grant() {
     let refused = forgectl(
         &repo,
         &store,
-        Some("all"),
         Some(&xdg),
         &["adopt-merged", "ext", "--commit", &on_trunk],
     );
@@ -246,32 +211,8 @@ fn adopt_merged_refuses_without_a_flowd_grant() {
     assert!(text.contains("adopt-merged"), "{text}");
     assert!(text.contains("policy.yaml"), "{text}");
     assert_eq!(before, feature_yaml(&store, "ext"));
-    let shown = out(&forgectl(
-        &repo,
-        &store,
-        None,
-        None,
-        &["show-feature", "ext"],
-    ));
+    let shown = out(&forgectl(&repo, &store, None, &["show-feature", "ext"]));
     assert!(!shown.contains("Status: merged"), "{shown}");
-
-    let caps = out(&forgectl(&repo, &store, None, None, &["show-capabilities"]));
-    // Listed in the family marked [pol]: the header line, then its commands.
-    let lines: Vec<&str> = caps.lines().collect();
-    let header = lines
-        .iter()
-        .position(|l| l.contains("[pol] gate"))
-        .expect("a [pol] gate family");
-    let family = lines[header + 1..]
-        .iter()
-        .take_while(|l| l.starts_with("      "))
-        .copied()
-        .collect::<Vec<_>>()
-        .join(" ");
-    assert!(
-        family.contains("adopt-merged"),
-        "show-capabilities:\n{caps}"
-    );
 
     let _ = std::fs::remove_dir_all(root);
 }
@@ -294,7 +235,6 @@ fn adopt_merged_refuses_a_trunk_commit_missing_the_branch_tip_then_accepts_the_m
     let refused = forgectl(
         &repo,
         &store,
-        None,
         x,
         &["adopt-merged", "ext", "--commit", &trunk],
     );
@@ -302,13 +242,7 @@ fn adopt_merged_refuses_a_trunk_commit_missing_the_branch_tip_then_accepts_the_m
     assert_eq!(refused.status.code(), Some(EXIT_REFUSED), "{text}");
     assert!(text.contains("branch-not-contained"), "{text}");
     assert!(text.contains(&tip) && text.contains(&trunk), "{text}");
-    let shown = out(&forgectl(
-        &repo,
-        &store,
-        None,
-        None,
-        &["show-feature", "ext"],
-    ));
+    let shown = out(&forgectl(&repo, &store, None, &["show-feature", "ext"]));
     assert!(!shown.contains("Status: merged"), "{shown}");
 
     git(&repo, &["merge", "-q", "--no-ff", "-m", "merge ext", "ext"]);
@@ -316,18 +250,11 @@ fn adopt_merged_refuses_a_trunk_commit_missing_the_branch_tip_then_accepts_the_m
     let ok = forgectl(
         &repo,
         &store,
-        None,
         x,
         &["adopt-merged", "ext", "--commit", &merged],
     );
     assert!(ok.status.success(), "{}", out(&ok));
-    let shown = out(&forgectl(
-        &repo,
-        &store,
-        None,
-        None,
-        &["show-feature", "ext"],
-    ));
+    let shown = out(&forgectl(&repo, &store, None, &["show-feature", "ext"]));
     assert!(shown.contains("Status: merged"), "{shown}");
 
     let _ = std::fs::remove_dir_all(root);
@@ -347,7 +274,6 @@ fn adopt_merged_replace_corrects_a_wrong_adoption_and_keeps_the_old_sha() {
     let o = forgectl(
         &repo,
         &store,
-        None,
         x,
         &["adopt-merged", "dependent", "--commit", &wrong],
     );
@@ -362,7 +288,6 @@ fn adopt_merged_replace_corrects_a_wrong_adoption_and_keeps_the_old_sha() {
     let blocked = forgectl(
         &repo,
         &store,
-        None,
         x,
         &["adopt-merged", "dependent", "--commit", &merged],
     );
@@ -378,7 +303,6 @@ fn adopt_merged_replace_corrects_a_wrong_adoption_and_keeps_the_old_sha() {
     let mismatch = forgectl(
         &repo,
         &store,
-        None,
         x,
         &[
             "adopt-merged",
@@ -404,7 +328,6 @@ fn adopt_merged_replace_corrects_a_wrong_adoption_and_keeps_the_old_sha() {
     let fixed = forgectl(
         &repo,
         &store,
-        None,
         x,
         &[
             "adopt-merged",
@@ -419,7 +342,6 @@ fn adopt_merged_replace_corrects_a_wrong_adoption_and_keeps_the_old_sha() {
     let shown = out(&forgectl(
         &repo,
         &store,
-        None,
         None,
         &["show-feature", "dependent"],
     ));

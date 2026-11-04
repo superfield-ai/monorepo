@@ -54,7 +54,6 @@ fn run(dir: &Path, store: &Path, agent: Option<&str>, args: &[&str]) -> Output {
         .env_remove("FORGECTL_AGENT")
         .env_remove("FORGECTL_TRUNK")
         .env_remove("FORGECTL_DB")
-        .env("FORGECTL_CAPS", "all")
         .env(
             "FORGECTL_STATE_DIR",
             store

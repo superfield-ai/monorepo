@@ -42,7 +42,6 @@ fn forgectl(project: &Path, store: &Path, args: &[&str]) -> Output {
         .args(args)
         .env("XDG_STATE_HOME", project.parent().unwrap().join("state"))
         .env("XDG_CONFIG_HOME", project.parent().unwrap().join("config"))
-        .env_remove("FORGECTL_CAPS")
         .env_remove("FORGECTL_AGENT")
         .env_remove("FORGECTL_DB")
         .env("FORGECTL_NODE_KEY_PATH", support::absent_node_key())

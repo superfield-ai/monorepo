@@ -77,7 +77,7 @@ mistakes it for the current contract.
 | Source (kept) | Status | Destination (canonical) |
 |---|---|---|
 | [`technical/flowd.md`](technical/flowd.md) — original module-shaped design rationale | superseded for behaviour | [`technical/daemon.md`](technical/daemon.md) (its "Revision: flowd is a daemon" section) |
-| [`technical/capability-grants.md`](technical/capability-grants.md) — why `$FORGECTL_CAPS` was replaced | superseded for behaviour | [`technical/daemon.md`](technical/daemon.md) §2, §5.2, §7, §10 |
+| [`technical/capability-grants.md`](technical/capability-grants.md) — why the self-settable capability variable was replaced | superseded for behaviour | [`technical/daemon.md`](technical/daemon.md) §2, §5.2, §7, §10 |
 | [`technical/unix-data-store.md`](technical/unix-data-store.md) — why the store is the filesystem | rationale for a decision already taken | [`technical/multimaster-forge.md`](technical/multimaster-forge.md) §1, [`technical/store-formats.md`](technical/store-formats.md) |
 | [`plan/phase2-ctl-plan.md`](plan/phase2-ctl-plan.md) — the 2026-09-16 delivery roadmap, its code review findings and evaluation design | rationale; its work list is superseded by the plan | [`engineering-plan.md`](engineering-plan.md) and `forgectl show-plan` |
 

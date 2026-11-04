@@ -52,7 +52,6 @@ fn backup_in(repo: &Path, store: &Path, args: &[&str]) -> Output {
         .arg("backup")
         .args(args)
         .current_dir(repo)
-        .env_remove("FORGECTL_CAPS")
         .env_remove("FORGECTL_AGENT")
         .env_remove("FORGECTL_TRUNK")
         .env("FORGECTL_NODE_KEY_PATH", support::absent_node_key())

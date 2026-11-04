@@ -39,7 +39,6 @@ fn forgectl(root: &Path, args: &[&str]) -> Output {
         .current_dir(root)
         .env("HOME", &home)
         .env("XDG_CONFIG_HOME", home.join("config"))
-        .env_remove("FORGECTL_CAPS")
         .env_remove("FORGECTL_AGENT")
         .env_remove("FORGECTL_DB")
         .env("GIT_AUTHOR_NAME", "t")

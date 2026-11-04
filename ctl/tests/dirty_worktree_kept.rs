@@ -48,7 +48,6 @@ fn forgectl(dir: &Path, store: &Path, xdg: &Path, args: &[&str]) -> Output {
         .arg(store)
         .args(args)
         .env("FORGECTL_AGENT", "dirty-wt-test")
-        .env_remove("FORGECTL_CAPS")
         .env("XDG_CONFIG_HOME", xdg)
         .output()
         .expect("the forgectl binary must be runnable")

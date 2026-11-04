@@ -5,7 +5,7 @@ description: Commit uncommitted trunk work onto a feature branch and register it
 
 Resolve the binary once: `$FORGECTL_BIN` if it is set and executable, otherwise `forgectl` on `PATH` — never a build under `<repo-root>/target/`, which is work in progress, not an installed release. `forgectl` used to also answer to a short name, `fctl`, now retired; an operator with an old `fctl` still on PATH, or `$FORGECTL_BIN` pointing at one, needs to reinstall so a `forgectl` binary exists at one of these positions instead. If none resolves, say so and name those as the fix — don't guess at a path. *Building* the binary is the operator's job, not this plugin's.
 
-Capture creates a feature, so it needs the `plan` capability, which is granted by default.
+Capture creates a feature. It is not gated.
 
 Use this when work exists in the trunk working tree that no feature tracks — the case forgectl otherwise has no route for, since `merge-feature` merges a *branch* and never commits a working tree.
 
@@ -17,4 +17,4 @@ Use this when work exists in the trunk working tree that no feature tracks — t
 
 Capture refuses — without staging or switching anything — when the tree is clean, HEAD is off the configured trunk, the current directory is a linked worktree, a merge/rebase/revert/cherry-pick is in progress, the feature id or branch already exists, or the pathspecs match nothing. Report the refusal as-is; each one names a different thing to fix.
 
-Afterwards the captured feature is adhoc and minimally specced. Give it a real spec with the `spec` skill, and if it belongs to a group, put it there with `<bin> group-add-feature <group> <id>` — that needs only the `plan` capability, which is granted by default. The `replan` skill is for the re-wiring around it: dependencies, parallelism, taking it back out again.
+Afterwards the captured feature is adhoc and minimally specced. Give it a real spec with the `spec` skill, and if it belongs to a group, put it there with `<bin> group-add-feature <group> <id>`. The `replan` skill is for the re-wiring around it: dependencies, parallelism, taking it back out again.

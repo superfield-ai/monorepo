@@ -46,16 +46,11 @@ fn scratch(name: &str) -> PathBuf {
 }
 
 /// Run `forgectl --db <store> <args…>` with a clean environment.
-///
-/// `FORGECTL_CAPS` is unset rather than inherited: a capability refusal exits
-/// 3, and a test that accidentally measured *that* would pass for the wrong
-/// reason.
 fn forgectl(store: &Path, args: &[&str]) -> Output {
     crate::support::forgectl()
         .arg("--db")
         .arg(store)
         .args(args)
-        .env_remove("FORGECTL_CAPS")
         .env_remove("FORGECTL_AGENT")
         .env("FORGECTL_NODE_KEY_PATH", support::absent_node_key())
         .output()
@@ -177,47 +172,26 @@ fn a_save_that_cannot_work_exits_with_the_failure_code() {
 /// The two save codes must not collide with the ones this binary already
 /// spends, or they carry no information.
 ///
-/// `3` is a capability refusal and `128` is `tree-status`'s "the question does
-/// not apply here" — the Stop hook branches on the latter, and on `1` for a
-/// dirty trunk. This pins the two that are easy to reach without a git
-/// repository; the rest are documented beside the constants.
+/// `2` is a bad invocation, `3` is a flowd gate refusal and `128` is
+/// `tree-status`'s "the question does not apply here" — the Stop hook branches
+/// on the latter, and on `1` for a dirty trunk. This pins the one that is easy
+/// to reach without a git repository or a flowd; the rest are documented
+/// beside the constants.
 #[test]
 fn the_save_codes_do_not_collide_with_the_codes_already_in_use() {
     let root = scratch("codes");
     let store = root.join("proj.plan");
 
-    let capability = crate::support::forgectl()
-        .arg("--db")
-        .arg(&store)
-        .args(["add-feature", "a", "a problem", "feature/a"])
-        .env("FORGECTL_CAPS", "")
-        .env("FORGECTL_NODE_KEY_PATH", support::absent_node_key())
-        .output()
-        .expect("the forgectl binary must be runnable");
+    let usage = forgectl(&store, &["no-such-command"]);
     assert_eq!(
-        capability.status.code(),
-        Some(3),
-        "a capability refusal is 3; stderr:\n{}",
-        String::from_utf8_lossy(&capability.stderr)
+        usage.status.code(),
+        Some(2),
+        "a bad invocation is 2; stderr:\n{}",
+        String::from_utf8_lossy(&usage.stderr)
     );
     assert!(
         !store.exists(),
-        "a refused command must leave no store behind"
-    );
-
-    let caps = crate::support::forgectl()
-        .arg("--db")
-        .arg(&store)
-        .args(["show-capabilities"])
-        .env("FORGECTL_CAPS", "not-a-capability")
-        .env("FORGECTL_NODE_KEY_PATH", support::absent_node_key())
-        .output()
-        .expect("the forgectl binary must be runnable");
-    assert_eq!(
-        caps.status.code(),
-        Some(2),
-        "an unparseable FORGECTL_CAPS is 2; stderr:\n{}",
-        String::from_utf8_lossy(&caps.stderr)
+        "a command that could not start must leave no store behind"
     );
 
     assert_ne!(REFUSED, 3);
@@ -261,7 +235,6 @@ fn concurrent_mutations_of_one_feature_exit_zero_or_retryable() {
                 .arg("--db")
                 .arg(&store)
                 .args(["set-handoff", "x", value])
-                .env_remove("FORGECTL_CAPS")
                 .env_remove("FORGECTL_AGENT")
                 .env("FORGECTL_NODE_KEY_PATH", support::absent_node_key())
                 .stdin(std::process::Stdio::null())
@@ -351,7 +324,6 @@ fn a_shell_that_ends_with_an_unsaved_mutation_exits_non_zero() {
         .arg("--db")
         .arg(&store)
         .arg("shell")
-        .env_remove("FORGECTL_CAPS")
         .env("FORGECTL_NODE_KEY_PATH", support::absent_node_key())
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())

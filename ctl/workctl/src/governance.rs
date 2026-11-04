@@ -703,16 +703,12 @@ fn merge_if_ready(db: &mut Database, db_path: &Path, forge: &str, id: &str) -> b
 /// cannot talk it into merging something that is not ready.
 ///
 /// **Merge authority lives entirely in flowd now (`flowd-gate-authority`).**
-/// `merge-feature` used to be a family a caller's own `$FORGECTL_CAPS` could
-/// grant itself, and this function used to pre-check that grant
-/// (`granted_gate`, computed from `$FORGECTL_CAPS` at the CLI dispatch
-/// boundary) before ever spawning the subprocess — `workctl-continuous-loop`
-/// criterion 9's point, that merge authority must come from the operator's
-/// own configuration and never something workctl grants itself. That
-/// environment variable no longer grants `gate` at all: an operator now
-/// grants it once, out of band, as a `policy.yaml` entry on the node's own
-/// flowd, and every `forgectl merge-feature` invocation — this one included
-/// — asks flowd for itself. There is nothing left here to pre-check locally,
+/// `workctl-continuous-loop` criterion 9's point is that merge authority
+/// must come from the operator's own configuration and never something
+/// workctl grants itself. An operator grants it once, out of band, as a
+/// `policy.yaml` entry on the node's own flowd, and every `forgectl
+/// merge-feature` invocation — this one included — asks flowd for itself.
+/// No environment variable takes part. There is nothing left here to pre-check locally,
 /// and nothing this function could check would be more authoritative than
 /// the same question `forgectl merge-feature` is about to ask flowd
 /// directly, so this function no longer takes or inspects any local grant at

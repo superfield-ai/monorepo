@@ -124,29 +124,15 @@ Give a new feature a real spec at creation time — `--acceptance-criteria`, `--
 
 **Every spec setter replaces the entire field.** `set-criteria` with one `--criterion` drops the other three. Always `forgectl show-feature <id>` first and re-supply what you're keeping.
 
-## Capabilities: who may reshape the plan
+## Who may reshape the plan
 
-Commands that **re-wire the DAG** are gated behind a `replan` capability that is *not* granted by default. The reason is structural: an agent handed a single feature to implement should not be able to reorder the plan it was handed a slice of, and "the agent decided to reprioritize the project" is a failure mode that's very hard to notice after the fact. So a caller handed one feature never gets `replan`, whether it is a person or an agent. Nothing here grants gate authority from this environment variable at all any more.
+forgectl gates no plan edit: its `spec`, `plan` and `replan` capability families were removed on 4 November 2026, because any caller could grant them to itself. Every plan edit runs for any caller, and the plan's git history records it. The rule that remains is conduct, not enforcement: a caller handed a single feature to implement does not reorder the plan it was handed a slice of, whether it is a person or an agent. It writes those commands up for the user instead.
 
-Three families come from `$FORGECTL_CAPS` (comma- or space-separated; `all` grants all three):
-
-| Capability | Gates | Default |
-| --- | --- | --- |
-| `spec` | `set-problem`, `set-criteria`, `set-test-plan`, `set-handoff`, `set-risk`, `set-kind`, `set-touchpoints`, `set-spec-quality` | granted |
-| `plan` | `add-feature`, `add-group`, `group-add-feature`, `group-add-child`, `adhoc-start`, `capture`, `set-group-serialization-reason` | granted |
-| `replan` | `add-dependency`/`remove-dependency`, `group-remove-feature`/`group-remove-child`, `set-group-depends`/`remove-group-depends`, `set-parallel-safe`, `set-parallel-group`, `set-group-parallel`, `add-parallel-group`/`remove-parallel-group`, `set-group-scout-feature`, `bump`, `bump-now`, `clear-bump-now`, `reopen`, `adhoc-integrate`, `remove-feature` | **denied** |
-
-A fourth family, `gate` (`set-ci`, `merge-feature`, `set-default-branch`, `import`), is not on this list — `$FORGECTL_CAPS=all` does not include it, and `$FORGECTL_CAPS=gate` is a rejected, unknown token (exit 2). See "Gate authority: an operator-set flowd policy" below.
-
-This table is written out by hand and `forgectl show-capabilities` generates the same lists from the gate itself, so where they disagree the command is right. Note where the line actually falls around groups: putting work *into* one is `plan` and granted, taking it back out is `replan` and denied. "Default" here is the forgectl binary's own unset-`$FORGECTL_CAPS` default.
-
-Unset `$FORGECTL_CAPS` means the default grant (`spec` + `plan`). Set-but-empty (`FORGECTL_CAPS=`) grants nothing — the read-only posture. Queries and everything that records git/CI reality without declaring a verdict on it (`sync-*`, `run-ci`, `set-branch`, `ensure-worktree`, …) are never gated: they describe reality rather than reshaping the plan.
-
-Run `forgectl show-capabilities` to see what the current caller holds for `spec`/`plan`/`replan`. A refusal for one of those three exits 3 and names the command, the capability, and what to grant. `show-capabilities` shows `gate` too, marked `[pol]` rather than `[yes]`/`[NO ]`, because this environment variable never decides it either way.
+Queries and everything that records git/CI reality without declaring a verdict on it (`sync-*`, `run-ci`, `set-branch`, `ensure-worktree`, …) describe reality rather than reshaping the plan.
 
 ### Gate authority: an operator-set flowd policy
 
-`set-ci`, `merge-feature`, `set-default-branch` and `import` are checked against the node's own flowd daemon over its unix socket, not against `$FORGECTL_CAPS` — `docs/technical/daemon.md` §4/§7 is the full protocol. An operator grants this loop's caller the gate commands it needs **once, out of band, before starting the loop**, by adding an entry to the `policy.yaml` beside that node's flowd `--config` (`flowd --help` prints the default path):
+`set-ci`, `merge-feature`, `set-default-branch` and `import` are checked against the node's own flowd daemon over its unix socket — `docs/technical/daemon.md` §4/§7 is the full protocol. An operator grants this loop's caller the gate commands it needs **once, out of band, before starting the loop**, by adding an entry to the `policy.yaml` beside that node's flowd `--config` (`flowd --help` prints the default path):
 
 ```yaml
 gate:
@@ -167,12 +153,12 @@ Both the `config.yaml` and the `policy.yaml` beside flowd's `--config` are re-re
 | --- | --- |
 | 0 | it worked |
 | 1 | `tree-status`: the trunk working tree is dirty. Elsewhere: an import or a load failed |
-| 2 | `FORGECTL_CAPS` could not be parsed (includes the retired `gate` token) |
-| 3 | `spec`/`plan`/`replan`: the command needs a capability this caller does not hold. Gate-family: the `policy.yaml` beside flowd's `--config` has no matching entry (or it expired) |
+| 2 | unparseable arguments or configuration |
+| 3 | a gate-family command: the `policy.yaml` beside flowd's `--config` has no matching entry (or it expired) |
 | 4 | **the mutation was refused**: another forgectl/workctl process reached those entities first, or the plan checkout had to be restored. Nothing was written over — run the same command again |
 | 5 | **the mutation failed**: the store is at a plan format this build must not write, its path is occupied, `local.json` will not parse, or git/the disk said no. Re-running will not help until a human deals with what the message names |
 | 128 | `tree-status`: the question does not apply here (not a repo, not forge-managed, a linked worktree, or HEAD off trunk) |
 
 A 4 is the one worth retrying automatically, and the only one. Retrying a 5 loops.
 
-**Do not self-grant `$FORGECTL_CAPS` in reaction to a refusal.** It's trivially self-granted — that's exactly why granting it must be a deliberate, prior decision, not a workaround reached for the moment a gate refuses you. This binds a worker subagent absolutely: it never sets `FORGECTL_CAPS` itself, on any command, for any reason. It binds the caller too: if a `spec`/`plan`/`replan` command is refused under a grant the caller already holds, something is wrong (a stale build, a misspelled capability name) and the fix is to find out why, not to add more capabilities. `$FORGECTL_CAPS` was never a way to self-grant gate authority to begin with, and is even less so now: `all` never included it, and `gate` as a token is rejected outright. On a gate-family refusal — from a caller or a worker alike — there is nothing to self-grant at all: report the refusal (it already names the loaded policy file and the stanza) and hand it to the operator. `$FORGECTL_AGENT` grants nothing — in a refusal it only labels who was refused. It is not inert, though: it is the identity claims are recorded under, so give each worker a distinct one on the command itself (`FORGECTL_AGENT=<name> forgectl claim <id>`) or in its `.claude/settings.json`.
+**Do not work around a refusal.** On a gate-family refusal — from a caller or a worker alike — there is nothing to self-grant: report the refusal (it already names the loaded policy file and the stanza) and hand it to the operator. `$FORGECTL_AGENT` grants nothing — in a refusal it only labels who was refused. It is not inert, though: it is the identity claims are recorded under, so give each worker a distinct one on the command itself (`FORGECTL_AGENT=<name> forgectl claim <id>`) or in its `.claude/settings.json`.

@@ -266,9 +266,9 @@ enum Commands {
         #[arg(long, default_value = "forgectl")]
         forge: String,
         /// Merge features once the forge certifies every gate has passed.
-        /// Needs the operator to have granted the `gate` capability on their
-        /// own environment (`FORGECTL_CAPS=...,gate` or `=all`) — workctl
-        /// never grants this to itself. Off by default.
+        /// Needs the operator to have granted `merge-feature` in the
+        /// node's flowd policy file — workctl never grants this to itself.
+        /// Off by default.
         #[arg(long)]
         merge: bool,
         /// Let `--merge` take this feature although its explicit checklist has

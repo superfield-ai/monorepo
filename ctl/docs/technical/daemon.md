@@ -106,9 +106,10 @@ cannot alter):
 
 **Unchanged**:
 
-- `spec`, `plan`, `replan` stay on `$FORGECTL_CAPS`, local, as today
-  (`src/fragments/capabilities.rs`, `capability_families!`). Reshaping a
-  plan the agent can already edit by hand is the agent's legitimate work.
+- `spec`, `plan`, `replan` stayed local, on the old capability variable,
+  until they were removed on 4 November 2026: forgectl gates no plan edit
+  now (`architecture.md`, Capabilities). Reshaping a plan the agent can
+  already edit by hand is the agent's legitimate work.
 - The plan store, worktrees and the code repo stay the agent's files.
   flowd never writes into them.
 - Everything `multimaster-forge.md` derives from isomorphic,
@@ -1225,20 +1226,21 @@ constraint that recovery needs root and revokes the old tree.
   for it are removed — grants live in `~/.config/flowd/config.yaml` only, and
   `~/.config/forgectl/config.yaml` no longer has a place to put one (a
   leftover entry is a load-time error naming the new location).
-- `capability_families!`'s `Gate` arm keeps its five commands; the check for
-  that family becomes: connect, send `gate`, act on the answer. `parse_caps`
-  stops recognising `gate` as a token (`FORGECTL_CAPS=gate` is an unknown
-  token → exit 2, naming the change) so that no script keeps "working"
-  by accident.
+- The gate family keeps its commands; the check for that family becomes:
+  connect, send `gate`, act on the answer. The capability variable stopped
+  recognising `gate` as a token (exit 2, naming the change) so that no
+  script kept "working" by accident. Since 4 November 2026 nothing parses
+  that variable at all, and the classifier is `is_gate_command`.
 - `merge-feature` splits: readiness computation and the local bookkeeping
   stay; the merge commit and push become the `gate` request in §7.1.
-- Refusal text in `check_capability` for the gate family names
-  `~/.config/flowd/policy.yaml` instead of `FORGECTL_CAPS=`.
+- Refusal text for the gate family names `~/.config/flowd/policy.yaml`
+  instead of a capability-variable value.
 
 `workctl` (`flowd-gate-authority`):
 
-- `workctl/src/governance.rs` `merge_feature`: the `.env("FORGECTL_CAPS",
-  "gate")` line and the `granted_gate` parameter are deleted. The two-check
+- `workctl/src/governance.rs` `merge_feature`: the line that set the
+  capability variable to `gate` and the `granted_gate` parameter are
+  deleted. The two-check
   contract (exit status *and* stdout announcement) stays exactly as
   written — it guards against an old `forgectl` on `PATH`, which is a
   different threat.
@@ -1278,7 +1280,7 @@ constraint that recovery needs root and revokes the old tree.
 | §5.1 `network_grants`/`egress_network`, §6.3 network branch | `flowd-network-egress` |
 | §3 self-check provisions (not just checks) `egress_network`; flowd spawns and manages its own default proxy; `network_grants[].proxy` becomes optional | `flowd-network-egress-self-provisioned` |
 | `crates/ci/src/workflow.rs` walking `ci.workflow` through the same `run_step` path | `flowd-ci-workflow-executor` |
-| §5.2, §7 in full, §10 gate changes in forgectl and workctl, `FORGECTL_CAPS=gate` retired | `flowd-gate-authority` |
+| §5.2, §7 in full, §10 gate changes in forgectl and workctl, the `gate` capability token retired | `flowd-gate-authority` |
 | §4 `dry_run` amendment (the `would_run` response), deletion of the in-process `describe` path | `workctl-flow-show-dry-run` |
 | Final doc pass: `flowd.md` status, `architecture.md` §Capabilities and §Sandboxing, README | `flowd-adoption` |
 | §7.1 authority-resolved execution and §8.1/§8.2 v2 execution attempts: `flowd-transports.md`'s `BeginExecution`/per-step `SubmitRun`/`GetExecution`/`CancelExecution` surface, authority-owned attempt records (one slot, one isolated shared workspace per complete sequential attempt), daemon-resolved manifests (registered `projects:` in policy.yaml), restricted RFC 8785 JCS intent/manifest digests, confined builders with recorded provenance, exact merge-candidate binding, non-gating developer workspaces, policy adoption that cannot remove required checks | `flowd-v2-execution-attempts-provenance` (see `crates/flowd/src/execution.rs`; cross-node receipts and protected ref pushes are a later feature) |

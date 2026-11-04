@@ -22,7 +22,6 @@
 # Usage: platform/tests/ci_flowd_binding.sh        (exit 0: every case held)
 set -euo pipefail
 export PATH=~/.local/bin:~/.bun/bin:$PATH
-export FORGECTL_CAPS=spec,plan,replan
 
 command -v forgectl >/dev/null || { echo "forgectl is not on PATH" >&2; exit 2; }
 # The pin the node registry serves for alpine:3 (flowd config, oci_registry.images). A project that declares ci.sandbox

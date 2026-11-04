@@ -1,8 +1,8 @@
-// --- Gate authority: flowd, not $FORGECTL_CAPS ---
+// --- Gate authority: flowd ---
 //
 // `flowd-gate-authority`: every gate-family command (`set-ci`,
 // `merge-feature`, `set-default-branch`, `import`) sends a `gate` request to
-// flowd over its unix socket instead of checking `$FORGECTL_CAPS` locally
+// flowd over its unix socket, and nothing local decides it
 // (`docs/technical/daemon.md` §4, §7). This module is the client side of
 // that: it builds the request, sends it, and turns the answer into the exit
 // code and message the caller (`run`/`run_shell`) owes.
@@ -14,7 +14,7 @@
 // it alone and `cmd::completion`'s `MergeFeature` arm calls [`send_gate`]
 // itself, once it has that data in hand. Every other gate-family command
 // needs nothing beyond its own CLI arguments, so `gate_precheck` resolves
-// them at the same early point `check_capability` used to run at — before
+// them early, before
 // the plan store is even loaded, preserving the "a refused command must not
 // touch the store" property `run`'s own comment already documents.
 
@@ -446,14 +446,14 @@ pub fn send_gate_v2(
 /// `merge-feature` (deliberately left to `cmd::completion`'s own arm — see
 /// this module's doc comment).
 ///
-/// Called at the same early point `check_capability` used to run at, before
+/// Called early, before
 /// the plan store is loaded: a refused command must not touch the store,
 /// and none of these four needs one to build its request.
 pub fn gate_precheck(
     command: &Commands,
     config: &forge_core::config::Config,
 ) -> Result<(), GateFailure> {
-    if required_capability(command) != Some(Capability::Gate) {
+    if !is_gate_command(command) {
         return Ok(());
     }
     // `Commands::Pr { command: PrCommands::Merge { .. } }` is `pr merge`'s

@@ -127,17 +127,11 @@ Builds under `<repo-root>/target/` are excluded at every position, deliberately,
 
 This plugin builds nothing and knows nothing about how the binary it finds was produced. Which build a repo should be running, and when it gets replaced, is that repo's business.
 
-## Replanning is capability-gated
+## Replanning is not gated
 
-The `replan` skill covers the commands that re-wire the DAG — dependency edges, parallelism, `bump`/`bump-now`, taking work back out of a group, reopening work someone dropped. `forgectl` refuses those unless the caller holds the `replan` capability, and it is **not** granted by default: an agent handed one feature to implement shouldn't be able to reorder the plan it was handed a slice of. Putting new work *into* a group is not in that set — `group-add-feature` and `group-add-child` need only `plan`, which is granted by default.
+The `replan` skill covers the commands that re-wire the DAG — dependency edges, parallelism, `bump`/`bump-now`, taking work back out of a group, reopening work someone dropped. forgectl gates none of them: its old `spec`/`plan`/`replan` capability families were removed on 4 November 2026, because any caller could grant them to itself. Every plan edit runs for any caller, and the plan's git history is the record of who changed what. The full statement is under *Capabilities* in the root `architecture.md`.
 
-Grant it for a single command, deliberately:
-
-```
-FORGECTL_CAPS=all forgectl add-dependency f12 --depends-on f7
-```
-
-`forgectl show-capabilities` reports what the current caller holds. The full model — `spec`/`plan`/`replan`, the three states of `FORGECTL_CAPS`, and why this is a guardrail rather than a security boundary — is documented under *Capabilities* in the root `architecture.md`. The plugin's own rule is in the loop command: **an agent that hits the gate writes up the commands and hands them to the user rather than granting itself the capability.**
+What forgectl does not enforce, the skill still asks for: an agent handed one feature to implement should not reorder the plan it was handed a slice of. Write those commands up and hand them to the user. The flowd gate family (`set-ci`, `merge-feature`, `adopt-merged`, `release-tag`, `set-default-branch`, `import`) is different: flowd's policy file decides it, and a refusal there exits 3 and names the file.
 
 ## Scope
 

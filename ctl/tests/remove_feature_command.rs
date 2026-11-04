@@ -7,9 +7,7 @@
 //! (`plan::commit_subject`), so it only exists when a real `forgectl` process
 //! writes it. "Leaves every other record untouched" is a statement about bytes
 //! on disk. "Works for a feature that is already archived" needs a store that
-//! has actually archived one, which takes a save. And the capability arm fires
-//! before the store is even loaded, so its exit code is the only place the
-//! refusal shows up.
+//! has actually archived one, which takes a save.
 //!
 //! Every assertion here is two-phase where it can be: the operation is checked
 //! to be *blocked* while the reference exists and to *succeed* once it is
@@ -26,7 +24,6 @@ use std::process::{Command, Output};
 /// The exit codes this file asserts on, from `forge_core::exit`. Spelled out
 /// rather than imported because these tests drive the binary as an external
 /// program and read only what a shell would read.
-const EXIT_CAPABILITY: i32 = 3;
 const EXIT_REFUSED: i32 = 6;
 
 /// A scratch root nothing else will touch. Pid-stamped, because several test
@@ -47,32 +44,26 @@ fn scratch(name: &str) -> PathBuf {
     root
 }
 
-/// Run `forgectl --db <store> <args…>` holding exactly `caps`.
+/// Run `forgectl --db <store> <args…>`.
 ///
-/// `FORGECTL_CAPS` is set rather than inherited because it is the thing under
-/// test in one of these, and `FORGECTL_AGENT` is removed for the reason
-/// AGENTS.md gives: the gate runs on the host and inherits the developer's
-/// shell. The working directory is the scratch root, never this checkout — a
+/// `FORGECTL_AGENT` is removed for the reason AGENTS.md gives: the command
+/// runs on the host and inherits the developer's shell. The working directory is the scratch root, never this checkout — a
 /// child process inherits the test binary's directory, and commands that read
 /// the surrounding git tree would otherwise answer about *this* repo.
-fn forgectl(store: &Path, caps: Option<&str>, args: &[&str]) -> Output {
+fn forgectl(store: &Path, args: &[&str]) -> Output {
     let mut cmd = crate::support::forgectl();
     cmd.current_dir(store.parent().expect("a store has a scratch root"))
         .arg("--db")
         .arg(store)
         .args(args)
-        .env_remove("FORGECTL_CAPS")
         .env_remove("FORGECTL_AGENT");
-    if let Some(caps) = caps {
-        cmd.env("FORGECTL_CAPS", caps);
-    }
     cmd.output().expect("the forgectl binary must be runnable")
 }
 
-/// `forgectl` holding `replan`, which is what this command needs. Nothing wider:
-/// `all` would hide a command that had quietly been filed under `plan`.
+/// `forgectl` for the command under test. Named for the family that once
+/// gated it; forgectl gates no plan edit since 4 November 2026.
 fn replan(store: &Path, args: &[&str]) -> Output {
-    forgectl(store, Some("replan"), args)
+    forgectl(store, args)
 }
 
 fn out(o: &Output) -> String {
@@ -95,7 +86,6 @@ fn store_with_three_features(name: &str) -> (PathBuf, PathBuf) {
     for id in ["aa", "bb", "cc"] {
         let added = forgectl(
             &store,
-            Some("plan"),
             &[
                 "add-feature",
                 id,
@@ -236,7 +226,7 @@ fn removing_a_feature_deletes_its_file_in_one_commit_that_names_it() {
 
     // And the plan no longer knows the id at all — the record is gone, not
     // merely unlinked from its file.
-    let shown = forgectl(&store, None, &["show-feature", "aa"]);
+    let shown = forgectl(&store, &["show-feature", "aa"]);
     assert_eq!(
         code(&shown),
         EXIT_REFUSED,
@@ -297,15 +287,10 @@ fn a_group_that_lists_the_feature_blocks_the_removal_and_is_named() {
     let (root, store) = store_with_three_features("grouped");
     let made = forgectl(
         &store,
-        Some("plan"),
         &["add-group", "e1-core", "--name", "Core", "--goal", "core"],
     );
     assert!(made.status.success(), "add-group: {}", out(&made));
-    let placed = forgectl(
-        &store,
-        Some("plan"),
-        &["group-add-feature", "e1-core", "aa"],
-    );
+    let placed = forgectl(&store, &["group-add-feature", "e1-core", "aa"]);
     assert!(
         placed.status.success(),
         "group-add-feature: {}",
@@ -366,140 +351,6 @@ fn an_unknown_id_is_refused_by_name_and_writes_nothing() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// **Criterion 4.** Gated by `replan`, and by neither of the two capabilities
-/// an agent holds without asking.
-///
-/// All three grants are exercised, because "refused under the default" alone
-/// would still pass if the command had been filed under `spec`. The check runs
-/// before the store is loaded, so the file being untouched afterwards is part
-/// of the assertion.
-#[test]
-fn remove_feature_is_gated_by_replan_and_not_by_plan_or_spec() {
-    let (root, store) = store_with_three_features("gated");
-
-    for caps in [None, Some("plan"), Some("spec"), Some("spec,plan")] {
-        let refused = forgectl(&store, caps, &["remove-feature", "aa"]);
-        assert_eq!(
-            code(&refused),
-            EXIT_CAPABILITY,
-            "FORGECTL_CAPS={:?} must not be enough to delete a record: {}",
-            caps,
-            out(&refused)
-        );
-        assert!(
-            out(&refused).contains("replan"),
-            "the refusal must name the capability to ask for: {}",
-            out(&refused)
-        );
-        assert!(
-            feature_file(&store, "aa").exists(),
-            "a capability refusal must not have touched the store"
-        );
-    }
-
-    let allowed = replan(&store, &["remove-feature", "aa"]);
-    assert_eq!(
-        code(&allowed),
-        0,
-        "holding replan is what makes it go through: {}",
-        out(&allowed)
-    );
-    assert!(!feature_file(&store, "aa").exists());
-
-    let _ = std::fs::remove_dir_all(&root);
-}
-
-/// The command name a capability surface prints a command under, read back
-/// the way an agent reads it.
-///
-/// Both surfaces print a two-space-indented family line — `[yes] spec ...` on
-/// `show-capabilities`, `spec    [yes] ...` on `show-plan`'s footer — and then
-/// the family's commands on more deeply indented lines, comma separated. A
-/// two-space line that names no family (`show-plan`'s closing prose) closes
-/// the open one, so its sentences are never mistaken for command names.
-///
-/// Names are collected **whole**, split on commas rather than searched for as
-/// substrings. That is the bug this replaced: `remove-feature` is a substring
-/// of `group-remove-feature`, which sits in the `replan` family already, so a
-/// `contains("remove-feature")` on the replan block passed no matter which
-/// family the gate actually filed the new command under.
-fn families_by_command(text: &str) -> std::collections::BTreeMap<String, String> {
-    let known = ["spec", "plan", "replan"];
-    let mut out = std::collections::BTreeMap::new();
-    let mut family: Option<String> = None;
-    for line in text.lines() {
-        let Some(rest) = line.strip_prefix("  ") else {
-            family = None;
-            continue;
-        };
-        if !rest.starts_with(' ') {
-            // A family line, in either surface's word order.
-            family = rest
-                .split_whitespace()
-                .take(3)
-                .find(|token| known.contains(token))
-                .map(|token| token.to_string());
-            continue;
-        }
-        let Some(open) = &family else { continue };
-        for name in rest.split(',') {
-            let name = name.trim();
-            if !name.is_empty() {
-                out.insert(name.to_string(), open.clone());
-            }
-        }
-    }
-    out
-}
-
-/// **Criterion 4 again, on the two surfaces that advertise the gate.**
-///
-/// Both lists come off `capability_families!` by way of `commands_requiring`,
-/// so this is a check that the declaration was the only place the command was
-/// added — a hand-written list somewhere would put the name under whichever
-/// family somebody typed.
-///
-/// The assertion is which family each surface files the name under, not merely
-/// that the name appears somewhere: filing it under `plan` — the family an
-/// agent holds by default — is the mistake that would make criterion 4 false
-/// while both surfaces still mentioned the command.
-#[test]
-fn both_capability_surfaces_file_remove_feature_under_replan() {
-    let (root, store) = store_with_three_features("surfaces");
-
-    let capabilities = out(&forgectl(&store, None, &["show-capabilities"]));
-    let plan = out(&forgectl(&store, None, &["show-plan"]));
-    for (surface, text) in [("show-capabilities", &capabilities), ("show-plan", &plan)] {
-        let filed = families_by_command(text);
-        // The parse itself has to be working, or "not under plan" would be
-        // vacuously true. `group-remove-feature` is the near-miss name.
-        assert_eq!(
-            filed.get("group-remove-feature").map(String::as_str),
-            Some("replan"),
-            "{}: the family parse is not reading command names:\n{}",
-            surface,
-            text
-        );
-        assert_eq!(
-            filed.get("add-feature").map(String::as_str),
-            Some("plan"),
-            "{}: the family parse is not reading the plan family:\n{}",
-            surface,
-            text
-        );
-        assert_eq!(
-            filed.get("remove-feature").map(String::as_str),
-            Some("replan"),
-            "{} files remove-feature under {:?}, not replan:\n{}",
-            surface,
-            filed.get("remove-feature"),
-            text
-        );
-    }
-
-    let _ = std::fs::remove_dir_all(&root);
-}
-
 /// **Criterion 5.** A feature already in the archive is removable, and the
 /// delete lands on the archived path rather than on the active one it left.
 ///
@@ -513,7 +364,7 @@ fn both_capability_surfaces_file_remove_feature_under_replan() {
 fn an_archived_feature_can_be_removed() {
     let (root, store) = store_with_three_features("archived");
 
-    let dropped = forgectl(&store, None, &["set-status", "aa", "wontfix"]);
+    let dropped = forgectl(&store, &["set-status", "aa", "wontfix"]);
     assert!(dropped.status.success(), "set-status: {}", out(&dropped));
 
     let archived: Vec<String> = yaml_paths(&store)
@@ -576,7 +427,7 @@ fn a_dependent_that_is_already_archived_still_blocks_the_removal() {
     let (root, store) = store_with_three_features("archived-dependent");
     let wired = replan(&store, &["add-dependency", "bb", "--depends-on", "aa"]);
     assert!(wired.status.success(), "add-dependency: {}", out(&wired));
-    let dropped = forgectl(&store, None, &["set-status", "bb", "wontfix"]);
+    let dropped = forgectl(&store, &["set-status", "bb", "wontfix"]);
     assert!(dropped.status.success(), "set-status: {}", out(&dropped));
     assert!(
         yaml_paths(&store)
@@ -612,7 +463,6 @@ fn a_dependent_that_is_already_archived_still_blocks_the_removal() {
 fn archived_group_holding(store: &Path, group: &str, id: &str) -> String {
     let made = forgectl(
         store,
-        Some("plan"),
         &[
             "add-group",
             group,
@@ -623,13 +473,13 @@ fn archived_group_holding(store: &Path, group: &str, id: &str) -> String {
         ],
     );
     assert!(made.status.success(), "add-group: {}", out(&made));
-    let placed = forgectl(store, Some("plan"), &["group-add-feature", group, id]);
+    let placed = forgectl(store, &["group-add-feature", group, id]);
     assert!(
         placed.status.success(),
         "group-add-feature: {}",
         out(&placed)
     );
-    let dropped = forgectl(store, None, &["set-status", id, "wontfix"]);
+    let dropped = forgectl(store, &["set-status", id, "wontfix"]);
     assert!(dropped.status.success(), "set-status: {}", out(&dropped));
 
     let group_file = format!("/groups/{}.yaml", group);
@@ -789,7 +639,7 @@ fn the_set_status_refusal_names_remove_feature_as_the_other_verb() {
     let (root, store) = store_with_three_features("set-status-pointer");
     let before = ledger(&store);
 
-    let refused = forgectl(&store, None, &["set-status", "aa", "specced"]);
+    let refused = forgectl(&store, &["set-status", "aa", "specced"]);
     assert_eq!(
         code(&refused),
         EXIT_REFUSED,
@@ -808,7 +658,7 @@ fn the_set_status_refusal_names_remove_feature_as_the_other_verb() {
     );
     assert_eq!(ledger(&store), before, "a refusal writes nothing");
 
-    let accepted = forgectl(&store, None, &["set-status", "aa", "wontfix"]);
+    let accepted = forgectl(&store, &["set-status", "aa", "wontfix"]);
     assert_eq!(
         code(&accepted),
         0,
