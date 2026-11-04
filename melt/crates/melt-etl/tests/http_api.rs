@@ -554,10 +554,9 @@ fn durable_a_refused_commit_rolls_the_page_back_and_the_next_run_asks_again() {
         ),
         0
     );
-    // A fresh source built on the same journal: its first request asks after the committed position.
+    // The same source asks again from the committed cursor: it keeps no position of its own.
     d.clear_log();
-    let mut fresh = source(&d, "refuse");
-    let r = env.run(&mut fresh);
+    let r = env.run(&mut src);
     assert_eq!(
         d.afters(),
         [10, 20, 25],
@@ -569,6 +568,10 @@ fn durable_a_refused_commit_rolls_the_page_back_and_the_next_run_asks_again() {
         env.ids(&k).iter().all(|(_, _, n)| *n == 1),
         "every item exactly once"
     );
+    // A fresh source built on the same journal: its first request asks after the committed position.
+    d.clear_log();
+    env.run(&mut source(&d, "refuse"));
+    assert_eq!(d.afters(), [25]);
     every_request_is_a_get_with_the_token(&d);
 }
 
@@ -999,7 +1002,7 @@ fn retries_past_the_bound_fail_without_moving_the_cursor() {
 #[test]
 fn quarantine_whole_page_failures_fail_once_and_leave_no_rows() {
     let env = Env::new();
-    let huge = format!("[{}]", vec![el(1).1; 1000].join(","));
+    let huge = format!("[{}]", vec![el(1).1; 4000].join(","));
     let cases: Vec<(&str, Fail, &str)> = vec![
         ("s400", Fail::Status(400, None), "HTTP 400"),
         ("s401", Fail::Status(401, None), "HTTP 401"),
