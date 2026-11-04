@@ -53,6 +53,13 @@ Reason: the consumer report of 4 November 2026. A consumer's CI runs with `--net
 Review trigger: flowd's node registry gains a local import, or the appliance's own artifact store ("No external registry", `docs/technical-requirements.md` section 2.3) can serve CI images. Either removes the external hop.
 Tests: `melt/ci/consumer-image-test.sh` (tools, offline scaffold and build with `--network none`, and the git-cache defeat run) against a local build. `ctl/tests/bootstrap_ci.rs` for the refusal and `--image`, with a defeat run. `melt-cli` unit tests for the recorded image. No image is published by the feature.
 
+## 2026-11-04: a Melt app brings its own crates.io crates into CI through its own ci/Dockerfile FROM the consumer image
+
+Status: engineering choice inside the existing direction, for feature `consumer-image-app-crates-offline` (downstream consumer finding of 4 November 2026). It changes no direction. It refines the entry above: consumers now copy the recorded image into the `FROM` of their `ci/Dockerfile`, not into `ci.image`.
+Choice: `melt new --ci forgectl` writes `ci/Dockerfile`, FROM the consumer CI image of the pinned tag by digest. It copies `Cargo.toml`, `Cargo.lock` and `crates/`, and runs `cargo fetch --locked` with `CARGO_NET_OFFLINE=false` for that step alone. `.forgectl.yaml` names it as `ci.image: 'dockerfile:ci/Dockerfile:.'`, the shape the monorepo's own `.forgectl.yaml` uses. forgectl builds it on the host, with network. crates.io is public, and the Melt git source is already in the base's cache at the locked commit, so no credential is needed. With no recorded image, the `FROM` is no image reference and `ci.image` is left out. `build-consumer-image.sh --at` now takes a commit sha: it fetches the commit into a fresh bare repository instead of `git clone --branch`.
+Alternatives: forgectl `ci.prefetch` (refused: it needs a declared `ci.sandbox` and a `CARGO_HOME` that also holds the private Melt git source); baking more crates into the consumer image (refused: no fixed set covers every app); documenting the pattern with no scaffold (refused: every app would write its own shape).
+Tests: `melt-cli` unit tests `new::tests` (the Dockerfile and config shape), `melt/ci/consumer-image-test.sh <image> app-crates` with its defeat run, and `melt/ci/build-consumer-image-test.sh` for `--at <sha>`.
+
 ## 2026-11-04: worker payloads stream to the API server under the claim token into an app sink, never into the task row
 
 Status: engineering choice inside the owner's direction (WORKER-P-001, TQ-P-002). Feature `melt-worker-payload-handoff`. It changes no direction.
