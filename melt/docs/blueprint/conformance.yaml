@@ -331,7 +331,7 @@ rules:
 - {hash: 8e744e7eed06, id: ENV-C-018, kind: checklist, status: framework, note: "melt-runtime testpg: fresh container per test, removed on drop"}
 - {hash: 88c582ac51cc, id: ENV-C-019, kind: checklist, status: pending, note: ""}
 - {hash: 6019254f0685, id: ENV-C-020, kind: checklist, status: pending, note: ""}
-- {hash: 1b688f4c648d, id: ENV-C-021, kind: checklist, status: pending, note: "pending until melt deploy: melt deploy runs two or more frontend instances and places them on separate melt-runtime hosts. Was marked at manifest level by melt manifests, removed 2026-10-09"}
+- {hash: 1b688f4c648d, id: ENV-C-021, kind: checklist, status: pending, note: "pending until melt deploy: melt deploy runs two or more frontend instances and places them on separate melt-runtime hosts. Was marked at manifest level by melt manifests, removed 2026-10-09. Melt is single-host today, so this stays pending by decision 2026-11-04 (decisions.md)"}
 - {hash: 1666c944cbe0, id: ENV-C-022, kind: checklist, status: pending, note: ""}
 - {hash: 536e54c43e5c, id: ENV-C-023, kind: checklist, status: pending, note: ""}
 - {hash: 23ca21b165ab, id: ENV-C-024, kind: checklist, status: pending, note: ""}

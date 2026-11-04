@@ -4,6 +4,15 @@ This is the only place Melt's direction changes. `README.md` and `docs/plan.md` 
 
 Every other entry records one non-obvious engineering choice inside that direction: date, choice, alternatives, reason.
 
+## 2026-11-04: Melt stays single-host; separate-host frontends are the direction
+
+Choice: Melt is single-host today. `melt deploy` runs one release on one host (`docs/design/deploy.md`), and `melt-runtime` supervises one host (`crates/melt-runtime/src/service.rs`). What exists on that host: a rolling replace that moves a bridged name only to a healthy replacement (root tier only), and worker scaling of a `scale` service between `min` and `max` replicas (native provider only). Neither places a workload on a second host. When a consumer needs availability above one host, the direction is two or more frontend instances placed on separate `melt-runtime` hosts, the equivalent that the 9 October 2026 entry ("melt does not target Kubernetes") and the ENV-C-021 ledger note already name. No plan feature builds it yet, and ENV-C-021 stays pending.
+Alternatives: an external load balancer in front of independent hosts, each running its own `melt deploy` (nothing new in Melt, but health, failover and the database's single writer are left to the operator, and nothing proves ENV-C-021); per-host `melt deploy` driven by one spec that names its hosts (one record of the release, but a partial rollout across hosts and a rollback that spans hosts need new semantics); a native multi-host controller (closest to ENV-C-021, but it is a scheduler and a cross-host network of Melt's own, the scope the 9 October 2026 decision gave up with Kubernetes).
+Recommendation: this entry is the coordinator's recommendation dated 4 November 2026, for feature `melt-deploy-multi-host-direction`. It follows the 9 October 2026 owner decision and changes no direction. It does not choose among the alternatives above.
+Owner decision: pending. The owner may confirm or change it, and may pick which alternative builds the separate-host direction.
+Reason: the downstream consumer finding of 4 November 2026. A backend-only Melt app has an availability target above one host, and no entry said whether separate-host frontends were committed, deferred or declined.
+Consequence: `docs/design/deploy.md` "Limits" says single host today and names this direction. The ENV-C-021 note in `docs/blueprint/conformance.yaml` says it stays pending by this decision. `scripts/check-melt-multi-host-direction.sh` fails when the three disagree.
+
 ## 2026-11-04: `melt deploy` names `network: bridge` and `peers`, refuses them off the root tier, and moves a bridged name only to a healthy replacement
 
 Status: engineering choice inside the owner's direction (the root launcher tier stays an explicit opt-in, owner rule 13 October 2026), for feature `melt-deploy-bridge-network-and-rolling-replace`. It changes no direction.
