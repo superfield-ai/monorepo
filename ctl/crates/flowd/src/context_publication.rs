@@ -30,6 +30,7 @@
 //! namespace store never takes the runtime guard.
 
 use contextctl::freshness::{pin, validate, DependencyCertificate, Freshness};
+use contextctl::schema::canonical_digest;
 use contextctl::schema::Identifier;
 use contextctl::sha256_hex;
 use contextctl::store::{CommitRequest, IdempotencyKey, NamespaceStore, ObjectPath, StoreError};
@@ -121,6 +122,19 @@ pub fn dispatch_outbox(
             report.rejected.push(intent.intent_id);
             continue;
         }
+        // The canonical digest, never `serde_json::to_vec` of the payload: the
+        // journal stores the payload canonically (keys sorted), so after a
+        // restart it reads back sorted. A build where any crate enables
+        // `serde_json/preserve_order` (melt-telemetry does, in the workspace)
+        // keeps the first run's payload in insertion order, the two encodings
+        // differ, and recovery refused its own admission as an
+        // IdempotencyConflict (`tests-flaky-under-load`). Without
+        // preserve_order both encodings are the same bytes, so digests already
+        // on disk do not change.
+        let Ok(request_digest) = canonical_digest(&intent.payload) else {
+            report.rejected.push(intent.intent_id);
+            continue;
+        };
         let admission = runtime.admit(
             AdmissionRequest {
                 namespace: namespace.clone(),
@@ -128,9 +142,7 @@ pub fn dispatch_outbox(
                 pool: payload.pool,
                 causation_id: format!("commit-{}", payload.trigger_commit),
                 idempotency_key: intent.intent_id.clone(),
-                request_digest: sha256_hex(
-                    &serde_json::to_vec(&intent.payload).unwrap_or_default(),
-                ),
+                request_digest,
                 definition: payload.definition.clone(),
                 input_snapshot: payload.input_snapshot.clone(),
             },

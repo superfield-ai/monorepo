@@ -289,28 +289,59 @@ fn program_spans_lifecycle_events_and_gauges_correlate_through_a_real_collector(
 
 // ---- bounds -----------------------------------------------------------------
 
+/// This thread's clock, from `/proc/thread-self/schedstat`: time on a CPU and
+/// time runnable but waiting for one, in nanoseconds.
+fn thread_sched() -> (u64, u64) {
+    let s = std::fs::read_to_string("/proc/thread-self/schedstat")
+        .expect("/proc/thread-self/schedstat is readable on Linux");
+    let mut f = s.split_whitespace().map(|n| n.parse::<u64>().unwrap());
+    (f.next().unwrap(), f.next().unwrap())
+}
+
+/// How long `f` kept this thread blocked: wall time minus the time it ran and
+/// the time it was runnable and waiting for a CPU. What is left is time spent
+/// asleep on a lock, a socket or a condvar, which is what a blocking emit
+/// would show.
+///
+/// Wall time alone is not that measure (`tests-flaky-under-load`). Every
+/// emit scrubs its row, and 5000 of them cost about 2.4 s of CPU in a debug
+/// build. On a loaded host the same loop ran past 3 s of wall time without
+/// blocking once, so the old wall-clock bound measured the host, not the
+/// exporter.
+fn blocked_during<T>(f: impl FnOnce() -> T) -> (T, Duration) {
+    let wall = Instant::now();
+    let (cpu0, wait0) = thread_sched();
+    let out = f();
+    let (cpu1, wait1) = thread_sched();
+    let wall = wall.elapsed().as_nanos() as u64;
+    let busy = (cpu1 - cpu0) + (wait1 - wait0);
+    (out, Duration::from_nanos(wall.saturating_sub(busy)))
+}
+
 #[test]
 fn a_saturated_collector_keeps_start_and_stop_bounded() {
     let c = Collector::start(Mode::Hang);
-    let t0 = Instant::now();
-    let t = enable(
-        &c,
-        Limits {
-            capacity: 16,
-            batch: 8,
-            interval: Duration::from_millis(10),
-        },
-    );
-    for i in 0..5_000 {
-        if i % 2 == 0 {
-            t.lifecycle(Lifecycle::Started);
-        } else {
-            t.launch_native(Duration::from_millis(1));
+    let (t, blocked) = blocked_during(|| {
+        let t = enable(
+            &c,
+            Limits {
+                capacity: 16,
+                batch: 8,
+                interval: Duration::from_millis(10),
+            },
+        );
+        for i in 0..5_000 {
+            if i % 2 == 0 {
+                t.lifecycle(Lifecycle::Started);
+            } else {
+                t.launch_native(Duration::from_millis(1));
+            }
         }
-    }
+        t
+    });
     assert!(
-        t0.elapsed() < Duration::from_secs(3),
-        "enable plus 5000 emits blocked"
+        blocked < Duration::from_secs(3),
+        "enable plus 5000 emits blocked for {blocked:?}"
     );
     let s = t.stats();
     assert!(
