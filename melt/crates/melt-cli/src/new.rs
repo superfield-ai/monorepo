@@ -188,11 +188,49 @@ pub fn consumer_ci_image(melt: &MeltSource) -> Option<String> {
     consumer_ci_image_in(CONSUMER_CI_DOC, melt)
 }
 
+/// The images melt's test helpers pull: testpg's Postgres and pgvector pins, and testmail's GreenMail pin. A CI job
+/// has no egress, so these come from the node registry, which only a `docker_api` run reaches
+/// (`docs/design/consumer-ci.md`, "Database and mail tests"). The constants are the pins; nothing here copies them.
+pub const TEST_SERVICE_IMAGES: &[&str] = &[
+    melt_runtime::testpg::IMAGE,
+    melt_runtime::testpg::PGVECTOR_IMAGE,
+    melt_runtime::testmail::IMAGE,
+];
+
+/// The node registry's name for a digest-pinned reference: the repository and tag a person reads, with the registry
+/// host, docker's `library/` prefix and the digest dropped. `registry-1.docker.io/library/postgres:16@sha256:...` is
+/// `postgres:16`, the key a node's flowd `oci_registry.images` maps to that pin (ctl's
+/// `docs/technical/ci-node-oci-registry.md`, "How images first get in").
+pub fn node_registry_name(image: &str) -> String {
+    let name = image.split_once("@sha256:").map_or(image, |(n, _)| n);
+    let name = match name.split_once('/') {
+        Some((host, rest)) if host.contains('.') || host.contains(':') || host == "localhost" => {
+            rest
+        }
+        _ => name,
+    };
+    name.strip_prefix("library/").unwrap_or(name).to_string()
+}
+
+/// The `ci:` lines that let testpg and testmail run in forgectl CI: the `docker_api` capability, so flowd starts the
+/// run's registry and sets `FORGE_OCI_REGISTRY`, and `oci_registry.images`, so a node that lacks a pin refuses the run
+/// by name before it starts.
+fn test_service_registry_config(images: &[&str]) -> String {
+    let mut out = String::from(
+        "  # testpg and testmail pull their pinned images from the node registry, which flowd starts only for a\n  # docker_api run. The node owner also grants it: capability_grants: [{capability: docker_api, step: ci,\n  # project: <this app>}] in flowd's config. See melt/docs/design/consumer-ci.md.\n  capabilities: ['docker_api']\n  oci_registry:\n    images:\n",
+    );
+    for image in images {
+        out.push_str(&format!("      - '{}'\n", node_registry_name(image)));
+    }
+    out
+}
+
 /// `.forgectl.yaml` for `--ci forgectl`: the template, plus `ci.image` set to the consumer CI image of the pinned tag.
 /// With no recorded image the key is left out and a comment says where the image comes from, so forgectl refuses the
 /// run by naming `ci.image` rather than running an image nobody chose.
 fn forgectl_config(image: Option<&str>) -> String {
     let mut out = FORGECTL_CONFIG.to_string();
+    out.push_str(&test_service_registry_config(TEST_SERVICE_IMAGES));
     match image {
         Some(image) => out.push_str(&format!("  image: '{image}'\n")),
         None => out.push_str(
@@ -945,6 +983,95 @@ mod tests {
             None => assert!(!config.contains("  image:"), "{config}"),
         }
         let _ = fs::remove_dir_all(root.parent().unwrap());
+    }
+
+    /// `consumer-ci-db-tests-need-docker-api`: `melt new --ci forgectl` asks for `docker_api` and lists, under
+    /// `ci.oci_registry.images`, the node names of exactly the images testpg and testmail pin.
+    #[test]
+    fn forgectl_mode_scaffolds_docker_api_and_the_test_service_images() {
+        let root = scratch("forgectl-docker-api").join("demo");
+        generate_with(
+            &root,
+            "demo",
+            &MeltSource::default(),
+            false,
+            CiMode::Forgectl,
+        )
+        .unwrap();
+        let config = fs::read_to_string(root.join(".forgectl.yaml")).unwrap();
+        let after_ci = config.split("\nci:\n").nth(1).expect("a ci: section");
+        assert!(
+            after_ci.contains("\n  capabilities: ['docker_api']\n"),
+            "{config}"
+        );
+        let listed: Vec<&str> = after_ci
+            .split("\n  oci_registry:\n    images:\n")
+            .nth(1)
+            .expect("an oci_registry.images list")
+            .lines()
+            .map_while(|l| l.strip_prefix("      - '")?.strip_suffix('\''))
+            .collect();
+        let pinned: Vec<String> = [
+            melt_runtime::testpg::IMAGE,
+            melt_runtime::testpg::PGVECTOR_IMAGE,
+            melt_runtime::testmail::IMAGE,
+        ]
+        .iter()
+        .map(|i| node_registry_name(i))
+        .collect();
+        assert_eq!(listed, pinned, "{config}");
+        let _ = fs::remove_dir_all(root.parent().unwrap());
+    }
+
+    /// The node name is read off the pin, so a moved pin moves the scaffold with it.
+    #[test]
+    fn the_node_registry_name_follows_the_pinned_reference() {
+        let hex = "0".repeat(64);
+        assert_eq!(
+            node_registry_name(&format!(
+                "registry-1.docker.io/library/postgres:16@sha256:{hex}"
+            )),
+            "postgres:16"
+        );
+        assert_eq!(
+            node_registry_name(&format!(
+                "registry-1.docker.io/library/postgres:17@sha256:{hex}"
+            )),
+            "postgres:17"
+        );
+        assert_eq!(
+            node_registry_name(&format!(
+                "registry-1.docker.io/greenmail/standalone:2.1.3@sha256:{hex}"
+            )),
+            "greenmail/standalone:2.1.3"
+        );
+        assert_eq!(
+            node_registry_name("pgvector/pgvector:pg16"),
+            "pgvector/pgvector:pg16"
+        );
+        let moved = test_service_registry_config(&[&format!(
+            "registry-1.docker.io/library/postgres:17@sha256:{hex}"
+        )]);
+        assert!(
+            moved.ends_with("    images:\n      - 'postgres:17'\n"),
+            "{moved}"
+        );
+    }
+
+    /// The canonical doc tells an app what its database and mail tests need in forgectl CI.
+    #[test]
+    fn the_consumer_ci_doc_names_docker_api_the_registry_images_and_the_grant() {
+        for needle in [
+            "ci.capabilities",
+            "docker_api",
+            "ci.oci_registry.images",
+            "capability_grants",
+            "step: ci",
+            "project:",
+            "ctl/docs/technical/ci-node-oci-registry.md",
+        ] {
+            assert!(CONSUMER_CI_DOC.contains(needle), "{needle}");
+        }
     }
 
     /// Every row of the canonical record is a melt release tag with a digest-pinned image, once per tag.

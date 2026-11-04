@@ -1,13 +1,16 @@
-//! A software WebAuthn authenticator and browser, for tests only. It plays the client side of a passkey
-//! ceremony with one P-256 key: it reads the server's options JSON, builds `clientDataJSON`, the
-//! authenticator data, a `none` attestation object, and an ES256 assertion signature, and returns the
-//! `RegistrationResponseJSON` or `AuthenticationResponseJSON` a browser would send.
+//! A software WebAuthn authenticator and browser, for tests. It plays the client side of a passkey ceremony
+//! with one P-256 key: it reads the server's options JSON, builds `clientDataJSON`, the authenticator data, a
+//! `none` attestation object, and an ES256 assertion signature, and returns the `RegistrationResponseJSON` or
+//! `AuthenticationResponseJSON` a browser would send.
 //!
-//! It is test code that stands in for a real authenticator. Production code in melt-auth writes no CBOR,
-//! COSE, or signature code: the server side is the bought `webauthn_rp` verifier. The few CBOR bytes here
-//! are fixed shapes from the WebAuthn spec, written out by hand so the test adds no codec dependency.
-//! Shared by `melt-auth/tests/passkey.rs` and `melt-http/tests/session_cookie.rs`.
-#![allow(dead_code)]
+//! This is the supported passkey test helper for apps (`docs/design/http.md`, Testing passkey sign-in). An app adds `melt-test`
+//! as a dev-dependency at its pinned Melt tag and drives its own HTTP passkey routes with it. It is real code
+//! that signs with a real key. The server under test verifies every byte with the same `webauthn_rp` verifier
+//! production uses, so a wrong key, origin, or relying-party id fails exactly as a browser's would.
+//!
+//! Production code in melt-auth writes no CBOR, COSE, or signature code: the server side is the bought
+//! `webauthn_rp` verifier. The few CBOR bytes here are fixed shapes from the WebAuthn spec, written out by hand
+//! so the helper adds no codec dependency. melt-auth's and melt-http's passkey tests use this one copy.
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
@@ -23,10 +26,23 @@ pub const UV: u8 = 0x04;
 /// Attested credential data included.
 const AT: u8 = 0x40;
 
+/// A fresh P-256 signing key from OS randomness.
+fn signing_key() -> SigningKey {
+    loop {
+        let mut b = [0u8; 32];
+        getrandom::fill(&mut b).expect("randomness");
+        if let Ok(k) = SigningKey::from_slice(&b) {
+            return k;
+        }
+    }
+}
+
+/// Base64url without padding, the encoding WebAuthn JSON uses.
 pub fn b64(bytes: &[u8]) -> String {
     URL_SAFE_NO_PAD.encode(bytes)
 }
 
+/// The inverse of [`b64`]. Panics on text that is not base64url.
 pub fn unb64(text: &str) -> Vec<u8> {
     URL_SAFE_NO_PAD.decode(text).expect("base64url")
 }
@@ -55,11 +71,13 @@ pub struct SoftAuthenticator {
 }
 
 impl SoftAuthenticator {
+    /// A new authenticator with a fresh key and a random 16-byte credential id, behind a browser at `origin`
+    /// that signs for `rp_id`. Every public field can be changed before a ceremony to play a misbehaving client.
     pub fn new(origin: &str, rp_id: &str) -> SoftAuthenticator {
         let mut id = [0u8; 16];
         getrandom::fill(&mut id).expect("randomness");
         SoftAuthenticator {
-            key: melt_auth::token::generate_signing_key().expect("key"),
+            key: signing_key(),
             credential_id: id.to_vec(),
             counter: 0,
             increment: true,

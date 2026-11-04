@@ -1,9 +1,6 @@
 //! Passkeys against real Postgres, driven by a software authenticator: registration, assertion, every
 //! refusal case, the rate limiter, and the audit trail.
 
-#[path = "support/soft_authenticator.rs"]
-mod soft_authenticator;
-
 use melt_auth::passkey::{
     apply, PasskeyConfig, PasskeyError, Passkeys, Refusal, MAX_CEREMONY_SECS,
 };
@@ -14,8 +11,8 @@ use melt_data::audit::{apply_audit, AuditLog};
 use melt_data::init::{default_roles_for, run, InitPlan};
 use melt_pg::{ConnectOptions, Connection, Pool};
 use melt_runtime::testpg::{shared, Scope, DATABASE, USER};
+use melt_test::webauthn::{self as soft_authenticator, SoftAuthenticator, UP};
 use serde_json::Value;
-use soft_authenticator::{SoftAuthenticator, UP};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
