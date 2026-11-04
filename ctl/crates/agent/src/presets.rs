@@ -108,8 +108,10 @@ pub const PRESETS: &[Preset] = &[
         // "If not provided as an argument..., instructions are read from
         // stdin" — omitting it (rather than passing `-`) is the plain form
         // of that. Moved off argv so the prompt is not visible in `ps`/
-        // process listings on the host.
-        args: &["exec", "--skip-git-repo-check"],
+        // process listings on the host. `-c features.plugins=false` stops the
+        // `git fetch` of github.com/openai/plugins.git codex 0.166 starts on
+        // every run (see [`CODEX_NO_PLUGIN_FETCH`]).
+        args: &["exec", "--skip-git-repo-check", "-c", "features.plugins=false"],
         prompt_delivery: PromptDelivery::Stdin,
         json_field: None,
         error_field: None,
@@ -213,7 +215,8 @@ pub fn auth_profile(harness: &str) -> Option<forge_sandbox::AuthProfile> {
 /// conformance suite gave each vendor: every config, data and cache directory inside the private login home, and
 /// the vendor's own updater off. Every API key variable stays listed, so a set key is refused as `raw-key-client`.
 /// claude and agy have none: claude needs a real login (its own profile), agy needs a real account and has no
-/// base-URL setting. Docker never uses this profile.
+/// base-URL setting. Docker never uses this profile. The profile carries no argv: a codex turn on it still gets
+/// `-c features.plugins=false` from [`harness_args`], so it starts no plugin fetch (`CODEX_NO_PLUGIN_FETCH`).
 pub fn native_keyless_profile(harness: &str) -> Option<forge_sandbox::AuthProfile> {
     let home = forge_sandbox::LOGIN_HOME;
     let (api_key_env, env): (&[&str], Vec<(String, String)>) = match harness {
@@ -246,9 +249,46 @@ pub fn native_keyless_profile(harness: &str) -> Option<forge_sandbox::AuthProfil
     })
 }
 
+/// `codex-native-profile-disables-plugin-fetch`: codex 0.166 starts a background `git fetch` of
+/// github.com/openai/plugins.git into `CODEX_HOME/.tmp` on every run unless `features.plugins=false`. With no
+/// egress it fails, with egress it is an undeclared network call, and the git can outlive codex as an orphan. No
+/// turn ctl runs needs a codex plugin, so every codex argv forge-agent builds carries this override: the `codex`
+/// preset lists it, and [`harness_args`] adds it to any codex registration that lacks it, which covers a turn
+/// run on [`native_keyless_profile`], on a login profile, on Docker or unsandboxed.
+pub const CODEX_NO_PLUGIN_FETCH: &[&str] = &["-c", "features.plugins=false"];
+
+/// The arguments every run of `harness` must carry, whatever its registration says.
+pub fn harness_required_args(harness: &str) -> &'static [&'static str] {
+    match harness {
+        "codex" => CODEX_NO_PLUGIN_FETCH,
+        _ => &[],
+    }
+}
+
+/// `args` with [`harness_required_args`] added when they are not already there as a consecutive run. They go after
+/// a leading `exec` (where the `codex` preset and the conformance suite put them), else first, so a positional
+/// prompt or a `--` never swallows them.
+pub fn harness_args(harness: &str, mut args: Vec<String>) -> Vec<String> {
+    let required = harness_required_args(harness);
+    if required.is_empty()
+        || args
+            .windows(required.len())
+            .any(|w| w.iter().zip(required).all(|(a, r)| a == r))
+    {
+        return args;
+    }
+    let at = usize::from(args.first().is_some_and(|a| a == "exec"));
+    args.splice(at..at, required.iter().map(|s| s.to_string()));
+    args
+}
+
 pub fn find(id: &str) -> Option<&'static Preset> {
     PRESETS.iter().find(|p| p.id == id)
 }
+
+#[cfg(test)]
+#[path = "presets_tests.rs"]
+mod stand_in_tests;
 
 #[cfg(test)]
 mod tests {
