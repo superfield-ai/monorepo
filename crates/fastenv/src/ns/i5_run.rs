@@ -233,6 +233,15 @@ fn in_payload(program: Option<&[Insn]>, work: impl Fn() -> i64) -> CallOutcome {
         // SAFETY: the child's whole life is raw syscalls and _exit.
         unsafe {
             libc::close(read);
+            // The fork copied every descriptor of the test process, and this
+            // child never execs, so close-on-exec does not drop them. Another
+            // test's flock (a durable store's lock, a watchdog's) would stay
+            // held while this child lives, and a reopen of that store waits
+            // out its grace and fails Locked. Keep only the report pipe.
+            if write > 3 {
+                libc::close_range(3, write as u32 - 1, 0);
+            }
+            libc::close_range(write as u32 + 1, u32::MAX, 0);
             if let Some(program) = program {
                 if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0
                     || seccomp::install(program).is_err()
@@ -1118,6 +1127,23 @@ mod tests {
     /// Run 5 and 5a: every prohibited namespace, mount and dangerous call is
     /// denied in a payload that has the job filter installed, with EPERM and
     /// no side effect. This is the assertion the claim is about.
+    #[test]
+    fn a_payload_holds_no_descriptor_of_the_process_it_forked_from() {
+        // A flock held by another test of this process, as a durable store
+        // holds its lock file. The payload must not keep a copy of it.
+        let dir = tempfile::tempdir().unwrap();
+        let lock = std::fs::File::create(dir.path().join("held.lock")).unwrap();
+        let fd = std::os::fd::AsRawFd::as_raw_fd(&lock);
+        // SAFETY: flock on a descriptor this test owns.
+        assert_eq!(unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) }, 0);
+        // SAFETY: fcntl on a number; the payload reads only its own table.
+        let out = in_payload(None, || unsafe { libc::fcntl(fd, libc::F_GETFD) as i64 });
+        assert!(
+            out.denied_with(libc::EBADF),
+            "the payload still held the test process's descriptor {fd}: {out}"
+        );
+    }
+
     #[test]
     fn every_prohibited_call_is_denied_in_a_payload() {
         for call in denied_calls() {

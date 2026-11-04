@@ -630,6 +630,20 @@ it `ProviderKind::Fixture` / `EvidenceTier::Fixture`, and
 `NotProtected`, `GrantHostAbsent`, and `MissingRealProcess` for `fastenv-ns` on
 every payload case. A run that relabels the same fixture as grant evidence is
 refused as `TierAboveProviderCeiling`
+
+**A payload holds no descriptor of the test process.** The payload is forked
+and never execs, so close-on-exec does not drop what it inherits. Before 4
+November 2026 it kept every descriptor of the test binary while it lived,
+including another test's flock. Under load (20 CPU burners on 16 cores) the
+reservations store's lock outlived its 1.5 s grace in a payload, and
+`reservations::tests::a_restart_expires_the_lease_preserves_the_reservations_and_never_reissues_an_epoch`
+failed `Locked`. The holders listed from `/proc/*/fd` at the failure were
+`ns::i5_run` payloads, and the lock file was already `O_CLOEXEC`. The watchdog
+tests failed `Locked` the same way. `in_payload` now closes every descriptor but
+its report pipe before anything else, and
+`a_payload_holds_no_descriptor_of_the_process_it_forked_from` holds that. With
+the close removed, that test fails, and the reservations test fails `Locked`
+under load (`fastenv-reservations-restart-lock-under-load`).
 (`a_fixture_run_relabelled_as_grant_evidence_is_refused`). No grant-tier I-5
 proof is claimed here, and this run earns no profile and no tier.
 
