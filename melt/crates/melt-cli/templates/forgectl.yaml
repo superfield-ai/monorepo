@@ -1,0 +1,7 @@
+# forgectl reads this file from the trunk. `ci.command` is the one gate a branch must pass before it merges.
+# `melt doctor` checks that it runs scripts/ci-gates.sh. This app has no GitHub Actions workflows.
+format_version: 1
+forge_protocol_version: 1
+trunk: 'main'
+ci:
+  command: 'bash scripts/ci-gates.sh'
