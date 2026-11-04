@@ -127,7 +127,7 @@ impl Fake {
                 },
                 fastenv::relay::HealthEndpoint {
                     name: "pg-health".into(),
-                    port: 5432,
+                    port: 6543,
                     paths: vec!["/".into()],
                 },
             ];
@@ -965,7 +965,7 @@ fn typical_desired(seed_args: &[&str]) -> Desired {
     let mut pg = wire_spec('c', true);
     pg.command = vec!["/usr/local/bin/postgres".into()];
     pg.volumes[0].name = "pgdata".into();
-    pg.readiness = Some(ReadinessProbe::Tcp { port: 5432 });
+    pg.readiness = Some(ReadinessProbe::Tcp { port: 6543 });
     pg.files = vec![secret("/secrets/db_admin_password")];
     let mut seed = wire_spec('a', false);
     seed.command = ["/app", "seed"]

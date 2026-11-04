@@ -24,11 +24,11 @@ jobs:
 services:
   - name: postgres
     image: registry.example/postgres:16@sha256:00000000000000000000000000000000000000000000000000000000000000b2
-    entrypoint: [/usr/local/bin/postgres, -D, /var/lib/postgresql/data]
+    entrypoint: [/usr/local/bin/postgres, -p, "6543", -D, /var/lib/postgresql/data]
     profile: native-service
     volumes: {pgdata: /var/lib/postgresql/data}
     secrets: {db_admin_password: "@ROOT@/secrets/db_admin_password"}
-    health: {kind: tcp, port: 5432}
+    health: {kind: tcp, port: 6543}
     limits: {memory_mb: 512, pids: 128}
   - name: api
     image: registry.example/app:1@sha256:00000000000000000000000000000000000000000000000000000000000000a1

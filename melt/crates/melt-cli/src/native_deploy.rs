@@ -810,7 +810,7 @@ mod tests {
         assert_eq!(pg.volumes.len(), 1);
         assert_eq!(pg.volumes[0].name, "pgdata");
         assert!(!pg.volumes[0].read_only);
-        assert_eq!(pg.readiness, Some(ReadinessProbe::Tcp { port: 5432 }));
+        assert_eq!(pg.readiness, Some(ReadinessProbe::Tcp { port: 6543 }));
         assert_eq!(pg.limits.memory_bytes, Some(512 * MIB));
         // Secrets are files under the secrets directory, mode 0400, with the host file's bytes.
         let api = &d.services[1].spec;
