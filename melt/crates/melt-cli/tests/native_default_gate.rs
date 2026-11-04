@@ -48,8 +48,8 @@ fn a_bad_argument_is_a_usage_error() {
 // ---- the typical app profile row (feature melt-native-provider-typical-app-profile) -----------------------------
 
 use melt_runtime::native_default_gate::{
-    evaluate, inventory_for, today, today_for, DeliveryDeclared, ProofKind, Provider, Refusal, Tier,
-    NATIVE_DELIVERY, TYPICAL_REAL_RUN,
+    evaluate, inventory_for, today, today_for, DeliveryDeclared, ProofKind, Provider, Refusal,
+    Tier, NATIVE_DELIVERY, TYPICAL_REAL_RUN,
 };
 
 const TYPICAL: &str = "melt-typical-app-profile";
@@ -109,7 +109,10 @@ fn the_matrix_names_the_typical_profile_with_its_mapping_gaps_closed_and_its_tie
     // (melt-native-gaps-after-fastenv-delivery). No capability declares file delivery, so secrets stay named.
     assert_eq!(i.delivery, NATIVE_DELIVERY);
     for closed in ["env", "env.MELT_INCARNATION_ID"] {
-        assert!(!fields.contains(&closed), "{closed} is declared: {fields:?}");
+        assert!(
+            !fields.contains(&closed),
+            "{closed} is declared: {fields:?}"
+        );
     }
     assert!(fields.contains(&"secrets"), "{fields:?}");
     assert!(
@@ -232,9 +235,11 @@ fn defeat_run_a_provider_without_the_delivery_capability_still_shows_the_three_g
         assert!(c.contains(&d.to_string()), "{d}: {c:?}");
     }
     let v = evaluate(&today_for(&DeliveryDeclared::NONE));
-    let Some(Refusal::ProfileUnsupported { gaps, .. }) = v.refusals.iter().find(
-        |r| matches!(r, Refusal::ProfileUnsupported { consumer, .. } if consumer == TYPICAL),
-    ) else {
+    let Some(Refusal::ProfileUnsupported { gaps, .. }) = v
+        .refusals
+        .iter()
+        .find(|r| matches!(r, Refusal::ProfileUnsupported { consumer, .. } if consumer == TYPICAL))
+    else {
         panic!("{:?}", v.refusals)
     };
     for d in ["env-delivery", "file-delivery", "incarnation-env"] {

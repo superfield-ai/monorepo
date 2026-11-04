@@ -834,9 +834,18 @@ mod tests {
         // No capability field declares file delivery, so it is never read as declared.
         assert!(!d.files);
         let typical = capabilities_of(&inventory_for(&d), "melt-typical-app-profile");
-        assert!(typical.contains(&"file-delivery".to_string()), "{typical:?}");
-        assert!(!typical.contains(&"env-delivery".to_string()), "{typical:?}");
-        assert!(!typical.contains(&"incarnation-env".to_string()), "{typical:?}");
+        assert!(
+            typical.contains(&"file-delivery".to_string()),
+            "{typical:?}"
+        );
+        assert!(
+            !typical.contains(&"env-delivery".to_string()),
+            "{typical:?}"
+        );
+        assert!(
+            !typical.contains(&"incarnation-env".to_string()),
+            "{typical:?}"
+        );
     }
 
     #[test]
@@ -875,8 +884,20 @@ mod tests {
             .filter(|r| matches!(r, Refusal::WeakerTier { consumer, .. } if consumer == "melt-typical-app-profile"))
             .collect();
         assert_eq!(typical.len(), 4, "{:?}", v.refusals);
-        assert!(typical.iter().any(|r| matches!(r, Refusal::WeakerTier { best: Tier::Unit, .. })));
-        assert!(typical.iter().any(|r| matches!(r, Refusal::WeakerTier { best: Tier::Fixture, .. })));
+        assert!(typical.iter().any(|r| matches!(
+            r,
+            Refusal::WeakerTier {
+                best: Tier::Unit,
+                ..
+            }
+        )));
+        assert!(typical.iter().any(|r| matches!(
+            r,
+            Refusal::WeakerTier {
+                best: Tier::Fixture,
+                ..
+            }
+        )));
         assert!(!v.accepted());
     }
 
