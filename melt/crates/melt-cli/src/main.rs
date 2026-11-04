@@ -67,25 +67,7 @@ fn main() -> ExitCode {
                 }
             }
         }
-        Some("new") => match args.get(1) {
-            Some(name) if new::valid_name(name) => match new_source(&args[2..]).and_then(|melt| {
-                new::generate(Path::new(name), name, &melt).map_err(|e| e.to_string())
-            }) {
-                Ok(()) => {
-                    println!("created {name}");
-                    lock_new_app(Path::new(name));
-                    ExitCode::SUCCESS
-                }
-                Err(e) => {
-                    eprintln!("error: {e}");
-                    ExitCode::from(2)
-                }
-            },
-            _ => {
-                eprintln!("error: name must be lowercase letters, digits, and dashes, starting with a letter");
-                ExitCode::from(2)
-            }
-        },
+        Some("new") => run_new(&args[1..]),
         Some("lint-tests") => {
             let root = args.get(1).map(String::as_str).unwrap_or(".");
             if !Path::new(root).is_dir() {
@@ -275,7 +257,7 @@ fn main() -> ExitCode {
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage: melt new <name> | melt check [--strict] | melt init-host --port N --out DIR [flags] | melt deploy [status|stop] <spec.yaml> | melt deploy import-compose|export-compose <file> | melt native-default-gate [--base SHA] | melt migrate seed|check|status [--file db/seed.json] | melt prune report --port N [flags] | melt doctor [dir] | melt lint-tests [dir] | melt fixtures check [dir] | melt new-upgrade <name> | melt runbook validate <file> | melt runbook emit <name> | melt runbook todo <step-id> | melt runbook step|gate|attest|status | melt telemetry top|findings|search|trace|explain|changes|metrics (see melt/docs/debugging.md)"
+        "usage: melt new <name> [--backend-only] | melt new --adopt <dir> [--name <name>] [--backend-only] | melt check [--strict] | melt init-host --port N --out DIR [flags] | melt deploy [status|stop] <spec.yaml> | melt deploy import-compose|export-compose <file> | melt native-default-gate [--base SHA] | melt migrate seed|check|status [--file db/seed.json] | melt prune report --port N [flags] | melt doctor [dir] | melt lint-tests [dir] | melt fixtures check [dir] | melt new-upgrade <name> | melt runbook validate <file> | melt runbook emit <name> | melt runbook todo <step-id> | melt runbook step|gate|attest|status | melt telemetry top|findings|search|trace|explain|changes|metrics (see melt/docs/debugging.md)"
     );
     ExitCode::from(2)
 }
@@ -342,6 +324,144 @@ fn new_source(rest: &[String]) -> Result<new::MeltSource, String> {
     Ok(melt)
 }
 
+/// The valid_name rule, quoted in every name error.
+const NAME_RULE: &str =
+    "name must be lowercase letters, digits, and dashes, starting with a letter";
+
+/// `melt new` after its subcommand word, split into the scaffold options and the melt source flags.
+#[derive(Debug, Default)]
+struct NewArgs {
+    name: Option<String>,
+    adopt: Option<String>,
+    app_name: Option<String>,
+    backend_only: bool,
+    source: Vec<String>,
+}
+
+/// Reads `[<name>] [--adopt <dir>] [--name <name>] [--backend-only]` and keeps the rest for `new_source`. A
+/// positional name with `--adopt`, `--name` without `--adopt`, and neither a name nor `--adopt` are usage errors.
+fn new_args(rest: &[String]) -> Result<NewArgs, String> {
+    let mut out = NewArgs::default();
+    let mut it = rest.iter().peekable();
+    if let Some(first) = it.peek() {
+        if !first.starts_with("--") {
+            out.name = it.next().cloned();
+        }
+    }
+    while let Some(flag) = it.next() {
+        match flag.as_str() {
+            "--backend-only" => out.backend_only = true,
+            "--adopt" | "--name" => {
+                let value = it.next().cloned().ok_or(format!("{flag} needs a value"))?;
+                if flag == "--adopt" {
+                    out.adopt = Some(value);
+                } else {
+                    out.app_name = Some(value);
+                }
+            }
+            _ => {
+                out.source.push(flag.clone());
+                if let Some(v) = it.next() {
+                    out.source.push(v.clone());
+                }
+            }
+        }
+    }
+    match (&out.name, &out.adopt) {
+        (Some(name), Some(dir)) => Err(format!(
+            "usage: give the app name {name:?} or --adopt {dir:?}, not both; with --adopt the name comes from the directory or --name"
+        )),
+        (_, None) if out.app_name.is_some() => {
+            Err("usage: --name is only for --adopt; melt new <name> takes the name as its argument".into())
+        }
+        (None, None) => Err("usage: melt new <name> or melt new --adopt <dir>".into()),
+        _ => Ok(out),
+    }
+}
+
+/// `melt new`. Exit 0 on success, 2 on any usage, name, or write error.
+fn run_new(rest: &[String]) -> ExitCode {
+    let parsed = match new_args(rest) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let melt = match new_source(&parsed.source) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    match (&parsed.name, &parsed.adopt) {
+        (Some(name), _) => {
+            if !new::valid_name(name) {
+                eprintln!("error: {NAME_RULE}");
+                return ExitCode::from(2);
+            }
+            match new::generate_with(Path::new(name), name, &melt, parsed.backend_only) {
+                Ok(()) => {
+                    println!("created {name}");
+                    lock_new_app(Path::new(name));
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    ExitCode::from(2)
+                }
+            }
+        }
+        (None, Some(dir)) => adopt(dir, parsed.app_name.as_deref(), &melt, parsed.backend_only),
+        (None, None) => usage(),
+    }
+}
+
+/// `melt new --adopt <dir>`: the name is `--name` or the directory's own name (`.` and a trailing slash resolve).
+/// It writes no `Cargo.lock`: the adopted repo may hold its own, so the closing line tells the user to make one.
+fn adopt(dir: &str, name: Option<&str>, melt: &new::MeltSource, backend_only: bool) -> ExitCode {
+    let root = Path::new(dir);
+    if !root.is_dir() {
+        eprintln!("error: --adopt {dir}: not an existing directory");
+        return ExitCode::from(2);
+    }
+    let name = match name {
+        Some(n) => n.to_string(),
+        None => match std::fs::canonicalize(root)
+            .ok()
+            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+        {
+            Some(n) => n,
+            None => {
+                eprintln!("error: --adopt {dir}: cannot read a directory name; pass --name");
+                return ExitCode::from(2);
+            }
+        },
+    };
+    if !new::valid_name(&name) {
+        eprintln!("error: app name `{name}` is invalid: {NAME_RULE}; pass --name <name>");
+        return ExitCode::from(2);
+    }
+    match new::adopt(root, &name, melt, backend_only) {
+        Ok(skipped) => {
+            println!("adopted {dir} as {name}");
+            if !skipped.is_empty() {
+                println!("skipped:");
+                for p in &skipped {
+                    println!("  {p}");
+                }
+            }
+            println!("run `cargo generate-lockfile` in {dir} before a --locked build");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("error: {e}");
+            ExitCode::from(2)
+        }
+    }
+}
+
 /// Writes `Cargo.lock` so `cargo build --locked` works on a fresh app. A failure is a warning, never a failed scaffold.
 fn lock_new_app(root: &Path) {
     let ok = std::process::Command::new("cargo")
@@ -406,6 +526,24 @@ mod tests {
             let core = core_manifest(&dir);
             assert!(core.contains("tag = \"melt/v2099.01.01\""), "{core}");
             let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn new_args_rules() {
+            use crate::new_args;
+            let a = new_args(&args(&["demo", "--backend-only", "--melt-rev", "abc"])).unwrap();
+            assert_eq!(a.name.as_deref(), Some("demo"));
+            assert!(a.backend_only);
+            assert_eq!(a.source, args(&["--melt-rev", "abc"]));
+            let a = new_args(&args(&["--adopt", "x", "--name", "beta"])).unwrap();
+            assert_eq!(
+                (a.adopt.as_deref(), a.app_name.as_deref()),
+                (Some("x"), Some("beta"))
+            );
+            assert!(new_args(&args(&["demo", "--adopt", "x"])).is_err());
+            assert!(new_args(&args(&["--name", "x"])).is_err());
+            assert!(new_args(&args(&[])).is_err());
+            assert!(new_args(&args(&["--adopt"])).is_err());
         }
 
         #[test]
