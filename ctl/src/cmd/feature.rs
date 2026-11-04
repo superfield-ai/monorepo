@@ -1173,3 +1173,13 @@ fn print_checklist(checklist: &[forge_core::ChecklistGroup], indent: &str) {
 fn is_commit_sha(sha: &str) -> bool {
     sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit())
 }
+
+/// `external-dependency-unresolved: <ref>, <ref>` for a feature that waits on
+/// another plan's features with no recorded evidence, so the merge gate names
+/// what it waits on (`forgectl-external-plan-dependency`). `None` when there
+/// is nothing unresolved.
+pub(crate) fn external_dependency_line(db: &Database, feature_id: &str) -> Option<String> {
+    let f = db.features.get(feature_id)?;
+    let open = forge_core::unresolved_external_dependencies(f);
+    (!open.is_empty()).then(|| format!("external-dependency-unresolved: {}", open.join(", ")))
+}

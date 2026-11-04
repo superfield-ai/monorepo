@@ -368,7 +368,7 @@ pub(super) fn execute(
             let reasons = db.check_merge_ready(&id);
             if !reasons.is_empty() {
                 eprintln!("{}: NOT ready — {}", id, reasons.join(", "));
-                if let Some(line) = external_dependency_line(db, &id) {
+                if let Some(line) = super::feature::external_dependency_line(db, &id) {
                     eprintln!("{}: {}", id, line);
                 }
                 for why in db.job_evidence_refusals(&id) {
