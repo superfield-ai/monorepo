@@ -667,7 +667,13 @@ impl InferenceClient {
                 over_cap: s.over_cap,
             });
         }
-        let released = self.ledger.release(handle.reservation);
+        // The unused part of each settled item's reservation, plus anything still held (an item the results
+        // never named was settled at zero above, so this is normally zero).
+        let released = items
+            .iter()
+            .map(|i| i.reserved_micros.saturating_sub(i.cost_micros))
+            .sum::<u64>()
+            + self.ledger.release(handle.reservation);
         open.set(span::SETTLED_MICROS, settled_total);
         open.set(span::RELEASED_MICROS, released);
         open.set(span::INPUT_TOKENS, usage_total.input_tokens);
