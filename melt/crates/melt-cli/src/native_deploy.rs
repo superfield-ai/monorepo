@@ -670,7 +670,7 @@ mod tests {
     #[test]
     fn spec_scale_maps_to_the_wire_and_scale_config_field_by_field() {
         let s = scaled(
-            "    memory_mb: 256\n    pids: 48\n    scale: {agent_type: render_jobs, min: 1, max: 4, slots_per_replica: 3, idle_after_secs: 90}\n    drain_grace: 45\n",
+            "    limits: {memory_mb: 256, pids: 48}\n    scale: {agent_type: render_jobs, min: 1, max: 4, slots_per_replica: 3, idle_after_secs: 90}\n    drain_grace: 45\n",
         );
         let cfgs = wire_configs(&s).unwrap();
         assert_eq!(cfgs.len(), 1, "only the scaled service is wired");

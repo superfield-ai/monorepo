@@ -621,8 +621,17 @@ pub fn open_authority(
     use fastenv::reservations::Settings;
     let config = DomainConfig {
         capacity: ledger_capacity(),
-        control_plane: Resources::default(),
-        headroom: Resources::default(),
+        // The service's own journal and relays, and room for denial records and terminal events.
+        control_plane: Resources {
+            records: 1 << 10,
+            log_bytes: 1 << 20,
+            ..Resources::default()
+        },
+        headroom: Resources {
+            records: 1 << 10,
+            log_bytes: 1 << 20,
+            ..Resources::default()
+        },
     };
     let dir = &cfg.state_dir;
     std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;

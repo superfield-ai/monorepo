@@ -438,9 +438,6 @@ fn parse_workload(entry: &Value, job: bool) -> Result<Workload, String> {
         None => None,
         Some(h) => Some(parse_health(&what, h)?),
     };
-    if !job && health.is_none() {
-        return Err(format!("{what}: a service needs a health check"));
-    }
     if job && health.is_some() {
         return Err(format!(
             "{what}: a job has no health check. It succeeds by exiting 0"
@@ -555,6 +552,10 @@ fn parse_workload(entry: &Value, job: bool) -> Result<Workload, String> {
         native.scale = Some(parse_scale(&what, v)?);
     }
     native.drain_grace_secs = f.number("drain_grace")?;
+    // A scaled service's readiness is its workers' `accepting` report to the queue, not a probe.
+    if !job && health.is_none() && native.scale.is_none() {
+        return Err(format!("{what}: a service needs a health check"));
+    }
     if native.drain_grace_secs == Some(0) {
         return Err(format!("{what}: drain_grace must be at least 1 second"));
     }
@@ -2427,7 +2428,11 @@ mod tests {
         assert!(e.contains("service render"), "{e}");
         assert!(!e.contains("drain_grace"), "{e}");
 
-        let e = Spec::parse(&scaled_text("", "    drain_grace: 30\n")).unwrap_err();
+        let e = Spec::parse(&scaled_text(
+            "",
+            "    health: {kind: tcp, port: 8080}\n    drain_grace: 30\n",
+        ))
+        .unwrap_err();
         assert!(e.contains("drain_grace needs provider: fastenv"), "{e}");
 
         let e = Spec::parse(&scaled_text(
@@ -2474,7 +2479,7 @@ mod tests {
         let native_no_queue = "provider: fastenv\ntier: grant\nfastenv: {socket: /srv/fastenv.sock, token_file: /srv/fastenv.token, deployment: shop}\n";
         let e = Spec::parse(&scaled_text(
             native_no_queue,
-            "    profile: native-worker\n    drain_grace: 30\n",
+            "    profile: native-worker\n    health: {kind: tcp, port: 8080}\n    drain_grace: 30\n",
         ))
         .unwrap_err();
         assert!(e.contains("drain_grace needs scale"), "{e}");
@@ -2486,8 +2491,11 @@ mod tests {
         .unwrap_err();
         assert!(e.contains("needs a queue_api section"), "{e}");
 
-        let e =
-            Spec::parse(&scaled_text(&native_top(), "    profile: native-worker\n")).unwrap_err();
+        let e = Spec::parse(&scaled_text(
+            &native_top(),
+            "    profile: native-worker\n    health: {kind: tcp, port: 8080}\n",
+        ))
+        .unwrap_err();
         assert!(
             e.contains("queue_api section needs a service with scale"),
             "{e}"
