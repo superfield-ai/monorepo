@@ -660,8 +660,8 @@ mod tests {
             env,
             vec![
                 ("PATH".to_owned(), "/usr/bin:/bin".to_owned()),
-                ("HOME".to_owned(), "/home/app".to_owned()),
                 ("APP_MODE".to_owned(), "prod".to_owned()),
+                ("HOME".to_owned(), "/home/app".to_owned()),
             ]
         );
     }
