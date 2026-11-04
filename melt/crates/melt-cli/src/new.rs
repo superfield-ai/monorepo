@@ -156,14 +156,6 @@ pub fn valid_name(name: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
 }
 
-fn write(root: &Path, rel: &str, body: &str) -> io::Result<()> {
-    let p = root.join(rel);
-    if let Some(dir) = p.parent() {
-        fs::create_dir_all(dir)?;
-    }
-    fs::write(p, body)
-}
-
 /// The dependency document names every melt crate the scaffold writes, once, with the crate that uses it. The
 /// architecture lint reads it, so a missing line fails the generated app's own checks.
 fn dependency_doc() -> String {
@@ -184,44 +176,66 @@ fn dependency_doc() -> String {
     out
 }
 
-pub fn generate(root: &Path, name: &str, melt: &MeltSource) -> io::Result<()> {
-    if root.exists() {
-        return Err(io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            format!("{} already exists", root.display()),
-        ));
-    }
-    let members: Vec<String> = CRATES
+/// The crates the scaffold writes: all five, or all but `crates/web` with `--backend-only`.
+fn crates(
+    backend_only: bool,
+) -> Vec<(
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static [&'static str],
+)> {
+    CRATES
+        .iter()
+        .filter(|(c, _, _, _)| !(backend_only && *c == "web"))
+        .copied()
+        .collect()
+}
+
+/// Every file the scaffold writes, as (path relative to the app root, body), in write order.
+fn files(name: &str, melt: &MeltSource, backend_only: bool) -> io::Result<Vec<(String, String)>> {
+    let crates = crates(backend_only);
+    let mut out: Vec<(String, String)> = Vec::new();
+    let mut add = |rel: String, body: String| out.push((rel, body));
+    let members: Vec<String> = crates
         .iter()
         .map(|(c, _, _, _)| format!("\"crates/{c}\""))
         .collect();
-    write(
-        root,
-        "Cargo.toml",
-        &format!(
+    add(
+        "Cargo.toml".into(),
+        format!(
             "[workspace]\nmembers = [{}]\nresolver = \"2\"\n\n[workspace.package]\nedition = \"2021\"\nversion = \"0.1.0\"\npublish = false\n\n[workspace.lints.rust]\nunsafe_code = \"forbid\"\n\n[profile.release]\nlto = true\ncodegen-units = 1\n",
             members.join(", ")
         ),
-    )?;
-    write(root, "rust-toolchain.toml", "[toolchain]\nchannel = \"stable\"\ncomponents = [\"rustfmt\", \"clippy\"]\ntargets = [\"wasm32-unknown-unknown\"]\n")?;
-    write(root, "deny.toml", &DENY.replace("{GIT}", &melt.git))?;
-    write(
-        root,
-        ".gitignore",
-        "/target\nnext-prompt.md\n.env\n.env.*\n",
-    )?;
+    );
+    // A backend-only app has no browser crate, so its toolchain carries no wasm32 target.
+    let targets = if backend_only {
+        ""
+    } else {
+        "targets = [\"wasm32-unknown-unknown\"]\n"
+    };
+    add(
+        "rust-toolchain.toml".into(),
+        format!(
+            "[toolchain]\nchannel = \"stable\"\ncomponents = [\"rustfmt\", \"clippy\"]\n{targets}"
+        ),
+    );
+    add("deny.toml".into(), DENY.replace("{GIT}", &melt.git));
+    add(
+        ".gitignore".into(),
+        "/target\nnext-prompt.md\n.env\n.env.*\n".into(),
+    );
 
-    for (c, purpose, target, deps) in CRATES {
+    for (c, purpose, target, deps) in &crates {
         let pkg = format!("{name}-{c}");
-        write(
-            root,
-            &format!("crates/{c}/Cargo.toml"),
-            &format!(
+        add(
+            format!("crates/{c}/Cargo.toml"),
+            format!(
                 "[package]\nname = \"{pkg}\"\nversion.workspace = true\nedition.workspace = true\npublish.workspace = true\n\n[lints]\nworkspace = true\n\n[dependencies]\n{}",
                 deps.iter().map(|d| melt.dependency(d)).collect::<String>()
             ),
-        )?;
-        let guard = match target {
+        );
+        let guard = match *target {
             "native" => "#![cfg(not(target_arch = \"wasm32\"))]\n",
             "wasm" => "#![cfg(target_arch = \"wasm32\")]\n",
             _ => "",
@@ -231,39 +245,111 @@ pub fn generate(root: &Path, name: &str, melt: &MeltSource) -> io::Result<()> {
             .iter()
             .map(|d| format!("use {} as _;\n", d.replace('-', "_")))
             .collect();
-        write(
-            root,
-            &format!("crates/{c}/src/lib.rs"),
-            &format!("//! {purpose}\n{guard}{uses}"),
-        )?;
+        add(
+            format!("crates/{c}/src/lib.rs"),
+            format!("//! {purpose}\n{guard}{uses}"),
+        );
     }
 
     for dir in ["unit", "integration", "e2e", "smoke", "fixtures"] {
-        write(root, &format!("tests/{dir}/.gitkeep"), "")?;
+        add(format!("tests/{dir}/.gitkeep"), String::new());
     }
-    write(root, "docs/prd.md", &format!("# {name} product requirements\n\nFill in from the product-owner interview. Each requirement needs a testable acceptance criterion.\n\n## Users and roles\n\n## Workflows\n\n## Integrations\n"))?;
-    write(
-        root,
-        "docs/architecture.md",
-        &format!(
+    add("docs/prd.md".into(), format!("# {name} product requirements\n\nFill in from the product-owner interview. Each requirement needs a testable acceptance criterion.\n\n## Users and roles\n\n## Workflows\n\n## Integrations\n"));
+    add(
+        "docs/architecture.md".into(),
+        format!(
             "# {name} architecture\n\nMatches the tree. Update with any change to `crates/`.\n\n{}",
-            CRATES
+            crates
                 .iter()
                 .map(|(c, p, _, _)| format!("- `crates/{c}`: {p}\n"))
                 .collect::<String>()
         ),
-    )?;
-    write(root, "docs/dependencies.md", &dependency_doc())?;
-    write(root, "docs/blueprint/conformance.yaml", LEDGER)?;
-    write(root, ".superfield/.gitkeep", "")?;
+    );
+    add("docs/dependencies.md".into(), dependency_doc());
+    add("docs/blueprint/conformance.yaml".into(), LEDGER.into());
+    add(".superfield/.gitkeep".into(), String::new());
     for (file, text) in WORKFLOWS {
-        write(root, &format!(".github/workflows/{file}"), text)?;
+        add(format!(".github/workflows/{file}"), text.into());
     }
-    write(root, ".github/ruleset.json", RULESET)?;
-    write(root, ".github/PULL_REQUEST_TEMPLATE.md", PR_TEMPLATE)?;
+    add(".github/ruleset.json".into(), RULESET.into());
+    add(
+        ".github/PULL_REQUEST_TEMPLATE.md".into(),
+        PR_TEMPLATE.into(),
+    );
     let starter = crate::runbook::emit("upgrade").map_err(io::Error::other)?;
-    write(root, "runbooks/upgrade.yaml", &starter)?;
+    add("runbooks/upgrade.yaml".into(), starter);
+    Ok(out)
+}
+
+/// Every path the scaffold writes, sorted. `tests/golden/scaffold-paths.txt` holds the default list.
+pub fn scaffold_paths(backend_only: bool) -> Vec<String> {
+    let mut paths: Vec<String> = files("demo", &MeltSource::default(), backend_only)
+        .expect("the starter runbook always renders")
+        .into_iter()
+        .map(|(rel, _)| rel)
+        .collect();
+    paths.sort();
+    paths
+}
+
+/// Writes `body` at `rel` unless a file or directory already sits there. Returns whether it wrote.
+fn write_missing(root: &Path, rel: &str, body: &str) -> io::Result<bool> {
+    let p = root.join(rel);
+    if p.symlink_metadata().is_ok() {
+        return Ok(false);
+    }
+    if let Some(dir) = p.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    fs::write(p, body)?;
+    Ok(true)
+}
+
+/// `melt new <name>`: writes the whole scaffold into a new directory and refuses an existing one.
+pub fn generate(root: &Path, name: &str, melt: &MeltSource) -> io::Result<()> {
+    generate_with(root, name, melt, false)
+}
+
+/// `melt new <name> [--backend-only]`.
+pub fn generate_with(
+    root: &Path,
+    name: &str,
+    melt: &MeltSource,
+    backend_only: bool,
+) -> io::Result<()> {
+    if root.exists() {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("{} already exists", root.display()),
+        ));
+    }
+    for (rel, body) in files(name, melt, backend_only)? {
+        write_missing(root, &rel, &body)?;
+    }
     Ok(())
+}
+
+/// `melt new --adopt <dir>`: writes each scaffold file missing from an existing directory and leaves every existing
+/// path untouched. Returns the skipped paths in write order. It never writes `Cargo.lock`.
+pub fn adopt(
+    root: &Path,
+    name: &str,
+    melt: &MeltSource,
+    backend_only: bool,
+) -> io::Result<Vec<String>> {
+    if !root.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("{} is not an existing directory", root.display()),
+        ));
+    }
+    let mut skipped = Vec::new();
+    for (rel, body) in files(name, melt, backend_only)? {
+        if !write_missing(root, &rel, &body)? {
+            skipped.push(rel);
+        }
+    }
+    Ok(skipped)
 }
 
 #[cfg(test)]
@@ -494,6 +580,95 @@ mod tests {
         }
         assert!(!doc.contains("None yet"));
         let _ = fs::remove_dir_all(root.parent().unwrap());
+    }
+
+    /// Every file under `root`, as sorted paths relative to it with `/` separators.
+    fn walk(root: &Path) -> Vec<String> {
+        fn go(root: &Path, dir: &Path, out: &mut Vec<String>) {
+            for e in fs::read_dir(dir).unwrap() {
+                let p = e.unwrap().path();
+                if p.is_dir() {
+                    go(root, &p, out);
+                } else {
+                    let rel = p.strip_prefix(root).unwrap();
+                    out.push(
+                        rel.components()
+                            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                            .collect::<Vec<_>>()
+                            .join("/"),
+                    );
+                }
+            }
+        }
+        let mut out = Vec::new();
+        go(root, root, &mut out);
+        out.sort();
+        out
+    }
+
+    const GOLDEN: &str = include_str!("../tests/golden/scaffold-paths.txt");
+
+    #[test]
+    fn scaffold_paths_match_the_golden_file_and_the_default_tree() {
+        let golden: Vec<String> = GOLDEN.lines().map(String::from).collect();
+        assert_eq!(scaffold_paths(false), golden);
+        let root = scratch("paths-default").join("demo");
+        generate(&root, "demo", &MeltSource::default()).unwrap();
+        assert_eq!(walk(&root), scaffold_paths(false));
+        let _ = fs::remove_dir_all(root.parent().unwrap());
+    }
+
+    #[test]
+    fn backend_only_drops_exactly_the_web_crate() {
+        let mut expected = scaffold_paths(false);
+        expected.retain(|p| p != "crates/web/Cargo.toml" && p != "crates/web/src/lib.rs");
+        assert_eq!(scaffold_paths(true), expected);
+        let root = scratch("paths-backend").join("demo");
+        generate_with(&root, "demo", &MeltSource::default(), true).unwrap();
+        assert_eq!(walk(&root), scaffold_paths(true));
+        let ws = fs::read_to_string(root.join("Cargo.toml")).unwrap();
+        assert!(!ws.contains("crates/web"), "{ws}");
+        let tc = fs::read_to_string(root.join("rust-toolchain.toml")).unwrap();
+        assert!(!tc.contains("wasm32"), "{tc}");
+        let arch = fs::read_to_string(root.join("docs/architecture.md")).unwrap();
+        assert!(!arch.contains("crates/web"), "{arch}");
+        let _ = fs::remove_dir_all(root.parent().unwrap());
+    }
+
+    #[test]
+    fn adopt_skips_each_existing_path_and_records_it() {
+        let root = scratch("adopt-skip").join("acme");
+        fs::create_dir_all(root.join("docs")).unwrap();
+        fs::write(root.join("Cargo.toml"), "mine\n").unwrap();
+        fs::write(root.join("docs/prd.md"), "my prd\n").unwrap();
+        let skipped = adopt(&root, "acme", &MeltSource::default(), false).unwrap();
+        assert_eq!(skipped, ["Cargo.toml", "docs/prd.md"]);
+        assert_eq!(
+            fs::read_to_string(root.join("Cargo.toml")).unwrap(),
+            "mine\n"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("docs/prd.md")).unwrap(),
+            "my prd\n"
+        );
+        assert_eq!(walk(&root), scaffold_paths(false));
+        assert!(!root.join("Cargo.lock").exists());
+        let again = adopt(&root, "acme", &MeltSource::default(), false).unwrap();
+        let mut again_sorted = again.clone();
+        again_sorted.sort();
+        assert_eq!(again_sorted, scaffold_paths(false));
+        let _ = fs::remove_dir_all(root.parent().unwrap());
+    }
+
+    #[test]
+    fn adopt_refuses_a_missing_dir_and_a_file() {
+        let base = scratch("adopt-refuse");
+        assert!(adopt(&base.join("missing"), "acme", &MeltSource::default(), false).is_err());
+        fs::create_dir_all(&base).unwrap();
+        fs::write(base.join("file"), "x").unwrap();
+        assert!(adopt(&base.join("file"), "acme", &MeltSource::default(), false).is_err());
+        assert!(!base.join("missing").exists());
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
