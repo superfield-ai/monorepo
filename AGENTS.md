@@ -21,6 +21,7 @@ export PATH=~/.local/bin:~/.bun/bin:$PATH
 forgectl show --ready                # what is ready, in pick order (`forgectl show` is the whole plan, `forgectl next -n 3` the next three safe to run together)
 forgectl show-feature <id>           # criteria, test plan, handoff
 git worktree add ~/tmp/superfield-worktrees/monorepo/<name> -b feature/<id> main
+(cd blueprint && bun install --frozen-lockfile)   # once per fresh worktree, or the fast gate fails on a missing package
 bash scripts/ci-gates.sh fast        # before every commit, from the worktree
 ```
 
