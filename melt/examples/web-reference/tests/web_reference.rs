@@ -21,7 +21,8 @@ use std::time::{Duration, Instant};
 
 use chord_server_rs::server::{serve as serve_chord, BuildOpts};
 use chord_server_rs::vamp::{read_json, run_checks, Contract, Surface};
-use melt_auth::authenticator::{apply, Authenticator, RevocationStore};
+use melt_auth::authenticator::{apply, RevocationStore};
+use melt_auth::session::Sessions;
 use melt_auth::token::{generate_signing_key, Issuer, Verifier};
 use melt_core::{Config, Redacted};
 use melt_cred::kms::Kms;
@@ -277,11 +278,12 @@ async fn start_app(dist: &Path, pg: Option<(&TestPg, &str)>) -> Env {
         },
         tenant: TENANT.into(),
         telemetry,
-        authenticator: Authenticator::new(Verifier::new(keys.clone()), RevocationStore::new(pool)),
-        issuer,
-        session_ttl_secs: 600,
+        sessions: Sessions::new(issuer, Verifier::new(keys), RevocationStore::new(pool), 600)
+            .unwrap()
+            .with_cookie_name(SESSION_COOKIE)
+            .unwrap(),
     };
-    let app = App::new(cfg, Verifier::new(keys)).unwrap();
+    let app = App::new(cfg).unwrap();
 
     let mut server = Server::new(app.router());
     if let Some(exporter) = exporter.clone() {

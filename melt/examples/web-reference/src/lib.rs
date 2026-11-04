@@ -4,8 +4,9 @@
 //! - The bundle is the output of `web/tools/build.ts`. [`dist::Dist`] loads it. Content-hashed assets are
 //!   cached for good, the entry page never is, and every page carries a Content-Security-Policy with no
 //!   `unsafe-inline` and no `unsafe-eval` ([`App::csp`]). A violation is reported to `/csp-report`.
-//! - The API lives under `/api` on the same origin. A session is a `melt-auth` user token in an HttpOnly
-//!   cookie, checked against the revocation store on every request.
+//! - The API lives under `/api` on the same origin. A session is `melt_auth::session`: a signed user token in
+//!   an HttpOnly, Secure, SameSite=Strict cookie, checked against the revocation store on every request. The
+//!   app builds no token or cookie of its own.
 //! - `GET /api/record` calls one outside service. The credential for that service is stored as a `melt-cred`
 //!   envelope. The server opens it for the call and sends the record's public fields only. No secret reaches
 //!   the browser.
@@ -14,8 +15,8 @@
 //!   span observer the caller sets on the `melt_http::Server`.
 //!
 //! Limits, stated plainly: passwords come from the configuration as plain values and are compared in constant
-//! time, because `melt-auth` has no passkeys or password store yet. A restart ends every session when the
-//! signing key is generated at startup.
+//! time, because `melt-auth` has no password store and this example does not wire passkeys. A restart ends
+//! every session when the signing key is generated at startup.
 
 pub mod dist;
 mod form;
@@ -24,12 +25,16 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use dist::Dist;
-use melt_auth::authenticator::{AuthError, Authenticator};
+use melt_auth::authenticator::AuthError;
 use melt_auth::ratelimit::{BucketConfig, Decision, RateLimiter};
-use melt_auth::token::{Claims, IssueRequest, Issuer, TokenKind, Verifier};
+use melt_auth::session::Sessions;
+use melt_auth::token::Claims;
 use melt_core::Redacted;
 use melt_cred::kms::Kms;
-use melt_http::{full, header, Client, Request, Response, Router, SetCookie, StatusCode};
+use melt_http::{
+    clear_session_cookie, full, header, set_session_cookie, Client, Request, Response, Router,
+    StatusCode,
+};
 use melt_telemetry::client::{ClientTelemetry, Session};
 use serde_json::{json, Value};
 
@@ -74,9 +79,8 @@ pub struct AppConfig {
     /// The tenant of every session, for telemetry.
     pub tenant: String,
     pub telemetry: Arc<ClientTelemetry>,
-    pub issuer: Issuer,
-    pub authenticator: Authenticator,
-    pub session_ttl_secs: u64,
+    /// Browser sessions. Its cookie name must be [`SESSION_COOKIE`].
+    pub sessions: Sessions,
 }
 
 /// The origin part of a WebSocket address, for `connect-src`.
@@ -96,22 +100,23 @@ fn origin_of(ws: &str) -> Result<String, String> {
 
 pub struct App {
     cfg: AppConfig,
-    verifier: Verifier,
     csp: String,
     limiter: RateLimiter,
     reports: Mutex<Vec<String>>,
 }
 
 impl App {
-    pub fn new(cfg: AppConfig, verifier: Verifier) -> Result<Arc<App>, String> {
+    pub fn new(cfg: AppConfig) -> Result<Arc<App>, String> {
         if cfg.users.is_empty() {
             return Err("at least one user is required".into());
+        }
+        if cfg.sessions.cookie_name() != SESSION_COOKIE {
+            return Err(format!("the session cookie must be named {SESSION_COOKIE}"));
         }
         let chord_origin = origin_of(&cfg.chord_ws)?;
         let csp = build_csp(&chord_origin, cfg.dist.inline_script_hashes());
         Ok(Arc::new(App {
             cfg,
-            verifier,
             csp,
             limiter: RateLimiter::new(BucketConfig {
                 capacity: 5,
@@ -139,10 +144,8 @@ impl App {
     /// blocks, and `block_in_place` keeps it off the async workers.
     fn claims(&self, req: &Request) -> Option<Claims> {
         let token = req.cookie(SESSION_COOKIE)?;
-        let claims = self.verifier.verify(&token, now()).ok()?;
-        let principal =
-            tokio::task::block_in_place(|| self.cfg.authenticator.authenticate(&token)).ok()?;
-        (claims.kind == TokenKind::User && principal.has_scope(SCOPE)).then_some(claims)
+        let claims = tokio::task::block_in_place(|| self.cfg.sessions.authenticate(&token)).ok()?;
+        claims.scopes.iter().any(|s| s == SCOPE).then_some(claims)
     }
 
     fn user(&self, claims: &Claims) -> Option<&User> {
@@ -326,14 +329,7 @@ impl App {
         let Some(user) = matched else {
             return self.page(StatusCode::UNAUTHORIZED, self.cfg.dist.signin(true));
         };
-        let request = IssueRequest::new(
-            TokenKind::User,
-            &user.name,
-            self.cfg.session_ttl_secs,
-            now(),
-        )
-        .scopes(&[SCOPE]);
-        let Ok((token, _)) = self.cfg.issuer.issue(&request) else {
+        let Ok(session) = self.cfg.sessions.issue(&user.name, &[SCOPE]) else {
             return self.page(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 self.cfg.dist.signin(true),
@@ -347,9 +343,7 @@ impl App {
             header::CACHE_CONTROL,
             header::HeaderValue::from_static("no-store"),
         );
-        if let Some(cookie) = SetCookie::new(SESSION_COOKIE, &token) {
-            cookie.max_age(self.cfg.session_ttl_secs).apply(&mut res);
-        }
+        set_session_cookie(&mut res, &self.cfg.sessions, &session);
         self.headers(&mut res);
         res
     }
@@ -358,16 +352,13 @@ impl App {
         let Some(claims) = self.claims(req) else {
             return self.problem(StatusCode::UNAUTHORIZED, "a session is required");
         };
-        let revoked =
-            tokio::task::block_in_place(|| self.cfg.authenticator.revoke(&claims, "sign out"));
+        let revoked = tokio::task::block_in_place(|| self.cfg.sessions.revoke(&claims));
         if let Err(AuthError::StoreUnavailable(_)) = revoked {
             return self.problem(StatusCode::SERVICE_UNAVAILABLE, "try again");
         }
         let mut res = http::Response::new(melt_http::empty());
         *res.status_mut() = StatusCode::NO_CONTENT;
-        if let Some(cookie) = SetCookie::clear(SESSION_COOKIE) {
-            cookie.apply(&mut res);
-        }
+        clear_session_cookie(&mut res, &self.cfg.sessions);
         self.headers(&mut res);
         res
     }
@@ -480,12 +471,6 @@ fn build_csp(chord_origin: &str, inline_script_hashes: &[String]) -> String {
          connect-src 'self' {chord_origin}; form-action 'self'; base-uri 'none'; object-src 'none'; \
          frame-ancestors 'none'; report-uri {CSP_REPORT_ROUTE}"
     )
-}
-
-fn now() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
 }
 
 /// Equal bytes, in time that depends on the length only.
