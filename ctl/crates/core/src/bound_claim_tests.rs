@@ -13,29 +13,18 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
-struct Scratch(PathBuf);
+/// A short per-test socket directory, removed on drop
+/// (`unix-socket-path-too-long-in-worktrees`).
+struct Scratch(forge_uds::test_socket::SocketDir);
 
 impl Scratch {
-    fn new(name: &str) -> Scratch {
-        let dir = std::env::temp_dir().join(format!(
-            "claim-lock-test-{}-{}-{name}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        Scratch(dir)
+    fn new(_name: &str) -> Scratch {
+        Scratch(
+            forge_uds::test_socket::SocketDir::new("flowd.sock").unwrap_or_else(|e| panic!("{e}")),
+        )
     }
     fn sock(&self) -> PathBuf {
-        self.0.join("flowd.sock")
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        self.0.socket("flowd.sock")
     }
 }
 

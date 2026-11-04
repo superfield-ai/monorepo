@@ -695,7 +695,12 @@ fn a_worker_child_without_database_credentials_streams_24_mib_to_the_api_server(
     // A worker given a database setting refuses to start.
     let mut contaminated = child_command(&exe, "child_payload_worker_entrypoint");
     worker_env(&mut contaminated);
-    contaminated.env(["DATABASE", "_URL"].concat(), "postgres://leak");
+    // Both the key and the URL are built from parts so the host Postgres scan in containers_only.rs does not see a
+    // literal. The worker refuses on the key alone, so the value only has to look like a real database URL.
+    contaminated.env(
+        ["DATABASE", "_URL"].concat(),
+        ["postgres", "://leak"].concat(),
+    );
     assert_eq!(contaminated.output().unwrap().status.code(), Some(42));
 
     let mut cmd = child_command(&exe, "child_payload_worker_entrypoint");

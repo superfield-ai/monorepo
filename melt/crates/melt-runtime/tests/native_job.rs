@@ -221,16 +221,15 @@ fn a_source_volume_is_read_and_an_output_volume_is_written() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-fn socket_dir(tag: &str) -> std::path::PathBuf {
-    let d = std::env::temp_dir().join(format!("nj-{tag}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).unwrap();
-    d
+/// A short per-test socket directory, removed on drop: a worktree or `$TMPDIR` path is too long for a socket
+/// (`unix-socket-path-too-long-in-worktrees`).
+fn socket_dir() -> melt_test::socket::SocketDir {
+    melt_test::socket::SocketDir::new("fastenv.sock").unwrap_or_else(|e| panic!("{e}"))
 }
 
 #[test]
 fn a_dropped_connection_is_dialed_again_and_the_job_is_observed() {
-    let dir = socket_dir("rc");
+    let dir = socket_dir();
     let d = Dbl::new();
     let control = serve_controlled(&dir.join("f.sock"), Arc::new(d.clone())).unwrap();
     std::fs::write(dir.join("tok"), "t\n").unwrap();
@@ -253,12 +252,12 @@ fn a_dropped_connection_is_dialed_again_and_the_job_is_observed() {
             .count(),
         1
     );
-    let _ = std::fs::remove_dir_all(&dir);
+    drop(dir);
 }
 
 #[test]
 fn defeat_run_without_reconnect_a_dropped_connection_loses_the_job() {
-    let dir = socket_dir("nrc");
+    let dir = socket_dir();
     let d = Dbl::new();
     let control = serve_controlled(&dir.join("f.sock"), Arc::new(d.clone())).unwrap();
     std::fs::write(dir.join("tok"), "t\n").unwrap();
@@ -269,7 +268,7 @@ fn defeat_run_without_reconnect_a_dropped_connection_loses_the_job() {
     j.start(&spec).unwrap();
     control.drop_connections();
     assert!(j.observe("nrc-1").is_err(), "no reconnect, no observation");
-    let _ = std::fs::remove_dir_all(&dir);
+    drop(dir);
 }
 
 #[test]
@@ -344,9 +343,7 @@ fn defeat_run_a_weakened_profile_is_visible_in_the_provider_spec() {
 
 #[test]
 fn the_real_wire_client_runs_a_job_against_the_fixture_server() {
-    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
-        .join(format!("nj-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = socket_dir();
     let sock = dir.join("fastenv.sock");
     let token = dir.join("token");
     std::fs::write(&token, "job-token\n").unwrap();
@@ -376,5 +373,5 @@ fn the_real_wire_client_runs_a_job_against_the_fixture_server() {
             .count(),
         1
     );
-    let _ = std::fs::remove_dir_all(&dir);
+    drop(dir);
 }

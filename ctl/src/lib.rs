@@ -1274,6 +1274,9 @@ pub enum Commands {
         /// A file the command needs, committed in the same bootstrap commit (repeatable)
         #[arg(long = "include", value_name = "PATH")]
         include: Vec<String>,
+        /// The CI image written to `ci.image`. Required unless a layer already sets `ci.image` or `sandbox.image`
+        #[arg(long = "image", value_name = "IMAGE")]
+        image: Option<String>,
     },
     /// Show the current CI command
     ShowCiCommand,

@@ -1,12 +1,17 @@
 //! `bootstrap-ci-lands-script-and-trunk`: `bootstrap-ci --include` commits the
 //! CI script with the first config, records the trunk it ran on, refuses a
 //! path it cannot commit, and warns when the command names a script trunk
-//! lacks. Every case drives the real binary in a scratch repository.
+//! lacks, and (`consumer-melt-ci-image`) refuses a config no layer gives an
+//! image, unless `--image` supplies one. Every case drives the real binary in a scratch repository.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use crate::support;
+
+/// A digest-pinned image reference, as a consumer copies it into `ci.image`.
+const IMAGE: &str =
+    "ghcr.io/example/melt-ci@sha256:0000000000000000000000000000000000000000000000000000000000000001";
 
 fn scratch(name: &str) -> PathBuf {
     let root = std::env::temp_dir().join(format!(
@@ -95,6 +100,8 @@ fn include_lands_the_script_and_the_trunk_in_one_bootstrap_commit() {
             "bootstrap-ci",
             "--include",
             "scripts/ci-gates.sh",
+            "--image",
+            IMAGE,
             "bash scripts/ci-gates.sh ci",
         ],
     );
@@ -202,7 +209,16 @@ fn an_untracked_file_not_included_still_makes_the_checkout_dirty() {
 fn a_command_naming_an_absent_script_warns() {
     let root = scratch("warn");
     let repo = consumer(&root);
-    let out = forgectl(&repo, &root, &["bootstrap-ci", "bash scripts/absent.sh ci"]);
+    let out = forgectl(
+        &repo,
+        &root,
+        &[
+            "bootstrap-ci",
+            "--image",
+            IMAGE,
+            "bash scripts/absent.sh ci",
+        ],
+    );
     assert!(
         out.status.success(),
         "{}{}",
@@ -228,7 +244,12 @@ fn a_command_naming_a_script_already_on_trunk_does_not_warn() {
     let out = forgectl(
         &repo,
         &root,
-        &["bootstrap-ci", "bash ./scripts/ci-gates.sh"],
+        &[
+            "bootstrap-ci",
+            "--image",
+            IMAGE,
+            "bash ./scripts/ci-gates.sh",
+        ],
     );
     assert!(
         out.status.success(),
@@ -241,5 +262,117 @@ fn a_command_naming_a_script_already_on_trunk_does_not_warn() {
         "{}",
         text(&out.stderr)
     );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The `ci.image` value a rendered `.forgectl.yaml` holds, quotes taken off.
+fn ci_image_key(file: &str) -> Option<String> {
+    let mut in_ci = false;
+    for line in file.lines() {
+        if !line.starts_with(' ') && !line.is_empty() {
+            in_ci = line.trim_end() == "ci:";
+            continue;
+        }
+        if in_ci {
+            if let Some(v) = line.trim().strip_prefix("image:") {
+                return Some(v.trim().trim_matches(|c| c == '\'' || c == '"').to_string());
+            }
+        }
+    }
+    None
+}
+
+/// `consumer-melt-ci-image`: with no image named by `--image` or any config
+/// layer, the bootstrap refuses by naming `ci.image`, and writes and commits
+/// nothing. With `--image` it writes that image to `ci.image`.
+#[test]
+fn no_image_is_refused_and_image_writes_ci_image() {
+    let root = scratch("image");
+    let repo = consumer(&root);
+    write_script(&repo);
+    let out = forgectl(
+        &repo,
+        &root,
+        &[
+            "bootstrap-ci",
+            "--include",
+            "scripts/ci-gates.sh",
+            "bash scripts/ci-gates.sh ci",
+        ],
+    );
+    assert!(
+        !out.status.success(),
+        "bootstrap-ci with no image succeeded: {}{}",
+        text(&out.stdout),
+        text(&out.stderr)
+    );
+    let err = text(&out.stderr);
+    assert!(err.contains("ci.image") && err.contains("--image"), "{err}");
+    assert!(
+        !repo.join(".forgectl.yaml").exists(),
+        "a config was written"
+    );
+    assert_eq!(sh(&repo, "git rev-list --count HEAD"), "1");
+
+    // An empty --image is no image.
+    let empty = forgectl(
+        &repo,
+        &root,
+        &[
+            "bootstrap-ci",
+            "--image",
+            " ",
+            "bash scripts/ci-gates.sh ci",
+        ],
+    );
+    assert!(!empty.status.success(), "{}", text(&empty.stdout));
+    assert!(!repo.join(".forgectl.yaml").exists());
+
+    let out = forgectl(
+        &repo,
+        &root,
+        &[
+            "bootstrap-ci",
+            "--include",
+            "scripts/ci-gates.sh",
+            "--image",
+            IMAGE,
+            "bash scripts/ci-gates.sh ci",
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "{}{}",
+        text(&out.stdout),
+        text(&out.stderr)
+    );
+    let file = sh(&repo, "git show main:.forgectl.yaml");
+    assert_eq!(ci_image_key(&file).as_deref(), Some(IMAGE), "{file}");
+    assert_eq!(sh(&repo, "git rev-list --count HEAD"), "2");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// An operator layer that already sets `sandbox.image` gives run-ci an image,
+/// so the bootstrap needs no `--image` and writes no `ci.image` of its own.
+#[test]
+fn an_operator_sandbox_image_satisfies_the_bootstrap() {
+    let root = scratch("operator-image");
+    let repo = consumer(&root);
+    let config = root.join("config/forgectl");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(
+        config.join("config.yaml"),
+        format!("sandbox:\n  image: '{IMAGE}'\n"),
+    )
+    .unwrap();
+    let out = forgectl(&repo, &root, &["bootstrap-ci", "true"]);
+    assert!(
+        out.status.success(),
+        "{}{}",
+        text(&out.stdout),
+        text(&out.stderr)
+    );
+    let file = sh(&repo, "git show main:.forgectl.yaml");
+    assert_ne!(ci_image_key(&file).as_deref(), Some(IMAGE), "{file}");
     let _ = std::fs::remove_dir_all(&root);
 }

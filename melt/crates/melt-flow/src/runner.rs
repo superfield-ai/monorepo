@@ -57,7 +57,8 @@ pub struct Lease {
     pub scope: String,
 }
 
-/// Scoped, short-lived credentials. The production adapter is the credential orchestration of `melt-runtime`.
+/// Scoped, short-lived credentials. `lease_broker::LeaseBroker` adapts the melt-cred lease store. Wiring it into
+/// the credential orchestration of `melt-runtime` is not built.
 pub trait CredentialBroker: Sync {
     fn lease(&self, scope: &str, deployment: &str) -> Result<Lease, String>;
     fn revoke(&self, lease: &Lease);
