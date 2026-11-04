@@ -17,7 +17,8 @@
 //   - opencode: a custom provider in the config file of its private HOME (`@ai-sdk/openai-compatible`, a `baseURL`,
 //     no key). Wire: OpenAI chat completions over SSE. Runs offline with an empty HOME. Tested.
 //   - codex: `-c model_providers.det={base_url=..., wire_api="responses", requires_openai_auth=false}`. Wire: OpenAI
-//     responses over SSE. No key, no auth.json. Runs offline with an empty CODEX_HOME. Tested.
+//     responses over SSE. No key, no auth.json. Runs offline with an empty CODEX_HOME once `-c features.plugins=false`
+//     stops its start-up fetch of github.com/openai/plugins.git (0.166.0). Tested.
 //   - claude: with a login it contacts api.anthropic.com and platform.claude.com to validate the token, and with an
 //     API key the native sandbox refuses it by name (`raw-key-client`). With neither it exits at once, not logged
 //     in. Not observed: the turn needs a real account. This file asserts the not-logged-in exit, not a turn.
@@ -352,7 +353,14 @@ fn vendor_job(vendor: &str, bin: &Path, base_url: &str) -> (Vec<String>, Vec<(St
                 ]
                 .map(String::from),
             );
+            // codex 0.166 starts a background `git fetch` of github.com/openai/plugins.git into
+            // CODEX_HOME/.tmp on every run, and that git outlives codex as an orphan. On a slow
+            // or loaded link it was still running when the leak check looked, and the check
+            // rightly named it (`tests-flaky-under-load`). The turn needs no plugins, so the
+            // fetch is switched off rather than waited for.
             a.extend([
+                "-c".into(),
+                "features.plugins=false".into(),
                 "-c".into(),
                 "model_provider=\"det\"".into(),
                 "-c".into(),
