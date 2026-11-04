@@ -4,14 +4,18 @@
 //! `shamir` (M-of-N key splitting with checksummed shares and a verifier) and
 //! `assembly` (a time-bounded, audited session that rebuilds a key once, for one use).
 //! `ccsd` (a client for the CCSD `ccsd` daemon: P-256 key create, inspect, and sign over its socket). It links `ccsd-protocol` for the wire format.
-//! Not built yet: leases, revocation, audit log, the local socket, Vault and Bitwarden import.
+//! `lease` (scoped, short-lived leases on secrets held sealed under the KMS, bound to a kernel uid, with expiry and
+//! revoke) and `socket` (the local Unix socket that serves leases and identifies each peer by `SO_PEERCRED`).
+//! Not built yet: a durable audit log, Vault and Bitwarden import.
 
 pub mod assembly;
 pub mod ccsd;
 pub mod keyfile;
 pub mod kms;
+pub mod lease;
 pub mod policy;
 pub mod shamir;
+pub mod socket;
 
 // Plan: melt-runtime-credential-orchestration, ccsd-bind-session-to-container, ccsd-container-log-adapter
 // Intent: Melt composes starts but CCSD owns activation and monitor authority; consumers read one contract.
