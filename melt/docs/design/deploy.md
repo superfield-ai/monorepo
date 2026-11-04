@@ -163,6 +163,8 @@ Neither file holds a secret.
 
 ## Operator order for a new host
 
+`melt new` writes this order as `deploy/database.yaml`, `deploy/deploy.yaml` and `docs/deploy.md` (`docs/design/new.md`, "The deploy spec").
+
 1. `melt deploy` a spec with the database alone. Its admin password is a mounted secret.
 2. `melt init-host` against that database. It creates the application roles and writes their passwords as files (`db/<role>.password`) and the key file (`kms/master.keys`).
 3. `melt deploy` the full spec. A job with `after: <database>` seeds the schema as the admin role, once the database is healthy in the same run. The services read their role's password file. The database is unchanged, so it is left alone.

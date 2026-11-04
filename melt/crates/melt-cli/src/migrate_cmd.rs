@@ -8,7 +8,9 @@
 //!
 //! The seed file is JSON, see `melt_data::seed::parse_seed`. Connection settings come from the environment, never
 //! from arguments: `MELT_DB_HOST`, `MELT_DB_PORT`, `MELT_DB_USER`, `MELT_DB_PASSWORD`, `MELT_DB_NAME`. Seed with
-//! the admin role. Data moves are code (`melt_data::moves`), so the application runs them from its own job, and
+//! the admin role. `MELT_DB_PASSWORD_FILE` names a file that holds the password instead. It is the `_FILE` form a
+//! `melt deploy` job uses, since a deploy spec refuses a password in `env` (`docs/design/deploy.md`). It wins when
+//! both are set. Data moves are code (`melt_data::moves`), so the application runs them from its own job, and
 //! `status` shows how far they have got.
 
 use melt_core::Redacted;
@@ -19,15 +21,29 @@ use std::time::Duration;
 
 const DEFAULT_FILE: &str = "db/seed.json";
 
-fn settings(env: &dyn Fn(&str) -> Option<String>) -> Result<ConnectOptions, String> {
+fn settings(
+    env: &dyn Fn(&str) -> Option<String>,
+    read: &dyn Fn(&str) -> Result<String, String>,
+) -> Result<ConnectOptions, String> {
     let get = |k: &str| env(k).ok_or_else(|| format!("{k} is not set"));
+    let password = match env("MELT_DB_PASSWORD_FILE") {
+        // The first line of the file, as `initdb --pwfile` reads it, so a trailing newline is not part of it.
+        Some(path) => read(&path)
+            .map_err(|e| format!("MELT_DB_PASSWORD_FILE: {e}"))?
+            .lines()
+            .next()
+            .filter(|l| !l.is_empty())
+            .ok_or_else(|| format!("MELT_DB_PASSWORD_FILE: {path} holds no password"))?
+            .to_string(),
+        None => get("MELT_DB_PASSWORD").map_err(|e| format!("{e} (or MELT_DB_PASSWORD_FILE)"))?,
+    };
     Ok(ConnectOptions {
         host: get("MELT_DB_HOST")?,
         port: get("MELT_DB_PORT")?
             .parse()
             .map_err(|_| "MELT_DB_PORT is not a port number".to_string())?,
         user: get("MELT_DB_USER")?,
-        password: Redacted::new(get("MELT_DB_PASSWORD")?),
+        password: Redacted::new(password),
         database: get("MELT_DB_NAME")?,
         timeout: Some(Duration::from_secs(30)),
         statement_timeout: None,
@@ -56,7 +72,7 @@ pub fn cli(
     let path = seed_file(rest).map_err(usage)?;
     let text = read(path).map_err(usage)?;
     let seed = seed::parse_seed(&text).map_err(|e| (2, format!("{path}: {e}")))?;
-    let opts = settings(env).map_err(usage)?;
+    let opts = settings(env, read).map_err(usage)?;
     let mut conn = Connection::connect(&opts).map_err(|e| (1, format!("cannot connect: {e}")))?;
     let fail = |e: SeedError| (1, e.to_string());
 
@@ -140,5 +156,44 @@ mod tests {
         let ok = |_: &str| Ok(r#"{"version":1,"statements":[]}"#.to_string());
         let e = cli(&args(&["seed"]), &no_env, &ok).unwrap_err();
         assert!(e.1.contains("MELT_DB_HOST"), "{}", e.1);
+    }
+
+    /// `MELT_DB_PASSWORD_FILE` reads the password from a file, so a deploy job can pass it as a mounted secret.
+    #[test]
+    fn the_password_file_is_read_and_wins_over_the_variable() {
+        let env = |k: &str| match k {
+            "MELT_DB_HOST" => Some("127.0.0.1".to_string()),
+            "MELT_DB_PORT" => Some("5432".to_string()),
+            "MELT_DB_USER" | "MELT_DB_NAME" => Some("postgres".to_string()),
+            "MELT_DB_PASSWORD" => Some("from-env".to_string()),
+            "MELT_DB_PASSWORD_FILE" => Some("/run/secrets/pgpass".to_string()),
+            _ => None,
+        };
+        let read = |p: &str| {
+            assert_eq!(p, "/run/secrets/pgpass");
+            Ok("from-file\n".to_string())
+        };
+        let opts = settings(&env, &read).unwrap();
+        assert_eq!(opts.password.expose(), "from-file");
+        // Without the file variable, the plain variable is used.
+        let plain = |k: &str| {
+            if k == "MELT_DB_PASSWORD_FILE" {
+                None
+            } else {
+                env(k)
+            }
+        };
+        assert_eq!(
+            settings(&plain, &no_file).unwrap().password.expose(),
+            "from-env"
+        );
+        // An unreadable or empty file is an error, never a fallback to the variable.
+        assert!(settings(&env, &no_file)
+            .unwrap_err()
+            .contains("MELT_DB_PASSWORD_FILE"));
+        let empty = |_: &str| Ok(String::new());
+        assert!(settings(&env, &empty)
+            .unwrap_err()
+            .contains("holds no password"));
     }
 }

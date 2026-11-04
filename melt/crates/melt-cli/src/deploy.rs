@@ -747,7 +747,7 @@ impl Spec {
     /// service in listed order. With `after`, each step waits for the steps it names, and otherwise the listed
     /// order (jobs before services) decides: the next step is always the first listed one whose `after` are done.
     /// Refuses a self-reference, a repeated name, an unknown name, and a cycle, naming the names involved.
-    fn order(&self) -> Result<Vec<Step>, String> {
+    pub(crate) fn order(&self) -> Result<Vec<Step>, String> {
         let all: Vec<(Step, &Workload)> = (0..self.jobs.len())
             .map(|i| (Step::Job(i), &self.jobs[i]))
             .chain((0..self.services.len()).map(|i| (Step::Service(i), &self.services[i])))

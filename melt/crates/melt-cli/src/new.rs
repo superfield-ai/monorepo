@@ -1,6 +1,7 @@
 //! `melt new <name>`: writes the blueprint layout for a new app (ARCH-A-001, IMPL-ARCH-RS-011).
-//! M0 scope: layout, docs stubs, toolchain pin, ledger. CI is GitHub Actions by default, or forgectl with `--ci forgectl`. The deploy spec for `melt deploy`
-//! on melt-runtime arrives in M9.
+//! M0 scope: layout, docs stubs, toolchain pin, ledger. CI is GitHub Actions by default, or forgectl with `--ci forgectl`.
+//! The deploy specs for `melt deploy` (`deploy/database.yaml`, `deploy/deploy.yaml`) and the first-deploy guide
+//! (`docs/deploy.md`) are written too (`docs/design/new.md`, "The deploy spec").
 
 use std::fs;
 use std::io;
@@ -67,6 +68,12 @@ const PR_TEMPLATE: &str = include_str!("../templates/PULL_REQUEST_TEMPLATE.md");
 /// `--ci forgectl`: forgectl's repository config and the gate script its `ci.command` runs, in place of `.github/`.
 const FORGECTL_CONFIG: &str = include_str!("../templates/forgectl.yaml");
 const CI_GATES: &str = include_str!("../templates/ci-gates.sh");
+/// The full deploy spec: initdb, postgres, seed, server and worker, ordered by `after`. `__NAME__` is the app name.
+const DEPLOY_SPEC: &str = include_str!("../templates/deploy.yaml");
+/// Step 1 of the first deploy: the database alone, with the same initdb and postgres entries as `DEPLOY_SPEC`.
+const DEPLOY_DATABASE: &str = include_str!("../templates/deploy-database.yaml");
+/// The app's `docs/deploy.md`: the first deploy end to end, `melt init-host` included.
+const DEPLOY_GUIDE: &str = include_str!("../templates/deploy-guide.md");
 
 /// Where a generated app runs its CI. `Github` writes `.github/` (workflows, ruleset, pull request template) and is the
 /// default. `Forgectl` writes `.forgectl.yaml` and `scripts/ci-gates.sh` and no `.github/` path.
@@ -312,6 +319,18 @@ fn files(
             add("scripts/ci-gates.sh".into(), CI_GATES.into());
         }
     }
+    add(
+        "deploy/database.yaml".into(),
+        DEPLOY_DATABASE.replace("__NAME__", name),
+    );
+    add(
+        "deploy/deploy.yaml".into(),
+        DEPLOY_SPEC.replace("__NAME__", name),
+    );
+    add(
+        "docs/deploy.md".into(),
+        DEPLOY_GUIDE.replace("__NAME__", name),
+    );
     let starter = crate::runbook::emit("upgrade").map_err(io::Error::other)?;
     add("runbooks/upgrade.yaml".into(), starter);
     Ok(out)
@@ -796,5 +815,231 @@ mod tests {
         fs::create_dir_all(&root).unwrap();
         assert!(generate(&root, "demo", &MeltSource::default()).is_err());
         let _ = fs::remove_dir_all(&root);
+    }
+
+    // ---------------------------------------------------------------------------------------------------------------
+    // The deploy spec (`docs/design/new.md`, "The deploy spec")
+    // ---------------------------------------------------------------------------------------------------------------
+
+    use crate::deploy::{looks_secret, Spec, Step, Workload};
+
+    /// What the scaffold promises about order, as (runs first, runs later). Each pair must hold in the order
+    /// `melt deploy` derives, and must be fixed by `after` edges rather than by where a workload is listed.
+    const PROMISED_ORDER: [(&str, &str); 4] = [
+        ("initdb", "seed"),
+        ("postgres", "seed"),
+        ("seed", "server"),
+        ("server", "worker"),
+    ];
+
+    /// Generates `demo` and returns the app root and its parsed `deploy/deploy.yaml`.
+    fn generated_spec(tag: &str) -> (std::path::PathBuf, Spec) {
+        let root = scratch(tag).join("demo");
+        generate(&root, "demo", &MeltSource::default()).unwrap();
+        let path = root.join("deploy/deploy.yaml");
+        assert!(path.is_file(), "{} was not written", path.display());
+        let text = fs::read_to_string(&path).unwrap();
+        let spec = Spec::parse(&text).unwrap_or_else(|e| panic!("deploy/deploy.yaml: {e}"));
+        (root, spec)
+    }
+
+    fn workloads(spec: &Spec) -> impl Iterator<Item = &Workload> {
+        spec.jobs.iter().chain(&spec.services)
+    }
+
+    fn step_name(spec: &Spec, step: Step) -> &str {
+        match step {
+            Step::Job(i) => &spec.jobs[i].name,
+            Step::Service(i) => &spec.services[i].name,
+        }
+    }
+
+    /// Whether `later` waits for `first` through a chain of `after` edges.
+    fn waits_for(spec: &Spec, later: &str, first: &str) -> bool {
+        let mut stack = vec![later.to_string()];
+        let mut seen = std::collections::BTreeSet::new();
+        while let Some(n) = stack.pop() {
+            if !seen.insert(n.clone()) {
+                continue;
+            }
+            let Some(w) = workloads(spec).find(|w| w.name == n) else {
+                continue;
+            };
+            if w.after.iter().any(|a| a == first) {
+                return true;
+            }
+            stack.extend(w.after.iter().cloned());
+        }
+        false
+    }
+
+    /// Every way the spec breaks `PROMISED_ORDER`: a pair out of order in the derived order, or a pair that holds
+    /// only because of where the workloads are listed. Empty means the promise holds.
+    fn order_violations(spec: &Spec) -> Vec<String> {
+        let order: Vec<&str> = match spec.order() {
+            Ok(o) => o.into_iter().map(|s| step_name(spec, s)).collect(),
+            Err(e) => return vec![e],
+        };
+        let at = |n: &str| order.iter().position(|o| *o == n);
+        let mut out = Vec::new();
+        for (first, later) in PROMISED_ORDER {
+            match (at(first), at(later)) {
+                (Some(a), Some(b)) if a < b => {}
+                _ => out.push(format!("{first} does not run before {later}: {order:?}")),
+            }
+            if !waits_for(spec, later, first) {
+                out.push(format!("no after edge makes {later} wait for {first}"));
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn the_deploy_spec_is_written_and_the_deploy_validator_accepts_it() {
+        let (root, spec) = generated_spec("deploy-parse");
+        assert_eq!(spec.release, "demo-1");
+        let mut names: Vec<&str> = workloads(&spec).map(|w| w.name.as_str()).collect();
+        names.sort();
+        assert_eq!(names, ["initdb", "postgres", "seed", "server", "worker"]);
+        // The app name replaces every placeholder.
+        let text = fs::read_to_string(root.join("deploy/deploy.yaml")).unwrap();
+        assert!(!text.contains("__NAME__"));
+        let guide = fs::read_to_string(root.join("docs/deploy.md")).unwrap();
+        assert!(!guide.contains("__NAME__"));
+        assert!(guide.contains("melt init-host"), "{guide}");
+        // The database stage parses too, and its two entries are exactly the full spec's, so the full deploy finds
+        // the database unchanged and leaves it alone.
+        let db = Spec::parse(&fs::read_to_string(root.join("deploy/database.yaml")).unwrap())
+            .unwrap_or_else(|e| panic!("deploy/database.yaml: {e}"));
+        assert_eq!(db.jobs, spec.jobs[..1]);
+        assert_eq!(db.services, spec.services[..1]);
+        assert_eq!((&db.root, &db.cgroup), (&spec.root, &spec.cgroup));
+        // The Postgres image is the one melt's own Postgres tests pin.
+        assert_eq!(spec.services[0].image, melt_runtime::testpg::IMAGE);
+        let _ = fs::remove_dir_all(root.parent().unwrap());
+    }
+
+    #[test]
+    fn the_deploy_spec_runs_the_database_then_seed_then_server_then_worker() {
+        let (root, spec) = generated_spec("deploy-order");
+        assert_eq!(order_violations(&spec), Vec::<String>::new());
+        let order: Vec<&str> = spec
+            .order()
+            .unwrap()
+            .into_iter()
+            .map(|s| step_name(&spec, s))
+            .collect();
+        assert_eq!(order, ["initdb", "postgres", "seed", "server", "worker"]);
+        let _ = fs::remove_dir_all(root.parent().unwrap());
+    }
+
+    /// Defeat run: removing any one `after` edge from the template breaks the order check, so the order is fixed by
+    /// the edges and not by where the workloads happen to be listed.
+    #[test]
+    fn removing_any_after_edge_fails_the_order_check() {
+        let text = DEPLOY_SPEC.replace("__NAME__", "demo");
+        let edges: Vec<&str> = text
+            .lines()
+            .filter(|l| l.trim_start().starts_with("after:"))
+            .collect();
+        assert_eq!(edges.len(), 4, "{edges:?}");
+        for edge in edges {
+            let broken = text.replacen(&format!("{edge}\n"), "", 1);
+            assert_ne!(broken, text);
+            let spec = Spec::parse(&broken).unwrap_or_else(|e| panic!("without {edge:?}: {e}"));
+            assert!(
+                !order_violations(&spec).is_empty(),
+                "the order check passed without {edge:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_deploy_spec_holds_no_secret_and_mounts_every_secret_from_a_host_file() {
+        let (root, spec) = generated_spec("deploy-secrets");
+        let mut secrets = 0;
+        for w in workloads(&spec) {
+            for (k, v) in &w.env {
+                assert!(!looks_secret(k), "{}: env key {k} looks secret", w.name);
+                assert!(
+                    !looks_secret(v),
+                    "{}: env value {k}={v} looks secret",
+                    w.name
+                );
+                if k.ends_with("_FILE") {
+                    let name = v
+                        .strip_prefix(&format!("{}/", crate::deploy::SECRETS_TARGET))
+                        .unwrap_or_else(|| panic!("{}: {k} is not a mounted secret path", w.name));
+                    assert!(w.secrets.contains_key(name), "{}: {k} names {name}", w.name);
+                }
+            }
+            for (name, host) in &w.secrets {
+                assert!(
+                    host.is_absolute(),
+                    "{}: secret {name} is not a host file path",
+                    w.name
+                );
+                assert!(host.file_name().is_some(), "{}: secret {name}", w.name);
+                secrets += 1;
+            }
+            if let Some(h) = &w.health {
+                if let Some(s) = &h.password_secret {
+                    assert!(w.secrets.contains_key(s), "{}: health reads {s}", w.name);
+                }
+            }
+        }
+        assert!(secrets > 0, "the spec mounts no secret");
+        let _ = fs::remove_dir_all(root.parent().unwrap());
+    }
+
+    /// The Limits of `docs/design/deploy.md`: every workload is on the host network, and the release runs on one host,
+    /// so every address the spec names is 127.0.0.1.
+    #[test]
+    fn the_deploy_spec_uses_the_host_network_and_names_one_host() {
+        let (root, spec) = generated_spec("deploy-host");
+        let mut hosts = std::collections::BTreeSet::new();
+        for w in workloads(&spec) {
+            assert_eq!(format!("{:?}", w.network), "Host", "{}", w.name);
+            for (k, v) in &w.env {
+                let rest = v.split_once("://").map_or(v.as_str(), |(_, r)| r);
+                if k.ends_with("_HOST") || k.ends_with("_ADDR") || k.ends_with("_URL") {
+                    hosts.insert(rest.split([':', '/']).next().unwrap().to_string());
+                }
+            }
+            for a in w.args.iter().flatten() {
+                if let Some(h) = a.strip_prefix("listen_addresses=") {
+                    hosts.insert(h.to_string());
+                }
+            }
+        }
+        assert_eq!(hosts.into_iter().collect::<Vec<_>>(), ["127.0.0.1"]);
+        let text = fs::read_to_string(root.join("deploy/deploy.yaml")).unwrap();
+        assert!(
+            text.contains("host network") && text.contains("one host"),
+            "{text}"
+        );
+        let _ = fs::remove_dir_all(root.parent().unwrap());
+    }
+
+    /// Every CI mode and `--backend-only` writes the deploy files.
+    #[test]
+    fn every_mode_writes_the_deploy_files() {
+        for (backend_only, ci) in [(true, CiMode::Github), (false, CiMode::Forgectl)] {
+            let paths: Vec<String> = files("demo", &MeltSource::default(), backend_only, ci)
+                .unwrap()
+                .into_iter()
+                .map(|(p, _)| p)
+                .collect();
+            for p in [
+                "deploy/database.yaml",
+                "deploy/deploy.yaml",
+                "docs/deploy.md",
+            ] {
+                assert!(
+                    paths.iter().any(|x| x == p),
+                    "{p} with {backend_only} {ci:?}"
+                );
+            }
+        }
     }
 }
