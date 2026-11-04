@@ -26,6 +26,12 @@ fn settings(
     read: &dyn Fn(&str) -> Result<String, String>,
 ) -> Result<ConnectOptions, String> {
     let get = |k: &str| env(k).ok_or_else(|| format!("{k} is not set"));
+    // The same order as the fields below, so a missing setting is named in a stable order.
+    let host = get("MELT_DB_HOST")?;
+    let port = get("MELT_DB_PORT")?
+        .parse()
+        .map_err(|_| "MELT_DB_PORT is not a port number".to_string())?;
+    let user = get("MELT_DB_USER")?;
     let password = match env("MELT_DB_PASSWORD_FILE") {
         // The first line of the file, as `initdb --pwfile` reads it, so a trailing newline is not part of it.
         Some(path) => read(&path)
@@ -38,11 +44,9 @@ fn settings(
         None => get("MELT_DB_PASSWORD").map_err(|e| format!("{e} (or MELT_DB_PASSWORD_FILE)"))?,
     };
     Ok(ConnectOptions {
-        host: get("MELT_DB_HOST")?,
-        port: get("MELT_DB_PORT")?
-            .parse()
-            .map_err(|_| "MELT_DB_PORT is not a port number".to_string())?,
-        user: get("MELT_DB_USER")?,
+        host,
+        port,
+        user,
         password: Redacted::new(password),
         database: get("MELT_DB_NAME")?,
         timeout: Some(Duration::from_secs(30)),
