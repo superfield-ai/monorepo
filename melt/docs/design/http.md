@@ -120,6 +120,8 @@ Each refusal has a named reason in `Refusal`. A client sees only 401.
 
 Tests: `crates/melt-auth/tests/enrollment.rs` covers the accept path through sign-in, each refusal above with a fixed clock for expiry, the hash at rest, and a race of two finishes with one grant over five rounds. `crates/melt-http/tests/session_cookie.rs` (`an_operator_grant_enrolls_a_first_passkey_over_http_and_it_signs_in`) enrolls over HTTP with `SoftAuthenticator`, then signs in. `crates/melt-runbook/tests/enrollment_grant.rs` covers the operator path and its refusals.
 
+Defeat runs, 4 November 2026: with the step that marks the grant used removed, `a_reused_grant_is_refused` fails because the second enrollment succeeds. With the subject check removed, `a_grant_for_another_subject_is_refused` fails because alice enrolls with bob's grant.
+
 ## Client
 
 `melt_http::Client` is `hyper-util`'s pooled client over `hyper-rustls`. Melt's layer sets `traceparent`, `x-request-id`, and the bearer token. One deadline covers the whole call. Trust is the authorities the caller passes as PEM, with no system roots. The detail is in `docs/decisions.md`, 2026-10-09, melt-http's client.
