@@ -2616,7 +2616,7 @@ mod tests {
     /// A spec of two services, `api` and `db`, with `api_extra` and `db_extra` added to each entry.
     fn two(api_extra: &str, db_extra: &str) -> Result<Spec, String> {
         Spec::parse(&format!(
-            "release: r1\nruntime:\n  root: /srv/melt\n  cgroup: /sys/fs/cgroup/melt\nservices:\n  - name: db\n    image: db@{DIGEST}\n    health: {{kind: tcp, port: 5432}}\n{db_extra}  - name: api\n    image: api@{DIGEST}\n    health: {{kind: http, port: 8080, path: /healthz}}\n{api_extra}"
+            "release: r1\nruntime:\n  root: /srv/melt\n  cgroup: /sys/fs/cgroup/melt\nservices:\n  - name: db\n    image: db@{DIGEST}\n    health: {{kind: tcp, port: 7000}}\n{db_extra}  - name: api\n    image: api@{DIGEST}\n    health: {{kind: http, port: 8080, path: /healthz}}\n{api_extra}"
         ))
     }
 
@@ -2637,7 +2637,7 @@ mod tests {
         assert_eq!(rs.peers, vec!["db".to_string()]);
         // A job may join the bridge too, so a seed job reaches the database it seeds.
         let with_job = Spec::parse(&format!(
-            "release: r1\nruntime:\n  root: /srv/melt\n  cgroup: /sys/fs/cgroup/melt\njobs:\n  - name: seed\n    image: db@{DIGEST}\n    network: bridge\n    peers: [db]\nservices:\n  - name: db\n    image: db@{DIGEST}\n    network: bridge\n    health: {{kind: tcp, port: 5432}}\n"
+            "release: r1\nruntime:\n  root: /srv/melt\n  cgroup: /sys/fs/cgroup/melt\njobs:\n  - name: seed\n    image: db@{DIGEST}\n    network: bridge\n    peers: [db]\nservices:\n  - name: db\n    image: db@{DIGEST}\n    network: bridge\n    health: {{kind: tcp, port: 7000}}\n"
         ))
         .unwrap();
         assert_eq!(with_job.jobs[0].peers, vec!["db".to_string()]);
