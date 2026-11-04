@@ -7,7 +7,7 @@
 
 // Plan: melt-agent-flow-runtime
 // Intent: first subset of application-owned graph semantics (see docs/prototypes/hero-pass/coverage.md).
-// Status: runner, durable journal and fixture adapters built. The flowd wire adapter and the melt-runtime provider
+// Status: runner, durable journal, fixture adapters and the melt-cred lease broker (`lease_broker`) built. The flowd wire adapter and the melt-runtime provider
 // adapter are not built (see melt/docs/architecture.md, "melt-flow").
 pub mod fixture;
 pub mod flowd;
@@ -18,5 +18,6 @@ pub mod pb {
     include!("pb/flowd.v2.rs");
 }
 pub mod journal;
+pub mod lease_broker;
 pub mod runner;
 pub mod runtime;

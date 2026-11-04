@@ -197,6 +197,20 @@ assert_match "melt-auth status names the session and passkey modules" \
 assert_absent "melt triage AUTH row does not list passkeys and cookies as open" \
   "^\| AUTH \|[^|]*\|[^|]*\| Passkeys and cookies\." "$MELT_TRIAGE"
 
+# --- melt/docs: melt-cred leases and socket (melt-cred-leases-and-local-socket)
+
+# Leases, revoke and the local socket are built. The melt-cred status row and
+# the crate header must not say they are pending, and both name the modules.
+MELT_CRED_LIB="melt/crates/melt-cred/src/lib.rs"
+assert_absent "melt-cred status does not say leases or the socket are pending" \
+  "^\| .melt-cred. \|.*(leases|local socket)[^|]*pending" "$MELT_ARCH"
+assert_match "melt-cred status names the lease and socket modules" \
+  "^\| .melt-cred. \|.*Leases \(.lease.\).*socket \(.socket.\).*SO_PEERCRED" "$MELT_ARCH"
+assert_absent "melt-cred lib.rs header does not list leases or the socket as not built" \
+  "not built yet:.*(leases|revocation|local socket)" "$MELT_CRED_LIB"
+assert_match "melt-cred lib.rs header names the lease and socket modules" \
+  "^//! .lease. \(scoped.*" "$MELT_CRED_LIB"
+
 # ----------------------------------------------------------------------------
 
 if [ "$fail" -ne 0 ]; then
