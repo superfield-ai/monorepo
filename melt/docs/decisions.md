@@ -4,6 +4,16 @@ This is the only place Melt's direction changes. `README.md` and `docs/plan.md` 
 
 Every other entry records one non-obvious engineering choice inside that direction: date, choice, alternatives, reason.
 
+## 2026-11-04: Melt's docs say what melt-auth provides, which launcher is the default, and how apps build on melt
+
+Status: engineering reconciliation inside the existing direction, for feature `melt-docs-reconcile-auth-runtime-framework` (downstream consumer finding 13). It changes no direction. It rewords three statements that contradicted the code or a later owner decision, and it keeps what each meant. The owner may change any of them here.
+Choice, auth: the README, `docs/architecture.md` and the `web-reference` package description no longer say the example uses "melt-auth sessions" as if the example built them. Since `melt-auth-browser-session-login`, `melt_auth::session` provides the browser session cookie (a signed user token in an HttpOnly, Secure, SameSite=Strict cookie, revocation checked on every request), and the example uses it and builds no token or cookie of its own.
+Choice, runtime: the `melt-runtime` row in `docs/architecture.md`, the opening of `docs/design/runtime.md` and the crate's own doc comment follow the 2026-11-01 owner decision. They no longer say the launcher is the only runtime Melt targets, or that the native and Docker providers, the scheduler and the deploy integration are designs with no code. The legacy launcher is the default. The native provider is opt-in and experimental. The native deployment client, `NativeLauncher` and the scheduler controller are built with advisory evidence.
+Choice, framework: `docs/plan.md` said melt is a reference implementation and not a framework. Consumers build on melt through `melt new`, which writes an app that links melt's crates at a pinned tag (`docs/design/new.md`), and the conformance ledger counts rules as `framework` when a melt crate provides them (`docs/engineering-plan.md`, ledger statuses). The sentence meant that a melt app owns its whole stack and is not bound to a vendor's framework. plan.md now says melt is a reference implementation that apps build on, and that the app keeps its own code. The ledger status name `framework` is unchanged.
+Alternatives: keep "not a framework" and rename the ledger status (a change to `melt check` and the ledger format, out of this feature's scope); call melt a framework (that would change direction, which needs an owner decision).
+Reason: the docs must match the code on the trunk, and plan.md, the README and `docs/design/new.md` must not contradict each other. Each rewording keeps the earlier meaning, so no owner decision is needed.
+Tests: `bash scripts/check-melt-doc-reconcile.sh` fails when a stale phrase returns, or when the `melt-runtime` row loses the 2026-11-01 statement. `bash tests/melt-doc-reconcile-selftest.sh` proves each case.
+
 ## 2026-11-04: melt-inference keeps a provider-neutral seam and imports rig-core provisionally (plan rule 2)
 
 Status: owner decision, 4 November 2026 (the decision session of feature `melt-inference-client`). It changes direction under plan rule 2, "Keep protocols, drop vendors": the Claude Messages and Message Batches APIs are a vendor API, so where vendor wire code lives is an explicit ruling.

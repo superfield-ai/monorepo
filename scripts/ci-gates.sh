@@ -268,6 +268,10 @@ check bash scripts/check-ccsd-design-findings.sh
 check bash tests/ccsd-design-findings-selftest.sh
 check bash scripts/check-melt-doc-authority.sh
 check bash tests/melt-doc-authority-selftest.sh
+# Melt's docs keep one reconciled statement on melt-auth sessions, the launcher default
+# (2026-11-01), and the framework claim (melt-docs-reconcile-auth-runtime-framework).
+check bash scripts/check-melt-doc-reconcile.sh
+check bash tests/melt-doc-reconcile-selftest.sh
 check bash scripts/check-melt-review-disposition.sh
 check bash tests/melt-review-disposition-selftest.sh
 check bash scripts/check-fastenv-design.sh
