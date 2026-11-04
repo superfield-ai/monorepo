@@ -1,6 +1,7 @@
 // A stand-in generator for tests/evaluate_baselines.test.ts. It is not a language model: it answers from the
 // context it is given, so the test can prove the generator adapter (request shape, typed answer, invalid answers,
-// recorded model revision) without a model. Its mode is its first argument.
+// recorded model revision) without a model. Its mode is its first argument. The test runs this source with
+// `bun -e` from `/` rather than as a file (see the test's `stub`), so its mode is found by name, not by position.
 //
 //   grounded  block when a context rule names a retired term before any non-normative marker and is not
 //             deprecated; insufficient_context with no context; allow otherwise
@@ -8,7 +9,7 @@
 //   drift     report a different model_version on every call
 //   allow     answer allow every time, citing every rule in the question
 const request = JSON.parse(await Bun.stdin.text());
-const mode = process.argv[2] ?? "grounded";
+const mode = process.argv.slice(1).find((a) => ["grounded", "invalid", "drift", "allow"].includes(a)) ?? "grounded";
 const allowedKeys = ["allowed_options", "context", "format", "question_rule_ids", "task"];
 // The generator must never see the scenario's ID, class, or label.
 if (JSON.stringify(Object.keys(request).sort()) !== JSON.stringify(allowedKeys)) {
