@@ -110,6 +110,8 @@ let submitted = double.requests()[0].json(); // the exact batch request the clie
 
 melt-inference's own tests use this one copy through `tests/common/mod.rs`, which holds only the client wiring they share. `tests/batch_recorded.rs` loads a shuffled recorded results file and gets each item by custom id, and asserts the recorded batch request.
 
+Defeat run, 4 November 2026: with the double no longer recording requests, `a_recorded_shuffled_results_file_gives_each_item_by_custom_id` fails at the recorded requests, and all three request-bytes tests in `tests/request_shape.rs` fail.
+
 ## Dropped
 
 - Streaming token output. Calls read the whole body.
