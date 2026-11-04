@@ -218,7 +218,8 @@ fn dependency_doc() -> String {
     out
 }
 
-/// The GitHub Actions scaffold, the default.
+/// The GitHub Actions scaffold, the default. `melt new` calls `generate_ci` with the parsed mode, so only tests use this.
+#[cfg(test)]
 pub fn generate(root: &Path, name: &str, melt: &MeltSource) -> io::Result<()> {
     generate_ci(root, name, melt, CiMode::Github)
 }
