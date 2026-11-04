@@ -354,11 +354,9 @@ fn serve_connection(
                 ("revoke", format!("lease={lease}"), Zeroizing::new(reply))
             }
         };
-        let outcome = if reply.starts_with("ERR ") {
-            reply[4..].trim_end()
-        } else {
-            "ok"
-        };
+        let outcome = reply
+            .strip_prefix("ERR ")
+            .map_or("ok", |rest| rest.trim_end());
         log(&format!(
             "melt-cred lease uid={uid} op={op} {subject} outcome={outcome}"
         ));
