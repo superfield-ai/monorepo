@@ -36,3 +36,5 @@ It lists a source and checks a runner `Config` against it. It hands what it read
 ## Proof
 
 `tests/no_store_probe.rs` in melt-etl runs `cargo tree` and `cargo test` on `crates/melt-etl/no-store-probe`. The probe is its own Cargo workspace that takes melt-etl with default features off, so no other crate can turn `store` back on through feature unification. The test fails if melt-pg, melt-cred, melt-auth, melt-data, melt-queue, or melt-runtime is in the probe's tree, or if the probe does not build or its tests fail. The probe keeps its own `Cargo.lock`, and both commands run offline and locked. When a melt-etl or melt-http dependency changes, copy the root `Cargo.lock` into the probe and run `cargo tree --offline` there once.
+
+Defeat run, 4 November 2026: importing `melt_pg` from `src/http.rs` again makes the probe fail to build (`unresolved import melt_pg`), and `the_probe_builds_and_its_tests_pass_without_the_store` fails.
