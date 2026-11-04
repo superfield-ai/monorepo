@@ -53,6 +53,7 @@ impl FakeBackend {
             events: false,
             logs: false,
             bounds: Default::default(),
+            incarnation_env: false,
         }
     }
 }

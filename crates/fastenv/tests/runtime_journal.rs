@@ -78,6 +78,7 @@ fn spec(cmd: &str) -> ServiceSpec {
         volumes: vec![],
         files: vec![],
         readiness: None,
+        incarnation_env: None,
     }
 }
 

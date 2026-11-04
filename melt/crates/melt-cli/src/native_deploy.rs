@@ -142,6 +142,7 @@ pub fn map_workload(w: &Workload, tier: &str) -> Result<WireSpec, Vec<String>> {
             .collect(),
         files: vec![],
         readiness,
+        incarnation_env: None,
     })
 }
 

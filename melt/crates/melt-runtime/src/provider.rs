@@ -163,6 +163,7 @@ impl Backend for LocalProvider {
             events: false,
             logs: true,
             bounds: Bounds::default(),
+            incarnation_env: false,
         })
     }
 

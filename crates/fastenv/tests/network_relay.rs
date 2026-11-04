@@ -838,6 +838,7 @@ fn spec(
             port: t.job_serve,
             path: "/healthz".into(),
         })),
+        incarnation_env: None,
     }
 }
 

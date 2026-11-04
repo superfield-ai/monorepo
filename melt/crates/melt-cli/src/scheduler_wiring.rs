@@ -1168,6 +1168,7 @@ mod tests {
                 events: false,
                 logs: false,
                 bounds: Bounds::default(),
+                incarnation_env: false,
             })
         }
         fn submit(&self, env: &Envelope) -> Result<Operation, BackendError> {
@@ -1323,6 +1324,7 @@ mod tests {
                 volumes: vec![],
                 files: vec![],
                 readiness: None,
+                incarnation_env: None,
             },
             orphans: OrphanPolicy::Report,
             state_dir: dir.join("state"),

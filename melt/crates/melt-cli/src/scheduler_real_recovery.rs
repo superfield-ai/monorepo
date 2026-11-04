@@ -301,6 +301,7 @@ impl ProcBackend {
             events: false,
             logs: false,
             bounds: Bounds::default(),
+            incarnation_env: false,
         }
     }
 }

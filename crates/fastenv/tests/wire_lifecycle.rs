@@ -151,6 +151,7 @@ fn spec(job_dir: &Path, mode: &str, credentials: &str, tier: &str) -> ServiceSpe
         volumes: vec![],
         files: vec![],
         readiness: None,
+        incarnation_env: None,
     }
 }
 

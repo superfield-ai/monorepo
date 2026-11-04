@@ -96,6 +96,7 @@ fn spec_of(name: &str) -> ServiceSpec {
             .unwrap_or_default(),
         files: vec![],
         readiness: Some(probe),
+        incarnation_env: None,
     }
 }
 

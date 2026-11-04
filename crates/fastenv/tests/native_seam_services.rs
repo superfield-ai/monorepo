@@ -593,6 +593,7 @@ impl Rig {
             volumes,
             files: vec![],
             readiness: None,
+            incarnation_env: None,
         }
     }
 

@@ -257,6 +257,7 @@ impl Backend for JournalFixture {
             events: true,
             logs: false,
             bounds: Bounds::default(),
+            incarnation_env: false,
         })
     }
 

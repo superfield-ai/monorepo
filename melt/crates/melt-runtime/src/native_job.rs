@@ -613,6 +613,7 @@ impl NativeJobs {
                 .collect(),
             files: Vec::new(),
             readiness: None,
+            incarnation_env: None,
         }
     }
 }

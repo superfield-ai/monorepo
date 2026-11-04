@@ -284,6 +284,23 @@ pub struct ServiceSpec {
     pub files: Vec<FileMount>,
     #[serde(default)]
     pub readiness: Option<ReadinessProbe>,
+    /// The environment variable under which the provider hands each job the
+    /// incarnation it allocated (`MELT_INCARNATION_ID` for a Melt worker).
+    /// The caller cannot write it into `env`: the incarnation is allocated at
+    /// `prepare`, after the spec is fixed. Admitted only when the provider
+    /// declares `Capabilities::incarnation_env`. Absent from the encoding when
+    /// unset, so a spec that does not ask has the digest it always had.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incarnation_env: Option<String>,
+}
+
+/// An environment variable name a job may be handed: `[A-Z_][A-Z0-9_]*`, at
+/// most 128 bytes.
+pub fn env_name_is_valid(name: &str) -> bool {
+    let mut b = name.bytes();
+    matches!(b.next(), Some(c) if c.is_ascii_uppercase() || c == b'_')
+        && b.all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == b'_')
+        && name.len() <= 128
 }
 
 /// A state-changing request. The enum is versioned by the envelope's protocol.
@@ -698,6 +715,12 @@ pub struct Capabilities {
     pub events: bool,
     pub logs: bool,
     pub bounds: Bounds,
+    /// The provider hands each job its own incarnation ID in the variable a
+    /// spec names in `incarnation_env`. A provider that does not say so is
+    /// asked for nothing, and a spec that asks is refused by name
+    /// (`incarnation-env`). Omitted from the encoding when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub incarnation_env: bool,
 }
 
 impl Capabilities {
@@ -799,6 +822,27 @@ impl Capabilities {
                     "network.egress",
                     &format!("endpoint {name:?} is not declared; egress is never automatic"),
                     Some(&format!("egress:{name}")),
+                ));
+            }
+        }
+        if let Some(name) = &spec.incarnation_env {
+            if !env_name_is_valid(name) || spec.env.contains_key(name) {
+                return Err(Refusal::new(
+                    "incarnation_env",
+                    &format!(
+                        "{name:?} is not an environment name the provider can fill, or env already sets it"
+                    ),
+                    None,
+                ));
+            }
+            if !self.incarnation_env {
+                return Err(Refusal::new(
+                    "incarnation_env",
+                    &format!(
+                        "{} does not hand a job its incarnation, so {name} cannot be delivered",
+                        self.provider
+                    ),
+                    Some("incarnation-env"),
                 ));
             }
         }
@@ -2090,6 +2134,7 @@ fn sample_spec(tier: &str, profile: &str, mode: &str, egress: &[&str]) -> Servic
         volumes: vec![],
         files: vec![],
         readiness: None,
+        incarnation_env: None,
     }
 }
 

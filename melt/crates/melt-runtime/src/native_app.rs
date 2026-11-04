@@ -156,6 +156,7 @@ fn wire_spec(spec: &AppSpec) -> ServiceSpec {
                 path: path.clone(),
             },
         }),
+        incarnation_env: None,
     }
 }
 

@@ -100,6 +100,7 @@ impl Fake {
             events: false,
             logs: false,
             bounds: Bounds::default(),
+            incarnation_env: false,
         }
     }
 
@@ -402,6 +403,7 @@ fn wire_spec(digest_char: char, volume: bool) -> ServiceSpec {
         },
         files: vec![],
         readiness: None,
+        incarnation_env: None,
     }
 }
 

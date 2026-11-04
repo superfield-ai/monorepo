@@ -146,6 +146,7 @@ fn caps() -> Capabilities {
         events: false,
         logs: false,
         bounds: Bounds::default(),
+        incarnation_env: false,
     }
 }
 
@@ -453,6 +454,7 @@ impl Env {
                     volumes: vec![],
                     files: vec![],
                     readiness: None,
+                    incarnation_env: None,
                 },
                 orphans: policy,
                 stop_grace_secs: 1,

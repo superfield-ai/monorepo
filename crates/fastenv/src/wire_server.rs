@@ -950,6 +950,7 @@ impl Server {
             events: true,
             logs: logs.is_some(),
             bounds: Bounds::default(),
+            incarnation_env: false,
         };
 
         let activation = match &cfg.activation {
