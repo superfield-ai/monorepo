@@ -362,16 +362,6 @@ pub fn attempt_claim(req: &ClaimRequest) -> Result<ClaimOutcome, String> {
         });
     }
 
-    let record = ClaimRecord {
-        agent: agent.to_string(),
-        since: now,
-        holder: req.holder.clone(),
-    };
-    let blob = serde_json::to_string(&record).map_err(|e| e.to_string())?;
-    let own_ref = claim_ref(self_node, task);
-    plan_git::write_ref_blob(self_store, &own_ref, &blob)
-        .map_err(|e| format!("could not write {own_ref} in {}: {e}", self_store.display()))?;
-
     let known: HashMap<&str, &Path> = peers
         .iter()
         .map(|p| (p.node_id.as_str(), p.store.as_path()))
@@ -384,6 +374,43 @@ pub fn attempt_claim(req: &ClaimRequest) -> Result<ClaimOutcome, String> {
             .get(node)
             .is_some_and(|store| plan_git::repo_reachable(store))
     };
+
+    // An incumbent is never displaced. A claim by another node that is
+    // already in this store before this node writes its own was written
+    // first, so it may already be held and its job already running. The
+    // `(since, tiebreak)` order below is only for claims that race, and it
+    // cannot tell a racing claim from one that already won: a proposal with
+    // an equal `since` and a favourable hash, or with an earlier `since` read
+    // from a clock taken before the incumbent was written, would win the
+    // fold, be acked, and run the same job a second time
+    // (`tests-flaky-under-load-round-two`). Two proposals cannot both see
+    // the other here, since each lands in the other's store only after its
+    // own write, so this check never makes two racing claimants both yield.
+    if let Some(incumbent) = candidates_for(self_store, task)
+        .into_iter()
+        .filter(|c| c.node != self_node)
+        .filter(|c| in_contention(&c.record, now, lease_secs, reachable(&c.node)))
+        .min_by(|a, b| {
+            a.record
+                .since
+                .cmp(&b.record.since)
+                .then_with(|| a.node.cmp(&b.node))
+        })
+    {
+        return Ok(ClaimOutcome::Nacked {
+            winner: incumbent.node,
+        });
+    }
+
+    let record = ClaimRecord {
+        agent: agent.to_string(),
+        since: now,
+        holder: req.holder.clone(),
+    };
+    let blob = serde_json::to_string(&record).map_err(|e| e.to_string())?;
+    let own_ref = claim_ref(self_node, task);
+    plan_git::write_ref_blob(self_store, &own_ref, &blob)
+        .map_err(|e| format!("could not write {own_ref} in {}: {e}", self_store.display()))?;
 
     // Fold this node's *own* namespace view before asking anybody — §2's
     // "every node reads all namespaces and folds them locally", applied to
@@ -819,6 +846,73 @@ mod tests {
             plan_git::read_ref_blob(&a_store, &claim_ref("b", "task-1")).is_none(),
             "b's retracted bid must not linger in a peer it was pushed to"
         );
+    }
+
+    /// `tests-flaky-under-load-round-two`: a claim that already holds is never
+    /// displaced by one written after it. `b` arrives once `a` holds, with a
+    /// `since` that would win the `(since, tiebreak)` fold: equal with a
+    /// favourable hash, and earlier, as a `since` read before `a` wrote would
+    /// be. Before the incumbent check both arrivals were acked, so two nodes
+    /// held the task and a CI step ran twice.
+    #[test]
+    fn a_held_claim_is_never_displaced_by_a_later_arrival() {
+        let _guard = lock_process_env();
+        let root = scratch_root("forgectl-claim-ack-incumbent");
+        let a_store = build_store(&root, "a");
+        let b_store = build_store(&root, "b");
+        let peer_of_a = Peer {
+            node_id: "b".into(),
+            store: b_store.clone(),
+        };
+        let peer_of_b = Peer {
+            node_id: "a".into(),
+            store: a_store.clone(),
+        };
+        // A task whose equal-`since` tiebreak favours `b`, the late arrival.
+        let task = (0..64)
+            .map(|i| format!("task-{i}"))
+            .find(|t| tiebreak_hash(t, "b") < tiebreak_hash(t, "a"))
+            .expect("some task's tiebreak favours b");
+
+        for (case, b_since) in [("equal since", 100), ("earlier since", 99)] {
+            let a_outcome = claim(
+                &a_store,
+                "a",
+                "agent-a",
+                &task,
+                std::slice::from_ref(&peer_of_a),
+                100,
+                600,
+            )
+            .unwrap();
+            assert!(
+                matches!(a_outcome, ClaimOutcome::Held { .. }),
+                "{case}: a should hold uncontested: {a_outcome:?}"
+            );
+            let b_outcome = claim(
+                &b_store,
+                "b",
+                "agent-b",
+                &task,
+                std::slice::from_ref(&peer_of_b),
+                b_since,
+                600,
+            )
+            .unwrap();
+            assert_eq!(
+                b_outcome,
+                ClaimOutcome::Nacked {
+                    winner: "a".to_string()
+                },
+                "{case}: b arrived after a held, so b must not hold too"
+            );
+            assert!(
+                plan_git::read_ref_blob(&b_store, &claim_ref("b", &task)).is_none(),
+                "{case}: b's refused claim must leave no ref behind"
+            );
+            plan_git::delete_ref(&a_store, &claim_ref("a", &task));
+            plan_git::delete_ref(&b_store, &claim_ref("a", &task));
+        }
     }
 
     /// Test-plan bullet 3: a claim held by an unreachable node expires after

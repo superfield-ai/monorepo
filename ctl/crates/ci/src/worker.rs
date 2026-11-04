@@ -291,13 +291,20 @@ pub fn run_once(req: &WorkerRequest) -> Result<WorkerOutcome, String> {
             continue;
         }
 
+        // The claim's `since` is the time it is written (§5 step 1), read
+        // from the clock now. `req.now` was read when this pass started, and
+        // under load a pass spends seconds before it gets here (git, the
+        // capacity check). A `since` that old ranks ahead of a claim another
+        // node wrote and had acked in the meantime, so both nodes held the
+        // job and ran it (`tests-flaky-under-load-round-two`).
+        let claim_now = req.now.max(unix_now());
         let claim_outcome = claim_ack::attempt_claim(&ClaimRequest {
             self_store: req.plan_store,
             self_node: req.self_node,
             agent: req.agent,
             task: &job.job_id,
             peers: req.peers,
-            now: req.now,
+            now: claim_now,
             ack_timeout_secs: req.ack_timeout_secs,
             lease_secs: req.lease_secs,
             holder: None,
@@ -425,6 +432,14 @@ pub fn run_once(req: &WorkerRequest) -> Result<WorkerOutcome, String> {
             reasons: capacity_reasons,
         })
     }
+}
+
+/// Seconds since the Unix epoch, read from the system clock.
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 /// The result a worker records for a job that ran. The receipt is signed
