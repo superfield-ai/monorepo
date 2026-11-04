@@ -12,7 +12,13 @@ import { FIXTURES, REPO, runTool, withTemp } from "./helpers.ts";
 const pilot = JSON.parse(fs.readFileSync(DEFAULTS.pilot, "utf8")) as Pilot;
 const thresholds = JSON.parse(fs.readFileSync(DEFAULTS.thresholds, "utf8"));
 const STUB = path.join(FIXTURES, "stub-generator.ts");
-const stub = (mode: string) => [process.execPath, "--no-install", STUB, mode];
+// The generator runs once per scenario and context ablation: 21 cold bun starts per run. Bun reads every entry of
+// every ancestor directory of its working directory and of its entry file at start. Run as a file under the
+// worktree, each start read all of $TMPDIR (worktrees live under ~/tmp, which held about 218,000 entries), about
+// 90 ms each, and on a host at load average 30 the four generator tests passed bun's 5 s timeout
+// (blueprint-evaluate-baselines-timeout-under-load). Run from `/` with its source inline, a start reads only `/`.
+const STUB_SOURCE = fs.readFileSync(STUB, "utf8");
+const stub = (mode: string) => [process.execPath, "--no-install", "--cwd", "/", "-e", STUB_SOURCE, mode];
 const report = run();
 const model = (r: ReturnType<typeof run>, id: string) => r.models.find((m) => m.id === id) as (typeof r.models)[number];
 const heldOut = (r: ReturnType<typeof run>, id: string, c: string) => model(r, id).results[c].held_out;
