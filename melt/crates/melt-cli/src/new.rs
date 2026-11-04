@@ -204,7 +204,9 @@ pub const TEST_SERVICE_IMAGES: &[&str] = &[
 pub fn node_registry_name(image: &str) -> String {
     let name = image.split_once("@sha256:").map_or(image, |(n, _)| n);
     let name = match name.split_once('/') {
-        Some((host, rest)) if host.contains('.') || host.contains(':') || host == "localhost" => rest,
+        Some((host, rest)) if host.contains('.') || host.contains(':') || host == "localhost" => {
+            rest
+        }
         _ => name,
     };
     name.strip_prefix("library/").unwrap_or(name).to_string()
@@ -1026,22 +1028,34 @@ mod tests {
     fn the_node_registry_name_follows_the_pinned_reference() {
         let hex = "0".repeat(64);
         assert_eq!(
-            node_registry_name(&format!("registry-1.docker.io/library/postgres:16@sha256:{hex}")),
+            node_registry_name(&format!(
+                "registry-1.docker.io/library/postgres:16@sha256:{hex}"
+            )),
             "postgres:16"
         );
         assert_eq!(
-            node_registry_name(&format!("registry-1.docker.io/library/postgres:17@sha256:{hex}")),
+            node_registry_name(&format!(
+                "registry-1.docker.io/library/postgres:17@sha256:{hex}"
+            )),
             "postgres:17"
         );
         assert_eq!(
-            node_registry_name(&format!("registry-1.docker.io/greenmail/standalone:2.1.3@sha256:{hex}")),
+            node_registry_name(&format!(
+                "registry-1.docker.io/greenmail/standalone:2.1.3@sha256:{hex}"
+            )),
             "greenmail/standalone:2.1.3"
         );
-        assert_eq!(node_registry_name("pgvector/pgvector:pg16"), "pgvector/pgvector:pg16");
+        assert_eq!(
+            node_registry_name("pgvector/pgvector:pg16"),
+            "pgvector/pgvector:pg16"
+        );
         let moved = test_service_registry_config(&[&format!(
             "registry-1.docker.io/library/postgres:17@sha256:{hex}"
         )]);
-        assert!(moved.ends_with("    images:\n      - 'postgres:17'\n"), "{moved}");
+        assert!(
+            moved.ends_with("    images:\n      - 'postgres:17'\n"),
+            "{moved}"
+        );
     }
 
     /// The canonical doc tells an app what its database and mail tests need in forgectl CI.
