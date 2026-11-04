@@ -101,7 +101,13 @@ pub const REQUIRED_CONSUMERS: &[&str] = &[
     "platform-task-executor",
     "platform-deploy-executor",
     "examples",
+    "melt-typical-app-profile",
 ];
+
+/// The run of the typical app profile against the real fastenv server, when one was recorded: the evidence
+/// line `melt-cli/tests/native_typical_real.rs` printed. `None` until a host that can start the real server ran
+/// it. Only a recorded run adds a `RealAdvisory` proof to the row.
+pub const TYPICAL_REAL_RUN: Option<&str> = None;
 
 /// The commit the recorded test files exist at. The gate does not rerun them.
 pub const EVIDENCE_BASE: &str = "5bf421f1";
@@ -310,12 +316,20 @@ pub fn inventory() -> Vec<Consumer> {
             gap("volumes", "volume-mount"),
         ]
     };
+    // What the real version 1 server does not deliver into a job, though the spec carries it: its launcher
+    // starts the job with fastenv-ns's own environment (`launcher/ns_hold.rs`), so `env` never reaches the job,
+    // `files` are never written, and it does not declare `incarnation_env`.
+    let delivery = || {
+        vec![
+            gap("env", "env-delivery"),
+            gap("secrets", "file-delivery"),
+        ]
+    };
     let app_gaps = || {
         let mut g = image_and_volume();
+        g.extend(delivery());
         g.extend([
-            gap("jobs", "job-mapping"),
             gap("user", "startup-user"),
-            gap("secrets", "secret-mount"),
             gap("ports", "port-publication"),
             gap("network", "host-or-bridge-network"),
             gap("credentials.ccsd-proxy", "ccsd_proxy_activation"),
@@ -389,7 +403,7 @@ pub fn inventory() -> Vec<Consumer> {
         credentials: "none, file or ccsd-proxy per worker".into(),
         not_native: None,
         gaps: vec![
-            gap("env.MELT_INCARNATION_ID", "incarnation-delivery"),
+            gap("env.MELT_INCARNATION_ID", "incarnation-env"),
             gap("credentials.ccsd-proxy", "ccsd_proxy_activation"),
             gap("image", "image-tree-mount"),
         ],
@@ -446,6 +460,7 @@ pub fn inventory() -> Vec<Consumer> {
         ],
         refusal_evidence: vec!["platform/tests/deploy_requests.rs: deploy_unsupported_by_provider naming the field".into()],
     });
+    v.push(typical_app_profile(&image_and_volume, &delivery));
     v.push(Consumer {
         id: "examples".into(),
         what: "`melt/examples/agent-graph` and `melt/examples/wham-demo`: library examples, none deploys through the launcher".into(),
@@ -461,6 +476,45 @@ pub fn inventory() -> Vec<Consumer> {
         refusal_evidence: vec![],
     });
     v
+}
+
+/// The typical app profile: a server, a scheduled worker, Postgres with a durable volume, secrets and one seed job
+/// (`melt-cli/tests/fixtures/native/typical-app.yaml`). Its Melt mapping gaps are closed: jobs, secrets and the
+/// worker's incarnation map. What stays is what the real server does not deliver.
+fn typical_app_profile(
+    image_and_volume: &dyn Fn() -> Vec<Gap>,
+    delivery: &dyn Fn() -> Vec<Gap>,
+) -> Consumer {
+    use ProofKind::*;
+    let mut gaps = image_and_volume();
+    gaps.extend(delivery());
+    gaps.push(gap("env.MELT_INCARNATION_ID", "incarnation-env"));
+    let mut proofs = vec![
+        proof(Provider::Native, UsefulWork, Tier::Fixture, "melt-runtime/tests/native_provider.rs: the_typical_profile_runs_the_seed_job_to_completion_before_the_api_is_ready (stateful double)"),
+        proof(Provider::Native, Failure, Tier::Fixture, "native_provider.rs: a_failing_seed_job_fails_the_deploy_by_name_and_the_api_never_starts; native_job.rs: a_failing_seed_job_fails_the_deploy_by_name_and_starts_nothing_after_it (doubles)"),
+        proof(Provider::Native, Rollback, Tier::Fixture, "native_provider.rs: a_failing_seed_job_fails_the_deploy_by_name_and_the_api_never_starts rolls the new Postgres back (double)"),
+        proof(Provider::Native, Assurance, Tier::Unit, "native_provider.rs: every_unsupported_field_of_the_typical_profile_is_refused_at_once_with_no_mutation"),
+    ];
+    if let Some(run) = TYPICAL_REAL_RUN {
+        proofs.push(proof(Provider::Native, UsefulWork, Tier::RealAdvisory, run));
+    }
+    Consumer {
+        id: "melt-typical-app-profile".into(),
+        what: "a backend-only Melt app on `provider: fastenv`: api, scheduled worker, Postgres, secrets, seed job".into(),
+        user: "the provider chooses the identity; `user` is refused".into(),
+        image: "digest-pinned, pulled by the provider".into(),
+        mounts: "image root, a writable Postgres volume, secrets as files under /run/secrets".into(),
+        network: "private; declared egress, ingress and health endpoints".into(),
+        credentials: "none; secrets are files".into(),
+        not_native: None,
+        gaps,
+        required: vec![UsefulWork, Failure, Rollback, Assurance],
+        proofs,
+        refusal_evidence: vec![
+            "melt-cli native_deploy::tests::every_field_still_unsupported_in_the_typical_profile_is_refused_by_name_at_once".into(),
+            "melt-cli/tests/native_typical_real.rs: the real-server run prints each step it did not run".into(),
+        ],
+    }
 }
 
 /// Today's matrix against the base it was recorded on, with the owner decision open.
@@ -574,13 +628,15 @@ mod tests {
                         "image",
                         "volumes",
                         "ports",
-                        "jobs",
+                        "env",
                         "secrets",
                         "network",
                         "credentials.ccsd-proxy",
                     ] {
                         assert!(f.contains(&want), "missing {want}: {f:?}");
                     }
+                    // Jobs map now (feature melt-native-provider-typical-app-profile).
+                    assert!(!f.contains(&"jobs"), "{f:?}");
                 }
             }
         }
