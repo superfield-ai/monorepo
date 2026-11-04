@@ -37,6 +37,7 @@
             bumped_now: false,
             priority_rank: 0,
             barriers: Vec::new(),
+            external_dependencies: Vec::new(),
             claimed_by: None,
             claim_override: None,
             claimed_at: None,
@@ -1759,3 +1760,117 @@ fn an_interrupted_ci_run_is_named_as_such_and_not_as_checks_not_green() {
     assert!(reasons.contains(&"checks-not-green"), "{reasons:?}");
     assert!(!reasons.contains(&"ci-interrupted"), "{reasons:?}");
 }
+
+    fn external(reference: &str) -> crate::types::ExternalDependency {
+        crate::types::ExternalDependency::new(reference).expect("a well-formed ref")
+    }
+
+    /// `forgectl-external-plan-dependency`: an unresolved dependency on another
+    /// plan's feature keeps a feature out of `ready_features`, `ready_ordered`
+    /// and `select_next`, exactly like an open same-plan dependency. Recording
+    /// evidence releases it.
+    #[test]
+    fn external_dependency_unresolved_holds_a_feature_back_until_resolved() {
+        let mut features = HashMap::new();
+        let mut ui = make_feature("ui");
+        ui.risk = 1;
+        ui.external_dependencies = vec![external("web:login-page")];
+        features.insert("ui".to_string(), ui);
+        let mut other = make_feature("other");
+        other.risk = 9;
+        features.insert("other".to_string(), other);
+        let groups: HashMap<String, Group> = HashMap::new();
+
+        assert_eq!(ready_features(&features, &groups), vec!["other".to_string()]);
+        assert_eq!(
+            ready_ordered(&features, &groups, &[], None, 0),
+            vec!["other".to_string()]
+        );
+        assert_eq!(
+            select_next(&features, &groups, &[], None, 0),
+            Some("other".to_string())
+        );
+        assert!(!feature_deps_closed(&features, "ui"));
+        assert_eq!(
+            crate::view::waits_on(&features, &groups, "ui"),
+            vec!["external:web:login-page".to_string()]
+        );
+        // Nor can it start stacked: there is no branch here to stand on.
+        assert!(!crate::feature_deps_stackable(&features, "ui", 3, &|_| None));
+
+        features.get_mut("ui").unwrap().external_dependencies[0].evidence =
+            Some("web merged login-page at abc123".to_string());
+        let mut ready = ready_features(&features, &groups);
+        ready.sort();
+        assert_eq!(ready, vec!["other".to_string(), "ui".to_string()]);
+        assert_eq!(
+            ready_ordered(&features, &groups, &[], None, 0),
+            vec!["ui".to_string(), "other".to_string()],
+            "resolved, it takes its place in pick order (lower risk first)"
+        );
+        assert_eq!(
+            select_next(&features, &groups, &[], None, 0),
+            Some("ui".to_string())
+        );
+        assert!(crate::view::waits_on(&features, &groups, "ui").is_empty());
+    }
+
+    /// Every unresolved ref must be resolved, not just one; and a feature
+    /// with both kinds of dependency waits on both.
+    #[test]
+    fn external_dependency_every_ref_and_every_same_plan_dependency_must_close() {
+        let mut features = HashMap::new();
+        features.insert("base".to_string(), make_feature("base"));
+        let mut z = make_feature("z");
+        z.dependencies = vec!["base".to_string()];
+        z.external_dependencies = vec![external("web:a"), external("melt:b")];
+        features.insert("z".to_string(), z);
+        let groups: HashMap<String, Group> = HashMap::new();
+        assert_eq!(
+            crate::view::waits_on(&features, &groups, "z"),
+            vec![
+                "base".to_string(),
+                "external:web:a".to_string(),
+                "external:melt:b".to_string()
+            ]
+        );
+        features.get_mut("base").unwrap().status = FeatureStatus::Merged;
+        features.get_mut("z").unwrap().external_dependencies[0].evidence = Some("e".into());
+        assert!(!ready_features(&features, &groups).contains(&"z".to_string()));
+        features.get_mut("z").unwrap().external_dependencies[1].evidence = Some("e".into());
+        assert_eq!(ready_features(&features, &groups), vec!["z".to_string()]);
+    }
+
+    /// The merge gate names the reason, and only while the ref is unresolved.
+    #[test]
+    fn external_dependency_check_merge_ready_names_the_reason_until_resolved() {
+        let mut features = HashMap::new();
+        let mut f = make_feature("f");
+        f.draft = false;
+        f.ci_checks_green = true;
+        f.branch_sha = Some("abc".to_string());
+        f.ci_head_sha = Some("abc".to_string());
+        f.mergeable = true;
+        f.external_dependencies = vec![external("web:login-page")];
+        features.insert("f".to_string(), f);
+        let reasons = check_merge_ready(&features, "f", false, &[], &[]);
+        assert_eq!(reasons, vec!["external-dependency-unresolved"]);
+        features.get_mut("f").unwrap().external_dependencies[0].evidence = Some("done".into());
+        assert!(check_merge_ready(&features, "f", false, &[], &[]).is_empty());
+    }
+
+    /// The ref syntax: `<plan-or-repo>:<feature-id>`, both parts named.
+    #[test]
+    fn external_dependency_ref_syntax_is_checked() {
+        assert_eq!(
+            crate::types::ExternalDependency::parse_reference("web:login").unwrap(),
+            ("web", "login")
+        );
+        for bad in ["login", ":login", "web:", " : ", "", "web:a:b", "web :a"] {
+            assert!(
+                crate::types::ExternalDependency::parse_reference(bad).is_err(),
+                "{bad:?} must be refused"
+            );
+        }
+        assert!(!external("web:x").is_resolved());
+    }

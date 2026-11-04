@@ -78,6 +78,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use crate::roster::RosterEntry;
+use crate::types::ExternalDependency;
 
 use super::git as plan_git;
 use super::schema::{self, ChecklistGroupFile, ChecklistItemFile, FeatureFileV1, FileRead};
@@ -410,6 +411,38 @@ fn resolve_list(ours: &[String], theirs: &[String], ctx: &MergeContext) -> Vec<S
     merged
 }
 
+/// External dependencies (`forgectl-external-plan-dependency`): union by
+/// `ref`, add-wins like [`resolve_list`], with the later writer's order first.
+/// A ref on both sides keeps recorded evidence over none, because a
+/// resolution is the fact one side learned and the other had not yet. Two
+/// different pieces of evidence for the same ref go to the later writer.
+fn resolve_external_dependencies(
+    ours: &[ExternalDependency],
+    theirs: &[ExternalDependency],
+    ctx: &MergeContext,
+) -> Vec<ExternalDependency> {
+    if ours == theirs {
+        return ours.to_vec();
+    }
+    let (first, second) = if ours_wins(ctx) {
+        (ours, theirs)
+    } else {
+        (theirs, ours)
+    };
+    let mut merged: Vec<ExternalDependency> = first.to_vec();
+    for item in second {
+        match merged.iter_mut().find(|m| m.reference == item.reference) {
+            Some(existing) => {
+                if existing.evidence.is_none() && item.evidence.is_some() {
+                    existing.evidence = item.evidence.clone();
+                }
+            }
+            None => merged.push(item.clone()),
+        }
+    }
+    merged
+}
+
 /// Checklist groups: union by group id, add-wins like [`resolve_list`] — a
 /// group either side added survives. A group id present on *both* sides with
 /// different content (concurrent items, or a concurrently completed item)
@@ -665,6 +698,7 @@ fn parse_feature_file(text: &str) -> Result<FeatureFileV1, String> {
 /// - lists (`acceptance_criteria`, `test_plan`, `expected_touchpoints`,
 ///   `test_surfaces`) — union
 /// - structure (`dependencies`) — union, self-cycle rejected
+/// - `external_dependencies` — union by ref, recorded evidence kept
 /// - scalars (everything else) — LWW
 fn merge_feature(
     ancestor_text: &str,
@@ -814,6 +848,11 @@ fn merge_feature(
             ctx,
         ),
         barriers: resolve_list(&ours.barriers, &theirs.barriers, ctx),
+        external_dependencies: resolve_external_dependencies(
+            &ours.external_dependencies,
+            &theirs.external_dependencies,
+            ctx,
+        ),
         expected_touchpoints: resolve_list(
             &ours.expected_touchpoints,
             &theirs.expected_touchpoints,
@@ -1216,5 +1255,63 @@ mod tests {
         // shell, since both use the POSIX single-quote convention) must see
         // exactly the original string back.
         assert_eq!(quoted, "'/path/o'\\''clock/forgectl'");
+    }
+
+    fn feature_text(extra: &str) -> String {
+        format!(
+            "format_version: {}\n\
+             id: 'ui'\n\
+             problem: 'p'\n\
+             branch_name: 'feature/ui'\n\
+             kind: 'feature'\n\
+             risk: 5\n\
+             spec_quality: null\n\
+             adhoc: false\n\
+             bumped_now: false\n\
+             parallel_safe: false\n\
+             parallel_group: null\n\
+             dependencies: []\n\
+             acceptance_criteria: []\n\
+             test_plan: []\n\
+             agent_handoff: ''\n\
+             expected_touchpoints: []\n\
+             test_surfaces: []\n\
+             {extra}",
+            schema::PLAN_FORMAT_VERSION
+        )
+    }
+
+    /// `forgectl-external-plan-dependency`: two branches that each add a
+    /// different external ref keep both, and a ref one side resolved keeps
+    /// its evidence whichever side wrote later.
+    #[test]
+    fn external_dependency_roundtrip_merge_driver_keeps_refs_added_on_both_sides() {
+        let ancestor = feature_text("external_dependencies:\n- ref: 'web:shared'\n");
+        let ours = feature_text("external_dependencies:\n- ref: 'web:shared'\n- ref: 'web:ours'\n");
+        let theirs = feature_text(
+            "external_dependencies:\n- ref: 'web:shared'\n  evidence: 'merged abc'\n\
+             - ref: 'melt:theirs'\n",
+        );
+        for c in [ctx(100, "a", 1, "b"), ctx(1, "a", 100, "b")] {
+            let merged = merge_feature(&ancestor, &ours, &theirs, &c)
+                .unwrap_or_else(|_| panic!("the merge must not conflict"));
+            let file = parse_feature_file(&merged).unwrap();
+            let refs: BTreeSet<&str> = file
+                .external_dependencies
+                .iter()
+                .map(|e| e.reference.as_str())
+                .collect();
+            assert_eq!(
+                refs,
+                BTreeSet::from(["web:shared", "web:ours", "melt:theirs"]),
+                "{merged}"
+            );
+            let shared = file
+                .external_dependencies
+                .iter()
+                .find(|e| e.reference == "web:shared")
+                .unwrap();
+            assert_eq!(shared.evidence.as_deref(), Some("merged abc"), "{merged}");
+        }
     }
 }

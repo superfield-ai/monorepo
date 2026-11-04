@@ -128,6 +128,14 @@ pub fn stack_depth(
     max_depth: usize,
     gate_sha: &dyn Fn(&str) -> Option<String>,
 ) -> Option<usize> {
+    // An unresolved external dependency is never stackable: there is no
+    // branch in this plan to stand on (`forgectl-external-plan-dependency`).
+    if features
+        .get(feature_id)
+        .is_some_and(|f| !crate::dag::unresolved_external_dependencies(f).is_empty())
+    {
+        return None;
+    }
     let open = open_dependencies(features, feature_id);
     match open.as_slice() {
         [] => features.contains_key(feature_id).then_some(0),
@@ -192,6 +200,7 @@ mod tests {
             bumped_now: false,
             priority_rank: 0,
             barriers: Vec::new(),
+            external_dependencies: Vec::new(),
             claimed_by: None,
             claim_override: None,
             claimed_at: None,

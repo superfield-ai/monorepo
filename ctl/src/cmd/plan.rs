@@ -1486,6 +1486,9 @@ pub(super) fn execute(
             for line in forge_core::flake_audit::open_audit_lines(&db.flake_audits, now) {
                 println!("{}: {}", id, line.trim_start());
             }
+            if let Some(line) = external_dependency_line(db, &id) {
+                println!("{}: {}", id, line);
+            }
             if reasons.is_empty() {
                 println!("{}: READY to merge{}", id, profile);
             } else {

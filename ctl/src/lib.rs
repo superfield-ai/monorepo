@@ -107,6 +107,16 @@ pub fn caller_of(agent: Option<&str>) -> &str {
     }
 }
 
+/// `external-dependency-unresolved: <ref>, <ref>` for a feature that waits on
+/// another plan's features with no recorded evidence, so the merge gate names
+/// what it waits on (`forgectl-external-plan-dependency`). `None` when there
+/// is nothing unresolved.
+pub fn external_dependency_line(db: &Database, feature_id: &str) -> Option<String> {
+    let f = db.features.get(feature_id)?;
+    let open = forge_core::unresolved_external_dependencies(f);
+    (!open.is_empty()).then(|| format!("external-dependency-unresolved: {}", open.join(", ")))
+}
+
 /// Record `caller` as holding `feature_id`, refreshing the lease. Advances
 /// status to `in-progress` only if the feature hasn't started yet —
 /// reclaiming an already-`coded`-or-further feature to resume it must not
@@ -287,6 +297,31 @@ pub enum Commands {
         feature: String,
         #[arg(short = 'd', long = "depends-on")]
         depends_on: String,
+    },
+    /// Record that a feature waits on a feature of another plan or repo,
+    /// written `<plan-or-repo>:<feature-id>`. Until it is resolved with
+    /// `resolve-external-dependency`, `next` and `show --ready` leave the
+    /// feature out and `check-merge-ready` names it
+    /// (`external-dependency-unresolved`).
+    AddExternalDependency {
+        feature: String,
+        #[arg(long = "on")]
+        on: String,
+    },
+    /// Drop an external dependency recorded with `add-external-dependency`.
+    RemoveExternalDependency {
+        feature: String,
+        #[arg(long = "on")]
+        on: String,
+    },
+    /// Mark an external dependency met, with the evidence that shows it (a
+    /// merge commit, a tag, a link). Empty evidence is refused.
+    ResolveExternalDependency {
+        feature: String,
+        #[arg(long = "on")]
+        on: String,
+        #[arg(long)]
+        evidence: String,
     },
     /// `--safe` takes an explicit true/false: clearing the flag has to be
     /// expressible, and clap's default `bool` action is a valueless SetTrue.

@@ -52,12 +52,27 @@ pub use forge_flow_model::transitions::ready_among;
 
 use crate::stacking::feature_deps_stackable;
 
+/// Every dependency of `feature_id` is closed: each same-plan dependency is
+/// done, and each external dependency has recorded evidence
+/// (`forgectl-external-plan-dependency`). An unknown id is not closed.
 pub fn feature_deps_closed(features: &HashMap<String, Feature>, feature_id: &str) -> bool {
     features.get(feature_id).is_some_and(|f| {
         f.dependencies
             .iter()
             .all(|dep_id| features.get(dep_id).is_some_and(|d| d.status.is_done()))
+            && unresolved_external_dependencies(f).is_empty()
     })
+}
+
+/// The external dependency refs of `f` that have no recorded evidence, in the
+/// feature's own order. forgectl cannot read another plan, so nothing but
+/// `resolve-external-dependency` closes one.
+pub fn unresolved_external_dependencies(f: &Feature) -> Vec<&str> {
+    f.external_dependencies
+        .iter()
+        .filter(|e| !e.is_resolved())
+        .map(|e| e.reference.as_str())
+        .collect()
 }
 
 /// The group whose `children` directly lists this feature (not via a nested
@@ -373,6 +388,12 @@ pub fn check_merge_ready(
     // the CI command reports no count, which is unknown rather than bad.
     if f.ci_tests_collected > 0 && f.ci_tests_executed == 0 {
         reasons.push("tests-did-not-execute");
+    }
+    // `forgectl-external-plan-dependency`: a feature that waits on another
+    // plan's feature does not land before that one is shown done. Same-plan
+    // dependencies are deliberately not checked here (out of scope).
+    if !unresolved_external_dependencies(f).is_empty() {
+        reasons.push("external-dependency-unresolved");
     }
     // Opt-in only (see the doc comment above): absence of a CI report stays
     // non-blocking unless the project has explicitly asked to close that

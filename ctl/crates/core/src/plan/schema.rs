@@ -57,7 +57,8 @@ use crate::model::{ChecklistItemState, ChecklistOrdering, FeatureKind, FeatureSt
 use crate::plan::yaml;
 use crate::plan::{git, Dormancy, StoreState};
 use crate::types::{
-    ChecklistGroup, ChecklistItem, CompletionRule, Feature, Group, GroupChild, ParallelGroup,
+    ChecklistGroup, ChecklistItem, CompletionRule, ExternalDependency, Feature, Group, GroupChild,
+    ParallelGroup,
 };
 
 fn is_false(value: &bool) -> bool {
@@ -77,7 +78,10 @@ fn is_false(value: &bool) -> bool {
 /// through [`FeatureFileV0`] at rank 0, which is the rank every feature had
 /// before the key existed; a v3 file has no `barriers` key and upgrades
 /// forward waiting on nothing, which is what every feature did before.
-pub const PLAN_FORMAT_VERSION: u32 = 4;
+/// 5 added `external_dependencies` to feature files
+/// (`forgectl-external-plan-dependency`); a v4 file has no such key and
+/// upgrades forward with none.
+pub const PLAN_FORMAT_VERSION: u32 = 5;
 
 // --- plan.yaml ---
 
@@ -171,6 +175,13 @@ pub struct FeatureFileV1 {
     /// and `#[serde(default)]` reads those as waiting on nothing.
     #[serde(default)]
     pub barriers: Vec<String>,
+    /// Dependencies on another plan's features, `<plan-or-repo>:<feature-id>`
+    /// plus the evidence that resolved each one; see
+    /// [`crate::types::ExternalDependency`]. Absent from every file before
+    /// format version 5, and omitted when empty so a feature without any
+    /// writes the same bytes it always did.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub external_dependencies: Vec<ExternalDependency>,
     pub spec_quality: Option<String>,
     pub adhoc: bool,
     pub bumped_now: bool,
@@ -237,6 +248,8 @@ pub struct FeatureFileV0 {
     #[serde(default)]
     pub barriers: Vec<String>,
     #[serde(default)]
+    pub external_dependencies: Vec<ExternalDependency>,
+    #[serde(default)]
     pub spec_quality: Option<String>,
     #[serde(default)]
     pub adhoc: bool,
@@ -283,6 +296,7 @@ impl FeatureFileV0 {
             risk: self.risk,
             priority_rank: self.priority_rank,
             barriers: self.barriers,
+            external_dependencies: self.external_dependencies,
             spec_quality: self.spec_quality,
             adhoc: self.adhoc,
             bumped_now: self.bumped_now,
@@ -349,6 +363,7 @@ impl FeatureFileV1 {
             risk: feature.risk,
             priority_rank: feature.priority_rank,
             barriers: feature.barriers.clone(),
+            external_dependencies: feature.external_dependencies.clone(),
             spec_quality: feature.spec_quality.clone(),
             adhoc: feature.adhoc,
             bumped_now: feature.bumped_now,
@@ -444,6 +459,7 @@ impl FeatureFileV1 {
             risk: self.risk,
             priority_rank: self.priority_rank,
             barriers: self.barriers,
+            external_dependencies: self.external_dependencies,
             expected_touchpoints: self.expected_touchpoints,
             test_surfaces: self.test_surfaces,
             adhoc: self.adhoc,

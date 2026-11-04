@@ -190,6 +190,11 @@ pub fn waits_on(features: &HashMap<String, Feature>, gates: &impl Gates, id: &st
         .cloned()
         .collect();
     out.extend(
+        dag::unresolved_external_dependencies(f)
+            .into_iter()
+            .map(|r| format!("external:{r}")),
+    );
+    out.extend(
         barrier::open_barriers(features, gates, id)
             .into_iter()
             .map(|b| format!("barrier:{b}")),

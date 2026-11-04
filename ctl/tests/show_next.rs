@@ -593,3 +593,69 @@ fn next_does_not_offer_a_feature_that_overlaps_a_claimed_one() {
     );
     let _ = std::fs::remove_dir_all(root);
 }
+
+/// `forgectl-external-plan-dependency`: an unresolved external dependency
+/// takes a feature out of `next` and `show --ready`, and both name the ref.
+/// Recording evidence puts it back.
+#[test]
+fn external_dependency_unresolved_keeps_a_feature_out_of_next_and_show_ready() {
+    let (root, repo, store) = fixture("external");
+    ok(
+        &repo,
+        &store,
+        &["add-external-dependency", "docs", "--on", "web:login-page"],
+    );
+
+    let o = run(
+        &repo,
+        &store,
+        Some("coordinator"),
+        &["next", "-n", "3", "--allow-dirty"],
+    );
+    let text = out(&o);
+    assert!(o.status.success(), "{text}");
+    assert!(!text.contains("SPEC docs"), "{text}");
+    assert!(!text.contains("PRIMARY docs"), "{text}");
+    assert!(
+        text.contains("SKIP (blocked) docs: waits on external:web:login-page"),
+        "{text}"
+    );
+
+    let ready = show(&repo, &store, &["--ready"]);
+    assert!(!ready.contains("> docs "), "{ready}");
+    let blocked = show(&repo, &store, &["--blocked"]);
+    assert!(
+        blocked.contains(". docs") && blocked.contains("waits on: external:web:login-page"),
+        "{blocked}"
+    );
+    let v: serde_json::Value = serde_json::from_str(&show(&repo, &store, &["--json"])).unwrap();
+    assert!(
+        !v["ready"].as_array().unwrap().iter().any(|id| id == "docs"),
+        "{v}"
+    );
+
+    ok(
+        &repo,
+        &store,
+        &[
+            "resolve-external-dependency",
+            "docs",
+            "--on",
+            "web:login-page",
+            "--evidence",
+            "web merged login-page at abc123",
+        ],
+    );
+    let ready = show(&repo, &store, &["--ready"]);
+    assert!(ready.contains("> docs "), "{ready}");
+    let o = run(
+        &repo,
+        &store,
+        Some("coordinator"),
+        &["next", "-n", "3", "--allow-dirty"],
+    );
+    let text = out(&o);
+    assert!(text.contains("SPEC docs"), "{text}");
+    assert!(!text.contains("external:web:login-page"), "{text}");
+    let _ = std::fs::remove_dir_all(root);
+}
