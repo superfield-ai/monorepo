@@ -169,7 +169,7 @@ Each milestone ends with its design docs written, its conformance entries filled
 
 ### M9: deploy, environment, prune [melt, fastenv]
 
-- `melt deploy` on `melt-runtime`: migration job, wait, rollout order (migrations, frontend, worker, static), health gates, eager rollback to a prior digest, audit record, labeled snapshot before migration, `deployments.jsonl`. Built, except the labeled snapshot (`docs/design/deploy.md`).
+- `melt deploy` on `melt-runtime`: migration job, wait, rollout order (migrations, frontend, worker, static), health gates, eager rollback to a prior digest, audit record, labeled snapshot before migration, `deployments.jsonl`. Built. The labeled snapshot and `melt deploy restore` are built for the legacy launcher on Postgres by `melt-deploy-snapshot-before-migration` (`docs/design/deploy.md`, "Snapshot before a migration").
 - `melt deploy` starts the containers on `melt-runtime` with a secret mount per workload, probes, and one-shot jobs. A network policy that blocks workers from the database and scheduled jobs are not built. `init-host` is a Rust binary that never passes the mnemonic to a child.
 - `melt-data` flags flip job, notice component in `melt-ui`, `melt prune report` from analytics.
 - Exit: DEPLOY-C-001 through DEPLOY-C-013, DEPLOY-C-016, DEPLOY-C-018 through DEPLOY-C-021, DEPLOY-C-025 through DEPLOY-C-027, DEPLOY-C-030 through DEPLOY-C-035, DEPLOY-C-041, DEPLOY-C-042, DEPLOY-C-046, ENV-C-005, ENV-C-006, ENV-C-014 through ENV-C-019, ENV-C-026 through ENV-C-028, PRUNE-C-001 through PRUNE-C-006 pass.

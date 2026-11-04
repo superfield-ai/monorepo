@@ -12,7 +12,9 @@
 //! 2. Work out what changed. A service changed when its fingerprint (its whole configuration and the hash of each
 //!    secret) is not the one recorded for the last release, or when it does not run healthy on that digest. When
 //!    nothing changed the run ends here, so the same release twice changes nothing.
-//! 3. Run each job to the end. A job that fails stops the run before any service is touched.
+//! 3. Run each job to the end. A job that fails stops the run before any service is touched. With `snapshot:`, the
+//!    first guarded job is preceded by a labeled, verified dump of the database (`snapshot.rs`), and a snapshot
+//!    that cannot be taken stops the run the same way. `melt deploy restore` returns the database to a label.
 //! 4. Roll the services out in order. A service on the host network stops first, because the new container
 //!    would fight the old one for its ports. On the unprivileged tier every service is on the host network, since
 //!    the tier has no network namespace, so every replaced service stops first. Any other service starts beside
@@ -40,6 +42,8 @@ use melt_runtime::{
 };
 use serde_json::{json, Map, Value};
 use sha2::{Digest as _, Sha256};
+
+mod snapshot;
 
 /// Where a service sees its secrets.
 pub const SECRETS_TARGET: &str = "/run/secrets";
@@ -186,6 +190,28 @@ pub struct TelemetrySpec {
     pub token_file: PathBuf,
 }
 
+/// `snapshot:` in the spec: a labeled logical dump of a Postgres service, taken before a guarded job runs
+/// (docs/design/deploy.md, "Snapshot before a migration"). Blueprint DEPLOY-P-017 and DEPLOY-C-034.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SnapshotSpec {
+    /// The database service. It has a `pg` health check, which names its port, user, database and password, and
+    /// it runs on the host network, so a tool container reaches it on 127.0.0.1.
+    pub service: String,
+    /// The jobs the snapshot guards. The first one to run in a run is preceded by the snapshot.
+    pub before: Vec<String>,
+    /// The directory in the database service's image that holds `pg_dump`, `pg_restore` and `psql`.
+    pub pg_bin: String,
+    /// How long one tool container (the dump, its check, or a restore step) may run.
+    pub timeout_secs: u64,
+}
+
+impl SnapshotSpec {
+    /// The name of the tool container that dumps and restores the database.
+    pub(crate) fn tool_name(&self) -> String {
+        format!("{}-snapshot", self.service)
+    }
+}
+
 /// One step of a run: a job or a service, by index in the spec.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Step {
@@ -208,6 +234,8 @@ pub struct Spec {
     pub queue_api: Option<QueueApiConn>,
     /// Export this deploy's spans and usage metrics to a collector. Legacy launcher only.
     pub telemetry: Option<TelemetrySpec>,
+    /// A labeled database snapshot before the guarded jobs. Legacy launcher only.
+    pub snapshot: Option<SnapshotSpec>,
 }
 
 /// Reads one YAML mapping and refuses any key nobody asked for.
@@ -700,6 +728,48 @@ fn parse_queue_api(v: &Value) -> Result<QueueApiConn, String> {
     Ok(c)
 }
 
+/// The `snapshot:` section. Unknown keys are refused by name.
+fn parse_snapshot(v: &Value) -> Result<SnapshotSpec, String> {
+    let bad_before = || "snapshot: before must be a job name or a list of job names".to_string();
+    let mut sf = Fields::new("snapshot", v)?;
+    let service = sf.required("service")?;
+    let before = match sf.get("before") {
+        None => Vec::new(),
+        Some(Value::Array(a)) => a
+            .iter()
+            .map(|v| v.as_str().map(str::to_string).ok_or_else(bad_before))
+            .collect::<Result<Vec<_>, _>>()?,
+        Some(Value::String(n)) => vec![n.clone()],
+        Some(_) => return Err(bad_before()),
+    };
+    let pg_bin = sf.required("pg_bin")?;
+    let timeout_secs = sf
+        .number("timeout_secs")?
+        .unwrap_or(DEFAULT_JOB_TIMEOUT_SECS);
+    sf.done()?;
+    if before.is_empty() {
+        return Err("snapshot: before must name at least one job".into());
+    }
+    let mut seen = BTreeSet::new();
+    for j in &before {
+        if !seen.insert(j) {
+            return Err(format!("snapshot: before names {j} twice"));
+        }
+    }
+    if !pg_bin.starts_with('/') {
+        return Err("snapshot: pg_bin must be an absolute path in the database image".into());
+    }
+    if timeout_secs == 0 {
+        return Err("snapshot: timeout_secs must be above zero".into());
+    }
+    Ok(SnapshotSpec {
+        service,
+        before,
+        pg_bin: pg_bin.trim_end_matches('/').to_string(),
+        timeout_secs,
+    })
+}
+
 /// The rest of `path` below the volume target `target`, when `path` is at or under it: `""` for the target itself.
 fn under_target<'a>(path: &'a str, target: &str) -> Option<&'a str> {
     let t = target.trim_end_matches('/');
@@ -839,6 +909,7 @@ impl Spec {
         };
         let jobs = list(f.get("jobs"), true)?;
         let services = list(f.get("services"), false)?;
+        let snapshot = f.get("snapshot").map(parse_snapshot).transpose()?;
         f.done()?;
         if services.is_empty() {
             return Err("deploy spec: at least one service is required".into());
@@ -920,8 +991,10 @@ impl Spec {
             fastenv,
             queue_api,
             telemetry,
+            snapshot,
         };
         spec.order()?;
+        spec.check_snapshot()?;
         Ok(spec)
     }
 
@@ -998,6 +1071,93 @@ impl Spec {
 
     fn state_dir(&self) -> PathBuf {
         self.root.join("deploy")
+    }
+
+    /// Where the labeled snapshots live: `<root>/deploy/snapshots/<label>/`.
+    pub(crate) fn snapshots_dir(&self) -> PathBuf {
+        self.state_dir().join("snapshots")
+    }
+
+    /// Whether `name` waits, directly or through other steps, for `target` by `after`.
+    fn waits_for(&self, name: &str, target: &str) -> bool {
+        let mut seen = BTreeSet::new();
+        let mut todo = vec![name.to_string()];
+        while let Some(n) = todo.pop() {
+            if !seen.insert(n.clone()) {
+                continue;
+            }
+            if let Some(w) = self.jobs.iter().chain(&self.services).find(|w| w.name == n) {
+                for d in &w.after {
+                    if d == target {
+                        return true;
+                    }
+                    todo.push(d.clone());
+                }
+            }
+        }
+        false
+    }
+
+    /// The rules of `snapshot:` that need the whole spec. A refusal names the field and the reason.
+    fn check_snapshot(&self) -> Result<(), String> {
+        let Some(s) = &self.snapshot else {
+            return Ok(());
+        };
+        if self.provider.is_some() {
+            return Err("snapshot: a snapshot before a migration is built for the legacy launcher only, not provider: fastenv".into());
+        }
+        let Some(db) = self.services.iter().find(|w| w.name == s.service) else {
+            return Err(format!(
+                "snapshot: service {} is not a service of this spec",
+                s.service
+            ));
+        };
+        if !matches!(
+            db.health.as_ref().map(|h| &h.probe),
+            Some(Probe::Postgres { .. })
+        ) {
+            return Err(format!(
+                "snapshot: service {} is not a database. A snapshot needs a service with a pg health check, which names the port, user, database and password_secret the dump uses",
+                s.service
+            ));
+        }
+        if db.network != Network::Host {
+            return Err(format!(
+                "snapshot: service {} must be on network: host, so the dump reaches it on 127.0.0.1",
+                s.service
+            ));
+        }
+        let tool = s.tool_name();
+        if !valid_service_name(&tool) {
+            return Err(format!(
+                "snapshot: service name {} is too long for its tool container {tool}",
+                s.service
+            ));
+        }
+        if self
+            .jobs
+            .iter()
+            .chain(&self.services)
+            .any(|w| w.name == tool)
+        {
+            return Err(format!(
+                "snapshot: the name {tool} is the snapshot's tool container, and a job or service of this spec uses it"
+            ));
+        }
+        for j in &s.before {
+            if !self.jobs.iter().any(|w| &w.name == j) {
+                return Err(format!(
+                    "snapshot: before names {j}, which is not a job of this spec"
+                ));
+            }
+            if !self.waits_for(j, &s.service) {
+                return Err(format!(
+                    "snapshot: job {j} must run after {} (after: {}), so the database is healthy when the snapshot is taken",
+                    s.service, s.service
+                ));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1303,11 +1463,23 @@ fn write_recorded(spec: &Spec, rec: &Recorded) -> Result<(), String> {
 }
 
 fn log_run(spec: &Spec, tier: Tier, outcome: &str, changed: &[String], reason: Option<&str>) {
+    log_run_with(spec, tier, outcome, changed, reason, None)
+}
+
+/// [`log_run`], with the label of the snapshot the run took. A run that took none writes the line it always did.
+fn log_run_with(
+    spec: &Spec,
+    tier: Tier,
+    outcome: &str,
+    changed: &[String],
+    reason: Option<&str>,
+    snapshot: Option<&str>,
+) {
     let at = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let line = json!({
+    let mut line = json!({
         "at": at,
         "release": spec.release,
         "tier": tier.as_str(),
@@ -1315,6 +1487,9 @@ fn log_run(spec: &Spec, tier: Tier, outcome: &str, changed: &[String], reason: O
         "services": changed,
         "reason": reason,
     });
+    if let Some(label) = snapshot {
+        line["snapshot"] = json!(label);
+    }
     let dir = spec.state_dir();
     if fs::create_dir_all(&dir).is_err() {
         return;
@@ -1501,35 +1676,42 @@ fn run_job(rt: &Runtime, root: &Path, job: &Workload) -> Result<JobOutcome, Stri
         }
     }
     let spec = job.service_spec(root)?;
+    run_to_end(rt, &spec, job.timeout_secs, &format!("job {}", job.name))?;
+    Ok(JobOutcome::Ran)
+}
+
+/// Run one container to the end. Success is exit code 0 within `timeout_secs`. `what` names it in an error.
+fn run_to_end(
+    rt: &Runtime,
+    spec: &ServiceSpec,
+    timeout_secs: u64,
+    what: &str,
+) -> Result<(), String> {
     let container = rt
-        .run(&spec)
-        .map_err(|e| format!("job {}: cannot start: {e}", job.name))?;
-    let deadline = Instant::now() + Duration::from_secs(job.timeout_secs);
+        .run(spec)
+        .map_err(|e| format!("{what}: cannot start: {e}"))?;
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
     loop {
         match container.try_wait() {
             Ok(Some(exit)) => {
                 let tail = container.log_tail(2048);
                 let _ = container.stop(Duration::ZERO);
                 return match exit {
-                    Exit::Code(0) => Ok(JobOutcome::Ran),
-                    other => Err(format!(
-                        "job {} ended with {other:?}. Log tail:\n{tail}",
-                        job.name
-                    )),
+                    Exit::Code(0) => Ok(()),
+                    other => Err(format!("{what} ended with {other:?}. Log tail:\n{tail}")),
                 };
             }
             Ok(None) => {}
             Err(e) => {
                 let _ = container.stop(Duration::ZERO);
-                return Err(format!("job {}: {e}", job.name));
+                return Err(format!("{what}: {e}"));
             }
         }
         if Instant::now() > deadline {
             let tail = container.log_tail(2048);
             let _ = container.stop(Duration::ZERO);
             return Err(format!(
-                "job {} did not finish in {} seconds. Log tail:\n{tail}",
-                job.name, job.timeout_secs
+                "{what} did not finish in {timeout_secs} seconds. Log tail:\n{tail}"
             ));
         }
         std::thread::sleep(Duration::from_millis(100));
@@ -1632,11 +1814,30 @@ pub fn deploy(spec: &Spec) -> Result<Report, String> {
     let on_host_network = |n: Network| n == Network::Host || rt.tier() == Tier::Unprivileged;
     let mut replaced: Vec<usize> = Vec::new();
     let mut failure: Option<String> = None;
+    // The label of the snapshot this run took, once it took one.
+    let mut taken: Option<String> = None;
     for step in spec.order()? {
         let i = match step {
             Step::Job(j) => {
                 let job = &spec.jobs[j];
-                match run_job(rt, &spec.root, job) {
+                // The first guarded job of the run is preceded by a labeled snapshot of the database. A snapshot
+                // that cannot be taken stops the run like a failed job, before the job starts.
+                let guarded = spec
+                    .snapshot
+                    .as_ref()
+                    .is_some_and(|s| s.before.contains(&job.name));
+                let result = if guarded && taken.is_none() {
+                    snapshot::take(rt, spec, &job.name).map(|label| {
+                        lines.push(format!(
+                            "snapshot {label}: taken before job {}. Restore it with: melt deploy restore <spec.yaml> {label}",
+                            job.name
+                        ));
+                        taken = Some(label);
+                    })
+                } else {
+                    Ok(())
+                };
+                match result.and_then(|()| run_job(rt, &spec.root, job)) {
                     Ok(JobOutcome::Ran) => lines.push(format!("job {}: done", job.name)),
                     Ok(JobOutcome::Skipped(file)) => lines.push(format!(
                         "job {}: skipped, {} exists",
@@ -1644,9 +1845,19 @@ pub fn deploy(spec: &Spec) -> Result<Report, String> {
                         file.display()
                     )),
                     Err(e) if replaced.is_empty() => {
-                        log_run(spec, rt.tier(), "failed", &names, Some(&e));
+                        log_run_with(
+                            spec,
+                            rt.tier(),
+                            "failed",
+                            &names,
+                            Some(&e),
+                            taken.as_deref(),
+                        );
                         lines.push(format!("error: {e}"));
                         lines.push("no service was changed".into());
+                        if let Some(label) = &taken {
+                            lines.push(format!("the database snapshot taken before the job is {label}. Restore it with: melt deploy restore <spec.yaml> {label}"));
+                        }
                         return Ok(Report { code: 1, lines });
                     }
                     Err(e) => {
@@ -1729,7 +1940,17 @@ pub fn deploy(spec: &Spec) -> Result<Report, String> {
         } else {
             "failed"
         };
-        log_run(spec, rt.tier(), outcome, &names, Some(&reason));
+        log_run_with(
+            spec,
+            rt.tier(),
+            outcome,
+            &names,
+            Some(&reason),
+            taken.as_deref(),
+        );
+        if let Some(label) = &taken {
+            lines.push(format!("a rollback restores images and configuration only. The database snapshot taken before the guarded job is {label}. Restore it with: melt deploy restore <spec.yaml> {label}"));
+        }
         match (&recorded, stuck.is_empty()) {
             (Some(r), true) => lines.push(format!("release {} is back in place", r.release)),
             (None, true) => {
@@ -1752,7 +1973,7 @@ pub fn deploy(spec: &Spec) -> Result<Report, String> {
         );
     }
     write_recorded(spec, &rec)?;
-    log_run(spec, rt.tier(), "deployed", &names, None);
+    log_run_with(spec, rt.tier(), "deployed", &names, None, taken.as_deref());
     lines.push(format!("release {} is running", spec.release));
     Ok(Report { code: 0, lines })
 }
@@ -1820,16 +2041,22 @@ pub fn cli(args: &[String]) -> Result<(i32, String), String> {
     ) {
         return crate::compose::cli(args);
     }
-    let (sub, file) = match args {
-        [file] => ("deploy", file),
-        [sub, file] if matches!(sub.as_str(), "status" | "stop") => (sub.as_str(), file),
-        _ => return Err("usage: melt deploy <spec.yaml> | melt deploy status <spec.yaml> | melt deploy stop <spec.yaml>".into()),
+    let usage = "usage: melt deploy <spec.yaml> | melt deploy status <spec.yaml> | melt deploy stop <spec.yaml> | melt deploy restore <spec.yaml> <snapshot label>";
+    let (sub, file, label) = match args {
+        [file] => ("deploy", file, None),
+        [sub, file] if matches!(sub.as_str(), "status" | "stop") => (sub.as_str(), file, None),
+        [sub, file, label] if sub == "restore" => ("restore", file, Some(label.as_str())),
+        _ => return Err(usage.into()),
     };
     let text = fs::read_to_string(file).map_err(|e| format!("cannot read {file}: {e}"))?;
     let spec = Spec::parse(&text)?;
     match sub {
         "status" => Ok((0, join(status(&spec)?))),
         "stop" => Ok((0, join(stop(&spec)?))),
+        "restore" => {
+            let r = snapshot::restore(&spec, label.unwrap_or_default())?;
+            Ok((r.code, join(r.lines)))
+        }
         _ => {
             let r = deploy(&spec)?;
             Ok((r.code, join(r.lines)))
@@ -2711,5 +2938,171 @@ mod tests {
         }
         let plain = two("    network: host\n", "").unwrap();
         assert_eq!(refuse_bridge_off_root(&plain, Tier::Unprivileged), Ok(()));
+    }
+
+    const SNAP: &str =
+        "snapshot: {service: db, before: seed, pg_bin: /usr/lib/postgresql/16/bin}\n";
+
+    /// A database `db` (pg health check, host network), an `api`, and a `seed` job after `db`. `db_net` is the
+    /// database's network line, `top` is added at the top level.
+    fn snap_text(db_net: &str, top: &str) -> String {
+        format!(
+            "release: r1\nruntime:\n  root: /srv/melt\n  cgroup: /sys/fs/cgroup/melt\n{top}jobs:\n  - name: seed\n    image: db@{DIGEST}\n    after: db\nservices:\n  - name: db\n    image: db@{DIGEST}\n{db_net}    user: \"999\"\n    secrets: {{pgpass: /srv/pgpass}}\n    health: {{kind: pg, port: 5432, user: postgres, database: app, password_secret: pgpass}}\n  - name: api\n    image: api@{DIGEST}\n    health: {{kind: http, port: 8080, path: /healthz}}\n"
+        )
+    }
+
+    #[test]
+    fn a_snapshot_section_parses_with_its_defaults() {
+        let s = Spec::parse(&snap_text("    network: host\n", SNAP)).unwrap();
+        let snap = s.snapshot.as_ref().unwrap();
+        assert_eq!(snap.service, "db");
+        assert_eq!(snap.before, vec!["seed".to_string()]);
+        assert_eq!(snap.pg_bin, "/usr/lib/postgresql/16/bin");
+        assert_eq!(snap.timeout_secs, DEFAULT_JOB_TIMEOUT_SECS);
+        assert_eq!(snap.tool_name(), "db-snapshot");
+        assert_eq!(
+            s.snapshots_dir(),
+            PathBuf::from("/srv/melt/deploy/snapshots")
+        );
+        let list = SNAP
+            .replace("before: seed", "before: [seed]")
+            .replace("}\n", ", timeout_secs: 60}\n");
+        let s = Spec::parse(&snap_text("    network: host\n", &list)).unwrap();
+        assert_eq!(s.snapshot.unwrap().timeout_secs, 60);
+        assert!(Spec::parse(&snap_text("    network: host\n", ""))
+            .unwrap()
+            .snapshot
+            .is_none());
+    }
+
+    #[test]
+    fn a_snapshot_with_an_unknown_field_a_missing_or_a_non_database_service_is_refused_by_name() {
+        let host = "    network: host\n";
+        let refused = |top: &str, db_net: &str| Spec::parse(&snap_text(db_net, top)).unwrap_err();
+        let e = refused(&SNAP.replace("}\n", ", label: x}\n"), host);
+        assert!(e.contains("snapshot: unknown field label"), "{e}");
+        let e = refused(&SNAP.replace("service: db", "service: pg"), host);
+        assert!(
+            e.contains("snapshot: service pg is not a service of this spec"),
+            "{e}"
+        );
+        let e = refused(&SNAP.replace("service: db", "service: api"), host);
+        assert!(e.contains("snapshot: service api is not a database"), "{e}");
+        let e = refused(SNAP, "    network: private\n");
+        assert!(e.contains("must be on network: host"), "{e}");
+        let e = refused(SNAP, "");
+        assert!(e.contains("must be on network: host"), "{e}");
+        let e = refused(&SNAP.replace("before: seed", "before: migrate"), host);
+        assert!(
+            e.contains("snapshot: before names migrate, which is not a job of this spec"),
+            "{e}"
+        );
+        let e = refused(&SNAP.replace("before: seed", "before: [seed, seed]"), host);
+        assert!(e.contains("before names seed twice"), "{e}");
+        let e = refused(&SNAP.replace("before: seed, ", ""), host);
+        assert!(e.contains("before must name at least one job"), "{e}");
+        let e = refused(
+            &SNAP.replace(", pg_bin: /usr/lib/postgresql/16/bin", ""),
+            host,
+        );
+        assert!(e.contains("snapshot: pg_bin is required"), "{e}");
+        let e = refused(&SNAP.replace("pg_bin: /usr", "pg_bin: usr"), host);
+        assert!(e.contains("pg_bin must be an absolute path"), "{e}");
+        // The guarded job must wait for the database, so the database is healthy when the dump runs.
+        let unordered = snap_text(host, SNAP).replace("    after: db\n", "");
+        let e = Spec::parse(&unordered).unwrap_err();
+        assert!(e.contains("snapshot: job seed must run after db"), "{e}");
+        // Through another step is enough.
+        let through = snap_text(host, SNAP)
+            .replace("    after: db\n", "    after: api\n")
+            .replace(
+                "    health: {kind: http, port: 8080, path: /healthz}\n",
+                "    after: db\n    health: {kind: http, port: 8080, path: /healthz}\n",
+            );
+        assert!(Spec::parse(&through).is_ok());
+        // The tool container's name is taken by nothing else.
+        let clash = snap_text(host, SNAP).replace("  - name: api\n", "  - name: db-snapshot\n");
+        let e = Spec::parse(&clash).unwrap_err();
+        assert!(
+            e.contains("the name db-snapshot is the snapshot's tool container"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn a_refused_snapshot_section_exits_2_before_the_host_is_touched() {
+        // `cli` returning `Err` is what `main` turns into exit code 2 ("error: ..."), before any runtime is opened.
+        let dir = scratch("snapshot-cli");
+        let root = dir.join("root");
+        let write = |name: &str, text: &str| {
+            let p = dir.join(name);
+            fs::write(&p, text.replace("/srv/melt", &root.display().to_string())).unwrap();
+            p.display().to_string()
+        };
+        let bad = write(
+            "unknown.yaml",
+            &snap_text("    network: host\n", &SNAP.replace("}\n", ", label: x}\n")),
+        );
+        assert!(cli(&[bad.clone()])
+            .unwrap_err()
+            .contains("unknown field label"));
+        let missing = write(
+            "missing.yaml",
+            &snap_text(
+                "    network: host\n",
+                &SNAP.replace("service: db", "service: pg"),
+            ),
+        );
+        assert!(cli(&[missing])
+            .unwrap_err()
+            .contains("service pg is not a service of this spec"));
+        // A restore of a label with no snapshot is refused by name, and so is a restore without a snapshot section.
+        let good = write("good.yaml", &snap_text("    network: host\n", SNAP));
+        let e = cli(&["restore".into(), good.clone(), "r1-20260101T000000Z".into()]).unwrap_err();
+        assert!(e.contains("no snapshot labeled r1-20260101T000000Z"), "{e}");
+        let e = cli(&["restore".into(), good.clone(), "../etc".into()]).unwrap_err();
+        assert!(e.contains("no snapshot labeled \"../etc\""), "{e}");
+        let plain = write("plain.yaml", &snap_text("    network: host\n", ""));
+        let e = cli(&["restore".into(), plain, "x".into()]).unwrap_err();
+        assert!(e.contains("this spec has no snapshot section"), "{e}");
+        assert!(cli(&["restore".into(), good])
+            .unwrap_err()
+            .contains("usage"));
+        assert!(!root.exists(), "nothing on the host was touched");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_snapshot_section_changes_no_fingerprint() {
+        let with = Spec::parse(&snap_text("    network: host\n", SNAP)).unwrap();
+        let without = Spec::parse(&snap_text("    network: host\n", "")).unwrap();
+        let none = BTreeMap::new();
+        for (a, b) in with.services.iter().zip(&without.services) {
+            assert_eq!(a.fingerprint(&none), b.fingerprint(&none), "{}", a.name);
+        }
+    }
+
+    #[test]
+    fn the_deployments_log_names_the_snapshot_of_a_run_that_took_one() {
+        let dir = scratch("snapshot-log");
+        let text = spec_text("").replace("/var/lib/melt", &dir.display().to_string());
+        let spec = Spec::parse(&text).unwrap();
+        log_run(&spec, Tier::Root, "deployed", &["web".into()], None);
+        log_run_with(
+            &spec,
+            Tier::Root,
+            "failed",
+            &["web".into()],
+            Some("boom"),
+            Some("r1-20260101T000000Z"),
+        );
+        let log = fs::read_to_string(dir.join("deploy/deployments.jsonl")).unwrap();
+        let lines: Vec<Value> = log
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert!(lines[0].get("snapshot").is_none(), "{}", lines[0]);
+        assert_eq!(lines[1]["snapshot"], "r1-20260101T000000Z");
+        let _ = fs::remove_dir_all(dir);
     }
 }

@@ -108,6 +108,276 @@ impl Dirs {
     }
 }
 
+/// The guarded deploy of "Snapshot before a migration" (docs/design/deploy.md): `postgres` with a `pg` health check,
+/// a `seed` job after it that runs `seed_sh` (a shell script where `q` is a psql that reaches the server), and
+/// an `app` service after the seed. `app_tag` is the app's argument, so changing it changes a service and the jobs
+/// run. `snapshot` is the `snapshot:` section, or empty for none.
+fn write_snap_spec(d: &Dirs, port: u16, seed_sh: &str, app_tag: &str, snapshot: &str) {
+    let image = melt_runtime::testpg::IMAGE;
+    let layout = d.layout();
+    // `q` is psql against the deployed server. The script waits for the server, then runs `seed_sh`. Single quotes
+    // are doubled for the YAML string they go in.
+    let script = format!(
+        "q() {{ {BIN}/psql -X -v ON_ERROR_STOP=1 \"host=127.0.0.1 port={port} user=postgres dbname=postgres password=$(cat /run/secrets/pgpass)\" \"$@\"; }}; until q -c 'select 1' >/dev/null; do sleep 0.2; done; {seed_sh}"
+    )
+    .replace('\'', "''");
+    let spec = format!(
+        "release: pg\n\
+         runtime:\n  root: {root}\n  cgroup: /sys/fs/cgroup/melt\n\
+         {snapshot}\
+         jobs:\n  - name: seed\n    image: {image}\n{layout}\
+         \x20   entrypoint: [/bin/sh, -c]\n\
+         \x20   args: ['{script}']\n\
+         \x20   after: postgres\n\
+         \x20   network: host\n\
+         \x20   ports: [{port}]\n\
+         \x20   secrets: {{pgpass: {pass}}}\n\
+         \x20   timeout_secs: 120\n\
+         \x20 - name: initdb\n    image: {image}\n{layout}\
+         \x20   entrypoint: [{BIN}/initdb]\n\
+         \x20   args: [-D, {DATA}, -U, postgres, --auth=scram-sha-256, -E, UTF8, --locale=C, --pwfile=/run/secrets/pgpass, --no-sync]\n\
+         \x20   network: host\n\
+         \x20   volumes_of: postgres\n\
+         \x20   volumes: {{data: {DATA}}}\n\
+         \x20   skip_if_exists: {DATA}/PG_VERSION\n\
+         \x20   secrets: {{pgpass: {pass}}}\n\
+         \x20   timeout_secs: 300\n\
+         services:\n  - name: postgres\n    image: {image}\n{layout}\
+         \x20   entrypoint: [{BIN}/postgres]\n\
+         \x20   args: [-D, {DATA}, -c, listen_addresses=127.0.0.1, -p, '{port}', -c, unix_socket_directories=, -c, dynamic_shared_memory_type=mmap, -c, shared_buffers=32MB]\n\
+         \x20   network: host\n\
+         \x20   volumes: {{data: {DATA}}}\n\
+         \x20   secrets: {{pgpass: {pass}}}\n\
+         \x20   limits: {{memory_mb: 1024, pids: 256}}\n\
+         \x20   stop_grace_secs: 30\n\
+         \x20   health: {{kind: pg, port: {port}, user: postgres, database: postgres, password_secret: pgpass, deadline_secs: 120}}\n\
+         \x20 - name: app\n    image: {image}\n{layout}\
+         \x20   entrypoint: [/bin/sleep]\n\
+         \x20   args: ['10000{app_tag}']\n\
+         \x20   after: seed\n\
+         \x20   network: host\n\
+         \x20   health: {{kind: tcp, port: {port}, deadline_secs: 60}}\n",
+        root = d.dir.join("runtime").display(),
+        pass = d.dir.join("pgpass").display(),
+    );
+    fs::write(d.dir.join("deploy.yaml"), spec).unwrap();
+}
+
+fn snapshot_section(pg_bin: &str) -> String {
+    format!("snapshot: {{service: postgres, before: seed, pg_bin: {pg_bin}}}\n")
+}
+
+/// The seed of the first release: the schema, a row, and the time the job started, by the database's clock.
+const SEED_V1: &str = "q -c \"create table if not exists kept (v text primary key); insert into kept values ('by v1') on conflict do nothing; create table if not exists job_runs (at_ms bigint); insert into job_runs values ((extract(epoch from clock_timestamp()) * 1000)::bigint)\"";
+
+/// A migration that changes the schema and the rows, commits, and then fails.
+const SEED_FAILING: &str = "q -c \"alter table kept add column extra int; create table added_by_v2 (x int); insert into kept values ('by v2')\" && exit 3";
+
+/// The label `melt deploy` printed for the snapshot it took, if it took one.
+fn label_in(out: &str) -> Option<String> {
+    out.lines()
+        .find(|l| l.starts_with("snapshot ") && l.contains(": taken before job"))
+        .map(|l| l["snapshot ".len()..l.find(':').unwrap()].to_string())
+}
+
+/// Every column of every table in `public`, and every row of `kept`.
+fn state(port: u16) -> String {
+    let schema = sql_up(port, "select table_name || '.' || column_name || ':' || data_type from information_schema.columns where table_schema = 'public' order by 1").unwrap();
+    let rows = sql_up(port, "select v from kept order by v").unwrap();
+    format!("schema:\n{schema}\nrows:\n{rows}")
+}
+
+fn log_lines(d: &Dirs) -> Vec<serde_json::Value> {
+    fs::read_to_string(d.dir.join("runtime/deploy/deployments.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
+fn restore(d: &Dirs, label: &str) -> (i32, String, String) {
+    let out = Command::new(env!("CARGO_BIN_EXE_melt"))
+        .args(["deploy", "restore"])
+        .arg(d.dir.join("deploy.yaml"))
+        .arg(label)
+        .env("XDG_CACHE_HOME", d.dir.join("cache"))
+        .env("MELT_RUNTIME_TIER", "unprivileged")
+        .output()
+        .unwrap();
+    (
+        out.status.code().unwrap(),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+/// Deploy, write rows, run a migration that changes the schema and then fails, and restore the snapshot the failed
+/// deploy took, if it took one. `Err` when the database does not end as it was before the migration. The snapshot
+/// test and its defeat run share this, so the only difference between them is the snapshot step.
+fn failing_migration_then_restore(d: &Dirs, snapshot: &str) -> Result<(), String> {
+    let port = free_port();
+    write_snap_spec(d, port, SEED_V1, "1", snapshot);
+    let (code, out, err) = d.run(&[]);
+    assert_eq!(code, 0, "{out}{err}");
+    sql_up(port, "insert into kept values ('row a'), ('row b')").unwrap();
+    let before = state(port);
+
+    write_snap_spec(d, port, SEED_FAILING, "2", snapshot);
+    let (code, out, err) = d.run(&[]);
+    assert_eq!(code, 1, "{out}{err}");
+    assert!(out.contains("no service was changed"), "{out}");
+    assert_ne!(
+        state(port),
+        before,
+        "the failed migration changed the schema"
+    );
+
+    if let Some(label) = label_in(&out) {
+        let failed = log_lines(d).pop().unwrap();
+        assert_eq!(failed["outcome"], "failed", "{failed}");
+        assert_eq!(failed["snapshot"], label.as_str(), "{failed}");
+        let (code, rout, rerr) = restore(d, &label);
+        assert_eq!(code, 0, "{rout}{rerr}");
+        let restored = log_lines(d).pop().unwrap();
+        assert_eq!(restored["outcome"], "restored", "{restored}");
+        assert_eq!(restored["snapshot"], label.as_str(), "{restored}");
+    }
+    let after = state(port);
+    if after != before {
+        return Err(format!(
+            "the database differs from the snapshot.\nbefore the migration:\n{before}\nafter:\n{after}"
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn snapshot_then_failing_migration_then_restore() {
+    let d = Dirs::new("snap");
+    let port = free_port();
+    write_snap_spec(&d, port, SEED_V1, "1", &snapshot_section(BIN));
+    let (code, out, err) = d.run(&[]);
+    assert_eq!(code, 0, "{out}{err}");
+    // The snapshot is taken before the guarded job, which runs after the database is healthy.
+    let label = label_in(&out).unwrap_or_else(|| panic!("no snapshot in the run:\n{out}"));
+    assert!(label.starts_with("pg-"), "{label}");
+    let at = |s: &str| {
+        out.find(s)
+            .unwrap_or_else(|| panic!("no {s:?} in the run:\n{out}"))
+    };
+    assert!(at("postgres: running") < at("snapshot "), "{out}");
+    assert!(at("snapshot ") < at("job seed: done"), "{out}");
+    let dir = d.dir.join("runtime/deploy/snapshots").join(&label);
+    let record: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(dir.join("snapshot.json")).unwrap()).unwrap();
+    assert_eq!(record["label"], label.as_str());
+    assert_eq!(record["service"], "postgres");
+    assert_eq!(record["before_job"], "seed");
+    assert!(fs::read(dir.join("dump")).unwrap().starts_with(b"PGDMP"));
+    assert!(
+        !dir.join(".pgpass").exists(),
+        "the password file is removed"
+    );
+    // Its recorded time precedes the job's start, by the database's clock on the same host.
+    let job_start: u64 = sql_up(port, "select min(at_ms) from job_runs")
+        .unwrap()
+        .parse()
+        .unwrap();
+    let verified = record["verified_ms"].as_u64().unwrap();
+    assert!(
+        record["started_ms"].as_u64().unwrap() <= verified && verified <= job_start,
+        "snapshot {record} must precede the job's start {job_start}"
+    );
+    // deployments.jsonl names the snapshot of the release.
+    let line = log_lines(&d).pop().unwrap();
+    assert_eq!(line["outcome"], "deployed", "{line}");
+    assert_eq!(line["snapshot"], label.as_str(), "{line}");
+    drop(d);
+
+    // A migration that changes the schema and fails is undone by the restore, in rows and schema.
+    let d = Dirs::new("snap-restore");
+    failing_migration_then_restore(&d, &snapshot_section(BIN)).unwrap();
+    // A label that names no snapshot is refused by name.
+    let (code, out, err) = restore(&d, "pg-19700101T000000Z");
+    assert_eq!(code, 2, "{out}{err}");
+    assert!(
+        err.contains("no snapshot labeled pg-19700101T000000Z"),
+        "{err}"
+    );
+}
+
+/// Defeat run: the same failing migration and the same restore assertion, with the snapshot step removed from the
+/// spec. No snapshot is taken, nothing can be restored, and the database keeps what the migration did.
+#[test]
+fn defeat_snapshot_restore_fails_without_the_snapshot_step() {
+    let d = Dirs::new("snap-defeat");
+    let e = failing_migration_then_restore(&d, "").unwrap_err();
+    assert!(e.contains("differs from the snapshot"), "{e}");
+    assert!(e.contains("added_by_v2"), "{e}");
+    assert!(!d.dir.join("runtime/deploy/snapshots").exists());
+    let (code, out, err) = restore(&d, "pg-19700101T000000Z");
+    assert_eq!(code, 2, "{out}{err}");
+    assert!(err.contains("this spec has no snapshot section"), "{err}");
+}
+
+/// The `pid=` of `name` in `melt deploy status`.
+fn pid_of(d: &Dirs, name: &str) -> String {
+    let (code, out, err) = d.run(&["status"]);
+    assert_eq!(code, 0, "{out}{err}");
+    let line = out
+        .lines()
+        .find(|l| l.starts_with(&format!("{name} ")))
+        .unwrap_or_else(|| panic!("no {name} in:\n{out}"));
+    line.split_whitespace()
+        .find_map(|w| w.strip_prefix("pid="))
+        .unwrap()
+        .to_string()
+}
+
+#[test]
+fn snapshot_failure_blocks_the_job() {
+    let d = Dirs::new("snap-fail");
+    let port = free_port();
+    write_snap_spec(&d, port, SEED_V1, "1", &snapshot_section(BIN));
+    let (code, out, err) = d.run(&[]);
+    assert_eq!(code, 0, "{out}{err}");
+    let first = label_in(&out).unwrap();
+    let (db_pid, app_pid) = (pid_of(&d, "postgres"), pid_of(&d, "app"));
+    let lines_before = log_lines(&d).len();
+
+    // The forced failure: the tools are not where pg_bin says. The app changes, so the jobs would run.
+    let marker = "q -c \"create table ran_marker (x int)\"";
+    write_snap_spec(&d, port, marker, "2", &snapshot_section("/nonexistent/bin"));
+    let (code, out, err) = d.run(&[]);
+    assert_eq!(code, 1, "{out}{err}");
+    assert!(
+        out.contains(
+            "snapshot of postgres before job seed could not be taken, so the job did not run"
+        ),
+        "{out}"
+    );
+    assert!(out.contains("no service was changed"), "{out}");
+    assert!(!out.contains("job seed: done"), "{out}");
+    // The job never ran: its table is not there.
+    let e = sql_up(port, "select * from ran_marker").unwrap_err();
+    assert!(e.contains("ran_marker"), "{e}");
+    // No service changed: the same processes run, and the app is not replaced.
+    assert_eq!(pid_of(&d, "postgres"), db_pid);
+    assert_eq!(pid_of(&d, "app"), app_pid);
+    // The half-taken snapshot is not kept, and the run is logged without a label.
+    let kept: Vec<String> = fs::read_dir(d.dir.join("runtime/deploy/snapshots"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(kept, vec![first]);
+    let log = log_lines(&d);
+    assert_eq!(log.len(), lines_before + 1);
+    let last = log.last().unwrap();
+    assert_eq!(last["outcome"], "failed", "{last}");
+    assert!(last.get("snapshot").is_none(), "{last}");
+}
+
 impl Drop for Dirs {
     fn drop(&mut self) {
         self.run(&["stop"]);
