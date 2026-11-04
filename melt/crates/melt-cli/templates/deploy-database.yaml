@@ -1,0 +1,51 @@
+# The database alone, step 1 of the first deploy of __NAME__ (docs/deploy.md): `melt deploy deploy/database.yaml`.
+# Its initdb job and postgres service are the same as in deploy/deploy.yaml, so the full deploy leaves the database
+# alone. Keep the two in step.
+release: __NAME__-db-1
+runtime:
+  root: /var/lib/melt/__NAME__
+  cgroup: /sys/fs/cgroup/melt/__NAME__
+jobs:
+  - name: initdb
+    image: registry-1.docker.io/library/postgres:16@sha256:ca0bd484cb98bf4b24eb1010e73fb3fcbd6714d240fbc1a10eea5b7dbecb641d
+    entrypoint: [/usr/lib/postgresql/16/bin/initdb]
+    args:
+      [
+        -D,
+        /var/lib/postgresql/data,
+        -U,
+        postgres,
+        --auth=scram-sha-256,
+        -E,
+        UTF8,
+        --locale=C,
+        --pwfile=/run/secrets/pgpass,
+      ]
+    network: host
+    volumes_of: postgres
+    volumes: { data: /var/lib/postgresql/data }
+    skip_if_exists: /var/lib/postgresql/data/PG_VERSION
+    secrets: { pgpass: /etc/__NAME__/pgpass }
+services:
+  - name: postgres
+    after: initdb
+    image: registry-1.docker.io/library/postgres:16@sha256:ca0bd484cb98bf4b24eb1010e73fb3fcbd6714d240fbc1a10eea5b7dbecb641d
+    entrypoint: [/usr/lib/postgresql/16/bin/postgres]
+    args:
+      [
+        -D,
+        /var/lib/postgresql/data,
+        -c,
+        listen_addresses=127.0.0.1,
+        -p,
+        "5432",
+        -c,
+        unix_socket_directories=,
+        -c,
+        dynamic_shared_memory_type=mmap,
+      ]
+    network: host
+    volumes: { data: /var/lib/postgresql/data }
+    secrets: { pgpass: /etc/__NAME__/pgpass }
+    health:
+      { kind: pg, port: 5432, user: postgres, database: postgres, password_secret: pgpass, deadline_secs: 120 }
