@@ -235,6 +235,13 @@ step "no run-time downloads"
 check python3 scripts/check-ci-offline.py --selftest
 check python3 scripts/check-ci-offline.py
 
+step "bun lockfile version"
+# `ci-image-bun-lockfile-version`: every committed bun.lock is a lockfileVersion the bun in ci/bun.version reads.
+# ci/Dockerfile installs those locks with --frozen-lockfile, so a lock a newer host bun wrote breaks the image build.
+# This reads the files only and fails here first, in every mode.
+check bash ci/check-bun-lockfile-version.sh --selftest
+check bash ci/check-bun-lockfile-version.sh
+
 step "dependency audit"
 # cargo audit on Cargo.lock, offline, at the cargo-audit version and advisory-db revision ci/Dockerfile
 # pins. It reads the lockfile only, so it runs in every mode. A missing or stale database, an expired
