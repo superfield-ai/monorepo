@@ -21,7 +21,7 @@
 #      says "not a framework". Without one the sentence contradicts `melt new`
 #      (docs/design/new.md) and the ledger's `framework` status.
 #
-#   4. melt-runtime row. The `melt-runtime` row of the crate table in
+#   4. melt-runtime row. The `melt-runtime` row of the "## Crates" table in
 #      architecture.md cites the 2026-11-01 decision (2026-11-01 or
 #      1 November 2026), says the legacy launcher is the default, and says the
 #      native provider is opt-in. decisions.md must still hold that entry with
@@ -129,9 +129,14 @@ elif not (LEGACY.search(norm(dec[0])) and NATIVE.search(norm(dec[0]))):
     bad(f"{paths['decisions']} 2026-11-01 entry no longer says the legacy launcher is the default and native is opt-in")
 else:
     ok("decisions.md 2026-11-01 says the legacy launcher is the default and native is opt-in")
-rows = [(i, l) for i, l in enumerate(text["arch"].splitlines(), 1) if re.match(r"\|\s*`melt-runtime`\s*\|", l)]
+rows, section = [], None
+for i, l in enumerate(text["arch"].splitlines(), 1):
+    if l.startswith("## "):
+        section = l[3:].strip()
+    elif section == "Crates" and re.match(r"\|\s*`melt-runtime`\s*\|", l):
+        rows.append((i, l))
 if len(rows) != 1:
-    bad(f"{paths['arch']} has {len(rows)} melt-runtime rows in the crate table, expected 1")
+    bad(f"{paths['arch']} has {len(rows)} melt-runtime rows in the '## Crates' table, expected 1")
 else:
     i, row = rows[0]
     r = norm(row)
