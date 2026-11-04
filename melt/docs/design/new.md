@@ -4,7 +4,9 @@
 
 ## Pinning
 
-Every melt dependency line names a git source, an exact `rev` or `tag`, and the melt crate `version` (`0.1.0`), so `cargo deny` does not read the git line as a wildcard. A branch is never written. The default is `DEFAULT_MELT_REV` in `melt-cli/src/new.rs`, a commit on the monorepo trunk. A test checks that the commit exists on the trunk. Release tags for the melt group are cut by `forgectl release-tag` through flowd. When one exists the default may move to it.
+Every melt dependency line names a git source, an exact `rev` or `tag`, and the melt crate `version` (`0.1.0`), so `cargo deny` does not read the git line as a wildcard. A branch is never written. With no pin flag the default is `tag = "<DEFAULT_MELT_TAG>"`, the newest melt release tag `melt/vYYYY.MM.DD`, set in `melt-cli/src/new.rs`. `--melt-tag <tag>` or `--melt-rev <sha>` pins another tag or an exact commit. A test fails when the default tag does not resolve to a commit or is not an ancestor of the trunk. A missing git or tag fails it too.
+
+Every `melt/v*` tag has a section in `melt/CHANGELOG.md` that names its commit, its evidence tier, and what changed. A test fails when a tag has no section or a section names no tag. To cut a release, tag a trunk commit, add its section, and move `DEFAULT_MELT_TAG` to it in one change. The first tag, `melt/v2026.11.03`, was cut by hand without the sandboxed gate, so its evidence tier is advisory.
 
 ## What the app gets
 

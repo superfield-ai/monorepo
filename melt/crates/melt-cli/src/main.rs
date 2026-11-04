@@ -318,7 +318,8 @@ fn run_runbook(sub: &str, rest: &[String]) -> ExitCode {
     }
 }
 
-/// Reads `--melt-git <url>` and `--melt-tag <tag>` after the app name. Anything else is refused.
+/// Reads `--melt-git <url>`, and `--melt-tag <tag>` or `--melt-rev <sha>`, after the app name. With no pin flag the
+/// default is `new::DEFAULT_MELT_TAG`. Anything else is refused.
 fn new_source(rest: &[String]) -> Result<new::MeltSource, String> {
     let mut melt = new::MeltSource::default();
     let mut it = rest.iter();
@@ -350,5 +351,67 @@ fn lock_new_app(root: &Path) {
         .is_ok_and(|s| s.success());
     if !ok {
         eprintln!("warning: could not write Cargo.lock; run `cargo generate-lockfile` in the new app before a --locked build");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// `melt new` flag parsing, named under `new::` so `cargo test -p melt-cli new::` runs it with the scaffold tests.
+    mod new {
+        use crate::{new, new_source};
+        use std::path::{Path, PathBuf};
+
+        fn args(a: &[&str]) -> Vec<String> {
+            a.iter().map(|s| s.to_string()).collect()
+        }
+
+        fn scaffold(tag: &str, flags: &[&str]) -> PathBuf {
+            let dir =
+                std::env::temp_dir().join(format!("melt-new-flags-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let melt = new_source(&args(flags)).unwrap();
+            new::generate(&dir.join("demo"), "demo", &melt).unwrap();
+            dir
+        }
+
+        fn core_manifest(dir: &Path) -> String {
+            std::fs::read_to_string(dir.join("demo/crates/core/Cargo.toml")).unwrap()
+        }
+
+        #[test]
+        fn no_pin_flag_writes_the_default_tag() {
+            let dir = scaffold("default", &[]);
+            let core = core_manifest(&dir);
+            assert!(
+                core.contains(&format!("tag = \"{}\"", new::DEFAULT_MELT_TAG)),
+                "{core}"
+            );
+            assert!(!core.contains(" rev = "), "{core}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn melt_rev_flag_writes_the_rev() {
+            let sha = "a7ade13684579f5aca7bd4d5f0a122446f257c65";
+            let dir = scaffold("rev", &["--melt-rev", sha]);
+            let core = core_manifest(&dir);
+            assert!(core.contains(&format!("rev = \"{sha}\"")), "{core}");
+            assert!(!core.contains(" tag = "), "{core}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn melt_tag_flag_writes_the_tag() {
+            let dir = scaffold("tag", &["--melt-tag", "melt/v2099.01.01"]);
+            let core = core_manifest(&dir);
+            assert!(core.contains("tag = \"melt/v2099.01.01\""), "{core}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn a_pin_flag_without_a_value_is_refused() {
+            assert!(new_source(&args(&["--melt-rev"])).is_err());
+            assert!(new_source(&args(&["--melt-tag"])).is_err());
+        }
     }
 }
