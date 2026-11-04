@@ -27,6 +27,8 @@ use std::path::{Path, PathBuf};
 /// Longest path `sun_path` takes: 108 bytes less the terminating NUL.
 pub const MAX_SUN_PATH: usize = 107;
 
+pub mod test_socket;
+
 /// Maximum frame size for length-prefixed descriptor frames (16 MiB).
 pub const MAX_FD_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
