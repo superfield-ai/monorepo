@@ -85,16 +85,9 @@ impl BatchStatus {
 #[derive(Debug, Clone, PartialEq)]
 pub enum ItemOutcome {
     Succeeded(Decoded),
-    Errored {
-        error_type: String,
-        usage: Usage,
-    },
-    Canceled {
-        usage: Usage,
-    },
-    Expired {
-        usage: Usage,
-    },
+    Errored { error_type: String, usage: Usage },
+    Canceled { usage: Usage },
+    Expired { usage: Usage },
 }
 
 impl ItemOutcome {
@@ -209,7 +202,7 @@ pub trait Provider: Send + Sync + 'static {
             let usage = l
                 .result
                 .get("usage")
-                .map(|u| usage_from(u))
+                .map(usage_from)
                 .transpose()?
                 .unwrap_or_default();
             let kind = l.result.get("type").and_then(Value::as_str).unwrap_or("");

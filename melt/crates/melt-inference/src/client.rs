@@ -67,7 +67,12 @@ pub struct ClientConfig {
 }
 
 impl ClientConfig {
-    pub fn new(base_url: impl Into<String>, cap_micros: u64, rates: Rates, resource: Resource) -> Self {
+    pub fn new(
+        base_url: impl Into<String>,
+        cap_micros: u64,
+        rates: Rates,
+        resource: Resource,
+    ) -> Self {
         ClientConfig {
             base_url: base_url.into().trim_end_matches('/').to_string(),
             cap_micros,
@@ -262,8 +267,9 @@ impl InferenceClient {
                 headers.insert(name, value);
             }
             if let Auth::Header(name) = self.provider.auth() {
-                let mut value = HeaderValue::from_str(key.expose())
-                    .map_err(|_| InferenceError::InvalidRequest("the key is not a valid header".into()))?;
+                let mut value = HeaderValue::from_str(key.expose()).map_err(|_| {
+                    InferenceError::InvalidRequest("the key is not a valid header".into())
+                })?;
                 value.set_sensitive(true);
                 headers.insert(HeaderName::from_static(name), value);
             }
@@ -271,9 +277,11 @@ impl InferenceClient {
             match http.send(req, Some(ctx)).await {
                 Err(ClientError::Timeout) => last = InferenceError::Timeout { attempts: attempt },
                 Err(ClientError::TooLarge) => return Err(InferenceError::TooLarge),
-                Err(e @ (ClientError::BadRequest(_) | ClientError::NoTrust | ClientError::BadTrust(_))) => {
-                    return Err(InferenceError::InvalidRequest(e.to_string()))
-                }
+                Err(
+                    e @ (ClientError::BadRequest(_)
+                    | ClientError::NoTrust
+                    | ClientError::BadTrust(_)),
+                ) => return Err(InferenceError::InvalidRequest(e.to_string())),
                 Err(e) => {
                     last = InferenceError::Transport {
                         message: e.to_string(),
@@ -467,13 +475,17 @@ impl InferenceClient {
             });
         }
         if items.is_empty() {
-            return Err(InferenceError::InvalidRequest("a batch needs at least one item".into()));
+            return Err(InferenceError::InvalidRequest(
+                "a batch needs at least one item".into(),
+            ));
         }
         let mut seen = BTreeSet::new();
         let mut estimates = Vec::with_capacity(items.len());
         for (id, req) in &items {
             if !seen.insert(id.as_str()) {
-                return Err(InferenceError::InvalidRequest(format!("item id {id:?} repeats")));
+                return Err(InferenceError::InvalidRequest(format!(
+                    "item id {id:?} repeats"
+                )));
             }
             self.check(req)?;
             estimates.push((id.clone(), self.estimate(req)));
@@ -527,9 +539,17 @@ impl InferenceClient {
 
     /// The batch's state as the provider reports it.
     pub async fn poll_batch(&self, handle: &BatchHandle) -> Result<BatchStatus, InferenceError> {
-        let open = OpenSpan::start("melt.inference.batch.poll", "batch.poll", self.provider.name());
+        let open = OpenSpan::start(
+            "melt.inference.batch.poll",
+            "batch.poll",
+            self.provider.name(),
+        );
         let ctx = Self::ctx(&open);
-        let wire = self.batch_wire(format!("{}/{}", self.provider.batch_root(), handle.batch_id()));
+        let wire = self.batch_wire(format!(
+            "{}/{}",
+            self.provider.batch_root(),
+            handle.batch_id()
+        ));
         let result = match self.credentials.load() {
             Ok(key) => self
                 .send(Method::GET, &wire, &key, &ctx)
@@ -566,7 +586,11 @@ impl InferenceClient {
     /// Cancel a batch. Once the provider confirms the batch ended, items that already ran are settled at their
     /// usage and the rest of the reservation is released.
     pub async fn cancel_batch(&self, handle: BatchHandle) -> Result<BatchResults, InferenceError> {
-        let open = OpenSpan::start("melt.inference.batch.cancel", "batch.cancel", self.provider.name());
+        let open = OpenSpan::start(
+            "melt.inference.batch.cancel",
+            "batch.cancel",
+            self.provider.name(),
+        );
         let ctx = Self::ctx(&open);
         let wire = self.batch_wire(format!(
             "{}/{}/cancel",
@@ -591,7 +615,11 @@ impl InferenceClient {
         handle: BatchHandle,
         operation: &str,
     ) -> Result<BatchResults, InferenceError> {
-        let mut open = OpenSpan::start("melt.inference.batch.settle", operation, self.provider.name());
+        let mut open = OpenSpan::start(
+            "melt.inference.batch.settle",
+            operation,
+            self.provider.name(),
+        );
         open.set(span::ITEMS, handle.len() as u64);
         open.set(span::RESERVED_MICROS, handle.reserved_micros());
         let result = self.settle_inner(&handle, &mut open).await;
@@ -678,10 +706,7 @@ impl InferenceClient {
         open.set(span::RELEASED_MICROS, released);
         open.set(span::INPUT_TOKENS, usage_total.input_tokens);
         open.set(span::OUTPUT_TOKENS, usage_total.output_tokens);
-        open.set(
-            span::OVER_CAP,
-            items.iter().any(|i| i.over_cap.is_some()),
-        );
+        open.set(span::OVER_CAP, items.iter().any(|i| i.over_cap.is_some()));
         Ok(BatchResults {
             batch_id: handle.batch_id().to_string(),
             items,
@@ -693,9 +718,16 @@ impl InferenceClient {
     /// Re-register a batch's reservation from a stored record, as after a restart. Refused with `CapRefused` when
     /// the reservation, with what this process already reserved and spent, would pass the cap.
     pub fn adopt_batch(&self, record: BatchRecord) -> Result<BatchHandle, InferenceError> {
-        let mut open = OpenSpan::start("melt.inference.batch.adopt", "batch.adopt", self.provider.name());
+        let mut open = OpenSpan::start(
+            "melt.inference.batch.adopt",
+            "batch.adopt",
+            self.provider.name(),
+        );
         open.set(span::ITEMS, record.reserved_micros.len() as u64);
-        open.set(span::RESERVED_MICROS, record.reserved_micros.values().sum::<u64>());
+        open.set(
+            span::RESERVED_MICROS,
+            record.reserved_micros.values().sum::<u64>(),
+        );
         let items: Vec<(String, u64)> = record
             .reserved_micros
             .iter()

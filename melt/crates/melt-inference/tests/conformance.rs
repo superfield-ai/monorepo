@@ -35,7 +35,10 @@ fn assert_key_header(auth: Auth, r: &common::Recorded) {
 /// Every content part of the first user message, whether the codec wrote a string or an array.
 fn parts(body: &Value) -> Vec<Value> {
     let msgs = body["messages"].as_array().expect("messages");
-    let user = msgs.iter().find(|m| m["role"] == "user").expect("a user message");
+    let user = msgs
+        .iter()
+        .find(|m| m["role"] == "user")
+        .expect("a user message");
     match &user["content"] {
         Value::String(s) => vec![json!({"type": "text", "text": s})],
         Value::Array(a) => a.clone(),
@@ -58,7 +61,10 @@ async fn run_suite<P: Provider + Clone>(provider: P) {
     assert_eq!((out.usage.input_tokens, out.usage.output_tokens), (10, 5));
     assert_eq!(out.cost_micros, 105);
     let r = &double.requests()[0];
-    assert_eq!((r.method.as_str(), r.path.as_str()), ("POST", "/v1/messages"));
+    assert_eq!(
+        (r.method.as_str(), r.path.as_str()),
+        ("POST", "/v1/messages")
+    );
     assert_key_header(auth, r);
     let body = r.json();
     assert_eq!(body["model"], "model-a");
@@ -79,7 +85,10 @@ async fn run_suite<P: Provider + Clone>(provider: P) {
 
     // A structured request carries the schema and decodes the output.
     assert!(caps.structured);
-    double.push(Reply::json(200, common::message(r#"{"due":"first"}"#, 8, 4)));
+    double.push(Reply::json(
+        200,
+        common::message(r#"{"due":"first"}"#, 8, 4),
+    ));
     let out = c
         .call(
             InferenceRequest::new("model-a", "When?", 64).mode(RequestMode::Structured(json!({
@@ -121,7 +130,13 @@ async fn run_suite<P: Provider + Clone>(provider: P) {
         assert_eq!(cited.citations[0].cited_text, "rent is due on the first");
     } else {
         assert!(
-            matches!(cited, Err(InferenceError::UnsupportedMode { mode: "citations", .. })),
+            matches!(
+                cited,
+                Err(InferenceError::UnsupportedMode {
+                    mode: "citations",
+                    ..
+                })
+            ),
             "{cited:?}"
         );
         assert_eq!(double.count(), before);
@@ -143,7 +158,10 @@ async fn run_suite<P: Provider + Clone>(provider: P) {
         })
         .await
         .unwrap_err();
-    assert!(matches!(err, InferenceError::CitationsWithStructuredOutput), "{err}");
+    assert!(
+        matches!(err, InferenceError::CitationsWithStructuredOutput),
+        "{err}"
+    );
     assert_eq!(double.count(), before);
     assert_eq!(c.ledger(), ledger);
 

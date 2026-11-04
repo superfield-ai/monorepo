@@ -8,7 +8,10 @@ use melt_inference::{InferenceRequest, Rates, Usage};
 use serde_json::{json, Value};
 
 fn fixture() -> Value {
-    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/accounting.json");
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/accounting.json"
+    );
     serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
 }
 
@@ -54,7 +57,10 @@ async fn totals_after_a_fixed_sequence_equal_the_fixture() {
     assert_eq!(snap.spent_micros, t["spent_micros"].as_u64().unwrap());
     assert_eq!(snap.reserved_micros, 0);
     assert_eq!(snap.usage.input_tokens, t["input_tokens"].as_u64().unwrap());
-    assert_eq!(snap.usage.output_tokens, t["output_tokens"].as_u64().unwrap());
+    assert_eq!(
+        snap.usage.output_tokens,
+        t["output_tokens"].as_u64().unwrap()
+    );
     assert_eq!(
         snap.usage.cache_read_input_tokens,
         t["cache_read_input_tokens"].as_u64().unwrap()

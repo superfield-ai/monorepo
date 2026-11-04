@@ -49,10 +49,7 @@ impl RigProvider {
                 UserContent::Document(RigDocument {
                     data: DocumentData::Text(d.text.clone()),
                     media_type: None,
-                    additional_params: d
-                        .title
-                        .as_ref()
-                        .map(|t| serde_json::json!({ "title": t })),
+                    additional_params: d.title.as_ref().map(|t| serde_json::json!({ "title": t })),
                 })
             })
             .collect();
@@ -64,7 +61,9 @@ impl RigProvider {
         rig.max_tokens = Some(req.max_output_tokens);
         if let RequestMode::Structured(schema) = &req.mode {
             let schema = rig_core::schemars::Schema::try_from(schema.clone()).map_err(|_| {
-                InferenceError::InvalidRequest("the output schema is not a JSON Schema object".into())
+                InferenceError::InvalidRequest(
+                    "the output schema is not a JSON Schema object".into(),
+                )
             })?;
             rig.output_schema = Some(schema);
         }
@@ -129,7 +128,11 @@ impl Provider for RigProvider {
             .headers
             .iter()
             .filter(|(k, _)| k.as_str() != KEY_HEADER)
-            .filter_map(|(k, v)| v.to_str().ok().map(|v| (k.as_str().to_string(), v.to_string())))
+            .filter_map(|(k, v)| {
+                v.to_str()
+                    .ok()
+                    .map(|v| (k.as_str().to_string(), v.to_string()))
+            })
             .collect();
         Ok(WireRequest {
             path: parts.uri.path().to_string(),
@@ -140,8 +143,15 @@ impl Provider for RigProvider {
 
     fn decode_call(&self, req: &InferenceRequest, body: &[u8]) -> Result<Decoded, InferenceError> {
         let rig = Self::to_rig(req)?;
-        let r = decode_reply(&self.wire, &rig, Mode::Unary, [WireFrame::Bytes(body.to_vec())])
-            .map_err(|e| InferenceError::MalformedResponse(format!("rig could not decode: {:?}", e.kind())))?;
+        let r = decode_reply(
+            &self.wire,
+            &rig,
+            Mode::Unary,
+            [WireFrame::Bytes(body.to_vec())],
+        )
+        .map_err(|e| {
+            InferenceError::MalformedResponse(format!("rig could not decode: {:?}", e.kind()))
+        })?;
         let text = r
             .choice
             .iter()
@@ -162,7 +172,10 @@ impl Provider for RigProvider {
     fn batch_headers(&self) -> Vec<(String, String)> {
         vec![
             ("content-type".into(), "application/json".into()),
-            ("anthropic-version".into(), self.wire.provider.version.clone()),
+            (
+                "anthropic-version".into(),
+                self.wire.provider.version.clone(),
+            ),
         ]
     }
 }

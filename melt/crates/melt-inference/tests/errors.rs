@@ -19,7 +19,9 @@ fn req() -> InferenceRequest {
 async fn a_429_with_retry_after_is_rate_limited_and_stops_at_the_budget() {
     let double = Double::start().await;
     for _ in 0..5 {
-        double.push(Reply::json(429, serde_json::json!({"type": "error"})).header("retry-after", "7"));
+        double.push(
+            Reply::json(429, serde_json::json!({"type": "error"})).header("retry-after", "7"),
+        );
     }
     let (c, _) = client(&double, BIG_CAP);
     let err = c.call(req()).await.unwrap_err();
@@ -47,7 +49,13 @@ async fn a_5xx_is_a_server_error_and_a_later_success_is_returned() {
     let (c, _) = client(&double, BIG_CAP);
     let err = c.call(req()).await.unwrap_err();
     assert!(
-        matches!(err, InferenceError::Server { status: 503, attempts: 3 }),
+        matches!(
+            err,
+            InferenceError::Server {
+                status: 503,
+                attempts: 3
+            }
+        ),
         "{err}"
     );
     assert_eq!(double.count(), 3);
@@ -74,7 +82,9 @@ async fn a_malformed_body_is_not_retried() {
 async fn a_timeout_is_typed_and_bounded_by_the_budget() {
     let double = Double::start().await;
     for _ in 0..3 {
-        double.push(Reply::json(200, common::message("late", 1, 1)).delayed(Duration::from_millis(400)));
+        double.push(
+            Reply::json(200, common::message("late", 1, 1)).delayed(Duration::from_millis(400)),
+        );
     }
     let (mut cfg, _) = config(&double, BIG_CAP);
     cfg.retry = RetryPolicy {
@@ -92,7 +102,10 @@ async fn a_timeout_is_typed_and_bounded_by_the_budget() {
         cfg,
     );
     let err = c.call(req()).await.unwrap_err();
-    assert!(matches!(err, InferenceError::Timeout { attempts: 2 }), "{err}");
+    assert!(
+        matches!(err, InferenceError::Timeout { attempts: 2 }),
+        "{err}"
+    );
     assert_eq!(double.count(), 2, "the budget of two attempts");
     double.stop();
 }
@@ -103,7 +116,10 @@ async fn another_4xx_is_rejected_at_once() {
     double.push(Reply::json(400, serde_json::json!({"type": "error"})));
     let (c, _) = client(&double, BIG_CAP);
     let err = c.call(req()).await.unwrap_err();
-    assert!(matches!(err, InferenceError::Rejected { status: 400 }), "{err}");
+    assert!(
+        matches!(err, InferenceError::Rejected { status: 400 }),
+        "{err}"
+    );
     assert_eq!(double.count(), 1);
     let _ = http();
     double.stop();

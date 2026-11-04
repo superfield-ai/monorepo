@@ -72,5 +72,8 @@ fn the_feature_is_off_by_default_and_rig_core_is_optional_without_defaults() {
         manifest.contains("bought-adapter = [\"dep:rig-core\"]"),
         "the feature enables only the crate"
     );
-    assert!(!manifest.contains("default = ["), "no default feature turns it on");
+    assert!(
+        !manifest.contains("default = ["),
+        "no default feature turns it on"
+    );
 }

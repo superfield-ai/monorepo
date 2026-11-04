@@ -113,9 +113,8 @@ impl fmt::Debug for GroundingEntry {
 impl GroundingEntry {
     pub fn pointer(&self) -> &JsonPointer {
         match self {
-            GroundingEntry::Grounded { pointer, .. } | GroundingEntry::Ungrounded { pointer, .. } => {
-                pointer
-            }
+            GroundingEntry::Grounded { pointer, .. }
+            | GroundingEntry::Ungrounded { pointer, .. } => pointer,
         }
     }
 

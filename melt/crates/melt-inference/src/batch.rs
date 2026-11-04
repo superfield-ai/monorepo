@@ -79,7 +79,9 @@ impl Serialize for BatchHandle {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ItemError {
     /// The provider reports the item failed, with its error type.
-    Errored { error_type: String },
+    Errored {
+        error_type: String,
+    },
     Canceled,
     Expired,
     /// The results file had no line for the item.

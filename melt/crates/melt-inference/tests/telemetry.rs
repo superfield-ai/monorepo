@@ -19,7 +19,11 @@ fn conforming(captured: &Captured) -> Vec<SpanRow> {
         assert!(problems.is_empty(), "{}: {}", r.name, report(&problems));
         r.validate().unwrap();
         let attrs = serde_json::to_string(&r.attributes).unwrap();
-        assert!(!attrs.contains(DOC), "{} carries document text: {attrs}", r.name);
+        assert!(
+            !attrs.contains(DOC),
+            "{} carries document text: {attrs}",
+            r.name
+        );
     }
     for l in captured.logs() {
         let problems = check_log(&l);
@@ -37,8 +41,12 @@ fn named<'a>(rows: &'a [SpanRow], name: &str) -> Vec<&'a SpanRow> {
 async fn each_call_emits_one_conforming_span_and_the_request_joins_its_trace() {
     let double = Double::start().await;
     let (c, captured) = client(&double, BIG_CAP);
-    c.call(InferenceRequest::new("model-a", "q", 10)).await.unwrap();
-    c.call(InferenceRequest::new("model-a", "q", 10)).await.unwrap();
+    c.call(InferenceRequest::new("model-a", "q", 10))
+        .await
+        .unwrap();
+    c.call(InferenceRequest::new("model-a", "q", 10))
+        .await
+        .unwrap();
     let rows = conforming(&captured);
     assert_eq!(rows.len(), 2, "one span per call");
     let r = &rows[0];
@@ -50,8 +58,15 @@ async fn each_call_emits_one_conforming_span_and_the_request_joins_its_trace() {
     assert!(r.attributes["superfield.inference.reserved_micros"].is_u64());
     assert_eq!(r.attributes["superfield.inference.settled_micros"], 105);
     // melt-http sent the request as a child of this span, in the same trace.
-    let tp = double.requests()[0].header("traceparent").unwrap().to_string();
-    assert!(tp.starts_with(&format!("00-{}-", r.trace_id)), "{tp} vs {}", r.trace_id);
+    let tp = double.requests()[0]
+        .header("traceparent")
+        .unwrap()
+        .to_string();
+    assert!(
+        tp.starts_with(&format!("00-{}-", r.trace_id)),
+        "{tp} vs {}",
+        r.trace_id
+    );
     double.stop();
 }
 
@@ -59,11 +74,16 @@ async fn each_call_emits_one_conforming_span_and_the_request_joins_its_trace() {
 async fn a_failed_call_emits_one_failing_span_that_still_conforms() {
     let double = Double::start().await;
     let (c, captured) = client(&double, 1);
-    c.call(InferenceRequest::new("model-a", "q", 10)).await.unwrap_err();
+    c.call(InferenceRequest::new("model-a", "q", 10))
+        .await
+        .unwrap_err();
     let rows = conforming(&captured);
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].status_code, 2);
-    assert_eq!(rows[0].attributes["exception.type"], "inference.cap_refused");
+    assert_eq!(
+        rows[0].attributes["exception.type"],
+        "inference.cap_refused"
+    );
     assert_eq!(captured.logs().len(), 1);
     double.stop();
 }
@@ -91,7 +111,10 @@ async fn batch_submit_batch_settle_and_a_citations_call_each_emit_one_row() {
     .await
     .unwrap();
     let items = vec![
-        ("x".to_string(), InferenceRequest::new("model-a", "a", 20).document(Document::new(DOC))),
+        (
+            "x".to_string(),
+            InferenceRequest::new("model-a", "a", 20).document(Document::new(DOC)),
+        ),
         ("y".to_string(), InferenceRequest::new("model-a", "b", 20)),
     ];
     let handle = c.submit_batch(items).await.unwrap();
@@ -101,7 +124,10 @@ async fn batch_submit_batch_settle_and_a_citations_call_each_emit_one_row() {
 
     let citations = named(&rows, "melt.inference.call");
     assert_eq!(citations.len(), 1);
-    assert_eq!(citations[0].attributes["superfield.inference.mode"], "citations");
+    assert_eq!(
+        citations[0].attributes["superfield.inference.mode"],
+        "citations"
+    );
 
     let submits = named(&rows, "melt.inference.batch.submit");
     assert_eq!(submits.len(), 1);

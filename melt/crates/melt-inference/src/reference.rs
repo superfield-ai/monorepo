@@ -10,7 +10,9 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::error::InferenceError;
-use crate::provider::{decode_messages, malformed, Auth, Capabilities, Decoded, Provider, WireRequest};
+use crate::provider::{
+    decode_messages, malformed, Auth, Capabilities, Decoded, Provider, WireRequest,
+};
 use crate::request::{InferenceRequest, RequestMode};
 
 #[derive(Debug, Clone, Default)]

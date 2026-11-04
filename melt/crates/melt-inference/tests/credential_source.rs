@@ -10,7 +10,8 @@ use std::path::PathBuf;
 use common::{client_with, Double, BIG_CAP, SENTINEL_KEY};
 use melt_cred::keyfile;
 use melt_inference::{
-    ApiKey, CredentialError, CredentialSource, InferenceRequest, ReferenceProvider, SealedFileSource,
+    ApiKey, CredentialError, CredentialSource, InferenceRequest, ReferenceProvider,
+    SealedFileSource,
 };
 
 /// A fresh directory under cargo's per-target scratch directory.
@@ -34,20 +35,27 @@ fn sealed(tag: &str) -> (PathBuf, SealedFileSource) {
 fn a_key_sealed_under_a_keyfile_loads() {
     let (d, src) = sealed("load");
     assert_eq!(
-        fs::metadata(d.join("api-key")).unwrap().permissions().mode() & 0o777,
+        fs::metadata(d.join("api-key"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
         0o600
     );
     let key = src.load().unwrap();
     assert_eq!(key.expose(), SENTINEL_KEY);
     // The sealed file holds an envelope, not the key.
-    assert!(!fs::read_to_string(d.join("api-key")).unwrap().contains(SENTINEL_KEY));
+    assert!(!fs::read_to_string(d.join("api-key"))
+        .unwrap()
+        .contains(SENTINEL_KEY));
     // Sealing again refuses to overwrite.
     assert!(matches!(
         src.seal(&ApiKey::new("other")),
         Err(CredentialError::Exists)
     ));
     // Another context does not open it.
-    let other = SealedFileSource::new(d.join("master"), d.join("api-key")).with_context("provider-b");
+    let other =
+        SealedFileSource::new(d.join("master"), d.join("api-key")).with_context("provider-b");
     assert!(matches!(other.load(), Err(CredentialError::Unseal)));
     let _ = fs::remove_dir_all(&d);
 }
@@ -55,9 +63,14 @@ fn a_key_sealed_under_a_keyfile_loads() {
 #[test]
 fn a_missing_file_is_refused() {
     let (d, _) = sealed("missing");
-    let no_master = SealedFileSource::new(d.join("nope"), d.join("api-key")).with_context("provider-a");
-    assert!(matches!(no_master.load(), Err(CredentialError::MasterKeys(_))));
-    let no_sealed = SealedFileSource::new(d.join("master"), d.join("nope")).with_context("provider-a");
+    let no_master =
+        SealedFileSource::new(d.join("nope"), d.join("api-key")).with_context("provider-a");
+    assert!(matches!(
+        no_master.load(),
+        Err(CredentialError::MasterKeys(_))
+    ));
+    let no_sealed =
+        SealedFileSource::new(d.join("master"), d.join("nope")).with_context("provider-a");
     assert!(matches!(no_sealed.load(), Err(CredentialError::Io(_))));
     let _ = fs::remove_dir_all(&d);
 }
@@ -90,15 +103,23 @@ async fn the_client_sends_the_unsealed_key_and_a_refused_source_sends_nothing() 
     let double = Double::start().await;
     let (d, src) = sealed("client");
     let (c, _) = client_with(&double, ReferenceProvider, src, BIG_CAP);
-    c.call(InferenceRequest::new("model-a", "q", 10)).await.unwrap();
+    c.call(InferenceRequest::new("model-a", "q", 10))
+        .await
+        .unwrap();
     assert_eq!(
         double.requests()[0].header("authorization"),
         Some(format!("Bearer {SENTINEL_KEY}").as_str())
     );
 
     fs::set_permissions(d.join("api-key"), fs::Permissions::from_mode(0o644)).unwrap();
-    let err = c.call(InferenceRequest::new("model-a", "q", 10)).await.unwrap_err();
-    assert!(matches!(err, melt_inference::InferenceError::Credential(_)), "{err}");
+    let err = c
+        .call(InferenceRequest::new("model-a", "q", 10))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, melt_inference::InferenceError::Credential(_)),
+        "{err}"
+    );
     assert_eq!(double.count(), 1, "nothing is sent without a key");
     assert_eq!(c.ledger().reserved_micros, 0, "the reservation is released");
     let _ = fs::remove_dir_all(&d);

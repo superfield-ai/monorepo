@@ -173,7 +173,10 @@ async fn handle(state: Arc<Mutex<State>>, req: Request) -> Response {
 fn route(st: &mut State, method: &str, path: &str, body: &[u8]) -> Reply {
     let segs: Vec<&str> = path.trim_matches('/').split('/').collect();
     match (method, segs.as_slice()) {
-        ("POST", ["v1", "messages"]) => st.calls.pop_front().unwrap_or_else(|| st.default_call.clone()),
+        ("POST", ["v1", "messages"]) => st
+            .calls
+            .pop_front()
+            .unwrap_or_else(|| st.default_call.clone()),
         ("POST", ["v1", "messages", "batches"]) => {
             let v: Value = serde_json::from_slice(body).unwrap();
             let ids = v["requests"]
@@ -196,7 +199,9 @@ fn route(st: &mut State, method: &str, path: &str, body: &[u8]) -> Reply {
         }
         ("GET", ["v1", "messages", "batches", id]) => match st.batches.get_mut(*id) {
             None => Reply::json(404, json!({"type": "error"})),
-            Some(b) if b.canceled || b.polls_left == 0 => Reply::json(200, batch_object(id, "ended")),
+            Some(b) if b.canceled || b.polls_left == 0 => {
+                Reply::json(200, batch_object(id, "ended"))
+            }
             Some(b) => {
                 b.polls_left -= 1;
                 Reply::json(200, batch_object(id, "in_progress"))
@@ -225,7 +230,9 @@ fn route(st: &mut State, method: &str, path: &str, body: &[u8]) -> Reply {
                         "message": message(&format!("answer {cid}"), st.item_usage.0, st.item_usage.1)
                     })
                 };
-                lines.push_str(&serde_json::to_string(&json!({"custom_id": cid, "result": result})).unwrap());
+                lines.push_str(
+                    &serde_json::to_string(&json!({"custom_id": cid, "result": result})).unwrap(),
+                );
                 lines.push('\n');
             }
             Reply::raw(200, &lines).header("content-type", "application/x-jsonl")

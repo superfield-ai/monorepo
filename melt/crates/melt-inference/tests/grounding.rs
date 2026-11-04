@@ -31,9 +31,21 @@ fn ungrounded(pointer: &str, quote: &str, reason: UngroundedReason) -> Grounding
 #[test]
 fn normalization_collapses_whitespace_and_nothing_else() {
     assert_eq!(normalize("  a\t\n b  "), "a b");
-    assert_eq!(normalize("A\u{00a0}\u{2003}B"), "A B", "Unicode whitespace collapses too");
-    assert_eq!(normalize("Caf\u{e9}"), "Caf\u{e9}", "composition is untouched");
-    assert_eq!(normalize("\u{201c}x\u{201d}"), "\u{201c}x\u{201d}", "curly quotes stay");
+    assert_eq!(
+        normalize("A\u{00a0}\u{2003}B"),
+        "A B",
+        "Unicode whitespace collapses too"
+    );
+    assert_eq!(
+        normalize("Caf\u{e9}"),
+        "Caf\u{e9}",
+        "composition is untouched"
+    );
+    assert_eq!(
+        normalize("\u{201c}x\u{201d}"),
+        "\u{201c}x\u{201d}",
+        "curly quotes stay"
+    );
 }
 
 #[test]
@@ -72,8 +84,16 @@ fn the_fixture_grounds_exactly_these_quotes() {
             pointer: p("/spacing"),
             offset: 15,
         },
-        ungrounded("/one_char", "returned within 31 days", UngroundedReason::NotFound),
-        ungrounded("/case", "the tenant\u{2019}s deposit", UngroundedReason::NotFound),
+        ungrounded(
+            "/one_char",
+            "returned within 31 days",
+            UngroundedReason::NotFound,
+        ),
+        ungrounded(
+            "/case",
+            "the tenant\u{2019}s deposit",
+            UngroundedReason::NotFound,
+        ),
         ungrounded(
             "/straight_apostrophe",
             "The tenant's deposit",
@@ -109,7 +129,10 @@ async fn structured_grounded_returns_every_entry_and_settles_usage() {
         {"quote": "returned within 30 days."},
         {"quote": "The landlord may keep the deposit."}
     ]});
-    double.push(Reply::json(200, common::message(&body.to_string(), 120, 40)));
+    double.push(Reply::json(
+        200,
+        common::message(&body.to_string(), 120, 40),
+    ));
     let (c, _) = client(&double, BIG_CAP);
     let out = c
         .structured_grounded(

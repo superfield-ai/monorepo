@@ -109,7 +109,10 @@ pub struct SealedFileSource {
 pub const DEFAULT_KEY_ID: &str = "melt-inference.api-key";
 
 impl SealedFileSource {
-    pub fn new(master_keys: impl Into<PathBuf>, sealed_key: impl Into<PathBuf>) -> SealedFileSource {
+    pub fn new(
+        master_keys: impl Into<PathBuf>,
+        sealed_key: impl Into<PathBuf>,
+    ) -> SealedFileSource {
         SealedFileSource {
             master_keys: master_keys.into(),
             sealed_key: sealed_key.into(),

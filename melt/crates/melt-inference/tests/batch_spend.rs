@@ -51,7 +51,10 @@ async fn reserve_at_submit_then_settle_every_outcome_and_release_the_rest() {
         s.item_results.insert("e".into(), succeeded(2000, 300)); // 6000 + 4500 = 10500, over its 4500
     });
     let (c, _) = client(&double, BIG_CAP);
-    let handle = c.submit_batch(items(&["a", "b", "c", "d", "e"])).await.unwrap();
+    let handle = c
+        .submit_batch(items(&["a", "b", "c", "d", "e"]))
+        .await
+        .unwrap();
     assert_eq!(handle.reserved_micros(), 5 * PER_ITEM);
     let snap = c.ledger();
     assert_eq!((snap.reserved_micros, snap.spent_micros), (5 * PER_ITEM, 0));
@@ -79,8 +82,14 @@ async fn reserve_at_submit_then_settle_every_outcome_and_release_the_rest() {
             error_type: "overloaded_error".into()
         }
     );
-    assert_eq!(results.items[2].outcome.as_ref().unwrap_err(), &ItemError::Canceled);
-    assert_eq!(results.items[3].outcome.as_ref().unwrap_err(), &ItemError::Expired);
+    assert_eq!(
+        results.items[2].outcome.as_ref().unwrap_err(),
+        &ItemError::Canceled
+    );
+    assert_eq!(
+        results.items[3].outcome.as_ref().unwrap_err(),
+        &ItemError::Expired
+    );
     for i in &results.items[..4] {
         assert_eq!(i.over_cap, None);
     }
@@ -89,14 +98,23 @@ async fn reserve_at_submit_then_settle_every_outcome_and_release_the_rest() {
         actual: 10500,
     };
     assert_eq!(results.items[4].over_cap, Some(over));
-    assert_eq!(results.items[4].outcome.as_ref().unwrap().over_cap, Some(over));
+    assert_eq!(
+        results.items[4].outcome.as_ref().unwrap().over_cap,
+        Some(over)
+    );
 
     let sum_actual = 2250 + 300 + 30 + 10500;
     assert_eq!(results.settled_micros, sum_actual);
     assert_eq!(results.released_micros, 2250 + 4200 + 4500 + 4470);
     let snap = c.ledger();
-    assert_eq!(snap.reserved_micros, 0, "nothing stays reserved for the batch");
-    assert_eq!(snap.spent_micros, sum_actual, "spent grew by the sum of actual usage");
+    assert_eq!(
+        snap.reserved_micros, 0,
+        "nothing stays reserved for the batch"
+    );
+    assert_eq!(
+        snap.spent_micros, sum_actual,
+        "spent grew by the sum of actual usage"
+    );
     assert!(c.outstanding_reservations().is_empty());
     double.stop();
 }
@@ -169,7 +187,8 @@ fn concurrent_admission() {
                     .map(|id| {
                         (
                             id.clone(),
-                            InferenceRequest::new("model-a", format!("t{t}"), 100).input_estimate(1000),
+                            InferenceRequest::new("model-a", format!("t{t}"), 100)
+                                .input_estimate(1000),
                         )
                     })
                     .collect();
@@ -185,9 +204,17 @@ fn concurrent_admission() {
             .iter()
             .filter(|o| matches!(o, Err(InferenceError::CapRefused(_))))
             .count();
-        assert_eq!((admitted, refused), (1, 1), "repetition {rep}: {outcomes:?}");
+        assert_eq!(
+            (admitted, refused),
+            (1, 1),
+            "repetition {rep}: {outcomes:?}"
+        );
         let sent: Vec<_> = double.requests()[before..].to_vec();
-        assert_eq!(sent.len(), 1, "repetition {rep}: only the admitted submission reaches the double");
+        assert_eq!(
+            sent.len(),
+            1,
+            "repetition {rep}: only the admitted submission reaches the double"
+        );
         assert_eq!(c.ledger().reserved_micros, n as u64 * PER_ITEM);
     }
     double.stop();
@@ -221,8 +248,14 @@ async fn cancel_settles_what_ran_and_releases_the_rest_after_the_provider_confir
     let results = c.cancel_batch(handle).await.unwrap();
     // `a` ran: 10 input and 5 output tokens, 105. `b` and `c` were canceled at zero.
     assert_eq!(results.items[0].cost_micros, 105);
-    assert_eq!(results.items[1].outcome.as_ref().unwrap_err(), &ItemError::Canceled);
-    assert_eq!(results.items[2].outcome.as_ref().unwrap_err(), &ItemError::Canceled);
+    assert_eq!(
+        results.items[1].outcome.as_ref().unwrap_err(),
+        &ItemError::Canceled
+    );
+    assert_eq!(
+        results.items[2].outcome.as_ref().unwrap_err(),
+        &ItemError::Canceled
+    );
     let snap = c.ledger();
     assert_eq!((snap.reserved_micros, snap.spent_micros), (0, 105));
     assert!(c.outstanding_reservations().is_empty());

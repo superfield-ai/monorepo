@@ -8,8 +8,8 @@ use std::time::Duration;
 
 use common::{client, config, Captured, Double, Reply, BIG_CAP, SENTINEL_KEY};
 use melt_inference::{
-    ApiKey, Document, InferenceClient, InferenceRequest, JsonPointer, ReferenceProvider, RetryPolicy,
-    StaticKey,
+    ApiKey, Document, InferenceClient, InferenceRequest, JsonPointer, ReferenceProvider,
+    RetryPolicy, StaticKey,
 };
 use serde_json::json;
 
@@ -21,7 +21,10 @@ fn assert_clean(what: &str, text: &str) {
         !text.contains("SENTINEL-7f3a9c"),
         "{what} leaks part of the key: {text}"
     );
-    assert!(!text.contains(DOC_SENTINEL), "{what} leaks document text: {text}");
+    assert!(
+        !text.contains(DOC_SENTINEL),
+        "{what} leaks document text: {text}"
+    );
 }
 
 fn assert_all_clean(c: &InferenceClient, captured: &Captured) {
@@ -45,14 +48,20 @@ async fn the_key_stays_out_of_every_output_on_success_4xx_and_5xx() {
     let (c, captured) = client(&double, BIG_CAP);
     let ok = c.call(req()).await;
     let ok_debug = format!("{ok:?}");
-    double.push(Reply::json(401, json!({"type": "error", "echo": SENTINEL_KEY})));
+    double.push(Reply::json(
+        401,
+        json!({"type": "error", "echo": SENTINEL_KEY}),
+    ));
     let e4 = c.call(req()).await.unwrap_err();
     for _ in 0..3 {
         double.push(Reply::raw(500, SENTINEL_KEY));
     }
     let e5 = c.call(req()).await.unwrap_err();
     assert!(ok_debug.contains("Ok"), "{ok_debug}");
-    assert!(matches!(e4, melt_inference::InferenceError::Rejected { status: 401 }));
+    assert!(matches!(
+        e4,
+        melt_inference::InferenceError::Rejected { status: 401 }
+    ));
     assert!(matches!(e5, melt_inference::InferenceError::Server { .. }));
     for e in [&e4, &e5] {
         assert_clean("error Display", &e.to_string());
@@ -63,7 +72,10 @@ async fn the_key_stays_out_of_every_output_on_success_4xx_and_5xx() {
     assert_eq!(captured.logs().len(), 2, "one ERROR log per failed call");
     // The key travelled, once per request, in the authorization header only.
     for r in double.requests() {
-        assert_eq!(r.header("authorization"), Some(format!("Bearer {SENTINEL_KEY}").as_str()));
+        assert_eq!(
+            r.header("authorization"),
+            Some(format!("Bearer {SENTINEL_KEY}").as_str())
+        );
         assert!(!String::from_utf8_lossy(&r.body).contains(SENTINEL_KEY));
     }
     assert_clean("ApiKey Debug", &format!("{:?}", ApiKey::new(SENTINEL_KEY)));
@@ -75,7 +87,9 @@ async fn the_key_stays_out_of_every_output_on_success_4xx_and_5xx() {
 async fn the_key_stays_out_on_the_timeout_path() {
     let double = Double::start().await;
     for _ in 0..2 {
-        double.push(Reply::json(200, common::message("late", 1, 1)).delayed(Duration::from_millis(300)));
+        double.push(
+            Reply::json(200, common::message("late", 1, 1)).delayed(Duration::from_millis(300)),
+        );
     }
     let (mut cfg, captured) = config(&double, BIG_CAP);
     cfg.retry = RetryPolicy {
@@ -86,9 +100,17 @@ async fn the_key_stays_out_on_the_timeout_path() {
     let http = melt_http::Client::builder()
         .timeout(Duration::from_millis(80))
         .build();
-    let c = InferenceClient::new(http, ReferenceProvider, StaticKey(ApiKey::new(SENTINEL_KEY)), cfg);
+    let c = InferenceClient::new(
+        http,
+        ReferenceProvider,
+        StaticKey(ApiKey::new(SENTINEL_KEY)),
+        cfg,
+    );
     let e = c.call(req()).await.unwrap_err();
-    assert!(matches!(e, melt_inference::InferenceError::Timeout { .. }), "{e}");
+    assert!(
+        matches!(e, melt_inference::InferenceError::Timeout { .. }),
+        "{e}"
+    );
     assert_clean("error Display", &e.to_string());
     assert_clean("error Debug", &format!("{e:?}"));
     assert_all_clean(&c, &captured);
@@ -113,11 +135,18 @@ async fn document_text_stays_out_on_the_citations_grounded_and_batch_paths() {
     ));
     // Grounded structured: one real quote and one invented one, both near the sentinel.
     let structured = json!({"quotes": [DOC_SENTINEL, format!("{DOC_SENTINEL} invented")]});
-    double.push(Reply::json(200, common::message(&structured.to_string(), 9, 3)));
+    double.push(Reply::json(
+        200,
+        common::message(&structured.to_string(), 9, 3),
+    ));
     let (c, captured) = client(&double, BIG_CAP);
 
     let cited = c
-        .call(InferenceRequest::new("model-a", "Cite it.", 50).document(Document::new(source.clone())).citations())
+        .call(
+            InferenceRequest::new("model-a", "Cite it.", 50)
+                .document(Document::new(source.clone()))
+                .citations(),
+        )
         .await
         .unwrap();
     assert_eq!(cited.citations[0].cited_text, DOC_SENTINEL);
@@ -137,7 +166,8 @@ async fn document_text_stays_out_on_the_citations_grounded_and_batch_paths() {
     assert_clean("grounding report Debug", &format!("{:?}", grounded.report));
     assert_clean("completion Debug", &format!("{:?}", grounded.completion));
 
-    let request = InferenceRequest::new("model-a", "Batch it.", 50).document(Document::new(source.clone()));
+    let request =
+        InferenceRequest::new("model-a", "Batch it.", 50).document(Document::new(source.clone()));
     assert_clean("request Debug", &format!("{request:?}"));
     let handle = c.submit_batch(vec![("a".into(), request)]).await.unwrap();
     assert_clean("handle Debug", &format!("{handle:?}"));
@@ -148,7 +178,8 @@ async fn document_text_stays_out_on_the_citations_grounded_and_batch_paths() {
     let refused = small
         .submit_batch(vec![(
             "b".into(),
-            InferenceRequest::new("model-a", DOC_SENTINEL, 50).document(Document::new(source.clone())),
+            InferenceRequest::new("model-a", DOC_SENTINEL, 50)
+                .document(Document::new(source.clone())),
         )])
         .await
         .unwrap_err();

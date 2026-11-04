@@ -47,7 +47,10 @@ async fn n_requests_are_polled_to_completion_and_return_n_results_with_a_typed_f
                 }
             );
         } else {
-            assert_eq!(item.outcome.as_ref().unwrap().text, format!("answer item-{i}"));
+            assert_eq!(
+                item.outcome.as_ref().unwrap().text,
+                format!("answer item-{i}")
+            );
         }
     }
     let reqs = double.requests();
@@ -107,7 +110,10 @@ async fn polling_gives_up_after_the_configured_number_of_polls() {
     let (c, _) = client(&double, BIG_CAP);
     let handle = c.submit_batch(items(1)).await.unwrap();
     let err = c.wait_batch(&handle).await.unwrap_err();
-    assert!(matches!(err, melt_inference::InferenceError::Batch(_)), "{err}");
+    assert!(
+        matches!(err, melt_inference::InferenceError::Batch(_)),
+        "{err}"
+    );
     assert_eq!(double.count(), 1 + 50);
     double.stop();
 }

@@ -115,13 +115,20 @@ async fn citations_with_structured_output_is_refused_before_anything_happens() {
         "{err}"
     );
     let text = err.to_string();
-    assert!(text.contains("citations") && text.contains("structured output"), "{text}");
+    assert!(
+        text.contains("citations") && text.contains("structured output"),
+        "{text}"
+    );
     assert!(text.contains("two requests"), "{text}");
     assert_eq!(double.count(), 0, "a request reached the double");
     assert_eq!(c.ledger(), before, "the ledger changed");
     assert!(c.outstanding_reservations().is_empty());
     assert_eq!(loads.load(Ordering::SeqCst), 0, "the key was loaded");
-    assert_eq!(captured.spans().len(), 1, "the refusal still emits its one span");
+    assert_eq!(
+        captured.spans().len(),
+        1,
+        "the refusal still emits its one span"
+    );
 
     // The same refusal for a deserialized request.
     let spec: RequestSpec = serde_json::from_value(json!({
@@ -190,7 +197,10 @@ async fn a_provider_without_citations_returns_unsupported_mode_not_the_conflict(
         ),
         "{err}"
     );
-    assert_ne!(err.kind(), InferenceError::CitationsWithStructuredOutput.kind());
+    assert_ne!(
+        err.kind(),
+        InferenceError::CitationsWithStructuredOutput.kind()
+    );
     assert_eq!(double.count(), 0);
     assert_eq!(loads.load(Ordering::SeqCst), 0);
     double.stop();

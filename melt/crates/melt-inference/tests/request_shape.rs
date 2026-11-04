@@ -34,7 +34,10 @@ fn assert_headers(r: &common::Recorded, body_len: usize) {
     let tp = r.header("traceparent").unwrap();
     let parts: Vec<&str> = tp.split('-').collect();
     assert_eq!(parts.len(), 4, "{tp}");
-    assert_eq!((parts[0], parts[1].len(), parts[2].len(), parts[3]), ("00", 32, 16, "01"));
+    assert_eq!(
+        (parts[0], parts[1].len(), parts[2].len(), parts[3]),
+        ("00", 32, 16, "01")
+    );
     assert!(r.header("x-request-id").unwrap().starts_with("inference-"));
 }
 
@@ -50,7 +53,10 @@ async fn a_single_call_sends_these_bytes() {
     let reqs = double.requests();
     assert_eq!(reqs.len(), 1);
     let r = &reqs[0];
-    assert_eq!((r.method.as_str(), r.path.as_str()), ("POST", "/v1/messages"));
+    assert_eq!(
+        (r.method.as_str(), r.path.as_str()),
+        ("POST", "/v1/messages")
+    );
     let expected = r#"{"model":"model-a","max_tokens":64,"system":"Be brief.","messages":[{"role":"user","content":[{"type":"text","text":"Say ok."}]}]}"#;
     assert_eq!(String::from_utf8(r.body.clone()).unwrap(), expected);
     assert_headers(r, expected.len());
