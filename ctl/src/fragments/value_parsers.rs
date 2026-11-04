@@ -31,3 +31,23 @@ fn ordering_value_parser() -> impl clap::builder::TypedValueParser<Value = Check
             .expect("clap yields only the possible values, all of which parse")
     })
 }
+
+/// A problem statement as it should be stored, or the reason it must not be.
+///
+/// Every route by which a problem statement reaches a feature goes through
+/// here, because the rule is a property of the store rather than of one
+/// command: a blank problem is worse than a false one, since nothing
+/// downstream can tell an emptied statement apart from work nobody has
+/// specified yet. Leaving that rule to `set-problem` alone would let
+/// `add-feature ""` create the state `set-problem` refuses to create, and
+/// `capture -m ""` blank one that already reads true.
+///
+/// The text is trimmed on the way in as well as tested, so a statement pasted
+/// out of an editor is not stored wrapped in the whitespace that came with it.
+pub fn clean_problem(text: &str) -> Result<String, &'static str> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err("Problem must not be empty");
+    }
+    Ok(trimmed.to_string())
+}

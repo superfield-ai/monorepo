@@ -11,6 +11,8 @@ mod multinode;
 #[allow(dead_code)]
 mod support;
 
+#[path = "add_feature_parallel_safe.rs"]
+mod add_feature_parallel_safe;
 #[path = "adopt_merged_command.rs"]
 mod adopt_merged_command;
 #[path = "auto_loop.rs"]
