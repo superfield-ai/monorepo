@@ -167,7 +167,7 @@ mod tests {
     fn the_password_file_is_read_and_wins_over_the_variable() {
         let env = |k: &str| match k {
             "MELT_DB_HOST" => Some("127.0.0.1".to_string()),
-            "MELT_DB_PORT" => Some("5432".to_string()),
+            "MELT_DB_PORT" => Some("6000".to_string()),
             "MELT_DB_USER" | "MELT_DB_NAME" => Some("postgres".to_string()),
             "MELT_DB_PASSWORD" => Some("from-env".to_string()),
             "MELT_DB_PASSWORD_FILE" => Some("/run/secrets/pgpass".to_string()),
