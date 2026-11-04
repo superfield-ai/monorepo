@@ -51,7 +51,10 @@ fn the_port_scan_matches_a_port_and_not_a_hex_id() {
         "let port = 5432;",
         "host=db port=5432 user=x",
     ] {
-        assert!(names_host_pg_port(hit), "missed a host Postgres port: {hit}");
+        assert!(
+            names_host_pg_port(hit),
+            "missed a host Postgres port: {hit}"
+        );
     }
     for miss in [
         "\"parentSpanId\": \"fedcba9876543210\"",
