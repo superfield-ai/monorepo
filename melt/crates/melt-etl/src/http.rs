@@ -217,7 +217,9 @@ fn check_url(what: &str, url: &str, trusted: bool) -> Result<(), String> {
 
 /// The wait before retry number `retry` (1 is the first retry): `base` doubled each time, never above `cap`.
 pub fn backoff(base: Duration, cap: Duration, retry: u32) -> Duration {
-    let factor = 1u32.checked_shl(retry.saturating_sub(1)).unwrap_or(u32::MAX);
+    let factor = 1u32
+        .checked_shl(retry.saturating_sub(1))
+        .unwrap_or(u32::MAX);
     base.saturating_mul(factor).min(cap)
 }
 
@@ -228,7 +230,12 @@ pub fn parse_retry_after(value: &str) -> Option<Duration> {
 
 /// The wait before retry number `retry`: the server's `Retry-After` when it gave one, else the backoff. Either way
 /// never more than `cap`, so a server cannot park the run.
-pub fn retry_delay(base: Duration, cap: Duration, retry: u32, retry_after: Option<&str>) -> Duration {
+pub fn retry_delay(
+    base: Duration,
+    cap: Duration,
+    retry: u32,
+    retry_after: Option<&str>,
+) -> Duration {
     match retry_after.and_then(parse_retry_after) {
         Some(d) => d.min(cap),
         None => backoff(base, cap, retry),
@@ -345,7 +352,10 @@ fn parse_element(raw: &[u8], cfg: &Classify) -> Parsed {
     };
     let mut problems = Vec::new();
     if api_id.is_none() {
-        problems.push(format!("field {:?} is missing or not a usable id", cfg.id_field));
+        problems.push(format!(
+            "field {:?} is missing or not a usable id",
+            cfg.id_field
+        ));
     }
     if let Err(e) = &position {
         problems.push(e.clone());
@@ -564,12 +574,9 @@ impl HttpApiSource {
         };
         let mut last = String::new();
         for attempt in 1..=self.cfg.max_attempts {
-            let once = self.rt.block_on(once(
-                &self.client,
-                url,
-                header,
-                self.cfg.max_response_bytes,
-            ));
+            let once =
+                self.rt
+                    .block_on(once(&self.client, url, header, self.cfg.max_response_bytes));
             match once {
                 Ok(got) => return Ok(got),
                 Err(Try::Fatal(e)) => {
@@ -810,7 +817,11 @@ mod tests {
             "max_overlap",
         );
         refused(
-            HttpApiConfig::new("docs", "http://127.0.0.1/items", IdentitySource::Fixed("".into())),
+            HttpApiConfig::new(
+                "docs",
+                "http://127.0.0.1/items",
+                IdentitySource::Fixed("".into()),
+            ),
             "label",
         );
         refused(
@@ -828,7 +839,10 @@ mod tests {
             trust_pem: Some(b"pem".to_vec()),
             ..cfg("https://api.example.com/items")
         };
-        assert!(trusted.check().is_ok(), "https with a PEM authority is allowed");
+        assert!(
+            trusted.check().is_ok(),
+            "https with a PEM authority is allowed"
+        );
         let plain_with_pem = HttpApiConfig {
             trust_pem: Some(b"pem".to_vec()),
             ..cfg("http://api.example.com/items")
@@ -882,7 +896,12 @@ mod tests {
     #[test]
     fn identity_values_are_never_empty_absent_or_binary() {
         assert_eq!(identity_value("h", Some(b"gen-7")).unwrap(), "gen-7");
-        for bad in [None, Some(&b""[..]), Some(&b"  "[..]), Some(&b"\xff\xfe"[..])] {
+        for bad in [
+            None,
+            Some(&b""[..]),
+            Some(&b"  "[..]),
+            Some(&b"\xff\xfe"[..]),
+        ] {
             assert!(matches!(
                 identity_value("h", bad),
                 Err(SourceError::Unavailable(_))
@@ -896,7 +915,12 @@ mod tests {
             identity_from_json(br#"{"generation": "g-3"}"#, "generation").unwrap(),
             "g-3"
         );
-        for bad in [&br#"{"generation": ""}"#[..], br#"{}"#, b"nope", br#"{"generation": null}"#] {
+        for bad in [
+            &br#"{"generation": ""}"#[..],
+            br#"{}"#,
+            b"nope",
+            br#"{"generation": null}"#,
+        ] {
             assert!(matches!(
                 identity_from_json(bad, "generation"),
                 Err(SourceError::Unavailable(_))
@@ -917,7 +941,9 @@ mod tests {
         ];
         let got = classify_page("v1", &els, Cursor::START, 100, &classify()).unwrap();
         assert_eq!(got.len(), 7);
-        assert!(matches!(&got[0], Fetched::Ok(i) if i.id == "v1:a" && i.cursor == Cursor::new(1, 0) && i.payload == els[0]));
+        assert!(
+            matches!(&got[0], Fetched::Ok(i) if i.id == "v1:a" && i.cursor == Cursor::new(1, 0) && i.payload == els[0])
+        );
         assert!(
             matches!(&got[1], Fetched::Bad { id, cursor, reason, .. } if id == "v1:pos2" && *cursor == Cursor::new(2, 0) && reason.contains("\"id\""))
         );
@@ -950,9 +976,11 @@ mod tests {
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].id(), "v1:b");
         let only: Vec<&[u8]> = vec![br#"{"id":"x"}"#];
-        assert!(classify_page("v1", &only, Cursor::new(5, 1), 100, &classify())
-            .unwrap()
-            .is_empty());
+        assert!(
+            classify_page("v1", &only, Cursor::new(5, 1), 100, &classify())
+                .unwrap()
+                .is_empty()
+        );
         assert!(
             matches!(
                 classify_page("v1", &only, Cursor::new(5, 1), 1, &classify()),
@@ -965,8 +993,20 @@ mod tests {
     #[test]
     fn order_violations_are_contract_errors() {
         for (els, after) in [
-            (vec![&br#"{"id":"a","position":3}"#[..], br#"{"id":"b","position":2}"#], Cursor::START),
-            (vec![&br#"{"id":"a","position":3}"#[..], br#"{"id":"b","position":3}"#], Cursor::START),
+            (
+                vec![
+                    &br#"{"id":"a","position":3}"#[..],
+                    br#"{"id":"b","position":2}"#,
+                ],
+                Cursor::START,
+            ),
+            (
+                vec![
+                    &br#"{"id":"a","position":3}"#[..],
+                    br#"{"id":"b","position":3}"#,
+                ],
+                Cursor::START,
+            ),
             (vec![&br#"{"id":"a","position":3}"#[..]], Cursor::new(3, 0)),
             (vec![&br#"{"id":"a","position":2}"#[..]], Cursor::new(3, 0)),
         ] {
