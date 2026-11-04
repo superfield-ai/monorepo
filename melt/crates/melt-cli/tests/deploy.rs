@@ -668,3 +668,71 @@ fn a_bad_spec_is_refused_before_anything_is_touched() {
     );
     assert_eq!(h.service(&svc(""), "web").0, "stopped");
 }
+
+/// `melt deploy` creates no schedule (plan: melt-queue-schedule-sweep, blueprint TQ-P-006 and TQ-X-007). A
+/// schedule is a row a person writes through the queue schedule API, and the API server's sweep fires it. So
+/// a `schedule` or `schedules` key is an unknown field, refused before the host is touched, and a valid deploy
+/// leaves the app database's `cron_schedules` and `task_queue` empty.
+#[test]
+fn deploy_creates_no_schedule() {
+    use melt_core::Redacted;
+    use melt_data::init::{default_roles_for, run, InitPlan};
+    use melt_pg::{ConnectOptions, Connection};
+    use melt_runtime::testpg::{shared, Scope, DATABASE, USER};
+
+    let h = Host::new("dep-nosched");
+    let v1 = h.image("v1");
+    let spec = h.spec("r1", "", &h.good("web", &v1));
+    for (key, extra) in [
+        (
+            "schedules",
+            "schedules:\n  - {job_type: nightly, cron_expr: 'daily 03:00', created_by: user-a}\n",
+        ),
+        ("schedule", "schedule: 'every 300s'\n"),
+    ] {
+        let run = h.deploy(&format!("{spec}{extra}"));
+        assert_eq!(run.code, 2, "{key}: {}", run.all());
+        assert!(
+            run.err.contains(&format!("unknown field {key}")),
+            "{key}: {}",
+            run.err
+        );
+        assert!(!h.root().join("deploy").exists(), "{key}: touched the host");
+    }
+
+    // The app database, with the queue schema a Melt app's API server applies.
+    let pg = shared().scope();
+    let opts = |pg: &Scope, user: &str, pw: &str, db: &str| ConnectOptions {
+        host: pg.host.into(),
+        port: pg.port,
+        user: user.into(),
+        password: Redacted::new(pw.into()),
+        database: db.into(),
+        timeout: Some(melt_runtime::testpg::CLIENT_TIMEOUT),
+        statement_timeout: None,
+    };
+    run(&InitPlan {
+        admin: opts(&pg, USER, &pg.password, DATABASE),
+        roles: default_roles_for(&pg.suffix)
+            .into_iter()
+            .map(|r| (r, Redacted::new("pw".to_string())))
+            .collect(),
+    })
+    .unwrap();
+    let app =
+        || Connection::connect(&opts(&pg, USER, &pg.password, &pg.name("superfield_app"))).unwrap();
+    melt_queue::apply(&mut app()).unwrap();
+
+    let first = h.deploy(&spec);
+    assert_eq!(first.code, 0, "{}", first.all());
+    for table in ["cron_schedules", "task_queue"] {
+        let n = app()
+            .query(&format!("select count(*)::text from {table}"), &[])
+            .unwrap()
+            .rows[0][0]
+            .clone()
+            .unwrap();
+        assert_eq!(n, "0", "{table} after a deploy");
+    }
+    h.stop(&spec);
+}

@@ -150,7 +150,11 @@ fn sweep_fires_once_with_created_by() {
     let env = Env::new();
     let q = env.queue();
     let id = create(&q, "user-a", T0).unwrap();
-    assert_eq!(env.times(&id), (None, DUE), "the first window is the next instant");
+    assert_eq!(
+        env.times(&id),
+        (None, DUE),
+        "the first window is the next instant"
+    );
     // Not yet due: nothing.
     assert!(q.sweep_schedules(DUE - 1).unwrap().fired.is_empty());
     assert_eq!(env.tasks(), 0);
@@ -169,7 +173,11 @@ fn sweep_fires_once_with_created_by() {
         serde_json::from_str::<Value>(row[2].as_deref().unwrap()).unwrap(),
         payload()
     );
-    assert_eq!(row[3].as_deref(), Some("user-a"), "created_by is the person's");
+    assert_eq!(
+        row[3].as_deref(),
+        Some("user-a"),
+        "created_by is the person's"
+    );
     let key = format!("cron:{id}:2026-11-04T00:05:00Z");
     assert_eq!(row[4].as_deref(), Some(key.as_str()));
     assert_eq!(fire_key(&id, DUE), key);
@@ -225,7 +233,11 @@ fn two_instances(defeat: bool) -> usize {
 
 #[test]
 fn two_instances_fire_one_window() {
-    assert_eq!(two_instances(false), 1, "one task per window across replicas");
+    assert_eq!(
+        two_instances(false),
+        1,
+        "one task per window across replicas"
+    );
 }
 
 /// A tick that dies between the task insert and the advance, then a fresh queue over the same database
@@ -265,7 +277,11 @@ fn restart_and_missed_windows_fire_once() {
     let back = DUE + 5 * 300 + 10;
     let tick = env.queue().sweep_schedules(back).unwrap();
     assert_eq!(tick.fired.len(), 1);
-    assert_eq!(tick.fired[0].due, DUE + 300, "the window that was due fires");
+    assert_eq!(
+        tick.fired[0].due,
+        DUE + 300,
+        "the window that was due fires"
+    );
     assert_eq!(env.tasks(), 2);
     let next = next_after(parse_spec(EVERY).unwrap(), 0, back);
     assert_eq!(next, DUE + 6 * 300);
@@ -284,7 +300,11 @@ fn failed_insert_rolls_back_the_advance() {
     ));
     assert!(q.sweep_schedules(DUE).is_err());
     assert_eq!(env.tasks(), 0);
-    assert_eq!(env.times(&id), (None, DUE), "the advance rolled back with the insert");
+    assert_eq!(
+        env.times(&id),
+        (None, DUE),
+        "the advance rolled back with the insert"
+    );
     env.sql("ALTER TABLE task_queue DROP CONSTRAINT refuse_job");
     // The next tick retries the same window.
     let tick = q.sweep_schedules(DUE + 30).unwrap();
@@ -340,7 +360,10 @@ fn schedule_requires_a_human_created_by() {
         &[],
     );
     assert!(direct.is_err());
-    assert_eq!(env.count("select count(*)::text from cron_schedules", &[]), 0);
+    assert_eq!(
+        env.count("select count(*)::text from cron_schedules", &[]),
+        0
+    );
     // Every task the sweep makes carries its schedule's person, never another identity.
     create(&q, "user-a", T0).unwrap();
     create(&q, "user-b", T0).unwrap();
@@ -357,7 +380,10 @@ fn schedule_requires_a_human_created_by() {
 fn defeat_run_double_fires() {
     // With the nonce in the key and no transaction or row lock, the exactly-once assertions fail.
     let two = two_instances(true);
-    assert!(two > 1, "defeat run: two replicas fired {two} tasks for one window");
+    assert!(
+        two > 1,
+        "defeat run: two replicas fired {two} tasks for one window"
+    );
     let (_env, _id, after_restart) = restart(true);
     assert!(
         after_restart > 1,
@@ -371,8 +397,13 @@ fn ddl_upgrade_is_idempotent() {
     // A database from before this change: task_queue with no created_by and no cron_schedules.
     env.sql("DROP TABLE cron_schedules; ALTER TABLE task_queue DROP COLUMN created_by");
     let q = env.queue();
-    q.enqueue(&NewTask::new("etl", "old", &json!({"doc_id": "d1"}), "old:d1"))
-        .unwrap();
+    q.enqueue(&NewTask::new(
+        "etl",
+        "old",
+        &json!({"doc_id": "d1"}),
+        "old:d1",
+    ))
+    .unwrap();
     apply(&mut env.admin()).expect("apply on an existing task_queue");
     apply(&mut env.admin()).expect("applying twice is a no-op");
     assert_eq!(

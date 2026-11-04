@@ -87,7 +87,9 @@ pub enum ScheduleSpec {
 pub fn parse_spec(s: &str) -> Result<ScheduleSpec, QueueError> {
     if let Some(n) = s.strip_prefix("every ").and_then(|r| r.strip_suffix('s')) {
         return match n.parse::<u64>() {
-            Ok(secs) if n.bytes().all(|c| c.is_ascii_digit()) && (1..=31_536_000).contains(&secs) => {
+            Ok(secs)
+                if n.bytes().all(|c| c.is_ascii_digit()) && (1..=31_536_000).contains(&secs) =>
+            {
                 Ok(ScheduleSpec::Every { secs })
             }
             _ => Err(QueueError::Invalid(
@@ -116,7 +118,9 @@ pub fn parse_spec(s: &str) -> Result<ScheduleSpec, QueueError> {
 pub fn next_after(spec: ScheduleSpec, offset: i64, now: i64) -> i64 {
     let (period, phase) = match spec {
         ScheduleSpec::Every { secs } => (secs as i128, 0i128),
-        ScheduleSpec::DailyAt { hour, minute } => (86_400, hour as i128 * 3600 + minute as i128 * 60),
+        ScheduleSpec::DailyAt { hour, minute } => {
+            (86_400, hour as i128 * 3600 + minute as i128 * 60)
+        }
     };
     // Instants are t = k * period + phase - offset. The first k with t > now.
     let shift = phase - offset as i128;
@@ -264,7 +268,12 @@ impl Queue {
 
     /// Enable or disable a schedule. A disabled schedule does not fire. Enabling sets `next_fire_at` to the
     /// first instant after `now`, so windows that passed while it was off are not fired.
-    pub fn set_schedule_enabled(&self, id: &str, enabled: bool, now: i64) -> Result<(), QueueError> {
+    pub fn set_schedule_enabled(
+        &self,
+        id: &str,
+        enabled: bool,
+        now: i64,
+    ) -> Result<(), QueueError> {
         require_uuid(id)?;
         let mut c = self.pool.get(self.wait)?;
         c.batch_execute("begin")?;
@@ -311,7 +320,11 @@ impl Queue {
         let now_s = now.to_string();
         let limit = MAX_PER_TICK.to_string();
         let result = (|| {
-            let lock = if defeat { "" } else { " for update skip locked" };
+            let lock = if defeat {
+                ""
+            } else {
+                " for update skip locked"
+            };
             let due = c.query(
                 &format!(
                     "select id::text, agent_type, job_type, payload_template::text, cron_expr, timezone, created_by,
@@ -489,7 +502,10 @@ mod tests {
 
     #[test]
     fn specs_are_every_or_daily_and_never_cron() {
-        assert_eq!(parse_spec("every 300s").unwrap(), ScheduleSpec::Every { secs: 300 });
+        assert_eq!(
+            parse_spec("every 300s").unwrap(),
+            ScheduleSpec::Every { secs: 300 }
+        );
         assert_eq!(
             parse_spec("daily 03:30").unwrap(),
             ScheduleSpec::DailyAt {
@@ -516,7 +532,11 @@ mod tests {
         let every = ScheduleSpec::Every { secs: 300 };
         assert_eq!(next_after(every, 0, 0), 300);
         assert_eq!(next_after(every, 0, 299), 300);
-        assert_eq!(next_after(every, 0, 300), 600, "the boundary second itself is not after it");
+        assert_eq!(
+            next_after(every, 0, 300),
+            600,
+            "the boundary second itself is not after it"
+        );
         assert_eq!(next_after(every, 0, -1), 0);
         // daily 03:30 at +02:00 is 01:30 UTC.
         let daily = ScheduleSpec::DailyAt {
