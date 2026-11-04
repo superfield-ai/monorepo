@@ -10,19 +10,33 @@
 //! stream connects or reconnects (`reconnect_snapshot: true` or a fresh listener session), the API
 //! server runs [`crate::Queue::has_runnable`] immediately after `LISTEN` is registered so notifications
 //! fired at `min=0` or during a transport disconnect never leave runnable work stranded.
+//!
+//! `worker.payload` is the one streamed operation (`crate::payload`). Its body is never buffered: the handler binds
+//! the caller, refuses a declared length over the bound with 413 before it reads a body byte, proves the claim token
+//! with [`crate::Queue::payload_claim_live`], then copies chunks of at most [`melt_quic::STREAM_CHUNK`] bytes into
+//! the app's [`PayloadSink`]. It proves the token again every [`PayloadLimits::recheck_bytes`] and after the last
+//! byte, and checks the counted bytes against the bound on every chunk. Every refusal aborts the upload.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use melt_core::{ActorKind, AuditEntry, AuditResult};
 use melt_data::audit::AuditLog;
 use melt_pg::{Connection, PgError};
-use melt_quic::{BlockingServer, Error as QuicError, Identity, Peer, RequestHead, Trust};
+use melt_quic::{
+    BlockingServer, BodyStream, Error as QuicError, Identity, Peer, RequestHead, Trust,
+    STREAM_CHUNK,
+};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 
+use crate::payload::{
+    valid_payload_name, PayloadKey, PayloadLimits, PayloadSink, PayloadUpload, SinkError,
+    MAX_HEADER,
+};
 use crate::registry::{ActivityReport, Registration, ReportedState, WorkerState};
 use crate::{listen, valid_agent_type, Queue, QueueError};
 
@@ -43,6 +57,8 @@ pub const OP_SUBMITTING: &str = "worker.submitting";
 pub const OP_COMPLETE: &str = "worker.complete";
 pub const OP_FAIL: &str = "worker.fail";
 pub const OP_AUDIT: &str = "worker.audit";
+/// The streamed payload handoff (`crate::payload`). Never served by the buffered path.
+pub const OP_PAYLOAD: &str = "worker.payload";
 
 /// Enrolled identity bound to a worker replica's mTLS certificate fingerprint.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -109,14 +125,94 @@ pub struct WorkerApiHandler {
     max_wake_wait_ms: AtomicU64,
     rejected_calls: AtomicU64,
     reconnect_snapshots: AtomicU64,
+    payload: PayloadState,
+}
+
+/// The `worker.payload` side of the handler.
+struct PayloadState {
+    sink: RwLock<Option<Arc<dyn PayloadSink>>>,
+    limits: RwLock<PayloadLimits>,
+    open_streams: AtomicUsize,
+    open_keys: Mutex<HashSet<PayloadKey>>,
+    bound_check: AtomicBool,
+    claim_recheck: AtomicBool,
+    claim_queries: AtomicU64,
+}
+
+impl Default for PayloadState {
+    fn default() -> Self {
+        PayloadState {
+            sink: RwLock::new(None),
+            limits: RwLock::new(PayloadLimits::default()),
+            open_streams: AtomicUsize::new(0),
+            open_keys: Mutex::new(HashSet::new()),
+            bound_check: AtomicBool::new(true),
+            claim_recheck: AtomicBool::new(true),
+            claim_queries: AtomicU64::new(0),
+        }
+    }
+}
+
+/// Releases one open payload stream slot, and its key, however the stream ends.
+struct StreamSlot<'a> {
+    state: &'a PayloadState,
+    key: Option<PayloadKey>,
+}
+
+impl Drop for StreamSlot<'_> {
+    fn drop(&mut self) {
+        if let Some(key) = self.key.take() {
+            self.state
+                .open_keys
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(&key);
+        }
+        self.state.open_streams.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// A staged upload that aborts unless it was committed, so no path out of the stream leaves bytes behind.
+struct Staged(Option<Box<dyn PayloadUpload>>);
+
+impl Staged {
+    fn write(&mut self, chunk: &[u8]) -> Result<(), SinkError> {
+        match self.0.as_mut() {
+            Some(up) => up.write(chunk),
+            None => Err(SinkError::Io("upload already ended".into())),
+        }
+    }
+
+    fn commit(mut self) -> Result<(), SinkError> {
+        match self.0.take() {
+            Some(up) => up.commit(),
+            None => Err(SinkError::Io("upload already ended".into())),
+        }
+    }
+}
+
+impl Drop for Staged {
+    fn drop(&mut self) {
+        if let Some(up) = self.0.take() {
+            up.abort();
+        }
+    }
 }
 
 impl WorkerApiHandler {
     pub fn new(queue: Arc<Queue>) -> Arc<WorkerApiHandler> {
-        Arc::new(WorkerApiHandler {
+        Arc::new(WorkerApiHandler::build(queue, None, None))
+    }
+
+    fn build(
+        queue: Arc<Queue>,
+        audit: Option<Arc<AuditLog>>,
+        listen_connect: Option<Arc<ListenConnectFn>>,
+    ) -> WorkerApiHandler {
+        WorkerApiHandler {
             queue,
-            audit: None,
-            listen_connect: None,
+            audit,
+            listen_connect,
             workers_by_peer: RwLock::new(HashMap::new()),
             workers_by_id: RwLock::new(HashMap::new()),
             controllers_by_peer: RwLock::new(HashMap::new()),
@@ -129,7 +225,50 @@ impl WorkerApiHandler {
             max_wake_wait_ms: AtomicU64::new(250),
             rejected_calls: AtomicU64::new(0),
             reconnect_snapshots: AtomicU64::new(0),
-        })
+            payload: PayloadState::default(),
+        }
+    }
+
+    /// Install the app's payload sink. It first discards every uncommitted staged payload, such as one a crash
+    /// left mid-stream, and returns how many. Call it before the server serves. Without a sink `worker.payload` is
+    /// refused with 501.
+    pub fn set_payload_sink(&self, sink: Arc<dyn PayloadSink>) -> Result<u64, SinkError> {
+        let discarded = sink.discard_uncommitted()?;
+        *self.payload.sink.write().unwrap_or_else(|p| p.into_inner()) = Some(sink);
+        Ok(discarded)
+    }
+
+    pub fn set_payload_limits(&self, limits: PayloadLimits) {
+        *self
+            .payload
+            .limits
+            .write()
+            .unwrap_or_else(|p| p.into_inner()) = limits;
+    }
+
+    pub fn payload_limits(&self) -> PayloadLimits {
+        *self
+            .payload
+            .limits
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Enable or disable the payload length bound, declared and counted (default `true`; `false` for defeat
+    /// testing only).
+    pub fn set_payload_bound_check(&self, enabled: bool) {
+        self.payload.bound_check.store(enabled, Ordering::SeqCst);
+    }
+
+    /// Enable or disable the claim re-check during and after a payload stream (default `true`; `false` for defeat
+    /// testing only). The check at open always runs.
+    pub fn set_payload_claim_recheck(&self, enabled: bool) {
+        self.payload.claim_recheck.store(enabled, Ordering::SeqCst);
+    }
+
+    /// How many claim queries `worker.payload` has run.
+    pub fn payload_claim_queries(&self) -> u64 {
+        self.payload.claim_queries.load(Ordering::SeqCst)
     }
 
     /// Start the recurring-schedule sweep for the queue this API server serves (TQ-D-010): one
@@ -161,23 +300,11 @@ impl WorkerApiHandler {
     where
         F: Fn() -> Result<Connection, PgError> + Send + Sync + 'static,
     {
-        Arc::new(WorkerApiHandler {
+        Arc::new(WorkerApiHandler::build(
             queue,
             audit,
-            listen_connect: Some(Arc::new(connect)),
-            workers_by_peer: RwLock::new(HashMap::new()),
-            workers_by_id: RwLock::new(HashMap::new()),
-            controllers_by_peer: RwLock::new(HashMap::new()),
-            listeners: Mutex::new(HashMap::new()),
-            claim_memos: Mutex::new(HashMap::new()),
-            audits: Mutex::new(Vec::new()),
-            enforce_caller_binding: AtomicBool::new(true),
-            wake_reconnect_query: AtomicBool::new(true),
-            wake_outage: AtomicBool::new(false),
-            max_wake_wait_ms: AtomicU64::new(250),
-            rejected_calls: AtomicU64::new(0),
-            reconnect_snapshots: AtomicU64::new(0),
-        })
+            Some(Arc::new(connect)),
+        ))
     }
 
     /// Bind a worker's leaf certificate fingerprint to `(tenant, agent_type, worker_id, incarnation)`.
@@ -455,6 +582,10 @@ impl WorkerApiHandler {
             OP_COMPLETE => self.handle_complete(&peer, &scope, &req),
             OP_FAIL => self.handle_fail(&peer, &scope, &req),
             OP_AUDIT => self.handle_audit(&peer, &scope, &req),
+            OP_PAYLOAD => json_response(
+                400,
+                json!({ "error": "streamed_op", "message": "worker.payload is a streamed operation" }),
+            ),
             _ => json_response(
                 404,
                 json!({ "error": "unsupported_op", "message": "unknown worker API operation" }),
@@ -1066,6 +1197,236 @@ impl WorkerApiHandler {
     }
 }
 
+impl WorkerApiHandler {
+    /// Serve one streamed `worker.payload` call. See the module documentation and `crate::payload`.
+    pub fn handle_payload(&self, peer: Peer, body: &mut BodyStream) -> (u16, Vec<u8>) {
+        let Some(sink) = self
+            .payload
+            .sink
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+        else {
+            return json_response(
+                501,
+                json!({ "error": "unsupported", "message": "this API server has no payload sink" }),
+            );
+        };
+        let header = match read_payload_header(body) {
+            Ok(h) => h,
+            Err(m) => {
+                return json_response(400, json!({ "error": "bad_payload_header", "message": m }))
+            }
+        };
+        let scope = WorkerBinding {
+            tenant: str_field(&header, "tenant"),
+            agent_type: str_field(&header, "agent_type"),
+            worker_id: str_field(&header, "worker_id"),
+            incarnation: str_field(&header, "incarnation"),
+        };
+        // The caller is bound to its enrolled worker before any claim query runs.
+        let bound = match self.authorize_worker_call(&peer, &scope, !scope.incarnation.is_empty()) {
+            Ok(b) => b,
+            Err(resp) => return resp,
+        };
+        let limits = self.payload_limits();
+        let state = &self.payload;
+        if state.open_streams.fetch_add(1, Ordering::SeqCst) >= limits.max_streams {
+            state.open_streams.fetch_sub(1, Ordering::SeqCst);
+            return self.reject(
+                503,
+                "payload_streams_busy",
+                "too many payload streams are open",
+            );
+        }
+        let mut slot = StreamSlot { state, key: None };
+        let task_id = str_field(&header, "task_id");
+        let token = str_field(&header, "token");
+        let name = str_field(&header, "name");
+        let sha256 = str_field(&header, "sha256");
+        let Some(length) = header.get("length").and_then(Value::as_u64) else {
+            return json_response(
+                400,
+                json!({ "error": "invalid", "message": "length must be u64" }),
+            );
+        };
+        if !valid_payload_name(&name) {
+            return json_response(
+                400,
+                json!({ "error": "invalid_payload_name", "message": "name must be [a-z0-9][a-z0-9_.-]{0,63}" }),
+            );
+        }
+        if !is_sha256_hex(&sha256) {
+            return json_response(
+                400,
+                json!({ "error": "invalid_hash", "message": "sha256 must be 64 lowercase hex characters" }),
+            );
+        }
+        let bound_check = state.bound_check.load(Ordering::SeqCst);
+        if bound_check && length > limits.max_bytes {
+            return self.reject(
+                413,
+                "payload_too_large",
+                "declared length is over the payload bound",
+            );
+        }
+        let live = || {
+            state.claim_queries.fetch_add(1, Ordering::SeqCst);
+            self.queue.payload_claim_live(
+                &task_id,
+                &token,
+                &bound.agent_type,
+                &bound.worker_id,
+                &bound.incarnation,
+            )
+        };
+        let not_live = |e: Option<QueueError>| match e {
+            Some(e) => map_queue_error(e),
+            None => self.reject(
+                409,
+                "invalid_token",
+                "the claim token is not the live claim of this task",
+            ),
+        };
+        match live() {
+            Ok(true) => {}
+            Ok(false) => return not_live(None),
+            Err(e) => return not_live(Some(e)),
+        }
+        let key = PayloadKey {
+            tenant: bound.tenant.clone(),
+            agent_type: bound.agent_type.clone(),
+            task_id: task_id.clone(),
+            name,
+        };
+        if !state
+            .open_keys
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(key.clone())
+        {
+            return self.reject(
+                409,
+                "payload_in_progress",
+                "another stream is sending this payload",
+            );
+        }
+        slot.key = Some(key.clone());
+        match sink.is_committed(&key) {
+            Ok(false) => {}
+            Ok(true) => return already_committed(),
+            Err(e) => return sink_error(e),
+        }
+        let mut staged = match sink.begin(&key) {
+            Ok(up) => Staged(Some(up)),
+            Err(e) => return sink_error(e),
+        };
+        let claim_recheck = state.claim_recheck.load(Ordering::SeqCst);
+        let mut hasher = Sha256::new();
+        let mut buf = vec![0u8; STREAM_CHUNK];
+        let (mut counted, mut since_check) = (0u64, 0u64);
+        loop {
+            let n = match body.read_chunk(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) => {
+                    // The client reset the stream or the connection was lost: `staged` aborts on drop.
+                    return json_response(
+                        400,
+                        json!({ "error": "payload_incomplete", "message": e.to_string() }),
+                    );
+                }
+            };
+            counted += n as u64;
+            if bound_check && (counted > length || counted > limits.max_bytes) {
+                body.stop();
+                return self.reject(
+                    413,
+                    "payload_too_large",
+                    "the body is longer than its declared length or the payload bound",
+                );
+            }
+            hasher.update(&buf[..n]);
+            if let Err(e) = staged.write(&buf[..n]) {
+                body.stop();
+                return sink_error(e);
+            }
+            since_check += n as u64;
+            if claim_recheck && since_check >= limits.recheck_bytes.max(1) {
+                since_check = 0;
+                match live() {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        body.stop();
+                        return not_live(None);
+                    }
+                    Err(e) => {
+                        body.stop();
+                        return not_live(Some(e));
+                    }
+                }
+            }
+        }
+        let digest: String = hasher
+            .finalize()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        if counted != length || digest != sha256 {
+            return self.reject(
+                422,
+                "payload_length_mismatch",
+                "the body does not match its declared length and sha256",
+            );
+        }
+        if claim_recheck {
+            match live() {
+                Ok(true) => {}
+                Ok(false) => return not_live(None),
+                Err(e) => return not_live(Some(e)),
+            }
+        }
+        match staged.commit() {
+            Ok(()) => json_response(
+                200,
+                json!({ "ok": true, "length": counted, "sha256": digest }),
+            ),
+            Err(SinkError::AlreadyCommitted) => already_committed(),
+            Err(e) => sink_error(e),
+        }
+    }
+}
+
+fn read_payload_header(body: &mut BodyStream) -> Result<Value, String> {
+    let mut len = [0u8; 4];
+    body.read_exact(&mut len).map_err(|e| e.to_string())?;
+    let len = u32::from_be_bytes(len) as usize;
+    if len == 0 || len > MAX_HEADER {
+        return Err(format!("header must be 1 to {MAX_HEADER} bytes"));
+    }
+    let mut raw = vec![0u8; len];
+    body.read_exact(&mut raw).map_err(|e| e.to_string())?;
+    let v: Value = serde_json::from_slice(&raw).map_err(|_| "header is not JSON".to_string())?;
+    if !v.is_object() {
+        return Err("header must be a JSON object".into());
+    }
+    Ok(v)
+}
+
+fn already_committed() -> (u16, Vec<u8>) {
+    json_response(
+        409,
+        json!({ "error": "payload_already_committed", "message": "this task's payload was already stored" }),
+    )
+}
+
+fn sink_error(e: SinkError) -> (u16, Vec<u8>) {
+    match e {
+        SinkError::AlreadyCommitted => already_committed(),
+        SinkError::Io(m) => json_response(503, json!({ "error": "transient", "message": m })),
+    }
+}
+
 /// Mutual-TLS QUIC server for the authenticated worker API.
 pub struct WorkerApiServer {
     handler: Arc<WorkerApiHandler>,
@@ -1079,10 +1440,17 @@ impl WorkerApiServer {
         trust: &Trust,
         handler: Arc<WorkerApiHandler>,
     ) -> Result<WorkerApiServer, QuicError> {
-        let h = Arc::clone(&handler);
-        let quic = BlockingServer::bind(addr, identity, trust, move |peer, head, body| {
-            h.handle(peer, head, body)
-        })?;
+        let (h, streamed) = (Arc::clone(&handler), Arc::clone(&handler));
+        let quic = BlockingServer::bind_streaming(
+            addr,
+            identity,
+            trust,
+            move |peer, head, body| h.handle(peer, head, body),
+            |op: &str| op == OP_PAYLOAD,
+            move |peer: Peer, _head: RequestHead, body: &mut BodyStream| {
+                streamed.handle_payload(peer, body)
+            },
+        )?;
         Ok(WorkerApiServer { handler, quic })
     }
 

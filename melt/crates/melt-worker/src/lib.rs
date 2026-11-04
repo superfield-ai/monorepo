@@ -9,11 +9,12 @@ pub mod spawn;
 pub mod transport;
 pub mod worker;
 
-pub use config::WorkerConfig;
+pub use config::{PayloadRetry, WorkerConfig};
 pub use transport::{
     DrainReply, FinishDrainReply, QuicControllerClient, QuicWorkerApi, WorkerRow, WorkerScope,
 };
 pub use worker::{
     ActivityAck, ActivityReport, Api, ApiError, AuditRecord, Cancel, FailureDisposition, Handler,
-    Lifecycle, Outcome, Shutdown, Task, Wake, Worker, WorkerIdentity,
+    Lifecycle, Outcome, PayloadMeta, PayloadOut, PayloadReceipt, Shutdown, Task, Wake, Worker,
+    WorkerIdentity,
 };

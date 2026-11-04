@@ -28,6 +28,53 @@ pub const DATABASE_KEYS: &[&str] = &[
     "REDIS_URL",
 ];
 
+/// How a handler's `put_payload` retries a transient failure, such as an API server restart mid-stream. Each retry
+/// resends the whole payload from byte zero under the same claim token.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PayloadRetry {
+    /// Attempts in all, the first included. `MELT_PAYLOAD_ATTEMPTS`, 1 to 20, default 5.
+    pub attempts: u32,
+    /// Wait before the first retry. It doubles per retry, up to 5 s. `MELT_PAYLOAD_BACKOFF_MS`, 10 to 60000,
+    /// default 250.
+    pub first_backoff_ms: u64,
+}
+
+impl Default for PayloadRetry {
+    fn default() -> Self {
+        PayloadRetry {
+            attempts: 5,
+            first_backoff_ms: 250,
+        }
+    }
+}
+
+impl PayloadRetry {
+    pub fn from_config(c: &Config) -> Result<PayloadRetry, ConfigError> {
+        let attempts: u32 = c.parse_or("MELT_PAYLOAD_ATTEMPTS", "number from 1 to 20", 5)?;
+        if !(1..=20).contains(&attempts) {
+            return Err(ConfigError::Invalid {
+                key: "MELT_PAYLOAD_ATTEMPTS".into(),
+                expected: "number from 1 to 20",
+            });
+        }
+        let first_backoff_ms: u64 = c.parse_or(
+            "MELT_PAYLOAD_BACKOFF_MS",
+            "milliseconds from 10 to 60000",
+            250,
+        )?;
+        if !(10..=60_000).contains(&first_backoff_ms) {
+            return Err(ConfigError::Invalid {
+                key: "MELT_PAYLOAD_BACKOFF_MS".into(),
+                expected: "milliseconds from 10 to 60000",
+            });
+        }
+        Ok(PayloadRetry {
+            attempts,
+            first_backoff_ms,
+        })
+    }
+}
+
 pub const DEFAULT_CONCURRENCY: usize = 4;
 pub const MAX_CONCURRENCY: usize = 64;
 
@@ -234,6 +281,36 @@ mod tests {
                 .max_concurrent,
             1
         );
+    }
+
+    #[test]
+    fn payload_retry_reads_its_keys_and_ranges() {
+        assert_eq!(
+            PayloadRetry::from_config(&Config::from_pairs(base())).unwrap(),
+            PayloadRetry::default()
+        );
+        let mut pairs = base();
+        pairs.push(("MELT_PAYLOAD_ATTEMPTS", "8"));
+        pairs.push(("MELT_PAYLOAD_BACKOFF_MS", "100"));
+        assert_eq!(
+            PayloadRetry::from_config(&Config::from_pairs(pairs)).unwrap(),
+            PayloadRetry {
+                attempts: 8,
+                first_backoff_ms: 100
+            }
+        );
+        for (key, bad) in [
+            ("MELT_PAYLOAD_ATTEMPTS", "0"),
+            ("MELT_PAYLOAD_ATTEMPTS", "21"),
+            ("MELT_PAYLOAD_BACKOFF_MS", "9"),
+        ] {
+            let mut pairs = base();
+            pairs.push((key, bad));
+            assert!(
+                PayloadRetry::from_config(&Config::from_pairs(pairs)).is_err(),
+                "{key}={bad}"
+            );
+        }
     }
 
     #[test]

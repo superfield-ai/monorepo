@@ -3,7 +3,13 @@
 use std::process::Command;
 use std::time::Duration;
 
-use melt_quic::{BlockingClient, BlockingServer, Client, Identity, Server, TraceContext, Trust};
+use melt_quic::{
+    BlockingClient, BlockingServer, BodyStream, Client, Identity, Peer, RequestHead, Server,
+    TraceContext, Trust, DEFAULT_MAX_BODY, STREAM_CHUNK,
+};
+use std::io::Read;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
 use tokio::io::AsyncReadExt;
 use tokio::sync::oneshot;
 
@@ -328,5 +334,207 @@ fn blocking_client_and_server_verify_fingerprint_and_reconnect_after_peer_close(
     let recovered = client.call_retrying("ping", &trace, b"three").unwrap();
     assert_eq!(recovered.status, 200);
     assert!(recovered.reconnected, "call after peer reset reconnected");
+    server.shutdown();
+}
+
+/// A body of `len` bytes made on the fly, so the test never holds it whole.
+struct Pattern {
+    len: u64,
+    pos: u64,
+}
+
+impl Read for Pattern {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = (self.len - self.pos).min(buf.len() as u64) as usize;
+        for (i, b) in buf[..n].iter_mut().enumerate() {
+            let at = self.pos + i as u64;
+            *b = (at.wrapping_mul(2_654_435_761) >> 13) as u8;
+        }
+        self.pos += n as u64;
+        Ok(n)
+    }
+}
+
+fn resident_kib() -> u64 {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find(|l| l.starts_with("VmRSS:"))
+                .and_then(|l| l.split_whitespace().nth(1))
+                .and_then(|v| v.parse().ok())
+        })
+        .unwrap_or(0)
+}
+
+/// Samples resident memory until stopped and keeps the highest value.
+struct RssPeak {
+    stop: Arc<AtomicBool>,
+    peak: Arc<AtomicU64>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl RssPeak {
+    fn start() -> RssPeak {
+        let stop = Arc::new(AtomicBool::new(false));
+        let peak = Arc::new(AtomicU64::new(resident_kib()));
+        let (s, p) = (Arc::clone(&stop), Arc::clone(&peak));
+        let thread = std::thread::spawn(move || {
+            while !s.load(Ordering::SeqCst) {
+                p.fetch_max(resident_kib(), Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        });
+        RssPeak {
+            stop,
+            peak,
+            thread: Some(thread),
+        }
+    }
+
+    fn finish(mut self) -> u64 {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+        self.peak.load(Ordering::SeqCst)
+    }
+}
+
+#[test]
+fn streamed_body_over_default_cap_reaches_handler_in_bounded_memory() {
+    const LEN: u64 = 24 * 1024 * 1024;
+    assert!(LEN as usize > DEFAULT_MAX_BODY);
+    let pki = pki();
+    let id = pki.identity();
+    let largest = Arc::new(AtomicUsize::new(0));
+    let total = Arc::new(AtomicU64::new(0));
+    let chunks = Arc::new(AtomicU64::new(0));
+    let (l, t, c) = (
+        Arc::clone(&largest),
+        Arc::clone(&total),
+        Arc::clone(&chunks),
+    );
+    let mut server = BlockingServer::bind_streaming(
+        "127.0.0.1:0".parse().unwrap(),
+        &id,
+        &pki.trust(),
+        |_: Peer, _: RequestHead, _: Vec<u8>| (500, b"buffered path".to_vec()),
+        |op: &str| op == "blob.put",
+        move |_: Peer, head: RequestHead, body: &mut BodyStream| {
+            assert_eq!(head.op, "blob.put");
+            // A buffer larger than the chunk size: the stream still never hands over more than one chunk.
+            let mut buf = vec![0u8; STREAM_CHUNK * 4];
+            let mut check = Pattern { len: LEN, pos: 0 };
+            let mut expect = vec![0u8; STREAM_CHUNK * 4];
+            loop {
+                let n = match body.read_chunk(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => n,
+                    Err(_) => return (499, Vec::new()),
+                };
+                l.fetch_max(n, Ordering::SeqCst);
+                c.fetch_add(1, Ordering::SeqCst);
+                t.fetch_add(n as u64, Ordering::SeqCst);
+                check.read_exact(&mut expect[..n]).unwrap();
+                if buf[..n] != expect[..n] {
+                    return (422, b"corrupt".to_vec());
+                }
+            }
+            (200, t.load(Ordering::SeqCst).to_string().into_bytes())
+        },
+    )
+    .unwrap();
+    let client = BlockingClient::new(server.local_addr(), "localhost", &id, &pki.trust()).unwrap();
+
+    let before = resident_kib();
+    let sampler = RssPeak::start();
+    let reply = client
+        .call_streaming(
+            "blob.put",
+            &TraceContext::new_root(),
+            b"",
+            &mut Pattern { len: LEN, pos: 0 },
+        )
+        .unwrap();
+    let peak = sampler.finish();
+
+    assert_eq!(
+        reply.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&reply.body)
+    );
+    assert_eq!(String::from_utf8(reply.body).unwrap(), LEN.to_string());
+    assert_eq!(total.load(Ordering::SeqCst), LEN);
+    let largest = largest.load(Ordering::SeqCst);
+    assert!(
+        largest <= STREAM_CHUNK,
+        "the handler saw a {largest} byte piece, over the {STREAM_CHUNK} byte chunk"
+    );
+    assert!(chunks.load(Ordering::SeqCst) >= LEN / STREAM_CHUNK as u64);
+    let growth_kib = peak.saturating_sub(before);
+    assert!(
+        growth_kib < 8 * 1024,
+        "resident memory grew {growth_kib} KiB while streaming 24 MiB"
+    );
+
+    // The buffered path is unchanged next to the streamed one: an ordinary call over the cap is still refused.
+    let oversized = vec![7u8; DEFAULT_MAX_BODY + 1];
+    let refused = client.call("ordinary.put", &TraceContext::new_root(), &oversized);
+    assert!(
+        refused.is_err() || refused.as_ref().unwrap().status != 500,
+        "an ordinary call over the cap never reaches the handler"
+    );
+    let ok = client
+        .call_retrying("ordinary.put", &TraceContext::new_root(), b"small")
+        .unwrap();
+    assert_eq!(
+        ok.status, 500,
+        "a small ordinary call takes the buffered path"
+    );
+    server.shutdown();
+}
+
+#[test]
+fn a_streamed_call_the_server_refuses_early_still_gets_its_reply() {
+    let pki = pki();
+    let id = pki.identity();
+    let read = Arc::new(AtomicU64::new(0));
+    let r = Arc::clone(&read);
+    let mut server = BlockingServer::bind_streaming(
+        "127.0.0.1:0".parse().unwrap(),
+        &id,
+        &pki.trust(),
+        |_: Peer, _: RequestHead, _: Vec<u8>| (500, Vec::new()),
+        |op: &str| op == "blob.put",
+        move |_: Peer, _: RequestHead, body: &mut BodyStream| {
+            let mut head = [0u8; 4];
+            body.read_exact(&mut head).unwrap();
+            r.store(4, Ordering::SeqCst);
+            (413, b"too large".to_vec())
+        },
+    )
+    .unwrap();
+    let client = BlockingClient::new(server.local_addr(), "localhost", &id, &pki.trust()).unwrap();
+    let reply = client
+        .call_streaming(
+            "blob.put",
+            &TraceContext::new_root(),
+            b"HEAD",
+            &mut Pattern {
+                len: 32 * 1024 * 1024,
+                pos: 0,
+            },
+        )
+        .unwrap();
+    assert_eq!(reply.status, 413);
+    assert_eq!(reply.body, b"too large");
+    assert_eq!(read.load(Ordering::SeqCst), 4);
+    // The connection is still usable after the refused stream.
+    let next = client
+        .call("ordinary.put", &TraceContext::new_root(), b"x")
+        .unwrap();
+    assert_eq!(next.status, 500);
     server.shutdown();
 }

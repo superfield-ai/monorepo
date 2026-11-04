@@ -15,8 +15,11 @@
 //! - Inserting a pending task notifies the channel for its agent type. Polling stays the source of truth (TQ-P-005, TQ-X-004).
 //! - A recurring schedule is a `cron_schedules` row a person writes. The API server's sweep fires it with that
 //!   person's `created_by` on the task, once per window (schedules.rs, TQ-P-006, TQ-D-010).
+//! - A worker's large output streams to the API server under its live claim token (`worker.payload`). The row
+//!   never holds it: the app's sink does (payload.rs, [`Queue::payload_claim_live`]).
 
 pub mod api;
+pub mod payload;
 pub mod registry;
 pub mod schedules;
 pub mod views;
@@ -646,6 +649,32 @@ impl Queue {
             }
         }
         Ok(report)
+    }
+
+    /// Whether `token` is the live claim of `task_id`, held by `worker_id` (and `incarnation`, when it is not
+    /// empty) for `agent_type`: one guarded query, the proof `worker.payload` runs at open, at every re-check and
+    /// after the last byte. False for a wrong or malformed token, a token of an earlier attempt, a completed or
+    /// requeued task, an expired lease, and a claim of another worker.
+    pub fn payload_claim_live(
+        &self,
+        task_id: &str,
+        token: &str,
+        agent_type: &str,
+        worker_id: &str,
+        incarnation: &str,
+    ) -> Result<bool, QueueError> {
+        if require_uuid(task_id).is_err() || require_uuid(token).is_err() {
+            return Ok(false);
+        }
+        let r = self.pool.get(self.wait)?.query(
+            "select 1 from task_queue t
+             where t.id = $1::uuid and t.claim_token = $2::uuid and t.agent_type = $3 and t.claimed_by = $4
+               and t.status in ('claimed', 'running', 'submitting') and t.claim_expires_at > now()
+               and ($5 = '' or exists (select 1 from worker_registry r
+                                       where r.worker_id = $4 and r.incarnation = $5 and r.agent_type = $3))",
+            &[Some(task_id), Some(token), Some(agent_type), Some(worker_id), Some(incarnation)],
+        )?;
+        Ok(!r.rows.is_empty())
     }
 
     /// Dead tasks per agent type and job type, for the `task_queue_dead_total` alert (TQ-C-003).

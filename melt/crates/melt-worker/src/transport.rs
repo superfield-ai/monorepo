@@ -4,6 +4,7 @@
 //! bounded wake hints with reconnect snapshots, and submit results over [`melt_quic`].
 //! The worker never receives database credentials or opens a database connection.
 
+use std::io::Read;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -13,8 +14,8 @@ use melt_quic::{BlockingClient, BlockingReply, Error as QuicError, Identity, Tra
 use serde_json::{json, Value};
 
 use crate::{
-    ActivityAck, ActivityReport, Api, ApiError, AuditRecord, FailureDisposition, Lifecycle, Task,
-    Wake, WorkerIdentity,
+    ActivityAck, ActivityReport, Api, ApiError, AuditRecord, FailureDisposition, Lifecycle,
+    PayloadMeta, PayloadReceipt, Task, Wake, WorkerIdentity,
 };
 
 pub const OP_REGISTER: &str = "worker.register";
@@ -32,6 +33,8 @@ pub const OP_SUBMITTING: &str = "worker.submitting";
 pub const OP_COMPLETE: &str = "worker.complete";
 pub const OP_FAIL: &str = "worker.fail";
 pub const OP_AUDIT: &str = "worker.audit";
+/// The streamed payload handoff. Body: `header_len:u32 | header JSON | payload bytes` (melt-queue `payload.rs`).
+pub const OP_PAYLOAD: &str = "worker.payload";
 
 /// Scope sent with every worker API call and checked against the peer's mTLS certificate binding.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -449,6 +452,60 @@ impl Api for QuicWorkerApi {
 
     fn reconnect_recovery(&self) -> bool {
         self.reconnect_recovery_enabled.load(Ordering::SeqCst)
+    }
+
+    /// One streamed `worker.payload` call on the existing RPC connection. Never resent here: the caller
+    /// ([`crate::PayloadOut::put_payload`]) decides, and a resend starts from byte zero.
+    fn put_payload(
+        &self,
+        task_id: &str,
+        token: &str,
+        meta: &PayloadMeta,
+        length: u64,
+        sha256: &str,
+        body: &mut dyn Read,
+    ) -> Result<PayloadReceipt, ApiError> {
+        let header = json!({
+            "tenant": self.scope.tenant,
+            "agent_type": self.scope.agent_type,
+            "worker_id": self.scope.worker_id,
+            "incarnation": self.scope.incarnation,
+            "task_id": task_id,
+            "token": token,
+            "name": meta.name,
+            "length": length,
+            "sha256": sha256,
+        })
+        .to_string()
+        .into_bytes();
+        let mut head = Vec::with_capacity(4 + header.len());
+        head.extend_from_slice(&(header.len() as u32).to_be_bytes());
+        head.extend_from_slice(&header);
+        let reply = self
+            .rpc
+            .call_streaming(OP_PAYLOAD, &TraceContext::new_root(), &head, body)
+            .map_err(|e| ApiError::Transient(e.to_string()))?;
+        let v: Value = serde_json::from_slice(&reply.body).unwrap_or(Value::Null);
+        let code = v.get("error").and_then(Value::as_str).unwrap_or("");
+        match reply.status {
+            200 => Ok(PayloadReceipt {
+                length: v.get("length").and_then(Value::as_u64).unwrap_or(length),
+                sha256: v
+                    .get("sha256")
+                    .and_then(Value::as_str)
+                    .unwrap_or(sha256)
+                    .to_string(),
+                already_committed: false,
+            }),
+            409 if code == "payload_already_committed" => Ok(PayloadReceipt {
+                length,
+                sha256: sha256.to_string(),
+                already_committed: true,
+            }),
+            // The stream broke before the server read it all, such as a reset mid-stream: send it again.
+            400 if code == "payload_incomplete" => Err(ApiError::Transient(code.to_string())),
+            status => Err(map_status_error(status, &reply.body)),
+        }
     }
 }
 
