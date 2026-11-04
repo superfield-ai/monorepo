@@ -20,11 +20,13 @@
 ///
 /// `feature/x`'s own `.forgectl.yaml`, committed only in its worktree,
 /// sets a *different* `ci.command` than the caller's own resolved
-/// config below — one that touches a marker file the caller's command
+/// config below — one that prints a marker line the caller's command
 /// does not, so the two are observably distinguishable from the run's
-/// side effects rather than from prose. Pre-fix this fails (the
-/// caller's command runs, `ran-worktree-command.marker` never appears);
-/// post-fix the worktree's own command runs instead.
+/// output rather than from prose. The run executes in a private clone of
+/// the sha (`run-ci-private-clone`), so its output, not a file, is what
+/// survives it. Pre-fix this fails (the caller's command runs,
+/// `ran-worktree-command` is never printed); post-fix the worktree's own
+/// command runs instead.
 #[test]
 fn run_ci_reads_ci_command_from_the_feature_worktree_not_the_caller_config() {
     if skip_without_docker() {
@@ -36,7 +38,7 @@ fn run_ci_reads_ci_command_from_the_feature_worktree_not_the_caller_config() {
 
     sh(
         &repo.join("../wt-x"),
-        "printf 'ci:\\n  command: \"touch ran-worktree-command.marker\"\\n' \
+        "printf 'ci:\\n  command: \"echo ran-worktree-command\"\\n' \
          > .forgectl.yaml && git add -A && git commit -qm 'feature ci command'",
     );
 
@@ -46,7 +48,7 @@ fn run_ci_reads_ci_command_from_the_feature_worktree_not_the_caller_config() {
     // The caller's own resolved config — what a coordinator sitting in
     // the main checkout, still on trunk, would read for `ci.command`
     // before `feature/x`'s change has merged.
-    set_ci_command(&mut db, "touch ran-caller-command.marker");
+    set_ci_command(&mut db, "echo ran-caller-command");
 
     let msg = run_ci(&mut db, "x").unwrap();
     std::env::set_current_dir(&previous).unwrap();
@@ -54,12 +56,12 @@ fn run_ci_reads_ci_command_from_the_feature_worktree_not_the_caller_config() {
     assert!(msg.contains("ci=PASS"), "{}", msg);
     assert!(db.features["x"].ci_checks_green);
     assert!(
-        repo.join("../wt-x/ran-worktree-command.marker").exists(),
-        "the feature worktree's own ci.command should have run"
+        ci_printed(&db, "x", "ran-worktree-command"),
+        "the feature worktree's own ci.command should have run: {msg}"
     );
     assert!(
-        !repo.join("../wt-x/ran-caller-command.marker").exists(),
-        "the caller's ci.command must not have run instead of the worktree's own"
+        !ci_printed(&db, "x", "ran-caller-command"),
+        "the caller's ci.command must not have run instead of the worktree's own: {msg}"
     );
 
     let _ = std::fs::remove_dir_all(repo.parent().unwrap());
@@ -94,15 +96,21 @@ fn run_ci_falls_back_to_the_callers_ci_command_when_the_branch_has_no_worktree()
         "echo ok > marker.txt && git add -A && git commit -qm init",
     );
     // No `git worktree add`: `feature/x` exists only as a branch ref, so
-    // `git_worktree_for_branch` returns `None`.
-    sh(&root, "git branch feature/x");
+    // `git_worktree_for_branch` returns `None`. It carries one commit ahead
+    // of trunk, since a branch with nothing ahead is answered `NO-CHANGE`
+    // before any command runs.
+    sh(
+        &root,
+        "git checkout -qb feature/x && echo change > change.txt && git add -A \
+         && git commit -qm change && git checkout -q main",
+    );
 
     let previous = std::env::current_dir().unwrap();
     std::env::set_current_dir(&root).unwrap();
 
     let mut db = Database::new();
     db.add_feature(feature("x", "feature/x"));
-    set_ci_command(&mut db, "touch ran-callers-command.marker");
+    set_ci_command(&mut db, "echo ran-callers-command");
 
     let msg = run_ci(&mut db, "x").unwrap();
     std::env::set_current_dir(&previous).unwrap();
@@ -110,9 +118,9 @@ fn run_ci_falls_back_to_the_callers_ci_command_when_the_branch_has_no_worktree()
     assert!(msg.contains("ci=PASS"), "{}", msg);
     assert!(db.features["x"].ci_checks_green);
     assert!(
-        root.join("ran-callers-command.marker").exists(),
+        ci_printed(&db, "x", "ran-callers-command"),
         "the caller's own ci.command should still run when there is no worktree to \
-         prefer instead"
+         prefer instead: {msg}"
     );
 
     let _ = std::fs::remove_dir_all(&root);

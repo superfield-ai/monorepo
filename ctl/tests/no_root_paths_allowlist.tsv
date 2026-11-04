@@ -23,6 +23,7 @@ docs/technical/ci-sandbox-backends.md	--tmpfs /tmp:	container: the CI job's own 
 docs/technical/ci-sandbox-backends.md	-e HOME=/tmp	container: HOME inside the CI job, on its own tmpfs.
 docs/technical/ci-sandbox-backends.md	the `/tmp` tmpfs	container: the CI job's own tmpfs, never the host's.
 docs/technical/ci-sandbox-backends.md	bind mounts and `/tmp`	container: the CI job's own tmpfs, never the host's.
+docs/technical/ci-sandbox-backends.md	`/var/lib/fastenv/service/fastenv.sock`) negotiates	not-a-path: cites the default socket of the fastenv service, which fastenv installs and owns, not a ctl path; FASTENV_SOCKET overrides it.
 docs/technical/daemon.md	standard socket `/var/run/docker.sock`	docker-socket: the carve-out itself, as §5.0 states it: flowd connects to the docker daemon's socket and never creates it.
 docs/technical/daemon.md	dst=/run/secrets	container: the secret mount's path inside the confined container.
 docs/technical/flowd.md	destination=/run/secrets	container: the secret mount's path inside the confined container.
