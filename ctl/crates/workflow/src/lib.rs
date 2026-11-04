@@ -949,7 +949,9 @@ fn run_ci_attempt(
         sandbox.docker_args.push("-e".to_string());
         sandbox.docker_args.push(format!("{NO_FAIL_FAST_ENV}=1"));
     }
-    let job_name = forge_ci::watch::container_name(&identity_run_id);
+    // Unique on the shared daemon, not only within this state directory: two
+    // projects or plan stores can mint the same run id in the same second.
+    let job_name = forge_ci::watch::job_container_name(&identity_run_id);
     let watch = forge_ci::watch::start(
         forge_ci::watch::Config {
             feature: feature_id.to_string(),

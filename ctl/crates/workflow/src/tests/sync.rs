@@ -114,6 +114,21 @@
         true
     }
 
+    /// Whether the CI run recorded on `id` printed `marker` as a line of its
+    /// own. A CI run executes in a private clone of its sha
+    /// (`run-ci-private-clone`), never in the live worktree, so a file a
+    /// command writes is gone when the run returns. Its output is what
+    /// survives. The `== <command> ==` header a scoped run prints contains the
+    /// marker but is never equal to it, so only the command's own echo counts.
+    fn ci_printed(db: &Database, id: &str, marker: &str) -> bool {
+        db.features[id]
+            .ci_output
+            .as_deref()
+            .unwrap_or_default()
+            .lines()
+            .any(|line| line.trim() == marker)
+    }
+
     fn sh(dir: &Path, script: &str) {
         let out = std::process::Command::new("sh")
             .args(["-c", script])

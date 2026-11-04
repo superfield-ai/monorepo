@@ -792,6 +792,8 @@ remaining sites are:
   `scripts/install-flowd.sh` lays it down. The check never requires it.
 - `crates/sandbox/src/backend.rs`: a refusal to run a job whose workspace
   is root-owned, because that job would run as root.
+- `crates/sandbox/src/native_ci.rs`: a refusal by name of a native CI
+  request that maps the job to uid 0 or gid 0, before anything starts.
 - `crates/core/src/cache.rs`: hands a root-owned cache directory left by a
   nested run to the workspace owner.
 - `crates/flowd/src/docker_api/binds.rs`: accepts a root-owned ancestor of a

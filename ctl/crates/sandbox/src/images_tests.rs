@@ -94,8 +94,9 @@ fn build(tag: &str, dockerfile: &str, dir: &std::path::Path) -> bool {
 }
 
 /// Two real builds from two Dockerfile versions, then the real prune. The
-/// tags are unique to this test and the listing is narrowed to them, so no
-/// image of the host's own is touched. Needs a docker that can build, which
+/// tags sit under a repository prefix unique to this run and the listing is
+/// narrowed to them, so no image of the host's own is touched and no other
+/// sandbox build's prune touches them. Needs a docker that can build, which
 /// the CI lane's proxy may refuse: listed in ci/not-run-in-ci.tsv.
 #[test]
 fn after_two_dockerfile_versions_only_the_current_tag_remains() {
@@ -103,11 +104,20 @@ fn after_two_dockerfile_versions_only_the_current_tag_remains() {
         forge_test_skip::skipping!("no docker on this host");
         return;
     }
-    let dir = std::env::temp_dir().join(format!("img-ret-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    // Under a repository prefix of its own, never `forge-sandbox/`: every
+    // sandbox build on this host (another test in this suite, another
+    // worker's CI) prunes each unheld `forge-sandbox/*` tag it did not just
+    // build, which removed these two between their build and the first
+    // listing, and this test must never list or remove the host's images.
+    let scratch = DockerScratch::new("retention");
+    let dir = scratch.dir.clone();
     let id = std::process::id();
-    let v1 = tag_for_bytes(format!("FROM scratch\nLABEL retention=v1-{id}\n").as_bytes());
-    let v2 = tag_for_bytes(format!("FROM scratch\nLABEL retention=v2-{id}\n").as_bytes());
+    let v1 = scratch
+        .retention
+        .tag_for_bytes(format!("FROM scratch\nLABEL retention=v1-{id}\n").as_bytes());
+    let v2 = scratch
+        .retention
+        .tag_for_bytes(format!("FROM scratch\nLABEL retention=v2-{id}\n").as_bytes());
     let ok = build(
         &v1,
         &format!("FROM scratch\nLABEL retention=v1-{id}\n"),
@@ -118,7 +128,6 @@ fn after_two_dockerfile_versions_only_the_current_tag_remains() {
         &dir,
     );
     if !ok {
-        let _ = std::fs::remove_dir_all(&dir);
         forge_test_skip::skipping!("docker cannot build here");
         return;
     }
@@ -135,21 +144,21 @@ fn after_two_dockerfile_versions_only_the_current_tag_remains() {
             .collect()
     };
     assert_eq!(present().len(), 2);
-    let report = prune_with(std::slice::from_ref(&v2), false, &present, &|img| {
-        let o = Command::new("docker")
-            .args(["rmi", img])
-            .output()
-            .map_err(|e| e.to_string())?;
-        if o.status.success() {
-            Ok(())
-        } else {
-            Err(String::from_utf8_lossy(&o.stderr).into())
-        }
-    });
+    let report = scratch
+        .retention
+        .prune(std::slice::from_ref(&v2), false, &present, &|img| {
+            let o = Command::new("docker")
+                .args(["rmi", img])
+                .output()
+                .map_err(|e| e.to_string())?;
+            if o.status.success() {
+                Ok(())
+            } else {
+                Err(String::from_utf8_lossy(&o.stderr).into())
+            }
+        });
     assert_eq!(report.removed, vec![format!("{v1}:latest")]);
     assert_eq!(present(), vec![format!("{v2}:latest")]);
-    let _ = Command::new("docker").args(["rmi", &v2]).output();
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 // --- Holds (`ctl-sandbox-build-prunes-live-run-tags`) ---
