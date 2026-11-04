@@ -234,6 +234,11 @@ pub enum Commands {
         touchpoints: Vec<String>,
         #[arg(long, value_delimiter = ',', allow_hyphen_values = true)]
         test_surfaces: Vec<String>,
+        /// Whether the feature may run beside others whose touchpoints are
+        /// disjoint. Choose by Expand-Migrate-Contract (ctl/docs/architecture.md):
+        /// additive Expand work is `true`. Omitted, it stays `false`.
+        #[arg(long, default_value = "false", action = clap::ArgAction::Set)]
+        parallel_safe: bool,
     },
     SetStatus {
         id: String,
