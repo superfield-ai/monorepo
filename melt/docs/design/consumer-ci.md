@@ -47,7 +47,29 @@ forgectl bootstrap-ci --include scripts/ci-gates.sh \
 
 The host that runs forgectl pulls the image once, with a token that may read the org's packages. The CI job itself gets no credential.
 
+## Database and mail tests
+
+Feature `consumer-ci-db-tests-need-docker-api`. A CI job has no egress. So `melt_runtime::testpg` and `melt_runtime::testmail` cannot pull their pinned images from the image's own registry. They pull from the node registry instead, and only when `FORGE_OCI_REGISTRY` is set (`runtime.md`, "Test helpers"). flowd starts that registry and sets the variable only for a `docker_api` run. See [ci-node-oci-registry.md](../../../ctl/docs/technical/ci-node-oci-registry.md), "How a job with no egress reaches it". Without it a test fails with `launcher unavailable: pull ...: Dns Failed`.
+
+An app whose tests use testpg or testmail needs three things.
+
+1. `ci.capabilities: ['docker_api']` in its `.forgectl.yaml`.
+2. `ci.oci_registry.images` in the same file, naming each image those helpers pin by the node registry's name for it: `postgres:16` and `pgvector/pgvector:pg16` for testpg, `greenmail/standalone:2.1.3` for testmail. A node that lacks one refuses the run by name before it starts.
+3. A grant from the node's owner in flowd's config:
+
+```yaml
+capability_grants:
+  - capability: docker_api
+    step: ci
+    project: <app>
+```
+
+forgectl runs CI with the trunk's `.forgectl.yaml`. So the first two must be on trunk before any feature's CI can pass. A feature branch that adds them still runs without them. The grant is a node edit, and no project file can set it.
+
+`melt new --ci forgectl` writes the first two. It reads the names from `melt_runtime::testpg::IMAGE`, `testpg::PGVECTOR_IMAGE` and `testmail::IMAGE`, so a moved pin moves the scaffold with it. The node owner still adds the grant, and stocks each pin under `oci_registry.images` in flowd's config.
+
 ## Evidence
 
 - The tools, offline and defeat tests run against a local build of `build-consumer-image.sh --at`, which labels a branch commit with a test tag. No image is published by the feature. The first row lands when the owner runs the publish script for the next melt tag.
 - `melt-cli` unit tests (`new::tests`) check that the forgectl config names the recorded image for its tag, that the table holds only digest-pinned images of melt tags, and that `melt --version` names the tag.
+- `new::tests::forgectl_mode_scaffolds_docker_api_and_the_test_service_images` checks that the scaffold asks for `docker_api` and lists the node names of the testpg and testmail pins.
