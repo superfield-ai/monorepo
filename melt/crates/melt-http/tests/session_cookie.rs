@@ -457,7 +457,7 @@ async fn missing_forged_and_wrong_cookies_get_401_and_never_reach_the_handler() 
         let r = call(srv.addr, "GET", "/me", "t", Some(token), "").await;
         assert_eq!(r.status, 401, "{name}");
         assert_eq!(
-            r.body, "unauthorized",
+            r.body, r#"{"error":"unauthorized"}"#,
             "{name}: every refusal looks the same"
         );
     }
