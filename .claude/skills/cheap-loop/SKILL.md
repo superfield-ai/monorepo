@@ -37,6 +37,7 @@ A tick is short and never blocks on a worker. Do these in order.
 2. **Merge what is ready.** For each worker that reported GREEN, run "Merge" below. One merge at a time.
 3. **Count free slots.** `free = N - live workers`. If `free` is 0, report the slot table and stop.
 4. **Pick.** Run `forgectl next -n <free>` (read only). Take the features it lists. It already leaves out claimed features and names why. If it lists none, say so and stop. `forgectl show --claimed` lists unblocked features that a worker already holds.
+   `next` is the only picker. Never claim a ready feature it skips. A skip that says `not parallel-safe` is plan metadata, not a rule to work around: `add-feature` writes `parallel_safe=false`. Set the flag with `FORGECTL_CAPS=replan forgectl set-parallel-safe <id> --safe true` for Expand work (new module, crate, endpoint, column or flag), per Expand-Migrate-Contract in [ctl/docs/architecture.md](../../../ctl/docs/architecture.md). Leave Migrate and Contract work false. Touchpoint overlap still holds a pick back, which is correct. Rerun `next` after.
 5. **Claim and start.** For each pick:
    - `FORGECTL_AGENT=cheap-loop-<id> forgectl claim <id>`.
    - `forgectl ensure-worktree <id>`. This puts the worktree under `~/tmp/superfield-worktrees/`. Do not use the Agent tool's own worktree isolation: it puts the worktree inside the repo.

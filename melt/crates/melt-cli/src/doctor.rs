@@ -714,10 +714,11 @@ mod tests {
 
     fn forgectl_app(tag: &str) -> (PathBuf, Vec<PathBuf>) {
         let root = scratch(tag).join("demo");
-        crate::new::generate_ci(
+        crate::new::generate_with(
             &root,
             "demo",
             &crate::new::MeltSource::default(),
+            false,
             crate::new::CiMode::Forgectl,
         )
         .unwrap();

@@ -379,6 +379,26 @@ mod tests {
         assert!(!d.iter().find(|x| x.name == "uuid").unwrap().path);
     }
 
+    /// A tree from `melt new --backend-only` passes every architecture check without `crates/web`.
+    #[test]
+    fn a_backend_only_scaffold_has_no_findings() {
+        let root = std::env::temp_dir()
+            .join(format!("melt-arch-backend-{}", std::process::id()))
+            .join("demo");
+        let _ = fs::remove_dir_all(root.parent().unwrap());
+        crate::new::generate_with(
+            &root,
+            "demo",
+            &crate::new::MeltSource::default(),
+            true,
+            crate::new::CiMode::Github,
+        )
+        .unwrap();
+        assert!(!root.join("crates/web").exists());
+        assert_eq!(check_all(&root), Vec::<String>::new());
+        let _ = fs::remove_dir_all(root.parent().unwrap());
+    }
+
     #[test]
     fn a_documented_tree_has_no_findings() {
         let root = tree(
