@@ -107,7 +107,10 @@ fn each_step_reads_its_secret_under_its_own_lease_and_the_lease_is_revoked_after
     assert_eq!(seen[0].2, b"secret-a");
     assert_eq!(seen[1].1, "exec-1/b");
     assert_eq!(seen[1].2, b"secret-b");
-    assert_ne!(seen[0].0, seen[1].0, "a lease is never shared between nodes");
+    assert_ne!(
+        seen[0].0, seen[1].0,
+        "a lease is never shared between nodes"
+    );
     assert!(st.live().is_empty(), "every lease revoked");
     for (id, _, _) in seen.iter() {
         let id = LeaseId::parse(id).unwrap();

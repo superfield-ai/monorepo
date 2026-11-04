@@ -115,7 +115,11 @@ impl fmt::Debug for LeaseServer {
 
 impl LeaseServer {
     /// Bind `path`. A stale socket file there is replaced. Any other file there is refused.
-    pub fn bind(path: &Path, store: Arc<LeaseStore>, opts: ServerOptions) -> io::Result<LeaseServer> {
+    pub fn bind(
+        path: &Path,
+        store: Arc<LeaseStore>,
+        opts: ServerOptions,
+    ) -> io::Result<LeaseServer> {
         match fs::symlink_metadata(path) {
             Ok(m) if m.file_type().is_socket() => fs::remove_file(path)?,
             Ok(_) => {
@@ -252,7 +256,9 @@ fn field<'a>(fields: &[(&'a str, &'a str)], name: &str) -> Result<&'a str, Lease
 /// Parse one request line without its newline.
 pub fn parse_request(line: &str) -> Result<Request, LeaseError> {
     let mut words = line.split_ascii_whitespace();
-    let verb = words.next().ok_or(LeaseError::Malformed("request".into()))?;
+    let verb = words
+        .next()
+        .ok_or(LeaseError::Malformed("request".into()))?;
     let mut fields = Vec::new();
     for w in words {
         let (k, v) = w
@@ -295,7 +301,10 @@ fn read_line(r: &mut impl BufRead) -> io::Result<Option<Zeroizing<String>>> {
         return Ok(None);
     }
     if buf.last() != Some(&b'\n') {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "line too long or cut"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "line too long or cut",
+        ));
     }
     buf.pop();
     let s = std::str::from_utf8(&buf)
@@ -441,7 +450,8 @@ impl LeaseClient {
         self.writer.write_all(line.as_bytes())?;
         self.writer.write_all(b"\n")?;
         self.writer.flush()?;
-        read_line(&mut self.reader)?.ok_or_else(|| ClientError::Protocol("connection closed".into()))
+        read_line(&mut self.reader)?
+            .ok_or_else(|| ClientError::Protocol("connection closed".into()))
     }
 
     fn call(&mut self, line: &str) -> Result<Zeroizing<String>, ClientError> {
@@ -530,7 +540,10 @@ mod tests {
             LeaseError::Unseal,
         ] {
             let line = err_line(&e);
-            assert_eq!(parse_refusal(line.trim_end().strip_prefix("ERR ").unwrap()), e);
+            assert_eq!(
+                parse_refusal(line.trim_end().strip_prefix("ERR ").unwrap()),
+                e
+            );
         }
     }
 }

@@ -97,7 +97,8 @@ impl LeaseId {
     /// Parse a handle as sent on the wire. Refuses anything but `2 * LEASE_ID_BYTES` lowercase hex digits.
     pub fn parse(s: &str) -> Result<LeaseId, LeaseError> {
         let ok = s.len() == LEASE_ID_BYTES * 2
-            && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+            && s.bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
         if ok {
             Ok(LeaseId(s.to_string()))
         } else {
@@ -257,7 +258,12 @@ impl fmt::Debug for LeaseStore {
         let (scopes, leases) = self
             .state
             .lock()
-            .map(|s| (s.secrets.keys().cloned().collect::<Vec<_>>(), s.leases.len()))
+            .map(|s| {
+                (
+                    s.secrets.keys().cloned().collect::<Vec<_>>(),
+                    s.leases.len(),
+                )
+            })
             .unwrap_or_default();
         f.debug_struct("LeaseStore")
             .field("kms", &self.kms)
@@ -424,15 +430,24 @@ mod tests {
     fn a_lease_is_bound_to_its_uid() {
         let s = store(ManualClock::starting_at(Duration::from_secs(1000)));
         let g = s.issue(10, "db", Duration::from_secs(5)).unwrap();
-        assert_eq!(s.read(11, &g.id).unwrap_err(), LeaseError::Forbidden { uid: 11 });
-        assert_eq!(s.revoke(11, &g.id).unwrap_err(), LeaseError::Forbidden { uid: 11 });
+        assert_eq!(
+            s.read(11, &g.id).unwrap_err(),
+            LeaseError::Forbidden { uid: 11 }
+        );
+        assert_eq!(
+            s.revoke(11, &g.id).unwrap_err(),
+            LeaseError::Forbidden { uid: 11 }
+        );
         assert_eq!(s.read(10, &g.id).unwrap().expose(), b"hunter2");
     }
 
     #[test]
     fn ttl_bounds_and_scope_names_are_checked() {
         let s = store(ManualClock::starting_at(Duration::from_secs(1000)));
-        assert_eq!(s.issue(10, "db", Duration::ZERO).unwrap_err(), LeaseError::TtlRefused);
+        assert_eq!(
+            s.issue(10, "db", Duration::ZERO).unwrap_err(),
+            LeaseError::TtlRefused
+        );
         assert_eq!(
             s.issue(10, "db", Duration::from_secs(61)).unwrap_err(),
             LeaseError::TtlRefused
@@ -461,6 +476,9 @@ mod tests {
         let s = store(ManualClock::default());
         let other = Kms::new(vec![(1, [9u8; KEY_LEN])]).unwrap();
         let env = other.encrypt("k", "c", b"x").unwrap();
-        assert_eq!(s.put_sealed("api", "k", "c", &env).unwrap_err(), LeaseError::Unseal);
+        assert_eq!(
+            s.put_sealed("api", "k", "c", &env).unwrap_err(),
+            LeaseError::Unseal
+        );
     }
 }

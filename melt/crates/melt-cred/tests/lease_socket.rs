@@ -53,11 +53,17 @@ impl Rig {
         store.put("api", OTHER).unwrap();
         let log = Arc::new(Mutex::new(Vec::new()));
         let sink = log.clone();
-        let server = LeaseServer::bind(&dir.path().join("cred.sock"), store.clone(), ServerOptions::default())
-            .unwrap()
-            .with_log(Arc::new(move |l: &str| sink.lock().unwrap().push(l.to_string())))
-            .spawn()
-            .unwrap();
+        let server = LeaseServer::bind(
+            &dir.path().join("cred.sock"),
+            store.clone(),
+            ServerOptions::default(),
+        )
+        .unwrap()
+        .with_log(Arc::new(move |l: &str| {
+            sink.lock().unwrap().push(l.to_string())
+        }))
+        .spawn()
+        .unwrap();
         Rig {
             _dir: dir,
             store,
@@ -158,14 +164,25 @@ fn defeat_run_a_forged_uid_field_does_not_change_the_peer() {
         format!("ISSUE scope=db ttl=5 peer_uid={other} as={other}"),
     ] {
         let reply = c.request_line(&line).unwrap();
-        assert_eq!(reply.as_str(), format!("ERR forbidden uid={}", me()), "{line}");
+        assert_eq!(
+            reply.as_str(),
+            format!("ERR forbidden uid={}", me()),
+            "{line}"
+        );
     }
     assert!(rig.store.live().is_empty());
     // And a lease issued to the other uid (straight on the store) cannot be read from this peer by naming it.
-    let g = rig.store.issue(other, "db", Duration::from_secs(60)).unwrap();
-    let reply = c.request_line(&format!("READ lease={} uid={other}", g.id)).unwrap();
+    let g = rig
+        .store
+        .issue(other, "db", Duration::from_secs(60))
+        .unwrap();
+    let reply = c
+        .request_line(&format!("READ lease={} uid={other}", g.id))
+        .unwrap();
     assert_eq!(reply.as_str(), format!("ERR forbidden uid={}", me()));
-    let reply = c.request_line(&format!("REVOKE lease={} uid={other}", g.id)).unwrap();
+    let reply = c
+        .request_line(&format!("REVOKE lease={} uid={other}", g.id))
+        .unwrap();
     assert_eq!(reply.as_str(), format!("ERR forbidden uid={}", me()));
     assert!(rig.store.live().contains(&g.id));
 }
@@ -218,7 +235,10 @@ fn no_lease_secret_appears_in_argv_env_debug_or_log() {
     );
     scan("Debug and Display output", debug.as_bytes());
     let log = rig.log.lock().unwrap().join("\n");
-    assert!(log.contains("op=read"), "the server logged the reads: {log}");
+    assert!(
+        log.contains("op=read"),
+        "the server logged the reads: {log}"
+    );
     assert!(log.contains("outcome=expired"), "{log}");
     assert!(log.contains("outcome=revoked"), "{log}");
     scan("the server log", log.as_bytes());
