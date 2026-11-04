@@ -1,0 +1,107 @@
+# The full deploy spec of __NAME__: `melt deploy deploy/deploy.yaml`. The first deploy is in docs/deploy.md.
+#
+# Order, by `after`: the initdb job, then the postgres service, then the seed job, then the server, then the worker.
+# Limits of melt deploy today: every workload is on the host network, every address is 127.0.0.1, and the whole
+# release runs on one host. No secret value is in this file. A secret is a host file, mounted at /run/secrets/<name>.
+#
+# Replace each 64-zero digest with the digest `melt image build` prints for that image before the first deploy.
+# The postgres digest is the image melt's own Postgres tests pin.
+release: __NAME__-1
+runtime:
+  root: /var/lib/melt/__NAME__
+  cgroup: /sys/fs/cgroup/melt/__NAME__
+jobs:
+  - name: initdb
+    image: registry-1.docker.io/library/postgres:16@sha256:ca0bd484cb98bf4b24eb1010e73fb3fcbd6714d240fbc1a10eea5b7dbecb641d
+    entrypoint: [/usr/lib/postgresql/16/bin/initdb]
+    args:
+      [
+        -D,
+        /var/lib/postgresql/data,
+        -U,
+        postgres,
+        --auth=scram-sha-256,
+        -E,
+        UTF8,
+        --locale=C,
+        --pwfile=/run/secrets/pgpass,
+      ]
+    network: host
+    volumes_of: postgres
+    volumes: { data: /var/lib/postgresql/data }
+    skip_if_exists: /var/lib/postgresql/data/PG_VERSION
+    secrets: { pgpass: /etc/__NAME__/pgpass }
+  - name: seed
+    after: postgres
+    image: registry.example/__NAME__-migrate:0.1.0@sha256:0000000000000000000000000000000000000000000000000000000000000000
+    layout: /srv/images/__NAME__-migrate
+    entrypoint: [/app/melt]
+    args: [migrate, seed, --file, /app/web/seed.json]
+    user: "65532:65532"
+    network: host
+    ports: [5432]
+    timeout_secs: 300
+    env:
+      MELT_DB_HOST: 127.0.0.1
+      MELT_DB_PORT: "5432"
+      MELT_DB_USER: postgres
+      MELT_DB_NAME: superfield_app
+      MELT_DB_PASSWORD_FILE: /run/secrets/pgpass
+    secrets: { pgpass: /etc/__NAME__/pgpass }
+services:
+  - name: postgres
+    after: initdb
+    image: registry-1.docker.io/library/postgres:16@sha256:ca0bd484cb98bf4b24eb1010e73fb3fcbd6714d240fbc1a10eea5b7dbecb641d
+    entrypoint: [/usr/lib/postgresql/16/bin/postgres]
+    args:
+      [
+        -D,
+        /var/lib/postgresql/data,
+        -c,
+        listen_addresses=127.0.0.1,
+        -p,
+        "5432",
+        -c,
+        unix_socket_directories=,
+        -c,
+        dynamic_shared_memory_type=mmap,
+      ]
+    network: host
+    volumes: { data: /var/lib/postgresql/data }
+    secrets: { pgpass: /etc/__NAME__/pgpass }
+    health:
+      { kind: pg, port: 5432, user: postgres, database: postgres, password_secret: pgpass, deadline_secs: 120 }
+  - name: server
+    after: seed
+    image: registry.example/__NAME__-server:0.1.0@sha256:0000000000000000000000000000000000000000000000000000000000000000
+    layout: /srv/images/__NAME__-server
+    entrypoint: [/app/__NAME__-server]
+    user: "65532:65532"
+    network: host
+    ports: [5432]
+    env:
+      LISTEN_ADDR: 127.0.0.1:8080
+      MELT_DB_HOST: 127.0.0.1
+      MELT_DB_PORT: "5432"
+      MELT_DB_USER: app_rw
+      MELT_DB_NAME: superfield_app
+      MELT_DB_PASSWORD_FILE: /run/secrets/db-pass
+      MELT_KMS_KEYS_FILE: /run/secrets/kms-keys
+    secrets:
+      db-pass: /etc/__NAME__/host/db/app_rw.password
+      kms-keys: /etc/__NAME__/host/kms/master.keys
+    health: { kind: http, port: 8080, path: /health, deadline_secs: 60 }
+  - name: worker
+    after: server
+    image: registry.example/__NAME__-worker:0.1.0@sha256:0000000000000000000000000000000000000000000000000000000000000000
+    layout: /srv/images/__NAME__-worker
+    entrypoint: [/app/__NAME__-worker]
+    user: "65532:65532"
+    network: host
+    ports: [8080]
+    env:
+      LISTEN_ADDR: 127.0.0.1:8081
+      APP_API_URL: http://127.0.0.1:8080
+      APP_API_CRED_FILE: /run/secrets/api-cred
+    secrets: { api-cred: /etc/__NAME__/worker.cred }
+    health: { kind: http, port: 8081, path: /health, deadline_secs: 60 }
