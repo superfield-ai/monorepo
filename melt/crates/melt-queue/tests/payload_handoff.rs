@@ -636,10 +636,9 @@ fn defeat_run_without_the_bound_check_the_over_bound_case_fails() {
     let env = Env::new();
     env.handler.set_payload_bound_check(false);
     let result = over_bound_case(&env);
-    assert!(
-        result.is_err(),
-        "with the bound check off, the over-bound case must fail"
-    );
+    let err = result.expect_err("with the bound check off, the over-bound case must fail");
+    // The body runs past the bound to its end and is refused only by the end-of-stream length check.
+    assert!(err.contains("got 422"), "{err}");
     // The declared-length refusal also needs the switch.
     let (task, token) = env.claimed("declared-defeat");
     let (status, _) = env.send(
@@ -709,7 +708,14 @@ fn mid_stream_expiry_case(env: &Env) -> Result<(), String> {
         &env.pg.name("superfield_app"),
     );
     let id = task.clone();
+    let sink = Arc::clone(&env.sink);
     let mut body = Pattern::new(len, 6).with_hook(512 * 1024, move || {
+        // QUIC flow control lets the client run ahead of the server. Expire the claim only once the server has
+        // passed its open check and begun the upload, so the expiry lands mid-stream.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while sink.begins.load(Ordering::SeqCst) == 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
         Connection::connect(&opts)
             .unwrap()
             .batch_execute(&format!(
@@ -746,10 +752,10 @@ fn a_claim_that_expires_mid_stream_aborts_the_upload() {
 fn defeat_run_without_the_claim_recheck_the_mid_stream_expiry_case_fails() {
     let env = Env::new();
     env.handler.set_payload_claim_recheck(false);
-    assert!(
-        mid_stream_expiry_case(&env).is_err(),
-        "with the re-check off, a payload whose claim expired mid-stream must not be refused"
-    );
+    let err = mid_stream_expiry_case(&env)
+        .expect_err("with the re-check off, the mid-stream expiry case must fail");
+    // The payload whose claim expired mid-stream is stored.
+    assert!(err.contains("got 200"), "{err}");
 }
 
 #[test]

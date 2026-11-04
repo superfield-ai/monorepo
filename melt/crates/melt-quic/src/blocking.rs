@@ -45,7 +45,10 @@ impl BlockingClient {
         identity: &Identity,
         trust: &Trust,
     ) -> Result<BlockingClient> {
-        let rt = tokio::runtime::Builder::new_current_thread()
+        // One runtime thread drives the QUIC connection between calls and between the chunks of a streamed body,
+        // so bytes already written keep moving while the caller reads the next chunk from a slow source.
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
             .enable_all()
             .build()
             .map_err(|e| Error::Config(format!("runtime: {e}")))?;
