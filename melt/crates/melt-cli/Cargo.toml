@@ -10,6 +10,17 @@ repository.workspace = true
 name = "melt"
 path = "src/main.rs"
 
+[features]
+# Builds the tests that need the root launcher tier, an explicit opt-in (owner rule 13 October 2026). They fail as
+# an ordinary user, so an ordinary `cargo test -p melt-cli` (the docs and ci profiles) does not build them.
+# Run them as root: sudo -E cargo test -p melt-cli --features root-tier --test deploy_bridge
+root-tier = []
+
+[[test]]
+name = "deploy_bridge"
+path = "tests/deploy_bridge.rs"
+required-features = ["root-tier"]
+
 [dependencies]
 base64 = "0.23.1"
 hkdf = "0.13.0"

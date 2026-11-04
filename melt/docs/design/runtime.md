@@ -207,7 +207,8 @@ An adopted PID 1 was reparented to the nearest subreaper or to init when the old
 - The policy and every hosts file are rewritten after a bridged container starts and after a container is cleaned up.
 - A `peers` list on any network other than `Network::Bridge` is refused, and the unprivileged tier refuses the bridge, because it needs root.
 - Host programs do the kernel work: `ip`, `nsenter`, and `nft`. Each is the kernel's own tool, and no netlink library is linked (`docs/decisions.md`, 2026-10-19).
-- Not built: a DNS server. Name resolution is the hosts file alone, so two live containers with one name resolve to the first one listed, and an IPv6 address is not given. Egress to the internet and access from the host are refused by design.
+- While a service is replaced, two containers hold its name. Each lease has a serial, one more than the highest held, and a peer's hosts file names the oldest container of that name that is not retiring. So a replacement that is still starting gets no traffic. When `Runtime::deploy` has the new container healthy, it marks the old lease retiring and rewrites the hosts files, so the name moves to the new one. The old one keeps its links, and gets `SIGTERM` half a second later (`NAME_SETTLE`), so a request a peer resolved just before the move still connects. A lease from before the serial existed reads as the oldest.
+- Not built: a DNS server. Name resolution is the hosts file alone, and an IPv6 address is not given. Egress to the internet and access from the host are refused by design.
 
 ## Health
 
@@ -326,7 +327,7 @@ Each has a line in `docs/deps.md`.
 - AppArmor or SELinux labels.
 - A per-service seccomp profile. Every container gets the default.
 - Exec probes.
-- `melt deploy` does not yet use the bridge. Its services that talk to each other still run on the host network (`docs/design/deploy.md`), until its spec can name `network: bridge` and its peers. The bridge itself is built ("Bridge network", below). Published loopback ports are built (above), without a veth.
+- A bridge on the rootless or unprivileged tier. `melt deploy` names `network: bridge` and its peers on the root tier (`docs/design/deploy.md`), and refuses them on any other tier, so services there still talk over the host network. Published loopback ports are built (above), without a veth.
 - Rootless private networks (`passt`, `slirp4netns`). Rootless services use the host network. The rootless tier and the unprivileged tier are built (`rootless.rs`, `unpriv.rs`, `landlock.rs`).
 
 ## Unprivileged tier

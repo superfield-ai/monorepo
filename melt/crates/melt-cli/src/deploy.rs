@@ -16,7 +16,9 @@
 //! 4. Roll the services out in order. A service on the host network stops first, because the new container
 //!    would fight the old one for its ports. On the unprivileged tier every service is on the host network, since
 //!    the tier has no network namespace, so every replaced service stops first. Any other service starts beside
-//!    the old one, which keeps serving until the new one is healthy.
+//!    the old one, which keeps serving until the new one is healthy. A bridged service's peers resolve its name
+//!    to the old container until then (melt-runtime `net.rs`). A spec that names `network: bridge` on any tier
+//!    but root is refused before step 1 touches the store.
 //! 5. A service that never becomes healthy, or a service that is unhealthy at the end, rolls the whole release
 //!    back: every service the run replaced is deployed again from its recorded configuration, and a service the
 //!    release added is stopped.
@@ -77,6 +79,9 @@ pub struct Workload {
     pub env: BTreeMap<String, String>,
     pub user: Option<String>,
     pub network: Network,
+    /// With `network: bridge`, the names of the other jobs and services of this spec that this one may reach, and
+    /// that may reach it (docs/design/runtime.md, "Bridge network"). Refused on any other network.
+    pub peers: Vec<String>,
     pub read_only_root: bool,
     pub memory_mb: Option<u64>,
     pub pids: Option<u64>,
@@ -419,12 +424,40 @@ fn parse_workload(entry: &Value, job: bool) -> Result<Workload, String> {
     let network = match f.string("network")?.as_deref() {
         None | Some("private") => Network::Private,
         Some("host") => Network::Host,
+        Some("bridge") => Network::Bridge,
         Some(other) => {
             return Err(format!(
-                "{what}: network must be private or host, not {other:?}"
+                "{what}: network must be private, host or bridge, not {other:?}"
             ))
         }
     };
+    let peers = match f.get("peers") {
+        None => Vec::new(),
+        Some(Value::Array(a)) => a
+            .iter()
+            .map(|v| {
+                v.as_str()
+                    .map(str::to_string)
+                    .ok_or_else(|| format!("{what}: peers must be a list of names"))
+            })
+            .collect::<Result<Vec<_>, _>>()?,
+        Some(_) => return Err(format!("{what}: peers must be a list of names")),
+    };
+    if !peers.is_empty() && network != Network::Bridge {
+        return Err(format!(
+            "{what}: peers need network: bridge, and this one is on the {} network",
+            format!("{network:?}").to_lowercase()
+        ));
+    }
+    let mut seen_peers = BTreeSet::new();
+    for p in &peers {
+        if *p == name {
+            return Err(format!("{what}: peers names itself"));
+        }
+        if !seen_peers.insert(p) {
+            return Err(format!("{what}: peers names {p} twice"));
+        }
+    }
     let read_only_root = f.flag("read_only_root")?.unwrap_or(true);
     let (mut memory_mb, mut pids, mut cpu_millis) = (None, None, None);
     if let Some(l) = f.get("limits") {
@@ -589,6 +622,7 @@ fn parse_workload(entry: &Value, job: bool) -> Result<Workload, String> {
         env,
         user,
         network,
+        peers,
         read_only_root,
         memory_mb,
         pids,
@@ -858,6 +892,23 @@ impl Spec {
         if !scaled && queue_api.is_some() {
             return Err("deploy spec: a queue_api section needs a service with scale".into());
         }
+        // A peer is another job or service of this spec, so a typo is refused here and not discovered as a refused
+        // connection on the host.
+        for w in jobs.iter().chain(&services) {
+            for p in &w.peers {
+                if !jobs.iter().chain(&services).any(|o| &o.name == p) {
+                    let kind = if jobs.iter().any(|j| j.name == w.name) {
+                        "job"
+                    } else {
+                        "service"
+                    };
+                    return Err(format!(
+                        "{kind} {}: peers names {p}, which is not a job or service of this spec",
+                        w.name
+                    ));
+                }
+            }
+        }
         let spec = Spec {
             release,
             root,
@@ -1051,6 +1102,7 @@ impl Workload {
             cpu_millis: self.cpu_millis,
         };
         s.network = self.network;
+        s.peers = self.peers.clone();
         s.read_only_root = self.read_only_root;
         s.stop_grace = Duration::from_secs(self.stop_grace_secs);
         s.user = self.user.clone();
@@ -1177,6 +1229,10 @@ impl Workload {
         // Added after the first releases were recorded, so a spec that does not use it keeps its fingerprint.
         if let Some(e) = &self.entrypoint {
             doc["entrypoint"] = json!(e);
+        }
+        // The same rule: a service with no peers keeps the fingerprint it had before peers existed.
+        if !self.peers.is_empty() {
+            doc["peers"] = json!(self.peers);
         }
         hex(&Sha256::digest(doc.to_string().as_bytes()))
     }
@@ -1493,6 +1549,29 @@ pub struct Report {
     pub lines: Vec<String>,
 }
 
+/// A bridge needs a veth pair and a Linux bridge, which only the root tier can make. A run on any other tier is
+/// refused here, before an image is fetched, a job runs or a service is stopped, naming each workload and the tier.
+/// The runtime would refuse the launch too, but only after a host-network service had been stopped for it.
+pub(crate) fn refuse_bridge_off_root(spec: &Spec, tier: Tier) -> Result<(), String> {
+    if tier == Tier::Root {
+        return Ok(());
+    }
+    let bridged: Vec<&str> = spec
+        .jobs
+        .iter()
+        .chain(&spec.services)
+        .filter(|w| w.network == Network::Bridge)
+        .map(|w| w.name.as_str())
+        .collect();
+    if bridged.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "network: bridge needs the root tier, and this host gives the {tier} tier, so nothing was changed (bridged: {}). Run melt deploy as root, or name network: host or private",
+        bridged.join(", ")
+    ))
+}
+
 /// `melt deploy <spec>`.
 pub fn deploy(spec: &Spec) -> Result<Report, String> {
     if spec.provider.is_some() {
@@ -1503,6 +1582,7 @@ pub fn deploy(spec: &Spec) -> Result<Report, String> {
     let rt = hold.rt();
     lines.push(format!("launcher tier: {}", rt.tier()));
     lines.extend(rt.warning());
+    refuse_bridge_off_root(spec, rt.tier())?;
     let recorded = read_recorded(spec)?;
 
     for w in spec.jobs.iter().chain(&spec.services) {
@@ -2531,5 +2611,105 @@ mod tests {
         assert!(s.services[0].native.scale.is_none());
         assert!(s.services[0].native.drain_grace_secs.is_none());
         assert_eq!(s.services[0].native, NativeFields::default());
+    }
+
+    /// A spec of two services, `api` and `db`, with `api_extra` and `db_extra` added to each entry.
+    fn two(api_extra: &str, db_extra: &str) -> Result<Spec, String> {
+        Spec::parse(&format!(
+            "release: r1\nruntime:\n  root: /srv/melt\n  cgroup: /sys/fs/cgroup/melt\nservices:\n  - name: db\n    image: db@{DIGEST}\n    health: {{kind: tcp, port: 7000}}\n{db_extra}  - name: api\n    image: api@{DIGEST}\n    health: {{kind: http, port: 8080, path: /healthz}}\n{api_extra}"
+        ))
+    }
+
+    #[test]
+    fn network_bridge_with_peers_parses_and_reaches_the_runtime_spec() {
+        let s = two(
+            "    network: bridge\n    peers: [db]\n",
+            "    network: bridge\n",
+        )
+        .unwrap();
+        let api = &s.services[1];
+        assert_eq!(api.network, Network::Bridge);
+        assert_eq!(api.peers, vec!["db".to_string()]);
+        assert_eq!(s.services[0].network, Network::Bridge);
+        assert!(s.services[0].peers.is_empty());
+        let rs = api.service_spec(Path::new("/srv/melt")).unwrap();
+        assert_eq!(rs.network, Network::Bridge);
+        assert_eq!(rs.peers, vec!["db".to_string()]);
+        // A job may join the bridge too, so a seed job reaches the database it seeds.
+        let with_job = Spec::parse(&format!(
+            "release: r1\nruntime:\n  root: /srv/melt\n  cgroup: /sys/fs/cgroup/melt\njobs:\n  - name: seed\n    image: db@{DIGEST}\n    network: bridge\n    peers: [db]\nservices:\n  - name: db\n    image: db@{DIGEST}\n    network: bridge\n    health: {{kind: tcp, port: 7000}}\n"
+        ))
+        .unwrap();
+        assert_eq!(with_job.jobs[0].peers, vec!["db".to_string()]);
+    }
+
+    #[test]
+    fn peers_without_bridge_an_unknown_peer_a_self_peer_and_a_repeat_are_refused_by_name() {
+        for network in ["", "    network: private\n", "    network: host\n"] {
+            let e = two(&format!("{network}    peers: [db]\n"), "").unwrap_err();
+            assert!(
+                e.contains("service api: peers need network: bridge"),
+                "{network:?}: {e}"
+            );
+        }
+        let e = two("    network: bridge\n    peers: [cache]\n", "").unwrap_err();
+        assert!(
+            e.contains(
+                "service api: peers names cache, which is not a job or service of this spec"
+            ),
+            "{e}"
+        );
+        let e = two("    network: bridge\n    peers: [api]\n", "").unwrap_err();
+        assert!(e.contains("service api: peers names itself"), "{e}");
+        let e = two("    network: bridge\n    peers: [db, db]\n", "").unwrap_err();
+        assert!(e.contains("service api: peers names db twice"), "{e}");
+        let e = two("    network: bridge\n    peers: db\n", "").unwrap_err();
+        assert!(e.contains("peers must be a list of names"), "{e}");
+        let e = one("    network: overlay\n").unwrap_err();
+        assert!(e.contains("network must be private, host or bridge"), "{e}");
+    }
+
+    /// Recorded on main before `network: bridge` and `peers` existed (4 Nov 2026). A spec that does not use them
+    /// must keep these, or every service on every host would redeploy after an upgrade of `melt`.
+    const RECORDED_PLAIN: &str = "aad300d2de95ed4a37bf8b57b70d055dc26542b9c62eb1247b672c620ce63b8f";
+    const RECORDED_FULL: &str = "2bf34bfdb225c9930fa8cf37ba5492d7233f75510fe3c2d5f12a22bd7ab3ce5f";
+
+    #[test]
+    fn a_spec_without_bridge_or_peers_keeps_its_recorded_fingerprint() {
+        let none = BTreeMap::new();
+        assert_eq!(one("").unwrap().fingerprint(&none), RECORDED_PLAIN);
+        let full = "    args: [serve]\n    env: {A: b}\n    user: '1000'\n    volumes: {data: /data}\n    limits: {memory_mb: 64}\n    network: host\n";
+        assert_eq!(one(full).unwrap().fingerprint(&none), RECORDED_FULL);
+        // The new fields count when they are used.
+        let bridged = two("    network: bridge\n", "").unwrap().services[1].fingerprint(&none);
+        let peered = two("    network: bridge\n    peers: [db]\n", "")
+            .unwrap()
+            .services[1]
+            .fingerprint(&none);
+        let plain = two("", "").unwrap().services[1].fingerprint(&none);
+        assert_ne!(bridged, plain);
+        assert_ne!(peered, bridged);
+    }
+
+    #[test]
+    fn a_bridge_off_the_root_tier_is_refused_naming_the_tier_and_each_bridged_workload() {
+        let s = two(
+            "    network: bridge\n    peers: [db]\n",
+            "    network: bridge\n",
+        )
+        .unwrap();
+        assert_eq!(refuse_bridge_off_root(&s, Tier::Root), Ok(()));
+        for tier in [Tier::Rootless, Tier::Unprivileged] {
+            let e = refuse_bridge_off_root(&s, tier).unwrap_err();
+            assert!(
+                e.contains(&format!(
+                    "network: bridge needs the root tier, and this host gives the {tier} tier"
+                )),
+                "{e}"
+            );
+            assert!(e.contains("bridged: db, api"), "{e}");
+        }
+        let plain = two("    network: host\n", "").unwrap();
+        assert_eq!(refuse_bridge_off_root(&plain, Tier::Unprivileged), Ok(()));
     }
 }

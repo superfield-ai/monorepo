@@ -35,6 +35,11 @@
 //! then exits with that code instead of serving. `HELLO_PROBE=<port>` makes `HELLO_WRITE` hold the answer of
 //! `GET http://127.0.0.1:<port>/healthz` (its status line, or `refused`) instead of one byte.
 //!
+//! `HELLO_LOOP=<host>:<port>` makes it ask `GET http://<host>:<port>/version` every 20 ms from a thread while it
+//! serves, and append one line per request to the file `HELLO_LOOP_OUT`: `ok <version>`, or `fail <why>`. `<host>`
+//! is an IPv4 address or a name looked up in `/etc/hosts` again on every request, the way the bridge resolves a
+//! peer (melt-cli tests/deploy_bridge.rs). `/version` answers `HELLO_VERSION`.
+//!
 //! On `SIGTERM` it prints a line and exits 0, which is how the tests tell a clean stop from a kill.
 
 use std::io::{ErrorKind, Read, Write};
@@ -310,6 +315,9 @@ fn main() {
         .ok()
         .and_then(|p| p.parse().ok())
         .unwrap_or(8080);
+    if let (Ok(target), Ok(out)) = (std::env::var("HELLO_LOOP"), std::env::var("HELLO_LOOP_OUT")) {
+        std::thread::spawn(move || request_loop(&target, &out));
+    }
     let listener = TcpListener::bind(("0.0.0.0", port)).expect("bind");
     listener.set_nonblocking(true).expect("nonblocking");
     println!("hello-service listening on {port}");
@@ -325,6 +333,60 @@ fn main() {
             }
             Err(e) => eprintln!("accept: {e}"),
         }
+    }
+}
+
+/// The address of `host`: itself when it is an IPv4 address, else its first line in `/etc/hosts`.
+fn lookup(host: &str) -> Option<std::net::Ipv4Addr> {
+    if let Ok(a) = host.parse() {
+        return Some(a);
+    }
+    std::fs::read_to_string("/etc/hosts")
+        .ok()?
+        .lines()
+        .find_map(|l| {
+            let mut words = l.split_whitespace();
+            let addr = words.next()?;
+            words.any(|w| w == host).then(|| addr.parse().ok()).flatten()
+        })
+}
+
+/// One `GET /version` on `host:port`: `ok <version>` or `fail <why>`.
+fn ask_version(host: &str, port: u16) -> String {
+    let Some(addr) = lookup(host) else {
+        return format!("fail {host} does not resolve");
+    };
+    let sa = std::net::SocketAddr::from((addr, port));
+    let mut s = match TcpStream::connect_timeout(&sa, Duration::from_secs(1)) {
+        Ok(s) => s,
+        Err(e) => return format!("fail connect {sa}: {e}"),
+    };
+    let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+    if let Err(e) = s.write_all(b"GET /version HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n") {
+        return format!("fail write {sa}: {e}");
+    }
+    let mut answer = String::new();
+    if let Err(e) = s.read_to_string(&mut answer) {
+        return format!("fail read {sa}: {e}");
+    }
+    match answer.split_once("\r\n\r\n") {
+        Some((head, body)) if head.starts_with("HTTP/1.1 200") => format!("ok {}", body.trim()),
+        _ => format!("fail answer {sa}: {:?}", answer.lines().next().unwrap_or("")),
+    }
+}
+
+fn request_loop(target: &str, out: &str) {
+    let (host, port) = target.rsplit_once(':').expect("HELLO_LOOP is <host>:<port>");
+    let port: u16 = port.parse().expect("HELLO_LOOP port");
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(out)
+        .unwrap_or_else(|e| panic!("HELLO_LOOP_OUT {out}: {e}"));
+    loop {
+        let line = ask_version(host, port);
+        let _ = writeln!(file, "{line}");
+        std::thread::sleep(Duration::from_millis(20));
     }
 }
 
@@ -371,6 +433,9 @@ fn route(path: &str) -> (u16, String) {
             return (503, "configured unhealthy\n".into());
         }
         return (200, "ok\n".into());
+    }
+    if path == "/version" {
+        return (200, format!("{}\n", std::env::var("HELLO_VERSION").unwrap_or_default()));
     }
     if let Some(ms) = path.strip_prefix("/burn/") {
         // Touch 32 MiB and spin for `ms` milliseconds, so the cgroup shows memory and CPU use.
