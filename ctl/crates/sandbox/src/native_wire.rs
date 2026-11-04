@@ -76,9 +76,11 @@ pub struct UnixLines {
 }
 
 impl UnixLines {
+    /// Connects through `forge_uds`, so a socket path past the 107-byte `sun_path` limit still reaches the
+    /// server (`forge-uds-native-wire-direct-connect`).
     pub fn connect(path: &Path) -> std::io::Result<UnixLines> {
         Ok(UnixLines {
-            reader: BufReader::new(UnixStream::connect(path)?),
+            reader: BufReader::new(forge_uds::connect(path)?),
         })
     }
 }
