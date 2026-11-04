@@ -170,8 +170,8 @@ pub fn is_digest_pinned(image: &str) -> bool {
     }
 }
 
-/// The consumer CI image recorded for the tag `melt` pins, from `doc`'s table. A rev pin, or a tag with no row, has
-/// none: no image is published for it.
+/// The consumer CI image recorded for the tag `melt` pins, from `doc`'s table. A rev pin, a tag with no row, or a row
+/// whose image is not pinned by digest has none: an image that can move is never written.
 pub fn consumer_ci_image_in(doc: &str, melt: &MeltSource) -> Option<String> {
     let Pin::Tag(tag) = &melt.pin else {
         return None;
@@ -180,6 +180,7 @@ pub fn consumer_ci_image_in(doc: &str, melt: &MeltSource) -> Option<String> {
         .into_iter()
         .find(|(t, _)| t == tag)
         .map(|(_, image)| image)
+        .filter(|image| is_digest_pinned(image))
 }
 
 /// [`consumer_ci_image_in`] over the canonical record, `docs/design/consumer-ci.md`.
@@ -902,6 +903,12 @@ mod tests {
             ..MeltSource::default()
         };
         assert_eq!(consumer_ci_image_in(RECORD, &rev), None);
+        // A row whose image can move is never written.
+        let unpinned = RECORD.replace(RECORDED, "ghcr.io/superfield-ai/melt-ci:melt-v2099.01.01");
+        assert_eq!(
+            consumer_ci_image_in(&unpinned, &tag("melt/v2099.01.01")),
+            None
+        );
         // Rows outside the markers are not records.
         assert_eq!(
             consumer_ci_images(&RECORD.replace("consumer-ci-images:begin", "x")),
