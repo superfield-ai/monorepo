@@ -27,6 +27,43 @@ fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
+/// The host Postgres port as a whole number: not part of a longer hex id or number like `fedcba9876543210`.
+const HOST_PG_PORT: &str = "5432";
+
+/// True when `line` names `HOST_PG_PORT` as a port or a whole number, so `localhost:5432` and `port = 5432` match
+/// while a hex span id that happens to hold the digits does not.
+fn names_host_pg_port(line: &str) -> bool {
+    let bytes = line.as_bytes();
+    line.match_indices(HOST_PG_PORT).any(|(i, m)| {
+        let before = i.checked_sub(1).map(|j| bytes[j]);
+        let after = bytes.get(i + m.len()).copied();
+        !before.is_some_and(|b| b.is_ascii_alphanumeric())
+            && !after.is_some_and(|b| b.is_ascii_alphanumeric())
+    })
+}
+
+/// The port matcher still catches a real host Postgres reference and ignores digits inside a longer id.
+#[test]
+fn the_port_scan_matches_a_port_and_not_a_hex_id() {
+    for hit in [
+        "localhost:5432",
+        "\"127.0.0.1:5432\"",
+        "let port = 5432;",
+        "host=db port=5432 user=x",
+    ] {
+        assert!(names_host_pg_port(hit), "missed a host Postgres port: {hit}");
+    }
+    for miss in [
+        "\"parentSpanId\": \"fedcba9876543210\"",
+        "54329",
+        "154320",
+        "0x5432ab",
+        "no port here",
+    ] {
+        assert!(!names_host_pg_port(miss), "false hit on: {miss}");
+    }
+}
+
 /// No source file may hard-code a Postgres port, a database URL, or a libpq host variable.
 /// Only `testpg.rs` (which publishes 5432 from inside the container) and this file may.
 #[test]
@@ -36,7 +73,7 @@ fn no_source_points_at_a_host_postgres() {
     rust_files(&root.join("crates"), &mut files);
     rust_files(&root.join("examples"), &mut files);
     let banned = [
-        "5432",
+        HOST_PG_PORT,
         "DATABASE_URL",
         "PGHOST",
         "PGPORT",
@@ -62,7 +99,12 @@ fn no_source_points_at_a_host_postgres() {
             let hits = text
                 .lines()
                 .filter(|l| {
-                    l.contains(b) && !l.contains("forbid") && !l.trim_start().starts_with("//")
+                    let named = if b == HOST_PG_PORT {
+                        names_host_pg_port(l)
+                    } else {
+                        l.contains(b)
+                    };
+                    named && !l.contains("forbid") && !l.trim_start().starts_with("//")
                 })
                 .count();
             if hits > 0 {
