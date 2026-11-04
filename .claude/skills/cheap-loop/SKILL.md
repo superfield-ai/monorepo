@@ -60,6 +60,8 @@ Give the worker this, with the feature id and worktree path filled in:
 > 2. `bash scripts/ci-gates.sh fast`.
 > 3. `bash ci/select-packages.sh`, then `cargo test -p <pkg>` for each selected package. If the change touches documents, also run `docs` mode in the CI image, as `AGENTS.md` shows, with the melt image store mount from "What CI evidence covers" in `docs/engineering-strategy.md`. Never run `ci` mode: that section says it cannot pass by hand. List it in `not_run` as `ci: cannot pass by hand per canon`. That entry does not make the report BLOCKED.
 >
+> A test that fails the same way on main's commit without your change is not your failure. Name it in `not_run`, and say whether a plan feature tracks it. The coordinator files one if none does, per "Rules that keep the loop honest" in `docs/engineering-strategy.md`.
+>
 > On a failure, fix the cause and rerun from the failing step. Never delete, skip, ignore, or weaken a test to make it pass. At most 6 rounds. After that stop.
 >
 > **Phase 3: report.** Reply with JSON only: `{"status": "GREEN" | "BLOCKED", "commit": "<sha>", "branch": "<branch>", "ran": ["<each stage that passed>"], "not_run": ["<stage: why>"], "reason": "<why BLOCKED, else empty>"}`. Say GREEN only when every stage passed. Say BLOCKED when a criterion needs an owner decision, when a stage above needs something the sandbox lacks, or after 6 failed rounds. A fresh CI image build that fails on main is not this feature's failure: use the existing `monorepo-ci` image and name it in `not_run`. A BLOCKED worker commits nothing it is unsure of.
@@ -73,6 +75,8 @@ The coordinator merges. Workers never do. Do this for one GREEN worker at a time
 3. `forgectl adopt-merged <id> --commit <merge sha>`.
 4. `git worktree remove <path>`. Delete the branch. `forgectl release-claim <id>` if the claim is still held.
 5. `git push origin main`. If the network refuses, say so and go on.
+
+A worker whose only red tests also fail on main, unchanged, counts as GREEN. Merge it, and say so in the merge message. If no plan feature tracks those tests yet, file one before the merge.
 
 A BLOCKED worker: leave the claim and worktree in place. Tell the user the feature, the reason, and the decision needed. Do not retry it until the user answers.
 
