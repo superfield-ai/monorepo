@@ -187,26 +187,6 @@ fn print_live_claim(id: &str, state: &ClaimState) {
     }
 }
 
-/// A problem statement as it should be stored, or the reason it must not be.
-///
-/// Every route by which a problem statement reaches a feature goes through
-/// here, because the rule is a property of the store rather than of one
-/// command: a blank problem is worse than a false one, since nothing
-/// downstream can tell an emptied statement apart from work nobody has
-/// specified yet. Leaving that rule to `set-problem` alone would let
-/// `add-feature ""` create the state `set-problem` refuses to create, and
-/// `capture -m ""` blank one that already reads true.
-///
-/// The text is trimmed on the way in as well as tested, so a statement pasted
-/// out of an editor is not stored wrapped in the whitespace that came with it.
-pub fn clean_problem(text: &str) -> Result<String, &'static str> {
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
-        return Err("Problem must not be empty");
-    }
-    Ok(trimmed.to_string())
-}
-
 #[derive(Subcommand, Debug)]
 pub enum Commands {
     // --- Feature commands ---
@@ -234,6 +214,11 @@ pub enum Commands {
         touchpoints: Vec<String>,
         #[arg(long, value_delimiter = ',', allow_hyphen_values = true)]
         test_surfaces: Vec<String>,
+        /// Whether the feature may run beside others whose touchpoints are
+        /// disjoint. Choose by Expand-Migrate-Contract (ctl/docs/architecture.md):
+        /// additive Expand work is `true`. Omitted, it stays `false`.
+        #[arg(long, default_value = "false", action = clap::ArgAction::Set)]
+        parallel_safe: bool,
     },
     SetStatus {
         id: String,
@@ -1286,6 +1271,9 @@ pub enum Commands {
     BootstrapCi {
         #[arg(allow_hyphen_values = true)]
         command: String,
+        /// A file the command needs, committed in the same bootstrap commit (repeatable)
+        #[arg(long = "include", value_name = "PATH")]
+        include: Vec<String>,
     },
     /// Show the current CI command
     ShowCiCommand,

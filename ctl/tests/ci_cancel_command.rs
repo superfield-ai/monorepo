@@ -72,7 +72,13 @@ fn repo(base: &Path, xdg: &Path, ci: Option<&str>) -> PathBuf {
     }
     git(&repo, &["add", "-A"]);
     git(&repo, &["commit", "-qm", "init"]);
-    git(&repo, &["branch", "feature/auth"]);
+    // One commit ahead of trunk: run-ci answers a branch with nothing ahead
+    // `NO-CHANGE` and starts no container.
+    git(&repo, &["checkout", "-q", "-b", "feature/auth"]);
+    std::fs::write(repo.join("auth.txt"), "change\n").unwrap();
+    git(&repo, &["add", "auth.txt"]);
+    git(&repo, &["commit", "-qm", "auth change"]);
+    git(&repo, &["checkout", "-q", "main"]);
     let out = forgectl(
         &repo,
         xdg,

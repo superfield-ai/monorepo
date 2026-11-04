@@ -11,6 +11,8 @@ mod multinode;
 #[allow(dead_code)]
 mod support;
 
+#[path = "add_feature_parallel_safe.rs"]
+mod add_feature_parallel_safe;
 #[path = "adopt_merged_command.rs"]
 mod adopt_merged_command;
 #[path = "auto_loop.rs"]
@@ -21,6 +23,8 @@ mod backup;
 mod backup_command;
 #[path = "binary_version_stamp.rs"]
 mod binary_version_stamp;
+#[path = "bootstrap_ci.rs"]
+mod bootstrap_ci;
 #[path = "capability_gating.rs"]
 mod capability_gating;
 #[path = "capability_surfaces.rs"]

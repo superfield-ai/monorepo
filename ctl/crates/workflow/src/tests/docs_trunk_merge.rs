@@ -46,10 +46,9 @@ fn green_then_trunk_merge(name: &str, trunk_files: &[&str]) -> (Database, PathBu
     }
     let msg = run_ci(&mut db, "x").unwrap();
     assert!(msg.contains("ci=PASS") && !msg.contains("profile="), "{msg}");
-    assert!(wt.join("ran-full").exists(), "the first run is the full command");
+    assert!(ci_printed(&db, "x", "ran-full"), "the first run is the full command: {msg}");
     let green = db.features["x"].ci_head_sha.clone().unwrap();
     assert_eq!(db.features["x"].ci_code_sha, None);
-    std::fs::remove_file(wt.join("ran-full")).unwrap();
 
     let mut script = String::from("true");
     for file in trunk_files {
@@ -80,7 +79,6 @@ fn a_markdown_only_trunk_merge_runs_the_docs_profile_alone_and_is_ready() {
         "forge-workflow-docs-trunk-merge",
         &["docs/guide.md", "docs/deep/notes.md"],
     );
-    let wt = repo.join("../wt-x");
     let pending = db.check_merge_ready("x");
     let msg = run_ci(&mut db, "x");
     let ready = db.check_merge_ready("x");
@@ -95,8 +93,8 @@ fn a_markdown_only_trunk_merge_runs_the_docs_profile_alone_and_is_ready() {
     assert!(msg.contains("ci=PASS"), "{msg}");
     assert!(msg.contains("profile=docs"), "{msg}");
     assert!(msg.contains(&format!("code-covered-by={green}")), "{msg}");
-    assert!(wt.join("ran-docs").exists(), "the docs profile ran");
-    assert!(!wt.join("ran-full").exists(), "the full command did not run again");
+    assert!(ci_printed(&db, "x", "ran-docs"), "the docs profile ran: {msg}");
+    assert!(!ci_printed(&db, "x", "ran-full"), "the full command did not run again: {msg}");
     let f = &db.features["x"];
     assert_eq!(f.ci_head_sha.as_deref(), Some(head.as_str()));
     assert_eq!(f.ci_code_sha.as_deref(), Some(green.as_str()));
@@ -120,7 +118,6 @@ fn a_trunk_merge_touching_one_rs_file_runs_the_full_command_again() {
         "forge-workflow-code-trunk-merge",
         &["docs/guide.md", "src/other.rs"],
     );
-    let wt = repo.join("../wt-x");
     let stale = db.check_merge_ready("x");
     let msg = run_ci(&mut db, "x");
     let ready = db.check_merge_ready("x");
@@ -131,8 +128,8 @@ fn a_trunk_merge_touching_one_rs_file_runs_the_full_command_again() {
     assert!(!stale.contains(&"docs-ci-needed"), "{stale:?}");
     let msg = msg.unwrap();
     assert!(msg.contains("ci=PASS") && !msg.contains("profile="), "{msg}");
-    assert!(wt.join("ran-full").exists(), "the full command ran again");
-    assert!(!wt.join("ran-docs").exists());
+    assert!(ci_printed(&db, "x", "ran-full"), "the full command ran again: {msg}");
+    assert!(!ci_printed(&db, "x", "ran-docs"), "{msg}");
     assert_eq!(db.features["x"].ci_head_sha.as_deref(), Some(head.as_str()));
     assert!(ready.is_empty(), "READY once the full run is green: {ready:?}");
     let _ = std::fs::remove_dir_all(repo.parent().unwrap());

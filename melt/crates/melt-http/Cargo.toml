@@ -6,6 +6,10 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[package.metadata.melt]
+# Named only by ../melt-auth/tests/support/soft_authenticator.rs, the software authenticator tests/session_cookie.rs includes.
+unused-ok = ["base64", "getrandom", "sha2"]
+
 [dependencies]
 anomaly = { version = "0.1.0", path = "../../../anomaly/crates/anomaly" }
 bytes = "1"
@@ -22,4 +26,15 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["ring",
 uuid = { version = "1.26.1", features = ["v4"] }
 
 [dev-dependencies]
+# Session and passkey tests (tests/session_cookie.rs): a Postgres revocation store, the audit log, and the
+# software authenticator shared with melt-auth's tests.
+base64 = "0.23.1"
+getrandom = "0.4.3"
+melt-core = { version = "0.1.0", path = "../melt-core" }
+melt-cred = { version = "0.1.0", path = "../melt-cred" }
+melt-data = { version = "0.1.0", path = "../melt-data" }
+melt-pg = { version = "0.1.0", path = "../melt-pg" }
+melt-runtime = { version = "0.1.0", path = "../melt-runtime" }
+p256 = { version = "0.14.0", features = ["ecdsa"] }
+sha2 = "0.11.0"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "macros", "sync", "time", "io-util", "fs"] }

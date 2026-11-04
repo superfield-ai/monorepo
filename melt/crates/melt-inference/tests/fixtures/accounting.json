@@ -1,0 +1,34 @@
+{
+  "rates": {
+    "input_per_mtok": 3000000,
+    "output_per_mtok": 15000000,
+    "cache_read_per_mtok": 300000,
+    "cache_write_per_mtok": 3750000
+  },
+  "calls": [
+    {
+      "usage": {"input_tokens": 1000, "output_tokens": 200},
+      "cost_micros": 6000
+    },
+    {
+      "usage": {"input_tokens": 1234, "output_tokens": 567, "cache_read_input_tokens": 10000, "cache_creation_input_tokens": 2000},
+      "cost_micros": 22707
+    },
+    {
+      "usage": {"input_tokens": 1, "output_tokens": 1},
+      "cost_micros": 18
+    },
+    {
+      "usage": {"input_tokens": 7, "output_tokens": 0, "cache_read_input_tokens": 1},
+      "cost_micros": 22
+    }
+  ],
+  "totals": {
+    "spent_micros": 28747,
+    "input_tokens": 2242,
+    "output_tokens": 768,
+    "cache_read_input_tokens": 10001,
+    "cache_creation_input_tokens": 2000,
+    "settled_items": 4
+  }
+}

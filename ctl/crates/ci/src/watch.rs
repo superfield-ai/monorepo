@@ -80,6 +80,32 @@ pub fn container_name(run_id: &str) -> String {
     format!("forgectl-ci-{safe}")
 }
 
+/// The name a run's job container is actually given on the daemon:
+/// [`container_name`] plus a token unique to this process and moment.
+///
+/// A run id is unique only within one state directory's log folder: it is
+/// the second the run started and the feature id. The docker daemon is shared
+/// by every project, plan store and test on the host, so two runs of a
+/// feature with the same id in the same second would ask for one name, and
+/// the second `docker run` fails with `Conflict. The container name ... is
+/// already in use`. The labels still carry the bare run id, and every lookup
+/// (`docker ps --filter label=...`) goes through them, never through the name.
+pub fn job_container_name(run_id: &str) -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+    let token = format!(
+        "{:x}{:08x}{:x}",
+        std::process::id(),
+        nanos,
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    );
+    format!("{}-{}", container_name(run_id), token)
+}
+
 /// The docker arguments that give a CI container its labels.
 pub fn label_args(feature: &str, run_id: &str) -> Vec<String> {
     vec![
@@ -560,6 +586,19 @@ mod tests {
         assert!(args.contains(&"forgectl.run=20261023T010203Z-my-feature".to_string()));
         // A run id with a character docker refuses in a name still names.
         assert_eq!(container_name("a/b c"), "forgectl-ci-a-b-c");
+    }
+
+    #[test]
+    fn two_job_names_for_one_run_id_differ_and_keep_the_readable_prefix() {
+        let a = job_container_name("20261104T034531Z-x");
+        let b = job_container_name("20261104T034531Z-x");
+        assert_ne!(a, b, "one run id asked twice must not name one container");
+        assert!(a.starts_with("forgectl-ci-20261104T034531Z-x-"), "{a}");
+        assert!(
+            a.chars()
+                .all(|c| c.is_ascii_alphanumeric() || "_.-".contains(c)),
+            "{a}"
+        );
     }
 
     #[test]

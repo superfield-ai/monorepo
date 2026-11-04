@@ -150,6 +150,9 @@
         )
         .unwrap();
         std::fs::write(fx.join("src/lib.rs"), "pub fn n() -> u32 { 42 }\n").unwrap();
+        // Committed: a CI run executes in a private clone of the branch's
+        // sha (`run-ci-private-clone`), so an uncommitted fixture is absent.
+        sh(&root.join("wt-x"), "git add -A && git commit -qm fixture-crate");
         let previous = std::env::current_dir().unwrap();
         std::env::set_current_dir(&repo).unwrap();
         let mut db = Database::new();
