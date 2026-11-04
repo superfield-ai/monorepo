@@ -241,6 +241,10 @@ step "dependency audit"
 # or unused entry in ci/cargo-audit-ignore.toml, and any unreviewed advisory fail.
 check python3 scripts/check-cargo-audit.py --selftest
 check python3 scripts/check-cargo-audit.py
+# melt-auth's bought passkey verifier keeps the filters it was chosen by: no OpenSSL, native-tls,
+# aws-lc, or HTTP client in its tree, an exact pin, and a deps.md line per new crate.
+check bash scripts/check-melt-auth-deps.sh
+check bash tests/melt-auth-deps-selftest.sh
 
 step "coverage truth"
 check bash scripts/check-coverage-truth.sh
