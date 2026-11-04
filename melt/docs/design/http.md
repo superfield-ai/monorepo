@@ -65,6 +65,28 @@ Tests in `tests/refusal.rs`: 100 sends of a slow 16 MiB body each get the typed 
 
 `Router::require(permission)` tags the route added last. When `ctx.roles` lacks the permission, the router answers 403 before the handler runs. A route with no tag is open. The match is exact, with no wildcard.
 
+## Testing passkey sign-in
+
+`melt_test::webauthn::SoftAuthenticator` is the supported passkey test helper for apps. It is a software authenticator and browser in one. It holds a real P-256 key, reads the server's options JSON, and returns the registration or assertion JSON a browser would post. An app adds `melt-test` as a dev-dependency, pinned the way `new.md` (Pinning) pins every melt line, at the same tag as its other melt crates. Its tests then drive the app's own HTTP passkey routes with it, against the real `melt_auth::passkey` verifier and a real Postgres. Nothing on the server side is replaced. The helper exists from the first `melt/v*` tag cut after this section was written, so `melt/v2026.11.03` does not hold it.
+
+```toml
+[dev-dependencies]
+melt-test = { git = "<the melt git source>", tag = "<the app's melt tag>", version = "0.1.0" }
+```
+
+```rust
+use melt_test::webauthn::SoftAuthenticator;
+
+let mut a = SoftAuthenticator::new("https://app.example.test", "example.test");
+let response = a.register(&options_json_from_register_begin);
+// POST `response` to the app's register-finish route, then later:
+let response = a.assert(&options_json_from_assert_begin);
+```
+
+Its public fields play a misbehaving client: another `origin` or `rp_id`, a `counter` that goes back, `flags` without user verification, another attestation `fmt`, or `tamper_signature`. melt-auth's `tests/passkey.rs`, melt-http's `tests/session_cookie.rs`, and melt-test's own `tests/webauthn.rs` all use this one copy. `tests/webauthn.rs` registers and signs in through a melt-http server using only `melt_test::webauthn`, and checks that an assertion signed by another key gets no sign-in.
+
+Defeat run, 4 November 2026: with the helper signing each assertion with a fresh key in place of its own, `an_app_registers_and_signs_in_over_http_with_only_the_public_helper` fails at sign-in (401, not 200).
+
 ## Client
 
 `melt_http::Client` is `hyper-util`'s pooled client over `hyper-rustls`. Melt's layer sets `traceparent`, `x-request-id`, and the bearer token. One deadline covers the whole call. Trust is the authorities the caller passes as PEM, with no system roots. The detail is in `docs/decisions.md`, 2026-10-09, melt-http's client.
