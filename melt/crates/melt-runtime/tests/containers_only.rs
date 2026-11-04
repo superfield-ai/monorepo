@@ -30,16 +30,66 @@ fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
 /// The host Postgres port as a whole number: not part of a longer hex id or number like `fedcba9876543210`.
 const HOST_PG_PORT: &str = "5432";
 
+/// Hosts that put `HOST_PG_PORT` on the machine the tests run on. A port right after one of these is always a host
+/// reference, even inside a health probe.
+const HOST_NAMES: [&str; 4] = ["localhost:", "127.0.0.1:", "host.docker.internal:", "[::1]:"];
+
+/// True when the `HOST_PG_PORT` that comes right after `head` is the `port:` of a `health:` probe in a service spec,
+/// such as `health: {kind: pg, port: 5432}`. That probe reaches the container's own Postgres, not a Postgres on the
+/// host. The port must sit in the probe's own mapping: no `}` and no line break (a real one or a `\n` escape in a
+/// string literal) between `health:` and `port:`.
+fn is_a_health_probe_port(head: &str) -> bool {
+    let Some(h) = head.rfind("health:") else {
+        return false;
+    };
+    let probe = &head[h..];
+    !probe.contains('}')
+        && !probe.contains('\n')
+        && !probe.contains("\\n")
+        && probe.trim_end().ends_with("port:")
+}
+
 /// True when `line` names `HOST_PG_PORT` as a port or a whole number, so `localhost:5432` and `port = 5432` match
-/// while a hex span id that happens to hold the digits does not.
+/// while a hex span id that happens to hold the digits does not. A container's own port in a `health:` probe does
+/// not match unless a host name comes right before it.
 fn names_host_pg_port(line: &str) -> bool {
     let bytes = line.as_bytes();
     line.match_indices(HOST_PG_PORT).any(|(i, m)| {
         let before = i.checked_sub(1).map(|j| bytes[j]);
         let after = bytes.get(i + m.len()).copied();
-        !before.is_some_and(|b| b.is_ascii_alphanumeric())
-            && !after.is_some_and(|b| b.is_ascii_alphanumeric())
+        let whole = !before.is_some_and(|b| b.is_ascii_alphanumeric())
+            && !after.is_some_and(|b| b.is_ascii_alphanumeric());
+        let head = &line[..i];
+        whole && (HOST_NAMES.iter().any(|h| head.ends_with(h)) || !is_a_health_probe_port(head))
     })
+}
+
+/// What the scan bans. The port goes through `names_host_pg_port`. Every other entry is a plain substring.
+const BANNED: [&str; 7] = [
+    HOST_PG_PORT,
+    "DATABASE_URL",
+    "PGHOST",
+    "PGPORT",
+    "PGPASSWORD",
+    "postgres://",
+    "localhost:",
+];
+
+/// The banned entries `line` names. A comment, or a `forbid(&["DATABASE_URL", ...])` refusal list, names none.
+fn banned_in(line: &str) -> Vec<&'static str> {
+    if line.contains("forbid") || line.trim_start().starts_with("//") {
+        return Vec::new();
+    }
+    BANNED
+        .into_iter()
+        .filter(|b| {
+            if *b == HOST_PG_PORT {
+                names_host_pg_port(line)
+            } else {
+                line.contains(b)
+            }
+        })
+        .collect()
 }
 
 /// The port matcher still catches a real host Postgres reference and ignores digits inside a longer id.
@@ -50,6 +100,12 @@ fn the_port_scan_matches_a_port_and_not_a_hex_id() {
         "\"127.0.0.1:5432\"",
         "let port = 5432;",
         "host=db port=5432 user=x",
+        "health: {kind: pg, host: localhost:5432}",
+        "health: {kind: pg, port: 127.0.0.1:5432}",
+        "health: {kind: pg, port: host.docker.internal:5432}",
+        r"health: {kind: pg, port: 8080}\n    port: 5432",
+        "health: {kind: pg}, port: 5432",
+        "health: {kind: pg, user: x}\n port: 5432",
     ] {
         assert!(
             names_host_pg_port(hit),
@@ -62,9 +118,37 @@ fn the_port_scan_matches_a_port_and_not_a_hex_id() {
         "154320",
         "0x5432ab",
         "no port here",
+        "health: {kind: pg, port: 5432, user: postgres, database: app}",
+        r#"    health: {{kind: pg, port: 5432, user: postgres}}\n  - name: api\n"#,
     ] {
         assert!(!names_host_pg_port(miss), "false hit on: {miss}");
     }
+}
+
+/// The defeat runs from the test plan, kept as a test: each planted host Postgres reference is caught by the line
+/// check the scan uses, and the `deploy.rs` health probe fixture is not.
+#[test]
+fn the_scan_catches_planted_host_references_and_not_a_health_probe() {
+    for (planted, ban) in [
+        (r#"let url = "localhost:5432";"#, HOST_PG_PORT),
+        (r#"let url = "localhost:5432";"#, "localhost:"),
+        (r#"let url = "postgres://localhost/app";"#, "postgres://"),
+        (r#"let h = "host.docker.internal:5432";"#, HOST_PG_PORT),
+        (r#"let h = "127.0.0.1:5432";"#, HOST_PG_PORT),
+        ("let port = 5432;", HOST_PG_PORT),
+        (r#"std::env::var("DATABASE_URL")"#, "DATABASE_URL"),
+    ] {
+        assert!(
+            banned_in(planted).contains(&ban),
+            "the scan missed {ban} in: {planted}"
+        );
+    }
+    let fixture = r#"            "services:\n  - name: db\n    user: \"999\"\n    health: {{kind: pg, port: 5432, user: postgres, database: app, password_secret: pgpass}}\n  - name: api\n    health: {{kind: http, port: 8080, path: /healthz}}\n""#;
+    assert!(
+        banned_in(fixture).is_empty(),
+        "false hit on the health probe fixture: {:?}",
+        banned_in(fixture)
+    );
 }
 
 /// No source file may hard-code a Postgres port, a database URL, or a libpq host variable.
@@ -75,15 +159,6 @@ fn no_source_points_at_a_host_postgres() {
     let mut files = Vec::new();
     rust_files(&root.join("crates"), &mut files);
     rust_files(&root.join("examples"), &mut files);
-    let banned = [
-        HOST_PG_PORT,
-        "DATABASE_URL",
-        "PGHOST",
-        "PGPORT",
-        "PGPASSWORD",
-        "postgres://",
-        "localhost:",
-    ];
     let mut offenders = Vec::new();
     for f in files {
         let rel = f.strip_prefix(&root).unwrap().to_string_lossy().to_string();
@@ -97,20 +172,8 @@ fn no_source_points_at_a_host_postgres() {
             continue;
         }
         let text = fs::read_to_string(&f).unwrap_or_default();
-        for b in banned {
-            // `forbid(&["DATABASE_URL", ...])` in worker config is a refusal list, not a connection.
-            let hits = text
-                .lines()
-                .filter(|l| {
-                    let named = if b == HOST_PG_PORT {
-                        names_host_pg_port(l)
-                    } else {
-                        l.contains(b)
-                    };
-                    named && !l.contains("forbid") && !l.trim_start().starts_with("//")
-                })
-                .count();
-            if hits > 0 {
+        for b in BANNED {
+            if text.lines().any(|l| banned_in(l).contains(&b)) {
                 offenders.push(format!("{rel}: {b}"));
             }
         }
