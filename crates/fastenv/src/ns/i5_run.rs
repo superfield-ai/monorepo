@@ -705,19 +705,25 @@ pub fn independent_layers() -> Vec<String> {
             (Some("2"), None) => out.push("an outer seccomp filter (mode 2)".to_owned()),
             _ => {}
         }
-        // The kernel's own capability checks. A process of an ordinary user
-        // on a plain host has no outer filter and no LSM profile, and the
-        // mount family, `chroot`, `setns` and `bpf` are still EPERM unconfined
-        // because the process holds no CAP_SYS_ADMIN. That is a layer, read
-        // from `CapEff`, not assumed from the uid.
-        if let Some(eff) = field("CapEff:").and_then(|v| u64::from_str_radix(&v, 16).ok()) {
-            const CAP_SYS_ADMIN: u32 = 21;
-            if eff & (1 << CAP_SYS_ADMIN) == 0 {
-                out.push(format!(
-                    "the kernel's capability checks: this process holds no CAP_SYS_ADMIN \
-                     (CapEff {eff:016x})"
-                ));
-            }
+    }
+    // The kernel's own capability checks. A process of an ordinary user on a
+    // plain host has no outer filter and no LSM profile, and the mount family,
+    // `chroot` and `setns` are still EPERM unconfined, because no fastenv
+    // process holds CAP_SYS_ADMIN (prd.md RL-2). fastenv never reads its own
+    // capability sets (`tests/rootless_guardrail.rs`), so the layer is
+    // observed by a probe instead: setting this host's own name, which
+    // changes nothing, is a CAP_SYS_ADMIN call outside fastenv's filter.
+    if let Some(name) = read("/proc/sys/kernel/hostname") {
+        // SAFETY: `name` is a live buffer of `name.len()` bytes for the call.
+        let probed = in_payload(None, || unsafe {
+            libc::sethostname(name.as_ptr().cast(), name.len()) as i64
+        });
+        if probed.denied_with(libc::EPERM) {
+            out.push(
+                "the kernel's capability checks: setting this host's own name is EPERM \
+                 unconfined, so this process holds no CAP_SYS_ADMIN"
+                    .to_owned(),
+            );
         }
     }
     // Kernel switches that refuse a call to an unprivileged process.

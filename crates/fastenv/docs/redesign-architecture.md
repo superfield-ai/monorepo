@@ -694,7 +694,9 @@ other:
 - On a plain developer host, outside the agent sandbox, there is no outer
   seccomp filter and the LSM label is `unconfined`. The mount family, `chroot`
   and `bpf` are still EPERM unconfined, because an ordinary user's process
-  holds no CAP_SYS_ADMIN. `independent_layers` reads that from `CapEff`, and
+  holds no CAP_SYS_ADMIN (RL-2). fastenv never reads its own capability sets,
+  so `independent_layers` observes that layer with a probe: setting the host's
+  own name, a CAP_SYS_ADMIN call outside the filter, is EPERM unconfined. It
   reads `unprivileged_bpf_disabled`, `unprivileged_userfaultfd` and
   `io_uring_disabled` too. Before it did, the run failed on such a host with
   "no independent layer was observed" (`tests-flaky-under-load-round-two`,
