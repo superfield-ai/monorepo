@@ -5,7 +5,7 @@ description: Add or update the spec (problem, criteria, test plan, handoff, risk
 
 Resolve the binary once: `$FORGECTL_BIN` if it is set and executable, otherwise `forgectl` on `PATH` — never a build under `<repo-root>/target/`, which is work in progress, not an installed release. `forgectl` used to also answer to a short name, `fctl`, now retired; an operator with an old `fctl` still on PATH, or `$FORGECTL_BIN` pointing at one, needs to reinstall so a `forgectl` binary exists at one of these positions instead. If none resolves, say so and name those as the fix — don't guess at a path. *Building* the binary is the operator's job, not this plugin's.
 
-Spec edits need the `spec` capability, which is granted by default.
+Spec edits are not gated: any caller may run them.
 
 Require a feature id from the invoking request; if it is missing, ask rather than guessing which feature is meant. Use that id wherever `<feature-id>` appears below.
 
@@ -23,4 +23,4 @@ Require a feature id from the invoking request; if it is missing, ask rather tha
 Two things this command must not do:
 
 - **Don't set status.** `set-status` isn't a spec field, and forgectl derives readiness from git and CI on purpose. Use `<bin> sync-all <id>` to refresh state from reality.
-- **Don't touch dependencies, group membership, or parallelism.** Those reshape the plan, not the spec — use the `replan` skill. Not all of them are gated the same way: re-wiring needs `replan`, while putting work *into* a group needs only `plan`, which you already hold. `<bin> show-capabilities` prints which command sits on which side, generated from the gate rather than written out here.
+- **Don't touch dependencies, group membership, or parallelism.** Those reshape the plan, not the spec — use the `replan` skill.

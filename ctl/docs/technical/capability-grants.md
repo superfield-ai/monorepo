@@ -1,5 +1,11 @@
 # Capability grants: options for replacing self-settable `$FORGECTL_CAPS`
 
+> **Update, 4 November 2026.** The `spec`, `plan` and `replan` families this
+> record leaves on `$FORGECTL_CAPS` were removed too (owner decision,
+> `docs/engineering-strategy.md` "Capabilities" at the repository root):
+> forgectl gates no plan edit now. The options weighed below are the
+> starting point for any future gate for forgectl agents.
+>
 > **Kept as a decision record.** The behaviour it describes is superseded by
 > [`daemon.md`](daemon.md) §2, §5.2, §7 and §10, which are the definitive
 > specification of the flowd gate authority that shipped. See the

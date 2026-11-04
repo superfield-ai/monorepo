@@ -178,8 +178,7 @@ that matter.
 What an agent genuinely cannot get past is a feature with **no acceptance
 criteria and no test plan**. The loop is `show-feature` → read its criteria and
 test plan → implement; with neither, there is nothing to build against and
-nothing to verify. Writing them is a spec act, and the plan withholds that from
-agents behind `FORGECTL_CAPS=replan` precisely so a person makes the call. So
+nothing to verify. Writing them is a spec act, and a person makes that call. So
 orange means "your move", and nothing else does.
 
 On this plan that gives 21 complete, 1 in progress, 14 ready, 19 queued, and 9

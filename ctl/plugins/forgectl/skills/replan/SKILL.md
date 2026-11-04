@@ -1,20 +1,16 @@
 ---
 name: replan
-description: Inspect or reorganize the feature DAG — dependencies, parallelism, ordering, moving work between groups (mostly requires the replan capability)
+description: Inspect or reorganize the feature DAG — dependencies, parallelism, ordering, moving work between groups
 ---
 
 Resolve the binary once: `$FORGECTL_BIN` if it is set and executable, otherwise `forgectl` on `PATH` — never a build under `<repo-root>/target/`, which is work in progress, not an installed release. `forgectl` used to also answer to a short name, `fctl`, now retired; an operator with an old `fctl` still on PATH, or `$FORGECTL_BIN` pointing at one, needs to reinstall so a `forgectl` binary exists at one of these positions instead. If none resolves, say so and name those as the fix — don't guess at a path. *Building* the binary is the operator's job, not this plugin's.
 
-## This skill is capability-gated
+## Reorganizing is not gated, so ask first
 
-Reorganizing the plan needs the `replan` capability, and it is **not** granted by default — an agent handed one feature to implement must not be able to quietly reorder the DAG it was handed a slice of.
+forgectl gates none of the commands below: its capability families were removed on 4 November 2026. That makes the rule a matter of conduct rather than enforcement. An agent handed one feature to implement must not quietly reorder the DAG it was handed a slice of.
 
-Two of the commands below are the exception and need only `plan`, which is granted by default: `group-add-feature` and `group-add-child` put work *into* a group, which is recording where new work belongs rather than re-wiring what is already placed. Taking it back out (`group-remove-feature`, `group-remove-child`) is `replan`. `<bin> show-capabilities` prints the whole split, generated from the gate, and is the answer to trust over this file.
-
-Start by running `<bin> show-capabilities`.
-
-- **If `replan` is not held**: you may still do the whole read-only half of this command — read the DAG, diagnose the problem, and write up the exact commands you would run. Then **stop and hand that plan to the user.** Do not set `FORGECTL_CAPS` yourself to get past the gate. The variable is trivially self-granted, which is precisely why granting it has to be a human's deliberate act rather than an agent's convenience; an agent that grants itself `replan` has defeated the only thing this mechanism does.
-- **If `replan` is held**: proceed, but still show the plan before applying it (below).
+- **If the user asked you to reorganize the plan**: proceed, but still show the plan before applying it (below).
+- **Otherwise**: you may do the whole read-only half of this command — read the DAG, diagnose the problem, and write up the exact commands you would run. Then **stop and hand that plan to the user.**
 
 ## Read before you write
 
@@ -30,7 +26,7 @@ Reorganization is the highest-blast-radius thing forgectl can do — it changes 
 
 State the change as a diff in plain english — which edges are added or removed, which features move, and **what it does to what's ready next** — and get agreement before mutating. "Reorganized the plan" with no before/after is not a reviewable action.
 
-The commands this command runs (every one is `replan` unless marked):
+The commands this command runs:
 
 | Intent | Command |
 | --- | --- |

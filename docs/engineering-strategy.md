@@ -506,7 +506,15 @@ A feature whose criteria say "owner-approved" is the exception. Write such a cri
 
 ### Capabilities
 
-forgectl gates plan edits by capability. `spec` edits criteria, test plans, and handoffs. `plan` adds features and groups. `replan` changes dependencies and priority ranks, and revives or removes planned work. The owner has granted all three, so plan edits here run with `FORGECTL_CAPS=spec,plan,replan`. `gate` is different. Only flowd's policy file grants it, never `FORGECTL_CAPS`. flowd's policy on this host grants `gate` to the developer. `forgectl show-capabilities` prints what the current caller holds.
+Nothing in forgectl gates plan edits. Any process that can run forgectl can add, rewire, reopen, and delete features. The plan is a git-tracked store, so every change shows in its history. History is not a gate.
+
+**Capabilities removed, decided 4 November 2026.** The owner removed forgectl's `spec`, `plan`, and `replan` capability families and the `forgectl show-capabilities` command. They came from the `FORGECTL_CAPS` environment variable. Any agent could set that variable for itself at any time, so the gate protected nothing. forgectl no longer reads the variable for any decision. When it is set and not empty, forgectl prints one line to stderr saying it is ignored, and the command runs unchanged. A better gate for forgectl agents is future work. It needs a new owner decision, and `ctl/docs/technical/capability-grants.md` holds the options already weighed.
+
+`gate` is different and stays. flowd's policy file decides the gate-family commands (`set-ci`, `merge-feature`, `adopt-merged`, `release-tag`, `set-default-branch`, `import`, and `pr merge`). A refusal exits 3 and names the policy file. flowd's policy on this host grants `gate` to the developer.
+
+Until a ctl release with this change is on `PATH`, the installed forgectl still enforces the old families. Run plan edits with `FORGECTL_CAPS=spec,plan,replan` until `forgectl --version` shows that release. Then drop the variable.
+
+The prompts repository's `tracker.sh owner-check` reads `forgectl show-capabilities` and fails closed once the command is gone. Its fix lands before the ctl release reaches `PATH` (`forgectl-remove-capabilities` handoff).
 
 ## 5. Sequence
 
@@ -644,7 +652,7 @@ Updated 2 October 2026. The `monorepo-consumer` features in ctl's plan are all b
   - **Evidence, 22 October 2026 (`monorepo-agent-sandbox`).** One supervised `workctl work --feature strategy-record-blockers-22-oct` ran with no `--no-sandbox`. The agent ran as uid 1003 in the image above, on the internal network `forge-egress-531092b54df3a634`. Its reply was `DONE` after 486 s. workctl logged `sandbox import: strategy-record-blockers-22-oct -> e211f85`, then `ci=PASS` and `review=pass` for `e211f85e`. From inside that container, `https://index.crates.io/config.json` answered 200. `https://example.com` failed with `CONNECT tunnel failed, response 403`. With the proxy bypassed, `example.com` did not resolve, and `https://1.1.1.1` could not connect. The proxy also refused `mcp-proxy.anthropic.com` by name, and the agent ran on regardless. Evidence is advisory.
 
 - **One feature.** `workctl work --feature <id> --vendor claude --flow develop-feature --sync --timeout 3600` claims the feature and creates its worktree. It drives the agent through `develop-feature` and commits on the feature branch. `--sync` then runs the CI gates in the CI image through flowd and records the result on the feature. The coordinator reads the agent's reply, runs `forgectl check-merge-ready <id>`, then `forgectl merge-feature <id> --no-push`.
-- **Unattended run.** `workctl run --vendor claude --flow develop-feature --merge` run under a supervisor. `workctl run` refuses even the hidden `--debug-no-sandbox`. The `gate` capability it needs comes from flowd's policy, not from `FORGECTL_CAPS` ("Capabilities" in section 4). Use `--limit N` for a bounded trial.
+- **Unattended run.** `workctl run --vendor claude --flow develop-feature --merge` run under a supervisor. `workctl run` refuses even the hidden `--debug-no-sandbox`. The `gate` capability it needs comes from flowd's policy ("Capabilities" in section 4). Use `--limit N` for a bounded trial.
 - **No host cargo test of the ctl workspace or forge-ci while a CI run is live.** Reason: a second flowd started by a ctl host test removed live CI containers on 10 October 2026. The stale-daemon refusal in the last item below closes that hole.
 - **Keep disk above 40 GB.** Nothing collects cache partitions yet. When a branch merges, delete its cache partition and its worktree `target/` at once, through a container. Reason: the disk reached 100% on 11 October 2026 from 30 GB per-checkout partitions.
 - **A parallel worker uses a private `CARGO_TARGET_DIR` and deletes it when done.** Reason: a shared target directory is the cause of the cross-branch artifact bug above, and a private one that is not deleted fills the disk.
