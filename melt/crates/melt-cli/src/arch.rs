@@ -386,7 +386,14 @@ mod tests {
             .join(format!("melt-arch-backend-{}", std::process::id()))
             .join("demo");
         let _ = fs::remove_dir_all(root.parent().unwrap());
-        crate::new::generate_with(&root, "demo", &crate::new::MeltSource::default(), true).unwrap();
+        crate::new::generate_with(
+            &root,
+            "demo",
+            &crate::new::MeltSource::default(),
+            true,
+            crate::new::CiMode::Github,
+        )
+        .unwrap();
         assert!(!root.join("crates/web").exists());
         assert_eq!(check_all(&root), Vec::<String>::new());
         let _ = fs::remove_dir_all(root.parent().unwrap());
