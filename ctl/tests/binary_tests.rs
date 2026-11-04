@@ -25,10 +25,8 @@ mod backup_command;
 mod binary_version_stamp;
 #[path = "bootstrap_ci.rs"]
 mod bootstrap_ci;
-#[path = "capability_gating.rs"]
-mod capability_gating;
-#[path = "capability_surfaces.rs"]
-mod capability_surfaces;
+#[path = "capability_removed.rs"]
+mod capability_removed;
 #[path = "ci_cancel_command.rs"]
 mod ci_cancel_command;
 #[path = "ci_capacity_reservations.rs"]

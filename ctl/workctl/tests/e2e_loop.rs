@@ -448,44 +448,27 @@ impl Fixture {
     /// The environment every subprocess in this fixture runs with: the
     /// scratch `flowd` socket (via `XDG_CONFIG_HOME`), a scratch state
     /// directory (so nothing lands under the real `~/.local/state/forgectl`
-    /// this host's other users share), the fake-docker `PATH`, and no
-    /// `FORGECTL_CAPS` at all — the gate family takes nothing from it any
-    /// more (`flowd-gate-authority`), and this is also the ambient state the
-    /// merge-subprocess environment capture (criterion 6) depends on: if
-    /// nothing in this chain ever sets it, it cannot leak into a subprocess
-    /// that inherits it.
+    /// this host's other users share), and the fake-docker `PATH`. Nothing
+    /// in this chain sets the retired capability variable, which is the
+    /// ambient state the merge-subprocess environment capture (criterion 6)
+    /// depends on: it cannot leak into a subprocess that inherits it.
     fn base_env(&self, cmd: &mut Command) {
         cmd.env("XDG_CONFIG_HOME", &self.xdg)
             .env("FORGECTL_STATE_DIR", &self.state_dir)
             .env("HOME", &self.root)
             .env("PATH", self.path_with_fake_docker())
-            .env_remove("FORGECTL_CAPS")
             .env_remove("FORGECTL_AGENT");
     }
 
-    /// Run `forgectl <args>` from the repo, with `spec,plan` — needed for
-    /// `add-feature`/`set-criteria` below, and nothing gate-family: those
-    /// take their authority from the stand-in flowd, never from this
-    /// variable (`flowd-gate-authority`).
+    /// Run `forgectl <args>` from the repo. Gate-family commands take their
+    /// authority from the stand-in flowd (`flowd-gate-authority`).
     fn forgectl_setup(&self, args: &[&str]) -> Output {
-        self.forgectl_setup_with_caps("spec,plan", args)
-    }
-
-    /// [`Fixture::forgectl_setup`], with an explicit `$FORGECTL_CAPS` — for
-    /// the handful of setup calls (`set-parallel-safe`, replan-family) that
-    /// need `replan` on top of the ordinary `spec,plan` this fixture's
-    /// features are built with.
-    fn forgectl_setup_with_caps(&self, caps: &str, args: &[&str]) -> Output {
         let mut cmd = Command::new(forgectl());
         cmd.current_dir(&self.repo)
             .arg("--db")
             .arg(&self.store)
             .args(args);
-        // After `base_env` (which strips `FORGECTL_CAPS` for the gate-family
-        // calls that must never see one) — otherwise this explicit grant
-        // would be removed right back off again.
         self.base_env(&mut cmd);
-        cmd.env("FORGECTL_CAPS", caps);
         let out = cmd.output().expect("forgectl must be runnable");
         assert!(
             out.status.success(),
@@ -843,10 +826,7 @@ fn a_forge_that_exits_0_while_refusing_is_not_read_as_a_merge() {
     // takes for `widget` to be reachable at all once `auth` is skipped.
     fx.forgectl_setup(&["set-touchpoints", "auth", "src/auth.rs"]);
     fx.forgectl_setup(&["set-touchpoints", "widget", "src/widget.rs"]);
-    fx.forgectl_setup_with_caps(
-        "spec,plan,replan",
-        &["set-parallel-safe", "widget", "--safe", "true"],
-    );
+    fx.forgectl_setup(&["set-parallel-safe", "widget", "--safe", "true"]);
 
     let trunk_before = fx.head_sha("main");
     let forge = write_lying_forge_stub(&fx.root, "auth");

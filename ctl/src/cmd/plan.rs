@@ -538,19 +538,6 @@ fn full_report(db: &mut Database, agent: Option<&str>, now: u64, json: bool) -> 
     println!(
         "  There are no pull requests and no GitHub issues here; this plan is the source of truth."
     );
-    println!();
-    // Every command name in this block, and the family it is filed
-    // under, comes off the gate's own declaration; only the sentences
-    // around them are written by hand. The two lines this replaced
-    // were written out here in full, and they said reshaping the DAG
-    // "(dependencies, groups, bump)" needed `replan` — while
-    // `group-add-feature` was, and is, gated on `plan`. AGENTS.md
-    // opens by telling every agent to run show-plan before anything
-    // else, which makes this the most-read description of the
-    // boundary in the tool.
-    for line in capability_footer() {
-        println!("{}", line);
-    }
     CommandOutcome::ok()
 }
 

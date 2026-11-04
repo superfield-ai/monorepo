@@ -1,6 +1,6 @@
 //! What `forgectl shell` does with the commands its own parser accepts.
 //!
-//! Three of them used to abort the process. `run()` answers
+//! Three of them used to abort the process. `run()` answered
 //! `show-capabilities` and `import` itself, before the plan store is loaded,
 //! and starts the session for `shell` — so the dispatch arms for all three
 //! were `unreachable!("… is handled by main")`. That held for the command
@@ -8,6 +8,8 @@
 //! comes back: typing `show-capabilities` at the prompt — a word the shell's
 //! own help advertised — panicked with `internal error: entered unreachable
 //! code`, taking down every mutation the session had not saved yet.
+//! `show-capabilities` is gone since 4 November 2026; typing it now is an
+//! unknown command, and the session goes on.
 //!
 //! The real binary, and not because a unit test could not survive the
 //! failures: libtest catches an unwinding panic per test, nothing in this
@@ -61,9 +63,7 @@ fn sh(dir: &Path, script: &str) {
 }
 
 /// Run one `forgectl` command, for the setup these tests do before they open a
-/// session. A cleared environment, like every other test binary here: an
-/// inherited `FORGECTL_CAPS` would let a capability refusal stand in for the
-/// thing under test.
+/// session. A cleared environment, like every other test binary here.
 fn forgectl(dir: &Path, store: &Path, args: &[&str]) -> Output {
     let fallback_xdg = store.parent().unwrap().join("xdg-fallback-forgectl");
     let config_dir = fallback_xdg.join("forgectl");
@@ -80,7 +80,6 @@ fn forgectl(dir: &Path, store: &Path, args: &[&str]) -> Output {
         .arg("--db")
         .arg(store)
         .args(args)
-        .env_remove("FORGECTL_CAPS")
         .env_remove("FORGECTL_AGENT")
         .env_remove("FORGECTL_TRUNK")
         .env_remove("FORGECTL_DB")
@@ -135,8 +134,8 @@ fn node_key_path(store: &Path) -> PathBuf {
 /// Feed `script` to an `forgectl shell` standing in `dir`, and hand back what the
 /// whole session did — including its exit status, which is how a panic shows
 /// up out here at all.
-fn session(dir: &Path, store: &Path, caps: Option<&str>, script: &str) -> Output {
-    session_inner(dir, store, caps, None, script)
+fn session(dir: &Path, store: &Path, script: &str) -> Output {
+    session_inner(dir, store, None, script)
 }
 
 /// The real uid this test process presents over `SO_PEERCRED` when it
@@ -243,15 +242,8 @@ fn start_scratch_flowd_granting(commands: &[&str]) -> PathBuf {
 /// [`session`], additionally pointed at a real scratch flowd that grants
 /// `commands` to this process's own uid — for a script that types a
 /// gate-family command and expects it to actually be permitted
-/// (`flowd-gate-authority` moved that authority off `$FORGECTL_CAPS`
-/// entirely).
-fn session_with_flowd_grant(
-    dir: &Path,
-    store: &Path,
-    caps: Option<&str>,
-    commands: &[&str],
-    script: &str,
-) -> Output {
+/// (`flowd-gate-authority`).
+fn session_with_flowd_grant(dir: &Path, store: &Path, commands: &[&str], script: &str) -> Output {
     let socket = start_scratch_flowd_granting(commands);
     let xdg_config_home = store
         .parent()
@@ -264,7 +256,7 @@ fn session_with_flowd_grant(
         format!("flowd:\n  socket: {}\n", socket.display()),
     )
     .unwrap();
-    session_inner(dir, store, caps, Some(&xdg_config_home), script)
+    session_inner(dir, store, Some(&xdg_config_home), script)
 }
 
 /// A session whose flowd socket is a scratch path nothing is listening on —
@@ -278,7 +270,7 @@ fn session_with_flowd_grant(
 /// commands the caller is asserting get refused, so the assertion inverts and
 /// the test fails for a reason that has nothing to do with the code. It used
 /// to pass here only because auto-spawn was silently broken off `/etc`.
-fn session_without_flowd(dir: &Path, store: &Path, caps: Option<&str>, script: &str) -> Output {
+fn session_without_flowd(dir: &Path, store: &Path, script: &str) -> Output {
     let xdg_config_home = store
         .parent()
         .expect("the store always sits inside the scratch root")
@@ -292,22 +284,15 @@ fn session_without_flowd(dir: &Path, store: &Path, caps: Option<&str>, script: &
         format!("flowd:\n  socket: {}\n", socket.display()),
     )
     .unwrap();
-    session_inner(dir, store, caps, Some(&xdg_config_home), script)
+    session_inner(dir, store, Some(&xdg_config_home), script)
 }
 
-fn session_inner(
-    dir: &Path,
-    store: &Path,
-    caps: Option<&str>,
-    xdg_config_home: Option<&Path>,
-    script: &str,
-) -> Output {
+fn session_inner(dir: &Path, store: &Path, xdg_config_home: Option<&Path>, script: &str) -> Output {
     let mut cmd = crate::support::forgectl();
     cmd.current_dir(dir)
         .arg("--db")
         .arg(store)
         .arg("shell")
-        .env_remove("FORGECTL_CAPS")
         .env_remove("FORGECTL_AGENT")
         .env_remove("FORGECTL_TRUNK")
         .env_remove("FORGECTL_DB")
@@ -316,10 +301,6 @@ fn session_inner(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-
-    if let Some(caps) = caps {
-        cmd.env("FORGECTL_CAPS", caps);
-    }
 
     // Always isolate HOME/XDG_CONFIG_HOME, generating a fallback V1 mock config if none was provided.
     let xdg = if let Some(x) = xdg_config_home {
@@ -363,7 +344,6 @@ fn show_plan_json_carries_the_completion_fact_for_done_records_it_reports() {
     let out = session(
         &repo,
         &store,
-        None,
         "set-status done wontfix\nshow-plan --json\nexit\n",
     );
     assert!(out.status.success(), "{}", stderr(&out));
@@ -428,9 +408,10 @@ fn repo_and_store(name: &str) -> (PathBuf, PathBuf, PathBuf) {
 }
 
 /// The reproduction: `show-capabilities` at the prompt used to panic, and the
-/// shell's own help was advertising it at the time.
+/// shell's own help was advertising it at the time. The command is gone now:
+/// the prompt reports it as unknown, and the line after it still runs.
 #[test]
-fn show_capabilities_answers_at_the_prompt_instead_of_ending_the_session() {
+fn show_capabilities_at_the_prompt_is_unknown_and_the_session_goes_on() {
     let (root, repo, store) = repo_and_store("show-capabilities");
     let out = forgectl(
         &repo,
@@ -442,18 +423,12 @@ fn show_capabilities_answers_at_the_prompt_instead_of_ending_the_session() {
     let out = session(
         &repo,
         &store,
-        None,
         "show-capabilities\nadd-feature after \"a later problem\" feature/after\nexit\n",
     );
     let said = stdout(&out);
     assert!(
-        said.contains("FORGECTL_CAPS:"),
-        "the command has to actually answer, not merely not crash:\n{}",
-        said
-    );
-    assert!(
-        said.contains("replan"),
-        "and the answer is the same grant table the command line prints:\n{}",
+        said.contains("unrecognized subcommand 'show-capabilities'"),
+        "the prompt has to say the command is unknown:\n{}",
         said
     );
     assert!(
@@ -510,12 +485,9 @@ fn an_import_at_the_prompt_restores_the_plan_the_session_goes_on_saving() {
         "import {} --force\nadd-feature later \"a later problem\" feature/later\nexit\n",
         backup.display()
     );
-    // `plan`, not the default: `add-feature` after the import still needs it
-    // — granted explicitly here because setting `FORGECTL_CAPS` at all drops
-    // the unset-default grant. `import`'s own gate authority no longer comes
-    // from this variable at all (`flowd-gate-authority`): a real scratch
-    // flowd grants it instead.
-    let out = session_with_flowd_grant(&repo, &store, Some("plan"), &["import"], &script);
+    // `import` is gate-family: a real scratch flowd grants it
+    // (`flowd-gate-authority`).
+    let out = session_with_flowd_grant(&repo, &store, &["import"], &script);
     let said = stdout(&out);
     assert!(
         said.contains("Imported 1 feature(s)"),
@@ -545,12 +517,9 @@ fn an_import_at_the_prompt_restores_the_plan_the_session_goes_on_saving() {
 }
 
 /// **`flowd-gate-authority`.** The shell routes a gate-family line to
-/// flowd exactly the way `run()` routes the command line — `run_shell`
-/// never calls `check_capability` for one, since `$FORGECTL_CAPS` cannot
-/// grant `gate` at all any more. With no flowd running (this test starts
-/// none), the refusal is the fixed "flowd is not running or not reachable"
-/// message (`docs/technical/daemon.md` §4), not the old
-/// `FORGECTL_CAPS=...,gate` etiquette. Checks both halves: the refusal names
+/// flowd exactly the way `run()` routes the command line. With no flowd
+/// running (this test starts none), the refusal is the fixed "flowd is not
+/// running or not reachable" message (`docs/technical/daemon.md` §4). Checks both halves: the refusal names
 /// the command, and — because a refusal inside the shell must not end the
 /// session — the line after it still runs and the feature it would have
 /// gated is untouched.
@@ -569,7 +538,6 @@ fn a_gate_command_at_the_prompt_is_refused_without_flowd_running() {
     let out = session_without_flowd(
         &repo,
         &store,
-        None,
         "set-ci auth --green true\n\
          add-feature after \"a later problem\" feature/after\n\
          exit\n",
@@ -618,12 +586,10 @@ fn an_import_with_no_file_refuses_rather_than_eating_the_session() {
     // A real scratch flowd grants `import` so this exercises `import`'s own
     // "stdin is the command stream" refusal rather than the gate authority
     // check ahead of it — `import` has needed gate authority since
-    // `gate-sha-binding`, now entirely off `$FORGECTL_CAPS`
-    // (`flowd-gate-authority`).
+    // `gate-sha-binding` (`flowd-gate-authority`).
     let out = session_with_flowd_grant(
         &repo,
         &store,
-        Some("plan"),
         &["import"],
         "import\nadd-feature after \"a later problem\" feature/after\nexit\n",
     );
@@ -669,7 +635,6 @@ fn a_failed_set_ci_command_ends_the_command_not_the_session() {
     let out = session(
         &root,
         &store,
-        None,
         "add-feature keepme \"unsaved work\" feature/keepme\n\
          set-ci-command \"cargo test\"\n\
          add-feature after \"a later problem\" feature/after\n\
@@ -745,7 +710,7 @@ fn every_command_the_shell_lists_returns_to_the_prompt() {
     );
     assert_eq!(out.status.code(), Some(0), "stderr:\n{}", stderr(&out));
 
-    let listing = stdout(&session(&repo, &store, None, "help\nexit\n"));
+    let listing = stdout(&session(&repo, &store, "help\nexit\n"));
     let listed: Vec<&str> = listing
         .lines()
         .filter_map(|line| line.strip_prefix("  "))
@@ -766,9 +731,7 @@ fn every_command_the_shell_lists_returns_to_the_prompt() {
     script.push_str(SENTINEL);
     script.push_str("\nexit\n");
 
-    // `all`, because a capability refusal is answered before dispatch: without
-    // it the replan-gated commands never reach the arm this is sweeping.
-    let out = session(&repo, &store, Some("all"), &script);
+    let out = session(&repo, &store, &script);
     let said = stdout(&out);
     let complained = stderr(&out);
     for shape in ["panicked at", "entered unreachable code"] {
@@ -940,7 +903,7 @@ fn workflow_convert_answers_at_the_prompt_and_writes_nothing() {
         "name: demo\nsteps:\n  - id: a\n    run: echo hi\n",
     )
     .unwrap();
-    let listing = stdout(&session(&repo, &store, None, "help\nexit\n"));
+    let listing = stdout(&session(&repo, &store, "help\nexit\n"));
     assert!(
         listing
             .lines()
@@ -951,7 +914,6 @@ fn workflow_convert_answers_at_the_prompt_and_writes_nothing() {
     let out = session(
         &repo,
         &store,
-        Some(""),
         "workflow-convert wf.yml --preview\nworkflow-convert missing.yml\nadd-feature after \"later\" feature/after\nexit\n",
     );
     let said = stdout(&out);

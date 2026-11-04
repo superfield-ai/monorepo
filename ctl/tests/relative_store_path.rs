@@ -48,15 +48,13 @@ fn scratch(name: &str) -> PathBuf {
 ///
 /// `FORGECTL_DB` is unset because it is the environment layer of the very key
 /// under test: a developer with one exported would otherwise run these tests
-/// against their own plan. `FORGECTL_CAPS` is unset because a capability
-/// refusal exits 3, which is not the failure being measured, and
-/// `FORGECTL_AGENT` because a claim is not either.
+/// against their own plan. `FORGECTL_AGENT` is unset because a claim is not
+/// the thing being measured either.
 fn forgectl(cwd: &Path, args: &[&str]) -> Output {
     crate::support::forgectl()
         .args(args)
         .current_dir(cwd)
         .env_remove("FORGECTL_DB")
-        .env_remove("FORGECTL_CAPS")
         .env_remove("FORGECTL_AGENT")
         .env("FORGECTL_NODE_KEY_PATH", support::absent_node_key())
         .output()

@@ -41,10 +41,7 @@ fn sh(dir: &Path, script: &str) {
     );
 }
 
-/// One `forgectl` invocation, with the ambient environment cleared. `FORGECTL_CAPS`
-/// is granted rather than removed because `set-parallel-safe` needs `replan`,
-/// and a capability refusal standing in for the behaviour under test is
-/// exactly the false green this file exists to avoid.
+/// One `forgectl` invocation, with the ambient environment cleared.
 fn forgectl(dir: &Path, store: &Path, args: &[&str]) -> Output {
     let out = crate::support::forgectl()
         .current_dir(dir)
@@ -54,7 +51,6 @@ fn forgectl(dir: &Path, store: &Path, args: &[&str]) -> Output {
         .env_remove("FORGECTL_AGENT")
         .env_remove("FORGECTL_TRUNK")
         .env_remove("FORGECTL_DB")
-        .env("FORGECTL_CAPS", "all")
         .env(
             "FORGECTL_STATE_DIR",
             store
@@ -88,7 +84,6 @@ fn forgectl_any_status(dir: &Path, store: &Path, args: &[&str]) -> Output {
         .env_remove("FORGECTL_AGENT")
         .env_remove("FORGECTL_TRUNK")
         .env_remove("FORGECTL_DB")
-        .env("FORGECTL_CAPS", "all")
         .env(
             "FORGECTL_STATE_DIR",
             store

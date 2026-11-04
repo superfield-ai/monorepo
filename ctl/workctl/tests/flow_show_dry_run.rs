@@ -7,7 +7,7 @@
 //! real `docker ps` evidence that a dry-run request, granted or refused,
 //! never adds a `flowd.run`-labeled container.
 //!
-//! No `$FORGECTL_CAPS`/gate policy needed anywhere here: `flow show` only
+//! No gate policy needed anywhere here: `flow show` only
 //! ever sends flowd a `run_step` request with `dry_run: true`, never a
 //! `gate` request.
 

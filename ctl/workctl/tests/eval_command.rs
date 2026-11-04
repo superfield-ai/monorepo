@@ -27,7 +27,6 @@ fn workctl(cwd: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_workctl"))
         .current_dir(cwd)
         .env_remove("FORGECTL_AGENT")
-        .env_remove("FORGECTL_CAPS")
         .args(["--db"])
         .arg(cwd.join("plan.db"))
         .args(args)

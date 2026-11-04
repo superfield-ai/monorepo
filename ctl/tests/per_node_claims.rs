@@ -301,7 +301,6 @@ fn release_agent_claims_only_touches_the_named_agent() {
             // from another on the same node, which `Node::forgectl` does not
             // offer since it always clears the variable (see
             // `tests/support/multinode.rs`).
-            .env_remove("FORGECTL_CAPS")
             .env_remove("FORGECTL_TRUNK")
             .env_remove("FORGECTL_DB")
             .env("FORGECTL_NODE_KEY_PATH", &alice.key_path)

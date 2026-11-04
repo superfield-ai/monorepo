@@ -502,7 +502,7 @@ fn forgectl_caps_all_with_no_flowd_policy_refuses_the_same_request_that_a_policy
         "trunk": "main",
     });
 
-    // No policy at all: refused (`Refused`); `FORGECTL_CAPS` is never read here.
+    // No policy at all: refused (`Refused`); the caller's environment is never read here.
     let without_policy = GateContext::default();
     let refused = resolve_gate(req.clone(), &without_policy, &log_root, 1000, 1, 0);
     assert!(matches!(

@@ -30,26 +30,12 @@ fn scratch(name: &str) -> PathBuf {
     root
 }
 
-/// Run `forgectl --db <store> <args…>`, capabilities defaulted so the
-/// commands under test are actually granted, unless a test overrides them.
+/// Run `forgectl --db <store> <args…>`.
 fn forgectl(store: &Path, args: &[&str]) -> Output {
     crate::support::forgectl()
         .arg("--db")
         .arg(store)
         .args(args)
-        .env_remove("FORGECTL_CAPS")
-        .env_remove("FORGECTL_AGENT")
-        .env("FORGECTL_NODE_KEY_PATH", support::absent_node_key())
-        .output()
-        .expect("the forgectl binary must be runnable")
-}
-
-fn forgectl_with_caps(store: &Path, args: &[&str], caps: &str) -> Output {
-    crate::support::forgectl()
-        .arg("--db")
-        .arg(store)
-        .args(args)
-        .env("FORGECTL_CAPS", caps)
         .env_remove("FORGECTL_AGENT")
         .env("FORGECTL_NODE_KEY_PATH", support::absent_node_key())
         .output()
@@ -58,10 +44,6 @@ fn forgectl_with_caps(store: &Path, args: &[&str], caps: &str) -> Output {
 
 fn stdout(out: &Output) -> String {
     String::from_utf8_lossy(&out.stdout).into_owned()
-}
-
-fn all_output(out: &Output) -> String {
-    String::from_utf8_lossy(&out.stderr).into_owned() + &stdout(out)
 }
 
 /// A store holding one scratch group with a feature already assigned to it,
@@ -355,57 +337,6 @@ fn an_unknown_group_id_is_named_in_the_refusal_for_all_three_commands() {
     assert!(
         shown.contains("Group: scratch-grp (Old Name)"),
         "an unknown id disturbed the real group: {}",
-        shown
-    );
-
-    let _ = std::fs::remove_dir_all(&root);
-}
-
-/// Criterion 7, at the process boundary: these are `plan`-capability edits —
-/// matching `add-group`/`group-add-feature`, not the `replan` gate used for
-/// structural rewiring like `group-remove-feature` — so a caller holding some
-/// other capability is refused, exits 3, and is told what to grant.
-#[test]
-fn a_caller_without_the_plan_capability_is_refused_for_all_three_commands() {
-    let (root, store) = store_with_a_scratch_group("caps");
-
-    for args in [
-        vec!["set-group-name", "scratch-grp", "x"],
-        vec!["set-group-goal", "scratch-grp", "x"],
-        vec!["set-group-completion", "scratch-grp", "--completion", "any"],
-    ] {
-        let out = forgectl_with_caps(&store, &args, "spec");
-        let said = all_output(&out);
-        assert_eq!(out.status.code(), Some(3), "{:?}: {}", args, said);
-        assert!(
-            said.contains(args[0]) && said.contains("plan"),
-            "{:?}: the refusal names neither the command nor the capability: {}",
-            args,
-            said
-        );
-    }
-
-    let shown = stdout(&forgectl(&store, &["show-group", "scratch-grp"]));
-    assert!(
-        shown.contains("Group: scratch-grp (Old Name)")
-            && shown.contains("Goal: the old goal, now stale")
-            && shown.contains("Completion: AllChildrenDone"),
-        "a refused caller still edited the group: {}",
-        shown
-    );
-
-    // And granted `plan` (without `spec`), each command succeeds — proving
-    // the refusal above was about the capability, not some other mistake.
-    let out = forgectl_with_caps(
-        &store,
-        &["set-group-name", "scratch-grp", "Granted Name"],
-        "plan",
-    );
-    assert!(out.status.success(), "{}", all_output(&out));
-    let shown = stdout(&forgectl(&store, &["show-group", "scratch-grp"]));
-    assert!(
-        shown.contains("Group: scratch-grp (Granted Name)"),
-        "granting plan did not let the edit through: {}",
         shown
     );
 

@@ -50,21 +50,17 @@ fn assert_ok(out: &Output, what: &str) {
     );
 }
 
-/// [`multinode::Node::forgectl`], with `FORGECTL_CAPS` granted — needed for
-/// `add-dependency`, which the `replan` capability gates. `Node::forgectl`
-/// itself always strips `FORGECTL_CAPS`, which is right for every other
-/// command in this file; this is the one command here that needs it back.
+/// [`multinode::Node::forgectl`] for `add-dependency`, which the `replan`
+/// capability gated until 4 November 2026.
 fn forgectl_with_replan(node: &multinode::Node, args: &[&str]) -> Output {
     crate::support::forgectl()
         .current_dir(&node.code_dir)
         .arg("--db")
         .arg(&node.plan_store)
         .args(args)
-        .env_remove("FORGECTL_CAPS")
         .env_remove("FORGECTL_AGENT")
         .env_remove("FORGECTL_TRUNK")
         .env_remove("FORGECTL_DB")
-        .env("FORGECTL_CAPS", "spec,plan,replan")
         .env("FORGECTL_NODE_KEY_PATH", &node.key_path)
         .output()
         .expect("the forgectl binary must be runnable")

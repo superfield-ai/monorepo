@@ -31,20 +31,16 @@ fn git(dir: &Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&o.stdout).trim().to_string()
 }
 
-fn forgectl(_root: &Path, repo: &Path, store: &Path, caps: Option<&str>, args: &[&str]) -> Output {
+fn forgectl(_root: &Path, repo: &Path, store: &Path, args: &[&str]) -> Output {
     let mut cmd = support::forgectl();
     cmd.current_dir(repo)
         .arg("--db")
         .arg(store)
         .args(args)
-        .env_remove("FORGECTL_CAPS")
         .env_remove("FORGECTL_AGENT")
         .env_remove("FORGECTL_CI_COMMAND")
         .env_remove("FORGECTL_DB")
         .env("FORGECTL_NODE_KEY_PATH", support::absent_node_key());
-    if let Some(c) = caps {
-        cmd.env("FORGECTL_CAPS", c);
-    }
     cmd.output().unwrap()
 }
 
@@ -114,13 +110,7 @@ fn show_feature_names_the_recorded_backend_and_uid() {
     let old_sha = git(&repo, &["rev-parse", "HEAD"]);
     let store = root.join("proj.plan");
     for (id, branch) in [("new", "new"), ("old", "old")] {
-        let o = forgectl(
-            &root,
-            &repo,
-            &store,
-            Some("plan"),
-            &["add-feature", id, "work", branch],
-        );
+        let o = forgectl(&root, &repo, &store, &["add-feature", id, "work", branch]);
         assert!(o.status.success(), "add-feature: {o:?}");
     }
     let mut db = forge_core::Database::load(&store).unwrap();
@@ -141,24 +131,12 @@ fn show_feature_names_the_recorded_backend_and_uid() {
     .unwrap();
     forge_core::plan::results::write_step_result(&store, &record(&old_sha, None)).unwrap();
 
-    let line = ci_line(&forgectl(
-        &root,
-        &repo,
-        &store,
-        None,
-        &["show-feature", "new"],
-    ));
+    let line = ci_line(&forgectl(&root, &repo, &store, &["show-feature", "new"]));
     assert!(
         line.ends_with(" sandbox=docker uid=1003 gid=1004"),
         "{line}"
     );
-    let line = ci_line(&forgectl(
-        &root,
-        &repo,
-        &store,
-        None,
-        &["show-feature", "old"],
-    ));
+    let line = ci_line(&forgectl(&root, &repo, &store, &["show-feature", "old"]));
     assert!(line.ends_with(" sandbox=unrecorded"), "{line}");
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -178,13 +156,7 @@ fn show_feature_prints_the_failing_checks_the_class_and_both_attempts() {
     git(&repo, &["commit", "-q", "-m", "manifest"]);
     let sha = git(&repo, &["rev-parse", "HEAD"]);
     let store = root.join("proj.plan");
-    let o = forgectl(
-        &root,
-        &repo,
-        &store,
-        Some("plan"),
-        &["add-feature", "red", "work", "red"],
-    );
+    let o = forgectl(&root, &repo, &store, &["add-feature", "red", "work", "red"]);
     assert!(o.status.success(), "add-feature: {o:?}");
     let mut db = forge_core::Database::load(&store).unwrap();
     let f = db.features.get_mut("red").unwrap();
@@ -219,7 +191,7 @@ fn show_feature_prints_the_failing_checks_the_class_and_both_attempts() {
     ];
     forge_core::plan::results::write_step_result(&store, &r).unwrap();
 
-    let o = forgectl(&root, &repo, &store, None, &["show-feature", "red"]);
+    let o = forgectl(&root, &repo, &store, &["show-feature", "red"]);
     let line = ci_line(&o);
     assert!(line.contains(" infrastructure=lost "), "{line}");
     assert!(!line.contains("interrupted=true"), "{line}");

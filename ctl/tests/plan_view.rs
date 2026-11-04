@@ -42,9 +42,7 @@ fn ready_list_is_the_forges_ordering_not_a_local_one() {
 fn show_plan_is_ungated_and_read_only() {
     let cmd = Commands::ShowPlan { json: false };
 
-    assert_eq!(required_capability(&cmd), None);
-
-    assert!(check_capability(&cmd, &[], None).is_ok());
+    assert!(!is_gate_command(&cmd));
 }
 
 #[test]
@@ -164,9 +162,7 @@ fn tree_status_is_ungated_and_read_only() {
             json: false,
         },
     ] {
-        assert_eq!(required_capability(&cmd), None);
-
-        assert!(check_capability(&cmd, &[], None).is_ok());
+        assert!(!is_gate_command(&cmd));
     }
 }
 

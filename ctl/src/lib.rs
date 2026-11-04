@@ -1283,8 +1283,6 @@ pub enum Commands {
     },
     /// Show the effective trunk branch (main if unset)
     ShowDefaultBranch,
-    /// Show which capabilities this caller holds and what they unlock
-    ShowCapabilities,
     /// Read the approved gate policy from a trunk ref and print the
     /// `pinned_policy:` YAML block a flowd project entry takes
     /// (`policy-pinned-manifest-wiring`). Never reads the working tree.
@@ -1944,22 +1942,12 @@ pub enum NodeCommands {
     },
 }
 
-// --- Capabilities ---
+// --- Gate classification ---
 //
-// Some commands re-wire the plan itself rather than record what happened to it.
-// Those are gated behind a capability the caller has to present, so that an
-// agent handed a single feature to implement cannot quietly reorder the DAG it
-// was handed a slice of.
-//
-// Capabilities come from $FORGECTL_CAPS (comma- or space-separated). The value
-// `all` grants everything. Leaving the variable UNSET grants the default set
-// (`spec` + `plan`) so ordinary work needs no setup; setting it to the empty
-// string grants nothing, which is the read-only posture.
-//
-// This is a guardrail, not a security boundary: any caller that can set its own
-// environment can grant itself `replan`. The point is that doing so is an
-// explicit, greppable act rather than an accident. $FORGECTL_AGENT, if set, is
-// carried into the refusal message so the log says who was refused.
+// forgectl gates no plan edit. The `spec`/`plan`/`replan` capability families
+// were removed on 4 November 2026 (owner decision, docs/engineering-strategy.md
+// "Capabilities"): any caller could grant them to itself, so they protected
+// nothing. The gate-family commands are still decided by flowd's policy file.
 include!("fragments/capabilities.rs");
 include!("fragments/gate.rs");
 /// Run one command without terminating the caller's process.

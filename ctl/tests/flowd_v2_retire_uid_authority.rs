@@ -584,7 +584,6 @@ fn run_gate(dir: &Path, global_yaml: &str) -> Output {
         .current_dir(dir)
         .env("HOME", dir)
         .env("XDG_CONFIG_HOME", &xdg)
-        .env_remove("FORGECTL_CAPS")
         .env_remove("FORGECTL_AGENT")
         .env_remove("FORGECTL_DB")
         .env_remove("FLOWD_SOCKET")

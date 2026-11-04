@@ -5,8 +5,7 @@
 //! (`forge_core::barrier`). `add-barrier --from-group` *copies* the group's
 //! descendant feature ids at that moment; nothing here, and nothing in the
 //! core, reads the group again on the barrier's behalf. The mutating verbs
-//! are `replan`-gated, like `add-dependency`, because they re-wire what may
-//! run when.
+//! re-wire what may run when, the same as `add-dependency`.
 
 use std::collections::BTreeSet;
 

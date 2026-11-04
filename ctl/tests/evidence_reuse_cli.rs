@@ -33,20 +33,16 @@ fn git(dir: &Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&o.stdout).trim().to_string()
 }
 
-fn forgectl(repo: &Path, store: &Path, caps: Option<&str>, args: &[&str]) -> Output {
+fn forgectl(repo: &Path, store: &Path, args: &[&str]) -> Output {
     let mut cmd = support::forgectl();
     cmd.current_dir(repo)
         .arg("--db")
         .arg(store)
         .args(args)
-        .env_remove("FORGECTL_CAPS")
         .env_remove("FORGECTL_AGENT")
         .env_remove("FORGECTL_CI_COMMAND")
         .env_remove("FORGECTL_DB")
         .env("FORGECTL_NODE_KEY_PATH", support::absent_node_key());
-    if let Some(c) = caps {
-        cmd.env("FORGECTL_CAPS", c);
-    }
     cmd.output().unwrap()
 }
 
@@ -78,12 +74,7 @@ fn show_feature_and_the_report_print_the_shadow_record_and_activate_nothing() {
     git(&repo, &["commit", "-q", "-m", "manifest"]);
     let sha = git(&repo, &["rev-parse", "HEAD"]);
     let store = root.join("proj.plan");
-    let o = forgectl(
-        &repo,
-        &store,
-        Some("plan"),
-        &["add-feature", "x", "work", "x"],
-    );
+    let o = forgectl(&repo, &store, &["add-feature", "x", "work", "x"]);
     assert!(o.status.success(), "add-feature: {o:?}");
     let mut db = forge_core::Database::load(&store).unwrap();
     db.features.get_mut("x").unwrap().branch_sha = Some(sha.clone());
@@ -124,7 +115,7 @@ fn show_feature_and_the_report_print_the_shadow_record_and_activate_nothing() {
     };
     forge_core::plan::results::write_beside(&store, &key(&sha), RECORD_FILE, &record).unwrap();
 
-    let shown = forgectl(&repo, &store, None, &["show-feature", "x"]);
+    let shown = forgectl(&repo, &store, &["show-feature", "x"]);
     let text = String::from_utf8_lossy(&shown.stdout);
     assert!(
         text.contains(
@@ -141,7 +132,7 @@ fn show_feature_and_the_report_print_the_shadow_record_and_activate_nothing() {
         "{text}"
     );
 
-    let report = forgectl(&repo, &store, None, &["ci", "evidence-reuse"]);
+    let report = forgectl(&repo, &store, &["ci", "evidence-reuse"]);
     assert!(report.status.success(), "{report:?}");
     let text = String::from_utf8_lossy(&report.stdout);
     assert!(

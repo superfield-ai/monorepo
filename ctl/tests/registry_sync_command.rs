@@ -16,7 +16,6 @@ fn run(args: &[&str]) -> Output {
         .arg(dir.join("proj.plan"))
         .args(args)
         .env_remove("FORGECTL_AGENT")
-        .env_remove("FORGECTL_CAPS")
         .output()
         .expect("the forgectl binary must be runnable")
 }

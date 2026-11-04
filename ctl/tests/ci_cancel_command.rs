@@ -39,7 +39,6 @@ fn forgectl_cmd(repo: &Path, xdg: &Path, args: &[&str]) -> Command {
         .arg(repo.join("proj.plan"))
         .args(args)
         .env_remove("FORGECTL_AGENT")
-        .env_remove("FORGECTL_CAPS")
         .env("XDG_CONFIG_HOME", xdg);
     cmd
 }

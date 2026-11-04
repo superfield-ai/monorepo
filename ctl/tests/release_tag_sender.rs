@@ -118,13 +118,11 @@ fn a_flowd_that_predates_release_tag_is_refused_by_name_not_reported_as_tagged()
 }
 
 #[test]
-fn release_tag_is_gate_family_and_forgectl_caps_never_grant_it() {
+fn release_tag_is_gate_family() {
     let cmd = Commands::ReleaseTag {
         group: "web".into(),
         tag_version: "1.0.0".into(),
         sha: None,
     };
-    assert_eq!(required_capability(&cmd), Some(Capability::Gate));
-    let default = parse_caps(None).unwrap();
-    assert!(check_capability(&cmd, &default, None).is_err());
+    assert!(is_gate_command(&cmd));
 }

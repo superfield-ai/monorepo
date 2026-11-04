@@ -46,36 +46,26 @@ fn scratch(name: &str) -> PathBuf {
     root
 }
 
-/// Run `forgectl --db <store> <args…>` with a clean environment: an inherited
-/// `FORGECTL_CAPS` would let a capability refusal (3) stand in for the thing
-/// under test.
+/// Run `forgectl --db <store> <args…>` with a clean environment.
 fn forgectl(store: &Path, args: &[&str]) -> Output {
     crate::support::forgectl()
         .arg("--db")
         .arg(store)
         .args(args)
-        .env_remove("FORGECTL_CAPS")
         .env_remove("FORGECTL_AGENT")
         .env("FORGECTL_NODE_KEY_PATH", support::absent_node_key())
         .output()
         .expect("the forgectl binary must be runnable")
 }
 
-/// [`forgectl`] with the `gate` capability granted, which `merge-feature`
-/// requires since `gate-sha-binding`. Kept separate so every other call in
-/// this file still exercises the default (ungated) grant.
-/// `flowd-gate-authority`: `merge-feature` no longer needs any
-/// `$FORGECTL_CAPS` grant at all — the two tests calling this both hit the
-/// readiness refusal (`check_merge_ready`) before flowd is ever asked, so
-/// there is nothing left for this helper to grant locally, and
-/// `FORGECTL_CAPS=gate` would now be a rejected, unknown token (exit 2)
-/// rather than the exit this file's own tests are about.
+/// [`forgectl`] for `merge-feature`, a gate-family command. The two tests
+/// calling this both hit the readiness refusal (`check_merge_ready`) before
+/// flowd is ever asked, so nothing needs granting here.
 fn forgectl_gate(store: &Path, args: &[&str]) -> Output {
     crate::support::forgectl()
         .arg("--db")
         .arg(store)
         .args(args)
-        .env_remove("FORGECTL_CAPS")
         .env_remove("FORGECTL_AGENT")
         .env("FORGECTL_NODE_KEY_PATH", support::absent_node_key())
         .output()
@@ -90,7 +80,6 @@ fn forgectl_in(dir: &Path, store: &Path, args: &[&str]) -> Output {
         .arg("--db")
         .arg(store)
         .args(args)
-        .env_remove("FORGECTL_CAPS")
         .env_remove("FORGECTL_AGENT")
         .env("FORGECTL_NODE_KEY_PATH", support::absent_node_key())
         .output()
@@ -273,23 +262,13 @@ fn an_inspection_of_an_unknown_id_is_refused_rather_than_answered() {
 /// already spends, or it carries no information.
 ///
 /// 1 is a dirty trunk and the ordinary failure, 2 is a bad invocation, 3 is a
-/// capability refusal, 4 and 5 are the save outcomes, 128 is "the question
-/// does not apply here". This pins the two reachable without a git repository
-/// and asserts the rest by construction.
+/// flowd gate refusal, 4 and 5 are the save outcomes, 128 is "the question
+/// does not apply here". This pins the one reachable without a git repository
+/// or a flowd and asserts the rest by construction.
 #[test]
 fn the_refusal_code_does_not_collide_with_the_codes_already_in_use() {
     let root = scratch("collide");
     let store = root.join("proj.plan");
-
-    let capability = crate::support::forgectl()
-        .arg("--db")
-        .arg(&store)
-        .args(["add-feature", "a", "a problem", "feature/a"])
-        .env("FORGECTL_CAPS", "")
-        .env("FORGECTL_NODE_KEY_PATH", support::absent_node_key())
-        .output()
-        .expect("the forgectl binary must be runnable");
-    assert_eq!(capability.status.code(), Some(3));
 
     let usage = forgectl(&store, &["no-such-command"]);
     assert_eq!(code(&usage), 2, "a bad invocation is 2");
@@ -358,7 +337,6 @@ fn a_tree_status_inside_the_shell_does_not_end_the_session() {
         .arg("--db")
         .arg(&store)
         .arg("shell")
-        .env_remove("FORGECTL_CAPS")
         .env_remove("FORGECTL_AGENT")
         .env("FORGECTL_NODE_KEY_PATH", support::absent_node_key())
         .stdin(std::process::Stdio::piped())

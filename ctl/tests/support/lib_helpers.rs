@@ -313,36 +313,8 @@ pub fn ci_log_fixture(name: &str) -> (PathBuf, PathBuf) {
     (state, root)
 }
 
-pub fn footer_families() -> std::collections::BTreeMap<String, Capability> {
-    let mut out = std::collections::BTreeMap::new();
-    let mut family: Option<Capability> = None;
-    for line in capability_footer_lines(&parse_caps(None).unwrap(), None) {
-        match line.strip_prefix("  ") {
-            Some(rest) if !rest.starts_with("  ") => {
-                family = Capability::parse(rest.split(' ').next().unwrap_or(""));
-            }
-            _ => {
-                let Some(cap) = family else { continue };
-                for name in line.split(',') {
-                    let name = name.trim();
-                    if !name.is_empty() {
-                        out.insert(name.to_string(), cap);
-                    }
-                }
-            }
-        }
-    }
-    out
-}
-
-pub fn footer_heading(lines: &[String], cap: Capability) -> String {
-    lines
-        .iter()
-        .find(|l| l.starts_with(&format!("  {} ", cap.as_str())))
-        .unwrap_or_else(|| panic!("the footer has no {} heading", cap.as_str()))
-        .clone()
-}
-
+/// Every command the removed `spec`/`plan`/`replan` families used to gate, one
+/// value each, for tests proving none of them is gate-family any more.
 pub fn every_gated_command() -> Vec<Commands> {
     vec![
         Commands::AddDependency {
