@@ -1329,31 +1329,59 @@ fn retention_and_rotation_are_explicit_gaps_and_never_other_bytes() {
     drop(logs);
 
     // Another reader drives publication to the end of the run, which prunes
-    // the public segments the first position is in.
-    let (ahead, _) = c
-        .log_stream(
-            &inc,
-            LogCursor {
-                segment: 0,
-                offset: 0,
-            },
-            None,
-            StreamRequest {
-                buffer: 32,
-                deadline: Duration::from_secs(20),
-            },
-        )
-        .expect("open the second log stream");
-    // Read to the run's last line, so publication is finished. Stopping
-    // short let the workload publish on and prune again after the gap below
-    // was read, so the position it named was itself gone by the time it was
-    // resumed (`tests-flaky-under-load-round-two`: under load the resume got
-    // `public-pruned` with an earliest one segment further on).
-    let (text, gaps) = read_until(&ahead, "line-200 ", Duration::from_secs(30));
-    drop(ahead);
+    // the public segments the first position is in. It reads to the last
+    // line publication will release while the workload sleeps: the daemon
+    // here holds back the last FASTENV_WS_OVERLAP (64) bytes of a capture
+    // that is still open, which is all of line-200 and the end of line-199,
+    // so line-198 is the last one published. Once it is read, nothing is
+    // left to publish and nothing more is pruned. (Waiting for line-200, as
+    // `tests-flaky-under-load-round-two` did, never ended: it ran out its
+    // 30 s, or stopped at a gap with publication still running.)
+    //
+    // Under load the workload can outrun this reader by more than the 1024
+    // byte public bound between two of its turns. Retention then prunes the
+    // reader's own position, and its stream ends with a public-pruned gap.
+    // The protocol's answer to that gap is to resume at the earliest position
+    // it names, which is what a client does. Stopping at that gap left
+    // publication unfinished, so the workload published on and pruned the
+    // position the gap below names before it was resumed.
+    const LAST_PUBLISHED: &str = "line-198 ";
+    let mut text = String::new();
+    let mut from = LogCursor {
+        segment: 0,
+        offset: 0,
+    };
+    let until = Instant::now() + Duration::from_secs(30);
+    while Instant::now() < until && !text.contains(LAST_PUBLISHED) {
+        let (ahead, _) = c
+            .log_stream(
+                &inc,
+                from,
+                None,
+                StreamRequest {
+                    buffer: 32,
+                    deadline: Duration::from_secs(20),
+                },
+            )
+            .expect("open the second log stream");
+        loop {
+            match ahead.next(Duration::from_millis(100)) {
+                Next::Item(StreamItem::Item(chunk)) => text.push_str(&chunk.text),
+                Next::Item(StreamItem::LogGap { kind, earliest, .. }) => {
+                    assert_eq!(kind, "public-pruned", "the only gap here is retention");
+                    from = earliest;
+                }
+                Next::Item(_) | Next::Idle => {}
+                Next::End(_) => break,
+            }
+            if text.contains(LAST_PUBLISHED) || Instant::now() >= until {
+                break;
+            }
+        }
+    }
     assert!(
-        !text.is_empty(),
-        "the second reader was served the retained stream: {gaps:?}"
+        text.contains(LAST_PUBLISHED),
+        "the second reader read publication to its end"
     );
 
     // The position the first reader held is behind retention now. It is
