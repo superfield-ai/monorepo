@@ -36,7 +36,7 @@
 //! The source is blocking, like `melt-pg` and the IMAP adapter. Each `HttpApiSource` owns a single-threaded tokio
 //! runtime and blocks on it, so it must be called from a blocking thread, never from inside an async task.
 
-use crate::runner::{escape_component, Config};
+use crate::config::{escape_component, Config};
 use crate::source::{Cursor, Fetched, Item, Source, SourceError};
 use melt_core::Redacted;
 use melt_http::{Bytes, Client, ClientError, Method};
