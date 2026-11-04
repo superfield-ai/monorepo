@@ -10,6 +10,7 @@
 pub mod fixtures;
 pub mod lint;
 pub mod shape;
+pub mod socket;
 
 pub use fixtures::{check_dir, record, Fixture, Problem, Recorded, Replay};
 pub use shape::{drift, shape_of, Drift};

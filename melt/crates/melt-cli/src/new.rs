@@ -68,6 +68,12 @@ const PR_TEMPLATE: &str = include_str!("../templates/PULL_REQUEST_TEMPLATE.md");
 /// `--ci forgectl`: forgectl's repository config and the gate script its `ci.command` runs, in place of `.github/`.
 const FORGECTL_CONFIG: &str = include_str!("../templates/forgectl.yaml");
 const CI_GATES: &str = include_str!("../templates/ci-gates.sh");
+/// The canonical record of the Melt consumer CI image per melt release tag (`docs/design/consumer-ci.md`). `melt new
+/// --ci forgectl` reads its table, so the doc a consumer copies from and the scaffold never disagree.
+const CONSUMER_CI_DOC: &str = include_str!("../../../docs/design/consumer-ci.md");
+/// The markers around the image table in `CONSUMER_CI_DOC`. `ci/publish-consumer-image.sh` writes rows between them.
+const IMAGES_BEGIN: &str = "<!-- consumer-ci-images:begin -->";
+const IMAGES_END: &str = "<!-- consumer-ci-images:end -->";
 /// The full deploy spec: initdb, postgres, seed, server and worker, ordered by `after`. `__NAME__` is the app name.
 const DEPLOY_SPEC: &str = include_str!("../templates/deploy.yaml");
 /// Step 1 of the first deploy: the database alone, with the same initdb and postgres entries as `DEPLOY_SPEC`.
@@ -126,6 +132,75 @@ const CRATES: [(&str, &str, &str, &[&str]); 5] = [
         &["melt-worker"],
     ),
 ];
+
+/// Every (melt release tag, digest-pinned image) row of the image table in `doc`, in table order. A row whose cells
+/// are not one backquoted tag and one backquoted image is skipped, so the header and divider rows never count.
+pub fn consumer_ci_images(doc: &str) -> Vec<(String, String)> {
+    let Some(start) = doc.find(IMAGES_BEGIN) else {
+        return Vec::new();
+    };
+    let rest = &doc[start + IMAGES_BEGIN.len()..];
+    let table = &rest[..rest.find(IMAGES_END).unwrap_or(rest.len())];
+    table
+        .lines()
+        .filter_map(|line| {
+            let cells: Vec<&str> = line
+                .trim()
+                .strip_prefix('|')?
+                .strip_suffix('|')?
+                .split('|')
+                .map(str::trim)
+                .collect();
+            let cell = |i: usize| -> Option<String> {
+                let c = cells.get(i)?.strip_prefix('`')?.strip_suffix('`')?;
+                (!c.is_empty()).then(|| c.to_string())
+            };
+            Some((cell(0)?, cell(1)?))
+        })
+        .collect()
+}
+
+/// Whether `image` names its content: `name@sha256:<64 hex>`, the form forgectl accepts for a pinned CI image.
+pub fn is_digest_pinned(image: &str) -> bool {
+    match image.rsplit_once("@sha256:") {
+        Some((name, hex)) => {
+            !name.is_empty() && hex.len() == 64 && hex.chars().all(|c| c.is_ascii_hexdigit())
+        }
+        None => false,
+    }
+}
+
+/// The consumer CI image recorded for the tag `melt` pins, from `doc`'s table. A rev pin, a tag with no row, or a row
+/// whose image is not pinned by digest has none: an image that can move is never written.
+pub fn consumer_ci_image_in(doc: &str, melt: &MeltSource) -> Option<String> {
+    let Pin::Tag(tag) = &melt.pin else {
+        return None;
+    };
+    consumer_ci_images(doc)
+        .into_iter()
+        .find(|(t, _)| t == tag)
+        .map(|(_, image)| image)
+        .filter(|image| is_digest_pinned(image))
+}
+
+/// [`consumer_ci_image_in`] over the canonical record, `docs/design/consumer-ci.md`.
+pub fn consumer_ci_image(melt: &MeltSource) -> Option<String> {
+    consumer_ci_image_in(CONSUMER_CI_DOC, melt)
+}
+
+/// `.forgectl.yaml` for `--ci forgectl`: the template, plus `ci.image` set to the consumer CI image of the pinned tag.
+/// With no recorded image the key is left out and a comment says where the image comes from, so forgectl refuses the
+/// run by naming `ci.image` rather than running an image nobody chose.
+fn forgectl_config(image: Option<&str>) -> String {
+    let mut out = FORGECTL_CONFIG.to_string();
+    match image {
+        Some(image) => out.push_str(&format!("  image: '{image}'\n")),
+        None => out.push_str(
+            "  # No Melt consumer CI image is recorded for this app's melt pin. Copy the one for your tag from\n  # melt/docs/design/consumer-ci.md into `image:` here, or set sandbox.image in ~/.config/forgectl/config.yaml.\n",
+        ),
+    }
+    out
+}
 
 /// The melt release tag that `melt new` pins by default: the newest `melt/v*` tag, which must sit on the monorepo trunk
 /// and have a section in `melt/CHANGELOG.md`. Move it to each new melt release tag (`docs/design/new.md`, Pinning).
@@ -315,7 +390,10 @@ fn files(
             );
         }
         CiMode::Forgectl => {
-            add(".forgectl.yaml".into(), FORGECTL_CONFIG.into());
+            add(
+                ".forgectl.yaml".into(),
+                forgectl_config(consumer_ci_image(melt).as_deref()),
+            );
             add("scripts/ci-gates.sh".into(), CI_GATES.into());
         }
     }
@@ -798,6 +876,94 @@ mod tests {
             );
         }
         let _ = fs::remove_dir_all(root.parent().unwrap());
+    }
+
+    /// A consumer-ci.md with one recorded image, in the shape the canonical doc and the publish script use.
+    const RECORD: &str = "# x\n\n<!-- consumer-ci-images:begin -->\n| Tag | Image |\n| --- | --- |\n| `melt/v2099.01.01` | `ghcr.io/superfield-ai/melt-ci@sha256:00000000000000000000000000000000000000000000000000000000000000aa` |\n<!-- consumer-ci-images:end -->\n";
+    const RECORDED: &str = "ghcr.io/superfield-ai/melt-ci@sha256:00000000000000000000000000000000000000000000000000000000000000aa";
+
+    fn tag(t: &str) -> MeltSource {
+        MeltSource {
+            pin: Pin::Tag(t.into()),
+            ..MeltSource::default()
+        }
+    }
+
+    /// `consumer-melt-ci-image`: the image for the pinned tag is the one the record names; a rev pin or an unrecorded
+    /// tag has none.
+    #[test]
+    fn the_consumer_ci_image_is_the_recorded_one_for_the_pinned_tag() {
+        assert_eq!(
+            consumer_ci_image_in(RECORD, &tag("melt/v2099.01.01")).as_deref(),
+            Some(RECORDED)
+        );
+        assert_eq!(consumer_ci_image_in(RECORD, &tag("melt/v2099.01.02")), None);
+        let rev = MeltSource {
+            pin: Pin::Rev("melt/v2099.01.01".into()),
+            ..MeltSource::default()
+        };
+        assert_eq!(consumer_ci_image_in(RECORD, &rev), None);
+        // A row whose image can move is never written.
+        let unpinned = RECORD.replace(RECORDED, "ghcr.io/superfield-ai/melt-ci:melt-v2099.01.01");
+        assert_eq!(
+            consumer_ci_image_in(&unpinned, &tag("melt/v2099.01.01")),
+            None
+        );
+        // Rows outside the markers are not records.
+        assert_eq!(
+            consumer_ci_images(&RECORD.replace("consumer-ci-images:begin", "x")),
+            Vec::<(String, String)>::new()
+        );
+    }
+
+    /// The forgectl config names the recorded image as `ci.image`, under `ci:`, and names none without a record.
+    #[test]
+    fn the_forgectl_config_writes_ci_image_for_the_pinned_tag() {
+        let with = forgectl_config(Some(RECORDED));
+        let after_ci = with.split("\nci:\n").nth(1).expect("a ci: section");
+        assert!(
+            after_ci.contains(&format!("\n  image: '{RECORDED}'\n")),
+            "{with}"
+        );
+        let without = forgectl_config(None);
+        assert!(!without.contains("\n  image:"), "{without}");
+        assert!(without.contains("docs/design/consumer-ci.md"), "{without}");
+    }
+
+    /// `melt new --ci forgectl` writes the image recorded for the tag it pins, through the real scaffold.
+    #[test]
+    fn forgectl_mode_scaffolds_the_recorded_image_of_its_pin() {
+        let root = scratch("forgectl-image").join("demo");
+        let melt = MeltSource::default();
+        generate_with(&root, "demo", &melt, true, CiMode::Forgectl).unwrap();
+        let config = fs::read_to_string(root.join(".forgectl.yaml")).unwrap();
+        match consumer_ci_image(&melt) {
+            Some(image) => assert!(
+                config.contains(&format!("  image: '{image}'\n")),
+                "{config}"
+            ),
+            None => assert!(!config.contains("  image:"), "{config}"),
+        }
+        let _ = fs::remove_dir_all(root.parent().unwrap());
+    }
+
+    /// Every row of the canonical record is a melt release tag with a digest-pinned image, once per tag.
+    #[test]
+    fn the_canonical_record_holds_digest_pinned_images_of_melt_tags() {
+        assert!(CONSUMER_CI_DOC.contains(IMAGES_BEGIN) && CONSUMER_CI_DOC.contains(IMAGES_END));
+        let rows = consumer_ci_images(CONSUMER_CI_DOC);
+        let mut tags: Vec<&str> = rows.iter().map(|(t, _)| t.as_str()).collect();
+        for (t, image) in &rows {
+            assert!(t.starts_with("melt/v"), "{t}");
+            assert!(is_digest_pinned(image), "{t}: {image}");
+        }
+        tags.sort();
+        tags.dedup();
+        assert_eq!(tags.len(), rows.len(), "a tag is recorded twice");
+        assert!(is_digest_pinned(RECORDED));
+        assert!(!is_digest_pinned(
+            "ghcr.io/superfield-ai/melt-ci:melt-v2099.01.01"
+        ));
     }
 
     #[test]

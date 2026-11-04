@@ -1,0 +1,64 @@
+#!/usr/bin/env bash
+# Build the Melt consumer CI image for one melt release tag, locally (`consumer-melt-ci-image`,
+# docs/design/consumer-ci.md). It publishes nothing: melt/ci/publish-consumer-image.sh does that.
+#
+#   melt/ci/build-consumer-image.sh <melt/vYYYY.MM.DD> [--name <image:tag>] [--at <branch-or-tag>]
+#
+# Run it from a monorepo checkout that holds the tag. It stages a build context under
+# ${MELT_CI_STAGING:-$HOME/tmp}, removed on exit:
+#   src/           `git archive` of the tag, which the image builds the melt CLI from
+#   monorepo.git/  a bare clone of the tag's history, which seeds cargo's git cache
+#   ci/            the tool pins next to this script (yq, cargo-deny)
+# The Dockerfile is this checkout's melt/ci/consumer.Dockerfile, so an older tag that predates it builds too.
+#
+# --name  the local image name (default melt-ci:<tag with / as ->).
+# --at    test builds only: build the commit at this branch or tag and label it <tag> inside the image and its git
+#         cache, without a real tag. The publish script refuses it.
+# Prints the built image id on the last line.
+set -euo pipefail
+
+usage() { echo "usage: build-consumer-image.sh <melt/vYYYY.MM.DD> [--name <image:tag>] [--at <branch-or-tag>]" >&2; exit 2; }
+tag=${1:-}
+[ -n "$tag" ] || usage
+shift
+name=""
+at=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --name) name=${2:?--name needs a value}; shift 2 ;;
+    --at) at=${2:?--at needs a value}; shift 2 ;;
+    *) usage ;;
+  esac
+done
+if ! [[ $tag =~ ^melt/v[0-9]{4}\.[0-9]{2}\.[0-9]{2}(-[a-z0-9.]+)?$ ]]; then
+  echo "build-consumer-image: '$tag' is not a melt release tag (melt/vYYYY.MM.DD)" >&2
+  exit 2
+fi
+
+here=$(cd "$(dirname "$0")" && pwd)
+repo=$(git -C "$here" rev-parse --show-toplevel)
+ref=${at:-$tag}
+if [ -z "$at" ]; then
+  git -C "$repo" rev-parse --verify -q "refs/tags/$tag" >/dev/null \
+    || { echo "build-consumer-image: tag $tag does not exist in $repo" >&2; exit 2; }
+fi
+commit=$(git -C "$repo" rev-parse --verify "$ref^{commit}")
+name=${name:-melt-ci:${tag//\//-}}
+
+staging_root=${MELT_CI_STAGING:-$HOME/tmp}
+mkdir -p "$staging_root"
+staging=$(mktemp -d "$staging_root/melt-consumer-image.XXXXXX")
+trap 'rm -rf "$staging"' EXIT
+
+mkdir -p "$staging/src" "$staging/ci"
+git -C "$repo" archive "$commit" | tar -x -C "$staging/src"
+cp "$here/yq.version" "$here/yq.sha256" "$here/cargo-deny.version" "$staging/ci/"
+# Full history, not --depth 1: cargo's git fetch refuses refs from a shallow source.
+git clone -q --bare --single-branch --branch "$ref" "file://$repo" "$staging/monorepo.git"
+git -C "$staging/monorepo.git" tag -f "$tag" "$commit" >/dev/null
+test "$(git -C "$staging/monorepo.git" rev-parse "refs/tags/$tag^{commit}")" = "$commit"
+
+echo "build-consumer-image: $tag at $commit as $name" >&2
+docker build -q -f "$here/consumer.Dockerfile" \
+  --build-arg "MELT_TAG=$tag" --build-arg "MELT_COMMIT=$commit" \
+  -t "$name" "$staging"

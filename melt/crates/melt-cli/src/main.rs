@@ -1,4 +1,4 @@
-//! `melt` command line. Today: `melt new`, `melt migrate`, `melt check` (the ledger and the architecture lints), `melt runbook validate|emit`, `melt new-upgrade`, `melt doctor`, `melt lint-tests`, `melt fixtures check`, and `melt telemetry top|findings|search|trace|explain|changes|metrics` (the agent reading surface), and `melt deploy` (a release as OCI images on `melt-runtime`).
+//! `melt` command line. Today: `melt --version`, `melt new`, `melt migrate`, `melt check` (the ledger and the architecture lints), `melt runbook validate|emit`, `melt new-upgrade`, `melt doctor`, `melt lint-tests`, `melt fixtures check`, and `melt telemetry top|findings|search|trace|explain|changes|metrics` (the agent reading surface), and `melt deploy` (a release as OCI images on `melt-runtime`).
 
 mod arch;
 mod compose;
@@ -49,9 +49,24 @@ fn check(root: &Path, strict: bool) -> Result<bool, String> {
     Ok(ok)
 }
 
+/// The melt release tag this binary was built at. The consumer CI image build sets `MELT_RELEASE_TAG` and
+/// `MELT_RELEASE_COMMIT` (`ci/consumer.Dockerfile`), so `melt --version` there names the image's tag. A build from a
+/// checkout sets neither and says `untagged`.
+fn version_line() -> String {
+    format!(
+        "melt {} ({})",
+        option_env!("MELT_RELEASE_TAG").unwrap_or("untagged"),
+        option_env!("MELT_RELEASE_COMMIT").unwrap_or("unknown commit")
+    )
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
+        Some("--version") | Some("-V") => {
+            println!("{}", version_line());
+            ExitCode::SUCCESS
+        }
         Some("check") => {
             let strict = args.iter().any(|a| a == "--strict");
             let findings = arch::check_all(Path::new("."));
@@ -400,6 +415,12 @@ fn run_new(rest: &[String]) -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    if ci == new::CiMode::Forgectl && new::consumer_ci_image(&melt).is_none() {
+        eprintln!(
+            "warning: no Melt consumer CI image is recorded for this melt pin, so .forgectl.yaml names no ci.image; \
+             copy one from melt/docs/design/consumer-ci.md before forgectl runs CI"
+        );
+    }
     match (&parsed.name, &parsed.adopt) {
         (Some(name), _) => {
             if !new::valid_name(name) {
@@ -494,6 +515,13 @@ fn lock_new_app(root: &Path) {
 #[cfg(test)]
 mod tests {
     /// `melt new` flag parsing, named under `new::` so `cargo test -p melt-cli new::` runs it with the scaffold tests.
+    #[test]
+    fn version_names_the_release_tag_or_untagged() {
+        let line = crate::version_line();
+        let tag = option_env!("MELT_RELEASE_TAG").unwrap_or("untagged");
+        assert!(line.starts_with(&format!("melt {tag} (")), "{line}");
+    }
+
     mod new {
         use crate::{new, new_source};
         use std::path::{Path, PathBuf};
