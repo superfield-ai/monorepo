@@ -25,6 +25,7 @@ melt-test = { version = "0.1.0", path = "../melt-test" }
 melt-telemetry = { version = "0.1.0", path = "../melt-telemetry" }
 melt-worker = { version = "0.1.0", path = "../melt-worker" }
 melt-runtime = { version = "0.1.0", path = "../melt-runtime" }
+melt-quic = { version = "0.1.0", path = "../melt-quic" }
 fastenv = { version = "0.1.0", path = "../../../crates/fastenv" }
 flate2 = "1"
 tar = "0.4"
@@ -36,4 +37,3 @@ serde-saphyr = "1.3.0"
 # The deploy tests build OCI image layouts the way melt-runtime's launcher tests do.
 libc = "0.2"
 melt-queue = { version = "0.1.0", path = "../melt-queue" }
-melt-quic = { version = "0.1.0", path = "../melt-quic" }

@@ -4,8 +4,15 @@
 //! is untouched and stays the default. This module maps a parsed spec to version 1 service specs, refuses every
 //! field it cannot map by name, connects to the operator's fastenv socket with a job token, and hands the whole
 //! desired state to `melt_runtime::native::Deployer`, whose preflight runs before any mutation.
+//!
+//! A service that sets `scale` is not one provider service. The scheduler loop keeps `min` to `max` replicas of it,
+//! each started from the service's mapped spec (`docs/design/deploy.md`, "Worker scaling"). It is left out of the
+//! `Deployer`'s desired state and handed to `scheduler_wiring::run_scaled` instead.
 
 use std::fs;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use fastenv::backend::{
@@ -16,9 +23,18 @@ use melt_runtime::native::{
     DeployError, Deployer, Desired, DesiredService, Options, ProviderKind, RollbackClaim,
     Selection, State,
 };
+use melt_runtime::scheduler_controller::{ScaleConfig, TickReport};
+use melt_runtime::scheduler_launcher::{OrphanFinding, OrphanPolicy};
 use melt_runtime::Probe;
+use sha2::{Digest, Sha256};
 
 use crate::deploy::{Report, Spec, Workload};
+use crate::scheduler_wiring::{
+    ProductionDeps, RecordingBackend, ScaleDeps, SeenIncarnations, WireConfig,
+};
+
+/// The principal the scheduler loop of `melt deploy` acts as in its reservation authority.
+pub const SCHEDULER_PRINCIPAL: &str = "melt-deploy-scheduler";
 
 const MIB: u64 = 1 << 20;
 
@@ -160,6 +176,8 @@ pub fn desired(spec: &Spec) -> Result<Desired, Vec<String>> {
             ));
         }
         match map_workload(w, &tier) {
+            // A scaled service's replicas are started by the scheduler loop, never by the deployer.
+            Ok(_) if w.native.scale.is_some() => {}
             Ok(s) => services.push(DesiredService {
                 name: w.name.clone(),
                 spec: s,
@@ -182,6 +200,145 @@ pub fn desired(spec: &Spec) -> Result<Desired, Vec<String>> {
         }),
         _ => Err(refusals),
     }
+}
+
+/// The scheduler configuration of one scaled service, field by field from the spec. `None` without `scale`.
+pub fn scale_config(w: &Workload) -> Option<ScaleConfig> {
+    let s = w.native.scale.as_ref()?;
+    let mut c = ScaleConfig::new(s.agent_type.as_deref().unwrap_or(&w.name), s.min, s.max);
+    if let Some(n) = s.slots_per_replica {
+        c.slots_per_replica = n;
+    }
+    if let Some(secs) = s.idle_after_secs {
+        c.idle_after_ms = secs.saturating_mul(1000);
+    }
+    if let Some(secs) = w.native.drain_grace_secs {
+        c.drain_grace_ms = secs.saturating_mul(1000);
+    }
+    if let Some(mb) = w.memory_mb {
+        c.memory_bytes = mb.saturating_mul(MIB);
+    }
+    if let Some(p) = w.pids {
+        c.pids = p;
+    }
+    Some(c)
+}
+
+/// Where the scheduler of one scaled service keeps its restart budget, ledger and controller epochs.
+pub fn scheduler_dir(spec: &Spec, service: &str) -> PathBuf {
+    let deployment = spec
+        .fastenv
+        .as_ref()
+        .map(|c| c.deployment.as_str())
+        .unwrap_or("-");
+    spec.root
+        .join("native")
+        .join(format!("{deployment}.scheduler"))
+        .join(service)
+}
+
+/// The file `melt deploy stop` writes to ask the running scheduler loops of a deployment to stop.
+pub fn stop_request(spec: &Spec) -> PathBuf {
+    let deployment = spec
+        .fastenv
+        .as_ref()
+        .map(|c| c.deployment.as_str())
+        .unwrap_or("-");
+    spec.root
+        .join("native")
+        .join(format!("{deployment}.scheduler"))
+        .join("stop")
+}
+
+/// A fresh session per loop process, as a restarted controller has. Version 4 UUID shape from a digest.
+fn session_id(deployment: &str, service: &str) -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let d = Sha256::digest(format!(
+        "{deployment}/{service}/{}/{nanos}",
+        std::process::id()
+    ));
+    let mut b = [0u8; 16];
+    b.copy_from_slice(&d[..16]);
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    let h: String = b.iter().map(|x| format!("{x:02x}")).collect();
+    format!(
+        "{}-{}-{}-{}-{}",
+        &h[0..8],
+        &h[8..12],
+        &h[12..16],
+        &h[16..20],
+        &h[20..32]
+    )
+}
+
+/// The scheduler wiring of every scaled service of a native spec. Every refusal is returned at once.
+pub fn wire_configs(spec: &Spec) -> Result<Vec<WireConfig>, Vec<String>> {
+    let selection = melt_runtime::native::select(spec.provider.as_deref(), spec.tier.as_deref())
+        .map_err(|e| vec![format!("provider: {e}")])?;
+    let Selection::Native { tier, .. } = &selection else {
+        return Err(vec!["scale: needs provider: fastenv and tier: grant".into()]);
+    };
+    let deployment = spec
+        .fastenv
+        .as_ref()
+        .map(|c| c.deployment.clone())
+        .ok_or_else(|| vec!["fastenv: section missing".to_string()])?;
+    let mut out = Vec::new();
+    let mut refusals = Vec::new();
+    for w in &spec.services {
+        let Some(scale) = scale_config(w) else {
+            continue;
+        };
+        if let Err(e) = scale.validate() {
+            refusals.push(format!("services.{}.scale: {e}", w.name));
+            continue;
+        }
+        match map_workload(w, tier) {
+            Ok(template) => out.push(WireConfig {
+                selection: selection.clone(),
+                scale,
+                deployment: deployment.clone(),
+                service: w.name.clone(),
+                principal: SCHEDULER_PRINCIPAL.into(),
+                session: session_id(&deployment, &w.name),
+                generation: 1,
+                template,
+                orphans: OrphanPolicy::Report,
+                state_dir: scheduler_dir(spec, &w.name),
+            }),
+            Err(mut e) => refusals.append(&mut e),
+        }
+    }
+    if refusals.is_empty() {
+        Ok(out)
+    } else {
+        Err(refusals)
+    }
+}
+
+/// Run the scheduler loop of every scaled service until `stop`. `tune` adjusts each configuration after the
+/// mapping: the tests shorten the reconcile timings with it, the binary passes nothing.
+pub fn run_scaled(
+    spec: &Spec,
+    deps: &dyn ScaleDeps,
+    stop: &AtomicBool,
+    observe: &(dyn Fn(&str, &TickReport, &[OrphanFinding]) + Sync),
+    tune: impl Fn(&mut WireConfig),
+) -> Result<Vec<String>, String> {
+    let mut configs = wire_configs(spec).map_err(|rs| {
+        rs.into_iter()
+            .map(|r| format!("refused: {r}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    })?;
+    for c in &mut configs {
+        tune(c);
+    }
+    crate::scheduler_wiring::run_scaled(configs, deps, stop, observe)
 }
 
 fn connect(spec: &Spec) -> Result<WireBackend<UnixTransport>, String> {
@@ -230,10 +387,114 @@ pub fn deploy(spec: &Spec) -> Result<Report, String> {
             return Ok(Report { code: 2, lines });
         }
     };
+    let scaled = spec.services.iter().any(|w| w.native.scale.is_some());
+    if scaled {
+        // Refuse a bad scale block before any deploy step changes anything.
+        if let Err(rs) = wire_configs(spec) {
+            let mut lines: Vec<String> = rs.into_iter().map(|r| format!("refused: {r}")).collect();
+            lines.push("nothing was changed".into());
+            return Ok(Report { code: 2, lines });
+        }
+    }
     let backend = connect(spec)?;
+    let mut report = if want.services.is_empty() {
+        Report {
+            code: 0,
+            lines: Vec::new(),
+        }
+    } else {
+        reconcile(spec, &backend, &want)?
+    };
+    if !scaled || report.code != 0 {
+        return Ok(report);
+    }
+    // The scaled services: one scheduler loop each, in the foreground, until `melt deploy stop`.
+    let stop_file = stop_request(spec);
+    let _ = fs::remove_file(&stop_file);
+    let seen_path = stop_file.with_file_name("incarnations.json");
+    if let Some(dir) = seen_path.parent() {
+        fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    }
+    let deps = ProductionDeps {
+        backend: Arc::new(RecordingBackend {
+            inner: Arc::new(backend),
+            seen: Arc::new(SeenIncarnations::open(&seen_path)?),
+        }),
+        queue_api: spec
+            .queue_api
+            .clone()
+            .ok_or("a scaled service needs queue_api: checked when the spec was parsed")?,
+    };
+    let stop = AtomicBool::new(false);
+    let lines = std::thread::scope(|s| {
+        s.spawn(|| {
+            while !stop.load(Ordering::SeqCst) {
+                if stop_file.exists() {
+                    stop.store(true, Ordering::SeqCst);
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        });
+        let observe = |svc: &str, r: &TickReport, f: &[OrphanFinding]| {
+            for l in crate::scheduler_wiring::event_lines(svc, r) {
+                println!("{l}");
+            }
+            for o in f {
+                println!("{svc}: orphan {o:?}");
+            }
+        };
+        let out = run_scaled(spec, &deps, &stop, &observe, |_| {});
+        stop.store(true, Ordering::SeqCst);
+        out
+    });
+    let _ = fs::remove_file(&stop_file);
+    match lines {
+        Ok(l) => report.lines.extend(l),
+        Err(e) => {
+            report.lines.push(format!("error: {e}"));
+            report.code = 1;
+        }
+    }
+    Ok(report)
+}
+
+/// `melt deploy stop` on a native spec: ask the running scheduler loops to stop. Unscaled native services stay
+/// refused, as before: the native provider stops only an exact incarnation, never by service name.
+pub fn stop(spec: &Spec) -> Result<Vec<String>, String> {
+    let scaled: Vec<&str> = spec
+        .services
+        .iter()
+        .filter(|w| w.native.scale.is_some())
+        .map(|w| w.name.as_str())
+        .collect();
+    if scaled.is_empty() {
+        return Err("melt deploy stop is not implemented for the native provider: it would stop by service name, and the native provider stops only an exact incarnation".into());
+    }
+    let path = stop_request(spec);
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    }
+    fs::write(&path, b"stop\n").map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+    let mut lines: Vec<String> = scaled
+        .iter()
+        .map(|s| {
+            format!("{s}: the scheduler loop was asked to stop; its replicas stay as they are")
+        })
+        .collect();
+    if spec.services.len() > scaled.len() {
+        lines.push("unscaled native services are not stopped: the native provider stops only an exact incarnation, never by service name".into());
+    }
+    Ok(lines)
+}
+
+fn reconcile(
+    spec: &Spec,
+    backend: &WireBackend<UnixTransport>,
+    want: &Desired,
+) -> Result<Report, String> {
     let path = State::path_for(&spec.root, &want.deployment);
-    let d = Deployer::new(&backend, path, options(spec));
-    Ok(match d.reconcile(&want) {
+    let d = Deployer::new(backend, path, options(spec));
+    Ok(match d.reconcile(want) {
         Ok(r) => Report {
             code: 0,
             lines: r.lines,
@@ -263,11 +524,27 @@ pub fn deploy(spec: &Spec) -> Result<Report, String> {
 
 pub fn status(spec: &Spec) -> Result<Vec<String>, String> {
     let want = desired(spec).map_err(|rs| rs.join("; "))?;
+    let mut lines: Vec<String> = spec
+        .services
+        .iter()
+        .filter_map(|w| {
+            let s = w.native.scale.as_ref()?;
+            Some(format!(
+                "{} scaled by the scheduler loop (min {}, max {}): replica status is the loop's report",
+                w.name, s.min, s.max
+            ))
+        })
+        .collect();
+    if want.services.is_empty() {
+        return Ok(lines);
+    }
     let backend = connect(spec)?;
     let path = State::path_for(&spec.root, &want.deployment);
-    Deployer::new(&backend, path, options(spec))
+    let mut out = Deployer::new(&backend, path, options(spec))
         .status(&want)
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    out.append(&mut lines);
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -377,5 +654,124 @@ mod tests {
             RollbackClaim::Data
         );
         assert!(Spec::parse(&text(NATIVE_TOP, "    rollback: everything\n")).is_err());
+    }
+
+    // ---- worker scaling (feature melt-deploy-worker-scaling) ---------------------------------------------------
+
+    const QUEUE_API: &str = "queue_api: {address: '127.0.0.1:7443', server_name: api.internal, tenant: tenant_a, ca_file: /srv/ca.pem, cert_file: /srv/ctl.pem, key_file: /srv/ctl.key}\n";
+
+    fn scaled(svc_extra: &str) -> Spec {
+        Spec::parse(&format!(
+            "release: r1\n{NATIVE_TOP}{QUEUE_API}runtime:\n  root: /srv/melt\n  cgroup: /sys/fs/cgroup/melt\nservices:\n  - name: web\n    image: registry.example/web:1@{DIGEST}\n    entrypoint: [/web]\n    health: {{kind: tcp, port: 8080}}\n    profile: native-service\n  - name: render\n    image: registry.example/render:1@{DIGEST}\n    entrypoint: [/worker]\n    profile: native-worker\n    egress: [queue-api]\n{svc_extra}"
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn spec_scale_maps_to_the_wire_and_scale_config_field_by_field() {
+        let s = scaled(
+            "    limits: {memory_mb: 256, pids: 48}\n    scale: {agent_type: render_jobs, min: 1, max: 4, slots_per_replica: 3, idle_after_secs: 90}\n    drain_grace: 45\n",
+        );
+        let cfgs = wire_configs(&s).unwrap();
+        assert_eq!(cfgs.len(), 1, "only the scaled service is wired");
+        let c = &cfgs[0];
+        assert!(matches!(c.selection, Selection::Native { ref tier, .. } if tier == "grant"));
+        assert_eq!(c.service, "render");
+        assert_eq!(c.deployment, "shop");
+        assert_eq!(c.principal, SCHEDULER_PRINCIPAL);
+        assert_eq!(c.generation, 1);
+        assert!(fastenv::backend::SessionId::parse(&c.session).is_ok());
+        assert_eq!(c.orphans, OrphanPolicy::Report);
+        assert_eq!(
+            c.state_dir,
+            PathBuf::from("/srv/melt/native/shop.scheduler/render")
+        );
+        let k = &c.scale;
+        assert_eq!(k.agent_type, "render_jobs");
+        assert_eq!((k.min, k.max), (1, 4));
+        assert_eq!(k.slots_per_replica, 3);
+        assert_eq!(k.idle_after_ms, 90_000);
+        assert_eq!(
+            k.drain_grace_ms, 45_000,
+            "drain_grace maps to drain_grace_ms"
+        );
+        assert_eq!(
+            crate::scheduler_wiring::launcher_stop_grace_secs(k),
+            45,
+            "drain_grace maps to the launcher's stop_grace_secs"
+        );
+        assert_eq!(k.memory_bytes, 256 * MIB);
+        assert_eq!(k.pids, 48);
+        // The template is the service's own native mapping.
+        assert_eq!(c.template.profile, "native-worker");
+        assert_eq!(c.template.command, vec!["/worker"]);
+        assert_eq!(c.template.network.egress, vec!["queue-api"]);
+        assert_eq!(c.template.tier, "grant");
+
+        // Defaults: agent type is the service name, the scheduler's own defaults for the rest.
+        let s = scaled("    scale: {max: 2}\n");
+        let k = &wire_configs(&s).unwrap()[0].scale;
+        let d = ScaleConfig::new("render", 0, 2);
+        assert_eq!(k.agent_type, "render");
+        assert_eq!(
+            (
+                k.min,
+                k.slots_per_replica,
+                k.idle_after_ms,
+                k.drain_grace_ms,
+                k.memory_bytes,
+                k.pids
+            ),
+            (
+                d.min,
+                d.slots_per_replica,
+                d.idle_after_ms,
+                d.drain_grace_ms,
+                d.memory_bytes,
+                d.pids
+            )
+        );
+        assert_eq!(crate::scheduler_wiring::launcher_stop_grace_secs(k), 30);
+    }
+
+    #[test]
+    fn a_scaled_service_is_left_to_the_scheduler_and_never_deployed_by_name() {
+        let s = scaled("    scale: {max: 2}\n");
+        let d = desired(&s).unwrap();
+        let names: Vec<&str> = d.services.iter().map(|x| x.name.as_str()).collect();
+        assert_eq!(names, vec!["web"]);
+        // A scaled service with a field the native provider cannot map is still refused by name.
+        let s = scaled("    scale: {max: 2}\n    user: '1000'\n");
+        assert!(desired(&s)
+            .unwrap_err()
+            .iter()
+            .any(|r| r.starts_with("services.render.user")));
+        assert!(wire_configs(&s)
+            .err()
+            .unwrap()
+            .iter()
+            .any(|r| r.starts_with("services.render.user")));
+    }
+
+    #[test]
+    fn stop_asks_the_loop_to_stop_and_an_unscaled_native_spec_stays_refused() {
+        let dir = std::env::temp_dir().join(format!("melt-scale-stop-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut s = scaled("    scale: {max: 2}\n");
+        s.root = dir.clone();
+        let lines = stop(&s).unwrap();
+        assert!(stop_request(&s).exists());
+        assert!(lines
+            .iter()
+            .any(|l| l.starts_with("render: the scheduler loop was asked to stop")));
+        assert!(lines
+            .iter()
+            .any(|l| l.contains("unscaled native services are not stopped")));
+        let _ = fs::remove_dir_all(&dir);
+
+        let plain = Spec::parse(&text(NATIVE_TOP, "    profile: native-service\n")).unwrap();
+        assert!(stop(&plain)
+            .unwrap_err()
+            .contains("stops only an exact incarnation"));
     }
 }
