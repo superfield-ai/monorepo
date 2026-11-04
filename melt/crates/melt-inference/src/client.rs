@@ -208,6 +208,7 @@ impl InferenceClient {
                 mode: req.mode.name(),
             });
         }
+        req.check_documents(self.provider.name(), caps.base64_documents)?;
         Ok(())
     }
 

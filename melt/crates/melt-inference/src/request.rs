@@ -10,6 +10,8 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+pub use crate::document::{Document, DocumentMediaType, DocumentSource};
+use crate::document::{check_documents, DocumentLimits};
 use crate::error::InferenceError;
 use crate::grounding::JsonPointer;
 
@@ -30,38 +32,6 @@ impl RequestMode {
             RequestMode::Structured(_) => "structured",
             RequestMode::Citations => "citations",
         }
-    }
-}
-
-/// A plain-text document block. The provider receives it as a typed document part, not pasted into the prompt.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Document {
-    pub title: Option<String>,
-    pub text: String,
-}
-
-impl Document {
-    pub fn new(text: impl Into<String>) -> Document {
-        Document {
-            title: None,
-            text: text.into(),
-        }
-    }
-
-    pub fn titled(title: impl Into<String>, text: impl Into<String>) -> Document {
-        Document {
-            title: Some(title.into()),
-            text: text.into(),
-        }
-    }
-}
-
-impl fmt::Debug for Document {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Document")
-            .field("titled", &self.title.is_some())
-            .field("text_bytes", &self.text.len())
-            .finish()
     }
 }
 
@@ -154,7 +124,7 @@ impl InferenceRequest {
         }
         let mut bytes = self.prompt.len() + self.system.as_ref().map_or(0, String::len);
         for d in &self.documents {
-            bytes += d.text.len() + d.title.as_ref().map_or(0, String::len);
+            bytes += d.source.wire_len() + d.title.as_ref().map_or(0, String::len);
         }
         if let RequestMode::Structured(schema) = &self.mode {
             bytes += schema.to_string().len();
@@ -177,6 +147,23 @@ impl InferenceRequest {
             ));
         }
         Ok(())
+    }
+
+    /// Checks the base64 documents against `limits`, the provider's, or refuses them by name when the provider
+    /// declares none. Runs before anything is reserved, loaded or sent.
+    pub(crate) fn check_documents(
+        &self,
+        provider: &'static str,
+        limits: Option<DocumentLimits>,
+    ) -> Result<(), InferenceError> {
+        let mut other = self.prompt.len() + self.system.as_ref().map_or(0, String::len);
+        for d in &self.documents {
+            other += d.title.as_ref().map_or(0, String::len);
+            if let DocumentSource::Text(t) = &d.source {
+                other += t.len();
+            }
+        }
+        check_documents(provider, limits, &self.documents, other)
     }
 }
 
