@@ -109,6 +109,10 @@ pub struct NativeFields {
     pub ingress: Vec<String>,
     /// `code` (the default) or `data`. A `data` claim is refused at preflight.
     pub rollback: Option<String>,
+    /// Worker scaling by the scheduler loop. `provider: fastenv` only (`docs/design/deploy.md`, "Worker scaling").
+    pub scale: Option<ScaleSpec>,
+    /// Whole seconds a drain waits for live claims before it is forced. Needs `scale`.
+    pub drain_grace_secs: Option<u64>,
 }
 
 impl NativeFields {
@@ -118,7 +122,35 @@ impl NativeFields {
             || !self.egress.is_empty()
             || !self.ingress.is_empty()
             || self.rollback.is_some()
+            || self.scale.is_some()
+            || self.drain_grace_secs.is_some()
     }
+}
+
+/// A service's `scale` block. The scheduler keeps between `min` and `max` replicas of the service, each a copy of
+/// the service's own spec, and scales them from the queue of `agent_type`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScaleSpec {
+    /// The queue type the replicas serve. Defaults to the service name.
+    pub agent_type: Option<String>,
+    pub min: u64,
+    pub max: u64,
+    /// Concurrency slots one replica serves. Defaults to 1.
+    pub slots_per_replica: Option<u64>,
+    /// Whole seconds of idle, claim-free reports before a replica above `min` is drained. Defaults to 120.
+    pub idle_after_secs: Option<u64>,
+}
+
+/// Where the scheduler reaches the queue API: the API server's QUIC address and name, the tenant, and the
+/// controller's mutual-TLS identity. Required by, and only allowed with, a service that sets `scale`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QueueApiConn {
+    pub address: std::net::SocketAddr,
+    pub server_name: String,
+    pub tenant: String,
+    pub ca_file: PathBuf,
+    pub cert_file: PathBuf,
+    pub key_file: PathBuf,
 }
 
 /// Where the native provider's service listens, and who this client is.
@@ -167,6 +199,8 @@ pub struct Spec {
     pub provider: Option<String>,
     pub tier: Option<String>,
     pub fastenv: Option<FastenvConn>,
+    /// The queue API the scheduler loop reads, when a service sets `scale`.
+    pub queue_api: Option<QueueApiConn>,
     /// Export this deploy's spans and usage metrics to a collector. Legacy launcher only.
     pub telemetry: Option<TelemetrySpec>,
 }
@@ -517,6 +551,13 @@ fn parse_workload(entry: &Value, job: bool) -> Result<Workload, String> {
             return Err(format!("{what}: rollback must be code or data"));
         }
     }
+    if let Some(v) = f.get("scale") {
+        native.scale = Some(parse_scale(&what, v)?);
+    }
+    native.drain_grace_secs = f.number("drain_grace")?;
+    if native.drain_grace_secs == Some(0) {
+        return Err(format!("{what}: drain_grace must be at least 1 second"));
+    }
     if job && native.is_set() {
         return Err(format!("{what}: a job has no native provider fields"));
     }
@@ -560,6 +601,71 @@ fn parse_workload(entry: &Value, job: bool) -> Result<Workload, String> {
         native,
         raw: entry.clone(),
     })
+}
+
+/// A service's `scale` block. Unknown keys are refused by name.
+fn parse_scale(what: &str, v: &Value) -> Result<ScaleSpec, String> {
+    let mut sf = Fields::new(&format!("{what} scale"), v)?;
+    let s = ScaleSpec {
+        agent_type: sf.string("agent_type")?,
+        min: sf.number("min")?.unwrap_or(0),
+        max: sf
+            .number("max")?
+            .ok_or_else(|| format!("{what} scale: max is required"))?,
+        slots_per_replica: sf.number("slots_per_replica")?,
+        idle_after_secs: sf.number("idle_after_secs")?,
+    };
+    sf.done()?;
+    if s.max == 0 {
+        return Err(format!("{what} scale: max must be at least 1"));
+    }
+    if s.min > s.max {
+        return Err(format!(
+            "{what} scale: min {} exceeds max {}",
+            s.min, s.max
+        ));
+    }
+    if s.slots_per_replica == Some(0) || s.idle_after_secs == Some(0) {
+        return Err(format!(
+            "{what} scale: slots_per_replica and idle_after_secs must be above zero"
+        ));
+    }
+    if let Some(t) = &s.agent_type {
+        if t.is_empty()
+            || t.len() > 64
+            || !t
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        {
+            return Err(format!(
+                "{what} scale: agent_type must be 1 to 64 of letters, digits, '_' and '-'"
+            ));
+        }
+    }
+    Ok(s)
+}
+
+fn parse_queue_api(v: &Value) -> Result<QueueApiConn, String> {
+    let mut qf = Fields::new("queue_api", v)?;
+    let address = qf.required("address")?;
+    let c = QueueApiConn {
+        address: address
+            .parse()
+            .map_err(|_| format!("queue_api: address {address:?} must be an IP address and port"))?,
+        server_name: qf.required("server_name")?,
+        tenant: qf.required("tenant")?,
+        ca_file: PathBuf::from(qf.required("ca_file")?),
+        cert_file: PathBuf::from(qf.required("cert_file")?),
+        key_file: PathBuf::from(qf.required("key_file")?),
+    };
+    qf.done()?;
+    if ![&c.ca_file, &c.cert_file, &c.key_file]
+        .iter()
+        .all(|p| p.is_absolute())
+    {
+        return Err("queue_api: ca_file, cert_file and key_file must be absolute paths".into());
+    }
+    Ok(c)
 }
 
 /// The rest of `path` below the volume target `target`, when `path` is at or under it: `""` for the target itself.
@@ -655,6 +761,7 @@ impl Spec {
                 Some(c)
             }
         };
+        let queue_api = f.get("queue_api").map(parse_queue_api).transpose()?;
         let telemetry = match f.get("telemetry") {
             None => None,
             Some(v) => {
@@ -721,12 +828,37 @@ impl Spec {
             }
         }
         if provider.is_none() {
+            // Name the scaling field itself: it is the one a legacy spec most likely meant.
+            for w in &services {
+                if w.native.scale.is_some() {
+                    return Err(format!("service {}: scale needs provider: fastenv and tier: grant. The legacy launcher has no worker scaling", w.name));
+                }
+                if w.native.drain_grace_secs.is_some() {
+                    return Err(format!("service {}: drain_grace needs provider: fastenv and tier: grant. The legacy launcher has no worker scaling", w.name));
+                }
+            }
             if let Some(w) = services.iter().find(|w| w.native.is_set()) {
                 return Err(format!(
                     "service {}: profile, credentials, egress, ingress and rollback need provider: fastenv",
                     w.name
                 ));
             }
+        }
+        if let Some(w) = services
+            .iter()
+            .find(|w| w.native.drain_grace_secs.is_some() && w.native.scale.is_none())
+        {
+            return Err(format!(
+                "service {}: drain_grace needs scale: only a scaled service is drained",
+                w.name
+            ));
+        }
+        let scaled = services.iter().any(|w| w.native.scale.is_some());
+        if scaled && queue_api.is_none() {
+            return Err("deploy spec: a service with scale needs a queue_api section (address, server_name, tenant, ca_file, cert_file, key_file), where the scheduler reads the queue".into());
+        }
+        if !scaled && queue_api.is_some() {
+            return Err("deploy spec: a queue_api section needs a service with scale".into());
         }
         let spec = Spec {
             release,
@@ -737,6 +869,7 @@ impl Spec {
             provider,
             tier,
             fastenv,
+            queue_api,
             telemetry,
         };
         spec.order()?;
@@ -1587,7 +1720,7 @@ pub fn status(spec: &Spec) -> Result<Vec<String>, String> {
 /// `melt deploy stop <spec>`: stop every service the spec names. Volumes, secrets, and records stay.
 pub fn stop(spec: &Spec) -> Result<Vec<String>, String> {
     if spec.provider.is_some() {
-        return Err("melt deploy stop is not implemented for the native provider: it would stop by service name, and the native provider stops only an exact incarnation".into());
+        return crate::native_deploy::stop(spec);
     }
     let hold = open_runtime(spec, true)?;
     let rt = hold.rt();
