@@ -1335,7 +1335,7 @@ mod tests {
         melt_runtime::native::select(Some("fastenv"), Some("grant")).unwrap()
     }
 
-    fn authority(dir: &Path, dbl: &Dbl) -> Arc<Reservations> {
+    fn authority(dir: &Path, dbl: &Dbl, clock: Arc<dyn Clock>) -> Arc<Reservations> {
         let config = DomainConfig {
             capacity: resources(true),
             control_plane: resources(false),
@@ -1356,7 +1356,7 @@ mod tests {
             &dir.join("controllers"),
             Arc::new(ledger),
             Arc::new(dbl.clone()) as Arc<dyn DurableRecord>,
-            Arc::new(fastenv::journal::SystemClock),
+            clock,
             settings,
         )
         .unwrap();
@@ -1378,7 +1378,7 @@ mod tests {
         .unwrap();
         let err = wire(
             wire_config(Selection::Legacy, &dir.0),
-            authority(&dir.0, &dbl),
+            authority(&dir.0, &dbl, Arc::new(fastenv::journal::SystemClock)),
             Arc::new(dbl.clone()),
             client,
             Arc::new(fastenv::journal::SystemClock),
@@ -1396,11 +1396,42 @@ mod tests {
         );
     }
 
+    /// Wait, in real time, until every replica the double runs is registered in the stub under its exact
+    /// incarnation. The deadline only bounds a hung worker thread: it fails loudly and never passes a run.
+    fn wait_registered(st: &Mutex<StubState>, dbl: &Dbl) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(120);
+        loop {
+            let running = dbl.running();
+            let caught_up = {
+                let g = st.lock().unwrap();
+                running.iter().all(|(id, inc)| {
+                    g.workers
+                        .iter()
+                        .any(|w| w["worker_id"] == *id && w["incarnation"] == inc.as_str())
+                })
+            };
+            if caught_up {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the worker thread never registered {running:?} within 120 s of real time"
+            );
+            std::thread::yield_now();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    // The scheduler and the authority run on the pass clock. On the wall clock, one reconcile pass slowed by host
+    // load past the authority's 2 s controller lease fenced the start it had just launched: the replica was
+    // adopted by lookup on the next pass and "started" was never reported. Controller time now moves once per
+    // observed pass, and only after the worker thread has caught up with what the launcher started.
     #[test]
     fn one_loop_scales_up_from_zero_becomes_ready_drains_idle_and_stops_the_exact_incarnation() {
         let f = fixture();
         let dir = tmp("melt-sched-loop");
         let dbl = Dbl::default();
+        let clock = StepClock::new();
         let client = QuicControllerClient::connect(
             f.stub.server.local_addr(),
             "localhost",
@@ -1411,10 +1442,10 @@ mod tests {
         .unwrap();
         let mut wired = wire(
             wire_config(native(), &dir.0),
-            authority(&dir.0, &dbl),
+            authority(&dir.0, &dbl, Arc::clone(&clock) as Arc<dyn Clock>),
             Arc::new(dbl.clone()),
             client,
-            Arc::new(fastenv::journal::SystemClock),
+            Arc::clone(&clock) as Arc<dyn Clock>,
         )
         .unwrap();
         f.stub.state.lock().unwrap().pending = 1;
@@ -1464,6 +1495,8 @@ mod tests {
                 if events.iter().any(|e| e.starts_with("released")) {
                     stop3.store(true, Ordering::SeqCst);
                 }
+                wait_registered(&f.stub.state, &dbl);
+                clock.advance();
             })
         };
         stop.store(true, Ordering::SeqCst);
@@ -1528,8 +1561,12 @@ mod tests {
         }
         /// One pass of controller time. The short real pause lets the worker thread keep up with the passes.
         fn pass(&self) {
-            self.0.fetch_add(Self::STEP_MS, Ordering::SeqCst);
+            self.advance();
             std::thread::sleep(Duration::from_millis(5));
+        }
+        /// One pass of controller time, with no real pause. The caller waits on the state it needs instead.
+        fn advance(&self) {
+            self.0.fetch_add(Self::STEP_MS, Ordering::SeqCst);
         }
     }
 
