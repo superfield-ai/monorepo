@@ -1509,11 +1509,34 @@ mod tests {
             const { std::cell::Cell::new(None) };
     }
 
+    /// The scheduler's and the authority's clock in these tests. It moves only when [`StepClock::pass`] steps it,
+    /// once per observed reconcile pass, so the controller's time is a pass count and host load cannot move it.
+    struct StepClock(AtomicU64);
+
+    impl Clock for StepClock {
+        fn now_ms(&self) -> u64 {
+            self.0.load(Ordering::SeqCst)
+        }
+    }
+
+    impl StepClock {
+        const STEP_MS: u64 = 100;
+        fn new() -> Arc<StepClock> {
+            Arc::new(StepClock(AtomicU64::new(1_000_000)))
+        }
+        /// One pass of controller time. The short real pause lets the worker thread keep up with the passes.
+        fn pass(&self) {
+            self.0.fetch_add(Self::STEP_MS, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     struct TestDeps {
         dbl: Dbl,
         addr: std::net::SocketAddr,
         client_id: Identity,
         trust: melt_quic::Trust,
+        clock: Arc<StepClock>,
     }
 
     impl ScaleDeps for TestDeps {
@@ -1535,7 +1558,7 @@ mod tests {
             .map_err(|e| e.to_string())
         }
         fn clock(&self) -> Arc<dyn Clock> {
-            Arc::new(fastenv::journal::SystemClock)
+            Arc::clone(&self.clock) as Arc<dyn Clock>
         }
     }
 
@@ -1548,13 +1571,14 @@ mod tests {
         .unwrap()
     }
 
-    /// Fast reconcile timings. Scale bounds and drain grace stay as the spec mapped them.
+    /// Reconcile timings in pass-clock time: a pass every step. Scale bounds and drain grace stay as the spec
+    /// mapped them. The ready budget is wide, so a worker thread slowed by host load is never timed out.
     fn fast(c: &mut WireConfig) {
-        c.scale.reconcile_interval_ms = 50;
-        c.scale.renew_every_ms = 100;
+        c.scale.reconcile_interval_ms = StepClock::STEP_MS;
+        c.scale.renew_every_ms = 1_000;
         c.scale.stale_after_ms = 10_000;
         c.scale.budgets.launch_ms = 1_000;
-        c.scale.budgets.ready_ms = 5_000;
+        c.scale.budgets.ready_ms = 600_000;
     }
 
     fn row(id: &str, inc: &str) -> Value {
@@ -1607,6 +1631,7 @@ mod tests {
             addr: stb.server.local_addr(),
             client_id: ctrl,
             trust: pki.trust(),
+            clock: StepClock::new(),
         };
         let dir = tmp("melt-deploy-scale");
         let spec = scaled_spec(&dir.0, "    scale: {min: 1, max: 3, idle_after_secs: 1}\n");
@@ -1638,6 +1663,7 @@ mod tests {
             if released.lock().unwrap().len() >= 2 {
                 stop.store(true, Ordering::SeqCst);
             }
+            deps.clock.pass();
         };
         let lines = crate::native_deploy::run_scaled(&spec, &deps, &stop, &observe, fast).unwrap();
         stop.store(true, Ordering::SeqCst);
@@ -1675,8 +1701,8 @@ mod tests {
     }
 
     struct DrainRun {
-        /// From the drain beginning to the forced finish, as the loop observed them.
-        gap_ms: u128,
+        /// Controller time from the drain beginning to the forced finish.
+        gap_ms: u64,
         forced: Vec<(String, Vec<String>)>,
         /// The replica's process was running at every pass between the drain and the forced finish.
         held_while_claimed: bool,
@@ -1698,6 +1724,7 @@ mod tests {
             addr: stb.server.local_addr(),
             client_id: ctrl,
             trust: pki.trust(),
+            clock: StepClock::new(),
         };
         let dir = tmp("melt-deploy-drain");
         let spec = scaled_spec(&dir.0, &format!("    scale: {{min: 0, max: 1, idle_after_secs: 1}}\n    drain_grace: {GRACE_SECS}\n"));
@@ -1712,8 +1739,8 @@ mod tests {
         );
 
         struct Seen {
-            drain_at: Option<std::time::Instant>,
-            forced_at: Option<std::time::Instant>,
+            drain_at: Option<u64>,
+            forced_at: Option<u64>,
             forced: Vec<(String, Vec<String>)>,
             held: bool,
             stopped_after_forced: bool,
@@ -1726,7 +1753,8 @@ mod tests {
             stopped_after_forced: false,
         });
         let observe = |_: &str, r: &TickReport, _: &[OrphanFinding]| {
-            let now = std::time::Instant::now();
+            // The controller's time of this pass: the clock moves only after the pass is observed.
+            let now = deps.clock.now_ms();
             let mut s = seen.lock().unwrap();
             if !r.ready.is_empty() {
                 // The worker took a task and still holds it when it is judged idle: a live claim at drain time.
@@ -1755,6 +1783,8 @@ mod tests {
             if !r.released.is_empty() {
                 stop.store(true, Ordering::SeqCst);
             }
+            drop(s);
+            deps.clock.pass();
         };
         TEST_DEFEAT.with(|d| d.set(defeat));
         crate::native_deploy::run_scaled(&spec, &deps, &stop, &observe, fast).unwrap();
@@ -1763,11 +1793,7 @@ mod tests {
         w.join().unwrap();
         let s = seen.into_inner().unwrap();
         DrainRun {
-            gap_ms: s
-                .forced_at
-                .unwrap()
-                .duration_since(s.drain_at.unwrap())
-                .as_millis(),
+            gap_ms: s.forced_at.unwrap() - s.drain_at.unwrap(),
             forced: s.forced,
             held_while_claimed: s.held,
             stopped_after_forced: s.stopped_after_forced,
@@ -1775,10 +1801,9 @@ mod tests {
         }
     }
 
-    /// The grace assertion of the drain test: never forced before `drain_grace`. The observation of the drain can
-    /// trail the drain's own clock reading by a pass, so a 100 ms margin is allowed.
+    /// The grace assertion of the drain test: never forced before `drain_grace`, in the controller's own time.
     fn grace_held(r: &DrainRun) -> bool {
-        r.gap_ms + 100 >= u128::from(GRACE_SECS) * 1000
+        r.gap_ms >= GRACE_SECS * 1000
     }
 
     #[test]
