@@ -8,7 +8,7 @@ Agents make software cheap to write. That changes what a dependency costs. A ven
 
 Agents also change when software runs. Cloud software becomes pervasive background compute: agentic systems that start, stop, and loop on their own, all day. Melt and Superfield rely on that compute starting fast and stopping cleanly. They are designed to spend as little hardware, energy, and storage as the work needs. Idle work holds no running process. A cold start is cheap enough to pay often. Images and workspaces share their layers on disk (owner decision, 23 October 2026, in `docs/decisions.md`).
 
-melt is a reference implementation, not a framework. A melt app owns its whole stack. It keeps protocols and drops vendors.
+melt is a reference implementation that apps build on. `melt new` writes an app that links melt's crates as libraries at a pinned release tag ([design/new.md](design/new.md)). The app keeps its own code (`docs/decisions.md`, 2026-11-04). A melt app owns its whole stack. It keeps protocols and drops vendors.
 
 ## Rules
 
