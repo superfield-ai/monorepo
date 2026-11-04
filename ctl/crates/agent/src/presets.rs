@@ -270,7 +270,11 @@ pub fn harness_required_args(harness: &str) -> &'static [&'static str] {
 /// prompt or a `--` never swallows them.
 pub fn harness_args(harness: &str, mut args: Vec<String>) -> Vec<String> {
     let required = harness_required_args(harness);
-    if required.is_empty() || args.windows(required.len()).any(|w| w.iter().zip(required).all(|(a, r)| a == r)) {
+    if required.is_empty()
+        || args
+            .windows(required.len())
+            .any(|w| w.iter().zip(required).all(|(a, r)| a == r))
+    {
         return args;
     }
     let at = usize::from(args.first().is_some_and(|a| a == "exec"));

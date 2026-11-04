@@ -74,7 +74,10 @@ fn procs_mentioning(token: &str) -> Vec<u32> {
             .unwrap_or(false);
         let live = std::fs::read_to_string(format!("/proc/{pid}/stat"))
             .ok()
-            .and_then(|s| s.rsplit_once(')').and_then(|(_, r)| r.trim_start().chars().next()))
+            .and_then(|s| {
+                s.rsplit_once(')')
+                    .and_then(|(_, r)| r.trim_start().chars().next())
+            })
             .is_some_and(|c| c != 'Z' && c != 'X');
         if named && live {
             out.push(pid);
@@ -110,7 +113,8 @@ extern "C" {
 
 /// The override is on the command line as one consecutive `-c features.plugins=false` pair.
 fn has_override(argv: &[String]) -> bool {
-    argv.windows(2).any(|w| w[0] == "-c" && w[1] == "features.plugins=false")
+    argv.windows(2)
+        .any(|w| w[0] == "-c" && w[1] == "features.plugins=false")
 }
 
 fn run_turn(name: &str, args: Vec<String>, sandbox: Option<Vec<String>>) -> Vec<String> {
@@ -127,7 +131,10 @@ fn run_turn(name: &str, args: Vec<String>, sandbox: Option<Vec<String>>) -> Vec<
     let argv: Vec<String> = run.reply.lines().map(str::to_string).collect();
     let leak = leak_report(&token);
     let _ = std::fs::remove_dir_all(&dir);
-    assert!(has_override(&argv), "codex ran without -c features.plugins=false: {argv:?}");
+    assert!(
+        has_override(&argv),
+        "codex ran without -c features.plugins=false: {argv:?}"
+    );
     leak.expect("no orphaned child after the codex turn");
     argv
 }
@@ -137,7 +144,9 @@ fn the_codex_preset_turn_disables_the_plugin_fetch_and_leaves_no_orphan() {
     let argv = run_turn("preset", find("codex").unwrap().args(), None);
     assert_eq!(argv[0], "exec");
     assert_eq!(
-        argv.iter().filter(|a| *a == "features.plugins=false").count(),
+        argv.iter()
+            .filter(|a| *a == "features.plugins=false")
+            .count(),
         1,
         "the override is not doubled: {argv:?}"
     );
@@ -148,7 +157,10 @@ fn the_codex_preset_turn_disables_the_plugin_fetch_and_leaves_no_orphan() {
 #[test]
 fn a_codex_registration_without_the_override_gets_it_under_a_wrapper() {
     assert!(native_keyless_profile("codex").is_some());
-    let wrapper = vec!["/usr/bin/env".to_string(), forge_sandbox::CMD_PLACEHOLDER.to_string()];
+    let wrapper = vec![
+        "/usr/bin/env".to_string(),
+        forge_sandbox::CMD_PLACEHOLDER.to_string(),
+    ];
     let argv = run_turn(
         "manual",
         vec!["exec".to_string(), "--skip-git-repo-check".to_string()],
