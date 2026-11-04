@@ -315,8 +315,23 @@ rules:
     name: dep-webauthn-rs
     type: implementation
     description: >
-      Buy webauthn-rs for FIDO2 protocol handling. Security-critical, full
-      FIDO2 conformance, pure Rust, actively maintained.
+      DEPRECATED. Naming webauthn-rs as the Buy dependency is superseded by
+      IMPL-AUTH-RS-032. webauthn-rs is MPL-2.0, not permissive, so it needs a
+      licence exception that is not granted (melt/docs/decisions.md).
+    links:
+      - {target: 91782768755f, rel: implements}  # AUTH-D-001 passkey-authentication
+    deprecated: true
+
+  - number: IMPL-AUTH-RS-032
+    hash: a3a161b0b196
+    name: dep-webauthn-rp
+    type: implementation
+    description: >
+      Buy webauthn_rp for FIDO2 protocol handling. Security-critical, so it is
+      never hand-written. It carries a permissive licence (MIT or Apache-2.0),
+      verifies the relying party, and enforces the signature counter, as
+      IMPL-AUTH-RS-002 requires. webauthn-rs is refused because it is MPL-2.0
+      and needs a licence exception (melt/docs/decisions.md).
     links:
       - {target: 91782768755f, rel: implements}  # AUTH-D-001 passkey-authentication
     deprecated: false
