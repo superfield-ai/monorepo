@@ -1158,6 +1158,8 @@ mod tests {
             fs::create_dir_all(dir.join("melt")).unwrap();
             fs::write(dir.join("fastenv.token"), "job-token\n").unwrap();
             let provider = FixtureProvider::new();
+            // Each service's readiness probe is served through one declared health endpoint.
+            provider.set_relay(&[], &[("hc", 9100, &["/healthz"])]);
             serve(&dir.join("fastenv.sock"), Arc::new(provider.clone())).unwrap();
             Served { dir, provider }
         }
@@ -1173,7 +1175,7 @@ mod tests {
         fn text(&self, api_extra: &str) -> String {
             let d = self.dir.display();
             format!(
-                "release: r1\nprovider: fastenv\ntier: grant\nfastenv: {{socket: {d}/fastenv.sock, token_file: {d}/fastenv.token, deployment: plan}}\nruntime:\n  root: {d}/melt\n  cgroup: /sys/fs/cgroup/melt\njobs:\n  - name: seed\n    image: registry.example/app:1@{DIGEST}\n    entrypoint: [/task, exit, '0']\n    profile: native-service\n    after: [db]\nservices:\n  - name: db\n    image: registry.example/db:1@{DIGEST}\n    entrypoint: [/db]\n    profile: native-service\n  - name: api\n    image: registry.example/app:1@{DIGEST}\n    entrypoint: [/app, serve]\n    profile: native-service\n    after: [seed]\n{api_extra}"
+                "release: r1\nprovider: fastenv\ntier: grant\nfastenv: {{socket: {d}/fastenv.sock, token_file: {d}/fastenv.token, deployment: plan}}\nruntime:\n  root: {d}/melt\n  cgroup: /sys/fs/cgroup/melt\njobs:\n  - name: seed\n    image: registry.example/app:1@{DIGEST}\n    entrypoint: [/task, exit, '0']\n    profile: native-service\n    after: [db]\nservices:\n  - name: db\n    image: registry.example/db:1@{DIGEST}\n    entrypoint: [/db]\n    profile: native-service\n    health: {{kind: http, port: 9100, path: /healthz}}\n  - name: api\n    image: registry.example/app:1@{DIGEST}\n    entrypoint: [/app, serve]\n    profile: native-service\n    health: {{kind: http, port: 9100, path: /healthz}}\n    after: [seed]\n{api_extra}"
             )
         }
     }
@@ -1227,16 +1229,31 @@ mod tests {
                 "api: keep (it runs as desired)",
             ]
         );
-        // A changed setting replaces api alone, and the job runs again.
-        let changed = plan(&s.spec("    env: {MODE: two}\n"), Reach::ReadOnly).unwrap();
-        assert_eq!(changed.code, 0, "{:?}", changed.lines);
+        // An unhealthy service is replaced by a new process of the same spec, and the job runs again.
+        s.provider
+            .set_health("db", melt_runtime::native_app::AppHealth::Unhealthy);
+        let unhealthy = plan(&first, Reach::ReadOnly).unwrap();
+        assert_eq!(unhealthy.code, 0, "{:?}", unhealthy.lines);
         assert_eq!(
-            body(&changed),
+            body(&unhealthy),
             [
-                "db: keep (it runs as desired)",
+                "db: replace (the same spec needs a new process)",
                 "job seed: replace (a new incarnation runs once)",
-                "api: replace (its spec changed)",
+                "api: keep (it runs as desired)",
             ]
+        );
+        s.provider
+            .set_health("db", melt_runtime::native_app::AppHealth::Healthy);
+        // A changed spec needs the provider's replace, which this provider lacks: the deploy's preflight refuses
+        // it, and so does the plan, naming the service and the capability.
+        let changed = plan(&s.spec("    env: {MODE: two}\n"), Reach::ReadOnly).unwrap();
+        assert_eq!(changed.code, 2, "{:?}", changed.lines);
+        assert!(
+            changed.lines[0].starts_with("refused: ")
+                && changed.lines[0].contains("services.api")
+                && changed.lines[0].contains("op:replace"),
+            "{:?}",
+            changed.lines
         );
         // A recorded workload the spec no longer names keeps running.
         let mut fewer = s.spec("");
@@ -1296,10 +1313,15 @@ mod tests {
         let first = s.spec("");
         assert_eq!(deploy(&first).unwrap().code, 0);
         let before = tree_digest(&s.root());
-        for spec in [first, s.spec("    env: {MODE: two}\n")] {
-            let r = plan(&spec, Reach::ReadOnly).unwrap();
-            assert_eq!(r.code, 0, "{:?}", r.lines);
-        }
+        // A plan that keeps everything, one that replaces an unhealthy service, and one that is refused.
+        let r = plan(&first, Reach::ReadOnly).unwrap();
+        assert_eq!(r.code, 0, "{:?}", r.lines);
+        s.provider
+            .set_health("db", melt_runtime::native_app::AppHealth::Unhealthy);
+        let r = plan(&first, Reach::ReadOnly).unwrap();
+        assert_eq!(r.code, 0, "{:?}", r.lines);
+        let r = plan(&s.spec("    env: {MODE: two}\n"), Reach::ReadOnly).unwrap();
+        assert_eq!(r.code, 2, "{:?}", r.lines);
         assert_eq!(
             tree_digest(&s.root()),
             before,

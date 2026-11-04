@@ -318,7 +318,7 @@ mod tests {
         // Two unreadable secrets and a bridge off the root tier: three refusals at once.
         let d = f.dir.display();
         let spec = Spec::parse(&format!(
-            "release: r1\nruntime:\n  root: {d}/root\n  cgroup: /sys/fs/cgroup/melt\njobs:\n  - name: seed\n    image: registry.example/app:1@{DIGEST}\n    secrets: {{token: {d}/missing-a}}\nservices:\n  - name: web\n    image: registry.example/web:1@{DIGEST}\n    network: bridge\n    secrets: {{token: {d}/missing-b}}\n"
+            "release: r1\nruntime:\n  root: {d}/root\n  cgroup: /sys/fs/cgroup/melt\njobs:\n  - name: seed\n    image: registry.example/app:1@{DIGEST}\n    secrets: {{token: {d}/missing-a}}\nservices:\n  - name: web\n    image: registry.example/web:1@{DIGEST}\n    network: bridge\n    secrets: {{token: {d}/missing-b}}\n    health: {{kind: tcp, port: 8080}}\n"
         ))
         .unwrap();
         let r = legacy(&spec, Tier::Unprivileged, Reach::ReadOnly).unwrap();
