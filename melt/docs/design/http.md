@@ -87,6 +87,39 @@ Its public fields play a misbehaving client: another `origin` or `rp_id`, a `cou
 
 Defeat run, 4 November 2026: with the helper signing each assertion with a fresh key in place of its own, `an_app_registers_and_signs_in_over_http_with_only_the_public_helper` fails at sign-in (401, not 200).
 
+## First passkey enrollment
+
+A person an operator provisioned has no session and no passkey yet. An open registration route would let anyone enroll a passkey for that subject. So a first enrollment needs a first-enrollment grant from an operator. `melt_auth::passkey` holds the grant. `melt_runbook::auth::issue_enrollment_grant` is the operator path that issues it.
+
+1. The operator proves who they are with the runbook operator proof (`docs/design/runbooks.md`, Attestation): a human `melt-auth` user token and an approval bound to `enrollment_target(subject, env)`. Both must carry the `passkey:enroll` scope. An agent, delegated, or twin token is refused. So is an approval for another subject.
+2. `Passkeys::issue_enrollment_grant` stores the grant and returns its text once. The operator hands it to the person out of band.
+3. The app's public enroll routes call `Passkeys::begin_enrollment(subject, grant)`, then `Passkeys::finish_enrollment(subject, grant, response)`. Begin checks the grant and does not use it. Finish uses it.
+4. The person signs in with the new passkey through the usual assertion routes.
+
+The rules the grant keeps:
+
+- **Single use.** Finish runs in one transaction. It locks the grant row, checks it, locks the subject, takes the ceremony, verifies the response, stores the credential, and marks the grant used. A refusal rolls all of it back. Two racing finishes with one grant serialize on the row lock, so exactly one stores a credential.
+- **Short lived.** At most `MAX_ENROLLMENT_GRANT_SECS`, 900 seconds. A longer request is clamped. Zero is refused.
+- **Bound to one subject.** A grant presented for another subject is refused and stays usable for its own subject.
+- **Stored as a hash.** The grant is `<id>.<secret>`: a random 128-bit row id and a random 256-bit secret. `passkey_enrollment_grants` keeps only the SHA-256 of the secret. The check compares it in constant time with `subtle`.
+- **Never logged.** The grant text lives in `Redacted` and never appears in `Debug` output. The issue writes an audit row with the operator, the subject, and the expiry, never the grant. Every enroll outcome writes a `passkey.enroll` audit row with its reason.
+- **First passkey only.** A subject that already holds a passkey is refused unless the operator issued the grant with `allow_existing`.
+
+Each refusal has a named reason in `Refusal`. A client sees only 401.
+
+| Grant presented | Refusal |
+| --- | --- |
+| none, or blank | `GrantMissing` |
+| malformed, never issued, or a wrong secret | `GrantUnknown` |
+| already used | `GrantUsed` |
+| past its expiry | `GrantExpired` |
+| issued for another subject | `GrantForAnotherUser` |
+| the subject holds a passkey, and `allow_existing` is off | `AlreadyEnrolled` |
+
+`Passkeys::purge_expired_grants(now)` removes expired grant rows. No `melt` command issues a grant yet. An app calls `issue_enrollment_grant` from its own operator route.
+
+Tests: `crates/melt-auth/tests/enrollment.rs` covers the accept path through sign-in, each refusal above with a fixed clock for expiry, the hash at rest, and a race of two finishes with one grant over five rounds. `crates/melt-http/tests/session_cookie.rs` (`an_operator_grant_enrolls_a_first_passkey_over_http_and_it_signs_in`) enrolls over HTTP with `SoftAuthenticator`, then signs in. `crates/melt-runbook/tests/enrollment_grant.rs` covers the operator path and its refusals.
+
 ## Client
 
 `melt_http::Client` is `hyper-util`'s pooled client over `hyper-rustls`. Melt's layer sets `traceparent`, `x-request-id`, and the bearer token. One deadline covers the whole call. Trust is the authorities the caller passes as PEM, with no system roots. The detail is in `docs/decisions.md`, 2026-10-09, melt-http's client.
