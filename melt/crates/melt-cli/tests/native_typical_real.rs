@@ -167,9 +167,7 @@ pub fn grant_for_spec(spec: &Value) -> Grant {
     ];
     Grant {
         ops: set(ops.iter().map(|s| s.to_string())),
-        deployments: set(spec["fastenv"]["deployment"]
-            .as_str()
-            .map(str::to_owned)),
+        deployments: set(spec["fastenv"]["deployment"].as_str().map(str::to_owned)),
         services,
         images,
         endpoints,
@@ -207,7 +205,11 @@ pub fn break_api_health(spec: &str) -> Result<String, String> {
     match health["kind"].as_str() {
         Some("http") => health["path"] = Value::String("/__melt_rollback_defeat__".into()),
         Some("tcp") => health["port"] = Value::from(1),
-        other => return Err(format!("the api health kind {other:?} cannot be broken here")),
+        other => {
+            return Err(format!(
+                "the api health kind {other:?} cannot be broken here"
+            ))
+        }
     }
     // JSON is YAML, so the broken spec is written as JSON.
     serde_json::to_string_pretty(&v).map_err(|e| e.to_string())
@@ -242,7 +244,8 @@ pub fn check_rolled_back(code: Option<i32>, stdout: &str) -> Result<(), String> 
         ));
     }
     let rolled = stdout.lines().any(|l| {
-        l == "api: rolled back to the previous spec" || l.starts_with("rolled back: the previous spec runs")
+        l == "api: rolled back to the previous spec"
+            || l.starts_with("rolled back: the previous spec runs")
     });
     if rolled {
         Ok(())
@@ -258,7 +261,13 @@ struct Deployed {
 
 /// One `melt deploy`, enrolled with the helper. A scaled service keeps `melt deploy` in the foreground, so a
 /// stopper asks it to stop (`melt deploy stop`) until it exits, within the deadline.
-fn deploy(server: &ThrowawayServer, spec: &Path, grant: &Grant, token: &Path, n: usize) -> Result<Deployed, String> {
+fn deploy(
+    server: &ThrowawayServer,
+    spec: &Path,
+    grant: &Grant,
+    token: &Path,
+    n: usize,
+) -> Result<Deployed, String> {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_melt"));
     cmd.arg("deploy").arg(spec);
     let mut child = server
@@ -433,7 +442,10 @@ fn run() -> (Run, Option<String>) {
         (Some(a), Some(b)) if a < b => r.ran.push(STEPS[5].into()),
         _ => r.not_run.push((
             STEPS[5].into(),
-            format!("the run did not print the seed job before the api: {}", first.stdout),
+            format!(
+                "the run did not print the seed job before the api: {}",
+                first.stdout
+            ),
         )),
     }
     // 7. Idempotence. The host allowed the deploy, so a change here is a failure, not a skip.
@@ -500,10 +512,21 @@ fn the_rollback_defeat_breaks_only_the_api_health_check_and_the_release() {
         serde_saphyr::from_str(&broken).unwrap(),
     );
     assert_eq!(b["release"], "typical-1-broken-health");
-    let api = |v: &Value| v["services"].as_array().unwrap().iter().find(|w| w["name"] == "api").cloned().unwrap();
+    let api = |v: &Value| {
+        v["services"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|w| w["name"] == "api")
+            .cloned()
+            .unwrap()
+    };
     assert_eq!(api(&b)["health"]["path"], "/__melt_rollback_defeat__");
     assert_eq!(api(&a)["health"]["port"], api(&b)["health"]["port"]);
-    assert_eq!(a["services"].as_array().unwrap().len(), b["services"].as_array().unwrap().len());
+    assert_eq!(
+        a["services"].as_array().unwrap().len(),
+        b["services"].as_array().unwrap().len()
+    );
     assert_eq!(a["jobs"], b["jobs"]);
     assert_eq!(a["fastenv"], b["fastenv"]);
 }
@@ -512,7 +535,14 @@ fn the_rollback_defeat_breaks_only_the_api_health_check_and_the_release() {
 fn the_deploy_grant_covers_every_name_the_typical_profile_sends() {
     let g = grant_for_spec(&serde_saphyr::from_str(TYPICAL).unwrap());
     assert!(g.deployments.contains("typical"));
-    for s in ["postgres", "api", "worker", "seed", "worker-r1", "worker-r2"] {
+    for s in [
+        "postgres",
+        "api",
+        "worker",
+        "seed",
+        "worker-r1",
+        "worker-r2",
+    ] {
         assert!(g.services.contains(s), "{s}");
     }
     assert!(g.images.iter().all(|d| d.starts_with("sha256:")));

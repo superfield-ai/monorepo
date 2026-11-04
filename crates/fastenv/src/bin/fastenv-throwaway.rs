@@ -101,7 +101,10 @@ fn main() {
     let _ = child.stdout.take().expect("piped").read_to_end(&mut out);
     let status = child.wait().expect("wait for the command");
     print!("{}", String::from_utf8_lossy(&out));
-    eprint!("{}", String::from_utf8_lossy(&errs.join().unwrap_or_default()));
+    eprint!(
+        "{}",
+        String::from_utf8_lossy(&errs.join().unwrap_or_default())
+    );
     drop(server);
     std::process::exit(status.code().unwrap_or(1));
 }

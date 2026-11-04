@@ -951,8 +951,8 @@ Dropping it stops accepting, writes `cgroup.kill` on that root, removes the cgro
   launcher as `scripts/build-fastenv-ns.sh` does. `grant::GRANT_PATH` is never consulted. A named path that is
   missing, or a launcher that does not list `barrier`, `relay` and `pinned-root`, is refused by name
   (`launcher-unreadable`, `launcher-lacks-features`), never replaced by another binary.
-- Every check runs before anything is made: host root (`host-root`), a socket path too long for a unix address
-  (`socket-path-too-long`), a named launcher's features, a delegated cgroup v2 subtree (`no-cgroup-delegation`), the
+- Every check runs before anything is made: host root (`host-root`), a named launcher's features, a socket path too
+  long for a unix address (`socket-path-too-long`), a delegated cgroup v2 subtree (`no-cgroup-delegation`), the
   workspace build (`launcher-build-failed`), a dynamic build (`launcher-not-static`), and the launcher's own
   `probe` (`no-host-grant`). The host grant for the launcher's path is the operator's step. The helper never makes it.
 - Integrations are `throwaway::Integrations`: `images`, `volumes` and `worker_max`, as in the operator file. An absent

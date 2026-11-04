@@ -84,8 +84,7 @@ impl Integrations {
     pub fn read(path: &Path) -> Result<Integrations, Refusal> {
         let text = std::fs::read_to_string(path)
             .map_err(|e| Refusal::Config(format!("{}: {e}", path.display())))?;
-        serde_json::from_str(&text)
-            .map_err(|e| Refusal::Config(format!("{}: {e}", path.display())))
+        serde_json::from_str(&text).map_err(|e| Refusal::Config(format!("{}: {e}", path.display())))
     }
 }
 
@@ -314,7 +313,12 @@ fn build_launcher(workspace: &Path, target_dir: &Path) -> Result<PathBuf, Refusa
 pub fn has_interpreter(path: &Path) -> io::Result<bool> {
     let mut b = Vec::new();
     std::fs::File::open(path)?.read_to_end(&mut b)?;
-    let bad = || io::Error::new(io::ErrorKind::InvalidData, "not a 64-bit little-endian ELF file");
+    let bad = || {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "not a 64-bit little-endian ELF file",
+        )
+    };
     if b.len() < 64 || &b[..4] != b"\x7fELF" || b[4] != 2 || b[5] != 1 {
         return Err(bad());
     }
@@ -368,6 +372,12 @@ impl ThrowawayServer {
         if unsafe { libc::getuid() } == 0 {
             return Err(Refusal::HostRoot);
         }
+        // A named launcher costs nothing to check, so it is refused first. A workspace build is the
+        // expensive step, so it waits until the host is known to have a delegated cgroup.
+        let named = match &opts.launcher {
+            Launcher::Named(_) => Some(resolve_launcher(&opts.launcher)?),
+            Launcher::Workspace { .. } => None,
+        };
         let n = NEXT.fetch_add(1, Ordering::SeqCst);
         let tag = format!("{}-{n}", std::process::id());
         let root = opts.parent.join(format!("fe-{tag}"));
@@ -375,12 +385,6 @@ impl ThrowawayServer {
         if socket.as_os_str().len() > MAX_SOCKET_PATH {
             return Err(Refusal::SocketPathTooLong(socket));
         }
-        // A named launcher costs nothing to check, so it is refused first. A workspace build is the
-        // expensive step, so it waits until the host is known to have a delegated cgroup.
-        let named = match &opts.launcher {
-            Launcher::Named(_) => Some(resolve_launcher(&opts.launcher)?),
-            Launcher::Workspace { .. } => None,
-        };
         let mine = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
         if crate::run_cgroup::delegation_root(&mine, Path::new("/sys/fs/cgroup")).is_none() {
             return Err(Refusal::NoDelegation(
@@ -402,15 +406,15 @@ impl ThrowawayServer {
             .mode(0o700)
             .create(&root)
             .map_err(|e| Refusal::Open(format!("{}: {e}", root.display())))?;
-        let placement = match crate::wire_serve::delegated_placement_named(&format!(
-            "fastenv-throwaway-{tag}"
-        )) {
-            Ok(p) => p,
-            Err(e) => {
-                let _ = std::fs::remove_dir_all(&root);
-                return Err(Refusal::NoDelegation(e.to_string()));
-            }
-        };
+        let placement =
+            match crate::wire_serve::delegated_placement_named(&format!("fastenv-throwaway-{tag}"))
+            {
+                Ok(p) => p,
+                Err(e) => {
+                    let _ = std::fs::remove_dir_all(&root);
+                    return Err(Refusal::NoDelegation(e.to_string()));
+                }
+            };
         match Self::open(opts, &root, &socket, &launcher, &boot_id, &placement) {
             Ok((server, stop, accept)) => Ok(ThrowawayServer {
                 root,

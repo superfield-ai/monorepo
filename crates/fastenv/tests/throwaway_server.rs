@@ -108,7 +108,10 @@ fn throwaway_refuses_a_missing_named_launcher_by_its_own_path() {
 fn throwaway_does_not_read_a_script_as_a_static_launcher() {
     let dir = scratch("not-elf");
     let ns = fake_launcher(&dir, "barrier relay pinned-root");
-    assert!(has_interpreter(&ns).is_err(), "a script is not an ELF launcher");
+    assert!(
+        has_interpreter(&ns).is_err(),
+        "a script is not an ELF launcher"
+    );
     let err = resolve_launcher(&Launcher::Named(ns)).expect_err("refused");
     assert_eq!(err.name(), "launcher-unreadable");
 }
@@ -117,8 +120,12 @@ fn throwaway_does_not_read_a_script_as_a_static_launcher() {
 fn throwaway_refuses_a_socket_path_too_long_for_a_unix_address() {
     let dir = scratch("long");
     let parent = dir.join("x".repeat(120));
-    let err = ThrowawayServer::start(&opts(Launcher::Named(dir.join("fastenv-ns")), &parent))
-        .expect_err("refused");
+    // A workspace launcher is built only after the socket path is known to fit, so nothing is built here.
+    let launcher = Launcher::Workspace {
+        workspace: dir.join("no-workspace"),
+        target_dir: dir.join("no-target"),
+    };
+    let err = ThrowawayServer::start(&opts(launcher, &parent)).expect_err("refused");
     assert_eq!(err.name(), "socket-path-too-long");
 }
 
@@ -133,7 +140,11 @@ fn workspace() -> PathBuf {
 
 #[test]
 fn throwaway_starts_answers_capabilities_and_tears_down_where_the_host_allows() {
-    let dir = scratch("live");
+    // A unix socket path is short, so the live root goes under FASTENV_THROWAWAY_PARENT or $HOME/tmp/ft.
+    let dir = match std::env::var_os("FASTENV_THROWAWAY_PARENT") {
+        Some(p) => PathBuf::from(p),
+        None => PathBuf::from(std::env::var_os("HOME").expect("HOME")).join("tmp/ft"),
+    };
     let launcher = match std::env::var_os("FASTENV_THROWAWAY_NS") {
         Some(p) => Launcher::Named(PathBuf::from(p)),
         None => Launcher::Workspace {
@@ -165,7 +176,10 @@ fn throwaway_starts_answers_capabilities_and_tears_down_where_the_host_allows() 
     )
     .expect("version 1 handshake");
     let caps = backend.capabilities().expect("capabilities");
-    println!("ran: throwaway server on {}: {caps:?}", server.launcher().display());
+    println!(
+        "ran: throwaway server on {}: {caps:?}",
+        server.launcher().display()
+    );
     drop(backend);
     drop(server);
     assert!(!root.exists(), "drop removes the private root");
