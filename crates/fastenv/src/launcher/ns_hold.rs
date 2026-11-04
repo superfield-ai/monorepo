@@ -14,6 +14,14 @@
 //! inside the job's own mount namespace, read-only exactly where the daemon said so. A job with no admitted
 //! image keeps a fresh empty scratch root plus the operator's `host_binds`.
 //!
+//! What it delivers (`fastenv-server-delivers-job-env-and-files`). A job's environment is fastenv-ns's own
+//! (`ns::RunSpec`), so [`JobDelivery::env`] is set on the fastenv-ns process, over `PATH` and `HOME`, and
+//! nothing else is inherited. Each [`JobDelivery::files`] entry is written with its mode into a fresh `0700`
+//! directory under `scratch` and bound read-only at its path, after every other bind; the directory goes
+//! when the job is reaped. Both work on every installed fastenv-ns, because neither needs a launcher feature:
+//! fastenv-ns has always passed its environment to the job and bound a file source onto a file. A pinned
+//! tree must already hold the file (the server checks that before the launch).
+//!
 //! What it claims. [`NsHold::mounts_job_root_and_volumes`] is true only when the launcher binary at
 //! `launcher` printed every name in [`REQUIRED_FEATURES`] from `fastenv-ns features`. A launcher installed
 //! before those features is observed as lacking them, and the server then refuses a job that needs a mount
@@ -28,12 +36,21 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use super::barrier::{read_line, Held, HoldLauncher, JobMounts};
+use super::barrier::{read_line, Held, HoldLauncher, JobDelivery, JobMounts};
 use crate::ns::{self, Bind, RunSpec};
 use crate::relay::{AgentSpec, RELAY_FD_BASE};
 
 /// The launcher features this production launcher needs to mount a job's root and volumes.
 pub const REQUIRED_FEATURES: [&str; 2] = ["barrier", "pinned-root"];
+
+/// How a test breaks delivery, for the defeat run of `fastenv-server-delivers-job-env-and-files`. It exists
+/// only when debug assertions are on.
+#[cfg(debug_assertions)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeliveryDefeat {
+    /// Start the job with `PATH` and `HOME` only, as this launcher did before the feature.
+    DropEnv,
+}
 
 /// fastenv-ns as a `HoldLauncher`.
 #[derive(Debug)]
@@ -49,6 +66,9 @@ pub struct NsHold {
     /// What the installed launcher printed for `features`, or why it could not be asked.
     features: Result<Vec<String>, String>,
     next: AtomicU64,
+    /// The defeat run's switch. `None` everywhere else.
+    #[cfg(debug_assertions)]
+    pub defeat: Option<DeliveryDefeat>,
 }
 
 impl NsHold {
@@ -63,6 +83,8 @@ impl NsHold {
             host_binds: Vec::new(),
             features,
             next: AtomicU64::new(0),
+            #[cfg(debug_assertions)]
+            defeat: None,
         }
     }
 
@@ -80,6 +102,8 @@ impl NsHold {
             host_binds: Vec::new(),
             features: Ok(features.split_whitespace().map(str::to_owned).collect()),
             next: AtomicU64::new(0),
+            #[cfg(debug_assertions)]
+            defeat: None,
         }
     }
 
@@ -147,6 +171,70 @@ impl NsHold {
         spec
     }
 
+    /// The environment fastenv-ns, and so the job, starts with: `PATH` and `HOME`, then each delivered
+    /// variable, which replaces either of those by name. Nothing is inherited from the daemon.
+    pub fn job_env(&self, delivery: &JobDelivery) -> Vec<(String, String)> {
+        let mut env = vec![
+            ("PATH".to_owned(), "/usr/bin:/bin".to_owned()),
+            ("HOME".to_owned(), "/nonexistent".to_owned()),
+        ];
+        #[cfg(debug_assertions)]
+        if self.defeat == Some(DeliveryDefeat::DropEnv) {
+            return env;
+        }
+        for (k, v) in &delivery.env {
+            env.retain(|(n, _)| n != k);
+            env.push((k.clone(), v.clone()));
+        }
+        env
+    }
+
+    /// Write each delivered file into `dir` with its mode and return the read-only binds that show them
+    /// at their paths. A file whose path is, contains or lies under another bind's target is refused: it
+    /// would be hidden by that bind or written into its source.
+    fn file_binds(dir: &Path, delivery: &JobDelivery, binds: &[Bind]) -> io::Result<Vec<Bind>> {
+        use std::io::Write;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut out = Vec::new();
+        for (i, f) in delivery.files.iter().enumerate() {
+            if f.mode & !0o777 != 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("file {} asks for mode {:o}", f.path.display(), f.mode),
+                ));
+            }
+            if let Some(b) = binds
+                .iter()
+                .find(|b| f.path.starts_with(&b.target) || b.target.starts_with(&f.path))
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "file {} overlaps the bind at {}",
+                        f.path.display(),
+                        b.target.display()
+                    ),
+                ));
+            }
+            let source = dir.join(format!("file-{i}"));
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&source)?;
+            file.write_all(&f.content)?;
+            file.sync_all()?;
+            // The umask never narrows the mode the spec asked for.
+            std::fs::set_permissions(&source, std::fs::Permissions::from_mode(f.mode))?;
+            out.push(Bind {
+                source,
+                target: f.path.clone(),
+                read_only: true,
+            });
+        }
+        Ok(out)
+    }
+
     fn start(
         &self,
         argv: &[String],
@@ -154,6 +242,7 @@ impl NsHold {
         job_ends: Vec<OwnedFd>,
         agent: &AgentSpec,
         mounts: &JobMounts,
+        delivery: &JobDelivery,
     ) -> io::Result<Held> {
         mounts
             .check_shape()
@@ -184,34 +273,73 @@ impl NsHold {
             std::fs::create_dir_all(&dir)?;
             Some(dir)
         };
-        let spec = self.spec(
+        let mut spec = self.spec(
             argv,
             mounts,
             agent,
             scratch_root.as_deref().unwrap_or_else(|| Path::new("/")),
         );
-        match self.spawn(spec, barrier, job_ends) {
+        // The delivered files: a fresh 0700 directory the job never sees, one file per entry, each bound
+        // read-only after every other bind.
+        let files_dir = if delivery.files.is_empty() {
+            None
+        } else {
+            let n = self.next.fetch_add(1, Ordering::SeqCst);
+            let dir = self
+                .scratch
+                .join(format!("files-{}-{n}", std::process::id()));
+            Some(dir)
+        };
+        let mut made: Vec<PathBuf> = scratch_root.iter().cloned().collect();
+        let cleanup = |made: &[PathBuf]| {
+            for d in made {
+                let _ = std::fs::remove_dir_all(d);
+            }
+        };
+        if let Some(dir) = &files_dir {
+            use std::os::unix::fs::DirBuilderExt;
+            if let Err(e) = std::fs::DirBuilder::new().mode(0o700).create(dir) {
+                cleanup(&made);
+                return Err(e);
+            }
+            made.push(dir.clone());
+            match Self::file_binds(dir, delivery, &spec.binds) {
+                Ok(b) => spec.binds.extend(b),
+                Err(e) => {
+                    cleanup(&made);
+                    return Err(e);
+                }
+            }
+        }
+        let env = self.job_env(delivery);
+        match self.spawn(spec, barrier, job_ends, &env) {
             Ok(mut held) => {
-                if let Some(dir) = scratch_root {
+                if !made.is_empty() {
                     let inner = std::mem::replace(&mut held.wait, Box::new(|| -1));
                     held.wait = Box::new(move || {
                         let code = inner();
-                        let _ = std::fs::remove_dir_all(dir);
+                        for d in &made {
+                            let _ = std::fs::remove_dir_all(d);
+                        }
                         code
                     });
                 }
                 Ok(held)
             }
             Err(e) => {
-                if let Some(d) = scratch_root {
-                    let _ = std::fs::remove_dir_all(d);
-                }
+                cleanup(&made);
                 Err(e)
             }
         }
     }
 
-    fn spawn(&self, spec: RunSpec, barrier: OwnedFd, job_ends: Vec<OwnedFd>) -> io::Result<Held> {
+    fn spawn(
+        &self,
+        spec: RunSpec,
+        barrier: OwnedFd,
+        job_ends: Vec<OwnedFd>,
+        env: &[(String, String)],
+    ) -> io::Result<Held> {
         let mut fds = [0i32; 2];
         // SAFETY: fds is a valid two-int buffer.
         if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } < 0 {
@@ -226,10 +354,11 @@ impl NsHold {
             return Err(io::Error::other("more relay descriptors than the bound"));
         }
         let mut cmd = Command::new(&self.launcher);
+        // The job's environment is fastenv-ns's own (`ns::RunSpec`), so this is exactly what the job
+        // starts with. fastenv-ns is static, so no variable here reaches a loader (G-5).
         cmd.args(spec.to_args())
             .env_clear()
-            .env("PATH", "/usr/bin:/bin")
-            .env("HOME", "/nonexistent")
+            .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
             .stdin(Stdio::null());
         // SAFETY: only fcntl, dup2 and close_range between fork and exec, on numbers prepared above.
         unsafe {
@@ -321,6 +450,7 @@ impl HoldLauncher for NsHold {
             Vec::new(),
             &AgentSpec::default(),
             &JobMounts::default(),
+            &JobDelivery::default(),
         )
     }
 
@@ -331,7 +461,14 @@ impl HoldLauncher for NsHold {
         job_ends: Vec<OwnedFd>,
         agent: &AgentSpec,
     ) -> io::Result<Held> {
-        self.start(argv, barrier, job_ends, agent, &JobMounts::default())
+        self.start(
+            argv,
+            barrier,
+            job_ends,
+            agent,
+            &JobMounts::default(),
+            &JobDelivery::default(),
+        )
     }
 
     fn mounts_job_root_and_volumes(&self) -> bool {
@@ -346,7 +483,34 @@ impl HoldLauncher for NsHold {
         agent: &AgentSpec,
         mounts: &JobMounts,
     ) -> io::Result<Held> {
-        self.start(argv, barrier, job_ends, agent, mounts)
+        self.start(
+            argv,
+            barrier,
+            job_ends,
+            agent,
+            mounts,
+            &JobDelivery::default(),
+        )
+    }
+
+    fn delivers_env(&self) -> bool {
+        true
+    }
+
+    fn delivers_files(&self) -> bool {
+        true
+    }
+
+    fn prepare_delivered(
+        &self,
+        argv: &[String],
+        barrier: OwnedFd,
+        job_ends: Vec<OwnedFd>,
+        agent: &AgentSpec,
+        mounts: &JobMounts,
+        delivery: &JobDelivery,
+    ) -> io::Result<Held> {
+        self.start(argv, barrier, job_ends, agent, mounts, delivery)
     }
 }
 
@@ -479,6 +643,59 @@ mod tests {
         assert_eq!(s.root, Path::new("/scratch/root-1"));
         assert!(!s.pinned_root);
         assert_eq!(s.binds.len(), 2);
+    }
+
+    #[test]
+    fn delivered_env_replaces_path_and_home_by_name_and_inherits_nothing_else() {
+        let h = hold("barrier");
+        let d = JobDelivery {
+            env: vec![
+                ("APP_MODE".into(), "prod".into()),
+                ("HOME".into(), "/home/app".into()),
+            ],
+            files: vec![],
+        };
+        let env = h.job_env(&d);
+        assert_eq!(
+            env,
+            vec![
+                ("PATH".to_owned(), "/usr/bin:/bin".to_owned()),
+                ("APP_MODE".to_owned(), "prod".to_owned()),
+                ("HOME".to_owned(), "/home/app".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn delivered_files_are_written_with_their_mode_and_bound_read_only() {
+        use crate::launcher::barrier::DeliveredFile;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let d = JobDelivery {
+            env: vec![],
+            files: vec![DeliveredFile {
+                path: "/srv/secrets/db".into(),
+                content: b"s3cret".to_vec(),
+                mode: 0o400,
+            }],
+        };
+        let binds = NsHold::file_binds(dir.path(), &d, &[]).unwrap();
+        assert_eq!(binds.len(), 1);
+        assert!(binds[0].read_only);
+        assert_eq!(binds[0].target, Path::new("/srv/secrets/db"));
+        let md = std::fs::metadata(&binds[0].source).unwrap();
+        assert_eq!(md.permissions().mode() & 0o7777, 0o400);
+        assert_eq!(std::fs::read(&binds[0].source).unwrap(), b"s3cret");
+
+        // A file under another bind would be written into that bind's source or hidden by it.
+        let other = tempfile::tempdir().unwrap();
+        let ws = Bind {
+            source: "/ws".into(),
+            target: "/srv".into(),
+            read_only: false,
+        };
+        let err = NsHold::file_binds(other.path(), &d, &[ws]).unwrap_err();
+        assert!(err.to_string().contains("overlaps"), "{err}");
     }
 
     #[test]
