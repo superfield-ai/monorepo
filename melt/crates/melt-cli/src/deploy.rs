@@ -946,6 +946,13 @@ impl Spec {
                     w.name
                 ));
             }
+            // A job reads the same native fields since the native provider maps jobs, so none is ignored here.
+            if let Some(w) = jobs.iter().find(|w| w.native.is_set()) {
+                return Err(format!(
+                    "job {}: profile, credentials, egress, ingress and rollback need provider: fastenv",
+                    w.name
+                ));
+            }
         }
         if let Some(w) = services
             .iter()

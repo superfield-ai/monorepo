@@ -1168,7 +1168,7 @@ mod tests {
                 events: false,
                 logs: false,
                 bounds: Bounds::default(),
-                incarnation_env: false,
+                incarnation_env: true,
             })
         }
         fn submit(&self, env: &Envelope) -> Result<Operation, BackendError> {

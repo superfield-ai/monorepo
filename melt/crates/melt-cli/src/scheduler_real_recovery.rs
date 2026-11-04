@@ -18,8 +18,10 @@
 //! What is NOT real, and is unsupported here:
 //! - No native container, cgroup, image or fastenv server ran. `ProcBackend` never reads the image. The
 //!   installed `fastenv-ns` has no pinned root, so a native task image cannot start on this host.
-//! - `ProcBackend` hands `MELT_INCARNATION_ID` to the process at activation. The real provider cannot yet
-//!   (scheduler.md, "Delivering MELT_INCARNATION_ID to a native job"). That stays unsupported.
+//! - `ProcBackend` declares `incarnation_env` and hands `MELT_INCARNATION_ID` to the process at activation, as
+//!   the launcher asks every replica spec to. The real version 1 server does not declare it, because its
+//!   launcher passes no spec environment to a job (scheduler.md, "Delivering MELT_INCARNATION_ID to a native
+//!   job"), so there the start is refused by name.
 //! - The worker's certificate is issued and enrolled by the test (a stand-in for credential orchestration).
 //! - The destination of the effect is a directory of files, a fixture for an external system.
 //! - No protected runner, flowd or root-installed launcher was used.
@@ -301,7 +303,7 @@ impl ProcBackend {
             events: false,
             logs: false,
             bounds: Bounds::default(),
-            incarnation_env: false,
+            incarnation_env: true,
         }
     }
 }

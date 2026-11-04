@@ -31,7 +31,7 @@ use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 use fastenv::backend::{
-    Backend, BackendError, Capabilities, DeploymentId, Envelope, Generation, HealthState,
+    Backend, BackendError, Capabilities, DeploymentId, Envelope, ExitView, Generation, HealthState,
     IncarnationId, Lifecycle, Mutation, Operation, OperationState, Refusal, RequestId, Scope,
     ServiceId, ServiceSpec, ServiceView, SessionId, PROTOCOL_VERSION,
 };
@@ -125,6 +125,23 @@ pub struct DesiredService {
     pub rollback: RollbackClaim,
 }
 
+/// One one-shot job: a provider service that is expected to exit 0 by itself. The steps that follow it in the
+/// run order start only after it did (`docs/design/deploy.md`, "Native deployment client, as implemented").
+#[derive(Clone, Debug)]
+pub struct DesiredJob {
+    pub name: String,
+    pub spec: ServiceSpec,
+    /// How long it may run. Past it, the exact incarnation is stopped and the deploy fails.
+    pub timeout: Duration,
+}
+
+/// One step of a run, by name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RunStep {
+    Job(String),
+    Service(String),
+}
+
 /// The whole deployment the spec wants.
 #[derive(Clone, Debug)]
 pub struct Desired {
@@ -133,6 +150,24 @@ pub struct Desired {
     pub tier: String,
     pub deployment: DeploymentId,
     pub services: Vec<DesiredService>,
+    /// One-shot jobs. They run only when some service changes, as on the legacy launcher.
+    pub jobs: Vec<DesiredJob>,
+    /// The run order of every job and service. Empty means every job in listed order, then every service.
+    pub order: Vec<RunStep>,
+}
+
+impl Desired {
+    /// The order the run takes. Every job and every service appears exactly once.
+    pub fn steps(&self) -> Vec<RunStep> {
+        if !self.order.is_empty() {
+            return self.order.clone();
+        }
+        self.jobs
+            .iter()
+            .map(|j| RunStep::Job(j.name.clone()))
+            .chain(self.services.iter().map(|s| RunStep::Service(s.name.clone())))
+            .collect()
+    }
 }
 
 /// The spec digest a record and a comparison use.
@@ -210,6 +245,12 @@ impl State {
         root.join("native").join(format!("{deployment}.json"))
     }
 
+    /// Where the bytes of a record's `files` live: one file per content digest, mode 0400, in a 0700 directory
+    /// beside the record. The record itself holds only the digest, so a secret never reaches it.
+    pub fn files_dir(path: &Path) -> PathBuf {
+        path.with_extension("files")
+    }
+
     pub fn load(path: &Path) -> Result<Option<State>, String> {
         match std::fs::read(path) {
             Ok(bytes) => {
@@ -217,6 +258,20 @@ impl State {
                     format!("{}: not a native deployment record: {e}", path.display())
                 })?;
                 s.path = path.to_owned();
+                let store = Self::files_dir(path);
+                for spec in s.specs_mut() {
+                    for f in &mut spec.files {
+                        let Some(hex) = f.content.strip_prefix(FILE_REF) else {
+                            return Err(format!(
+                                "{}: a file of the record holds content instead of a digest",
+                                path.display()
+                            ));
+                        };
+                        let p = store.join(hex);
+                        f.content = std::fs::read_to_string(&p)
+                            .map_err(|e| format!("{}: {e}", p.display()))?;
+                    }
+                }
                 Ok(Some(s))
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -237,12 +292,38 @@ impl State {
         })
     }
 
+    fn specs_mut(&mut self) -> impl Iterator<Item = &mut ServiceSpec> {
+        self.services.values_mut().flat_map(|r| {
+            std::iter::once(&mut r.desired.spec).chain(r.previous.as_mut().map(|p| &mut p.spec))
+        })
+    }
+
+    /// The record as written: every file's bytes moved to the store and replaced by their digest.
+    fn redacted(&self) -> Result<State, String> {
+        let mut out = self.clone();
+        let store = Self::files_dir(&self.path);
+        for spec in out.specs_mut() {
+            for f in &mut spec.files {
+                let hex: String = Sha256::digest(f.content.as_bytes())
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect();
+                let p = store.join(&hex);
+                if !p.exists() {
+                    write_private(&store, &p, f.content.as_bytes())?;
+                }
+                f.content = format!("{FILE_REF}{hex}");
+            }
+        }
+        Ok(out)
+    }
+
     /// Write through a temp file, fsync, rename, fsync the directory.
     pub fn save(&self) -> Result<(), String> {
         let dir = self.path.parent().ok_or("record path has no parent")?;
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         let tmp = self.path.with_extension("json.tmp");
-        let bytes = serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?;
+        let bytes = serde_json::to_vec_pretty(&self.redacted()?).map_err(|e| e.to_string())?;
         let mut f = std::fs::File::create(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
         f.write_all(&bytes)
             .and_then(|()| f.sync_all())
@@ -253,6 +334,32 @@ impl State {
         }
         Ok(())
     }
+}
+
+/// The prefix a record writes in place of a file's bytes.
+const FILE_REF: &str = "sha256-ref:";
+
+/// Write `bytes` to `p` (mode 0400) in `dir` (mode 0700), through a temp file and a rename.
+fn write_private(dir: &Path, p: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+        .map_err(|e| format!("{}: {e}", dir.display()))?;
+    let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+    let tmp = p.with_extension("tmp");
+    let _ = std::fs::remove_file(&tmp);
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o400)
+        .open(&tmp)
+        .map_err(|e| format!("{}: {e}", tmp.display()))?;
+    f.write_all(bytes)
+        .and_then(|()| f.sync_all())
+        .map_err(|e| format!("{}: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, p).map_err(|e| format!("{}: {e}", p.display()))
 }
 
 fn uuid_from(bytes: &[u8]) -> String {
@@ -504,6 +611,232 @@ impl<'a> Deployer<'a> {
         Ok(out)
     }
 
+    /// What each job would need to run once more: create it, start a new incarnation of the recorded spec, or
+    /// replace the spec first. A job whose earlier incarnation has not exited is drift: a job never runs twice
+    /// at once. Read only.
+    pub fn plan_jobs(
+        &self,
+        desired: &Desired,
+        state: Option<&State>,
+    ) -> Result<Vec<Planned>, DeployError> {
+        let mut out = Vec::new();
+        for j in &desired.jobs {
+            let scope = Self::scope(&desired.deployment, &j.name)
+                .map_err(|r| DeployError::Refused(vec![r]))?;
+            let observed = self.observe(&scope)?;
+            let rec = state.and_then(|st| st.services.get(&j.name));
+            let action = match (&observed, rec) {
+                (None, _) => Action::Create,
+                (Some(v), _) if v.lifecycle == Lifecycle::Removed => Action::Create,
+                (Some(_), None) => {
+                    return Err(DeployError::Drift(format!(
+                        "job {} exists at the provider and this deployment has no record of it",
+                        j.name
+                    )))
+                }
+                (Some(v), Some(_))
+                    if matches!(
+                        v.lifecycle,
+                        Lifecycle::Prepared | Lifecycle::Running | Lifecycle::Uncertain
+                    ) =>
+                {
+                    return Err(DeployError::Drift(format!(
+                        "job {}: an earlier incarnation is still {:?}; a job is never started twice",
+                        j.name, v.lifecycle
+                    )))
+                }
+                (Some(_), Some(rec)) if rec.desired.digest != spec_digest(&j.spec) => {
+                    Action::ReplaceSpec { exclusive: false }
+                }
+                (Some(_), Some(_)) => Action::NewIncarnation,
+            };
+            out.push(Planned {
+                name: j.name.clone(),
+                action,
+                observed,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Run one job to its exit. Exit 0 is done. Any other end, or no end before its timeout, fails the deploy
+    /// with the job named. The exact incarnation is stopped on a timeout.
+    fn run_job(
+        &self,
+        st: &mut State,
+        desired: &Desired,
+        job: &DesiredJob,
+        p: &Planned,
+        lines: &mut Vec<String>,
+    ) -> Result<(), DeployError> {
+        let digest = spec_digest(&job.spec);
+        let fail = |reason: String| DeployError::Failed {
+            reason,
+            rolled_back: vec![],
+            lines: vec![],
+        };
+        let generation = match &p.action {
+            Action::Create => {
+                st.services.insert(
+                    job.name.clone(),
+                    ServiceRecord {
+                        desired: Applied {
+                            spec: job.spec.clone(),
+                            digest: digest.clone(),
+                            generation: 0,
+                        },
+                        incarnation: None,
+                        phase: Phase::Intent,
+                        note: None,
+                        previous: None,
+                        intent: None,
+                        rollback_incarnation: None,
+                    },
+                );
+                let r = self.send(
+                    st,
+                    desired,
+                    &job.name,
+                    "create",
+                    None,
+                    None,
+                    Mutation::Create {
+                        spec: job.spec.clone(),
+                    },
+                )?;
+                let g = Self::result_generation(&r)?;
+                st.services
+                    .get_mut(&job.name)
+                    .expect("inserted")
+                    .desired
+                    .generation = g.get();
+                st.save().map_err(DeployError::Io)?;
+                g
+            }
+            Action::ReplaceSpec { .. } => {
+                let old = st.services[&job.name].desired.clone();
+                let expected = Generation::new(old.generation).ok_or_else(|| {
+                    DeployError::Drift(format!("job {}: no recorded generation", job.name))
+                })?;
+                let r = self.send(
+                    st,
+                    desired,
+                    &job.name,
+                    "replace",
+                    Some(expected),
+                    None,
+                    Mutation::Replace {
+                        spec: job.spec.clone(),
+                    },
+                )?;
+                let g = Self::result_generation(&r)?;
+                let rec = st.services.get_mut(&job.name).expect("recorded");
+                rec.previous = Some(old);
+                rec.desired = Applied {
+                    spec: job.spec.clone(),
+                    digest,
+                    generation: g.get(),
+                };
+                st.save().map_err(DeployError::Io)?;
+                g
+            }
+            _ => Generation::new(st.services[&job.name].desired.generation).ok_or_else(|| {
+                DeployError::Drift(format!("job {}: no recorded generation", job.name))
+            })?,
+        };
+        let r = self.send(
+            st,
+            desired,
+            &job.name,
+            "prepare",
+            Some(generation),
+            None,
+            Mutation::Prepare,
+        )?;
+        let inc = Self::result_incarnation(&r)?;
+        self.record_incarnation(st, &job.name, &inc, Phase::Intent)?;
+        self.send(
+            st,
+            desired,
+            &job.name,
+            "activate",
+            None,
+            Some(inc.clone()),
+            Mutation::Activate,
+        )?;
+        self.record_incarnation(st, &job.name, &inc, Phase::Running)?;
+        let scope = Self::scope(&desired.deployment, &job.name)
+            .map_err(|r| DeployError::Refused(vec![r]))?;
+        let until = Instant::now() + job.timeout;
+        let outcome: Result<(), String> = loop {
+            let v = self
+                .observe(&scope)?
+                .filter(|v| v.incarnation.as_ref() == Some(&inc));
+            if let Some(v) = v {
+                match (v.lifecycle, &v.exit) {
+                    (Lifecycle::Exited | Lifecycle::Removed, Some(ExitView::Code(0))) => break Ok(()),
+                    (Lifecycle::Exited | Lifecycle::Removed, Some(ExitView::Code(c))) => {
+                        break Err(format!("exited with code {c}"))
+                    }
+                    (Lifecycle::Exited | Lifecycle::Removed, Some(ExitView::Signal(n))) => {
+                        break Err(format!("ended by signal {n}"))
+                    }
+                    (Lifecycle::Exited | Lifecycle::Removed, _) => {
+                        break Err("exited and its exit status was not observed".into())
+                    }
+                    (Lifecycle::Failed, _) => {
+                        break Err(format!(
+                            "failed: {}",
+                            v.note.unwrap_or_else(|| "no reason given".into())
+                        ))
+                    }
+                    (Lifecycle::Uncertain, _) => {
+                        return Err(DeployError::Unknown(format!(
+                            "job {}: the provider cannot say whether incarnation {inc} still runs",
+                            job.name
+                        )))
+                    }
+                    _ => {}
+                }
+            }
+            if Instant::now() >= until {
+                // The exact incarnation, never the job's name.
+                let _ = self.send(
+                    st,
+                    desired,
+                    &job.name,
+                    "stop-timed-out",
+                    None,
+                    Some(inc.clone()),
+                    Mutation::Stop {
+                        grace_secs: self.opts.stop_grace_secs,
+                    },
+                );
+                break Err(format!(
+                    "did not exit within {} s and was stopped",
+                    job.timeout.as_secs()
+                ));
+            }
+            sleep(self.opts.poll);
+        };
+        let rec = st.services.get_mut(&job.name).expect("recorded");
+        match outcome {
+            Ok(()) => {
+                rec.phase = Phase::Stopped;
+                rec.note = Some("exited 0".into());
+                st.save().map_err(DeployError::Io)?;
+                lines.push(format!("job {}: ran to exit 0", job.name));
+                Ok(())
+            }
+            Err(why) => {
+                rec.phase = Phase::Failed;
+                rec.note = Some(why.clone());
+                st.save().map_err(DeployError::Io)?;
+                Err(fail(format!("job {}: {why}", job.name)))
+            }
+        }
+    }
+
     /// Everything that can be refused is refused here, before a pull or a process change.
     pub fn preflight(
         &self,
@@ -567,6 +900,31 @@ impl<'a> Deployer<'a> {
                 if let Err(r) = caps.admit(&env) {
                     refusals.push(Refusal {
                         field: format!("services.{}.{}", p.name, r.field),
+                        reason: r.reason,
+                        missing_capability: r.missing_capability,
+                    });
+                }
+            }
+        }
+        // Every job is admitted as if it runs, whether or not this run needs it, so a later run cannot find a
+        // refusal after services changed.
+        for (job, p) in desired.jobs.iter().zip(self.plan_jobs(desired, state)?) {
+            if job.spec.readiness.is_some() {
+                refusals.push(Refusal::new(
+                    &format!("jobs.{}.readiness", job.name),
+                    "a job succeeds by exiting 0; it has no readiness probe",
+                    None,
+                ));
+            }
+            let as_svc = DesiredService {
+                name: job.name.clone(),
+                spec: job.spec.clone(),
+                rollback: RollbackClaim::Code,
+            };
+            for env in self.envelopes_for(&caps, desired, &as_svc, &p) {
+                if let Err(r) = caps.admit(&env) {
+                    refusals.push(Refusal {
+                        field: format!("jobs.{}.{}", job.name, r.field),
                         reason: r.reason,
                         missing_capability: r.missing_capability,
                     });
@@ -1003,8 +1361,40 @@ impl<'a> Deployer<'a> {
         self.resolve_intents(&mut st, &mut report.lines)?;
         // Resolving may have changed what is observed, so the plan is made again from the record.
         let plan = self.plan(desired, Some(&st))?;
+        let job_plan = self.plan_jobs(desired, Some(&st))?;
+        // Jobs run only when some service changes, as on the legacy launcher, so a repeat of the same release
+        // touches nothing.
+        let run_jobs = plan.iter().any(|p| p.action != Action::Adopt);
         let mut done: Vec<(String, Option<Applied>, bool)> = Vec::new();
-        for p in &plan {
+        for step in desired.steps() {
+            let name = match step {
+                RunStep::Service(n) => n,
+                RunStep::Job(n) => {
+                    let Some((job, jp)) = desired
+                        .jobs
+                        .iter()
+                        .zip(&job_plan)
+                        .find(|(j, _)| j.name == n)
+                    else {
+                        return Err(DeployError::Io(format!("run order names an unknown job {n}")));
+                    };
+                    if !run_jobs {
+                        report
+                            .lines
+                            .push(format!("job {n}: not run, no service changed"));
+                        continue;
+                    }
+                    if let Err(e) = self.run_job(&mut st, desired, job, jp, &mut report.lines) {
+                        return Err(self.unwind(&mut st, desired, e, &done, &mut report.lines));
+                    }
+                    continue;
+                }
+            };
+            let Some(p) = plan.iter().find(|p| p.name == name) else {
+                return Err(DeployError::Io(format!(
+                    "run order names an unknown service {name}"
+                )));
+            };
             let svc = desired
                 .services
                 .iter()

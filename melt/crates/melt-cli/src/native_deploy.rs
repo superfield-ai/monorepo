@@ -16,19 +16,19 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use fastenv::backend::{
-    Credentials, DeploymentId, ImageRef as WireImage, Limits, NetworkSpec, ReadinessProbe,
+    Credentials, DeploymentId, FileMount, ImageRef as WireImage, Limits, NetworkSpec, ReadinessProbe,
     ServiceSpec as WireSpec, UnixTransport, VolumeMount, WireBackend, PROTOCOL_VERSION,
 };
 use melt_runtime::native::{
-    DeployError, Deployer, Desired, DesiredService, Options, ProviderKind, RollbackClaim,
-    Selection, State,
+    DeployError, Deployer, Desired, DesiredJob, DesiredService, Options, ProviderKind,
+    RollbackClaim, RunStep, Selection, State,
 };
 use melt_runtime::scheduler_controller::{ScaleConfig, TickReport};
 use melt_runtime::scheduler_launcher::{OrphanFinding, OrphanPolicy};
 use melt_runtime::Probe;
 use sha2::{Digest, Sha256};
 
-use crate::deploy::{Report, Spec, Workload};
+use crate::deploy::{Report, Spec, Step, Workload};
 use crate::scheduler_wiring::{
     ProductionDeps, RecordingBackend, ScaleDeps, SeenIncarnations, WireConfig,
 };
@@ -38,11 +38,76 @@ pub const SCHEDULER_PRINCIPAL: &str = "melt-deploy-scheduler";
 
 const MIB: u64 = 1 << 20;
 
-/// Map one workload to a version 1 spec, or name every field that has no mapping.
+/// Where a secret file appears in a native job, as on the legacy launcher.
+pub const SECRETS_DIR: &str = "/run/secrets";
+
+/// Map one service to a version 1 spec, or name every field that has no mapping.
 pub fn map_workload(w: &Workload, tier: &str) -> Result<WireSpec, Vec<String>> {
+    map_as(w, tier, "services")
+}
+
+/// Map one job to a version 1 spec. A job is a provider service expected to exit 0 by itself within
+/// `timeout_secs`, which is also its provider deadline.
+pub fn map_job(w: &Workload, tier: &str) -> Result<WireSpec, Vec<String>> {
     let mut no = Vec::new();
+    if w.volumes_of.is_some() {
+        no.push(format!(
+            "jobs.{}.volumes_of: a host volume directory has no native mapping; name the provider volume in volumes",
+            w.name
+        ));
+    }
+    if w.skip_if_exists.is_some() {
+        no.push(format!(
+            "jobs.{}.skip_if_exists: it reads a host path, and a native volume is not on the host",
+            w.name
+        ));
+    }
+    match map_as(w, tier, "jobs") {
+        Ok(mut spec) if no.is_empty() => {
+            spec.limits.wall_clock_secs = Some(w.timeout_secs);
+            Ok(spec)
+        }
+        Ok(_) => Err(no),
+        Err(mut e) => {
+            no.append(&mut e);
+            Err(no)
+        }
+    }
+}
+
+/// The secrets of a workload as version 1 files under `/run/secrets`, mode 0400. The bytes are read from the
+/// host file now. The deployment record keeps only their digest (`melt_runtime::native::State`).
+fn secret_files(w: &Workload, section: &str, no: &mut Vec<String>) -> Vec<FileMount> {
+    let mut out = Vec::new();
+    for (name, host) in &w.secrets {
+        match fs::read(host) {
+            Ok(bytes) => match String::from_utf8(bytes) {
+                Ok(content) => out.push(FileMount {
+                    path: format!("{SECRETS_DIR}/{name}"),
+                    content,
+                    mode: Some(0o400),
+                }),
+                Err(_) => no.push(format!(
+                    "{section}.{}.secrets.{name}: {} is not UTF-8 text; a version 1 file carries text",
+                    w.name,
+                    host.display()
+                )),
+            },
+            Err(e) => no.push(format!(
+                "{section}.{}.secrets.{name}: cannot read {}: {e}",
+                w.name,
+                host.display()
+            )),
+        }
+    }
+    out
+}
+
+fn map_as(w: &Workload, tier: &str, section: &str) -> Result<WireSpec, Vec<String>> {
+    let mut no = Vec::new();
+    let files = secret_files(w, section, &mut no);
     let mut refuse =
-        |field: &str, why: &str| no.push(format!("services.{}.{field}: {why}", w.name));
+        |field: &str, why: &str| no.push(format!("{section}.{}.{field}: {why}", w.name));
     if w.layout.is_some() {
         refuse(
             "layout",
@@ -51,12 +116,6 @@ pub fn map_workload(w: &Workload, tier: &str) -> Result<WireSpec, Vec<String>> {
     }
     if w.user.is_some() {
         refuse("user", "the native provider chooses the job's identity");
-    }
-    if !w.secrets.is_empty() {
-        refuse(
-            "secrets",
-            "host secret files have no native mapping; credentials are a mode",
-        );
     }
     if !w.ports.is_empty() {
         refuse("ports", "port confinement is a legacy unprivileged-tier field; use ingress and egress endpoints");
@@ -90,6 +149,10 @@ pub fn map_workload(w: &Workload, tier: &str) -> Result<WireSpec, Vec<String>> {
             None
         }
     };
+    if w.native.profile.is_none() {
+        let kind = if section == "jobs" { "job" } else { "service" };
+        refuse("profile", &format!("a native {kind} names its profile"));
+    }
     let image = melt_runtime::ImageRef::parse(&w.image).ok();
     let (Some(image), true) = (image, no.is_empty()) else {
         return Err(no);
@@ -99,7 +162,7 @@ pub fn map_workload(w: &Workload, tier: &str) -> Result<WireSpec, Vec<String>> {
         (None, Some(p)) => p.to_string(),
         _ => {
             return Err(vec![format!(
-                "services.{}.image: the native provider needs a named repository with the digest",
+                "{section}.{}.image: the native provider needs a named repository with the digest",
                 w.name
             )])
         }
@@ -140,7 +203,7 @@ pub fn map_workload(w: &Workload, tier: &str) -> Result<WireSpec, Vec<String>> {
                 read_only: false,
             })
             .collect(),
-        files: vec![],
+        files,
         readiness,
         incarnation_env: None,
     })
@@ -154,8 +217,16 @@ pub fn desired(spec: &Spec) -> Result<Desired, Vec<String>> {
         return Err(vec!["provider: not a native selection".into()]);
     };
     let mut refusals = Vec::new();
-    if !spec.jobs.is_empty() {
-        refusals.push("jobs: one-shot jobs have no native mapping".to_string());
+    let mut jobs = Vec::new();
+    for w in &spec.jobs {
+        match map_job(w, &tier) {
+            Ok(s) => jobs.push(DesiredJob {
+                name: w.name.clone(),
+                spec: s,
+                timeout: Duration::from_secs(w.timeout_secs),
+            }),
+            Err(mut e) => refusals.append(&mut e),
+        }
     }
     let conn = spec
         .fastenv
@@ -170,12 +241,6 @@ pub fn desired(spec: &Spec) -> Result<Desired, Vec<String>> {
     };
     let mut services = Vec::new();
     for w in &spec.services {
-        if w.native.profile.is_none() {
-            refusals.push(format!(
-                "services.{}.profile: a native service names its profile",
-                w.name
-            ));
-        }
         match map_workload(w, &tier) {
             // A scaled service's replicas are started by the scheduler loop, never by the deployer.
             Ok(_) if w.native.scale.is_some() => {}
@@ -191,6 +256,41 @@ pub fn desired(spec: &Spec) -> Result<Desired, Vec<String>> {
             Err(mut e) => refusals.append(&mut e),
         }
     }
+    // The run order is the legacy one (`Spec::order`). A scaled service is started by the scheduler loop after
+    // the deploy, so no job or service of the deploy can wait for it.
+    let scaled: Vec<&str> = spec
+        .services
+        .iter()
+        .filter(|w| w.native.scale.is_some())
+        .map(|w| w.name.as_str())
+        .collect();
+    for (section, w) in spec
+        .jobs
+        .iter()
+        .map(|w| ("jobs", w))
+        .chain(spec.services.iter().map(|w| ("services", w)))
+    {
+        for a in &w.after {
+            if scaled.contains(&a.as_str()) {
+                refusals.push(format!(
+                    "{section}.{}.after: {a} is scaled, and the scheduler starts it only after the deploy",
+                    w.name
+                ));
+            }
+        }
+    }
+    let order: Vec<RunStep> = spec
+        .order()
+        .map_err(|e| vec![e])?
+        .into_iter()
+        .filter_map(|s| match s {
+            Step::Job(i) => Some(RunStep::Job(spec.jobs[i].name.clone())),
+            Step::Service(i) if spec.services[i].native.scale.is_none() => {
+                Some(RunStep::Service(spec.services[i].name.clone()))
+            }
+            Step::Service(_) => None,
+        })
+        .collect();
     match (deployment, refusals.is_empty()) {
         (Some(deployment), true) => Ok(Desired {
             release: spec.release.clone(),
@@ -198,6 +298,8 @@ pub fn desired(spec: &Spec) -> Result<Desired, Vec<String>> {
             tier,
             deployment,
             services,
+            jobs,
+            order,
         }),
         _ => Err(refusals),
     }
@@ -612,11 +714,12 @@ mod tests {
 
         let bad = Spec::parse(&text(
             NATIVE_TOP,
-            "    profile: native-service\n    user: '1000:1000'\n    network: host\n    ports: [9000]\n    secrets: {pw: /srv/pw}\n",
+            "    profile: native-service\n    user: '1000:1000'\n    network: host\n    ports: [9000]\n    layout: /srv/layout\n    health: {kind: pg, port: 5432, password_secret: pw}\n    secrets: {pw: /srv/pw-that-does-not-exist}\n",
         ))
         .unwrap();
         let refusals = desired(&bad).unwrap_err();
-        for field in ["user", "network", "ports", "secrets"] {
+        // Secrets map now, so the one refused here is refused because its host file cannot be read.
+        for field in ["user", "network", "ports", "layout", "health", "secrets.pw"] {
             assert!(
                 refusals
                     .iter()
@@ -627,20 +730,164 @@ mod tests {
     }
 
     #[test]
-    fn a_native_spec_with_no_profile_or_with_jobs_is_refused() {
+    fn a_native_spec_with_no_profile_is_refused_and_a_job_needs_its_own() {
         let s = Spec::parse(&text(NATIVE_TOP, "")).unwrap();
         assert!(desired(&s)
             .unwrap_err()
             .iter()
             .any(|r| r.contains("profile")));
+        // A job is mapped now, and every native rule applies to it: no profile and no command are named.
         let jobs = format!(
             "{NATIVE_TOP}jobs:\n  - name: seed\n    image: registry.example/web:1@{DIGEST}\n"
         );
         let s = Spec::parse(&text(&jobs, "    profile: native-service\n")).unwrap();
-        assert!(desired(&s)
-            .unwrap_err()
+        let r = desired(&s).unwrap_err();
+        assert!(r.iter().any(|x| x.starts_with("jobs.seed.profile")), "{r:?}");
+        assert!(r.iter().any(|x| x.starts_with("jobs.seed.entrypoint")), "{r:?}");
+    }
+
+    // ---- the typical app profile (feature melt-native-provider-typical-app-profile) -------------------------
+
+    /// The fixture with its secret files written under a fresh directory.
+    fn typical_with(edit: impl Fn(String) -> String) -> (Spec, PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "melt-typical-{}-{}",
+            std::process::id(),
+            TYPICAL_N.fetch_add(1, Ordering::SeqCst)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("secrets")).unwrap();
+        for (n, v) in [
+            ("db_admin_password", "admin-pw"),
+            ("db_password", "api-pw"),
+            ("session_key", "k3y"),
+        ] {
+            fs::write(dir.join("secrets").join(n), v).unwrap();
+        }
+        let text = include_str!("../tests/fixtures/native/typical-app.yaml")
+            .replace("@ROOT@", dir.to_str().unwrap());
+        (Spec::parse(&edit(text)).unwrap(), dir)
+    }
+
+    static TYPICAL_N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    #[test]
+    fn the_typical_profile_maps_with_no_refusal() {
+        let (s, dir) = typical_with(|t| t);
+        assert_eq!(s.provider.as_deref(), Some("fastenv"));
+        let d = desired(&s).expect("the typical profile maps with no refusal");
+        let names: Vec<&str> = d.services.iter().map(|x| x.name.as_str()).collect();
+        assert_eq!(names, vec!["postgres", "api"], "the worker is the scheduler's");
+        assert_eq!(d.jobs.len(), 1);
+        let seed = &d.jobs[0];
+        assert_eq!(seed.name, "seed");
+        assert_eq!(seed.timeout, Duration::from_secs(120));
+        assert_eq!(seed.spec.limits.wall_clock_secs, Some(120));
+        assert_eq!(seed.spec.command, vec!["/app", "seed"]);
+        assert!(seed.spec.readiness.is_none());
+        // The seed job waits for Postgres, and the api waits for the seed job.
+        assert_eq!(
+            d.order,
+            vec![
+                RunStep::Service("postgres".into()),
+                RunStep::Job("seed".into()),
+                RunStep::Service("api".into()),
+            ]
+        );
+        // Postgres keeps a durable writable volume.
+        let pg = &d.services[0].spec;
+        assert_eq!(pg.volumes.len(), 1);
+        assert_eq!(pg.volumes[0].name, "pgdata");
+        assert!(!pg.volumes[0].read_only);
+        assert_eq!(pg.readiness, Some(ReadinessProbe::Tcp { port: 5432 }));
+        assert_eq!(pg.limits.memory_bytes, Some(512 * MIB));
+        // Secrets are files under the secrets directory, mode 0400, with the host file's bytes.
+        let api = &d.services[1].spec;
+        let files: Vec<(&str, &str, Option<u32>)> = api
+            .files
             .iter()
-            .any(|r| r.starts_with("jobs")));
+            .map(|f| (f.path.as_str(), f.content.as_str(), f.mode))
+            .collect();
+        assert_eq!(
+            files,
+            vec![
+                (&*format!("{SECRETS_DIR}/db_password"), "api-pw", Some(0o400)),
+                (&*format!("{SECRETS_DIR}/session_key"), "k3y", Some(0o400)),
+            ]
+        );
+        assert!(
+            !api.env.values().any(|v| v.contains("api-pw")),
+            "a secret is a file, never an environment value"
+        );
+        assert_eq!(api.network.ingress, vec!["api"]);
+        assert_eq!(
+            api.readiness,
+            Some(ReadinessProbe::Http {
+                port: 8080,
+                path: "/healthz".into()
+            })
+        );
+        assert_eq!(seed.spec.files[0].content, "admin-pw");
+        // The worker maps as the scheduler's template; the launcher asks for its incarnation at start.
+        let w = wire_configs(&s).unwrap();
+        assert_eq!(w.len(), 1);
+        assert_eq!(w[0].service, "worker");
+        assert_eq!(w[0].template.profile, "native-worker");
+        assert!(w[0].template.incarnation_env.is_none());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn every_field_still_unsupported_in_the_typical_profile_is_refused_by_name_at_once() {
+        let (s, dir) = typical_with(|t| {
+            t.replace(
+                "    entrypoint: [/usr/local/bin/postgres",
+                "    user: '70:70'
+    ports: [5433]
+    entrypoint: [/usr/local/bin/postgres",
+            )
+            .replace(
+                "    after: [postgres]
+",
+                "    after: [postgres]
+    skip_if_exists: /var/lib/postgresql/data/PG_VERSION
+    volumes_of: postgres
+    volumes: {pgdata: /var/lib/postgresql/data}
+",
+            )
+            .replace("    after: [seed]
+", "    after: [seed, worker]
+")
+        });
+        let r = desired(&s).unwrap_err();
+        for want in [
+            "services.postgres.user",
+            "services.postgres.ports",
+            "jobs.seed.skip_if_exists",
+            "jobs.seed.volumes_of",
+            "services.api.after",
+        ] {
+            assert!(r.iter().any(|x| x.starts_with(want)), "{want}: {r:?}");
+        }
+        let _ = fs::remove_dir_all(dir);
+        // An unknown spec key is still refused when the spec parses.
+        let text = include_str!("../tests/fixtures/native/typical-app.yaml")
+            .replace("    timeout_secs: 120
+", "    timeout_secs: 120
+    retries: 3
+");
+        let e = Spec::parse(&text).unwrap_err();
+        assert!(e.contains("retries"), "{e}");
+    }
+
+    #[test]
+    fn a_native_field_on_a_legacy_job_is_refused_not_ignored() {
+        // A native field on a legacy job is refused, never ignored.
+        let legacy = format!(
+            "jobs:\n  - name: seed\n    image: registry.example/web:1@{DIGEST}\n    profile: native-service\n"
+        );
+        let e = Spec::parse(&text(&legacy, "")).unwrap_err();
+        assert!(e.contains("job seed") && e.contains("need provider: fastenv"), "{e}");
     }
 
     #[test]
