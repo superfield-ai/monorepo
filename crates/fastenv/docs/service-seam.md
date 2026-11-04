@@ -938,6 +938,37 @@ then to run `FASTENV_HOST_GRANT=1 cargo test -p fastenv --test grant_host` and r
 launcher build here. Until then the criterion's grant-host run is open. Even then the tree is a harness stand-in,
 not a layer-cache tree that `LiveImageAdmission` expanded.
 
+### A throwaway server for tests
+
+Feature `fastenv-throwaway-rootless-server-for-tests` (`crates/fastenv/src/throwaway.rs`,
+`crates/fastenv/src/bin/fastenv-throwaway.rs`). `ThrowawayServer::start` opens the server `fastenv serve
+--wire-socket` opens (`wire_serve::open_server`, `NsHold`, the Linux probe), in the calling process, as the calling
+user. It uses a private root `fe-<pid>-<n>` under a parent the caller names, a socket `v1.sock` in it, and a private
+cgroup root `fastenv-throwaway-<pid>-<n>` under the delegated subtree (`wire_serve::delegated_placement_named`).
+Dropping it stops accepting, writes `cgroup.kill` on that root, removes the cgroup tree and removes the root.
+
+- fastenv-ns is `Launcher::Named(path)` or `Launcher::Workspace { workspace, target_dir }`, which builds the static
+  launcher as `scripts/build-fastenv-ns.sh` does. `grant::GRANT_PATH` is never consulted. A named path that is
+  missing, or a launcher that does not list `barrier`, `relay` and `pinned-root`, is refused by name
+  (`launcher-unreadable`, `launcher-lacks-features`), never replaced by another binary.
+- Every check runs before anything is made: host root (`host-root`), a named launcher's features, a socket path too
+  long for a unix address (`socket-path-too-long`), a delegated cgroup v2 subtree (`no-cgroup-delegation`), the
+  workspace build (`launcher-build-failed`), a dynamic build (`launcher-not-static`), and the launcher's own
+  `probe` (`no-host-grant`). The host grant for the launcher's path is the operator's step. The helper never makes it.
+- Integrations are `throwaway::Integrations`: `images`, `volumes` and `worker_max`, as in the operator file. An absent
+  one is refused by the server as unsupported, as under `fastenv serve`.
+- Authority. The server enrolls nobody by itself. `enroll_self` enrolls the calling process as a host controller and
+  returns its token. `spawn_enrolled` starts a command held behind `/bin/sh` on a pipe, enrolls the held pid, writes
+  its token (mode 0600) and only then lets `sh` exec the command in place, so the pinned peer is the command itself.
+- `fastenv-throwaway` wraps the same steps for a CI shell: it runs one command enrolled, passes the socket as
+  `FASTENV_THROWAWAY_SOCKET`, tears the server down and exits with the command's code. A refusal exits 3.
+- A consumer crate uses it from its tests with `fastenv` as a dev-dependency at the same pinned tag as its Melt
+  crates. Nothing in it reads this repository's layout: the workspace and target dir are arguments.
+
+Tests: `crates/fastenv/tests/throwaway_server.rs` (the refusals by name, a launcher lacking `relay` among them, and
+a live start, capabilities and teardown where the host allows) and `melt/crates/melt-cli/tests/native_typical_real.rs`.
+Where this host stands is in `melt/docs/design/deploy.md`, "The typical app profile on the native provider".
+
 ### Job env and files, as delivered
 
 Feature `fastenv-server-delivers-job-env-and-files` (`crates/fastenv/src/wire_server.rs`,
