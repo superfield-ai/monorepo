@@ -147,7 +147,7 @@ fn run() -> (Run, Option<String>) {
         r.skip_from(
             3,
             &format!(
-                "{} does not declare incarnation_env: its launcher passes no spec env or files to a job",
+                "{} does not declare incarnation_env: its launcher delivers no spec env to a job",
                 caps.provider
             ),
         );

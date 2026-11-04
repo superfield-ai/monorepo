@@ -12,11 +12,15 @@
 //! and never count. A refusal of a required capability is a gap, never a passed workload.
 //!
 //! The matrix of [`today`] is built from the evidence that exists in the tree. The helper rows take their gaps from
-//! `testrt::native_refusals`, so the matrix moves when the recorded observation moves. Run it with
+//! `testrt::native_refusals`, so the matrix moves when the recorded observation moves. The delivery gaps
+//! (`env-delivery`, `file-delivery`, `incarnation-env`) come from what the native provider declares
+//! ([`DeliveryDeclared`]), so a gap closes only where a capability declares it. Run it with
 //! `melt native-default-gate`. See `docs/design/deploy.md`, "Native default gate".
 
 use std::collections::BTreeSet;
 use std::fmt;
+
+use fastenv::backend::Capabilities;
 
 use crate::testrt::{native_refusals, NATIVE_OBSERVED};
 
@@ -112,6 +116,80 @@ pub const TYPICAL_REAL_RUN: Option<&str> = None;
 /// The commit the recorded test files exist at. The gate does not rerun them.
 pub const EVIDENCE_BASE: &str = "5bf421f1";
 
+/// What a native provider declares about handing a job what its spec carries besides the command: the spec's
+/// `env`, its `files`, and the incarnation under `incarnation_env`. A delivery gap closes only where this says
+/// the provider declares it. Feature `melt-native-gaps-after-fastenv-delivery`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeliveryDeclared {
+    /// The spec's `env` reaches the job (`env-delivery`).
+    pub env: bool,
+    /// The spec's `files` reach the job at their paths (`file-delivery`).
+    pub files: bool,
+    /// The provider hands the job its incarnation in the variable `incarnation_env` names (`incarnation-env`).
+    pub incarnation_env: bool,
+}
+
+impl DeliveryDeclared {
+    /// A provider that declares no delivery. Every delivery gap stays.
+    pub const NONE: DeliveryDeclared = DeliveryDeclared {
+        env: false,
+        files: false,
+        incarnation_env: false,
+    };
+
+    /// Read the declaration off a provider's version 1 `Capabilities`. Only `incarnation_env` is a field there.
+    /// The version 1 server sets it to its launcher's `delivers_env()` (`crates/fastenv/src/wire_server.rs`)
+    /// and refuses a spec's `env` by name (`env-delivery`) exactly where it is false, so it declares the
+    /// environment as well. No field declares file delivery, so `files` is never read as declared here, even
+    /// though the server's `NsHold` launcher delivers files: a gap is not closed by a launcher fact the
+    /// provider's capabilities do not state.
+    pub fn from_capabilities(caps: &Capabilities) -> DeliveryDeclared {
+        DeliveryDeclared {
+            env: caps.incarnation_env,
+            files: false,
+            incarnation_env: caps.incarnation_env,
+        }
+    }
+}
+
+/// What the real version 1 server declares, as [`DeliveryDeclared::from_capabilities`] reads it. `fastenv serve`
+/// always launches through `NsHold` (`wire_serve::launcher_for`), whose `delivers_env()` is true on every
+/// installed fastenv-ns, so the server declares `incarnation_env` (merge of
+/// `fastenv-server-delivers-job-env-and-files`). File delivery is declared by no capability field, so
+/// `file-delivery` stays. No real server ran for this record: the declaration is read from the code, and the
+/// real-server run of the typical profile stays outstanding ([`TYPICAL_REAL_RUN`]).
+pub const NATIVE_DELIVERY: DeliveryDeclared = DeliveryDeclared {
+    env: true,
+    files: false,
+    incarnation_env: true,
+};
+
+/// One kind of delivery a consumer's profile needs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Delivery {
+    /// The spec's `env` (field `env`, capability `env-delivery`).
+    Env,
+    /// Secrets as spec `files` (field `secrets`, capability `file-delivery`).
+    Files,
+    /// `MELT_INCARNATION_ID` through `incarnation_env` (capability `incarnation-env`).
+    Incarnation,
+}
+
+/// The gaps of `needs` that `declared` does not cover, in the order of `needs`.
+pub fn delivery_gaps(needs: &[Delivery], declared: &DeliveryDeclared) -> Vec<Gap> {
+    needs
+        .iter()
+        .filter_map(|n| match n {
+            Delivery::Env if !declared.env => Some(gap("env", "env-delivery")),
+            Delivery::Files if !declared.files => Some(gap("secrets", "file-delivery")),
+            Delivery::Incarnation if !declared.incarnation_env => {
+                Some(gap("env.MELT_INCARNATION_ID", "incarnation-env"))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
 pub struct GateInput {
     pub consumers: Vec<Consumer>,
     /// The commit the default would change on. Evidence on another commit is stale.
@@ -119,6 +197,8 @@ pub struct GateInput {
     pub min_tier: Tier,
     /// True only when the owner decision to move the default is recorded in canon. Today it is not.
     pub owner_decision_recorded: bool,
+    /// What the native provider declares about delivery, which the matrix's delivery gaps were built from.
+    pub delivery: DeliveryDeclared,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -306,9 +386,15 @@ fn helper(id: &str, profile: &crate::testrt::HelperProfile, user: &str, mounts: 
     }
 }
 
-/// The matrix built from the evidence in the tree at [`EVIDENCE_BASE`]. Nothing in it is claimed beyond that.
-#[allow(clippy::vec_init_then_push)]
+/// The matrix built from the evidence in the tree at [`EVIDENCE_BASE`], with the real server's declared
+/// delivery ([`NATIVE_DELIVERY`]). Nothing in it is claimed beyond that.
 pub fn inventory() -> Vec<Consumer> {
+    inventory_for(&NATIVE_DELIVERY)
+}
+
+/// The matrix with its delivery gaps taken from `declared`. Every other gap and proof is as [`inventory`].
+#[allow(clippy::vec_init_then_push)]
+pub fn inventory_for(declared: &DeliveryDeclared) -> Vec<Consumer> {
     use ProofKind::*;
     let image_and_volume = || {
         vec![
@@ -316,10 +402,9 @@ pub fn inventory() -> Vec<Consumer> {
             gap("volumes", "volume-mount"),
         ]
     };
-    // What the real version 1 server does not deliver into a job, though the spec carries it: its launcher
-    // starts the job with fastenv-ns's own environment (`launcher/ns_hold.rs`), so `env` never reaches the job,
-    // `files` are never written, and it does not declare `incarnation_env`.
-    let delivery = || vec![gap("env", "env-delivery"), gap("secrets", "file-delivery")];
+    // What the native provider does not declare it delivers into a job, though the spec carries it. A gap
+    // closes only where `declared` says the provider declares it.
+    let delivery = || delivery_gaps(&[Delivery::Env, Delivery::Files], declared);
     let app_gaps = || {
         let mut g = image_and_volume();
         g.extend(delivery());
@@ -397,11 +482,14 @@ pub fn inventory() -> Vec<Consumer> {
         network: "declared egress only".into(),
         credentials: "none, file or ccsd-proxy per worker".into(),
         not_native: None,
-        gaps: vec![
-            gap("env.MELT_INCARNATION_ID", "incarnation-env"),
-            gap("credentials.ccsd-proxy", "ccsd_proxy_activation"),
-            gap("image", "image-tree-mount"),
-        ],
+        gaps: {
+            let mut g = delivery_gaps(&[Delivery::Incarnation], declared);
+            g.extend([
+                gap("credentials.ccsd-proxy", "ccsd_proxy_activation"),
+                gap("image", "image-tree-mount"),
+            ]);
+            g
+        },
         required: vec![UsefulWork, Failure, Assurance],
         proofs: vec![
             proof(Provider::Native, UsefulWork, Tier::Fixture, "melt-runtime/tests/scheduler_launcher.rs: start_binds_the_reservation_and_every_later_call_names_the_incarnation (double)"),
@@ -455,7 +543,7 @@ pub fn inventory() -> Vec<Consumer> {
         ],
         refusal_evidence: vec!["platform/tests/deploy_requests.rs: deploy_unsupported_by_provider naming the field".into()],
     });
-    v.push(typical_app_profile(&image_and_volume, &delivery));
+    v.push(typical_app_profile(&image_and_volume, &delivery, declared));
     v.push(Consumer {
         id: "examples".into(),
         what: "`melt/examples/agent-graph` and `melt/examples/wham-demo`: library examples, none deploys through the launcher".into(),
@@ -475,15 +563,16 @@ pub fn inventory() -> Vec<Consumer> {
 
 /// The typical app profile: a server, a scheduled worker, Postgres with a durable volume, secrets and one seed job
 /// (`melt-cli/tests/fixtures/native/typical-app.yaml`). Its Melt mapping gaps are closed: jobs, secrets and the
-/// worker's incarnation map. What stays is what the real server does not deliver.
+/// worker's incarnation map. What stays is what the provider does not declare it delivers, and the mounts.
 fn typical_app_profile(
     image_and_volume: &dyn Fn() -> Vec<Gap>,
     delivery: &dyn Fn() -> Vec<Gap>,
+    declared: &DeliveryDeclared,
 ) -> Consumer {
     use ProofKind::*;
     let mut gaps = image_and_volume();
     gaps.extend(delivery());
-    gaps.push(gap("env.MELT_INCARNATION_ID", "incarnation-env"));
+    gaps.extend(delivery_gaps(&[Delivery::Incarnation], declared));
     let mut proofs = vec![
         proof(Provider::Native, UsefulWork, Tier::Fixture, "melt-runtime/tests/native_provider.rs: the_typical_profile_runs_the_seed_job_to_completion_before_the_api_is_ready (stateful double)"),
         proof(Provider::Native, Failure, Tier::Fixture, "native_provider.rs: a_failing_seed_job_fails_the_deploy_by_name_and_the_api_never_starts; native_job.rs: a_failing_seed_job_fails_the_deploy_by_name_and_starts_nothing_after_it (doubles)"),
@@ -514,11 +603,17 @@ fn typical_app_profile(
 
 /// Today's matrix against the base it was recorded on, with the owner decision open.
 pub fn today() -> GateInput {
+    today_for(&NATIVE_DELIVERY)
+}
+
+/// As [`today`], with the delivery gaps taken from `declared`.
+pub fn today_for(declared: &DeliveryDeclared) -> GateInput {
     GateInput {
-        consumers: inventory(),
+        consumers: inventory_for(declared),
         cutover_base: EVIDENCE_BASE.into(),
         min_tier: MIN_TIER,
         owner_decision_recorded: false,
+        delivery: *declared,
     }
 }
 
@@ -528,6 +623,10 @@ pub fn report(input: &GateInput, verdict: &Verdict) -> String {
     s.push_str(&format!(
         "native default gate: cutover base {}, minimum tier {:?}\n",
         input.cutover_base, input.min_tier
+    ));
+    s.push_str(&format!(
+        "native delivery declared: env {}, files {}, incarnation_env {}\n",
+        input.delivery.env, input.delivery.files, input.delivery.incarnation_env
     ));
     for c in &input.consumers {
         s.push_str(&format!("\n{}: {}\n", c.id, c.what));
@@ -623,7 +722,6 @@ mod tests {
                         "image",
                         "volumes",
                         "ports",
-                        "env",
                         "secrets",
                         "network",
                         "credentials.ccsd-proxy",
@@ -632,6 +730,8 @@ mod tests {
                     }
                     // Jobs map now (feature melt-native-provider-typical-app-profile).
                     assert!(!f.contains(&"jobs"), "{f:?}");
+                    // The real server declares env delivery (melt-native-gaps-after-fastenv-delivery).
+                    assert!(!f.contains(&"env"), "{f:?}");
                 }
             }
         }
@@ -647,6 +747,158 @@ mod tests {
             .refusals
             .iter()
             .any(|r| matches!(r, Refusal::MissingProof { .. })));
+    }
+
+    fn caps(incarnation_env: bool) -> Capabilities {
+        Capabilities {
+            provider: "test".into(),
+            backend_version: 1,
+            protocol_versions: vec![fastenv::backend::PROTOCOL_VERSION],
+            tiers: vec![],
+            profiles: vec![],
+            credential_modes: vec![],
+            operations: vec![],
+            egress_endpoints: vec![],
+            network_admission: Default::default(),
+            ingress_endpoints: vec![],
+            health_endpoints: vec![],
+            disk: None,
+            durable_operations: false,
+            generations: false,
+            events: false,
+            logs: false,
+            bounds: Default::default(),
+            incarnation_env,
+        }
+    }
+
+    fn capabilities_of(rows: &[Consumer], id: &str) -> Vec<String> {
+        rows.iter()
+            .find(|c| c.id == id)
+            .unwrap()
+            .gaps
+            .iter()
+            .map(|g| g.capability.clone())
+            .collect()
+    }
+
+    const DELIVERY: [&str; 3] = ["env-delivery", "file-delivery", "incarnation-env"];
+
+    #[test]
+    fn native_default_gate_closes_the_delivery_gaps_a_provider_declares() {
+        let all = DeliveryDeclared {
+            env: true,
+            files: true,
+            incarnation_env: true,
+        };
+        let rows = inventory_for(&all);
+        for id in [
+            "melt-typical-app-profile",
+            "melt-deploy-apps",
+            "scheduler-agent-flow",
+        ] {
+            let c = capabilities_of(&rows, id);
+            for d in DELIVERY {
+                assert!(!c.contains(&d.to_string()), "{id} still lists {d}: {c:?}");
+            }
+            // Gaps no declaration covers stay.
+            assert!(c.contains(&"image-tree-mount".to_string()), "{id}: {c:?}");
+        }
+    }
+
+    #[test]
+    fn defeat_run_native_default_gate_a_provider_without_delivery_keeps_the_three_gaps() {
+        let rows = inventory_for(&DeliveryDeclared::NONE);
+        let typical = capabilities_of(&rows, "melt-typical-app-profile");
+        for d in DELIVERY {
+            assert!(typical.contains(&d.to_string()), "{d}: {typical:?}");
+        }
+        let apps = capabilities_of(&rows, "melt-deploy-apps");
+        assert!(apps.contains(&"env-delivery".to_string()), "{apps:?}");
+        assert!(apps.contains(&"file-delivery".to_string()), "{apps:?}");
+        let sched = capabilities_of(&rows, "scheduler-agent-flow");
+        assert!(sched.contains(&"incarnation-env".to_string()), "{sched:?}");
+        // The same through the capabilities a provider reports: one that does not declare incarnation_env.
+        let from = DeliveryDeclared::from_capabilities(&caps(false));
+        assert_eq!(from, DeliveryDeclared::NONE);
+        let typical = capabilities_of(&inventory_for(&from), "melt-typical-app-profile");
+        for d in DELIVERY {
+            assert!(typical.contains(&d.to_string()), "{d}: {typical:?}");
+        }
+    }
+
+    #[test]
+    fn native_default_gate_reads_delivery_only_from_what_the_capabilities_declare() {
+        let d = DeliveryDeclared::from_capabilities(&caps(true));
+        assert!(d.env && d.incarnation_env);
+        // No capability field declares file delivery, so it is never read as declared.
+        assert!(!d.files);
+        let typical = capabilities_of(&inventory_for(&d), "melt-typical-app-profile");
+        assert!(
+            typical.contains(&"file-delivery".to_string()),
+            "{typical:?}"
+        );
+        assert!(
+            !typical.contains(&"env-delivery".to_string()),
+            "{typical:?}"
+        );
+        assert!(
+            !typical.contains(&"incarnation-env".to_string()),
+            "{typical:?}"
+        );
+    }
+
+    #[test]
+    fn native_default_gate_records_what_the_real_servers_launcher_declares() {
+        use fastenv::launcher::barrier::HoldLauncher;
+        // `fastenv serve` launches through NsHold; the server declares incarnation_env as its delivers_env().
+        let ns = fastenv::launcher::ns_hold::NsHold::with_features(
+            "/nonexistent/fastenv-ns",
+            std::path::PathBuf::new(),
+            std::path::PathBuf::new(),
+            "",
+        );
+        assert_eq!(
+            NATIVE_DELIVERY,
+            DeliveryDeclared::from_capabilities(&caps(ns.delivers_env()))
+        );
+        assert_eq!(today().delivery, NATIVE_DELIVERY);
+        assert!(report(&today(), &evaluate(&today()))
+            .contains("native delivery declared: env true, files false, incarnation_env true"));
+    }
+
+    #[test]
+    fn native_default_gate_a_declared_delivery_still_refuses_fixture_and_unit_proofs() {
+        let all = DeliveryDeclared {
+            env: true,
+            files: true,
+            incarnation_env: true,
+        };
+        let mut i = today_for(&all);
+        i.owner_decision_recorded = true;
+        // No delivery gap is left, and every typical proof is still Fixture or Unit.
+        let v = evaluate(&i);
+        let typical: Vec<&Refusal> = v
+            .refusals
+            .iter()
+            .filter(|r| matches!(r, Refusal::WeakerTier { consumer, .. } if consumer == "melt-typical-app-profile"))
+            .collect();
+        assert_eq!(typical.len(), 4, "{:?}", v.refusals);
+        assert!(typical.iter().any(|r| matches!(
+            r,
+            Refusal::WeakerTier {
+                best: Tier::Unit,
+                ..
+            }
+        )));
+        assert!(typical.iter().any(|r| matches!(
+            r,
+            Refusal::WeakerTier {
+                best: Tier::Fixture,
+                ..
+            }
+        )));
+        assert!(!v.accepted());
     }
 
     #[test]
