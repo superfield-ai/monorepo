@@ -9,6 +9,10 @@
 //!   The response opens with a status frame, then the response body. Bodies stream, so a large
 //!   payload such as a Git pack never has to fit in memory.
 //! - A stream without a valid trace context is reset.
+//! - A blocking server holds an ordinary call's body in memory up to [`DEFAULT_MAX_BODY`]. An operation the
+//!   server names as streamed is never buffered: its handler reads the body in chunks of at most
+//!   [`STREAM_CHUNK`] bytes through [`BodyStream`], and a blocking client sends one with
+//!   [`BlockingClient::call_streaming`].
 //!
 //! Frame layout (all integers big-endian):
 //!
@@ -26,7 +30,7 @@ mod server;
 
 use std::fmt;
 
-pub use blocking::{BlockingClient, BlockingReply, BlockingServer};
+pub use blocking::{BlockingClient, BlockingReply, BlockingServer, BodyStream};
 pub use client::{read_status, Client, Connection, OutCall, Reply};
 pub use frame::{RequestHead, TraceContext, MAX_OP_LEN};
 pub use identity::{Identity, Trust};
@@ -38,6 +42,8 @@ pub use server::{Call, Responder, ResponseWriter, Server, ServerConnection};
 pub const ALPN: &[u8] = b"melt-quic/1";
 /// Largest body `read_body` and `Connection::call` accept unless the caller gives another limit.
 pub const DEFAULT_MAX_BODY: usize = 16 * 1024 * 1024;
+/// Largest piece of a streamed body a handler or a client holds at once.
+pub const STREAM_CHUNK: usize = 64 * 1024;
 
 #[derive(Debug)]
 pub enum Error {
