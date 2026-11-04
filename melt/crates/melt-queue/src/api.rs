@@ -132,6 +132,27 @@ impl WorkerApiHandler {
         })
     }
 
+    /// Start the recurring-schedule sweep for the queue this API server serves (TQ-D-010): one
+    /// [`crate::schedules::run_sweep_loop`] thread that ticks every `interval` until `stop` is set. It is the
+    /// only executor of `cron_schedules`. The sweep needs no credential of its own: every task it inserts
+    /// carries the `created_by` of its schedule row (TQ-P-006). A zero or unbounded interval is refused and no
+    /// thread starts. A failed tick is reported on stderr and retried on the next tick.
+    pub fn spawn_schedule_sweep(
+        &self,
+        interval: Duration,
+        stop: Arc<AtomicBool>,
+    ) -> Result<std::thread::JoinHandle<()>, QueueError> {
+        crate::schedules::check_interval(interval)?;
+        let queue = Arc::clone(&self.queue);
+        Ok(std::thread::spawn(move || {
+            let _ = crate::schedules::run_sweep_loop(&queue, interval, &stop, |tick| {
+                if let Err(e) = tick {
+                    eprintln!("melt-queue: schedule sweep tick failed, retrying next tick: {e}");
+                }
+            });
+        }))
+    }
+
     pub fn with_listen_connector<F>(
         queue: Arc<Queue>,
         audit: Option<Arc<AuditLog>>,

@@ -58,11 +58,11 @@ Give the worker this, with the feature id and worktree path filled in:
 >
 > 1. The tests the feature adds, by name, then the defeat run.
 > 2. `bash scripts/ci-gates.sh fast`.
-> 3. `bash ci/select-packages.sh`, then the mode that fits the change in the CI image, as `AGENTS.md` shows.
+> 3. `bash ci/select-packages.sh`, then `cargo test -p <pkg>` for each selected package. If the change touches documents, also run `docs` mode in the CI image, as `AGENTS.md` shows, with the melt image store mount from "What CI evidence covers" in `docs/engineering-strategy.md`. Never run `ci` mode: that section says it cannot pass by hand. List it in `not_run` as `ci: cannot pass by hand per canon`. That entry does not make the report BLOCKED.
 >
 > On a failure, fix the cause and rerun from the failing step. Never delete, skip, ignore, or weaken a test to make it pass. At most 6 rounds. After that stop.
 >
-> **Phase 3: report.** Reply with JSON only: `{"status": "GREEN" | "BLOCKED", "commit": "<sha>", "branch": "<branch>", "ran": ["<each stage that passed>"], "not_run": ["<stage: why>"], "reason": "<why BLOCKED, else empty>"}`. Say GREEN only when every stage passed. Say BLOCKED when a criterion needs an owner decision, when a stage needs something the sandbox lacks (Docker, a network), or after 6 failed rounds. A BLOCKED worker commits nothing it is unsure of.
+> **Phase 3: report.** Reply with JSON only: `{"status": "GREEN" | "BLOCKED", "commit": "<sha>", "branch": "<branch>", "ran": ["<each stage that passed>"], "not_run": ["<stage: why>"], "reason": "<why BLOCKED, else empty>"}`. Say GREEN only when every stage passed. Say BLOCKED when a criterion needs an owner decision, when a stage above needs something the sandbox lacks, or after 6 failed rounds. A fresh CI image build that fails on main is not this feature's failure: use the existing `monorepo-ci` image and name it in `not_run`. A BLOCKED worker commits nothing it is unsure of.
 
 ## Merge
 
