@@ -1344,7 +1344,12 @@ fn retention_and_rotation_are_explicit_gaps_and_never_other_bytes() {
             },
         )
         .expect("open the second log stream");
-    let (text, gaps) = read_until(&ahead, "line-190", Duration::from_secs(30));
+    // Read to the run's last line, so publication is finished. Stopping
+    // short let the workload publish on and prune again after the gap below
+    // was read, so the position it named was itself gone by the time it was
+    // resumed (`tests-flaky-under-load-round-two`: under load the resume got
+    // `public-pruned` with an earliest one segment further on).
+    let (text, gaps) = read_until(&ahead, "line-200 ", Duration::from_secs(30));
     drop(ahead);
     assert!(
         !text.is_empty(),
@@ -1411,11 +1416,11 @@ fn retention_and_rotation_are_explicit_gaps_and_never_other_bytes() {
             },
         )
         .expect("resume at the earliest retained position");
-    let (items, _) = drain_logs(&resumed, Duration::from_secs(3));
+    let (items, resumed_gaps) = drain_logs(&resumed, Duration::from_secs(3));
     assert_eq!(
         items.first().map(|c| (c.at.segment, c.at.offset)),
         Some((seg, off)),
-        "the resumed read starts exactly where the gap said"
+        "the resumed read starts exactly where the gap said: gaps {resumed_gaps:?}"
     );
     assert!(
         !text.is_empty(),
@@ -1595,14 +1600,30 @@ fn one_stalled_reader_is_bounded_while_another_completes() {
 
     // Its slot and its charge went back when it ended: the principal can open
     // the bounded number of streams again.
+    // A slot is released when the daemon's stream thread ends and drops it,
+    // which is after the client has seen that stream's end frame or dropped
+    // its socket. Under load the release landed after the opens below
+    // (`tests-flaky-under-load-round-two`: "caller already holds 3 open
+    // streams"), so a refusal by stream-limit is retried until the release
+    // lands, within a bound. Any other answer, or no release in time, fails.
     let mut open = Vec::new();
     for i in 0..3 {
-        let mut s = d.raw_stream(
-            CALLER,
-            json!({"protocol": 1, "query": "events", "scope": scope_of(SERVICE),
-                   "after": 0, "stream": {"buffer": 1, "deadline_ms": 4000}}),
-        );
-        let r = s.reply();
+        let released_by = Instant::now() + Duration::from_secs(5);
+        let (s, r) = loop {
+            let mut s = d.raw_stream(
+                CALLER,
+                json!({"protocol": 1, "query": "events", "scope": scope_of(SERVICE),
+                       "after": 0, "stream": {"buffer": 1, "deadline_ms": 4000}}),
+            );
+            let r = s.reply();
+            if r["ok"] == json!(true)
+                || !refusal_of(&r).contains("stream-limit")
+                || Instant::now() >= released_by
+            {
+                break (s, r);
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
         assert_eq!(r["ok"], json!(true), "stream {i} did not open: {r}");
         open.push(s);
     }

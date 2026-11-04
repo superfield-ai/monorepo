@@ -498,6 +498,24 @@ fn wait_verdict(f: &Fixture, inc: &IncarnationId, limit: Duration) -> watchdog::
     }
 }
 
+/// Whether the enrollment of `inc` is gone within `limit`. The watchdog
+/// retires a deadline in order: it writes the outcome first, so a crash never
+/// loses the verdict, and removes the enrollment after. A reader that has seen
+/// the verdict can still see the enrollment for that moment, and under load
+/// it did (`tests-flaky-under-load-round-two`), so the removal is waited for.
+fn enrollment_retired(f: &Fixture, inc: &IncarnationId, limit: Duration) -> bool {
+    let deadline = Instant::now() + limit;
+    loop {
+        if f.deadlines().enrollment(inc).unwrap().is_none() {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 /// End a process this test started and the runtime deliberately did not.
 fn reap(pid: u32) {
     if alive(pid) {
@@ -799,7 +817,7 @@ fn a_timed_job_outlives_its_daemon_and_the_watchdog_still_ends_it_at_its_deadlin
         other => panic!("the deadline was not enforced: {other:?}"),
     }
     assert!(
-        deadlines.enrollment(&inc).unwrap().is_none(),
+        enrollment_retired(&f, &inc, ENFORCE_BOUND),
         "an enforced deadline is retired"
     );
     assert!(matches!(
@@ -1132,7 +1150,7 @@ fn an_enrollment_from_a_previous_boot_is_retired_without_signalling_anything() {
         "the process that now holds the recorded pid is never signalled"
     );
     assert!(
-        f.deadlines().enrollment(&inc).unwrap().is_none(),
+        enrollment_retired(&f, &inc, ENFORCE_BOUND),
         "the retired enrollment is gone"
     );
     assert!(

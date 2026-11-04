@@ -706,6 +706,40 @@ pub fn independent_layers() -> Vec<String> {
             _ => {}
         }
     }
+    // The kernel's own capability checks. A process of an ordinary user on a
+    // plain host has no outer filter and no LSM profile, and the mount family,
+    // `chroot` and `setns` are still EPERM unconfined, because no fastenv
+    // process holds CAP_SYS_ADMIN (prd.md RL-2). fastenv never reads its own
+    // capability sets (`tests/rootless_guardrail.rs`), so the layer is
+    // observed by a probe instead: setting this host's own name, which
+    // changes nothing, is a CAP_SYS_ADMIN call outside fastenv's filter.
+    if let Some(name) = read("/proc/sys/kernel/hostname") {
+        // SAFETY: `name` is a live buffer of `name.len()` bytes for the call.
+        let probed = in_payload(None, || unsafe {
+            libc::sethostname(name.as_ptr().cast(), name.len()) as i64
+        });
+        if probed.denied_with(libc::EPERM) {
+            out.push(
+                "the kernel's capability checks: setting this host's own name is EPERM \
+                 unconfined, so this process holds no CAP_SYS_ADMIN"
+                    .to_owned(),
+            );
+        }
+    }
+    // Kernel switches that refuse a call to an unprivileged process.
+    if let Some(v) = read("/proc/sys/kernel/unprivileged_bpf_disabled") {
+        if v != "0" {
+            out.push(format!("unprivileged_bpf_disabled {v}"));
+        }
+    }
+    if read("/proc/sys/vm/unprivileged_userfaultfd").as_deref() == Some("0") {
+        out.push("unprivileged_userfaultfd 0".to_owned());
+    }
+    if let Some(v) = read("/proc/sys/kernel/io_uring_disabled") {
+        if v != "0" {
+            out.push(format!("io_uring_disabled {v}"));
+        }
+    }
     // An LSM profile on this process.
     match read("/proc/self/attr/current").as_deref() {
         Some("unconfined") | Some("") | None => {}
