@@ -1,5 +1,5 @@
 //! `melt new <name>`: writes the blueprint layout for a new app (ARCH-A-001, IMPL-ARCH-RS-011).
-//! M0 scope: layout, docs stubs, toolchain pin, ledger. CI and rulesets arrive in M10. The deploy spec for `melt deploy`
+//! M0 scope: layout, docs stubs, toolchain pin, ledger. CI is GitHub Actions by default, or forgectl with `--ci forgectl`. The deploy spec for `melt deploy`
 //! on melt-runtime arrives in M9.
 
 use std::fs;
@@ -64,6 +64,29 @@ const WORKFLOWS: [(&str, &str); 13] = [
 ];
 const RULESET: &str = include_str!("../templates/ruleset.json");
 const PR_TEMPLATE: &str = include_str!("../templates/PULL_REQUEST_TEMPLATE.md");
+/// `--ci forgectl`: forgectl's repository config and the gate script its `ci.command` runs, in place of `.github/`.
+const FORGECTL_CONFIG: &str = include_str!("../templates/forgectl.yaml");
+const CI_GATES: &str = include_str!("../templates/ci-gates.sh");
+
+/// Where a generated app runs its CI. `Github` writes `.github/` (workflows, ruleset, pull request template) and is the
+/// default. `Forgectl` writes `.forgectl.yaml` and `scripts/ci-gates.sh` and no `.github/` path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CiMode {
+    #[default]
+    Github,
+    Forgectl,
+}
+
+impl CiMode {
+    /// The value of `--ci`. Anything other than `github` or `forgectl` is refused.
+    pub fn parse(value: &str) -> Result<CiMode, String> {
+        match value {
+            "github" => Ok(CiMode::Github),
+            "forgectl" => Ok(CiMode::Forgectl),
+            other => Err(format!("--ci must be github or forgectl, not {other:?}")),
+        }
+    }
+}
 const CRATES: [(&str, &str, &str, &[&str]); 5] = [
     (
         "core",
@@ -164,6 +187,17 @@ fn write(root: &Path, rel: &str, body: &str) -> io::Result<()> {
     fs::write(p, body)
 }
 
+#[cfg(unix)]
+fn make_executable(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755))
+}
+
+#[cfg(not(unix))]
+fn make_executable(_: &Path) -> io::Result<()> {
+    Ok(())
+}
+
 /// The dependency document names every melt crate the scaffold writes, once, with the crate that uses it. The
 /// architecture lint reads it, so a missing line fails the generated app's own checks.
 fn dependency_doc() -> String {
@@ -184,7 +218,12 @@ fn dependency_doc() -> String {
     out
 }
 
+/// The GitHub Actions scaffold, the default.
 pub fn generate(root: &Path, name: &str, melt: &MeltSource) -> io::Result<()> {
+    generate_ci(root, name, melt, CiMode::Github)
+}
+
+pub fn generate_ci(root: &Path, name: &str, melt: &MeltSource, ci: CiMode) -> io::Result<()> {
     if root.exists() {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
@@ -256,11 +295,20 @@ pub fn generate(root: &Path, name: &str, melt: &MeltSource) -> io::Result<()> {
     write(root, "docs/dependencies.md", &dependency_doc())?;
     write(root, "docs/blueprint/conformance.yaml", LEDGER)?;
     write(root, ".superfield/.gitkeep", "")?;
-    for (file, text) in WORKFLOWS {
-        write(root, &format!(".github/workflows/{file}"), text)?;
+    match ci {
+        CiMode::Github => {
+            for (file, text) in WORKFLOWS {
+                write(root, &format!(".github/workflows/{file}"), text)?;
+            }
+            write(root, ".github/ruleset.json", RULESET)?;
+            write(root, ".github/PULL_REQUEST_TEMPLATE.md", PR_TEMPLATE)?;
+        }
+        CiMode::Forgectl => {
+            write(root, ".forgectl.yaml", FORGECTL_CONFIG)?;
+            write(root, "scripts/ci-gates.sh", CI_GATES)?;
+            make_executable(&root.join("scripts/ci-gates.sh"))?;
+        }
     }
-    write(root, ".github/ruleset.json", RULESET)?;
-    write(root, ".github/PULL_REQUEST_TEMPLATE.md", PR_TEMPLATE)?;
     let starter = crate::runbook::emit("upgrade").map_err(io::Error::other)?;
     write(root, "runbooks/upgrade.yaml", &starter)?;
     Ok(())
@@ -494,6 +542,47 @@ mod tests {
         }
         assert!(!doc.contains("None yet"));
         let _ = fs::remove_dir_all(root.parent().unwrap());
+    }
+
+    /// `--ci forgectl` writes the forgectl config and an executable gate script, and no `.github` path at all.
+    #[test]
+    fn forgectl_mode_writes_the_gate_and_no_github_path() {
+        let root = scratch("forgectl").join("demo");
+        generate_ci(&root, "demo", &MeltSource::default(), CiMode::Forgectl).unwrap();
+        for p in [
+            ".forgectl.yaml",
+            "scripts/ci-gates.sh",
+            "Cargo.toml",
+            "runbooks/upgrade.yaml",
+        ] {
+            assert!(root.join(p).exists(), "{p}");
+        }
+        assert!(!root.join(".github").exists());
+        let config = fs::read_to_string(root.join(".forgectl.yaml")).unwrap();
+        assert!(config.contains("scripts/ci-gates.sh"), "{config}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(root.join("scripts/ci-gates.sh"))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(
+                mode & 0o111,
+                0o111,
+                "gate script is not executable: {mode:o}"
+            );
+        }
+        let _ = fs::remove_dir_all(root.parent().unwrap());
+    }
+
+    #[test]
+    fn ci_mode_parses_two_values_only() {
+        assert_eq!(CiMode::parse("github"), Ok(CiMode::Github));
+        assert_eq!(CiMode::parse("forgectl"), Ok(CiMode::Forgectl));
+        for bad in ["", "bogus", "GitHub", "gh"] {
+            assert!(CiMode::parse(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]
