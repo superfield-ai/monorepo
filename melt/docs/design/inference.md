@@ -15,7 +15,8 @@ InferenceClient
 
 Modules, each under `crates/melt-inference/src/`:
 
-- `request.rs`: `InferenceRequest` with one `mode` field (`Text`, `Structured(schema)`, `Citations`), plain-text `Document` blocks, and `RequestSpec`, the flat form that can name both citations and a schema and is checked at run time.
+- `request.rs`: `InferenceRequest` with one `mode` field (`Text`, `Structured(schema)`, `Citations`), and `RequestSpec`, the flat form that can name both citations and a schema and is checked at run time.
+- `document.rs`: `Document` blocks whose source is plain text or base64 bytes with a media type, the provider's `DocumentLimits`, and the check that holds a request to them.
 - `provider.rs`: the `Provider` trait, `Capabilities`, `WireRequest`, and the Message Batches methods written once as trait defaults over each item's single-call body.
 - `reference.rs`: the reference adapter. It writes the Messages-shaped JSON the local test double serves. The tests pin its exact bytes.
 - `bought.rs`: the rig-core adapter, behind the optional `bought-adapter` feature. It is the only module that names rig-core.
@@ -29,7 +30,7 @@ Modules, each under `crates/melt-inference/src/`:
 
 Every call and every batch submission takes the same steps in this order:
 
-1. Check the request. An empty model or a zero output limit is invalid. A mode the provider does not declare returns `UnsupportedMode`. A `RequestSpec` that asks for citations and a structured output together returns `CitationsWithStructuredOutput`.
+1. Check the request. An empty model or a zero output limit is invalid. A mode the provider does not declare returns `UnsupportedMode`. A `RequestSpec` that asks for citations and a structured output together returns `CitationsWithStructuredOutput`. A base64 document is held to the provider's limits (see Documents).
 2. Encode it with the provider.
 3. Reserve the estimate in the ledger, in one critical section. A refusal returns `CapRefused` and sends nothing.
 4. Load the key from the credential source. A failure releases the reservation.
@@ -47,6 +48,18 @@ A provider is a codec. It never sends anything. `encode_call` returns a path, he
 Batches follow the Message Batches shape: `POST {root}` with `{"requests":[{"custom_id","params"}]}`, `GET {root}/{id}` until `processing_status` is `ended`, `GET {root}/{id}/results` as JSON lines, and `POST {root}/{id}/cancel`. The default trait methods write and read this shape around each item's single-call body, so an adapter that encodes single calls gets batches from them. No library that passes the transport filter covers batches, so Melt writes this part under every option.
 
 The conformance suite (`tests/conformance.rs`) is generic over `Provider`. It runs for the reference adapter always, and for the rig-core adapter when the `bought-adapter` feature is on. It checks meaning (path, key header, typed parts, decoded output, refusals, a batch round trip), not exact bytes, because a bought codec's key order changes with its releases. Exact bytes are pinned for the reference adapter in `tests/request_shape.rs` and `tests/citations.rs`.
+
+## Documents
+
+A `Document` has an optional title and a source. The source is `Text`, the document's own UTF-8 text, or `Base64` with a media type and standard base64 data. The one media type is `application/pdf`. In JSON a text document is `{"title"?, "text"}` and a PDF is `{"title"?, "media_type": "application/pdf", "data"}`. A document with both forms, or neither, does not deserialize. On the Messages wire a PDF is `{"type":"document","source":{"type":"base64","media_type":"application/pdf","data":..}}`. The reference adapter writes it, and the rig-core adapter passes it to rig as `DocumentSourceKind::Base64` with `DocumentMediaType::PDF`.
+
+A provider declares base64 documents by giving its limits in `Capabilities::base64_documents`. A provider that gives none refuses a base64 document with `UnsupportedDocument`, which names the provider and the media type. Before anything is reserved or sent, the client decodes every base64 document, counts its PDF pages, and checks the request against the limits:
+
+- Size. Every byte the request carries (prompt, system, titles, text documents and the base64 data) against `max_request_bytes`. Over it returns `DocumentTooLarge` with the byte count and the limit.
+- Pages. The page objects of every PDF in the request against `max_pages`. Over it returns `DocumentTooManyPages` with the count and the limit.
+- Data that is not standard base64 returns `InvalidRequest`.
+
+Both adapters use `MESSAGES_DOCUMENT_LIMITS`, the Messages API's published PDF limits: 128 MB per request on the first-party API, and 600 pages per request, 100 when the request's context window is under 1M tokens. Both limits cover the whole request. Melt takes 128,000,000 bytes and 100 pages, the page limit that holds for every model. Source: [PDF support, "Check PDF requirements"](https://platform.claude.com/docs/en/build-with-claude/pdf-support), read 4 November 2026. A page is a `/Type /Page` object. A PDF that keeps its page objects in compressed object streams counts low, and the provider's own check then refuses it with `Rejected`.
 
 ## Retries and errors
 
