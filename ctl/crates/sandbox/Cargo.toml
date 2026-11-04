@@ -11,6 +11,8 @@ license = "MIT OR Apache-2.0"
 # either binary depending on the other, so it sits at the same level as
 # `forge-git`, just above `forge-core`.
 forge-core = { path = "../core" }
+# Socket connect at any path length (`forge-uds-native-wire-direct-connect`); already under forge-core.
+forge-uds = { path = "../uds" }
 # For reading a login file's expiry (`sandboxed-cli-login`).
 serde_json = "1"
 # SHA-256 for the native receipt binding (`ctl-ci-fastenv-backend`); already in the lock through forge-core.
