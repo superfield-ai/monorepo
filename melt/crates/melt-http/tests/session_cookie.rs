@@ -445,7 +445,18 @@ async fn missing_forged_and_wrong_cookies_get_401_and_never_reach_the_handler() 
         .unwrap();
 
     let none = call(srv.addr, "GET", "/me", "t", None, "").await;
+    let content_type = |r: &Reply| {
+        r.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+            .map(|(_, v)| v.clone())
+            .unwrap_or_default()
+    };
+    // The session 401 is a JSON refusal (docs/design/http.md, "Refusal bodies").
     assert_eq!(none.status, 401, "no cookie");
+    assert_eq!(content_type(&none), "application/json", "no cookie");
+    let parsed: serde_json::Value = serde_json::from_str(&none.body).unwrap();
+    assert_eq!(parsed["error"], "unauthorized", "no cookie");
     for (name, token) in [
         ("unsigned", unsigned.as_str()),
         ("alg none", alg_none.as_str()),
@@ -456,6 +467,7 @@ async fn missing_forged_and_wrong_cookies_get_401_and_never_reach_the_handler() 
     ] {
         let r = call(srv.addr, "GET", "/me", "t", Some(token), "").await;
         assert_eq!(r.status, 401, "{name}");
+        assert_eq!(content_type(&r), "application/json", "{name}");
         assert_eq!(
             r.body, r#"{"error":"unauthorized"}"#,
             "{name}: every refusal looks the same"

@@ -1,18 +1,15 @@
 //! Every refusal melt-http answers itself is `application/json` with body `{"error": "<reason>"}`, so a JSON
 //! client parses each one the same way: the bearer and session 401, the router and middleware 403, and the
-//! router 404. See "Refusal bodies" in `docs/design/http.md`.
+//! router 404. See "Refusal bodies" in `docs/design/http.md`. The session 401 needs a revocation store, so
+//! `tests/session_cookie.rs` checks it against the testpg Postgres.
 
 mod common;
 
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use melt_auth::authenticator::RevocationStore;
-use melt_auth::session::Sessions;
 use melt_auth::token::{generate_signing_key, IssueRequest, Issuer, TokenKind, Verifier};
-use melt_core::Redacted;
-use melt_http::{bearer_auth, cookie_roles, session_auth, text, Router, Server, StatusCode};
-use melt_pg::{ConnectOptions, Pool};
+use melt_http::{bearer_auth, cookie_roles, text, Router, Server, StatusCode};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
@@ -145,32 +142,5 @@ async fn the_bearer_401_and_the_middleware_403_are_json() {
         r.status, 200,
         "a scoped token passes, so the refusals were about the token"
     );
-    srv.stop().await;
-}
-
-#[tokio::test]
-async fn the_session_401_is_json() {
-    // A request with no session cookie is refused before the revocation store is asked, so the pool
-    // points nowhere and never opens a connection. Forged cookies against a real store are covered in
-    // `tests/session_cookie.rs`.
-    let key = generate_signing_key().unwrap();
-    let pool = Pool::new(
-        ConnectOptions {
-            host: "127.0.0.1".into(),
-            port: 1,
-            user: "nobody".into(),
-            password: Redacted::new("unused".into()),
-            database: "none".into(),
-            timeout: Some(Duration::from_secs(1)),
-            statement_timeout: None,
-        },
-        1,
-    );
-    let issuer = Issuer::new(key.clone(), "k1");
-    let verifier = Verifier::new(vec![("k1".into(), issuer.verifying_key())]);
-    let sessions =
-        Arc::new(Sessions::new(issuer, verifier, RevocationStore::new(pool), 900).unwrap());
-    let srv = start(Server::new(app()).layer(session_auth(sessions, &[]))).await;
-    assert_refusal(&get(srv.addr, "/open", "").await, 401, "unauthorized");
     srv.stop().await;
 }
