@@ -150,7 +150,10 @@ impl Host {
 
     /// The bridge address the api holds, from its lease. The stranger asks it directly.
     fn api_address(&self) -> String {
-        for e in fs::read_dir(self.root.join("containers")).unwrap().flatten() {
+        for e in fs::read_dir(self.root.join("containers"))
+            .unwrap()
+            .flatten()
+        {
             let Ok(text) = fs::read_to_string(e.path().join("net.json")) else {
                 continue;
             };
@@ -220,7 +223,10 @@ fn a_bridged_api_reaches_only_its_peers_and_is_replaced_and_rolled_back_with_no_
         Vec::<(usize, &String)>::new(),
         "the client saw a failed request while the api was replaced"
     );
-    assert!(log[before..].iter().any(|l| l == "ok v1"), "the old api served during the replace");
+    assert!(
+        log[before..].iter().any(|l| l == "ok v1"),
+        "the old api served during the replace"
+    );
 
     // r3: a bad api release never becomes healthy. The old container keeps serving, and the release rolls back.
     let before = h.loop_log("client").len();
@@ -242,6 +248,7 @@ fn a_bridged_api_reaches_only_its_peers_and_is_replaced_and_rolled_back_with_no_
         "the unhealthy api must get no traffic"
     );
     let current: serde_json::Value =
-        serde_json::from_str(&fs::read_to_string(h.root.join("deploy/current.json")).unwrap()).unwrap();
+        serde_json::from_str(&fs::read_to_string(h.root.join("deploy/current.json")).unwrap())
+            .unwrap();
     assert_eq!(current["release"], "r2", "the recorded release");
 }

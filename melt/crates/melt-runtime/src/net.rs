@@ -453,7 +453,10 @@ mod tests {
         all[2].0 = "db-new-id".into();
         let app = hosts(&all, 0);
         assert!(app.contains("10.7.9.3 db\n"), "{app}");
-        assert!(!app.contains("10.7.9.5"), "a starting replacement gets no traffic: {app}");
+        assert!(
+            !app.contains("10.7.9.5"),
+            "a starting replacement gets no traffic: {app}"
+        );
         // Listed the other way round, the same name still resolves to the oldest.
         let mut flipped = all.clone();
         flipped.swap(1, 2);

@@ -2647,11 +2647,16 @@ mod tests {
     fn peers_without_bridge_an_unknown_peer_a_self_peer_and_a_repeat_are_refused_by_name() {
         for network in ["", "    network: private\n", "    network: host\n"] {
             let e = two(&format!("{network}    peers: [db]\n"), "").unwrap_err();
-            assert!(e.contains("service api: peers need network: bridge"), "{network:?}: {e}");
+            assert!(
+                e.contains("service api: peers need network: bridge"),
+                "{network:?}: {e}"
+            );
         }
         let e = two("    network: bridge\n    peers: [cache]\n", "").unwrap_err();
         assert!(
-            e.contains("service api: peers names cache, which is not a job or service of this spec"),
+            e.contains(
+                "service api: peers names cache, which is not a job or service of this spec"
+            ),
             "{e}"
         );
         let e = two("    network: bridge\n    peers: [api]\n", "").unwrap_err();
@@ -2688,12 +2693,18 @@ mod tests {
 
     #[test]
     fn a_bridge_off_the_root_tier_is_refused_naming_the_tier_and_each_bridged_workload() {
-        let s = two("    network: bridge\n    peers: [db]\n", "    network: bridge\n").unwrap();
+        let s = two(
+            "    network: bridge\n    peers: [db]\n",
+            "    network: bridge\n",
+        )
+        .unwrap();
         assert_eq!(refuse_bridge_off_root(&s, Tier::Root), Ok(()));
         for tier in [Tier::Rootless, Tier::Unprivileged] {
             let e = refuse_bridge_off_root(&s, tier).unwrap_err();
             assert!(
-                e.contains(&format!("network: bridge needs the root tier, and this host gives the {tier} tier")),
+                e.contains(&format!(
+                    "network: bridge needs the root tier, and this host gives the {tier} tier"
+                )),
                 "{e}"
             );
             assert!(e.contains("bridged: db, api"), "{e}");
