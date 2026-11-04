@@ -403,9 +403,20 @@ fn gate_commands_are_decided_by_flowd_only() {
         ]
     );
     // The commands the removed families used to gate are plain commands now.
+    // The helper lists the gate family too; those are classified by name.
+    let gate_names = gate_commands();
+    let mut plain = 0;
     for cmd in support::lib_helpers::every_gated_command() {
-        assert!(!is_gate_command(&cmd), "{:?} must not be gate-family", cmd);
+        let name = support::lib_helpers::command_name(&cmd);
+        assert_eq!(
+            is_gate_command(&cmd),
+            gate_names.contains(&name),
+            "{:?} is classified against its name",
+            cmd
+        );
+        plain += usize::from(!gate_names.contains(&name));
     }
+    assert!(plain > 20, "the helper listed only {plain} non-gate commands");
 }
 
 /// The classifier is complete: every gate command it names is a subcommand
