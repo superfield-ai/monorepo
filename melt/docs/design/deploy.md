@@ -178,7 +178,7 @@ Neither file holds a secret.
 - A service the spec no longer names keeps running. `melt deploy stop` only stops services in the spec it is given.
 - `melt deploy` creates no schedule. A `schedule` or `schedules` key is an unknown field and is refused before the host is touched. A recurring task is a `cron_schedules` row a person writes through the queue schedule API, fired by the API server's sweep with that person's identity (`docs/design/scheduler.md`, "Recurring schedules", blueprint TQ-P-006 and TQ-X-007).
 - One host. Two frontend instances on separate hosts (ENV-C-021) need more than this.
-- Scheduled jobs and a labeled snapshot before a migration (M9) are not built as deployment configuration. The schedule, webhook and database-event adapters exist as a library (`melt-runtime/src/event_sources.rs`, `docs/design/scheduler.md` "Event sources"). Nothing in `melt deploy` configures or runs them: their syntax, timer, listener and secret storage are owned here and are not built.
+- Worker scaling is built for the native provider only ("Worker scaling"). Scheduled jobs and a labeled snapshot before a migration (M9) are not built as deployment configuration. The schedule, webhook and database-event adapters exist as a library (`melt-runtime/src/event_sources.rs`, `docs/design/scheduler.md` "Event sources"). Nothing in `melt deploy` configures or runs them: their syntax, timer, listener and secret storage are owned here and are not built.
 
 ## Exporting a deploy's telemetry
 
@@ -247,6 +247,50 @@ Not run, and why. No run used the real fastenv server. Its fixture is a helper d
 
 Credential orchestration (feature `melt-runtime-credential-orchestration`) is a library in `melt-runtime` and is not wired into `melt deploy`. `credentials: { mode: ccsd-proxy }` stays refused at preflight. Nothing here switches a mode or a provider: `file` and `ccsd-proxy` are never substituted for each other, and an unsupported request is reported `Unsupported`. The contract and the matrix are in [runtime.md](runtime.md), "Credential orchestration, as implemented".
 
+
+## Worker scaling
+
+Feature `melt-deploy-worker-scaling`. Code: `Spec::parse` in `melt/crates/melt-cli/src/deploy.rs` (the fields), `wire_configs`, `run_scaled` and `stop` in `native_deploy.rs`, and `run_scaled`, `ProductionDeps` and `ProviderRecord` in `scheduler_wiring.rs`. The controller contract is `scheduler.md`. Decision: `docs/decisions.md`, 2026-11-04 "`melt deploy` runs the scheduler loop".
+
+```yaml
+provider: fastenv
+tier: grant
+fastenv: { socket: /srv/fastenv.sock, token_file: /srv/fastenv.token, deployment: shop }
+queue_api: { address: "127.0.0.1:7443", server_name: api.internal, tenant: tenant_a,
+             ca_file: /srv/ca.pem, cert_file: /srv/ctl.pem, key_file: /srv/ctl.key }
+services:
+  - name: render
+    image: registry.example/render:1@sha256:...
+    entrypoint: [/worker]
+    profile: native-worker
+    egress: [queue-api]
+    scale: { min: 0, max: 4, agent_type: render, slots_per_replica: 1, idle_after_secs: 120 }
+    drain_grace: 30 # seconds
+```
+
+| Spec field                     | Scheduler field                                        | Default                 |
+| ------------------------------ | ------------------------------------------------------ | ----------------------- |
+| `scale.min`, `scale.max`       | `ScaleConfig::min`, `max`, and the authority's `worker_max` | `min` 0, `max` required |
+| `scale.agent_type`             | `ScaleConfig::agent_type`, the queue type read         | the service name        |
+| `scale.slots_per_replica`      | `slots_per_replica`                                    | 1                       |
+| `scale.idle_after_secs`        | `idle_after_ms`                                        | 120 s                   |
+| `drain_grace`                  | `drain_grace_ms` and the launcher's `stop_grace_secs`  | 30 s                    |
+| `memory_mb`, `pids`            | the per-replica reservation                            | 64 MiB, 32              |
+
+- `scale` and `drain_grace` without `provider: fastenv` and `tier: grant` are refused at parse time, with the field named. The legacy launcher has no scaling and stays the default. A job cannot scale. An unknown `scale` key, `min` above `max`, `max` 0, a zero slot count or idle time, and `drain_grace` 0 or without `scale` are refused.
+- A spec with `scale` needs `queue_api`, and `queue_api` needs a scaled service. Its paths are absolute. The scheduler reads the queue through the API server and holds no database credential.
+- A scaled service needs no `health` check: a replica is ready when its worker reports `accepting`. A scaled service is not one provider service. The native deployer leaves it out of its desired state. Its mapped spec is the template of every replica, named `<service>-r<seq>`. Every native mapping refusal still applies to it.
+- `melt deploy` deploys the unscaled services, then wires every scaled service through `scheduler_wiring::wire` (one refusal starts none) and runs one `run_loop` per service in the foreground, printing each event: started, ready, draining, stopped, released, failed, and every forced drain with its abandoned claims. A drain with a live claim waits up to `drain_grace` and is then forced. Nothing is stopped under a claim before that.
+- `melt deploy stop` writes `<root>/native/<deployment>.scheduler/stop`. The loop stops within 200 ms of it. The replicas stay as they are. Unscaled native services stay refused by `stop`, as before. `melt deploy status` names each scaled service and its bounds.
+- The reservation authority is local, under `<root>/native/<deployment>.scheduler/<service>/`, because the fastenv service does not offer its own over the socket. Its durable record is the provider (`ProviderRecord`): an incarnation is held only when the provider named it under a replica service of that scaled service, and anything the provider does not answer keeps the capacity held.
+
+| Request                                     | Outcome                                        | Evidence                                                                                          |
+| ------------------------------------------- | ---------------------------------------------- | ------------------------------------------------------------------------------------------------- |
+| Parse and refusal of `scale`, `drain_grace` | Built                                          | `deploy.rs` unit tests                                                                            |
+| Field-by-field mapping                      | Built                                          | `spec_scale_maps_to_the_wire_and_scale_config_field_by_field` (`native_deploy.rs`)                |
+| Backlog to `max`, idle to `min`             | Built, advisory against the double and stub    | `melt_deploy_with_scale_raises_replicas_to_max_on_backlog_and_lowers_them_to_min_when_idle`       |
+| Drain grace with a live claim               | Built, advisory, with a defeat run             | `a_drain_with_a_live_claim_is_not_forced_before_drain_grace_and_is_forced_after_it`, `defeat_run_without_the_drain_grace_wait_a_live_claim_is_abandoned_early` |
+| The real fastenv server                     | Not run                                        | A native job cannot learn `MELT_INCARNATION_ID` (scheduler.md), so a worker cannot register there |
 
 ## Native default gate
 

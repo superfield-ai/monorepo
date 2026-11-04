@@ -21,9 +21,10 @@
 //! - Report ages arrive in whole seconds. The adapter reports the upper bound of the second, so a worker is
 //!   never judged fresher than it is.
 //!
-//! The module is library wiring with no `melt` command yet, so nothing in the binary calls it. The allowance
-//! below is for that, and goes when a command wires it.
-#![allow(dead_code)]
+//! `melt deploy` calls it for a native spec whose services set `scale` (feature `melt-deploy-worker-scaling`):
+//! `native_deploy::run_scaled` maps each scaled service to a [`WireConfig`], [`run_scaled`] wires every one through
+//! [`wire`] and runs [`run_loop`] for each until `melt deploy stop` asks the loop to stop. [`ProductionDeps`] is
+//! what the binary hands it. The tests hand it the stateful provider double and the stub queue API.
 
 use fastenv::backend::{Backend, DeploymentId, ServiceId, ServiceSpec, SessionId};
 use fastenv::journal::Clock;
@@ -39,8 +40,9 @@ use melt_runtime::scheduler_launcher::{
 };
 use melt_worker::transport::{QuicControllerClient, WorkerRow, WorkerScope};
 use melt_worker::ApiError;
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// The queue operations this adapter implements over the transport, by name.
@@ -285,7 +287,7 @@ pub fn wire(
             session: SessionId::parse(&cfg.session).map_err(|e| e.to_string())?,
             template: cfg.template,
             orphans: cfg.orphans,
-            stop_grace_secs: (cfg.scale.drain_grace_ms / 1000).max(1),
+            stop_grace_secs: launcher_stop_grace_secs(&cfg.scale),
             op_wait: Duration::from_millis(cfg.scale.budgets.ready_ms.max(1_000)),
         },
     )?);
@@ -312,6 +314,386 @@ pub fn wire(
         scheduler,
         launcher,
     })
+}
+
+/// The provider's stop grace for a replica: the drain grace in whole seconds, at least one. A replica is stopped
+/// only after its drain finished or was forced, so it gets as long to exit as its claims got to finish.
+pub fn launcher_stop_grace_secs(scale: &ScaleConfig) -> u64 {
+    (scale.drain_grace_ms / 1000).max(1)
+}
+
+/// What [`run_scaled`] needs from the world. The binary uses [`ProductionDeps`]. Tests use doubles.
+pub trait ScaleDeps: Sync {
+    /// The reservation authority of one scaled service.
+    fn authority(&self, cfg: &WireConfig) -> Result<Arc<Reservations>, String>;
+    fn backend(&self) -> Arc<dyn Backend>;
+    fn queue(&self) -> Result<QuicControllerClient, String>;
+    fn clock(&self) -> Arc<dyn Clock>;
+}
+
+/// One event line a loop reports, prefixed by its service.
+pub fn event_lines(service: &str, r: &TickReport) -> Vec<String> {
+    let mut out = Vec::new();
+    for (what, ids) in [
+        ("started", &r.started),
+        ("ready", &r.ready),
+        ("draining", &r.draining),
+        ("stopped", &r.stopped),
+        ("released", &r.released),
+        ("failed", &r.failed),
+    ] {
+        for id in ids {
+            out.push(format!("{service}: {what} {id}"));
+        }
+    }
+    for (id, claims) in &r.forced {
+        out.push(format!(
+            "{service}: drain of {id} forced after drain_grace, abandoned claims [{}]",
+            claims.join(", ")
+        ));
+    }
+    if r.fenced {
+        out.push(format!("{service}: fenced by another controller epoch"));
+    }
+    out
+}
+
+/// Wire every scaled service, then run one loop per service until `stop`. Every service is wired before any loop
+/// runs, so a refusal of one starts none. Returns one summary line per service.
+pub fn run_scaled(
+    configs: Vec<WireConfig>,
+    deps: &dyn ScaleDeps,
+    stop: &AtomicBool,
+    observe: &(dyn Fn(&str, &TickReport, &[OrphanFinding]) + Sync),
+) -> Result<Vec<String>, String> {
+    let mut wired = Vec::new();
+    for cfg in configs {
+        let service = cfg.service.clone();
+        let authority = deps.authority(&cfg)?;
+        let w = wire(cfg, authority, deps.backend(), deps.queue()?, deps.clock())
+            .map_err(|e| format!("services.{service}.scale: {e}"))?;
+        #[cfg(test)]
+        let w = {
+            let mut w = w;
+            if let Some(d) = tests::TEST_DEFEAT.with(|d| d.get()) {
+                w.scheduler.set_defeat(d);
+            }
+            w
+        };
+        wired.push((service, w));
+    }
+    let lines = Mutex::new(Vec::new());
+    std::thread::scope(|s| {
+        for (service, w) in wired.iter_mut() {
+            let lines = &lines;
+            let service: &str = service;
+            s.spawn(move || {
+                let ticks = run_loop(w, stop, |r, f| observe(service, r, f));
+                lines
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .push(format!(
+                        "{service}: scheduler loop stopped after {ticks} reconcile passes"
+                    ));
+            });
+        }
+    });
+    let mut lines = lines.into_inner().unwrap_or_else(|p| p.into_inner());
+    lines.sort();
+    lines.push(format!("queue operations read: {}", SUPPORTED.join(", ")));
+    for (fact, why) in UNSUPPORTED {
+        lines.push(format!("not observed: {fact}: {why}"));
+    }
+    Ok(lines)
+}
+
+// ---- production wiring --------------------------------------------------------------------------------------
+
+/// The incarnations the provider reported for replica services, and the scope each was reported under. The
+/// fastenv service keeps its journal to itself, so the client records what the provider told it. Kept in a file
+/// so a restarted loop can still speak for the replicas it started.
+pub struct SeenIncarnations {
+    path: std::path::PathBuf,
+    map: Mutex<BTreeMap<String, (String, String)>>,
+}
+
+impl SeenIncarnations {
+    pub fn open(path: &std::path::Path) -> Result<SeenIncarnations, String> {
+        let map = match std::fs::read(path) {
+            Ok(b) => serde_json::from_slice(&b)
+                .map_err(|e| format!("{} is unreadable: {e}", path.display()))?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
+            Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
+        };
+        Ok(SeenIncarnations {
+            path: path.to_owned(),
+            map: Mutex::new(map),
+        })
+    }
+
+    fn note(&self, inc: &str, scope: &fastenv::backend::Scope) {
+        let mut g = self.map.lock().unwrap_or_else(|p| p.into_inner());
+        let v = (
+            scope.deployment_id.to_string(),
+            scope.service_id.to_string(),
+        );
+        if g.get(inc) == Some(&v) {
+            return;
+        }
+        g.insert(inc.to_owned(), v);
+        // Temp file and rename, so a crash leaves the old record or the new one.
+        let tmp = self.path.with_extension("tmp");
+        if let Ok(b) = serde_json::to_vec(&*g) {
+            if std::fs::write(&tmp, b).is_ok() {
+                let _ = std::fs::rename(&tmp, &self.path);
+            }
+        }
+    }
+
+    fn scope_of(&self, inc: &str) -> Option<fastenv::backend::Scope> {
+        let g = self.map.lock().unwrap_or_else(|p| p.into_inner());
+        let (d, s) = g.get(inc)?;
+        Some(fastenv::backend::Scope {
+            deployment_id: DeploymentId::parse(d).ok()?,
+            service_id: ServiceId::parse(s).ok()?,
+        })
+    }
+}
+
+/// A provider wrapper that records every incarnation the provider names, with its scope.
+pub struct RecordingBackend {
+    pub inner: Arc<dyn Backend>,
+    pub seen: Arc<SeenIncarnations>,
+}
+
+impl Backend for RecordingBackend {
+    fn capabilities(
+        &self,
+    ) -> Result<fastenv::backend::Capabilities, fastenv::backend::BackendError> {
+        self.inner.capabilities()
+    }
+    fn submit(
+        &self,
+        env: &fastenv::backend::Envelope,
+    ) -> Result<fastenv::backend::Operation, fastenv::backend::BackendError> {
+        let op = self.inner.submit(env)?;
+        if let fastenv::backend::OperationState::Succeeded { result } = &op.state {
+            if let Some(inc) = result.get("incarnation").and_then(|v| v.as_str()) {
+                self.seen.note(inc, &env.scope);
+            }
+        }
+        Ok(op)
+    }
+    fn operation(
+        &self,
+        session: &SessionId,
+        request: &fastenv::backend::RequestId,
+    ) -> Result<fastenv::backend::Operation, fastenv::backend::BackendError> {
+        self.inner.operation(session, request)
+    }
+    fn snapshot(
+        &self,
+        scope: &fastenv::backend::Scope,
+    ) -> Result<fastenv::backend::Snapshot, fastenv::backend::BackendError> {
+        let snap = self.inner.snapshot(scope)?;
+        for v in &snap.services {
+            if let Some(inc) = &v.incarnation {
+                self.seen.note(inc.as_str(), &v.scope);
+            }
+        }
+        Ok(snap)
+    }
+    fn events(
+        &self,
+        scope: &fastenv::backend::Scope,
+        from: fastenv::backend::Cursor,
+    ) -> Result<fastenv::backend::EventStream, fastenv::backend::BackendError> {
+        self.inner.events(scope, from)
+    }
+    fn logs(
+        &self,
+        inc: &fastenv::backend::IncarnationId,
+        from: fastenv::backend::LogCursor,
+    ) -> Result<fastenv::backend::LogStream, fastenv::backend::BackendError> {
+        self.inner.logs(inc, from)
+    }
+}
+
+/// The authority's durable record, read from the provider. An incarnation is held when the provider reported it
+/// under a replica service (`<service>-r<seq>`) of the asked scope. Liveness is the provider's own view of that
+/// incarnation. Anything the provider did not answer is `Unknown`, which keeps the capacity held.
+pub struct ProviderRecord {
+    pub backend: Arc<dyn Backend>,
+    pub seen: Arc<SeenIncarnations>,
+}
+
+fn replica_of(scope: &fastenv::backend::Scope, replica: &fastenv::backend::Scope) -> bool {
+    let prefix = format!("{}-r", scope.service_id);
+    replica.deployment_id == scope.deployment_id
+        && replica
+            .service_id
+            .as_str()
+            .strip_prefix(&prefix)
+            .is_some_and(|seq| !seq.is_empty() && seq.bytes().all(|b| b.is_ascii_digit()))
+}
+
+impl fastenv::reservations::DurableRecord for ProviderRecord {
+    fn current_generation(
+        &self,
+        _: &str,
+        _: &fastenv::backend::Scope,
+    ) -> Option<fastenv::backend::Generation> {
+        // The worker type's own scope holds no provider service: replicas are `<type>-r<seq>`. The generation is
+        // the deployment's, fixed at 1 until the provider reports one for a type scope (`docs/decisions.md`).
+        fastenv::backend::Generation::new(1)
+    }
+    fn holds(
+        &self,
+        _: &str,
+        scope: &fastenv::backend::Scope,
+        inc: &fastenv::backend::IncarnationId,
+    ) -> bool {
+        self.seen
+            .scope_of(inc.as_str())
+            .is_some_and(|r| replica_of(scope, &r))
+    }
+    fn liveness(
+        &self,
+        _: &str,
+        scope: &fastenv::backend::Scope,
+        inc: &fastenv::backend::IncarnationId,
+    ) -> fastenv::reservations::Liveness {
+        use fastenv::backend::Lifecycle as L;
+        use fastenv::reservations::Liveness;
+        let Some(r) = self
+            .seen
+            .scope_of(inc.as_str())
+            .filter(|r| replica_of(scope, r))
+        else {
+            return Liveness::Unknown;
+        };
+        let Ok(snap) = self.backend.snapshot(&r) else {
+            return Liveness::Unknown;
+        };
+        match snap
+            .services
+            .iter()
+            .find(|v| v.incarnation.as_ref() == Some(inc))
+        {
+            Some(v) => match v.lifecycle {
+                L::Exited | L::Removed | L::Failed => Liveness::Gone,
+                L::Uncertain => Liveness::Unknown,
+                _ => Liveness::Live,
+            },
+            // The provider answered and holds nothing under the name: the incarnation is gone.
+            None if snap.services.is_empty() => Liveness::Gone,
+            None => Liveness::Unknown,
+        }
+    }
+}
+
+/// The capacity the local ledger admits. The replica count is bounded by `worker_max` (the spec's `max`), not by
+/// this, so a changed `max` or service size never trips the ledger's stored configuration.
+fn ledger_capacity() -> fastenv::quota::admission::Resources {
+    fastenv::quota::admission::Resources {
+        memory_bytes: 1 << 50,
+        cpu_millis: 1 << 40,
+        pids: 1 << 40,
+        containers: 1 << 20,
+        pulls: 1 << 20,
+        expanded_bytes: 1 << 50,
+        writable_bytes: 1 << 50,
+        log_bytes: 1 << 50,
+        records: 1 << 40,
+        streams: 1 << 20,
+        connections: 1 << 20,
+        network_buffer_bytes: 1 << 40,
+    }
+}
+
+/// Open the reservation authority of one scaled service under `cfg.state_dir`.
+pub fn open_authority(
+    cfg: &WireConfig,
+    record: Arc<dyn fastenv::reservations::DurableRecord>,
+    clock: Arc<dyn Clock>,
+) -> Result<Arc<Reservations>, String> {
+    use fastenv::quota::admission::{DomainConfig, Ledger, Resources, DOMAIN};
+    use fastenv::reservations::Settings;
+    let config = DomainConfig {
+        capacity: ledger_capacity(),
+        // The service's own journal and relays, and room for denial records and terminal events.
+        control_plane: Resources {
+            records: 1 << 10,
+            log_bytes: 1 << 20,
+            ..Resources::default()
+        },
+        headroom: Resources {
+            records: 1 << 10,
+            log_bytes: 1 << 20,
+            ..Resources::default()
+        },
+    };
+    let dir = &cfg.state_dir;
+    std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    let ledger = Ledger::open(&dir.join("admission"), config).map_err(|e| e.to_string())?;
+    let budget = config.work_budget().map_err(|e| e.to_string())?;
+    if let Err(e) = ledger.add_grant(DOMAIN, "grant-root", budget) {
+        // A restarted loop reopens the stored ledger, where the grant exists already.
+        if !e.to_string().contains("already-exists") {
+            return Err(e.to_string());
+        }
+    }
+    let settings = Settings::new("grant-root", budget).with_worker_max(&cfg.service, cfg.scale.max);
+    let (r, _) = Reservations::open(
+        &dir.join("controllers"),
+        Arc::new(ledger),
+        record,
+        clock,
+        settings,
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(Arc::new(r))
+}
+
+/// What the `melt` binary hands [`run_scaled`]: the operator's fastenv socket, the queue API from the spec's
+/// `queue_api`, the system clock and a local authority per service over [`ProviderRecord`].
+pub struct ProductionDeps {
+    pub backend: Arc<RecordingBackend>,
+    pub queue_api: crate::deploy::QueueApiConn,
+}
+
+impl ScaleDeps for ProductionDeps {
+    fn authority(&self, cfg: &WireConfig) -> Result<Arc<Reservations>, String> {
+        let record = Arc::new(ProviderRecord {
+            backend: Arc::clone(&self.backend.inner),
+            seen: Arc::clone(&self.backend.seen),
+        });
+        open_authority(cfg, record, self.clock())
+    }
+    fn backend(&self) -> Arc<dyn Backend> {
+        Arc::clone(&self.backend) as Arc<dyn Backend>
+    }
+    fn queue(&self) -> Result<QuicControllerClient, String> {
+        let q = &self.queue_api;
+        let read = |p: &std::path::Path| {
+            std::fs::read(p).map_err(|e| format!("queue_api: cannot read {}: {e}", p.display()))
+        };
+        let identity = melt_quic::Identity::from_pem(&read(&q.cert_file)?, &read(&q.key_file)?)
+            .map_err(|e| format!("queue_api: controller identity: {e}"))?;
+        let trust = melt_quic::Trust::from_ca_pem(&read(&q.ca_file)?)
+            .map_err(|e| format!("queue_api: ca_file: {e}"))?;
+        QuicControllerClient::connect(
+            q.address,
+            q.server_name.clone(),
+            &identity,
+            &trust,
+            q.tenant.clone(),
+        )
+        .map_err(|e| format!("queue_api: cannot reach {}: {e}", q.address))
+    }
+    fn clock(&self) -> Arc<dyn Clock> {
+        Arc::new(fastenv::journal::SystemClock)
+    }
 }
 
 /// Run reconcile passes until `stop`. Each pass first reports the processes found under a bound replica's name
@@ -1116,6 +1498,354 @@ mod tests {
         assert!(
             dbl.running().is_empty(),
             "the exact incarnation was stopped"
+        );
+    }
+
+    // ---- melt deploy with scale: the loop over the double and the stub (feature melt-deploy-worker-scaling) ----
+
+    thread_local! {
+        /// A controller protection to turn off in the loops `run_scaled` wires on this thread. Defeat runs only.
+        pub(super) static TEST_DEFEAT: std::cell::Cell<Option<melt_runtime::scheduler_controller::Defeat>> =
+            const { std::cell::Cell::new(None) };
+    }
+
+    /// The scheduler's and the authority's clock in these tests. It moves only when [`StepClock::pass`] steps it,
+    /// once per observed reconcile pass, so the controller's time is a pass count and host load cannot move it.
+    struct StepClock(AtomicU64);
+
+    impl Clock for StepClock {
+        fn now_ms(&self) -> u64 {
+            self.0.load(Ordering::SeqCst)
+        }
+    }
+
+    impl StepClock {
+        const STEP_MS: u64 = 100;
+        fn new() -> Arc<StepClock> {
+            Arc::new(StepClock(AtomicU64::new(1_000_000)))
+        }
+        /// One pass of controller time. The short real pause lets the worker thread keep up with the passes.
+        fn pass(&self) {
+            self.0.fetch_add(Self::STEP_MS, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    struct TestDeps {
+        dbl: Dbl,
+        addr: std::net::SocketAddr,
+        client_id: Identity,
+        trust: melt_quic::Trust,
+        clock: Arc<StepClock>,
+    }
+
+    impl ScaleDeps for TestDeps {
+        fn authority(&self, cfg: &WireConfig) -> Result<Arc<Reservations>, String> {
+            // The production authority, over the double's durable record.
+            open_authority(cfg, Arc::new(self.dbl.clone()), self.clock())
+        }
+        fn backend(&self) -> Arc<dyn Backend> {
+            Arc::new(self.dbl.clone())
+        }
+        fn queue(&self) -> Result<QuicControllerClient, String> {
+            QuicControllerClient::connect(
+                self.addr,
+                "localhost",
+                &self.client_id,
+                &self.trust,
+                "tenant_a",
+            )
+            .map_err(|e| e.to_string())
+        }
+        fn clock(&self) -> Arc<dyn Clock> {
+            Arc::clone(&self.clock) as Arc<dyn Clock>
+        }
+    }
+
+    fn scaled_spec(root: &Path, scale: &str) -> crate::deploy::Spec {
+        crate::deploy::Spec::parse(&format!(
+            "release: r1\nprovider: fastenv\ntier: grant\nfastenv: {{socket: /srv/fastenv.sock, token_file: /srv/fastenv.token, deployment: shop}}\nqueue_api: {{address: '127.0.0.1:1', server_name: localhost, tenant: tenant_a, ca_file: /srv/ca.pem, cert_file: /srv/c.pem, key_file: /srv/c.key}}\nruntime:\n  root: {}\n  cgroup: /sys/fs/cgroup/melt\nservices:\n  - name: render\n    image: acme/worker:1@sha256:{}\n    entrypoint: [/worker]\n    profile: native-worker\n{scale}",
+            root.display(),
+            "a".repeat(64)
+        ))
+        .unwrap()
+    }
+
+    /// Reconcile timings in pass-clock time: a pass every step. Scale bounds and drain grace stay as the spec
+    /// mapped them. The ready budget is wide, so a worker thread slowed by host load is never timed out.
+    fn fast(c: &mut WireConfig) {
+        c.scale.reconcile_interval_ms = StepClock::STEP_MS;
+        c.scale.renew_every_ms = 1_000;
+        c.scale.stale_after_ms = 10_000;
+        c.scale.budgets.launch_ms = 1_000;
+        c.scale.budgets.ready_ms = 600_000;
+    }
+
+    fn row(id: &str, inc: &str) -> Value {
+        json!({"worker_id": id, "incarnation": inc, "state": "accepting", "slots": 1, "free_slots": 1,
+               "report_age_secs": 0, "reported_claims": []})
+    }
+
+    /// Workers: each running replica registers under its replica ID and incarnation, keeps the state the queue
+    /// gave it, and leaves the registry when its process is gone. `idle` lists every running replica once set.
+    fn workers(
+        st: Arc<Mutex<StubState>>,
+        dbl: Dbl,
+        idle: Arc<AtomicBool>,
+        stop: Arc<AtomicBool>,
+    ) -> std::thread::JoinHandle<()> {
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::SeqCst) {
+                let running = dbl.running();
+                {
+                    let mut g = st.lock().unwrap();
+                    g.workers.retain(|w| {
+                        running.iter().any(|(id, inc)| {
+                            w["worker_id"] == *id && w["incarnation"] == inc.as_str()
+                        })
+                    });
+                    for (id, inc) in &running {
+                        if !g.workers.iter().any(|w| w["worker_id"] == *id) {
+                            g.workers.push(row(id, inc.as_str()));
+                        }
+                    }
+                    g.idle = if idle.load(Ordering::SeqCst) {
+                        running.iter().map(|(id, _)| id.clone()).collect()
+                    } else {
+                        Vec::new()
+                    };
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        })
+    }
+
+    #[test]
+    fn melt_deploy_with_scale_raises_replicas_to_max_on_backlog_and_lowers_them_to_min_when_idle() {
+        let pki = Pki::new();
+        let (server_id, ctrl) = (pki.issue("server"), pki.issue("controller"));
+        let stb = stub(&pki, &ctrl, &server_id);
+        let dbl = Dbl::default();
+        let deps = TestDeps {
+            dbl: dbl.clone(),
+            addr: stb.server.local_addr(),
+            client_id: ctrl,
+            trust: pki.trust(),
+            clock: StepClock::new(),
+        };
+        let dir = tmp("melt-deploy-scale");
+        let spec = scaled_spec(&dir.0, "    scale: {min: 1, max: 3, idle_after_secs: 1}\n");
+        stb.state.lock().unwrap().pending = 10;
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let idle = Arc::new(AtomicBool::new(false));
+        let w = workers(
+            Arc::clone(&stb.state),
+            dbl.clone(),
+            Arc::clone(&idle),
+            Arc::clone(&stop),
+        );
+
+        let peak = AtomicU64::new(0);
+        let ready = Mutex::new(BTreeSet::new());
+        let released = Mutex::new(Vec::new());
+        let events = Mutex::new(Vec::new());
+        let observe = |svc: &str, r: &TickReport, _: &[OrphanFinding]| {
+            events.lock().unwrap().extend(event_lines(svc, r));
+            peak.fetch_max(dbl.running().len() as u64, Ordering::SeqCst);
+            ready.lock().unwrap().extend(r.ready.iter().cloned());
+            if ready.lock().unwrap().len() >= 3 && peak.load(Ordering::SeqCst) == 3 {
+                // The backlog is served: the queue empties and every worker reports idle.
+                stb.state.lock().unwrap().pending = 0;
+                idle.store(true, Ordering::SeqCst);
+            }
+            released.lock().unwrap().extend(r.released.iter().cloned());
+            if released.lock().unwrap().len() >= 2 {
+                stop.store(true, Ordering::SeqCst);
+            }
+            deps.clock.pass();
+        };
+        let lines = crate::native_deploy::run_scaled(&spec, &deps, &stop, &observe, fast).unwrap();
+        stop.store(true, Ordering::SeqCst);
+        w.join().unwrap();
+        let events = events.into_inner().unwrap();
+        assert_eq!(
+            peak.load(Ordering::SeqCst),
+            3,
+            "the backlog raised the replica set to max: {events:?}"
+        );
+        assert_eq!(
+            dbl.running().len(),
+            1,
+            "idle lowered the replica set to min: {events:?}"
+        );
+        assert_eq!(released.into_inner().unwrap().len(), 2);
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.starts_with("render: scheduler loop stopped after")),
+            "{lines:?}"
+        );
+        // The drains went over the authenticated transport, each naming an incarnation the launcher started.
+        let g = stb.state.lock().unwrap();
+        let drains: Vec<&Value> = g
+            .calls
+            .iter()
+            .filter(|(op, _)| op == "worker.drain")
+            .map(|(_, b)| b)
+            .collect();
+        assert_eq!(drains.len(), 2, "{events:?}");
+        assert!(drains
+            .iter()
+            .all(|b| b["incarnation"].as_str().unwrap().starts_with("22222222-")));
+    }
+
+    struct DrainRun {
+        /// Controller time from the drain beginning to the forced finish.
+        gap_ms: u64,
+        forced: Vec<(String, Vec<String>)>,
+        /// The replica's process was running at every pass between the drain and the forced finish.
+        held_while_claimed: bool,
+        stopped_after_forced: bool,
+        running_after: usize,
+    }
+
+    const GRACE_SECS: u64 = 2;
+
+    fn drain_with_a_live_claim(
+        defeat: Option<melt_runtime::scheduler_controller::Defeat>,
+    ) -> DrainRun {
+        let pki = Pki::new();
+        let (server_id, ctrl) = (pki.issue("server"), pki.issue("controller"));
+        let stb = stub(&pki, &ctrl, &server_id);
+        let dbl = Dbl::default();
+        let deps = TestDeps {
+            dbl: dbl.clone(),
+            addr: stb.server.local_addr(),
+            client_id: ctrl,
+            trust: pki.trust(),
+            clock: StepClock::new(),
+        };
+        let dir = tmp("melt-deploy-drain");
+        let spec = scaled_spec(&dir.0, &format!("    scale: {{min: 0, max: 1, idle_after_secs: 1}}\n    drain_grace: {GRACE_SECS}\n"));
+        stb.state.lock().unwrap().pending = 1;
+        let stop = Arc::new(AtomicBool::new(false));
+        let idle = Arc::new(AtomicBool::new(false));
+        let w = workers(
+            Arc::clone(&stb.state),
+            dbl.clone(),
+            Arc::clone(&idle),
+            Arc::clone(&stop),
+        );
+
+        struct Seen {
+            drain_at: Option<u64>,
+            forced_at: Option<u64>,
+            forced: Vec<(String, Vec<String>)>,
+            held: bool,
+            stopped_after_forced: bool,
+        }
+        let seen = Mutex::new(Seen {
+            drain_at: None,
+            forced_at: None,
+            forced: vec![],
+            held: true,
+            stopped_after_forced: false,
+        });
+        let observe = |_: &str, r: &TickReport, _: &[OrphanFinding]| {
+            // The controller's time of this pass: the clock moves only after the pass is observed.
+            let now = deps.clock.now_ms();
+            let mut s = seen.lock().unwrap();
+            if !r.ready.is_empty() {
+                // The worker took a task and still holds it when it is judged idle: a live claim at drain time.
+                let mut g = stb.state.lock().unwrap();
+                g.pending = 0;
+                g.claims = vec!["t9".into()];
+                idle.store(true, Ordering::SeqCst);
+            }
+            if !r.draining.is_empty() {
+                s.drain_at = Some(now);
+            }
+            if s.drain_at.is_some()
+                && s.forced_at.is_none()
+                && r.forced.is_empty()
+                && dbl.running().is_empty()
+            {
+                s.held = false;
+            }
+            if !r.forced.is_empty() {
+                s.forced_at = Some(now);
+                s.forced.extend(r.forced.iter().cloned());
+            }
+            if !r.stopped.is_empty() && s.forced_at.is_some() {
+                s.stopped_after_forced = true;
+            }
+            if !r.released.is_empty() {
+                stop.store(true, Ordering::SeqCst);
+            }
+            drop(s);
+            deps.clock.pass();
+        };
+        TEST_DEFEAT.with(|d| d.set(defeat));
+        crate::native_deploy::run_scaled(&spec, &deps, &stop, &observe, fast).unwrap();
+        TEST_DEFEAT.with(|d| d.set(None));
+        stop.store(true, Ordering::SeqCst);
+        w.join().unwrap();
+        let s = seen.into_inner().unwrap();
+        DrainRun {
+            gap_ms: s.forced_at.unwrap() - s.drain_at.unwrap(),
+            forced: s.forced,
+            held_while_claimed: s.held,
+            stopped_after_forced: s.stopped_after_forced,
+            running_after: dbl.running().len(),
+        }
+    }
+
+    /// The grace assertion of the drain test: never forced before `drain_grace`, in the controller's own time.
+    fn grace_held(r: &DrainRun) -> bool {
+        r.gap_ms >= GRACE_SECS * 1000
+    }
+
+    #[test]
+    fn a_drain_with_a_live_claim_is_not_forced_before_drain_grace_and_is_forced_after_it() {
+        let r = drain_with_a_live_claim(None);
+        assert!(
+            grace_held(&r),
+            "forced {} ms after the drain began, before drain_grace",
+            r.gap_ms
+        );
+        assert!(
+            r.held_while_claimed,
+            "nothing is stopped under a live claim before the grace"
+        );
+        assert_eq!(r.forced.len(), 1);
+        assert!(
+            r.forced[0].0.starts_with("replica/shop/render/"),
+            "{:?}",
+            r.forced
+        );
+        assert_eq!(
+            r.forced[0].1,
+            vec!["t9".to_owned()],
+            "the abandoned claims are the ones reported"
+        );
+        assert!(
+            r.stopped_after_forced,
+            "the replica is stopped only after the forced finish"
+        );
+        assert_eq!(r.running_after, 0, "the replica set is at min");
+    }
+
+    #[test]
+    fn defeat_run_without_the_drain_grace_wait_a_live_claim_is_abandoned_early() {
+        let r = drain_with_a_live_claim(Some(
+            melt_runtime::scheduler_controller::Defeat::NoDrainGrace,
+        ));
+        assert_eq!(r.forced.len(), 1, "the claim is still abandoned");
+        assert!(
+            !grace_held(&r),
+            "with the grace removed the forced drain came {} ms after the drain began, so the grace assertion fails",
+            r.gap_ms
         );
     }
 }

@@ -65,15 +65,18 @@ pub struct AgentRun {
 pub use forge_sandbox::apply_sandbox;
 
 /// Build the argument list for a vendor, substituting the prompt where asked.
+/// The harness's required arguments ([`presets::harness_args`]) are added, so a
+/// codex run never starts its plugin fetch.
 pub fn render_args(vendor: &RegisteredVendor, prompt: &str) -> Vec<String> {
-    match vendor.prompt_delivery {
+    let args = match vendor.prompt_delivery {
         PromptDelivery::Arg => vendor
             .args
             .iter()
             .map(|a| a.replace(PROMPT_PLACEHOLDER, prompt))
             .collect(),
         PromptDelivery::Stdin => vendor.args.clone(),
-    }
+    };
+    presets::harness_args(vendor.harness(), args)
 }
 
 /// Harnesses whose CLI can resume a session by id with `--resume <id>`.
