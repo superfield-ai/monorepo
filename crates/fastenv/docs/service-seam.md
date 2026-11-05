@@ -821,14 +821,45 @@ never claims, and every refusal of `FoundationContract::refusals` for the record
 an accepted state. The defeat runs omit one integration at a time and forge profile completeness, and
 each fails acceptance (`crates/fastenv/tests/native_seam_services.rs`).
 
-The seven catalog rows moved to this feature (`grant-isolation`,
-`image-admission-at-native-and-ci-backends`, `networking-declared-paths-and-denials`,
+The catalog rows moved to this feature (`networking-declared-paths-and-denials`,
 `storage-volumes-and-writer-fencing`, `storage-hard-quota` (one row until the split of 5 November 2026),
-`deadline-survives-daemon-death`,
-`logs-monitoring-and-redaction-order`) stay `not covered`. Each needs a Native provider run on a protected
-grant host, and none exists. `Server::open` still defaults `profiles` to `native-worker`, which `accept`
+`deadline-survives-daemon-death`, `logs-monitoring-and-redaction-order`) stay `not covered`. Each needs a
+Native provider run on a protected grant host, and none exists. `grant-isolation` and
+`image-admission-at-native-and-ci-backends` moved again, with `authorization-enrolled-principals`, to
+`fastenv-native-service-case-bodies-identity`; see "The identity cases, as implemented".
+`Server::open` still defaults `profiles` to `native-worker`, which `accept`
 refuses as forged completeness until the profile's own feature passes. A server serving the
 `contract-v1-core` profile only is what the integration tests use.
+
+### The identity cases, as implemented
+
+Feature `fastenv-native-service-case-bodies-identity` (`crates/fastenv/src/conformance/cases_identity.rs`)
+gives bodies to the catalog rows `grant-isolation`, `authorization-enrolled-principals` and
+`image-admission-at-native-and-ci-backends`. The gate pins each request line to the process that sent it,
+so each other principal is a process of its own: `fastenv-line-client`, started through
+`ThrowawayServer::spawn_enrolled` and enrolled as a host controller with the grant the case chooses
+(`Harness::identity`). A harness with no such control, such as the journal fixture, reports the three cases
+`not covered`.
+
+- `grant-isolation`: two principals, each granted its own service, each run a real job. Neither reads the
+  other's service, events or logs, neither stops the other's incarnation or creates in its service, and
+  the two jobs share no namespace the launcher made private (the user and mount namespaces are never the
+  host's). The I-5 payload denials stay `tests/grant_host.rs` and `acceptance::I5_DEFEAT_RUN`.
+- `authorization-enrolled-principals`: an enrolled caller succeeds within its scope. A missing, forged or
+  copied token, an unenrolled principal, a wider child grant, an expired grant, a foreign incarnation and
+  an event stream outside the scope are each denied by name.
+- `image-admission-at-native-and-ci-backends`: the gate admits only the pinned digest the grant names. Four
+  unpinned forms, an ungranted digest and a digest another grant has warmed are refused. The server's own
+  admission needs an authorized registry descriptor socket. A throwaway server has none unless one is
+  configured, so on a developer host the case is `not covered` and names that socket. No CI backend is
+  wired to an authorized registry cache.
+
+The positive cases need the profile advertised: the server advertises `native-worker` only, so they run
+there and report `refused, unsupported` for `native-service`. `crates/fastenv/tests/native_conformance.rs`
+runs them at grant tier with `FASTENV_THROWAWAY_NS`, and three defeat runs remove one mechanism each (an
+unenrolled principal stays admitted, every grant holds every earlier one, an unpinned image is rewritten to
+the granted digest); each fails its case. Evidence tier: grant evidence from an unprotected developer host,
+advisory.
 
 ### The job's root and volume mounts, as implemented
 
@@ -1534,7 +1565,7 @@ same cases through the launcher at the grant path in a real job. They need
 `fastenv-ns` installed by root with its AppArmor profile on the protected runner
 grant profile, they are listed by name in `ci/not-run-in-ci.tsv`, and they print
 `not run: <test>: <reason>` otherwise. No grant host has run them, so I-5 has no
-grant-tier proof, the `grant-isolation` conformance row stays a gap, and this
+grant-tier proof, and this
 run is advisory. The full record, with the kernel, host, profile, commit and
 per-case assertions, is "What the I-5 defeat run recorded" in
 [redesign-architecture.md](redesign-architecture.md).

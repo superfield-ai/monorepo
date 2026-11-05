@@ -219,8 +219,9 @@ impl AcceptanceContract {
 // Intent: grant-tier proof of claim I-5 and its 5a denylist (redesign-architecture.md section 7, runs
 //         5 and 5a) with positive host-grant controls, ordinary syscalls still working, and the defeat
 //         run that drops a seccomp restriction and shows the control exposes the forbidden behavior.
-// Approach: the run is the conformance `grant-isolation` gap row this feature already owns
-//           (`cases.rs`); its report is checked against this contract. Grant tier, a protected runner
+// Approach: the run was the conformance `grant-isolation` gap row (`cases.rs`); that row now has the
+//           cross-grant body of `fastenv-native-service-case-bodies-identity`, and the I-5 report is
+//           checked against this contract. Grant tier, a protected runner
 //           and a grant host are required, so a fixture, Docker or local-launcher run always refuses.
 // Status: the cases are implemented and executed by `ns::i5_run` (fixture tier, runs in CI) and by
 //         `crates/fastenv/tests/grant_host.rs` (grant tier, outstanding on a protected grant runner

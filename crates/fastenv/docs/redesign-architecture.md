@@ -746,8 +746,11 @@ grant host has run them. Until one does:
   refuses every record. Promoting it is the owner's act on a protected grant
   run, not a run's, and no amendment to the host grant is asked for or
   authorized by this work.
-- The conformance catalog's `grant-isolation` row stays a gap, owned by this
-  feature, and every profile that requires it stays `incomplete` at best.
+- The conformance catalog's `grant-isolation` row stayed a gap at this run.
+  Since 5 November 2026 it has a cross-grant body
+  (`fastenv-native-service-case-bodies-identity`, "The identity cases, as
+  implemented" in service-seam.md); the I-5 grant-tier proof is still this
+  contract's and is still outstanding.
 
 ### The commit the fixture run ran at
 
