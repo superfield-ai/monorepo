@@ -830,23 +830,19 @@ impl PrincipalClient for LineClient {
     }
 
     fn send(&self, line: &Value) -> Result<Value, String> {
-        self.exchange("", line)
-    }
-
-    fn send_held(&self, line: &Value) -> Result<Value, String> {
-        self.exchange("held ", line)
+        self.exchange(line)
     }
 }
 
 impl LineClient {
-    fn exchange(&self, prefix: &str, line: &Value) -> Result<Value, String> {
+    fn exchange(&self, line: &Value) -> Result<Value, String> {
         let mut line = line.clone();
         if let Some(o) = line.as_object_mut() {
             o.entry("token")
                 .or_insert_with(|| Value::String(self.token.clone()));
         }
         let mut w = self.requests.lock().unwrap_or_else(|p| p.into_inner());
-        writeln!(w, "{prefix}{line}")
+        writeln!(w, "{line}")
             .and_then(|()| w.flush())
             .map_err(|e| format!("write to {}: {e}", self.name))?;
         let mut reply = String::new();
