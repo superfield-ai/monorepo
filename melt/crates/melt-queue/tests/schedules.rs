@@ -469,3 +469,180 @@ fn the_hosted_sweep_fires_a_window_once_its_clock_passes_it() {
         )
         .is_err());
 }
+
+// ---- disabled accounts (feature melt-queue-sweep-skips-disabled-accounts, TQ-P-006) ----------------------------
+
+/// The app's disabled-account list, as a test holds it: a person is disabled while their name is in the set.
+#[derive(Clone, Default)]
+struct Disabled(Arc<std::sync::Mutex<std::collections::HashSet<String>>>);
+
+impl Disabled {
+    fn set(&self, who: &str, disabled: bool) {
+        let mut s = self.0.lock().unwrap();
+        if disabled {
+            s.insert(who.to_string());
+        } else {
+            s.remove(who);
+        }
+    }
+
+    fn check(&self) -> melt_queue::schedules::DisabledCheck {
+        let s = Arc::clone(&self.0);
+        Arc::new(move |who: &str| s.lock().unwrap().contains(who))
+    }
+}
+
+/// A disabled person's schedule over two ticks and a re-enable. Returns how many tasks it fired while they were
+/// disabled. The real run asserts the rest; the defeat run only counts.
+fn disabled_person_scenario(defeat: bool) -> usize {
+    let env = Env::new();
+    let mut q = env.queue();
+    if defeat {
+        q.defeat_schedule_disabled_check_for_test();
+    }
+    let a = create(&q, "user-a", T0).unwrap();
+    let b = create(&q, "user-b", T0).unwrap();
+    let disabled = Disabled::default();
+    disabled.set("user-a", true);
+    let check = disabled.check();
+    let first = q.sweep_schedules_skipping(DUE, &*check).unwrap();
+    let later = q.sweep_schedules_skipping(DUE + 900, &*check).unwrap();
+    let fired_while_disabled = env.window_tasks(&a, DUE) + env.window_tasks(&a, DUE + 300);
+    if defeat {
+        return fired_while_disabled;
+    }
+    // The enabled person still fires; the disabled one makes no task and stays due at its first window.
+    assert_eq!(first.fired.len(), 1);
+    assert_eq!(first.fired[0].schedule_id, b);
+    assert_eq!(first.skipped, vec![a.clone()]);
+    assert_eq!(later.skipped, vec![a.clone()]);
+    assert_eq!(env.window_tasks(&b, DUE), 1);
+    assert_eq!(
+        env.times(&a),
+        (None, DUE),
+        "a skipped row is neither fired nor advanced"
+    );
+    // Enabled again: the first tick fires it once, for the window it was due at, and moves it past now. The
+    // windows that passed while the person was disabled do not each fire.
+    let back = DUE + 910;
+    disabled.set("user-a", false);
+    let tick = q.sweep_schedules_skipping(back, &*check).unwrap();
+    let mine: Vec<_> = tick.fired.iter().filter(|f| f.schedule_id == a).collect();
+    assert_eq!(mine.len(), 1);
+    assert_eq!(mine[0].due, DUE);
+    assert_eq!(mine[0].created_by, "user-a");
+    assert!(tick.skipped.is_empty());
+    let next = next_after(parse_spec(EVERY).unwrap(), 0, back);
+    assert_eq!(env.times(&a), (Some(back), next));
+    assert!(q
+        .sweep_schedules_skipping(back, &*check)
+        .unwrap()
+        .fired
+        .is_empty());
+    assert_eq!(
+        env.count(
+            "select count(*)::text from task_queue where created_by = 'user-a'",
+            &[]
+        ),
+        1,
+        "no catch-up storm: one task on return"
+    );
+    fired_while_disabled
+}
+
+#[test]
+fn a_disabled_persons_schedule_makes_no_task_and_fires_once_when_enabled() {
+    assert_eq!(disabled_person_scenario(false), 0);
+}
+
+#[test]
+fn defeat_run_ignoring_the_disabled_check_fires_for_a_disabled_person() {
+    let fired = disabled_person_scenario(true);
+    assert!(
+        fired > 0,
+        "defeat run: with the check ignored a disabled person's schedule fired {fired} tasks"
+    );
+}
+
+/// More disabled rows than one tick's limit, all due before an enabled person's row, do not starve it.
+#[test]
+fn disabled_rows_do_not_starve_an_enabled_persons_schedule() {
+    use melt_queue::schedules::MAX_PER_TICK;
+    let env = Env::new();
+    let q = env.queue();
+    let n = (MAX_PER_TICK + 5).to_string();
+    let due = DUE.to_string();
+    env.admin()
+        .query(
+            "insert into cron_schedules (agent_type, job_type, cron_expr, created_by, next_fire_at)
+             select 'etl', 'nightly.recompute', 'every 300s', 'user-off', to_timestamp($2::bigint)
+             from generate_series(1, $1::int)",
+            &[Some(&n), Some(&due)],
+        )
+        .unwrap();
+    let on = create(&q, "user-on", DUE).unwrap();
+    let disabled = Disabled::default();
+    disabled.set("user-off", true);
+    let tick = q
+        .sweep_schedules_skipping(DUE + 300, &*disabled.check())
+        .unwrap();
+    assert_eq!(tick.skipped.len(), MAX_PER_TICK + 5);
+    assert_eq!(tick.fired.len(), 1);
+    assert_eq!(tick.fired[0].schedule_id, on);
+    assert_eq!(env.tasks(), 1);
+}
+
+/// The API handler's hosted sweep takes the app's check: a disabled person's row waits, and fires once after the
+/// app reports them enabled.
+#[test]
+fn the_hosted_sweep_skips_a_disabled_person_until_enabled() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+    let env = Env::new();
+    let q = Arc::new(env.queue());
+    let a = create(&q, "user-a", T0).unwrap();
+    let b = create(&q, "user-b", T0).unwrap();
+    let disabled = Disabled::default();
+    disabled.set("user-a", true);
+    let handler = melt_queue::api::WorkerApiHandler::new(Arc::clone(&q));
+    let stop = Arc::new(AtomicBool::new(false));
+    let sweep = handler
+        .spawn_schedule_sweep_skipping_with_clock(
+            Duration::from_millis(50),
+            Arc::clone(&stop),
+            Arc::new(|| DUE + 1),
+            disabled.check(),
+        )
+        .unwrap();
+    let wait_for = |id: &str| {
+        let end = Instant::now() + Duration::from_secs(20);
+        while env.window_tasks(id, DUE) == 0 {
+            assert!(Instant::now() < end, "the hosted sweep never fired {id}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    wait_for(&b);
+    // Several more ticks pass while user-a is disabled.
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(
+        env.window_tasks(&a, DUE),
+        0,
+        "a disabled person's schedule fired"
+    );
+    assert_eq!(env.times(&a), (None, DUE));
+    disabled.set("user-a", false);
+    wait_for(&a);
+    std::thread::sleep(Duration::from_millis(300));
+    stop.store(true, Ordering::SeqCst);
+    sweep.join().unwrap();
+    assert_eq!(env.window_tasks(&a, DUE), 1);
+    assert_eq!(env.tasks(), 2);
+    // A zero interval is refused and starts nothing.
+    assert!(handler
+        .spawn_schedule_sweep_skipping(
+            Duration::ZERO,
+            Arc::new(AtomicBool::new(false)),
+            disabled.check()
+        )
+        .is_err());
+}
