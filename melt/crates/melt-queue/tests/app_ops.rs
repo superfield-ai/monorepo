@@ -9,6 +9,8 @@
 //!   refused at registration.
 //! - Defeat run: with the caller binding off, the wrong-worker case fails, because worker B reaches the handler as
 //!   worker A.
+//! - The handler gets the proven task's `created_by` from its row, never from the body, and a child task it enqueues
+//!   with it names the same person (TQ-P-006, feature melt-queue-enqueue-carries-created-by).
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -464,4 +466,85 @@ fn an_unregistered_op_still_answers_unsupported_op() {
     assert_eq!(status, 404, "{body}");
     assert_eq!(error_code(&body), "unsupported_op");
     assert_eq!(env.handler_calls(), 0);
+}
+
+/// Enqueue one task acting for `created_by` and claim it as [`WORKER`]. Returns `(task_id, token)`.
+fn claimed_for(env: &Env, created_by: &str, key: &str) -> (String, String) {
+    let id = env
+        .queue
+        .enqueue(
+            &NewTask::new(AGENT, "poll_feed", &json!({ "k": key }), key)
+                .with_created_by(Some(created_by)),
+        )
+        .unwrap()
+        .id;
+    let task = env.queue.claim(AGENT, WORKER, 60).unwrap().unwrap();
+    assert_eq!(task.id, id);
+    assert_eq!(task.created_by.as_deref(), Some(created_by));
+    (id, task.token)
+}
+
+#[test]
+fn an_app_op_child_task_inherits_the_proven_parents_created_by_and_never_the_bodys() {
+    const FAN_OUT: &str = "app.fan_out";
+    let env = Env::new();
+    let queue = Arc::clone(&env.queue);
+    env.handler
+        .register_app_op(
+            FAN_OUT,
+            &[AGENT],
+            Arc::new(move |call: &AppOpCall| {
+                let key = format!("child:{}", call.task_id);
+                let payload = json!({ "item_id": "i-1" });
+                match queue.enqueue(
+                    &NewTask::new(OTHER_AGENT, "download_item", &payload, &key)
+                        .with_created_by(call.created_by.as_deref()),
+                ) {
+                    Ok(e) => (200, json!({ "child": e.id })),
+                    Err(e) => (400, json!({ "error": e.to_string() })),
+                }
+            }),
+        )
+        .unwrap();
+    let (task, token) = claimed_for(&env, "user-a", "parent");
+    let mut req = request(AGENT, WORKER, &task, &token);
+    // A body naming another person must not reach the child.
+    req["created_by"] = json!("user-mallory");
+    let (status, body) = call(&env.client, FAN_OUT, &req);
+    assert_eq!(status, 200, "{body}");
+    let child = body["child"].as_str().unwrap().to_string();
+    let rows = Connection::connect(&opts(
+        &env._pg,
+        USER,
+        &env._pg.password,
+        &env._pg.name("superfield_app"),
+    ))
+    .unwrap()
+    .query(
+        "select created_by from task_queue where id = $1::uuid",
+        &[Some(&child)],
+    )
+    .unwrap()
+    .rows;
+    assert_eq!(
+        rows[0][0].as_deref(),
+        Some("user-a"),
+        "the child names the parent's person, not the body's"
+    );
+    // A claimed child shows it too.
+    let claimed = env.queue.claim(OTHER_AGENT, "worker-r", 60).unwrap().unwrap();
+    assert_eq!(claimed.id, child);
+    assert_eq!(claimed.created_by.as_deref(), Some("user-a"));
+}
+
+#[test]
+fn an_app_op_on_a_task_no_person_caused_gets_no_created_by() {
+    let env = Env::new();
+    let (task, token) = env.claimed(AGENT, WORKER, "nobody");
+    let mut req = request(AGENT, WORKER, &task, &token);
+    req["created_by"] = json!("user-mallory");
+    let (status, body) = call(&env.client, OP, &req);
+    assert_eq!(status, 200, "{body}");
+    let calls = env.calls.lock().unwrap().clone();
+    assert_eq!(calls[0].created_by, None, "no identity is invented or taken from the body");
 }

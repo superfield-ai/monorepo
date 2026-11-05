@@ -390,7 +390,10 @@ fn enqueue_with(
     validate_payload(t.payload)?;
     let payload = t.payload.to_string();
     let (priority, max) = (t.priority.to_string(), t.max_attempts.to_string());
-    let r = if drop_created_by {
+    // A task no person caused names no column it does not set, so a caller on a database not yet upgraded by
+    // `apply` enqueues as before.
+    let created_by = t.created_by.filter(|_| !drop_created_by);
+    let r = if created_by.is_none() {
         run(
             "insert into task_queue (agent_type, job_type, payload, idempotency_key, priority, max_attempts) values ($1, $2, $3::jsonb, $4, $5::smallint, $6::int) on conflict (agent_type, idempotency_key) do nothing returning id::text",
             &[Some(t.agent_type), Some(t.job_type), Some(&payload), Some(t.idempotency_key), Some(&priority), Some(&max)],
@@ -398,7 +401,7 @@ fn enqueue_with(
     } else {
         run(
             "insert into task_queue (agent_type, job_type, payload, idempotency_key, priority, max_attempts, created_by) values ($1, $2, $3::jsonb, $4, $5::smallint, $6::int, $7) on conflict (agent_type, idempotency_key) do nothing returning id::text",
-            &[Some(t.agent_type), Some(t.job_type), Some(&payload), Some(t.idempotency_key), Some(&priority), Some(&max), t.created_by],
+            &[Some(t.agent_type), Some(t.job_type), Some(&payload), Some(t.idempotency_key), Some(&priority), Some(&max), created_by],
         )?
     };
     if let Some(id) = r.rows.first().and_then(|row| row[0].clone()) {
