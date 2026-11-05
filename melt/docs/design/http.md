@@ -136,7 +136,7 @@ Defeat runs, 4 November 2026: with the step that marks the grant used removed, `
 
 melt-http has one feature, `auth`, on by default. It brings melt-auth: `bearer_auth`, `rate_limit`, `session_auth`, `session_logout`, `set_session_cookie`, `clear_session_cookie`, and the `Ctx::claims` field. melt-auth keeps revocation and sessions in Postgres, so it brings melt-pg and melt-data.
 
-With `default-features = false`, the client, the server, the router, request ids, spans, `cookie_roles`, and multipart build with no database crate in the tree. A caller that only makes outbound requests, such as melt-etl's HTTP source in a database-free worker, takes melt-http that way (`docs/design/etl.md`). The tests that drive the bearer or session middleware need `auth`.
+With `default-features = false`, the client, the server, the router, request ids, spans, `cookie_roles`, and multipart build with no database crate in the tree. A caller that only makes outbound requests, such as melt-etl's HTTP source in a database-free worker, takes melt-http that way (`docs/design/etl.md`). The tests that drive the bearer or session middleware need `auth`. A caller that builds a `Ctx` for an outgoing request uses `Ctx::new`, which leaves out the `auth`-only `claims` field, so it compiles either way. `melt-inference` links melt-http this way too (`docs/design/inference.md`).
 
 ## Client
 

@@ -143,15 +143,7 @@ pub(crate) fn new_ctx(headers: &http::HeaderMap, peer: Option<std::net::SocketAd
             sampled: true,
         },
     };
-    Ctx {
-        request_id,
-        trace,
-        peer,
-        #[cfg(feature = "auth")]
-        claims: None,
-        roles: Vec::new(),
-        params: Vec::new(),
-    }
+    Ctx::new(request_id, trace, peer)
 }
 
 /// Outermost layer: stamps the response with the request id and `traceparent`, and reports the span.

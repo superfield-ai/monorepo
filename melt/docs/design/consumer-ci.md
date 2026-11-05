@@ -1,5 +1,7 @@
 # The Melt consumer CI image
 
+Not used. Owner decision, 5 November 2026 (`docs/decisions.md`): no image is published, because the only consumer fetches melt from the private repository itself. The tooling below stays in the tree for a later consumer without that access.
+
 Feature `consumer-melt-ci-image`. A Melt app outside the monorepo runs its forgectl CI in one image per melt release tag. The app names that image in `ci.image` of its `.forgectl.yaml`, pinned by digest.
 
 ## Why an image per tag

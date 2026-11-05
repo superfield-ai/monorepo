@@ -9,6 +9,10 @@
 //! `reconcile`. With `default-features = false`, the sources and their contract (`source`, `http`, `csv`, `imap`)
 //! and the runner's `Config` build with no melt-pg and no melt-cred in the tree, so a database-free worker can list
 //! a source (melt/docs/design/etl.md).
+//!
+//! A Melt app that lists items and then downloads each body calls `http::fetch_item` (or
+//! `HttpApiSource::fetch_item`). It carries the source's retry bound, backoff and `Retry-After` (ETL-P-004) and a
+//! byte cap whose excess is never read into memory (ETL-D-005), so no app writes its own attempt loop.
 
 pub mod config;
 pub mod csv;
@@ -23,6 +27,7 @@ pub mod source;
 pub mod store;
 
 pub use config::{Budget, Config, PoisonPolicy};
+pub use http::{fetch_item, ItemBody, ItemFetcher};
 #[cfg(feature = "store")]
 pub use runner::{EtlError, Hooks, NoHooks, Report, Runner, Status};
 pub use source::{Cursor, Fetched, Item, Source, SourceError, VecSource};
