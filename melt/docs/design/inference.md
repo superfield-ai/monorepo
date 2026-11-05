@@ -25,6 +25,7 @@ Modules, each under `crates/melt-inference/src/`:
 - `grounding.rs`: `check_quotes`. `citations.rs`: the `Citation` type.
 - `credential.rs`: `ApiKey`, `CredentialSource`, and the interim `SealedFileSource`.
 - `span.rs`: one span row per operation and one ERROR log row per failure.
+- `stop.rs`: `StopReason`, the typed reason a model stopped, including a refusal.
 
 ## The call path
 
@@ -60,6 +61,28 @@ A provider declares base64 documents by giving its limits in `Capabilities::base
 - Data that is not standard base64 returns `InvalidRequest`.
 
 Both adapters use `MESSAGES_DOCUMENT_LIMITS`, the Messages API's published PDF limits: 128 MB per request on the first-party API, and 600 pages per request, 100 when the request's context window is under 1M tokens. Both limits cover the whole request. Melt takes 128,000,000 bytes and 100 pages, the page limit that holds for every model. Source: [PDF support, "Check PDF requirements"](https://platform.claude.com/docs/en/build-with-claude/pdf-support), read 4 November 2026. A page is a `/Type /Page` object. A PDF that keeps its page objects in compressed object streams counts low, and the provider's own check then refuses it with `Rejected`.
+
+## Stop reasons and model refusals
+
+`Completion::stop_reason` is an `Option<StopReason>` (`stop.rs`), set by the adapter, so an app matches a variant and never a vendor string. The variants are `EndTurn`, `MaxTokens`, `StopSequence`, `ToolUse`, `Refused`, and `Other(String)`, which carries a word the adapter does not map, verbatim. `None` means the provider reported nothing.
+
+A model refusal is a completion, not an `InferenceError`: the usage was billed and is settled. A single call returns `Ok(Completion)` with `stop_reason: Some(StopReason::Refused)` and `Completion::refused()` true. A refused batch item returns `Err(ItemError::Refused(completion))`, which holds the same `Completion` type with the same `stop_reason`. In `Structured` mode a refusal's text is an explanation, not JSON, so it is not parsed: `structured` is `None`, and the call is never `MalformedResponse` for that reason.
+
+The mapping per adapter:
+
+| Provider word | Reference adapter | rig-core adapter |
+| --- | --- | --- |
+| `end_turn` | `EndTurn` | `EndTurn` |
+| `stop_sequence` | `StopSequence` | `EndTurn` (rig folds it into its `Stop`) |
+| `pause_turn` | `Other("pause_turn")` | `EndTurn` (rig folds it into its `Stop`) |
+| `max_tokens` | `MaxTokens` | `MaxTokens` |
+| `model_context_window_exceeded` | `Other(..)` | `MaxTokens` (rig's `Length`) |
+| `tool_use` | `ToolUse` | `ToolUse` |
+| `refusal` | `Refused` | `Refused` (rig's `ContentFilter`, with the explanation in its `error`) |
+| any other word | `Other(word)` | `Other(word)` |
+| absent | `None` | `None` |
+
+`tests/refusal.rs` checks the refusal and unknown-word rows against the double for both adapters, for a single call, a structured call and a batch item.
 
 ## Retries and errors
 

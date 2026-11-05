@@ -19,7 +19,7 @@ use rig_core::completion::message::{
     Document as RigDocument, DocumentData, DocumentMediaType as RigMediaType, DocumentSourceKind,
     Message, UserContent,
 };
-use rig_core::completion::{CompletionRequest, CompletionResponse};
+use rig_core::completion::{CompletionRequest, CompletionResponse, FinishReason};
 use rig_core::message::AssistantContent;
 use rig_core::providers::anthropic::{AnthropicConfig, Messages};
 use rig_core::wire::{decode_reply, Body, Mode, Wire, WireFrame};
@@ -29,6 +29,7 @@ use crate::document::{DocumentMediaType, DocumentSource, MESSAGES_DOCUMENT_LIMIT
 use crate::error::InferenceError;
 use crate::provider::{Auth, Capabilities, Decoded, Provider, WireRequest};
 use crate::request::{InferenceRequest, RequestMode};
+use crate::stop::StopReason;
 
 /// The header rig puts the key in. The client sets it, never rig.
 const KEY_HEADER: &str = "x-api-key";
@@ -99,6 +100,23 @@ fn usage_of(r: &CompletionResponse) -> Usage {
         cache_read_input_tokens: cache_read,
         cache_creation_input_tokens: cache_write,
     }
+}
+
+/// rig's normalized finish reason as a [`StopReason`]. rig decodes a Messages `refusal` as `ContentFilter` with the
+/// explanation in `error`, so either is `Refused`. rig folds `end_turn`, `stop_sequence` and `pause_turn` into `Stop`,
+/// so this adapter reports all three as `EndTurn` and never `StopSequence`.
+fn stop_of(r: &CompletionResponse) -> Option<StopReason> {
+    if r.error.is_some() {
+        return Some(StopReason::Refused);
+    }
+    Some(match r.finish_reason()? {
+        FinishReason::Stop => StopReason::EndTurn,
+        FinishReason::Length => StopReason::MaxTokens,
+        FinishReason::ToolCalls => StopReason::ToolUse,
+        FinishReason::ContentFilter => StopReason::Refused,
+        FinishReason::Other(word) => StopReason::Other(word),
+        other => StopReason::Other(format!("{other:?}")),
+    })
 }
 
 impl Provider for RigProvider {
@@ -180,7 +198,7 @@ impl Provider for RigProvider {
             text,
             citations: Vec::new(),
             usage: usage_of(&r),
-            stop_reason: None,
+            stop_reason: stop_of(&r),
         })
     }
 

@@ -35,6 +35,7 @@ pub mod provider;
 pub mod reference;
 pub mod request;
 pub mod span;
+pub mod stop;
 
 pub use accounting::{Rates, Usage};
 pub use batch::{BatchHandle, BatchItemResult, BatchRecord, BatchResults, ItemError};
@@ -51,3 +52,4 @@ pub use provider::{Auth, BatchStatus, Capabilities, Decoded, ItemOutcome, Provid
 pub use reference::ReferenceProvider;
 pub use request::{InferenceRequest, RequestMode, RequestSpec};
 pub use span::{LogSink, SpanSink};
+pub use stop::StopReason;
