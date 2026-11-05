@@ -31,6 +31,7 @@ fn job(id: &str) -> JobSpec {
         memory_bytes: 1 << 28,
         cpus: Some(1.0),
         pids: Some(64),
+        disk_bytes: Some(1 << 28),
         wall_clock_secs: 30,
         source_mount: None,
         output_mount: None,

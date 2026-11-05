@@ -304,7 +304,7 @@ The new spec fields, all optional, are `provider` (`fastenv`), `tier` (`grant`),
 
 What a native `melt deploy` does:
 
-1. `native_deploy::desired` maps every job and service to a version 1 `ServiceSpec`. It names every field it cannot map, all at once, and changes nothing. A secret maps to a file at `/run/secrets/<name>`, mode 0400, with the host file's bytes ("The typical app profile on the native provider"). A job maps to a provider service that must exit 0 within `timeout_secs`, which is also its `wall_clock_secs`. A `layout` maps when `fastenv.registry` names the node registry it is imported into, and a job's `run_once` replaces `skip_if_exists` ("Native replacements"). Unmapped today: `user`, `ports`, a `network` other than `private`, a health kind other than `tcp` and `http`, a job or service with no explicit `entrypoint` or `args`, and a job's `volumes_of` and `skip_if_exists`. `read_only_root` is not mapped and is not read.
+1. `native_deploy::desired` maps every job and service to a version 1 `ServiceSpec`. It names every field it cannot map, all at once, and changes nothing. A workload with no `limits.disk_mb` or `limits.cpu_millis` is refused here ("Native resource bounds"). A secret maps to a file at `/run/secrets/<name>`, mode 0400, with the host file's bytes ("The typical app profile on the native provider"). A job maps to a provider service that must exit 0 within `timeout_secs`, which is also its `wall_clock_secs`. A `layout` maps when `fastenv.registry` names the node registry it is imported into, and a job's `run_once` replaces `skip_if_exists` ("Native replacements"). Unmapped today: `user`, `ports`, a `network` other than `private`, a health kind other than `tcp` and `http`, a job or service with no explicit `entrypoint` or `args`, and a job's `volumes_of` and `skip_if_exists`. `read_only_root` is not mapped and is not read.
 2. `Deployer::preflight` reads the provider's capabilities and the observed services. It plans every action and admits every envelope the plan would send through `Capabilities::admit`, plus the client's own rules, before any pull, create or process change. It refuses provider or tier drift against the persisted record, a tier other than `grant`, and a `rollback: data` claim. A refusal names `services.<name>.<field>`, the reason and the missing capability.
 3. `Deployer::reconcile` persists intent before every mutation in `<root>/native/<deployment>.json` (temp file, fsync, rename). A file's bytes never reach that record: it holds their sha256, and the bytes sit in `<root>/native/<deployment>.files/<sha256>`, mode 0400, in a 0700 directory, so a rollback can send them again. The record holds the provider, tier, session, a sequence, and per service the applied spec digest, generation, observed incarnation, phase, the previous spec for rollback and the pending intent. A request id is derived from the persisted session, the service and the sequence, so a retry after a crash sends the same request. The next run resolves a pending intent first through `operation`. An `unknown` outcome is never retried and blocks the run.
 4. A service the provider has and the record lacks is drift and is refused, never adopted. A recorded generation that differs from the observed one is drift. A running, healthy service with the recorded digest is adopted with no mutation.
@@ -332,6 +332,32 @@ Not run, and why. No run used the real fastenv server. Its fixture is a helper d
 
 Credential orchestration (feature `melt-runtime-credential-orchestration`) is a library in `melt-runtime` and is not wired into `melt deploy`. `credentials: { mode: ccsd-proxy }` stays refused at preflight. Nothing here switches a mode or a provider: `file` and `ccsd-proxy` are never substituted for each other, and an unsupported request is reported `Unsupported`. The contract and the matrix are in [runtime.md](runtime.md), "Credential orchestration, as implemented".
 
+
+## Native resource bounds
+
+Feature `melt-native-spec-disk-and-cpu-bounds`. A fastenv server admits no workload without a memory, pids, disk and cpu bound above zero (`workload_request` in `crates/fastenv/src/quota/admission.rs`). It refuses one at `prepare` with `limits.<field>: unbounded-limit`. A real run on the developer host on 5 November 2026 hit that refusal for `limits.disk_bytes`, because no spec field carried a disk bound. Code: `Spec::parse` in `deploy.rs` (the field), `map_as` and `ProviderTools` in `native_deploy.rs` (the mapping).
+
+```yaml
+services:
+  - name: api
+    limits: { memory_mb: 256, pids: 64, cpu_millis: 1000, disk_mb: 256 }
+```
+
+- `limits.disk_mb` is the workload's writable disk bound in MiB. It is sent as `limits.disk_bytes`. It is a native field: a spec without `provider: fastenv` that sets it is refused at parse time with `<name>: limits.disk_mb needs provider: fastenv`, because the legacy launcher bounds no disk.
+- `limits.cpu_millis` is the existing cpu bound in thousandths of a cpu. It is sent as `limits.cpus`.
+- Both are checked when the spec loads. A value that is not a whole number, or is 0, is refused there with the field's name.
+- Both are optional in the spec. A native workload without one is refused at plan time by `native_deploy::desired`, and a scaled worker by `wire_configs`, as `services.<name>.limits.disk_mb` or `jobs.<name>.limits.cpu_millis`. No provider is contacted. The refusal is never left to `prepare`.
+- Every workload kind carries both: a service, a job, the template every replica of a scaled worker starts from, and each snapshot tool job, which takes the database service's cpu, pids and disk bounds with its memory.
+- Preflight admits `limits.disk_bytes` only from a provider that declares a disk bound (`Capabilities::disk`). The real version 1 server always declares one, hard or observed (`crates/fastenv/src/wire_server.rs`). The fixture provider (`native_job_fixture.rs`) and the scheduler's test double declare an observed bound, as that server does.
+- `memory_mb` and `pids` are mapped as before. A native workload that omits one is still refused by the server at `prepare`, not at plan time. This feature does not change that.
+
+| Request | Outcome | Evidence |
+| --- | --- | --- |
+| Bounds parse and map for every workload kind | Built | `a_native_disk_and_cpu_bound_parse_and_map_for_every_workload_kind`, the scaled template in `spec_scale_maps_to_the_wire_and_scale_config_field_by_field` (`native_deploy.rs`) |
+| Zero, malformed or legacy disk bound | Refused when the spec loads, by name | `a_zero_or_legacy_disk_bound_and_a_zero_cpu_bound_are_refused_when_the_spec_loads` |
+| A native workload with no disk or cpu bound | Refused at plan time, by name | `a_native_workload_without_a_disk_or_cpu_bound_is_refused_at_plan_time_by_name` |
+| Bounds reach the provider, tool jobs included | Built, advisory against the in-process fixture provider | `a_native_deploy_sends_the_disk_and_cpu_bounds_of_every_workload_and_tool_job`, defeat run `defeat_run_dropping_the_bound_mapping_fails_the_limits_assertion` |
+| A real fastenv server admits the bounds | Not run here | The real run is feature `melt-native-typical-real-run-on-host` |
 
 ## Worker scaling
 
@@ -424,7 +450,7 @@ The gate is the check in front of the production default switch. It is not the s
 
 ## The typical app profile on the native provider
 
-Feature `melt-native-provider-typical-app-profile`. Decision: `docs/decisions.md`, 2026-11-04 "a native deploy maps jobs and secrets, and a native worker is handed its incarnation". Fixture: `melt/crates/melt-cli/tests/fixtures/native/typical-app.yaml`: an api, a scaled worker, Postgres with a durable volume, secrets, and one seed job after Postgres that the api waits for. The default provider is unchanged: a spec without `provider` runs on the legacy launcher.
+Feature `melt-native-provider-typical-app-profile`. Decision: `docs/decisions.md`, 2026-11-04 "a native deploy maps jobs and secrets, and a native worker is handed its incarnation". Fixture: `melt/crates/melt-cli/tests/fixtures/native/typical-app.yaml`: an api, a scaled worker, Postgres with a durable volume, secrets, and one seed job after Postgres that the api waits for. Every workload of it declares `limits` with `memory_mb`, `pids`, `cpu_millis` and `disk_mb` ("Native resource bounds"). The default provider is unchanged: a spec without `provider` runs on the legacy launcher.
 
 - A job names `profile`, `credentials`, `egress` and `after` like a service. `scale`, `drain_grace`, `rollback` and `ingress` on a job are refused at parse time. A native field on a job without `provider: fastenv` is refused, never ignored.
 - A secret is a version 1 file at `/run/secrets/<name>`, mode 0400. Its bytes are read from the host file when the spec maps. A file that cannot be read, or is not UTF-8, is refused by name. A secret is never an environment value.

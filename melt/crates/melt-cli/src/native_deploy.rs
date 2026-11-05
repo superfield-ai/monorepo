@@ -223,9 +223,34 @@ fn map_as(
         let kind = if section == "jobs" { "job" } else { "service" };
         refuse("profile", &format!("a native {kind} names its profile"));
     }
+    // A fastenv server admits no workload without a disk and a cpu bound (`unbounded-limit` at prepare). Refuse
+    // here, at plan time, by the spec field to set (`docs/design/deploy.md`, "Native resource bounds").
+    if w.native.disk_mb.is_none() {
+        refuse(
+            "limits.disk_mb",
+            "a native workload declares its disk bound in MiB; the provider admits no workload without one",
+        );
+    }
+    if w.cpu_millis.is_none() {
+        refuse(
+            "limits.cpu_millis",
+            "a native workload declares its cpu bound in thousandths of a cpu; the provider admits no workload without one",
+        );
+    }
     let image = melt_runtime::ImageRef::parse(&w.image).ok();
     let (Some(image), true) = (image, no.is_empty()) else {
         return Err(no);
+    };
+    let (cpus, disk_bytes) = (
+        w.cpu_millis.map(|m| m as f64 / 1000.0),
+        w.native.disk_mb.map(|m| m.saturating_mul(MIB)),
+    );
+    // DEFEAT HOOK (test build only): drop the disk and cpu mapping, so the limits assertions must fail.
+    #[cfg(test)]
+    let (cpus, disk_bytes) = if tests::DROP_BOUNDS.with(|d| d.get()) {
+        (None, None)
+    } else {
+        (cpus, disk_bytes)
     };
     let repository = match (image.registry(), image.repository()) {
         // An imported layout is pulled from the node registry, under the image's own repository path.
@@ -255,9 +280,9 @@ fn map_as(
         },
         limits: Limits {
             memory_bytes: w.memory_mb.map(|m| m.saturating_mul(MIB)),
-            cpus: w.cpu_millis.map(|m| m as f64 / 1000.0),
+            cpus,
             pids: w.pids,
-            disk_bytes: None,
+            disk_bytes,
             wall_clock_secs: None,
         },
         tier: tier.to_owned(),
@@ -630,6 +655,10 @@ struct ProviderTools<'a> {
     db: String,
     volume: String,
     memory_bytes: u64,
+    /// The database service's own bounds. A tool job runs from its image and profile, within its limits.
+    cpus: Option<f64>,
+    pids: Option<u64>,
+    disk_bytes: Option<u64>,
 }
 
 impl<'a> ProviderTools<'a> {
@@ -656,6 +685,9 @@ impl<'a> ProviderTools<'a> {
             db: w.name.clone(),
             volume: n.volume.clone(),
             memory_bytes: mapped.limits.memory_bytes.unwrap_or(256 * MIB),
+            cpus: mapped.limits.cpus,
+            pids: mapped.limits.pids,
+            disk_bytes: mapped.limits.disk_bytes,
         })
     }
 
@@ -694,8 +726,9 @@ impl NativeTools for ProviderTools<'_> {
             credentials_mode: "none".into(),
             egress: vec![self.db.clone()],
             memory_bytes: self.memory_bytes,
-            cpus: None,
-            pids: None,
+            cpus: self.cpus,
+            pids: self.pids,
+            disk_bytes: self.disk_bytes,
             wall_clock_secs: snap.timeout_secs,
             source_mount: None,
             output_mount: Some(SourceMount {
@@ -1269,11 +1302,25 @@ pub fn status(spec: &Spec) -> Result<Vec<String>, String> {
 mod tests {
     use super::*;
 
+    thread_local! {
+        /// Drop the disk and cpu mapping in `map_as` on this thread. Defeat runs only.
+        pub(super) static DROP_BOUNDS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
     const DIGEST: &str = "sha256:0000000000000000000000000000000000000000000000000000000000000001";
 
+    /// The disk and cpu bounds a native workload must declare (`docs/design/deploy.md`, "Native resource bounds").
+    const BOUNDS: &str = "    limits: {cpu_millis: 500, disk_mb: 256}\n";
+
+    /// A one-service spec. A native one declares the bounds; a legacy one cannot.
     fn text(top: &str, svc: &str) -> String {
+        let bounds = if top.contains("provider: fastenv") {
+            BOUNDS
+        } else {
+            ""
+        };
         format!(
-            "release: r1\n{top}runtime:\n  root: /srv/melt\n  cgroup: /sys/fs/cgroup/melt\nservices:\n  - name: web\n    image: registry.example/web:1@{DIGEST}\n    entrypoint: [/web]\n    health: {{kind: tcp, port: 8080}}\n{svc}"
+            "release: r1\n{top}runtime:\n  root: /srv/melt\n  cgroup: /sys/fs/cgroup/melt\nservices:\n  - name: web\n    image: registry.example/web:1@{DIGEST}\n    entrypoint: [/web]\n    health: {{kind: tcp, port: 8080}}\n{bounds}{svc}"
         )
     }
 
@@ -1326,7 +1373,7 @@ mod tests {
         );
         // A job lists one the same way, and only the workload that lists it gets it.
         let job = Spec::parse(&format!(
-            "{}jobs:\n  - name: seed\n    image: registry.example/seed:1@{DIGEST}\n    entrypoint: [/seed]\n    profile: native-worker\n    egress: ['models.example.net:8443']\n",
+            "{}jobs:\n  - name: seed\n    image: registry.example/seed:1@{DIGEST}\n    entrypoint: [/seed]\n    profile: native-worker\n    egress: ['models.example.net:8443']\n{BOUNDS}",
             text(NATIVE_TOP, "    profile: native-service\n")
         ))
         .unwrap();
@@ -1601,6 +1648,130 @@ mod tests {
         assert!(e.contains("retries"), "{e}");
     }
 
+    // ---- native resource bounds (feature melt-native-spec-disk-and-cpu-bounds) ----------------------------------
+
+    /// Each workload's `(memory_bytes, cpus, pids, disk_bytes)` as `limits` holds them.
+    fn bounds_of(l: &Limits) -> (Option<u64>, Option<f64>, Option<u64>, Option<u64>) {
+        (l.memory_bytes, l.cpus, l.pids, l.disk_bytes)
+    }
+
+    #[test]
+    fn a_native_disk_and_cpu_bound_parse_and_map_for_every_workload_kind() {
+        let (s, dir) = typical_with(|t| t);
+        let d = desired(&s).expect("the typical profile declares every bound");
+        let got: Vec<(&str, _)> = d
+            .jobs
+            .iter()
+            .map(|j| (j.name.as_str(), bounds_of(&j.spec.limits)))
+            .chain(
+                d.services
+                    .iter()
+                    .map(|x| (x.name.as_str(), bounds_of(&x.spec.limits))),
+            )
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                (
+                    "seed",
+                    (Some(256 * MIB), Some(0.5), Some(64), Some(256 * MIB))
+                ),
+                (
+                    "postgres",
+                    (Some(512 * MIB), Some(1.0), Some(128), Some(2048 * MIB))
+                ),
+                (
+                    "api",
+                    (Some(256 * MIB), Some(1.0), Some(64), Some(256 * MIB))
+                ),
+            ]
+        );
+        // The scaled worker's template, which every replica starts from, carries its bounds too.
+        let w = wire_configs(&s).unwrap();
+        assert_eq!(
+            bounds_of(&w[0].template.limits),
+            (Some(256 * MIB), Some(1.0), Some(64), Some(512 * MIB))
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_zero_or_legacy_disk_bound_and_a_zero_cpu_bound_are_refused_when_the_spec_loads() {
+        for (limits, want) in [
+            (
+                "{cpu_millis: 500, disk_mb: 0}",
+                "limits.disk_mb must be at least 1",
+            ),
+            (
+                "{cpu_millis: 0, disk_mb: 256}",
+                "limits.cpu_millis must be at least 1",
+            ),
+            (
+                "{cpu_millis: 500, disk_mb: -1}",
+                "disk_mb must be a whole number",
+            ),
+            ("{cpu_millis: 500, disk_gb: 1}", "unknown field disk_gb"),
+        ] {
+            // `text` declares `BOUNDS` for a native spec, so the limits under test replace them.
+            let spec = text(NATIVE_TOP, "    profile: native-service\n")
+                .replace(BOUNDS, &format!("    limits: {limits}\n"));
+            let e = Spec::parse(&spec).unwrap_err();
+            assert!(e.contains(want), "{limits}: {e}");
+        }
+        // The legacy launcher bounds no disk, so the field is refused by name, never ignored.
+        let e = Spec::parse(&text("", "    limits: {disk_mb: 256}\n")).unwrap_err();
+        assert!(
+            e.contains("web: limits.disk_mb needs provider: fastenv"),
+            "{e}"
+        );
+        let legacy_job = format!(
+            "jobs:\n  - name: seed\n    image: registry.example/web:1@{DIGEST}\n    limits: {{disk_mb: 64}}\n"
+        );
+        let e = Spec::parse(&text(&legacy_job, "")).unwrap_err();
+        assert!(
+            e.contains("seed: limits.disk_mb needs provider: fastenv"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn a_native_workload_without_a_disk_or_cpu_bound_is_refused_at_plan_time_by_name() {
+        let (s, dir) = typical_with(|t| {
+            t.replace(
+                "    limits: {memory_mb: 256, pids: 64, cpu_millis: 1000, disk_mb: 256}\n",
+                "    limits: {memory_mb: 256, pids: 64, cpu_millis: 1000}\n",
+            )
+            .replace(
+                "    limits: {memory_mb: 256, pids: 64, cpu_millis: 500, disk_mb: 256}\n",
+                "    limits: {memory_mb: 256, pids: 64, disk_mb: 256}\n",
+            )
+            .replace(
+                "    limits: {memory_mb: 256, pids: 64, cpu_millis: 1000, disk_mb: 512}\n",
+                "",
+            )
+        });
+        // The spec loads: the fields are optional until the native plan maps the workload.
+        let r = desired(&s).unwrap_err();
+        for want in ["services.api.limits.disk_mb", "jobs.seed.limits.cpu_millis"] {
+            assert!(r.iter().any(|x| x.starts_with(want)), "{want}: {r:?}");
+        }
+        assert!(
+            !r.iter().any(|x| x.starts_with("services.postgres.")),
+            "postgres declares both: {r:?}"
+        );
+        // A scaled worker with no bound is refused when it is wired, before any replica is prepared.
+        let Err(e) = wire_configs(&s) else {
+            panic!("a worker with no bound was wired")
+        };
+        let e = e.join("; ");
+        assert!(
+            e.contains("services.worker.limits.disk_mb")
+                && e.contains("services.worker.limits.cpu_millis"),
+            "{e}"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn a_native_field_on_a_legacy_job_is_refused_not_ignored() {
         // A native field on a legacy job is refused, never ignored.
@@ -1632,9 +1803,16 @@ mod tests {
 
     const QUEUE_API: &str = "queue_api: {address: '127.0.0.1:7443', server_name: api.internal, tenant: tenant_a, ca_file: /srv/ca.pem, cert_file: /srv/ctl.pem, key_file: /srv/ctl.key}\n";
 
+    /// A native spec with a plain service and one worker. The worker declares `BOUNDS` unless `svc_extra` names
+    /// its own limits.
     fn scaled(svc_extra: &str) -> Spec {
+        let render_bounds = if svc_extra.contains("limits:") {
+            ""
+        } else {
+            BOUNDS
+        };
         Spec::parse(&format!(
-            "release: r1\n{NATIVE_TOP}{QUEUE_API}runtime:\n  root: /srv/melt\n  cgroup: /sys/fs/cgroup/melt\nservices:\n  - name: web\n    image: registry.example/web:1@{DIGEST}\n    entrypoint: [/web]\n    health: {{kind: tcp, port: 8080}}\n    profile: native-service\n  - name: render\n    image: registry.example/render:1@{DIGEST}\n    entrypoint: [/worker]\n    profile: native-worker\n    egress: [queue-api]\n{svc_extra}"
+            "release: r1\n{NATIVE_TOP}{QUEUE_API}runtime:\n  root: /srv/melt\n  cgroup: /sys/fs/cgroup/melt\nservices:\n  - name: web\n    image: registry.example/web:1@{DIGEST}\n    entrypoint: [/web]\n    health: {{kind: tcp, port: 8080}}\n    profile: native-service\n{BOUNDS}  - name: render\n    image: registry.example/render:1@{DIGEST}\n    entrypoint: [/worker]\n    profile: native-worker\n    egress: [queue-api]\n{render_bounds}{svc_extra}"
         ))
         .unwrap()
     }
@@ -1642,7 +1820,7 @@ mod tests {
     #[test]
     fn spec_scale_maps_to_the_wire_and_scale_config_field_by_field() {
         let s = scaled(
-            "    limits: {memory_mb: 256, pids: 48}\n    scale: {agent_type: render_jobs, min: 1, max: 4, slots_per_replica: 3, idle_after_secs: 90}\n    drain_grace: 45\n",
+            "    limits: {memory_mb: 256, pids: 48, cpu_millis: 750, disk_mb: 300}\n    scale: {agent_type: render_jobs, min: 1, max: 4, slots_per_replica: 3, idle_after_secs: 90}\n    drain_grace: 45\n",
         );
         let cfgs = wire_configs(&s).unwrap();
         assert_eq!(cfgs.len(), 1, "only the scaled service is wired");
@@ -1679,6 +1857,9 @@ mod tests {
         assert_eq!(c.template.command, vec!["/worker"]);
         assert_eq!(c.template.network.egress, vec!["queue-api"]);
         assert_eq!(c.template.tier, "grant");
+        // Every replica is started with the worker's own disk and cpu bounds.
+        assert_eq!(c.template.limits.disk_bytes, Some(300 * MIB));
+        assert_eq!(c.template.limits.cpus, Some(0.75));
 
         // Defaults: agent type is the service name, the scheduler's own defaults for the rest.
         let s = scaled("    scale: {max: 2}\n");
@@ -1787,7 +1968,7 @@ mod tests {
         fn text(&self, api_extra: &str) -> String {
             let d = self.dir.display();
             format!(
-                "release: r1\nprovider: fastenv\ntier: grant\nfastenv: {{socket: {d}/fastenv.sock, token_file: {d}/fastenv.token, deployment: plan}}\nruntime:\n  root: {d}/melt\n  cgroup: /sys/fs/cgroup/melt\njobs:\n  - name: seed\n    image: registry.example/app:1@{DIGEST}\n    entrypoint: [/task, exit, '0']\n    profile: native-service\n    after: [db]\nservices:\n  - name: db\n    image: registry.example/db:1@{DIGEST}\n    entrypoint: [/db]\n    profile: native-service\n    health: {{kind: http, port: 9100, path: /healthz}}\n  - name: api\n    image: registry.example/app:1@{DIGEST}\n    entrypoint: [/app, serve]\n    profile: native-service\n    health: {{kind: http, port: 9100, path: /healthz}}\n    after: [seed]\n{api_extra}"
+                "release: r1\nprovider: fastenv\ntier: grant\nfastenv: {{socket: {d}/fastenv.sock, token_file: {d}/fastenv.token, deployment: plan}}\nruntime:\n  root: {d}/melt\n  cgroup: /sys/fs/cgroup/melt\njobs:\n  - name: seed\n    image: registry.example/app:1@{DIGEST}\n    entrypoint: [/task, exit, '0']\n    profile: native-service\n{BOUNDS}    after: [db]\nservices:\n  - name: db\n    image: registry.example/db:1@{DIGEST}\n    entrypoint: [/db]\n    profile: native-service\n{BOUNDS}    health: {{kind: http, port: 9100, path: /healthz}}\n  - name: api\n    image: registry.example/app:1@{DIGEST}\n    entrypoint: [/app, serve]\n    profile: native-service\n{BOUNDS}    health: {{kind: http, port: 9100, path: /healthz}}\n    after: [seed]\n{api_extra}"
             )
         }
     }
@@ -1974,6 +2155,8 @@ mod tests {
     struct Native {
         dir: PathBuf,
         provider: FixtureProvider,
+        /// The `limits` of every snapshot tool job the provider received, recorded by the operator thread.
+        tool_limits: Arc<Mutex<Vec<serde_json::Value>>>,
     }
 
     impl Native {
@@ -1989,7 +2172,11 @@ mod tests {
             provider.set_egress(&["db"]);
             provider.set_volume_root(&dir.join("vols"));
             serve(&dir.join("fastenv.sock"), Arc::new(provider.clone())).unwrap();
-            Native { dir, provider }
+            Native {
+                dir,
+                provider,
+                tool_limits: Arc::default(),
+            }
         }
 
         fn snaps(&self) -> PathBuf {
@@ -2000,7 +2187,7 @@ mod tests {
         fn spec(&self, top: &str, fastenv_extra: &str, job: &str, api: &str) -> Spec {
             let d = self.dir.display();
             Spec::parse(&format!(
-                "release: r1\nprovider: fastenv\ntier: grant\nfastenv: {{socket: {d}/fastenv.sock, token_file: {d}/fastenv.token, deployment: nr{fastenv_extra}}}\n{top}runtime:\n  root: {d}/melt\n  cgroup: /sys/fs/cgroup/melt\njobs:\n  - name: migrate\n    image: registry.example/app:1@{DIGEST}\n    profile: native-service\n    after: [db]\n{job}services:\n  - name: db\n    image: registry.example/db:1@{DIGEST}\n    entrypoint: [/db]\n    profile: native-service\n    secrets: {{pg_pw: {d}/pg_pw}}\n    health: {{kind: http, port: 9100, path: /healthz}}\n  - name: api\n    image: registry.example/app:1@{DIGEST}\n    entrypoint: [/app, serve]\n    profile: native-service\n    health: {{kind: http, port: 9100, path: /healthz}}\n    after: [migrate]\n{api}"
+                "release: r1\nprovider: fastenv\ntier: grant\nfastenv: {{socket: {d}/fastenv.sock, token_file: {d}/fastenv.token, deployment: nr{fastenv_extra}}}\n{top}runtime:\n  root: {d}/melt\n  cgroup: /sys/fs/cgroup/melt\njobs:\n  - name: migrate\n    image: registry.example/app:1@{DIGEST}\n    profile: native-service\n{BOUNDS}    after: [db]\n{job}services:\n  - name: db\n    image: registry.example/db:1@{DIGEST}\n    entrypoint: [/db]\n    profile: native-service\n{BOUNDS}    secrets: {{pg_pw: {d}/pg_pw}}\n    health: {{kind: http, port: 9100, path: /healthz}}\n  - name: api\n    image: registry.example/app:1@{DIGEST}\n    entrypoint: [/app, serve]\n    profile: native-service\n{BOUNDS}    health: {{kind: http, port: 9100, path: /healthz}}\n    after: [migrate]\n{api}"
             ))
             .unwrap()
         }
@@ -2037,6 +2224,7 @@ mod tests {
     fn operator(n: &Native, migrate_code: Arc<AtomicI32>, stop: Arc<AtomicBool>) -> Seen {
         let seen: Seen = Arc::new(Mutex::new(Vec::new()));
         let (provider, snaps, log) = (n.provider.clone(), n.snaps(), seen.clone());
+        let tool_limits = n.tool_limits.clone();
         std::thread::spawn(move || {
             // A job is ended only once it is activated: a prepared job that ended could not be activated.
             let mut ended: HashMap<String, usize> = HashMap::new();
@@ -2061,6 +2249,7 @@ mod tests {
                         continue;
                     }
                     let spec = provider.spec_json("db-snapshot").unwrap();
+                    tool_limits.lock().unwrap().push(spec["limits"].clone());
                     let cmd: Vec<String> = serde_json::from_value(spec["command"].clone()).unwrap();
                     let host = |p: &str| snaps.join(p.strip_prefix("/run/snapshot/").unwrap());
                     let after = |flag: &str| {
@@ -2181,6 +2370,61 @@ mod tests {
             "the restore test would still pass without the snapshot call: {:?}",
             r.lines
         );
+    }
+
+    /// Whether the provider received the declared disk and cpu bounds (`BOUNDS`) for the database, the job, the
+    /// api and every snapshot tool job, as `limits.disk_bytes` and `limits.cpus`.
+    fn bounds_sent(n: &Native) -> Result<(), String> {
+        let want = (serde_json::json!(256 * MIB), serde_json::json!(0.5));
+        let mut got: Vec<(String, serde_json::Value)> = ["db", "migrate", "api"]
+            .iter()
+            .map(|svc| {
+                let spec = n
+                    .provider
+                    .spec_json(svc)
+                    .ok_or_else(|| format!("the provider received no spec for {svc}"))?;
+                Ok((svc.to_string(), spec["limits"].clone()))
+            })
+            .collect::<Result<_, String>>()?;
+        let tools = n.tool_limits.lock().unwrap().clone();
+        if tools.is_empty() {
+            return Err("no snapshot tool job ran".into());
+        }
+        got.extend(tools.into_iter().map(|l| ("db-snapshot".to_string(), l)));
+        for (svc, l) in got {
+            if (l["disk_bytes"].clone(), l["cpus"].clone()) != want {
+                return Err(format!("{svc} was sent limits {l}"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Deploy the snapshot spec once, the migration exiting 0, so every workload and tool job is prepared.
+    fn deploy_snapshot_spec(n: &Native) {
+        let stop = Arc::new(AtomicBool::new(false));
+        operator(n, Arc::new(AtomicI32::new(0)), stop.clone());
+        let r = deploy(&n.snapshot_spec()).unwrap();
+        stop.store(true, Ordering::SeqCst);
+        assert_eq!(r.code, 0, "{:?}", r.lines);
+    }
+
+    #[test]
+    fn a_native_deploy_sends_the_disk_and_cpu_bounds_of_every_workload_and_tool_job() {
+        let n = Native::new("bounds");
+        deploy_snapshot_spec(&n);
+        bounds_sent(&n).unwrap();
+    }
+
+    /// The defeat run: a mapping that drops the disk and cpu bounds still deploys against the fixture, which
+    /// enforces no admission, and the limits assertion of the test above fails.
+    #[test]
+    fn defeat_run_dropping_the_bound_mapping_fails_the_limits_assertion() {
+        let n = Native::new("boundsdefeat");
+        tests::DROP_BOUNDS.with(|d| d.set(true));
+        deploy_snapshot_spec(&n);
+        tests::DROP_BOUNDS.with(|d| d.set(false));
+        let e = bounds_sent(&n).expect_err("the limits assertion passed without the mapping");
+        assert!(e.contains("disk_bytes\":null"), "{e}");
     }
 
     #[test]
