@@ -1161,12 +1161,12 @@ mod tests {
 
         let bad = Spec::parse(&text(
             NATIVE_TOP,
-            "    profile: native-service\n    user: '1000:1000'\n    network: host\n    ports: [9000]\n    layout: /srv/layout\n    secrets: {pw: /srv/pw-that-does-not-exist}\n",
+            "    profile: native-service\n    user: '1000:1000'\n    network: host\n    ports: [9000]\n    secrets: {pw: /srv/pw-that-does-not-exist}\n",
         ))
         .unwrap();
         let refusals = desired(&bad).unwrap_err();
         // Secrets map now, so the one refused here is refused because its host file cannot be read.
-        for field in ["user", "network", "ports", "layout", "secrets.pw"] {
+        for field in ["user", "network", "ports", "secrets.pw"] {
             assert!(
                 refusals
                     .iter()
@@ -1174,6 +1174,57 @@ mod tests {
                 "{field}: {refusals:?}"
             );
         }
+        // A layout maps now (it is imported into the node registry), so a layout with no node registry is refused
+        // when the spec parses, naming the field it needs.
+        let e = Spec::parse(&text(
+            NATIVE_TOP,
+            "    profile: native-service\n    layout: /srv/layout\n",
+        ))
+        .unwrap_err();
+        assert!(
+            e.contains("service web") && e.contains("fastenv.registry"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn the_user_and_skip_if_exists_refusals_point_at_their_native_replacements() {
+        let s = Spec::parse(&text(
+            NATIVE_TOP,
+            "    profile: native-service\n    user: '1000:1000'\n",
+        ))
+        .unwrap();
+        let r = desired(&s).unwrap_err();
+        let user = r
+            .iter()
+            .find(|x| x.starts_with("services.web.user"))
+            .expect("user refused");
+        assert!(
+            user.contains("profile") && user.contains("Native replacements"),
+            "{user}"
+        );
+        let jobs = format!(
+            "{NATIVE_TOP}jobs:\n  - name: initdb\n    image: registry.example/web:1@{DIGEST}\n    entrypoint: [/init]\n    profile: native-service\n    volumes: {{pgdata: /data}}\n    skip_if_exists: /data/PG_VERSION\n"
+        );
+        let s = Spec::parse(&text(&jobs, "    profile: native-service\n")).unwrap();
+        let r = desired(&s).unwrap_err();
+        let skip = r
+            .iter()
+            .find(|x| x.starts_with("jobs.initdb.skip_if_exists"))
+            .expect("skip_if_exists refused");
+        assert!(
+            skip.contains("run_once: true") && skip.contains("Native replacements"),
+            "{skip}"
+        );
+        // run_once is native only, and a legacy spec is pointed at skip_if_exists.
+        let legacy = format!(
+            "jobs:\n  - name: initdb\n    image: registry.example/web:1@{DIGEST}\n    run_once: true\n"
+        );
+        let e = Spec::parse(&text(&legacy, "")).unwrap_err();
+        assert!(
+            e.contains("run_once needs provider: fastenv") && e.contains("skip_if_exists"),
+            "{e}"
+        );
     }
 
     #[test]
@@ -1685,5 +1736,506 @@ mod tests {
             before,
             "the root test did not catch a plan that called the apply path"
         );
+    }
+
+    // ---- native replacements: snapshot, run_once and layout (feature melt-native-deploy-snapshot-layout-runonce)
+    //
+    // Evidence class: ADVISORY (fixture). The provider is `native_job_fixture::FixtureProvider` on a unix socket,
+    // so the real wire client, the real `Deployer` and the legacy snapshot code run. No process starts: the test's
+    // operator thread plays the database tools and the migration. The node registry is a small HTTP server in this
+    // test that checks every digest it is sent. No fastenv server and no Postgres ran.
+
+    use melt_runtime::native_app::AppHealth;
+    use std::collections::HashMap;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::sync::atomic::{AtomicBool, AtomicI32};
+    use std::sync::Mutex;
+
+    const PG_BIN: &str = "/usr/lib/postgresql/16/bin";
+
+    /// A served fixture provider with a snapshot volume, and a spec of a database, one job and an api.
+    struct Native {
+        dir: PathBuf,
+        provider: FixtureProvider,
+    }
+
+    impl Native {
+        fn new(tag: &str) -> Native {
+            let dir = std::env::temp_dir().join(format!("mnr-{}-{tag}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(dir.join("melt")).unwrap();
+            fs::create_dir_all(dir.join("vols").join("snaps")).unwrap();
+            fs::write(dir.join("fastenv.token"), "job-token\n").unwrap();
+            fs::write(dir.join("pg_pw"), "s3cret").unwrap();
+            let provider = FixtureProvider::new();
+            provider.set_relay(&[], &[("hc", 9100, &["/healthz"])]);
+            provider.set_egress(&["db"]);
+            provider.set_volume_root(&dir.join("vols"));
+            serve(&dir.join("fastenv.sock"), Arc::new(provider.clone())).unwrap();
+            Native { dir, provider }
+        }
+
+        fn snaps(&self) -> PathBuf {
+            self.dir.join("vols").join("snaps")
+        }
+
+        /// `top` goes after the fastenv line, `job` is the job's extra fields, `api` the api's.
+        fn spec(&self, top: &str, fastenv_extra: &str, job: &str, api: &str) -> Spec {
+            let d = self.dir.display();
+            Spec::parse(&format!(
+                "release: r1\nprovider: fastenv\ntier: grant\nfastenv: {{socket: {d}/fastenv.sock, token_file: {d}/fastenv.token, deployment: nr{fastenv_extra}}}\n{top}runtime:\n  root: {d}/melt\n  cgroup: /sys/fs/cgroup/melt\njobs:\n  - name: migrate\n    image: registry.example/app:1@{DIGEST}\n    profile: native-service\n    after: [db]\n{job}services:\n  - name: db\n    image: registry.example/db:1@{DIGEST}\n    entrypoint: [/db]\n    profile: native-service\n    secrets: {{pg_pw: {d}/pg_pw}}\n    health: {{kind: http, port: 9100, path: /healthz}}\n  - name: api\n    image: registry.example/app:1@{DIGEST}\n    entrypoint: [/app, serve]\n    profile: native-service\n    health: {{kind: http, port: 9100, path: /healthz}}\n    after: [migrate]\n{api}"
+            ))
+            .unwrap()
+        }
+
+        fn snapshot_spec(&self) -> Spec {
+            let top = format!(
+                "snapshot: {{service: db, before: migrate, pg_bin: {PG_BIN}, volume: snaps, volume_dir: {}, port: 5432, user: app_admin, database: app, password_secret: pg_pw}}\n",
+                self.snaps().display()
+            );
+            // The migration runs until the operator thread finishes it.
+            self.spec(&top, "", "    entrypoint: [/migrate]\n", "")
+        }
+
+        fn count(&self, effect: &str) -> usize {
+            self.provider
+                .effects()
+                .iter()
+                .filter(|e| e.as_str() == effect)
+                .count()
+        }
+    }
+
+    impl Drop for Native {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    /// What the operator thread saw: each tool program and the migration's end, in order.
+    type Seen = Arc<Mutex<Vec<String>>>;
+
+    /// The operator thread: it plays `pg_dump`, `pg_restore` and `psql` for the snapshot's tool job, writing what
+    /// the real tools write into the snapshot volume, and ends the migration with `migrate_code`.
+    fn operator(n: &Native, migrate_code: Arc<AtomicI32>, stop: Arc<AtomicBool>) -> Seen {
+        let seen: Seen = Arc::new(Mutex::new(Vec::new()));
+        let (provider, snaps, log) = (n.provider.clone(), n.snaps(), seen.clone());
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::SeqCst) {
+                for svc in provider.live() {
+                    if svc == "migrate" {
+                        let code = migrate_code.load(Ordering::SeqCst);
+                        log.lock().unwrap().push(format!("migrate exit {code}"));
+                        provider.finish("migrate", code);
+                    }
+                    if svc != "db-snapshot" {
+                        continue;
+                    }
+                    let spec = provider.spec_json("db-snapshot").unwrap();
+                    let cmd: Vec<String> =
+                        serde_json::from_value(spec["command"].clone()).unwrap();
+                    let host = |p: &str| snaps.join(p.strip_prefix("/run/snapshot/").unwrap());
+                    let after = |flag: &str| {
+                        cmd.iter()
+                            .position(|a| a == flag)
+                            .map(|i| cmd[i + 1].clone())
+                    };
+                    let program = cmd[0].rsplit('/').next().unwrap().to_string();
+                    let what = match program.as_str() {
+                        "pg_dump" => {
+                            fs::write(host(&after("-f").unwrap()), b"PGDMP fixture dump").unwrap();
+                            "pg_dump".to_string()
+                        }
+                        "pg_restore" if cmd.iter().any(|a| a == "--list") => {
+                            fs::write(host(&after("-f").unwrap()), "1; 2615 table public t\n")
+                                .unwrap();
+                            "pg_restore --list".to_string()
+                        }
+                        "pg_restore" => "pg_restore into melt_restore".to_string(),
+                        _ => format!("psql {}", after("-f").unwrap().rsplit('/').next().unwrap()),
+                    };
+                    // The tool reaches the database by its egress name, with the password file in the volume.
+                    assert_eq!(after("-h").as_deref(), Some("db"), "{cmd:?}");
+                    assert_eq!(spec["network"]["egress"], serde_json::json!(["db"]));
+                    log.lock().unwrap().push(what);
+                    provider.finish("db-snapshot", 0);
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+        seen
+    }
+
+    /// Deploy, then deploy again with the api unhealthy so the job runs once more, with the migration ending
+    /// `second_code`. Returns the second report and what the operator saw.
+    fn snapshot_then_migrate(
+        n: &Native,
+        second_code: i32,
+        defeat: NativeDefeat,
+    ) -> (Report, Vec<String>) {
+        let code = Arc::new(AtomicI32::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let seen = operator(n, code.clone(), stop.clone());
+        let spec = n.snapshot_spec();
+        let first = deploy(&spec).unwrap();
+        assert_eq!(first.code, 0, "{:?}", first.lines);
+        seen.lock().unwrap().clear();
+        n.provider.set_health("api", AppHealth::Unhealthy);
+        code.store(second_code, Ordering::SeqCst);
+        let second = deploy_with(&spec, defeat).unwrap();
+        stop.store(true, Ordering::SeqCst);
+        let seen = seen.lock().unwrap().clone();
+        (second, seen)
+    }
+
+    #[test]
+    fn a_native_snapshot_is_taken_before_the_guarded_job_and_a_failed_migration_restores_it() {
+        let n = Native::new("snap");
+        let (r, seen) = snapshot_then_migrate(&n, 1, NativeDefeat::None);
+        assert_eq!(r.code, 1, "{:?}", r.lines);
+        // The snapshot was taken with the legacy code: dumped, read back, recorded, before the migration ran.
+        let taken = r
+            .lines
+            .iter()
+            .find(|l| l.starts_with("snapshot ") && l.contains("taken before job migrate"))
+            .unwrap_or_else(|| panic!("no snapshot line: {:?}", r.lines));
+        let label = taken["snapshot ".len()..].split(':').next().unwrap();
+        let record: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(n.snaps().join(label).join("snapshot.json")).unwrap())
+                .unwrap();
+        assert_eq!(record["service"], "db");
+        assert_eq!(record["database"], "app");
+        assert_eq!(record["before_job"], "migrate");
+        assert!(!n.snaps().join(label).join(".pgpass").exists(), "the password file was left behind");
+        // The failed migration restored the snapshot after the run was unwound: prepare, restore, swap.
+        assert_eq!(
+            seen,
+            [
+                "pg_dump",
+                "pg_restore --list",
+                "migrate exit 1",
+                "psql prepare.sql",
+                "pg_restore into melt_restore",
+                "psql swap.sql",
+            ],
+            "{:?}",
+            r.lines
+        );
+        assert!(
+            r.lines
+                .iter()
+                .any(|l| l == &format!("database app is back at snapshot {label}. A rollback of images and configuration is separate: run melt deploy with the release that matches it")),
+            "{:?}",
+            r.lines
+        );
+        // Each tool job was removed once it ended, so nothing of it stays at the provider.
+        assert!(!n.provider.services().contains(&"db-snapshot".to_string()));
+    }
+
+    /// The defeat run: a deploy that drops the native snapshot call takes no snapshot, so nothing can be restored
+    /// and the restore test's assertion fails.
+    #[test]
+    fn defeat_a_native_deploy_without_the_snapshot_call_fails_the_restore_test() {
+        let n = Native::new("snapdefeat");
+        let (r, seen) = snapshot_then_migrate(&n, 1, NativeDefeat::SkipSnapshot);
+        assert_eq!(r.code, 1, "{:?}", r.lines);
+        assert_eq!(seen, ["migrate exit 1"], "the defeat still snapshotted");
+        assert!(
+            !r.lines.iter().any(|l| l.starts_with("database app is back at snapshot")),
+            "the restore test would still pass without the snapshot call: {:?}",
+            r.lines
+        );
+    }
+
+    #[test]
+    fn a_native_snapshot_section_is_parsed_with_its_native_fields_and_refused_without_them() {
+        let n = Native::new("snapparse");
+        let s = n.snapshot_spec();
+        let snap = s.snapshot.as_ref().unwrap();
+        let native = snap.native.as_ref().unwrap();
+        assert_eq!(native.volume, "snaps");
+        assert_eq!((native.port, native.user.as_str()), (5432, "app_admin"));
+        assert_eq!(s.snapshots_dir(), n.snaps());
+        let d = n.dir.display();
+        let base = format!(
+            "release: r1\nprovider: fastenv\ntier: grant\nfastenv: {{socket: {d}/s, token_file: {d}/t, deployment: nr}}\nruntime: {{root: {d}/melt, cgroup: /sys/fs/cgroup/melt}}\njobs:\n  - {{name: migrate, image: 'registry.example/app:1@{DIGEST}', entrypoint: [/m], profile: native-service, after: [db]}}\nservices:\n  - {{name: db, image: 'registry.example/db:1@{DIGEST}', entrypoint: [/db], profile: native-service, secrets: {{pg_pw: {d}/pg_pw}}, health: {{kind: tcp, port: 5432}}}}\n"
+        );
+        for (snapshot, want) in [
+            (
+                format!("snapshot: {{service: db, before: migrate, pg_bin: {PG_BIN}}}\n"),
+                "the native provider maps no pg health check",
+            ),
+            (
+                format!("snapshot: {{service: db, before: migrate, pg_bin: {PG_BIN}, volume: snaps}}\n"),
+                "volume_dir is required",
+            ),
+            (
+                format!("snapshot: {{service: db, before: migrate, pg_bin: {PG_BIN}, volume: snaps, volume_dir: {d}/v, port: 5432, user: u, database: app, password_secret: nope}}\n"),
+                "password_secret nope is not a secret of service db",
+            ),
+        ] {
+            let e = Spec::parse(&format!("{base}{snapshot}")).unwrap_err();
+            assert!(e.contains(want), "{snapshot}: {e}");
+        }
+    }
+
+    // run_once: the native replacement for skip_if_exists ----------------------------------------------------
+
+    fn run_once_spec(n: &Native) -> Spec {
+        n.spec(
+            "",
+            "",
+            "    entrypoint: [/task, exit, '0']\n    run_once: true\n",
+            "",
+        )
+    }
+
+    /// Deploy twice, with the api unhealthy before the second deploy so a job would run again. Returns how many
+    /// times the run-once job was activated.
+    fn deploy_twice(n: &Native, defeat: NativeDefeat) -> (usize, Report) {
+        let spec = run_once_spec(n);
+        let first = deploy(&spec).unwrap();
+        assert_eq!(first.code, 0, "{:?}", first.lines);
+        n.provider.set_health("api", AppHealth::Unhealthy);
+        let second = deploy_with(&spec, defeat).unwrap();
+        assert_eq!(second.code, 0, "{:?}", second.lines);
+        (n.count("activate:migrate"), second)
+    }
+
+    #[test]
+    fn a_run_once_job_runs_on_the_first_deploy_and_is_skipped_on_a_redeploy() {
+        let n = Native::new("once");
+        let (runs, second) = deploy_twice(&n, NativeDefeat::None);
+        assert_eq!(runs, 1, "the run-once job ran again: {:?}", second.lines);
+        assert!(
+            second.lines.iter().any(|l| l
+                == "job migrate: skipped, run_once and the deployment record shows it ran to exit 0"),
+            "{:?}",
+            second.lines
+        );
+        // The api was still replaced: the guard skips the job, not the run.
+        assert_eq!(n.count("activate:api"), 2);
+        // The plan reads the same record.
+        let p = plan(&run_once_spec(&n), Reach::ReadOnly).unwrap();
+        assert!(
+            p.lines.iter().any(|l| l
+                == "job migrate: keep (not run, run_once and the deployment record shows it ran to exit 0)"),
+            "{:?}",
+            p.lines
+        );
+    }
+
+    #[test]
+    fn a_run_once_job_that_failed_runs_again() {
+        let n = Native::new("oncefail");
+        let spec = n.spec(
+            "",
+            "",
+            "    entrypoint: [/task, exit, '3']\n    run_once: true\n",
+            "",
+        );
+        assert_eq!(deploy(&spec).unwrap().code, 1);
+        let state = State::load(&State::path_for(
+            &spec.root,
+            &DeploymentId::parse("nr").unwrap(),
+        ))
+        .unwrap()
+        .unwrap();
+        assert!(!state.job_ran_to_exit_0("migrate"));
+    }
+
+    /// The defeat run: a deploy that ignores the guard runs the job twice, and the guard test sees it.
+    #[test]
+    fn defeat_ignoring_the_run_once_guard_runs_the_job_twice() {
+        let n = Native::new("oncedefeat");
+        let (runs, _) = deploy_twice(&n, NativeDefeat::IgnoreRunOnce);
+        assert_eq!(runs, 2, "the guard test would still pass with the guard ignored");
+    }
+
+    // layout: imported into the node registry, run by digest -------------------------------------------------
+
+    /// A node registry that keeps what it is sent, checks each digest, and logs every request line.
+    struct NodeRegistry {
+        port: u16,
+        blobs: Arc<Mutex<HashMap<String, Vec<u8>>>>,
+        log: Arc<Mutex<Vec<String>>>,
+    }
+
+    fn sha(bytes: &[u8]) -> String {
+        let d = Sha256::digest(bytes);
+        format!(
+            "sha256:{}",
+            d.iter().map(|b| format!("{b:02x}")).collect::<String>()
+        )
+    }
+
+    fn node_registry() -> NodeRegistry {
+        let l = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = l.local_addr().unwrap().port();
+        let blobs: Arc<Mutex<HashMap<String, Vec<u8>>>> = Arc::default();
+        let log: Arc<Mutex<Vec<String>>> = Arc::default();
+        let (b, lg) = (blobs.clone(), log.clone());
+        std::thread::spawn(move || {
+            let mut uploads = 0;
+            for conn in l.incoming() {
+                let Ok(mut conn) = conn else { continue };
+                let mut r = BufReader::new(conn.try_clone().unwrap());
+                let mut line = String::new();
+                r.read_line(&mut line).unwrap();
+                let mut len = 0usize;
+                loop {
+                    let mut h = String::new();
+                    if r.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" {
+                        break;
+                    }
+                    if let Some(v) = h.to_ascii_lowercase().strip_prefix("content-length:") {
+                        len = v.trim().parse().unwrap();
+                    }
+                }
+                let mut body = vec![0u8; len];
+                r.read_exact(&mut body).unwrap();
+                let line = line.trim_end().to_string();
+                lg.lock().unwrap().push(line.clone());
+                let mut parts = line.split(' ');
+                let (method, path) = (parts.next().unwrap(), parts.next().unwrap());
+                let digest_in = |p: &str| p.rsplit('/').next().unwrap().to_string();
+                let (status, extra) = match method {
+                    "HEAD" if b.lock().unwrap().contains_key(&digest_in(path)) => ("200 OK", String::new()),
+                    "HEAD" => ("404 Not Found", String::new()),
+                    "POST" => {
+                        uploads += 1;
+                        let repo = path.trim_start_matches("/v2/").trim_end_matches("/blobs/uploads/");
+                        ("202 Accepted", format!("Location: /v2/{repo}/blobs/uploads/u{uploads}\r\n"))
+                    }
+                    "PUT" => {
+                        let d = match path.split_once("?digest=") {
+                            Some((_, d)) => d.to_string(),
+                            None => digest_in(path),
+                        };
+                        if sha(&body) == d {
+                            b.lock().unwrap().insert(d, body);
+                            ("201 Created", String::new())
+                        } else {
+                            ("400 Bad Request", String::new())
+                        }
+                    }
+                    _ => ("405 Method Not Allowed", String::new()),
+                };
+                let _ = write!(
+                    conn,
+                    "HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n{extra}\r\n"
+                );
+            }
+        });
+        NodeRegistry { port, blobs, log }
+    }
+
+    /// A one-layer OCI image layout. Returns its manifest digest.
+    fn write_layout(dir: &std::path::Path) -> String {
+        let blobs = dir.join("blobs").join("sha256");
+        fs::create_dir_all(&blobs).unwrap();
+        let put = |bytes: &[u8]| {
+            let d = sha(bytes);
+            fs::write(blobs.join(d.trim_start_matches("sha256:")), bytes).unwrap();
+            (d, bytes.len())
+        };
+        let (layer, layer_len) = put(b"a fixture layer");
+        let (config, config_len) =
+            put(br#"{"architecture":"amd64","os":"linux","rootfs":{"type":"layers","diff_ids":[]}}"#);
+        let manifest = serde_json::json!({
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.oci.image.manifest.v1+json",
+            "config": {"mediaType": "application/vnd.oci.image.config.v1+json", "digest": config, "size": config_len},
+            "layers": [{"mediaType": "application/vnd.oci.image.layer.v1.tar+gzip", "digest": layer, "size": layer_len}],
+        });
+        let (m, m_len) = put(manifest.to_string().as_bytes());
+        fs::write(dir.join("oci-layout"), r#"{"imageLayoutVersion":"1.0.0"}"#).unwrap();
+        fs::write(
+            dir.join("index.json"),
+            serde_json::json!({"schemaVersion": 2, "manifests": [{"mediaType": "application/vnd.oci.image.manifest.v1+json", "digest": m, "size": m_len}]}).to_string(),
+        )
+        .unwrap();
+        m
+    }
+
+    #[test]
+    fn a_native_layout_is_imported_into_the_node_registry_and_runs_by_digest() {
+        let n = Native::new("layout");
+        let reg = node_registry();
+        let layout = n.dir.join("layout");
+        let manifest = write_layout(&layout);
+        let api = format!("    layout: {}\n", layout.display());
+        let spec = n
+            .spec(
+                "",
+                &format!(", registry: 'http://127.0.0.1:{}'", reg.port),
+                "    entrypoint: [/task, exit, '0']\n",
+                &api,
+            )
+            .clone();
+        // The api's image is the layout's manifest digest.
+        let mut spec = spec;
+        let api_w = spec.services.iter_mut().find(|w| w.name == "api").unwrap();
+        api_w.image = format!("registry.example/app:1@{manifest}");
+        let r = deploy(&spec).unwrap();
+        assert_eq!(r.code, 0, "{:?}", r.lines);
+        let node = format!("127.0.0.1:{}", reg.port);
+        assert!(
+            r.lines.iter().any(|l| l
+                == &format!(
+                    "api: imported layout {} into the node registry as {node}/app@{manifest}",
+                    layout.display()
+                )),
+            "{:?}",
+            r.lines
+        );
+        // The registry holds the manifest under its digest, and every blob it names.
+        let held = reg.blobs.lock().unwrap().clone();
+        assert!(held.contains_key(&manifest), "{:?}", held.keys());
+        assert_eq!(held.len(), 3, "{:?}", held.keys());
+        let log = reg.log.lock().unwrap().clone();
+        assert!(
+            log.contains(&format!("PUT /v2/app/manifests/{manifest} HTTP/1.1")),
+            "{log:?}"
+        );
+        assert!(log.iter().all(|l| !l.contains(":1 ") && !l.contains("/manifests/1")), "a tag was sent: {log:?}");
+        // The provider runs the api from the node registry, by the layout's digest.
+        let wire = n.provider.spec_json("api").unwrap();
+        assert_eq!(wire["image"]["repository"], format!("{node}/app"));
+        assert_eq!(wire["image"]["digest"], manifest);
+        // Services without a layout keep their own registry.
+        assert_eq!(
+            n.provider.spec_json("db").unwrap()["image"]["repository"],
+            "registry.example/db"
+        );
+    }
+
+    #[test]
+    fn a_tampered_layout_is_refused_and_nothing_is_deployed() {
+        let n = Native::new("layoutbad");
+        let reg = node_registry();
+        let layout = n.dir.join("layout");
+        let manifest = write_layout(&layout);
+        // Change the layer's bytes under its digest.
+        let blobs = layout.join("blobs").join("sha256");
+        let layer = sha(b"a fixture layer");
+        fs::write(blobs.join(layer.trim_start_matches("sha256:")), b"another layer").unwrap();
+        let mut spec = n.spec(
+            "",
+            &format!(", registry: 'http://127.0.0.1:{}'", reg.port),
+            "    entrypoint: [/task, exit, '0']\n",
+            &format!("    layout: {}\n", layout.display()),
+        );
+        spec.services.iter_mut().find(|w| w.name == "api").unwrap().image =
+            format!("registry.example/app:1@{manifest}");
+        let r = deploy(&spec).unwrap();
+        assert_eq!(r.code, 1, "{:?}", r.lines);
+        assert!(
+            r.lines.iter().any(|l| l.contains("does not match its digest")),
+            "{:?}",
+            r.lines
+        );
+        assert!(n.provider.effects().is_empty(), "{:?}", n.provider.effects());
+        assert!(!reg.blobs.lock().unwrap().contains_key(&manifest));
     }
 }
