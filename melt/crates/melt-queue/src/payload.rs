@@ -15,10 +15,23 @@
 //! The sink sees one [`PayloadSink::begin`], then writes of at most [`melt_quic::STREAM_CHUNK`] bytes, then exactly
 //! one of [`PayloadUpload::commit`] or [`PayloadUpload::abort`]. Bytes are visible to the app only after commit.
 //! [`PayloadSink::discard_uncommitted`] runs before the API server serves, so a crash mid-stream leaves nothing.
+//!
+//! The other direction, `worker.payload_read`, streams a stored payload from the API server to the worker that
+//! holds the live claim of the task. The request is small and buffered. The response is streamed:
+//!
+//! ```text
+//! request  = { tenant, agent_type, worker_id, incarnation, task_id, token, name, sha256? }   (JSON)
+//! response = header_len:u32 | header (JSON, at most MAX_HEADER bytes) | payload bytes until the stream ends
+//! header   = { name, length, sha256 }
+//! ```
+//!
+//! The app serves the bytes through its [`PayloadSource`]. A refusal is a JSON reply before any byte is sent. A
+//! stream whose bytes do not match the header's length and SHA-256, or whose claim is lost mid-stream, is reset:
+//! the worker's read fails and it must discard what it got.
 
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -105,6 +118,22 @@ pub trait PayloadUpload: Send {
     fn commit(self: Box<Self>) -> Result<(), SinkError>;
     /// Drop the staged bytes.
     fn abort(self: Box<Self>);
+}
+
+/// One stored payload as a [`PayloadSource`] serves it: the length and SHA-256 it declares before the first byte,
+/// and the bytes. The API server checks the bytes against both as they stream.
+pub struct StoredPayload {
+    pub length: u64,
+    /// 64 lowercase hex characters.
+    pub sha256: String,
+    pub body: Box<dyn Read + Send>,
+}
+
+/// Where an app serves payloads to workers from (`worker.payload_read`). The app implements it, and decides which
+/// bytes a task may read: the key names the task whose live claim the worker proved, and the name it asked for.
+pub trait PayloadSource: Send + Sync {
+    /// The payload the app gives task `key.task_id` under `key.name`, or `None` when there is none.
+    fn open(&self, key: &PayloadKey) -> Result<Option<StoredPayload>, SinkError>;
 }
 
 /// Payload names a sink can use as a path segment.
@@ -219,6 +248,41 @@ impl PayloadSink for FsPayloadSink {
             removed += 1;
         }
         Ok(removed)
+    }
+}
+
+/// The reference source serves what the reference sink committed: `<root>/committed/<task>/<name>`. It hashes the
+/// file once to declare its SHA-256, then opens it again for the bytes. A file changed between the two fails the
+/// read at the API server's hash check.
+impl PayloadSource for FsPayloadSink {
+    fn open(&self, key: &PayloadKey) -> Result<Option<StoredPayload>, SinkError> {
+        Self::check(key)?;
+        let path = self.committed_path(key);
+        let mut file = match File::open(&path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        let mut hasher = <sha2::Sha256 as sha2::Digest>::new();
+        let mut buf = vec![0u8; melt_quic::STREAM_CHUNK];
+        let mut length = 0u64;
+        loop {
+            let n = file.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            length += n as u64;
+            sha2::Digest::update(&mut hasher, &buf[..n]);
+        }
+        let sha256 = sha2::Digest::finalize(hasher)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        Ok(Some(StoredPayload {
+            length,
+            sha256,
+            body: Box::new(File::open(&path)?),
+        }))
     }
 }
 

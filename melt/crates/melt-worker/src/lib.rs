@@ -15,6 +15,6 @@ pub use transport::{
 };
 pub use worker::{
     ActivityAck, ActivityReport, Api, ApiError, AuditRecord, Cancel, FailureDisposition, Handler,
-    Lifecycle, Outcome, PayloadMeta, PayloadOut, PayloadReceipt, Shutdown, Task, Wake, Worker,
-    WorkerIdentity,
+    Lifecycle, Outcome, PayloadMeta, PayloadOut, PayloadRead, PayloadReceipt, Shutdown, Task, Wake,
+    Worker, WorkerIdentity,
 };
