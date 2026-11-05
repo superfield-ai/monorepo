@@ -231,7 +231,7 @@ fn death_boundaries(b: &dyn Backend, f: &dyn FaultControl) -> Result<(), String>
         check(f.effects(&e.request) == runs, || {
             format!("{label}: a later retry launched the job again")
         })?;
-        let v = view(b, &scope)?;
+        let v = view(b, &scope).map_err(|x| format!("{label}: {x}"))?;
         check(v.generation == Generation::new(1), || {
             format!("{label}: the generation moved to {:?}", v.generation)
         })?;
