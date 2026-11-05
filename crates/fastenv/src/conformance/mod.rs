@@ -46,7 +46,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::backend::{
-    Backend, BackendError, Capabilities, ImageRef, IncarnationId, NetworkAdmission, Refusal,
+    Backend, BackendError, Capabilities, ImageRef, IncarnationId, NetworkAdmission, Refusal, Scope,
 };
 use crate::journal::{Fault, Point};
 
@@ -792,6 +792,23 @@ pub trait ProviderSignals {
     fn untouched(&self, id: &str) -> bool;
 }
 
+/// The operator's side of a provider's persistent volumes, for the case
+/// `storage-volumes-and-writer-fencing`. Volumes are operator configuration, not
+/// something a caller can make over the wire, so the harness provisions one and
+/// reads the provider's own fence record. It never decides an outcome.
+pub trait VolumeControl {
+    /// Provision an empty volume the harness principal owns, writable only from
+    /// `scope`. Returns the name a spec's `volumes[].name` uses.
+    fn provision(&self, scope: &Scope) -> Result<String, String>;
+    /// The volume's fence generation and the incarnations attached to it as
+    /// exclusive writers, as the provider records them.
+    fn writers(&self, name: &str) -> Result<(u64, Vec<String>), String>;
+    /// Present one more exclusive writer for `name` from its own `scope`, at the
+    /// volume's current generation, as a racing prepare in a second daemon
+    /// instance would. `Ok(())` means the provider admitted it.
+    fn contend(&self, name: &str, scope: &Scope) -> Result<(), String>;
+}
+
 pub trait Harness {
     fn subject(&self) -> Subject;
     fn backend(&self) -> &dyn Backend;
@@ -820,6 +837,10 @@ pub trait Harness {
     fn signals(&self) -> Option<&dyn ProviderSignals> {
         None
     }
+    /// The operator's volume control, for a provider that serves volumes.
+    fn volumes(&self) -> Option<&dyn VolumeControl> {
+        None
+    }
 }
 
 /// What a case sees.
@@ -832,6 +853,7 @@ pub struct Ctx<'a> {
     pub workload: Workload,
     pub exec_unavailable: Option<String>,
     pub signals: Option<&'a dyn ProviderSignals>,
+    pub volumes: Option<&'a dyn VolumeControl>,
     pub method: Vec<String>,
     n: Cell<u32>,
 }
@@ -860,6 +882,15 @@ impl<'a> Ctx<'a> {
         self.signals.ok_or_else(|| {
             CaseError::NotObservable(
                 "this harness gives no provider-specific signals, so the case cannot observe its subject".into(),
+            )
+        })
+    }
+
+    /// The operator's volume control, or `not covered` for a harness that has none.
+    pub fn volumes(&self) -> Result<&'a dyn VolumeControl, CaseError> {
+        self.volumes.ok_or_else(|| {
+            CaseError::NotObservable(
+                "this harness provisions no operator volume (the server under test serves no volumes integration), so the writer fence cannot be observed".into(),
             )
         })
     }
@@ -894,6 +925,7 @@ pub fn run_profile(h: &dyn Harness, profile: &str) -> Report {
         workload: h.workload(),
         exec_unavailable: h.exec_unavailable(),
         signals: h.signals(),
+        volumes: h.volumes(),
         method: h.method(),
         n: Cell::new(0),
     };
