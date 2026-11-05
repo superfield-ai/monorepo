@@ -25,20 +25,23 @@
 //! `crates/fastenv/docs/service-seam.md`.
 
 use std::fmt;
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
+use super::cases_identity::{IdentityControl, PrincipalClient};
 use super::{
     EvidenceTier, Harness, HostInfo, ProviderKind, Report, Subject, VolumeControl, Workload,
 };
 use crate::backend::{
-    Backend, BackendError, Scope, StreamDialer, StreamTransport, Transport, TransportError,
-    UnixStreamDialer, UnixTransport, WireBackend, PROTOCOL_VERSION,
+    Backend, BackendError, ImageRef, Scope, StreamDialer, StreamTransport, Transport,
+    TransportError, UnixStreamDialer, UnixTransport, WireBackend, PROTOCOL_VERSION,
 };
 use crate::quota::admission::DiskGuarantee;
 use crate::quota::volume::{Access, JournalLiveness, NewVolume, Retain, Volumes};
@@ -426,6 +429,12 @@ pub struct NativeOptions {
     /// The image and commands the cases start. The default names an image no server holds, so the
     /// cases that start a service report what the server says about it.
     pub workload: Workload,
+    /// The `fastenv-line-client` binary the identity cases start as other principals, each in a
+    /// process of its own. `None` reports those cases `not covered`.
+    pub client: Option<PathBuf>,
+    /// An image the server's own image admission authorizes. `None` means the server has none to
+    /// offer, and the image admission case says what is missing.
+    pub authorized_image: Option<ImageRef>,
 }
 
 /// The `Native` conformance provider. Field order is drop order: the client closes before the
@@ -434,6 +443,9 @@ pub struct NativeHarness {
     backend: WireBackend<Issuing>,
     evidence: GrantEvidence,
     workload: Workload,
+    client: Option<PathBuf>,
+    authorized_image: Option<ImageRef>,
+    images_configured: bool,
     host: HostInfo,
     server: ThrowawayServer,
 }
@@ -483,6 +495,9 @@ impl NativeHarness {
             backend,
             evidence,
             workload: opts.workload.clone(),
+            client: opts.client.clone(),
+            authorized_image: opts.authorized_image.clone(),
+            images_configured: opts.server.integrations.images.is_some(),
             host: HostInfo::observe(),
             server,
         })
@@ -557,8 +572,184 @@ impl Harness for NativeHarness {
         self.workload.clone()
     }
 
+    fn identity(&self) -> Option<&dyn IdentityControl> {
+        Some(self)
+    }
     fn volumes(&self) -> Option<&dyn VolumeControl> {
         self.operator_volumes().map(|_| self as &dyn VolumeControl)
+    }
+}
+
+// ---- other principals ---------------------------------------------------------------------------
+
+/// One `fastenv-line-client` process enrolled with the throwaway server as a host controller. It
+/// sends each line the case gives it from its own pid, so the gate pins the line to it. Dropping it
+/// kills the process.
+struct LineClient {
+    name: String,
+    token: String,
+    requests: Mutex<std::fs::File>,
+    replies: Mutex<BufReader<ChildStdout>>,
+    child: Mutex<Child>,
+}
+
+impl PrincipalClient for LineClient {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn token(&self) -> &str {
+        &self.token
+    }
+
+    fn send(&self, line: &Value) -> Result<Value, String> {
+        self.exchange("", line)
+    }
+
+    fn send_held(&self, line: &Value) -> Result<Value, String> {
+        self.exchange("held ", line)
+    }
+}
+
+impl LineClient {
+    fn exchange(&self, prefix: &str, line: &Value) -> Result<Value, String> {
+        let mut line = line.clone();
+        if let Some(o) = line.as_object_mut() {
+            o.entry("token")
+                .or_insert_with(|| Value::String(self.token.clone()));
+        }
+        let mut w = self.requests.lock().unwrap_or_else(|p| p.into_inner());
+        writeln!(w, "{prefix}{line}")
+            .and_then(|()| w.flush())
+            .map_err(|e| format!("write to {}: {e}", self.name))?;
+        let mut reply = String::new();
+        let n = self
+            .replies
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .read_line(&mut reply)
+            .map_err(|e| format!("read from {}: {e}", self.name))?;
+        if n == 0 {
+            return Err(format!("{} exited", self.name));
+        }
+        serde_json::from_str(&reply).map_err(|e| format!("{}: {e}: {reply}", self.name))
+    }
+}
+
+impl Drop for LineClient {
+    fn drop(&mut self) {
+        let mut c = self.child.lock().unwrap_or_else(|p| p.into_inner());
+        let _ = c.kill();
+        let _ = c.wait();
+    }
+}
+
+/// Open the write end of `fifo` once its reader has opened it, within `limit`.
+fn open_fifo_writer(
+    fifo: &Path,
+    child: &mut Child,
+    limit: Duration,
+) -> Result<std::fs::File, String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let deadline = Instant::now() + limit;
+    loop {
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+            .open(fifo)
+        {
+            Ok(f) => {
+                // SAFETY: a valid descriptor this function owns; clearing O_NONBLOCK makes writes wait.
+                unsafe {
+                    let fd = std::os::fd::AsRawFd::as_raw_fd(&f);
+                    let fl = libc::fcntl(fd, libc::F_GETFL);
+                    libc::fcntl(fd, libc::F_SETFL, fl & !libc::O_NONBLOCK);
+                }
+                return Ok(f);
+            }
+            Err(e) if e.raw_os_error() == Some(libc::ENXIO) && Instant::now() < deadline => {
+                if let Ok(Some(st)) = child.try_wait() {
+                    return Err(format!("the line client exited before reading: {st}"));
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => return Err(format!("{}: {e}", fifo.display())),
+        }
+    }
+}
+
+impl IdentityControl for NativeHarness {
+    fn principal(
+        &self,
+        principal: &str,
+        grant: &Grant,
+    ) -> Result<Box<dyn PrincipalClient>, String> {
+        let client = self.client.as_ref().ok_or(
+            "no fastenv-line-client binary was named (NativeOptions::client), so no other principal can send from a process of its own",
+        )?;
+        let dir = self.server.root().join(format!("principal-{principal}"));
+        std::fs::create_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        let fifo = dir.join("requests");
+        let c = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes())
+            .map_err(|e| e.to_string())?;
+        // SAFETY: a NUL-terminated path.
+        if unsafe { libc::mkfifo(c.as_ptr(), 0o600) } != 0 {
+            return Err(format!(
+                "mkfifo {}: {}",
+                fifo.display(),
+                std::io::Error::last_os_error()
+            ));
+        }
+        let token_file = dir.join("token");
+        let mut cmd = Command::new(client);
+        cmd.arg(self.server.socket()).arg(&fifo);
+        let mut child = self
+            .server
+            .spawn_enrolled(&cmd, principal, grant, &token_file)
+            .map_err(|e| e.to_string())?;
+        let token = std::fs::read_to_string(&token_file)
+            .map_err(|e| format!("{}: {e}", token_file.display()))?;
+        let requests = match open_fifo_writer(&fifo, &mut child, Duration::from_secs(10)) {
+            Ok(f) => f,
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(e);
+            }
+        };
+        let replies = BufReader::new(child.stdout.take().expect("piped"));
+        Ok(Box::new(LineClient {
+            name: principal.to_owned(),
+            token: token.trim().to_owned(),
+            requests: Mutex::new(requests),
+            replies: Mutex::new(replies),
+            child: Mutex::new(child),
+        }))
+    }
+
+    fn unenroll(&self, principal: &str) {
+        self.server.server().authority().unenroll(principal);
+    }
+
+    fn send_from_harness(&self, line: &Value) -> Result<Value, String> {
+        let mut s = std::os::unix::net::UnixStream::connect(self.server.socket())
+            .map_err(|e| format!("connect: {e}"))?;
+        writeln!(s, "{line}")
+            .and_then(|()| s.flush())
+            .map_err(|e| format!("send: {e}"))?;
+        let mut reply = String::new();
+        BufReader::new(&s)
+            .read_line(&mut reply)
+            .map_err(|e| format!("read: {e}"))?;
+        serde_json::from_str(&reply).map_err(|e| format!("{e}: {reply}"))
+    }
+
+    fn authorized_image(&self) -> Result<ImageRef, String> {
+        match (&self.authorized_image, self.images_configured) {
+            (Some(i), true) => Ok(i.clone()),
+            (_, false) => Err("this throwaway server has no authorized registry descriptor socket (throwaway::Integrations::images is unset, and no installed registry transport was named on this host), so it admits images by form only and its registry reach, pin, tampered-tree, traversal and expansion refusals are not reachable".to_owned()),
+            (None, true) => Err("the server has image admission, but the harness was named no image its registry serves (NativeOptions::authorized_image)".to_owned()),
+        }
     }
 }
 

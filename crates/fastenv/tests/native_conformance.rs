@@ -25,6 +25,7 @@ use fastenv::conformance::{
     Report, Subject, Workload, CATALOG, CORE_PROFILE,
 };
 use fastenv::throwaway::{Integrations, Launcher, Options};
+use fastenv::wire_serve::HostBind;
 
 const SERVICE: &str = "native-service";
 
@@ -50,14 +51,40 @@ fn launcher() -> Launcher {
     }
 }
 
+/// The host's `/usr` and its merged-usr directories, read-only, so a job with no admitted image has a
+/// shell. Each is bound only where the host has it.
+fn job_root() -> Integrations {
+    let mut binds = Vec::new();
+    for (source, target) in [
+        ("/usr", "/usr"),
+        ("/usr/bin", "/bin"),
+        ("/usr/sbin", "/sbin"),
+        ("/usr/lib", "/lib"),
+        ("/usr/lib64", "/lib64"),
+    ] {
+        if Path::new(source).is_dir() {
+            binds.push(HostBind {
+                source: source.into(),
+                target: target.into(),
+            });
+        }
+    }
+    Integrations {
+        host_binds: binds,
+        ..Integrations::default()
+    }
+}
+
 fn start() -> Option<NativeHarness> {
     let opts = NativeOptions {
         server: Options {
             launcher: launcher(),
             parent: parent(),
-            integrations: Integrations::default(),
+            integrations: job_root(),
         },
         workload: Workload::default(),
+        client: Some(PathBuf::from(env!("CARGO_BIN_EXE_fastenv-line-client"))),
+        authorized_image: None,
     };
     match NativeHarness::start(&opts) {
         Ok(h) => Some(h),
@@ -313,4 +340,234 @@ fn defeat_a_tampered_receipt_or_a_swapped_subject_is_refused_at_grant_tier() {
     swapped.subject.provider = "hand-built".into();
     let out = admit(&swapped, Some(&run.evidence));
     assert!(out.iter().any(|r| r.name() == "wrong-provider"), "{out:?}");
+}
+
+// ---- the identity cases (feature `fastenv-native-service-case-bodies-identity`) -----------------
+
+use std::sync::Mutex;
+
+use fastenv::backend::{Backend, ImageRef};
+use fastenv::conformance::cases_identity::{IdentityControl, PrincipalClient, PINNED_DIGEST};
+use fastenv::conformance::Harness;
+use fastenv::socket_grant::Grant;
+use serde_json::Value;
+
+const IDENTITY: [&str; 3] = [
+    "grant-isolation",
+    "authorization-enrolled-principals",
+    "image-admission-at-native-and-ci-backends",
+];
+const WORKER: &str = "native-worker";
+
+fn outcome<'r>(r: &'r Report, id: &str) -> &'r Outcome {
+    &r.result(id).unwrap_or_else(|| panic!("{id} ran")).outcome
+}
+
+#[test]
+fn the_identity_cases_run_against_the_native_provider_at_grant_tier() {
+    let Some(h) = start() else { return };
+    let report = run_profile(&h, WORKER);
+    println!("{}", report.summary());
+    assert!(report.validate().is_empty(), "{:?}", report.validate());
+    for id in ["grant-isolation", "authorization-enrolled-principals"] {
+        assert!(
+            matches!(outcome(&report, id), Outcome::Asserted { assertions } if *assertions >= 10),
+            "{id}: {:?}",
+            outcome(&report, id)
+        );
+    }
+    // This host has no authorized registry descriptor socket: the image case says exactly that,
+    // after the gate's own checks held. It is never a pass.
+    match outcome(&report, "image-admission-at-native-and-ci-backends") {
+        Outcome::NotCovered { reason, .. } => {
+            assert!(reason.contains("registry descriptor socket"), "{reason}");
+            assert!(reason.contains("refused 4 unpinned images"), "{reason}");
+            println!("not run: image-admission-at-native-and-ci-backends server half: {reason}");
+        }
+        Outcome::Asserted { .. } => {}
+        other => panic!("image admission: {other:?}"),
+    }
+    // native-service is not advertised: its positive cases report the refusal, never a pass.
+    let service = run_profile(&h, SERVICE);
+    for id in IDENTITY {
+        assert!(
+            matches!(outcome(&service, id), Outcome::RefusedUnsupported { missing } if missing == "profile:native-service"),
+            "{id}: {:?}",
+            outcome(&service, id)
+        );
+    }
+}
+
+#[test]
+fn a_harness_with_no_second_principal_reports_the_identity_cases_not_covered() {
+    let fx = JournalFixture::new().advertising(WORKER);
+    let r = run_profile(&fx, WORKER);
+    for id in IDENTITY {
+        assert!(
+            matches!(outcome(&r, id), Outcome::NotCovered { .. }),
+            "{id}: {:?}",
+            outcome(&r, id)
+        );
+    }
+}
+
+// ---- the defeat runs ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq)]
+enum Defeat {
+    /// Unenrolling a principal does nothing: an unenrolled principal is admitted.
+    KeepEnrollment,
+    /// Every principal's grant also holds every earlier grant: a job sees another grant's state.
+    ShareGrants,
+    /// An unpinned image is rewritten to the granted digest: an unpinned image is admitted.
+    AdmitUnpinned,
+}
+
+/// The real Native harness with one mechanism removed from what the identity cases see.
+struct Defeated<'a> {
+    h: &'a NativeHarness,
+    d: Defeat,
+    union: Mutex<Grant>,
+}
+
+impl Harness for Defeated<'_> {
+    fn subject(&self) -> Subject {
+        self.h.subject()
+    }
+    fn backend(&self) -> &dyn Backend {
+        self.h.backend()
+    }
+    fn workload(&self) -> Workload {
+        self.h.workload()
+    }
+    fn identity(&self) -> Option<&dyn IdentityControl> {
+        Some(self)
+    }
+}
+
+struct Rewriting(Box<dyn PrincipalClient>);
+
+impl PrincipalClient for Rewriting {
+    fn name(&self) -> &str {
+        self.0.name()
+    }
+    fn token(&self) -> &str {
+        self.0.token()
+    }
+    fn send(&self, line: &Value) -> Result<Value, String> {
+        let mut line = line.clone();
+        if let Some(img) = line.pointer_mut("/body/spec/image") {
+            let pinned = img
+                .get("digest")
+                .and_then(Value::as_str)
+                .and_then(|d| d.strip_prefix("sha256:"))
+                .is_some_and(|h| h.len() == 64);
+            if !pinned {
+                *img = serde_json::json!({"repository": "conformance/identity", "digest": PINNED_DIGEST});
+            }
+        }
+        self.0.send(&line)
+    }
+    fn send_held(&self, line: &Value) -> Result<Value, String> {
+        self.0.send_held(line)
+    }
+}
+
+impl IdentityControl for Defeated<'_> {
+    fn principal(
+        &self,
+        principal: &str,
+        grant: &Grant,
+    ) -> Result<Box<dyn PrincipalClient>, String> {
+        let mut grant = grant.clone();
+        if self.d == Defeat::ShareGrants {
+            let mut u = self.union.lock().unwrap();
+            u.ops.extend(grant.ops.clone());
+            u.deployments.extend(grant.deployments.clone());
+            u.services.extend(grant.services.clone());
+            u.images.extend(grant.images.clone());
+            u.tiers.extend(grant.tiers.clone());
+            u.profiles.extend(grant.profiles.clone());
+            for (k, v) in &grant.ceilings {
+                let c = u.ceilings.entry(k.clone()).or_insert(*v);
+                *c = (*c).max(*v);
+            }
+            let delegate = grant.delegate;
+            grant = u.clone();
+            grant.delegate = delegate;
+        }
+        let p = self.h.principal(principal, &grant)?;
+        Ok(match self.d {
+            Defeat::AdmitUnpinned => Box::new(Rewriting(p)),
+            _ => p,
+        })
+    }
+    fn unenroll(&self, principal: &str) {
+        if self.d != Defeat::KeepEnrollment {
+            self.h.unenroll(principal)
+        }
+    }
+    fn send_from_harness(&self, line: &Value) -> Result<Value, String> {
+        self.h.send_from_harness(line)
+    }
+    fn authorized_image(&self) -> Result<ImageRef, String> {
+        self.h.authorized_image()
+    }
+}
+
+fn defeated_outcome(h: &NativeHarness, d: Defeat, id: &str) -> Outcome {
+    let dh = Defeated {
+        h,
+        d,
+        union: Mutex::new(Grant::default()),
+    };
+    let r = run_profile(&dh, WORKER);
+    let o = outcome(&r, id).clone();
+    println!("defeat {id}: {o:?}");
+    o
+}
+
+#[test]
+fn defeat_an_unenrolled_principal_admitted_fails_the_authorization_case() {
+    let Some(h) = start() else { return };
+    match defeated_outcome(
+        &h,
+        Defeat::KeepEnrollment,
+        "authorization-enrolled-principals",
+    ) {
+        Outcome::Failed { reason } => assert!(
+            reason.contains("an unenrolled principal was admitted"),
+            "{reason}"
+        ),
+        other => panic!("the defeat was not detected: {other:?}"),
+    }
+}
+
+#[test]
+fn defeat_a_job_seeing_another_grants_state_fails_the_grant_isolation_case() {
+    let Some(h) = start() else { return };
+    match defeated_outcome(&h, Defeat::ShareGrants, "grant-isolation") {
+        Outcome::Failed { reason } => {
+            assert!(
+                reason.contains("was not refused as scope-denied"),
+                "{reason}"
+            )
+        }
+        other => panic!("the defeat was not detected: {other:?}"),
+    }
+}
+
+#[test]
+fn defeat_an_unpinned_image_admitted_fails_the_image_admission_case() {
+    let Some(h) = start() else { return };
+    match defeated_outcome(
+        &h,
+        Defeat::AdmitUnpinned,
+        "image-admission-at-native-and-ci-backends",
+    ) {
+        Outcome::Failed { reason } => {
+            assert!(reason.contains("an unpinned image"), "{reason}")
+        }
+        other => panic!("the defeat was not detected: {other:?}"),
+    }
 }
