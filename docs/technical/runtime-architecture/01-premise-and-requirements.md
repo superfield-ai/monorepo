@@ -59,7 +59,7 @@ The list is chosen, not inherited. Each item earns its place by one of the twent
 | Start, stop, restart with backoff      | 13, 16       | 4, 6    |
 | Health probe and rollout with rollback | 13           | 5       |
 | Resource limits per container          | 20           | 4       |
-| Secrets as files                       | 7            | 7       |
+| Brokered credentials (CCSD proxy)      | 7            | 7       |
 | Logs and exec                          | 5, 13        | 4       |
 | Scale from zero on demand              | 14, 15, 16   | 6       |
 | One layer store per trust domain       | 20           | 4       |
