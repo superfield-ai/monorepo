@@ -128,6 +128,10 @@ pub struct NativeFields {
     /// it ran to exit 0. The native replacement for `skip_if_exists`, which reads a host path
     /// (`docs/design/deploy.md`, "Native replacements").
     pub run_once: bool,
+    /// `limits.disk_mb`: the workload's writable disk bound in MiB, sent as `limits.disk_bytes`. The native
+    /// provider admits no workload without one, so a native workload that omits it is refused at plan time
+    /// (`docs/design/deploy.md`, "Native resource bounds"). The legacy launcher bounds no disk and refuses it.
+    pub disk_mb: Option<u64>,
 }
 
 impl NativeFields {
@@ -140,6 +144,7 @@ impl NativeFields {
             || self.scale.is_some()
             || self.drain_grace_secs.is_some()
             || self.run_once
+            || self.disk_mb.is_some()
     }
 }
 
@@ -524,13 +529,20 @@ fn parse_workload(entry: &Value, job: bool) -> Result<Workload, String> {
         }
     }
     let read_only_root = f.flag("read_only_root")?.unwrap_or(true);
-    let (mut memory_mb, mut pids, mut cpu_millis) = (None, None, None);
+    let (mut memory_mb, mut pids, mut cpu_millis, mut disk_mb) = (None, None, None, None);
     if let Some(l) = f.get("limits") {
         let mut lf = Fields::new(&format!("{what} limits"), l)?;
         memory_mb = lf.number("memory_mb")?;
         pids = lf.number("pids")?;
         cpu_millis = lf.number("cpu_millis")?;
+        disk_mb = lf.number("disk_mb")?;
         lf.done()?;
+    }
+    // A zero bound is no bound: the native provider refuses it as unbounded, and a zero cpu quota starves.
+    for (key, v) in [("cpu_millis", cpu_millis), ("disk_mb", disk_mb)] {
+        if v == Some(0) {
+            return Err(format!("{what}: limits.{key} must be at least 1"));
+        }
     }
     let health = match f.get("health") {
         None => None,
@@ -615,6 +627,7 @@ fn parse_workload(entry: &Value, job: bool) -> Result<Workload, String> {
     }
     let mut native = NativeFields {
         profile: f.string("profile")?,
+        disk_mb,
         ..NativeFields::default()
     };
     if let Some(c) = f.get("credentials") {
@@ -1048,6 +1061,17 @@ impl Spec {
                 if w.native.drain_grace_secs.is_some() {
                     return Err(format!("service {}: drain_grace needs provider: fastenv and tier: grant. The legacy launcher has no worker scaling", w.name));
                 }
+            }
+            // Name the disk bound itself: the legacy launcher bounds no disk, so it would be silently ignored.
+            if let Some(w) = jobs
+                .iter()
+                .chain(&services)
+                .find(|w| w.native.disk_mb.is_some())
+            {
+                return Err(format!(
+                    "{}: limits.disk_mb needs provider: fastenv. The legacy launcher bounds no disk",
+                    w.name
+                ));
             }
             if let Some(w) = services.iter().find(|w| w.native.is_set()) {
                 return Err(format!(

@@ -2,6 +2,7 @@
 # a server, a worker, Postgres with a durable volume, secrets, and one seed job.
 # @ROOT@ is replaced by the test with a directory that holds the secret files.
 # Design: melt/docs/design/deploy.md, "The typical app profile on the native provider".
+# Every workload declares all four bounds a fastenv server admits it with ("Native resource bounds").
 release: typical-1
 provider: fastenv
 tier: grant
@@ -21,6 +22,7 @@ jobs:
     secrets: {db_admin_password: "@ROOT@/secrets/db_admin_password"}
     after: [postgres]
     timeout_secs: 120
+    limits: {memory_mb: 256, pids: 64, cpu_millis: 500, disk_mb: 256}
 services:
   - name: postgres
     image: registry.example/postgres:16@sha256:00000000000000000000000000000000000000000000000000000000000000b2
@@ -29,7 +31,7 @@ services:
     volumes: {pgdata: /var/lib/postgresql/data}
     secrets: {db_admin_password: "@ROOT@/secrets/db_admin_password"}
     health: {kind: tcp, port: 6543}
-    limits: {memory_mb: 512, pids: 128}
+    limits: {memory_mb: 512, pids: 128, cpu_millis: 1000, disk_mb: 2048}
   - name: api
     image: registry.example/app:1@sha256:00000000000000000000000000000000000000000000000000000000000000a1
     entrypoint: [/app, serve]
@@ -40,9 +42,11 @@ services:
     secrets: {db_password: "@ROOT@/secrets/db_password", session_key: "@ROOT@/secrets/session_key"}
     health: {kind: http, port: 8080, path: /healthz}
     after: [seed]
+    limits: {memory_mb: 256, pids: 64, cpu_millis: 1000, disk_mb: 256}
   - name: worker
     image: registry.example/app:1@sha256:00000000000000000000000000000000000000000000000000000000000000a1
     entrypoint: [/app, worker]
     profile: native-worker
     egress: [queue-api]
     scale: {max: 2}
+    limits: {memory_mb: 256, pids: 64, cpu_millis: 1000, disk_mb: 512}
