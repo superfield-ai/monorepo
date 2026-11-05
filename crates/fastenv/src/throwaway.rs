@@ -77,6 +77,10 @@ pub struct Integrations {
     pub volumes: Option<VolumesConfig>,
     #[serde(default)]
     pub worker_max: BTreeMap<String, u64>,
+    /// The bounded TCP relay table: every endpoint a spec may name in `network.egress` or
+    /// `network.ingress`, and every readiness endpoint. Absent: a spec that names one is refused.
+    #[serde(default)]
+    pub relay: Option<Vec<crate::relay::Declared>>,
 }
 
 impl Integrations {
@@ -451,6 +455,7 @@ impl ThrowawayServer {
             images: opts.integrations.images.clone(),
             volumes: opts.integrations.volumes.clone(),
             worker_max: opts.integrations.worker_max.clone(),
+            relay: opts.integrations.relay.clone(),
         };
         cfg.check().map_err(|e| Refusal::Config(e.to_string()))?;
         let ns = crate::wire_serve::launcher_for(&cfg);

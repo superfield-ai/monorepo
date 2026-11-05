@@ -20,16 +20,33 @@
 //! `MELT_NATIVE_REAL_INTEGRATIONS`: a JSON `fastenv::throwaway::Integrations` naming the image registry socket and
 //! volume registry, without which every image is refused as unsupported. `MELT_NATIVE_REAL_GRANT` (optional): a
 //! JSON `socket_grant::Grant` for the deploy token, else one is derived from the spec.
+//!
+//! The queue API. A scaled service keeps `melt deploy` in the foreground with a scheduler that reads the queue over
+//! mutual-TLS QUIC, so the run needs a real queue API. When the spec's `queue_api.address` is `@QUEUE_ADDR@`, the
+//! test starts one: the real `melt-queue` registry on the shared test Postgres (`melt_runtime::testpg`), behind a
+//! real `WorkerApiServer` on 127.0.0.1, with the server identity `api.pem` and `api.key` and the CA `ca.pem` from
+//! the directory `MELT_NATIVE_REAL_QUEUE_PKI`, and the spec's controller certificate enrolled for its tenant.
+//!
+//! How to produce all of it on a developer host: `melt/scripts/native-real-env.sh run` builds the spec, the
+//! integrations, two single-layer images made from public images pinned by digest, fresh secret files, the volume
+//! registry and the queue PKI under `$HOME/tmp/mnr`, starts the registry stand-in, and runs this test.
 
 use std::collections::BTreeSet;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use fastenv::backend::{UnixTransport, WireBackend, PROTOCOL_VERSION};
 use fastenv::socket_grant::Grant;
 use fastenv::throwaway::{Integrations, Launcher, Options, ThrowawayServer};
+use melt_core::Redacted;
+use melt_data::init::{default_roles_for, run as init_roles, InitPlan};
+use melt_pg::{ConnectOptions, Connection, Pool};
+use melt_queue::api::{ControllerBinding, WorkerApiHandler, WorkerApiServer};
+use melt_queue::{apply, Queue};
+use melt_quic::{Identity, Trust};
 use serde_json::Value;
 
 /// Every step of the real run, in order.
@@ -254,6 +271,73 @@ pub fn check_rolled_back(code: Option<i32>, stdout: &str) -> Result<(), String> 
     }
 }
 
+/// A real queue API for the run's scheduler, kept alive for the whole run.
+struct QueueApi {
+    _server: WorkerApiServer,
+    address: std::net::SocketAddr,
+}
+
+/// Start the queue API the spec's scheduler reads: the real registry on the shared test Postgres, behind a real
+/// `WorkerApiServer`, with the controller in the spec's `queue_api.cert_file` enrolled for its tenant.
+fn start_queue_api(spec: &Value, pki: &Path) -> Result<QueueApi, String> {
+    let q = &spec["queue_api"];
+    let field = |k: &str| {
+        q[k].as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| format!("queue_api.{k} is not named"))
+    };
+    let (tenant, cert, key) = (field("tenant")?, field("cert_file")?, field("key_file")?);
+    let read = |p: &Path| std::fs::read(p).map_err(|e| format!("{}: {e}", p.display()));
+    let server_id = Identity::from_pem(&read(&pki.join("api.pem"))?, &read(&pki.join("api.key"))?)
+        .map_err(|e| format!("the queue API identity: {e}"))?;
+    let trust =
+        Trust::from_ca_pem(&read(&pki.join("ca.pem"))?).map_err(|e| format!("ca.pem: {e}"))?;
+    let controller = Identity::from_pem(&read(Path::new(&cert))?, &read(Path::new(&key))?)
+        .map_err(|e| format!("the controller identity: {e}"))?;
+    let pg = std::panic::catch_unwind(|| melt_runtime::testpg::shared().scope()).map_err(|_| {
+        "the shared test Postgres cannot start here, so no queue API runs".to_owned()
+    })?;
+    let opts = |user: &str, pw: &str, db: &str| ConnectOptions {
+        host: pg.host.into(),
+        port: pg.port,
+        user: user.into(),
+        password: Redacted::new(pw.into()),
+        database: db.into(),
+        timeout: Some(melt_runtime::testpg::CLIENT_TIMEOUT),
+        statement_timeout: None,
+    };
+    let (admin, db) = (melt_runtime::testpg::USER, pg.name("superfield_app"));
+    let roles = default_roles_for(&pg.suffix)
+        .into_iter()
+        .map(|r| (r, Redacted::new("pw".to_string())))
+        .collect();
+    init_roles(&InitPlan {
+        admin: opts(admin, &pg.password, melt_runtime::testpg::DATABASE),
+        roles,
+    })
+    .map_err(|e| format!("queue roles: {e}"))?;
+    let mut c = Connection::connect(&opts(admin, &pg.password, &db)).map_err(|e| format!("{e}"))?;
+    apply(&mut c).map_err(|e| format!("the queue schema: {e}"))?;
+    let queue = Arc::new(Queue::new(Pool::new(
+        opts(&pg.name("app_rw"), "pw", &db),
+        4,
+    )));
+    let handler = WorkerApiHandler::new(queue);
+    let server = WorkerApiServer::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        &server_id,
+        &trust,
+        Arc::clone(&handler),
+    )
+    .map_err(|e| format!("bind the queue API: {e}"))?;
+    handler.enroll_controller(controller.fingerprint(), ControllerBinding { tenant });
+    let address = server.local_addr();
+    Ok(QueueApi {
+        _server: server,
+        address,
+    })
+}
+
 struct Deployed {
     code: Option<i32>,
     stdout: String,
@@ -360,9 +444,37 @@ fn run() -> (Run, Option<String>) {
         return (r, None);
     }
     let token_file = server.root().join("deploy.token");
-    let text = text
+    let mut text = text
         .replace("@FASTENV_SOCKET@", &server.socket().display().to_string())
         .replace("@FASTENV_TOKEN@", &token_file.display().to_string());
+    // The queue API the scheduler of a scaled service reads, started here when the spec asks for one.
+    let mut _queue = None;
+    if text.contains("@QUEUE_ADDR@") {
+        let Some(pki) = std::env::var_os("MELT_NATIVE_REAL_QUEUE_PKI") else {
+            r.skip_from(
+                1,
+                "the spec's queue_api.address is @QUEUE_ADDR@ and MELT_NATIVE_REAL_QUEUE_PKI is not set",
+            );
+            return (r, None);
+        };
+        let raw: Value = match serde_saphyr::from_str(&text) {
+            Ok(v) => v,
+            Err(e) => {
+                r.skip_from(1, &format!("the spec does not parse: {e}"));
+                return (r, None);
+            }
+        };
+        match start_queue_api(&raw, Path::new(&pki)) {
+            Ok(q) => {
+                text = text.replace("@QUEUE_ADDR@", &q.address.to_string());
+                _queue = Some(q);
+            }
+            Err(e) => {
+                r.skip_from(1, &format!("the queue API did not start: {e}"));
+                return (r, None);
+            }
+        }
+    }
     let parsed: Value = match serde_saphyr::from_str(&text) {
         Ok(v) => v,
         Err(e) => {
