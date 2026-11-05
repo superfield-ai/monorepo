@@ -568,7 +568,8 @@ impl ThrowawayServer {
         let stop = Arc::new(AtomicBool::new(false));
         let conns: Conns = Arc::default();
         let accept = {
-            let (server, stop, conns) = (Arc::clone(&server), Arc::clone(&stop), Arc::clone(&conns));
+            let (server, stop, conns) =
+                (Arc::clone(&server), Arc::clone(&stop), Arc::clone(&conns));
             std::thread::spawn(move || accept_loop(listener, server, stop, conns))
         };
         Ok(Live {
@@ -768,7 +769,10 @@ fn accept_loop(listener: UnixListener, server: Arc<Server>, stop: Arc<AtomicBool
                 serial += 1;
                 let id = serial;
                 if let Ok(c) = stream.try_clone() {
-                    conns.lock().unwrap_or_else(|p| p.into_inner()).insert(id, c);
+                    conns
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .insert(id, c);
                 }
                 let me = Arc::clone(&server);
                 let conns = Arc::clone(&conns);

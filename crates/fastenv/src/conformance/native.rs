@@ -373,7 +373,12 @@ impl Mint {
             .upgrade()
         else {
             // The server is gone: the line is refused or fails with the token it has.
-            return self.held.lock().unwrap_or_else(|p| p.into_inner()).1.clone();
+            return self
+                .held
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .1
+                .clone();
         };
         let mut held = self.held.lock().unwrap_or_else(|p| p.into_inner());
         // A line the gate refuses by its shape keeps the current token: the gate's refusal is the
@@ -490,7 +495,11 @@ struct Launches {
 
 impl Launches {
     fn launched(&self) {
-        let current = self.current.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        let current = self
+            .current
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
         if let Some(r) = current {
             *self
                 .counts
@@ -698,10 +707,7 @@ impl NativeHarness {
 
 impl Harness for NativeHarness {
     fn subject(&self) -> Subject {
-        let backend_version = self
-            .capabilities()
-            .map(|c| c.backend_version)
-            .unwrap_or(0);
+        let backend_version = self.capabilities().map(|c| c.backend_version).unwrap_or(0);
         Subject {
             provider: PROVIDER.to_owned(),
             kind: ProviderKind::Native,
@@ -845,7 +851,10 @@ impl VolumeControl for NativeHarness {
 
 /// Enroll this process as the host controller of the server now open and connect the wire client to
 /// its socket, with `mint` issuing from that server.
-fn connect(server: &ThrowawayServer, mint: &Arc<Mint>) -> Result<WireBackend<Issuing>, NativeRefusal> {
+fn connect(
+    server: &ThrowawayServer,
+    mint: &Arc<Mint>,
+) -> Result<WireBackend<Issuing>, NativeRefusal> {
     let hello = Grant {
         ops: ["capabilities".to_owned()].into_iter().collect(),
         ..Grant::default()
@@ -961,10 +970,7 @@ impl FaultControl for NativeHarness {
         let mut client = self.client.write().unwrap_or_else(|p| p.into_inner());
         // The client's connection closes first, as a client of a dead daemon sees.
         *client = None;
-        let view = self
-            .server
-            .restart(&f.hooks())
-            .map_err(|e| e.to_string())?;
+        let view = self.server.restart(&f.hooks()).map_err(|e| e.to_string())?;
         *client = Some(connect(&self.server, &self.mint).map_err(|e| e.to_string())?);
         Ok(view.interrupted)
     }
