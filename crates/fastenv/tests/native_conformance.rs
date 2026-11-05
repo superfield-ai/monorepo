@@ -200,6 +200,9 @@ fn native_provider_runs_the_native_service_catalog_at_grant_tier_where_the_host_
     }
     check_run(&h, SERVICE);
     check_run(&h, CORE_PROFILE);
+    // The profile the server advertises: its positive cases with bodies run against it, not only
+    // the refusals, and report whatever the server did.
+    check_run(&h, "native-worker");
 }
 
 // ---- the defeat run ----------------------------------------------------------------------------
