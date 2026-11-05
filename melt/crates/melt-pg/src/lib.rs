@@ -4,14 +4,16 @@
 //! keeps what Melt owns: the blocking `Connection` its callers use, its transaction guard, the pool and its async
 //! checkout, the three-role `Pools`, LISTEN/NOTIFY, and TLS trust. `Connection::connect_tls` and `Pool::with_tls` add
 //! TLS through `rustls`, with an explicit certificate authority and no fallback to plain text. Plain `connect` is for a
-//! trusted network only. Design: `docs/design/pg.md`.
+//! trusted network only. `ConnectOptions::from_config` reads the `MELT_DB_*` keys from a `melt_core::Config`. Design: `docs/design/pg.md`.
 
+mod config;
 mod conn;
 pub mod escape;
 mod grants;
 mod pool;
 mod tls;
 
+pub use config::CONFIG_KEYS;
 pub use conn::{ConnectOptions, Connection, Notification, PgError, Rows, Transaction};
 pub use grants::{Grants, Rights};
 pub use pool::{Pool, PoolSetError, Pooled, Pools};
