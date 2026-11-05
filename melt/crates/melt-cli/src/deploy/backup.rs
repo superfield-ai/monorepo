@@ -11,13 +11,22 @@
 //! `dead` and the `task_queue_dead_total` alert counts it (TQ-C-003). It holds nothing another task or a deploy
 //! waits for: the next window fires on its own, and the retention does not run, so the backups already kept stay.
 //!
-//! `melt deploy backup <spec.yaml>` runs one backup now, with the same code.
+//! `melt deploy backup <spec.yaml>` runs one backup now, with the same code, on the legacy launcher or the native
+//! provider.
+//!
+//! Hosting (feature melt-scheduled-backup-hosting-and-native). [`host`] is the worker loop of a deployed app's
+//! worker process: the real `melt_worker::Worker` over the API, with [`Handlers`] that route the backup task kind
+//! to [`BackupHandler`]. `melt deploy backup-worker <spec.yaml>` runs it on the native provider. The schedule sweep
+//! that fires the `cron_schedules` row runs inside the API server (`WorkerApiServer::bind_with_schedule_sweep` in
+//! `melt-queue`).
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
+use std::sync::Arc;
 
-use melt_worker::{Handler, Outcome, Task};
+use melt_worker::{Api, Cancel, Handler, Outcome, PayloadOut, Shutdown, Task, Worker, WorkerConfig};
 use serde_json::{json, Value};
 
 use super::snapshot::{self, Kind, NativeTools, Tools, KIND_BACKUP};
@@ -25,9 +34,6 @@ use super::{observe, open_runtime, Report, Spec};
 
 /// The job type of the backup task. `melt-queue` names the same value as `schedules::DB_BACKUP_JOB_TYPE`, and a
 /// test keeps the two equal.
-// No worker process in this binary hosts the handler yet (deploy.md, "Scheduled backup"), so outside the tests the
-// handler and its job type are unused.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const BACKUP_JOB_TYPE: &str = "melt.db_backup";
 /// The log of every backup run, next to the labeled snapshots.
 pub(crate) const BACKUP_LOG: &str = "backups.jsonl";
@@ -154,7 +160,6 @@ fn now_ms() -> u64 {
 
 /// The worker's handler for [`BACKUP_JOB_TYPE`] on the native provider: `tools` is the provider's tool runner. A
 /// failed backup is a terminal failure, so the task goes `dead` and is alerted on, and the next window runs anew.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) struct BackupHandler<T> {
     spec: Spec,
     tools: T,
@@ -162,7 +167,6 @@ pub(crate) struct BackupHandler<T> {
 }
 
 impl<T: NativeTools + Send + Sync> BackupHandler<T> {
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn new(spec: Spec, tools: T) -> BackupHandler<T> {
         BackupHandler {
             spec,
@@ -187,17 +191,115 @@ impl<T: NativeTools + Send + Sync> Handler for BackupHandler<T> {
     }
 }
 
+/// The handlers a worker process hosts, by job type. A task whose job type has no handler fails as terminal and
+/// names its job type, so it goes `dead` and is alerted on instead of waiting for a handler that never comes.
+#[derive(Default)]
+pub(crate) struct Handlers {
+    by_type: BTreeMap<String, Box<dyn Handler>>,
+}
+
+impl Handlers {
+    pub(crate) fn new() -> Handlers {
+        Handlers::default()
+    }
+
+    /// Host `handler` for `job_type`. A second handler for the same job type replaces the first.
+    pub(crate) fn register(mut self, job_type: &str, handler: impl Handler + 'static) -> Handlers {
+        self.by_type.insert(job_type.to_string(), Box::new(handler));
+        self
+    }
+
+    /// The job types hosted, sorted.
+    pub(crate) fn job_types(&self) -> Vec<&str> {
+        self.by_type.keys().map(String::as_str).collect()
+    }
+
+    fn unhosted(task: &Task) -> Outcome {
+        Outcome::Terminal(format!(
+            "no handler for job type {} is hosted by this worker",
+            task.job_type
+        ))
+    }
+}
+
+impl Handler for Handlers {
+    fn handle(&self, task: &Task) -> Outcome {
+        match self.by_type.get(&task.job_type) {
+            Some(h) => h.handle(task),
+            None => Handlers::unhosted(task),
+        }
+    }
+
+    fn handle_cancellable(&self, task: &Task, cancel: &Cancel) -> Outcome {
+        match self.by_type.get(&task.job_type) {
+            Some(h) => h.handle_cancellable(task, cancel),
+            None => Handlers::unhosted(task),
+        }
+    }
+
+    fn handle_with_output(&self, task: &Task, cancel: &Cancel, out: &PayloadOut<'_>) -> Outcome {
+        match self.by_type.get(&task.job_type) {
+            Some(h) => h.handle_with_output(task, cancel, out),
+            None => Handlers::unhosted(task),
+        }
+    }
+}
+
+/// Defeat-run switch of the hosting. `false` in every real caller.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct HostDefeat {
+    /// Leave the backup handler out of the worker's handlers.
+    pub unregister_backup: bool,
+}
+
+/// The handlers a backup worker hosts: [`BackupHandler`] for [`BACKUP_JOB_TYPE`], with the provider's tool runner.
+pub(crate) fn backup_handlers<T: NativeTools + Send + Sync + 'static>(
+    spec: Spec,
+    tools: T,
+    defeat: HostDefeat,
+) -> Handlers {
+    if defeat.unregister_backup {
+        return Handlers::new();
+    }
+    Handlers::new().register(BACKUP_JOB_TYPE, BackupHandler::new(spec, tools))
+}
+
+/// The worker loop of a deployed worker process: the real `melt_worker::Worker` claims through `api` and runs each
+/// task with `handlers`, until `stop` fires or the API server closes the claim gate. Then it drains.
+pub(crate) fn host<A: Api + 'static>(
+    cfg: WorkerConfig,
+    api: Arc<A>,
+    handlers: Handlers,
+    stop: &Shutdown,
+) -> melt_worker::worker::Report {
+    Worker::new(cfg, api, Arc::new(handlers)).run(stop)
+}
+
+/// Defeat-run switch of `melt deploy backup`. `false` in every real caller.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CliDefeat {
+    /// Refuse a native spec by name, as the command did before the native branch existed.
+    pub refuse_native: bool,
+}
+
 /// `melt deploy backup <spec.yaml>`: one backup now. Exit 0 when it was taken, 1 when it failed (recorded), and an
 /// `Err` (exit 2) when it was refused before anything ran.
 pub(super) fn cli(spec: &Spec) -> Result<Report, String> {
+    cli_with(spec, CliDefeat::default())
+}
+
+pub(crate) fn cli_with(spec: &Spec, defeat: CliDefeat) -> Result<Report, String> {
     if spec.snapshot.is_none() {
         return Err("this spec has no snapshot section, so it names no database to back up".into());
     }
     if spec.provider.is_some() {
-        // The native tool runner lives in native_deploy.rs. The handler takes it, and the command line does not yet.
-        return Err(
-            "melt deploy backup runs on the legacy launcher. On the native provider the backup runs as the scheduled task".into(),
-        );
+        if defeat.refuse_native {
+            return Err(
+                "melt deploy backup runs on the legacy launcher. On the native provider the backup runs as the scheduled task".into(),
+            );
+        }
+        // The native provider: the same backup, with provider jobs as its tools.
+        return crate::native_deploy::backup(spec);
     }
     let hold = open_runtime(spec, true)?;
     let rt = hold.rt();
@@ -210,7 +312,7 @@ pub(super) fn cli(spec: &Spec) -> Result<Report, String> {
     Ok(report(run(&Tools::Legacy(rt), spec)))
 }
 
-fn report(result: Result<Backup, String>) -> Report {
+pub(crate) fn report(result: Result<Backup, String>) -> Report {
     match result {
         Ok(b) => {
             let mut lines = vec![format!(
