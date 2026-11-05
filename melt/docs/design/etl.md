@@ -47,6 +47,8 @@ The list path and `fetch_item` run every request through one attempt loop, `Item
 
 Proof: `tests/fetch_item.rs` runs each rule against an in-process HTTP server on a test clock. It needs no database.
 
+Defeat run, 5 November 2026: making the loop retry a 404 (`retried_status` in `src/http.rs`) fails `a_404_fails_after_one_attempt_with_no_retry` and `the_source_and_the_one_off_call_share_the_same_policy`.
+
 ## A worker turns `store` off
 
 A database-free worker depends on melt-etl like this:
