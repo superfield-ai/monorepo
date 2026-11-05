@@ -243,6 +243,9 @@ pub struct State {
     path: PathBuf,
 }
 
+/// A step run right before a job that runs: the job's name and the report's lines. See [`Deployer::reconcile_with`].
+pub type BeforeJob<'a> = dyn FnMut(&str, &mut Vec<String>) -> Result<(), String> + 'a;
+
 /// The note a job's record carries once it ran to exit 0.
 pub const JOB_EXITED_0: &str = "exited 0";
 
@@ -1377,7 +1380,7 @@ impl<'a> Deployer<'a> {
     pub fn reconcile_with(
         &self,
         desired: &Desired,
-        before_job: &mut dyn FnMut(&str, &mut Vec<String>) -> Result<(), String>,
+        before_job: &mut BeforeJob<'_>,
     ) -> Result<Report, DeployError> {
         let mut state = State::load(&self.state_path).map_err(DeployError::Io)?;
         self.preflight(desired, state.as_ref())?;
