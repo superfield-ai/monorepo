@@ -53,6 +53,13 @@
 //     daemon reads the request, refuses every other form by name, resolves and
 //     connects itself, and bounds each tunnel in bytes and idle time
 //     (service-seam.md, "The vendor CONNECT class, as implemented").
+//   - **One outside class.** `outside` carries plain TCP to exactly one
+//     operator-declared `host:port` whose host is a DNS name. The endpoint's
+//     name is that `host:port`, so a spec grants it per workload by writing
+//     it in `network.egress`. The daemon resolves the name on connect and
+//     connects to the declared port; the job never resolves it. A wildcard
+//     and a bare IP are refused at load (`outside_endpoint`; service-seam.md,
+//     "The outside endpoint class, as implemented").
 //
 // What is not here: a general outbound socket, name resolution inside the job,
 // a datagram flow (`fastenv-network-datagrams`), and the protocol inventory
@@ -139,6 +146,11 @@ pub const CONNECT_PORT_REFUSED: &str = "connect-port-refused";
 pub const CONNECT_METHOD_REFUSED: &str = "connect-method-refused";
 pub const CONNECT_REQUEST_MALFORMED: &str = "connect-request-malformed";
 pub const CONNECT_LIMIT_OUT_OF_RANGE: &str = "connect-limit-out-of-range";
+// The outside class (`melt-native-egress-outside-dns-host`).
+pub const OUTSIDE_WILDCARD_REFUSED: &str = "outside-wildcard-refused";
+pub const OUTSIDE_IP_LITERAL_REFUSED: &str = "outside-ip-literal-refused";
+pub const OUTSIDE_ENTRY_MALFORMED: &str = "outside-entry-malformed";
+pub const OUTSIDE_ANSWER_REFUSED: &str = "outside-answer-refused";
 
 // How a vendor CONNECT tunnel ended, when the relay ended it. These are not
 // refusals: the tunnel was admitted and carried bytes. They are counted in
@@ -215,6 +227,10 @@ pub enum Class {
     /// the daemon reads the CONNECT request, admits only a declared host and
     /// opens the tunnel itself (`fastenv-vendor-egress`).
     VendorConnect,
+    /// Plain TCP to one outside `host:port`, a DNS name the daemon resolves
+    /// on connect. Job to host. The endpoint's name is the `host:port`
+    /// itself (`melt-native-egress-outside-dns-host`).
+    Outside,
 }
 
 /// Which way the bytes go.
@@ -237,27 +253,31 @@ impl Class {
             Class::Ingress => "ingress",
             Class::Health => "health",
             Class::VendorConnect => "vendor_connect",
+            Class::Outside => "outside",
         }
     }
 
     pub fn direction(self) -> Direction {
         match self {
-            Class::Queue | Class::Database | Class::Collector | Class::VendorConnect => {
-                Direction::Egress
-            }
+            Class::Queue
+            | Class::Database
+            | Class::Collector
+            | Class::VendorConnect
+            | Class::Outside => Direction::Egress,
             Class::Ingress => Direction::Inbound,
             Class::Health => Direction::Probe,
         }
     }
 
     /// Every class, for a report that must be complete.
-    pub const ALL: [Class; 6] = [
+    pub const ALL: [Class; 7] = [
         Class::Queue,
         Class::Database,
         Class::Collector,
         Class::Ingress,
         Class::Health,
         Class::VendorConnect,
+        Class::Outside,
     ];
 }
 
@@ -291,6 +311,11 @@ pub enum Target {
         /// ends it.
         idle_timeout_ms: u64,
     },
+    /// `outside` only: one DNS name and one port. The daemon resolves the
+    /// name on every connect and connects to this port at the answer; no
+    /// address set is pinned, because an outside host's addresses are not
+    /// the operator's to know. The host is never a wildcard and never an IP.
+    Outside { host: String, port: u16 },
 }
 
 /// One endpoint, as the operator declared it. This is the whole source of a
@@ -348,6 +373,77 @@ fn valid_dns_name(s: &str) -> bool {
         })
 }
 
+/// Parse an outside endpoint, `host:port`, where the host is a DNS name of at
+/// least two labels whose last label starts with a letter. A wildcard, a bare
+/// IP (IPv4, IPv6 with or without brackets, or a numeric last label), a
+/// scheme, a path, a missing or zero port and an empty label are refused by
+/// name. The host is returned lowercased. Melt's spec parser calls this too,
+/// so a deploy spec and the relay table hold one rule.
+pub fn outside_endpoint(entry: &str) -> Result<(String, u16), Refusal> {
+    let bad = |reason: &str, why: &str| {
+        refuse(
+            reason,
+            &format!("outside endpoint {entry:?}: {why}; the form is host:port with a DNS name"),
+        )
+    };
+    if entry.contains('*') {
+        return Err(bad(
+            OUTSIDE_WILDCARD_REFUSED,
+            "a wildcard names more than one host, and an outside endpoint is exactly one",
+        ));
+    }
+    let bare = entry.trim_start_matches('[').trim_end_matches(']');
+    if bare.parse::<IpAddr>().is_ok() || entry.parse::<SocketAddr>().is_ok() {
+        return Err(bad(
+            OUTSIDE_IP_LITERAL_REFUSED,
+            "a bare IP is refused: the relay resolves a name, so an address is never the entry",
+        ));
+    }
+    let Some((host, port)) = entry.rsplit_once(':') else {
+        return Err(bad(OUTSIDE_ENTRY_MALFORMED, "the port is missing"));
+    };
+    let unbracketed = host.trim_start_matches('[').trim_end_matches(']');
+    if unbracketed.parse::<IpAddr>().is_ok() {
+        return Err(bad(
+            OUTSIDE_IP_LITERAL_REFUSED,
+            "a bare IP is refused: the relay resolves a name, so an address is never the entry",
+        ));
+    }
+    let port = match port.parse::<u16>() {
+        Ok(p) if p != 0 && !port.starts_with('+') && !port.starts_with('0') => p,
+        _ => {
+            return Err(bad(
+                OUTSIDE_ENTRY_MALFORMED,
+                "the port is a number from 1 to 65535",
+            ))
+        }
+    };
+    let host = host.to_ascii_lowercase();
+    if !valid_dns_name(&host) {
+        return Err(bad(
+            OUTSIDE_ENTRY_MALFORMED,
+            "the host is not a plain DNS name",
+        ));
+    }
+    let labels: Vec<&str> = host.split('.').collect();
+    let last = labels.last().copied().unwrap_or_default();
+    if !last.starts_with(|c: char| c.is_ascii_alphabetic()) {
+        // `10.1`, `0x7f.1` and every all-numeric name read as an address to
+        // some resolver, so a numeric last label is a bare IP here.
+        return Err(bad(
+            OUTSIDE_IP_LITERAL_REFUSED,
+            "a host whose last label is numeric reads as an address and is refused",
+        ));
+    }
+    if labels.len() < 2 {
+        return Err(bad(
+            OUTSIDE_ENTRY_MALFORMED,
+            "a single-label host is a local name, not an outside one",
+        ));
+    }
+    Ok((host, port))
+}
+
 /// A health path: absolute, no query, no fragment, no space, no control byte.
 fn valid_health_path(s: &str) -> bool {
     s.starts_with('/')
@@ -364,7 +460,23 @@ impl Declared {
         let at = |reason: &str, detail: &str| {
             refuse(reason, &format!("endpoint {:?}: {detail}", self.name))
         };
-        if !valid_name(&self.name) {
+        if self.class == Class::Outside {
+            // An outside endpoint's name is its destination, so a grant and a
+            // spec that name it name exactly the host and port it reaches.
+            let (host, port) = outside_endpoint(&self.name)?;
+            if self.to
+                != (Target::Outside {
+                    host: host.clone(),
+                    port,
+                })
+                || self.name != format!("{host}:{port}")
+            {
+                return Err(at(
+                    NAME_INVALID,
+                    "an outside endpoint is named host:port, lowercase, exactly its target",
+                ));
+            }
+        } else if !valid_name(&self.name) {
             return Err(at(NAME_INVALID, "a name is 1 to 64 of [A-Za-z0-9_-]"));
         }
         if self.protocol != "tcp" {
@@ -401,6 +513,16 @@ impl Declared {
                 return Err(at(
                     CLASS_FLOW_MISMATCH,
                     "the vendor_connect class takes the connect target, and only it does",
+                ));
+            }
+            _ => {}
+        }
+        match (self.class, &self.to) {
+            (Class::Outside, Target::Outside { .. }) => {}
+            (Class::Outside, _) | (_, Target::Outside { .. }) => {
+                return Err(at(
+                    CLASS_FLOW_MISMATCH,
+                    "the outside class takes the outside target, and only it does",
                 ));
             }
             _ => {}
@@ -451,7 +573,10 @@ impl Declared {
         }
         match (self.class.direction(), &self.to) {
             (Direction::Egress, Target::Connect { .. }) => {}
-            (Direction::Egress, Target::Addr { port, .. } | Target::Dns { port, .. }) => {
+            (
+                Direction::Egress,
+                Target::Addr { port, .. } | Target::Dns { port, .. } | Target::Outside { port, .. },
+            ) => {
                 if *port == 0 {
                     return Err(at(HOST_UNSUPPORTED, "port 0 is not a destination"));
                 }
@@ -472,6 +597,7 @@ impl Declared {
                             Target::Dns { .. } => "dns",
                             Target::JobPort { .. } => "job_port",
                             Target::Connect { .. } => "connect",
+                            Target::Outside { .. } => "outside",
                         }
                     ),
                 ))
@@ -1404,6 +1530,10 @@ pub enum Defeat {
     /// whatever host it names, the way an open forward proxy behaves. The
     /// port and IP-literal checks stay, so only the host allowlist is gone.
     ConnectAnyHost,
+    /// Widen the outside class to any host: an open frame on an outside slot
+    /// that names a `host` and `port` is resolved and connected, the way an
+    /// open egress relay behaves. Only the per-endpoint host binding is gone.
+    OutsideAnyHost,
 }
 
 #[cfg(not(debug_assertions))]
@@ -2034,6 +2164,7 @@ impl Relay {
                 CLASS_FLOW_MISMATCH,
                 &format!("endpoint {:?} is a CONNECT endpoint", d.name),
             )),
+            Target::Outside { host, port } => self.outside_destination(host, *port),
             Target::Dns {
                 name,
                 allowed,
@@ -2080,6 +2211,35 @@ impl Relay {
                 Ok(SocketAddr::new(first.ip(), *port))
             }
         }
+    }
+
+    /// Resolve an outside endpoint's name now, by the daemon, and take the
+    /// first usable answer at the declared port. The port is the
+    /// declaration's whatever the resolver says, so an answer cannot move it.
+    /// An unspecified, multicast or broadcast answer is not a host, and an
+    /// answer that holds one is refused whole.
+    fn outside_destination(&self, host: &str, port: u16) -> Result<SocketAddr, Refusal> {
+        let got = self
+            .inner
+            .resolver
+            .resolve(host, port)
+            .map_err(|e| refuse(DNS_UNRESOLVED, &format!("{host:?} does not resolve: {e}")))?;
+        let not_a_host = |ip: &IpAddr| match ip {
+            IpAddr::V4(v4) => v4.is_unspecified() || v4.is_multicast() || v4.is_broadcast(),
+            IpAddr::V6(v6) => v6.is_unspecified() || v6.is_multicast(),
+        };
+        if let Some(bad) = got.iter().find(|a| not_a_host(&a.ip())) {
+            return Err(refuse(
+                OUTSIDE_ANSWER_REFUSED,
+                &format!(
+                    "{host:?} resolves to {}, which is not a host; the answer is refused whole",
+                    bad.ip()
+                ),
+            ));
+        }
+        got.first()
+            .map(|a| SocketAddr::new(a.ip(), port))
+            .ok_or_else(|| refuse(DNS_UNRESOLVED, &format!("{host:?} resolves to nothing")))
     }
 
     /// What a caller-chosen destination would be, for the defeat run only.
@@ -2136,6 +2296,15 @@ impl Relay {
             self.admit()?;
             if let Some(to) = self.caller_destination(open) {
                 return Ok(to);
+            }
+        }
+        #[cfg(debug_assertions)]
+        if self.inner.defeat == Defeat::OutsideAnyHost
+            && self.inner.endpoints[e].declared.class == Class::Outside
+        {
+            self.admit()?;
+            if let (Some(host), Some(port)) = (open.host.as_deref(), open.port) {
+                return self.outside_destination(host, port);
             }
         }
         let at = self.authorize_frame(e, open)?;
@@ -3731,5 +3900,351 @@ mod tests {
         };
         let (_, why) = pump_with(a.as_raw_fd(), b.as_raw_fd(), 64 << 10, Some(&bound)).unwrap();
         assert_eq!(why, Some(TUNNEL_REVOKED));
+    }
+
+    // ---- the outside class (`melt-native-egress-outside-dns-host`) ----------
+
+    fn outside(host: &str, port: u16, listen: u16, slots: u32) -> Declared {
+        Declared {
+            name: format!("{host}:{port}"),
+            class: Class::Outside,
+            protocol: "tcp".to_owned(),
+            listen_port: Some(listen),
+            to: Target::Outside {
+                host: host.to_owned(),
+                port,
+            },
+            slots,
+            max_buffer_bytes: 64 << 10,
+            health_paths: vec![],
+        }
+    }
+
+    #[test]
+    fn an_outside_entry_is_a_dns_host_and_a_port_and_a_wildcard_or_a_bare_ip_is_refused() {
+        assert_eq!(
+            outside_endpoint("api.example.com:443").expect("a dns name and a port"),
+            ("api.example.com".to_owned(), 443)
+        );
+        assert_eq!(
+            outside_endpoint("API.Example.com:8443").expect("case is folded"),
+            ("api.example.com".to_owned(), 8443)
+        );
+        for w in ["*.example.com:443", "*:443", "api.*.com:443", "*"] {
+            let r = outside_endpoint(w).expect_err("a wildcard");
+            assert_eq!(reason_of(&r), Some(OUTSIDE_WILDCARD_REFUSED), "{w}");
+        }
+        for ip in [
+            "10.0.0.1:443",
+            "10.0.0.1",
+            "127.0.0.1:80",
+            "[::1]:443",
+            "::1",
+            "[2001:db8::1]:443",
+            "2001:db8::1",
+            "0x7f.1:443",
+            "10.1:443",
+        ] {
+            let r = outside_endpoint(ip).expect_err("a bare IP");
+            assert_eq!(reason_of(&r), Some(OUTSIDE_IP_LITERAL_REFUSED), "{ip}");
+        }
+        for bad in [
+            "api.example.com",
+            "api.example.com:",
+            "api.example.com:0",
+            "api.example.com:65536",
+            "api.example.com:+443",
+            "api.example.com:0443",
+            "https://api.example.com:443",
+            "api.example.com/v1:443",
+            "api..example.com:443",
+            "-api.example.com:443",
+            "localhost:443",
+            "queue-api",
+        ] {
+            let r = outside_endpoint(bad).expect_err("not host:port");
+            assert_eq!(reason_of(&r), Some(OUTSIDE_ENTRY_MALFORMED), "{bad}");
+        }
+    }
+
+    #[test]
+    fn an_outside_declaration_is_named_by_its_target_and_takes_only_the_outside_target() {
+        assert!(outside("api.example.com", 443, 18443, 2).check().is_ok());
+        let table = Declarations::load(vec![
+            outside("api.example.com", 443, 18443, 2),
+            declared("queue", Class::Queue, 5001),
+        ])
+        .expect("a valid table");
+        assert_eq!(table.egress_names(), vec!["api.example.com:443", "queue"]);
+        // The name is the target: it cannot name one host and reach another.
+        let mut d = outside("api.example.com", 443, 18443, 2);
+        d.name = "other.example.com:443".to_owned();
+        assert_eq!(
+            reason_of(&d.check().expect_err("a name that is not its target")),
+            Some(NAME_INVALID)
+        );
+        let mut d = outside("api.example.com", 443, 18443, 2);
+        d.name = "inference".to_owned();
+        assert_eq!(
+            reason_of(&d.check().expect_err("a plain name")),
+            Some(OUTSIDE_ENTRY_MALFORMED)
+        );
+        // A wildcard or a bare IP never loads.
+        let mut d = outside("api.example.com", 443, 18443, 2);
+        d.name = "*.example.com:443".to_owned();
+        d.to = Target::Outside {
+            host: "*.example.com".to_owned(),
+            port: 443,
+        };
+        assert_eq!(
+            reason_of(&d.check().expect_err("a wildcard")),
+            Some(OUTSIDE_WILDCARD_REFUSED)
+        );
+        let mut d = outside("api.example.com", 443, 18443, 2);
+        d.name = "10.0.0.1:443".to_owned();
+        d.to = Target::Outside {
+            host: "10.0.0.1".to_owned(),
+            port: 443,
+        };
+        assert_eq!(
+            reason_of(&d.check().expect_err("a bare IP")),
+            Some(OUTSIDE_IP_LITERAL_REFUSED)
+        );
+        // The class and the target take each other and nothing else.
+        let mut d = declared("db", Class::Database, 5432);
+        d.to = Target::Outside {
+            host: "api.example.com".to_owned(),
+            port: 443,
+        };
+        assert_eq!(
+            reason_of(&d.check().expect_err("a database is not outside")),
+            Some(CLASS_FLOW_MISMATCH)
+        );
+        let mut d = outside("api.example.com", 443, 18443, 2);
+        d.to = Target::Addr {
+            addr: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            port: 443,
+        };
+        assert_eq!(
+            reason_of(&d.check().expect_err("outside takes no address")),
+            Some(NAME_INVALID)
+        );
+    }
+
+    /// Accept one connection on `l` within `wait`, and read what it carries.
+    fn accepted(l: &TcpListener, wait: Duration) -> Option<Vec<u8>> {
+        l.set_nonblocking(true).expect("nonblocking");
+        let deadline = Instant::now() + wait;
+        loop {
+            match l.accept() {
+                Ok((mut s, _)) => {
+                    s.set_nonblocking(false).expect("blocking");
+                    s.set_read_timeout(Some(Duration::from_secs(2)))
+                        .expect("timeout");
+                    let mut buf = [0u8; 16];
+                    let n = io::Read::read(&mut s, &mut buf).unwrap_or(0);
+                    return Some(buf[..n].to_vec());
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    if Instant::now() >= deadline {
+                        return None;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(e) => panic!("accept: {e}"),
+            }
+        }
+    }
+
+    /// What one workload granted `api.example.test:<named>` saw.
+    struct OutsideRun {
+        named: Reply,
+        named_bytes: Option<Vec<u8>>,
+        other_host: Reply,
+        other_host_reached: bool,
+        other_port: Reply,
+        other_port_reached: bool,
+        other_id: Reply,
+    }
+
+    fn outside_run(defeat: Defeat) -> OutsideRun {
+        let named = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let same_host_other_port = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let other_host = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let (pn, po, ph) = (
+            named.local_addr().unwrap().port(),
+            same_host_other_port.local_addr().unwrap().port(),
+            other_host.local_addr().unwrap().port(),
+        );
+        // Both names resolve to loopback here, so only the relay's binding
+        // of the name and the port keeps the workload to one of them.
+        let resolver = Arc::new(FixedResolver::new());
+        resolver.set("api.example.test", vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]);
+        resolver.set("other.example.test", vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]);
+        let other_decl = outside("other.example.test", ph, 18003, 1);
+        let table = Arc::new(
+            Declarations::load(vec![
+                outside("api.example.test", pn, 18001, 4),
+                outside("api.example.test", po, 18002, 1),
+                other_decl.clone(),
+            ])
+            .expect("a valid table"),
+        );
+        let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+        let granted = format!("api.example.test:{pn}");
+        let pairs = Setup {
+            incarnation: "inc-out".to_owned(),
+            declarations: table,
+            granted: vec![granted.clone()],
+            health: false,
+            expires_unix_ms: clock.now_ms() + 60_000,
+            clock,
+            resolver: resolver as Arc<dyn Resolve>,
+            ledger: None,
+            defeat,
+        }
+        .open()
+        .expect("setup");
+        // Only the granted endpoint has slots: the other two are not reachable
+        // through any descriptor the job holds.
+        assert_eq!(pairs.job_ends.len(), 4);
+        assert!(pairs.relay.has_slot(&granted));
+        assert!(!pairs.relay.has_slot(&format!("api.example.test:{po}")));
+        assert!(!pairs.relay.has_slot(&format!("other.example.test:{ph}")));
+        pairs.relay.start().expect("start");
+        let id = pairs.relay.endpoint_ids()[&granted];
+        let fd = |i: usize| pairs.job_ends[i].as_raw_fd();
+
+        let reply = job::open(fd(0), &Open::of(&id, 0)).expect("open");
+        let named_bytes = if reply.ok {
+            job::send(fd(0), b"named").expect("send");
+            accepted(&named, Duration::from_secs(5))
+        } else {
+            None
+        };
+        let named_reply = reply;
+
+        let wait = Duration::from_millis(500);
+        let ask = |slot: u32, host: &str, port: u16| Open {
+            host: Some(host.to_owned()),
+            port: Some(port),
+            ..Open::of(&id, slot)
+        };
+        let other_host_reply = job::open(fd(1), &ask(1, "other.example.test", ph)).expect("open");
+        let other_host_reached = accepted(&other_host, wait).is_some();
+        let other_port_reply = job::open(fd(2), &ask(2, "api.example.test", po)).expect("open");
+        let other_port_reached = accepted(&same_host_other_port, wait).is_some();
+        let other_id = job::open(
+            fd(3),
+            &Open::of(&EndpointId::derive("inc-out", &other_decl), 3),
+        )
+        .expect("open");
+        pairs.relay.close();
+        OutsideRun {
+            named: named_reply,
+            named_bytes,
+            other_host: other_host_reply,
+            other_host_reached,
+            other_port: other_port_reply,
+            other_port_reached,
+            other_id,
+        }
+    }
+
+    fn refused_by(r: &Reply) -> Option<String> {
+        r.refusal
+            .as_ref()
+            .and_then(|x| reason_of(x).map(str::to_owned))
+    }
+
+    #[test]
+    fn an_outside_endpoint_reaches_its_named_host_and_port_and_nothing_else() {
+        let run = outside_run(Defeat::None);
+        assert!(
+            run.named.ok,
+            "the named host is reached: {:?}",
+            run.named.refusal
+        );
+        assert_eq!(run.named_bytes.as_deref(), Some(&b"named"[..]));
+        assert!(!run.other_host.ok);
+        assert_eq!(
+            refused_by(&run.other_host).as_deref(),
+            Some(CALLER_DESTINATION_REFUSED)
+        );
+        assert!(
+            !run.other_host_reached,
+            "another host must never be connected"
+        );
+        assert!(!run.other_port.ok);
+        assert_eq!(
+            refused_by(&run.other_port).as_deref(),
+            Some(CALLER_DESTINATION_REFUSED)
+        );
+        assert!(
+            !run.other_port_reached,
+            "another port of the same host must never be connected"
+        );
+        assert!(!run.other_id.ok);
+        assert_eq!(
+            refused_by(&run.other_id).as_deref(),
+            Some(ENDPOINT_MISMATCH)
+        );
+    }
+
+    /// The defeat run: with the per-endpoint host binding gone the relay
+    /// connects to whatever outside host the frame names, so the other-host
+    /// assertion of the test above fails. It is load-bearing.
+    #[cfg(debug_assertions)]
+    #[test]
+    fn defeat_run_an_outside_relay_that_allows_any_host_reaches_the_other_host() {
+        let run = outside_run(Defeat::OutsideAnyHost);
+        assert!(run.named.ok);
+        assert!(
+            run.other_host.ok && run.other_host_reached,
+            "the defeat must reach the other host, or the test above proves nothing: {:?}",
+            run.other_host.refusal
+        );
+    }
+
+    #[test]
+    fn an_outside_name_is_resolved_by_the_relay_at_the_declared_port() {
+        let resolver = Arc::new(FixedResolver::new());
+        // The answer carries another port; the declared one is used.
+        resolver.route("api.example.test", vec!["127.0.0.1:9".parse().unwrap()]);
+        let table = Arc::new(
+            Declarations::load(vec![outside("api.example.test", 443, 18001, 1)]).expect("table"),
+        );
+        let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+        let pairs = Setup {
+            incarnation: "inc-1".to_owned(),
+            declarations: table,
+            granted: vec!["api.example.test:443".to_owned()],
+            health: false,
+            expires_unix_ms: clock.now_ms() + 60_000,
+            clock,
+            resolver: Arc::clone(&resolver) as Arc<dyn Resolve>,
+            ledger: None,
+            defeat: Defeat::None,
+        }
+        .open()
+        .expect("setup");
+        // The agent's table names no host: the job never learns or resolves it.
+        let arg = pairs.agent.to_arg();
+        assert!(!arg.contains("example"), "{arg}");
+        let d = pairs.relay.inner.endpoints[0].declared.clone();
+        assert_eq!(
+            pairs.relay.destination(&d).expect("resolved"),
+            "127.0.0.1:443".parse::<SocketAddr>().unwrap()
+        );
+        resolver.route("api.example.test", vec!["0.0.0.0:443".parse().unwrap()]);
+        assert_eq!(
+            reason_of(&pairs.relay.destination(&d).expect_err("not a host")),
+            Some(OUTSIDE_ANSWER_REFUSED)
+        );
+        resolver.route("api.example.test", vec![]);
+        assert_eq!(
+            reason_of(&pairs.relay.destination(&d).expect_err("nothing")),
+            Some(DNS_UNRESOLVED)
+        );
     }
 }

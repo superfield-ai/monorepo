@@ -2754,6 +2754,54 @@ Not implemented by this feature, and not observed:
 - A wire-level defeat switch. `Defeat::ConnectAnyHost` is a `relay::Defeat` in a
   debug build and has no `wire_server::Defeat` counterpart.
 
+### The outside endpoint class, as implemented
+
+Feature `melt-native-egress-outside-dns-host`. Code: `crates/fastenv/src/relay.rs`
+(`Class::Outside`, `Target::Outside`, `outside_endpoint`, `outside_destination`,
+`Defeat::OutsideAnyHost`). The Melt spec form is `melt/docs/design/deploy.md`,
+"Egress to an outside host".
+
+**What an operator declares.** One endpoint of class `outside` per outside host
+and port. Its name is the `host:port` itself, lowercased, and its target names
+the same host and port:
+
+```json
+{
+  "name": "api.example.com:443",
+  "class": "outside",
+  "listen_port": 18443,
+  "to": { "kind": "outside", "host": "api.example.com", "port": 443 },
+  "slots": 8,
+  "max_buffer_bytes": 65536
+}
+```
+
+- The name is the destination, so a grant and a spec that name the endpoint name
+  exactly what it reaches. A name that differs from its target is `name-invalid`.
+  The class and the target take each other and nothing else
+  (`class-flow-mismatch`).
+- `outside_endpoint` is the one rule, used at load and by Melt's spec parser. A
+  wildcard is `outside-wildcard-refused`. A bare IP, or a host whose last label is
+  numeric, is `outside-ip-literal-refused`. Any other form is
+  `outside-entry-malformed`.
+- On every connect the daemon resolves the name itself and connects to the
+  declared port at the first answer. The port in the answer is ignored. An answer
+  holding an unspecified, multicast or broadcast address is refused whole as
+  `outside-answer-refused`. No address set is pinned and no other range is
+  filtered: the operator owns which names are declared.
+- Everything else is the bounded relay's: setup-time slots per granted endpoint,
+  immutable endpoint ids, and an open frame that names a host, port or address is
+  `caller-destination-refused`.
+
+**Evidence.** Unit tier, in `relay.rs`: the parse rule, the declaration rule, a
+relay in-process with a fixture resolver that reaches the named host and is
+refused on another host and another port of the same host, and the resolution at
+the declared port. The defeat run
+`defeat_run_an_outside_relay_that_allows_any_host_reaches_the_other_host`
+honours the frame's host, and the other host is reached. No relay agent was forked,
+no `fastenv serve` ran (this host has no AppArmor grant for `fastenv-ns`), and no
+byte reached an outside host.
+
 ### The native agent host frames, as implemented
 
 Feature `ctl-native-agent-host-wire`. Code: `crates/fastenv/src/agent_wire.rs`, the dispatch in `wire_server.rs` (`agent_query`, `ServerAgentSource`, `Config::agent`), the gate entries in `socket_grant.rs`. The client is `ctl/crates/sandbox/src/native_agent_wire.rs`. Evidence: `crates/fastenv/tests/wire_agent.rs` (real server, real socket, no job) and the unit tests in `agent_wire.rs` (a scripted source and real cgroup files). Evidence is advisory.
@@ -3131,6 +3179,10 @@ destination substituted.
 | `connect-ip-literal-refused` | A CONNECT names an IPv4 or IPv6 literal. A CONNECT names a declared host                                                                                                                                                                                                                                                         |
 | `connect-port-refused`       | A CONNECT names any port but 443                                                                                                                                                                                                                                                                                                 |
 | `connect-host-not-declared`  | A CONNECT names a host the endpoint does not declare. A caller-chosen host is never admitted, and no declared host is substituted                                                                                                                                                                                                |
+| `outside-wildcard-refused`   | An `outside` endpoint or a Melt egress entry names a wildcard host                                                                                                                                                                                                                                                               |
+| `outside-ip-literal-refused` | An `outside` endpoint or a Melt egress entry names a bare IP, or a host whose last label is numeric                                                                                                                                                                                                                              |
+| `outside-entry-malformed`    | An `outside` endpoint or a Melt egress entry is not `host:port` with a DNS name of two or more labels and a port from 1 to 65535                                                                                                                                                                                                 |
+| `outside-answer-refused`     | An `outside` name resolves to an unspecified, multicast or broadcast address. The answer is refused whole                                                                                                                                                                                                                        |
 
 ### Runtime telemetry, as implemented
 
