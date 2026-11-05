@@ -1,0 +1,467 @@
+//! App ops (`WorkerApiHandler::register_app_op`) against real Postgres (`melt_runtime::testpg`) and a real
+//! `WorkerApiServer` over mutual-TLS QUIC (docs/design/scheduler.md, "App ops").
+//!
+//! - A bound worker with a live claim reaches the app's handler with its enrolled binding, the proven task id and
+//!   the JSON body.
+//! - Refusals before the handler runs: an agent type the op does not allow, no live claim (wrong token, completed
+//!   task), a claim of another worker (a certificate bound to another worker naming this worker, and another
+//!   worker naming this worker's task and token), and an unregistered op. A name that would shadow a built-in op is
+//!   refused at registration.
+//! - Defeat run: with the caller binding off, the wrong-worker case fails, because worker B reaches the handler as
+//!   worker A.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{Arc, Mutex};
+
+use melt_core::Redacted;
+use melt_data::init::{default_roles_for, run, InitPlan};
+use melt_pg::{ConnectOptions, Connection, Pool};
+use melt_queue::api::{
+    AppOpCall, AppOpError, WorkerApiHandler, WorkerApiServer, WorkerBinding, BUILT_IN_OPS,
+};
+use melt_queue::{apply, NewTask, Queue};
+use melt_quic::{BlockingClient, Identity, TraceContext, Trust};
+use melt_runtime::testpg::{shared, Scope, DATABASE, USER};
+use serde_json::{json, Value};
+
+const TENANT: &str = "tenant_a";
+const AGENT: &str = "coder";
+const OTHER_AGENT: &str = "reviewer";
+const WORKER: &str = "worker-a";
+const OP: &str = "app.page_commit";
+
+fn scratch(prefix: &str) -> PathBuf {
+    let parent = std::env::var_os("TMPDIR")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join("tmp")))
+        .unwrap_or_else(std::env::temp_dir);
+    let dir = parent.join(format!(
+        "{prefix}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn openssl(dir: &Path, args: &[&str]) {
+    let out = Command::new("openssl")
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .expect("openssl runs");
+    assert!(
+        out.status.success(),
+        "openssl {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+struct Pki {
+    dir: PathBuf,
+    ca: Vec<u8>,
+}
+
+impl Pki {
+    fn new(dir: &Path) -> Pki {
+        let dir = dir.join("pki");
+        std::fs::create_dir_all(&dir).unwrap();
+        openssl(
+            &dir,
+            &[
+                "req",
+                "-x509",
+                "-newkey",
+                "ec",
+                "-pkeyopt",
+                "ec_paramgen_curve:prime256v1",
+                "-nodes",
+                "-keyout",
+                "ca.key",
+                "-out",
+                "ca.pem",
+                "-days",
+                "2",
+                "-subj",
+                "/CN=melt-queue-app-ops-ca",
+                "-addext",
+                "basicConstraints=critical,CA:TRUE",
+                "-addext",
+                "keyUsage=critical,keyCertSign",
+            ],
+        );
+        std::fs::write(
+            dir.join("ext.cnf"),
+            "subjectAltName=IP:127.0.0.1,DNS:localhost\nbasicConstraints=CA:FALSE\n",
+        )
+        .unwrap();
+        let ca = std::fs::read(dir.join("ca.pem")).unwrap();
+        Pki { dir, ca }
+    }
+
+    fn trust(&self) -> Trust {
+        Trust::from_ca_pem(&self.ca).unwrap()
+    }
+
+    fn issue(&self, name: &str) -> Identity {
+        let (key, csr, pem) = (
+            format!("{name}.key"),
+            format!("{name}.csr"),
+            format!("{name}.pem"),
+        );
+        openssl(
+            &self.dir,
+            &[
+                "req",
+                "-newkey",
+                "ec",
+                "-pkeyopt",
+                "ec_paramgen_curve:prime256v1",
+                "-nodes",
+                "-keyout",
+                &key,
+                "-out",
+                &csr,
+                "-subj",
+                &format!("/CN={name}"),
+            ],
+        );
+        openssl(
+            &self.dir,
+            &[
+                "x509",
+                "-req",
+                "-in",
+                &csr,
+                "-CA",
+                "ca.pem",
+                "-CAkey",
+                "ca.key",
+                "-CAcreateserial",
+                "-out",
+                &pem,
+                "-days",
+                "2",
+                "-extfile",
+                "ext.cnf",
+            ],
+        );
+        Identity::from_pem(
+            &std::fs::read(self.dir.join(&pem)).unwrap(),
+            &std::fs::read(self.dir.join(&key)).unwrap(),
+        )
+        .unwrap()
+    }
+}
+
+fn opts(pg: &Scope, user: &str, pw: &str, db: &str) -> ConnectOptions {
+    ConnectOptions {
+        host: pg.host.into(),
+        port: pg.port,
+        user: user.into(),
+        password: Redacted::new(pw.into()),
+        database: db.into(),
+        timeout: Some(melt_runtime::testpg::CLIENT_TIMEOUT),
+        statement_timeout: None,
+    }
+}
+
+struct Env {
+    _pg: Scope,
+    dir: PathBuf,
+    pki: Pki,
+    queue: Arc<Queue>,
+    handler: Arc<WorkerApiHandler>,
+    server: WorkerApiServer,
+    calls: Arc<Mutex<Vec<AppOpCall>>>,
+    client: BlockingClient,
+}
+
+impl Env {
+    fn new() -> Env {
+        let pg = shared().scope();
+        let roles = default_roles_for(&pg.suffix)
+            .into_iter()
+            .map(|r| (r, Redacted::new("pw".to_string())))
+            .collect();
+        run(&InitPlan {
+            admin: opts(&pg, USER, &pg.password, DATABASE),
+            roles,
+        })
+        .unwrap();
+        apply(
+            &mut Connection::connect(&opts(&pg, USER, &pg.password, &pg.name("superfield_app")))
+                .unwrap(),
+        )
+        .unwrap();
+        let queue = Arc::new(Queue::new(Pool::new(
+            opts(&pg, &pg.name("app_rw"), "pw", &pg.name("superfield_app")),
+            4,
+        )));
+        let dir = scratch("melt-queue-app-ops");
+        let pki = Pki::new(&dir);
+        let handler = WorkerApiHandler::new(Arc::clone(&queue));
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&calls);
+        handler
+            .register_app_op(
+                OP,
+                &[AGENT],
+                Arc::new(move |call: &AppOpCall| {
+                    seen.lock().unwrap().push(call.clone());
+                    (200, json!({ "committed": call.body.get("page").cloned() }))
+                }),
+            )
+            .unwrap();
+        let worker = pki.issue("worker-a");
+        handler.enroll_worker(worker.fingerprint(), binding(AGENT, WORKER));
+        let server = WorkerApiServer::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            &pki.issue("api-server"),
+            &pki.trust(),
+            Arc::clone(&handler),
+        )
+        .unwrap();
+        let client =
+            BlockingClient::new(server.local_addr(), "localhost", &worker, &pki.trust()).unwrap();
+        Env {
+            _pg: pg,
+            dir,
+            pki,
+            queue,
+            handler,
+            server,
+            calls,
+            client,
+        }
+    }
+
+    /// Enroll another worker certificate and return a client that presents it.
+    fn enroll(&self, cert: &str, agent_type: &str, worker_id: &str) -> BlockingClient {
+        let id = self.pki.issue(cert);
+        self.handler
+            .enroll_worker(id.fingerprint(), binding(agent_type, worker_id));
+        BlockingClient::new(
+            self.server.local_addr(),
+            "localhost",
+            &id,
+            &self.pki.trust(),
+        )
+        .unwrap()
+    }
+
+    /// Enqueue one task of `agent_type` and claim it as `worker_id`. Returns `(task_id, token)`.
+    fn claimed(&self, agent_type: &str, worker_id: &str, key: &str) -> (String, String) {
+        let id = self
+            .queue
+            .enqueue(&NewTask::new(
+                agent_type,
+                "ingest_page",
+                &json!({ "k": key }),
+                key,
+            ))
+            .unwrap()
+            .id;
+        let task = self
+            .queue
+            .claim(agent_type, worker_id, 60)
+            .unwrap()
+            .unwrap();
+        assert_eq!(task.id, id);
+        (id, task.token)
+    }
+
+    fn handler_calls(&self) -> usize {
+        self.calls.lock().unwrap().len()
+    }
+}
+
+impl Drop for Env {
+    fn drop(&mut self) {
+        self.server.shutdown();
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn binding(agent_type: &str, worker_id: &str) -> WorkerBinding {
+    WorkerBinding {
+        tenant: TENANT.into(),
+        agent_type: agent_type.into(),
+        worker_id: worker_id.into(),
+        incarnation: String::new(),
+    }
+}
+
+fn request(agent_type: &str, worker_id: &str, task: &str, token: &str) -> Value {
+    json!({
+        "tenant": TENANT,
+        "agent_type": agent_type,
+        "worker_id": worker_id,
+        "incarnation": "",
+        "task_id": task,
+        "token": token,
+        "page": 7,
+    })
+}
+
+fn call(client: &BlockingClient, op: &str, req: &Value) -> (u16, Value) {
+    let r = client
+        .call(op, &TraceContext::new_root(), req.to_string().as_bytes())
+        .unwrap();
+    (
+        r.status,
+        serde_json::from_slice(&r.body).unwrap_or(Value::Null),
+    )
+}
+
+fn error_code(v: &Value) -> &str {
+    v.get("error").and_then(Value::as_str).unwrap_or("")
+}
+
+#[test]
+fn a_bound_worker_with_a_live_claim_reaches_the_handler_with_its_binding_and_task_id() {
+    let env = Env::new();
+    let (task, token) = env.claimed(AGENT, WORKER, "live");
+    let req = request(AGENT, WORKER, &task, &token);
+    let (status, body) = call(&env.client, OP, &req);
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body, json!({ "committed": 7 }));
+    let calls = env.calls.lock().unwrap().clone();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].binding, binding(AGENT, WORKER));
+    assert_eq!(calls[0].task_id, task);
+    assert_eq!(calls[0].body, req);
+}
+
+#[test]
+fn a_caller_of_an_agent_type_the_op_does_not_allow_is_refused_before_the_handler() {
+    let env = Env::new();
+    // The reviewer holds a live claim of its own task, so only the agent type check refuses it.
+    let client = env.enroll("worker-r", OTHER_AGENT, "worker-r");
+    let (task, token) = env.claimed(OTHER_AGENT, "worker-r", "reviewer-task");
+    let (status, body) = call(
+        &client,
+        OP,
+        &request(OTHER_AGENT, "worker-r", &task, &token),
+    );
+    assert_eq!(status, 403, "{body}");
+    assert_eq!(error_code(&body), "agent_type_not_allowed");
+    assert_eq!(env.handler_calls(), 0);
+}
+
+#[test]
+fn a_caller_without_a_live_claim_is_refused_before_the_handler() {
+    let env = Env::new();
+    let refused = |task: &str, token: &str, what: &str| {
+        let (status, body) = call(&env.client, OP, &request(AGENT, WORKER, task, token));
+        assert_eq!(status, 409, "{what}: {body}");
+        assert_eq!(error_code(&body), "invalid_token", "{what}");
+    };
+    let (live, _) = env.claimed(AGENT, WORKER, "wrong-token");
+    refused(&live, "00000000-0000-4000-8000-000000000001", "wrong token");
+    refused(&live, "", "no token");
+    refused("", "", "no task");
+    let (done, token) = env.claimed(AGENT, WORKER, "completed");
+    env.queue.start(&done, &token).unwrap();
+    env.queue.submitting(&done, &token).unwrap();
+    env.queue.complete(&done, &token).unwrap();
+    refused(&done, &token, "completed task");
+    assert_eq!(env.handler_calls(), 0);
+}
+
+/// Worker B uses worker A's live claim, first naming itself, then naming worker A. Returns why the API let B reach
+/// the handler, if it did.
+fn wrong_worker_case(env: &Env) -> Result<(), String> {
+    let (task, token) = env.claimed(AGENT, WORKER, "foreign");
+    let other = env.enroll("worker-b", AGENT, "worker-b");
+    let (status, body) = call(&other, OP, &request(AGENT, "worker-b", &task, &token));
+    if (status, error_code(&body)) != (409, "invalid_token") {
+        return Err(format!(
+            "B as itself: expected 409 invalid_token, got {status} {body}"
+        ));
+    }
+    let (status, body) = call(&other, OP, &request(AGENT, WORKER, &task, &token));
+    if (status, error_code(&body)) != (403, "worker_mismatch") {
+        return Err(format!(
+            "B as A: expected 403 worker_mismatch, got {status} {body}"
+        ));
+    }
+    if env.handler_calls() != 0 {
+        return Err("the handler ran for worker B".into());
+    }
+    Ok(())
+}
+
+#[test]
+fn a_claim_of_another_worker_is_refused_before_the_handler() {
+    let env = Env::new();
+    wrong_worker_case(&env).unwrap();
+}
+
+#[test]
+fn defeat_run_without_the_caller_binding_the_wrong_worker_case_fails() {
+    let env = Env::new();
+    env.handler.set_enforce_caller_binding(false);
+    let err = wrong_worker_case(&env)
+        .expect_err("with the caller binding off, the wrong-worker case must fail");
+    // Worker B reaches the handler as worker A.
+    assert!(err.contains("B as A") && err.contains("got 200"), "{err}");
+}
+
+#[test]
+fn an_app_op_cannot_shadow_a_built_in_op_or_take_a_reserved_or_invalid_name() {
+    let env = Env::new();
+    let noop = || -> Arc<melt_queue::api::AppOpFn> { Arc::new(|_: &AppOpCall| (200, json!({}))) };
+    for name in BUILT_IN_OPS
+        .iter()
+        .copied()
+        .chain(["worker.export", "scheduler.extra"])
+    {
+        assert_eq!(
+            env.handler.register_app_op(name, &[AGENT], noop()),
+            Err(AppOpError::Reserved(name.to_string())),
+            "{name}"
+        );
+    }
+    for name in ["", "App.op", "1op", "app op", &"a".repeat(65)] {
+        assert_eq!(
+            env.handler.register_app_op(name, &[AGENT], noop()),
+            Err(AppOpError::InvalidName(name.to_string())),
+            "{name:?}"
+        );
+    }
+    assert_eq!(
+        env.handler.register_app_op(OP, &[AGENT], noop()),
+        Err(AppOpError::Duplicate(OP.to_string()))
+    );
+    assert_eq!(
+        env.handler.register_app_op("app.other", &[], noop()),
+        Err(AppOpError::InvalidAgentTypes)
+    );
+    // A built-in op still runs its own code: worker.claim answers as a claim, never as the app's handler.
+    let (status, body) = call(
+        &env.client,
+        "worker.claim",
+        &json!({ "tenant": TENANT, "agent_type": AGENT, "worker_id": WORKER, "incarnation": "" }),
+    );
+    assert_ne!(status, 404, "{body}");
+    assert_eq!(env.handler_calls(), 0);
+}
+
+#[test]
+fn an_unregistered_op_still_answers_unsupported_op() {
+    let env = Env::new();
+    let (task, token) = env.claimed(AGENT, WORKER, "unregistered");
+    let (status, body) = call(
+        &env.client,
+        "app.not_registered",
+        &request(AGENT, WORKER, &task, &token),
+    );
+    assert_eq!(status, 404, "{body}");
+    assert_eq!(error_code(&body), "unsupported_op");
+    assert_eq!(env.handler_calls(), 0);
+}

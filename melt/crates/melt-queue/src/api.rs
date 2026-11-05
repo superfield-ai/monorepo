@@ -22,6 +22,12 @@
 //! proof (through one shared helper), and the same bound, before it sends a byte. Mid-stream it re-checks the claim,
 //! counts the bytes against the declared length and hashes them. A lost claim, an overrun, or a length or SHA-256
 //! mismatch at the end resets the stream, so the worker's read fails.
+//!
+//! App ops ([`WorkerApiHandler::register_app_op`]) let an app serve its own buffered operations to a database-free
+//! worker. Melt binds the caller with the same `authorize_worker_call` as every built-in worker op, refuses an agent
+//! type the op does not allow, and runs the same live-claim proof as both payload directions, all before the app's
+//! handler runs. The handler gets the bound [`WorkerBinding`], the proven task id and the JSON body. A name can
+//! never shadow a built-in op, and an unregistered name still answers `404 unsupported_op`.
 
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
@@ -67,6 +73,77 @@ pub const OP_AUDIT: &str = "worker.audit";
 pub const OP_PAYLOAD: &str = "worker.payload";
 /// The streamed payload read, API server to worker (`crate::payload`). Its reply is streamed, never buffered.
 pub const OP_PAYLOAD_READ: &str = "worker.payload_read";
+
+/// Every built-in op. An app op may not take one of these names.
+pub const BUILT_IN_OPS: &[&str] = &[
+    OP_REGISTER,
+    OP_ACTIVITY,
+    OP_CLAIM,
+    OP_DRAIN,
+    OP_FINISH,
+    OP_WAKE,
+    OP_PENDING,
+    OP_WORKERS,
+    OP_IDLE,
+    OP_START,
+    OP_HEARTBEAT,
+    OP_SUBMITTING,
+    OP_COMPLETE,
+    OP_FAIL,
+    OP_AUDIT,
+    OP_PAYLOAD,
+    OP_PAYLOAD_READ,
+];
+
+/// Name prefixes kept for Melt's own ops, present and future. An app op may not start with one.
+pub const RESERVED_OP_PREFIXES: &[&str] = &["worker.", "scheduler."];
+
+/// What an app op handler receives once Melt has bound the caller and proven its claim.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AppOpCall {
+    /// The caller's enrolled binding, from its certificate, never from the request body.
+    pub binding: WorkerBinding,
+    /// The task whose live claim the caller proved with `task_id` and `token`.
+    pub task_id: String,
+    /// The whole JSON request body, as the worker sent it.
+    pub body: Value,
+}
+
+/// An app op handler. It returns the reply status and JSON body.
+pub type AppOpFn = dyn Fn(&AppOpCall) -> (u16, Value) + Send + Sync;
+
+/// Why [`WorkerApiHandler::register_app_op`] refused a registration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AppOpError {
+    /// The name is a built-in op or starts with a reserved prefix.
+    Reserved(String),
+    /// The name is not `[a-z][a-z0-9_.-]{0,63}`.
+    InvalidName(String),
+    /// An app op with this name is already registered.
+    Duplicate(String),
+    /// No agent type, or one that is not a valid agent type.
+    InvalidAgentTypes,
+}
+
+impl std::fmt::Display for AppOpError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            AppOpError::Reserved(n) => write!(f, "app op {n:?} would shadow a built-in op"),
+            AppOpError::InvalidName(n) => write!(f, "app op name {n:?} is not valid"),
+            AppOpError::Duplicate(n) => write!(f, "app op {n:?} is already registered"),
+            AppOpError::InvalidAgentTypes => {
+                write!(f, "an app op needs one or more valid agent types")
+            }
+        }
+    }
+}
+
+impl std::error::Error for AppOpError {}
+
+struct AppOp {
+    agent_types: HashSet<String>,
+    handler: Arc<AppOpFn>,
+}
 
 /// Enrolled identity bound to a worker replica's mTLS certificate fingerprint.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -134,6 +211,7 @@ pub struct WorkerApiHandler {
     rejected_calls: AtomicU64,
     reconnect_snapshots: AtomicU64,
     payload: PayloadState,
+    app_ops: RwLock<HashMap<String, AppOp>>,
 }
 
 /// The `worker.payload` side of the handler.
@@ -238,6 +316,7 @@ impl WorkerApiHandler {
             rejected_calls: AtomicU64::new(0),
             reconnect_snapshots: AtomicU64::new(0),
             payload: PayloadState::default(),
+            app_ops: RwLock::new(HashMap::new()),
         }
     }
 
@@ -615,11 +694,88 @@ impl WorkerApiHandler {
                 400,
                 json!({ "error": "streamed_op", "message": "payload operations are streamed" }),
             ),
-            _ => json_response(
+            op => self.handle_app_op(&peer, &scope, op, req),
+        }
+    }
+
+    /// Register an app op: a buffered worker op that Melt dispatches to `handler` after it binds the caller, checks
+    /// the bound agent type is one of `agent_types`, and proves the caller holds the live claim of the request's
+    /// `task_id` with its `token`. The name may not be a built-in op or start with a reserved prefix
+    /// ([`BUILT_IN_OPS`], [`RESERVED_OP_PREFIXES`]). Call it before the server serves.
+    pub fn register_app_op(
+        &self,
+        name: &str,
+        agent_types: &[&str],
+        handler: Arc<AppOpFn>,
+    ) -> Result<(), AppOpError> {
+        if BUILT_IN_OPS.contains(&name) || RESERVED_OP_PREFIXES.iter().any(|p| name.starts_with(p))
+        {
+            return Err(AppOpError::Reserved(name.to_string()));
+        }
+        if !valid_app_op_name(name) {
+            return Err(AppOpError::InvalidName(name.to_string()));
+        }
+        if agent_types.is_empty() || !agent_types.iter().all(|t| valid_agent_type(t)) {
+            return Err(AppOpError::InvalidAgentTypes);
+        }
+        let mut ops = self.app_ops.write().unwrap_or_else(|p| p.into_inner());
+        if ops.contains_key(name) {
+            return Err(AppOpError::Duplicate(name.to_string()));
+        }
+        ops.insert(
+            name.to_string(),
+            AppOp {
+                agent_types: agent_types.iter().map(|t| t.to_string()).collect(),
+                handler,
+            },
+        );
+        Ok(())
+    }
+
+    /// Serve one app op. Every refusal comes before the app's handler runs, in this order: an unregistered name
+    /// (`404 unsupported_op`), the caller binding (`401`/`403`, as for every built-in worker op), an agent type the
+    /// op does not allow (`403 agent_type_not_allowed`), and the live-claim proof (`409 invalid_token`).
+    fn handle_app_op(
+        &self,
+        peer: &Peer,
+        scope: &WorkerBinding,
+        op: &str,
+        req: Value,
+    ) -> (u16, Vec<u8>) {
+        let Some((agent_types, handler)) = self
+            .app_ops
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(op)
+            .map(|o| (o.agent_types.clone(), Arc::clone(&o.handler)))
+        else {
+            return json_response(
                 404,
                 json!({ "error": "unsupported_op", "message": "unknown worker API operation" }),
-            ),
+            );
+        };
+        let bound = match self.authorize_worker_call(peer, scope, !scope.incarnation.is_empty()) {
+            Ok(b) => b,
+            Err(resp) => return resp,
+        };
+        if !agent_types.contains(&bound.agent_type) {
+            return self.reject(
+                403,
+                "agent_type_not_allowed",
+                "this operation is not offered to the caller's agent type",
+            );
         }
+        let task_id = str_field(&req, "task_id");
+        let token = str_field(&req, "token");
+        if let Err(resp) = self.prove_payload_claim(&bound, &task_id, &token) {
+            return resp;
+        }
+        let (status, body) = handler(&AppOpCall {
+            binding: bound,
+            task_id,
+            body: req,
+        });
+        json_response(status, body)
     }
 
     fn handle_register(&self, peer: &Peer, scope: &WorkerBinding, req: &Value) -> (u16, Vec<u8>) {
@@ -1409,8 +1565,8 @@ struct OpenRead<'a> {
 }
 
 impl WorkerApiHandler {
-    /// The one claim proof both payload directions run: `token` is the live claim of `task_id`, held by the bound
-    /// worker (and incarnation). Refused with `409 invalid_token`, or `503` when the database is unavailable.
+    /// The one claim proof both payload directions and every app op run: `token` is the live claim of `task_id`,
+    /// held by the bound worker (and incarnation). Refused with `409 invalid_token`, or `503` when the database is unavailable.
     fn prove_payload_claim(
         &self,
         bound: &WorkerBinding,
@@ -1732,6 +1888,17 @@ fn valid_tenant(s: &str) -> bool {
         && s.len() <= 64
         && s.bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'))
+}
+
+/// An app op name: a lowercase letter, then at most 63 of `[a-z0-9_.-]`.
+fn valid_app_op_name(s: &str) -> bool {
+    let b = s.as_bytes();
+    !b.is_empty()
+        && b.len() <= 64
+        && b[0].is_ascii_lowercase()
+        && b.iter().all(|c| {
+            c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'_' | b'.' | b'-')
+        })
 }
 
 fn is_sha256_hex(s: &str) -> bool {
