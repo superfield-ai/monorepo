@@ -150,8 +150,9 @@ impl InferenceRequest {
     }
 
     /// Checks the base64 documents against `limits`, the provider's, or refuses them by name when the provider
-    /// declares none. Runs before anything is reserved, loaded or sent.
-    pub(crate) fn check_documents(
+    /// declares none. Runs before anything is reserved, loaded or sent. `InferenceClient::check` runs it with the
+    /// client's provider, so prefer that one: it also checks the mode and the request's shape.
+    pub fn check_documents(
         &self,
         provider: &'static str,
         limits: Option<DocumentLimits>,

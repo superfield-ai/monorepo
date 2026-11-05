@@ -201,7 +201,7 @@ async fn run_suite<P: Provider + Clone>(provider: P) {
 
 #[tokio::test]
 async fn the_reference_adapter_conforms() {
-    run_suite(ReferenceProvider).await;
+    run_suite(ReferenceProvider::new()).await;
 }
 
 #[cfg(feature = "bought-adapter")]

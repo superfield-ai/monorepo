@@ -59,6 +59,14 @@ pub enum InferenceError {
     TooLarge,
     /// A batch call failed for a reason the batch protocol names (an unknown batch, polling gave up).
     Batch(String),
+    /// One batch item failed the request check, so the whole batch was refused before anything was reserved or
+    /// sent. `index` is the item's position in the submitted list, `custom_id` its key, and `error` what the check
+    /// returned for it. `kind()` is the inner error's kind.
+    BatchItem {
+        index: usize,
+        custom_id: String,
+        error: Box<InferenceError>,
+    },
 }
 
 impl InferenceError {
@@ -83,6 +91,7 @@ impl InferenceError {
             InferenceError::Transport { .. } => "inference.transport",
             InferenceError::TooLarge => "inference.too_large",
             InferenceError::Batch(_) => "inference.batch",
+            InferenceError::BatchItem { error, .. } => error.kind(),
         }
     }
 }
@@ -148,6 +157,11 @@ impl fmt::Display for InferenceError {
             }
             InferenceError::TooLarge => write!(f, "response body too large"),
             InferenceError::Batch(m) => write!(f, "batch: {m}"),
+            InferenceError::BatchItem {
+                index,
+                custom_id,
+                error,
+            } => write!(f, "batch item {index} ({custom_id:?}): {error}"),
         }
     }
 }

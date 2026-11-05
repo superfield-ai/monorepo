@@ -205,9 +205,11 @@ impl InferenceClient {
         }
     }
 
-    /// The checks that run before anything is reserved: the request is well formed and the provider declares its
-    /// mode.
-    fn check(&self, req: &InferenceRequest) -> Result<(), InferenceError> {
+    /// The checks `call` and `submit_batch` run on every request before anything is reserved, loaded or sent: the
+    /// request is well formed, the provider declares its mode, and its base64 documents fit the provider's configured
+    /// limits (`Capabilities::base64_documents`). It is this exact check, so an app can pre-screen one request, or
+    /// each batch item, without repeating the counting rule. It touches no ledger, key or network.
+    pub fn check(&self, req: &InferenceRequest) -> Result<(), InferenceError> {
         req.validate()?;
         let caps = self.provider.capabilities();
         let supported = match req.mode {
@@ -497,13 +499,17 @@ impl InferenceClient {
         }
         let mut seen = BTreeSet::new();
         let mut estimates = Vec::with_capacity(items.len());
-        for (id, req) in &items {
+        for (index, (id, req)) in items.iter().enumerate() {
             if !seen.insert(id.as_str()) {
                 return Err(InferenceError::InvalidRequest(format!(
                     "item id {id:?} repeats"
                 )));
             }
-            self.check(req)?;
+            self.check(req).map_err(|error| InferenceError::BatchItem {
+                index,
+                custom_id: id.clone(),
+                error: Box::new(error),
+            })?;
             estimates.push((id.clone(), self.estimate(req)));
         }
         let wire = self.provider.encode_batch(&items)?;

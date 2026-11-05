@@ -97,7 +97,7 @@ async fn a_timeout_is_typed_and_bounded_by_the_budget() {
         .build();
     let c = InferenceClient::new(
         http,
-        ReferenceProvider,
+        ReferenceProvider::new(),
         StaticKey(ApiKey::new(SENTINEL_KEY)),
         cfg,
     );
