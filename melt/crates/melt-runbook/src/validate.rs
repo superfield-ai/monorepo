@@ -3,7 +3,7 @@
 //! Every problem is reported, not just the first, so an author fixes a file in one pass. The rules that make the
 //! dev, then ci, then stage, then prod promotion chain a rule instead of a habit live here: a runbook that skips an
 //! environment, names a host, carries an inline secret, or drops a step of its kind's catalog does not validate.
-//! The kind comes from the runbook's name (`catalog::RunbookKind::of_runbook`). Only an upgrade may touch prod.
+//! The kind comes from the runbook's name (`catalog::RunbookKind::of_runbook`). Only an upgrade or an operation may touch prod.
 
 use crate::catalog::{self, ControlStep, RequiredStep, RunbookKind};
 use crate::cmd::split_command;
@@ -32,6 +32,7 @@ const META_KEYS: &[&str] = &[
     "MELT_TTL_HOURS",
     "MELT_ARTIFACTS",
     "MELT_RETRY",
+    "MELT_TARGET",
 ];
 const MAX_STEPS: usize = 200;
 
@@ -230,9 +231,23 @@ fn check_meta(ctx: &mut Ctx<'_>, step: &Step, receipt_cap: Option<u32>) -> Optio
         _ => {}
     }
     if kind != Kind::Gate && !cmd.trim().is_empty() {
-        if let Err(error) = split_command(cmd) {
-            ctx.bad(format!("MELT_CMD is invalid: {}", error.0));
+        match split_command(cmd) {
+            Err(error) => ctx.bad(format!("MELT_CMD is invalid: {}", error.0)),
+            Ok(words) => {
+                let program = words[0].rsplit('/').next().unwrap_or("");
+                if matches!(program, "ssh" | "scp" | "sftp") {
+                    ctx.bad("MELT_CMD may not call ssh itself. Set MELT_TARGET: host, and the node's configuration names the host and the identity");
+                }
+            }
         }
+    }
+    match step.env.get("MELT_TARGET").map(String::as_str) {
+        None | Some("runner") => {}
+        Some("host") if kind == Kind::Gate => {
+            ctx.bad("a gate waits for a person. It has no MELT_TARGET")
+        }
+        Some("host") => {}
+        Some(other) => ctx.bad(format!("MELT_TARGET must be runner or host, not {other:?}")),
     }
     if kind == Kind::Receipt {
         if step
@@ -360,14 +375,16 @@ pub fn validate(flow: &Flow) -> Vec<Violation> {
                 envs.iter().map(|e| e.name()).collect::<Vec<_>>().join(", ")
             ));
         }
-        if envs.contains(&Env::Prod) {
+        if envs.contains(&Env::Prod) && !runbook_kind.may_touch_production() {
             top.bad(format!(
-                "a {} runbook may not touch prod. Only an upgrade may",
+                "a {} runbook may not touch prod. Only an upgrade or an operation may",
                 runbook_kind.name()
             ));
         }
         match envs.iter().next() {
-            Some(&env) if envs.len() == 1 && env != Env::Prod => {
+            Some(&env)
+                if envs.len() == 1 && (env != Env::Prod || runbook_kind.may_touch_production()) =>
+            {
                 catalog::required_steps(runbook_kind, env)
             }
             _ => Vec::new(),
@@ -509,10 +526,11 @@ pub fn validate(flow: &Flow) -> Vec<Violation> {
         return all;
     };
 
-    // Every added production step runs after the fixed human cutover gate.
+    // Every added production step of an upgrade runs after the fixed human cutover gate.
     // Otherwise a custom run step can bypass the catalog's ordering rules.
     for step in &flow.steps {
-        if step_env.get(step.id.as_str()) == Some(&Env::Prod)
+        if runbook_kind == RunbookKind::Upgrade
+            && step_env.get(step.id.as_str()) == Some(&Env::Prod)
             && catalog::find(&step.id).is_none()
             && !closure[&step.id].contains(ControlStep::AuthorizeCutover.id())
         {
@@ -521,6 +539,10 @@ pub fn validate(flow: &Flow) -> Vec<Violation> {
                 message: "added production steps must come after prod:authorize-cutover".into(),
             });
         }
+    }
+
+    if runbook_kind == RunbookKind::Operation {
+        check_operation(flow, &step_env, &step_kind, &closure, &mut all);
     }
 
     // Catalog ordering inside an environment.
@@ -571,4 +593,59 @@ pub fn validate(flow: &Flow) -> Vec<Violation> {
         }
     }
     all
+}
+
+/// An operation: a gate a person approves, then the app's run steps, then a check. Every run step comes after the
+/// gate and before the check. On prod every step that reaches the host comes after the gate too, so nothing touches a
+/// production host before a person approved it.
+fn check_operation(
+    flow: &Flow,
+    step_env: &BTreeMap<&str, Env>,
+    step_kind: &BTreeMap<&str, Kind>,
+    closure: &HashMap<String, BTreeSet<String>>,
+    all: &mut Vec<Violation>,
+) {
+    // A mixed-environment operation was already refused. Without one environment there is no gate to order against.
+    let envs: BTreeSet<Env> = step_env.values().copied().collect();
+    let [env] = envs.into_iter().collect::<Vec<_>>()[..] else {
+        return;
+    };
+    let gate = format!("{}:{}", env.name(), catalog::OPERATION_GATE);
+    let check = format!("{}:{}", env.name(), catalog::OPERATION_CHECK);
+    let runs: Vec<&Step> = flow
+        .steps
+        .iter()
+        .filter(|s| step_kind.get(s.id.as_str()) == Some(&Kind::Run))
+        .collect();
+    if runs.is_empty() {
+        all.push(Violation {
+            step: None,
+            message: format!("an operation needs at least one run step between {gate} and {check}"),
+        });
+    }
+    let after_gate = |s: &Step| closure.get(&s.id).is_some_and(|c| c.contains(&gate));
+    for s in &runs {
+        if !after_gate(s) {
+            all.push(Violation {
+                step: Some(s.id.clone()),
+                message: format!("an operation's run step must come after {gate}"),
+            });
+        }
+        if closure.get(&check).is_some_and(|c| !c.contains(&s.id)) {
+            all.push(Violation {
+                step: Some(check.clone()),
+                message: format!("must come after the run step {}", s.id),
+            });
+        }
+    }
+    if env == Env::Prod {
+        for s in flow.steps.iter().filter(|s| s.on_host() && !after_gate(s)) {
+            all.push(Violation {
+                step: Some(s.id.clone()),
+                message: format!(
+                    "a prod step that reaches the host must come after {gate}, so a person approves first"
+                ),
+            });
+        }
+    }
 }
