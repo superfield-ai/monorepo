@@ -76,13 +76,17 @@ fn job_root() -> Integrations {
 }
 
 fn start() -> Option<NativeHarness> {
+    start_with(Workload::default())
+}
+
+fn start_with(workload: Workload) -> Option<NativeHarness> {
     let opts = NativeOptions {
         server: Options {
             launcher: launcher(),
             parent: parent(),
             integrations: job_root(),
         },
-        workload: Workload::default(),
+        workload,
         client: Some(PathBuf::from(env!("CARGO_BIN_EXE_fastenv-line-client"))),
         authorized_image: None,
     };
@@ -241,6 +245,54 @@ fn native_provider_runs_the_native_service_catalog_at_grant_tier_where_the_host_
     // The profile the server advertises: its positive cases with bodies run against it, not only
     // the refusals, and report whatever the server did.
     check_run(&h, "native-worker");
+}
+
+const LIFECYCLE: &str = "lifecycle-generations-and-incarnations";
+
+/// The outcome of one case in a `native-worker` run against `h`.
+fn worker_case(h: &NativeHarness, case: &str) -> Outcome {
+    let run = h.run("native-worker");
+    run.report
+        .results
+        .iter()
+        .find(|r| r.id == case)
+        .unwrap_or_else(|| panic!("{case} is in the native-worker run"))
+        .outcome
+        .clone()
+}
+
+/// The default workload declares every limit the server's admission requires, so the server
+/// admits the lifecycle case's prepare and the case runs to the end.
+#[test]
+fn the_default_workload_passes_the_lifecycle_case_at_grant_tier_where_the_host_allows() {
+    let w = Workload::default();
+    assert!(w.limits.memory_bytes.is_some_and(|n| n > 0));
+    assert!(w.limits.pids.is_some_and(|n| n > 0));
+    assert!(w.limits.disk_bytes.is_some_and(|n| n > 0));
+    assert!(w.limits.cpus.is_some_and(|n| n > 0.0));
+    let Some(h) = start_with(w) else { return };
+    let out = worker_case(&h, LIFECYCLE);
+    println!("{LIFECYCLE}: {out:?}");
+    assert!(
+        matches!(out, Outcome::Asserted { .. }),
+        "{LIFECYCLE} passes against the Native provider: {out:?}"
+    );
+}
+
+/// The defeat run: the default workload with its memory limit dropped again. The server refuses
+/// prepare naming the limit, and the case fails there.
+#[test]
+fn defeat_a_workload_with_no_memory_limit_fails_the_lifecycle_case_at_prepare() {
+    let mut w = Workload::default();
+    w.limits.memory_bytes = None;
+    let Some(h) = start_with(w) else { return };
+    let out = worker_case(&h, LIFECYCLE);
+    println!("{LIFECYCLE}: {out:?}");
+    assert!(
+        matches!(&out, Outcome::Failed { reason }
+            if reason.contains("prepare") && reason.contains("limits.memory_bytes")),
+        "with no memory limit {LIFECYCLE} fails at prepare naming the limit: {out:?}"
+    );
 }
 
 // ---- the defeat run ----------------------------------------------------------------------------
