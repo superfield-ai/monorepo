@@ -143,7 +143,9 @@ fn audit(tx: &mut melt_pg::Transaction<'_>, id: &str, action: &str) -> Result<()
 }
 
 fn fault() -> QueueError {
-    QueueError::Pg(PgError::Protocol("injected fault after the schedule write".into()))
+    QueueError::Pg(PgError::Protocol(
+        "injected fault after the schedule write".into(),
+    ))
 }
 
 #[test]
