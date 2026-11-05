@@ -41,6 +41,11 @@ pub const SCHEDULE_DDL: &str = "CREATE TABLE IF NOT EXISTS cron_schedules (
 pub const SCHEDULE_INDEX_DDL: &str =
     "CREATE INDEX IF NOT EXISTS cron_schedules_due ON cron_schedules (next_fire_at) WHERE enabled";
 
+/// The job type of Melt's scheduled database backup (`melt/docs/design/deploy.md`, "Scheduled backup"). A schedule
+/// with this job type fires one backup task per window. The worker that serves the schedule's agent type runs it with
+/// `melt-cli`'s backup handler, which names the same value.
+pub const DB_BACKUP_JOB_TYPE: &str = "melt.db_backup";
+
 /// Most due schedules one tick fires. The rest wait for the next tick.
 pub const MAX_PER_TICK: usize = 500;
 /// The longest interval [`run_sweep_loop`] accepts. A zero interval is refused too.
@@ -568,6 +573,11 @@ mod tests {
         for bad in ["", "   ", "a\nb", &"x".repeat(257)] {
             assert!(!valid_created_by(bad), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn the_backup_job_type_is_a_valid_job_type() {
+        assert!(valid_job_type(DB_BACKUP_JOB_TYPE));
     }
 
     #[test]
