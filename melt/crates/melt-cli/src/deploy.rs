@@ -806,8 +806,7 @@ fn parse_snapshot(v: &Value) -> Result<SnapshotSpec, String> {
         };
         let volume = need(volume, "volume")?;
         let volume_dir = PathBuf::from(need(volume_dir, "volume_dir")?);
-        let port = port
-            .ok_or_else(|| need(None, "port").unwrap_err())?;
+        let port = port.ok_or_else(|| need(None, "port").unwrap_err())?;
         let port = Some(port)
             .filter(|p| (1..=65535).contains(p))
             .ok_or("snapshot: port must be a number from 1 to 65535")? as u16;
@@ -1190,7 +1189,11 @@ impl Spec {
         let Some(c) = &self.fastenv else {
             return Ok(());
         };
-        let layout = self.jobs.iter().chain(&self.services).find(|w| w.layout.is_some());
+        let layout = self
+            .jobs
+            .iter()
+            .chain(&self.services)
+            .find(|w| w.layout.is_some());
         match (layout, &c.registry) {
             (Some(w), None) => Err(format!(
                 "{} {}: layout on the native provider is imported into the node registry, so it needs fastenv.registry (http://name[:port])",
@@ -1325,7 +1328,12 @@ impl Spec {
                 s.service
             ));
         }
-        if self.jobs.iter().chain(&self.services).any(|w| w.name == tool) {
+        if self
+            .jobs
+            .iter()
+            .chain(&self.services)
+            .any(|w| w.name == tool)
+        {
             return Err(format!(
                 "snapshot: the name {tool} is the snapshot's tool job, and a job or service of this spec uses it"
             ));

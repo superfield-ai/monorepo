@@ -236,7 +236,12 @@ impl Registry {
     /// layout pushes nothing under a wrong name. A blob the registry already holds is not sent again. No tag is
     /// ever written: the image is reached by `repository@digest` only. Used by a native `melt deploy` to import a
     /// `layout` into the node registry (`docs/design/deploy.md`, "Native replacements").
-    pub fn push_layout(&self, dir: &std::path::Path, repository: &str, digest: &Digest) -> Result<()> {
+    pub fn push_layout(
+        &self,
+        dir: &std::path::Path,
+        repository: &str,
+        digest: &Digest,
+    ) -> Result<()> {
         if !dir.join("oci-layout").is_file() {
             return Err(Error::Invalid(format!(
                 "{} is not an OCI image layout (no oci-layout file)",
@@ -277,10 +282,9 @@ impl Registry {
         let v: serde_json::Value = serde_json::from_slice(&bytes)
             .map_err(|e| Error::Invalid(format!("manifest {digest} is not JSON: {e}")))?;
         let digest_of = |d: &serde_json::Value| -> Result<Digest> {
-            let text = d
-                .get("digest")
-                .and_then(|x| x.as_str())
-                .ok_or_else(|| Error::Invalid(format!("manifest {digest}: a descriptor names no digest")))?;
+            let text = d.get("digest").and_then(|x| x.as_str()).ok_or_else(|| {
+                Error::Invalid(format!("manifest {digest}: a descriptor names no digest"))
+            })?;
             Digest::parse(text).map_err(|e| Error::Invalid(format!("manifest {digest}: {e}")))
         };
         if let Some(children) = v.get("manifests").and_then(|m| m.as_array()) {
@@ -292,7 +296,12 @@ impl Registry {
                 .get("config")
                 .ok_or_else(|| Error::Invalid(format!("manifest {digest} has no config")))?;
             let mut blobs = vec![digest_of(config)?];
-            for l in v.get("layers").and_then(|l| l.as_array()).into_iter().flatten() {
+            for l in v
+                .get("layers")
+                .and_then(|l| l.as_array())
+                .into_iter()
+                .flatten()
+            {
                 blobs.push(digest_of(l)?);
             }
             for b in &blobs {

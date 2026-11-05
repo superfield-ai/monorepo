@@ -41,7 +41,12 @@ pub(crate) const TARGET: &str = "/run/snapshot";
 /// volume mounted at [`TARGET`], that must exit 0 within the section's `timeout_secs`. Built in `native_deploy.rs`.
 pub(crate) trait NativeTools {
     /// Run `command` (a program of the database's image and its arguments) with `env` to exit 0.
-    fn run(&self, command: Vec<String>, env: Vec<(String, String)>, what: &str) -> Result<(), String>;
+    fn run(
+        &self,
+        command: Vec<String>,
+        env: Vec<(String, String)>,
+        what: &str,
+    ) -> Result<(), String>;
     /// Whether the database service runs and its readiness probe passes, as the provider observes it.
     fn db_healthy(&self) -> Result<bool, String>;
 }
@@ -533,15 +538,36 @@ fn run_restore(
         db.write_private(&dir.join(".pgpass"), &db.pgpass(&db.password()?))?;
         db.write_private(&dir.join("prepare.sql"), &prepare)?;
         db.write_private(&dir.join("swap.sql"), &swap)?;
-        db.run(tools, dir, &target, "psql", psql("prepare.sql"), "restore: prepare")?;
+        db.run(
+            tools,
+            dir,
+            &target,
+            "psql",
+            psql("prepare.sql"),
+            "restore: prepare",
+        )?;
         let mut args = db.conn(STAGING);
         args.extend([
             "--exit-on-error".into(),
             "--single-transaction".into(),
             format!("{target}/dump"),
         ]);
-        db.run(tools, dir, &target, "pg_restore", args, "restore: pg_restore")?;
-        db.run(tools, dir, &target, "psql", psql("swap.sql"), "restore: swap")
+        db.run(
+            tools,
+            dir,
+            &target,
+            "pg_restore",
+            args,
+            "restore: pg_restore",
+        )?;
+        db.run(
+            tools,
+            dir,
+            &target,
+            "psql",
+            psql("swap.sql"),
+            "restore: swap",
+        )
     })();
     for f in [".pgpass", "prepare.sql", "swap.sql"] {
         let _ = fs::remove_file(dir.join(f));

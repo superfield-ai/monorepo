@@ -619,7 +619,10 @@ struct ProviderTools<'a> {
 
 impl<'a> ProviderTools<'a> {
     fn new(spec: &'a Spec) -> Result<ProviderTools<'a>, String> {
-        let snap = spec.snapshot.as_ref().ok_or("this spec has no snapshot section")?;
+        let snap = spec
+            .snapshot
+            .as_ref()
+            .ok_or("this spec has no snapshot section")?;
         let n = snap
             .native
             .as_ref()
@@ -642,7 +645,11 @@ impl<'a> ProviderTools<'a> {
     }
 
     fn jobs(&self, what: &str) -> Result<NativeJobs, String> {
-        let c = self.spec.fastenv.as_ref().ok_or("fastenv: section missing")?;
+        let c = self
+            .spec
+            .fastenv
+            .as_ref()
+            .ok_or("fastenv: section missing")?;
         NativeJobs::connect(
             &c.socket,
             &c.token_file,
@@ -653,7 +660,12 @@ impl<'a> ProviderTools<'a> {
 }
 
 impl NativeTools for ProviderTools<'_> {
-    fn run(&self, command: Vec<String>, env: Vec<(String, String)>, what: &str) -> Result<(), String> {
+    fn run(
+        &self,
+        command: Vec<String>,
+        env: Vec<(String, String)>,
+        what: &str,
+    ) -> Result<(), String> {
         let snap = self.spec.snapshot.as_ref().expect("checked in new");
         let id = snap.tool_name();
         let jobs = self.jobs(what)?;
@@ -719,7 +731,11 @@ impl NativeTools for ProviderTools<'_> {
 
     fn db_healthy(&self) -> Result<bool, String> {
         let backend = connect(self.spec)?;
-        let c = self.spec.fastenv.as_ref().ok_or("fastenv: section missing")?;
+        let c = self
+            .spec
+            .fastenv
+            .as_ref()
+            .ok_or("fastenv: section missing")?;
         let scope = Scope {
             deployment_id: DeploymentId::parse(&c.deployment).map_err(|e| e.to_string())?,
             service_id: ServiceId::parse(&self.db).map_err(|e| e.to_string())?,
@@ -728,7 +744,9 @@ impl NativeTools for ProviderTools<'_> {
             .snapshot(&scope)
             .map_err(|e| format!("snapshot of {}: {e}", self.db))?;
         Ok(snap.services.iter().any(|v| {
-            v.scope == scope && v.lifecycle == Lifecycle::Running && v.health == HealthState::Healthy
+            v.scope == scope
+                && v.lifecycle == Lifecycle::Running
+                && v.health == HealthState::Healthy
         }))
     }
 }
@@ -770,7 +788,11 @@ pub fn deploy_with(spec: &Spec, defeat: NativeDefeat) -> Result<Report, String> 
     } else {
         skip_run_once(spec, &mut want, state.as_ref())
             .iter()
-            .map(|n| format!("job {n}: skipped, run_once and the deployment record shows it ran to exit 0"))
+            .map(|n| {
+                format!(
+                    "job {n}: skipped, run_once and the deployment record shows it ran to exit 0"
+                )
+            })
             .collect()
     };
     if !want.services.is_empty() {
@@ -896,7 +918,9 @@ pub fn plan(spec: &Spec, reach: Reach) -> Result<Report, String> {
         spec.release, want.tier
     )];
     lines.extend(skipped.iter().map(|n| {
-        format!("job {n}: keep (not run, run_once and the deployment record shows it ran to exit 0)")
+        format!(
+            "job {n}: keep (not run, run_once and the deployment record shows it ran to exit 0)"
+        )
     }));
     for step in want.steps() {
         lines.push(match step {
@@ -1844,8 +1868,7 @@ mod tests {
                         continue;
                     }
                     let spec = provider.spec_json("db-snapshot").unwrap();
-                    let cmd: Vec<String> =
-                        serde_json::from_value(spec["command"].clone()).unwrap();
+                    let cmd: Vec<String> = serde_json::from_value(spec["command"].clone()).unwrap();
                     let host = |p: &str| snaps.join(p.strip_prefix("/run/snapshot/").unwrap());
                     let after = |flag: &str| {
                         cmd.iter()
@@ -1914,13 +1937,17 @@ mod tests {
             .find(|l| l.starts_with("snapshot ") && l.contains("taken before job migrate"))
             .unwrap_or_else(|| panic!("no snapshot line: {:?}", r.lines));
         let label = taken["snapshot ".len()..].split(':').next().unwrap();
-        let record: serde_json::Value =
-            serde_json::from_str(&fs::read_to_string(n.snaps().join(label).join("snapshot.json")).unwrap())
-                .unwrap();
+        let record: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(n.snaps().join(label).join("snapshot.json")).unwrap(),
+        )
+        .unwrap();
         assert_eq!(record["service"], "db");
         assert_eq!(record["database"], "app");
         assert_eq!(record["before_job"], "migrate");
-        assert!(!n.snaps().join(label).join(".pgpass").exists(), "the password file was left behind");
+        assert!(
+            !n.snaps().join(label).join(".pgpass").exists(),
+            "the password file was left behind"
+        );
         // The failed migration restored the snapshot after the run was unwound: prepare, restore, swap.
         assert_eq!(
             seen,
@@ -1955,7 +1982,9 @@ mod tests {
         assert_eq!(r.code, 1, "{:?}", r.lines);
         assert_eq!(seen, ["migrate exit 1"], "the defeat still snapshotted");
         assert!(
-            !r.lines.iter().any(|l| l.starts_with("database app is back at snapshot")),
+            !r.lines
+                .iter()
+                .any(|l| l.starts_with("database app is back at snapshot")),
             "the restore test would still pass without the snapshot call: {:?}",
             r.lines
         );
@@ -2022,8 +2051,10 @@ mod tests {
         let (runs, second) = deploy_twice(&n, NativeDefeat::None);
         assert_eq!(runs, 1, "the run-once job ran again: {:?}", second.lines);
         assert!(
-            second.lines.iter().any(|l| l
-                == "job migrate: skipped, run_once and the deployment record shows it ran to exit 0"),
+            second.lines.iter().any(|l| {
+                l
+                == "job migrate: skipped, run_once and the deployment record shows it ran to exit 0"
+            }),
             "{:?}",
             second.lines
         );
@@ -2063,7 +2094,10 @@ mod tests {
     fn defeat_ignoring_the_run_once_guard_runs_the_job_twice() {
         let n = Native::new("oncedefeat");
         let (runs, _) = deploy_twice(&n, NativeDefeat::IgnoreRunOnce);
-        assert_eq!(runs, 2, "the guard test would still pass with the guard ignored");
+        assert_eq!(
+            runs, 2,
+            "the guard test would still pass with the guard ignored"
+        );
     }
 
     // layout: imported into the node registry, run by digest -------------------------------------------------
@@ -2114,12 +2148,19 @@ mod tests {
                 let (method, path) = (parts.next().unwrap(), parts.next().unwrap());
                 let digest_in = |p: &str| p.rsplit('/').next().unwrap().to_string();
                 let (status, extra) = match method {
-                    "HEAD" if b.lock().unwrap().contains_key(&digest_in(path)) => ("200 OK", String::new()),
+                    "HEAD" if b.lock().unwrap().contains_key(&digest_in(path)) => {
+                        ("200 OK", String::new())
+                    }
                     "HEAD" => ("404 Not Found", String::new()),
                     "POST" => {
                         uploads += 1;
-                        let repo = path.trim_start_matches("/v2/").trim_end_matches("/blobs/uploads/");
-                        ("202 Accepted", format!("Location: /v2/{repo}/blobs/uploads/u{uploads}\r\n"))
+                        let repo = path
+                            .trim_start_matches("/v2/")
+                            .trim_end_matches("/blobs/uploads/");
+                        (
+                            "202 Accepted",
+                            format!("Location: /v2/{repo}/blobs/uploads/u{uploads}\r\n"),
+                        )
                     }
                     "PUT" => {
                         let d = match path.split_once("?digest=") {
@@ -2154,8 +2195,9 @@ mod tests {
             (d, bytes.len())
         };
         let (layer, layer_len) = put(b"a fixture layer");
-        let (config, config_len) =
-            put(br#"{"architecture":"amd64","os":"linux","rootfs":{"type":"layers","diff_ids":[]}}"#);
+        let (config, config_len) = put(
+            br#"{"architecture":"amd64","os":"linux","rootfs":{"type":"layers","diff_ids":[]}}"#,
+        );
         let manifest = serde_json::json!({
             "schemaVersion": 2,
             "mediaType": "application/vnd.oci.image.manifest.v1+json",
@@ -2212,7 +2254,11 @@ mod tests {
             log.contains(&format!("PUT /v2/app/manifests/{manifest} HTTP/1.1")),
             "{log:?}"
         );
-        assert!(log.iter().all(|l| !l.contains(":1 ") && !l.contains("/manifests/1")), "a tag was sent: {log:?}");
+        assert!(
+            log.iter()
+                .all(|l| !l.contains(":1 ") && !l.contains("/manifests/1")),
+            "a tag was sent: {log:?}"
+        );
         // The provider runs the api from the node registry, by the layout's digest.
         let wire = n.provider.spec_json("api").unwrap();
         assert_eq!(wire["image"]["repository"], format!("{node}/app"));
@@ -2233,23 +2279,36 @@ mod tests {
         // Change the layer's bytes under its digest.
         let blobs = layout.join("blobs").join("sha256");
         let layer = sha(b"a fixture layer");
-        fs::write(blobs.join(layer.trim_start_matches("sha256:")), b"another layer").unwrap();
+        fs::write(
+            blobs.join(layer.trim_start_matches("sha256:")),
+            b"another layer",
+        )
+        .unwrap();
         let mut spec = n.spec(
             "",
             &format!(", registry: 'http://127.0.0.1:{}'", reg.port),
             "    entrypoint: [/task, exit, '0']\n",
             &format!("    layout: {}\n", layout.display()),
         );
-        spec.services.iter_mut().find(|w| w.name == "api").unwrap().image =
-            format!("registry.example/app:1@{manifest}");
+        spec.services
+            .iter_mut()
+            .find(|w| w.name == "api")
+            .unwrap()
+            .image = format!("registry.example/app:1@{manifest}");
         let r = deploy(&spec).unwrap();
         assert_eq!(r.code, 1, "{:?}", r.lines);
         assert!(
-            r.lines.iter().any(|l| l.contains("does not match its digest")),
+            r.lines
+                .iter()
+                .any(|l| l.contains("does not match its digest")),
             "{:?}",
             r.lines
         );
-        assert!(n.provider.effects().is_empty(), "{:?}", n.provider.effects());
+        assert!(
+            n.provider.effects().is_empty(),
+            "{:?}",
+            n.provider.effects()
+        );
         assert!(!reg.blobs.lock().unwrap().contains_key(&manifest));
     }
 }
