@@ -19,6 +19,10 @@
 //!   `backoff_base` up to `backoff_cap`, honouring `Retry-After` capped by the same cap, at most `max_attempts`
 //!   tries. When the bound is spent the call is `SourceError::Unavailable`. Any other status, a body over
 //!   `max_response_bytes`, or a body that is not a JSON array fails at once, with no retry.
+//! - One item's body is fetched by URL with `fetch_item` (`ItemFetcher::fetch_item`, `HttpApiSource::fetch_item`, or
+//!   the one-off `fetch_item(cfg, url, cap)`). It runs through the same attempt loop as the list path, with the same
+//!   TLS trust, bearer, retry bound, backoff and `Retry-After` (ETL-P-004). Any 4xx but 429 is `ItemBody::Failed` at
+//!   once. A body over the caller's cap is `ItemBody::OverCap` and is never read whole into memory (ETL-D-005).
 //! - An element that cannot be used (not an object, no usable id or position, over `max_item_bytes`) is
 //!   `Fetched::Bad`, so the runner's `Config.poison` decides whether to quarantine it or halt (ETL-D-006). A whole
 //!   page that cannot be used is never a poison item.
@@ -480,35 +484,63 @@ struct Got {
     body: Bytes,
 }
 
+/// What one try ended in, when it did not succeed.
 enum Try {
+    /// Retried: a transport error, a timeout, HTTP 429 or 5xx.
     Again {
         why: String,
         retry_after: Option<String>,
     },
+    /// Never retried.
     Fatal(SourceError),
 }
 
-pub struct HttpApiSource {
-    cfg: HttpApiConfig,
-    // Declared before the runtime, so the pool is dropped while the runtime still exists.
-    client: Client,
-    /// The epoch learned by the last `identity()`. Not a cursor: the adapter keeps no position.
-    identity: Option<String>,
-    rt: tokio::runtime::Runtime,
+/// The outcome of [`ItemFetcher::fetch_item`]: one item's body, fetched under the source's retry policy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ItemBody {
+    /// The whole body, at most `cap` bytes.
+    Fetched(Bytes),
+    /// The body is over `cap`. It was never read whole into memory: a declared `Content-Length` over the cap is
+    /// refused before any of the body is read, and a body with no length stops being read once it passes the cap.
+    /// The value is the declared `Content-Length`, or `None` when the server sent none. Never retried.
+    OverCap(Option<u64>),
+    /// The fetch failed: an unusable URL, a status that is not retried (any 4xx but 429), or the retry bound spent.
+    Failed(String),
 }
 
-impl fmt::Debug for HttpApiSource {
+type Sleep = std::sync::Arc<dyn Fn(Duration) + Send + Sync>;
+
+/// The HTTP transport of an [`HttpApiSource`]: its client (TLS trust, bearer, timeout), its runtime, and its one
+/// attempt loop (ETL-P-004). The list path and [`ItemFetcher::fetch_item`] both run every GET through
+/// `with_retry`, so they share the retry bound, the doubling backoff, `Retry-After`, and the rule of what is retried.
+///
+/// It is blocking, like the source: call it from a blocking thread, never from inside an async task.
+pub struct ItemFetcher {
+    // Declared before the runtime, so the pool is dropped while the runtime still exists.
+    client: Client,
+    rt: tokio::runtime::Runtime,
+    trusted: bool,
+    max_attempts: u32,
+    backoff_base: Duration,
+    backoff_cap: Duration,
+    /// How a wait between tries is spent. `std::thread::sleep` unless a test sets its own clock.
+    sleep: Sleep,
+}
+
+impl fmt::Debug for ItemFetcher {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("HttpApiSource")
-            .field("cfg", &self.cfg)
+        f.debug_struct("ItemFetcher")
             .field("client", &self.client)
-            .field("identity", &self.identity)
-            .finish()
+            .field("trusted", &self.trusted)
+            .field("max_attempts", &self.max_attempts)
+            .finish_non_exhaustive()
     }
 }
 
-impl HttpApiSource {
-    pub fn new(cfg: HttpApiConfig) -> Result<HttpApiSource, String> {
+impl ItemFetcher {
+    /// The transport an `HttpApiSource` with this config would use: the same TLS trust, bearer, timeout, retry
+    /// bound and backoff. The config must pass `HttpApiConfig::check`.
+    pub fn new(cfg: &HttpApiConfig) -> Result<ItemFetcher, String> {
         cfg.check()?;
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_io()
@@ -530,12 +562,142 @@ impl HttpApiSource {
             let _guard = rt.enter();
             builder.build()
         };
+        Ok(ItemFetcher {
+            client,
+            rt,
+            trusted: cfg.trust_pem.is_some(),
+            max_attempts: cfg.max_attempts,
+            backoff_base: cfg.backoff_base,
+            backoff_cap: cfg.backoff_cap,
+            sleep: std::sync::Arc::new(std::thread::sleep),
+        })
+    }
+
+    /// Spend the waits between tries with `sleep` instead of `std::thread::sleep`, for a test clock.
+    pub fn with_sleep(mut self, sleep: impl Fn(Duration) + Send + Sync + 'static) -> ItemFetcher {
+        self.sleep = std::sync::Arc::new(sleep);
+        self
+    }
+
+    /// The one attempt loop (ETL-P-004). `attempt` is one try. A `Try::Again` is retried after
+    /// `retry_delay` (the backoff, or the server's `Retry-After`, never above `backoff_cap`) until `max_attempts`
+    /// tries are spent, then the call is `SourceError::Unavailable`. A `Try::Fatal` ends it at once.
+    fn with_retry<T, Fut>(
+        &self,
+        what: &str,
+        mut attempt: impl FnMut() -> Fut,
+    ) -> Result<T, SourceError>
+    where
+        Fut: std::future::Future<Output = Result<T, Try>>,
+    {
+        let mut last = String::new();
+        for n in 1..=self.max_attempts {
+            match self.rt.block_on(attempt()) {
+                Ok(v) => return Ok(v),
+                Err(Try::Fatal(SourceError::Unavailable(m))) => {
+                    return Err(SourceError::Unavailable(format!("{what}: {m}")))
+                }
+                Err(Try::Fatal(other)) => return Err(other),
+                Err(Try::Again { why, retry_after }) => {
+                    last = why;
+                    if n < self.max_attempts {
+                        (self.sleep)(retry_delay(
+                            self.backoff_base,
+                            self.backoff_cap,
+                            n,
+                            retry_after.as_deref(),
+                        ));
+                    }
+                }
+            }
+        }
+        Err(SourceError::Unavailable(format!(
+            "{what} failed {} times, the retry bound: {last}",
+            self.max_attempts
+        )))
+    }
+
+    /// One GET with the retry bound, its body capped at `max_bytes` (over it is fatal). Only GET is ever sent.
+    fn get(
+        &self,
+        url: &str,
+        what: &str,
+        identity_header: Option<&str>,
+        max_bytes: usize,
+    ) -> Result<Got, SourceError> {
+        let client = &self.client;
+        self.with_retry(what, || once(client, url, identity_header, max_bytes))
+    }
+
+    /// Fetch one item's body by URL under the source's retry policy (ETL-P-004) and a byte cap (ETL-D-005).
+    ///
+    /// - The URL follows the source's own rule: `https` with the config's `trust_pem`, or plain `http` to a
+    ///   loopback host only. Any other URL is `Failed` with no request sent.
+    /// - A transport error, a timeout, HTTP 429 and 5xx are retried with the doubling backoff, honouring
+    ///   `Retry-After` (capped by `backoff_cap`), at most `max_attempts` tries. The bound spent is `Failed`.
+    /// - Any other 4xx, a 3xx, or a 1xx is `Failed` at once, with no retry.
+    /// - A body over `cap` bytes is `OverCap` and is never read whole into memory. It is not retried.
+    ///
+    /// Only GET is sent. It is blocking: call it from a blocking thread.
+    pub fn fetch_item(&self, url: &str, cap: usize) -> ItemBody {
+        if let Err(e) = check_url("the item URL", url, self.trusted) {
+            return ItemBody::Failed(e);
+        }
+        let client = &self.client;
+        let got = self.with_retry("the item request", || once_item(client, url, cap));
+        match got {
+            Ok(body) => body,
+            Err(e) => ItemBody::Failed(e.to_string()),
+        }
+    }
+}
+
+/// Fetch one item's body with a one-off transport built from `cfg`. A Melt app that fetches many items keeps an
+/// [`ItemFetcher`] (or calls [`HttpApiSource::fetch_item`]) so the connection pool is reused.
+pub fn fetch_item(cfg: &HttpApiConfig, url: &str, cap: usize) -> ItemBody {
+    match ItemFetcher::new(cfg) {
+        Ok(f) => f.fetch_item(url, cap),
+        Err(e) => ItemBody::Failed(format!("the config is refused: {e}")),
+    }
+}
+
+pub struct HttpApiSource {
+    cfg: HttpApiConfig,
+    http: ItemFetcher,
+    /// The epoch learned by the last `identity()`. Not a cursor: the adapter keeps no position.
+    identity: Option<String>,
+}
+
+impl fmt::Debug for HttpApiSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HttpApiSource")
+            .field("cfg", &self.cfg)
+            .field("http", &self.http)
+            .field("identity", &self.identity)
+            .finish()
+    }
+}
+
+impl HttpApiSource {
+    pub fn new(cfg: HttpApiConfig) -> Result<HttpApiSource, String> {
+        let http = ItemFetcher::new(&cfg)?;
         Ok(HttpApiSource {
             cfg,
-            client,
+            http,
             identity: None,
-            rt,
         })
+    }
+
+    /// Spend the waits between tries with `sleep` instead of `std::thread::sleep`, for a test clock.
+    pub fn with_sleep(mut self, sleep: impl Fn(Duration) + Send + Sync + 'static) -> HttpApiSource {
+        self.http = self.http.with_sleep(sleep);
+        self
+    }
+
+    /// Fetch one item's body by URL through this source's transport and attempt loop. See
+    /// [`ItemFetcher::fetch_item`].
+    pub fn fetch_item(&self, url: &str, cap: usize) -> ItemBody {
+        self.http.fetch_item(url, cap)
     }
 
     /// Refuses a runner config whose overlap is more than this source allows. Call it before `Runner::run`.
@@ -566,44 +728,14 @@ impl HttpApiSource {
         }
     }
 
-    /// One GET with the retry bound. Only GET is ever sent.
+    /// One GET through the shared attempt loop. Only GET is ever sent.
     fn get(&self, url: &str, what: &str) -> Result<Got, SourceError> {
         let header = match &self.cfg.identity {
             IdentitySource::Header(h) => Some(h.as_str()),
             _ => None,
         };
-        let mut last = String::new();
-        for attempt in 1..=self.cfg.max_attempts {
-            let once =
-                self.rt
-                    .block_on(once(&self.client, url, header, self.cfg.max_response_bytes));
-            match once {
-                Ok(got) => return Ok(got),
-                Err(Try::Fatal(e)) => {
-                    return Err(match e {
-                        SourceError::Unavailable(m) => {
-                            SourceError::Unavailable(format!("{what}: {m}"))
-                        }
-                        other => other,
-                    })
-                }
-                Err(Try::Again { why, retry_after }) => {
-                    last = why;
-                    if attempt < self.cfg.max_attempts {
-                        std::thread::sleep(retry_delay(
-                            self.cfg.backoff_base,
-                            self.cfg.backoff_cap,
-                            attempt,
-                            retry_after.as_deref(),
-                        ));
-                    }
-                }
-            }
-        }
-        Err(SourceError::Unavailable(format!(
-            "{what} failed {} times, the retry bound: {last}",
-            self.cfg.max_attempts
-        )))
+        self.http
+            .get(url, what, header, self.cfg.max_response_bytes)
     }
 
     fn read_identity(&self) -> Result<String, SourceError> {
@@ -682,21 +814,27 @@ impl HttpApiSource {
     }
 }
 
-async fn once(
-    client: &Client,
-    url: &str,
-    identity_header: Option<&str>,
-    max_bytes: usize,
-) -> Result<Got, Try> {
-    let resp = client.get(url, None).await.map_err(|e| match e {
+/// Whether a response status is retried: 429 and every 5xx. Every other non-2xx fails at once.
+fn retried_status(status: u16) -> bool {
+    status == 429 || (500..600).contains(&status)
+}
+
+/// A send error as a try: a timeout or a transport error is retried, anything else is fatal.
+fn send_error(e: ClientError) -> Try {
+    match e {
         ClientError::Timeout | ClientError::Transport(_) => Try::Again {
             why: e.to_string(),
             retry_after: None,
         },
         other => Try::Fatal(SourceError::Unavailable(other.to_string())),
-    })?;
+    }
+}
+
+/// One GET's response head, sorted: a retried status, a fatal one, or a 2xx to read the body of.
+async fn head(client: &Client, url: &str) -> Result<melt_http::ClientResponse, Try> {
+    let resp = client.get(url, None).await.map_err(send_error)?;
     let status = resp.status().as_u16();
-    if status == 429 || (500..600).contains(&status) {
+    if retried_status(status) {
         return Err(Try::Again {
             why: format!("HTTP {status}"),
             retry_after: resp.header("retry-after").map(str::to_owned),
@@ -707,6 +845,16 @@ async fn once(
             "HTTP {status}, which is not retried"
         ))));
     }
+    Ok(resp)
+}
+
+async fn once(
+    client: &Client,
+    url: &str,
+    identity_header: Option<&str>,
+    max_bytes: usize,
+) -> Result<Got, Try> {
+    let resp = head(client, url).await?;
     let identity_header = identity_header.and_then(|h| {
         resp.response
             .headers()
@@ -717,16 +865,30 @@ async fn once(
         ClientError::TooLarge => Try::Fatal(SourceError::Unavailable(format!(
             "the response body is over max_response_bytes {max_bytes}"
         ))),
-        ClientError::Timeout | ClientError::Transport(_) => Try::Again {
-            why: e.to_string(),
-            retry_after: None,
-        },
-        other => Try::Fatal(SourceError::Unavailable(other.to_string())),
+        other => send_error(other),
     })?;
     Ok(Got {
         identity_header,
         body,
     })
+}
+
+/// One try of an item fetch. A body over `cap` is a final `OverCap`, never retried.
+async fn once_item(client: &Client, url: &str, cap: usize) -> Result<ItemBody, Try> {
+    let resp = head(client, url).await?;
+    let declared = resp
+        .header("content-length")
+        .and_then(|v| v.trim().parse::<u64>().ok());
+    if declared.is_some_and(|n| n > cap as u64) {
+        // Refused on the declared length, before any of the body is read.
+        return Ok(ItemBody::OverCap(declared));
+    }
+    match resp.bytes(cap).await {
+        Ok(body) => Ok(ItemBody::Fetched(body)),
+        // The limit stops the read once it passes `cap`, so the body is never held whole.
+        Err(ClientError::TooLarge) => Ok(ItemBody::OverCap(declared)),
+        Err(other) => Err(send_error(other)),
+    }
 }
 
 impl Source for HttpApiSource {

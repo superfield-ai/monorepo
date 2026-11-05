@@ -15,13 +15,39 @@ melt-etl has one feature, `store`, on by default.
 | Part | Modules | Needs `store` |
 | --- | --- | --- |
 | The source contract | `source`: `Source`, `Cursor`, `Fetched`, `Item`, `SourceError`, `VecSource` | no |
-| The adapters | `http` (`HttpApiSource`), `csv`, `imap` | no |
+| The adapters | `http` (`HttpApiSource`, `ItemFetcher`, `fetch_item`), `csv`, `imap` | no |
 | The runner's settings | `config`: `Config`, `Budget`, `PoisonPolicy`, and `HttpApiSource::check_runner_config`, the overlap check | no |
 | The runner, the raw sink, and reconciliation | `runner`, `store`, `reconcile` | yes: melt-pg and melt-cred (the KMS) |
 
 `store` turns on melt-pg and melt-cred. melt-etl takes melt-http with default features off, so melt-http's `auth` feature, and melt-auth with its Postgres stores, stay out too (`docs/design/http.md`, Features).
 
 With default features, every melt-etl API is where it was. `melt_etl::runner::Config` and `melt_etl::Config` still name the same type.
+
+## Fetching one item's body
+
+Status: built in feature `melt-etl-fetch-item-with-source-retry`. Blueprint rules ETL-P-004 and ETL-D-005.
+
+A Melt app often lists items through `HttpApiSource`, then downloads each item's body in a queue task. melt-etl does that download, so no app writes its own attempt loop.
+
+| Call | Use |
+| --- | --- |
+| `ItemFetcher::new(&cfg)`, then `fetcher.fetch_item(url, cap)` | Many items: the fetcher keeps one connection pool. |
+| `source.fetch_item(url, cap)` on an `HttpApiSource` | The source's own transport. |
+| `melt_etl::http::fetch_item(&cfg, url, cap)` | One item, with a one-off transport. |
+
+Each returns an `ItemBody`: `Fetched(bytes)`, `OverCap(declared length)`, or `Failed(reason)`. The rules it carries come from the source's `HttpApiConfig`:
+
+- The URL follows the source's trust rule: `https` with `trust_pem`, or plain `http` to a loopback host. Any other URL is `Failed`, and no request is sent. The bearer token and the timeout are the source's.
+- A transport error, a timeout, HTTP 429 and any 5xx are retried. The wait doubles from `backoff_base` up to `backoff_cap`. A `Retry-After` in seconds replaces the backoff, capped by the same `backoff_cap`. After `max_attempts` tries the call is `Failed`.
+- Any other 4xx fails at once, with no retry.
+- A body over `cap` is `OverCap`. It is never read whole into memory. A declared `Content-Length` over the cap is refused before the body is read, and a body with no length stops being read once it passes the cap. It is not retried.
+- Only `GET` is sent. The call blocks, so run it on a blocking thread.
+
+The list path and `fetch_item` run every request through one attempt loop, `ItemFetcher::with_retry` in `src/http.rs`. There is no second copy of the retry rules.
+
+Proof: `tests/fetch_item.rs` runs each rule against an in-process HTTP server on a test clock. It needs no database.
+
+Defeat run, 5 November 2026: making the loop retry a 404 (`retried_status` in `src/http.rs`) fails `a_404_fails_after_one_attempt_with_no_retry` and `the_source_and_the_one_off_call_share_the_same_policy`.
 
 ## A worker turns `store` off
 
