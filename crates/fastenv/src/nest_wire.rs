@@ -354,6 +354,8 @@ impl NestService {
             )
         })?;
         let intent = intent_for(inc, self.epoch, pinned.max_depth);
+        // `mut` is used only by the debug-build defeat hook below; a release build would warn.
+        #[cfg_attr(not(debug_assertions), allow(unused_mut))]
         let mut request = approval.request.clone();
         #[cfg(debug_assertions)]
         if self.defeat == NestDefeat::DelegateByDefault {
