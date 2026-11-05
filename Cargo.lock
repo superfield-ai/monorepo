@@ -4971,6 +4971,7 @@ dependencies = [
 name = "melt-queue"
 version = "0.1.0"
 dependencies = [
+ "anomaly",
  "melt-core",
  "melt-cred",
  "melt-data",
@@ -5106,6 +5107,7 @@ dependencies = [
  "melt-queue",
  "melt-quic",
  "melt-runtime",
+ "melt-telemetry",
  "serde_json",
  "sha2 0.11.0",
 ]

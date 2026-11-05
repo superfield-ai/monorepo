@@ -255,6 +255,17 @@ pub trait Api: Send + Sync {
     ) -> Result<PayloadRead, ApiError> {
         Err(ApiError::Unsupported("payload read".into()))
     }
+
+    /// Export one batch of spans and logs to the API server (`worker.telemetry`), which stamps this worker's
+    /// enrolled identity into each row and writes them to the app's telemetry store. Never resent here: a resend
+    /// after a lost reply could store the rows twice. Over the bound is `Rejected`
+    /// (`telemetry_batch_too_large`), and over the rate is `Transient` (`telemetry_rate_limited`).
+    fn export_telemetry(
+        &self,
+        _batch: &crate::telemetry::TelemetryBatch,
+    ) -> Result<crate::telemetry::TelemetryReceipt, ApiError> {
+        Err(ApiError::Unsupported("telemetry export".into()))
+    }
 }
 
 /// A running handler's way to hand a large result to the API server. It holds the task's claim token, so the

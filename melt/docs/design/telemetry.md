@@ -50,6 +50,28 @@ No span carries an environment value. The attributes are fixed keys. The only fr
 
 Telemetry never fails a deploy. The sink call runs under `catch_unwind`, so a panicking sink is ignored. The `anomaly` exporter only queues a row and writes it on its own thread, so a sink that errors, is down, or is slow does not delay the deploy: its batches fail and are retried or dropped there, and are counted in `Exporter::stats`. A sink of another kind must not block in `emit`. If the system has no randomness, a span has no context and is skipped.
 
+## Workers
+
+A worker has zero database connectivity (WORKER-P-001, TQ-X-006). It links no `melt-pg`, `melt-data`, `melt-auth` or `melt-telemetry`, and it holds no OTLP receiver token. So it exports spans and logs through the queue API, never into the store.
+
+The path: the worker builds `melt_worker::TelemetryBatch` rows (`WorkerSpan`, `WorkerLog`, in the field names of `anomaly::model::SpanRow` and `LogRow`) and calls `Api::export_telemetry`. `QuicWorkerApi` sends one buffered `worker.telemetry` call on its existing mutual-TLS QUIC connection. The API server (`melt_queue::api::WorkerApiHandler`, `melt_queue::telemetry`) then, in order:
+
+1. Refuses a body over `TelemetryLimits::max_batch_bytes` with `413 telemetry_batch_too_large`, before it parses the body.
+2. Binds the caller to its enrolled `WorkerBinding`, as for every worker op (`docs/design/scheduler.md`). A foreign or unenrolled caller gets `401` or `403`.
+3. Answers `501 telemetry_unavailable` when the app installed no sink.
+4. Refuses more than `max_batch_rows` rows with `413 telemetry_batch_too_large`, and a malformed row or one that fails `validate` with `422 invalid_telemetry_row`. The whole batch is refused.
+5. Refuses a batch over the caller's rows per second (a token bucket per worker incarnation, `rows_per_sec` and `burst_rows`) with `429 telemetry_rate_limited`. A refused batch takes no tokens.
+6. Writes the enrolled identity into every row's resource, over whatever the worker sent under those keys: `tenant.id`, `melt.worker.id`, `melt.worker.incarnation` (`none` for a polling worker) and `melt.worker.agent_type`. The worker's other resource keys, such as `service.name`, stay.
+7. Hands each row to the app's `TelemetrySink` (`anomaly::bridge::RowSink`), installed with `WorkerApiHandler::set_telemetry_sink`. An app passes `melt_telemetry::exporter::Exporter` over its `episodes` store, which scrubs and writes as for every other row.
+
+The reply counts the rows the sink took (`accepted`) and the rows it dropped because its queue was full (`dropped`). The worker never resends a batch: a resend after a lost reply could store it twice. It refuses a batch over the default bounds itself, before it sends a byte. Over the rate is `ApiError::Transient`, so a worker may try later. The defaults are 1 MiB, 1000 rows, 500 rows per second and a burst of 2000 (`docs/decisions.md`, 2026-11-05).
+
+`scripts/check-melt-worker-deps.sh` holds the dependency half: `cargo tree -p melt-worker -e normal` names no `melt-auth`, `melt-data`, `melt-pg`, `postgres-protocol`, `melt-telemetry` or `melt-queue`. `tests/melt-worker-deps-selftest.sh` is its defeat run. The worker's tests link the store as dev-dependencies only.
+
+### Tests
+
+`crates/melt-worker/tests/telemetry_export.rs` runs a real API server over mutual-TLS QUIC with the `episodes` store on Postgres: a worker's span and log reach the store tagged with its binding, an oversize or over-rate batch is refused by name and stores nothing, a caller bound to another worker is refused, and a server with no sink answers unsupported. `crates/melt-queue/src/telemetry.rs` unit tests cover parsing, stamping, the bounds and the bucket.
+
 ## Metrics
 
 A span is one event with a start and an end. A metric is a time series sampled on a clock. The OpenTelemetry data model keeps them apart, so Melt does too. Put no time series into a span or a log line.
