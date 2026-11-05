@@ -71,7 +71,8 @@ pub const QUEUE_DDL: &[&str] = &[
     "CREATE OR REPLACE TRIGGER task_queue_notify_trg AFTER INSERT OR UPDATE OF status ON task_queue FOR EACH ROW EXECUTE FUNCTION task_queue_notify()",
     registry::REGISTRY_DDL,
     registry::REGISTRY_INDEX_DDL,
-    // The person a scheduled task acts for (TQ-P-006). Null for a task enqueued directly. Added, not created,
+    // The person a task acts for (TQ-P-006): a schedule's, an enqueuer's, or a parent task's. Null when no person
+    // caused the task. Added, not created,
     // so a database that already holds task_queue gains it on the next apply.
     "ALTER TABLE task_queue ADD COLUMN IF NOT EXISTS created_by TEXT",
     schedules::SCHEDULE_DDL,
