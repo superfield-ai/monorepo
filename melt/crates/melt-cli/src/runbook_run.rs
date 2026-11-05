@@ -545,9 +545,11 @@ mod tests {
             .unwrap_err()
             .contains("MELT_DIGEST"));
         }
-        assert!(Settings::read(&rig.get("dev"))
+        assert!(Settings::read(&rig.get("qa"))
             .unwrap_err()
-            .contains("ci, stage, or prod"));
+            .contains("dev, ci, stage, or prod"));
+        // dev is an environment, before ci in promotion order.
+        assert_eq!(Settings::read(&rig.get("dev")).unwrap().env, Env::Dev);
         let g = rig.get("ci");
         let e = Settings::read(&|k| {
             if k == "MELT_REPOS" {
