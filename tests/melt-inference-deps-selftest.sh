@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # melt-inference-deps-selftest.sh — scripts/check-melt-inference-deps.sh passes on the tree as it is and fails on
-# each kind of breakage: reqwest added to the crate, a version that is not pinned exactly, and a second hyper major.
+# each kind of breakage: reqwest added to the crate, a version that is not pinned exactly, a second hyper major, and
+# a database crate (melt-pg, melt-data, melt-auth) back in the tree.
 #
 # The breakages are made on copies: a copy of the manifest with the change, and a copy of the real `cargo tree`
 # output with what cargo would then resolve, passed through the script's override variables. Nothing in the
@@ -20,6 +21,7 @@ fail=0
 # The real tree and metadata, once.
 cargo tree --offline -q -p melt-inference -e normal --prefix none >"$work/tree.txt"
 cargo tree --offline -q -p melt-inference --features bought-adapter -e normal --prefix none >>"$work/tree.txt"
+cargo tree --offline -q -p melt-inference --all-features -e normal --prefix none >>"$work/tree.txt"
 cargo metadata --offline --format-version 1 --all-features >"$work/metadata.json"
 export MELT_INFERENCE_METADATA="$work/metadata.json"
 
@@ -67,6 +69,15 @@ cp "$work/tree.txt" "$work/tree.hyper.txt"
 echo "hyper v0.14.32" >>"$work/tree.hyper.txt"
 expect fail "a second hyper major fails" "hyper majors" \
   env MELT_INFERENCE_TREE="$work/tree.hyper.txt" bash "$script"
+
+# A database crate back in the tree, as melt-http's default `auth` feature would bring: melt-auth, then melt-data and
+# melt-pg through it. Each one alone fails.
+for crate in melt-pg melt-data melt-auth; do
+  cp "$work/tree.txt" "$work/tree.$crate.txt"
+  echo "$crate v0.1.0 (melt/crates/$crate)" >>"$work/tree.$crate.txt"
+  expect fail "$crate in the tree fails" "database crate $crate" \
+    env MELT_INFERENCE_TREE="$work/tree.$crate.txt" bash "$script"
+done
 
 if [ "$fail" -ne 0 ]; then
   echo "melt-inference deps selftest FAILED"
