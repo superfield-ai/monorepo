@@ -627,23 +627,24 @@ operating system process is killed. The real-process cases remain in
 Requirements with no code to test are listed in the catalog with their reason
 and owner, and every profile that requires one is `incomplete` at best:
 
-| Case                                               | Profiles                        | Owner                               |
-| -------------------------------------------------- | ------------------------------- | ----------------------------------- |
-| Grant isolation                                    | the native three, `ci-isolated` | `fastenv-seam-services`             |
-| Authorization of enrolled principals at a provider | the native three, `ci-isolated` | `fastenv-seam-services`             |
-| Image admission at the backend                     | all five                        | `fastenv-seam-services`             |
-| Networking paths and denials                       | the native three, `ci-isolated` | `fastenv-seam-services`             |
-| Volumes, writer fencing and hard quota             | the native three, `ci-isolated` | `fastenv-seam-services`             |
-| Group OOM, CPU, pids and observed disk             | all five                        | `fastenv-seam-services`             |
-| Deadline survives daemon death                     | `native-worker`, `ci-isolated`  | `fastenv-seam-services`             |
-| CCSD activation and proxy-only mode                | `native-agent-proxy`            | `fastenv-credential-activation`     |
-| Log monitoring and redaction order                 | `native-agent-proxy`            | `fastenv-seam-services`             |
-| Controller fencing, reservations and drain         | `native-worker`                 | `melt-scheduler`                    |
-| Readiness and ingress                              | `native-service`, `local-app`   | `melt-runtime-fastenv-provider`     |
-| Recursive containment and non-escalation           | `native-nested`                 | `ctl-nested-containers-via-fastenv` |
-| Docker-specific signals (runs, see below)          | `local-app`                     | `fastenv-docker-backend`            |
-| Untrusted CI job confinement                       | `ci-isolated`                   | `ctl-ci-fastenv-backend`            |
-| Process, mount, pin and credential inventories     | all five                        | `fastenv-seam-services`             |
+| Case                                               | Profiles                                                 | Owner                               |
+| -------------------------------------------------- | -------------------------------------------------------- | ----------------------------------- |
+| Grant isolation                                    | the native three, `ci-isolated`                          | `fastenv-seam-services`             |
+| Authorization of enrolled principals at a provider | the native three, `ci-isolated`                          | `fastenv-seam-services`             |
+| Image admission at the backend                     | all five                                                 | `fastenv-seam-services`             |
+| Networking paths and denials                       | the native three, `ci-isolated`                          | `fastenv-seam-services`             |
+| Volumes and writer fencing                         | the native three, `ci-isolated`                          | `fastenv-seam-services`             |
+| Hard storage quota                                 | every native profile but `native-service`, `ci-isolated` | `fastenv-seam-services`             |
+| Group OOM, CPU, pids and observed disk             | all five                                                 | `fastenv-seam-services`             |
+| Deadline survives daemon death                     | `native-worker`, `ci-isolated`                           | `fastenv-seam-services`             |
+| CCSD activation and proxy-only mode                | `native-agent-proxy`                                     | `fastenv-credential-activation`     |
+| Log monitoring and redaction order                 | `native-agent-proxy`                                     | `fastenv-seam-services`             |
+| Controller fencing, reservations and drain         | `native-worker`                                          | `melt-scheduler`                    |
+| Readiness and ingress                              | `native-service`, `local-app`                            | `melt-runtime-fastenv-provider`     |
+| Recursive containment and non-escalation           | `native-nested`                                          | `ctl-nested-containers-via-fastenv` |
+| Docker-specific signals (runs, see below)          | `local-app`                                              | `fastenv-docker-backend`            |
+| Untrusted CI job confinement                       | `ci-isolated`                                            | `ctl-ci-fastenv-backend`            |
+| Process, mount, pin and credential inventories     | all five                                                 | `fastenv-seam-services`             |
 
 Current results. `contract-v1-core` is `supported` for the journal fixture on an
 unprivileged developer host, with fixture evidence. `LocalProvider` lists no
@@ -678,6 +679,26 @@ both with a reason. The test `every_test_that_can_skip_is_declared` fails if a
 test that can skip is not declared. The CI lane has both prerequisites, so no
 skip is expected there.
 
+Storage row split, reconciled 5 November 2026 (feature `fastenv-native-service-profile-proven`). The
+catalog used to bundle volumes, writer fencing and hard quota into one row,
+`storage-volumes-fencing-and-hard-quota`, required by every native profile and
+`ci-isolated`. That made `native-service` require a hard quota. Canon does not:
+the `native-service` row of
+[05-providers.md](../../../docs/technical/runtime-architecture/05-providers.md)
+asks for persistent volume fencing, and `quota::check_hostile_writer_admission`
+(`crates/fastenv/src/quota.rs`) refuses only the hostile writers,
+`native-agent-proxy` and `ci-isolated`, without proven hard bounds (see "Hard
+disk bound and storage quota status" below). The row is now two.
+`storage-volumes-and-writer-fencing` is required by every native profile and
+`ci-isolated`. `storage-hard-quota` is required by every native profile except
+`native-service`, and by `ci-isolated`. `native-worker` and `native-nested`
+keep the hard quota they required before the split, until their own features
+settle it. Both rows stay `not covered`. The split proves nothing by itself.
+`crates/fastenv/tests/storage_row_split.rs` holds the catalog to the split,
+ties it to `quota::is_hostile_writer_profile`, and runs the defeat runs that
+undo it. The foundation contract moved to version 2 because its volume case is
+now the fencing row.
+
 Reconciled per owner confirmation: native nested profile requires recursive
 containment and parent-owned lifetime per the confirmed 23 October 2026 requirement;
 sibling services are explicitly distinct and never count as native nesting acceptance.
@@ -686,7 +707,7 @@ through RL-9 or payload I-5.
 
 ### Native foundation evidence contract
 
-`conformance::foundation::NATIVE_FOUNDATION` (version 1, `FOUNDATION_CONTRACT_VERSION`) names the fifteen
+`conformance::foundation::NATIVE_FOUNDATION` (version 2, `FOUNDATION_CONTRACT_VERSION`) names the fifteen
 cases a native foundation pass needs. They cover seven mechanisms: authority, image, lifecycle, resource,
 network, volume and recovery. Each case has an open owning feature, held to `ACTIVE_OWNERS`. A merged feature
 cannot own a case, so the table above names `fastenv-seam-services` for every foundation gap.
@@ -800,9 +821,10 @@ never claims, and every refusal of `FoundationContract::refusals` for the record
 an accepted state. The defeat runs omit one integration at a time and forge profile completeness, and
 each fails acceptance (`crates/fastenv/tests/native_seam_services.rs`).
 
-The six catalog rows moved to this feature (`grant-isolation`,
+The seven catalog rows moved to this feature (`grant-isolation`,
 `image-admission-at-native-and-ci-backends`, `networking-declared-paths-and-denials`,
-`storage-volumes-fencing-and-hard-quota`, `deadline-survives-daemon-death`,
+`storage-volumes-and-writer-fencing`, `storage-hard-quota` (one row until the split of 5 November 2026),
+`deadline-survives-daemon-death`,
 `logs-monitoring-and-redaction-order`) stay `not covered`. Each needs a Native provider run on a protected
 grant host, and none exists. `Server::open` still defaults `profiles` to `native-worker`, which `accept`
 refuses as forged completeness until the profile's own feature passes. A server serving the
