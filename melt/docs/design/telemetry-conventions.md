@@ -69,6 +69,10 @@ A span whose resource has `melt.tier` of `client` carries `superfield.client.pag
 
 Every log line has a severity, a short stable `event` name, and `trace_id` with `span_id` whenever a span is active. `melt_telemetry::logline::LogLine` builds them: it takes the current `TraceContext` and fills both ids, and it adds the resource attributes. It replaced the free-form `log_line`. An ERROR line carries what an error span carries. `check_log` fails a span id with no trace id, a missing `event`, and a missing resource attribute.
 
+## Worker rows
+
+A row a worker exports through `worker.telemetry` carries `melt.worker.id`, `melt.worker.incarnation` (`none` for a polling worker) and `melt.worker.agent_type` in its resource, with `tenant.id`. The API server sets all four from the worker's enrolled binding. A worker cannot set them. See [telemetry.md](telemetry.md), Workers.
+
 ## FastEnv runtime signals
 
 `fastenv` (`crates/fastenv/src/runtime_telemetry.rs`) emits these for one incarnation. Every row carries `fastenv.principal`, `fastenv.incarnation`, `fastenv.tier` and `fastenv.service` from enrollment. A caller cannot set them, nor any resource key, nor a key that names a destination.

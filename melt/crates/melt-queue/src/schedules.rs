@@ -22,6 +22,7 @@
 use crate::{
     valid_agent_type, valid_created_by, valid_job_type, validate_payload, Queue, QueueError,
 };
+use melt_pg::{PgError, Rows, Transaction};
 use serde_json::Value;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Barrier};
@@ -221,54 +222,39 @@ pub(crate) struct SweepHooks {
     defeat_exactly_once: bool,
     /// Every tick waits here after it reads the due rows.
     pause_after_select: Option<Arc<Barrier>>,
+    /// Defeat run: `create_schedule_in` and `set_schedule_enabled_in` ignore the caller's transaction and write on
+    /// a pooled connection of their own.
+    defeat_caller_tx: bool,
 }
 
 impl Queue {
-    /// Write a schedule on behalf of the person in `s.created_by`. Its first window is the first instant after
-    /// `now` (Unix seconds). Everything is checked before the row is written. Returns the schedule id.
+    /// Write a schedule on behalf of the person in `s.created_by`, on a pooled connection of its own, committed
+    /// alone. Its first window is the first instant after `now` (Unix seconds). Everything is checked before the
+    /// row is written. Returns the schedule id. An app that writes its audit row with the schedule uses
+    /// [`Queue::create_schedule_in`] instead.
     pub fn create_schedule(&self, s: &NewSchedule<'_>, now: i64) -> Result<String, QueueError> {
-        if !valid_created_by(s.created_by) {
-            return Err(QueueError::Invalid(
-                "a schedule needs the created_by of the person who configured it (1 to 256 characters)"
-                    .into(),
-            ));
-        }
-        if !valid_agent_type(s.agent_type) {
-            return Err(QueueError::Invalid(
-                "agent type must be 1 to 40 characters of a-z, 0-9, and _".into(),
-            ));
-        }
-        if !valid_job_type(s.job_type) {
-            return Err(QueueError::Invalid(
-                "job type must be 1 to 64 characters of a-z, 0-9, _, ., and -".into(),
-            ));
-        }
-        validate_payload(s.payload_template)?;
-        let spec = parse_spec(s.cron_expr)?;
-        let offset = parse_timezone(s.timezone)?;
-        let next = next_after(spec, offset, now).to_string();
-        let payload = s.payload_template.to_string();
-        let r = self.pool.get(self.wait)?.query(
-            "insert into cron_schedules (agent_type, job_type, payload_template, cron_expr, timezone, created_by, next_fire_at)
-             values ($1, $2, $3::jsonb, $4, $5, $6, to_timestamp($7::bigint)) returning id::text",
-            &[
-                Some(s.agent_type),
-                Some(s.job_type),
-                Some(&payload),
-                Some(s.cron_expr),
-                Some(s.timezone),
-                Some(s.created_by),
-                Some(&next),
-            ],
-        )?;
-        r.rows
-            .first()
-            .and_then(|row| row[0].clone())
-            .ok_or_else(|| QueueError::Invalid("insert returned no id".into()))
+        let mut c = self.pool.get(self.wait)?;
+        create_schedule_with(s, now, |sql, params| c.query(sql, params))
     }
 
-    /// Enable or disable a schedule. A disabled schedule does not fire. Enabling sets `next_fire_at` to the
-    /// first instant after `now`, so windows that passed while it was off are not fired.
+    /// [`Queue::create_schedule`] on the caller's open transaction, with the same validation: both run one
+    /// implementation. The row commits or rolls back with `tx`, so an app's audit row and the schedule it records
+    /// land together or not at all.
+    pub fn create_schedule_in(
+        &self,
+        tx: &mut Transaction<'_>,
+        s: &NewSchedule<'_>,
+        now: i64,
+    ) -> Result<String, QueueError> {
+        if self.sweep_hooks.defeat_caller_tx {
+            return self.create_schedule(s, now);
+        }
+        create_schedule_with(s, now, |sql, params| tx.query(sql, params))
+    }
+
+    /// Enable or disable a schedule, in a transaction of its own. A disabled schedule does not fire. Enabling sets
+    /// `next_fire_at` to the first instant after `now`, so windows that passed while it was off are not fired. An
+    /// app that writes its audit row with the change uses [`Queue::set_schedule_enabled_in`] instead.
     pub fn set_schedule_enabled(
         &self,
         id: &str,
@@ -277,37 +263,24 @@ impl Queue {
     ) -> Result<(), QueueError> {
         require_uuid(id)?;
         let mut c = self.pool.get(self.wait)?;
-        c.batch_execute("begin")?;
-        let result = (|| {
-            let r = c.query(
-                "select cron_expr, timezone from cron_schedules where id = $1::uuid for update",
-                &[Some(id)],
-            )?;
-            let Some(row) = r.rows.first() else {
-                return Err(QueueError::Invalid("no such schedule".into()));
-            };
-            let spec = parse_spec(row[0].as_deref().unwrap_or_default())?;
-            let offset = parse_timezone(row[1].as_deref().unwrap_or_default())?;
-            let next = next_after(spec, offset, now).to_string();
-            let flag = enabled.to_string();
-            c.query(
-                "update cron_schedules set enabled = $2::boolean,
-                        next_fire_at = case when $2::boolean and not enabled then to_timestamp($3::bigint) else next_fire_at end
-                 where id = $1::uuid",
-                &[Some(id), Some(&flag), Some(&next)],
-            )?;
-            Ok(())
-        })();
-        match result {
-            Ok(()) => {
-                c.batch_execute("commit")?;
-                Ok(())
-            }
-            Err(e) => {
-                let _ = c.batch_execute("rollback");
-                Err(e)
-            }
+        c.transaction(|tx| {
+            set_schedule_enabled_with(id, enabled, now, |sql, params| tx.query(sql, params))
+        })
+    }
+
+    /// [`Queue::set_schedule_enabled`] on the caller's open transaction, with the same validation: both run one
+    /// implementation. The row lock is held until `tx` ends, and the change commits or rolls back with it.
+    pub fn set_schedule_enabled_in(
+        &self,
+        tx: &mut Transaction<'_>,
+        id: &str,
+        enabled: bool,
+        now: i64,
+    ) -> Result<(), QueueError> {
+        if self.sweep_hooks.defeat_caller_tx {
+            return self.set_schedule_enabled(id, enabled, now);
         }
+        set_schedule_enabled_with(id, enabled, now, |sql, params| tx.query(sql, params))
     }
 
     /// One sweep tick at `now` (Unix seconds), in one transaction: fire every due enabled schedule once and
@@ -432,12 +405,95 @@ impl Queue {
         self.sweep_hooks.defeat_exactly_once = true;
     }
 
+    /// Defeat-run hook: the `_in` schedule writes take a pooled connection of their own instead of the caller's
+    /// transaction. Used only by the test that shows the rollback assertion fails without the caller's transaction.
+    #[doc(hidden)]
+    pub fn defeat_schedule_writes_in_caller_tx_for_test(&mut self) {
+        self.sweep_hooks.defeat_caller_tx = true;
+    }
+
     /// Test hook: every tick waits on `barrier` after it reads the due rows, so two sweepers can be made to
     /// overlap.
     #[doc(hidden)]
     pub fn pause_sweep_after_select_for_test(&mut self, barrier: Arc<Barrier>) {
         self.sweep_hooks.pause_after_select = Some(barrier);
     }
+}
+
+/// The one implementation of [`Queue::create_schedule`] and [`Queue::create_schedule_in`]. `run` sends a statement
+/// on whichever connection or transaction the caller chose.
+fn create_schedule_with(
+    s: &NewSchedule<'_>,
+    now: i64,
+    mut run: impl FnMut(&str, &[Option<&str>]) -> Result<Rows, PgError>,
+) -> Result<String, QueueError> {
+    if !valid_created_by(s.created_by) {
+        return Err(QueueError::Invalid(
+            "a schedule needs the created_by of the person who configured it (1 to 256 characters)"
+                .into(),
+        ));
+    }
+    if !valid_agent_type(s.agent_type) {
+        return Err(QueueError::Invalid(
+            "agent type must be 1 to 40 characters of a-z, 0-9, and _".into(),
+        ));
+    }
+    if !valid_job_type(s.job_type) {
+        return Err(QueueError::Invalid(
+            "job type must be 1 to 64 characters of a-z, 0-9, _, ., and -".into(),
+        ));
+    }
+    validate_payload(s.payload_template)?;
+    let spec = parse_spec(s.cron_expr)?;
+    let offset = parse_timezone(s.timezone)?;
+    let next = next_after(spec, offset, now).to_string();
+    let payload = s.payload_template.to_string();
+    let r = run(
+        "insert into cron_schedules (agent_type, job_type, payload_template, cron_expr, timezone, created_by, next_fire_at)
+         values ($1, $2, $3::jsonb, $4, $5, $6, to_timestamp($7::bigint)) returning id::text",
+        &[
+            Some(s.agent_type),
+            Some(s.job_type),
+            Some(&payload),
+            Some(s.cron_expr),
+            Some(s.timezone),
+            Some(s.created_by),
+            Some(&next),
+        ],
+    )?;
+    r.rows
+        .first()
+        .and_then(|row| row[0].clone())
+        .ok_or_else(|| QueueError::Invalid("insert returned no id".into()))
+}
+
+/// The one implementation of [`Queue::set_schedule_enabled`] and [`Queue::set_schedule_enabled_in`]. `run` must be
+/// inside a transaction, because the row lock taken here has to last until the update.
+fn set_schedule_enabled_with(
+    id: &str,
+    enabled: bool,
+    now: i64,
+    mut run: impl FnMut(&str, &[Option<&str>]) -> Result<Rows, PgError>,
+) -> Result<(), QueueError> {
+    require_uuid(id)?;
+    let r = run(
+        "select cron_expr, timezone from cron_schedules where id = $1::uuid for update",
+        &[Some(id)],
+    )?;
+    let Some(row) = r.rows.first() else {
+        return Err(QueueError::Invalid("no such schedule".into()));
+    };
+    let spec = parse_spec(row[0].as_deref().unwrap_or_default())?;
+    let offset = parse_timezone(row[1].as_deref().unwrap_or_default())?;
+    let next = next_after(spec, offset, now).to_string();
+    let flag = enabled.to_string();
+    run(
+        "update cron_schedules set enabled = $2::boolean,
+                next_fire_at = case when $2::boolean and not enabled then to_timestamp($3::bigint) else next_fire_at end
+         where id = $1::uuid",
+        &[Some(id), Some(&flag), Some(&next)],
+    )?;
+    Ok(())
 }
 
 /// The API server's schedule sweep: one [`Queue::sweep_schedules`] tick every `interval` on the wall clock,

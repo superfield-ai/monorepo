@@ -22,6 +22,7 @@ pub mod api;
 pub mod payload;
 pub mod registry;
 pub mod schedules;
+pub mod telemetry;
 pub mod views;
 
 use melt_core::{ActorKind, AuditEntry, AuditResult};

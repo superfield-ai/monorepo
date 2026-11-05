@@ -259,8 +259,9 @@ struct Deployed {
     stdout: String,
 }
 
-/// One `melt deploy`, enrolled with the helper. A scaled service keeps `melt deploy` in the foreground, so a
-/// stopper asks it to stop (`melt deploy stop`) until it exits, within the deadline.
+/// One `melt deploy`, enrolled with the helper. `melt deploy` returns after the reconcile, even with a scaled
+/// service (`melt deploy scheduler` runs its loop). The stopper (`melt deploy stop`) stays as a guard, within the
+/// deadline.
 fn deploy(
     server: &ThrowawayServer,
     spec: &Path,
