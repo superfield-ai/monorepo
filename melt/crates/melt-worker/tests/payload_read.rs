@@ -473,6 +473,7 @@ fn a_bound_worker_with_a_live_claim_reads_32_mib_and_its_hash_matches() {
         attempt: 1,
         max_attempts: 3,
         token: task.token.clone(),
+        traceparent: None,
     };
     let cancel = Cancel::default();
     let view = PayloadOut::new(&env.api, &handler_task, &cancel, PayloadRetry::default());
