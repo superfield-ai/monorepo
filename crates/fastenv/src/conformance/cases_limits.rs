@@ -30,6 +30,18 @@ use crate::run_cgroup::LIMIT_NOTE_PREFIX;
 /// How long a service is given to end on its own.
 const EXIT_WAIT: Duration = Duration::from_secs(60);
 
+/// The bounds every service here declares. The server admits no workload that leaves memory, CPU,
+/// pids or disk unbounded, so each run tightens only the one limit it drives.
+fn bounded() -> Limits {
+    Limits {
+        memory_bytes: Some(128 << 20),
+        cpus: Some(1.0),
+        pids: Some(64),
+        disk_bytes: Some(64 << 20),
+        wall_clock_secs: None,
+    }
+}
+
 fn shell(ctx: &Ctx, tag: &str, script: &str, limits: Limits) -> ServiceSpec {
     let mut s = spec(ctx, tag);
     s.command = vec!["/bin/sh".into(), "-c".into(), script.into()];
@@ -128,19 +140,33 @@ fn drive(ctx: &Ctx, tag: &str, script: &str, limits: Limits) -> Result<ServiceVi
     v
 }
 
+/// The control every body starts with: `/bin/sh -c "exit 0"` runs and exits 0. A provider whose job root
+/// holds no shell (a server with no admitted image and no read-only host binds gives a job an empty
+/// scratch root) cannot run these workloads, and the case says that by name instead of failing.
+fn shell_runs(ctx: &Ctx, tag: &str) -> Result<ServiceView, CaseError> {
+    let v = drive(ctx, tag, "exit 0", bounded())?;
+    match v.exit {
+        Some(ExitView::Code(0)) => {
+            ctx.check(true, String::new)?;
+            Ok(v)
+        }
+        other => Err(CaseError::NotObservable(format!(
+            "the provider's job root runs no /bin/sh: the control service `/bin/sh -c \"exit 0\"` ended {other:?} ({:?}); a job with no admitted image gets an empty scratch root, so the server needs read-only host_binds of /usr, /bin and /lib, or an admitted image with a shell, before these workloads can run",
+            v.lifecycle
+        ))),
+    }
+}
+
 // ---- limits-oom-cpu-pids-and-observed-disk ---------------------------------------------------------
 
 pub(super) fn limits(ctx: &Ctx) -> R {
     ctx.require_exec()?;
     let mut verified = Vec::new();
 
-    // Control: a service with no limit that ends at once reports no limit event.
-    let v = drive(ctx, "lim-control", "exit 0", Limits::default())?;
-    ctx.check(v.exit == Some(ExitView::Code(0)), || {
-        format!("the control service exited {:?}", v.exit)
-    })?;
+    // Control: a service that ends at once, well inside its bounds, reports no limit event.
+    let v = shell_runs(ctx, "lim-control")?;
     ctx.check(reported(&v).is_empty(), || {
-        format!("a service with no limit reported {:?}", v.note)
+        format!("a service inside its bounds reported {:?}", v.note)
     })?;
 
     // Memory: a 32 MiB group holds a shell that tries to keep 256 MiB. The group is OOM killed, and the
@@ -151,7 +177,7 @@ pub(super) fn limits(ctx: &Ctx) -> R {
         "x=$(head -c 268435456 /dev/zero | tr '\\000' a); echo survived ${#x}",
         Limits {
             memory_bytes: Some(32 << 20),
-            ..Limits::default()
+            ..bounded()
         },
     )?;
     let names = reported(&v);
@@ -181,7 +207,7 @@ pub(super) fn limits(ctx: &Ctx) -> R {
         "end=$(( $(date +%s) + 2 )); while [ $(date +%s) -lt $end ]; do i=0; while [ $i -lt 2000 ]; do i=$((i+1)); done; done; exit 0",
         Limits {
             cpus: Some(0.1),
-            ..Limits::default()
+            ..bounded()
         },
     )?;
     let names = reported(&v);
@@ -204,7 +230,7 @@ pub(super) fn limits(ctx: &Ctx) -> R {
         "i=0; while [ $i -lt 32 ]; do sleep 5 & i=$((i+1)); done; exit 0",
         Limits {
             pids: Some(8),
-            ..Limits::default()
+            ..bounded()
         },
     )?;
     let names = reported(&v);
@@ -258,9 +284,10 @@ pub(super) fn inventories(ctx: &Ctx) -> R {
     let probe = LinuxProbe::new(Path::new("/sys/fs/cgroup"), "");
     let cgroup_fs = Path::new("/sys/fs/cgroup");
     let mut ops: Vec<(Envelope, Operation)> = Vec::new();
+    shell_runs(ctx, "inv-control")?;
 
     // A: a long-lived service. B: an entrypoint that leaves a detached process behind and exits.
-    let a = launch(ctx, "inv-live", shell(ctx, "inv-live", "exec sleep 300", Limits::default()))?;
+    let a = launch(ctx, "inv-live", shell(ctx, "inv-live", "exec sleep 300", bounded()))?;
     ops.extend(a.requests.iter().cloned());
     let pid = host_pid(&a.result).ok_or_else(|| {
         CaseError::NotObservable(format!(
@@ -324,7 +351,7 @@ pub(super) fn inventories(ctx: &Ctx) -> R {
             ctx,
             "inv-left",
             "setsid sleep 300 </dev/null >/dev/null 2>&1 & exit 0",
-            Limits::default(),
+            bounded(),
         ),
     )?;
     ops.extend(b.requests.iter().cloned());

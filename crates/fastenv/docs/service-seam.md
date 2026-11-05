@@ -977,8 +977,15 @@ Dropping it stops accepting, writes `cgroup.kill` on that root, removes the cgro
   long for a unix address (`socket-path-too-long`), a delegated cgroup v2 subtree (`no-cgroup-delegation`), the
   workspace build (`launcher-build-failed`), a dynamic build (`launcher-not-static`), and the launcher's own
   `probe` (`no-host-grant`). The host grant for the launcher's path is the operator's step. The helper never makes it.
-- Integrations are `throwaway::Integrations`: `images`, `volumes` and `worker_max`, as in the operator file. An absent
-  one is refused by the server as unsupported, as under `fastenv serve`.
+- Integrations are `throwaway::Integrations`: read-only `host_binds`, `images`, `volumes` and `worker_max`, as in the
+  operator file. An absent one is refused by the server as unsupported, as under `fastenv serve`. With no admitted
+  image a job's scratch root is empty, so a test that runs `/bin/sh` workloads names `host_binds` such as `/usr`,
+  `/bin` and `/lib` (`tests/native_limits.rs`).
+- A job that ends on its own is recorded `Exited` with a lifecycle note when its run cgroup's kernel limit counters
+  moved: `limits: oom-killed kills=N group=true; cpu-throttled periods=N usec=N; pids-refused times=N`
+  (`run_cgroup::limit_note`, read in `Server::record_own_exit` before the cgroup is killed). The note is in the
+  snapshot's `note` and the lifecycle event's `data.note`. The catalog case `limits-oom-cpu-pids-and-observed-disk`
+  (`conformance/cases_limits.rs`) reads it. Observed-disk overshoot has no such report in version 1.
 - Authority. The server enrolls nobody by itself. `enroll_self` enrolls the calling process as a host controller and
   returns its token. `spawn_enrolled` starts a command held behind `/bin/sh` on a pipe, enrolls the held pid, writes
   its token (mode 0600) and only then lets `sh` exec the command in place, so the pinned peer is the command itself.
