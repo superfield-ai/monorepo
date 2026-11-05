@@ -1814,7 +1814,7 @@ mod tests {
 
         fn snapshot_spec(&self) -> Spec {
             let top = format!(
-                "snapshot: {{service: db, before: migrate, pg_bin: {PG_BIN}, timeout_secs: 5, volume: snaps, volume_dir: {}, port: 5432, user: app_admin, database: app, password_secret: pg_pw}}\n",
+                "snapshot: {{service: db, before: migrate, pg_bin: {PG_BIN}, timeout_secs: 5, volume: snaps, volume_dir: {}, port: 6543, user: app_admin, database: app, password_secret: pg_pw}}\n",
                 self.snaps().display()
             );
             // The migration runs until the operator thread finishes it.
@@ -1997,11 +1997,11 @@ mod tests {
         let snap = s.snapshot.as_ref().unwrap();
         let native = snap.native.as_ref().unwrap();
         assert_eq!(native.volume, "snaps");
-        assert_eq!((native.port, native.user.as_str()), (5432, "app_admin"));
+        assert_eq!((native.port, native.user.as_str()), (6543, "app_admin"));
         assert_eq!(s.snapshots_dir(), n.snaps());
         let d = n.dir.display();
         let base = format!(
-            "release: r1\nprovider: fastenv\ntier: grant\nfastenv: {{socket: {d}/s, token_file: {d}/t, deployment: nr}}\nruntime: {{root: {d}/melt, cgroup: /sys/fs/cgroup/melt}}\njobs:\n  - {{name: migrate, image: 'registry.example/app:1@{DIGEST}', entrypoint: [/m], profile: native-service, after: [db]}}\nservices:\n  - {{name: db, image: 'registry.example/db:1@{DIGEST}', entrypoint: [/db], profile: native-service, secrets: {{pg_pw: {d}/pg_pw}}, health: {{kind: tcp, port: 5432}}}}\n"
+            "release: r1\nprovider: fastenv\ntier: grant\nfastenv: {{socket: {d}/s, token_file: {d}/t, deployment: nr}}\nruntime: {{root: {d}/melt, cgroup: /sys/fs/cgroup/melt}}\njobs:\n  - {{name: migrate, image: 'registry.example/app:1@{DIGEST}', entrypoint: [/m], profile: native-service, after: [db]}}\nservices:\n  - {{name: db, image: 'registry.example/db:1@{DIGEST}', entrypoint: [/db], profile: native-service, secrets: {{pg_pw: {d}/pg_pw}}, health: {{kind: tcp, port: 6543}}}}\n"
         );
         for (snapshot, want) in [
             (
@@ -2013,7 +2013,7 @@ mod tests {
                 "volume_dir is required",
             ),
             (
-                format!("snapshot: {{service: db, before: migrate, pg_bin: {PG_BIN}, volume: snaps, volume_dir: {d}/v, port: 5432, user: u, database: app, password_secret: nope}}\n"),
+                format!("snapshot: {{service: db, before: migrate, pg_bin: {PG_BIN}, volume: snaps, volume_dir: {d}/v, port: 6543, user: u, database: app, password_secret: nope}}\n"),
                 "password_secret nope is not a secret of service db",
             ),
         ] {
