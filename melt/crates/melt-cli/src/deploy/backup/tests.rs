@@ -105,7 +105,10 @@ impl Env {
         fs::create_dir_all(dir.join("melt")).unwrap();
         fs::create_dir_all(dir.join("snaps")).unwrap();
         fs::write(dir.join("fastenv.token"), "job-token\n").unwrap();
-        let pg = testpg::shared();
+        // A cluster of these tests' own. Other tests of this binary create roles on the default shared cluster
+        // (scheduler_wiring, scheduler_real_recovery), and a shared cluster refuses databases once it holds any. A
+        // distinct `cluster_roles` list is a distinct cluster, and these tests create no role on it.
+        let pg = testpg::shared_image(testpg::IMAGE, &["melt_backup_tests"]);
         fs::write(dir.join("pg_pw"), &pg.password).unwrap();
         let data = pg.database();
         // Enough rows that the data section is most of the dump, so cutting its last quarter cuts data only.
