@@ -27,7 +27,7 @@ pub mod views;
 use melt_core::{ActorKind, AuditEntry, AuditResult};
 use melt_data::audit::{AuditError, AuditLog};
 use melt_pg::escape::quote_ident;
-use melt_pg::{Connection, PgError, Pool};
+use melt_pg::{Connection, PgError, Pool, Rows, Transaction};
 use serde_json::Value;
 use std::fmt;
 use std::time::Duration;
@@ -332,6 +332,53 @@ impl TryFrom<&str> for SweepOutcome {
     }
 }
 
+/// The one enqueue implementation. `run` executes a statement on whichever connection or transaction the caller holds.
+fn enqueue_with(
+    t: &NewTask<'_>,
+    mut run: impl FnMut(&str, &[Option<&str>]) -> Result<Rows, PgError>,
+) -> Result<Enqueued, QueueError> {
+    if !valid_agent_type(t.agent_type) {
+        return Err(QueueError::Invalid(
+            "agent type must be 1 to 40 characters of a-z, 0-9, and _".into(),
+        ));
+    }
+    if !valid_job_type(t.job_type) {
+        return Err(QueueError::Invalid(
+            "job type must be 1 to 64 characters of a-z, 0-9, _, ., and -".into(),
+        ));
+    }
+    if !valid_idempotency_key(t.idempotency_key) {
+        return Err(QueueError::Invalid(
+            "idempotency key must be 1 to 256 characters".into(),
+        ));
+    }
+    if t.priority > 1000 || t.max_attempts == 0 || t.max_attempts > 20 {
+        return Err(QueueError::Invalid(
+            "priority must be 0 to 1000 and max attempts 1 to 20".into(),
+        ));
+    }
+    validate_payload(t.payload)?;
+    let payload = t.payload.to_string();
+    let (priority, max) = (t.priority.to_string(), t.max_attempts.to_string());
+    let r = run(
+        "insert into task_queue (agent_type, job_type, payload, idempotency_key, priority, max_attempts) values ($1, $2, $3::jsonb, $4, $5::smallint, $6::int) on conflict (agent_type, idempotency_key) do nothing returning id::text",
+        &[Some(t.agent_type), Some(t.job_type), Some(&payload), Some(t.idempotency_key), Some(&priority), Some(&max)],
+    )?;
+    if let Some(id) = r.rows.first().and_then(|row| row[0].clone()) {
+        return Ok(Enqueued { id, created: true });
+    }
+    let existing = run(
+        "select id::text from task_queue where agent_type = $1 and idempotency_key = $2",
+        &[Some(t.agent_type), Some(t.idempotency_key)],
+    )?;
+    let id = existing
+        .rows
+        .first()
+        .and_then(|row| row[0].clone())
+        .ok_or_else(|| QueueError::Invalid("idempotency key vanished".into()))?;
+    Ok(Enqueued { id, created: false })
+}
+
 pub struct Queue {
     pool: Pool,
     wait: Duration,
@@ -348,48 +395,23 @@ impl Queue {
         }
     }
 
+    /// Enqueue on a pooled connection of its own, committed alone. An app that writes rows the task depends on
+    /// uses [`Queue::enqueue_in`] instead, so the rows and the task commit or roll back together.
     pub fn enqueue(&self, t: &NewTask<'_>) -> Result<Enqueued, QueueError> {
-        if !valid_agent_type(t.agent_type) {
-            return Err(QueueError::Invalid(
-                "agent type must be 1 to 40 characters of a-z, 0-9, and _".into(),
-            ));
-        }
-        if !valid_job_type(t.job_type) {
-            return Err(QueueError::Invalid(
-                "job type must be 1 to 64 characters of a-z, 0-9, _, ., and -".into(),
-            ));
-        }
-        if !valid_idempotency_key(t.idempotency_key) {
-            return Err(QueueError::Invalid(
-                "idempotency key must be 1 to 256 characters".into(),
-            ));
-        }
-        if t.priority > 1000 || t.max_attempts == 0 || t.max_attempts > 20 {
-            return Err(QueueError::Invalid(
-                "priority must be 0 to 1000 and max attempts 1 to 20".into(),
-            ));
-        }
-        validate_payload(t.payload)?;
-        let payload = t.payload.to_string();
-        let (priority, max) = (t.priority.to_string(), t.max_attempts.to_string());
         let mut c = self.pool.get(self.wait)?;
-        let r = c.query(
-            "insert into task_queue (agent_type, job_type, payload, idempotency_key, priority, max_attempts) values ($1, $2, $3::jsonb, $4, $5::smallint, $6::int) on conflict (agent_type, idempotency_key) do nothing returning id::text",
-            &[Some(t.agent_type), Some(t.job_type), Some(&payload), Some(t.idempotency_key), Some(&priority), Some(&max)],
-        )?;
-        if let Some(id) = r.rows.first().and_then(|row| row[0].clone()) {
-            return Ok(Enqueued { id, created: true });
-        }
-        let existing = c.query(
-            "select id::text from task_queue where agent_type = $1 and idempotency_key = $2",
-            &[Some(t.agent_type), Some(t.idempotency_key)],
-        )?;
-        let id = existing
-            .rows
-            .first()
-            .and_then(|row| row[0].clone())
-            .ok_or_else(|| QueueError::Invalid("idempotency key vanished".into()))?;
-        Ok(Enqueued { id, created: false })
+        enqueue_with(t, |sql, params| c.query(sql, params))
+    }
+
+    /// Enqueue on the caller's open transaction. Validation, idempotency-key handling and the notify
+    /// are those of [`Queue::enqueue`]: both run one implementation. The insert fires the notify trigger inside
+    /// `tx`, and Postgres delivers a NOTIFY only when its transaction commits, so a rolled-back transaction leaves
+    /// no task and wakes no worker. A key already enqueued earlier in the same transaction returns that task.
+    pub fn enqueue_in(
+        &self,
+        tx: &mut Transaction<'_>,
+        t: &NewTask<'_>,
+    ) -> Result<Enqueued, QueueError> {
+        enqueue_with(t, |sql, params| tx.query(sql, params))
     }
 
     /// Take the next runnable task of `agent_type`, or None. Exactly one caller gets each task.
