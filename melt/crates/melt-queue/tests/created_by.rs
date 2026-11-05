@@ -134,7 +134,10 @@ fn an_enqueue_with_none_stays_none() {
     let p = json!({"doc_id": "d1"});
     let e = q.enqueue(&NewTask::new(DOWNLOAD, "get", &p, "k1")).unwrap();
     assert_eq!(env.created_by(&e.id), None);
-    assert_eq!(q.claim(DOWNLOAD, "w1", 60).unwrap().unwrap().created_by, None);
+    assert_eq!(
+        q.claim(DOWNLOAD, "w1", 60).unwrap().unwrap().created_by,
+        None
+    );
 }
 
 #[test]
@@ -232,7 +235,8 @@ fn a_parent_no_person_caused_gives_a_child_with_none() {
     let env = Env::new();
     let q = env.queue();
     let p = json!({"feed_id": "f1"});
-    q.enqueue(&NewTask::new(POLL, "poll", &p, "direct")).unwrap();
+    q.enqueue(&NewTask::new(POLL, "poll", &p, "direct"))
+        .unwrap();
     let parent = q.claim(POLL, "poll-worker", 60).unwrap().unwrap();
     let child = q
         .enqueue_for_task(

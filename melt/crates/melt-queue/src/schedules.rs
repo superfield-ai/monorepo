@@ -19,7 +19,9 @@
 //!   library for `next_fire_at`: `every <n>s` (aligned to the Unix epoch) or `daily HH:MM`, in UTC or a fixed
 //!   offset. Real cron expressions and named zones are refused, never guessed.
 
-use crate::{valid_agent_type, valid_created_by, valid_job_type, validate_payload, Queue, QueueError};
+use crate::{
+    valid_agent_type, valid_created_by, valid_job_type, validate_payload, Queue, QueueError,
+};
 use serde_json::Value;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Barrier};

@@ -1598,7 +1598,8 @@ impl WorkerApiHandler {
         task_id: &str,
         token: &str,
     ) -> Result<(), (u16, Vec<u8>)> {
-        self.prove_claim_created_by(bound, task_id, token).map(|_| ())
+        self.prove_claim_created_by(bound, task_id, token)
+            .map(|_| ())
     }
 
     /// [`Self::prove_payload_claim`], returning the proven task's `created_by` from the same query.

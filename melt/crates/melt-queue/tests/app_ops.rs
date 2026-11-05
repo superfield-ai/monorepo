@@ -532,7 +532,11 @@ fn an_app_op_child_task_inherits_the_proven_parents_created_by_and_never_the_bod
         "the child names the parent's person, not the body's"
     );
     // A claimed child shows it too.
-    let claimed = env.queue.claim(OTHER_AGENT, "worker-r", 60).unwrap().unwrap();
+    let claimed = env
+        .queue
+        .claim(OTHER_AGENT, "worker-r", 60)
+        .unwrap()
+        .unwrap();
     assert_eq!(claimed.id, child);
     assert_eq!(claimed.created_by.as_deref(), Some("user-a"));
 }
@@ -546,5 +550,8 @@ fn an_app_op_on_a_task_no_person_caused_gets_no_created_by() {
     let (status, body) = call(&env.client, OP, &req);
     assert_eq!(status, 200, "{body}");
     let calls = env.calls.lock().unwrap().clone();
-    assert_eq!(calls[0].created_by, None, "no identity is invented or taken from the body");
+    assert_eq!(
+        calls[0].created_by, None,
+        "no identity is invented or taken from the body"
+    );
 }

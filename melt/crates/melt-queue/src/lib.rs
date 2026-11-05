@@ -448,7 +448,9 @@ impl Queue {
     /// uses [`Queue::enqueue_in`] instead, so the rows and the task commit or roll back together.
     pub fn enqueue(&self, t: &NewTask<'_>) -> Result<Enqueued, QueueError> {
         let mut c = self.pool.get(self.wait)?;
-        enqueue_with(t, self.defeat_created_by, |sql, params| c.query(sql, params))
+        enqueue_with(t, self.defeat_created_by, |sql, params| {
+            c.query(sql, params)
+        })
     }
 
     /// Enqueue on the caller's open transaction. Validation, idempotency-key handling and the notify
@@ -460,7 +462,9 @@ impl Queue {
         tx: &mut Transaction<'_>,
         t: &NewTask<'_>,
     ) -> Result<Enqueued, QueueError> {
-        enqueue_with(t, self.defeat_created_by, |sql, params| tx.query(sql, params))
+        enqueue_with(t, self.defeat_created_by, |sql, params| {
+            tx.query(sql, params)
+        })
     }
 
     /// Enqueue a task that the claimed task `parent_id` causes, such as a per-item download a poll task fans out.
@@ -496,7 +500,9 @@ impl Queue {
             };
             let created_by = row[0].clone();
             let child = t.clone().with_created_by(created_by.as_deref());
-            enqueue_with(&child, self.defeat_created_by, |sql, params| c.query(sql, params))
+            enqueue_with(&child, self.defeat_created_by, |sql, params| {
+                c.query(sql, params)
+            })
         })();
         match result {
             Ok(e) => {
