@@ -44,7 +44,7 @@ use serde::Deserialize;
 
 use crate::launcher::ns_hold::NsHold;
 use crate::socket_grant::{Enrollment, Grant, Peer};
-use crate::wire_serve::{CgroupPlacement, ImagesConfig, OperatorConfig, VolumesConfig};
+use crate::wire_serve::{CgroupPlacement, HostBind, ImagesConfig, OperatorConfig, VolumesConfig};
 use crate::wire_server::Server;
 
 /// The launcher features the throwaway server needs: the barrier protocol, the relay a job's egress and
@@ -71,6 +71,9 @@ pub enum Launcher {
 #[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Integrations {
+    /// Read-only host paths a job with no admitted image sees, as in the operator file. Default: none.
+    #[serde(default)]
+    pub host_binds: Vec<HostBind>,
     #[serde(default)]
     pub images: Option<ImagesConfig>,
     #[serde(default)]
@@ -447,7 +450,7 @@ impl ThrowawayServer {
             state_dir: root.join("state"),
             launcher: Some(launcher.to_path_buf()),
             workspace: None,
-            host_binds: Vec::new(),
+            host_binds: opts.integrations.host_binds.clone(),
             images: opts.integrations.images.clone(),
             volumes: opts.integrations.volumes.clone(),
             worker_max: opts.integrations.worker_max.clone(),

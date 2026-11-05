@@ -222,6 +222,45 @@ pub fn events_between(before: &LimitCounters, after: &LimitCounters) -> Vec<Limi
     out
 }
 
+/// The prefix of the lifecycle note the version 1 server records when a run cgroup's limit counters
+/// moved (`wire_server::record_own_exit`). A client reads it from the snapshot's `note` and the
+/// lifecycle event's `data.note`.
+pub const LIMIT_NOTE_PREFIX: &str = "limits:";
+
+impl LimitEvent {
+    /// The stable name a client matches on.
+    pub fn name(&self) -> &'static str {
+        match self {
+            LimitEvent::CpuThrottled { .. } => "cpu-throttled",
+            LimitEvent::MemoryAtLimit { .. } => "memory-at-limit",
+            LimitEvent::OomKilled { .. } => "oom-killed",
+            LimitEvent::PidCreationRefused { .. } => "pids-refused",
+        }
+    }
+}
+
+/// The note for `events`, or `None` when no counter moved. Each event is its name and its counts,
+/// for example `limits: oom-killed kills=1 group=true; pids-refused times=3`.
+pub fn limit_note(events: &[LimitEvent]) -> Option<String> {
+    if events.is_empty() {
+        return None;
+    }
+    let parts: Vec<String> = events
+        .iter()
+        .map(|e| match e {
+            LimitEvent::CpuThrottled { periods, usec } => {
+                format!("{} periods={periods} usec={usec}", e.name())
+            }
+            LimitEvent::MemoryAtLimit { times } => format!("{} times={times}", e.name()),
+            LimitEvent::OomKilled { kills, group } => {
+                format!("{} kills={kills} group={group}", e.name())
+            }
+            LimitEvent::PidCreationRefused { times } => format!("{} times={times}", e.name()),
+        })
+        .collect();
+    Some(format!("{LIMIT_NOTE_PREFIX} {}", parts.join("; ")))
+}
+
 /// One run's cgroup. Dropping it kills every process in it and removes it.
 #[derive(Debug)]
 pub struct RunCgroup {
@@ -403,6 +442,27 @@ mod tests {
         // Nothing was created or written.
         let n = std::fs::read_dir(dir.path()).unwrap().count();
         assert_eq!(n, 1);
+    }
+
+    #[test]
+    fn a_limit_note_names_each_moved_counter_and_none_for_no_movement() {
+        assert_eq!(limit_note(&[]), None);
+        let n = limit_note(&[
+            LimitEvent::CpuThrottled {
+                periods: 4,
+                usec: 900,
+            },
+            LimitEvent::OomKilled {
+                kills: 2,
+                group: true,
+            },
+            LimitEvent::PidCreationRefused { times: 3 },
+        ])
+        .unwrap();
+        assert_eq!(
+            n,
+            "limits: cpu-throttled periods=4 usec=900; oom-killed kills=2 group=true; pids-refused times=3"
+        );
     }
 
     #[test]
