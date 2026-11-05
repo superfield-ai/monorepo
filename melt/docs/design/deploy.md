@@ -348,6 +348,7 @@ services:
 - Both are checked when the spec loads. A value that is not a whole number, or is 0, is refused there with the field's name.
 - Both are optional in the spec. A native workload without one is refused at plan time by `native_deploy::desired`, and a scaled worker by `wire_configs`, as `services.<name>.limits.disk_mb` or `jobs.<name>.limits.cpu_millis`. No provider is contacted. The refusal is never left to `prepare`.
 - Every workload kind carries both: a service, a job, the template every replica of a scaled worker starts from, and each snapshot tool job, which takes the database service's cpu, pids and disk bounds with its memory.
+- Preflight admits `limits.disk_bytes` only from a provider that declares a disk bound (`Capabilities::disk`). The real version 1 server always declares one, hard or observed (`crates/fastenv/src/wire_server.rs`). The fixture provider (`native_job_fixture.rs`) and the scheduler's test double declare an observed bound, as that server does.
 - `memory_mb` and `pids` are mapped as before. A native workload that omits one is still refused by the server at `prepare`, not at plan time. This feature does not change that.
 
 | Request | Outcome | Evidence |
