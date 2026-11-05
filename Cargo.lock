@@ -5104,6 +5104,7 @@ dependencies = [
  "melt-queue",
  "melt-quic",
  "melt-runtime",
+ "melt-telemetry",
  "serde_json",
  "sha2 0.11.0",
 ]
