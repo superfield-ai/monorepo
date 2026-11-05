@@ -451,16 +451,36 @@ pub fn run_sweep_loop(
     queue: &Queue,
     interval: Duration,
     stop: &AtomicBool,
+    on_tick: impl FnMut(Result<ScheduleTick, QueueError>),
+) -> Result<(), QueueError> {
+    run_sweep_loop_with_clock(queue, interval, stop, &wall_clock, on_tick)
+}
+
+/// The clock a sweep reads, in Unix seconds. [`wall_clock`] in every real caller. A test hands a fixed clock it
+/// advances, so a window comes due without a wait (feature melt-scheduled-backup-hosting-and-native).
+pub type SweepClock = Arc<dyn Fn() -> i64 + Send + Sync>;
+
+/// The wall clock in Unix seconds.
+pub fn wall_clock() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// [`run_sweep_loop`] with the clock as an argument: each tick sweeps at `clock()`. The interval still paces the
+/// ticks on the wall clock.
+pub fn run_sweep_loop_with_clock(
+    queue: &Queue,
+    interval: Duration,
+    stop: &AtomicBool,
+    clock: &dyn Fn() -> i64,
     mut on_tick: impl FnMut(Result<ScheduleTick, QueueError>),
 ) -> Result<(), QueueError> {
     check_interval(interval)?;
     let slice = interval.min(Duration::from_millis(200));
     while !stop.load(Ordering::SeqCst) {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0);
-        on_tick(queue.sweep_schedules(now));
+        on_tick(queue.sweep_schedules(clock()));
         let mut waited = Duration::ZERO;
         while waited < interval && !stop.load(Ordering::SeqCst) {
             std::thread::sleep(slice);

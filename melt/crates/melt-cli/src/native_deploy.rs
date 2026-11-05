@@ -772,6 +772,135 @@ pub fn restore(spec: &Spec, label: &str) -> Result<Report, String> {
     snapshot::restore_native(spec, label, &tools)
 }
 
+/// `melt deploy backup <spec>` on a native spec: one scheduled-backup run now, the code the backup task runs, with
+/// provider jobs as its tools. The database service must be running and healthy as the provider observes it.
+pub fn backup(spec: &Spec) -> Result<Report, String> {
+    let tools = ProviderTools::new(spec)?;
+    let db = &spec
+        .snapshot
+        .as_ref()
+        .ok_or("this spec has no snapshot section")?
+        .service;
+    if !tools.db_healthy()? {
+        return Err(format!(
+            "backup needs {db} running and healthy. Deploy the spec first"
+        ));
+    }
+    Ok(crate::deploy::backup::report(crate::deploy::backup::run(
+        &Tools::Native(&tools),
+        spec,
+    )))
+}
+
+/// The worker process's connection to the API server, from its environment. The worker reads its own settings
+/// with `WorkerConfig::from_config`, which refuses any database setting: it holds no database credential.
+const WORKER_API_KEYS: [&str; 5] = [
+    "MELT_WORKER_API_ADDR",
+    "MELT_WORKER_TENANT",
+    "MELT_WORKER_CERT_PATH",
+    "MELT_WORKER_KEY_PATH",
+    "MELT_WORKER_CA_PATH",
+];
+
+fn worker_api(
+    c: &melt_core::Config,
+    cfg: &melt_worker::WorkerConfig,
+) -> Result<melt_worker::QuicWorkerApi, String> {
+    let get = |k: &str| c.require(k).map(str::to_string).map_err(|e| e.to_string());
+    let addr: std::net::SocketAddr = get(WORKER_API_KEYS[0])?
+        .parse()
+        .map_err(|e| format!("{}: {e}", WORKER_API_KEYS[0]))?;
+    let read = |k: &str| {
+        let path = get(k)?;
+        fs::read(&path).map_err(|e| format!("{k}: cannot read {path}: {e}"))
+    };
+    let identity =
+        melt_quic::Identity::from_pem(&read(WORKER_API_KEYS[2])?, &read(WORKER_API_KEYS[3])?)
+            .map_err(|e| format!("worker certificate: {e}"))?;
+    let trust = melt_quic::Trust::from_ca_pem(&read(WORKER_API_KEYS[4])?)
+        .map_err(|e| format!("worker trust: {e}"))?;
+    let server_name = c
+        .require("MELT_WORKER_API_NAME")
+        .unwrap_or("localhost")
+        .to_string();
+    melt_worker::QuicWorkerApi::connect(
+        addr,
+        server_name,
+        &identity,
+        &trust,
+        melt_worker::WorkerScope {
+            tenant: get(WORKER_API_KEYS[1])?,
+            agent_type: cfg.agent_type.clone(),
+            worker_id: cfg.worker_id.clone(),
+            incarnation: cfg.incarnation.clone().unwrap_or_default(),
+        },
+    )
+    .map_err(|e| format!("cannot reach the API server at {addr}: {e}"))
+}
+
+/// `melt deploy backup-worker <spec.yaml>`: the worker process that hosts the backup handler for a native spec.
+/// It claims tasks of its agent type through the API server and runs the backup task kind with provider jobs as
+/// its tools, until the API server closes its claim gate or `melt deploy stop` writes the stop request.
+pub fn backup_worker(spec: &Spec) -> Result<Report, String> {
+    if spec.provider.is_none() {
+        return Err(
+            "melt deploy backup-worker runs on the native provider (provider: fastenv)".into(),
+        );
+    }
+    if spec.snapshot.is_none() {
+        return Err("this spec has no snapshot section, so it names no database to back up".into());
+    }
+    let env = melt_core::Config::from_env();
+    let cfg = melt_worker::WorkerConfig::from_config(&env).map_err(|e| e.to_string())?;
+    let api = Arc::new(worker_api(&env, &cfg)?);
+    // The worker runs for the life of the process, and the tools borrow the spec for as long.
+    let spec: &'static Spec = Box::leak(Box::new(spec.clone()));
+    let tools = ProviderTools::new(spec)?;
+    let handlers = crate::deploy::backup::backup_handlers(
+        spec.clone(),
+        tools,
+        crate::deploy::backup::HostDefeat::default(),
+    );
+    let worker_id = cfg.worker_id.clone();
+    let hosted = handlers.job_types().join(", ");
+    let stop = melt_worker::Shutdown::new();
+    let stop_file = stop_request(spec);
+    let started = std::time::SystemTime::now();
+    let watcher = {
+        let stop = stop.clone();
+        std::thread::spawn(move || {
+            while !stop.is_triggered() {
+                // A stop request written before this worker started belongs to an earlier run.
+                let asked = fs::metadata(&stop_file)
+                    .and_then(|m| m.modified())
+                    .is_ok_and(|t| t >= started);
+                if asked {
+                    stop.trigger();
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        })
+    };
+    let r = crate::deploy::backup::host(cfg, api, handlers, &stop);
+    stop.trigger();
+    let _ = watcher.join();
+    Ok(Report {
+        code: if r.registration_refused { 1 } else { 0 },
+        lines: vec![format!(
+            "backup worker {worker_id} hosted {hosted}: {} completed, {} dead, {} retried, {} abandoned{}",
+            r.completed,
+            r.dead_by_worker,
+            r.retried,
+            r.abandoned,
+            if r.registration_refused {
+                ". The API server refused its registration"
+            } else {
+                ""
+            }
+        )],
+    })
+}
+
 pub fn deploy(spec: &Spec) -> Result<Report, String> {
     deploy_with(spec, NativeDefeat::None)
 }

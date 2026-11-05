@@ -47,47 +47,71 @@ impl NativeTools for PgTools {
         _env: Vec<(String, String)>,
         what: &str,
     ) -> Result<(), String> {
-        let mut args: Vec<String> = Vec::new();
-        let mut it = command[1..].iter();
-        while let Some(a) = it.next() {
-            if a == "-h" {
-                // The tool reaches the database by its egress name: the test cluster here.
-                assert_eq!(it.next().map(String::as_str), Some("db"), "{command:?}");
-                args.extend(["-h".into(), self.host.clone()]);
-            } else if let Some(rest) = a.strip_prefix(&format!("{TARGET}/")) {
-                args.push(self.snaps.join(rest).display().to_string());
-            } else {
-                args.push(a.clone());
-            }
+        let r = run_real_tool(
+            &self.snaps,
+            &self.host,
+            &self.password,
+            &command,
+            what,
+            self.corrupt,
+        );
+        if r.is_ok() || !r.as_ref().unwrap_err().contains("cannot run") {
+            self.seen.lock().unwrap().push(what.to_string());
         }
-        let mut cmd = Command::new(&command[0]);
-        cmd.args(&args).env("PGPASSWORD", &self.password);
-        for (k, v) in &programs().env {
-            cmd.env(k, v);
-        }
-        let out = cmd
-            .output()
-            .map_err(|e| format!("{what}: cannot run {}: {e}", command[0]))?;
-        self.seen.lock().unwrap().push(what.to_string());
-        if !out.status.success() {
-            return Err(format!(
-                "{what} ended with {:?}: {}",
-                out.status.code(),
-                String::from_utf8_lossy(&out.stderr).trim()
-            ));
-        }
-        if what == "pg_dump" && self.corrupt {
-            let dump = PathBuf::from(&args[args.iter().position(|a| a == "-f").unwrap() + 1]);
-            let len = fs::metadata(&dump).unwrap().len();
-            let f = fs::OpenOptions::new().write(true).open(&dump).unwrap();
-            f.set_len(len * 3 / 4).unwrap();
-        }
-        Ok(())
+        r
     }
 
     fn db_healthy(&self) -> Result<bool, String> {
         Ok(true)
     }
+}
+
+/// Run one snapshot tool the snapshot code asks for as a plain process of the pinned Postgres image, pointed at the
+/// test cluster instead of the database's egress name, with the snapshot volume's target mapped to `snaps`.
+/// `corrupt` cuts a dump short right after `pg_dump` wrote it.
+fn run_real_tool(
+    snaps: &std::path::Path,
+    host: &str,
+    password: &str,
+    command: &[String],
+    what: &str,
+    corrupt: bool,
+) -> Result<(), String> {
+    let mut args: Vec<String> = Vec::new();
+    let mut it = command[1..].iter();
+    while let Some(a) = it.next() {
+        if a == "-h" {
+            // The tool reaches the database by its egress name: the test cluster here.
+            assert_eq!(it.next().map(String::as_str), Some("db"), "{command:?}");
+            args.extend(["-h".into(), host.to_string()]);
+        } else if let Some(rest) = a.strip_prefix(&format!("{TARGET}/")) {
+            args.push(snaps.join(rest).display().to_string());
+        } else {
+            args.push(a.clone());
+        }
+    }
+    let mut cmd = Command::new(&command[0]);
+    cmd.args(&args).env("PGPASSWORD", password);
+    for (k, v) in &programs().env {
+        cmd.env(k, v);
+    }
+    let out = cmd
+        .output()
+        .map_err(|e| format!("{what}: cannot run {}: {e}", command[0]))?;
+    if !out.status.success() {
+        return Err(format!(
+            "{what} ended with {:?}: {}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    if what == "pg_dump" && corrupt {
+        let dump = PathBuf::from(&args[args.iter().position(|a| a == "-f").unwrap() + 1]);
+        let len = fs::metadata(&dump).unwrap().len();
+        let f = fs::OpenOptions::new().write(true).open(&dump).unwrap();
+        f.set_len(len * 3 / 4).unwrap();
+    }
+    Ok(())
 }
 
 /// A database with data, a queue database, and a native spec whose snapshot section names the database.
@@ -133,13 +157,16 @@ impl Env {
     }
 
     fn spec(&self) -> Spec {
+        Spec::parse(&self.spec_text()).unwrap()
+    }
+
+    fn spec_text(&self) -> String {
         let d = self.dir.display();
         let bin = programs().bin_dir.display();
         let (port, db, keep) = (self.data.port(), &self.data.name, self.keep);
-        Spec::parse(&format!(
+        format!(
             "release: r1\nprovider: fastenv\ntier: grant\nfastenv: {{socket: {d}/fastenv.sock, token_file: {d}/fastenv.token, deployment: nr}}\nsnapshot: {{service: db, before: migrate, pg_bin: {bin}, timeout_secs: 120, volume: snaps, volume_dir: {d}/snaps, port: {port}, user: postgres, database: {db}, password_secret: pg_pw, keep_backups: {keep}}}\nruntime:\n  root: {d}/melt\n  cgroup: /sys/fs/cgroup/melt\njobs:\n  - name: migrate\n    image: registry.example/app:1@{DIGEST}\n    entrypoint: [/migrate]\n    profile: native-service\n    after: [db]\nservices:\n  - name: db\n    image: registry.example/db:1@{DIGEST}\n    entrypoint: [/db]\n    profile: native-service\n    secrets: {{pg_pw: {d}/pg_pw}}\n    health: {{kind: http, port: 9100, path: /healthz}}\n"
-        ))
-        .unwrap()
+        )
     }
 
     fn tools(&self, corrupt: bool) -> PgTools {
@@ -453,4 +480,325 @@ fn defeat_a_retention_that_ignores_the_kind_removes_the_pre_migration_snapshot()
         "the defeat kept the pre-migration snapshot: {:?}",
         env.labels()
     );
+}
+
+// ---- hosting: the worker loop and the API server's sweep (feature melt-scheduled-backup-hosting-and-native) ----
+
+/// What one hosted run left: the backup task's row and the labels on disk.
+struct HostedRun {
+    status: String,
+    last_error: Option<String>,
+    created_by: Option<String>,
+    /// Tasks in the queue while the sweep's clock was still before the first window.
+    tasks_before_window: usize,
+    report: melt_worker::worker::Report,
+}
+
+fn backup_task(env: &Env) -> Option<(String, Option<String>, Option<String>)> {
+    let r = env
+        .queue_db
+        .connect()
+        .query(
+            "select status, last_error, created_by from task_queue where job_type = $1",
+            &[Some(DB_BACKUP_JOB_TYPE)],
+        )
+        .unwrap();
+    r.rows
+        .first()
+        .map(|row| (row[0].clone().unwrap(), row[1].clone(), row[2].clone()))
+}
+
+/// A deploy's two processes with nothing of a test in their path: the API server bound with its schedule sweep on
+/// a fixed clock, and the worker loop the worker process runs, over authenticated QUIC, hosting the handlers
+/// `backup_handlers` gives it. The clock starts before the first window and is then advanced past one period.
+fn hosted_run(env: &Env, defeat: HostDefeat) -> HostedRun {
+    use crate::scheduler_wiring::tests::Pki;
+    use melt_queue::api::{WorkerApiHandler, WorkerApiServer, WorkerBinding};
+    use melt_worker::{QuicWorkerApi, Shutdown, WorkerConfig, WorkerScope};
+    use std::sync::atomic::{AtomicI64, Ordering};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    const TENANT: &str = "tenant_a";
+    const WORKER: &str = "backup-1";
+    const INC: &str = "inc-1";
+    let queue = Arc::new(env.queue());
+    schedule(&queue);
+    let now = Arc::new(AtomicI64::new(T0 - 1));
+    let clock = {
+        let now = Arc::clone(&now);
+        Arc::new(move || now.load(Ordering::SeqCst))
+    };
+    let api_handler = WorkerApiHandler::new(Arc::clone(&queue));
+    let pki = Pki::new();
+    let (server_id, worker_id) = (pki.issue("api"), pki.issue("backup-worker"));
+    let server = WorkerApiServer::bind_with_schedule_sweep(
+        "127.0.0.1:0".parse().unwrap(),
+        &server_id,
+        &pki.trust(),
+        Arc::clone(&api_handler),
+        Duration::from_millis(100),
+        clock,
+    )
+    .unwrap();
+    assert!(server.hosts_schedule_sweep());
+    api_handler.enroll_worker(
+        worker_id.fingerprint(),
+        WorkerBinding {
+            tenant: TENANT.into(),
+            agent_type: AGENT.into(),
+            worker_id: WORKER.into(),
+            incarnation: INC.into(),
+        },
+    );
+    let api = QuicWorkerApi::connect(
+        server.local_addr(),
+        "localhost",
+        &worker_id,
+        &pki.trust(),
+        WorkerScope {
+            tenant: TENANT.into(),
+            agent_type: AGENT.into(),
+            worker_id: WORKER.into(),
+            incarnation: INC.into(),
+        },
+    )
+    .unwrap();
+    let cfg = WorkerConfig {
+        agent_type: AGENT.into(),
+        worker_id: WORKER.into(),
+        max_concurrent: 1,
+        claim_secs: 300,
+        drain_secs: 10,
+        poll_ms: 100,
+        incarnation: Some(INC.into()),
+        report_ms: 200,
+    };
+    let handlers = backup_handlers(env.spec(), env.tools(false), defeat);
+    let stop = Shutdown::new();
+    let worker = {
+        let stop = stop.clone();
+        std::thread::spawn(move || host(cfg, Arc::new(api), handlers, &stop))
+    };
+    // Several sweeps at a clock before the window fire nothing.
+    std::thread::sleep(Duration::from_millis(500));
+    let tasks_before_window = usize::from(backup_task(env).is_some());
+    // Advance the clock past one period: the window at T0 is due, the next one is not.
+    now.store(T0 - 1 + 300, Ordering::SeqCst);
+    let end = Instant::now() + Duration::from_secs(180);
+    let (status, last_error, created_by) = loop {
+        if let Some(t) = backup_task(env) {
+            if t.0 == "completed" || t.0 == "dead" {
+                break t;
+            }
+        }
+        assert!(
+            Instant::now() < end,
+            "the backup task never finished: {:?}",
+            backup_task(env)
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    stop.trigger();
+    let report = worker.join().unwrap();
+    drop(server);
+    HostedRun {
+        status,
+        last_error,
+        created_by,
+        tasks_before_window,
+        report,
+    }
+}
+
+/// End-to-end test: a backup schedule, the API server's own sweep and the real worker loop. Once the clock passes one
+/// period, a verified labeled backup appears and the task completes, with no test code in the path.
+#[test]
+fn a_hosted_worker_and_the_api_server_sweep_take_a_scheduled_verified_backup() {
+    let env = Env::new("hosted", 7);
+    let run = hosted_run(&env, HostDefeat::default());
+    assert_eq!(
+        run.tasks_before_window, 0,
+        "a window fired before it was due"
+    );
+    assert_eq!(run.status, "completed", "{:?}", run.last_error);
+    assert_eq!(run.created_by.as_deref(), Some("operator-a"));
+    assert!(run.report.registered, "{:?}", run.report);
+    assert_eq!(run.report.completed, 1, "{:?}", run.report);
+    let labels = env.labels();
+    assert_eq!(labels.len(), 1, "{labels:?}");
+    let label = &labels[0];
+    assert!(label.starts_with("r1-backup-"), "{label}");
+    let record = env.record(label);
+    assert_eq!(record["kind"], KIND_BACKUP);
+    assert_eq!(
+        record["restored_into"],
+        json!(scratch_name(&env.data.name, label))
+    );
+    assert!(!env.database_exists(&scratch_name(&env.data.name, label)));
+    assert!(snapshot::checked_for_test(&env.spec(), label).is_ok());
+    let log = env.log();
+    assert_eq!(log.len(), 1);
+    assert_eq!(log[0]["outcome"], "taken");
+}
+
+/// Defeat run: a worker that does not host the backup handler. The fired task goes dead naming its job type and no
+/// backup appears, so the end-to-end test's assertions fail without the registration.
+#[test]
+fn defeat_a_worker_without_the_backup_handler_takes_no_backup() {
+    let env = Env::new("hostdefeat", 7);
+    let run = hosted_run(
+        &env,
+        HostDefeat {
+            unregister_backup: true,
+        },
+    );
+    assert_eq!(run.status, "dead");
+    assert!(
+        run.last_error
+            .as_deref()
+            .is_some_and(|e| e.contains("no handler for job type melt.db_backup")),
+        "{:?}",
+        run.last_error
+    );
+    assert!(env.labels().is_empty(), "{:?}", env.labels());
+    assert!(env.log().is_empty());
+}
+
+// ---- melt deploy backup on a native spec ----
+
+/// The native provider for `melt deploy backup`: the fixture provider served on the spec's socket, with an operator
+/// thread that ends the migration job and runs each snapshot tool job's command as a real process of the pinned
+/// Postgres image against the test cluster. It returns what the tool jobs ran, in order.
+fn native_provider(
+    env: &Env,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> (
+    melt_runtime::native_job_fixture::FixtureProvider,
+    std::sync::Arc<Mutex<Vec<String>>>,
+) {
+    use melt_runtime::native_job_fixture::{serve, FixtureProvider};
+    use std::collections::HashMap;
+    use std::sync::atomic::Ordering;
+    use std::sync::Arc;
+    let provider = FixtureProvider::new();
+    provider.set_relay(&[], &[("hc", 9100, &["/healthz"])]);
+    provider.set_egress(&["db"]);
+    provider.set_volume_root(&env.dir);
+    serve(&env.dir.join("fastenv.sock"), Arc::new(provider.clone())).unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let (p, snaps, log) = (provider.clone(), env.snaps(), Arc::clone(&seen));
+    let (host, password) = (env.data.host().to_string(), env.data.password().to_string());
+    std::thread::spawn(move || {
+        let mut ended: HashMap<String, usize> = HashMap::new();
+        while !stop.load(Ordering::SeqCst) {
+            for svc in p.live() {
+                let activated = p
+                    .effects()
+                    .iter()
+                    .filter(|e| **e == format!("activate:{svc}"))
+                    .count();
+                let done = ended.entry(svc.clone()).or_default();
+                if activated <= *done {
+                    continue;
+                }
+                *done = activated;
+                if svc == "migrate" {
+                    p.finish("migrate", 0);
+                    continue;
+                }
+                if svc != "db-snapshot" {
+                    continue;
+                }
+                let spec = p.spec_json("db-snapshot").unwrap();
+                let cmd: Vec<String> = serde_json::from_value(spec["command"].clone()).unwrap();
+                assert_eq!(spec["network"]["egress"], json!(["db"]));
+                let program = cmd[0].rsplit('/').next().unwrap().to_string();
+                let r = run_real_tool(&snaps, &host, &password, &cmd, &program, false);
+                log.lock().unwrap().push(format!(
+                    "{program}: {}",
+                    if r.is_ok() { "ok" } else { "failed" }
+                ));
+                p.finish("db-snapshot", if r.is_ok() { 0 } else { 1 });
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    });
+    (provider, seen)
+}
+
+/// Native test: `melt deploy backup` on a native fixture spec, deployed first, takes a verified labeled backup with
+/// provider jobs as its tools.
+#[test]
+fn melt_deploy_backup_on_a_native_spec_takes_a_verified_backup() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    let env = Env::new("native", 7);
+    let stop = Arc::new(AtomicBool::new(false));
+    let (_provider, seen) = native_provider(&env, Arc::clone(&stop));
+    let path = env.dir.join("spec.yaml");
+    fs::write(&path, env.spec_text()).unwrap();
+    let deployed = crate::native_deploy::deploy(&env.spec()).unwrap();
+    assert_eq!(deployed.code, 0, "{:?}", deployed.lines);
+    let before: Vec<String> = env.labels();
+    seen.lock().unwrap().clear();
+
+    let (code, text) =
+        crate::deploy::cli(&["backup".to_string(), path.display().to_string()]).unwrap();
+    stop.store(true, Ordering::SeqCst);
+    assert_eq!(code, 0, "{text}");
+    let new: Vec<String> = env
+        .labels()
+        .into_iter()
+        .filter(|l| !before.contains(l))
+        .collect();
+    assert_eq!(new.len(), 1, "{new:?} {text}");
+    let label = &new[0];
+    assert!(label.starts_with("r1-backup-"), "{label}");
+    assert!(
+        text.contains(&format!(
+            "backup {label}: taken, and restored into a scratch database"
+        )),
+        "{text}"
+    );
+    let record = env.record(label);
+    assert_eq!(record["kind"], KIND_BACKUP);
+    assert_eq!(
+        record["restored_into"],
+        json!(scratch_name(&env.data.name, label))
+    );
+    assert!(!env.database_exists(&scratch_name(&env.data.name, label)));
+    assert!(snapshot::checked_for_test(&env.spec(), label).is_ok());
+    // Each tool ran as its own provider job: dump, read back, then the restore check into a scratch database.
+    assert_eq!(
+        *seen.lock().unwrap(),
+        [
+            "pg_dump: ok",
+            "pg_restore: ok",
+            "psql: ok",
+            "pg_restore: ok",
+            "psql: ok"
+        ]
+    );
+    // The snapshot taken before the migration is still there.
+    assert!(before
+        .iter()
+        .any(|l| env.record(l)["kind"] == KIND_PRE_MIGRATION));
+}
+
+/// Defeat run: without the native branch `melt deploy backup` refuses the native spec, and no backup appears, so the
+/// native test fails.
+#[test]
+fn defeat_without_the_native_branch_a_native_spec_is_refused_and_no_backup_appears() {
+    let env = Env::new("nativedefeat", 7);
+    let Err(e) = cli_with(
+        &env.spec(),
+        CliDefeat {
+            refuse_native: true,
+        },
+    ) else {
+        panic!("the defeat still backed up the native spec");
+    };
+    assert!(e.contains("runs on the legacy launcher"), "{e}");
+    assert!(env.labels().is_empty(), "{:?}", env.labels());
 }

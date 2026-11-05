@@ -423,3 +423,49 @@ fn ddl_upgrade_is_idempotent() {
     q.sweep_schedules(DUE).unwrap();
     assert_eq!(env.window_tasks(&id, DUE), 1);
 }
+
+/// The API handler's hosted sweep reads the clock it is given (feature melt-scheduled-backup-hosting-and-native):
+/// held before the window it fires nothing, and advanced past one period it fires the window once.
+#[test]
+fn the_hosted_sweep_fires_a_window_once_its_clock_passes_it() {
+    use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+    use std::time::{Duration, Instant};
+    let env = Env::new();
+    let q = Arc::new(env.queue());
+    let id = create(&q, "user-a", T0).unwrap();
+    let now = Arc::new(AtomicI64::new(DUE - 1));
+    let clock = {
+        let now = Arc::clone(&now);
+        Arc::new(move || now.load(Ordering::SeqCst))
+    };
+    let handler = melt_queue::api::WorkerApiHandler::new(Arc::clone(&q));
+    let stop = Arc::new(AtomicBool::new(false));
+    let sweep = handler
+        .spawn_schedule_sweep_with_clock(Duration::from_millis(50), Arc::clone(&stop), clock)
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(env.tasks(), 0, "a window fired before its clock reached it");
+    now.store(DUE + 1, Ordering::SeqCst);
+    let end = Instant::now() + Duration::from_secs(20);
+    while env.window_tasks(&id, DUE) == 0 {
+        assert!(
+            Instant::now() < end,
+            "the hosted sweep never fired the window"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // More ticks at the same clock add nothing.
+    std::thread::sleep(Duration::from_millis(300));
+    stop.store(true, Ordering::SeqCst);
+    sweep.join().unwrap();
+    assert_eq!(env.window_tasks(&id, DUE), 1);
+    assert_eq!(env.tasks(), 1);
+    // A zero interval is refused and starts nothing.
+    assert!(handler
+        .spawn_schedule_sweep_with_clock(
+            Duration::ZERO,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(|| 0)
+        )
+        .is_err());
+}

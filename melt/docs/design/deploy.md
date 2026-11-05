@@ -11,7 +11,8 @@ Status: built by `melt-manifests-deploy`. Step ordering (`after`) built by `melt
 - `melt deploy status <spec.yaml>` prints the recorded release, and each service's health, process, current digest, and previous digest.
 - `melt deploy stop <spec.yaml>` stops every service the spec names. Volumes, secrets, and records stay.
 - `melt deploy restore <spec.yaml> <label>` returns the spec's database to a labeled snapshot ("Snapshot before a migration"). It touches the database alone.
-- `melt deploy backup <spec.yaml>` takes one backup of the spec's database now, checks that it restores, and applies the retention ("Scheduled backup"). It exits 0 when the backup was taken, 1 when it failed (recorded), and 2 when it was refused before anything ran.
+- `melt deploy backup <spec.yaml>` takes one backup of the spec's database now, checks that it restores, and applies the retention ("Scheduled backup"). It runs on the legacy launcher and on the native provider. It exits 0 when the backup was taken, 1 when it failed (recorded), and 2 when it was refused before anything ran.
+- `melt deploy backup-worker <spec.yaml>` is the worker process that hosts the backup handler for a native spec ("Scheduled backup"). It runs until the API server closes its claim gate or `melt deploy stop` writes the stop request.
 - `melt deploy import-compose <compose.yaml>` and `melt deploy export-compose <spec.yaml>` convert between Compose and a spec, and print a mapping report ("Compose ramp, as implemented"). They touch no host.
 
 Exit codes: 0 when the release runs or nothing needed to change, 1 when the release failed and the last good release was restored, 2 when the spec or the host was refused before anything changed. `melt deploy restore` exits 0 when the database is back at the snapshot, 1 when the restore started and failed (the database is the one it found), and 2 when it was refused before the database was touched, such as for a label that names no snapshot.
@@ -206,9 +207,23 @@ Neither file holds a secret.
 
 ## Scheduled backup
 
-Built by `melt-scheduled-db-backup-task` (5 November 2026). Code: `crates/melt-cli/src/deploy/backup.rs`, `snapshot::take_kind` in `crates/melt-cli/src/deploy/snapshot.rs`, and `DB_BACKUP_JOB_TYPE` in `crates/melt-queue/src/schedules.rs`. Tests: the `deploy::backup::tests` unit tests in `melt-cli`, on real Postgres.
+Built by `melt-scheduled-db-backup-task` (5 November 2026). Hosted end to end, and run on the native provider, by `melt-scheduled-backup-hosting-and-native` (5 November 2026). Code: `crates/melt-cli/src/deploy/backup.rs`, `snapshot::take_kind` in `crates/melt-cli/src/deploy/snapshot.rs`, `native_deploy::backup` and `native_deploy::backup_worker` in `crates/melt-cli/src/native_deploy.rs`, `DB_BACKUP_JOB_TYPE` and `run_sweep_loop_with_clock` in `crates/melt-queue/src/schedules.rs`, and `WorkerApiServer::bind_with_schedule_sweep` in `crates/melt-queue/src/api.rs`. Tests: the `deploy::backup::tests` unit tests in `melt-cli`, on real Postgres, and `the_hosted_sweep_fires_a_window_once_its_clock_passes_it` in `crates/melt-queue/tests/schedules.rs`.
 
 The task. A backup is a task of job type `melt.db_backup` (`melt_queue::schedules::DB_BACKUP_JOB_TYPE`). A `cron_schedules` row with that job type fires one per window ("Recurring schedules" in `docs/design/scheduler.md`). The row is data a person writes through the schedule API, so `melt deploy` still creates no schedule. Its payload template is `{}`: the spec names the database. The worker that claims the task runs `BackupHandler`, which runs the backup for the spec it was given, with the native provider's tool runner. A task of another job type is refused as terminal.
+
+Who runs it. Two processes of a deployed app, with no test code in the path:
+
+- The API server fires the row. An API server that binds with `WorkerApiServer::bind_with_schedule_sweep(addr, identity, trust, handler, interval, clock)` runs the schedule sweep for as long as it lives, one tick every `interval`, and stops it when it is dropped. Every real caller passes `melt_queue::schedules::wall_clock`. A zero interval, or one above an hour, is refused and nothing is bound.
+- The worker process runs the backup. `backup::host` is the worker loop: the real `melt_worker::Worker` claims through the API server and hands each task to `backup::Handlers`, which route `melt.db_backup` to `BackupHandler`. A task whose job type no handler serves fails as terminal with `no handler for job type <type> is hosted by this worker`, so it goes `dead` and is alerted on. `melt deploy backup-worker <spec.yaml>` runs this loop for a native spec, with provider jobs as the tools. It reads its worker settings with `WorkerConfig::from_config` (`MELT_AGENT_TYPE`, `MELT_WORKER_ID`, `MELT_INCARNATION_ID` and the rest, and it refuses any database setting) and reaches the API server over mutual-TLS QUIC with `MELT_WORKER_API_ADDR`, `MELT_WORKER_TENANT`, `MELT_WORKER_CERT_PATH`, `MELT_WORKER_KEY_PATH` and `MELT_WORKER_CA_PATH`, and `MELT_WORKER_API_NAME` (`localhost` by default). The API server must enroll the worker's certificate for that tenant, agent type, worker ID and incarnation. The legacy launcher has no backup worker: a legacy spec is refused by name.
+
+How an app configures it.
+
+1. The spec's `snapshot` section names the database, and `keep_backups` sets the retention (1 to 1000, 7 by default). On the native provider the section carries the native fields ("Native replacements").
+2. The app runs `melt deploy backup-worker <spec.yaml>` as a worker process of an agent type, say `melt_ops`, with the settings above.
+3. The app's API server binds with `bind_with_schedule_sweep`.
+4. A person with the right to write schedules creates the row through the app's schedule endpoint, which calls `Queue::create_schedule` with job type `melt.db_backup`, the worker's agent type, payload `{}`, a `cron_expr` such as `daily 03:00` or `every 21600s`, and a `timezone` such as `UTC`. The row carries that person as `created_by`, and so does every backup task it fires.
+
+`melt deploy backup <spec.yaml>` takes one backup now with the same code. On the native provider it first asks the provider whether the database service runs and is healthy, and refuses with `backup needs <service> running and healthy. Deploy the spec first` when it is not.
 
 What a backup does. It takes a labeled snapshot with the code of the snapshot before a migration: the same `pg_dump -Fc`, the same read-back with `pg_restore --list` and header check, the same 0600 `PGPASSFILE` removed afterwards, and the same directory under the snapshots directory. Before it writes `snapshot.json`, it restores the dump into a scratch database, `melt_verify_<hex>` (the first 16 hex digits of the sha256 of `<database>/<label>`), created from `template0`, with `pg_restore --single-transaction --exit-on-error`, and drops that database again whether the restore worked or not. The label is `<release>-backup-<UTC time as YYYYMMDDTHHMMSSZ>`. The record carries `kind: backup` and `restored_into`, the scratch database's name. The snapshot before a migration now writes `kind: pre-migration`. A backup restores with `melt deploy restore`, as any labeled snapshot does.
 
@@ -219,11 +234,23 @@ A failed backup. The partial directory is removed, as for the snapshot before a 
 | Claim | Test |
 | --- | --- |
 | A cron row fires the task, and a verified labeled snapshot appears | `a_cron_row_fires_the_backup_task_and_a_verified_labeled_snapshot_appears` |
+| The API server's sweep and the real worker loop take a verified backup once a fixed clock passes one period, with no test code in the path | `a_hosted_worker_and_the_api_server_sweep_take_a_scheduled_verified_backup`, defeat run `defeat_a_worker_without_the_backup_handler_takes_no_backup` |
+| The hosted sweep reads its clock: nothing before the window, one task after it | `the_hosted_sweep_fires_a_window_once_its_clock_passes_it` (melt-queue) |
+| `melt deploy backup` on a native spec takes a verified backup with provider jobs as its tools | `melt_deploy_backup_on_a_native_spec_takes_a_verified_backup`, defeat run `defeat_without_the_native_branch_a_native_spec_is_refused_and_no_backup_appears` |
 | A dump that does not restore fails the backup, which is recorded, goes dead, and blocks no other task or the next window | `a_corrupt_dump_fails_the_backup_which_is_recorded_alerts_and_blocks_nothing`, defeat run `defeat_a_backup_without_the_restore_check_keeps_a_corrupt_dump` |
 | After N+2 runs exactly N backups remain, and the snapshot before a migration survives | `retention_keeps_the_newest_n_backups_and_never_a_pre_migration_snapshot`, defeat run `defeat_a_retention_that_ignores_the_kind_removes_the_pre_migration_snapshot` |
 | `keep_backups` defaults to 7 and is bounded | `keep_backups_defaults_to_seven_and_is_bounded` |
 
-Not run, and why. Evidence is advisory: developer-host rootless Postgres. The tests' tool runner plays the native provider. It runs the pinned Postgres image's own `pg_dump`, `pg_restore` and `psql` as plain processes against the shared test cluster, so the dump, check and restore are real, and the provider job is not. The test drives the queue directly: it sweeps, claims, calls the handler, and fails or completes the task as the worker loop does. No worker process in this binary hosts the handler yet, and no API server hosts the sweep yet ("Recurring schedules"). `melt deploy backup` runs on the legacy launcher. On the native provider it is refused by name, because the provider's tool runner lives in `native_deploy.rs` and is not handed to the command yet. The off-host copy is out of scope.
+The tier each path was observed at. All evidence is advisory. No path ran on a real fastenv server: this developer host has no AppArmor grant for `fastenv-ns`, so a native job cannot start here.
+
+| Path | Tier observed | What was real, and what was not |
+| --- | --- | --- |
+| The API server's sweep firing the row | Developer host, rootless Postgres | The `cron_schedules` row, the sweep thread `bind_with_schedule_sweep` starts and the `task_queue` row are real, on the real queue schema. The clock is a fixed clock the test advances, so no wall-clock window passed. |
+| The worker loop hosting `BackupHandler` | Developer host, rootless Postgres, in one test process | The `WorkerApiServer` on mutual-TLS QUIC, the worker's registration and claim, and `melt_worker::Worker` are real. The worker loop runs on a thread of the test process, not as a deployed process. The tool runner plays the native provider: it runs the pinned Postgres image's own `pg_dump`, `pg_restore` and `psql` as plain processes, so the dump, check and restore are real. The worker certificate is issued and enrolled by the test. |
+| `melt deploy backup` on a native spec | Fixture provider (`native_job_fixture`) on a unix socket, rootless Postgres | The command line, the provider wire protocol, the deploy before it, the health check and one provider job per tool are real. The fixture's operator thread runs each tool job's command as a real Postgres program against the test cluster, so the snapshot is really verified. No container, image or fastenv server ran. |
+| `melt deploy backup-worker` as a process, with its environment and certificate files | Not observed | No test starts the command. Its loop and handlers are the ones the end-to-end test runs. Its environment parsing and QUIC connection from files are not run by a test. |
+
+Not run, and why. No API server process in this tree binds with `bind_with_schedule_sweep` yet: it is the call an app's API server makes. The off-host copy is out of scope.
 
 ## Limits
 

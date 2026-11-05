@@ -2271,10 +2271,15 @@ pub fn cli(args: &[String]) -> Result<(i32, String), String> {
     ) {
         return crate::compose::cli(args);
     }
-    let usage = "usage: melt deploy <spec.yaml> | melt deploy plan <spec.yaml> | melt deploy status <spec.yaml> | melt deploy stop <spec.yaml> | melt deploy restore <spec.yaml> <snapshot label> | melt deploy backup <spec.yaml>";
+    let usage = "usage: melt deploy <spec.yaml> | melt deploy plan <spec.yaml> | melt deploy status <spec.yaml> | melt deploy stop <spec.yaml> | melt deploy restore <spec.yaml> <snapshot label> | melt deploy backup <spec.yaml> | melt deploy backup-worker <spec.yaml>";
     let (sub, file, label) = match args {
         [file] => ("deploy", file, None),
-        [sub, file] if matches!(sub.as_str(), "plan" | "status" | "stop" | "backup") => {
+        [sub, file]
+            if matches!(
+                sub.as_str(),
+                "plan" | "status" | "stop" | "backup" | "backup-worker"
+            ) =>
+        {
             (sub.as_str(), file, None)
         }
         [sub, file, label] if sub == "restore" => ("restore", file, Some(label.as_str())),
@@ -2295,6 +2300,10 @@ pub fn cli(args: &[String]) -> Result<(i32, String), String> {
         }
         "backup" => {
             let r = backup::cli(&spec)?;
+            Ok((r.code, join(r.lines)))
+        }
+        "backup-worker" => {
+            let r = crate::native_deploy::backup_worker(&spec)?;
             Ok((r.code, join(r.lines)))
         }
         _ => {

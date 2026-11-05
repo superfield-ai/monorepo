@@ -723,7 +723,7 @@ pub fn run_loop(
 // certificate fingerprint. The provider is a small stateful double. The real registry on Postgres is covered by
 // `real_queue_tests` below, which needs the Postgres harness.
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use fastenv::backend::*;
     use fastenv::quota::admission::{DomainConfig, Ledger, Resources, DOMAIN};
@@ -736,7 +736,7 @@ mod tests {
     use std::sync::atomic::AtomicU64;
     use std::sync::Mutex;
 
-    pub(super) struct Dir(pub PathBuf);
+    pub(crate) struct Dir(pub PathBuf);
     impl Drop for Dir {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
@@ -745,7 +745,7 @@ mod tests {
 
     static N: AtomicU64 = AtomicU64::new(0);
 
-    pub(super) fn tmp(prefix: &str) -> Dir {
+    pub(crate) fn tmp(prefix: &str) -> Dir {
         let p = std::env::temp_dir().join(format!(
             "{prefix}-{}-{}",
             std::process::id(),
@@ -768,7 +768,7 @@ mod tests {
         );
     }
 
-    pub(super) struct Pki {
+    pub(crate) struct Pki {
         pub dir: Dir,
         pub ca: Vec<u8>,
     }

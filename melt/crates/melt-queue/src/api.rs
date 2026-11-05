@@ -389,14 +389,33 @@ impl WorkerApiHandler {
         interval: Duration,
         stop: Arc<AtomicBool>,
     ) -> Result<std::thread::JoinHandle<()>, QueueError> {
+        self.spawn_schedule_sweep_with_clock(interval, stop, Arc::new(crate::schedules::wall_clock))
+    }
+
+    /// [`WorkerApiHandler::spawn_schedule_sweep`] with the clock as an argument. Every real caller passes
+    /// [`crate::schedules::wall_clock`]. A test passes a fixed clock it advances past a window.
+    pub fn spawn_schedule_sweep_with_clock(
+        &self,
+        interval: Duration,
+        stop: Arc<AtomicBool>,
+        clock: crate::schedules::SweepClock,
+    ) -> Result<std::thread::JoinHandle<()>, QueueError> {
         crate::schedules::check_interval(interval)?;
         let queue = Arc::clone(&self.queue);
         Ok(std::thread::spawn(move || {
-            let _ = crate::schedules::run_sweep_loop(&queue, interval, &stop, |tick| {
-                if let Err(e) = tick {
-                    eprintln!("melt-queue: schedule sweep tick failed, retrying next tick: {e}");
-                }
-            });
+            let _ = crate::schedules::run_sweep_loop_with_clock(
+                &queue,
+                interval,
+                &stop,
+                &*clock,
+                |tick| {
+                    if let Err(e) = tick {
+                        eprintln!(
+                            "melt-queue: schedule sweep tick failed, retrying next tick: {e}"
+                        );
+                    }
+                },
+            );
         }))
     }
 
@@ -1810,6 +1829,14 @@ fn sink_error(e: SinkError) -> (u16, Vec<u8>) {
 pub struct WorkerApiServer {
     handler: Arc<WorkerApiHandler>,
     quic: BlockingServer,
+    /// The schedule sweep this server hosts, when it was bound with one: its stop flag and thread.
+    sweep: Option<(Arc<AtomicBool>, std::thread::JoinHandle<()>)>,
+}
+
+impl Drop for WorkerApiServer {
+    fn drop(&mut self) {
+        self.stop_schedule_sweep();
+    }
 }
 
 impl WorkerApiServer {
@@ -1838,7 +1865,47 @@ impl WorkerApiServer {
                 },
             );
         let quic = BlockingServer::bind_routes(addr, identity, trust, routes)?;
-        Ok(WorkerApiServer { handler, quic })
+        Ok(WorkerApiServer {
+            handler,
+            quic,
+            sweep: None,
+        })
+    }
+
+    /// Bind, and host the recurring-schedule sweep (TQ-D-010) for as long as the server lives: one tick every
+    /// `interval` at `clock()`. This is the call an API server process makes, so a `cron_schedules` row fires
+    /// with no other code in the path (feature melt-scheduled-backup-hosting-and-native). Every real caller
+    /// passes [`crate::schedules::wall_clock`]. A zero or unbounded interval is refused and nothing is bound.
+    /// Dropping the server, or [`WorkerApiServer::stop_schedule_sweep`], stops the sweep and waits for it.
+    pub fn bind_with_schedule_sweep(
+        addr: SocketAddr,
+        identity: &Identity,
+        trust: &Trust,
+        handler: Arc<WorkerApiHandler>,
+        interval: Duration,
+        clock: crate::schedules::SweepClock,
+    ) -> Result<WorkerApiServer, QuicError> {
+        crate::schedules::check_interval(interval).map_err(|e| QuicError::Config(e.to_string()))?;
+        let mut server = WorkerApiServer::bind(addr, identity, trust, Arc::clone(&handler))?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread = handler
+            .spawn_schedule_sweep_with_clock(interval, Arc::clone(&stop), clock)
+            .map_err(|e| QuicError::Config(e.to_string()))?;
+        server.sweep = Some((stop, thread));
+        Ok(server)
+    }
+
+    /// Whether this server hosts a running schedule sweep.
+    pub fn hosts_schedule_sweep(&self) -> bool {
+        self.sweep.is_some()
+    }
+
+    /// Stop the hosted schedule sweep and wait for its thread. A server without one does nothing.
+    pub fn stop_schedule_sweep(&mut self) {
+        if let Some((stop, thread)) = self.sweep.take() {
+            stop.store(true, Ordering::SeqCst);
+            let _ = thread.join();
+        }
     }
 
     pub fn local_addr(&self) -> SocketAddr {
