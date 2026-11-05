@@ -112,7 +112,10 @@ fn the_fixture_and_the_server_admit_a_tcp_probe_on_an_unscoped_endpoint_alike() 
     s.readiness = Some(AppProbe::Tcp { port: 5432 });
     AppHost::admit(&a, &s).unwrap();
     AppHost::start(&a, &s).unwrap();
-    assert_eq!(AppHost::observe(&a, "db").unwrap().health, AppHealth::Healthy);
+    assert_eq!(
+        AppHost::observe(&a, "db").unwrap().health,
+        AppHealth::Healthy
+    );
 
     let mut h = svc("web");
     h.ingress.clear();
