@@ -13,7 +13,7 @@
 
 mod support;
 
-use fastenv::backend::ImageRef;
+use fastenv::backend::{ImageRef, Limits};
 use fastenv::conformance::docker::{DockerHarness, EngineKind};
 use fastenv::conformance::{
     record_skip, run_profile, skip_is_declared, EvidenceTier, Harness, Outcome, ProviderKind,
@@ -70,6 +70,9 @@ fn workload(image: ImageRef) -> Workload {
         image,
         service: vec!["/bin/sleep".into(), "3600".into()],
         exec: vec!["/bin/true".into()],
+        // The Docker cases run unlimited services, as before the default workload
+        // declared the native server's required limits.
+        limits: Limits::default(),
     }
 }
 

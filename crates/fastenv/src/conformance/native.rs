@@ -427,7 +427,8 @@ pub struct NativeOptions {
     /// The throwaway server: the launcher, a short parent directory, the operator integrations.
     pub server: throwaway::Options,
     /// The image and commands the cases start. The default names an image no server holds, so the
-    /// cases that start a service report what the server says about it.
+    /// cases that start a service report what the server says about it. A workload that names no
+    /// service argv gets [`NATIVE_SERVICE`] and [`NATIVE_EXEC`] (see [`native_workload`]).
     pub workload: Workload,
     /// The `fastenv-line-client` binary the identity cases start as other principals, each in a
     /// process of its own. `None` reports those cases `not covered`.
@@ -435,6 +436,30 @@ pub struct NativeOptions {
     /// An image the server's own image admission authorizes. `None` means the server has none to
     /// offer, and the image admission case says what is missing.
     pub authorized_image: Option<ImageRef>,
+}
+
+/// The long-lived service a native job runs when the workload names none: a shell that becomes
+/// `sleep`, so the incarnation stays running for every case. It needs `/bin/sh` and `sleep` in the
+/// job root: a job with no admitted image sees only the server's read-only `host_binds`
+/// (`throwaway::Integrations::host_binds`), so the harness's server binds the host's `/usr` and `/bin`.
+pub const NATIVE_SERVICE: [&str; 3] = ["/bin/sh", "-c", "exec sleep 300"];
+
+/// The exec a native workload with no service argv runs in its running service.
+pub const NATIVE_EXEC: [&str; 1] = ["/bin/true"];
+
+/// The workload the native harness hands the cases. An empty service argv means "run the case's own
+/// name" (`Workload::service`), which only a provider that runs nothing accepts: a native job would
+/// exec `/bin/a`, fail at execve and exit 127 at once. So such a workload gets [`NATIVE_SERVICE`] and
+/// [`NATIVE_EXEC`] in place of its names. A workload that names its own service argv is kept as is.
+pub fn native_workload(workload: &Workload) -> Workload {
+    if !workload.service.is_empty() {
+        return workload.clone();
+    }
+    Workload {
+        service: NATIVE_SERVICE.iter().map(|a| (*a).to_owned()).collect(),
+        exec: NATIVE_EXEC.iter().map(|a| (*a).to_owned()).collect(),
+        ..workload.clone()
+    }
 }
 
 /// The `Native` conformance provider. Field order is drop order: the client closes before the
@@ -494,7 +519,7 @@ impl NativeHarness {
         Ok(NativeHarness {
             backend,
             evidence,
-            workload: opts.workload.clone(),
+            workload: native_workload(&opts.workload),
             client: opts.client.clone(),
             authorized_image: opts.authorized_image.clone(),
             images_configured: opts.server.integrations.images.is_some(),
