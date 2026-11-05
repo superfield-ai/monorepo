@@ -1178,7 +1178,11 @@ impl WorkerApiHandler {
     /// the shape `melt_quic::Identity::fingerprint` gives.
     fn named_fingerprint(&self, req: &Value) -> Result<String, (u16, Vec<u8>)> {
         let fp = str_field(req, "fingerprint");
-        if fp.len() == 64 && fp.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+        if fp.len() == 64
+            && fp
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
             Ok(fp)
         } else {
             Err(self.reject(

@@ -103,7 +103,11 @@ impl WorkerCa {
     }
 
     #[cfg(test)]
-    pub fn from_pem(cert_pem: &str, key_pem: &str, server_ca_pem: &str) -> Result<WorkerCa, String> {
+    pub fn from_pem(
+        cert_pem: &str,
+        key_pem: &str,
+        server_ca_pem: &str,
+    ) -> Result<WorkerCa, String> {
         let ca = WorkerCa {
             cert_pem: cert_pem.to_owned(),
             key_pem: Zeroizing::new(key_pem.to_owned()),
@@ -447,11 +451,9 @@ pub fn identity_from_lease(
             .map(|s| Zeroizing::new(s.to_owned()))
             .ok_or_else(|| format!("the {scope} credential has no {k}"))
     };
-    let identity = melt_quic::Identity::from_pem(
-        field("cert_pem")?.as_bytes(),
-        field("key_pem")?.as_bytes(),
-    )
-    .map_err(|e| format!("the leased certificate does not load: {e}"))?;
+    let identity =
+        melt_quic::Identity::from_pem(field("cert_pem")?.as_bytes(), field("key_pem")?.as_bytes())
+            .map_err(|e| format!("the leased certificate does not load: {e}"))?;
     let trust = melt_quic::Trust::from_ca_pem(field("ca_pem")?.as_bytes())
         .map_err(|e| format!("the leased CA does not load: {e}"))?;
     Ok((identity, trust))
