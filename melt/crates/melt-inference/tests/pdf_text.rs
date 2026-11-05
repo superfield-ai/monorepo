@@ -31,7 +31,12 @@ fn a_quote_from_the_text_fixture_grounds_word_for_word() {
     let report = check_quotes(
         &source,
         &output,
-        &[p("/line"), p("/across_lines"), p("/second_page"), p("/altered")],
+        &[
+            p("/line"),
+            p("/across_lines"),
+            p("/second_page"),
+            p("/altered"),
+        ],
     );
     let grounded: Vec<&str> = report
         .entries

@@ -89,10 +89,15 @@ impl fmt::Display for PdfError {
             PdfError::TooLarge { bytes, limit } => {
                 write!(f, "the PDF is {bytes} bytes, over the limit of {limit}")
             }
-            PdfError::Encrypted => f.write_str("the PDF is encrypted; Melt does not open encrypted PDFs"),
+            PdfError::Encrypted => {
+                f.write_str("the PDF is encrypted; Melt does not open encrypted PDFs")
+            }
             PdfError::Malformed(reason) => write!(f, "the PDF is malformed: {reason}"),
             PdfError::ImageOnly { pages } => {
-                write!(f, "the PDF has {pages} page(s) and no extractable text; it is image-only")
+                write!(
+                    f,
+                    "the PDF has {pages} page(s) and no extractable text; it is image-only"
+                )
             }
             PdfError::TooManyPages { pages, limit } => {
                 write!(f, "the PDF has {pages} pages, over the limit of {limit}")
@@ -100,7 +105,9 @@ impl fmt::Display for PdfError {
             PdfError::TooMuchContent { what, limit } => {
                 write!(f, "the PDF's {what} pass the limit of {limit} bytes")
             }
-            PdfError::UnsupportedFilter(name) => write!(f, "the PDF uses the {name} filter, which Melt refuses"),
+            PdfError::UnsupportedFilter(name) => {
+                write!(f, "the PDF uses the {name} filter, which Melt refuses")
+            }
             PdfError::TimedOut { after } => write!(f, "parsing the PDF ran past {after:?}"),
         }
     }
@@ -272,7 +279,10 @@ fn refuse_lzw(bytes: &[u8]) -> Result<(), PdfError> {
 fn is_delimiter(b: u8) -> bool {
     b.is_ascii_whitespace()
         || b == 0
-        || matches!(b, b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'/' | b'%')
+        || matches!(
+            b,
+            b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'/' | b'%'
+        )
 }
 
 fn hex(b: u8) -> Option<u8> {
@@ -289,7 +299,10 @@ mod tests {
             refuse_lzw(b"<< /Filter /L#5AWDecode >>"),
             Err(PdfError::UnsupportedFilter("LZWDecode"))
         );
-        assert_eq!(refuse_lzw(b"BI /F /LZW ID"), Err(PdfError::UnsupportedFilter("LZWDecode")));
+        assert_eq!(
+            refuse_lzw(b"BI /F /LZW ID"),
+            Err(PdfError::UnsupportedFilter("LZWDecode"))
+        );
         assert_eq!(refuse_lzw(b"<< /Filter /FlateDecode /LZWish 1 >>"), Ok(()));
     }
 
