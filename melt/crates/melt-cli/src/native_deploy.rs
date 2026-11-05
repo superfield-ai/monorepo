@@ -241,15 +241,17 @@ fn map_as(
     let (Some(image), true) = (image, no.is_empty()) else {
         return Err(no);
     };
-    let (mut cpus, mut disk_bytes) = (
+    let (cpus, disk_bytes) = (
         w.cpu_millis.map(|m| m as f64 / 1000.0),
         w.native.disk_mb.map(|m| m.saturating_mul(MIB)),
     );
     // DEFEAT HOOK (test build only): drop the disk and cpu mapping, so the limits assertions must fail.
     #[cfg(test)]
-    if tests::DROP_BOUNDS.with(|d| d.get()) {
-        (cpus, disk_bytes) = (None, None);
-    }
+    let (cpus, disk_bytes) = if tests::DROP_BOUNDS.with(|d| d.get()) {
+        (None, None)
+    } else {
+        (cpus, disk_bytes)
+    };
     let repository = match (image.registry(), image.repository()) {
         // An imported layout is pulled from the node registry, under the image's own repository path.
         (_, Some(p)) if w.layout.is_some() => match node {
