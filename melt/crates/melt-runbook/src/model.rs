@@ -33,9 +33,10 @@ pub struct Step {
     pub if_condition: Option<String>,
 }
 
-/// The three environments, in promotion order.
+/// The four environments, in promotion order. `dev` is one developer or dev host, before ci.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Env {
+    Dev,
     Ci,
     Stage,
     Prod,
@@ -44,6 +45,7 @@ pub enum Env {
 impl Env {
     pub fn name(self) -> &'static str {
         match self {
+            Env::Dev => "dev",
             Env::Ci => "ci",
             Env::Stage => "stage",
             Env::Prod => "prod",
@@ -52,6 +54,7 @@ impl Env {
 
     pub fn parse(s: &str) -> Option<Env> {
         match s {
+            "dev" => Some(Env::Dev),
             "ci" => Some(Env::Ci),
             "stage" => Some(Env::Stage),
             "prod" => Some(Env::Prod),
@@ -62,7 +65,8 @@ impl Env {
     /// The environment that must be finished before this one may start.
     pub fn previous(self) -> Option<Env> {
         match self {
-            Env::Ci => None,
+            Env::Dev => None,
+            Env::Ci => Some(Env::Dev),
             Env::Stage => Some(Env::Ci),
             Env::Prod => Some(Env::Stage),
         }

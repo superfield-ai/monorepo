@@ -1,4 +1,5 @@
-//! Runbooks: safe upgrades through ci, then stage, then prod. Design: docs/design/runbooks.md.
+//! Runbooks: initialization, deployment, rebuild, backup restore, and recovery on one environment, and safe upgrades
+//! through ci, then stage, then prod. Design: docs/design/runbooks.md.
 //!
 //! A runbook is a valid workctl flow using a small subset of its fields. This crate parses one, checks that it
 //! keeps the fixed step catalog and the ci, stage, prod promotion chain, and builds the exemplar.
@@ -19,6 +20,7 @@ pub mod pg;
 pub mod store;
 pub mod validate;
 
-pub use exemplar::{exemplar, to_yaml};
+pub use catalog::RunbookKind;
+pub use exemplar::{exemplar, exemplar_of, to_yaml};
 pub use model::{Env, Flow, Kind, Step};
 pub use validate::{check, parse, validate, ParseError, Violation};

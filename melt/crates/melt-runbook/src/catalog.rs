@@ -1,5 +1,7 @@
-//! The fixed step catalog every upgrade runbook contains (design: docs/design/runbooks.md).
-//! A runbook may add steps. It may never remove one, change its environment, or change its kind.
+//! The fixed step catalogs (design: docs/design/runbooks.md, "Runbook kinds").
+//! `CATALOG` is the one every upgrade runbook contains. `KIND_STEPS` holds the shorter catalog of each other kind,
+//! which runs in one environment. A runbook may add steps. It may never remove one, change its environment, or change
+//! its kind.
 
 use crate::model::{Env, Kind};
 
@@ -193,6 +195,192 @@ pub fn find(id: &str) -> Option<&'static CatalogStep> {
     CATALOG.iter().find(|c| c.id == id)
 }
 
+/// The six runbook kinds. A runbook's kind decides which catalog it must contain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RunbookKind {
+    /// Bring a new host up: runtime, derived secrets, seeded database.
+    Initialization,
+    /// Put one artifact digest on a host that was initialized.
+    Deployment,
+    /// Move a running app to a new digest through ci, stage, and prod. The only kind that may touch production.
+    Upgrade,
+    /// Recreate an environment's services from the deploy spec, keeping its data.
+    Rebuild,
+    /// Restore a labeled snapshot over an environment's data.
+    BackupRestore,
+    /// Bring a broken environment back to its last known-good digest and data.
+    Recovery,
+}
+
+impl RunbookKind {
+    /// No kind name followed by a dash starts another kind's name, so `of_runbook` never depends on this order.
+    pub const ALL: [RunbookKind; 6] = [
+        RunbookKind::Initialization,
+        RunbookKind::Deployment,
+        RunbookKind::Upgrade,
+        RunbookKind::Rebuild,
+        RunbookKind::BackupRestore,
+        RunbookKind::Recovery,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Initialization => "initialization",
+            Self::Deployment => "deployment",
+            Self::Upgrade => "upgrade",
+            Self::Rebuild => "rebuild",
+            Self::BackupRestore => "backup-restore",
+            Self::Recovery => "recovery",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<RunbookKind> {
+        Self::ALL.into_iter().find(|k| k.name() == s)
+    }
+
+    /// The kind a runbook's `name` declares: the name is the kind, or starts with the kind and a dash
+    /// (`deployment`, `deployment-dev-host`). Any other name is an `upgrade`, the shape every runbook had before
+    /// kinds existed. The name is the one field that says it, because a runbook stays a workctl flow with no extra keys.
+    pub fn of_runbook(name: &str) -> RunbookKind {
+        Self::ALL
+            .into_iter()
+            .find(|k| {
+                name == k.name()
+                    || name
+                        .strip_prefix(k.name())
+                        .is_some_and(|rest| rest.starts_with('-'))
+            })
+            .unwrap_or(RunbookKind::Upgrade)
+    }
+
+    /// Whether this kind may have `env:prod` steps. Only an upgrade may.
+    pub fn may_touch_production(self) -> bool {
+        self == RunbookKind::Upgrade
+    }
+}
+
+/// One step of a single-environment kind. Its id is `<env>:<name>` in the environment the runbook targets.
+pub struct KindStep {
+    pub name: &'static str,
+    pub kind: Kind,
+    /// Names of steps in the same kind that must come before this one.
+    pub after: &'static [&'static str],
+    pub max_receipt_hours: Option<u32>,
+}
+
+const fn k(name: &'static str, kind: Kind, after: &'static [&'static str]) -> KindStep {
+    KindStep {
+        name,
+        kind,
+        after,
+        max_receipt_hours: None,
+    }
+}
+
+const fn k2(name: &'static str, after: &'static [&'static str]) -> KindStep {
+    KindStep {
+        max_receipt_hours: Some(2),
+        ..k(name, Kind::Receipt, after)
+    }
+}
+
+const INITIALIZATION: &[KindStep] = &[
+    k("host-readiness", Kind::Check, &[]),
+    k("init-secrets", Kind::Receipt, &["host-readiness"]),
+    k("seed-database", Kind::Receipt, &["init-secrets"]),
+    k("verify-health", Kind::Check, &["seed-database"]),
+];
+
+const DEPLOYMENT: &[KindStep] = &[
+    k("image-provenance", Kind::Check, &[]),
+    k("preflight", Kind::Check, &["image-provenance"]),
+    k("deploy", Kind::Run, &["preflight"]),
+    k("verify-postflight", Kind::Check, &["deploy"]),
+];
+
+const REBUILD: &[KindStep] = &[
+    k2("baseline", &[]),
+    k("backup-snapshot", Kind::Check, &["baseline"]),
+    k("teardown", Kind::Run, &["backup-snapshot"]),
+    k("deploy", Kind::Run, &["teardown"]),
+    k("verify-postflight", Kind::Check, &["deploy"]),
+];
+
+const BACKUP_RESTORE: &[KindStep] = &[
+    k2("baseline", &[]),
+    k("backup-snapshot", Kind::Check, &["baseline"]),
+    k("authorize-restore", Kind::Gate, &["backup-snapshot"]),
+    k("restore", Kind::Run, &["authorize-restore"]),
+    k("verify-postflight", Kind::Check, &["restore"]),
+];
+
+const RECOVERY: &[KindStep] = &[
+    k2("baseline", &[]),
+    k("authorize-recovery", Kind::Gate, &["baseline"]),
+    k("restore-known-good", Kind::Run, &["authorize-recovery"]),
+    k("verify-postflight", Kind::Check, &["restore-known-good"]),
+    k("report", Kind::Gate, &["verify-postflight"]),
+];
+
+/// The catalog of a single-environment kind. `None` for an upgrade, whose catalog is `CATALOG`.
+pub fn kind_steps(kind: RunbookKind) -> Option<&'static [KindStep]> {
+    match kind {
+        RunbookKind::Upgrade => None,
+        RunbookKind::Initialization => Some(INITIALIZATION),
+        RunbookKind::Deployment => Some(DEPLOYMENT),
+        RunbookKind::Rebuild => Some(REBUILD),
+        RunbookKind::BackupRestore => Some(BACKUP_RESTORE),
+        RunbookKind::Recovery => Some(RECOVERY),
+    }
+}
+
+/// A step a runbook of some kind must contain, with its id resolved to an environment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequiredStep {
+    pub id: String,
+    pub env: Env,
+    pub kind: Kind,
+    pub cutover: bool,
+    pub after: Vec<String>,
+    pub on_failure: bool,
+    pub max_receipt_hours: Option<u32>,
+}
+
+/// Every step a runbook of `kind` must contain. `env` is the one environment a single-environment kind targets.
+/// An upgrade ignores it: its catalog spans ci, stage, and prod.
+pub fn required_steps(kind: RunbookKind, env: Env) -> Vec<RequiredStep> {
+    match kind_steps(kind) {
+        None => CATALOG
+            .iter()
+            .map(|c| RequiredStep {
+                id: c.id.to_string(),
+                env: c.env,
+                kind: c.kind,
+                cutover: c.cutover,
+                after: c.after.iter().map(|a| a.to_string()).collect(),
+                on_failure: c.on_failure,
+                max_receipt_hours: c.max_receipt_hours,
+            })
+            .collect(),
+        Some(steps) => steps
+            .iter()
+            .map(|s| RequiredStep {
+                id: format!("{}:{}", env.name(), s.name),
+                env,
+                kind: s.kind,
+                cutover: false,
+                after: s
+                    .after
+                    .iter()
+                    .map(|a| format!("{}:{a}", env.name()))
+                    .collect(),
+                on_failure: false,
+                max_receipt_hours: s.max_receipt_hours,
+            })
+            .collect(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -252,6 +440,40 @@ mod tests {
         for c in CATALOG {
             visit(c.id, &mut Vec::new());
         }
+    }
+
+    #[test]
+    fn every_kind_names_its_own_steps_in_order_and_parses_from_its_name() {
+        for kind in RunbookKind::ALL {
+            assert_eq!(RunbookKind::parse(kind.name()), Some(kind));
+            assert_eq!(RunbookKind::of_runbook(kind.name()), kind);
+            assert_eq!(RunbookKind::of_runbook(&format!("{}-x", kind.name())), kind);
+            let Some(steps) = kind_steps(kind) else {
+                assert_eq!(kind, RunbookKind::Upgrade);
+                continue;
+            };
+            let mut seen = HashSet::new();
+            for s in steps {
+                for a in s.after {
+                    assert!(
+                        seen.contains(a),
+                        "{}: {} names {a} before it",
+                        kind.name(),
+                        s.name
+                    );
+                }
+                assert!(seen.insert(s.name), "{}: duplicate {}", kind.name(), s.name);
+                assert!(s.max_receipt_hours.is_none() || s.kind == Kind::Receipt);
+            }
+        }
+        assert_eq!(
+            RunbookKind::of_runbook("app-upgrade-v1.4.x"),
+            RunbookKind::Upgrade
+        );
+        assert_eq!(RunbookKind::of_runbook("deploymentx"), RunbookKind::Upgrade);
+        assert!(RunbookKind::ALL
+            .iter()
+            .all(|k| k.may_touch_production() == (*k == RunbookKind::Upgrade)));
     }
 
     #[test]

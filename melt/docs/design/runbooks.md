@@ -26,15 +26,38 @@ What robotmoney found about the flow DSL, and how melt resolves it:
 
 ## Environments and the promotion chain
 
-Three environments, in order. Each has its own preflight set and its own receipts. In workctl each environment is a set of nodes carrying a label (`env:ci`, `env:stage`, `env:prod`). A step's `runs-on` picks the environment.
+Four environments, in order: **dev**, **ci**, **stage**, **prod**. Each has its own preflight set and its own receipts. In workctl each environment is a set of nodes carrying a label (`env:dev`, `env:ci`, `env:stage`, `env:prod`). A step's `runs-on` picks the environment.
 
 | Env | Where it runs | Purpose | Blocks the next env until |
 |---|---|---|---|
+| `dev` | one developer or dev host, often a rootless single-host `melt deploy` | run the app where people build it | every dev step in the same runbook has passed for this digest |
 | `ci` | the CI runner, in `melt-runtime` containers | prove the artifact is correct in isolation | every ci preflight has a receipt for this artifact digest |
 | `stage` | the stage cluster, a twin of prod | prove the artifact upgrades a copy of real state | every stage preflight has a receipt, and the rehearsal report is attested |
 | `prod` | the production cluster, role `cutover` | perform the upgrade | not applicable. Its own steps end with postflight and a report |
 
+`dev` comes before `ci` in promotion order. An upgrade has no required dev step. A step an author adds to an upgrade with `env:dev` must come before every ci step, by the same rule that puts ci before stage. The kinds below that run in one environment use `dev` most.
+
 The artifact is named by image digest, not tag (DEPLOY-C-016). A receipt binds to `(runbook, step, artifact digest, depends_on hash)`. A new digest invalidates every receipt.
+
+## Runbook kinds
+
+Six kinds. The three the pattern source names, `initialization`, `deployment`, and `upgrade`, plus `rebuild`, `backup-restore`, and `recovery`. Each kind has a fixed catalog of required steps. A runbook may add steps to its kind's catalog. It may never remove one, move it to another environment, or change its kind. `melt runbook validate` enforces it, and the catalogs live in `crates/melt-runbook/src/catalog.rs` (`CATALOG` for an upgrade, and the tables `kind_steps` returns for the rest).
+
+**How a file declares its kind** (decided 4 November 2026). A runbook stays a workctl flow with no extra keys, so the kind cannot be a new field. The `name` declares it: the name is the kind, or the kind followed by a dash and more (`deployment`, `deployment-dev-host`, `backup-restore-nightly`). Any other name is an `upgrade`, the one shape every runbook had before kinds existed, so existing upgrade runbooks keep validating. This matches the file layout `melt new` targets, `runbooks/<kind>.yaml`.
+
+**Only an upgrade may touch production** (decided 4 November 2026). The other five kinds run in one environment: `dev`, `ci`, or `stage`. Every step of such a runbook carries the same `env:` label, and its required step ids are `<env>:<name>` in that environment. A step with `env:prod` in any kind but an upgrade is refused. This takes the place of the pattern source's `allow_production` flag, which would be a key workctl does not know: the kind is the permission.
+
+An upgrade is the ci, stage, prod chain in "Steps every upgrade runbook contains" below. The other kinds, with the steps validate requires, in the order it requires them:
+
+| Kind | Does | Required steps, in order |
+|---|---|---|
+| `initialization` | bring a new host up | `host-readiness` (check: runtime, rootless user, disk, ports), `init-secrets` (receipt: `melt init-host` derives the database passwords and the KMS key), `seed-database` (receipt: the master seed is applied), `verify-health` (check) |
+| `deployment` | put one digest on an initialized host | `image-provenance` (check: the digest is signed and accepted), `preflight` (check: host up, database reachable, no failed migrations), `deploy` (run: `melt deploy`, migrations then rollout), `verify-postflight` (check: liveness, readiness, smoke) |
+| `rebuild` | recreate the services from the deploy spec, keeping the data | `baseline` (receipt, 2h), `backup-snapshot` (check: a fresh labeled snapshot exists), `teardown` (run: stop and remove the services, never the data), `deploy` (run), `verify-postflight` (check) |
+| `backup-restore` | restore a labeled snapshot over the data | `baseline` (receipt, 2h), `backup-snapshot` (check: the data about to be overwritten is itself saved), `authorize-restore` (gate: a person approves overwriting), `restore` (run: `melt deploy restore <spec.yaml> <label>`), `verify-postflight` (check) |
+| `recovery` | bring a broken environment back to its last known-good digest and data | `baseline` (receipt, 2h: what is there now, even when broken), `authorize-recovery` (gate), `restore-known-good` (run: redeploy the last digest with a valid record, and restore the newest verified snapshot if data is lost), `verify-postflight` (check), `report` (gate: a person files the incident report, PROCESS-D-004) |
+
+The step choices follow the upgrade catalog where they overlap: the same `baseline`, `backup-snapshot`, `image-provenance`, and `verify-postflight` probes, and the same 2-hour baseline life. A kind that overwrites data, `backup-restore` and `recovery`, waits for a person at a gate before it does. `melt runbook emit <name>` prints the exemplar of the kind its name declares. A kind other than an upgrade comes out on `env:dev`.
 
 ## Steps every upgrade runbook contains
 
@@ -119,13 +142,14 @@ Fields used: `id`, `run`, `needs`, `runs-on`, `env`, `timeout_minutes`, `capabil
 It reads the same file workctl reads, with melt's own restricted YAML parser.
 
 - any key outside the list above, so the file stays valid workctl input
+- a missing step of the catalog of the runbook's kind, a catalog step in the wrong environment, of the wrong kind, or out of order
+- a step with `env:prod` in any kind but an upgrade, and a kind other than an upgrade whose steps name two environments
 - a step with no `env:` label in `runs-on`, or with two
 - a `role:cutover` step without a `secrets` entry and a `capabilities: [cutover]` grant
 - a `runs-on` label that names a host
 - `MELT_STEP_KIND: receipt` without `MELT_DEPENDS_ON` and `MELT_TTL_HOURS`
 - `MELT_RETRY` on anything but a `check`
-- a step with `env:prod` that does not come after every `env:stage` step in the file, and a step with `env:stage` that does not come after every `env:ci` step, including steps an author added
-- a missing catalog step
+- a step with `env:prod` that does not come after every `env:stage` step in the file, a step with `env:stage` that does not come after every `env:ci` step, and a step with `env:ci` that does not come after every `env:dev` step, including steps an author added
 - a secret value inline in `env`
 - a cycle in `needs`
 
@@ -176,7 +200,7 @@ Without a database, the file store keeps working for offline use. `MELT_STATE_DI
 | Command | Does |
 |---|---|
 | `melt runbook validate <file>` | parse and apply every refusal |
-| `melt runbook emit <name>` | print a complete valid exemplar runbook for `<name>`, to start from |
+| `melt runbook emit <name>` | print a complete valid exemplar runbook for `<name>`, of the kind its name declares, to start from |
 | `melt runbook todo <step-id>` | what an unedited placeholder step runs: it says to set `MELT_CMD`, and exits 1 |
 | `melt runbook step <id>` | what a workctl step calls: check, receipt, or run semantics |
 | `melt runbook gate <id>` | what a workctl gate step calls: parked until attested |
@@ -190,4 +214,6 @@ Not built: `melt runbook preview`, a command that records a hand-followed runboo
 
 `crates/melt-runbook` has the model, the fixed catalog (with the design's receipt lifetimes, 2 or 48 hours), `validate`, the exemplar, the sealed record stores, and the engine behind `melt runbook step`, `gate`, and `attest`. The stores sit behind one trait: `pg::PgStore` in Postgres and `store::FileStore` in a directory. `pg::PgEventSink` and `pg::EpisodesSink` write events to `runbook_events` and `episodes`, and `engine::Tee` writes to both. `melt runbook status` and `validate` are in `melt-cli`. The engine writes an event for every start, end, refusal, rollback, and attestation, each with the operator and an outcome. A step's declared `secrets` reach its command as environment variables named in upper case with dashes as underscores. It uses `serde` and `serde-saphyr` (the YAML parser workctl uses), so the file is parsed by a reviewed library and unknown fields are refused by `deny_unknown_fields`.
 
-Not built, though "What robotmoney taught us" describes them as the pattern: the three runbook kinds (`initialization`, `deployment`, `upgrade`), `allow_production`, and the doc-drift test. A runbook today is one file of the `upgrade` shape, and a production step needs no extra flag. `melt runbook preview` and the hand-followed recorder are not built either.
+Built: the `dev` environment, ordered before `ci`, and the six runbook kinds of "Runbook kinds", each with the required steps `validate` checks. The kind replaces `allow_production`: only an upgrade may have a prod step. `melt runbook emit` prints any kind's exemplar.
+
+Not built, though the pattern source above describes it: the doc-drift test. `melt runbook preview` and the hand-followed recorder are not built either. `melt new` writes only `runbooks/upgrade.yaml`, not one file per kind.
