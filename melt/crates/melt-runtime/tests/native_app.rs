@@ -104,12 +104,12 @@ fn the_fixture_and_the_server_admit_a_tcp_probe_on_an_unscoped_endpoint_alike() 
     use fastenv::backend::Backend;
     let d = FixtureProvider::new();
     d.set_egress(&["queue-api"]);
-    d.set_relay(&[], &[("postgres", 5432, &[])]);
+    d.set_relay(&[], &[("postgres", 9200, &[])]);
     let a = apps(&d);
     let mut s = svc("db");
     s.ingress.clear();
     s.volumes.clear();
-    s.readiness = Some(AppProbe::Tcp { port: 5432 });
+    s.readiness = Some(AppProbe::Tcp { port: 9200 });
     AppHost::admit(&a, &s).unwrap();
     AppHost::start(&a, &s).unwrap();
     assert_eq!(
@@ -121,7 +121,7 @@ fn the_fixture_and_the_server_admit_a_tcp_probe_on_an_unscoped_endpoint_alike() 
     h.ingress.clear();
     h.volumes.clear();
     h.readiness = Some(AppProbe::Http {
-        port: 5432,
+        port: 9200,
         path: String::new(),
     });
     match AppHost::admit(&a, &h) {
