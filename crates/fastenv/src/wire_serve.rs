@@ -392,4 +392,57 @@ mod tests {
         .unwrap_err();
         assert!(e.0.contains("above zero"), "{e}");
     }
+
+    /// A relay table whose health endpoint scopes no path loads, and the
+    /// server the operator's config opens reports that endpoint with an empty
+    /// path list: it serves a `tcp` readiness probe only
+    /// (`fastenv-daemon-tcp-probe-is-tcp`).
+    #[test]
+    fn a_relay_table_with_a_health_endpoint_and_no_path_loads_and_is_served() {
+        let base = PathBuf::from(std::env::var_os("HOME").expect("HOME")).join("tmp");
+        std::fs::create_dir_all(&base).unwrap();
+        let tmp = tempfile::Builder::new()
+            .prefix("fe-serve-tcp-")
+            .tempdir_in(&base)
+            .unwrap();
+        let state = tmp.path().join("state");
+        let c = OperatorConfig::parse(
+            &serde_json::json!({ "state_dir": state.display().to_string() }).to_string(),
+        )
+        .unwrap();
+        let host = crate::wire_server::fixture::Host::new(&tmp.path().join("host")).unwrap();
+        let p = CgroupPlacement {
+            root: host.cgroup_root().to_path_buf(),
+            reported: host.reported_root(),
+        };
+        let table = r#"[{
+            "name": "db-health",
+            "class": "health",
+            "protocol": "tcp",
+            "to": { "kind": "job_port", "port": 15433 },
+            "slots": 2,
+            "max_buffer_bytes": 4096,
+            "health_paths": []
+        }]"#;
+        let boot = crate::launcher::barrier::host_boot_id().unwrap();
+        let mut s = server_config(&c, &boot, &p).unwrap();
+        s.relay = Some(Arc::new(
+            crate::relay::Declarations::from_json(table).expect("an empty path list loads"),
+        ));
+        let job = tmp.path().join("job");
+        std::fs::create_dir_all(&job).unwrap();
+        let launcher = Arc::new(crate::launcher::barrier::conformance::PlainHold {
+            dir: job,
+            defeat: None,
+        });
+        let server = Server::open(s, launcher, Box::new(host.probe())).expect("open");
+        assert_eq!(
+            server.capabilities().health_endpoints,
+            vec![crate::relay::HealthEndpoint {
+                name: "db-health".to_owned(),
+                port: 15433,
+                paths: vec![],
+            }]
+        );
+    }
 }
