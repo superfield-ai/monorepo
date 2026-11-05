@@ -88,6 +88,9 @@ pub enum ItemError {
     Missing,
     /// The item's message did not decode.
     Malformed,
+    /// The model declined to answer. The completion is the same type a single call returns, with
+    /// `stop_reason: Some(StopReason::Refused)` and its usage settled.
+    Refused(Box<Completion>),
 }
 
 /// One item's result. `cost_micros` is what was settled for it, whatever the outcome.

@@ -16,6 +16,7 @@ use crate::accounting::Usage;
 use crate::citations::{Citation, CitationLocation};
 use crate::error::InferenceError;
 use crate::request::InferenceRequest;
+use crate::stop::StopReason;
 
 /// How the key travels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,7 +53,8 @@ pub struct Decoded {
     pub text: String,
     pub citations: Vec<Citation>,
     pub usage: Usage,
-    pub stop_reason: Option<String>,
+    /// Why the model stopped, mapped by the adapter. `None` when the provider reports nothing.
+    pub stop_reason: Option<StopReason>,
 }
 
 impl std::fmt::Debug for Decoded {
@@ -299,7 +301,7 @@ pub fn decode_messages(body: &[u8]) -> Result<Decoded, InferenceError> {
         text,
         citations,
         usage: usage_from(&w.usage)?,
-        stop_reason: w.stop_reason,
+        stop_reason: w.stop_reason.as_deref().map(StopReason::from_messages),
     })
 }
 

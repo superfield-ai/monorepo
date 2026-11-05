@@ -24,6 +24,7 @@ Modules, each under `crates/melt-inference/src/`:
 - `grounding.rs`: `check_quotes`. `citations.rs`: the `Citation` type.
 - `credential.rs`: `ApiKey`, `CredentialSource`, and the interim `SealedFileSource`.
 - `span.rs`: one span row per operation and one ERROR log row per failure.
+- `stop.rs`: `StopReason`, the typed reason a model stopped, including a refusal.
 
 ## The call path
 
@@ -47,6 +48,28 @@ A provider is a codec. It never sends anything. `encode_call` returns a path, he
 Batches follow the Message Batches shape: `POST {root}` with `{"requests":[{"custom_id","params"}]}`, `GET {root}/{id}` until `processing_status` is `ended`, `GET {root}/{id}/results` as JSON lines, and `POST {root}/{id}/cancel`. The default trait methods write and read this shape around each item's single-call body, so an adapter that encodes single calls gets batches from them. No library that passes the transport filter covers batches, so Melt writes this part under every option.
 
 The conformance suite (`tests/conformance.rs`) is generic over `Provider`. It runs for the reference adapter always, and for the rig-core adapter when the `bought-adapter` feature is on. It checks meaning (path, key header, typed parts, decoded output, refusals, a batch round trip), not exact bytes, because a bought codec's key order changes with its releases. Exact bytes are pinned for the reference adapter in `tests/request_shape.rs` and `tests/citations.rs`.
+
+## Stop reasons and model refusals
+
+`Completion::stop_reason` is an `Option<StopReason>` (`stop.rs`), set by the adapter, so an app matches a variant and never a vendor string. The variants are `EndTurn`, `MaxTokens`, `StopSequence`, `ToolUse`, `Refused`, and `Other(String)`, which carries a word the adapter does not map, verbatim. `None` means the provider reported nothing.
+
+A model refusal is a completion, not an `InferenceError`: the usage was billed and is settled. A single call returns `Ok(Completion)` with `stop_reason: Some(StopReason::Refused)` and `Completion::refused()` true. A refused batch item returns `Err(ItemError::Refused(completion))`, which holds the same `Completion` type with the same `stop_reason`. In `Structured` mode a refusal's text is an explanation, not JSON, so it is not parsed: `structured` is `None`, and the call is never `MalformedResponse` for that reason.
+
+The mapping per adapter:
+
+| Provider word | Reference adapter | rig-core adapter |
+| --- | --- | --- |
+| `end_turn` | `EndTurn` | `EndTurn` |
+| `stop_sequence` | `StopSequence` | `EndTurn` (rig folds it into its `Stop`) |
+| `pause_turn` | `Other("pause_turn")` | `EndTurn` (rig folds it into its `Stop`) |
+| `max_tokens` | `MaxTokens` | `MaxTokens` |
+| `model_context_window_exceeded` | `Other(..)` | `MaxTokens` (rig's `Length`) |
+| `tool_use` | `ToolUse` | `ToolUse` |
+| `refusal` | `Refused` | `Refused` (rig's `ContentFilter`, with the explanation in its `error`) |
+| any other word | `Other(word)` | `Other(word)` |
+| absent | `None` | `None` |
+
+`tests/refusal.rs` checks the refusal and unknown-word rows against the double for both adapters, for a single call, a structured call and a batch item.
 
 ## Retries and errors
 
