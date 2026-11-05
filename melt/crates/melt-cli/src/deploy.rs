@@ -621,11 +621,17 @@ fn parse_workload(entry: &Value, job: bool) -> Result<Workload, String> {
             None => {}
             Some(Value::Array(a)) => {
                 for v in a {
-                    out.push(
-                        v.as_str()
-                            .ok_or_else(|| format!("{what}: {key} entries must be endpoint names"))?
-                            .to_string(),
-                    );
+                    let entry = v
+                        .as_str()
+                        .ok_or_else(|| format!("{what}: {key} entries must be endpoint names"))?;
+                    // An egress entry may name an outside host as host:port (deploy.md, "Egress to an outside
+                    // host"). The relay's rule refuses a wildcard and a bare IP here, before the host is touched.
+                    out.push(if key == "egress" {
+                        crate::native_deploy::egress_entry(entry)
+                            .map_err(|why| format!("{what}: egress {entry:?}: {why}"))?
+                    } else {
+                        entry.to_string()
+                    });
                 }
             }
             Some(_) => return Err(format!("{what}: {key} must be a list")),
