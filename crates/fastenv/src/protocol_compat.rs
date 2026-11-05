@@ -405,20 +405,27 @@ mod tests {
     /// ways; anything less proves nothing, and a UDP flow is not QUIC evidence.
     #[test]
     fn a_relayed_flow_passes_a_quic_need_only_with_a_handshake_both_ways() {
-        let relayed = |protocol: &str, handshake: bool, to: u64, back: u64| Evidence::RelayedDatagram {
-            protocol: protocol.to_owned(),
-            handshake,
-            packets_to_destination: to,
-            packets_to_job: back,
-            trace_digest: [7; 32],
-        };
+        let relayed =
+            |protocol: &str, handshake: bool, to: u64, back: u64| Evidence::RelayedDatagram {
+                protocol: protocol.to_owned(),
+                handshake,
+                packets_to_destination: to,
+                packets_to_job: back,
+                trace_digest: [7; 32],
+            };
         let quic = need(Protocol::Quic, None);
         assert!(matches!(
             judge(&quic, &relayed("quic", true, 9, 8)),
             Disposition::SupportedByRelay { .. }
         ));
-        assert_eq!(judge(&quic, &relayed("quic", false, 9, 8)), Disposition::NotProbed);
-        assert_eq!(judge(&quic, &relayed("quic", true, 9, 0)), Disposition::NotProbed);
+        assert_eq!(
+            judge(&quic, &relayed("quic", false, 9, 8)),
+            Disposition::NotProbed
+        );
+        assert_eq!(
+            judge(&quic, &relayed("quic", true, 9, 0)),
+            Disposition::NotProbed
+        );
         assert_eq!(
             judge(&quic, &relayed("udp", true, 9, 8)),
             Disposition::Refused {
