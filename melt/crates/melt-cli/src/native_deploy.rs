@@ -22,9 +22,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use fastenv::backend::{
-    Backend, Credentials, DeploymentId, FileMount, HealthState, ImageRef as WireImage, Lifecycle,
-    Limits, NetworkSpec, ReadinessProbe, Scope, ServiceId, ServiceSpec as WireSpec, UnixTransport,
-    VolumeMount, WireBackend, PROTOCOL_VERSION,
+    Backend, Credentials, DeploymentId, Envelope, FileMount, HealthState, ImageRef as WireImage,
+    IncarnationId, Lifecycle, Limits, Mutation, NetworkSpec, ReadinessProbe, RequestId, Scope,
+    ServiceId, ServiceSpec as WireSpec, SessionId, UnixTransport, VolumeMount, WireBackend,
+    PROTOCOL_VERSION,
 };
 use melt_runtime::native::{
     Action, DeployError, Deployer, Desired, DesiredJob, DesiredService, Options, ProviderKind,
@@ -592,6 +593,79 @@ pub enum NativeDefeat {
     SkipSnapshot,
     /// Run a `run_once` job whatever the deployment record says.
     IgnoreRunOnce,
+    /// Leave the scaled services out of the provider preflight, as the plan and the deploy once did.
+    SkipScaledPreflight,
+}
+
+/// Admit every scaled service's template against the provider's declared capabilities, as the deployer's
+/// preflight admits an unscaled service: the create the scheduler loop sends for each replica, then its prepare
+/// and activate. Each refusal names the service and the field (`services.<name>.network.egress`). Read only.
+fn preflight_scaled(backend: &dyn Backend, configs: &[WireConfig]) -> Result<Vec<String>, String> {
+    if configs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let caps = backend
+        .capabilities()
+        .map_err(|e| format!("capabilities: {e}"))?;
+    let session = SessionId::parse("00000000-0000-4000-8000-000000000001").expect("uuid");
+    let request = RequestId::parse("00000000-0000-4000-8000-000000000002").expect("uuid");
+    let placeholder = IncarnationId::parse("00000000-0000-4000-8000-000000000000").expect("uuid");
+    let mut refusals = Vec::new();
+    for c in configs {
+        let scope = match (
+            DeploymentId::parse(&c.deployment),
+            ServiceId::parse(&c.service),
+        ) {
+            (Ok(deployment_id), Ok(service_id)) => Scope {
+                deployment_id,
+                service_id,
+            },
+            (Err(e), _) => {
+                refusals.push(format!("fastenv.deployment: {e}"));
+                continue;
+            }
+            (_, Err(e)) => {
+                refusals.push(format!(
+                    "services.{}.name: not a service label: {e}",
+                    c.service
+                ));
+                continue;
+            }
+        };
+        let mk = |incarnation: Option<IncarnationId>, body: Mutation| Envelope {
+            protocol: PROTOCOL_VERSION,
+            session: session.clone(),
+            request: request.clone(),
+            scope: scope.clone(),
+            expected_generation: None,
+            incarnation,
+            body,
+        };
+        for env in [
+            mk(
+                None,
+                Mutation::Create {
+                    spec: c.template.clone(),
+                },
+            ),
+            mk(None, Mutation::Prepare),
+            mk(Some(placeholder.clone()), Mutation::Activate),
+        ] {
+            if let Err(r) = caps.admit(&env) {
+                refusals.push(
+                    fastenv::backend::Refusal {
+                        field: format!("services.{}.{}", c.service, r.field),
+                        reason: r.reason,
+                        missing_capability: r.missing_capability,
+                    }
+                    .to_string(),
+                );
+                // One refusal per service and field is enough: the later envelopes repeat the same check.
+                break;
+            }
+        }
+    }
+    Ok(refusals)
 }
 
 /// Drop every `run_once` job the deployment record shows ran to exit 0, from the jobs and the run order, and
@@ -949,15 +1023,23 @@ pub fn deploy_with(spec: &Spec, defeat: NativeDefeat) -> Result<Report, String> 
         }
     };
     let scaled = spec.services.iter().any(|w| w.native.scale.is_some());
-    if scaled {
-        // Refuse a bad scale block before any deploy step changes anything.
-        if let Err(rs) = wire_configs(spec) {
+    // Refuse a bad scale block before any deploy step changes anything.
+    let configs = match wire_configs(spec) {
+        Ok(c) => c,
+        Err(rs) => {
             let mut lines: Vec<String> = rs.into_iter().map(|r| format!("refused: {r}")).collect();
             lines.push("nothing was changed".into());
             return Ok(Report { code: 2, lines });
         }
-    }
+    };
     let backend = connect(spec)?;
+    // Every scaled service's template is admitted against the provider's capabilities before any mutation, as
+    // the deployer admits an unscaled service: a replica the scheduler loop starts later is refused now, by name.
+    let mut scaled_refusals = if defeat == NativeDefeat::SkipScaledPreflight {
+        Vec::new()
+    } else {
+        preflight_scaled(&backend, &configs)?
+    };
     let path = State::path_for(&spec.root, &want.deployment);
     let state = State::load(&path)?;
     let mut lines = if defeat == NativeDefeat::IgnoreRunOnce {
@@ -977,11 +1059,16 @@ pub fn deploy_with(spec: &Spec, defeat: NativeDefeat) -> Result<Report, String> 
         match Deployer::new(&backend, path, options(spec)).preflight(&want, state.as_ref()) {
             Ok(_) => {}
             Err(DeployError::Refused(rs)) => {
-                return Ok(refused(rs.iter().map(|r| r.to_string()).collect()))
+                let mut all: Vec<String> = rs.iter().map(|r| r.to_string()).collect();
+                all.append(&mut scaled_refusals);
+                return Ok(refused(all));
             }
             Err(DeployError::Drift(m)) => return Ok(refused(vec![m])),
             Err(e) => return Err(e.to_string()),
         }
+    }
+    if !scaled_refusals.is_empty() {
+        return Ok(refused(scaled_refusals));
     }
     match import_layouts(spec) {
         Ok(mut l) => lines.append(&mut l),
@@ -1059,20 +1146,30 @@ pub fn deploy_with(spec: &Spec, defeat: NativeDefeat) -> Result<Report, String> 
 /// workload. It sends no mutation and writes no file (`crate::deploy::plan`). `reach` is the defeat run's switch:
 /// `Apply` runs the deploy's reconcile instead of its preflight.
 pub fn plan(spec: &Spec, reach: Reach) -> Result<Report, String> {
+    plan_with(spec, reach, NativeDefeat::None)
+}
+
+/// [`plan`] with a defeat run's fault. Only `SkipScaledPreflight` changes what a plan does.
+#[doc(hidden)]
+pub fn plan_with(spec: &Spec, reach: Reach, defeat: NativeDefeat) -> Result<Report, String> {
     let mut want = match desired(spec) {
         Ok(d) => d,
         Err(rs) => return Ok(refused(rs)),
     };
-    let scaled = spec.services.iter().any(|w| w.native.scale.is_some());
-    if scaled {
-        if let Err(rs) = wire_configs(spec) {
-            return Ok(refused(rs));
-        }
-    }
+    let configs = match wire_configs(spec) {
+        Ok(c) => c,
+        Err(rs) => return Ok(refused(rs)),
+    };
     let backend = connect(spec)?;
     if reach == Reach::Apply {
         return reconcile(spec, &backend, &want);
     }
+    // The scaled services are admitted against the provider's capabilities as the deploy admits them.
+    let mut scaled_refusals = if defeat == NativeDefeat::SkipScaledPreflight {
+        Vec::new()
+    } else {
+        preflight_scaled(&backend, &configs)?
+    };
     let path = State::path_for(&spec.root, &want.deployment);
     let state = State::load(&path)?;
     let skipped = skip_run_once(spec, &mut want, state.as_ref());
@@ -1083,11 +1180,16 @@ pub fn plan(spec: &Spec, reach: Reach) -> Result<Report, String> {
     let (services, jobs) = match preflight {
         Ok(p) => p,
         Err(DeployError::Refused(rs)) => {
-            return Ok(refused(rs.iter().map(|r| r.to_string()).collect()))
+            let mut all: Vec<String> = rs.iter().map(|r| r.to_string()).collect();
+            all.append(&mut scaled_refusals);
+            return Ok(refused(all));
         }
         Err(DeployError::Drift(m)) => return Ok(refused(vec![m])),
         Err(e) => return Err(e.to_string()),
     };
+    if !scaled_refusals.is_empty() {
+        return Ok(refused(scaled_refusals));
+    }
     // Jobs run only when some service changes, as `Deployer::reconcile` decides.
     let any_change = services.iter().any(|p| p.action != Action::Adopt);
     let mut lines = vec![format!(
@@ -2098,6 +2200,113 @@ mod tests {
             );
         }
         assert!(s.provider.effects().is_empty());
+    }
+
+    /// The plan spec text with a scaled worker after `api`, whose egress names `egress`.
+    fn with_scaled_worker_text(s: &Served, egress: &str) -> String {
+        let worker = format!(
+            "  - name: render\n    image: registry.example/render:1@{DIGEST}\n    entrypoint: [/worker]\n    profile: native-worker\n    egress: [{egress}]\n{BOUNDS}    scale: {{max: 2}}\n"
+        );
+        s.text(&worker)
+            .replacen("runtime:\n", &format!("{QUEUE_API}runtime:\n"), 1)
+    }
+
+    fn with_scaled_worker(s: &Served, egress: &str) -> Spec {
+        Spec::parse(&with_scaled_worker_text(s, egress)).unwrap()
+    }
+
+    #[test]
+    fn a_scaled_worker_naming_an_undeclared_egress_endpoint_is_refused_by_plan_and_deploy() {
+        let s = Served::new("scaled-egress");
+        // Declared egress: the plan admits the worker and lists it as scaled.
+        let ok = plan(&with_scaled_worker(&s, "queue-api"), Reach::ReadOnly).unwrap();
+        assert_eq!(ok.code, 0, "{:?}", ok.lines);
+        assert!(
+            ok.lines
+                .iter()
+                .any(|l| l.starts_with("render: create (scaled")),
+            "{:?}",
+            ok.lines
+        );
+        // An endpoint only the scaled worker names, which the provider does not declare.
+        let bad = with_scaled_worker(&s, "queue-api, vendor-api");
+        let r = plan(&bad, Reach::ReadOnly).unwrap();
+        assert_ne!(r.code, 0, "{:?}", r.lines);
+        assert!(
+            r.lines.iter().any(|l| l.starts_with("refused: ")
+                && l.contains("services.render.network.egress")
+                && l.contains("vendor-api")),
+            "the worker and the endpoint are not named: {:?}",
+            r.lines
+        );
+        assert!(
+            !r.lines.iter().any(|l| l.contains("create (scaled")),
+            "{:?}",
+            r.lines
+        );
+        assert_eq!(r.lines.last().unwrap(), "nothing was changed");
+        // The deploy refuses the same spec before any mutation.
+        let before = tree_digest(&s.root());
+        let d = deploy(&bad).unwrap();
+        assert_ne!(d.code, 0, "{:?}", d.lines);
+        assert!(
+            d.lines.iter().any(|l| l.starts_with("refused: ")
+                && l.contains("services.render.network.egress")
+                && l.contains("vendor-api")),
+            "{:?}",
+            d.lines
+        );
+        assert!(
+            s.provider.effects().is_empty(),
+            "the deploy mutated: {:?}",
+            s.provider.effects()
+        );
+        assert_eq!(
+            tree_digest(&s.root()),
+            before,
+            "the deploy wrote the runtime root"
+        );
+        // An unproven profile and credential mode on the worker are refused by name too.
+        let unproven = Spec::parse(
+            &with_scaled_worker_text(&s, "queue-api")
+                .replace("profile: native-worker", "profile: native-unproven"),
+        )
+        .unwrap();
+        let r = plan(&unproven, Reach::ReadOnly).unwrap();
+        assert!(
+            r.lines
+                .iter()
+                .any(|l| l.contains("services.render.profile")),
+            "{:?}",
+            r.lines
+        );
+        s.provider.set_credential_modes(&[]);
+        let r = plan(&with_scaled_worker(&s, "queue-api"), Reach::ReadOnly).unwrap();
+        assert!(
+            r.lines
+                .iter()
+                .any(|l| l.contains("services.render.credentials.mode")),
+            "{:?}",
+            r.lines
+        );
+    }
+
+    #[test]
+    fn defeat_a_plan_that_skips_scaled_services_in_preflight_admits_the_undeclared_endpoint() {
+        // The defeat run of the test above: with the scaled services left out of the preflight, the plan exits 0
+        // and prints create (scaled) for a worker the provider would refuse.
+        let s = Served::new("scaled-defeat");
+        let bad = with_scaled_worker(&s, "queue-api, vendor-api");
+        let r = plan_with(&bad, Reach::ReadOnly, NativeDefeat::SkipScaledPreflight).unwrap();
+        assert_eq!(r.code, 0, "{:?}", r.lines);
+        assert!(
+            r.lines
+                .iter()
+                .any(|l| l.starts_with("render: create (scaled")),
+            "{:?}",
+            r.lines
+        );
+        assert!(!r.lines.iter().any(|l| l.contains("vendor-api")));
     }
 
     #[test]
