@@ -77,6 +77,7 @@ Alternatives: a result column in `task_queue` (refused: TQ-P-002 keeps the row a
 Reason: the API server is the only process with database and storage authority, so bytes must reach it. The claim token is already the proof a worker holds a task, and re-proving it while bytes flow keeps an abandoned or swept claim from storing anything. Streaming bounds memory per stream to one chunk plus QUIC's receive window.
 Tests: `crates/melt-quic/tests/quic.rs`, `crates/melt-queue/tests/payload_handoff.rs` and `crates/melt-worker/tests/payload_handoff.rs`, with defeat runs for the claim re-check and the bound check. Evidence is advisory: a developer host.
 Consequence: no migration and no DDL change. An app that wants payloads implements `PayloadSink` and installs it before serving. `docs/design/scheduler.md`, "Worker payload handoff", holds the protocol and what is not offered.
+
 ## 2026-11-05: workers read stored payloads from the API server under the claim token, from an app source
 
 Status: engineering choice inside the owner's direction (WORKER-P-001, TQ-P-002). Feature `melt-queue-payload-read-to-worker`. It changes no direction. It removes "serving payloads back to workers" from what the 2026-11-04 handoff entry left out.
