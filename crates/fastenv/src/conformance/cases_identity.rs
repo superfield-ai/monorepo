@@ -68,9 +68,13 @@ pub trait PrincipalClient {
     fn name(&self) -> &str;
     /// The principal's root token. The case only presents it; it is never printed.
     fn token(&self) -> &str;
-    /// Send `line` from this principal's process. A line with no `token` key carries the
-    /// principal's own token.
+    /// Send `line` from this principal's process, on a fresh connection. A line with no `token` key
+    /// carries the principal's own token.
     fn send(&self, line: &Value) -> Result<Value, String>;
+    /// As [`PrincipalClient::send`], on the principal's one held connection. A job's own lifecycle
+    /// lines use it: the server launches a job from the thread serving the connection that prepared
+    /// it, and the launcher's parent-death signal ends the job when that connection closes.
+    fn send_held(&self, line: &Value) -> Result<Value, String>;
 }
 
 // ---- lines ------------------------------------------------------------------------------------
@@ -109,7 +113,7 @@ fn job_spec(ctx: &Ctx, image: ImageRef) -> ServiceSpec {
             memory_bytes: Some(256 << 20),
             cpus: Some(1.0),
             pids: Some(64),
-            disk_bytes: None,
+            disk_bytes: Some(64 << 20),
             wall_clock_secs: None,
         },
         tier: ctx
@@ -219,6 +223,10 @@ fn send(p: &dyn PrincipalClient, line: &Value) -> Result<Value, CaseError> {
     p.send(line).map_err(transport)
 }
 
+fn send_held(p: &dyn PrincipalClient, line: &Value) -> Result<Value, CaseError> {
+    p.send_held(line).map_err(transport)
+}
+
 fn admitted(reply: &Value) -> bool {
     reply.get("ok") == Some(&Value::Bool(true))
 }
@@ -276,7 +284,7 @@ fn run_job(
     digest: &str,
 ) -> Result<Job, CaseError> {
     let session = fresh_uuid().unwrap();
-    let r = send(
+    let r = send_held(
         p,
         &envelope(
             &session,
@@ -289,13 +297,13 @@ fn run_job(
         ),
     )?;
     need_ok(ctx, &r, &format!("{}: create {service}", p.name()))?;
-    let r = send(p, &envelope(&session, service, Some(1), None, Mutation::Prepare))?;
+    let r = send_held(p, &envelope(&session, service, Some(1), None, Mutation::Prepare))?;
     let inc = need_ok(ctx, &r, &format!("{}: prepare {service}", p.name()))?
         .get("incarnation")
         .and_then(Value::as_str)
         .map(str::to_owned)
         .ok_or_else(|| CaseError::Fail(format!("prepare named no incarnation: {r}")))?;
-    let r = send(
+    let r = send_held(
         p,
         &envelope(&session, service, Some(1), Some(&inc), Mutation::Activate),
     )?;
@@ -314,14 +322,14 @@ fn run_job(
 /// Stop and remove a job. Best effort: a case reports its own outcome, never this one's.
 fn end_job(p: &dyn PrincipalClient, j: &Job) {
     let s = &j.session;
-    let _ = p.send(&envelope(
+    let _ = p.send_held(&envelope(
         s,
         &j.service,
         Some(1),
         Some(&j.inc),
         Mutation::Stop { grace_secs: 1 },
     ));
-    let _ = p.send(&envelope(s, &j.service, Some(1), Some(&j.inc), Mutation::Remove));
+    let _ = p.send_held(&envelope(s, &j.service, Some(1), Some(&j.inc), Mutation::Remove));
 }
 
 fn lifecycle_of(reply: &Value, service: &str) -> Option<String> {

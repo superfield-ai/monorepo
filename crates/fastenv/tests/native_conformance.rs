@@ -25,6 +25,7 @@ use fastenv::conformance::{
     Report, Subject, Workload, CATALOG, CORE_PROFILE,
 };
 use fastenv::throwaway::{Integrations, Launcher, Options};
+use fastenv::wire_serve::HostBind;
 
 const SERVICE: &str = "native-service";
 
@@ -50,12 +51,36 @@ fn launcher() -> Launcher {
     }
 }
 
+/// The host's `/usr` and its merged-usr directories, read-only, so a job with no admitted image has a
+/// shell. Each is bound only where the host has it.
+fn job_root() -> Integrations {
+    let mut binds = Vec::new();
+    for (source, target) in [
+        ("/usr", "/usr"),
+        ("/usr/bin", "/bin"),
+        ("/usr/sbin", "/sbin"),
+        ("/usr/lib", "/lib"),
+        ("/usr/lib64", "/lib64"),
+    ] {
+        if Path::new(source).is_dir() {
+            binds.push(HostBind {
+                source: source.into(),
+                target: target.into(),
+            });
+        }
+    }
+    Integrations {
+        host_binds: binds,
+        ..Integrations::default()
+    }
+}
+
 fn start() -> Option<NativeHarness> {
     let opts = NativeOptions {
         server: Options {
             launcher: launcher(),
             parent: parent(),
-            integrations: Integrations::default(),
+            integrations: job_root(),
         },
         workload: Workload::default(),
         client: Some(PathBuf::from(env!("CARGO_BIN_EXE_fastenv-line-client"))),
@@ -444,6 +469,9 @@ impl PrincipalClient for Rewriting {
             }
         }
         self.0.send(&line)
+    }
+    fn send_held(&self, line: &Value) -> Result<Value, String> {
+        self.0.send_held(line)
     }
 }
 

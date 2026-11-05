@@ -77,6 +77,10 @@ pub struct Integrations {
     pub volumes: Option<VolumesConfig>,
     #[serde(default)]
     pub worker_max: BTreeMap<String, u64>,
+    /// Read-only host binds for a job with no admitted image, exactly as `fastenv serve` takes them.
+    /// Empty by default: such a job then gets an empty scratch root.
+    #[serde(default)]
+    pub host_binds: Vec<crate::wire_serve::HostBind>,
 }
 
 impl Integrations {
@@ -447,7 +451,7 @@ impl ThrowawayServer {
             state_dir: root.join("state"),
             launcher: Some(launcher.to_path_buf()),
             workspace: None,
-            host_binds: Vec::new(),
+            host_binds: opts.integrations.host_binds.clone(),
             images: opts.integrations.images.clone(),
             volumes: opts.integrations.volumes.clone(),
             worker_max: opts.integrations.worker_max.clone(),
