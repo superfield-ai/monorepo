@@ -415,6 +415,9 @@ pub struct Config {
     pub crash_at: Option<CrashPoint>,
     /// Which operation `crash_at` fires for. `None` is every operation.
     pub crash_op: Option<String>,
+    /// A test hook: the journal's fault hook (`journal::FaultHook`), a crash or torn write at one
+    /// record kind and point. `None` in every served configuration.
+    pub journal_fault: Option<crate::journal::FaultHook>,
     #[cfg(debug_assertions)]
     pub defeat: Defeat,
 }
@@ -504,6 +507,7 @@ impl Config {
             agent_volumes: false,
             crash_at: None,
             crash_op: None,
+            journal_fault: None,
             #[cfg(debug_assertions)]
             defeat: Defeat::None,
         }
@@ -587,6 +591,9 @@ pub struct Server {
 /// the server; this is the part a caller or a test can read.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RecoveryView {
+    /// Requests whose intent was durable and whose result was not when this daemon opened. Each
+    /// now reads `unknown`, and none is run again.
+    pub interrupted: Vec<crate::backend::RequestId>,
     pub adopted: Vec<IncarnationId>,
     pub killed_unactivated: Vec<IncarnationId>,
     pub exited_unobserved: Vec<IncarnationId>,
@@ -722,6 +729,7 @@ impl Server {
     ) -> Result<Arc<Server>, OpenError> {
         let mut opts = Options::new(&cfg.boot_id, &cfg.reported_cgroup_root);
         opts.max_events = cfg.max_events;
+        opts.fault = cfg.journal_fault.clone();
         #[cfg(debug_assertions)]
         {
             opts.defeat = match cfg.defeat {
@@ -747,7 +755,7 @@ impl Server {
                 | Defeat::SharedLogOffsets => crate::journal::Defeat::None,
             };
         }
-        let (journal, _replay) = Journal::open(&cfg.dir.join("journal"), opts)?;
+        let (journal, replay) = Journal::open(&cfg.dir.join("journal"), opts)?;
         let journal = Arc::new(journal);
 
         // Reconcile the host before anything is served. A restart turns every
@@ -755,6 +763,7 @@ impl Server {
         // each process the journal names is now.
         let report = recovery::reconcile(&journal, probe.as_ref())?;
         let mut view = RecoveryView::of(&report);
+        view.interrupted = replay.interrupted;
 
         let ledger = Arc::new(Ledger::open(&cfg.dir.join("admission"), cfg.domain)?);
         if ledger.usage(&cfg.grant_node).is_none() {

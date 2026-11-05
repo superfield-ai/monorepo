@@ -286,7 +286,21 @@ pub fn open_server(
     launcher: Arc<dyn HoldLauncher>,
     probe: Box<dyn ProcessProbe + Send + Sync>,
 ) -> Result<Arc<Server>, OpenRefusal> {
-    let config = server_config(cfg, boot_id, placement)?;
+    open_server_tuned(cfg, boot_id, placement, launcher, probe, |_| {})
+}
+
+/// [`open_server`] with `tune` applied to the server configuration before it opens. Only a test
+/// harness tunes one (`throwaway::Hooks`): a served configuration is exactly the operator file's.
+pub fn open_server_tuned(
+    cfg: &OperatorConfig,
+    boot_id: &str,
+    placement: &CgroupPlacement,
+    launcher: Arc<dyn HoldLauncher>,
+    probe: Box<dyn ProcessProbe + Send + Sync>,
+    tune: impl FnOnce(&mut Config),
+) -> Result<Arc<Server>, OpenRefusal> {
+    let mut config = server_config(cfg, boot_id, placement)?;
+    tune(&mut config);
     std::fs::create_dir_all(cfg.workspace()).map_err(|e| OpenRefusal(format!("workspace: {e}")))?;
     std::fs::create_dir_all(cfg.state_dir.join("scratch"))
         .map_err(|e| OpenRefusal(format!("scratch: {e}")))?;

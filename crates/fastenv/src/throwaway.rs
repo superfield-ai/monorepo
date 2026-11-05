@@ -8,6 +8,14 @@
 //! on a private socket under a private root and a private cgroup root. Dropping it stops accepting,
 //! kills every job in its cgroup root, and removes the root.
 //!
+//! Restart. [`ThrowawayServer::restart`] stops the server the way a daemon death does (the listener
+//! closes, every open connection is cut, the server and its journal lock are released, nothing is
+//! flushed on its behalf) and opens a new server on the same root, the same state directory and the same
+//! cgroup root, so the new one replays the journal and reconciles the host. Jobs are not killed by the
+//! restart: what survives it is what the new server's recovery decides. [`Hooks`] are the only test
+//! knobs: a journal fault hook, a lower event retention, and a wrapper around the launcher. A server
+//! started with [`ThrowawayServer::start`] has none.
+//!
 //! Where fastenv-ns comes from. [`Launcher::Named`] takes a path the caller names. [`Launcher::Workspace`]
 //! builds the static fastenv-ns from a workspace checkout into a target dir the caller names, the way
 //! `scripts/build-fastenv-ns.sh` does. The installed launcher at `grant::GRANT_PATH` is never consulted:
@@ -31,21 +39,23 @@ use std::fmt;
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-use std::os::unix::net::UnixListener;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
+use crate::journal::FaultHook;
+use crate::launcher::barrier::HoldLauncher;
 use crate::launcher::ns_hold::NsHold;
 use crate::socket_grant::{Enrollment, Grant, Peer};
 use crate::wire_serve::{CgroupPlacement, HostBind, ImagesConfig, OperatorConfig, VolumesConfig};
-use crate::wire_server::Server;
+use crate::wire_server::{RecoveryView, Server};
 
 /// The launcher features the throwaway server needs: the barrier protocol, the relay a job's egress and
 /// ingress go through, and the pinned image root.
@@ -100,6 +110,31 @@ pub struct Options {
     pub integrations: Integrations,
 }
 
+/// Wraps the launcher a server starts jobs with.
+pub type WrapLauncher = Arc<dyn Fn(Arc<dyn HoldLauncher>) -> Arc<dyn HoldLauncher> + Send + Sync>;
+
+/// The test knobs a throwaway server opens its wire server with, at start and again at each restart.
+/// The default sets none, which is exactly the server `fastenv serve` opens.
+#[derive(Clone, Default)]
+pub struct Hooks {
+    /// The journal's fault hook: a crash or a torn write at one record kind and point.
+    pub journal_fault: Option<FaultHook>,
+    /// The journal's event retention, when it is not `journal::DEFAULT_MAX_EVENTS`.
+    pub max_events: Option<usize>,
+    /// A wrapper around the launcher, for a harness that observes each launch.
+    pub wrap_launcher: Option<WrapLauncher>,
+}
+
+impl fmt::Debug for Hooks {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Hooks")
+            .field("journal_fault", &self.journal_fault.is_some())
+            .field("max_events", &self.max_events)
+            .field("wrap_launcher", &self.wrap_launcher.is_some())
+            .finish()
+    }
+}
+
 /// Why the throwaway server did not start, or a client could not be enrolled. Each names its cause.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Refusal {
@@ -133,6 +168,8 @@ pub enum Refusal {
     Open(String),
     /// A client could not be enrolled or its token written.
     Enroll(String),
+    /// The server could not be stopped and opened again on its root.
+    Restart(String),
 }
 
 impl Refusal {
@@ -150,6 +187,7 @@ impl Refusal {
             Refusal::Config(_) => "integrations",
             Refusal::Open(_) => "server-open",
             Refusal::Enroll(_) => "enroll",
+            Refusal::Restart(_) => "restart",
         }
     }
 }
@@ -189,7 +227,10 @@ impl fmt::Display for Refusal {
                 "{} is longer than {MAX_SOCKET_PATH} bytes; name a shorter parent",
                 p.display()
             ),
-            Refusal::Config(why) | Refusal::Open(why) | Refusal::Enroll(why) => f.write_str(why),
+            Refusal::Config(why)
+            | Refusal::Open(why)
+            | Refusal::Enroll(why)
+            | Refusal::Restart(why) => f.write_str(why),
         }
     }
 }
@@ -198,16 +239,56 @@ impl std::error::Error for Refusal {}
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
+/// How long a stop waits for every holder of the old server to let go, so its journal lock is free.
+const RELEASE_WAIT: Duration = Duration::from_secs(15);
+
+/// The open connections of one server instance, by a serial, so a stop can cut each.
+type Conns = Arc<Mutex<BTreeMap<u64, UnixStream>>>;
+
+/// One open instance of the server on the root.
+struct Live {
+    server: Arc<Server>,
+    stop: Arc<AtomicBool>,
+    accept: Option<JoinHandle<()>>,
+    conns: Conns,
+}
+
+impl Live {
+    /// Stop as a daemon death does: stop accepting, cut every connection, and wait until nothing holds
+    /// the server, so its journal lock is released. Returns how many references were still held when
+    /// the wait ran out; zero means the server is gone.
+    fn halt(mut self) -> usize {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(h) = self.accept.take() {
+            let _ = h.join();
+        }
+        for s in self
+            .conns
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .values()
+        {
+            let _ = s.shutdown(std::net::Shutdown::Both);
+        }
+        let deadline = Instant::now() + RELEASE_WAIT;
+        while Arc::strong_count(&self.server) > 1 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let held = Arc::strong_count(&self.server) - 1;
+        drop(self.server);
+        held
+    }
+}
+
 /// A running throwaway server. Dropping it tears it down.
 pub struct ThrowawayServer {
     root: PathBuf,
     socket: PathBuf,
     launcher: PathBuf,
     boot_id: String,
-    cgroup: PathBuf,
-    server: Arc<Server>,
-    stop: Arc<AtomicBool>,
-    accept: Option<JoinHandle<()>>,
+    placement: CgroupPlacement,
+    opts: Options,
+    live: Mutex<Option<Live>>,
 }
 
 impl fmt::Debug for ThrowawayServer {
@@ -216,7 +297,7 @@ impl fmt::Debug for ThrowawayServer {
             .field("root", &self.root)
             .field("socket", &self.socket)
             .field("launcher", &self.launcher)
-            .field("cgroup", &self.cgroup)
+            .field("cgroup", &self.placement.root)
             .finish_non_exhaustive()
     }
 }
@@ -371,6 +452,11 @@ fn probe(path: &Path) -> Result<(), Refusal> {
 impl ThrowawayServer {
     /// Start a throwaway server. Every check runs before anything is created, cheapest first.
     pub fn start(opts: &Options) -> Result<ThrowawayServer, Refusal> {
+        Self::start_with(opts, &Hooks::default())
+    }
+
+    /// Start a throwaway server whose wire server opens with `hooks`. Only a test harness sets one.
+    pub fn start_with(opts: &Options, hooks: &Hooks) -> Result<ThrowawayServer, Refusal> {
         // SAFETY: getuid cannot fail.
         if unsafe { libc::getuid() } == 0 {
             return Err(Refusal::HostRoot);
@@ -418,16 +504,15 @@ impl ThrowawayServer {
                     return Err(Refusal::NoDelegation(e.to_string()));
                 }
             };
-        match Self::open(opts, &root, &socket, &launcher, &boot_id, &placement) {
-            Ok((server, stop, accept)) => Ok(ThrowawayServer {
+        match Self::open(opts, &root, &socket, &launcher, &boot_id, &placement, hooks) {
+            Ok(live) => Ok(ThrowawayServer {
                 root,
                 socket,
                 launcher,
                 boot_id,
-                cgroup: placement.root,
-                server,
-                stop,
-                accept: Some(accept),
+                placement,
+                opts: opts.clone(),
+                live: Mutex::new(Some(live)),
             }),
             Err(e) => {
                 teardown_cgroup(&placement.root);
@@ -437,7 +522,6 @@ impl ThrowawayServer {
         }
     }
 
-    #[allow(clippy::type_complexity)]
     fn open(
         opts: &Options,
         root: &Path,
@@ -445,7 +529,8 @@ impl ThrowawayServer {
         launcher: &Path,
         boot_id: &str,
         placement: &CgroupPlacement,
-    ) -> Result<(Arc<Server>, Arc<AtomicBool>, JoinHandle<()>), Refusal> {
+        hooks: &Hooks,
+    ) -> Result<Live, Refusal> {
         let cfg = OperatorConfig {
             state_dir: root.join("state"),
             launcher: Some(launcher.to_path_buf()),
@@ -456,12 +541,22 @@ impl ThrowawayServer {
             worker_max: opts.integrations.worker_max.clone(),
         };
         cfg.check().map_err(|e| Refusal::Config(e.to_string()))?;
-        let ns = crate::wire_serve::launcher_for(&cfg);
+        let ns: Arc<dyn HoldLauncher> = Arc::new(crate::wire_serve::launcher_for(&cfg));
+        let ns = match &hooks.wrap_launcher {
+            Some(wrap) => wrap(ns),
+            None => ns,
+        };
         let probe = Box::new(crate::recovery::LinuxProbe::new(
             Path::new("/sys/fs/cgroup"),
             &placement.reported,
         ));
-        let server = crate::wire_serve::open_server(&cfg, boot_id, placement, Arc::new(ns), probe)
+        let server =
+            crate::wire_serve::open_server_tuned(&cfg, boot_id, placement, ns, probe, |c| {
+                c.journal_fault = hooks.journal_fault.clone();
+                if let Some(n) = hooks.max_events {
+                    c.max_events = n;
+                }
+            })
             .map_err(|e| Refusal::Open(e.to_string()))?;
         let listener =
             crate::service::bind(socket).map_err(|e| Refusal::Open(format!("bind: {e}")))?;
@@ -471,11 +566,49 @@ impl ThrowawayServer {
             .set_nonblocking(true)
             .map_err(|e| Refusal::Open(format!("nonblocking: {e}")))?;
         let stop = Arc::new(AtomicBool::new(false));
+        let conns: Conns = Arc::default();
         let accept = {
-            let (server, stop) = (Arc::clone(&server), Arc::clone(&stop));
-            std::thread::spawn(move || accept_loop(listener, server, stop))
+            let (server, stop, conns) =
+                (Arc::clone(&server), Arc::clone(&stop), Arc::clone(&conns));
+            std::thread::spawn(move || accept_loop(listener, server, stop, conns))
         };
-        Ok((server, stop, accept))
+        Ok(Live {
+            server,
+            stop,
+            accept: Some(accept),
+            conns,
+        })
+    }
+
+    /// Stop the server as a daemon death does and open a new one on the same root, state directory and
+    /// cgroup root, with `hooks`. The new server replays the journal and reconciles the host before
+    /// it accepts a connection; what it decided is returned. Every client must connect again. Refused
+    /// by name when the old server is still held after a bounded wait, or the new one does not open:
+    /// the helper is then stopped, and a later restart may try again.
+    pub fn restart(&self, hooks: &Hooks) -> Result<RecoveryView, Refusal> {
+        let mut live = self.live.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(old) = live.take() {
+            let held = old.halt();
+            if held > 0 {
+                return Err(Refusal::Restart(format!(
+                    "the stopped server is still held by {held} references after {RELEASE_WAIT:?}, so its journal lock is not free"
+                )));
+            }
+        }
+        let _ = std::fs::remove_file(&self.socket);
+        let next = Self::open(
+            &self.opts,
+            &self.root,
+            &self.socket,
+            &self.launcher,
+            &self.boot_id,
+            &self.placement,
+            hooks,
+        )
+        .map_err(|e| Refusal::Restart(e.to_string()))?;
+        let view = next.server.recovery().clone();
+        *live = Some(next);
+        Ok(view)
     }
 
     /// The version 1 socket a client connects to.
@@ -495,12 +628,19 @@ impl ThrowawayServer {
 
     /// The private cgroup root every job runs under.
     pub fn cgroup(&self) -> &Path {
-        &self.cgroup
+        &self.placement.root
     }
 
-    /// The server, for a test that drives it directly.
-    pub fn server(&self) -> &Arc<Server> {
-        &self.server
+    /// The server now open on the root, for a test that drives it directly. After a restart it is the
+    /// new instance. Panics only if the last restart left no server open.
+    pub fn server(&self) -> Arc<Server> {
+        let live = self.live.lock().unwrap_or_else(|p| p.into_inner());
+        Arc::clone(
+            &live
+                .as_ref()
+                .expect("the throwaway server is open (the last restart refused)")
+                .server,
+        )
     }
 
     fn enroll(&self, principal: &str, pid: u32, grant: &Grant) -> Result<String, Refusal> {
@@ -514,7 +654,8 @@ impl ThrowawayServer {
             start_time: seen.start_time,
             cgroup: seen.cgroup,
         };
-        let auth = self.server.authority();
+        let server = self.server();
+        let auth = server.authority();
         auth.unenroll(principal);
         auth.enroll(Enrollment::controller(principal, &peer, &self.boot_id))
             .map_err(|e| Refusal::Enroll(format!("enroll {principal}: {e:?}")))?;
@@ -615,16 +756,30 @@ fn write_token(path: &Path, token: &str) -> Result<(), Refusal> {
     std::fs::rename(&tmp, path).map_err(|e| Refusal::Enroll(format!("{}: {e}", path.display())))
 }
 
-fn accept_loop(listener: UnixListener, server: Arc<Server>, stop: Arc<AtomicBool>) {
+fn accept_loop(listener: UnixListener, server: Arc<Server>, stop: Arc<AtomicBool>, conns: Conns) {
+    let mut serial = 0u64;
     while !stop.load(Ordering::SeqCst) {
         match listener.accept() {
             Ok((stream, _)) => {
                 if stream.set_nonblocking(false).is_err() {
                     continue;
                 }
+                // A stop cuts every open connection through this clone; the thread forgets it when
+                // the connection ends.
+                serial += 1;
+                let id = serial;
+                if let Ok(c) = stream.try_clone() {
+                    conns
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .insert(id, c);
+                }
                 let me = Arc::clone(&server);
+                let conns = Arc::clone(&conns);
                 std::thread::spawn(move || {
                     let _ = me.serve_connection(stream);
+                    drop(me);
+                    conns.lock().unwrap_or_else(|p| p.into_inner()).remove(&id);
                 });
             }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
@@ -661,11 +816,11 @@ fn teardown_cgroup(root: &Path) {
 
 impl Drop for ThrowawayServer {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
-        if let Some(h) = self.accept.take() {
-            let _ = h.join();
+        let live = self.live.lock().unwrap_or_else(|p| p.into_inner()).take();
+        if let Some(live) = live {
+            live.halt();
         }
-        teardown_cgroup(&self.cgroup);
+        teardown_cgroup(&self.placement.root);
         let _ = std::fs::remove_file(&self.socket);
         let _ = std::fs::remove_dir_all(&self.root);
     }
@@ -708,6 +863,7 @@ mod tests {
             Refusal::Config(String::new()),
             Refusal::Open(String::new()),
             Refusal::Enroll(String::new()),
+            Refusal::Restart(String::new()),
         ];
         let names: std::collections::BTreeSet<_> = all.iter().map(Refusal::name).collect();
         assert_eq!(names.len(), all.len());
