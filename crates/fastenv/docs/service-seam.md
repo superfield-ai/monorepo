@@ -632,8 +632,6 @@ and owner, and every profile that requires one is `incomplete` at best:
 | Grant isolation                                    | the native three, `ci-isolated`                          | `fastenv-seam-services`             |
 | Authorization of enrolled principals at a provider | the native three, `ci-isolated`                          | `fastenv-seam-services`             |
 | Image admission at the backend                     | all five                                                 | `fastenv-seam-services`             |
-| Networking paths and denials                       | the native three, `ci-isolated`                          | `fastenv-seam-services`             |
-| Volumes and writer fencing                         | the native three, `ci-isolated`                          | `fastenv-seam-services`             |
 | Hard storage quota                                 | every native profile but `native-service`, `ci-isolated` | `fastenv-seam-services`             |
 | Group OOM, CPU, pids and observed disk             | all five                                                 | `fastenv-seam-services`             |
 | Deadline survives daemon death                     | `native-worker`, `ci-isolated`                           | `fastenv-seam-services`             |
@@ -693,11 +691,49 @@ disk bound and storage quota status" below). The row is now two.
 `ci-isolated`. `storage-hard-quota` is required by every native profile except
 `native-service`, and by `ci-isolated`. `native-worker` and `native-nested`
 keep the hard quota they required before the split, until their own features
-settle it. Both rows stay `not covered`. The split proves nothing by itself.
+settle it. `storage-hard-quota` stays `not covered`. The fencing row has a body
+now (see "Network and volume case bodies, as implemented" below), and a harness
+with no volume control still leaves it `not covered`. The split proves nothing by itself.
 `crates/fastenv/tests/storage_row_split.rs` holds the catalog to the split,
 ties it to `quota::is_hostile_writer_profile`, and runs the defeat runs that
 undo it. The foundation contract moved to version 2 because its volume case is
 now the fencing row.
+
+### Network and volume case bodies, as implemented
+
+Feature `fastenv-native-service-case-bodies-network-and-volumes`
+(`crates/fastenv/src/conformance/cases_network.rs`). Both rows are required by
+the native profiles and `ci-isolated`, and need the profile advertised. The
+throwaway server advertises only `native-worker`, so a `native-service` run
+reports both `refused, unsupported: profile:native-service`, never passed.
+
+`storage-volumes-and-writer-fencing`. Volumes are operator configuration, so the
+harness provisions one through `conformance::VolumeControl` and reads the
+server's own fence record. The `Native` provider implements it over
+`wire_server::Config::volumes` when the server has the volumes integration. The
+case prepares a writer and checks the fence generation moved by one with that
+incarnation as the only writer. It then checks that a contending writer from the
+same scope is refused `writer-attached` while the first is live, that a second
+prepare and a writer from another scope (`foreign`) attach nothing, that a stop
+detaches the writer without moving the fence, and that the next writer is
+admitted, advances the fence and activates. A harness with no volume control
+leaves the case `not covered`. Result on this developer host at grant tier:
+`asserted` for `native-worker` (`crates/fastenv/tests/native_volumes.rs`). The
+defeat run removes the fence from the server's store (`VolumeDefeat::NoFencing`),
+admits a second writer and the case fails.
+
+`networking-declared-paths-and-denials`. The case asks the server for an
+undeclared egress endpoint, a raw peer address, an undeclared ingress endpoint,
+a readiness probe on no declared health endpoint and an ungranted collector.
+Each must be refused by field and leave no service behind. Every declared
+endpoint must be admitted. Completing a path needs traffic from inside the job,
+so the case then reports `not covered` with the reason. On this host the reason
+is that the server declares no relay table: neither `wire_serve::OperatorConfig`
+nor `throwaway::Integrations` carries one, and a job with no image runs in an
+empty scratch root with no program to open a connection
+(`crates/fastenv/tests/native_network.rs`). The defeat run puts a client that
+drops each spec's network in front of the real server, so an undeclared path is
+admitted and the case fails.
 
 Reconciled per owner confirmation: native nested profile requires recursive
 containment and parent-owned lifetime per the confirmed 23 October 2026 requirement;
@@ -825,8 +861,9 @@ The seven catalog rows moved to this feature (`grant-isolation`,
 `image-admission-at-native-and-ci-backends`, `networking-declared-paths-and-denials`,
 `storage-volumes-and-writer-fencing`, `storage-hard-quota` (one row until the split of 5 November 2026),
 `deadline-survives-daemon-death`,
-`logs-monitoring-and-redaction-order`) stay `not covered`. Each needs a Native provider run on a protected
-grant host, and none exists. `Server::open` still defaults `profiles` to `native-worker`, which `accept`
+`logs-monitoring-and-redaction-order`) are not passed. Each needs a Native provider run on a protected
+grant host, and none exists. `networking-declared-paths-and-denials` and `storage-volumes-and-writer-fencing`
+have bodies now ("Network and volume case bodies, as implemented"). The rest stay `not covered`. `Server::open` still defaults `profiles` to `native-worker`, which `accept`
 refuses as forged completeness until the profile's own feature passes. A server serving the
 `contract-v1-core` profile only is what the integration tests use.
 
