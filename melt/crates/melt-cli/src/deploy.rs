@@ -43,6 +43,7 @@ use melt_runtime::{
 use serde_json::{json, Map, Value};
 use sha2::{Digest as _, Sha256};
 
+pub(crate) mod backup;
 pub(crate) mod plan;
 pub(crate) mod snapshot;
 
@@ -215,7 +216,15 @@ pub struct SnapshotSpec {
     /// `provider: fastenv` only: how the tool jobs reach the database and where the dump lives. Required there,
     /// refused on the legacy launcher, which reads the same facts from the `pg` health check.
     pub native: Option<NativeSnapshot>,
+    /// How many scheduled backups the retention keeps, the newest first ("Scheduled backup" in deploy.md). A
+    /// snapshot before a migration is never counted or removed.
+    pub keep_backups: u64,
 }
+
+/// The backups the retention keeps when `snapshot:` names no `keep_backups`.
+pub const DEFAULT_KEEP_BACKUPS: u64 = 7;
+/// The most backups `keep_backups` may keep.
+pub const MAX_KEEP_BACKUPS: u64 = 1000;
 
 /// The native half of `snapshot:`. The native provider maps no `pg` health check, so the connection is named here.
 /// The dump goes to a provider volume that the operator registered over a host directory, so `melt deploy` can
@@ -793,6 +802,7 @@ fn parse_snapshot(v: &Value) -> Result<SnapshotSpec, String> {
     let user = sf.string("user")?;
     let database = sf.string("database")?;
     let password_secret = sf.string("password_secret")?;
+    let keep_backups = sf.number("keep_backups")?.unwrap_or(DEFAULT_KEEP_BACKUPS);
     sf.done()?;
     let any_native = volume.is_some()
         || volume_dir.is_some()
@@ -843,12 +853,18 @@ fn parse_snapshot(v: &Value) -> Result<SnapshotSpec, String> {
     if timeout_secs == 0 {
         return Err("snapshot: timeout_secs must be above zero".into());
     }
+    if !(1..=MAX_KEEP_BACKUPS).contains(&keep_backups) {
+        return Err(format!(
+            "snapshot: keep_backups must be from 1 to {MAX_KEEP_BACKUPS}"
+        ));
+    }
     Ok(SnapshotSpec {
         service,
         before,
         pg_bin: pg_bin.trim_end_matches('/').to_string(),
         timeout_secs,
         native,
+        keep_backups,
     })
 }
 
@@ -2249,10 +2265,10 @@ pub fn cli(args: &[String]) -> Result<(i32, String), String> {
     ) {
         return crate::compose::cli(args);
     }
-    let usage = "usage: melt deploy <spec.yaml> | melt deploy plan <spec.yaml> | melt deploy status <spec.yaml> | melt deploy stop <spec.yaml> | melt deploy restore <spec.yaml> <snapshot label>";
+    let usage = "usage: melt deploy <spec.yaml> | melt deploy plan <spec.yaml> | melt deploy status <spec.yaml> | melt deploy stop <spec.yaml> | melt deploy restore <spec.yaml> <snapshot label> | melt deploy backup <spec.yaml>";
     let (sub, file, label) = match args {
         [file] => ("deploy", file, None),
-        [sub, file] if matches!(sub.as_str(), "plan" | "status" | "stop") => {
+        [sub, file] if matches!(sub.as_str(), "plan" | "status" | "stop" | "backup") => {
             (sub.as_str(), file, None)
         }
         [sub, file, label] if sub == "restore" => ("restore", file, Some(label.as_str())),
@@ -2269,6 +2285,10 @@ pub fn cli(args: &[String]) -> Result<(i32, String), String> {
         "stop" => Ok((0, join(stop(&spec)?))),
         "restore" => {
             let r = snapshot::restore(&spec, label.unwrap_or_default())?;
+            Ok((r.code, join(r.lines)))
+        }
+        "backup" => {
+            let r = backup::cli(&spec)?;
             Ok((r.code, join(r.lines)))
         }
         _ => {

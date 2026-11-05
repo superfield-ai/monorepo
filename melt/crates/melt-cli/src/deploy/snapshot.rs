@@ -247,6 +247,66 @@ impl Db<'_> {
         Ok(())
     }
 
+    /// Restore the dump into the scratch database `scratch`, then drop it: a backup that cannot be restored is not
+    /// a backup. The scratch database is dropped whether the restore worked or not.
+    fn verify_restore(
+        &self,
+        tools: &Tools,
+        dir: &Path,
+        target: &str,
+        scratch: &str,
+    ) -> Result<(), String> {
+        let drop = format!("drop database if exists {} with (force);\n", ident(scratch));
+        let create = format!(
+            "{drop}create database {} template template0;\n",
+            ident(scratch)
+        );
+        let psql = |file: &str| {
+            let mut a = self.conn(MAINTENANCE);
+            a.extend([
+                "-X".into(),
+                "-v".into(),
+                "ON_ERROR_STOP=1".into(),
+                "-f".into(),
+                format!("{target}/{file}"),
+            ]);
+            a
+        };
+        self.write_private(&dir.join("verify.sql"), &create)?;
+        self.write_private(&dir.join("verify_drop.sql"), &drop)?;
+        let restored = self
+            .run(
+                tools,
+                dir,
+                target,
+                "psql",
+                psql("verify.sql"),
+                "verify: create scratch",
+            )
+            .and_then(|()| {
+                let mut args = self.conn(scratch);
+                args.extend([
+                    "--exit-on-error".into(),
+                    "--single-transaction".into(),
+                    format!("{target}/dump"),
+                ]);
+                self.run(tools, dir, target, "pg_restore", args, "verify: pg_restore")
+            });
+        let dropped = self.run(
+            tools,
+            dir,
+            target,
+            "psql",
+            psql("verify_drop.sql"),
+            "verify: drop scratch",
+        );
+        for f in ["verify.sql", "verify_drop.sql"] {
+            let _ = fs::remove_file(dir.join(f));
+        }
+        restored.map_err(|e| format!("the dump does not restore into a scratch database: {e}"))?;
+        dropped.map_err(|e| format!("the scratch database {scratch} was not dropped: {e}"))
+    }
+
     /// The `.pgpass` line for this database: any database name, so a restore can reach the maintenance database.
     fn pgpass(&self, password: &str) -> String {
         let esc = |s: &str| s.replace('\\', "\\\\").replace(':', "\\:");
@@ -299,16 +359,49 @@ fn sha256_file(path: &Path) -> Result<(u64, String), String> {
     Ok((bytes.len() as u64, hex(&Sha256::digest(&bytes))))
 }
 
+/// What a snapshot is for. The record keeps it as `kind`, and the backup retention removes `backup` snapshots only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Kind<'a> {
+    /// The snapshot before the guarded job named here (`kind: pre-migration`).
+    BeforeJob(&'a str),
+    /// A scheduled backup (`kind: backup`). With `verify`, the dump is restored into a scratch database before the
+    /// record is written. `verify: false` exists only for the defeat run that shows the check matters.
+    Backup { verify: bool },
+}
+
+/// The record's `kind` of a snapshot taken before a guarded job.
+pub(crate) const KIND_PRE_MIGRATION: &str = "pre-migration";
+/// The record's `kind` of a scheduled backup.
+pub(crate) const KIND_BACKUP: &str = "backup";
+
+/// The scratch database a backup's check restores into: one name per label, so two checks never share one.
+pub(crate) fn scratch_name(label: &str) -> String {
+    format!(
+        "melt_verify_{}",
+        &hex(&Sha256::digest(label.as_bytes()))[..16]
+    )
+}
+
 /// Take the labeled snapshot of the database before `job`, and return its label. The record (`snapshot.json`) is
 /// written only once the dump has been read back, so a label that has one is restorable.
 pub(crate) fn take(tools: &Tools, spec: &Spec, job: &str) -> Result<String, String> {
+    take_kind(tools, spec, Kind::BeforeJob(job))
+}
+
+/// Take a labeled snapshot of `kind`, with the same dump, read-back and record as the snapshot before a migration.
+/// A backup's label is `<release>-backup-<UTC time>`, and its dump is also restored into a scratch database, which
+/// is dropped again, before the record is written.
+pub(crate) fn take_kind(tools: &Tools, spec: &Spec, kind: Kind) -> Result<String, String> {
     let db = database(spec)?;
     let started_ms = now_ms();
     let base = spec.snapshots_dir();
     fs::create_dir_all(&base).map_err(|e| format!("snapshot: {}: {e}", base.display()))?;
     fs::set_permissions(&base, fs::Permissions::from_mode(0o711))
         .map_err(|e| format!("snapshot: {}: {e}", base.display()))?;
-    let stem = format!("{}-{}", spec.release, utc_stamp(started_ms));
+    let stem = match kind {
+        Kind::BeforeJob(_) => format!("{}-{}", spec.release, utc_stamp(started_ms)),
+        Kind::Backup { .. } => format!("{}-backup-{}", spec.release, utc_stamp(started_ms)),
+    };
     let (label, dir) = (1..)
         .map(|n| {
             let label = if n == 1 {
@@ -348,19 +441,34 @@ pub(crate) fn take(tools: &Tools, spec: &Spec, job: &str) -> Result<String, Stri
         if toc.trim().is_empty() {
             return Err("the dump's table of contents is empty".to_string());
         }
+        let restored_into = match kind {
+            Kind::Backup { verify: true } => {
+                let scratch = scratch_name(&label);
+                db.verify_restore(tools, &dir, &target, &scratch)?;
+                Some(scratch)
+            }
+            _ => None,
+        };
         let (bytes, sha) = sha256_file(&dump)?;
-        let record = json!({
+        let mut record = json!({
             "label": label,
+            "kind": match kind {
+                Kind::BeforeJob(_) => KIND_PRE_MIGRATION,
+                Kind::Backup { .. } => KIND_BACKUP,
+            },
             "release": spec.release,
             "service": db.w.name,
             "database": db.database,
             "image": db.w.digest().to_string(),
-            "before_job": job,
             "started_ms": started_ms as u64,
             "verified_ms": now_ms() as u64,
             "dump_bytes": bytes,
             "dump_sha256": sha,
         });
+        match kind {
+            Kind::BeforeJob(job) => record["before_job"] = json!(job),
+            Kind::Backup { .. } => record["restored_into"] = json!(restored_into),
+        }
         let tmp = dir.join("snapshot.json.new");
         let mut f = fs::OpenOptions::new()
             .write(true)
@@ -379,10 +487,15 @@ pub(crate) fn take(tools: &Tools, spec: &Spec, job: &str) -> Result<String, Stri
         Err(e) => {
             // A snapshot that is not whole is not kept, so no label without a record is left to mislead.
             let _ = fs::remove_dir_all(&dir);
-            Err(format!(
-                "snapshot of {} before job {job} could not be taken, so the job did not run: {e}",
-                db.w.name
-            ))
+            Err(match kind {
+                Kind::BeforeJob(job) => format!(
+                    "snapshot of {} before job {job} could not be taken, so the job did not run: {e}",
+                    db.w.name
+                ),
+                Kind::Backup { .. } => {
+                    format!("backup of {} could not be taken: {e}", db.w.name)
+                }
+            })
         }
     }
 }
@@ -444,6 +557,12 @@ pub(crate) fn restore_native(
         &Tools::Native(tools),
         None,
     ))
+}
+
+/// The restore's checks of a label, for a test that shows a snapshot is restorable as any other.
+#[cfg(test)]
+pub(crate) fn checked_for_test(spec: &Spec, label: &str) -> Result<(), String> {
+    checked(spec, label).map(|_| ())
 }
 
 /// Every refusal of a restore before the database is touched: the label, its record, and its dump.
