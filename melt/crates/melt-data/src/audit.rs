@@ -229,7 +229,7 @@ impl AuditLog {
             c.query(
                 "insert into audit_log (outbox_key, at, action, actor_id, actor_kind, resource_type, resource_id, result, justification, on_behalf_of, detail)
                  values ($1::uuid, $2::timestamptz, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb)
-                 on conflict (outbox_key) where outbox_key is not null do nothing",
+                 on conflict do nothing",
                 &p,
             )?;
             if let Some(k) = &row[0] {

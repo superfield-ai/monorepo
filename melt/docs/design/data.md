@@ -30,7 +30,7 @@ The audit log lives in a separate database, written by `audit_w`, which can only
 
 - The justification is sealed with the audit key before it is staged, under the same context as a direct entry. The app database never holds it in the clear.
 - `AuditLog::drain_outbox`, or `Registry::drain_audit_outbox`, moves staged entries to `audit_log`. Each batch is one transaction on the app database. It locks up to 500 rows with `FOR UPDATE SKIP LOCKED`, inserts each into `audit_log`, and deletes them. Drains may run at the same time.
-- `audit_log.outbox_key` holds the staged row's key and is unique. The insert uses `ON CONFLICT DO NOTHING`, which needs only the INSERT right. A drain that crashes after the audit insert and before its delete leaves the rows staged. The retry writes nothing twice.
+- `audit_log.outbox_key` holds the staged row's key and is unique. The insert uses `ON CONFLICT DO NOTHING` with no conflict target. Postgres asks for SELECT on a named target, and `audit_w` has only INSERT. A drain that crashes after the audit insert and before its delete leaves the rows staged. The retry writes nothing twice.
 - `audit_log.at` keeps the time the entry was staged, not the time it was drained.
 
 ## Who drains
