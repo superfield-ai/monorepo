@@ -6,6 +6,12 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+# `auth` is the bearer, session, and rate-limit middleware, which need melt-auth and through it Postgres. A
+# database-free caller turns it off (`default-features = false`) and keeps the client (melt/docs/design/http.md).
+[features]
+default = ["auth"]
+auth = ["dep:melt-auth"]
+
 [dependencies]
 anomaly = { version = "0.1.0", path = "../../../anomaly/crates/anomaly" }
 bytes = "1"
@@ -14,7 +20,7 @@ http-body-util = "0.1"
 hyper = { version = "1", features = ["server", "client", "http1", "http2"] }
 hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "http2", "ring", "tls12"] }
 hyper-util = { version = "0.1", features = ["tokio", "server-auto", "client-legacy", "http1", "http2"] }
-melt-auth = { version = "0.1.0", path = "../melt-auth" }
+melt-auth = { version = "0.1.0", path = "../melt-auth", optional = true }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "macros", "sync", "time", "io-util"] }
@@ -32,3 +38,20 @@ melt-runtime = { version = "0.1.0", path = "../melt-runtime" }
 melt-test = { version = "0.1.0", path = "../melt-test" }
 p256 = { version = "0.14.0", features = ["ecdsa"] }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "macros", "sync", "time", "io-util", "fs"] }
+
+# These tests drive the bearer or session middleware, so they need `auth`.
+[[test]]
+name = "client"
+required-features = ["auth"]
+
+[[test]]
+name = "http"
+required-features = ["auth"]
+
+[[test]]
+name = "session_cookie"
+required-features = ["auth"]
+
+[[test]]
+name = "telemetry"
+required-features = ["auth"]

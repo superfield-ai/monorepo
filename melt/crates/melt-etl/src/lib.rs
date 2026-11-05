@@ -4,14 +4,25 @@
 //! so a replay never duplicates. A change in the source's identity opens a new epoch and keeps the old data.
 //! A poison item is quarantined or halts the stream, never silently dropped. Every run is in the ledger, every
 //! batch has a manifest, and reconciliation can prove nothing went missing.
+//!
+//! The `store` feature, on by default, holds everything that needs Postgres and the KMS: `runner`, `store`, and
+//! `reconcile`. With `default-features = false`, the sources and their contract (`source`, `http`, `csv`, `imap`)
+//! and the runner's `Config` build with no melt-pg and no melt-cred in the tree, so a database-free worker can list
+//! a source (melt/docs/design/etl.md).
 
+pub mod config;
 pub mod csv;
 pub mod http;
 pub mod imap;
+#[cfg(feature = "store")]
 pub mod reconcile;
+#[cfg(feature = "store")]
 pub mod runner;
 pub mod source;
+#[cfg(feature = "store")]
 pub mod store;
 
-pub use runner::{Budget, Config, EtlError, Hooks, NoHooks, PoisonPolicy, Report, Runner, Status};
+pub use config::{Budget, Config, PoisonPolicy};
+#[cfg(feature = "store")]
+pub use runner::{EtlError, Hooks, NoHooks, Report, Runner, Status};
 pub use source::{Cursor, Fetched, Item, Source, SourceError, VecSource};

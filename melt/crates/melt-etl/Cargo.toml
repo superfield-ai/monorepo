@@ -6,13 +6,20 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+# `store` is the runner, the raw sink, and reconciliation: everything that needs Postgres and the KMS. A
+# database-free worker turns it off (`default-features = false`) and keeps the sources, the source contract, and
+# the runner `Config` (melt/docs/design/etl.md). The probe crate no-store-probe proves the split.
+[features]
+default = ["store"]
+store = ["dep:melt-pg", "dep:melt-cred"]
+
 [dependencies]
 async-imap = { version = "0.11.3", default-features = false, features = ["runtime-tokio"] }
 csv = "1.4"
 melt-core = { version = "0.1.0", path = "../melt-core" }
-melt-cred = { version = "0.1.0", path = "../melt-cred" }
-melt-http = { version = "0.1.0", path = "../melt-http" }
-melt-pg = { version = "0.1.0", path = "../melt-pg" }
+melt-cred = { version = "0.1.0", path = "../melt-cred", optional = true }
+melt-http = { version = "0.1.0", path = "../melt-http", default-features = false }
+melt-pg = { version = "0.1.0", path = "../melt-pg", optional = true }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde_json = { version = "1", features = ["raw_value"] }
 sha2 = "0.11.0"
@@ -23,3 +30,20 @@ uuid = { version = "1", features = ["v4"] }
 [dev-dependencies]
 melt-data = { version = "0.1.0", path = "../melt-data" }
 melt-runtime = { version = "0.1.0", path = "../melt-runtime" }
+
+# These tests drive the runner into Postgres, so they need `store`.
+[[test]]
+name = "csv"
+required-features = ["store"]
+
+[[test]]
+name = "etl"
+required-features = ["store"]
+
+[[test]]
+name = "http_api"
+required-features = ["store"]
+
+[[test]]
+name = "imap_greenmail"
+required-features = ["store"]

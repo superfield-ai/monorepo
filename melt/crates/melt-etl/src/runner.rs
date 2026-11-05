@@ -11,13 +11,14 @@
 //! a refused commit rolls both back: no loss, no duplicate, and the next run reads the same items again.
 //! The committed cursor only moves forward, and only to the last item actually persisted or quarantined.
 
+pub use crate::config::{Budget, Config, PoisonPolicy};
 use crate::source::{Cursor, Fetched, Item, Source, SourceError};
 use melt_cred::kms::{Kms, KmsError};
 use melt_pg::{Connection, PgError};
 use sha2::{Digest, Sha256};
 use std::fmt;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 #[derive(Debug)]
 pub enum EtlError {
@@ -64,47 +65,6 @@ impl From<SourceError> for EtlError {
 impl From<KmsError> for EtlError {
     fn from(e: KmsError) -> Self {
         EtlError::Kms(e)
-    }
-}
-
-/// Limits on one run, so it cannot run away (ETL-T-008, ETL-D-012). Any limit ends the run cleanly after a commit.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct Budget {
-    pub max_items: Option<u64>,
-    pub max_duration: Option<Duration>,
-    /// Checked between batches, so a run may pass it by up to one batch.
-    pub max_bytes: Option<u64>,
-}
-
-/// What to do with an item that cannot be read (ETL-D-006).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PoisonPolicy {
-    /// Record it, move past it, and keep going.
-    Quarantine,
-    /// Stop the stream at it. The cursor stays just before it until an operator decides.
-    Halt,
-}
-
-#[derive(Debug, Clone)]
-pub struct Config {
-    pub batch: usize,
-    /// Re-read this many positions behind the committed cursor every run. Duplicates are absorbed by the sink (ETL-D-005).
-    pub overlap: i64,
-    pub budget: Budget,
-    pub poison: PoisonPolicy,
-    /// The KMS key id that encrypts landed payloads (ETL-C-010).
-    pub kms_key_id: String,
-}
-
-impl Config {
-    pub fn new(kms_key_id: &str) -> Config {
-        Config {
-            batch: 100,
-            overlap: 0,
-            budget: Budget::default(),
-            poison: PoisonPolicy::Quarantine,
-            kms_key_id: kms_key_id.into(),
-        }
     }
 }
 
@@ -167,13 +127,6 @@ fn lock_key(source_key: &str) -> i64 {
         h = h.wrapping_mul(0x0000_0100_0000_01b3);
     }
     h as i64
-}
-
-pub(crate) fn escape_component(value: &str) -> String {
-    value
-        .replace('%', "%25")
-        .replace(':', "%3A")
-        .replace('|', "%7C")
 }
 
 pub(crate) fn context(source_key: &str, epoch: &str, item_id: &str) -> String {
