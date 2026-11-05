@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use melt_auth::authenticator::{apply as apply_auth, RevocationStore};
-use melt_auth::passkey::{apply as apply_passkeys, PasskeyConfig, Passkeys};
+use melt_auth::passkey::{apply as apply_passkeys, GrantRequest, PasskeyConfig, Passkeys};
 use melt_auth::ratelimit::LoginGuard;
 use melt_auth::session::{Sessions, DEFAULT_COOKIE_NAME};
 use melt_auth::token::{generate_signing_key, IssueRequest, Issuer, TokenKind, Verifier};
@@ -263,8 +263,14 @@ fn query_value(req: &Request, key: &str) -> String {
 /// The app under test. `POST /login` signs in the subject named in the body, as a stand-in for an app's
 /// own check. `/passkey/*` signs in with a passkey through the same session path. `GET /me` is protected.
 async fn serve(env: &Env) -> (Running, Arc<Sessions>, Arc<std::sync::atomic::AtomicUsize>) {
+    serve_with(env, env.passkeys()).await
+}
+
+async fn serve_with(
+    env: &Env,
+    passkeys: Arc<Passkeys>,
+) -> (Running, Arc<Sessions>, Arc<std::sync::atomic::AtomicUsize>) {
     let sessions = env.sessions();
-    let passkeys = env.passkeys();
     let reached = Arc::new(std::sync::atomic::AtomicUsize::new(0));
 
     let s = sessions.clone();
@@ -318,6 +324,44 @@ async fn serve(env: &Env) -> (Running, Arc<Sessions>, Arc<std::sync::atomic::Ato
             }
         }
     });
+    // A first enrollment is public: a provisioned person with no session presents the operator's grant. Begin
+    // takes the grant as its body. Finish takes the grant, a newline, then the browser's response.
+    let p = passkeys.clone();
+    let router = router.post("/passkey/enroll/begin", move |req: Request| {
+        let p = p.clone();
+        async move {
+            let user = query_value(&req, "user");
+            let body = req.read_body(256).await.unwrap();
+            let grant = String::from_utf8_lossy(&body).into_owned();
+            let out = tokio::task::spawn_blocking(move || p.begin_enrollment(&user, Some(&grant)))
+                .await
+                .unwrap();
+            match out {
+                Ok(json) => text(StatusCode::OK, &json),
+                Err(_) => text(StatusCode::UNAUTHORIZED, "unauthorized"),
+            }
+        }
+    });
+    let p = passkeys.clone();
+    let router = router.post("/passkey/enroll/finish", move |req: Request| {
+        let p = p.clone();
+        async move {
+            let user = query_value(&req, "user");
+            let body = req.read_body(17 * 1024).await.unwrap();
+            let out = tokio::task::spawn_blocking(move || {
+                let split = body.iter().position(|b| *b == b'\n').unwrap_or(body.len());
+                let grant = String::from_utf8_lossy(&body[..split]).into_owned();
+                let response = body.get(split + 1..).unwrap_or(&[]);
+                p.finish_enrollment(&user, Some(&grant), response)
+            })
+            .await
+            .unwrap();
+            match out {
+                Ok(_) => text(StatusCode::OK, "enrolled"),
+                Err(_) => text(StatusCode::UNAUTHORIZED, "unauthorized"),
+            }
+        }
+    });
     // Signing in with a passkey is public, and a success issues the cookie through the same session path.
     let p = passkeys.clone();
     let router = router.post("/passkey/assert/begin", move |req: Request| {
@@ -356,7 +400,13 @@ async fn serve(env: &Env) -> (Running, Arc<Sessions>, Arc<std::sync::atomic::Ato
 
     let server = Server::new(router).layer(session_auth(
         sessions.clone(),
-        &["/login", "/passkey/assert/begin", "/passkey/assert/finish"],
+        &[
+            "/login",
+            "/passkey/enroll/begin",
+            "/passkey/enroll/finish",
+            "/passkey/assert/begin",
+            "/passkey/assert/finish",
+        ],
     ));
     (start(server).await, sessions, reached)
 }
@@ -443,7 +493,18 @@ async fn missing_forged_and_wrong_cookies_get_401_and_never_reach_the_handler() 
         .unwrap();
 
     let none = call(srv.addr, "GET", "/me", "t", None, "").await;
+    let content_type = |r: &Reply| {
+        r.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+            .map(|(_, v)| v.clone())
+            .unwrap_or_default()
+    };
+    // The session 401 is a JSON refusal (docs/design/http.md, "Refusal bodies").
     assert_eq!(none.status, 401, "no cookie");
+    assert_eq!(content_type(&none), "application/json", "no cookie");
+    let parsed: serde_json::Value = serde_json::from_str(&none.body).unwrap();
+    assert_eq!(parsed["error"], "unauthorized", "no cookie");
     for (name, token) in [
         ("unsigned", unsigned.as_str()),
         ("alg none", alg_none.as_str()),
@@ -454,8 +515,9 @@ async fn missing_forged_and_wrong_cookies_get_401_and_never_reach_the_handler() 
     ] {
         let r = call(srv.addr, "GET", "/me", "t", Some(token), "").await;
         assert_eq!(r.status, 401, "{name}");
+        assert_eq!(content_type(&r), "application/json", "{name}");
         assert_eq!(
-            r.body, "unauthorized",
+            r.body, r#"{"error":"unauthorized"}"#,
             "{name}: every refusal looks the same"
         );
     }
@@ -695,5 +757,113 @@ async fn a_forged_host_header_does_not_change_the_relying_party_or_the_origin() 
     .await;
     assert_eq!(r.status, 401);
     assert!(r.set_cookie().is_none());
+    srv.stop().await;
+}
+
+// ---- first enrollment over HTTP ----
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_operator_grant_enrolls_a_first_passkey_over_http_and_it_signs_in() {
+    let env = Env::new().await;
+    let passkeys = env.passkeys();
+    let (srv, _, _) = serve_with(&env, passkeys.clone()).await;
+    // The operator path issues the grant. The person has no session and no passkey.
+    let grant = tokio::task::spawn_blocking({
+        let p = passkeys.clone();
+        move || {
+            p.issue_enrollment_grant(&GrantRequest {
+                subject: "alice",
+                operator: "operator-1",
+                ttl_secs: 600,
+                allow_existing: false,
+            })
+            .unwrap()
+            .expose()
+            .to_string()
+        }
+    })
+    .await
+    .unwrap();
+
+    // With no grant, or another subject's grant, the enroll routes refuse.
+    let none = call(
+        srv.addr,
+        "POST",
+        "/passkey/enroll/begin?user=alice",
+        "t",
+        None,
+        "",
+    )
+    .await;
+    assert_eq!(none.status, 401);
+    let other = call(
+        srv.addr,
+        "POST",
+        "/passkey/enroll/begin?user=bob",
+        "t",
+        None,
+        &grant,
+    )
+    .await;
+    assert_eq!(other.status, 401);
+
+    let mut a = SoftAuthenticator::new(ORIGIN, RP_ID);
+    let options = call(
+        srv.addr,
+        "POST",
+        "/passkey/enroll/begin?user=alice",
+        "t",
+        None,
+        &grant,
+    )
+    .await;
+    assert_eq!(options.status, 200, "{}", options.body);
+    let response = a.register(&options.body);
+    let done = call(
+        srv.addr,
+        "POST",
+        "/passkey/enroll/finish?user=alice",
+        "t",
+        None,
+        &format!("{grant}\n{response}"),
+    )
+    .await;
+    assert_eq!(done.status, 200, "{}", done.body);
+
+    // The grant worked once: a second enrollment with it is refused.
+    let again = call(
+        srv.addr,
+        "POST",
+        "/passkey/enroll/begin?user=alice",
+        "t",
+        None,
+        &grant,
+    )
+    .await;
+    assert_eq!(again.status, 401);
+
+    // The enrolled passkey signs in and gets the session cookie.
+    let options = call(
+        srv.addr,
+        "POST",
+        "/passkey/assert/begin?user=alice",
+        "t",
+        None,
+        "",
+    )
+    .await;
+    assert_eq!(options.status, 200, "{}", options.body);
+    let signed_in = call(
+        srv.addr,
+        "POST",
+        "/passkey/assert/finish?user=alice",
+        "t",
+        None,
+        &a.assert(&options.body),
+    )
+    .await;
+    assert_eq!(signed_in.status, 200, "{}", signed_in.body);
+    let me = call(srv.addr, "GET", "/me", "t", Some(&signed_in.session()), "").await;
+    assert_eq!((me.status, me.body.as_str()), (200, "alice|orders:read"));
     srv.stop().await;
 }

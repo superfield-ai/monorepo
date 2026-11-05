@@ -68,6 +68,16 @@ const PR_TEMPLATE: &str = include_str!("../templates/PULL_REQUEST_TEMPLATE.md");
 /// `--ci forgectl`: forgectl's repository config and the gate script its `ci.command` runs, in place of `.github/`.
 const FORGECTL_CONFIG: &str = include_str!("../templates/forgectl.yaml");
 const CI_GATES: &str = include_str!("../templates/ci-gates.sh");
+/// `--ci forgectl`: the app's own CI image, `ci/Dockerfile`, FROM the consumer CI image by digest, with a `cargo fetch
+/// --locked` step that brings the app's own crates.io crates in (`docs/design/consumer-ci.md`, "An app's own crates").
+/// `__IMAGE__` is the base image.
+const CI_DOCKERFILE: &str = include_str!("../templates/ci.Dockerfile");
+/// `ci.image` in a forgectl app's `.forgectl.yaml`: forgectl builds `ci/Dockerfile` with the repository root as context.
+pub const CI_IMAGE_REF: &str = "dockerfile:ci/Dockerfile:.";
+/// The `FROM` of `ci/Dockerfile` when no consumer CI image is recorded for the app's melt pin. It is no valid image
+/// reference, so the build fails on this line until a person copies the recorded digest in.
+const UNRECORDED_BASE: &str =
+    "ghcr.io/superfield-ai/melt-ci@sha256:SET-FROM-melt-docs-design-consumer-ci-md";
 /// The canonical record of the Melt consumer CI image per melt release tag (`docs/design/consumer-ci.md`). `melt new
 /// --ci forgectl` reads its table, so the doc a consumer copies from and the scaffold never disagree.
 const CONSUMER_CI_DOC: &str = include_str!("../../../docs/design/consumer-ci.md");
@@ -225,19 +235,33 @@ fn test_service_registry_config(images: &[&str]) -> String {
     out
 }
 
-/// `.forgectl.yaml` for `--ci forgectl`: the template, plus `ci.image` set to the consumer CI image of the pinned tag.
-/// With no recorded image the key is left out and a comment says where the image comes from, so forgectl refuses the
-/// run by naming `ci.image` rather than running an image nobody chose.
+/// `.forgectl.yaml` for `--ci forgectl`: the template, plus `ci.image` naming `ci/Dockerfile`, which is FROM the
+/// consumer CI image of the pinned tag. With no recorded image the key is left out and a comment says where the image
+/// comes from, so forgectl refuses the run by naming `ci.image` rather than running an image nobody chose.
 fn forgectl_config(image: Option<&str>) -> String {
     let mut out = FORGECTL_CONFIG.to_string();
     out.push_str(&test_service_registry_config(TEST_SERVICE_IMAGES));
     match image {
-        Some(image) => out.push_str(&format!("  image: '{image}'\n")),
-        None => out.push_str(
-            "  # No Melt consumer CI image is recorded for this app's melt pin. Copy the one for your tag from\n  # melt/docs/design/consumer-ci.md into `image:` here, or set sandbox.image in ~/.config/forgectl/config.yaml.\n",
-        ),
+        Some(_) => out.push_str(&format!(
+            "  # ci/Dockerfile is FROM the Melt consumer CI image of this app's melt tag, by digest, and fetches this\n  # app's own crates.io crates. See melt/docs/design/consumer-ci.md.\n  image: '{CI_IMAGE_REF}'\n"
+        )),
+        None => out.push_str(&format!(
+            "  # No Melt consumer CI image is recorded for this app's melt pin. Copy the one for your tag from\n  # melt/docs/design/consumer-ci.md into the FROM line of ci/Dockerfile, then set `image: '{CI_IMAGE_REF}'` here.\n"
+        )),
     }
     out
+}
+
+/// `ci/Dockerfile` for `--ci forgectl`: FROM the recorded consumer CI image, or, with none, from a reference that fails
+/// the build by name until the recorded digest is copied in.
+fn ci_dockerfile(image: Option<&str>) -> String {
+    match image {
+        Some(image) => CI_DOCKERFILE.replace("__IMAGE__", image),
+        None => CI_DOCKERFILE.replace(
+            "FROM __IMAGE__",
+            &format!("# No consumer CI image is recorded for this app's melt pin. Replace this FROM with the digest-pinned\n# image of your tag from melt/docs/design/consumer-ci.md.\nFROM {UNRECORDED_BASE}"),
+        ),
+    }
 }
 
 /// The melt release tag that `melt new` pins by default: the newest `melt/v*` tag, which must sit on the monorepo trunk
@@ -428,10 +452,9 @@ fn files(
             );
         }
         CiMode::Forgectl => {
-            add(
-                ".forgectl.yaml".into(),
-                forgectl_config(consumer_ci_image(melt).as_deref()),
-            );
+            let image = consumer_ci_image(melt);
+            add(".forgectl.yaml".into(), forgectl_config(image.as_deref()));
+            add("ci/Dockerfile".into(), ci_dockerfile(image.as_deref()));
             add("scripts/ci-gates.sh".into(), CI_GATES.into());
         }
     }
@@ -954,13 +977,13 @@ mod tests {
         );
     }
 
-    /// The forgectl config names the recorded image as `ci.image`, under `ci:`, and names none without a record.
+    /// The forgectl config names `ci/Dockerfile` as `ci.image`, under `ci:`, and names none without a record.
     #[test]
     fn the_forgectl_config_writes_ci_image_for_the_pinned_tag() {
         let with = forgectl_config(Some(RECORDED));
         let after_ci = with.split("\nci:\n").nth(1).expect("a ci: section");
         assert!(
-            after_ci.contains(&format!("\n  image: '{RECORDED}'\n")),
+            after_ci.contains("\n  image: 'dockerfile:ci/Dockerfile:.'\n"),
             "{with}"
         );
         let without = forgectl_config(None);
@@ -968,21 +991,87 @@ mod tests {
         assert!(without.contains("docs/design/consumer-ci.md"), "{without}");
     }
 
-    /// `melt new --ci forgectl` writes the image recorded for the tag it pins, through the real scaffold.
+    /// The `FROM` lines of a Dockerfile, in order.
+    fn from_lines(dockerfile: &str) -> Vec<&str> {
+        dockerfile
+            .lines()
+            .filter_map(|l| l.strip_prefix("FROM "))
+            .collect()
+    }
+
+    /// `consumer-image-app-crates-offline`: `ci/Dockerfile` is FROM the recorded image by digest, copies the manifests
+    /// and the lockfile, and runs `cargo fetch --locked` with the network on for that step alone. With no record its
+    /// FROM is no image reference at all, so the build fails by name.
+    #[test]
+    fn the_ci_dockerfile_is_from_the_recorded_image_and_fetches_the_lock() {
+        let with = ci_dockerfile(Some(RECORDED));
+        assert_eq!(from_lines(&with), vec![RECORDED], "{with}");
+        assert!(is_digest_pinned(from_lines(&with)[0]));
+        assert!(
+            with.contains("\nCOPY Cargo.toml Cargo.lock /opt/app-fetch/\n"),
+            "{with}"
+        );
+        assert!(
+            with.contains("\nCOPY crates /opt/app-fetch/crates\n"),
+            "{with}"
+        );
+        assert!(
+            with.contains("CARGO_NET_OFFLINE=false cargo fetch --locked"),
+            "{with}"
+        );
+        // The fetch comes after the copies, and nothing turns the network back on after it.
+        let fetch = with
+            .find("&& CARGO_NET_OFFLINE=false cargo fetch --locked")
+            .unwrap();
+        assert!(with.find("COPY Cargo.toml").unwrap() < fetch);
+        assert_eq!(with.matches("CARGO_NET_OFFLINE=false").count(), 1);
+        assert!(!with.contains("__IMAGE__"));
+        let without = ci_dockerfile(None);
+        assert_eq!(from_lines(&without), vec![UNRECORDED_BASE], "{without}");
+        assert!(!is_digest_pinned(UNRECORDED_BASE));
+        assert!(without.contains("docs/design/consumer-ci.md"));
+        assert!(without.contains("cargo fetch --locked"));
+    }
+
+    /// `melt new --ci forgectl` writes `ci/Dockerfile` through the real scaffold: FROM the image recorded for the tag
+    /// it pins, with `.forgectl.yaml` naming it, or the unrecorded placeholder with no `ci.image`.
     #[test]
     fn forgectl_mode_scaffolds_the_recorded_image_of_its_pin() {
         let root = scratch("forgectl-image").join("demo");
         let melt = MeltSource::default();
         generate_with(&root, "demo", &melt, true, CiMode::Forgectl).unwrap();
         let config = fs::read_to_string(root.join(".forgectl.yaml")).unwrap();
+        let dockerfile = fs::read_to_string(root.join("ci/Dockerfile")).unwrap();
+        assert!(dockerfile.contains("cargo fetch --locked"), "{dockerfile}");
         match consumer_ci_image(&melt) {
-            Some(image) => assert!(
-                config.contains(&format!("  image: '{image}'\n")),
-                "{config}"
-            ),
-            None => assert!(!config.contains("  image:"), "{config}"),
+            Some(image) => {
+                assert!(
+                    config.contains("  image: 'dockerfile:ci/Dockerfile:.'\n"),
+                    "{config}"
+                );
+                assert_eq!(from_lines(&dockerfile), vec![image.as_str()]);
+            }
+            None => {
+                assert!(!config.contains("  image:"), "{config}");
+                assert_eq!(from_lines(&dockerfile), vec![UNRECORDED_BASE]);
+            }
         }
         let _ = fs::remove_dir_all(root.parent().unwrap());
+    }
+
+    /// The canonical doc names `ci/Dockerfile` with `cargo fetch --locked` as the one way to bring an app's own crates
+    /// into a network-less job, and says the Melt git source needs no credential.
+    #[test]
+    fn the_consumer_ci_doc_names_the_app_crates_pattern() {
+        for needle in [
+            "## An app's own crates",
+            "dockerfile:ci/Dockerfile:.",
+            "cargo fetch --locked",
+            "one supported way",
+            "no credential",
+        ] {
+            assert!(CONSUMER_CI_DOC.contains(needle), "{needle}");
+        }
     }
 
     /// `consumer-ci-db-tests-need-docker-api`: `melt new --ci forgectl` asks for `docker_api` and lists, under

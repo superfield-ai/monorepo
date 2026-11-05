@@ -196,6 +196,12 @@ pub struct CgroupPlacement {
 /// Make the daemon's reserved cgroup root under this user's delegated subtree. Refused, by name, on a
 /// host with no delegation: there is no fallback that runs jobs outside a cgroup.
 pub fn delegated_placement() -> Result<CgroupPlacement, OpenRefusal> {
+    delegated_placement_named("fastenv-wire")
+}
+
+/// As [`delegated_placement`], under the reserved root `name`. A throwaway server
+/// (`crate::throwaway`) takes a private name so it never shares the daemon's root.
+pub fn delegated_placement_named(name: &str) -> Result<CgroupPlacement, OpenRefusal> {
     let mine = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
     let Some(delegated) = crate::run_cgroup::delegation_root(&mine, Path::new("/sys/fs/cgroup"))
     else {
@@ -204,7 +210,6 @@ pub fn delegated_placement() -> Result<CgroupPlacement, OpenRefusal> {
              and pids controllers",
         );
     };
-    let name = "fastenv-wire";
     let root = delegated.join(name);
     if let Err(e) = std::fs::create_dir(&root) {
         if e.kind() != std::io::ErrorKind::AlreadyExists {
