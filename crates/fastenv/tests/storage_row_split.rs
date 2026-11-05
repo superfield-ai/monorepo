@@ -84,7 +84,10 @@ fn native_service_requires_fencing_and_the_hostile_writers_keep_hard_quota() {
     assert!(fencing.run.is_some(), "{FENCING} has a body");
     let fx = fastenv::conformance::fixture::JournalFixture::new().advertising("native-service");
     let r = fastenv::conformance::run_profile(&fx, "native-service");
-    let got = &r.result(FENCING).expect("required by native-service").outcome;
+    let got = &r
+        .result(FENCING)
+        .expect("required by native-service")
+        .outcome;
     assert!(
         matches!(got, fastenv::conformance::Outcome::NotCovered { .. }),
         "a harness with no volume control cannot pass {FENCING}: {got:?}"

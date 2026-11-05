@@ -95,7 +95,10 @@ fn undeclared_paths_are_refused_by_the_native_provider_and_the_missing_relay_is_
         Outcome::NotCovered { reason, owner } => {
             assert_eq!(owner, "the provider's own conformance harness");
             // The denials ran and held; the gap names what is missing, not a pass.
-            assert!(reason.contains("denials ran against the server and held"), "{reason}");
+            assert!(
+                reason.contains("denials ran against the server and held"),
+                "{reason}"
+            );
             if caps.egress_endpoints.is_empty() && caps.ingress_endpoints.is_empty() {
                 assert!(reason.contains("declares no relay table"), "{reason}");
             }

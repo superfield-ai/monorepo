@@ -94,21 +94,13 @@ pub(super) fn declared_paths_and_denials(ctx: &Ctx) -> R {
     if !ctx.caps.egress_endpoints.iter().any(|e| e == "collector") {
         let mut s5 = bounded(spec(ctx, "/bin/net"));
         s5.network.egress = vec!["collector".into()];
-        denials.push((
-            "an ungranted telemetry destination",
-            s5,
-            "network.egress",
-        ));
+        denials.push(("an ungranted telemetry destination", s5, "network.egress"));
     }
     for (what, sp, field) in denials {
         let scope = new_scope("net-deny");
-        let r = ctx.backend.submit(&env(
-            &s,
-            &scope,
-            None,
-            None,
-            Mutation::Create { spec: sp },
-        ));
+        let r = ctx
+            .backend
+            .submit(&env(&s, &scope, None, None, Mutation::Create { spec: sp }));
         ctx.check(
             matches!(&r, Err(BackendError::Refused(x)) if x.field.starts_with(field)),
             || format!("{what} was not refused on {field}: {r:?}"),
@@ -124,7 +116,12 @@ pub(super) fn declared_paths_and_denials(ctx: &Ctx) -> R {
         .egress_endpoints
         .iter()
         .map(|e| (e.clone(), true))
-        .chain(ctx.caps.ingress_endpoints.iter().map(|e| (e.clone(), false)))
+        .chain(
+            ctx.caps
+                .ingress_endpoints
+                .iter()
+                .map(|e| (e.clone(), false)),
+        )
         .collect();
     for (name, egress) in &declared {
         let mut sp = bounded(spec(ctx, "/bin/net"));
@@ -212,7 +209,13 @@ pub(super) fn volumes_and_writer_fencing(ctx: &Ctx) -> R {
     }];
     submit(
         ctx,
-        &env(&s, &scope, None, None, Mutation::Create { spec: sp.clone() }),
+        &env(
+            &s,
+            &scope,
+            None,
+            None,
+            Mutation::Create { spec: sp.clone() },
+        ),
     )?;
     submit(ctx, &env(&s, &scope, Some(1), None, Mutation::Prepare))?;
     let a = view(ctx, &scope)?
@@ -257,7 +260,13 @@ pub(super) fn volumes_and_writer_fencing(ctx: &Ctx) -> R {
     let foreign = new_scope("vol-foreign");
     submit(
         ctx,
-        &env(&s, &foreign, None, None, Mutation::Create { spec: sp.clone() }),
+        &env(
+            &s,
+            &foreign,
+            None,
+            None,
+            Mutation::Create { spec: sp.clone() },
+        ),
     )?;
     let r = ctx
         .backend
@@ -294,10 +303,7 @@ pub(super) fn volumes_and_writer_fencing(ctx: &Ctx) -> R {
             g1 + 1
         )
     })?;
-    submit(
-        ctx,
-        &env(&s, &scope, Some(1), Some(&b), Mutation::Activate),
-    )?;
+    submit(ctx, &env(&s, &scope, Some(1), Some(&b), Mutation::Activate))?;
     // The writer's exit, its own or the stop's, is proven, so it detaches.
     let _ = ctx.backend.submit(&env(
         &s,
