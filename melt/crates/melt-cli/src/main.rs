@@ -418,7 +418,8 @@ fn run_new(rest: &[String]) -> ExitCode {
     if ci == new::CiMode::Forgectl && new::consumer_ci_image(&melt).is_none() {
         eprintln!(
             "warning: no Melt consumer CI image is recorded for this melt pin, so .forgectl.yaml names no ci.image; \
-             copy one from melt/docs/design/consumer-ci.md before forgectl runs CI"
+             copy one from melt/docs/design/consumer-ci.md into the FROM of ci/Dockerfile and set ci.image to \
+             'dockerfile:ci/Dockerfile:.' before forgectl runs CI"
         );
     }
     match (&parsed.name, &parsed.adopt) {

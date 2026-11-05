@@ -8,10 +8,15 @@
 //! `webauthn` is a software passkey authenticator. It is not a double: it signs with a real key, and the server
 //! under test verifies it with the production verifier. Apps use it to test their passkey routes over HTTP.
 //!
+//! `model` is a model-service double: a local melt-http server that speaks the Messages and Message Batches wire,
+//! records every request byte for byte, and serves recorded batch results. Apps test their melt-inference client
+//! against it over real HTTP.
+//!
 //! Not built yet: HTTP interception at the transport (waits on the `melt-http` decision) and the scheduled refresh job.
 
 pub mod fixtures;
 pub mod lint;
+pub mod model;
 pub mod shape;
 pub mod socket;
 pub mod webauthn;

@@ -2,22 +2,22 @@
 # Build the Melt consumer CI image for one melt release tag, locally (`consumer-melt-ci-image`,
 # docs/design/consumer-ci.md). It publishes nothing: melt/ci/publish-consumer-image.sh does that.
 #
-#   melt/ci/build-consumer-image.sh <melt/vYYYY.MM.DD> [--name <image:tag>] [--at <branch-or-tag>]
+#   melt/ci/build-consumer-image.sh <melt/vYYYY.MM.DD> [--name <image:tag>] [--at <branch, tag or commit sha>]
 #
 # Run it from a monorepo checkout that holds the tag. It stages a build context under
 # ${MELT_CI_STAGING:-$HOME/tmp}, removed on exit:
 #   src/           `git archive` of the tag, which the image builds the melt CLI from
-#   monorepo.git/  a bare clone of the tag's history, which seeds cargo's git cache
+#   monorepo.git/  a bare repository holding the commit's history, which seeds cargo's git cache
 #   ci/            the tool pins next to this script (yq, cargo-deny)
 # The Dockerfile is this checkout's melt/ci/consumer.Dockerfile, so an older tag that predates it builds too.
 #
 # --name  the local image name (default melt-ci:<tag with / as ->).
-# --at    test builds only: build the commit at this branch or tag and label it <tag> inside the image and its git
-#         cache, without a real tag. The publish script refuses it.
+# --at    test builds only: build the commit at this branch, tag or commit sha and label it <tag> inside the image and
+#         its git cache, without a real tag. The publish script refuses it.
 # Prints the built image id on the last line.
 set -euo pipefail
 
-usage() { echo "usage: build-consumer-image.sh <melt/vYYYY.MM.DD> [--name <image:tag>] [--at <branch-or-tag>]" >&2; exit 2; }
+usage() { echo "usage: build-consumer-image.sh <melt/vYYYY.MM.DD> [--name <image:tag>] [--at <branch, tag or commit sha>]" >&2; exit 2; }
 tag=${1:-}
 [ -n "$tag" ] || usage
 shift
@@ -53,8 +53,12 @@ trap 'rm -rf "$staging"' EXIT
 mkdir -p "$staging/src" "$staging/ci"
 git -C "$repo" archive "$commit" | tar -x -C "$staging/src"
 cp "$here/yq.version" "$here/yq.sha256" "$here/cargo-deny.version" "$staging/ci/"
-# Full history, not --depth 1: cargo's git fetch refuses refs from a shallow source.
-git clone -q --bare --single-branch --branch "$ref" "file://$repo" "$staging/monorepo.git"
+# The commit's full history, not --depth 1: cargo's git fetch refuses refs from a shallow source. A fresh bare repository
+# fetches the resolved commit itself, so --at takes a sha as well as a branch or tag (`git clone --branch` takes only a
+# ref name). Only that commit's history comes along, under one branch the repository's HEAD names.
+git init -q --bare "$staging/monorepo.git"
+git -C "$staging/monorepo.git" fetch -q "file://$repo" "$commit:refs/heads/melt-ci-build"
+git -C "$staging/monorepo.git" symbolic-ref HEAD refs/heads/melt-ci-build
 git -C "$staging/monorepo.git" tag -f "$tag" "$commit" >/dev/null
 test "$(git -C "$staging/monorepo.git" rev-parse "refs/tags/$tag^{commit}")" = "$commit"
 
