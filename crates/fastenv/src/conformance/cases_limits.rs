@@ -477,8 +477,10 @@ pub(super) fn inventories(ctx: &Ctx) -> R {
             ctx.assertions()
         )));
     }
-    Err(CaseError::NotObservable(
-        "a harness that can restart its server starts no host process, so the inventories after a recovery are not observable"
-            .into(),
-    ))
+    // The Native harness started with faults restarts its server (`fastenv-native-fault-control-
+    // restartable-server`), but this case does not drive that restart yet.
+    Err(CaseError::NotObservable(format!(
+        "the live inventories held against the server ({} assertions); the inventories after a recovery are not observed: this case does not restart the server yet, so an adopted process pinned by pidfd, the cgroup sweep and retained mounts are never reconciled after a restart",
+        ctx.assertions()
+    )))
 }
