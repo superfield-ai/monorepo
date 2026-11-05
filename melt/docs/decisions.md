@@ -4,6 +4,14 @@ This is the only place Melt's direction changes. `README.md` and `docs/plan.md` 
 
 Every other entry records one non-obvious engineering choice inside that direction: date, choice, alternatives, reason.
 
+## 2026-11-05: the consumer CI image is not published; consumers fetch melt from the private repository
+
+Status: owner decision, 5 November 2026. It changes direction for feature `consumer-melt-ci-image`.
+Choice: no melt release tag gets a published consumer CI image. The only consumer app has access to the private monorepo on GitHub, so its CI fetches the melt crates at the pinned tag itself. The image tooling (`melt/ci/consumer.Dockerfile`, `build-consumer-image.sh`, `publish-consumer-image.sh`) stays in the tree, unused. Cutting a melt release tag no longer includes a publish step.
+Alternatives: publish to GHCR per tag (the 2026-11-04 entry below; the owner called it a dead end); build the image locally for a consumer on this host (not needed for the same reason).
+Reason: owner, 5 November 2026: "the consumer ci container is not needed ... the only consumer also has access to our private github. This was a dead end."
+Consequence: `docs/design/consumer-ci.md` describes tooling that is not used. Revisit only when a consumer without access to the private repository appears.
+
 ## 2026-11-05: melt-inference buys `pdf-extract` on `lopdf` for PDF text, and bounds it as untrusted input
 
 Status: engineering choice decided from canon, for feature `melt-pdf-text-extraction`. It changes no direction.
