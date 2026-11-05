@@ -13,6 +13,9 @@
 //!   `(agent_type, idempotency_key)` index rejects a second insert for the same window. A failed insert rolls
 //!   the advance back, so the next tick retries the same window. A stopped API fires once on return, not once
 //!   per missed window.
+//! - A disabled person's schedule does not fire. [`Queue::sweep_schedules_skipping`] asks the app, through a
+//!   [`DisabledCheck`], about each due row's `created_by`, and leaves a disabled person's row due and unadvanced.
+//!   It fires once on the first tick after they are enabled again (feature melt-queue-sweep-skips-disabled-accounts).
 //! - The clock is an argument (Unix seconds), so a test never sleeps. [`run_sweep_loop`] is the bounded-interval
 //!   loop the API server hosts, reading the wall clock.
 //! - The schedule grammar is the one the retired `melt-runtime` schedule source used, moved here as the only
@@ -213,6 +216,8 @@ pub struct Fired {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ScheduleTick {
     pub fired: Vec<Fired>,
+    /// Ids of due schedules left due because the app reported their `created_by` disabled.
+    pub skipped: Vec<String>,
 }
 
 /// Test hooks for the sweep. Off in every real caller.
@@ -225,6 +230,8 @@ pub(crate) struct SweepHooks {
     /// Defeat run: `create_schedule_in` and `set_schedule_enabled_in` ignore the caller's transaction and write on
     /// a pooled connection of their own.
     defeat_caller_tx: bool,
+    /// Defeat run: the sweep ignores the app's disabled-account check.
+    defeat_disabled_check: bool,
 }
 
 impl Queue {
@@ -284,101 +291,85 @@ impl Queue {
     }
 
     /// One sweep tick at `now` (Unix seconds), in one transaction: fire every due enabled schedule once and
-    /// advance it past `now`. On any error nothing is fired and nothing advances.
+    /// advance it past `now`. On any error nothing is fired and nothing advances. It fires for every person; an
+    /// app that disables accounts uses [`Queue::sweep_schedules_skipping`].
     pub fn sweep_schedules(&self, now: i64) -> Result<ScheduleTick, QueueError> {
+        self.sweep_schedules_skipping(now, &|_: &str| false)
+    }
+
+    /// [`Queue::sweep_schedules`] that asks the app, through `is_disabled`, whether each due row's `created_by`
+    /// is disabled (TQ-P-006). A row whose person is disabled makes no task and is not advanced: it stays due and
+    /// is listed in [`ScheduleTick::skipped`]. The first tick after the person is enabled again fires it once,
+    /// for the window it was due at, and advances it past `now`, so no window that passed while they were
+    /// disabled fires on its own. `is_disabled` runs inside the tick's transaction while the row is locked, so it
+    /// must be quick. An app that cannot tell should report the person disabled: the row then waits for a later
+    /// tick and fires nothing in their name. Skipped rows do not count against [`MAX_PER_TICK`].
+    pub fn sweep_schedules_skipping(
+        &self,
+        now: i64,
+        is_disabled: &dyn Fn(&str) -> bool,
+    ) -> Result<ScheduleTick, QueueError> {
         let defeat = self.sweep_hooks.defeat_exactly_once;
         let mut c = self.pool.get(self.wait)?;
         if !defeat {
             c.batch_execute("begin")?;
         }
         let now_s = now.to_string();
-        let limit = MAX_PER_TICK.to_string();
         let result = (|| {
             let lock = if defeat {
                 ""
             } else {
                 " for update skip locked"
             };
-            let due = c.query(
-                &format!(
-                    "select id::text, agent_type, job_type, payload_template::text, cron_expr, timezone, created_by,
-                            extract(epoch from next_fire_at)::bigint::text
-                     from cron_schedules where enabled and next_fire_at <= to_timestamp($1::bigint)
-                     order by next_fire_at limit $2::int{lock}"
-                ),
-                &[Some(&now_s), Some(&limit)],
-            )?;
-            if let Some(b) = &self.sweep_hooks.pause_after_select {
-                b.wait();
-            }
             let mut tick = ScheduleTick::default();
-            for row in &due.rows {
-                let col = |i: usize| {
-                    row[i]
-                        .clone()
-                        .ok_or_else(|| QueueError::Invalid("null schedule column".into()))
-                };
-                let (id, agent_type, job_type, payload) = (col(0)?, col(1)?, col(2)?, col(3)?);
-                let created_by = col(6)?;
-                if !valid_created_by(&created_by) {
-                    return Err(QueueError::Invalid(format!(
-                        "schedule {id} has no created_by; it is not fired"
-                    )));
-                }
-                let spec = parse_spec(&col(4)?)?;
-                let offset = parse_timezone(&col(5)?)?;
-                let due_at: i64 = col(7)?
-                    .parse()
-                    .map_err(|_| QueueError::Invalid("bad next_fire_at".into()))?;
-                let next = next_after(spec, offset, now);
-                let key = fire_key(&id, due_at);
-                let key_sql = if defeat {
-                    "$4 || ':' || gen_random_uuid()::text"
-                } else {
-                    "$4"
-                };
-                let inserted = c.query(
+            let mut first = true;
+            loop {
+                let room = MAX_PER_TICK - tick.fired.len();
+                let limit = room.to_string();
+                let skipped_json = Value::from(tick.skipped.clone()).to_string();
+                let due = c.query(
                     &format!(
-                        "insert into task_queue (agent_type, job_type, payload, idempotency_key, created_by)
-                         values ($1, $2, $3::jsonb, {key_sql}, $5)
-                         on conflict (agent_type, idempotency_key) do nothing returning id::text"
+                        "select id::text, agent_type, job_type, payload_template::text, cron_expr, timezone, created_by,
+                                extract(epoch from next_fire_at)::bigint::text
+                         from cron_schedules where enabled and next_fire_at <= to_timestamp($1::bigint)
+                           and id::text not in (select jsonb_array_elements_text($3::jsonb))
+                         order by next_fire_at limit $2::int{lock}"
                     ),
-                    &[
-                        Some(&agent_type),
-                        Some(&job_type),
-                        Some(&payload),
-                        Some(&key),
-                        Some(&created_by),
-                    ],
+                    &[Some(&now_s), Some(&limit), Some(&skipped_json)],
                 )?;
-                let task_id = inserted.rows.first().and_then(|r| r[0].clone());
-                let (next_s, due_s) = (next.to_string(), due_at.to_string());
-                let guard = if defeat {
-                    ""
-                } else {
-                    " and next_fire_at = to_timestamp($4::bigint)"
-                };
-                let advanced = c.query(
-                    &format!(
-                        "update cron_schedules set last_fired_at = to_timestamp($2::bigint),
-                                next_fire_at = to_timestamp($3::bigint)
-                         where id = $1::uuid and ($4::bigint is not null){guard}"
-                    ),
-                    &[Some(&id), Some(&now_s), Some(&next_s), Some(&due_s)],
-                )?;
-                if !defeat && advanced.affected() != Some(1) {
-                    return Err(QueueError::InvalidTransition(
-                        "schedule changed under its row lock",
-                    ));
+                if first {
+                    if let Some(b) = &self.sweep_hooks.pause_after_select {
+                        b.wait();
+                    }
+                    first = false;
                 }
-                tick.fired.push(Fired {
-                    schedule_id: id,
-                    task_id,
-                    idempotency_key: key,
-                    created_by,
-                    due: due_at,
-                    next,
-                });
+                let mut skipped_now = false;
+                for row in &due.rows {
+                    let col = |i: usize| {
+                        row[i]
+                            .clone()
+                            .ok_or_else(|| QueueError::Invalid("null schedule column".into()))
+                    };
+                    let id = col(0)?;
+                    let created_by = col(6)?;
+                    if !valid_created_by(&created_by) {
+                        return Err(QueueError::Invalid(format!(
+                            "schedule {id} has no created_by; it is not fired"
+                        )));
+                    }
+                    if !self.sweep_hooks.defeat_disabled_check && is_disabled(&created_by) {
+                        tick.skipped.push(id);
+                        skipped_now = true;
+                        continue;
+                    }
+                    tick.fired
+                        .push(self.fire_row(&mut c, defeat, &now_s, now, row)?);
+                }
+                // A full batch with skipped rows in it may have hidden due rows behind them: read again past the
+                // skipped ones. A short batch saw every due row.
+                if !skipped_now || due.rows.len() < room || tick.fired.len() >= MAX_PER_TICK {
+                    break;
+                }
             }
             Ok(tick)
         })();
@@ -398,6 +389,85 @@ impl Queue {
         }
     }
 
+    /// Fire one due row read by the sweep: insert its task with the row's `created_by` and advance the row past
+    /// `now`.
+    fn fire_row(
+        &self,
+        c: &mut melt_pg::Connection,
+        defeat: bool,
+        now_s: &str,
+        now: i64,
+        row: &[Option<String>],
+    ) -> Result<Fired, QueueError> {
+        let col = |i: usize| {
+            row[i]
+                .clone()
+                .ok_or_else(|| QueueError::Invalid("null schedule column".into()))
+        };
+        let (id, agent_type, job_type, payload) = (col(0)?, col(1)?, col(2)?, col(3)?);
+        let created_by = col(6)?;
+        let spec = parse_spec(&col(4)?)?;
+        let offset = parse_timezone(&col(5)?)?;
+        let due_at: i64 = col(7)?
+            .parse()
+            .map_err(|_| QueueError::Invalid("bad next_fire_at".into()))?;
+        let next = next_after(spec, offset, now);
+        let key = fire_key(&id, due_at);
+        let key_sql = if defeat {
+            "$4 || ':' || gen_random_uuid()::text"
+        } else {
+            "$4"
+        };
+        let inserted = c.query(
+            &format!(
+                "insert into task_queue (agent_type, job_type, payload, idempotency_key, created_by)
+                 values ($1, $2, $3::jsonb, {key_sql}, $5)
+                 on conflict (agent_type, idempotency_key) do nothing returning id::text"
+            ),
+            &[
+                Some(&agent_type),
+                Some(&job_type),
+                Some(&payload),
+                Some(&key),
+                Some(&created_by),
+            ],
+        )?;
+        let task_id = inserted.rows.first().and_then(|r| r[0].clone());
+        let (next_s, due_s) = (next.to_string(), due_at.to_string());
+        let guard = if defeat {
+            ""
+        } else {
+            " and next_fire_at = to_timestamp($4::bigint)"
+        };
+        let advanced = c.query(
+            &format!(
+                "update cron_schedules set last_fired_at = to_timestamp($2::bigint),
+                        next_fire_at = to_timestamp($3::bigint)
+                 where id = $1::uuid and ($4::bigint is not null){guard}"
+            ),
+            &[Some(&id), Some(now_s), Some(&next_s), Some(&due_s)],
+        )?;
+        if !defeat && advanced.affected() != Some(1) {
+            return Err(QueueError::InvalidTransition(
+                "schedule changed under its row lock",
+            ));
+        }
+        Ok(Fired {
+            schedule_id: id,
+            task_id,
+            idempotency_key: key,
+            created_by,
+            due: due_at,
+            next,
+        })
+    }
+
+    /// Defeat-run hook: the sweep ignores the app's disabled-account check and fires every due row. Used only by
+    /// the test that shows the disabled-account assertions fail without the check.
+    #[doc(hidden)]
+    pub fn defeat_schedule_disabled_check_for_test(&mut self) {
+        self.sweep_hooks.defeat_disabled_check = true;
+    }
     /// Defeat-run hook: put a random nonce in each fire key and drop the transaction and row lock around a
     /// tick. Used only by the test that shows the exactly-once assertions fail without them.
     #[doc(hidden)]
@@ -527,12 +597,28 @@ pub fn run_sweep_loop_with_clock(
     interval: Duration,
     stop: &AtomicBool,
     clock: &dyn Fn() -> i64,
+    on_tick: impl FnMut(Result<ScheduleTick, QueueError>),
+) -> Result<(), QueueError> {
+    run_sweep_loop_skipping_with_clock(queue, interval, stop, clock, &|_: &str| false, on_tick)
+}
+
+/// The app's answer to "is this person disabled?", asked of each due schedule's `created_by` by
+/// [`Queue::sweep_schedules_skipping`]. `true` means the person is disabled and the row waits (TQ-P-006).
+pub type DisabledCheck = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
+/// [`run_sweep_loop_with_clock`] whose every tick is [`Queue::sweep_schedules_skipping`] with `is_disabled`.
+pub fn run_sweep_loop_skipping_with_clock(
+    queue: &Queue,
+    interval: Duration,
+    stop: &AtomicBool,
+    clock: &dyn Fn() -> i64,
+    is_disabled: &dyn Fn(&str) -> bool,
     mut on_tick: impl FnMut(Result<ScheduleTick, QueueError>),
 ) -> Result<(), QueueError> {
     check_interval(interval)?;
     let slice = interval.min(Duration::from_millis(200));
     while !stop.load(Ordering::SeqCst) {
-        on_tick(queue.sweep_schedules(clock()));
+        on_tick(queue.sweep_schedules_skipping(clock(), is_disabled));
         let mut waited = Duration::ZERO;
         while waited < interval && !stop.load(Ordering::SeqCst) {
             std::thread::sleep(slice);

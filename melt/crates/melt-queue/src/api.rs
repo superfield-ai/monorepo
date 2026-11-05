@@ -451,14 +451,49 @@ impl WorkerApiHandler {
         stop: Arc<AtomicBool>,
         clock: crate::schedules::SweepClock,
     ) -> Result<std::thread::JoinHandle<()>, QueueError> {
+        self.spawn_schedule_sweep_skipping_with_clock(
+            interval,
+            stop,
+            clock,
+            Arc::new(|_: &str| false),
+        )
+    }
+
+    /// [`WorkerApiHandler::spawn_schedule_sweep`] that skips the schedules of disabled people (TQ-P-006). Every
+    /// tick asks `is_disabled` about each due row's `created_by`; a disabled person's row makes no task, stays
+    /// due, and fires once on the first tick after the app reports them enabled again. See
+    /// [`crate::Queue::sweep_schedules_skipping`].
+    pub fn spawn_schedule_sweep_skipping(
+        &self,
+        interval: Duration,
+        stop: Arc<AtomicBool>,
+        is_disabled: crate::schedules::DisabledCheck,
+    ) -> Result<std::thread::JoinHandle<()>, QueueError> {
+        self.spawn_schedule_sweep_skipping_with_clock(
+            interval,
+            stop,
+            Arc::new(crate::schedules::wall_clock),
+            is_disabled,
+        )
+    }
+
+    /// [`WorkerApiHandler::spawn_schedule_sweep_skipping`] with the clock as an argument.
+    pub fn spawn_schedule_sweep_skipping_with_clock(
+        &self,
+        interval: Duration,
+        stop: Arc<AtomicBool>,
+        clock: crate::schedules::SweepClock,
+        is_disabled: crate::schedules::DisabledCheck,
+    ) -> Result<std::thread::JoinHandle<()>, QueueError> {
         crate::schedules::check_interval(interval)?;
         let queue = Arc::clone(&self.queue);
         Ok(std::thread::spawn(move || {
-            let _ = crate::schedules::run_sweep_loop_with_clock(
+            let _ = crate::schedules::run_sweep_loop_skipping_with_clock(
                 &queue,
                 interval,
                 &stop,
                 &*clock,
+                &*is_disabled,
                 |tick| {
                     if let Err(e) = tick {
                         eprintln!(
