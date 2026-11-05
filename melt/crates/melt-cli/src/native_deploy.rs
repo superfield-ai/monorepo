@@ -79,6 +79,21 @@ pub(crate) fn registry_host(value: &str) -> Result<&str, String> {
     Ok(host)
 }
 
+/// One native `egress` entry. A plain word names an operator endpoint (`queue-api`, `collector`, a service).
+/// An entry with a dot, a colon or a star is an outside endpoint, `host:port` with a DNS name, checked by the
+/// relay's own rule (`fastenv::relay::outside_endpoint`): a wildcard and a bare IP are refused with the reason,
+/// and the host is lowercased. The relay resolves the name and allows exactly that host and port to the
+/// workload that lists it (deploy.md, "Egress to an outside host").
+pub(crate) fn egress_entry(entry: &str) -> Result<String, String> {
+    let outside = entry.contains(['.', ':', '*']) || entry.parse::<std::net::IpAddr>().is_ok();
+    if !outside {
+        return Ok(entry.to_owned());
+    }
+    fastenv::relay::outside_endpoint(entry)
+        .map(|(host, port)| format!("{host}:{port}"))
+        .map_err(|r| r.reason)
+}
+
 /// The node registry host of a native spec, when it names one.
 fn node_of(spec: &Spec) -> Option<&str> {
     spec.fastenv
@@ -1164,6 +1179,55 @@ mod tests {
         ] {
             let e = Spec::parse(&text(top, "    profile: native-service\n")).unwrap_err();
             assert!(e.contains(want), "{top:?}: {e}");
+        }
+    }
+
+    #[test]
+    fn an_outside_egress_entry_is_a_dns_host_and_port_and_maps_per_workload() {
+        let ok = Spec::parse(&text(
+            NATIVE_TOP,
+            "    profile: native-service\n    egress: [queue-api, 'API.Example.com:443']\n",
+        ))
+        .unwrap();
+        let d = desired(&ok).unwrap();
+        // The entry reaches the provider as the endpoint name the relay table declares, lowercased.
+        assert_eq!(
+            d.services[0].spec.network.egress,
+            vec!["queue-api", "api.example.com:443"]
+        );
+        // A job lists one the same way, and only the workload that lists it gets it.
+        let job = Spec::parse(&format!(
+            "{}jobs:\n  - name: seed\n    image: registry.example/seed:1@{DIGEST}\n    entrypoint: [/seed]\n    profile: native-worker\n    egress: ['models.example.net:8443']\n",
+            text(NATIVE_TOP, "    profile: native-service\n")
+        ))
+        .unwrap();
+        let d = desired(&job).unwrap();
+        assert_eq!(
+            d.jobs[0].spec.network.egress,
+            vec!["models.example.net:8443"]
+        );
+        assert!(d.services[0].spec.network.egress.is_empty());
+    }
+
+    #[test]
+    fn an_outside_egress_entry_with_a_wildcard_or_a_bare_ip_is_refused_with_its_reason() {
+        for (entry, reason) in [
+            ("'*.example.com:443'", "outside-wildcard-refused"),
+            ("'*:443'", "outside-wildcard-refused"),
+            ("'10.0.0.1:443'", "outside-ip-literal-refused"),
+            ("'10.0.0.1'", "outside-ip-literal-refused"),
+            ("'[2001:db8::1]:443'", "outside-ip-literal-refused"),
+            ("'::1'", "outside-ip-literal-refused"),
+            ("'api.example.com'", "outside-entry-malformed"),
+            ("'api.example.com:0'", "outside-entry-malformed"),
+            ("'https://api.example.com:443'", "outside-entry-malformed"),
+        ] {
+            let e = Spec::parse(&text(
+                NATIVE_TOP,
+                &format!("    profile: native-service\n    egress: [{entry}]\n"),
+            ))
+            .unwrap_err();
+            assert!(e.contains("egress") && e.contains(reason), "{entry}: {e}");
         }
     }
 

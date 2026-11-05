@@ -1,5 +1,5 @@
-//! The framework's own tables: the property graph, the schema version, the data-move journal, and the runbook
-//! records and events.
+//! The framework's own tables: the property graph, the schema version, the data-move journal, the runbook
+//! records and events, and the audit outbox.
 //!
 //! These are the first part of every application's master seed (`seed`). Every statement is
 //! `CREATE ... IF NOT EXISTS`. There is no `ALTER` and no backfill here (DATA-X-010). A change to one
@@ -92,6 +92,23 @@ pub const APP_DDL: &[&str] = &[
         written_at  TIMESTAMPTZ NOT NULL DEFAULT now()
     )",
     "CREATE INDEX IF NOT EXISTS runbook_events_run ON runbook_events (runbook, digest, id)",
+    // Audit entries staged in a caller's transaction (`audit::AuditLog::stage`, docs/design/data.md). A row exists
+    // only if the write it records committed. `AuditLog::drain_outbox` moves it to the audit database and deletes it.
+    // `key` makes that move exactly once. The columns mirror `audit_log`, and `justification` is already sealed.
+    "CREATE TABLE IF NOT EXISTS audit_outbox (
+        id             BIGSERIAL PRIMARY KEY,
+        key            UUID NOT NULL UNIQUE DEFAULT gen_random_uuid(),
+        at             TIMESTAMPTZ NOT NULL DEFAULT now(),
+        action         TEXT NOT NULL,
+        actor_id       TEXT NOT NULL,
+        actor_kind     TEXT NOT NULL CHECK (actor_kind IN ('user', 'agent', 'worker', 'system')),
+        on_behalf_of   TEXT,
+        resource_type  TEXT NOT NULL,
+        resource_id    TEXT NOT NULL,
+        result         TEXT NOT NULL CHECK (result IN ('allowed', 'denied')),
+        justification  TEXT,
+        detail         JSONB
+    )",
 ];
 
 /// Apply the framework tables to the app database, without a version record.
