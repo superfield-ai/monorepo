@@ -77,7 +77,7 @@ The reason is fixed per status, so a caller still cannot tell which check failed
 
 ## Testing passkey sign-in
 
-`melt_test::webauthn::SoftAuthenticator` is the supported passkey test helper for apps. It is a software authenticator and browser in one. It holds a real P-256 key, reads the server's options JSON, and returns the registration or assertion JSON a browser would post. An app adds `melt-test` as a dev-dependency, pinned the way `new.md` (Pinning) pins every melt line, at the same tag as its other melt crates. Its tests then drive the app's own HTTP passkey routes with it, against the real `melt_auth::passkey` verifier and a real Postgres. Nothing on the server side is replaced. The helper exists from the first `melt/v*` tag cut after this section was written, so `melt/v2026.11.03` does not hold it.
+`melt_test::webauthn::SoftAuthenticator` is the supported passkey test helper for apps. It is a software authenticator and browser in one. It holds a real P-256 key, reads the server's options JSON, and returns the registration or assertion JSON a browser would post. An app adds `melt-test` as a dev-dependency, pinned the way `new.md` (Pinning) pins every melt line, at the same tag as its other melt crates. Its tests then drive the app's own HTTP passkey routes with it, against the real `melt_auth::passkey` verifier and a real Postgres. Nothing on the server side is replaced. The helper exists from `melt/v2026.11.05`. `melt/v2026.11.03` does not hold it.
 
 ```toml
 [dev-dependencies]
