@@ -533,9 +533,13 @@ pub fn mounts_naming(mountinfo: &str, needle: &str) -> Vec<String> {
                 .split_once(" - ")
                 .map(|(_, rest)| rest.split_whitespace().nth(1).unwrap_or(""))
                 .unwrap_or("");
-            [f.get(3).copied().unwrap_or(""), f.get(4).copied().unwrap_or(""), source]
-                .iter()
-                .any(|x| x.contains(needle))
+            [
+                f.get(3).copied().unwrap_or(""),
+                f.get(4).copied().unwrap_or(""),
+                source,
+            ]
+            .iter()
+            .any(|x| x.contains(needle))
         })
         .map(str::to_owned)
         .collect()

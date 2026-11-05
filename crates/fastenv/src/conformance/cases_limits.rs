@@ -65,7 +65,13 @@ fn launch(ctx: &Ctx, prefix: &str, service: ServiceSpec) -> Result<Started, Case
         requests.push((e, op.clone()));
         Ok(op)
     };
-    go(env(&s, &scope, None, None, Mutation::Create { spec: service }))?;
+    go(env(
+        &s,
+        &scope,
+        None,
+        None,
+        Mutation::Create { spec: service },
+    ))?;
     go(env(&s, &scope, Some(1), None, Mutation::Prepare))?;
     let inc = view(ctx, &scope)?
         .incarnation
@@ -218,7 +224,10 @@ pub(super) fn limits(ctx: &Ctx) -> R {
         format!("throttling was reported as an OOM kill: {:?}", v.note)
     })?;
     ctx.check(v.exit == Some(ExitView::Code(0)), || {
-        format!("a throttled service did not exit 0 on its own: {:?}", v.exit)
+        format!(
+            "a throttled service did not exit 0 on its own: {:?}",
+            v.exit
+        )
     })?;
     verified.push("CPU throttling");
 
@@ -287,7 +296,11 @@ pub(super) fn inventories(ctx: &Ctx) -> R {
     shell_runs(ctx, "inv-control")?;
 
     // A: a long-lived service. B: an entrypoint that leaves a detached process behind and exits.
-    let a = launch(ctx, "inv-live", shell(ctx, "inv-live", "exec sleep 300", bounded()))?;
+    let a = launch(
+        ctx,
+        "inv-live",
+        shell(ctx, "inv-live", "exec sleep 300", bounded()),
+    )?;
     ops.extend(a.requests.iter().cloned());
     let pid = host_pid(&a.result).ok_or_else(|| {
         CaseError::NotObservable(format!(
@@ -299,10 +312,15 @@ pub(super) fn inventories(ctx: &Ctx) -> R {
     // Processes and cgroups, read from the host.
     let seen = crate::recovery::observe_proc(&ctx.proc_root, pid)
         .map_err(|e| CaseError::Fail(format!("observe {pid}: {e}")))?
-        .ok_or_else(|| CaseError::Fail(format!("the running incarnation's pid {pid} is not live")))?;
+        .ok_or_else(|| {
+            CaseError::Fail(format!("the running incarnation's pid {pid} is not live"))
+        })?;
     let want = format!("inc-{}", a.run.inc);
     ctx.check(seen.cgroup.ends_with(&want), || {
-        format!("pid {pid} runs in {:?}, not in its incarnation's cgroup {want}", seen.cgroup)
+        format!(
+            "pid {pid} runs in {:?}, not in its incarnation's cgroup {want}",
+            seen.cgroup
+        )
     })?;
     let a_dir = cgroup_fs.join(seen.cgroup.trim_start_matches('/'));
     let root: PathBuf = a_dir
@@ -313,7 +331,10 @@ pub(super) fn inventories(ctx: &Ctx) -> R {
         .map_err(|e| CaseError::Fail(format!("{}: {e}", a_dir.display())))?
         .unwrap_or_default();
     ctx.check(members.contains(&pid), || {
-        format!("{} lists {members:?}, not the running pid {pid}", a_dir.display())
+        format!(
+            "{} lists {members:?}, not the running pid {pid}",
+            a_dir.display()
+        )
     })?;
 
     // Pin: a pidfd holds the running process, and it is the one the server named.
@@ -336,12 +357,15 @@ pub(super) fn inventories(ctx: &Ctx) -> R {
     ctx.check(!job_mounts.trim().is_empty(), || {
         "the running job's mount table is empty".into()
     })?;
-    ctx.check(mounts_naming(&host_mounts, a.run.inc.as_str()).is_empty(), || {
-        format!(
-            "the host mount table names the running incarnation: {:?}",
-            mounts_naming(&host_mounts, a.run.inc.as_str())
-        )
-    })?;
+    ctx.check(
+        mounts_naming(&host_mounts, a.run.inc.as_str()).is_empty(),
+        || {
+            format!(
+                "the host mount table names the running incarnation: {:?}",
+                mounts_naming(&host_mounts, a.run.inc.as_str())
+            )
+        },
+    )?;
 
     // B leaves `sleep` behind in a new session. The server must not leave it running.
     let b = launch(

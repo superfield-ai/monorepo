@@ -251,7 +251,8 @@ fn defeat_a_leftover_process_the_server_did_not_reconcile_fails_the_inventory_ca
     match outcome(&report, INVENTORIES) {
         Outcome::Failed { reason } => {
             assert!(
-                reason.contains("a leftover process is not reconciled") && reason.contains(&pid.to_string()),
+                reason.contains("a leftover process is not reconciled")
+                    && reason.contains(&pid.to_string()),
                 "{reason}"
             )
         }
@@ -274,7 +275,8 @@ fn defeat_a_retained_mount_or_member_is_found_by_the_inventory_readers() {
     assert!(mounts_naming(&table, "").is_empty());
 
     // A cgroup directory that is gone has no members; one with a member lists it.
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("members-{}", std::process::id()));
+    let dir =
+        Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("members-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(cgroup_members(&dir).unwrap(), None);
     std::fs::create_dir_all(&dir).unwrap();

@@ -448,8 +448,14 @@ mod tests {
     fn a_limit_note_names_each_moved_counter_and_none_for_no_movement() {
         assert_eq!(limit_note(&[]), None);
         let n = limit_note(&[
-            LimitEvent::CpuThrottled { periods: 4, usec: 900 },
-            LimitEvent::OomKilled { kills: 2, group: true },
+            LimitEvent::CpuThrottled {
+                periods: 4,
+                usec: 900,
+            },
+            LimitEvent::OomKilled {
+                kills: 2,
+                group: true,
+            },
             LimitEvent::PidCreationRefused { times: 3 },
         ])
         .unwrap();
