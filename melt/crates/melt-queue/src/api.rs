@@ -290,7 +290,9 @@ impl WorkerApiHandler {
     /// Enable or disable every claim check of `worker.payload_read`, at open, mid-stream and after the last byte
     /// (default `true`; `false` for defeat testing only). The caller binding still runs.
     pub fn set_payload_read_claim_check(&self, enabled: bool) {
-        self.payload.read_claim_check.store(enabled, Ordering::SeqCst);
+        self.payload
+            .read_claim_check
+            .store(enabled, Ordering::SeqCst);
     }
 
     /// How many claim queries `worker.payload` and `worker.payload_read` have run.

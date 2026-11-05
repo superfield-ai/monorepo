@@ -385,7 +385,12 @@ impl Env {
     fn claimed(&self, key: &str) -> melt_queue::Claimed {
         let id = self
             .queue
-            .enqueue(&NewTask::new(AGENT, "evaluate", &json!({ "doc": key }), key))
+            .enqueue(&NewTask::new(
+                AGENT,
+                "evaluate",
+                &json!({ "doc": key }),
+                key,
+            ))
             .unwrap()
             .id;
         let task = self.queue.claim(AGENT, WORKER, 60).unwrap().unwrap();
@@ -473,13 +478,7 @@ fn a_bound_worker_with_a_live_claim_reads_32_mib_and_its_hash_matches() {
     let view = PayloadOut::new(&env.api, &handler_task, &cancel, PayloadRetry::default());
     let mut out = HashWriter::default();
     let read = view
-        .read_payload(
-            &PayloadMeta {
-                name: NAME.into(),
-            },
-            Some(&sha),
-            &mut out,
-        )
+        .read_payload(&PayloadMeta { name: NAME.into() }, Some(&sha), &mut out)
         .unwrap();
     assert_eq!((read.length, read.sha256), (len, sha.clone()));
     assert_eq!((out.len, out.hex()), (len, sha));
@@ -576,7 +575,11 @@ fn a_stored_payload_over_the_bound_is_refused_before_any_byte_is_sent() {
     let (r, out) = Env::read_with(&env.api, &task.id, &task.token, None);
     assert!(rejected_with(&r, "payload_too_large"), "{r:?}");
     assert_eq!(out.len, 0);
-    assert_eq!(env.untouched(), (1, 0), "opened to learn its length, never read");
+    assert_eq!(
+        env.untouched(),
+        (1, 0),
+        "opened to learn its length, never read"
+    );
 
     // Exactly at the bound is served.
     let at = env.claimed("at-bound");
@@ -602,7 +605,10 @@ fn a_hash_mismatch_fails_the_read() {
     // fails even though bytes arrived.
     env.source.lie_about_hash.store(true, Ordering::SeqCst);
     let (r, _) = Env::read_with(&env.api, &task.id, &task.token, None);
-    assert!(r.is_err(), "a source whose bytes do not match must fail: {r:?}");
+    assert!(
+        r.is_err(),
+        "a source whose bytes do not match must fail: {r:?}"
+    );
 
     // The honest source still serves the same task.
     env.source.lie_about_hash.store(false, Ordering::SeqCst);

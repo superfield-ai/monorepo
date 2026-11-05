@@ -14,8 +14,8 @@ use melt_quic::{
     BlockingClient, BlockingReply, Error as QuicError, Identity, TraceContext, Trust,
     DEFAULT_MAX_BODY, STREAM_CHUNK,
 };
-use sha2::{Digest, Sha256};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 
 use crate::{
     ActivityAck, ActivityReport, Api, ApiError, AuditRecord, FailureDisposition, Lifecycle,
@@ -568,7 +568,9 @@ impl Api for QuicWorkerApi {
             ));
         };
         if expected_sha256.is_some_and(|e| e != sha256) {
-            return Err(ApiError::Rejected("payload read: payload_hash_mismatch".into()));
+            return Err(ApiError::Rejected(
+                "payload read: payload_hash_mismatch".into(),
+            ));
         }
         let mut hasher = Sha256::new();
         let mut buf = vec![0u8; STREAM_CHUNK];
