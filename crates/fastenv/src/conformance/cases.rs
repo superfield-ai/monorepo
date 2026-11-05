@@ -40,6 +40,17 @@ const NATIVE_AND_CI: &[&str] = &[
     "native-nested",
     "ci-isolated",
 ];
+/// The profiles that require a proven hard storage quota. `native-service` is not one: its canon asks
+/// for persistent volume fencing only (05-providers.md, native-service row), and `quota.rs` refuses only
+/// the hostile writers (`native-agent-proxy`, `ci-isolated`) without hard bounds. `native-worker` and
+/// `native-nested` keep the requirement they had before the split, until their own features settle it.
+/// See "Storage row split, reconciled 5 November 2026" in service-seam.md.
+const HARD_QUOTA: &[&str] = &[
+    "native-worker",
+    "native-agent-proxy",
+    "native-nested",
+    "ci-isolated",
+];
 
 macro_rules! run {
     ($id:expr, $area:expr, $kind:expr, $profiles:expr, $needs:expr, $f:expr) => {
@@ -116,8 +127,14 @@ pub static CATALOG: &[CaseSpec] = &[
     // Plan: fastenv-native-foundation-conformance
     // Status: reassigned from the merged `fastenv-runtime-storage-quota` to the open integrator
     //         `fastenv-seam-services`. Every gap owner is held to `foundation::ACTIVE_OWNERS` by a test.
-    gap!("storage-volumes-fencing-and-hard-quota", "Storage", NATIVE_AND_CI, "fastenv-seam-services",
-        "the native server attaches and fences operator volumes (tests/native_seam_services.rs) but the job is not given the mount, no hard quota is proven, and no Native provider run on a protected grant host executes this case"),
+    // Plan: fastenv-native-service-profile-proven
+    // Status: the former `storage-volumes-fencing-and-hard-quota` row, split on 5 November 2026.
+    //         Fencing is required by every native profile and `ci-isolated`. Hard quota is not
+    //         required by `native-service`. Both rows stay not covered.
+    gap!("storage-volumes-and-writer-fencing", "Storage", NATIVE_AND_CI, "fastenv-seam-services",
+        "the native server attaches and fences operator volumes (tests/native_seam_services.rs), but no Native provider run on a protected grant host executes this case"),
+    gap!("storage-hard-quota", "Storage", HARD_QUOTA, "fastenv-seam-services",
+        "no hard storage quota is proven for a job's persistent volumes, and no Native provider run on a protected grant host executes this case"),
     gap!("limits-oom-cpu-pids-and-observed-disk", "Limits", NATIVE_AND_CI, "fastenv-seam-services",
         "no version 1 server creates cgroups, so group OOM, CPU throttling, pid refusal and observed-disk overshoot are not observable"),
     // Plan: fastenv-runtime-watchdog

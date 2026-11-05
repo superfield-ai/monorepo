@@ -21,7 +21,7 @@
 //           `Report` plus the exact head and base). runtime-grant-profile-release-evidence cites its
 //           version (ctl `protected_runner`). Owners must be open plan features: `ACTIVE_OWNERS` is the
 //           list, and a test holds every `cases.rs` gap owner to it.
-// Status: version 1. The contract and its refusals are implemented and tested, including the defeat run.
+// Status: version 2. The contract and its refusals are implemented and tested, including the defeat run.
 //         No Native provider exists, so no real run can satisfy it yet and none is claimed.
 
 use std::collections::BTreeSet;
@@ -31,7 +31,9 @@ use super::{
 };
 
 /// The version of the foundation evidence contract. Version 0 would be a proposal that refuses every run.
-pub const FOUNDATION_CONTRACT_VERSION: u32 = 1;
+/// Version 2 (5 November 2026) requires `storage-volumes-and-writer-fencing` in place of the former
+/// `storage-volumes-fencing-and-hard-quota`: the matrix profile, `native-service`, needs no hard quota.
+pub const FOUNDATION_CONTRACT_VERSION: u32 = 2;
 
 /// The catalog profile whose case list sources the foundation matrix. Running it is not a claim of it.
 pub const MATRIX_PROFILE: &str = "native-service";
@@ -97,7 +99,7 @@ macro_rules! req {
     };
 }
 
-/// The native foundation contract, version 1.
+/// The native foundation contract, version 2.
 pub const NATIVE_FOUNDATION: FoundationContract = FoundationContract {
     version: FOUNDATION_CONTRACT_VERSION,
     requirements: &[
@@ -112,7 +114,7 @@ pub const NATIVE_FOUNDATION: FoundationContract = FoundationContract {
         req!("limits-oom-cpu-pids-and-observed-disk", Resource),
         req!("networking-declared-paths-and-denials", Network),
         req!("egress-collector-is-never-automatic", Network),
-        req!("storage-volumes-fencing-and-hard-quota", Volume),
+        req!("storage-volumes-and-writer-fencing", Volume),
         req!("unproven-disk-bound-is-refused", Volume),
         req!("recovery-death-at-every-durable-boundary", Recovery),
         req!(
