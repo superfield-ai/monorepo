@@ -232,19 +232,16 @@ impl InferenceClient {
     }
 
     fn ctx(open: &OpenSpan) -> Ctx {
-        Ctx {
-            request_id: format!("inference-{}", open.span_id),
-            trace: TraceContext {
+        Ctx::new(
+            format!("inference-{}", open.span_id),
+            TraceContext {
                 trace_id: open.trace_id.clone(),
                 span_id: open.span_id.clone(),
                 parent_span_id: None,
                 sampled: true,
             },
-            peer: None,
-            claims: None,
-            roles: Vec::new(),
-            params: Vec::new(),
-        }
+            None,
+        )
     }
 
     /// Send one request through melt-http with the retry budget. Returns the 2xx body.

@@ -2,6 +2,8 @@
 
 `melt-inference` is a provider-neutral client for model APIs. A Melt app uses it to send single calls and batches, to keep spend under a cap, and to check that quoted evidence is really in the source. It is built on `melt-http`, which supplies request ids, trace propagation, bearer tokens and deadlines. The vendor decision is in `docs/decisions.md`, 2026-11-04.
 
+`melt-inference` is database-free. It links `melt-http` with default features off, so its tree has no `melt-auth`, `melt-data`, `melt-pg` or Postgres client, with any feature it offers. A database-free worker can link it. Cargo unifies features, so a default-features link here would pull `melt-auth` into every worker that links `melt-inference`, and that worker could not undo it. The client builds each request's `Ctx` with `melt_http::Ctx::new`, which compiles with `auth` on or off. `scripts/check-melt-inference-deps.sh` fails if a database crate returns.
+
 ## Shape
 
 ```text

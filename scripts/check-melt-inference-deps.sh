@@ -7,9 +7,12 @@
 #   2. the licence is permissive. The repository has no cargo-deny configuration, so the allow list below is the
 #      licence policy this check applies (melt/docs/decisions.md, 2026-11-04);
 #   3. melt/docs/deps.md has a reason line that names it.
-# And for the crate's dependency tree, with the bought-adapter feature off and on:
+# And for the crate's dependency tree, with every feature combination it offers (none, each feature, all):
 #   4. no reqwest, native-tls, openssl or aws-lc-sys, and only hyper 1, the one major melt-http uses. The Melt HTTP
-#      stack is hyper with hyper-rustls on ring.
+#      stack is hyper with hyper-rustls on ring;
+#   5. no database crate: melt-auth, melt-data, melt-pg or postgres-protocol. melt-inference is database-free, so a
+#      worker that links it links no Postgres client (melt/docs/design/inference.md). melt-http's default `auth`
+#      feature brings melt-auth, so melt-inference links melt-http with default features off.
 #
 # It reads the manifest, `cargo tree` and `cargo metadata`, offline. It needs no network and builds nothing.
 #
@@ -34,8 +37,16 @@ trap 'rm -rf "$work"' EXIT
 tree="${MELT_INFERENCE_TREE:-}"
 if [ -z "$tree" ]; then
   tree="$work/tree.txt"
-  cargo tree --offline -q -p melt-inference -e normal --prefix none >"$tree"
-  cargo tree --offline -q -p melt-inference --features bought-adapter -e normal --prefix none >>"$tree"
+  : >"$tree"
+  # Every feature combination: none, each declared feature alone, and all of them.
+  features=$(python3 -c 'import sys, tomllib; print(" ".join(tomllib.load(open(sys.argv[1], "rb")).get("features", {})))' \
+    melt/crates/melt-inference/Cargo.toml)
+  cargo tree --offline -q -p melt-inference -e normal --prefix none >>"$tree"
+  for feature in $features; do
+    [ "$feature" = default ] && continue
+    cargo tree --offline -q -p melt-inference --features "$feature" -e normal --prefix none >>"$tree"
+  done
+  cargo tree --offline -q -p melt-inference --all-features -e normal --prefix none >>"$tree"
 fi
 metadata="${MELT_INFERENCE_METADATA:-}"
 if [ -z "$metadata" ]; then
@@ -52,6 +63,7 @@ import tomllib
 manifest_path, tree_path, metadata_path, deps_md_path = sys.argv[1:5]
 CRATE = "melt-inference"
 BANNED = {"reqwest", "native-tls", "openssl", "openssl-sys", "aws-lc-sys", "aws-lc-rs"}
+DATABASE = {"melt-auth", "melt-data", "melt-pg", "postgres-protocol"}
 ALLOWED = {
     "MIT", "Apache-2.0", "Apache-2.0 WITH LLVM-exception", "BSD-2-Clause", "BSD-3-Clause", "ISC",
     "Unicode-3.0", "Unicode-DFS-2016", "Unlicense", "Zlib", "CC0-1.0", "0BSD",
@@ -119,7 +131,7 @@ for table in ("dependencies", "dev-dependencies", "build-dependencies"):
         if not version or not re.fullmatch(r"=\d+\.\d+\.\d+", version):
             problems.append(f"{table}: {package} is not pinned exactly (version {version!r}, want =x.y.z)")
 
-# 4. The tree: no banned crate, one hyper major.
+# 4 and 5. The tree: no banned crate, no database crate, one hyper major.
 hyper_majors = set()
 with open(tree_path) as f:
     for line in f:
@@ -129,6 +141,11 @@ with open(tree_path) as f:
         name, version = parts[0], parts[1][1:]
         if name in BANNED:
             problems.append(f"cargo tree -p {CRATE} shows {name} {version}")
+        if name in DATABASE:
+            problems.append(
+                f"cargo tree -p {CRATE} shows database crate {name} {version}; melt-inference is database-free "
+                "(link melt-http with default-features = false)"
+            )
         if name == "hyper":
             hyper_majors.add(version.split(".")[0])
 if hyper_majors - {"1"}:
@@ -186,7 +203,7 @@ else:
     print(f"checked {len(names)} crates ({len(direct)} direct normal dependencies, {len(only_ours)} only melt-inference brings)")
 
 if problems:
-    for p in problems:
+    for p in dict.fromkeys(problems):
         print(f"FAIL  {p}")
     sys.exit(1)
 print("melt-inference dependency rules hold")
