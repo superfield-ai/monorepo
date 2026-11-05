@@ -34,6 +34,16 @@ The source of each candidate was read before the choice.
 - **Broken connections.** Any I/O or framing failure marks the connection broken. A broken connection is dropped, never reused.
 - **COPY.** It is refused. The connection is marked broken.
 
+## Connection settings
+
+`ConnectOptions::from_config` (`crates/melt-pg/src/config.rs`) builds the options from a `melt_core::Config`. `melt migrate` uses it. An application command that opens the same database uses it too, so the keys and their rules live in one place. `melt_pg::CONFIG_KEYS` lists the keys.
+
+- `MELT_DB_HOST`, `MELT_DB_PORT`, `MELT_DB_USER`, `MELT_DB_NAME`: required. A missing key is refused by name, in this order. An empty value counts as missing. A port that is not a number is refused.
+- `MELT_DB_PASSWORD`: the password, required unless `MELT_DB_PASSWORD_FILE` is set.
+- `MELT_DB_PASSWORD_FILE`: a file that holds the password. It wins over `MELT_DB_PASSWORD`. The password is the file's first line, as `initdb --pwfile` reads it. An unreadable file or one with no password is an error, never a fall back to `MELT_DB_PASSWORD`. It is the `_FILE` form a deploy job uses (`docs/design/new.md`).
+
+The constructor leaves `timeout` and `statement_timeout` unset. The caller sets them. `melt migrate` sets a 30 second socket timeout.
+
 ## TLS
 
 `TlsConfig::from_ca_pem` trusts exactly the certificates the caller passes as PEM. It uses `rustls` with the `ring` provider. There are no system roots. There is no switch that turns verification off. `connect_tls` sends the codec's SSLRequest. An `N` answer is an error, never a fall back to plain text. The handshake ends before the startup message. So a server with the wrong certificate never sees the password.
