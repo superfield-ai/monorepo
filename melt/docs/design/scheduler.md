@@ -129,9 +129,22 @@ The database backup. A row whose `job_type` is `melt.db_backup` (`DB_BACKUP_JOB_
 
 Grammar. `cron_expr` is `every <n>s` (aligned to the Unix epoch, 1 to 31,536,000 seconds) or `daily HH:MM` (local time in the row's offset). `timezone` is `UTC`, `Z` or a fixed offset `+HH:MM` to 14 hours. This is the grammar the retired schedule source used, moved into `melt-queue` as the one library for `next_fire_at`. Real cron expressions and named zones such as `America/New_York` are refused, never approximated. A named zone needs daylight-saving rules and a timezone database, which is not a dependency.
 
-Schema. `QUEUE_DDL` adds `cron_schedules`, its partial index on due rows, and `task_queue.created_by` by `ADD COLUMN IF NOT EXISTS`. Applying it to a database that already holds `task_queue` adds the column and keeps the rows.
+Schema. `QUEUE_DDL` adds `cron_schedules`, its partial index on due rows, `task_queue.created_by` and `task_queue.traceparent` by `ADD COLUMN IF NOT EXISTS`. Applying it to a database that already holds `task_queue` adds the columns and keeps the rows.
 
 Evidence is advisory: developer-host rootless Postgres. The defeat run `defeat_run_double_fires` puts a nonce in the key and drops the transaction and row lock through a hidden test hook, `Queue::defeat_schedule_exactly_once_for_test`. The two-replica and restart scenarios then leave two tasks for one window. An API server hosts the sweep by binding with `WorkerApiServer::bind_with_schedule_sweep`, which starts it and stops it when the server is dropped (feature `melt-scheduled-backup-hosting-and-native`). `run_sweep_loop_with_clock` and `spawn_schedule_sweep_with_clock` take the clock as an argument, and every real caller passes `wall_clock`. `the_hosted_sweep_fires_a_window_once_its_clock_passes_it` shows the hosted sweep fires a window only once its clock passes it.
+
+## Trace context on tasks
+
+One trace runs from the request or schedule that caused a task, through the queue, to the worker and its outside calls (architecture telemetry rule; `docs/design/telemetry.md`, "Workers"). The queue carries the link as a nullable `task_queue.traceparent` column: the W3C `traceparent` of the span that enqueued the task (feature `melt-queue-task-trace-context`).
+
+- `Queue::enqueue` and `Queue::enqueue_in` write `NewTask::traceparent`, which the caller sets with `NewTask::with_traceparent` from its current span, such as the API request span.
+- `Queue::enqueue_for_task` writes the caller's `traceparent` when it is well formed, such as the worker's task span. Otherwise it writes the parent task row's, read in the same query as `created_by`, so the child stays in its parent's trace.
+- The schedule sweep starts one new trace per tick. `ScheduleTick::traceparent` is the sweep span, and every task the tick fires carries it. An `on_tick` that records spans records this one.
+- `Claimed::traceparent` exposes it, and the claim reply sends it as `traceparent`. The worker starts its `worker.task` span as its child and exports it through `worker.telemetry`.
+
+A malformed value is dropped, never trusted, and never refuses the task. Only a W3C version 00 value with lowercase hex, non-zero ids and nothing after the flags passes `melt_queue::valid_traceparent`. The queue checks it on write and again on claim, so a value written around the crate is not handed out. The worker parses it once more. A task with no valid traceparent runs under a new trace with no parent. An insert with no traceparent names no `traceparent` column, so callers that set none are unchanged.
+
+Tests: `crates/melt-queue/tests/trace_context.rs` (advisory, testpg) enqueues under a span and claims it, fires a sweep and claims its tasks, enqueues children with and without a caller span, and drops malformed and planted values. `crates/melt-worker/tests/telemetry_export.rs` runs a real worker over QUIC and reads the stored `worker.task` span: its parent is the enqueuer's span, a sweep-fired task's parent is the sweep span, and a planted value starts a new trace. Defeat run: `Queue::defeat_enqueue_traceparent_for_test` drops the column from every insert, and the parent assertion fails in both files.
 
 ## Recovery acceptance
 

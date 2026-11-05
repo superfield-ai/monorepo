@@ -18,6 +18,8 @@ type R = Result<(), CaseError>;
 
 #[path = "cases_limits.rs"]
 mod cases_limits;
+#[path = "cases_network.rs"]
+mod network;
 
 const EVERY: &[&str] = &[
     CORE_PROFILE,
@@ -125,17 +127,17 @@ pub static CATALOG: &[CaseSpec] = &[
     //         `fastenv-registry-authorized-cache` to the open integrator `fastenv-seam-services`.
     gap!("image-admission-at-native-and-ci-backends", "Image admission", NATIVE_AND_CI, "fastenv-seam-services",
         "the native server admits and pins images (native_foundation::LiveImageAdmission, tests/native_seam_services.rs) but no Native provider run on a protected grant host executes this case, and no CI backend is wired to an authorized registry cache"),
-    gap!("networking-declared-paths-and-denials", "Networking", NATIVE_AND_CI, "fastenv-seam-services",
-        "the grant namespace is loopback-only and no relay exists, so worker, API, database, collector and ingress paths and their denials cannot be exercised"),
+    // Plan: fastenv-native-service-case-bodies-network-and-volumes. Body in cases_network.rs.
+    run!("networking-declared-paths-and-denials", "Networking", CaseKind::Positive, NATIVE_AND_CI, true, network::declared_paths_and_denials),
     // Plan: fastenv-native-foundation-conformance
     // Status: reassigned from the merged `fastenv-runtime-storage-quota` to the open integrator
     //         `fastenv-seam-services`. Every gap owner is held to `foundation::ACTIVE_OWNERS` by a test.
     // Plan: fastenv-native-service-profile-proven
     // Status: the former `storage-volumes-fencing-and-hard-quota` row, split on 5 November 2026.
     //         Fencing is required by every native profile and `ci-isolated`. Hard quota is not
-    //         required by `native-service`. Both rows stay not covered.
-    gap!("storage-volumes-and-writer-fencing", "Storage", NATIVE_AND_CI, "fastenv-seam-services",
-        "the native server attaches and fences operator volumes (tests/native_seam_services.rs), but no Native provider run on a protected grant host executes this case"),
+    //         required by `native-service`. Hard quota stays not covered.
+    // Plan: fastenv-native-service-case-bodies-network-and-volumes. Body in cases_network.rs.
+    run!("storage-volumes-and-writer-fencing", "Storage", CaseKind::Positive, NATIVE_AND_CI, true, network::volumes_and_writer_fencing),
     gap!("storage-hard-quota", "Storage", HARD_QUOTA, "fastenv-seam-services",
         "no hard storage quota is proven for a job's persistent volumes, and no Native provider run on a protected grant host executes this case"),
     // Plan: fastenv-native-service-case-bodies-limits-and-inventories. Body and its not-covered reason: cases_limits.rs.

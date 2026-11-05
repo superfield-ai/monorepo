@@ -1067,6 +1067,7 @@ impl WorkerApiHandler {
                         "attempt": task.attempt,
                         "max_attempts": task.max_attempts,
                         "token": task.token,
+                        "traceparent": task.traceparent,
                     }
                 }),
             ),
