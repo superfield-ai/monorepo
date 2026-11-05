@@ -2015,6 +2015,7 @@ pub(crate) mod tests {
         pki: Pki,
         stb: Stub,
         client_id: Option<Identity>,
+        provider: FixtureProvider,
         spec_path: PathBuf,
         spec: crate::deploy::Spec,
     }
@@ -2027,7 +2028,7 @@ pub(crate) mod tests {
             std::fs::write(dir.0.join("fastenv.token"), "job-token\n").unwrap();
             let provider = FixtureProvider::new();
             provider.set_relay(&[], &[("hc", 9100, &["/healthz"])]);
-            serve(&dir.0.join("fastenv.sock"), Arc::new(provider)).unwrap();
+            serve(&dir.0.join("fastenv.sock"), Arc::new(provider.clone())).unwrap();
             let pki = Pki::new();
             let (server_id, ctrl) = (pki.issue("server"), pki.issue("controller"));
             let stb = stub(&pki, &ctrl, &server_id);
@@ -2045,6 +2046,7 @@ pub(crate) mod tests {
                 pki,
                 stb,
                 client_id: Some(ctrl),
+                provider,
                 spec_path,
                 spec,
             }
@@ -2327,6 +2329,16 @@ pub(crate) mod tests {
         }
         // A deploy that kept its loop running is asked to stop, so no process outlives the test.
         crate::native_deploy::stop(&r.spec).unwrap();
+        // The deploy step was the real `melt deploy` process: the provider received the unscaled service, and never
+        // a scaled one.
+        if out.is_ok() {
+            let services = r.provider.services();
+            assert!(services.iter().any(|s| s == "api"), "{kind}: {services:?}");
+            assert!(
+                !services.iter().any(|s| s.starts_with("render")),
+                "{kind}: {services:?}"
+            );
+        }
         out.map(|()| passed)
     }
 
