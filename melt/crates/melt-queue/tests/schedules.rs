@@ -448,7 +448,10 @@ fn the_hosted_sweep_fires_a_window_once_its_clock_passes_it() {
     now.store(DUE + 1, Ordering::SeqCst);
     let end = Instant::now() + Duration::from_secs(20);
     while env.window_tasks(&id, DUE) == 0 {
-        assert!(Instant::now() < end, "the hosted sweep never fired the window");
+        assert!(
+            Instant::now() < end,
+            "the hosted sweep never fired the window"
+        );
         std::thread::sleep(Duration::from_millis(20));
     }
     // More ticks at the same clock add nothing.

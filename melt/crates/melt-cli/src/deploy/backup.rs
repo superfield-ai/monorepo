@@ -26,7 +26,9 @@ use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::sync::Arc;
 
-use melt_worker::{Api, Cancel, Handler, Outcome, PayloadOut, Shutdown, Task, Worker, WorkerConfig};
+use melt_worker::{
+    Api, Cancel, Handler, Outcome, PayloadOut, Shutdown, Task, Worker, WorkerConfig,
+};
 use serde_json::{json, Value};
 
 use super::snapshot::{self, Kind, NativeTools, Tools, KIND_BACKUP};

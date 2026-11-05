@@ -389,11 +389,7 @@ impl WorkerApiHandler {
         interval: Duration,
         stop: Arc<AtomicBool>,
     ) -> Result<std::thread::JoinHandle<()>, QueueError> {
-        self.spawn_schedule_sweep_with_clock(
-            interval,
-            stop,
-            Arc::new(crate::schedules::wall_clock),
-        )
+        self.spawn_schedule_sweep_with_clock(interval, stop, Arc::new(crate::schedules::wall_clock))
     }
 
     /// [`WorkerApiHandler::spawn_schedule_sweep`] with the clock as an argument. Every real caller passes
@@ -1889,8 +1885,7 @@ impl WorkerApiServer {
         interval: Duration,
         clock: crate::schedules::SweepClock,
     ) -> Result<WorkerApiServer, QuicError> {
-        crate::schedules::check_interval(interval)
-            .map_err(|e| QuicError::Config(e.to_string()))?;
+        crate::schedules::check_interval(interval).map_err(|e| QuicError::Config(e.to_string()))?;
         let mut server = WorkerApiServer::bind(addr, identity, trust, Arc::clone(&handler))?;
         let stop = Arc::new(AtomicBool::new(false));
         let thread = handler

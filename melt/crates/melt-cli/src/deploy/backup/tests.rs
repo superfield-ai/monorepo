@@ -617,7 +617,10 @@ fn hosted_run(env: &Env, defeat: HostDefeat) -> HostedRun {
 fn a_hosted_worker_and_the_api_server_sweep_take_a_scheduled_verified_backup() {
     let env = Env::new("hosted", 7);
     let run = hosted_run(&env, HostDefeat::default());
-    assert_eq!(run.tasks_before_window, 0, "a window fired before it was due");
+    assert_eq!(
+        run.tasks_before_window, 0,
+        "a window fired before it was due"
+    );
     assert_eq!(run.status, "completed", "{:?}", run.last_error);
     assert_eq!(run.created_by.as_deref(), Some("operator-a"));
     assert!(run.report.registered, "{:?}", run.report);
@@ -685,10 +688,7 @@ fn native_provider(
     serve(&env.dir.join("fastenv.sock"), Arc::new(provider.clone())).unwrap();
     let seen = Arc::new(Mutex::new(Vec::new()));
     let (p, snaps, log) = (provider.clone(), env.snaps(), Arc::clone(&seen));
-    let (host, password) = (
-        env.data.host().to_string(),
-        env.data.password().to_string(),
-    );
+    let (host, password) = (env.data.host().to_string(), env.data.password().to_string());
     std::thread::spawn(move || {
         let mut ended: HashMap<String, usize> = HashMap::new();
         while !stop.load(Ordering::SeqCst) {
@@ -715,9 +715,10 @@ fn native_provider(
                 assert_eq!(spec["network"]["egress"], json!(["db"]));
                 let program = cmd[0].rsplit('/').next().unwrap().to_string();
                 let r = run_real_tool(&snaps, &host, &password, &cmd, &program, false);
-                log.lock()
-                    .unwrap()
-                    .push(format!("{program}: {}", if r.is_ok() { "ok" } else { "failed" }));
+                log.lock().unwrap().push(format!(
+                    "{program}: {}",
+                    if r.is_ok() { "ok" } else { "failed" }
+                ));
                 p.finish("db-snapshot", if r.is_ok() { 0 } else { 1 });
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
@@ -755,7 +756,9 @@ fn melt_deploy_backup_on_a_native_spec_takes_a_verified_backup() {
     let label = &new[0];
     assert!(label.starts_with("r1-backup-"), "{label}");
     assert!(
-        text.contains(&format!("backup {label}: taken, and restored into a scratch database")),
+        text.contains(&format!(
+            "backup {label}: taken, and restored into a scratch database"
+        )),
         "{text}"
     );
     let record = env.record(label);

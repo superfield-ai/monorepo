@@ -814,11 +814,9 @@ fn worker_api(
         let path = get(k)?;
         fs::read(&path).map_err(|e| format!("{k}: cannot read {path}: {e}"))
     };
-    let identity = melt_quic::Identity::from_pem(
-        &read(WORKER_API_KEYS[2])?,
-        &read(WORKER_API_KEYS[3])?,
-    )
-    .map_err(|e| format!("worker certificate: {e}"))?;
+    let identity =
+        melt_quic::Identity::from_pem(&read(WORKER_API_KEYS[2])?, &read(WORKER_API_KEYS[3])?)
+            .map_err(|e| format!("worker certificate: {e}"))?;
     let trust = melt_quic::Trust::from_ca_pem(&read(WORKER_API_KEYS[4])?)
         .map_err(|e| format!("worker trust: {e}"))?;
     let server_name = c
