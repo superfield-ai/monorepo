@@ -11,16 +11,21 @@
 //! encoded request, and the client adds the real key as a sensitive header.
 //!
 //! Batches use the default Message Batches methods of [`Provider`] over this codec's single-call bodies: rig has no
-//! batch support. Citations are not declared: rig's decoding of non-streaming citations was not verified, so a
+//! batch support. Base64 PDF documents go through rig's `DocumentSourceKind::Base64` with `DocumentMediaType::PDF`,
+//! which its Anthropic codec writes as a base64 document block. Citations are not declared: rig's decoding of non-streaming citations was not verified, so a
 //! citations request is refused with `UnsupportedMode`.
 
-use rig_core::completion::message::{Document as RigDocument, DocumentData, Message, UserContent};
+use rig_core::completion::message::{
+    Document as RigDocument, DocumentData, DocumentMediaType as RigMediaType, DocumentSourceKind,
+    Message, UserContent,
+};
 use rig_core::completion::{CompletionRequest, CompletionResponse, FinishReason};
 use rig_core::message::AssistantContent;
 use rig_core::providers::anthropic::{AnthropicConfig, Messages};
 use rig_core::wire::{decode_reply, Body, Mode, Wire, WireFrame};
 
 use crate::accounting::Usage;
+use crate::document::{DocumentMediaType, DocumentSource, MESSAGES_DOCUMENT_LIMITS};
 use crate::error::InferenceError;
 use crate::provider::{Auth, Capabilities, Decoded, Provider, WireRequest};
 use crate::request::{InferenceRequest, RequestMode};
@@ -47,9 +52,18 @@ impl RigProvider {
             .documents
             .iter()
             .map(|d| {
+                let (data, media_type) = match &d.source {
+                    DocumentSource::Text(t) => (DocumentData::Text(t.clone()), None),
+                    DocumentSource::Base64 { media_type, data } => (
+                        DocumentData::File(DocumentSourceKind::Base64(data.clone())),
+                        Some(match media_type {
+                            DocumentMediaType::Pdf => RigMediaType::PDF,
+                        }),
+                    ),
+                };
                 UserContent::Document(RigDocument {
-                    data: DocumentData::Text(d.text.clone()),
-                    media_type: None,
+                    data,
+                    media_type,
                     additional_params: d.title.as_ref().map(|t| serde_json::json!({ "title": t })),
                 })
             })
@@ -115,6 +129,7 @@ impl Provider for RigProvider {
             structured: true,
             citations: false,
             batches: true,
+            base64_documents: Some(MESSAGES_DOCUMENT_LIMITS),
         }
     }
 

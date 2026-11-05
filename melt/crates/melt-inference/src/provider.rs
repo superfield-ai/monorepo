@@ -14,6 +14,7 @@ use serde_json::Value;
 
 use crate::accounting::Usage;
 use crate::citations::{Citation, CitationLocation};
+use crate::document::DocumentLimits;
 use crate::error::InferenceError;
 use crate::request::InferenceRequest;
 use crate::stop::StopReason;
@@ -34,6 +35,9 @@ pub struct Capabilities {
     pub structured: bool,
     pub citations: bool,
     pub batches: bool,
+    /// Base64 documents and the provider's published limits on them. `None` refuses a base64 document with
+    /// `InferenceError::UnsupportedDocument` before anything is reserved or sent.
+    pub base64_documents: Option<DocumentLimits>,
 }
 
 /// A request ready for the transport. `path` is joined to the client's base URL. `headers` never carries the key:

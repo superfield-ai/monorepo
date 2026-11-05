@@ -9,6 +9,7 @@
 use serde::Serialize;
 use serde_json::Value;
 
+use crate::document::{DocumentSource, MESSAGES_DOCUMENT_LIMITS};
 use crate::error::InferenceError;
 use crate::provider::{
     decode_messages, malformed, Auth, Capabilities, Decoded, Provider, WireRequest,
@@ -39,7 +40,7 @@ struct Message<'a> {
 #[serde(tag = "type", rename_all = "snake_case")]
 enum Part<'a> {
     Document {
-        source: TextSource<'a>,
+        source: Source<'a>,
         #[serde(skip_serializing_if = "Option::is_none")]
         title: Option<&'a str>,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -50,12 +51,18 @@ enum Part<'a> {
     },
 }
 
+/// A document's source: its text, or base64 bytes with their media type.
 #[derive(Serialize)]
-struct TextSource<'a> {
-    #[serde(rename = "type")]
-    kind: &'static str,
-    media_type: &'static str,
-    data: &'a str,
+#[serde(tag = "type", rename_all = "snake_case")]
+enum Source<'a> {
+    Text {
+        media_type: &'static str,
+        data: &'a str,
+    },
+    Base64 {
+        media_type: &'static str,
+        data: &'a str,
+    },
 }
 
 #[derive(Serialize)]
@@ -87,6 +94,7 @@ impl Provider for ReferenceProvider {
             structured: true,
             citations: true,
             batches: true,
+            base64_documents: Some(MESSAGES_DOCUMENT_LIMITS),
         }
     }
 
@@ -100,10 +108,15 @@ impl Provider for ReferenceProvider {
             .documents
             .iter()
             .map(|d| Part::Document {
-                source: TextSource {
-                    kind: "text",
-                    media_type: "text/plain",
-                    data: &d.text,
+                source: match &d.source {
+                    DocumentSource::Text(t) => Source::Text {
+                        media_type: "text/plain",
+                        data: t,
+                    },
+                    DocumentSource::Base64 { media_type, data } => Source::Base64 {
+                        media_type: media_type.as_str(),
+                        data,
+                    },
                 },
                 title: d.title.as_deref(),
                 citations: cite.then_some(Enabled { enabled: true }),
