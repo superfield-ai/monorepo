@@ -49,7 +49,10 @@ fn main() {
                 .to_string()
         });
         let mut out = stdout.lock();
-        if writeln!(out, "{}", reply.trim_end()).and_then(|()| out.flush()).is_err() {
+        if writeln!(out, "{}", reply.trim_end())
+            .and_then(|()| out.flush())
+            .is_err()
+        {
             break;
         }
     }

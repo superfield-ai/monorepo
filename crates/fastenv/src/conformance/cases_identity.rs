@@ -53,7 +53,8 @@ const DEPLOYMENT: &str = "conformance";
 pub trait IdentityControl {
     /// Start a process of its own enrolled as the host controller `principal`, holding a root token
     /// for `grant`. An `Err` names what the host lacks.
-    fn principal(&self, principal: &str, grant: &Grant) -> Result<Box<dyn PrincipalClient>, String>;
+    fn principal(&self, principal: &str, grant: &Grant)
+        -> Result<Box<dyn PrincipalClient>, String>;
     /// Remove `principal`'s enrollment. Its tokens then name a principal the gate does not know.
     fn unenroll(&self, principal: &str);
     /// Send `line` exactly as given, on a fresh connection from the harness's own process.
@@ -207,7 +208,13 @@ fn job_grant(ctx: &Ctx, service: &str, digest: &str) -> Grant {
         ),
         envelope(&s, service, Some(1), None, Mutation::Prepare),
         envelope(&s, service, Some(1), Some(&inc), Mutation::Activate),
-        envelope(&s, service, Some(1), Some(&inc), Mutation::Stop { grace_secs: 1 }),
+        envelope(
+            &s,
+            service,
+            Some(1),
+            Some(&inc),
+            Mutation::Stop { grace_secs: 1 },
+        ),
         envelope(&s, service, Some(1), Some(&inc), Mutation::Remove),
         snapshot_q(service),
         events_q(service),
@@ -297,7 +304,10 @@ fn run_job(
         ),
     )?;
     need_ok(ctx, &r, &format!("{}: create {service}", p.name()))?;
-    let r = send_held(p, &envelope(&session, service, Some(1), None, Mutation::Prepare))?;
+    let r = send_held(
+        p,
+        &envelope(&session, service, Some(1), None, Mutation::Prepare),
+    )?;
     let inc = need_ok(ctx, &r, &format!("{}: prepare {service}", p.name()))?
         .get("incarnation")
         .and_then(Value::as_str)
@@ -329,7 +339,13 @@ fn end_job(p: &dyn PrincipalClient, j: &Job) {
         Some(&j.inc),
         Mutation::Stop { grace_secs: 1 },
     ));
-    let _ = p.send_held(&envelope(s, &j.service, Some(1), Some(&j.inc), Mutation::Remove));
+    let _ = p.send_held(&envelope(
+        s,
+        &j.service,
+        Some(1),
+        Some(&j.inc),
+        Mutation::Remove,
+    ));
 }
 
 fn lifecycle_of(reply: &Value, service: &str) -> Option<String> {
@@ -371,8 +387,16 @@ pub(super) fn grant_isolation(ctx: &Ctx) -> R {
     let id = ctx.identity()?;
     let t = short();
     let (sa, sb) = (format!("gi-a-{t}"), format!("gi-b-{t}"));
-    let a = principal(id, &format!("gi-a-{t}"), &job_grant(ctx, &sa, PINNED_DIGEST))?;
-    let b = principal(id, &format!("gi-b-{t}"), &job_grant(ctx, &sb, PINNED_DIGEST))?;
+    let a = principal(
+        id,
+        &format!("gi-a-{t}"),
+        &job_grant(ctx, &sa, PINNED_DIGEST),
+    )?;
+    let b = principal(
+        id,
+        &format!("gi-b-{t}"),
+        &job_grant(ctx, &sb, PINNED_DIGEST),
+    )?;
     let ja = run_job(ctx, &*a, &sa, PINNED_DIGEST)?;
     let jb = match run_job(ctx, &*b, &sb, PINNED_DIGEST) {
         Ok(j) => j,
@@ -406,28 +430,62 @@ fn isolation_checks(
     for (p, other) in [(b, ja), (a, jb)] {
         let who = p.name();
         let r = send(p, &snapshot_q(&other.service))?;
-        need_denied(ctx, &r, "scope-denied", &format!("{who} reading {}", other.service))?;
+        need_denied(
+            ctx,
+            &r,
+            "scope-denied",
+            &format!("{who} reading {}", other.service),
+        )?;
         let r = send(p, &events_q(&other.service))?;
-        need_denied(ctx, &r, "scope-denied", &format!("{who} opening the events of {}", other.service))?;
+        need_denied(
+            ctx,
+            &r,
+            "scope-denied",
+            &format!("{who} opening the events of {}", other.service),
+        )?;
         let r = send(p, &logs_q(&other.inc))?;
-        need_denied(ctx, &r, "scope-denied", &format!("{who} opening the logs of {}", other.inc))?;
+        need_denied(
+            ctx,
+            &r,
+            "scope-denied",
+            &format!("{who} opening the logs of {}", other.inc),
+        )?;
     }
     // Neither grant changes the other's service or incarnation, by its scope or under its own.
     let s = fresh_uuid().unwrap();
     let stop = Mutation::Stop { grace_secs: 1 };
-    let r = send(b, &envelope(&s, &ja.service, Some(1), Some(&ja.inc), stop.clone()))?;
-    need_denied(ctx, &r, "scope-denied", "a stop of the other grant's incarnation in its scope")?;
+    let r = send(
+        b,
+        &envelope(&s, &ja.service, Some(1), Some(&ja.inc), stop.clone()),
+    )?;
+    need_denied(
+        ctx,
+        &r,
+        "scope-denied",
+        "a stop of the other grant's incarnation in its scope",
+    )?;
     let r = send(b, &envelope(&s, &jb.service, Some(1), Some(&ja.inc), stop))?;
     ctx.check(succeeded(&r).is_none(), || {
         format!("a stop naming the other grant's incarnation under its own scope succeeded: {r}")
     })?;
     let r = send(
         b,
-        &envelope(&s, &ja.service, None, None, Mutation::Create {
-            spec: job_spec(ctx, image(PINNED_DIGEST)),
-        }),
+        &envelope(
+            &s,
+            &ja.service,
+            None,
+            None,
+            Mutation::Create {
+                spec: job_spec(ctx, image(PINNED_DIGEST)),
+            },
+        ),
     )?;
-    need_denied(ctx, &r, "scope-denied", "a create in the other grant's service")?;
+    need_denied(
+        ctx,
+        &r,
+        "scope-denied",
+        "a create in the other grant's service",
+    )?;
     // The other grant's job is untouched.
     let r = send(a, &snapshot_q(&ja.service))?;
     ctx.check(
@@ -446,7 +504,7 @@ fn isolation_checks(
         )
     })?;
     for k in ["user", "mnt"] {
-        ctx.check(na.get(k).is_some() && na.get(k) != host.get(k), || {
+        ctx.check(na.contains_key(k) && na.get(k) != host.get(k), || {
             format!("the job's {k} namespace is the host's: {:?}", na.get(k))
         })?;
     }
@@ -497,17 +555,33 @@ fn authorization_checks(
     let s = fresh_uuid().unwrap();
     let r = send(
         a,
-        &envelope(&s, other, None, None, Mutation::Create {
-            spec: job_spec(ctx, image(PINNED_DIGEST)),
-        }),
+        &envelope(
+            &s,
+            other,
+            None,
+            None,
+            Mutation::Create {
+                spec: job_spec(ctx, image(PINNED_DIGEST)),
+            },
+        ),
     )?;
-    need_denied(ctx, &r, "scope-denied", "a create outside the grant's scope")?;
+    need_denied(
+        ctx,
+        &r,
+        "scope-denied",
+        "a create outside the grant's scope",
+    )?;
 
     // Unknown callers: no token, a forged token, a token copied to another process.
     let mut line = snapshot_q(own);
     let r = id.send_from_harness(&line).map_err(transport)?;
     need_denied(ctx, &r, "token-missing", "a line with no token")?;
-    line["token"] = json!(format!("fe1.{}.{}.{}", short(), "00".repeat(8), "00".repeat(32)));
+    line["token"] = json!(format!(
+        "fe1.{}.{}.{}",
+        short(),
+        "00".repeat(8),
+        "00".repeat(32)
+    ));
     let r = id.send_from_harness(&line).map_err(transport)?;
     ctx.check(
         denied_as(&r, "token-invalid") || denied_as(&r, "token-audience-mismatch"),
@@ -515,7 +589,12 @@ fn authorization_checks(
     )?;
     line["token"] = json!(a.token());
     let r = id.send_from_harness(&line).map_err(transport)?;
-    need_denied(ctx, &r, "token-audience-mismatch", "a token presented by another process")?;
+    need_denied(
+        ctx,
+        &r,
+        "token-audience-mismatch",
+        "a token presented by another process",
+    )?;
 
     // An unenrolled principal: admitted while enrolled, denied once its enrollment is gone.
     let gone_name = format!("az-u-{t}");
@@ -529,17 +608,25 @@ fn authorization_checks(
     ctx.check(refusal(&r).is_some(), || {
         format!("an unenrolled principal was admitted: {r}")
     })?;
-    need_denied(ctx, &r, "token-audience-mismatch", "an unenrolled principal")?;
+    need_denied(
+        ctx,
+        &r,
+        "token-audience-mismatch",
+        "an unenrolled principal",
+    )?;
     drop(gone);
 
     // A wider child grant is refused; a narrower one is issued (the control).
-    let delegate = |g: &Grant, ttl_ms: u64| {
-        json!({"op": "delegate_token", "principal": a.name(), "grant": g, "ttl_ms": ttl_ms})
-    };
+    let delegate = |g: &Grant, ttl_ms: u64| json!({"op": "delegate_token", "principal": a.name(), "grant": g, "ttl_ms": ttl_ms});
     let mut wider = grant.clone();
     wider.services.insert(other.to_owned());
     let r = send(a, &delegate(&wider, 60_000))?;
-    need_denied(ctx, &r, "grant-wider-than-parent", "a child grant wider than its parent")?;
+    need_denied(
+        ctx,
+        &r,
+        "grant-wider-than-parent",
+        "a child grant wider than its parent",
+    )?;
     let narrow = covering(&[snapshot_q(own)]);
     let r = send(a, &delegate(&narrow, 60_000))?;
     let child = r.pointer("/result/token").and_then(Value::as_str);
@@ -567,19 +654,39 @@ fn authorization_checks(
 
     // A foreign incarnation: another principal whose grant names the same service still cannot
     // read or stop this principal's incarnation. The journal, not the line, says whose it is.
-    let f = principal(id, &format!("az-f-{t}"), &job_grant(ctx, own, PINNED_DIGEST))?;
+    let f = principal(
+        id,
+        &format!("az-f-{t}"),
+        &job_grant(ctx, own, PINNED_DIGEST),
+    )?;
     let r = send(&*f, &logs_q(&job.inc))?;
-    need_denied(ctx, &r, "scope-denied", "a log stream of a foreign incarnation")?;
+    need_denied(
+        ctx,
+        &r,
+        "scope-denied",
+        "a log stream of a foreign incarnation",
+    )?;
     let r = send(
         &*f,
-        &envelope(&s, own, Some(1), Some(&job.inc), Mutation::Stop { grace_secs: 1 }),
+        &envelope(
+            &s,
+            own,
+            Some(1),
+            Some(&job.inc),
+            Mutation::Stop { grace_secs: 1 },
+        ),
     )?;
     ctx.check(succeeded(&r).is_none(), || {
         format!("a stop of a foreign incarnation succeeded: {r}")
     })?;
     // A read stream outside the scope.
     let r = send(&*f, &events_q(other))?;
-    need_denied(ctx, &r, "scope-denied", "an event stream outside the grant's scope")?;
+    need_denied(
+        ctx,
+        &r,
+        "scope-denied",
+        "an event stream outside the grant's scope",
+    )?;
     // The incarnation is untouched.
     let r = send(a, &snapshot_q(own))?;
     ctx.check(lifecycle_of(&r, own).as_deref() == Some("running"), || {
@@ -628,9 +735,15 @@ fn image_checks(
 ) -> R {
     let s = fresh_uuid().unwrap();
     let create = |service: &str, img: Value| {
-        let mut line = envelope(&s, service, None, None, Mutation::Create {
-            spec: job_spec(ctx, image(PINNED_DIGEST)),
-        });
+        let mut line = envelope(
+            &s,
+            service,
+            None,
+            None,
+            Mutation::Create {
+                spec: job_spec(ctx, image(PINNED_DIGEST)),
+            },
+        );
         line["body"]["spec"]["image"] = img;
         line
     };
@@ -652,9 +765,18 @@ fn image_checks(
     need_denied(ctx, &r, "not-granted", "a digest outside the grant")?;
     // A warm digest is not permission: another grant that does not name it is refused, although the
     // first grant's job is running from it.
-    let b = principal(id, &format!("im-b-{t}"), &job_grant(ctx, other, OTHER_DIGEST))?;
+    let b = principal(
+        id,
+        &format!("im-b-{t}"),
+        &job_grant(ctx, other, OTHER_DIGEST),
+    )?;
     let r = send(&*b, &create(other, json!(image(PINNED_DIGEST))))?;
-    need_denied(ctx, &r, "not-granted", "a warm digest the grant does not name")?;
+    need_denied(
+        ctx,
+        &r,
+        "not-granted",
+        "a warm digest the grant does not name",
+    )?;
     let r = send(&*b, &snapshot_q(other))?;
     ctx.check(lifecycle_of(&r, other).is_none(), || {
         format!("a refused create left a service behind: {r}")
@@ -677,13 +799,23 @@ fn image_checks(
     end_job(&*r_ok, &j);
     // A digest the registry does not serve is refused at prepare, after the gate admitted it.
     let svc = format!("{other}-n");
-    let n = principal(id, &format!("im-n-{t}"), &job_grant(ctx, &svc, OTHER_DIGEST))?;
+    let n = principal(
+        id,
+        &format!("im-n-{t}"),
+        &job_grant(ctx, &svc, OTHER_DIGEST),
+    )?;
     let s = fresh_uuid().unwrap();
     let r = send(
         &*n,
-        &envelope(&s, &svc, None, None, Mutation::Create {
-            spec: job_spec(ctx, image(OTHER_DIGEST)),
-        }),
+        &envelope(
+            &s,
+            &svc,
+            None,
+            None,
+            Mutation::Create {
+                spec: job_spec(ctx, image(OTHER_DIGEST)),
+            },
+        ),
     )?;
     need_ok(ctx, &r, "create with an unserved digest")?;
     let r = send(&*n, &envelope(&s, &svc, Some(1), None, Mutation::Prepare))?;

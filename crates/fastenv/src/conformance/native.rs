@@ -634,7 +634,11 @@ impl Drop for LineClient {
 }
 
 /// Open the write end of `fifo` once its reader has opened it, within `limit`.
-fn open_fifo_writer(fifo: &Path, child: &mut Child, limit: Duration) -> Result<std::fs::File, String> {
+fn open_fifo_writer(
+    fifo: &Path,
+    child: &mut Child,
+    limit: Duration,
+) -> Result<std::fs::File, String> {
     use std::os::unix::fs::OpenOptionsExt;
     let deadline = Instant::now() + limit;
     loop {
@@ -664,7 +668,11 @@ fn open_fifo_writer(fifo: &Path, child: &mut Child, limit: Duration) -> Result<s
 }
 
 impl IdentityControl for NativeHarness {
-    fn principal(&self, principal: &str, grant: &Grant) -> Result<Box<dyn PrincipalClient>, String> {
+    fn principal(
+        &self,
+        principal: &str,
+        grant: &Grant,
+    ) -> Result<Box<dyn PrincipalClient>, String> {
         let client = self.client.as_ref().ok_or(
             "no fastenv-line-client binary was named (NativeOptions::client), so no other principal can send from a process of its own",
         )?;

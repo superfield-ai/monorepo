@@ -347,9 +347,7 @@ fn defeat_a_tampered_receipt_or_a_swapped_subject_is_refused_at_grant_tier() {
 use std::sync::Mutex;
 
 use fastenv::backend::{Backend, ImageRef};
-use fastenv::conformance::cases_identity::{
-    IdentityControl, PrincipalClient, PINNED_DIGEST,
-};
+use fastenv::conformance::cases_identity::{IdentityControl, PrincipalClient, PINNED_DIGEST};
 use fastenv::conformance::Harness;
 use fastenv::socket_grant::Grant;
 use serde_json::Value;
@@ -476,7 +474,11 @@ impl PrincipalClient for Rewriting {
 }
 
 impl IdentityControl for Defeated<'_> {
-    fn principal(&self, principal: &str, grant: &Grant) -> Result<Box<dyn PrincipalClient>, String> {
+    fn principal(
+        &self,
+        principal: &str,
+        grant: &Grant,
+    ) -> Result<Box<dyn PrincipalClient>, String> {
         let mut grant = grant.clone();
         if self.d == Defeat::ShareGrants {
             let mut u = self.union.lock().unwrap();
@@ -528,7 +530,11 @@ fn defeated_outcome(h: &NativeHarness, d: Defeat, id: &str) -> Outcome {
 #[test]
 fn defeat_an_unenrolled_principal_admitted_fails_the_authorization_case() {
     let Some(h) = start() else { return };
-    match defeated_outcome(&h, Defeat::KeepEnrollment, "authorization-enrolled-principals") {
+    match defeated_outcome(
+        &h,
+        Defeat::KeepEnrollment,
+        "authorization-enrolled-principals",
+    ) {
         Outcome::Failed { reason } => assert!(
             reason.contains("an unenrolled principal was admitted"),
             "{reason}"
@@ -542,7 +548,10 @@ fn defeat_a_job_seeing_another_grants_state_fails_the_grant_isolation_case() {
     let Some(h) = start() else { return };
     match defeated_outcome(&h, Defeat::ShareGrants, "grant-isolation") {
         Outcome::Failed { reason } => {
-            assert!(reason.contains("was not refused as scope-denied"), "{reason}")
+            assert!(
+                reason.contains("was not refused as scope-denied"),
+                "{reason}"
+            )
         }
         other => panic!("the defeat was not detected: {other:?}"),
     }
@@ -551,7 +560,11 @@ fn defeat_a_job_seeing_another_grants_state_fails_the_grant_isolation_case() {
 #[test]
 fn defeat_an_unpinned_image_admitted_fails_the_image_admission_case() {
     let Some(h) = start() else { return };
-    match defeated_outcome(&h, Defeat::AdmitUnpinned, "image-admission-at-native-and-ci-backends") {
+    match defeated_outcome(
+        &h,
+        Defeat::AdmitUnpinned,
+        "image-admission-at-native-and-ci-backends",
+    ) {
         Outcome::Failed { reason } => {
             assert!(reason.contains("an unpinned image"), "{reason}")
         }
