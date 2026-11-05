@@ -107,6 +107,10 @@ Refusal before publication. `check_kind`, `check_intent` and `check_intents` ref
 
 Owner decisions open and recorded: (1) The wiring of sources into `melt deploy` (config syntax, who owns the listener and secret storage) belongs to `deploy.md` and is not built. (2) A real database-event feed over Postgres (`LISTEN` plus a durable events table) and a QUIC webhook ingress are not built. The `EventFeed` trait is the seam. (3) Real-process acceptance of these sources belongs to no feature yet.
 
+## Enqueue in the caller's transaction
+
+Feature `melt-queue-enqueue-in-caller-tx`. `Queue::enqueue` takes its own pooled connection and commits alone. An app that writes its own rows and the tasks that work on them calls `Queue::enqueue_in(&mut tx, &task)` inside `melt_pg::Connection::transaction` instead, so the rows and the tasks commit together or roll back together. A fault between the two can no longer leave rows with no task or a task with no rows. Both calls run one private implementation (`enqueue_with` in `crates/melt-queue/src/lib.rs`): the same validation, the same payload denylist, and the same `(agent_type, idempotency_key)` dedupe. A key already enqueued earlier in the same transaction returns that task with `created: false`. The notify comes from the `task_queue_notify` trigger, which fires inside the caller's transaction. Postgres delivers a `NOTIFY` only when its transaction commits, so a rolled-back transaction leaves no task and wakes no worker. The connection is the caller's app-role connection in the API server. A worker still holds no database credentials. Evidence in `crates/melt-queue/tests/enqueue_in_tx.rs`: commit, rollback after an injected fault, and one task for a key used twice in one transaction. Defeat run: an `enqueue_in` that takes its own connection fails the rollback test.
+
 ## Recurring schedules
 
 Code: `crates/melt-queue/src/schedules.rs`, and `WorkerApiHandler::spawn_schedule_sweep` in `crates/melt-queue/src/api.rs`. Tests: `crates/melt-queue/tests/schedules.rs` (real Postgres through `melt_runtime::testpg`, advisory) and `deploy_creates_no_schedule` in `crates/melt-cli/tests/deploy.rs`. Blueprint rules: TQ-P-006, TQ-D-008, TQ-D-010, TQ-D-011, TQ-X-007.
@@ -284,6 +288,7 @@ Tests: `crates/melt-quic/tests/quic.rs` (`streamed_body_over_default_cap_reaches
 | Launcher and queue adapters, one loop       | Built in `melt-cli`, run by `melt deploy` for `scale`, advisory | See "The launcher and queue adapters, as implemented". Native incarnation delivery and job root mounts are unsupported |
 | Schedule, webhook, database-event sources   | Library built (`event_sources.rs`), advisory | Unsupported kind, named timezone, cron, unauthenticated source: refused before publication. Not wired to any timer, listener or `melt deploy` |
 | Source idempotency and authentication       | Library built, advisory                  | One queued task per source key. Bad HMAC or wrong feed identity enqueues nothing        |
+| Enqueue in the caller's transaction         | Built, tested on Postgres                | A rolled-back transaction leaves no task and no notify. Validation refusals are those of `enqueue` |
 | Stable idempotency key and fence on `Task`  | Built, tested on Postgres                | Same key on every attempt, fence rises per claim. Only a destination that uses them is protected |
 | Destination dedupe and stale-writer refusal | Fixture only (`tests/effects.rs`)        | The application owns it. A destination without key or fence compare repeats effects   |
 | Recovery after controller or service death  | Fixture tier, advisory (`tests/scheduler_recovery.rs`) | Real containers, real Postgres queue and real-process restarts not observed: unsupported, not passed |
