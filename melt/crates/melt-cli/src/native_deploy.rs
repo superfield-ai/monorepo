@@ -223,10 +223,33 @@ fn map_as(
         let kind = if section == "jobs" { "job" } else { "service" };
         refuse("profile", &format!("a native {kind} names its profile"));
     }
+    // A fastenv server admits no workload without a disk and a cpu bound (`unbounded-limit` at prepare). Refuse
+    // here, at plan time, by the spec field to set (`docs/design/deploy.md`, "Native resource bounds").
+    if w.native.disk_mb.is_none() {
+        refuse(
+            "limits.disk_mb",
+            "a native workload declares its disk bound in MiB; the provider admits no workload without one",
+        );
+    }
+    if w.cpu_millis.is_none() {
+        refuse(
+            "limits.cpu_millis",
+            "a native workload declares its cpu bound in thousandths of a cpu; the provider admits no workload without one",
+        );
+    }
     let image = melt_runtime::ImageRef::parse(&w.image).ok();
     let (Some(image), true) = (image, no.is_empty()) else {
         return Err(no);
     };
+    let (mut cpus, mut disk_bytes) = (
+        w.cpu_millis.map(|m| m as f64 / 1000.0),
+        w.native.disk_mb.map(|m| m.saturating_mul(MIB)),
+    );
+    // DEFEAT HOOK (test build only): drop the disk and cpu mapping, so the limits assertions must fail.
+    #[cfg(test)]
+    if tests::DROP_BOUNDS.with(|d| d.get()) {
+        (cpus, disk_bytes) = (None, None);
+    }
     let repository = match (image.registry(), image.repository()) {
         // An imported layout is pulled from the node registry, under the image's own repository path.
         (_, Some(p)) if w.layout.is_some() => match node {
@@ -255,9 +278,9 @@ fn map_as(
         },
         limits: Limits {
             memory_bytes: w.memory_mb.map(|m| m.saturating_mul(MIB)),
-            cpus: w.cpu_millis.map(|m| m as f64 / 1000.0),
+            cpus,
             pids: w.pids,
-            disk_bytes: None,
+            disk_bytes,
             wall_clock_secs: None,
         },
         tier: tier.to_owned(),
@@ -630,6 +653,10 @@ struct ProviderTools<'a> {
     db: String,
     volume: String,
     memory_bytes: u64,
+    /// The database service's own bounds. A tool job runs from its image and profile, within its limits.
+    cpus: Option<f64>,
+    pids: Option<u64>,
+    disk_bytes: Option<u64>,
 }
 
 impl<'a> ProviderTools<'a> {
@@ -656,6 +683,9 @@ impl<'a> ProviderTools<'a> {
             db: w.name.clone(),
             volume: n.volume.clone(),
             memory_bytes: mapped.limits.memory_bytes.unwrap_or(256 * MIB),
+            cpus: mapped.limits.cpus,
+            pids: mapped.limits.pids,
+            disk_bytes: mapped.limits.disk_bytes,
         })
     }
 
@@ -694,8 +724,9 @@ impl NativeTools for ProviderTools<'_> {
             credentials_mode: "none".into(),
             egress: vec![self.db.clone()],
             memory_bytes: self.memory_bytes,
-            cpus: None,
-            pids: None,
+            cpus: self.cpus,
+            pids: self.pids,
+            disk_bytes: self.disk_bytes,
             wall_clock_secs: snap.timeout_secs,
             source_mount: None,
             output_mount: Some(SourceMount {
@@ -1268,6 +1299,11 @@ pub fn status(spec: &Spec) -> Result<Vec<String>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        /// Drop the disk and cpu mapping in `map_as` on this thread. Defeat runs only.
+        pub(super) static DROP_BOUNDS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
 
     const DIGEST: &str = "sha256:0000000000000000000000000000000000000000000000000000000000000001";
 

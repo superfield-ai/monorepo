@@ -311,6 +311,8 @@ impl TaskExecutor {
             memory_bytes: def.memory_bytes,
             cpus: def.cpus,
             pids: def.pids,
+            // The task catalog declares no disk bound yet, so none is sent, as before.
+            disk_bytes: None,
             wall_clock_secs: def.deadline_secs,
             source_mount: match (&def.source_mount, &r.source_volume) {
                 (Some(p), Some(v)) => Some(SourceMount {

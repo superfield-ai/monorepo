@@ -63,6 +63,8 @@ pub struct JobSpec {
     pub memory_bytes: u64,
     pub cpus: Option<f64>,
     pub pids: Option<u64>,
+    /// The writable disk bound, sent as `limits.disk_bytes`. A fastenv server admits no job without one.
+    pub disk_bytes: Option<u64>,
     /// The deadline the provider enforces.
     pub wall_clock_secs: u64,
     /// A read-only volume of the pinned source, mounted at this path.
@@ -597,7 +599,7 @@ impl NativeJobs {
                 memory_bytes: Some(job.memory_bytes),
                 cpus: job.cpus,
                 pids: job.pids,
-                disk_bytes: None,
+                disk_bytes: job.disk_bytes,
                 wall_clock_secs: Some(job.wall_clock_secs),
             },
             tier: "grant".into(),
