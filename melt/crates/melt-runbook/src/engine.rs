@@ -310,7 +310,29 @@ impl<'a> Engine<'a> {
                 }
             }
         }
-        if let Some(path) = (self.process_env)("PATH") {
+        let path = (self.process_env)("PATH");
+        let mut limits = self.limits.clone();
+        if let Some(minutes) = step.timeout_minutes {
+            limits.timeout = Duration::from_secs(minutes.saturating_mul(60));
+        }
+        if step.on_host() {
+            // The command runs on the target host, over ssh, never here. The host and the identity come from this
+            // node's configuration, never from the runbook. A declared secret was checked above, so the step still
+            // needs a node that holds it, but it stays on this node: ssh would put it on a command line.
+            let ssh = SshTarget::from_config(&self.process_env)?;
+            let forwarded: Vec<(String, String)> = child_env
+                .into_iter()
+                .filter(|(k, _)| !secret_names(step).contains(k))
+                .collect();
+            let args = ssh.args(&forwarded, &words);
+            let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+            let mut env: Vec<(&str, &str)> = Vec::new();
+            if let Some(p) = path.as_deref() {
+                env.push(("PATH", p));
+            }
+            return spawn::run("ssh", &arg_refs, &env, b"", &limits).map_err(|e| e.to_string());
+        }
+        if let Some(path) = path {
             child_env.push(("PATH".into(), path));
         }
         let env_refs: Vec<(&str, &str)> = child_env
@@ -318,10 +340,6 @@ impl<'a> Engine<'a> {
             .map(|(k, v)| (k.as_str(), v.as_str()))
             .collect();
         let args: Vec<&str> = words[1..].iter().map(String::as_str).collect();
-        let mut limits = self.limits.clone();
-        if let Some(minutes) = step.timeout_minutes {
-            limits.timeout = Duration::from_secs(minutes.saturating_mul(60));
-        }
         spawn::run(&words[0], &args, &env_refs, b"", &limits).map_err(|e| e.to_string())
     }
 
@@ -813,6 +831,109 @@ impl<'a> Engine<'a> {
             Err(e) => Outcome::Refused(e.to_string()),
         }
     }
+}
+
+fn secret_names(step: &Step) -> Vec<String> {
+    step.secrets
+        .iter()
+        .map(|s| s.to_uppercase().replace('-', "_"))
+        .collect()
+}
+
+/// The configuration a node reads to reach its environment's host: `MELT_RUNBOOK_SSH_HOST` (`host` or `user@host`)
+/// and `MELT_RUNBOOK_SSH_IDENTITY` (an absolute path to the private key) are required. `MELT_RUNBOOK_SSH_PORT` and
+/// `MELT_RUNBOOK_SSH_KNOWN_HOSTS` (an absolute path, checked strictly) are optional. A runbook cannot set any of them:
+/// validate refuses an unknown `MELT_` key in a step.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SshTarget {
+    pub host: String,
+    pub identity: String,
+    pub port: Option<u16>,
+    pub known_hosts: Option<String>,
+}
+
+pub const SSH_HOST: &str = "MELT_RUNBOOK_SSH_HOST";
+pub const SSH_IDENTITY: &str = "MELT_RUNBOOK_SSH_IDENTITY";
+pub const SSH_PORT: &str = "MELT_RUNBOOK_SSH_PORT";
+pub const SSH_KNOWN_HOSTS: &str = "MELT_RUNBOOK_SSH_KNOWN_HOSTS";
+
+impl SshTarget {
+    pub fn from_config(read: &dyn Fn(&str) -> Option<String>) -> Result<SshTarget, String> {
+        let (Some(host), Some(identity)) = (read(SSH_HOST), read(SSH_IDENTITY)) else {
+            return Err(format!(
+                "a host step needs {SSH_HOST} and {SSH_IDENTITY} in this node's configuration"
+            ));
+        };
+        // A leading dash would be read as an ssh option. Whitespace or a control byte is never part of a host name.
+        if host.is_empty()
+            || host.starts_with('-')
+            || host.chars().any(|c| c.is_whitespace() || c.is_control())
+        {
+            return Err(format!("{SSH_HOST} is not a host name"));
+        }
+        if !identity.starts_with('/') {
+            return Err(format!("{SSH_IDENTITY} must be an absolute path"));
+        }
+        let port = match read(SSH_PORT) {
+            None => None,
+            Some(p) => match p.parse::<u16>() {
+                Ok(n) if n > 0 => Some(n),
+                _ => return Err(format!("{SSH_PORT} must be a port from 1 to 65535")),
+            },
+        };
+        let known_hosts = read(SSH_KNOWN_HOSTS);
+        if known_hosts.as_deref().is_some_and(|k| !k.starts_with('/')) {
+            return Err(format!("{SSH_KNOWN_HOSTS} must be an absolute path"));
+        }
+        Ok(SshTarget {
+            host,
+            identity,
+            port,
+            known_hosts,
+        })
+    }
+
+    /// The arguments to `ssh`: no prompts, only the configured identity, then the host and one remote command. The
+    /// remote command sets the step's variables with `env` and runs the step's words, each quoted for the remote shell
+    /// so it is read back as exactly one word.
+    pub fn args(&self, vars: &[(String, String)], words: &[String]) -> Vec<String> {
+        let mut args: Vec<String> = [
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "IdentitiesOnly=yes",
+            "-i",
+            &self.identity,
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        if let Some(port) = self.port {
+            args.extend(["-p".to_string(), port.to_string()]);
+        }
+        if let Some(kh) = &self.known_hosts {
+            args.extend([
+                "-o".to_string(),
+                format!("UserKnownHostsFile={kh}"),
+                "-o".to_string(),
+                "StrictHostKeyChecking=yes".to_string(),
+            ]);
+        }
+        let mut remote: Vec<String> = Vec::new();
+        if !vars.is_empty() {
+            remote.push("env".into());
+            remote.extend(vars.iter().map(|(k, v)| quote(&format!("{k}={v}"))));
+        }
+        remote.extend(words.iter().map(|w| quote(w)));
+        args.extend(["--".to_string(), self.host.clone(), remote.join(" ")]);
+        args
+    }
+}
+
+/// One word for a POSIX shell: inside single quotes nothing is special, and a single quote is closed, escaped, and
+/// reopened.
+fn quote(word: &str) -> String {
+    format!("'{}'", word.replace('\'', "'\\''"))
 }
 
 /// Where a repo checkout lives. A convenience for building the `roots` map.

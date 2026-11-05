@@ -33,6 +33,15 @@ pub struct Step {
     pub if_condition: Option<String>,
 }
 
+impl Step {
+    /// Whether this step runs its command on the target host over ssh (`MELT_TARGET: host`). Otherwise it runs on the
+    /// runner node that executes the runbook. The runbook process itself never runs on the host (owner decision,
+    /// 5 November 2026). The host and the ssh identity come from the node's configuration, never from the runbook.
+    pub fn on_host(&self) -> bool {
+        self.env.get("MELT_TARGET").map(String::as_str) == Some("host")
+    }
+}
+
 /// The four environments, in promotion order. `dev` is one developer or dev host, before ci.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Env {

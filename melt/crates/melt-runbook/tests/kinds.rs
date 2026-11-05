@@ -53,7 +53,9 @@ fn one_valid_runbook_per_kind_passes() {
 fn each_kind_missing_a_required_step_fails_naming_it() {
     for kind in RunbookKind::ALL {
         let required = required_steps(kind, Env::Dev);
-        assert!(required.len() >= 4, "{}", kind.name());
+        // An operation's catalog is a gate and a check, with the app's own run steps between them.
+        let least = if kind == RunbookKind::Operation { 2 } else { 4 };
+        assert!(required.len() >= least, "{}", kind.name());
         for r in &required {
             let mut f = exemplar(kind.name());
             f.steps.retain(|s| s.id != r.id);
@@ -126,6 +128,10 @@ fn the_required_steps_of_each_kind_are_the_ones_the_design_names() {
             "dev:verify-postflight",
             "dev:report"
         ]
+    );
+    assert_eq!(
+        ids(RunbookKind::Operation),
+        ["dev:authorize-operation", "dev:verify-operation"]
     );
     assert_eq!(ids(RunbookKind::Upgrade).len(), 20);
 }

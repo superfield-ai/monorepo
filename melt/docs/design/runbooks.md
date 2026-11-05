@@ -33,7 +33,9 @@ Four environments, in order: **dev**, **ci**, **stage**, **prod**. Each has its 
 | `dev` | one developer or dev host, often a rootless single-host `melt deploy` | run the app where people build it | every dev step in the same runbook has passed for this digest |
 | `ci` | the CI runner, in `melt-runtime` containers | prove the artifact is correct in isolation | every ci preflight has a receipt for this artifact digest |
 | `stage` | the stage cluster, a twin of prod | prove the artifact upgrades a copy of real state | every stage preflight has a receipt, and the rehearsal report is attested |
-| `prod` | the production cluster, role `cutover` | perform the upgrade | not applicable. Its own steps end with postflight and a report |
+| `prod` | a runner node for the production host, role `cutover`. It reaches the host only over ssh | perform the upgrade | not applicable. Its own steps end with postflight and a report |
+
+The `env:` label names the environment a step targets, not the machine the runbook runs on. See "Runbooks run remotely" below.
 
 `dev` comes before `ci` in promotion order. An upgrade has no required dev step. A step an author adds to an upgrade with `env:dev` must come before every ci step, by the same rule that puts ci before stage. The kinds below that run in one environment use `dev` most.
 
@@ -41,11 +43,19 @@ The artifact is named by image digest, not tag (DEPLOY-C-016). A receipt binds t
 
 ## Runbook kinds
 
-Six kinds. The three the pattern source names, `initialization`, `deployment`, and `upgrade`, plus `rebuild`, `backup-restore`, and `recovery`. Each kind has a fixed catalog of required steps. A runbook may add steps to its kind's catalog. It may never remove one, move it to another environment, or change its kind. `melt runbook validate` enforces it, and the catalogs live in `crates/melt-runbook/src/catalog.rs` (`CATALOG` for an upgrade, and the tables `kind_steps` returns for the rest).
+Seven kinds. The three the pattern source names, `initialization`, `deployment`, and `upgrade`, plus `rebuild`, `backup-restore`, `recovery`, and `operation`. Each kind has a fixed catalog of required steps. A runbook may add steps to its kind's catalog. It may never remove one, move it to another environment, or change its kind. `melt runbook validate` enforces it, and the catalogs live in `crates/melt-runbook/src/catalog.rs` (`CATALOG` for an upgrade, and the tables `kind_steps` returns for the rest).
 
 **How a file declares its kind** (decided 4 November 2026). A runbook stays a workctl flow with no extra keys, so the kind cannot be a new field. The `name` declares it: the name is the kind, or the kind followed by a dash and more (`deployment`, `deployment-dev-host`, `backup-restore-nightly`). Any other name is an `upgrade`, the one shape every runbook had before kinds existed, so existing upgrade runbooks keep validating. This matches the file layout `melt new` targets, `runbooks/<kind>.yaml`.
 
-**Only an upgrade may touch production** (decided 4 November 2026). The other five kinds run in one environment: `dev`, `ci`, or `stage`. Every step of such a runbook carries the same `env:` label, and its required step ids are `<env>:<name>` in that environment. A step with `env:prod` in any kind but an upgrade is refused. This takes the place of the pattern source's `allow_production` flag, which would be a key workctl does not know: the kind is the permission.
+**Only an upgrade or an operation may touch production** (decided 4 November 2026, amended 5 November 2026). The other six kinds run in one environment. Every step of such a runbook carries the same `env:` label, and its required step ids are `<env>:<name>` in that environment. `initialization`, `deployment`, `rebuild`, `backup-restore`, and `recovery` run on `dev`, `ci`, or `stage`, and a step with `env:prod` in one of them is refused. An `operation` may also target `prod`. This takes the place of the pattern source's `allow_production` flag, which would be a key workctl does not know: the kind is the permission.
+
+The 4 November rule said only an upgrade may touch production. The owner's 5 November decision (next paragraph) reconciles with it this way. "Touch production" means a step targets the prod environment. No runbook runs on a production host. An upgrade stays the only kind that changes what runs in prod: a new digest, a migration, a rollout. An `operation` is a routine operator action on one environment, such as adding, disabling, or enabling an app user with the app's own admin command. It may target prod because a person approves it at its gate first, and every prod step of it that reaches the host comes after that gate.
+
+**Runbooks run remotely** (owner decision, 5 November 2026: "runbooks shouldn't execute in production. They execute remotely, and can ssh commands on the host machine."). Read with the rules above, it means three things:
+
+- The `env:` label names the target environment. A step with `env:prod` targets the production host. It does not run there.
+- The runbook process always runs remotely: on a workctl runner node that carries the environment's label, never on the target host. `melt runbook step`, `gate`, and `attest` run on that node.
+- A step reaches the host only over ssh. A step with `MELT_TARGET: host` runs its `MELT_CMD` on the target host through `ssh`. The node's own configuration names the host and the identity: `MELT_RUNBOOK_SSH_HOST` (`host` or `user@host`) and `MELT_RUNBOOK_SSH_IDENTITY` (an absolute path to the private key) are required, and `MELT_RUNBOOK_SSH_PORT` and `MELT_RUNBOOK_SSH_KNOWN_HOSTS` (strict host key checking against that file) are optional. A runbook never names a host or a key: validate refuses those keys in a step's `env`, and refuses a `MELT_CMD` that calls `ssh`, `scp`, or `sftp` itself. Without `MELT_TARGET`, or with `MELT_TARGET: runner`, a step runs its command on the runner.
 
 An upgrade is the ci, stage, prod chain in "Steps every upgrade runbook contains" below. The other kinds, with the steps validate requires, in the order it requires them:
 
@@ -56,6 +66,9 @@ An upgrade is the ci, stage, prod chain in "Steps every upgrade runbook contains
 | `rebuild` | recreate the services from the deploy spec, keeping the data | `baseline` (receipt, 2h), `backup-snapshot` (check: a fresh labeled snapshot exists), `teardown` (run: stop and remove the services, never the data), `deploy` (run), `verify-postflight` (check) |
 | `backup-restore` | restore a labeled snapshot over the data | `baseline` (receipt, 2h), `backup-snapshot` (check: the data about to be overwritten is itself saved), `authorize-restore` (gate: a person approves overwriting), `restore` (run: `melt deploy restore <spec.yaml> <label>`), `verify-postflight` (check) |
 | `recovery` | bring a broken environment back to its last known-good digest and data | `baseline` (receipt, 2h: what is there now, even when broken), `authorize-recovery` (gate), `restore-known-good` (run: redeploy the last digest with a valid record, and restore the newest verified snapshot if data is lost), `verify-postflight` (check), `report` (gate: a person files the incident report, PROCESS-D-004) |
+| `operation` | a routine operator action on one environment, prod included, such as adding, disabling, or enabling an app user | `authorize-operation` (gate: a person approves the action), then the app's own run steps, then `verify-operation` (check) |
+
+An operation's run steps are the app's own, named by the app. Validate requires at least one. Each must come after `authorize-operation`, and `verify-operation` must come after every one. On `prod` every step that reaches the host (`MELT_TARGET: host`) must come after `authorize-operation` too, so no step touches a production host before a person approves. On `prod` the gate runs on `role:cutover`, so attesting it needs the cutover scope, and every run step runs on `role:cutover`, the same as every production run step. The exemplar has one run step, `<env>:operate`, with `MELT_TARGET: host`.
 
 The step choices follow the upgrade catalog where they overlap: the same `baseline`, `backup-snapshot`, `image-provenance`, and `verify-postflight` probes, and the same 2-hour baseline life. A kind that overwrites data, `backup-restore` and `recovery`, waits for a person at a gate before it does. `melt runbook emit <name>` prints the exemplar of the kind its name declares. A kind other than an upgrade comes out on `env:dev`.
 
@@ -134,6 +147,7 @@ Fields used: `id`, `run`, `needs`, `runs-on`, `env`, `timeout_minutes`, `capabil
 | `MELT_TTL_HOURS` | receipt lifetime |
 | `MELT_ARTIFACTS` | files that must still exist for a receipt to count |
 | `MELT_RETRY` | attempts for a `check` step |
+| `MELT_TARGET` | `host` runs `MELT_CMD` on the target host over ssh. `runner`, the default, runs it on the runner node. A gate has none |
 
 `runs-on` carries the environment and the role. The prod role label is `role:cutover`, never a host name. Step names in `id` follow the fixed catalog, and lane and section text live in the prose docs, tied to ids by the drift test.
 
@@ -143,12 +157,14 @@ It reads the same file workctl reads, with melt's own restricted YAML parser.
 
 - any key outside the list above, so the file stays valid workctl input
 - a missing step of the catalog of the runbook's kind, a catalog step in the wrong environment, of the wrong kind, or out of order
-- a step with `env:prod` in any kind but an upgrade, and a kind other than an upgrade whose steps name two environments
+- a step with `env:prod` in any kind but an upgrade or an operation, and a kind other than an upgrade whose steps name two environments
 - a step with no `env:` label in `runs-on`, or with two
 - a `role:cutover` step without a `secrets` entry and a `capabilities: [cutover]` grant
 - a `runs-on` label that names a host
 - `MELT_STEP_KIND: receipt` without `MELT_DEPENDS_ON` and `MELT_TTL_HOURS`
 - `MELT_RETRY` on anything but a `check`
+- `MELT_TARGET` other than `runner` or `host`, `MELT_TARGET` on a gate, and a `MELT_CMD` that calls `ssh`, `scp`, or `sftp` itself
+- an operation with no run step, a run step before `authorize-operation`, a `verify-operation` that does not come after every run step, and on `prod` a host step before `authorize-operation`
 - a step with `env:prod` that does not come after every `env:stage` step in the file, a step with `env:stage` that does not come after every `env:ci` step, and a step with `env:ci` that does not come after every `env:dev` step, including steps an author added
 - a secret value inline in `env`
 - a cycle in `needs`
@@ -164,6 +180,8 @@ workctl calls these. Each is a `melt` subcommand and exits 0 for success and non
 1. `check`: run `MELT_CMD` every time. Retry up to `MELT_RETRY`. Passing is the step's success. No receipt.
 2. `receipt`: look for a receipt bound to `(runbook, step, artifact digest, depends_on hash)`. If it is valid (within TTL, artifacts present), skip with exit 0. Otherwise run `MELT_CMD` and write the receipt on success.
 3. `run`: run `MELT_CMD`. On failure in any `env:prod` step after `prod:execute-migrate`, first run the eager rollback, then exit non-zero.
+Where `MELT_TARGET: host`, "run `MELT_CMD`" means run it on the target host over ssh, as "Runbooks run remotely" says. `ssh` runs with `BatchMode=yes` and only the configured identity. The remote command is the step's words, each quoted for the remote shell, after `env` with the step's variables and `TARGET_DIGEST`. A declared secret must still be present on the runner. It is not sent to the host, because ssh would put it on a command line. A host step on a node without the ssh configuration fails before anything runs.
+
 4. Before any of the above on an `env:stage` or `env:prod` step, check the promotion rule at run time: every step of the earlier environment must hold a valid receipt for this digest. This repeats the parse-time check, because workctl does not know about it.
 5. Append events for every outcome: `exec:start`, `step:start`, `step:end`, `gate`, `exec:end`. The same vocabulary anomaly and Control Tower read. Append the audit record to `runbook_events` and `episodes`.
 
@@ -214,6 +232,6 @@ Not built: `melt runbook preview`, a command that records a hand-followed runboo
 
 `crates/melt-runbook` has the model, the fixed catalog (with the design's receipt lifetimes, 2 or 48 hours), `validate`, the exemplar, the sealed record stores, and the engine behind `melt runbook step`, `gate`, and `attest`. The stores sit behind one trait: `pg::PgStore` in Postgres and `store::FileStore` in a directory. `pg::PgEventSink` and `pg::EpisodesSink` write events to `runbook_events` and `episodes`, and `engine::Tee` writes to both. `melt runbook status` and `validate` are in `melt-cli`. The engine writes an event for every start, end, refusal, rollback, and attestation, each with the operator and an outcome. A step's declared `secrets` reach its command as environment variables named in upper case with dashes as underscores. It uses `serde` and `serde-saphyr` (the YAML parser workctl uses), so the file is parsed by a reviewed library and unknown fields are refused by `deny_unknown_fields`.
 
-Built: the `dev` environment, ordered before `ci`, and the six runbook kinds of "Runbook kinds", each with the required steps `validate` checks. The kind replaces `allow_production`: only an upgrade may have a prod step. `melt runbook emit` prints any kind's exemplar.
+Built: the `dev` environment, ordered before `ci`, and the seven runbook kinds of "Runbook kinds", each with the required steps `validate` checks. The kind replaces `allow_production`: only an upgrade or an operation may have a prod step. `melt runbook emit` prints any kind's exemplar. A step with `MELT_TARGET: host` runs over ssh with the host and identity from the node's configuration (`engine::SshTarget`). `crates/melt-runbook/tests/operation.rs` checks the operation rules and runs a host step against an `ssh` stub on `PATH`, never a real host.
 
 Not built, though the pattern source above describes it: the doc-drift test. `melt runbook preview` and the hand-followed recorder are not built either. `melt new` writes only `runbooks/upgrade.yaml`, not one file per kind.

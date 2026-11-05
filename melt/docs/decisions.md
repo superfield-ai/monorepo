@@ -4,6 +4,16 @@ This is the only place Melt's direction changes. `README.md` and `docs/plan.md` 
 
 Every other entry records one non-obvious engineering choice inside that direction: date, choice, alternatives, reason.
 
+## 2026-11-05: runbooks run remotely and reach a host only over ssh; an `operation` kind may target prod
+
+Status: owner decision, 5 November 2026. It changes direction for feature `melt-runbook-operation-kind`.
+Owner's words: "runbooks shouldn't execute in production. They execute remotely, and can ssh commands on the host machine."
+Choice: the `env:` label of a runbook step names the environment it targets, not the machine it runs on. The runbook process (`melt runbook step`, `gate`, `attest`) always runs remotely, on a workctl runner node carrying that label, never on the target host. A step reaches the host only over ssh: with `MELT_TARGET: host` its `MELT_CMD` runs on the host through `ssh`. The host and the identity come from the node's configuration (`MELT_RUNBOOK_SSH_HOST`, `MELT_RUNBOOK_SSH_IDENTITY`, and optional `MELT_RUNBOOK_SSH_PORT` and `MELT_RUNBOOK_SSH_KNOWN_HOSTS`), never from the runbook text. Validate refuses those keys in a step and a `MELT_CMD` that calls `ssh` itself. A seventh kind, `operation` (name `operation` or `operation-<rest>`), is a routine operator action on one environment, prod included: a gate a person approves (`authorize-operation`), then the app's own run steps, then a check (`verify-operation`). On prod every host step must follow the gate.
+Reconciled with "Only an upgrade may touch production" (`docs/design/runbooks.md`, decided 4 November 2026): "touch production" now means a step targets prod, and no runbook ever runs on a production host. An upgrade stays the only kind that changes what runs in prod. An operation may target prod because a person approves it first. The rule now reads "Only an upgrade or an operation may touch production".
+Alternatives: run the runbook on the host itself (refused by the owner's words); let a runbook name its host in `MELT_CMD` or `env` (refused: the host and the key would live in reviewed text and could point anywhere); send declared secrets to the host (refused: ssh would put them on a command line, so a secret stays on the runner).
+Tests: `crates/melt-runbook/tests/operation.rs`, against an `ssh` stub on `PATH` that records its arguments and never reaches a host, with its defeat run (allow a host step before the gate and the gate-order test fails).
+Consequence: no migration and no DDL change. `docs/design/runbooks.md`, "Runbook kinds" and "Runbooks run remotely", holds the rules.
+
 ## 2026-11-05: workers export spans and logs through the queue API with `worker.telemetry`, never into the store
 
 Status: engineering choice decided from canon (WORKER-P-001, TQ-X-006), for feature `melt-worker-telemetry-via-api`. It changes no direction.
