@@ -341,8 +341,10 @@ pub struct Declared {
     pub slots: u32,
     /// The per-direction relay buffer. Charged twice: once each way.
     pub max_buffer_bytes: u64,
-    /// `health` only: the exact paths a readiness probe may ask for. A path
-    /// outside this set is refused, so a health endpoint is not a way in.
+    /// `health` only: the exact paths an `http` readiness probe may ask for.
+    /// A path outside this set is refused, so a health endpoint is not a way
+    /// in. Empty is a valid scope: the endpoint then serves only a `tcp`
+    /// probe, a connect to the job port that sends no byte.
     #[serde(default)]
     pub health_paths: Vec<String>,
 }
@@ -637,12 +639,11 @@ impl Declared {
             }
         }
         if self.class == Class::Health {
-            if self.health_paths.is_empty() {
-                return Err(at(
-                    HEALTH_PATH_NOT_SCOPED,
-                    "a health endpoint names the exact paths a probe may ask for",
-                ));
-            }
+            // A health endpoint may scope no path at all: a `tcp` readiness
+            // probe asks for none, because it is a TCP connect to the job
+            // port and nothing more (`fastenv-daemon-tcp-probe-is-tcp`). An
+            // `http` probe on such an endpoint is refused at probe time, since
+            // no path it could ask for is scoped.
             if let Some(bad) = self.health_paths.iter().find(|p| !valid_health_path(p)) {
                 return Err(at(
                     HEALTH_PATH_NOT_SCOPED,
@@ -1534,6 +1535,10 @@ pub enum Defeat {
     /// that names a `host` and `port` is resolved and connected, the way an
     /// open egress relay behaves. Only the per-endpoint host binding is gone.
     OutsideAnyHost,
+    /// Serve a `tcp` readiness probe as an HTTP GET of `/` again, the way the
+    /// daemon did before `fastenv-daemon-tcp-probe-is-tcp`. A job port that
+    /// speaks TCP and never HTTP, such as Postgres, is then never ready.
+    TcpProbeAsHttp,
 }
 
 #[cfg(not(debug_assertions))]
@@ -2615,10 +2620,69 @@ impl Relay {
         self.note_closed(carried);
     }
 
-    /// Probe the job's readiness through a declared health endpoint. The path
-    /// must be one the operator scoped; nothing else is ever asked for, so a
-    /// health endpoint is not a way into the job.
+    /// Probe the job's readiness through a declared health endpoint with an
+    /// HTTP GET. The path must be one the operator scoped; nothing else is
+    /// ever asked for, so a health endpoint is not a way into the job. An
+    /// endpoint that scopes no path refuses every HTTP probe.
     pub fn probe(&self, name: &str, path: &str, timeout: Duration) -> Result<Readiness, Refusal> {
+        let (e, at, raw) = self.open_probe(name, Some(path), timeout)?;
+        self.note_open(&format!("health:{name}{path}"));
+        self.mark_live(e, at, true);
+        let status = http_status_line(raw, path, timeout);
+        self.mark_live(e, at, false);
+        self.note_closed(Carried::default());
+        self.http_readiness(name, path, status)
+    }
+
+    /// Probe the job's readiness through a declared health endpoint with a
+    /// TCP connect to the endpoint's job port and nothing more. The agent
+    /// connects inside the job and answers the open; that answer is the whole
+    /// probe, and no byte is sent to the job. The pair is then shut down, so
+    /// the job sees its client close. A port that speaks TCP and never HTTP,
+    /// such as Postgres, is ready as soon as it accepts.
+    pub fn probe_tcp(&self, name: &str, timeout: Duration) -> Result<Readiness, Refusal> {
+        let (e, at, raw) = self.open_probe(name, None, timeout)?;
+        self.note_open(&format!("health:{name}"));
+        self.mark_live(e, at, true);
+        // The defeat: the old daemon asked a tcp probe for an HTTP answer.
+        #[cfg(debug_assertions)]
+        if self.inner.defeat == Defeat::TcpProbeAsHttp {
+            let status = http_status_line(raw, "/", timeout);
+            // SAFETY: a shutdown of a descriptor this relay owns for its life.
+            unsafe { libc::shutdown(raw, libc::SHUT_RDWR) };
+            self.mark_live(e, at, false);
+            self.note_closed(Carried::default());
+            return self.http_readiness(name, "/", status);
+        }
+        // SAFETY: a shutdown of a descriptor this relay owns for its whole
+        // life; the slot is spent, so nothing else reads or writes it.
+        unsafe { libc::shutdown(raw, libc::SHUT_RDWR) };
+        self.mark_live(e, at, false);
+        self.note_closed(Carried::default());
+        let port = match self.inner.endpoints[e].declared.to {
+            Target::JobPort { port } => port,
+            _ => 0,
+        };
+        Ok(Readiness {
+            endpoint: name.to_owned(),
+            path: String::new(),
+            status: 0,
+            ready: true,
+            status_line: format!("tcp: the job accepted a connection on port {port}"),
+        })
+    }
+
+    /// The part every readiness probe shares: the grant, the declared health
+    /// endpoint, the path scope when an HTTP probe names one, one spent slot,
+    /// and the agent's answer to the open. A `None` path is a `tcp` probe, and
+    /// its open frame carries no path. Returns the endpoint, the slot and the
+    /// daemon's end of it.
+    fn open_probe(
+        &self,
+        name: &str,
+        path: Option<&str>,
+        timeout: Duration,
+    ) -> Result<(usize, usize, RawFd), Refusal> {
         self.admit()?;
         let Some(e) = self
             .inner
@@ -2634,16 +2698,18 @@ impl Relay {
             return Err(r);
         };
         let d = self.inner.endpoints[e].declared.clone();
-        if !d.health_paths.iter().any(|p| p == path) {
-            let r = refuse(
-                HEALTH_PATH_NOT_SCOPED,
-                &format!(
-                    "{path:?} is not one of the scoped health paths {:?} of endpoint {name:?}",
-                    d.health_paths
-                ),
-            );
-            self.note_refusal(&r);
-            return Err(r);
+        if let Some(path) = path {
+            if !d.health_paths.iter().any(|p| p == path) {
+                let r = refuse(
+                    HEALTH_PATH_NOT_SCOPED,
+                    &format!(
+                        "{path:?} is not one of the scoped health paths {:?} of endpoint {name:?}",
+                        d.health_paths
+                    ),
+                );
+                self.note_refusal(&r);
+                return Err(r);
+            }
         }
         let slot = (0..self.inner.endpoints[e].slots.len())
             .find_map(|s| self.take(e, s).map(|fd| (s, fd)));
@@ -2659,7 +2725,7 @@ impl Relay {
             return Err(r);
         };
         let mut open = Open::of(&self.inner.endpoints[e].id, 0);
-        open.path = Some(path.to_owned());
+        open.path = path.map(str::to_owned);
         if write_frame(raw, &open).is_err() {
             self.inner.agent_gone.fetch_add(1, Ordering::SeqCst);
             let r = refuse(AGENT_GONE, "the relay agent in the job is gone");
@@ -2667,45 +2733,30 @@ impl Relay {
             return Err(r);
         }
         match read_frame::<Reply>(raw, timeout) {
-            Ok(Some(r)) if r.ok => {}
+            Ok(Some(r)) if r.ok => Ok((e, at, raw)),
             Ok(Some(r)) => {
                 let refusal = r.refusal.unwrap_or_else(|| {
                     refuse(DESTINATION_UNREACHABLE, "the job refused the probe")
                 });
                 self.note_refusal(&refusal);
-                return Err(refusal);
+                Err(refusal)
             }
             _ => {
                 self.inner.agent_gone.fetch_add(1, Ordering::SeqCst);
                 let r = refuse(AGENT_GONE, "the relay agent in the job answered nothing");
                 self.note_refusal(&r);
-                return Err(r);
+                Err(r)
             }
         }
-        self.note_open(&format!("health:{name}{path}"));
-        self.mark_live(e, at, true);
-        let request = format!(
-            "GET {path} HTTP/1.0\r\nHost: localhost\r\nUser-Agent: fastenv-relay\r\n\
-             Connection: close\r\n\r\n"
-        );
-        let status = (|| -> io::Result<String> {
-            write_all(raw, request.as_bytes())?;
-            let deadline = Instant::now() + timeout;
-            let mut head = Vec::new();
-            let mut byte = [0u8; 1];
-            while head.len() < 512 {
-                if !read_exact_by(raw, &mut byte, deadline)? {
-                    break;
-                }
-                if byte[0] == b'\n' {
-                    break;
-                }
-                head.push(byte[0]);
-            }
-            Ok(String::from_utf8_lossy(&head).trim().to_owned())
-        })();
-        self.mark_live(e, at, false);
-        self.note_closed(Carried::default());
+    }
+
+    /// The readiness an HTTP status line reports: ready on a 2xx.
+    fn http_readiness(
+        &self,
+        name: &str,
+        path: &str,
+        status: io::Result<String>,
+    ) -> Result<Readiness, Refusal> {
         let status = match status {
             Ok(s) => s,
             Err(e) => {
@@ -2731,17 +2782,32 @@ impl Relay {
         })
     }
 
-    /// Poll a scoped health path until it answers ready or `within` passes.
+    /// Poll a scoped health path with HTTP until it answers ready or `within`
+    /// passes.
     pub fn wait_ready(
         &self,
         name: &str,
         path: &str,
         within: Duration,
     ) -> Result<Readiness, Refusal> {
+        self.wait_until(within, || self.probe(name, path, Duration::from_secs(2)))
+    }
+
+    /// Poll a health endpoint with a TCP connect until the job accepts or
+    /// `within` passes.
+    pub fn wait_ready_tcp(&self, name: &str, within: Duration) -> Result<Readiness, Refusal> {
+        self.wait_until(within, || self.probe_tcp(name, Duration::from_secs(2)))
+    }
+
+    fn wait_until(
+        &self,
+        within: Duration,
+        probe: impl Fn() -> Result<Readiness, Refusal>,
+    ) -> Result<Readiness, Refusal> {
         let deadline = Instant::now() + within;
         let mut last;
         loop {
-            let r = self.probe(name, path, Duration::from_secs(2));
+            let r = probe();
             let done = match &r {
                 Ok(v) => v.ready,
                 // A refusal of the scope, the grant or the declaration is the
@@ -2863,7 +2929,31 @@ impl Relay {
     }
 }
 
-/// What a readiness probe found at a scoped health path.
+/// Ask `path` for one HTTP/1.0 answer over a probe pair and read its status
+/// line, within `timeout`.
+fn http_status_line(raw: RawFd, path: &str, timeout: Duration) -> io::Result<String> {
+    let request = format!(
+        "GET {path} HTTP/1.0\r\nHost: localhost\r\nUser-Agent: fastenv-relay\r\n\
+         Connection: close\r\n\r\n"
+    );
+    write_all(raw, request.as_bytes())?;
+    let deadline = Instant::now() + timeout;
+    let mut head = Vec::new();
+    let mut byte = [0u8; 1];
+    while head.len() < 512 {
+        if !read_exact_by(raw, &mut byte, deadline)? {
+            break;
+        }
+        if byte[0] == b'\n' {
+            break;
+        }
+        head.push(byte[0]);
+    }
+    Ok(String::from_utf8_lossy(&head).trim().to_owned())
+}
+
+/// What a readiness probe found: the HTTP status at a scoped path, or, for a
+/// `tcp` probe, an accepted connect with an empty `path` and `status` 0.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Readiness {
     pub endpoint: String,
@@ -2923,13 +3013,12 @@ impl crate::network::RelayAuthority for Relay {
                 "no endpoint of this grant has that id",
             ));
         };
-        let path = e
-            .declared
-            .health_paths
-            .first()
-            .cloned()
-            .ok_or_else(|| refuse(HEALTH_NOT_DECLARED, "the endpoint scopes no health path"))?;
-        self.probe(&e.declared.name, &path, Duration::from_secs(2))
+        // An endpoint that scopes a path is probed there with HTTP; one that
+        // scopes none serves only a `tcp` probe.
+        match e.declared.health_paths.first().cloned() {
+            Some(path) => self.probe(&e.declared.name, &path, Duration::from_secs(2)),
+            None => self.probe_tcp(&e.declared.name, Duration::from_secs(2)),
+        }
     }
 
     fn revoke(&self, grant_id: &[u8; 32]) -> Result<(), Refusal> {
