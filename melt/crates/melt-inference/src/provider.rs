@@ -14,8 +14,10 @@ use serde_json::Value;
 
 use crate::accounting::Usage;
 use crate::citations::{Citation, CitationLocation};
+use crate::document::DocumentLimits;
 use crate::error::InferenceError;
 use crate::request::InferenceRequest;
+use crate::stop::StopReason;
 
 /// How the key travels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,6 +35,9 @@ pub struct Capabilities {
     pub structured: bool,
     pub citations: bool,
     pub batches: bool,
+    /// Base64 documents and the provider's published limits on them. `None` refuses a base64 document with
+    /// `InferenceError::UnsupportedDocument` before anything is reserved or sent.
+    pub base64_documents: Option<DocumentLimits>,
 }
 
 /// A request ready for the transport. `path` is joined to the client's base URL. `headers` never carries the key:
@@ -52,7 +57,8 @@ pub struct Decoded {
     pub text: String,
     pub citations: Vec<Citation>,
     pub usage: Usage,
-    pub stop_reason: Option<String>,
+    /// Why the model stopped, mapped by the adapter. `None` when the provider reports nothing.
+    pub stop_reason: Option<StopReason>,
 }
 
 impl std::fmt::Debug for Decoded {
@@ -299,7 +305,7 @@ pub fn decode_messages(body: &[u8]) -> Result<Decoded, InferenceError> {
         text,
         citations,
         usage: usage_from(&w.usage)?,
-        stop_reason: w.stop_reason,
+        stop_reason: w.stop_reason.as_deref().map(StopReason::from_messages),
     })
 }
 

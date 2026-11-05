@@ -26,6 +26,7 @@ use crate::grounding::{check_quotes, GroundingReport};
 use crate::provider::{malformed, Auth, BatchStatus, ItemOutcome, Provider, WireRequest};
 use crate::request::{InferenceRequest, RequestMode, RequestSpec};
 use crate::span::{self, LogSink, OpenSpan, SpanSink};
+use crate::stop::StopReason;
 
 /// How many times a call is tried, and how long it waits between tries. 429, 5xx, timeouts and transport failures
 /// are retried. Any other 4xx and a malformed body are not.
@@ -89,7 +90,7 @@ impl ClientConfig {
 }
 
 /// One answer. `structured` is set in `Structured` mode, `citations` in `Citations` mode.
-#[derive(Clone, PartialEq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Completion {
     pub id: Option<String>,
     pub text: String,
@@ -99,7 +100,18 @@ pub struct Completion {
     pub cost_micros: u64,
     pub reserved_micros: u64,
     pub over_cap: Option<OverCap>,
-    pub stop_reason: Option<String>,
+    /// Why the model stopped. A refusal is `Some(StopReason::Refused)`: its text is the provider's explanation and
+    /// `structured` is `None`.
+    pub stop_reason: Option<StopReason>,
+}
+
+impl Completion {
+    /// The model declined to answer.
+    pub fn refused(&self) -> bool {
+        self.stop_reason
+            .as_ref()
+            .is_some_and(StopReason::is_refused)
+    }
 }
 
 impl fmt::Debug for Completion {
@@ -112,6 +124,7 @@ impl fmt::Debug for Completion {
             .field("usage", &self.usage)
             .field("cost_micros", &self.cost_micros)
             .field("over_cap", &self.over_cap)
+            .field("stop_reason", &self.stop_reason)
             .finish()
     }
 }
@@ -208,6 +221,7 @@ impl InferenceClient {
                 mode: req.mode.name(),
             });
         }
+        req.check_documents(self.provider.name(), caps.base64_documents)?;
         Ok(())
     }
 
@@ -405,8 +419,13 @@ impl InferenceClient {
         open.set(span::INPUT_TOKENS, decoded.usage.input_tokens);
         open.set(span::OUTPUT_TOKENS, decoded.usage.output_tokens);
         open.set(span::OVER_CAP, settled.over_cap.is_some());
+        // A refusal's text is an explanation, not the requested JSON, so it is not parsed.
+        let refused = decoded
+            .stop_reason
+            .as_ref()
+            .is_some_and(StopReason::is_refused);
         let structured = match &req.mode {
-            RequestMode::Structured(_) => {
+            RequestMode::Structured(_) if !refused => {
                 Some(serde_json::from_str(&decoded.text).map_err(|e| malformed(&e))?)
             }
             _ => None,
@@ -655,6 +674,21 @@ impl InferenceClient {
             settled_total += s.cost;
             usage_total.add(&usage);
             let result = match outcome {
+                Some(ItemOutcome::Succeeded(d))
+                    if d.stop_reason.as_ref().is_some_and(StopReason::is_refused) =>
+                {
+                    Err(ItemError::Refused(Box::new(Completion {
+                        id: d.id,
+                        text: d.text,
+                        structured: None,
+                        citations: d.citations,
+                        usage: d.usage,
+                        cost_micros: s.cost,
+                        reserved_micros: s.reserved,
+                        over_cap: s.over_cap,
+                        stop_reason: d.stop_reason,
+                    })))
+                }
                 Some(ItemOutcome::Succeeded(d)) => {
                     let structured = match handle.requests.get(custom_id).map(|r| &r.mode) {
                         Some(RequestMode::Structured(_)) => serde_json::from_str(&d.text).ok(),

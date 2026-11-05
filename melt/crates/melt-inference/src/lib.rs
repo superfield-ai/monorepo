@@ -28,12 +28,14 @@ pub mod cap;
 pub mod citations;
 pub mod client;
 pub mod credential;
+pub mod document;
 pub mod error;
 pub mod grounding;
 pub mod provider;
 pub mod reference;
 pub mod request;
 pub mod span;
+pub mod stop;
 
 pub use accounting::{Rates, Usage};
 pub use batch::{BatchHandle, BatchItemResult, BatchRecord, BatchResults, ItemError};
@@ -41,9 +43,13 @@ pub use cap::{CapRefused, Ledger, LedgerSnapshot, OutstandingReservation, OverCa
 pub use citations::{Citation, CitationLocation};
 pub use client::{ClientConfig, Completion, GroundedOutput, InferenceClient, RetryPolicy};
 pub use credential::{ApiKey, CredentialError, CredentialSource, SealedFileSource, StaticKey};
+pub use document::{
+    Document, DocumentLimits, DocumentMediaType, DocumentSource, MESSAGES_DOCUMENT_LIMITS,
+};
 pub use error::InferenceError;
 pub use grounding::{check_quotes, GroundingEntry, GroundingReport, JsonPointer, UngroundedReason};
 pub use provider::{Auth, BatchStatus, Capabilities, Decoded, ItemOutcome, Provider, WireRequest};
 pub use reference::ReferenceProvider;
-pub use request::{Document, InferenceRequest, RequestMode, RequestSpec};
+pub use request::{InferenceRequest, RequestMode, RequestSpec};
 pub use span::{LogSink, SpanSink};
+pub use stop::StopReason;

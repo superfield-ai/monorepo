@@ -11,19 +11,25 @@
 //! encoded request, and the client adds the real key as a sensitive header.
 //!
 //! Batches use the default Message Batches methods of [`Provider`] over this codec's single-call bodies: rig has no
-//! batch support. Citations are not declared: rig's decoding of non-streaming citations was not verified, so a
+//! batch support. Base64 PDF documents go through rig's `DocumentSourceKind::Base64` with `DocumentMediaType::PDF`,
+//! which its Anthropic codec writes as a base64 document block. Citations are not declared: rig's decoding of non-streaming citations was not verified, so a
 //! citations request is refused with `UnsupportedMode`.
 
-use rig_core::completion::message::{Document as RigDocument, DocumentData, Message, UserContent};
-use rig_core::completion::{CompletionRequest, CompletionResponse};
+use rig_core::completion::message::{
+    Document as RigDocument, DocumentData, DocumentMediaType as RigMediaType, DocumentSourceKind,
+    Message, UserContent,
+};
+use rig_core::completion::{CompletionRequest, CompletionResponse, FinishReason};
 use rig_core::message::AssistantContent;
 use rig_core::providers::anthropic::{AnthropicConfig, Messages};
 use rig_core::wire::{decode_reply, Body, Mode, Wire, WireFrame};
 
 use crate::accounting::Usage;
+use crate::document::{DocumentMediaType, DocumentSource, MESSAGES_DOCUMENT_LIMITS};
 use crate::error::InferenceError;
 use crate::provider::{Auth, Capabilities, Decoded, Provider, WireRequest};
 use crate::request::{InferenceRequest, RequestMode};
+use crate::stop::StopReason;
 
 /// The header rig puts the key in. The client sets it, never rig.
 const KEY_HEADER: &str = "x-api-key";
@@ -46,9 +52,18 @@ impl RigProvider {
             .documents
             .iter()
             .map(|d| {
+                let (data, media_type) = match &d.source {
+                    DocumentSource::Text(t) => (DocumentData::Text(t.clone()), None),
+                    DocumentSource::Base64 { media_type, data } => (
+                        DocumentData::File(DocumentSourceKind::Base64(data.clone())),
+                        Some(match media_type {
+                            DocumentMediaType::Pdf => RigMediaType::PDF,
+                        }),
+                    ),
+                };
                 UserContent::Document(RigDocument {
-                    data: DocumentData::Text(d.text.clone()),
-                    media_type: None,
+                    data,
+                    media_type,
                     additional_params: d.title.as_ref().map(|t| serde_json::json!({ "title": t })),
                 })
             })
@@ -87,6 +102,23 @@ fn usage_of(r: &CompletionResponse) -> Usage {
     }
 }
 
+/// rig's normalized finish reason as a [`StopReason`]. rig decodes a Messages `refusal` as `ContentFilter` with the
+/// explanation in `error`, so either is `Refused`. rig folds `end_turn`, `stop_sequence` and `pause_turn` into `Stop`,
+/// so this adapter reports all three as `EndTurn` and never `StopSequence`.
+fn stop_of(r: &CompletionResponse) -> Option<StopReason> {
+    if r.error.is_some() {
+        return Some(StopReason::Refused);
+    }
+    Some(match r.finish_reason()? {
+        FinishReason::Stop => StopReason::EndTurn,
+        FinishReason::Length => StopReason::MaxTokens,
+        FinishReason::ToolCalls => StopReason::ToolUse,
+        FinishReason::ContentFilter => StopReason::Refused,
+        FinishReason::Other(word) => StopReason::Other(word),
+        other => StopReason::Other(format!("{other:?}")),
+    })
+}
+
 impl Provider for RigProvider {
     fn name(&self) -> &'static str {
         "rig-anthropic"
@@ -97,6 +129,7 @@ impl Provider for RigProvider {
             structured: true,
             citations: false,
             batches: true,
+            base64_documents: Some(MESSAGES_DOCUMENT_LIMITS),
         }
     }
 
@@ -165,7 +198,7 @@ impl Provider for RigProvider {
             text,
             citations: Vec::new(),
             usage: usage_of(&r),
-            stop_reason: None,
+            stop_reason: stop_of(&r),
         })
     }
 
