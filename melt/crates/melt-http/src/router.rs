@@ -26,6 +26,17 @@ pub struct Router {
     routes: Vec<Route>,
 }
 
+/// One route as `Router::routes` lists it: read-only, borrowed from the router.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RouteListing<'a> {
+    /// The method the route answers.
+    pub method: &'a Method,
+    /// The pattern as written, with one leading `/`, which is also the `http.route` of its spans.
+    pub template: &'a str,
+    /// The permission `Router::require` tagged the route with, or `None` for an open route.
+    pub permission: Option<&'a str>,
+}
+
 fn parse(pattern: &str) -> Vec<Seg> {
     let parts: Vec<&str> = pattern
         .trim_matches('/')
@@ -118,6 +129,20 @@ impl Router {
         self
     }
 
+    /// Every route the router serves, in the order it was added, which is also the order the router
+    /// tries them. An app test walks this to check that each route outside its exemptions carries a
+    /// `require` tag.
+    pub fn routes(&self) -> Vec<RouteListing<'_>> {
+        self.routes
+            .iter()
+            .map(|r| RouteListing {
+                method: &r.method,
+                template: &r.template,
+                permission: r.permission.as_deref(),
+            })
+            .collect()
+    }
+
     pub(crate) fn clone_handler(&self) -> Handler {
         let routes: Vec<Route> = self
             .routes
@@ -175,5 +200,65 @@ impl Router {
                 Box::pin(async { refusal(StatusCode::NOT_FOUND, "not found") })
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{text, Method, StatusCode};
+
+    async fn ok(_req: Request) -> Response {
+        text(StatusCode::OK, "ok")
+    }
+
+    fn listed(router: &Router) -> Vec<(Method, String, Option<String>)> {
+        router
+            .routes()
+            .into_iter()
+            .map(|r| (r.method.clone(), r.template.to_string(), r.permission.map(str::to_string)))
+            .collect()
+    }
+
+    #[test]
+    fn a_router_lists_every_route_with_its_tag_in_the_order_added() {
+        let router = Router::new()
+            .get("/health", ok)
+            .get("/admin/users", ok)
+            .require("admin")
+            .post("items/:id/", ok)
+            .require("editor")
+            .route(Method::DELETE, "/items/:id", ok)
+            .get("/files/*rest", ok);
+        let want = vec![
+            (Method::GET, "/health".to_string(), None),
+            (Method::GET, "/admin/users".to_string(), Some("admin".to_string())),
+            (Method::POST, "/items/:id".to_string(), Some("editor".to_string())),
+            (Method::DELETE, "/items/:id".to_string(), None),
+            (Method::GET, "/files/*rest".to_string(), None),
+        ];
+        assert_eq!(listed(&router), want);
+        // The listing is stable: a second call gives the same routes in the same order.
+        assert_eq!(listed(&router), want);
+    }
+
+    #[test]
+    fn the_listing_is_complete_against_the_routes_the_router_serves() {
+        let router = Router::new()
+            .get("/a", ok)
+            .post("/a", ok)
+            .require("writer")
+            .get("/b/:x", ok);
+        assert_eq!(router.routes().len(), router.routes.len());
+        for (listing, route) in router.routes().iter().zip(&router.routes) {
+            assert_eq!(listing.method, &route.method);
+            assert_eq!(listing.template, route.template);
+            assert_eq!(listing.permission, route.permission.as_deref());
+        }
+    }
+
+    #[test]
+    fn an_empty_router_lists_no_routes() {
+        assert!(Router::new().routes().is_empty());
     }
 }
