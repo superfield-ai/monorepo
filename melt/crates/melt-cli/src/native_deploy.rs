@@ -7,7 +7,8 @@
 //!
 //! A service that sets `scale` is not one provider service. The scheduler loop keeps `min` to `max` replicas of it,
 //! each started from the service's mapped spec (`docs/design/deploy.md`, "Worker scaling"). It is left out of the
-//! `Deployer`'s desired state and handed to `scheduler_wiring::run_scaled` instead.
+//! `Deployer`'s desired state and handed to `scheduler_wiring::run_scaled` instead, which the scheduler process
+//! `melt deploy scheduler` runs. `melt deploy` itself returns once the unscaled services are reconciled.
 //!
 //! Three legacy steps have a native form here (`docs/design/deploy.md`, "Native replacements"). A `snapshot:`
 //! section takes the labeled database snapshot before the first guarded job that runs, with the legacy code in
@@ -17,7 +18,7 @@
 
 use std::fs;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -39,9 +40,7 @@ use sha2::{Digest, Sha256};
 use crate::deploy::plan::{refused, Reach};
 use crate::deploy::snapshot::{self, NativeTools, Tools};
 use crate::deploy::{Report, Spec, Step, Workload};
-use crate::scheduler_wiring::{
-    ProductionDeps, RecordingBackend, ScaleDeps, SeenIncarnations, WireConfig,
-};
+use crate::scheduler_wiring::{ScaleDeps, WireConfig};
 
 /// The principal the scheduler loop of `melt deploy` acts as in its reservation authority.
 pub const SCHEDULER_PRINCIPAL: &str = "melt-deploy-scheduler";
@@ -545,7 +544,7 @@ pub fn run_scaled(
     crate::scheduler_wiring::run_scaled(configs, deps, stop, observe)
 }
 
-fn connect(spec: &Spec) -> Result<WireBackend<UnixTransport>, String> {
+pub(crate) fn connect(spec: &Spec) -> Result<WireBackend<UnixTransport>, String> {
     let c = spec
         .fastenv
         .as_ref()
@@ -592,6 +591,9 @@ pub enum NativeDefeat {
     SkipSnapshot,
     /// Run a `run_once` job whatever the deployment record says.
     IgnoreRunOnce,
+    /// Run the scheduler loop of the scaled services in the deploy's foreground, so the deploy never returns
+    /// while the loop runs.
+    SchedulerInForeground,
 }
 
 /// Drop every `run_once` job the deployment record shows ran to exit 0, from the jobs and the run order, and
@@ -1004,52 +1006,19 @@ pub fn deploy_with(spec: &Spec, defeat: NativeDefeat) -> Result<Report, String> 
     if !scaled || report.code != 0 {
         return Ok(report);
     }
-    // The scaled services: one scheduler loop each, in the foreground, until `melt deploy stop`.
-    let stop_file = stop_request(spec);
-    let _ = fs::remove_file(&stop_file);
-    let seen_path = stop_file.with_file_name("incarnations.json");
-    if let Some(dir) = seen_path.parent() {
-        fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    // The scaled services. Their replicas are the scheduler loop's, and the loop is its own long-lived process,
+    // `melt deploy scheduler <spec.yaml>`, so the deploy returns here with the reconcile result as its exit code
+    // (`docs/design/deploy.md`, "Worker scaling").
+    if defeat == NativeDefeat::SchedulerInForeground {
+        let r = crate::scheduler_wiring::scheduler(spec)?;
+        report.lines.extend(r.lines);
+        return Ok(report);
     }
-    let deps = ProductionDeps {
-        backend: Arc::new(RecordingBackend {
-            inner: Arc::new(backend),
-            seen: Arc::new(SeenIncarnations::open(&seen_path)?),
-        }),
-        queue_api: spec
-            .queue_api
-            .clone()
-            .ok_or("a scaled service needs queue_api: checked when the spec was parsed")?,
-    };
-    let stop = AtomicBool::new(false);
-    let lines = std::thread::scope(|s| {
-        s.spawn(|| {
-            while !stop.load(Ordering::SeqCst) {
-                if stop_file.exists() {
-                    stop.store(true, Ordering::SeqCst);
-                }
-                std::thread::sleep(Duration::from_millis(200));
-            }
-        });
-        let observe = |svc: &str, r: &TickReport, f: &[OrphanFinding]| {
-            for l in crate::scheduler_wiring::event_lines(svc, r) {
-                println!("{l}");
-            }
-            for o in f {
-                println!("{svc}: orphan {o:?}");
-            }
-        };
-        let out = run_scaled(spec, &deps, &stop, &observe, |_| {});
-        stop.store(true, Ordering::SeqCst);
-        out
-    });
-    let _ = fs::remove_file(&stop_file);
-    match lines {
-        Ok(l) => report.lines.extend(l),
-        Err(e) => {
-            report.lines.push(format!("error: {e}"));
-            report.code = 1;
-        }
+    for w in spec.services.iter().filter(|w| w.native.scale.is_some()) {
+        report.lines.push(format!(
+            "{}: scaled, its replicas are kept by the scheduler process `melt deploy scheduler <spec.yaml>`",
+            w.name
+        ));
     }
     Ok(report)
 }
@@ -1301,6 +1270,7 @@ pub fn status(spec: &Spec) -> Result<Vec<String>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::Ordering;
 
     thread_local! {
         /// Drop the disk and cpu mapping in `map_as` on this thread. Defeat runs only.

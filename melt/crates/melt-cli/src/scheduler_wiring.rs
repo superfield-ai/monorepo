@@ -21,10 +21,12 @@
 //! - Report ages arrive in whole seconds. The adapter reports the upper bound of the second, so a worker is
 //!   never judged fresher than it is.
 //!
-//! `melt deploy` calls it for a native spec whose services set `scale` (feature `melt-deploy-worker-scaling`):
+//! The scheduler process, `melt deploy scheduler <spec.yaml>` ([`scheduler`]), runs it for a native spec whose
+//! services set `scale` (features `melt-deploy-worker-scaling` and `melt-deploy-scaled-returns`):
 //! `native_deploy::run_scaled` maps each scaled service to a [`WireConfig`], [`run_scaled`] wires every one through
-//! [`wire`] and runs [`run_loop`] for each until `melt deploy stop` asks the loop to stop. [`ProductionDeps`] is
-//! what the binary hands it. The tests hand it the stateful provider double and the stub queue API.
+//! [`wire`] and runs [`run_loop`] for each until `melt deploy stop` asks the loop to stop. `melt deploy` itself
+//! never runs the loop: it reconciles the unscaled services and returns. [`ProductionDeps`] is what the binary hands
+//! it. The tests hand it the stateful provider double and the stub queue API.
 
 use fastenv::backend::{Backend, DeploymentId, ServiceId, ServiceSpec, SessionId};
 use fastenv::journal::Clock;
@@ -405,6 +407,113 @@ pub fn run_scaled(
         lines.push(format!("not observed: {fact}: {why}"));
     }
     Ok(lines)
+}
+
+// ---- the scheduler process: `melt deploy scheduler <spec.yaml>` ----------------------------------------------
+
+/// Why `melt deploy scheduler` would not run for this spec, as the report it exits with: 2 and one `refused:` line
+/// each. `None` when it would run.
+fn scheduler_refusal(spec: &crate::deploy::Spec) -> Option<crate::deploy::Report> {
+    let refused = |rs: Vec<String>| {
+        let mut lines: Vec<String> = rs.into_iter().map(|r| format!("refused: {r}")).collect();
+        lines.push("no scheduler loop was started".into());
+        Some(crate::deploy::Report { code: 2, lines })
+    };
+    if spec.provider.is_none() {
+        return refused(vec![
+            "melt deploy scheduler runs on the native provider (provider: fastenv)".into(),
+        ]);
+    }
+    if !spec.services.iter().any(|w| w.native.scale.is_some()) {
+        return refused(vec![
+            "this spec has no service that sets scale, so there is no scheduler loop to run".into(),
+        ]);
+    }
+    crate::native_deploy::wire_configs(spec)
+        .err()
+        .and_then(refused)
+}
+
+/// What the binary's scheduler process hands [`run_scaled`]: the operator's fastenv socket, recorded through
+/// [`SeenIncarnations`] under the deployment's scheduler directory, and the spec's `queue_api`.
+pub fn production_deps(spec: &crate::deploy::Spec) -> Result<ProductionDeps, String> {
+    let seen_path = crate::native_deploy::stop_request(spec).with_file_name("incarnations.json");
+    if let Some(dir) = seen_path.parent() {
+        std::fs::create_dir_all(dir)
+            .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    }
+    let backend = crate::native_deploy::connect(spec)?;
+    Ok(ProductionDeps {
+        backend: Arc::new(RecordingBackend {
+            inner: Arc::new(backend),
+            seen: Arc::new(SeenIncarnations::open(&seen_path)?),
+        }),
+        queue_api: spec
+            .queue_api
+            .clone()
+            .ok_or("a scaled service needs queue_api: checked when the spec was parsed")?,
+    })
+}
+
+/// `melt deploy scheduler <spec.yaml>`: the long-lived scheduler process of a native spec's scaled services. It runs
+/// one loop per scaled service and prints each loop event, until `melt deploy stop` writes the stop request. A stop
+/// request written before this process started belongs to an earlier run and is ignored, as the backup worker
+/// ignores it. It exits 0 when it stopped on request, 1 when a loop could not be wired, and 2 when the spec was
+/// refused before any loop started.
+pub fn scheduler(spec: &crate::deploy::Spec) -> Result<crate::deploy::Report, String> {
+    if let Some(r) = scheduler_refusal(spec) {
+        return Ok(r);
+    }
+    let deps = production_deps(spec)?;
+    let observe = |svc: &str, r: &TickReport, f: &[OrphanFinding]| {
+        for l in event_lines(svc, r) {
+            println!("{l}");
+        }
+        for o in f {
+            println!("{svc}: orphan {o:?}");
+        }
+    };
+    scheduler_with(spec, &deps, &observe, |_| {})
+}
+
+/// [`scheduler`] over any [`ScaleDeps`]. The binary passes [`ProductionDeps`] and no `tune`. The tests pass the
+/// provider double and the stub queue API, and shorten the reconcile timings with `tune`.
+pub fn scheduler_with(
+    spec: &crate::deploy::Spec,
+    deps: &dyn ScaleDeps,
+    observe: &(dyn Fn(&str, &TickReport, &[OrphanFinding]) + Sync),
+    tune: impl Fn(&mut WireConfig),
+) -> Result<crate::deploy::Report, String> {
+    if let Some(r) = scheduler_refusal(spec) {
+        return Ok(r);
+    }
+    let stop_file = crate::native_deploy::stop_request(spec);
+    let started = std::time::SystemTime::now();
+    let stop = AtomicBool::new(false);
+    let done = AtomicBool::new(false);
+    let out = std::thread::scope(|s| {
+        s.spawn(|| {
+            while !stop.load(Ordering::SeqCst) && !done.load(Ordering::SeqCst) {
+                let asked = std::fs::metadata(&stop_file)
+                    .and_then(|m| m.modified())
+                    .is_ok_and(|t| t >= started);
+                if asked {
+                    stop.store(true, Ordering::SeqCst);
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        });
+        let out = crate::native_deploy::run_scaled(spec, deps, &stop, observe, tune);
+        done.store(true, Ordering::SeqCst);
+        out
+    });
+    Ok(match out {
+        Ok(lines) => crate::deploy::Report { code: 0, lines },
+        Err(e) => crate::deploy::Report {
+            code: 1,
+            lines: vec![format!("error: {e}")],
+        },
+    })
 }
 
 // ---- production wiring --------------------------------------------------------------------------------------
