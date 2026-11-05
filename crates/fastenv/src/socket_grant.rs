@@ -1530,6 +1530,29 @@ fn view_of(v: &Value) -> Result<View, Refusal> {
     })
 }
 
+/// The narrowest grant under which the gate admits `line`, or the gate's own refusal of the line's
+/// shape. For a host controller that issues itself a token per request (the native conformance
+/// provider, `conformance::native`), so a case sees what the backend decides and never a refusal
+/// caused only by the harness's own token. A `logs` line names an incarnation, whose scope is the
+/// journal's record, so it is covered only by a scope the caller already holds.
+pub fn grant_covering(line: &Value) -> Result<Grant, Refusal> {
+    let v = view_of(line)?;
+    let mut g = Grant::default();
+    g.ops.insert(v.op);
+    if let Some((d, s)) = v.scope {
+        g.deployments.insert(d);
+        g.services.insert(s);
+    }
+    g.images.extend(v.images);
+    g.endpoints.extend(v.endpoints);
+    g.endpoints.extend(v.ingress);
+    g.mounts.extend(v.mounts);
+    g.tiers.extend(v.tier);
+    g.profiles.extend(v.profile);
+    g.ceilings.extend(v.resources);
+    Ok(g)
+}
+
 /// A claim on a fork name, taken only when the operation succeeds.
 struct PendingClaim {
     fork: String,

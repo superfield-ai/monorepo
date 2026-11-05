@@ -23,7 +23,10 @@
 //! Canonical documents: `docs/technical/runtime-architecture/11-testing.md`
 //! and the "Conformance suite" section of `crates/fastenv/docs/service-seam.md`.
 //! Nothing here is grant-tier proof. Only a `Native` provider run on a protected
-//! grant host can produce that, and no such provider exists yet.
+//! grant host can produce that. The `Native` provider is [`native`]: the wire
+//! client against a real throwaway server, with grant evidence observed from its
+//! fastenv-ns. A developer-host run of it is never protected, so it never claims
+//! grant proof.
 
 mod cases;
 #[cfg(feature = "docker")]
@@ -32,6 +35,7 @@ pub mod fixture;
 // Hero Pass proposals (inert record shapes; see docs/prototypes/hero-pass/coverage.md).
 pub mod acceptance;
 pub mod foundation;
+pub mod native;
 pub mod release;
 
 use std::cell::Cell;
