@@ -936,9 +936,13 @@ impl Capabilities {
                 Some(&format!("health:{port}")),
             ));
         };
-        // A TCP probe is served as the first scoped path of the endpoint, so
-        // there is no readiness that is not a scoped request.
-        let want = path.unwrap_or_else(|| h.paths.first().map(String::as_str).unwrap_or(""));
+        // A TCP probe names no path, so it needs no path scoped: the declared
+        // endpoint on its port is the whole admission. An HTTP probe asks for
+        // a path, and only a path the endpoint scopes is admitted
+        // (`fastenv-tcp-probe-needs-no-path-scope`).
+        let Some(want) = path else {
+            return Ok(());
+        };
         if !h.paths.iter().any(|p| p == want) {
             return Err(Refusal::new(
                 "readiness",
