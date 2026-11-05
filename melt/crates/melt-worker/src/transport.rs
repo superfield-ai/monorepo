@@ -822,6 +822,12 @@ fn parse_claimed_task(v: &Value) -> Result<Option<Task>, ApiError> {
         attempt: u32_col("attempt")?,
         max_attempts: u32_col("max_attempts")?,
         token: str_col("token")?,
+        // Kept only when well formed: a malformed value is dropped and the task span starts a new trace.
+        traceparent: t
+            .get("traceparent")
+            .and_then(Value::as_str)
+            .and_then(TraceContext::parse)
+            .map(|c| c.traceparent()),
     }))
 }
 
