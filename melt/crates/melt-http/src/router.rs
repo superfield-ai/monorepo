@@ -216,7 +216,13 @@ mod tests {
         router
             .routes()
             .into_iter()
-            .map(|r| (r.method.clone(), r.template.to_string(), r.permission.map(str::to_string)))
+            .map(|r| {
+                (
+                    r.method.clone(),
+                    r.template.to_string(),
+                    r.permission.map(str::to_string),
+                )
+            })
             .collect()
     }
 
@@ -232,8 +238,16 @@ mod tests {
             .get("/files/*rest", ok);
         let want = vec![
             (Method::GET, "/health".to_string(), None),
-            (Method::GET, "/admin/users".to_string(), Some("admin".to_string())),
-            (Method::POST, "/items/:id".to_string(), Some("editor".to_string())),
+            (
+                Method::GET,
+                "/admin/users".to_string(),
+                Some("admin".to_string()),
+            ),
+            (
+                Method::POST,
+                "/items/:id".to_string(),
+                Some("editor".to_string()),
+            ),
             (Method::DELETE, "/items/:id".to_string(), None),
             (Method::GET, "/files/*rest".to_string(), None),
         ];
