@@ -102,7 +102,9 @@ fn read_flow_frame(fd: RawFd, cap: usize, timeout: Duration) -> io::Result<Optio
         KIND_END => serde_json::from_slice(&body)
             .map(|r| Some(Got::Frame(FlowFrame::End(r))))
             .map_err(io::Error::other),
-        other => Err(io::Error::other(format!("flow frame kind {other} is unknown"))),
+        other => Err(io::Error::other(format!(
+            "flow frame kind {other} is unknown"
+        ))),
     }
 }
 
@@ -121,7 +123,13 @@ fn poll_two(a: RawFd, b: RawFd, left: Duration) -> io::Result<(bool, bool)> {
         },
     ];
     // SAFETY: two valid pollfds.
-    let n = unsafe { libc::poll(fds.as_mut_ptr(), 2, left.as_millis().min(i32::MAX as u128) as i32) };
+    let n = unsafe {
+        libc::poll(
+            fds.as_mut_ptr(),
+            2,
+            left.as_millis().min(i32::MAX as u128) as i32,
+        )
+    };
     if n < 0 {
         let e = io::Error::last_os_error();
         if e.kind() == io::ErrorKind::Interrupted {
@@ -357,7 +365,9 @@ pub(super) fn agent_flow(e: &AgentEndpoint) {
     let mut buf = vec![0u8; cap + 1];
     let (first, local) = loop {
         match sock.recv_from(&mut buf) {
-            Ok((n, from)) if n <= cap && from.ip().is_loopback() => break (buf[..n].to_vec(), from),
+            Ok((n, from)) if n <= cap && from.ip().is_loopback() => {
+                break (buf[..n].to_vec(), from)
+            }
             Ok(_) => continue,
             Err(_) => return,
         }

@@ -617,10 +617,7 @@ impl Declared {
                 ));
             }
             if addr.is_unspecified() || addr.is_multicast() {
-                return Err(at(
-                    HOST_UNSUPPORTED,
-                    &format!("{addr} is not one peer"),
-                ));
+                return Err(at(HOST_UNSUPPORTED, &format!("{addr} is not one peer")));
             }
             if let IpAddr::V4(v4) = addr {
                 if v4.is_broadcast() {
