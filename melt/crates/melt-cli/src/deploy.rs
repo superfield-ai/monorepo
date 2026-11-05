@@ -44,7 +44,7 @@ use serde_json::{json, Map, Value};
 use sha2::{Digest as _, Sha256};
 
 pub(crate) mod plan;
-mod snapshot;
+pub(crate) mod snapshot;
 
 /// Where a service sees its secrets.
 pub const SECRETS_TARGET: &str = "/run/secrets";
@@ -123,6 +123,10 @@ pub struct NativeFields {
     pub scale: Option<ScaleSpec>,
     /// Whole seconds a drain waits for live claims before it is forced. Needs `scale`.
     pub drain_grace_secs: Option<u64>,
+    /// Jobs only: run the job once per deployment. A later run skips it when the native deployment record shows
+    /// it ran to exit 0. The native replacement for `skip_if_exists`, which reads a host path
+    /// (`docs/design/deploy.md`, "Native replacements").
+    pub run_once: bool,
 }
 
 impl NativeFields {
@@ -134,6 +138,7 @@ impl NativeFields {
             || self.rollback.is_some()
             || self.scale.is_some()
             || self.drain_grace_secs.is_some()
+            || self.run_once
     }
 }
 
@@ -169,6 +174,9 @@ pub struct FastenvConn {
     pub socket: PathBuf,
     pub token_file: PathBuf,
     pub deployment: String,
+    /// The node registry (`http://name[:port]`) a workload's `layout` is imported into before the deploy, so the
+    /// provider pulls it by digest. Required by a native `layout`, and only allowed with one.
+    pub registry: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -204,6 +212,25 @@ pub struct SnapshotSpec {
     pub pg_bin: String,
     /// How long one tool container (the dump, its check, or a restore step) may run.
     pub timeout_secs: u64,
+    /// `provider: fastenv` only: how the tool jobs reach the database and where the dump lives. Required there,
+    /// refused on the legacy launcher, which reads the same facts from the `pg` health check.
+    pub native: Option<NativeSnapshot>,
+}
+
+/// The native half of `snapshot:`. The native provider maps no `pg` health check, so the connection is named here.
+/// The dump goes to a provider volume that the operator registered over a host directory, so `melt deploy` can
+/// check it and keep the record next to it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NativeSnapshot {
+    /// The provider volume the tool jobs write the dump to.
+    pub volume: String,
+    /// The host directory behind `volume`. The labeled snapshots live here: `<volume_dir>/<label>/`.
+    pub volume_dir: PathBuf,
+    pub port: u16,
+    pub user: String,
+    pub database: String,
+    /// The database service's secret that holds the role's password.
+    pub password_secret: String,
 }
 
 impl SnapshotSpec {
@@ -614,6 +641,10 @@ fn parse_workload(entry: &Value, job: bool) -> Result<Workload, String> {
         native.scale = Some(parse_scale(&what, v)?);
     }
     native.drain_grace_secs = f.number("drain_grace")?;
+    native.run_once = f.flag("run_once")?.unwrap_or(false);
+    if !job && native.run_once {
+        return Err(format!("{what}: run_once is for jobs"));
+    }
     // A scaled service's readiness is its workers' `accepting` report to the queue, not a probe.
     if !job && health.is_none() && native.scale.is_none() {
         return Err(format!("{what}: a service needs a health check"));
@@ -756,7 +787,47 @@ fn parse_snapshot(v: &Value) -> Result<SnapshotSpec, String> {
     let timeout_secs = sf
         .number("timeout_secs")?
         .unwrap_or(DEFAULT_JOB_TIMEOUT_SECS);
+    let volume = sf.string("volume")?;
+    let volume_dir = sf.string("volume_dir")?;
+    let port = sf.number("port")?;
+    let user = sf.string("user")?;
+    let database = sf.string("database")?;
+    let password_secret = sf.string("password_secret")?;
     sf.done()?;
+    let any_native = volume.is_some()
+        || volume_dir.is_some()
+        || port.is_some()
+        || user.is_some()
+        || database.is_some()
+        || password_secret.is_some();
+    let native = if any_native {
+        let need = |v: Option<String>, k: &str| {
+            v.ok_or_else(|| format!("snapshot: {k} is required with the native fields (volume, volume_dir, port, user, database, password_secret)"))
+        };
+        let volume = need(volume, "volume")?;
+        let volume_dir = PathBuf::from(need(volume_dir, "volume_dir")?);
+        let port = port.ok_or_else(|| need(None, "port").unwrap_err())?;
+        let port = Some(port)
+            .filter(|p| (1..=65535).contains(p))
+            .ok_or("snapshot: port must be a number from 1 to 65535")? as u16;
+        let n = NativeSnapshot {
+            volume,
+            volume_dir,
+            port,
+            user: need(user, "user")?,
+            database: need(database, "database")?,
+            password_secret: need(password_secret, "password_secret")?,
+        };
+        if !valid_file_name(&n.volume) {
+            return Err("snapshot: volume must be a plain volume name".into());
+        }
+        if !n.volume_dir.is_absolute() {
+            return Err("snapshot: volume_dir must be an absolute path".into());
+        }
+        Some(n)
+    } else {
+        None
+    };
     if before.is_empty() {
         return Err("snapshot: before must name at least one job".into());
     }
@@ -777,6 +848,7 @@ fn parse_snapshot(v: &Value) -> Result<SnapshotSpec, String> {
         before,
         pg_bin: pg_bin.trim_end_matches('/').to_string(),
         timeout_secs,
+        native,
     })
 }
 
@@ -865,8 +937,13 @@ impl Spec {
                     socket: PathBuf::from(ff.required("socket")?),
                     token_file: PathBuf::from(ff.required("token_file")?),
                     deployment: ff.required("deployment")?,
+                    registry: ff.string("registry")?,
                 };
                 ff.done()?;
+                if let Some(r) = &c.registry {
+                    crate::native_deploy::registry_host(r)
+                        .map_err(|e| format!("fastenv: registry {e}"))?;
+                }
                 if !c.socket.is_absolute() || !c.token_file.is_absolute() {
                     return Err("fastenv socket and token_file must be absolute paths".into());
                 }
@@ -956,6 +1033,12 @@ impl Spec {
                     w.name
                 ));
             }
+            if let Some(w) = jobs.iter().find(|w| w.native.run_once) {
+                return Err(format!(
+                    "job {}: run_once needs provider: fastenv. On the legacy launcher, skip_if_exists names the file that marks the job done",
+                    w.name
+                ));
+            }
             // A job reads the same native fields since the native provider maps jobs, so none is ignored here.
             if let Some(w) = jobs.iter().find(|w| w.native.is_set()) {
                 return Err(format!(
@@ -1012,6 +1095,7 @@ impl Spec {
         };
         spec.order()?;
         spec.check_snapshot()?;
+        spec.check_registry()?;
         Ok(spec)
     }
 
@@ -1091,8 +1175,34 @@ impl Spec {
     }
 
     /// Where the labeled snapshots live: `<root>/deploy/snapshots/<label>/`.
+    /// On the native provider they live in the snapshot volume's host directory: `<volume_dir>/<label>/`.
     pub(crate) fn snapshots_dir(&self) -> PathBuf {
-        self.state_dir().join("snapshots")
+        match self.snapshot.as_ref().and_then(|s| s.native.as_ref()) {
+            Some(n) => n.volume_dir.clone(),
+            None => self.state_dir().join("snapshots"),
+        }
+    }
+
+    /// A native `layout` is imported into the node registry, so it needs `fastenv.registry`, and a registry
+    /// with no layout to import is refused rather than ignored.
+    fn check_registry(&self) -> Result<(), String> {
+        let Some(c) = &self.fastenv else {
+            return Ok(());
+        };
+        let layout = self
+            .jobs
+            .iter()
+            .chain(&self.services)
+            .find(|w| w.layout.is_some());
+        match (layout, &c.registry) {
+            (Some(w), None) => Err(format!(
+                "{} {}: layout on the native provider is imported into the node registry, so it needs fastenv.registry (http://name[:port])",
+                if self.jobs.iter().any(|j| j.name == w.name) { "job" } else { "service" },
+                w.name
+            )),
+            (None, Some(_)) => Err("fastenv: registry is only used to import a layout, and no job or service names one".into()),
+            _ => Ok(()),
+        }
     }
 
     /// Whether `name` waits, directly or through other steps, for `target` by `after`.
@@ -1120,15 +1230,18 @@ impl Spec {
         let Some(s) = &self.snapshot else {
             return Ok(());
         };
-        if self.provider.is_some() {
-            return Err("snapshot: a snapshot before a migration is built for the legacy launcher only, not provider: fastenv".into());
-        }
         let Some(db) = self.services.iter().find(|w| w.name == s.service) else {
             return Err(format!(
                 "snapshot: service {} is not a service of this spec",
                 s.service
             ));
         };
+        match (&s.native, self.provider.is_some()) {
+            (Some(_), false) => return Err("snapshot: volume, volume_dir, port, user, database and password_secret need provider: fastenv. The legacy launcher reads the connection from the pg health check".into()),
+            (None, true) => return Err("snapshot: on provider: fastenv, the snapshot names volume, volume_dir, port, user, database and password_secret, because the native provider maps no pg health check".into()),
+            (Some(n), true) => return self.check_native_snapshot(s, db, n),
+            (None, false) => {}
+        }
         if !matches!(
             db.health.as_ref().map(|h| &h.probe),
             Some(Probe::Postgres { .. })
@@ -1161,6 +1274,11 @@ impl Spec {
                 "snapshot: the name {tool} is the snapshot's tool container, and a job or service of this spec uses it"
             ));
         }
+        self.check_guarded(s)
+    }
+
+    /// The `before` rules both providers share: each guarded job exists and waits for the database.
+    fn check_guarded(&self, s: &SnapshotSpec) -> Result<(), String> {
         for j in &s.before {
             if !self.jobs.iter().any(|w| &w.name == j) {
                 return Err(format!(
@@ -1175,6 +1293,52 @@ impl Spec {
             }
         }
         Ok(())
+    }
+
+    /// The native rules of `snapshot:`. The tool jobs run from the database's image, reach it by its egress
+    /// name, and write to the snapshot volume.
+    fn check_native_snapshot(
+        &self,
+        s: &SnapshotSpec,
+        db: &Workload,
+        n: &NativeSnapshot,
+    ) -> Result<(), String> {
+        if db.native.scale.is_some() {
+            return Err(format!(
+                "snapshot: service {} is scaled, and a snapshot needs one database",
+                s.service
+            ));
+        }
+        if !db.secrets.contains_key(&n.password_secret) {
+            return Err(format!(
+                "snapshot: password_secret {} is not a secret of service {}",
+                n.password_secret, s.service
+            ));
+        }
+        if db.volumes.contains_key(&n.volume) {
+            return Err(format!(
+                "snapshot: volume {} is a volume of service {}. The dumps need a volume of their own",
+                n.volume, s.service
+            ));
+        }
+        let tool = s.tool_name();
+        if !valid_service_name(&tool) {
+            return Err(format!(
+                "snapshot: service name {} is too long for its tool job {tool}",
+                s.service
+            ));
+        }
+        if self
+            .jobs
+            .iter()
+            .chain(&self.services)
+            .any(|w| w.name == tool)
+        {
+            return Err(format!(
+                "snapshot: the name {tool} is the snapshot's tool job, and a job or service of this spec uses it"
+            ));
+        }
+        self.check_guarded(s)
     }
 }
 
@@ -1871,7 +2035,7 @@ pub fn deploy(spec: &Spec) -> Result<Report, String> {
                     .as_ref()
                     .is_some_and(|s| s.before.contains(&job.name));
                 let result = if guarded && taken.is_none() {
-                    snapshot::take(rt, spec, &job.name).map(|label| {
+                    snapshot::take(&snapshot::Tools::Legacy(rt), spec, &job.name).map(|label| {
                         lines.push(format!(
                             "snapshot {label}: taken before job {}. Restore it with: melt deploy restore <spec.yaml> {label}",
                             job.name
