@@ -1670,9 +1670,18 @@ mod tests {
         assert_eq!(
             got,
             vec![
-                ("seed", (Some(256 * MIB), Some(0.5), Some(64), Some(256 * MIB))),
-                ("postgres", (Some(512 * MIB), Some(1.0), Some(128), Some(2048 * MIB))),
-                ("api", (Some(256 * MIB), Some(1.0), Some(64), Some(256 * MIB))),
+                (
+                    "seed",
+                    (Some(256 * MIB), Some(0.5), Some(64), Some(256 * MIB))
+                ),
+                (
+                    "postgres",
+                    (Some(512 * MIB), Some(1.0), Some(128), Some(2048 * MIB))
+                ),
+                (
+                    "api",
+                    (Some(256 * MIB), Some(1.0), Some(64), Some(256 * MIB))
+                ),
             ]
         );
         // The scaled worker's template, which every replica starts from, carries its bounds too.
@@ -1687,9 +1696,18 @@ mod tests {
     #[test]
     fn a_zero_or_legacy_disk_bound_and_a_zero_cpu_bound_are_refused_when_the_spec_loads() {
         for (limits, want) in [
-            ("{cpu_millis: 500, disk_mb: 0}", "limits.disk_mb must be at least 1"),
-            ("{cpu_millis: 0, disk_mb: 256}", "limits.cpu_millis must be at least 1"),
-            ("{cpu_millis: 500, disk_mb: -1}", "disk_mb must be a whole number"),
+            (
+                "{cpu_millis: 500, disk_mb: 0}",
+                "limits.disk_mb must be at least 1",
+            ),
+            (
+                "{cpu_millis: 0, disk_mb: 256}",
+                "limits.cpu_millis must be at least 1",
+            ),
+            (
+                "{cpu_millis: 500, disk_mb: -1}",
+                "disk_mb must be a whole number",
+            ),
             ("{cpu_millis: 500, disk_gb: 1}", "unknown field disk_gb"),
         ] {
             // `text` declares `BOUNDS` for a native spec, so the limits under test replace them.
@@ -2355,10 +2373,7 @@ mod tests {
     /// Whether the provider received the declared disk and cpu bounds (`BOUNDS`) for the database, the job, the
     /// api and every snapshot tool job, as `limits.disk_bytes` and `limits.cpus`.
     fn bounds_sent(n: &Native) -> Result<(), String> {
-        let want = (
-            serde_json::json!(256 * MIB),
-            serde_json::json!(0.5),
-        );
+        let want = (serde_json::json!(256 * MIB), serde_json::json!(0.5));
         let mut got: Vec<(String, serde_json::Value)> = ["db", "migrate", "api"]
             .iter()
             .map(|svc| {

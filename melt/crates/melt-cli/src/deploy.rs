@@ -1063,7 +1063,11 @@ impl Spec {
                 }
             }
             // Name the disk bound itself: the legacy launcher bounds no disk, so it would be silently ignored.
-            if let Some(w) = jobs.iter().chain(&services).find(|w| w.native.disk_mb.is_some()) {
+            if let Some(w) = jobs
+                .iter()
+                .chain(&services)
+                .find(|w| w.native.disk_mb.is_some())
+            {
                 return Err(format!(
                     "{}: limits.disk_mb needs provider: fastenv. The legacy launcher bounds no disk",
                     w.name
