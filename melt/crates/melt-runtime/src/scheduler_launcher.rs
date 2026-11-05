@@ -28,6 +28,13 @@
 //!   never starts a worker that cannot register. Image tree and volume data inside the job are not mounted by
 //!   the provider yet, so a template that needs them is refused by the provider.
 //!
+//! - Replica credentials (feature `melt-deploy-scaled-worker-credentials`). With a [`ReplicaCredentials`] set,
+//!   the create carries its environment (a lease socket, never a secret), the credential is issued and enrolled
+//!   for the exact incarnation after `prepare` and before `activate`, and an incarnation that fails to enroll is
+//!   removed, never activated. Once a bound incarnation is known stopped, or a prepared one was removed, its
+//!   enrollment is revoked, and a revocation that fails fails the stop, so the capacity stays held and the next
+//!   stop retries it.
+//!
 //! Evidence: `crates/melt-runtime/tests/scheduler_launcher.rs` runs the real `fastenv::reservations::Reservations`
 //! authority against a stateful provider double. That is advisory developer-host evidence. No real container ran.
 
@@ -73,6 +80,22 @@ impl Authority for ReservationsAuthority {
             .reservations
             .replicas_of(&self.principal, &self.deployment))
     }
+}
+
+/// The credential a scaled replica starts with (feature `melt-deploy-scaled-worker-credentials`). The launcher
+/// calls it at three fixed points of a start and a stop. `melt-cli` implements it over the queue API and a
+/// melt-cred lease socket. The implementation owns the names [`ReplicaCredentials::owned_env`] lists.
+pub trait ReplicaCredentials: Send + Sync {
+    /// Environment names this implementation writes. A template that sets one is refused.
+    fn owned_env(&self) -> Vec<String>;
+    /// The environment the replica's create carries. It names where the credential is served, never a secret.
+    fn env(&self, replica: &Replica) -> Result<std::collections::BTreeMap<String, String>, String>;
+    /// Issue the exact incarnation its credential and enroll it, after `prepare` and before `activate`. An error
+    /// means the incarnation must not run.
+    fn enroll(&self, replica: &Replica, incarnation: &IncarnationId) -> Result<(), String>;
+    /// Revoke the incarnation's enrollment and stop serving its credential. Revoking an incarnation that holds
+    /// no enrollment is `Ok`.
+    fn revoke(&self, replica: &Replica, incarnation: &IncarnationId) -> Result<(), String>;
 }
 
 /// What to do with a process found under a bound replica's name that the authority does not bind.
@@ -142,6 +165,7 @@ pub struct NativeLauncher {
     backend: Arc<dyn Backend>,
     authority: Arc<dyn Authority>,
     cfg: NativeLauncherConfig,
+    credentials: Option<Arc<dyn ReplicaCredentials>>,
     /// What the last `reconcile_orphans` found. Kept so a caller can read it after a tick.
     findings: Mutex<Vec<OrphanFinding>>,
     #[cfg(any(test, debug_assertions))]
@@ -208,10 +232,37 @@ impl NativeLauncher {
             backend,
             authority,
             cfg,
+            credentials: None,
             findings: Mutex::new(Vec::new()),
             #[cfg(any(test, debug_assertions))]
             defeat: Mutex::new(LauncherDefeat::None),
         })
+    }
+
+    /// Start every replica with a credential from `credentials`. A template that sets a name it owns is refused.
+    pub fn with_credentials(
+        mut self,
+        credentials: Arc<dyn ReplicaCredentials>,
+    ) -> Result<NativeLauncher, String> {
+        for owned in credentials.owned_env() {
+            if self.cfg.template.env.contains_key(&owned) {
+                return Err(format!(
+                    "template env {owned} is refused: the replica's credential owns it"
+                ));
+            }
+        }
+        self.credentials = Some(credentials);
+        Ok(self)
+    }
+
+    /// Revoke the credential of an incarnation that is not running (stopped, exited, or removed before it ran).
+    fn revoke(&self, replica: &Replica, inc: &IncarnationId) -> Result<(), String> {
+        match &self.credentials {
+            Some(c) => c.revoke(replica, inc).map_err(|e| {
+                format!("{inc} is not running, but revoking its enrollment failed: {e}")
+            }),
+            None => Ok(()),
+        }
     }
 
     #[cfg(any(test, debug_assertions))]
@@ -569,6 +620,12 @@ impl Launcher for NativeLauncher {
         // The provider fills it at prepare, with the incarnation it allocates. A provider that cannot is refused
         // by name at create, so no worker starts that could not register.
         spec.incarnation_env = Some(ENV_INCARNATION_ID.into());
+        if let Some(c) = &self.credentials {
+            let extra = c
+                .env(replica)
+                .map_err(|e| LaunchError::Failed(format!("credential: {e}")))?;
+            spec.env.extend(extra);
+        }
 
         // 1. Create the service, unless a prior attempt already did.
         let mut generation = existing.as_ref().and_then(|v| v.generation);
@@ -630,7 +687,27 @@ impl Launcher for NativeLauncher {
             Err(e) => return Err(unknown_or_failed(e)),
         };
 
-        // 3. Activate that exact incarnation.
+        // 3. Issue and enroll that exact incarnation's credential before it runs. One that cannot be enrolled is
+        // removed and never activated, so no replica runs without its credential.
+        if let Some(c) = &self.credentials {
+            if let Err(e) = c.enroll(replica, &inc) {
+                let rm = self.envelope(
+                    replica,
+                    &scope,
+                    "remove",
+                    generation,
+                    Some(inc.clone()),
+                    Mutation::Remove,
+                );
+                let _ = self.run(&rm);
+                let _ = c.revoke(replica, &inc);
+                return Err(LaunchError::Failed(format!(
+                    "credential for {inc} was not enrolled, so it was not activated: {e}"
+                )));
+            }
+        }
+
+        // 4. Activate that exact incarnation.
         let env = self.envelope(
             replica,
             &scope,
@@ -648,11 +725,17 @@ impl Launcher for NativeLauncher {
                     &scope,
                     "remove",
                     generation,
-                    Some(inc),
+                    Some(inc.clone()),
                     Mutation::Remove,
                 );
                 let _ = self.run(&rm);
-                Err(LaunchError::Failed(format!("activate refused: {reason}")))
+                let revoked = match self.revoke(replica, &inc) {
+                    Ok(()) => String::new(),
+                    Err(e) => format!("; {e}"),
+                };
+                Err(LaunchError::Failed(format!(
+                    "activate refused: {reason}{revoked}"
+                )))
             }
             Ok(OperationState::Unknown { reason }) => {
                 Err(LaunchError::Unknown(format!("activate: {reason}")))
@@ -766,13 +849,18 @@ impl Launcher for NativeLauncher {
                         "{} holds {held}, not the bound {incarnation}: refused, nothing stopped",
                         scope.service_id
                     )),
-                    None => Ok(()),
+                    // The name holds no incarnation: the bound one is gone.
+                    None => self.revoke(&replica, incarnation),
                 };
             }
         } else if Self::dead(v.lifecycle) {
-            return Ok(());
+            return self.revoke(&replica, incarnation);
         }
-        self.stop_exact(&replica, &scope, &target)
+        self.stop_exact(&replica, &scope, &target)?;
+        if target == *incarnation {
+            self.revoke(&replica, incarnation)?;
+        }
+        Ok(())
     }
 }
 
