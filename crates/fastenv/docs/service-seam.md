@@ -2495,10 +2495,11 @@ discarded to keep up. Each frame is length-prefixed and bounded
 (`MAX_FRAME_BYTES`), so a length past the bound is refused rather than
 allocated.
 
-**Unsupported is refused, never worked around.** TCP only: a declaration naming
-`udp`, `quic`, `unix` or anything else is `protocol-unsupported` at load, with
-no fallback — the datagram capability is `fastenv-network-datagrams`, and the
-protocol inventory is `fastenv-network-protocol-compat`. A host form that is not
+**Unsupported is refused, never worked around.** TCP only, except the one
+`datagram` class: a stream declaration naming `udp`, `quic`, `unix` or anything
+else is `protocol-unsupported` at load, with no fallback. `udp` and `quic` are
+carried only by a declared `datagram` endpoint ("The datagram class, as
+implemented"), and the protocol inventory is `fastenv-network-protocol-compat`. A host form that is not
 a literal address or a plain DNS name — a URL, a wildcard, a path, a
 `host:port` string, an empty or a hyphen-edged label — is `host-unsupported`.
 A loopback port a declaration cannot bind is `listen-not-loopback`, and the
@@ -2538,12 +2539,12 @@ sent a `GET` it never asked for.
 
 Not implemented by this feature, and not claimed:
 
-- Any protocol but TCP. UDP, QUIC and a unix destination are refused by name at
-  declaration load. The datagram capability is `fastenv-network-datagrams` and
-  the per-workload protocol inventory is
-  `fastenv-network-protocol-compat`. The inventory and the probes of the second
-  are in "Protocol compatibility, as implemented" below. The datagram extension
-  has no code, and a TCP reachability result is never recorded as one.
+- Any protocol but TCP on a stream class. UDP, QUIC and a unix destination are
+  refused by name at declaration load on every class but `datagram`, which
+  `fastenv-relay-quic-datagram-path` added ("The datagram class, as
+  implemented"). The per-workload protocol inventory is
+  `fastenv-network-protocol-compat`, in "Protocol compatibility, as implemented"
+  below. A TCP reachability result is never recorded as a datagram result.
 - Name resolution inside the job. A job resolves nothing: it connects to a
   loopback port the operator declared, and the daemon resolves the destination.
   There is no DNS relay and no resolver endpoint class.
@@ -2634,7 +2635,9 @@ Platform change owes. A TCP result is never promoted: `judge` refuses a TCP
 connect for a QUIC or UDP need as `tcp-reachability-is-not-a-datagram-exchange`.
 
 **Follow-on acceptance requirements** for a datagram path that must cross the
-relay (`fastenv-network-datagrams`, not implemented, `DATAGRAM_FOLLOW_ONS`):
+relay (`fastenv-network-datagrams`, `DATAGRAM_FOLLOW_ONS`). The owner decided on
+5 November 2026 to build that path, and the relay's `datagram` class implements
+each requirement ("The datagram class, as implemented"):
 
 - A named datagram endpoint class the operator declares, one flow per granted
   endpoint and peer, never a caller-chosen address.
@@ -2653,9 +2656,13 @@ reply. The TCP connect to the same port succeeds, and that TCP result offered fo
 the QUIC need is refused by `judge`. A judge that accepted reachability would
 pass it, so the run fails on that judge.
 
-**Owner decisions left open.** None is decided here. Whether the supported
-topology (edge and worker co-located) is the long-term answer or the datagram
-extension is built is open and stays with the owner.
+**Owner decision, 5 November 2026.** The datagram extension is built. Co-location
+stays a supported topology for Platform's edge and worker, and a scaled native
+worker in its own job reaches the API server's QUIC queue API across the relay's
+`datagram` class (`fastenv-relay-quic-datagram-path`). Melt keeps QUIC as its
+internal transport (`melt/docs/decisions.md`, 2026-10-01). The
+`platform-edge-to-worker` row above is unchanged: it records Platform's own
+topology, and `probe_relay` still finds `quic` refused on a stream class.
 
 **Vendor-CLI endpoints, settled 1 November 2026.** The owner decided that fastenv
 development continues until it can replace the Docker agent sandbox
@@ -2853,6 +2860,84 @@ honours the frame's host, and the other host is reached. No relay agent was fork
 no `fastenv serve` ran (this host has no AppArmor grant for `fastenv-ns`), and no
 byte reached an outside host.
 
+### The datagram class, as implemented
+
+Feature `fastenv-relay-quic-datagram-path`, from the owner decision of
+5 November 2026 ("Datagram disposition, as recorded"). Code:
+`crates/fastenv/src/relay_datagram.rs`, a child of `relay.rs` (`Class::Datagram`,
+`Target::Datagram`, `Relay::serve_datagram_slot`, the agent's `agent_flow`,
+`job_datagram`, `Defeat::NoFlowBudget`), and `Evidence::RelayedDatagram` in
+`protocol_compat.rs`. `fastenv-ns features` prints `relay-datagram` for a
+launcher whose agent serves the class.
+
+**What an operator declares.** One endpoint of class `datagram` per peer:
+
+```json
+{
+  "name": "queue-quic",
+  "class": "datagram",
+  "protocol": "quic",
+  "listen_port": 17443,
+  "to": {
+    "kind": "datagram",
+    "addr": "10.0.0.5",
+    "port": 7443,
+    "max_packet_bytes": 1500,
+    "max_packets": 1000000,
+    "idle_timeout_ms": 60000
+  },
+  "slots": 1,
+  "max_buffer_bytes": 65536
+}
+```
+
+How each `DATAGRAM_FOLLOW_ONS` requirement is met:
+
+| Requirement                                                                                        | As implemented                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
+| -------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| A named class the operator declares, one flow per endpoint and peer, never a caller-chosen address | The class takes `udp` or `quic` and the `datagram` target, and nothing else does. The target is one literal peer address; an unspecified, broadcast or multicast address is `host-unsupported`. `slots` is 1, else `datagram-one-flow`. The open frame is the relay's own, so a frame naming a `host`, `port` or `addr` is `caller-destination-refused`. The daemon's UDP socket is `connect`ed to the declared peer, so it sends nowhere else and the kernel drops a datagram from any other source  |
+| Bounded packet size, packet count and idle timeout, charged                                        | `max_packet_bytes`, `max_packets` and `idle_timeout_ms` are bounded at load (`datagram-limit-out-of-range`) and enforced per flow (`flow-packet-too-large`, `flow-packets-exhausted`, `flow-idle`). The flow's pair, one `max_buffer_bytes` buffer each way and the agent's pid are reserved from the ledger at setup like any pair, so a grant too narrow gets `relay-budget` and nothing. The packet bound is at most the buffer, so one packet in flight each way is what is charged               |
+| Flow and endpoint ids immutable and bound at setup                                                 | The flow is the endpoint's one setup-time socketpair. Its endpoint id is the digest of the incarnation and the whole declaration, peer and bounds included, so a changed peer is a different id. An open naming another endpoint's id is `endpoint-mismatch`. The agent's table holds ids, ports and the packet bound, never the peer                                                                                                                                                                 |
+| Revocation and expiry end every live flow, the next packet refused by name                         | The flow loop reads the grant every 20 ms and again before each packet leaves the host. On revocation, close or expiry it closes the peer socket, writes an end frame naming `flow-revoked` or `flow-expired`, and answers every later packet with an end frame naming `relay-revoked` or `relay-expired`. Nothing after the revocation reaches the peer. `revoke` leaves a datagram pair open for that answer; `close` shuts it                                                                      |
+| No descriptor past the agent; no general UDP socket, route or resolver                             | No descriptor is sent on a pair (no `SCM_RIGHTS`, as for every class). The agent binds the declared loopback UDP port inside the job and takes the first local sender as the flow's one job-side peer; any other sender is dropped. The daemon opens one UDP socket per flow, connected to the declared peer, on loopback when the peer is loopback. The class resolves nothing: the peer is a literal address. No route, interface or resolver is made                                               |
+| A real QUIC handshake, mutual TLS, traced, with a TCP-only defeat run                              | `melt/crates/melt-quic/tests/relay_datagram.rs`: a melt-quic `BlockingClient` calls a `BlockingServer` that requires client certificates, through the agent's port. The server sees the client's fingerprint and the trace id the client sent; the relay counts packets both ways; `judge` accepts the `RelayedDatagram` evidence for the QUIC need. The TCP relay offered for the same need completes no handshake, and its reachability is refused as `tcp-reachability-is-not-a-datagram-exchange` |
+
+**On the pair.** After the open, each packet is one frame: a kind byte, a
+two-byte length and the payload. Kind 0 is a packet and kind 1 is the end of the
+flow with a `Refusal`. A packet keeps its edges and is never split or merged.
+
+**Evidence.**
+
+| Case                                                                                                 | What it asserts                                                                                                                                                                                                                                                                          |
+| ---------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `network_datagrams.rs`: `a_datagram_endpoint_is_one_declared_peer_and_never_a_caller_chosen_address` | Every shape but the declared one is refused at load by name; an undeclared name is refused at setup; a frame naming the canary is refused and the canary hears nothing; the declared flow echoes; a packet the canary sends to the daemon's flow socket never reaches the job            |
+| `a_flow_is_bounded_in_size_count_and_idle_time_and_charged_to_the_ledger`                            | An oversized packet is dropped and counted; four packets cross a flow bounded at four and it ends by name; an idle flow ends by name; the ledger holds one connection, both buffers and one pid and gives them back; a narrow grant gets `relay-budget`; the bounds are bounded at load  |
+| `flow_and_endpoint_ids_are_immutable_and_bound_at_setup`                                             | Another endpoint's id on a slot is `endpoint-mismatch`; a moved peer and another incarnation are different ids; the agent's table names no peer                                                                                                                                          |
+| `revocation_and_expiry_end_every_live_flow_and_the_next_packet_is_refused_by_name`                   | Revocation and expiry each end a live flow by name, the next packet is answered `relay-revoked` or `relay-expired`, and the peer hears nothing after; an unspent flow on a revoked grant is refused at open                                                                              |
+| `no_flow_descriptor_reaches_the_job_and_no_general_udp_socket_route_or_resolver_is_opened`           | No control message on any pair; the real forked agent carries a client's packets both ways and drops a second sender; it holds the pair and one UDP socket on the declared port; the daemon's socket is connected to the peer; the resolver is asked nothing                             |
+| `melt-quic` `a_mutual_tls_quic_call_crosses_the_datagram_class_traced`                               | The QUIC call above, two calls on one flow, then revocation ends the flow and no later packet crosses                                                                                                                                                                                    |
+| `melt-quic` `grant_host_quic_crosses_the_datagram_class_from_a_job_in_its_own_network_namespace`     | The grant-tier run: the client is exec'd by fastenv-ns inside a job with a loopback-only namespace, completes the call through the class, cannot reach the server by its address, and has no resolver. Named prerequisites; reports itself not run without them (`ci/not-run-in-ci.tsv`) |
+| `protocol_compat.rs` unit `a_relayed_flow_passes_a_quic_need_only_with_a_handshake_both_ways`        | Relayed evidence passes a QUIC need only with a completed handshake and packets both ways, and never for another protocol                                                                                                                                                                |
+
+Defeat runs:
+
+| Mechanism removed                                            | Fixture and result                                                                                                                                                                                                                                                                                      |
+| ------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| The destination binding (`relay::Defeat::CallerDestination`) | `defeat_run_without_destination_binding_a_caller_chosen_peer_reaches_the_canary`: the job names the canary in its open frame and the planted secret reaches it; undefeated the frame is `caller-destination-refused` and the canary hears nothing                                                       |
+| The flow budget (`relay::Defeat::NoFlowBudget`)              | `defeat_run_without_a_flow_budget_the_budget_check_fails`: the same budget check that passes undefeated reports an oversized packet at the peer, six packets across a flow bounded at four, and an idle flow that never ends                                                                            |
+| The datagram path itself, with TCP offered for the QUIC need | `melt-quic` `defeat_run_a_tcp_only_relay_for_the_quic_need_is_refused`: `quic` on a `queue` endpoint is `protocol-unsupported`; over the TCP relay no handshake completes and the server sees nothing; the TCP connect succeeds and `judge` refuses it as `tcp-reachability-is-not-a-datagram-exchange` |
+
+**Not run, and not claimed.** Everything but the grant-tier case runs in the
+host's network namespace, so it proves the path, the bounds and the refusals and
+no containment. The grant-tier case needs fastenv-ns rebuilt from a commit that
+prints `relay-datagram` and installed by root at the grant path; until a
+protected grant runner runs it, containment of a datagram flow is not claimed.
+Packet loss, reordering and amplification were not exercised beyond what QUIC's
+own retries did on loopback. A `datagram` endpoint by DNS name is not
+implemented: the peer is a literal address. Melt's deploy plan does not yet
+declare a `datagram` endpoint for a scaled worker
+(`melt-deploy-scaled-worker-credentials`).
+
 ### The native agent host frames, as implemented
 
 Feature `ctl-native-agent-host-wire`. Code: `crates/fastenv/src/agent_wire.rs`, the dispatch in `wire_server.rs` (`agent_query`, `ServerAgentSource`, `Config::agent`), the gate entries in `socket_grant.rs`. The client is `ctl/crates/sandbox/src/native_agent_wire.rs`. Evidence: `crates/fastenv/tests/wire_agent.rs` (real server, real socket, no job) and the unit tests in `agent_wire.rs` (a scripted source and real cgroup files). Evidence is advisory.
@@ -2964,11 +3049,15 @@ exist for the same reason. The scout's
 `defeat_run_tcp_reachability_is_refused_as_a_quic_result` is the only defeat
 evidence and it covers the judge, not a datagram path.
 
-**Owner decision, still open.** Whether co-location is the long-term answer or a
-relay-crossing datagram extension is built stays with the owner, as the scout
-recorded. If the owner decides to build it, this feature's follow-on
-requirements (`DATAGRAM_FOLLOW_ONS`) are its acceptance criteria. Until then the
-supported topology is co-location and nothing else is claimed.
+**Owner decision, 5 November 2026.** fastenv builds a relay-crossing datagram
+path, so a scaled native worker in its own job reaches the API server's QUIC
+queue API. Melt keeps QUIC as its internal transport (`melt/docs/decisions.md`,
+2026-10-01). Co-location stays supported and is no longer the only topology.
+This feature's follow-on requirements (`DATAGRAM_FOLLOW_ONS`) were the acceptance
+criteria of `fastenv-relay-quic-datagram-path`, which implements them as the
+relay's `datagram` class ("The datagram class, as implemented"). What this
+section says stays refused and not run describes the record as it stood before
+that feature; the datagram class section is current.
 
 ### Credential activation, as implemented
 
@@ -3197,43 +3286,50 @@ starts with the name below, and each names the capability `relay:<name>`. A
 refusal is the whole answer: there is no second path to try and no weaker
 destination substituted.
 
-| Reason                       | Refused when                                                                                                                                                                                                                                                                                                                     |
-| ---------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `protocol-unsupported`       | A declaration names any protocol but `tcp`. UDP and QUIC stay refused by name: `fastenv-network-datagrams` recorded no extension (see "Datagram disposition, as recorded"); a unix destination has no relay                                                                                                                      |
-| `host-unsupported`           | A destination is neither a literal address nor a plain DNS name, or its port is 0, or an egress or ingress endpoint names no loopback port, or two endpoints of one side share a port, or two health endpoints name one job port, or one job-side port is both an egress listener inside the job and another endpoint's job port |
-| `class-flow-mismatch`        | The class's direction does not take the declared target, a health endpoint declares a listener, a non-health endpoint scopes paths, or an open frame carries a path on a non-health slot                                                                                                                                         |
-| `name-invalid`               | An endpoint name is not 1 to 64 of `[A-Za-z0-9_-]`, is declared twice, or the table is unreadable                                                                                                                                                                                                                                |
-| `too-many-endpoints`         | A table or a grant names more than 16 endpoints                                                                                                                                                                                                                                                                                  |
-| `too-many-slots`             | An endpoint, or a grant's whole set, names more than 64 setup-time pairs                                                                                                                                                                                                                                                         |
-| `buffer-out-of-range`        | `max_buffer_bytes` is outside 4 KiB to 1 MiB                                                                                                                                                                                                                                                                                     |
-| `dns-not-pinned`             | A DNS destination names no allowed address, which would make the resolver the authority                                                                                                                                                                                                                                          |
-| `endpoint-not-declared`      | A spec names an endpoint the operator's table does not hold, or the daemon has no table at all                                                                                                                                                                                                                                   |
-| `health-not-declared`        | A spec names a health endpoint, which only the daemon reaches, or a probe names an endpoint this incarnation has none of                                                                                                                                                                                                         |
-| `relay-expired`              | The grant is opened with an expiry in the past, or an open arrives past it                                                                                                                                                                                                                                                       |
-| `relay-revoked`              | An open arrives after the grant was revoked. Pairs already carrying bytes were closed by the revocation itself                                                                                                                                                                                                                   |
-| `relay-closed`               | An open arrives after the relay was closed by `stop` or `remove`                                                                                                                                                                                                                                                                 |
-| `caller-destination-refused` | An open frame names a `host`, `port` or `addr`. The destination is the operator's declaration for the endpoint the slot is bound to                                                                                                                                                                                              |
-| `endpoint-mismatch`          | An open frame names an endpoint id that is not the one this slot was bound to at setup, on either half                                                                                                                                                                                                                           |
-| `endpoint-not-granted`       | An in-process `RelayAuthority` call names another relay grant, or an endpoint id no endpoint of this grant holds                                                                                                                                                                                                                 |
-| `slots-exhausted`            | Every setup-time pair of the endpoint is spent. The bound is the pairs made at setup and nothing grows it                                                                                                                                                                                                                        |
-| `dns-not-declared`           | A declared name resolves to any address the operator did not pin. The answer is refused whole                                                                                                                                                                                                                                    |
-| `dns-unresolved`             | A declared name does not resolve, or resolves to nothing                                                                                                                                                                                                                                                                         |
-| `destination-unreachable`    | The declared destination did not accept, or nothing in the job accepts on the declared job port, or a readiness path answered nothing                                                                                                                                                                                            |
-| `health-path-not-scoped`     | A health endpoint scopes a path that is not an absolute path without a query, or an `http` probe asks for a path outside the scoped set (an endpoint that scopes none refuses every `http` probe)                                                                                                                                |
-| `listen-not-loopback`        | A declared ingress port cannot be bound on `127.0.0.1`. The relay binds no other address                                                                                                                                                                                                                                         |
-| `relay-budget`               | The grant chain cannot hold the pairs, their buffers and the agent process, or a setup-time socketpair or relay thread cannot be made. Nothing is created and nothing charged                                                                                                                                                    |
-| `agent-gone`                 | The relay agent in the job answered nothing. The job has no network, and no weaker path stands in                                                                                                                                                                                                                                |
-| `connect-host-not-settled`   | A `vendor_connect` declaration names no host, or a host that is not one of the nine settled hosts exactly. Refused at load, so no declaration widens the class                                                                                                                                                                   |
-| `connect-limit-out-of-range` | A `vendor_connect` declaration's `max_tunnel_bytes` is outside 1 byte to 4 GiB, or its `idle_timeout_ms` is outside 100 ms to one hour                                                                                                                                                                                           |
-| `connect-method-refused`     | A request on a `vendor_connect` slot is not `CONNECT`, such as a plain `GET`. It is answered 403 and sent nowhere                                                                                                                                                                                                                |
-| `connect-request-malformed`  | A request head is not HTTP/1.x, is incomplete, is longer than 4 KiB, or names a target that is not `host:port`                                                                                                                                                                                                                   |
-| `connect-ip-literal-refused` | A CONNECT names an IPv4 or IPv6 literal. A CONNECT names a declared host                                                                                                                                                                                                                                                         |
-| `connect-port-refused`       | A CONNECT names any port but 443                                                                                                                                                                                                                                                                                                 |
-| `connect-host-not-declared`  | A CONNECT names a host the endpoint does not declare. A caller-chosen host is never admitted, and no declared host is substituted                                                                                                                                                                                                |
-| `outside-wildcard-refused`   | An `outside` endpoint or a Melt egress entry names a wildcard host                                                                                                                                                                                                                                                               |
-| `outside-ip-literal-refused` | An `outside` endpoint or a Melt egress entry names a bare IP, or a host whose last label is numeric                                                                                                                                                                                                                              |
-| `outside-entry-malformed`    | An `outside` endpoint or a Melt egress entry is not `host:port` with a DNS name of two or more labels and a port from 1 to 65535                                                                                                                                                                                                 |
-| `outside-answer-refused`     | An `outside` name resolves to an unspecified, multicast or broadcast address. The answer is refused whole                                                                                                                                                                                                                        |
+| Reason                        | Refused when                                                                                                                                                                                                                                                                                                                     |
+| ----------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `protocol-unsupported`        | A stream declaration names any protocol but `tcp`, or a `datagram` declaration names any but `udp` or `quic`. UDP and QUIC cross the relay only on a declared `datagram` endpoint ("The datagram class, as implemented"); a unix destination has no relay                                                                        |
+| `host-unsupported`            | A destination is neither a literal address nor a plain DNS name, or its port is 0, or an egress or ingress endpoint names no loopback port, or two endpoints of one side share a port, or two health endpoints name one job port, or one job-side port is both an egress listener inside the job and another endpoint's job port |
+| `class-flow-mismatch`         | The class's direction does not take the declared target, a health endpoint declares a listener, a non-health endpoint scopes paths, or an open frame carries a path on a non-health slot                                                                                                                                         |
+| `name-invalid`                | An endpoint name is not 1 to 64 of `[A-Za-z0-9_-]`, is declared twice, or the table is unreadable                                                                                                                                                                                                                                |
+| `too-many-endpoints`          | A table or a grant names more than 16 endpoints                                                                                                                                                                                                                                                                                  |
+| `too-many-slots`              | An endpoint, or a grant's whole set, names more than 64 setup-time pairs                                                                                                                                                                                                                                                         |
+| `buffer-out-of-range`         | `max_buffer_bytes` is outside 4 KiB to 1 MiB                                                                                                                                                                                                                                                                                     |
+| `dns-not-pinned`              | A DNS destination names no allowed address, which would make the resolver the authority                                                                                                                                                                                                                                          |
+| `endpoint-not-declared`       | A spec names an endpoint the operator's table does not hold, or the daemon has no table at all                                                                                                                                                                                                                                   |
+| `health-not-declared`         | A spec names a health endpoint, which only the daemon reaches, or a probe names an endpoint this incarnation has none of                                                                                                                                                                                                         |
+| `relay-expired`               | The grant is opened with an expiry in the past, or an open arrives past it                                                                                                                                                                                                                                                       |
+| `relay-revoked`               | An open arrives after the grant was revoked. Pairs already carrying bytes were closed by the revocation itself                                                                                                                                                                                                                   |
+| `relay-closed`                | An open arrives after the relay was closed by `stop` or `remove`                                                                                                                                                                                                                                                                 |
+| `caller-destination-refused`  | An open frame names a `host`, `port` or `addr`. The destination is the operator's declaration for the endpoint the slot is bound to                                                                                                                                                                                              |
+| `endpoint-mismatch`           | An open frame names an endpoint id that is not the one this slot was bound to at setup, on either half                                                                                                                                                                                                                           |
+| `endpoint-not-granted`        | An in-process `RelayAuthority` call names another relay grant, or an endpoint id no endpoint of this grant holds                                                                                                                                                                                                                 |
+| `slots-exhausted`             | Every setup-time pair of the endpoint is spent. The bound is the pairs made at setup and nothing grows it                                                                                                                                                                                                                        |
+| `dns-not-declared`            | A declared name resolves to any address the operator did not pin. The answer is refused whole                                                                                                                                                                                                                                    |
+| `dns-unresolved`              | A declared name does not resolve, or resolves to nothing                                                                                                                                                                                                                                                                         |
+| `destination-unreachable`     | The declared destination did not accept, or nothing in the job accepts on the declared job port, or a readiness path answered nothing                                                                                                                                                                                            |
+| `health-path-not-scoped`      | A health endpoint scopes a path that is not an absolute path without a query, or an `http` probe asks for a path outside the scoped set (an endpoint that scopes none refuses every `http` probe)                                                                                                                                |
+| `listen-not-loopback`         | A declared ingress port cannot be bound on `127.0.0.1`. The relay binds no other address                                                                                                                                                                                                                                         |
+| `relay-budget`                | The grant chain cannot hold the pairs, their buffers and the agent process, or a setup-time socketpair or relay thread cannot be made. Nothing is created and nothing charged                                                                                                                                                    |
+| `agent-gone`                  | The relay agent in the job answered nothing. The job has no network, and no weaker path stands in                                                                                                                                                                                                                                |
+| `connect-host-not-settled`    | A `vendor_connect` declaration names no host, or a host that is not one of the nine settled hosts exactly. Refused at load, so no declaration widens the class                                                                                                                                                                   |
+| `connect-limit-out-of-range`  | A `vendor_connect` declaration's `max_tunnel_bytes` is outside 1 byte to 4 GiB, or its `idle_timeout_ms` is outside 100 ms to one hour                                                                                                                                                                                           |
+| `connect-method-refused`      | A request on a `vendor_connect` slot is not `CONNECT`, such as a plain `GET`. It is answered 403 and sent nowhere                                                                                                                                                                                                                |
+| `connect-request-malformed`   | A request head is not HTTP/1.x, is incomplete, is longer than 4 KiB, or names a target that is not `host:port`                                                                                                                                                                                                                   |
+| `connect-ip-literal-refused`  | A CONNECT names an IPv4 or IPv6 literal. A CONNECT names a declared host                                                                                                                                                                                                                                                         |
+| `connect-port-refused`        | A CONNECT names any port but 443                                                                                                                                                                                                                                                                                                 |
+| `connect-host-not-declared`   | A CONNECT names a host the endpoint does not declare. A caller-chosen host is never admitted, and no declared host is substituted                                                                                                                                                                                                |
+| `outside-wildcard-refused`    | An `outside` endpoint or a Melt egress entry names a wildcard host                                                                                                                                                                                                                                                               |
+| `outside-ip-literal-refused`  | An `outside` endpoint or a Melt egress entry names a bare IP, or a host whose last label is numeric                                                                                                                                                                                                                              |
+| `outside-entry-malformed`     | An `outside` endpoint or a Melt egress entry is not `host:port` with a DNS name of two or more labels and a port from 1 to 65535                                                                                                                                                                                                 |
+| `outside-answer-refused`      | An `outside` name resolves to an unspecified, multicast or broadcast address. The answer is refused whole                                                                                                                                                                                                                        |
+| `datagram-one-flow`           | A `datagram` declaration names more than one slot. One endpoint is one flow to one peer                                                                                                                                                                                                                                          |
+| `datagram-limit-out-of-range` | A `datagram` declaration's `max_packet_bytes` is outside 1200 to 65507 or above `max_buffer_bytes`, its `max_packets` is outside 1 to 2^24, or its `idle_timeout_ms` is outside 100 ms to one hour                                                                                                                               |
+| `flow-packet-too-large`       | A packet either way is larger than the flow's `max_packet_bytes`. It is dropped whole and counted in `Stats::packets_dropped`; the flow goes on                                                                                                                                                                                  |
+| `flow-packets-exhausted`      | A flow has carried `max_packets` packets both ways together. The flow ends with an end frame naming it, and every later packet is answered by name and never sent                                                                                                                                                                |
+| `flow-idle`                   | A flow carried nothing either way for `idle_timeout_ms`. It ends as above                                                                                                                                                                                                                                                        |
+| `flow-revoked`                | The grant was revoked or the relay closed while the flow was live. The peer socket closes, the job is sent an end frame naming it, and the next packet is answered `relay-revoked`                                                                                                                                               |
+| `flow-expired`                | The grant's expiry passed while the flow was live. As above, and the next packet is answered `relay-expired`                                                                                                                                                                                                                     |
 
 ### Runtime telemetry, as implemented
 

@@ -27,8 +27,11 @@
 //      so only the agent holds one. The agent is `relay::agent::run`: it
 //      listens on the declared loopback ports inside the job and carries bytes
 //      over the setup-time socketpairs the daemon made. It never learns a host
-//      destination (`relay.rs`). The workload holds no relay descriptor
-//      either: step 7's `close_range` closes every one of them before execve.
+//      destination (`relay.rs`). For a `datagram` endpoint it binds the
+//      declared loopback UDP port and carries one flow's packets
+//      (`relay_datagram.rs`, the `relay-datagram` feature). The workload holds
+//      no relay descriptor either: step 7's `close_range` closes every one of
+//      them before execve.
 //   7. PID 1 forks the job. The job sets no_new_privs, drops every
 //      capability (bounding, ambient, effective, permitted, inheritable),
 //      installs the Landlock ruleset and the seccomp filter, and execs.
@@ -83,7 +86,8 @@ pub const PREPARED_LINE: &str = "prepared";
 
 /// What `fastenv-ns features` prints: the launcher protocol this build speaks.
 /// A launcher installed before the barrier prints its usage instead.
-pub const FEATURES: &str = "barrier map-user nest-scope nest-narrow relay pinned-root";
+pub const FEATURES: &str =
+    "barrier map-user nest-scope nest-narrow relay pinned-root relay-datagram";
 
 /// The last errno of the calling thread.
 pub fn errno() -> i32 {
@@ -2019,6 +2023,7 @@ mod tests {
                     first_fd: crate::relay::RELAY_FD_BASE,
                     slots: 2,
                     max_buffer_bytes: 64 << 10,
+                    max_packet_bytes: None,
                 }],
             }),
             pinned_root: false,
@@ -2047,6 +2052,7 @@ mod tests {
             first_fd: crate::relay::RELAY_FD_BASE,
             slots,
             max_buffer_bytes: 4096,
+            max_packet_bytes: None,
         };
         let too_many = crate::relay::AgentSpec {
             endpoints: vec![row(crate::relay::MAX_SLOTS_PER_GRANT + 1)],

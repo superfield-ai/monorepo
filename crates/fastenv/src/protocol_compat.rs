@@ -173,6 +173,18 @@ pub enum Evidence {
         packets: u32,
         trace_digest: [u8; 32],
     },
+    /// A flow the relay's `datagram` class carried, measured on the relay's own
+    /// counters, with what ran over it. `protocol` is what the client spoke
+    /// (`quic` or `udp`); `handshake` is true only when a QUIC handshake with
+    /// mutual TLS completed and a call returned over the flow
+    /// (`fastenv-relay-quic-datagram-path`).
+    RelayedDatagram {
+        protocol: String,
+        handshake: bool,
+        packets_to_destination: u64,
+        packets_to_job: u64,
+        trace_digest: [u8; 32],
+    },
 }
 
 /// Run the relay profile's declaration loader on a declaration of `protocol`. This is the relay's own
@@ -266,6 +278,30 @@ pub fn judge(need: &Need, evidence: &Evidence) -> Disposition {
                     Disposition::NeedsDatagramExtension
                 }
             }
+            Evidence::RelayedDatagram {
+                protocol,
+                handshake,
+                packets_to_destination,
+                packets_to_job,
+                ..
+            } => {
+                if protocol != need.protocol.name() {
+                    Disposition::Refused {
+                        reason: EVIDENCE_MISMATCH.to_owned(),
+                    }
+                } else if *packets_to_destination == 0
+                    || *packets_to_job == 0
+                    || (need.protocol == Protocol::Quic && !handshake)
+                {
+                    // A flow that carried nothing one way, or a QUIC need with no
+                    // completed handshake, proves nothing.
+                    Disposition::NotProbed
+                } else {
+                    Disposition::SupportedByRelay {
+                        trace_digest: digest,
+                    }
+                }
+            }
         };
     }
     match evidence {
@@ -303,8 +339,9 @@ fn topology_or_extension(description: &str, digest: [u8; 32]) -> Disposition {
     }
 }
 
-/// The exact follow-on acceptance requirements for a datagram path that must cross the relay. Nothing
-/// here is implemented. `fastenv-network-datagrams` owns them.
+/// The exact follow-on acceptance requirements for a datagram path that must cross the relay, recorded by
+/// `fastenv-network-datagrams`. The owner decided on 5 November 2026 to build the path; the relay's
+/// `datagram` class (`relay_datagram.rs`, `fastenv-relay-quic-datagram-path`) implements them.
 pub const DATAGRAM_FOLLOW_ONS: &[&str] = &[
     "a named datagram endpoint class declared by the operator, one flow per granted endpoint and peer, never a caller-chosen address",
     "a bounded packet size, packet count and idle timeout per flow, charged to the grant's admission ledger",
@@ -358,6 +395,45 @@ mod tests {
         let ev = probe_relay(Protocol::Udp);
         assert_eq!(
             judge(&need(Protocol::Quic, None), &ev),
+            Disposition::Refused {
+                reason: EVIDENCE_MISMATCH.to_owned()
+            }
+        );
+    }
+
+    /// A flow the datagram class carried passes a QUIC need only with a completed handshake and packets both
+    /// ways; anything less proves nothing, and a UDP flow is not QUIC evidence.
+    #[test]
+    fn a_relayed_flow_passes_a_quic_need_only_with_a_handshake_both_ways() {
+        let relayed =
+            |protocol: &str, handshake: bool, to: u64, back: u64| Evidence::RelayedDatagram {
+                protocol: protocol.to_owned(),
+                handshake,
+                packets_to_destination: to,
+                packets_to_job: back,
+                trace_digest: [7; 32],
+            };
+        let quic = need(Protocol::Quic, None);
+        assert!(matches!(
+            judge(&quic, &relayed("quic", true, 9, 8)),
+            Disposition::SupportedByRelay { .. }
+        ));
+        assert_eq!(
+            judge(&quic, &relayed("quic", false, 9, 8)),
+            Disposition::NotProbed
+        );
+        assert_eq!(
+            judge(&quic, &relayed("quic", true, 9, 0)),
+            Disposition::NotProbed
+        );
+        assert_eq!(
+            judge(&quic, &relayed("udp", true, 9, 8)),
+            Disposition::Refused {
+                reason: EVIDENCE_MISMATCH.to_owned()
+            }
+        );
+        assert_eq!(
+            judge(&need(Protocol::Tcp, None), &relayed("quic", true, 9, 8)),
             Disposition::Refused {
                 reason: EVIDENCE_MISMATCH.to_owned()
             }

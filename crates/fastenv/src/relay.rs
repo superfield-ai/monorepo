@@ -43,10 +43,19 @@
 //   - **The relay is charged.** The slots, their buffers and the agent process
 //     are reserved from the admission ledger before any pair exists, up the
 //     grant chain, and released when the relay closes.
-//   - **Unsupported is refused, never worked around.** TCP only. UDP, QUIC and
-//     a unix destination are refused by name at declaration load. A listen
-//     address that is not loopback is refused. There is no fallback path: a
-//     refusal is the answer.
+//   - **Unsupported is refused, never worked around.** TCP only, except the one
+//     named datagram class below. UDP or QUIC on any other class, and a unix
+//     destination, are refused by name at declaration load. A listen address
+//     that is not loopback is refused. There is no fallback path: a refusal is
+//     the answer.
+//   - **One named datagram class.** `datagram` carries UDP (and so QUIC) to
+//     exactly one operator-declared peer, as one flow on one setup-time pair.
+//     The agent binds the declared loopback UDP port inside the job; the daemon
+//     opens one UDP socket connected to the declared peer and nothing else.
+//     Each flow is bounded in packet size, packet count and idle time, is
+//     charged to the ledger like any pair, and ends on revocation or expiry
+//     with the next packet refused by name (`relay_datagram.rs`;
+//     service-seam.md, "The datagram class, as implemented").
 //   - **One named CONNECT class.** `vendor_connect` admits HTTPS CONNECT only to
 //     the exact `host:443` entries an operator declares, each one of the
 //     settled Docker agent sandbox allowlist (`VENDOR_CONNECT_HOSTS`). The
@@ -61,8 +70,8 @@
 //     and a bare IP are refused at load (`outside_endpoint`; service-seam.md,
 //     "The outside endpoint class, as implemented").
 //
-// What is not here: a general outbound socket, name resolution inside the job,
-// a datagram flow (`fastenv-network-datagrams`), and the protocol inventory
+// What is not here: a general outbound socket, a general UDP socket, name
+// resolution inside the job, and the protocol inventory
 // (`fastenv-network-protocol-compat`). `network.rs` holds the shared vocabulary
 // those two features extend.
 
@@ -138,6 +147,16 @@ pub const TOO_MANY_ENDPOINTS: &str = "too-many-endpoints";
 pub const BUFFER_OUT_OF_RANGE: &str = "buffer-out-of-range";
 pub const NAME_INVALID: &str = "name-invalid";
 pub const CLASS_FLOW_MISMATCH: &str = "class-flow-mismatch";
+// The datagram class (`fastenv-relay-quic-datagram-path`).
+pub const DATAGRAM_LIMIT_OUT_OF_RANGE: &str = "datagram-limit-out-of-range";
+pub const DATAGRAM_ONE_FLOW: &str = "datagram-one-flow";
+pub const FLOW_PACKET_TOO_LARGE: &str = "flow-packet-too-large";
+pub const FLOW_PACKETS_EXHAUSTED: &str = "flow-packets-exhausted";
+pub const FLOW_IDLE: &str = "flow-idle";
+pub const FLOW_REVOKED: &str = "flow-revoked";
+pub const FLOW_EXPIRED: &str = "flow-expired";
+pub const FLOW_JOB_CLOSED: &str = "flow-job-closed";
+pub const FLOW_FRAME_MALFORMED: &str = "flow-frame-malformed";
 // The vendor CONNECT class (`fastenv-vendor-egress`).
 pub const CONNECT_HOST_NOT_SETTLED: &str = "connect-host-not-settled";
 pub const CONNECT_HOST_NOT_DECLARED: &str = "connect-host-not-declared";
@@ -191,6 +210,17 @@ pub const MAX_TUNNEL_BYTES: u64 = 4 << 30;
 pub const MIN_TUNNEL_IDLE_MS: u64 = 100;
 pub const MAX_TUNNEL_IDLE_MS: u64 = 60 * 60 * 1_000;
 
+/// The bounds of one datagram flow's packet size. The low end is QUIC's own
+/// minimum initial datagram, so a declaration that could never carry a QUIC
+/// handshake is refused at load; the high end is the largest UDP payload.
+pub const MIN_DATAGRAM_BYTES: u32 = 1_200;
+pub const MAX_DATAGRAM_BYTES: u32 = 65_507;
+/// The most packets one flow carries, both ways together, before it ends.
+pub const MAX_FLOW_PACKETS: u64 = 1 << 24;
+/// The bounds of one flow's idle timeout.
+pub const MIN_FLOW_IDLE_MS: u64 = 100;
+pub const MAX_FLOW_IDLE_MS: u64 = 60 * 60 * 1_000;
+
 fn refuse(reason: &str, detail: &str) -> Refusal {
     Refusal::new(
         FIELD,
@@ -231,6 +261,11 @@ pub enum Class {
     /// on connect. Job to host. The endpoint's name is the `host:port`
     /// itself (`melt-native-egress-outside-dns-host`).
     Outside,
+    /// One UDP flow to one declared peer, which carries QUIC. Job to host.
+    /// The agent binds the declared loopback UDP port inside the job; the
+    /// daemon's socket is connected to the declared peer and to nothing else
+    /// (`fastenv-relay-quic-datagram-path`).
+    Datagram,
 }
 
 /// Which way the bytes go.
@@ -254,6 +289,7 @@ impl Class {
             Class::Health => "health",
             Class::VendorConnect => "vendor_connect",
             Class::Outside => "outside",
+            Class::Datagram => "datagram",
         }
     }
 
@@ -263,14 +299,15 @@ impl Class {
             | Class::Database
             | Class::Collector
             | Class::VendorConnect
-            | Class::Outside => Direction::Egress,
+            | Class::Outside
+            | Class::Datagram => Direction::Egress,
             Class::Ingress => Direction::Inbound,
             Class::Health => Direction::Probe,
         }
     }
 
     /// Every class, for a report that must be complete.
-    pub const ALL: [Class; 7] = [
+    pub const ALL: [Class; 8] = [
         Class::Queue,
         Class::Database,
         Class::Collector,
@@ -278,6 +315,7 @@ impl Class {
         Class::Health,
         Class::VendorConnect,
         Class::Outside,
+        Class::Datagram,
     ];
 }
 
@@ -316,6 +354,22 @@ pub enum Target {
     /// address set is pinned, because an outside host's addresses are not
     /// the operator's to know. The host is never a wildcard and never an IP.
     Outside { host: String, port: u16 },
+    /// `datagram` only: the one peer a flow reaches, a literal address the
+    /// operator declares, and the flow's bounds. Nothing a packet carries can
+    /// move it: the daemon's socket is connected to this address.
+    Datagram {
+        addr: IpAddr,
+        port: u16,
+        /// The largest packet carried either way. A larger one is dropped and
+        /// counted as `flow-packet-too-large`, never split or truncated.
+        max_packet_bytes: u32,
+        /// Packets the flow carries, both ways together, before the relay
+        /// ends it as `flow-packets-exhausted`.
+        max_packets: u64,
+        /// How long the flow may carry nothing either way before the relay
+        /// ends it as `flow-idle`.
+        idle_timeout_ms: u64,
+    },
 }
 
 /// One endpoint, as the operator declared it. This is the whole source of a
@@ -327,8 +381,9 @@ pub struct Declared {
     /// or `network.ingress`.
     pub name: String,
     pub class: Class,
-    /// `tcp` only. `udp`, `quic` and `unix` are refused by name at load, with
-    /// no fallback (`fastenv-network-datagrams` owns the datagram capability).
+    /// `tcp`, except a `datagram` endpoint, which is `udp` or `quic`. Any
+    /// other protocol, or a datagram protocol on another class, is refused by
+    /// name at load with no fallback.
     #[serde(default = "tcp")]
     pub protocol: String,
     /// The loopback port this endpoint is reached on: inside the job for an
@@ -481,13 +536,26 @@ impl Declared {
         } else if !valid_name(&self.name) {
             return Err(at(NAME_INVALID, "a name is 1 to 64 of [A-Za-z0-9_-]"));
         }
-        if self.protocol != "tcp" {
+        let datagram_protocol = matches!(self.protocol.as_str(), "udp" | "quic");
+        if self.class == Class::Datagram {
+            if !datagram_protocol {
+                return Err(at(
+                    PROTOCOL_UNSUPPORTED,
+                    &format!(
+                        "a datagram endpoint carries udp or quic, not {:?}",
+                        self.protocol
+                    ),
+                ));
+            }
+        } else if self.protocol != "tcp" {
             return Err(at(
                 PROTOCOL_UNSUPPORTED,
                 &format!(
-                    "protocol {:?} has no relay; this relay carries tcp and refuses the rest \
+                    "protocol {:?} has no relay on class {}; this relay carries tcp, and udp \
+                     or quic only on a declared datagram endpoint, and refuses the rest \
                      without a fallback",
-                    self.protocol
+                    self.protocol,
+                    self.class.name()
                 ),
             ));
         }
@@ -518,6 +586,70 @@ impl Declared {
                 ));
             }
             _ => {}
+        }
+        match (self.class, &self.to) {
+            (Class::Datagram, Target::Datagram { .. }) => {}
+            (Class::Datagram, _) | (_, Target::Datagram { .. }) => {
+                return Err(at(
+                    CLASS_FLOW_MISMATCH,
+                    "the datagram class takes the datagram target, and only it does",
+                ));
+            }
+            _ => {}
+        }
+        if let Target::Datagram {
+            addr,
+            max_packet_bytes,
+            max_packets,
+            idle_timeout_ms,
+            ..
+        } = &self.to
+        {
+            // One flow per granted endpoint and peer: the endpoint is one
+            // peer, so it is one pair.
+            if self.slots != 1 {
+                return Err(at(
+                    DATAGRAM_ONE_FLOW,
+                    &format!(
+                        "a datagram endpoint is one flow to one peer, so slots is 1, not {}",
+                        self.slots
+                    ),
+                ));
+            }
+            if addr.is_unspecified() || addr.is_multicast() {
+                return Err(at(HOST_UNSUPPORTED, &format!("{addr} is not one peer")));
+            }
+            if let IpAddr::V4(v4) = addr {
+                if v4.is_broadcast() {
+                    return Err(at(HOST_UNSUPPORTED, &format!("{addr} is not one peer")));
+                }
+            }
+            if !(MIN_DATAGRAM_BYTES..=MAX_DATAGRAM_BYTES).contains(max_packet_bytes)
+                || u64::from(*max_packet_bytes) > self.max_buffer_bytes
+            {
+                return Err(at(
+                    DATAGRAM_LIMIT_OUT_OF_RANGE,
+                    &format!(
+                        "max_packet_bytes is {MIN_DATAGRAM_BYTES} to {MAX_DATAGRAM_BYTES} and at \
+                         most max_buffer_bytes, not {max_packet_bytes}"
+                    ),
+                ));
+            }
+            if *max_packets == 0 || *max_packets > MAX_FLOW_PACKETS {
+                return Err(at(
+                    DATAGRAM_LIMIT_OUT_OF_RANGE,
+                    &format!("max_packets is 1 to {MAX_FLOW_PACKETS}, not {max_packets}"),
+                ));
+            }
+            if !(MIN_FLOW_IDLE_MS..=MAX_FLOW_IDLE_MS).contains(idle_timeout_ms) {
+                return Err(at(
+                    DATAGRAM_LIMIT_OUT_OF_RANGE,
+                    &format!(
+                        "idle_timeout_ms is {MIN_FLOW_IDLE_MS} to {MAX_FLOW_IDLE_MS}, not \
+                         {idle_timeout_ms}"
+                    ),
+                ));
+            }
         }
         match (self.class, &self.to) {
             (Class::Outside, Target::Outside { .. }) => {}
@@ -577,7 +709,10 @@ impl Declared {
             (Direction::Egress, Target::Connect { .. }) => {}
             (
                 Direction::Egress,
-                Target::Addr { port, .. } | Target::Dns { port, .. } | Target::Outside { port, .. },
+                Target::Addr { port, .. }
+                | Target::Dns { port, .. }
+                | Target::Outside { port, .. }
+                | Target::Datagram { port, .. },
             ) => {
                 if *port == 0 {
                     return Err(at(HOST_UNSUPPORTED, "port 0 is not a destination"));
@@ -600,6 +735,7 @@ impl Declared {
                             Target::JobPort { .. } => "job_port",
                             Target::Connect { .. } => "connect",
                             Target::Outside { .. } => "outside",
+                            Target::Datagram { .. } => "datagram",
                         }
                     ),
                 ))
@@ -1539,6 +1675,9 @@ pub enum Defeat {
     /// daemon did before `fastenv-daemon-tcp-probe-is-tcp`. A job port that
     /// speaks TCP and never HTTP, such as Postgres, is then never ready.
     TcpProbeAsHttp,
+    /// Stop bounding a datagram flow: no packet count, no packet size and no
+    /// idle timeout is enforced, the way a relay that only forwards does.
+    NoFlowBudget,
 }
 
 #[cfg(not(debug_assertions))]
@@ -1589,6 +1728,11 @@ pub struct AgentEndpoint {
     pub first_fd: RawFd,
     pub slots: u32,
     pub max_buffer_bytes: u64,
+    /// `datagram` only: the largest packet the agent carries. Absent for
+    /// every stream class, so a stream table's `--relay` argument is the
+    /// bytes it always was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_packet_bytes: Option<u32>,
 }
 
 /// The `--relay` argument of fastenv-ns.
@@ -1665,6 +1809,13 @@ pub struct Stats {
     pub connected: BTreeSet<String>,
     /// How each vendor CONNECT tunnel ended, with how often.
     pub tunnel_ends: BTreeMap<String, u64>,
+    /// How each datagram flow ended, with how often.
+    pub flow_ends: BTreeMap<String, u64>,
+    /// Datagram packets carried to the declared peer and back to the job.
+    pub packets_to_destination: u64,
+    pub packets_to_job: u64,
+    /// Datagram packets the relay dropped, by reason.
+    pub packets_dropped: BTreeMap<String, u64>,
 }
 
 struct Inner {
@@ -1889,6 +2040,12 @@ impl Setup {
                 first_fd,
                 slots: d.slots,
                 max_buffer_bytes: d.max_buffer_bytes,
+                max_packet_bytes: match &d.to {
+                    Target::Datagram {
+                        max_packet_bytes, ..
+                    } => Some(*max_packet_bytes),
+                    _ => None,
+                },
             });
             states.push(EndpointState {
                 id,
@@ -2170,6 +2327,7 @@ impl Relay {
                 &format!("endpoint {:?} is a CONNECT endpoint", d.name),
             )),
             Target::Outside { host, port } => self.outside_destination(host, *port),
+            Target::Datagram { addr, port, .. } => Ok(SocketAddr::new(*addr, *port)),
             Target::Dns {
                 name,
                 allowed,
@@ -2277,6 +2435,10 @@ impl Relay {
         };
         if self.inner.endpoints[e].declared.class == Class::VendorConnect {
             self.serve_connect_slot(e, s, raw, &open);
+            return;
+        }
+        if self.inner.endpoints[e].declared.class == Class::Datagram {
+            self.serve_datagram_slot(e, s, raw, &open);
             return;
         }
         match self.authorize_egress(e, &open) {
@@ -2902,6 +3064,13 @@ impl Relay {
     /// the reason they are refused.
     fn shutdown_pairs(&self, live_only: bool) {
         for e in &self.inner.endpoints {
+            // A live datagram flow is ended by its own loop within one tick
+            // of the revocation, which closes its peer socket and answers the
+            // job by name (`relay_datagram.rs`), so its pair stays readable
+            // for that answer. `close` still shuts every pair.
+            if live_only && e.declared.class == Class::Datagram {
+                continue;
+            }
             for s in &e.slots {
                 if live_only && !s.live.load(Ordering::SeqCst) {
                     continue;
@@ -3055,6 +3224,16 @@ pub mod agent {
         let mut handles = Vec::new();
         for e in &spec.endpoints {
             match e.class.direction() {
+                Direction::Egress if e.class == Class::Datagram => {
+                    let e = e.clone();
+                    match std::thread::Builder::new()
+                        .name("relay-agent-datagram".to_owned())
+                        .spawn(move || super::datagram::agent_flow(&e))
+                    {
+                        Ok(h) => handles.push(h),
+                        Err(_) => return 1,
+                    }
+                }
                 Direction::Egress => {
                     let e = e.clone();
                     match std::thread::Builder::new()
@@ -3293,6 +3472,12 @@ pub mod job {
         Ok(count)
     }
 }
+
+// ---- the datagram class --------------------------------------------------------
+
+#[path = "relay_datagram.rs"]
+mod datagram;
+pub use datagram::{job_datagram, FlowFrame};
 
 /// Every loopback address this module is willing to bind or connect to on the
 /// host side, for a reader checking that nothing else is reachable.

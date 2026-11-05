@@ -13,3 +13,12 @@ sha2 = "0.11.0"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "macros", "sync", "time", "io-util"] }
 uuid = { version = "1.26.1", features = ["v4"] }
 
+
+[dev-dependencies]
+# tests/relay_datagram.rs: a real mutual-TLS QUIC call across fastenv's relay datagram class
+# (fastenv-relay-quic-datagram-path). Melt may link fastenv (scripts/product-deps.toml); fastenv links no
+# melt crate, so the QUIC half of that feature's evidence lives here. rcgen makes the test authority and
+# leaves; the version and features fastenv's tests already pin. libc forks the relay agent as a launcher does.
+fastenv = { version = "0.1.0", path = "../../../crates/fastenv" }
+rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
+libc = "0.2"
