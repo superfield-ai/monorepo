@@ -98,6 +98,22 @@ pub struct Ctx {
     pub params: Vec<(String, String)>,
 }
 
+impl Ctx {
+    /// A context with no caller identity: no claims, no roles and no route parameters. Client callers that
+    /// build a `Ctx` for an outgoing request use this, so they compile with the `auth` feature on or off.
+    pub fn new(request_id: String, trace: TraceContext, peer: Option<SocketAddr>) -> Self {
+        Ctx {
+            request_id,
+            trace,
+            peer,
+            #[cfg(feature = "auth")]
+            claims: None,
+            roles: Vec::new(),
+            params: Vec::new(),
+        }
+    }
+}
+
 pub struct Request {
     pub head: http::request::Parts,
     pub body: Incoming,

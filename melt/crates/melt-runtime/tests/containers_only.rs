@@ -142,6 +142,10 @@ fn the_scan_catches_planted_host_references_and_not_a_health_probe() {
         (r#"let h = "127.0.0.1:5432";"#, HOST_PG_PORT),
         ("let port = 5432;", HOST_PG_PORT),
         (r#"std::env::var("DATABASE_URL")"#, "DATABASE_URL"),
+        (
+            r#"cmd.args(&args).env("PGPASSWORD", password);"#,
+            "PGPASSWORD",
+        ),
     ] {
         assert!(
             banned_in(planted).contains(&ban),
@@ -157,7 +161,9 @@ fn the_scan_catches_planted_host_references_and_not_a_health_probe() {
 }
 
 /// No source file may hard-code a Postgres port, a database URL, or a libpq host variable.
-/// Only `testpg.rs` (which publishes 5432 from inside the container) and this file may.
+/// Only `testpg.rs` (which publishes 5432 from inside the container, and hands a client tool the container cluster's
+/// libpq login through `TestDb::client_env`) and this file may. A test that runs `pg_dump` or `psql` against the
+/// container takes its login from `client_env` and so names no libpq variable itself.
 #[test]
 fn no_source_points_at_a_host_postgres() {
     let root = workspace_root();
@@ -167,7 +173,8 @@ fn no_source_points_at_a_host_postgres() {
     let mut offenders = Vec::new();
     for f in files {
         let rel = f.strip_prefix(&root).unwrap().to_string_lossy().to_string();
-        // These files hold refusal lists (keys a process must NOT be started with). They never connect.
+        // testpg.rs is the container helper: its references point at the container it started. The rest hold
+        // refusal lists (keys a process must NOT be started with). They never connect.
         let allowed = rel.ends_with("melt-runtime/src/testpg.rs")
             || rel.ends_with("melt-runtime/tests/containers_only.rs")
             || rel.ends_with("melt-runtime/tests/testpg_harness_marker.rs")

@@ -19,7 +19,9 @@
 //!   library for `next_fire_at`: `every <n>s` (aligned to the Unix epoch) or `daily HH:MM`, in UTC or a fixed
 //!   offset. Real cron expressions and named zones are refused, never guessed.
 
-use crate::{valid_agent_type, valid_job_type, validate_payload, Queue, QueueError};
+use crate::{
+    valid_agent_type, valid_created_by, valid_job_type, validate_payload, Queue, QueueError,
+};
 use serde_json::Value;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Barrier};
@@ -158,12 +160,6 @@ pub fn rfc3339_utc(secs: i64) -> String {
 /// The idempotency key of the task a schedule fires for the window due at `due` (TQ-D-011).
 pub fn fire_key(schedule_id: &str, due: i64) -> String {
     format!("cron:{schedule_id}:{}", rfc3339_utc(due))
-}
-
-/// `created_by` must name the person whose user session wrote the schedule: 1 to 256 characters, not blank,
-/// no control characters.
-fn valid_created_by(s: &str) -> bool {
-    !s.trim().is_empty() && s.chars().count() <= 256 && !s.chars().any(char::is_control)
 }
 
 fn require_uuid(s: &str) -> Result<(), QueueError> {
