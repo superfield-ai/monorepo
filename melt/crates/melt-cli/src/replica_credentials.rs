@@ -1,0 +1,473 @@
+//! The credential every scaled replica starts with (feature `melt-deploy-scaled-worker-credentials`).
+//!
+//! Canonical: `melt/docs/design/deploy.md` ("Replica credentials") and `melt/docs/design/scheduler.md`
+//! ("Replica credentials"). Decision: `melt/docs/decisions.md`, 2026-11-05, "the scheduler issues each scaled
+//! replica its queue API certificate and serves it through a melt-cred lease socket".
+//!
+//! What it does, for one scaled service of one deployment, at the points `NativeLauncher` calls it:
+//! - Before the create: the replica's environment names its own melt-cred lease socket
+//!   (`MELT_CRED_SOCKET`), the scope to lease (`MELT_WORKER_CRED_SCOPE`) and its tenant. It names no secret and no
+//!   secret file.
+//! - After `prepare`, before `activate`: it signs a fresh certificate for the replica with the `worker_ca` the API
+//!   server trusts, records the incarnation and the fingerprint (no key) in `credentials.json` before anything
+//!   else, enrolls the fingerprint with the API server (`worker.enroll`) for the exact
+//!   `(tenant, agent_type, worker_id, incarnation)`, and only then serves the certificate, its key and the API
+//!   server's CA through the replica's lease socket. The key lives in the scheduler's memory, sealed in a
+//!   `melt_cred::lease::LeaseStore`, and leaves it only as a lease read on that socket.
+//! - Once the incarnation is stopped: it revokes the fingerprint (`worker.revoke`), forgets the record, and
+//!   stops the socket. A revocation that fails keeps the record, and the launcher's next stop retries it.
+//!
+//! The socket serves one replica. Its file is mode 0600 and the lease policy admits only this process's uid, the
+//! uid a native replica runs as (the spec's `user` is not mapped on the native provider). Whether the socket
+//! reaches inside a real fastenv job is not observed: the provider does not mount job paths yet.
+
+use fastenv::backend::IncarnationId;
+use fastenv::reservations::Replica;
+use melt_cred::kms::{Kms, KEY_LEN};
+use melt_cred::lease::{LeasePolicy, LeaseStore, SystemClock};
+use melt_cred::socket::{LeaseClient, LeaseServer, ServerHandle, ServerOptions};
+use melt_runtime::scheduler_launcher::ReplicaCredentials;
+use melt_worker::transport::{QuicControllerClient, WorkerScope};
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use zeroize::Zeroizing;
+
+/// The replica's lease socket.
+pub const ENV_CRED_SOCKET: &str = "MELT_CRED_SOCKET";
+/// The scope the replica leases on that socket.
+pub const ENV_CRED_SCOPE: &str = "MELT_WORKER_CRED_SCOPE";
+/// The tenant the replica's certificate is enrolled under.
+pub const ENV_TENANT: &str = "MELT_WORKER_TENANT";
+/// The scope that holds the replica's queue API credential.
+pub const CRED_SCOPE: &str = "queue-worker";
+/// Names a scaled replica's template may not set: the credential's own, and the certificate file paths of the
+/// file model, because a scaled replica holds no long-lived secret file.
+pub const OWNED_ENV: [&str; 6] = [
+    ENV_CRED_SOCKET,
+    ENV_CRED_SCOPE,
+    ENV_TENANT,
+    "MELT_WORKER_CERT_PATH",
+    "MELT_WORKER_KEY_PATH",
+    "MELT_WORKER_CA_PATH",
+];
+/// The longest lease a replica may take on its credential.
+pub const MAX_LEASE: Duration = Duration::from_secs(60);
+/// How long a replica certificate is valid. Enrollment is the control: it is revoked when the incarnation stops.
+pub const CERT_DAYS: i64 = 30;
+/// A Unix socket path longer than this cannot be bound.
+const MAX_SOCKET_PATH: usize = 107;
+
+/// The API server's enrollment calls. The production one is the controller's QUIC client.
+pub trait Enroller: Send + Sync {
+    fn enroll(&self, scope: &WorkerScope, fingerprint: &str) -> Result<(), String>;
+    fn revoke(&self, scope: &WorkerScope, fingerprint: &str) -> Result<(), String>;
+}
+
+impl Enroller for QuicControllerClient {
+    fn enroll(&self, scope: &WorkerScope, fingerprint: &str) -> Result<(), String> {
+        self.enroll_worker(scope, fingerprint)
+            .map_err(|e| format!("worker.enroll: {e:?}"))
+    }
+    fn revoke(&self, scope: &WorkerScope, fingerprint: &str) -> Result<(), String> {
+        self.revoke_worker(scope, fingerprint)
+            .map(|_| ())
+            .map_err(|e| format!("worker.revoke: {e:?}"))
+    }
+}
+
+/// The certificate authority the API server trusts for client certificates, as PEM.
+pub struct WorkerCa {
+    cert_pem: String,
+    key_pem: Zeroizing<String>,
+    /// The CA the replica trusts for the API server's certificate (`queue_api.ca_file`).
+    server_ca_pem: String,
+}
+
+impl WorkerCa {
+    /// Read the spec's `queue_api` files. The key is checked now, so a bad key refuses the wiring, not a start.
+    pub fn from_files(q: &crate::deploy::QueueApiConn) -> Result<WorkerCa, String> {
+        let read = |p: &Path, what: &str| {
+            std::fs::read_to_string(p)
+                .map_err(|e| format!("queue_api.{what}: cannot read {}: {e}", p.display()))
+        };
+        let ca = WorkerCa {
+            cert_pem: read(&q.worker_ca_file, "worker_ca_file")?,
+            key_pem: Zeroizing::new(read(&q.worker_ca_key_file, "worker_ca_key_file")?),
+            server_ca_pem: read(&q.ca_file, "ca_file")?,
+        };
+        ca.issuer()?;
+        Ok(ca)
+    }
+
+    #[cfg(test)]
+    pub fn from_pem(
+        cert_pem: &str,
+        key_pem: &str,
+        server_ca_pem: &str,
+    ) -> Result<WorkerCa, String> {
+        let ca = WorkerCa {
+            cert_pem: cert_pem.to_owned(),
+            key_pem: Zeroizing::new(key_pem.to_owned()),
+            server_ca_pem: server_ca_pem.to_owned(),
+        };
+        ca.issuer()?;
+        Ok(ca)
+    }
+
+    fn issuer(&self) -> Result<rcgen::Issuer<'static, rcgen::KeyPair>, String> {
+        let key = rcgen::KeyPair::from_pem(&self.key_pem)
+            .map_err(|e| format!("queue_api.worker_ca_key_file: {e}"))?;
+        rcgen::Issuer::from_ca_cert_pem(&self.cert_pem, key)
+            .map_err(|e| format!("queue_api.worker_ca_file: {e}"))
+    }
+
+    /// A fresh key and a client certificate for `subject`, signed by this authority. Returns the certificate
+    /// PEM, the key PEM and the certificate's fingerprint as the API server computes it.
+    pub fn issue(&self, subject: &str) -> Result<(String, Zeroizing<String>, String), String> {
+        use rcgen::{
+            CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa, KeyPair,
+            KeyUsagePurpose, SerialNumber,
+        };
+        let issuer = self.issuer()?;
+        let mut params = CertificateParams::new(Vec::<String>::new()).map_err(|e| e.to_string())?;
+        let mut dn = DistinguishedName::new();
+        dn.push(DnType::CommonName, subject);
+        params.distinguished_name = dn;
+        params.is_ca = IsCa::ExplicitNoCa;
+        params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+        params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+        let mut serial = [0u8; 16];
+        getrandom::fill(&mut serial).map_err(|e| format!("no randomness for a serial: {e}"))?;
+        serial[0] &= 0x7f;
+        params.serial_number = Some(SerialNumber::from_slice(&serial));
+        let today = days_since_epoch();
+        let (y, m, d) = civil(today - 1);
+        params.not_before = rcgen::date_time_ymd(y, m, d);
+        let (y, m, d) = civil(today + CERT_DAYS);
+        params.not_after = rcgen::date_time_ymd(y, m, d);
+        let key = KeyPair::generate().map_err(|e| e.to_string())?;
+        let cert = params
+            .signed_by(&key, &issuer)
+            .map_err(|e| format!("cannot sign the replica certificate: {e}"))?;
+        let cert_pem = cert.pem();
+        let key_pem = Zeroizing::new(key.serialize_pem());
+        let fp = melt_quic::Identity::from_pem(cert_pem.as_bytes(), key_pem.as_bytes())
+            .map_err(|e| format!("the issued certificate does not load: {e}"))?
+            .fingerprint();
+        Ok((cert_pem, key_pem, fp))
+    }
+}
+
+fn days_since_epoch() -> i64 {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    (secs / 86_400) as i64
+}
+
+/// Days since 1970-01-01 to a proleptic Gregorian date (Howard Hinnant's `civil_from_days`).
+fn civil(days: i64) -> (i32, u8, u8) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    (y as i32, m as u8, d as u8)
+}
+
+/// The uid this process runs as: the owner of `/proc/self`.
+fn own_uid() -> Result<u32, String> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata("/proc/self")
+        .map(|m| m.uid())
+        .map_err(|e| format!("cannot read this process's uid: {e}"))
+}
+
+/// One incarnation's enrollment, as kept on disk. It holds no key.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Enrolled {
+    pub worker_id: String,
+    pub fingerprint: String,
+}
+
+/// [`ReplicaCredentials`] over the API server's enrollment and one melt-cred lease socket per replica.
+pub struct QueueReplicaCredentials {
+    ca: WorkerCa,
+    enroller: Arc<dyn Enroller>,
+    tenant: String,
+    agent_type: String,
+    socket_dir: PathBuf,
+    record: PathBuf,
+    uid: u32,
+    /// Incarnation to enrollment, mirrored in `record`.
+    enrolled: Mutex<BTreeMap<String, Enrolled>>,
+    /// The socket each replica is served on, by replica ID, with the incarnation it serves.
+    served: Mutex<BTreeMap<String, (String, ServerHandle)>>,
+    /// A defeat run's switch: issue and serve, but never enroll. Tests only.
+    #[cfg(test)]
+    skip_enrollment: std::sync::atomic::AtomicBool,
+}
+
+impl QueueReplicaCredentials {
+    /// `state_dir` is the scaled service's scheduler directory. The sockets go under `<state_dir>/cred`, mode
+    /// 0700, and the record is `<state_dir>/credentials.json`, read back so a restarted scheduler can still
+    /// revoke what an earlier one enrolled.
+    pub fn new(
+        ca: WorkerCa,
+        enroller: Arc<dyn Enroller>,
+        tenant: &str,
+        agent_type: &str,
+        state_dir: &Path,
+    ) -> Result<QueueReplicaCredentials, String> {
+        use std::os::unix::fs::PermissionsExt;
+        let socket_dir = state_dir.join("cred");
+        std::fs::create_dir_all(&socket_dir)
+            .map_err(|e| format!("cannot create {}: {e}", socket_dir.display()))?;
+        std::fs::set_permissions(&socket_dir, std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("cannot restrict {}: {e}", socket_dir.display()))?;
+        let record = state_dir.join("credentials.json");
+        let on_disk: BTreeMap<String, (String, String)> = match std::fs::read(&record) {
+            Ok(b) => serde_json::from_slice(&b)
+                .map_err(|e| format!("{} is unreadable: {e}", record.display()))?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
+            Err(e) => return Err(format!("cannot read {}: {e}", record.display())),
+        };
+        let enrolled = on_disk
+            .into_iter()
+            .map(|(inc, (worker_id, fingerprint))| {
+                (
+                    inc,
+                    Enrolled {
+                        worker_id,
+                        fingerprint,
+                    },
+                )
+            })
+            .collect();
+        Ok(QueueReplicaCredentials {
+            ca,
+            enroller,
+            tenant: tenant.to_owned(),
+            agent_type: agent_type.to_owned(),
+            socket_dir,
+            record,
+            uid: own_uid()?,
+            enrolled: Mutex::new(enrolled),
+            served: Mutex::new(BTreeMap::new()),
+            #[cfg(test)]
+            skip_enrollment: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+
+    /// The defeat run: every later replica gets its certificate and its socket, and is never enrolled.
+    #[cfg(test)]
+    pub fn defeat_skip_enrollment(&self) {
+        self.skip_enrollment
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// The socket of one replica: `<state_dir>/cred/<seq>.sock`, from the replica ID's last part.
+    pub fn socket_for(&self, replica: &Replica) -> Result<PathBuf, String> {
+        let seq = replica
+            .id
+            .rsplit('/')
+            .next()
+            .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+            .ok_or_else(|| format!("replica id {:?} has no sequence", replica.id))?;
+        let p = self.socket_dir.join(format!("{seq}.sock"));
+        if p.as_os_str().len() > MAX_SOCKET_PATH {
+            return Err(format!(
+                "the lease socket path {} is longer than {MAX_SOCKET_PATH} bytes: use a shorter runtime.root",
+                p.display()
+            ));
+        }
+        Ok(p)
+    }
+
+    fn scope(&self, worker_id: &str, inc: &str) -> WorkerScope {
+        WorkerScope {
+            tenant: self.tenant.clone(),
+            agent_type: self.agent_type.clone(),
+            worker_id: worker_id.to_owned(),
+            incarnation: inc.to_owned(),
+        }
+    }
+
+    /// The incarnations enrolled now, with their fingerprints.
+    #[cfg(test)]
+    pub fn enrolled(&self) -> BTreeMap<String, Enrolled> {
+        self.enrolled
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    fn save(&self, map: &BTreeMap<String, Enrolled>) -> Result<(), String> {
+        let tmp = self.record.with_extension("tmp");
+        let on_disk: BTreeMap<&str, (&str, &str)> = map
+            .iter()
+            .map(|(i, e)| (i.as_str(), (e.worker_id.as_str(), e.fingerprint.as_str())))
+            .collect();
+        let bytes = serde_json::to_vec(&on_disk).map_err(|e| e.to_string())?;
+        std::fs::write(&tmp, bytes)
+            .and_then(|()| std::fs::File::open(&tmp)?.sync_all())
+            .and_then(|()| std::fs::rename(&tmp, &self.record))
+            .map_err(|e| format!("cannot write {}: {e}", self.record.display()))
+    }
+
+    fn serve(&self, replica: &Replica, inc: &str, bundle: &[u8]) -> Result<(), String> {
+        let path = self.socket_for(replica)?;
+        let mut master = Zeroizing::new([0u8; KEY_LEN]);
+        getrandom::fill(master.as_mut()).map_err(|e| format!("no randomness: {e}"))?;
+        let kms = Kms::new(vec![(1, *master)]).map_err(|e| format!("lease store: {e:?}"))?;
+        let store = LeaseStore::new(
+            kms,
+            LeasePolicy::new().allow(self.uid, CRED_SCOPE, MAX_LEASE),
+            Arc::new(SystemClock),
+        );
+        store
+            .put(CRED_SCOPE, bundle)
+            .map_err(|e| format!("lease store: {e:?}"))?;
+        let handle = LeaseServer::bind(&path, Arc::new(store), ServerOptions::default())
+            .map_err(|e| format!("cannot bind {}: {e}", path.display()))?
+            .with_log(Arc::new(|_: &str| {}))
+            .spawn()
+            .map_err(|e| format!("cannot serve {}: {e}", path.display()))?;
+        // Replacing an earlier handle of this replica drops it, which stops that socket first.
+        self.served
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(replica.id.clone(), (inc.to_owned(), handle));
+        Ok(())
+    }
+
+    fn unserve(&self, replica: &Replica, inc: &str) {
+        let mut g = self.served.lock().unwrap_or_else(|p| p.into_inner());
+        if g.get(&replica.id).is_some_and(|(i, _)| i == inc) {
+            if let Some((_, h)) = g.remove(&replica.id) {
+                h.shutdown();
+            }
+        }
+    }
+}
+
+impl ReplicaCredentials for QueueReplicaCredentials {
+    fn owned_env(&self) -> Vec<String> {
+        OWNED_ENV.iter().map(|s| s.to_string()).collect()
+    }
+
+    fn env(&self, replica: &Replica) -> Result<BTreeMap<String, String>, String> {
+        let socket = self.socket_for(replica)?;
+        Ok(BTreeMap::from([
+            (ENV_CRED_SOCKET.to_owned(), socket.display().to_string()),
+            (ENV_CRED_SCOPE.to_owned(), CRED_SCOPE.to_owned()),
+            (ENV_TENANT.to_owned(), self.tenant.clone()),
+        ]))
+    }
+
+    fn enroll(&self, replica: &Replica, incarnation: &IncarnationId) -> Result<(), String> {
+        let inc = incarnation.to_string();
+        let (cert_pem, key_pem, fp) = self.ca.issue(&replica.id)?;
+        // Intent first: a scheduler that dies after the enrollment still finds what to revoke.
+        {
+            let mut g = self.enrolled.lock().unwrap_or_else(|p| p.into_inner());
+            g.insert(
+                inc.clone(),
+                Enrolled {
+                    worker_id: replica.id.clone(),
+                    fingerprint: fp.clone(),
+                },
+            );
+            self.save(&g)?;
+        }
+        #[cfg(test)]
+        let skip = self
+            .skip_enrollment
+            .load(std::sync::atomic::Ordering::SeqCst);
+        #[cfg(not(test))]
+        let skip = false;
+        if !skip {
+            self.enroller.enroll(&self.scope(&replica.id, &inc), &fp)?;
+        }
+        let bundle = Zeroizing::new(
+            json!({
+                "cert_pem": cert_pem,
+                "key_pem": key_pem.as_str(),
+                "ca_pem": self.ca.server_ca_pem,
+            })
+            .to_string(),
+        );
+        self.serve(replica, &inc, bundle.as_bytes())
+    }
+
+    fn revoke(&self, replica: &Replica, incarnation: &IncarnationId) -> Result<(), String> {
+        let inc = incarnation.to_string();
+        let held = self
+            .enrolled
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&inc)
+            .cloned();
+        if let Some(e) = held {
+            self.enroller
+                .revoke(&self.scope(&e.worker_id, &inc), &e.fingerprint)?;
+            let mut g = self.enrolled.lock().unwrap_or_else(|p| p.into_inner());
+            g.remove(&inc);
+            self.save(&g)?;
+        }
+        self.unserve(replica, &inc);
+        Ok(())
+    }
+}
+
+/// What a replica reads from its lease socket: its client identity and the CA it trusts for the API server.
+/// One lease, read once and revoked. Nothing is written to disk.
+pub fn identity_from_lease(
+    socket: &Path,
+    scope: &str,
+) -> Result<(melt_quic::Identity, melt_quic::Trust), String> {
+    let mut c = LeaseClient::connect(socket)
+        .map_err(|e| format!("{ENV_CRED_SOCKET} {}: {e:?}", socket.display()))?;
+    let grant = c
+        .issue(scope, Duration::from_secs(30))
+        .map_err(|e| format!("lease on {scope}: {e:?}"))?;
+    let secret = c
+        .read(&grant.id)
+        .map_err(|e| format!("lease read on {scope}: {e:?}"))?;
+    let _ = c.revoke(&grant.id);
+    let v: Value = serde_json::from_slice(secret.expose())
+        .map_err(|_| format!("the {scope} credential is not the expected bundle"))?;
+    let field = |k: &str| {
+        v.get(k)
+            .and_then(Value::as_str)
+            .map(|s| Zeroizing::new(s.to_owned()))
+            .ok_or_else(|| format!("the {scope} credential has no {k}"))
+    };
+    let identity =
+        melt_quic::Identity::from_pem(field("cert_pem")?.as_bytes(), field("key_pem")?.as_bytes())
+            .map_err(|e| format!("the leased certificate does not load: {e}"))?;
+    let trust = melt_quic::Trust::from_ca_pem(field("ca_pem")?.as_bytes())
+        .map_err(|e| format!("the leased CA does not load: {e}"))?;
+    Ok((identity, trust))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::civil;
+
+    #[test]
+    fn civil_dates_match_known_days() {
+        assert_eq!(civil(0), (1970, 1, 1));
+        assert_eq!(civil(19_723), (2024, 1, 1));
+        assert_eq!(civil(20_762), (2026, 11, 5));
+        assert_eq!(civil(11_016), (2000, 2, 29));
+    }
+}

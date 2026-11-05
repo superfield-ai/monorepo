@@ -47,7 +47,8 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::backend::{
-    Backend, BackendError, Capabilities, ImageRef, IncarnationId, NetworkAdmission, Refusal, Scope,
+    Backend, BackendError, Capabilities, ImageRef, IncarnationId, Limits, NetworkAdmission,
+    Refusal, Scope,
 };
 use crate::journal::{Fault, Point};
 
@@ -738,7 +739,7 @@ pub trait FaultControl {
 /// The workload the cases start. The default suits a provider that starts no
 /// real process (the fixture): the commands are only names. A provider that runs
 /// real containers names an image it holds and commands that exist in it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Workload {
     pub image: ImageRef,
     /// The argv of the long-lived service. Empty means "use the case's own name
@@ -746,6 +747,23 @@ pub struct Workload {
     pub service: Vec<String>,
     /// The one argv an `exec` case runs. It must succeed in a running service.
     pub exec: Vec<String>,
+    /// The limits every service a case starts declares. A native server admits a
+    /// workload only with memory, pids, disk and cpus all above zero
+    /// (`quota::admission::workload_request`). A case drops `disk_bytes` when the
+    /// provider declares no disk bound, because that field is then refused by name.
+    pub limits: Limits,
+}
+
+/// The limits the default workload declares: each bound the native server's
+/// admission requires, small enough to fit a throwaway server's budget.
+pub fn default_workload_limits() -> Limits {
+    Limits {
+        memory_bytes: Some(64 << 20),
+        cpus: Some(0.5),
+        pids: Some(64),
+        disk_bytes: Some(64 << 20),
+        wall_clock_secs: None,
+    }
 }
 
 impl Default for Workload {
@@ -757,6 +775,7 @@ impl Default for Workload {
             },
             service: vec![],
             exec: vec!["marker".into()],
+            limits: default_workload_limits(),
         }
     }
 }

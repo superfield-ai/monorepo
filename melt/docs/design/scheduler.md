@@ -187,7 +187,7 @@ NOT observed, so unsupported and not passed:
 
 - Real native containers. No container, cgroup, image or fastenv server ran. `ProcBackend` never reads the image. The installed `fastenv-ns` lists `barrier map-user nest-scope` and no pinned root, and this host has no registry, so a native task image could not start.
 - `MELT_INCARNATION_ID` delivered by the real native provider. `ProcBackend` declares `incarnation_env` and hands it to the process at activation. The real version 1 server declares it under `NsHold`, and fastenv's grant-host test saw `NsHold` deliver a job's env. No Melt worker ran on the real server, so a worker that registers there is unobserved. The installed `fastenv-ns` lacks `relay` and `pinned-root`.
-- Credential orchestration for the service. The test issues each incarnation's certificate and enrolls its fingerprint. The Melt native provider's credential orchestration did not run.
+- Credential orchestration for the service. This run's harness issues each incarnation's certificate and enrolls its fingerprint itself (`wire` with no credentials). `melt deploy scheduler` now does this for every replica ("Replica credentials"), which this run does not exercise.
 - A real external destination. The effect lands in files, a fixture. The fence comparison at the destination was not run on this path.
 - The API server and Postgres as separate restarted processes. Only the controller and the service were killed. The API server ran inside the test process.
 - Protected runners, flowd, workctl and a root-installed launcher. None was used or needed.
@@ -205,6 +205,18 @@ Workers and scheduler controllers talk to the API server over mutual-TLS QUIC (`
 - **App ops** (any name an app registers with `WorkerApiHandler::register_app_op`): the same worker binding as above, then the agent type check and the live-claim proof. See "App ops" below.
 - **Controller reads** (`scheduler.pending`, `scheduler.workers`, `scheduler.idle`): the certificate must be an enrolled `ControllerBinding` of the request's tenant. They name an agent type and no worker.
 - **Controller calls** (`worker.drain`, `worker.finish`): the caller's certificate fingerprint must be enrolled as a `ControllerBinding { tenant }` matching the target worker's tenant, and the target `(tenant, agent_type, worker_id, incarnation)` must match the enrolled `WorkerBinding` before `Queue::begin_drain` or `Queue::finish_drain` runs. A worker certificate is never allowed to drain another worker.
+- **Enrollment calls** (`worker.enroll`, `worker.revoke`): the caller must be an enrolled `ControllerBinding` of the request's tenant. See "Replica credentials".
+
+## Replica credentials
+
+Feature `melt-deploy-scaled-worker-credentials`. Every replica `melt deploy scheduler` starts gets its own certificate, bound to its exact incarnation, enrolled before it runs and revoked once it stops. The deploy side (the certificate authority, the lease socket, the environment) is `docs/design/deploy.md`, "Replica credentials". The queue API side is two controller calls on `WorkerApiHandler` (`crates/melt-queue/src/api.rs`), sent by `QuicControllerClient::enroll_worker` and `revoke_worker`:
+
+- `worker.enroll` names `(tenant, agent_type, worker_id, incarnation)` and `fingerprint` (64 lowercase hex, `Identity::fingerprint`). The caller must be an enrolled controller of that tenant (`403 forbidden_caller` or `tenant_mismatch`). A fingerprint already bound to a controller or to another worker binding is refused `409 fingerprint_in_use`. A worker ID bound under another tenant or agent type is refused `403 worker_binding_mismatch`. Repeating an enrollment is a no-op. It calls `enroll_worker`, so a new incarnation under a worker ID supersedes the old one, whose certificate is then refused `403 stale_incarnation`.
+- `worker.revoke` names the same scope and the fingerprint. The fingerprint must be bound to exactly that scope (`403 worker_binding_mismatch` otherwise), so a controller cannot revoke another tenant's worker. It calls `revoke_worker_peer`: the certificate is refused `401 unauthenticated_peer` from the next call on. A fingerprint bound to nothing answers `revoked: false`, so a resend after a lost reply is safe.
+
+The launcher (`NativeLauncher::with_credentials`, `ReplicaCredentials`) calls the credential at fixed points: its environment goes into the create, `enroll` runs after `prepare` and before `activate`, and `revoke` runs once the exact incarnation is known stopped or gone, or after a prepared one is removed. An incarnation that cannot be enrolled is removed and never activated. A revocation that fails fails `Launcher::stop`, so the scheduler keeps the capacity held and retries.
+
+Tier observed: advisory, the developer host (`docs/design/deploy.md`, "Replica credentials", lists each test). Defeat run: `defeat_run_skipping_enrollment_the_replicas_first_queue_api_call_is_refused` runs the same replica with enrollment skipped, and the real API server refuses its first call, `worker.register`, with `401`.
 
 ## Wake delivery
 
@@ -327,6 +339,7 @@ Tests: `crates/melt-queue/tests/app_ops.rs`, on real Postgres and real mutual-TL
 | Restart budget and backoff                  | Library built, persisted, advisory       | A wake cannot bypass it. Unwritable state adds no capacity                            |
 | Launch, ready and queue-to-work budgets     | Reported separately, advisory            | Proposed SLOs, not measured on real containers. Queue-to-work is the oldest pending age |
 | Launcher and queue adapters, one loop       | Built in `melt-cli`, run by `melt deploy scheduler` for `scale`, advisory | See "The launcher and queue adapters, as implemented". Native incarnation delivery and job root mounts are unsupported |
+| Replica certificate enrolled before start, revoked on stop | Built, advisory, with a defeat run on the real API server | `403`/`409` for a foreign tenant, a reused fingerprint or a mismatched binding; an unenrolled or revoked replica `401`. See "Replica credentials" |
 | Schedule, webhook, database-event sources   | Library built (`event_sources.rs`), advisory | Unsupported kind, named timezone, cron, unauthenticated source: refused before publication. Not wired to any timer, listener or `melt deploy` |
 | Source idempotency and authentication       | Library built, advisory                  | One queued task per source key. Bad HMAC or wrong feed identity enqueues nothing        |
 | Enqueue in the caller's transaction         | Built, tested on Postgres                | A rolled-back transaction leaves no task and no notify. Validation refusals are those of `enqueue` |

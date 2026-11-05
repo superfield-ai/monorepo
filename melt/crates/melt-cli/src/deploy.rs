@@ -172,6 +172,11 @@ pub struct QueueApiConn {
     pub ca_file: PathBuf,
     pub cert_file: PathBuf,
     pub key_file: PathBuf,
+    /// The certificate authority the API server trusts for client certificates, and its key. The scheduler signs
+    /// one certificate per replica incarnation with it (feature `melt-deploy-scaled-worker-credentials`,
+    /// `docs/design/deploy.md`, "Replica credentials"). The key stays with the scheduler. No replica sees it.
+    pub worker_ca_file: PathBuf,
+    pub worker_ca_key_file: PathBuf,
 }
 
 /// Where the native provider's service listens, and who this client is.
@@ -786,13 +791,21 @@ fn parse_queue_api(v: &Value) -> Result<QueueApiConn, String> {
         ca_file: PathBuf::from(qf.required("ca_file")?),
         cert_file: PathBuf::from(qf.required("cert_file")?),
         key_file: PathBuf::from(qf.required("key_file")?),
+        worker_ca_file: PathBuf::from(qf.required("worker_ca_file")?),
+        worker_ca_key_file: PathBuf::from(qf.required("worker_ca_key_file")?),
     };
     qf.done()?;
-    if ![&c.ca_file, &c.cert_file, &c.key_file]
-        .iter()
-        .all(|p| p.is_absolute())
+    if ![
+        &c.ca_file,
+        &c.cert_file,
+        &c.key_file,
+        &c.worker_ca_file,
+        &c.worker_ca_key_file,
+    ]
+    .iter()
+    .all(|p| p.is_absolute())
     {
-        return Err("queue_api: ca_file, cert_file and key_file must be absolute paths".into());
+        return Err("queue_api: ca_file, cert_file, key_file, worker_ca_file and worker_ca_key_file must be absolute paths".into());
     }
     Ok(c)
 }
@@ -1104,7 +1117,7 @@ impl Spec {
         }
         let scaled = services.iter().any(|w| w.native.scale.is_some());
         if scaled && queue_api.is_none() {
-            return Err("deploy spec: a service with scale needs a queue_api section (address, server_name, tenant, ca_file, cert_file, key_file), where the scheduler reads the queue".into());
+            return Err("deploy spec: a service with scale needs a queue_api section (address, server_name, tenant, ca_file, cert_file, key_file, worker_ca_file, worker_ca_key_file), where the scheduler reads the queue".into());
         }
         if !scaled && queue_api.is_some() {
             return Err("deploy spec: a queue_api section needs a service with scale".into());
@@ -2958,7 +2971,7 @@ mod tests {
 
     // ---- worker scaling: `scale` and `drain_grace` (feature melt-deploy-worker-scaling) ------------------------
 
-    const QUEUE_API: &str = "queue_api: {address: '127.0.0.1:7443', server_name: api.internal, tenant: tenant_a, ca_file: /srv/ca.pem, cert_file: /srv/ctl.pem, key_file: /srv/ctl.key}\n";
+    const QUEUE_API: &str = "queue_api: {address: '127.0.0.1:7443', server_name: api.internal, tenant: tenant_a, ca_file: /srv/ca.pem, cert_file: /srv/ctl.pem, key_file: /srv/ctl.key, worker_ca_file: /srv/wca.pem, worker_ca_key_file: /srv/wca.key}\n";
 
     fn scaled_text(top: &str, service_extra: &str) -> String {
         format!(

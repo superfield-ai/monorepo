@@ -955,3 +955,159 @@ fn launcher_stop_names_the_exact_incarnation_during_drain() {
         "the sibling keeps running"
     );
 }
+
+// ---- replica credentials (feature melt-deploy-scaled-worker-credentials) ---------------------------------------
+
+/// A credential double that writes into the provider double's log, so the order of enrollment against the
+/// provider's create, prepare, activate and stop is one list.
+struct Creds {
+    dbl: Dbl,
+    fail_enroll: Mutex<bool>,
+    fail_revoke: Mutex<bool>,
+    /// The lifecycle each incarnation had when it was enrolled.
+    seen_at_enroll: Mutex<Vec<Option<Lifecycle>>>,
+}
+
+impl Creds {
+    fn new(dbl: &Dbl) -> Arc<Creds> {
+        Arc::new(Creds {
+            dbl: dbl.clone(),
+            fail_enroll: Mutex::new(false),
+            fail_revoke: Mutex::new(false),
+            seen_at_enroll: Mutex::new(Vec::new()),
+        })
+    }
+}
+
+impl ReplicaCredentials for Creds {
+    fn owned_env(&self) -> Vec<String> {
+        vec!["MELT_CRED_SOCKET".into()]
+    }
+    fn env(&self, replica: &Replica) -> Result<BTreeMap<String, String>, String> {
+        Ok([(
+            "MELT_CRED_SOCKET".to_owned(),
+            format!("/srv/cred/{}.sock", replica.id.rsplit('/').next().unwrap()),
+        )]
+        .into_iter()
+        .collect())
+    }
+    fn enroll(&self, _: &Replica, inc: &IncarnationId) -> Result<(), String> {
+        self.seen_at_enroll
+            .lock()
+            .unwrap()
+            .push(self.dbl.lifecycle_of(inc));
+        if *self.fail_enroll.lock().unwrap() {
+            return Err("the API server refused the enrollment".into());
+        }
+        self.dbl.g().log.push(format!("enroll:{inc}"));
+        Ok(())
+    }
+    fn revoke(&self, _: &Replica, inc: &IncarnationId) -> Result<(), String> {
+        if *self.fail_revoke.lock().unwrap() {
+            return Err("the API server did not answer".into());
+        }
+        self.dbl.g().log.push(format!("revoke:{inc}"));
+        Ok(())
+    }
+}
+
+#[test]
+fn a_replica_is_enrolled_after_prepare_and_before_activate_and_revoked_once_stopped() {
+    let e = Env::new();
+    let epoch = e.acquire(SESSION_A);
+    let creds = Creds::new(&e.dbl);
+    let l = e
+        .launcher(OrphanPolicy::Report)
+        .with_credentials(Arc::clone(&creds) as Arc<dyn ReplicaCredentials>)
+        .unwrap();
+    let r = e.reserve(SESSION_A, epoch, REQ1);
+    let inc = l.start(&r).expect("started");
+    let name = svc_name(&r);
+    assert_eq!(
+        e.dbl.log(),
+        vec![
+            format!("create:{name}"),
+            format!("prepare:{name}"),
+            format!("enroll:{inc}"),
+            format!("activate:{name}"),
+        ]
+    );
+    assert_eq!(
+        *creds.seen_at_enroll.lock().unwrap(),
+        vec![Some(Lifecycle::Prepared)],
+        "enrolled while the exact incarnation was prepared and not yet running"
+    );
+    // The create carries where the credential is served, never the credential.
+    let spec = e.dbl.spec_of(&name);
+    assert!(spec.env["MELT_CRED_SOCKET"].starts_with("/srv/cred/"));
+    assert!(spec.files.is_empty());
+
+    e.bind(SESSION_A, epoch, &r, &inc);
+    l.stop(&inc).unwrap();
+    let log = e.dbl.log();
+    assert_eq!(
+        log[log.len() - 2..],
+        [format!("stop:{name}"), format!("revoke:{inc}")],
+        "revoked once the exact incarnation stopped"
+    );
+}
+
+#[test]
+fn an_incarnation_that_cannot_be_enrolled_is_removed_and_never_activated() {
+    let e = Env::new();
+    let epoch = e.acquire(SESSION_A);
+    let creds = Creds::new(&e.dbl);
+    *creds.fail_enroll.lock().unwrap() = true;
+    let l = e
+        .launcher(OrphanPolicy::Report)
+        .with_credentials(Arc::clone(&creds) as Arc<dyn ReplicaCredentials>)
+        .unwrap();
+    let r = e.reserve(SESSION_A, epoch, REQ1);
+    match l.start(&r) {
+        Err(LaunchError::Failed(w)) => assert!(w.contains("not enrolled"), "{w}"),
+        other => panic!("expected a failed start, got {other:?}"),
+    }
+    assert!(
+        !e.dbl.log().iter().any(|s| s.starts_with("activate:")),
+        "{:?}",
+        e.dbl.log()
+    );
+    let inc = e.dbl.g().svcs[&svc_name(&r)].incs[0].id.clone();
+    assert_eq!(e.dbl.lifecycle_of(&inc), Some(Lifecycle::Removed));
+}
+
+#[test]
+fn a_revocation_that_fails_fails_the_stop_and_the_next_stop_revokes() {
+    let e = Env::new();
+    let epoch = e.acquire(SESSION_A);
+    let creds = Creds::new(&e.dbl);
+    let l = e
+        .launcher(OrphanPolicy::Report)
+        .with_credentials(Arc::clone(&creds) as Arc<dyn ReplicaCredentials>)
+        .unwrap();
+    let r = e.reserve(SESSION_A, epoch, REQ1);
+    let inc = l.start(&r).unwrap();
+    e.bind(SESSION_A, epoch, &r, &inc);
+    *creds.fail_revoke.lock().unwrap() = true;
+    let err = l.stop(&inc).unwrap_err();
+    assert!(err.contains("revoking its enrollment failed"), "{err}");
+    assert_eq!(e.dbl.lifecycle_of(&inc), Some(Lifecycle::Exited));
+    *creds.fail_revoke.lock().unwrap() = false;
+    l.stop(&inc).unwrap();
+    assert_eq!(e.dbl.log().last().unwrap(), &format!("revoke:{inc}"));
+    assert_eq!(e.dbl.stops().len(), 1, "the process was stopped once");
+}
+
+#[test]
+fn a_template_that_sets_a_credential_name_is_refused() {
+    let e = Env::new();
+    let env = [("MELT_CRED_SOCKET".to_owned(), "/srv/x.sock".to_owned())]
+        .into_iter()
+        .collect();
+    let err = e
+        .launcher_with(OrphanPolicy::Report, env)
+        .with_credentials(Creds::new(&e.dbl) as Arc<dyn ReplicaCredentials>)
+        .err()
+        .expect("refused");
+    assert!(err.contains("MELT_CRED_SOCKET"), "{err}");
+}
