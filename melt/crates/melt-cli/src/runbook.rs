@@ -19,7 +19,7 @@ pub fn validate_file(path: &Path) -> Result<(), Vec<String>> {
         .map_err(|v| v.iter().map(|x| x.to_string()).collect())
 }
 
-/// The exemplar upgrade runbook named `name`, as YAML.
+/// The exemplar runbook named `name`, of the kind its name declares, as YAML.
 pub fn emit(name: &str) -> Result<String, String> {
     if !valid_name(name) {
         return Err(
@@ -87,6 +87,26 @@ mod tests {
         let problems = validate_file(&p).unwrap_err();
         assert!(!problems.is_empty(), "{problems:?}");
         assert!(validate_file(&d.join("missing.yaml")).is_err());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn emit_operation_prints_a_valid_operation_runbook() {
+        let text = emit("operation").unwrap();
+        let flow = check(&text).unwrap_or_else(|v| panic!("{v:?}"));
+        assert_eq!(
+            melt_runbook::RunbookKind::of_runbook(&flow.name),
+            melt_runbook::RunbookKind::Operation
+        );
+        let ids: Vec<&str> = flow.steps.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            ["dev:authorize-operation", "dev:operate", "dev:verify-operation"]
+        );
+        assert!(text.contains("MELT_TARGET: host"), "{text}");
+        let d = scratch("op");
+        new_upgrade(&d, "operation-add-user").unwrap();
+        assert_eq!(validate_file(&d.join("runbooks/operation-add-user.yaml")), Ok(()));
         let _ = fs::remove_dir_all(&d);
     }
 
