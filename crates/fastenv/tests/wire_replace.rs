@@ -516,8 +516,16 @@ fn replace_advances_the_generation_and_the_old_incarnation_is_stopped_through_it
     );
     let (inc2, pid2) = start(&c, 2, 31);
     assert_ne!(inc1, inc2, "an incarnation ID was reused");
-    assert_eq!(f.wait_ran("two"), 1, "generation 2 did not run its own spec");
-    assert_eq!(f.ran_lines("one"), 1, "generation 2 ran generation 1's spec");
+    assert_eq!(
+        f.wait_ran("two"),
+        1,
+        "generation 2 did not run its own spec"
+    );
+    assert_eq!(
+        f.ran_lines("one"),
+        1,
+        "generation 2 ran generation 1's spec"
+    );
 
     // The old incarnation is stopped by its exact ID, through its pidfd. The new one runs on.
     let stopped = c
@@ -530,8 +538,14 @@ fn replace_advances_the_generation_and_the_old_incarnation_is_stopped_through_it
         ))
         .expect("stop the old incarnation");
     assert!(succeeded(&stopped)["exit"].is_object(), "{stopped:?}");
-    assert!(wait_gone(pid1, Duration::from_secs(10)), "the old process lives");
-    assert!(alive(pid2), "stopping the old incarnation ended the new one");
+    assert!(
+        wait_gone(pid1, Duration::from_secs(10)),
+        "the old process lives"
+    );
+    assert!(
+        alive(pid2),
+        "stopping the old incarnation ended the new one"
+    );
     let v = service(&c);
     assert_eq!(v.incarnation.as_ref(), Some(&inc2));
     assert_eq!(v.lifecycle, Lifecycle::Running);
@@ -552,7 +566,10 @@ fn replace_advances_the_generation_and_the_old_incarnation_is_stopped_through_it
     assert_eq!(current, Generation::new(2));
     assert_eq!(digests.len(), 2);
     assert!(digests.iter().all(Option::is_some), "{digests:?}");
-    assert_ne!(digests[0], digests[1], "the new generation reused the old spec");
+    assert_ne!(
+        digests[0], digests[1],
+        "the new generation reused the old spec"
+    );
     let mut incs = f.incarnations();
     incs.sort_by_key(|i| i.generation);
     assert_eq!(
@@ -718,7 +735,11 @@ fn a_daemon_that_dies_before_replace_allocates_leaves_the_generation_unchanged()
     drop(c);
     assert_eq!(d.wait_for_crash(), wire_server::CRASH_EXIT);
     let (current, _) = f.generations();
-    assert_eq!(current, Generation::new(1), "a generation with no allocation");
+    assert_eq!(
+        current,
+        Generation::new(1),
+        "a generation with no allocation"
+    );
 
     let d = f.daemon("token2", &[]);
     let c = d.client();
