@@ -19,3 +19,4 @@ melt-data = { version = "0.1.0", path = "../melt-data" }
 melt-pg = { version = "0.1.0", path = "../melt-pg" }
 melt-queue = { version = "0.1.0", path = "../melt-queue" }
 melt-runtime = { version = "0.1.0", path = "../melt-runtime" }
+melt-telemetry = { version = "0.1.0", path = "../melt-telemetry" }

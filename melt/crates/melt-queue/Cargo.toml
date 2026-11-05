@@ -7,6 +7,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+anomaly = { version = "0.1.0", path = "../../../anomaly/crates/anomaly" }
 melt-core = { version = "0.1.0", path = "../melt-core" }
 melt-data = { version = "0.1.0", path = "../melt-data" }
 melt-pg = { version = "0.1.0", path = "../melt-pg" }
