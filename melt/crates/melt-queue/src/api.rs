@@ -23,6 +23,11 @@
 //! counts the bytes against the declared length and hashes them. A lost claim, an overrun, or a length or SHA-256
 //! mismatch at the end resets the stream, so the worker's read fails.
 //!
+//! `worker.telemetry` (`crate::telemetry`) is how a database-free worker exports spans and logs. The handler refuses
+//! a body over the byte bound before it parses it, binds the caller as for every worker op, refuses a batch over the
+//! row bound or the caller's rows per second by name, validates every row, stamps the enrolled identity into each
+//! row's resource, and hands the rows to the app's [`TelemetrySink`].
+//!
 //! App ops ([`WorkerApiHandler::register_app_op`]) let an app serve its own buffered operations to a database-free
 //! worker. Melt binds the caller with the same `authorize_worker_call` as every built-in worker op, refuses an agent
 //! type the op does not allow, and runs the same live-claim proof as both payload directions, all before the app's
@@ -49,6 +54,7 @@ use crate::payload::{
     valid_payload_name, PayloadKey, PayloadLimits, PayloadSink, PayloadSource, PayloadUpload,
     SinkError, StoredPayload, MAX_HEADER,
 };
+use crate::telemetry::{RateLimiter, TelemetryLimits, TelemetrySink};
 use crate::registry::{ActivityReport, Registration, ReportedState, WorkerState};
 use crate::{listen, valid_agent_type, Queue, QueueError};
 
@@ -73,6 +79,8 @@ pub const OP_AUDIT: &str = "worker.audit";
 pub const OP_PAYLOAD: &str = "worker.payload";
 /// The streamed payload read, API server to worker (`crate::payload`). Its reply is streamed, never buffered.
 pub const OP_PAYLOAD_READ: &str = "worker.payload_read";
+/// Spans and logs from a worker into the app's telemetry sink (`crate::telemetry`). Buffered and bounded.
+pub const OP_TELEMETRY: &str = "worker.telemetry";
 
 /// Every built-in op. An app op may not take one of these names.
 pub const BUILT_IN_OPS: &[&str] = &[
@@ -93,6 +101,7 @@ pub const BUILT_IN_OPS: &[&str] = &[
     OP_AUDIT,
     OP_PAYLOAD,
     OP_PAYLOAD_READ,
+    OP_TELEMETRY,
 ];
 
 /// Name prefixes kept for Melt's own ops, present and future. An app op may not start with one.
@@ -216,6 +225,15 @@ pub struct WorkerApiHandler {
     reconnect_snapshots: AtomicU64,
     payload: PayloadState,
     app_ops: RwLock<HashMap<String, AppOp>>,
+    telemetry: TelemetryState,
+}
+
+/// The `worker.telemetry` side of the handler.
+#[derive(Default)]
+struct TelemetryState {
+    sink: RwLock<Option<Arc<dyn TelemetrySink>>>,
+    limits: RwLock<TelemetryLimits>,
+    rate: RateLimiter,
 }
 
 /// The `worker.payload` side of the handler.
@@ -321,7 +339,36 @@ impl WorkerApiHandler {
             reconnect_snapshots: AtomicU64::new(0),
             payload: PayloadState::default(),
             app_ops: RwLock::new(HashMap::new()),
+            telemetry: TelemetryState::default(),
         }
+    }
+
+    /// Install the sink `worker.telemetry` writes into: normally `melt_telemetry::exporter::Exporter` over the
+    /// `episodes` store. Without one `worker.telemetry` is refused with `501 telemetry_unavailable`.
+    pub fn set_telemetry_sink(&self, sink: Arc<dyn TelemetrySink>) {
+        *self
+            .telemetry
+            .sink
+            .write()
+            .unwrap_or_else(|p| p.into_inner()) = Some(sink);
+    }
+
+    /// Replace the `worker.telemetry` bounds. Call it before the server serves.
+    pub fn set_telemetry_limits(&self, limits: TelemetryLimits) {
+        *self
+            .telemetry
+            .limits
+            .write()
+            .unwrap_or_else(|p| p.into_inner()) = limits;
+    }
+
+    /// The `worker.telemetry` bounds in force.
+    pub fn telemetry_limits(&self) -> TelemetryLimits {
+        *self
+            .telemetry
+            .limits
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
     }
 
     /// Install the app's payload sink. It first discards every uncommitted staged payload, such as one a crash
@@ -681,6 +728,11 @@ impl WorkerApiHandler {
     }
 
     pub fn handle(&self, peer: Peer, head: RequestHead, body: Vec<u8>) -> (u16, Vec<u8>) {
+        if head.op == OP_TELEMETRY {
+            if let Err(r) = crate::telemetry::check_body_bytes(body.len(), &self.telemetry_limits()) {
+                return self.reject(r.status, r.code, &r.message);
+            }
+        }
         let req: Value = match serde_json::from_slice(&body) {
             Ok(v) => v,
             Err(_) => {
@@ -713,6 +765,7 @@ impl WorkerApiHandler {
             OP_COMPLETE => self.handle_complete(&peer, &scope, &req),
             OP_FAIL => self.handle_fail(&peer, &scope, &req),
             OP_AUDIT => self.handle_audit(&peer, &scope, &req),
+            OP_TELEMETRY => self.handle_telemetry(&peer, &scope, &req),
             OP_PAYLOAD | OP_PAYLOAD_READ => json_response(
                 400,
                 json!({ "error": "streamed_op", "message": "payload operations are streamed" }),
@@ -1349,6 +1402,52 @@ impl WorkerApiHandler {
             Ok(dead) => json_response(200, json!({ "dead": dead })),
             Err(e) => map_queue_error(e),
         }
+    }
+
+    /// Serve one `worker.telemetry` batch. The body bound was checked in [`Self::handle`] before parsing. Then, in
+    /// order: the caller binding (`401`/`403`), no sink (`501 telemetry_unavailable`), the row bound
+    /// (`413 telemetry_batch_too_large`), a malformed or invalid row (`422 invalid_telemetry_row`), and the caller's
+    /// rows per second (`429 telemetry_rate_limited`). Only a batch that passes all of them reaches the sink, stamped
+    /// with the enrolled identity. The reply counts the rows the sink accepted and the rows it dropped (its queue full).
+    fn handle_telemetry(&self, peer: &Peer, scope: &WorkerBinding, req: &Value) -> (u16, Vec<u8>) {
+        let bound = match self.authorize_worker_call(peer, scope, !scope.incarnation.is_empty()) {
+            Ok(b) => b,
+            Err(resp) => return resp,
+        };
+        let Some(sink) = self
+            .telemetry
+            .sink
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+        else {
+            return json_response(
+                501,
+                json!({ "error": "telemetry_unavailable", "message": "this API server has no telemetry sink" }),
+            );
+        };
+        let limits = self.telemetry_limits();
+        let mut rows = match crate::telemetry::parse_batch(req, &limits) {
+            Ok(rows) => rows,
+            Err(r) => return self.reject(r.status, r.code, &r.message),
+        };
+        if let Err(r) = self
+            .telemetry
+            .rate
+            .take(&bound, rows.len(), &limits, Instant::now())
+        {
+            return self.reject(r.status, r.code, &r.message);
+        }
+        crate::telemetry::stamp(&mut rows, &bound);
+        let (mut accepted, mut dropped) = (0u64, 0u64);
+        for row in rows {
+            if sink.submit(row) {
+                accepted += 1;
+            } else {
+                dropped += 1;
+            }
+        }
+        json_response(200, json!({ "accepted": accepted, "dropped": dropped }))
     }
 
     fn handle_audit(&self, peer: &Peer, scope: &WorkerBinding, req: &Value) -> (u16, Vec<u8>) {
