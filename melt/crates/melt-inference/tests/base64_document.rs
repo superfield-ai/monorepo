@@ -106,11 +106,9 @@ async fn refused(provider: Limited, req: InferenceRequest) -> InferenceError {
         BIG_CAP,
     );
     let err = c.call(req.clone()).await.unwrap_err();
-    let batch = c
-        .submit_batch(vec![("a".into(), req)])
-        .await
-        .err()
-        .expect("the batch is refused too");
+    let Err(batch) = c.submit_batch(vec![("a".into(), req)]).await else {
+        panic!("the batch is refused too");
+    };
     assert_eq!(batch.kind(), err.kind());
     assert_eq!(double.count(), 0, "nothing reached the double");
     assert_eq!(c.ledger().reserved_micros, 0, "nothing was reserved");
