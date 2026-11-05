@@ -10,8 +10,8 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-pub use crate::document::{Document, DocumentMediaType, DocumentSource};
 use crate::document::{check_documents, DocumentLimits};
+pub use crate::document::{Document, DocumentMediaType, DocumentSource};
 use crate::error::InferenceError;
 use crate::grounding::JsonPointer;
 

@@ -59,8 +59,7 @@ async fn a_spec_names_a_pdf_by_media_type_and_data() {
     let req = spec.clone().build().unwrap();
     assert_eq!(req.documents[0], Document::pdf(PDF));
     assert_eq!(req.documents[1], Document::titled("Note", "Plain."));
-    let back: RequestSpec =
-        serde_json::from_value(serde_json::to_value(&spec).unwrap()).unwrap();
+    let back: RequestSpec = serde_json::from_value(serde_json::to_value(&spec).unwrap()).unwrap();
     assert_eq!(back, spec);
     let both = serde_json::from_value::<Document>(
         json!({"text": "x", "media_type": "application/pdf", "data": "eA=="}),
