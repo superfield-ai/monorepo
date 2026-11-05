@@ -1692,11 +1692,10 @@ mod tests {
             ("{cpu_millis: 500, disk_mb: -1}", "disk_mb must be a whole number"),
             ("{cpu_millis: 500, disk_gb: 1}", "unknown field disk_gb"),
         ] {
-            let e = Spec::parse(&text(
-                NATIVE_TOP,
-                &format!("    profile: native-service\n    limits: {limits}\n"),
-            ))
-            .unwrap_err();
+            // `text` declares `BOUNDS` for a native spec, so the limits under test replace them.
+            let spec = text(NATIVE_TOP, "    profile: native-service\n")
+                .replace(BOUNDS, &format!("    limits: {limits}\n"));
+            let e = Spec::parse(&spec).unwrap_err();
             assert!(e.contains(want), "{limits}: {e}");
         }
         // The legacy launcher bounds no disk, so the field is refused by name, never ignored.

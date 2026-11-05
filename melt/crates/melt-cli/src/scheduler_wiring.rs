@@ -1162,7 +1162,8 @@ pub(crate) mod tests {
                 network_admission: NetworkAdmission::None,
                 ingress_endpoints: vec![],
                 health_endpoints: vec![],
-                disk: None,
+                // As the real server declares, so a replica's `limits.disk_bytes` is admitted.
+                disk: Some(fastenv::backend::DiskBound::Observed),
                 durable_operations: true,
                 generations: true,
                 events: false,
