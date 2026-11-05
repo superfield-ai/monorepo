@@ -1790,7 +1790,7 @@ mod tests {
 
         fn snapshot_spec(&self) -> Spec {
             let top = format!(
-                "snapshot: {{service: db, before: migrate, pg_bin: {PG_BIN}, volume: snaps, volume_dir: {}, port: 5432, user: app_admin, database: app, password_secret: pg_pw}}\n",
+                "snapshot: {{service: db, before: migrate, pg_bin: {PG_BIN}, timeout_secs: 5, volume: snaps, volume_dir: {}, port: 5432, user: app_admin, database: app, password_secret: pg_pw}}\n",
                 self.snaps().display()
             );
             // The migration runs until the operator thread finishes it.
@@ -1821,8 +1821,20 @@ mod tests {
         let seen: Seen = Arc::new(Mutex::new(Vec::new()));
         let (provider, snaps, log) = (n.provider.clone(), n.snaps(), seen.clone());
         std::thread::spawn(move || {
+            // A job is ended only once it is activated: a prepared job that ended could not be activated.
+            let mut ended: HashMap<String, usize> = HashMap::new();
             while !stop.load(Ordering::SeqCst) {
                 for svc in provider.live() {
+                    let activated = provider
+                        .effects()
+                        .iter()
+                        .filter(|e| **e == format!("activate:{svc}"))
+                        .count();
+                    let done = ended.entry(svc.clone()).or_default();
+                    if activated <= *done {
+                        continue;
+                    }
+                    *done = activated;
                     if svc == "migrate" {
                         let code = migrate_code.load(Ordering::SeqCst);
                         log.lock().unwrap().push(format!("migrate exit {code}"));
@@ -1854,8 +1866,10 @@ mod tests {
                         "pg_restore" => "pg_restore into melt_restore".to_string(),
                         _ => format!("psql {}", after("-f").unwrap().rsplit('/').next().unwrap()),
                     };
-                    // The tool reaches the database by its egress name, with the password file in the volume.
-                    assert_eq!(after("-h").as_deref(), Some("db"), "{cmd:?}");
+                    // A tool that connects reaches the database by its egress name. Listing a dump connects to nothing.
+                    if what != "pg_restore --list" {
+                        assert_eq!(after("-h").as_deref(), Some("db"), "{cmd:?}");
+                    }
                     assert_eq!(spec["network"]["egress"], serde_json::json!(["db"]));
                     log.lock().unwrap().push(what);
                     provider.finish("db-snapshot", 0);

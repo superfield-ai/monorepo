@@ -804,12 +804,16 @@ fn parse_snapshot(v: &Value) -> Result<SnapshotSpec, String> {
         let need = |v: Option<String>, k: &str| {
             v.ok_or_else(|| format!("snapshot: {k} is required with the native fields (volume, volume_dir, port, user, database, password_secret)"))
         };
+        let volume = need(volume, "volume")?;
+        let volume_dir = PathBuf::from(need(volume_dir, "volume_dir")?);
         let port = port
+            .ok_or_else(|| need(None, "port").unwrap_err())?;
+        let port = Some(port)
             .filter(|p| (1..=65535).contains(p))
             .ok_or("snapshot: port must be a number from 1 to 65535")? as u16;
         let n = NativeSnapshot {
-            volume: need(volume, "volume")?,
-            volume_dir: PathBuf::from(need(volume_dir, "volume_dir")?),
+            volume,
+            volume_dir,
             port,
             user: need(user, "user")?,
             database: need(database, "database")?,
