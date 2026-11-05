@@ -1,0 +1,300 @@
+//! The `Native` conformance provider at grant tier (feature `fastenv-native-conformance-provider`).
+//!
+//! What runs here. The live test starts `conformance::native::NativeHarness`: a throwaway version 1
+//! server on its own socket, launched with the fastenv-ns named by `FASTENV_THROWAWAY_NS` (or built
+//! from this workspace), and the wire client connected to it. The catalog runner runs the
+//! `native-service` profile and the executable core against it. Every case with a body runs against the
+//! real server and reports what it did; every case with no body is `not covered` with its owner. The
+//! run is written to the test's target tmpdir. Where the host does not allow a throwaway server, it
+//! prints `not run:` with the refusal's name.
+//!
+//! The defeat run. A hand-built `Native` subject, the kind every earlier run used, is offered with no
+//! fastenv-ns receipt and is refused by name. A forged receipt naming a script as the launcher is
+//! refused because the script is not a static launcher. At grant tier, the real receipt with its
+//! digest, boot or kernel changed is refused, and a run with its subject swapped for a synthetic one is
+//! refused. Evidence tier: grant evidence from an unprotected developer host, advisory.
+
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+
+use fastenv::conformance::native::{
+    admit, GrantEvidence, NativeHarness, NativeOptions, NativeRefusal, PROVIDER,
+};
+use fastenv::conformance::{
+    fixture::JournalFixture, run_profile, CaseKind, EvidenceTier, HostInfo, Outcome, ProviderKind,
+    Report, Subject, Workload, CATALOG, CORE_PROFILE,
+};
+use fastenv::throwaway::{Integrations, Launcher, Options};
+
+const SERVICE: &str = "native-service";
+
+fn parent() -> PathBuf {
+    // A unix socket path is short, so the live root goes under FASTENV_THROWAWAY_PARENT or $HOME/tmp/ft.
+    match std::env::var_os("FASTENV_THROWAWAY_PARENT") {
+        Some(p) => PathBuf::from(p),
+        None => PathBuf::from(std::env::var_os("HOME").expect("HOME")).join("tmp/ft"),
+    }
+}
+
+fn launcher() -> Launcher {
+    match std::env::var_os("FASTENV_THROWAWAY_NS") {
+        Some(p) => Launcher::Named(PathBuf::from(p)),
+        None => Launcher::Workspace {
+            workspace: Path::new(env!("CARGO_MANIFEST_DIR"))
+                .ancestors()
+                .nth(2)
+                .unwrap()
+                .to_path_buf(),
+            target_dir: Path::new(env!("CARGO_TARGET_TMPDIR")).join("fastenv-ns-build"),
+        },
+    }
+}
+
+fn start() -> Option<NativeHarness> {
+    let opts = NativeOptions {
+        server: Options {
+            launcher: launcher(),
+            parent: parent(),
+            integrations: Integrations::default(),
+        },
+        workload: Workload::default(),
+    };
+    match NativeHarness::start(&opts) {
+        Ok(h) => Some(h),
+        Err(e) => {
+            println!("not run: native conformance provider: {e}");
+            None
+        }
+    }
+}
+
+fn scratch(name: &str) -> PathBuf {
+    let d = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join("native-conformance")
+        .join(format!("{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+/// A `Native` subject built by hand: what every earlier "native" record was.
+fn synthetic_native_subject() -> Subject {
+    Subject {
+        provider: PROVIDER.to_owned(),
+        kind: ProviderKind::Native,
+        tier_label: "grant".to_owned(),
+        evidence: EvidenceTier::Grant,
+        backend_version: 1,
+        protected: false,
+        host: HostInfo::observe(),
+    }
+}
+
+/// A fixture run of `profile` with its subject replaced by a synthetic `Native` one.
+fn synthetic_native_report(profile: &str) -> Report {
+    let fx = JournalFixture::new();
+    let r = run_profile(&fx, profile);
+    Report::assemble(
+        profile,
+        synthetic_native_subject(),
+        r.capabilities,
+        r.results,
+        r.method,
+    )
+}
+
+/// Every honesty rule the run must keep, whatever the server answered.
+fn check_run(h: &NativeHarness, profile: &str) {
+    let run = h.run(profile);
+    let report = &run.report;
+    println!("{}", report.summary());
+    let path = run
+        .write_to(&Path::new(env!("CARGO_TARGET_TMPDIR")).join("native-conformance"))
+        .expect("write the run");
+    println!("ran: {profile} recorded at {}", path.display());
+
+    assert!(
+        report.validate().is_empty(),
+        "the report overclaims: {:?}",
+        report.validate()
+    );
+    let refusals = run.refusals();
+    assert!(
+        refusals.is_empty(),
+        "the receipt does not re-verify: {}",
+        refusals
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("; ")
+    );
+    let s = &report.subject;
+    assert_eq!(s.kind, ProviderKind::Native);
+    assert_eq!(s.evidence, EvidenceTier::Grant);
+    assert_eq!(s.provider, PROVIDER);
+    assert!(!s.protected, "a developer-host run is never protected");
+    assert!(
+        !report.claims.grant_proof,
+        "a developer-host run never claims grant proof"
+    );
+    assert!(
+        report.capabilities.is_some(),
+        "the server answered capabilities over its socket"
+    );
+
+    let required: Vec<_> = CATALOG
+        .iter()
+        .filter(|c| c.profiles.contains(&profile))
+        .collect();
+    assert_eq!(report.results.len(), required.len(), "every required case ran once");
+    let mut ran = 0;
+    for spec in required {
+        let r = report.result(spec.id).expect("present");
+        match spec.run {
+            None => assert!(
+                matches!(r.outcome, Outcome::NotCovered { .. }),
+                "{} has no body and must be not covered, got {:?}",
+                spec.id,
+                r.outcome
+            ),
+            Some(_) => {
+                assert!(
+                    !matches!(r.outcome, Outcome::NotCovered { ref owner, .. } if owner != "the provider's own conformance harness"),
+                    "{} has a body; only an unobservable subject makes it not covered",
+                    spec.id
+                );
+                ran += 1;
+            }
+        }
+        if spec.kind == CaseKind::Positive {
+            assert!(
+                !matches!(r.outcome, Outcome::RefusalVerified { .. }),
+                "{}: a refusal never executes a positive case",
+                spec.id
+            );
+        }
+    }
+    assert!(ran > 0, "at least one case with a body ran against the server");
+    // The universal refusals need no image and no fault: the real server must deny them.
+    for id in [
+        "adapter-contract-vectors",
+        "wire-refuses-unknown-fields-and-host-hooks",
+    ] {
+        let r = report.result(id).expect("required by every profile");
+        assert!(
+            r.outcome.executed(),
+            "{id} ran against the real server and must verify its refusal: {:?}",
+            r.outcome
+        );
+    }
+}
+
+#[test]
+fn native_provider_runs_the_native_service_catalog_at_grant_tier_where_the_host_allows() {
+    let Some(h) = start() else { return };
+    let ev = h.evidence();
+    assert!(ev.probe == "ok", "the receipt records only an ok probe");
+    assert!(ev.launcher_sha256.starts_with("sha256:"));
+    for f in ["barrier", "relay", "pinned-root"] {
+        assert!(ev.features.iter().any(|x| x == f), "{f} in {:?}", ev.features);
+    }
+    check_run(&h, SERVICE);
+    check_run(&h, CORE_PROFILE);
+}
+
+// ---- the defeat run ----------------------------------------------------------------------------
+
+#[test]
+fn defeat_a_synthetic_native_subject_with_no_launcher_receipt_is_refused() {
+    let report = synthetic_native_report(SERVICE);
+    // The synthetic subject carries every label a native run does.
+    assert_eq!(report.subject.kind, ProviderKind::Native);
+    assert_eq!(report.subject.evidence, EvidenceTier::Grant);
+    let out = admit(&report, None);
+    assert!(
+        out.iter().any(|r| r.name() == "no-launcher-evidence"),
+        "a Native subject with no fastenv-ns receipt is refused: {out:?}"
+    );
+    // A fixture subject is refused as not native, with or without a receipt.
+    let fx = JournalFixture::new();
+    let fixture = run_profile(&fx, SERVICE);
+    let out = admit(&fixture, None);
+    assert!(out.iter().any(|r| r.name() == "not-native"), "{out:?}");
+    assert!(out.iter().any(|r| r.name() == "not-grant-evidence"), "{out:?}");
+}
+
+#[test]
+fn defeat_a_forged_receipt_naming_a_script_launcher_is_refused() {
+    let dir = scratch("forged");
+    let ns = dir.join("fastenv-ns");
+    std::fs::write(
+        &ns,
+        "#!/bin/sh\n[ \"$1\" = features ] && echo 'barrier map-user nest-scope nest-narrow relay pinned-root' && exit 0\n[ \"$1\" = probe ] && echo ok && exit 0\nexit 2\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&ns, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let forged = GrantEvidence {
+        launcher: ns.clone(),
+        launcher_sha256: format!("sha256:{}", "0".repeat(64)),
+        features: "barrier map-user nest-scope nest-narrow relay pinned-root"
+            .split(' ')
+            .map(str::to_owned)
+            .collect(),
+        probe: "ok".into(),
+        boot_id: std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+            .unwrap_or_default()
+            .trim()
+            .to_owned(),
+        kernel: std::fs::read_to_string("/proc/sys/kernel/osrelease")
+            .unwrap_or_default()
+            .trim()
+            .to_owned(),
+        // SAFETY: geteuid cannot fail.
+        uid: unsafe { libc::geteuid() },
+    };
+    // Observing the script itself is refused: it answers `probe ok` but is not a static launcher.
+    let err = GrantEvidence::observe(&ns).expect_err("a script is not a launcher");
+    assert_eq!(err.name(), "launcher", "{err}");
+    let report = synthetic_native_report(SERVICE);
+    let out = admit(&report, Some(&forged));
+    assert!(
+        out.iter().any(|r| r.name() == "launcher"),
+        "a receipt naming a script launcher is refused: {out:?}"
+    );
+}
+
+#[test]
+fn defeat_a_tampered_receipt_or_a_swapped_subject_is_refused_at_grant_tier() {
+    let Some(h) = start() else { return };
+    let run = h.run(CORE_PROFILE);
+    assert!(run.refusals().is_empty(), "{:?}", run.refusals());
+
+    let tamper = |f: fn(&mut GrantEvidence)| {
+        let mut e = run.evidence.clone();
+        f(&mut e);
+        admit(&run.report, Some(&e))
+    };
+    let field_of = |out: &[NativeRefusal], field: &str| {
+        out.iter().any(|r| {
+            matches!(r, NativeRefusal::ReceiptDiffers { field: f, .. } if *f == field)
+        })
+    };
+    let out = tamper(|e| e.launcher_sha256 = format!("sha256:{}", "f".repeat(64)));
+    assert!(field_of(&out, "launcher_sha256"), "{out:?}");
+    let out = tamper(|e| e.boot_id = "00000000-0000-0000-0000-000000000000".into());
+    assert!(field_of(&out, "boot_id"), "{out:?}");
+    let out = tamper(|e| e.kernel = "0.0.0-forged".into());
+    assert!(field_of(&out, "kernel"), "{out:?}");
+    assert!(
+        out.iter().any(|r| r.name() == "subject-differs"),
+        "the subject's kernel is not the forged receipt's: {out:?}"
+    );
+    let out = tamper(|e| e.probe = "refused 1 1".into());
+    assert!(field_of(&out, "probe"), "{out:?}");
+
+    // The real receipt does not lend its evidence to a synthetic subject from another provider.
+    let mut swapped = synthetic_native_report(CORE_PROFILE);
+    swapped.subject.provider = "hand-built".into();
+    let out = admit(&swapped, Some(&run.evidence));
+    assert!(out.iter().any(|r| r.name() == "wrong-provider"), "{out:?}");
+}
