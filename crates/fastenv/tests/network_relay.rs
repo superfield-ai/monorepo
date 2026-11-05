@@ -1219,6 +1219,114 @@ fn a_worker_reaches_its_queue_api_database_and_collector_and_serves_declared_ing
     assert!(canary.untouched());
 }
 
+/// The daemon runs a `tcp` readiness probe as a TCP connect on a relay table
+/// whose health endpoint scopes no path, and refuses an `http` probe there
+/// (`fastenv-daemon-tcp-probe-is-tcp`). That the connect sends no byte, and
+/// that the old HTTP GET finds a TCP-only port never ready, is the relay unit
+/// suite's (`relay::tests::a_tcp_probe_is_a_connect_that_sends_nothing_and_needs_no_path`
+/// and its defeat run).
+#[test]
+fn the_daemon_runs_a_tcp_probe_as_a_connect_on_an_endpoint_with_no_path() {
+    let tmp = tmpdir("tcp-ready");
+    let dir = tmp.path();
+    let mut t = table(free_port(), free_port(), free_port());
+    let mut rows: Value = serde_json::from_str(&t.json).unwrap();
+    for row in rows.as_array_mut().unwrap() {
+        if row["class"] == "health" {
+            row["health_paths"] = json!([]);
+        }
+    }
+    t.json = rows.to_string();
+    let done = dir.join("worker.report");
+    let d = start_daemon(dir, &t, &done, &[]);
+    let c = d.client();
+    let caps = c.capabilities().expect("capabilities");
+    assert_eq!(caps.health_endpoints.len(), 1);
+    assert!(caps.health_endpoints[0].paths.is_empty(), "{caps:?}");
+    assert_eq!(caps.health_endpoints[0].port, t.job_serve);
+
+    // An `http` probe on an endpoint that scopes no path is refused by name.
+    let mut sp = raw_spec(&t, &[], &[]);
+    sp["readiness"] = json!({"kind": "http", "port": t.job_serve, "path": "/healthz"});
+    let r = d.raw(json!({
+        "protocol": 1,
+        "session": uuid(910),
+        "request": uuid(1),
+        "scope": {"deployment_id": DEPLOYMENT, "service_id": SERVICE},
+        "body": {"op": "create", "spec": sp},
+    }));
+    let msg = r
+        .pointer("/error/message")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    assert!(msg.contains("health-path-not-scoped"), "{r}");
+
+    // A `tcp` probe is admitted and measured as a connect to the job port.
+    let session = SessionId::parse(&uuid(911)).unwrap();
+    let s = spec(
+        &t,
+        &[],
+        &[],
+        Some(ReadinessProbe::Tcp { port: t.job_serve }),
+    );
+    let created = c
+        .submit(&envelope(
+            &session,
+            1,
+            None,
+            None,
+            Mutation::Create { spec: s },
+        ))
+        .expect("create");
+    assert_eq!(succeeded(&created)["generation"], json!(1));
+    let prepared = c
+        .submit(&envelope(&session, 2, Some(1), None, Mutation::Prepare))
+        .expect("prepare");
+    let inc = IncarnationId::parse(succeeded(&prepared)["incarnation"].as_str().unwrap()).unwrap();
+    let activated = c
+        .submit(&envelope(
+            &session,
+            3,
+            Some(1),
+            Some(&inc),
+            Mutation::Activate,
+        ))
+        .expect("activate");
+    let activated = succeeded(&activated).clone();
+    assert_eq!(
+        activated.pointer("/ready").and_then(Value::as_bool),
+        Some(true),
+        "activate did not report the job ready: {activated}"
+    );
+    assert_eq!(
+        activated.pointer("/readiness/path").and_then(Value::as_str),
+        Some(""),
+        "a tcp probe asks for no path: {activated}"
+    );
+    assert_eq!(
+        activated
+            .pointer("/readiness/status")
+            .and_then(Value::as_u64),
+        Some(0),
+        "a tcp probe has no HTTP status: {activated}"
+    );
+    assert!(
+        activated
+            .pointer("/readiness/status_line")
+            .and_then(Value::as_str)
+            .is_some_and(|l| l.starts_with("tcp:")),
+        "{activated}"
+    );
+    c.submit(&envelope(
+        &session,
+        4,
+        Some(1),
+        Some(&inc),
+        Mutation::Stop { grace_secs: 1 },
+    ))
+    .expect("stop");
+}
+
 fn succeeded(op: &Operation) -> &Value {
     match &op.state {
         OperationState::Succeeded { result } => result,

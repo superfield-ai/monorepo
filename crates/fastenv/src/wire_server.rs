@@ -2336,16 +2336,21 @@ impl Server {
             .iter()
             .find(|h| h.port == port)?
             .clone();
-        let want = path.or_else(|| h.paths.first().cloned())?;
-        match relay.wait_ready(
-            &h.name,
-            &want,
-            Duration::from_millis(self.cfg.readiness_wait_ms),
-        ) {
+        // A `tcp` probe is a TCP connect to the job port and asks for no
+        // path, so it never borrows one of the endpoint's scoped paths and
+        // runs on an endpoint that scopes none. An `http` probe asks for its
+        // own path, which the relay refuses unless the endpoint scopes it
+        // (`fastenv-daemon-tcp-probe-is-tcp`).
+        let within = Duration::from_millis(self.cfg.readiness_wait_ms);
+        let measured = match &path {
+            None => relay.wait_ready_tcp(&h.name, within),
+            Some(want) => relay.wait_ready(&h.name, want, within),
+        };
+        match measured {
             Ok(r) => Some(r),
             Err(refusal) => Some(Readiness {
                 endpoint: h.name,
-                path: want,
+                path: path.unwrap_or_default(),
                 status: 0,
                 ready: false,
                 status_line: refusal.to_string(),
