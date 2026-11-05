@@ -17,7 +17,7 @@ use melt_auth::token::Verifier;
 
 use crate::{header, BoxFuture, Ctx, Handler, Request, Response, TraceContext};
 #[cfg(feature = "auth")]
-use crate::{text, Middleware, Next, StatusCode};
+use crate::{refusal, text, Middleware, Next, StatusCode};
 
 /// One finished request, handed to the span observer. Melt's telemetry crate can store it.
 #[derive(Debug, Clone)]
@@ -199,7 +199,7 @@ fn now_secs() -> u64 {
 
 #[cfg(feature = "auth")]
 fn unauthorized() -> Response {
-    let mut res = text(StatusCode::UNAUTHORIZED, "unauthorized");
+    let mut res = refusal(StatusCode::UNAUTHORIZED, "unauthorized");
     res.headers_mut().insert(
         header::WWW_AUTHENTICATE,
         header::HeaderValue::from_static("Bearer"),
@@ -224,7 +224,7 @@ pub fn bearer_auth(verifier: Arc<Verifier>, scope: Option<&str>) -> Middleware {
         };
         if let Some(need) = &scope {
             if !claims.scopes.iter().any(|s| s == need || s == "*") {
-                return Box::pin(async { text(StatusCode::FORBIDDEN, "forbidden") });
+                return Box::pin(async { refusal(StatusCode::FORBIDDEN, "forbidden") });
             }
         }
         let sub = claims.sub.clone();
@@ -304,7 +304,7 @@ pub fn session_auth(sessions: Arc<Sessions>, public: &[&str]) -> Middleware {
 
 #[cfg(feature = "auth")]
 fn session_unauthorized() -> Response {
-    text(StatusCode::UNAUTHORIZED, "unauthorized")
+    refusal(StatusCode::UNAUTHORIZED, "unauthorized")
 }
 
 /// A sign-out handler for a route behind [`session_auth`]: it revokes the session the request carries and

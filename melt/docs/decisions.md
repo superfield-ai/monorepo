@@ -4,6 +4,15 @@ This is the only place Melt's direction changes. `README.md` and `docs/plan.md` 
 
 Every other entry records one non-obvious engineering choice inside that direction: date, choice, alternatives, reason.
 
+## 2026-11-04: the real-server run of the typical profile starts its own throwaway fastenv server
+
+Status: engineering choice decided from canon, for feature `fastenv-throwaway-rootless-server-for-tests`. It changes no direction: the legacy launcher stays the default and the native provider stays opt-in and experimental (2026-11-01 owner decision).
+Choice: `melt-cli/tests/native_typical_real.rs` starts `fastenv::throwaway::ThrowawayServer` in the test process, as the test's user, on a private socket, root and cgroup root, and drops it at the end. fastenv-ns is named (`FASTENV_THROWAWAY_NS`) or built from the workspace, never the installed launcher. A launcher that lacks `relay` or `pinned-root` is refused by name. The server pins a token to one process, so the test enrolls each `melt deploy` process by its own pid before it runs, through a `/bin/sh` hold. After a deploy that exited 0, a second deploy must change nothing. A deploy with a broken api health check must roll back. Both are asserted, never skipped.
+Alternatives: keep the operator-run server named by `MELT_NATIVE_REAL_SPEC` (refused: a consumer's CI has no operator, and `fastenv serve` enrolls no controller); run `fastenv serve` as a child process (refused: a token is pinned to an enrolled pid, and the binary cannot enroll a later `melt deploy`); fall back to the installed launcher when the built one cannot run (refused: the installed one lacks `relay` and `pinned-root`, and a fallback would hide that).
+Run and tier: on the developer host for this feature, 4 November 2026, the helper refused `no-host-grant`. The workspace-built `fastenv-ns` lists every feature. Its probe cannot write its `uid_map` (EPERM), because `apparmor_restrict_unprivileged_userns` is 1 and the grant names only the installed path. Every later step printed `not run`. Tier: none. `TYPICAL_REAL_RUN` stays `None`.
+Outstanding: the host grant for the launcher path is the operator's step. The typical profile also needs a registry for its images (`MELT_NATIVE_REAL_INTEGRATIONS`).
+Tests: `crates/fastenv/tests/throwaway_server.rs` (the refusals by name, including a launcher that lacks `relay`, and a live start and teardown where the host allows) and `melt-cli/tests/native_typical_real.rs` (the steps, `check_idempotent`, `check_rolled_back`, and the defeat run `defeat_run_a_broken_health_check_without_a_rollback_fails_the_rollback_assertion`).
+
 ## 2026-11-04: the native default gate reads delivery from what the provider declares
 
 Status: engineering choice decided from canon, for feature `melt-native-gaps-after-fastenv-delivery`. It changes no direction: the legacy launcher stays the default and the native provider stays opt-in and experimental (2026-11-01 owner decision). It updates the "what canon does not settle" item of the entry below. Feature `fastenv-server-delivers-job-env-and-files` (merged 4 November 2026) settled it in fastenv.
@@ -52,6 +61,13 @@ Alternatives: bake only the melt crates' sources (refused: cargo resolves a git 
 Reason: the consumer report of 4 November 2026. A consumer's CI runs with `--network none` and no secrets, its image build has no GitHub credential, and the monorepo is private, so no consumer could fetch the pinned melt sources, the melt CLI or cargo-deny. The monorepo checkout is the one place that holds the sources with no credential.
 Review trigger: flowd's node registry gains a local import, or the appliance's own artifact store ("No external registry", `docs/technical-requirements.md` section 2.3) can serve CI images. Either removes the external hop.
 Tests: `melt/ci/consumer-image-test.sh` (tools, offline scaffold and build with `--network none`, and the git-cache defeat run) against a local build. `ctl/tests/bootstrap_ci.rs` for the refusal and `--image`, with a defeat run. `melt-cli` unit tests for the recorded image. No image is published by the feature.
+
+## 2026-11-04: a Melt app brings its own crates.io crates into CI through its own ci/Dockerfile FROM the consumer image
+
+Status: engineering choice inside the existing direction, for feature `consumer-image-app-crates-offline` (downstream consumer finding of 4 November 2026). It changes no direction. It refines the entry above: consumers now copy the recorded image into the `FROM` of their `ci/Dockerfile`, not into `ci.image`.
+Choice: `melt new --ci forgectl` writes `ci/Dockerfile`, FROM the consumer CI image of the pinned tag by digest. It copies `Cargo.toml`, `Cargo.lock` and `crates/`, and runs `cargo fetch --locked` with `CARGO_NET_OFFLINE=false` for that step alone. `.forgectl.yaml` names it as `ci.image: 'dockerfile:ci/Dockerfile:.'`, the shape the monorepo's own `.forgectl.yaml` uses. forgectl builds it on the host, with network. crates.io is public, and the Melt git source is already in the base's cache at the locked commit, so no credential is needed. With no recorded image, the `FROM` is no image reference and `ci.image` is left out. `build-consumer-image.sh --at` now takes a commit sha: it fetches the commit into a fresh bare repository instead of `git clone --branch`.
+Alternatives: forgectl `ci.prefetch` (refused: it needs a declared `ci.sandbox` and a `CARGO_HOME` that also holds the private Melt git source); baking more crates into the consumer image (refused: no fixed set covers every app); documenting the pattern with no scaffold (refused: every app would write its own shape).
+Tests: `melt-cli` unit tests `new::tests` (the Dockerfile and config shape), `melt/ci/consumer-image-test.sh <image> app-crates` with its defeat run, and `melt/ci/build-consumer-image-test.sh` for `--at <sha>`.
 
 ## 2026-11-04: worker payloads stream to the API server under the claim token into an app sink, never into the task row
 
