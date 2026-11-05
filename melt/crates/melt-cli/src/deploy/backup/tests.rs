@@ -270,6 +270,7 @@ fn fire_and_handle<T: NativeTools + Send + Sync>(
         attempt: c.attempt,
         max_attempts: c.max_attempts,
         token: c.token.clone(),
+        traceparent: c.traceparent.clone(),
     };
     q.start(&c.id, &c.token).unwrap();
     let outcome = handler.handle(&task);

@@ -36,11 +36,15 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use super::cases_identity::{IdentityControl, PrincipalClient};
-use super::{EvidenceTier, Harness, HostInfo, ProviderKind, Report, Subject, Workload};
-use crate::backend::{
-    Backend, BackendError, ImageRef, StreamDialer, StreamTransport, Transport, TransportError,
-    UnixStreamDialer, UnixTransport, WireBackend, PROTOCOL_VERSION,
+use super::{
+    EvidenceTier, Harness, HostInfo, ProviderKind, Report, Subject, VolumeControl, Workload,
 };
+use crate::backend::{
+    Backend, BackendError, ImageRef, Scope, StreamDialer, StreamTransport, Transport,
+    TransportError, UnixStreamDialer, UnixTransport, WireBackend, PROTOCOL_VERSION,
+};
+use crate::quota::admission::DiskGuarantee;
+use crate::quota::volume::{Access, JournalLiveness, NewVolume, Retain, Volumes};
 use crate::socket_grant::{grant_covering, Grant};
 use crate::throwaway::{self, ThrowawayServer};
 use crate::wire_server::Server;
@@ -542,7 +546,7 @@ impl Harness for NativeHarness {
     }
 
     fn method(&self) -> Vec<String> {
-        vec![
+        let mut m = vec![
             format!(
                 "native provider: version 1 wire client over the throwaway server's socket {}",
                 self.server.socket().display()
@@ -557,7 +561,11 @@ impl Harness for NativeHarness {
             "authorization: the harness is the enrolled host controller and issues itself a token covering each request; the gate's authorization of other principals is not under test".to_owned(),
             "faults: none injected; cases that need a fault or an effect count are not covered".to_owned(),
             "runner: developer host, not protected; advisory".to_owned(),
-        ]
+        ];
+        if self.operator_volumes().is_some() {
+            m.push("volumes: the harness provisions each volume as the operator and reads the server's own fence record; a contending writer is presented to the server's volume store with its journal as the liveness proof".to_owned());
+        }
+        m
     }
 
     fn workload(&self) -> Workload {
@@ -566,6 +574,9 @@ impl Harness for NativeHarness {
 
     fn identity(&self) -> Option<&dyn IdentityControl> {
         Some(self)
+    }
+    fn volumes(&self) -> Option<&dyn VolumeControl> {
+        self.operator_volumes().map(|_| self as &dyn VolumeControl)
     }
 }
 
@@ -739,6 +750,91 @@ impl IdentityControl for NativeHarness {
             (_, false) => Err("this throwaway server has no authorized registry descriptor socket (throwaway::Integrations::images is unset, and no installed registry transport was named on this host), so it admits images by form only and its registry reach, pin, tampered-tree, traversal and expansion refusals are not reachable".to_owned()),
             (None, true) => Err("the server has image admission, but the harness was named no image its registry serves (NativeOptions::authorized_image)".to_owned()),
         }
+    }
+}
+
+impl NativeHarness {
+    /// The server's operator volumes, when it was started with the volumes integration.
+    fn operator_volumes(&self) -> Option<&Arc<Volumes>> {
+        self.server.server().config().volumes.as_ref()
+    }
+
+    fn served_volumes(&self) -> Result<&Arc<Volumes>, String> {
+        self.operator_volumes()
+            .ok_or_else(|| "the server under test serves no volumes integration".to_owned())
+    }
+}
+
+fn scope_key(scope: &Scope) -> String {
+    format!(
+        "{}/{}",
+        scope.deployment_id.as_str(),
+        scope.service_id.as_str()
+    )
+}
+
+/// The operator's side of the server's volumes (`wire_server::Config::volumes`). Provisioning is the
+/// operator's step, and the fence record read back is the server's own. The contender is presented to the
+/// same store, with the server's journal as the liveness proof, as a racing prepare would be.
+impl VolumeControl for NativeHarness {
+    fn provision(&self, scope: &Scope) -> Result<String, String> {
+        let vols = self.served_volumes()?;
+        let id = format!(
+            "conformance-{}",
+            &crate::journal::fresh_uuid().map_err(|e| e.to_string())?[..8]
+        );
+        let server = self.server.server();
+        let cfg = server.config();
+        vols.create(
+            NewVolume {
+                id: id.clone(),
+                owner: PRINCIPAL.to_owned(),
+                scope: scope_key(scope),
+                byte_budget: 1 << 20,
+                inode_budget: 1000,
+                retain: Retain::Retain,
+                shared_readonly: false,
+                guarantee: DiskGuarantee::Observed,
+            },
+            server.ledger(),
+            &cfg.grant_node,
+            cfg.storage,
+        )
+        .map_err(|e| e.refusal().to_string())?;
+        Ok(id)
+    }
+
+    fn writers(&self, name: &str) -> Result<(u64, Vec<String>), String> {
+        let rec = self
+            .served_volumes()?
+            .get(name)
+            .ok_or_else(|| format!("unknown-volume: {name}"))?;
+        let writers = rec
+            .attachments
+            .iter()
+            .filter(|a| a.access == Access::ExclusiveWrite)
+            .map(|a| a.incarnation.clone())
+            .collect();
+        Ok((rec.generation, writers))
+    }
+
+    fn contend(&self, name: &str, scope: &Scope) -> Result<(), String> {
+        let vols = self.served_volumes()?;
+        let rec = vols
+            .get(name)
+            .ok_or_else(|| format!("unknown-volume: {name}"))?;
+        let contender = crate::journal::fresh_uuid().map_err(|e| e.to_string())?;
+        vols.attach(
+            PRINCIPAL,
+            &scope_key(scope),
+            name,
+            &contender,
+            Access::ExclusiveWrite,
+            rec.generation,
+            &JournalLiveness(self.server.server().journal()),
+        )
+        .map(|_| ())
+        .map_err(|e| e.refusal().to_string())
     }
 }
 

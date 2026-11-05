@@ -9,6 +9,9 @@
 //!   name, `telemetry_rate_limited`. Nothing from a refused batch is stored.
 //! - A caller bound to another worker is refused, and an API server with no sink answers unsupported.
 //! - The worker's own check refuses a batch over the default row bound before it sends a byte.
+//! - A worker runs each task under a `worker.task` span whose parent is the span that enqueued it, from the task's
+//!   traceparent, and exports it here (feature melt-queue-task-trace-context). A task whose stored traceparent is
+//!   malformed starts a new trace. Defeat run: with the queue's column write dropped, the parent assertion fails.
 //!
 //! The dependency half (the worker's tree links no melt-pg, melt-data, melt-auth or telemetry store) is
 //! `scripts/check-melt-worker-deps.sh`, with its defeat run in `tests/melt-worker-deps-selftest.sh`.
@@ -23,14 +26,17 @@ use melt_data::init::{default_roles_for, run, InitPlan};
 use melt_pg::{ConnectOptions, Connection, Pool};
 use melt_queue::api::{WorkerApiHandler, WorkerApiServer, WorkerBinding};
 use melt_queue::telemetry::TelemetryLimits;
-use melt_queue::Queue;
-use melt_quic::{Identity, Trust};
+use melt_queue::{NewTask, Queue};
+use melt_quic::{Identity, TraceContext, Trust};
 use melt_runtime::testpg::{shared, Scope, DATABASE, USER};
 use melt_telemetry::exporter::{Exporter, ExporterConfig};
 use melt_telemetry::store::Store;
 use melt_worker::telemetry::MAX_BATCH_ROWS;
 use melt_worker::transport::{QuicWorkerApi, WorkerScope};
-use melt_worker::{Api, ApiError, TelemetryBatch, WorkerLog, WorkerSpan};
+use melt_worker::{
+    Api, ApiError, Outcome, Shutdown, Task, TelemetryBatch, Worker, WorkerConfig, WorkerLog,
+    WorkerSpan, TASK_SPAN_NAME,
+};
 use serde_json::{json, Value};
 
 const TENANT: &str = "tenant_a";
@@ -456,4 +462,194 @@ fn an_api_server_without_a_sink_answers_unsupported() {
     let env = Env::new(false);
     let e = refused(env.api.export_telemetry(&spans(1)), "telemetry_unavailable");
     assert!(matches!(e, ApiError::Unsupported(_)));
+}
+
+/// One stored span, as the trace view reads it.
+#[derive(Debug)]
+struct StoredSpan {
+    trace_id: String,
+    span_id: String,
+    parent_span_id: Option<String>,
+    attributes: Value,
+}
+
+impl Env {
+    fn queue(&self) -> Queue {
+        Queue::new(Pool::new(
+            opts(
+                &self.pg,
+                &self.pg.name("app_rw"),
+                "pw",
+                &self.pg.name("superfield_app"),
+            ),
+            2,
+        ))
+    }
+
+    /// Run a real worker over QUIC until it has handled one task, then read the task spans it exported.
+    fn run_one_task(&self) -> Vec<StoredSpan> {
+        // An unregistered worker: its binding has no incarnation, and it claims with none.
+        let id = self.pki.issue("worker-run");
+        self.handler.enroll_worker(
+            id.fingerprint(),
+            WorkerBinding {
+                incarnation: String::new(),
+                ..binding("worker-run")
+            },
+        );
+        let api = Arc::new(
+            QuicWorkerApi::connect(
+                self.server.local_addr(),
+                "localhost",
+                &id,
+                &self.pki.trust(),
+                WorkerScope {
+                    incarnation: String::new(),
+                    ..scope("worker-run")
+                },
+            )
+            .unwrap(),
+        );
+        let stop = Shutdown::new();
+        let after_one = stop.clone();
+        let handler = Arc::new(move |_: &Task| {
+            after_one.trigger();
+            Outcome::Done(b"ok".to_vec())
+        });
+        let cfg = WorkerConfig {
+            agent_type: AGENT.into(),
+            worker_id: "worker-run".into(),
+            max_concurrent: 1,
+            claim_secs: 30,
+            drain_secs: 10,
+            poll_ms: 50,
+            incarnation: None,
+            report_ms: 5000,
+        };
+        let report = Worker::new(cfg, api, handler).run(&stop);
+        assert_eq!(report.completed, 1, "{report:?}");
+        assert!(
+            self.exporter.flush(Duration::from_secs(20)),
+            "exporter drains"
+        );
+        admin(&self.pg)
+            .query(
+                "select trace_id, span_id, parent_span_id, attributes::text from episodes.spans where name = $1",
+                &[Some(TASK_SPAN_NAME)],
+            )
+            .unwrap()
+            .rows
+            .into_iter()
+            .map(|r| StoredSpan {
+                trace_id: r[0].clone().unwrap(),
+                span_id: r[1].clone().unwrap(),
+                parent_span_id: r[2].clone(),
+                attributes: serde_json::from_str(r[3].as_deref().unwrap()).unwrap(),
+            })
+            .collect()
+    }
+}
+
+/// Enqueue under `enqueuer` on `queue`, run a worker, and return its one task span.
+fn task_span_under(env: &Env, queue: &Queue, enqueuer: &TraceContext) -> StoredSpan {
+    let header = enqueuer.traceparent();
+    let payload = json!({"doc_id": "d1"});
+    queue
+        .enqueue(&NewTask::new(AGENT, "summarize", &payload, "k1").with_traceparent(Some(&header)))
+        .unwrap();
+    let mut spans = env.run_one_task();
+    assert_eq!(spans.len(), 1, "{spans:?}");
+    spans.remove(0)
+}
+
+/// The worker span is a child of the enqueuer's span: the same trace, the enqueuer's span id as its parent.
+fn assert_child_of(span: &StoredSpan, enqueuer: &TraceContext) {
+    assert_eq!(
+        span.trace_id, enqueuer.trace_id,
+        "the worker joins the enqueuer's trace"
+    );
+    assert_eq!(
+        span.parent_span_id.as_deref(),
+        Some(enqueuer.span_id.as_str()),
+        "the worker span's parent is the enqueuer's span"
+    );
+    assert_ne!(
+        span.span_id, enqueuer.span_id,
+        "the worker span is its own span"
+    );
+}
+
+#[test]
+fn a_workers_task_span_is_a_child_of_the_enqueuers_span() {
+    let env = Env::new(true);
+    let enqueuer = TraceContext::new_root();
+    let span = task_span_under(&env, &env.queue(), &enqueuer);
+    assert_child_of(&span, &enqueuer);
+    assert_eq!(span.attributes["melt.task.job_type"], "summarize");
+    assert_eq!(span.attributes["melt.task.outcome"], "completed");
+}
+
+#[test]
+fn a_sweep_fired_tasks_span_is_a_child_of_the_sweep_span() {
+    let env = Env::new(true);
+    let q = env.queue();
+    let p = json!({"feed_id": "f1"});
+    const T0: i64 = 1_793_750_400;
+    q.create_schedule(
+        &melt_queue::schedules::NewSchedule {
+            created_by: "user-a",
+            agent_type: AGENT,
+            job_type: "poll",
+            payload_template: &p,
+            cron_expr: "every 300s",
+            timezone: "UTC",
+        },
+        T0,
+    )
+    .unwrap();
+    let tick = q.sweep_schedules(T0 + 300).unwrap();
+    assert_eq!(tick.fired.len(), 1);
+    let sweep = TraceContext::parse(tick.traceparent.as_deref().unwrap()).unwrap();
+    let spans = env.run_one_task();
+    assert_eq!(spans.len(), 1, "{spans:?}");
+    assert_child_of(&spans[0], &sweep);
+}
+
+#[test]
+fn a_malformed_stored_traceparent_starts_a_new_trace() {
+    let env = Env::new(true);
+    let payload = json!({"doc_id": "d1"});
+    let e = env
+        .queue()
+        .enqueue(&NewTask::new(AGENT, "summarize", &payload, "k1"))
+        .unwrap();
+    // Written around the queue: the claim and the worker both refuse to trust it.
+    admin(&env.pg)
+        .query(
+            "update task_queue set traceparent = '00-zz-not-a-span-01' where id = $1::uuid",
+            &[Some(&e.id)],
+        )
+        .unwrap();
+    let spans = env.run_one_task();
+    assert_eq!(spans.len(), 1, "{spans:?}");
+    assert_eq!(spans[0].parent_span_id, None, "no parent is trusted");
+    assert!(
+        TraceContext::parse(&format!("00-{}-{}-01", spans[0].trace_id, spans[0].span_id)).is_some()
+    );
+}
+
+/// Defeat run: the queue drops `traceparent` from its insert, so the worker's span has no parent and the parent
+/// assertion of [`a_workers_task_span_is_a_child_of_the_enqueuers_span`] fails.
+#[test]
+fn defeat_run_without_the_column_write_the_worker_span_has_no_parent() {
+    let env = Env::new(true);
+    let mut q = env.queue();
+    q.defeat_enqueue_traceparent_for_test();
+    let enqueuer = TraceContext::new_root();
+    let span = task_span_under(&env, &q, &enqueuer);
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        assert_child_of(&span, &enqueuer)
+    }));
+    assert!(r.is_err(), "the parent assertion must fail: {span:?}");
+    assert_eq!(span.parent_span_id, None);
 }

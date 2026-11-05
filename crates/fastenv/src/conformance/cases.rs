@@ -17,6 +17,11 @@ use crate::recovery::observe_proc;
 
 type R = Result<(), CaseError>;
 
+#[path = "cases_limits.rs"]
+mod cases_limits;
+#[path = "cases_network.rs"]
+mod network;
+
 const EVERY: &[&str] = &[
     CORE_PROFILE,
     "native-worker",
@@ -122,22 +127,21 @@ pub static CATALOG: &[CaseSpec] = &[
     //         registry descriptor socket; a server with none reports the case not covered by name.
     //         No CI backend is wired to an authorized registry cache.
     run!("image-admission-at-native-and-ci-backends", "Image admission", CaseKind::Positive, NATIVE_AND_CI, true, image_admission_native),
-    // Required behavior with no code to test. Never a pass.
-    gap!("networking-declared-paths-and-denials", "Networking", NATIVE_AND_CI, "fastenv-seam-services",
-        "the grant namespace is loopback-only and no relay exists, so worker, API, database, collector and ingress paths and their denials cannot be exercised"),
+    // Plan: fastenv-native-service-case-bodies-network-and-volumes. Body in cases_network.rs.
+    run!("networking-declared-paths-and-denials", "Networking", CaseKind::Positive, NATIVE_AND_CI, true, network::declared_paths_and_denials),
     // Plan: fastenv-native-foundation-conformance
     // Status: reassigned from the merged `fastenv-runtime-storage-quota` to the open integrator
     //         `fastenv-seam-services`. Every gap owner is held to `foundation::ACTIVE_OWNERS` by a test.
     // Plan: fastenv-native-service-profile-proven
     // Status: the former `storage-volumes-fencing-and-hard-quota` row, split on 5 November 2026.
     //         Fencing is required by every native profile and `ci-isolated`. Hard quota is not
-    //         required by `native-service`. Both rows stay not covered.
-    gap!("storage-volumes-and-writer-fencing", "Storage", NATIVE_AND_CI, "fastenv-seam-services",
-        "the native server attaches and fences operator volumes (tests/native_seam_services.rs), but no Native provider run on a protected grant host executes this case"),
+    //         required by `native-service`. Hard quota stays not covered.
+    // Plan: fastenv-native-service-case-bodies-network-and-volumes. Body in cases_network.rs.
+    run!("storage-volumes-and-writer-fencing", "Storage", CaseKind::Positive, NATIVE_AND_CI, true, network::volumes_and_writer_fencing),
     gap!("storage-hard-quota", "Storage", HARD_QUOTA, "fastenv-seam-services",
         "no hard storage quota is proven for a job's persistent volumes, and no Native provider run on a protected grant host executes this case"),
-    gap!("limits-oom-cpu-pids-and-observed-disk", "Limits", NATIVE_AND_CI, "fastenv-seam-services",
-        "no version 1 server creates cgroups, so group OOM, CPU throttling, pid refusal and observed-disk overshoot are not observable"),
+    // Plan: fastenv-native-service-case-bodies-limits-and-inventories. Body and its not-covered reason: cases_limits.rs.
+    run!("limits-oom-cpu-pids-and-observed-disk", "Limits", CaseKind::Positive, NATIVE_AND_CI, true, cases_limits::limits),
     // Plan: fastenv-runtime-watchdog
     // Status: the independent domain watchdog is implemented (`watchdog.rs`) and the behaviour this row
     //         describes is executed against real processes by `tests/runtime_watchdog.rs`. That run drives
@@ -158,8 +162,8 @@ pub static CATALOG: &[CaseSpec] = &[
     run!("docker-provider-specific-signals", "Provider mapping", CaseKind::Positive, &["local-app"], true, docker_signals),
     gap!("ci-untrusted-job-confinement", "Networking", &["ci-isolated"], "ctl-ci-fastenv-backend",
         "ctl does not run on a fastenv backend, so untrusted-job confinement and honest exit evidence are not exercised"),
-    gap!("recovery-process-mount-pin-and-credential-inventories", "Recovery", NATIVE_AND_CI, "fastenv-seam-services",
-        "the fixture owns no process, mount or credential, so the four reconciled inventories are checked only by recovery.rs against a fake and a pidfd probe (tests/runtime_journal.rs)"),
+    // Plan: fastenv-native-service-case-bodies-limits-and-inventories. Body and its not-covered reason: cases_limits.rs.
+    run!("recovery-process-mount-pin-and-credential-inventories", "Recovery", CaseKind::Positive, NATIVE_AND_CI, true, cases_limits::inventories),
     // Lowers the fixture's event retention, so it runs last.
     run!("events-retention-gap-is-explicit", "Events/logs", CaseKind::Positive, EVERY, true, events_gap),
 ];

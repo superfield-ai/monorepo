@@ -217,6 +217,7 @@ fn as_task(c: melt_queue::Claimed) -> (Task, String) {
             attempt: c.attempt,
             max_attempts: c.max_attempts,
             token: c.token,
+            traceparent: c.traceparent,
         },
         token,
     )

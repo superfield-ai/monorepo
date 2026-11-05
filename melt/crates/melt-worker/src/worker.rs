@@ -22,8 +22,14 @@
 //! - A handler that needs a stored file, such as a document to evaluate, reads it from the API server with
 //!   [`PayloadOut::read_payload`]: one streamed `worker.payload_read` under the task's live claim. The bytes are
 //!   trustworthy only when the call returns `Ok`.
+//! - Each task runs under one span, `worker.task`, exported through the API server (`worker.telemetry`) when the
+//!   task is done. Its parent is the span that enqueued the task, from [`Task::traceparent`], so the worker joins
+//!   the trace of the request or schedule that caused it. A task with no traceparent, or a malformed one, starts a
+//!   new trace. An export failure never changes the task's outcome (docs/design/telemetry.md, "Workers").
 
 use crate::config::{PayloadRetry, WorkerConfig};
+use crate::telemetry::{TelemetryBatch, WorkerSpan};
+use melt_quic::TraceContext;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -47,6 +53,9 @@ pub struct Task {
     /// Proof of the claim. Sent back with every report. It fences queue state only. Never send it to a
     /// destination: it changes every claim and carries no order.
     pub token: String,
+    /// The W3C `traceparent` of the span that enqueued the task, from the claim reply. The worker's task span is
+    /// its child. None when the enqueuer gave none. A malformed value is never trusted: see [`Task::trace_parent`].
+    pub traceparent: Option<String>,
 }
 
 impl Task {
@@ -55,6 +64,12 @@ impl Task {
     /// This does not stop the old handler from running. It only lets the destination refuse its write.
     pub fn fence(&self) -> u64 {
         u64::from(self.attempt)
+    }
+
+    /// The enqueuer's span, parsed from [`Task::traceparent`]. None when there is none or it is malformed, and the
+    /// task span then starts a new trace.
+    pub fn trace_parent(&self) -> Option<TraceContext> {
+        self.traceparent.as_deref().and_then(TraceContext::parse)
     }
 }
 
@@ -1031,7 +1046,79 @@ enum Processed {
     Abandoned,
 }
 
+impl Processed {
+    /// The `melt.task.outcome` attribute of the task span.
+    fn label(&self) -> &'static str {
+        match self {
+            Processed::Completed => "completed",
+            Processed::Retried => "retried",
+            Processed::Dead => "dead",
+            Processed::Panicked(_) => "panicked",
+            Processed::LostClaim => "lost_claim",
+            Processed::Abandoned => "abandoned",
+        }
+    }
+}
+
+/// The span name of one task run. Its job type is an attribute, so the name stays low in cardinality.
+pub const TASK_SPAN_NAME: &str = "worker.task";
+
+fn unix_nanos() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_nanos()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
+}
+
+/// Run one task under its span, then export the span through the API server. The span is a child of the
+/// enqueuer's span when the task carries a well-formed traceparent, and a new trace otherwise.
 fn process<A: Api, H: Handler>(
+    api: &A,
+    handler: &H,
+    cfg: &WorkerConfig,
+    retry: PayloadRetry,
+    task: &Task,
+    held: &Held,
+) -> Processed {
+    let parent = task.trace_parent();
+    let span = parent
+        .as_ref()
+        .map(TraceContext::child)
+        .unwrap_or_else(TraceContext::new_root);
+    let start = unix_nanos();
+    let result = run_task(api, handler, cfg, retry, task, held);
+    let end = unix_nanos().max(start);
+    let ok = matches!(result, Processed::Completed);
+    let batch = TelemetryBatch {
+        spans: vec![WorkerSpan {
+            trace_id: span.trace_id,
+            span_id: span.span_id,
+            parent_span_id: parent.map(|p| p.span_id),
+            name: TASK_SPAN_NAME.into(),
+            // Consumer: the task came off a queue.
+            kind: 5,
+            start_unix_nano: start,
+            end_unix_nano: end,
+            status_code: if ok { 1 } else { 2 },
+            status_message: (!ok).then(|| result.label().to_string()),
+            attributes: serde_json::json!({
+                "melt.task.id": task.id,
+                "melt.task.job_type": task.job_type,
+                "melt.task.attempt": task.attempt,
+                "melt.task.outcome": result.label(),
+            }),
+            resource: serde_json::json!({ "service.name": "melt-worker" }),
+            events: Value::Array(Vec::new()),
+        }],
+        logs: Vec::new(),
+    };
+    // Telemetry is best effort: an API server with no sink, a refusal or a lost connection drops the span and
+    // leaves the task's outcome as it is.
+    let _ = api.export_telemetry(&batch);
+    result
+}
+
+fn run_task<A: Api, H: Handler>(
     api: &A,
     handler: &H,
     cfg: &WorkerConfig,
@@ -1237,6 +1324,7 @@ mod tests {
             attempt: 1,
             max_attempts: 2,
             token: "token".into(),
+            traceparent: None,
         };
         let handler = |_: &Task| {
             std::thread::sleep(Duration::from_millis(2300));

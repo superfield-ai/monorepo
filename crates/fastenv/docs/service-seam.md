@@ -5,7 +5,8 @@ implemented in `crates/fastenv/src/service.rs`, feature `fastenv-service-seam`.
 Version 1, the general runtime contract in "Runtime contract, version 1" at the
 end of this document, is served for a bounded set of operations:
 `fastenv-wire-lifecycle-server` implements `capabilities`, `create`, `prepare`,
-`activate`, `status`, `operation`, `stop` and `remove` as a server
+`activate`, `status`, `operation`, `stop` and `remove` as a server, and
+`fastenv-native-server-replace` adds `replace`
 (`crates/fastenv/src/wire_server.rs`, `service::serve_v1`), behind the socket
 grant, on the durable journal, the admission ledger, a real cgroup and the
 prepare barrier. `fastenv-wire-event-log-streams` adds its two reads,
@@ -13,8 +14,8 @@ prepare barrier. `fastenv-wire-event-log-streams` adds its two reads,
 own (`crates/fastenv/src/wire_streams.rs`), scoped by the authenticated
 principal and the journal's record of what it owns. Everything else in the
 contract is still designed and not
-served. See "The version 1 lifecycle server, as implemented" and "The wire
-event and log streams, as implemented". Its
+served. See "The version 1 lifecycle server, as implemented", "`replace`, as
+implemented" and "The wire event and log streams, as implemented". Its
 `Backend` interface and client are implemented by `fastenv-backend-trait`. Its
 durable journal and restart recovery are implemented as libraries by
 `fastenv-runtime-journal-recovery`. The socket grant (job-scoped signed
@@ -632,8 +633,6 @@ and owner, and every profile that requires one is `incomplete` at best:
 | Grant isolation                                    | the native three, `ci-isolated`                          | `fastenv-seam-services`             |
 | Authorization of enrolled principals at a provider | the native three, `ci-isolated`                          | `fastenv-seam-services`             |
 | Image admission at the backend                     | all five                                                 | `fastenv-seam-services`             |
-| Networking paths and denials                       | the native three, `ci-isolated`                          | `fastenv-seam-services`             |
-| Volumes and writer fencing                         | the native three, `ci-isolated`                          | `fastenv-seam-services`             |
 | Hard storage quota                                 | every native profile but `native-service`, `ci-isolated` | `fastenv-seam-services`             |
 | Group OOM, CPU, pids and observed disk             | all five                                                 | `fastenv-seam-services`             |
 | Deadline survives daemon death                     | `native-worker`, `ci-isolated`                           | `fastenv-seam-services`             |
@@ -693,11 +692,49 @@ disk bound and storage quota status" below). The row is now two.
 `ci-isolated`. `storage-hard-quota` is required by every native profile except
 `native-service`, and by `ci-isolated`. `native-worker` and `native-nested`
 keep the hard quota they required before the split, until their own features
-settle it. Both rows stay `not covered`. The split proves nothing by itself.
+settle it. `storage-hard-quota` stays `not covered`. The fencing row has a body
+now (see "Network and volume case bodies, as implemented" below), and a harness
+with no volume control still leaves it `not covered`. The split proves nothing by itself.
 `crates/fastenv/tests/storage_row_split.rs` holds the catalog to the split,
 ties it to `quota::is_hostile_writer_profile`, and runs the defeat runs that
 undo it. The foundation contract moved to version 2 because its volume case is
 now the fencing row.
+
+### Network and volume case bodies, as implemented
+
+Feature `fastenv-native-service-case-bodies-network-and-volumes`
+(`crates/fastenv/src/conformance/cases_network.rs`). Both rows are required by
+the native profiles and `ci-isolated`, and need the profile advertised. The
+throwaway server advertises only `native-worker`, so a `native-service` run
+reports both `refused, unsupported: profile:native-service`, never passed.
+
+`storage-volumes-and-writer-fencing`. Volumes are operator configuration, so the
+harness provisions one through `conformance::VolumeControl` and reads the
+server's own fence record. The `Native` provider implements it over
+`wire_server::Config::volumes` when the server has the volumes integration. The
+case prepares a writer and checks the fence generation moved by one with that
+incarnation as the only writer. It then checks that a contending writer from the
+same scope is refused `writer-attached` while the first is live, that a second
+prepare and a writer from another scope (`foreign`) attach nothing, that a stop
+detaches the writer without moving the fence, and that the next writer is
+admitted, advances the fence and activates. A harness with no volume control
+leaves the case `not covered`. Result on this developer host at grant tier:
+`asserted` for `native-worker` (`crates/fastenv/tests/native_volumes.rs`). The
+defeat run removes the fence from the server's store (`VolumeDefeat::NoFencing`),
+admits a second writer and the case fails.
+
+`networking-declared-paths-and-denials`. The case asks the server for an
+undeclared egress endpoint, a raw peer address, an undeclared ingress endpoint,
+a readiness probe on no declared health endpoint and an ungranted collector.
+Each must be refused by field and leave no service behind. Every declared
+endpoint must be admitted. Completing a path needs traffic from inside the job,
+so the case then reports `not covered` with the reason. On this host the reason
+is that the server declares no relay table: neither `wire_serve::OperatorConfig`
+nor `throwaway::Integrations` carries one, and a job with no image runs in an
+empty scratch root with no program to open a connection
+(`crates/fastenv/tests/native_network.rs`). The defeat run puts a client that
+drops each spec's network in front of the real server, so an undeclared path is
+admitted and the case fails.
 
 Reconciled per owner confirmation: native nested profile requires recursive
 containment and parent-owned lifetime per the confirmed 23 October 2026 requirement;
@@ -823,11 +860,13 @@ each fails acceptance (`crates/fastenv/tests/native_seam_services.rs`).
 
 The catalog rows moved to this feature (`networking-declared-paths-and-denials`,
 `storage-volumes-and-writer-fencing`, `storage-hard-quota` (one row until the split of 5 November 2026),
-`deadline-survives-daemon-death`, `logs-monitoring-and-redaction-order`) stay `not covered`. Each needs a
-Native provider run on a protected grant host, and none exists. `grant-isolation` and
-`image-admission-at-native-and-ci-backends` moved again, with `authorization-enrolled-principals`, to
-`fastenv-native-service-case-bodies-identity`; see "The identity cases, as implemented".
-`Server::open` still defaults `profiles` to `native-worker`, which `accept`
+`deadline-survives-daemon-death`,
+`logs-monitoring-and-redaction-order`) are not passed. Each needs a Native provider run on a protected
+grant host, and none exists. `networking-declared-paths-and-denials` and `storage-volumes-and-writer-fencing`
+have bodies now ("Network and volume case bodies, as implemented"). The rest stay `not covered`.
+`grant-isolation` and `image-admission-at-native-and-ci-backends` moved again, with
+`authorization-enrolled-principals`, to `fastenv-native-service-case-bodies-identity`; see "The identity
+cases, as implemented". `Server::open` still defaults `profiles` to `native-worker`, which `accept`
 refuses as forged completeness until the profile's own feature passes. A server serving the
 `contract-v1-core` profile only is what the integration tests use.
 
@@ -1008,8 +1047,15 @@ Dropping it stops accepting, writes `cgroup.kill` on that root, removes the cgro
   long for a unix address (`socket-path-too-long`), a delegated cgroup v2 subtree (`no-cgroup-delegation`), the
   workspace build (`launcher-build-failed`), a dynamic build (`launcher-not-static`), and the launcher's own
   `probe` (`no-host-grant`). The host grant for the launcher's path is the operator's step. The helper never makes it.
-- Integrations are `throwaway::Integrations`: `images`, `volumes` and `worker_max`, as in the operator file. An absent
-  one is refused by the server as unsupported, as under `fastenv serve`.
+- Integrations are `throwaway::Integrations`: read-only `host_binds`, `images`, `volumes` and `worker_max`, as in the
+  operator file. An absent one is refused by the server as unsupported, as under `fastenv serve`. With no admitted
+  image a job's scratch root is empty, so a test that runs `/bin/sh` workloads names `host_binds` such as `/usr`,
+  `/bin` and `/lib` (`tests/native_limits.rs`).
+- A job that ends on its own is recorded `Exited` with a lifecycle note when its run cgroup's kernel limit counters
+  moved: `limits: oom-killed kills=N group=true; cpu-throttled periods=N usec=N; pids-refused times=N`
+  (`run_cgroup::limit_note`, read in `Server::record_own_exit` before the cgroup is killed). The note is in the
+  snapshot's `note` and the lifecycle event's `data.note`. The catalog case `limits-oom-cpu-pids-and-observed-disk`
+  (`conformance/cases_limits.rs`) reads it. Observed-disk overshoot has no such report in version 1.
 - Authority. The server enrolls nobody by itself. `enroll_self` enrolls the calling process as a host controller and
   returns its token. `spawn_enrolled` starts a command held behind `/bin/sh` on a pipe, enrolls the held pid, writes
   its token (mode 0600) and only then lets `sh` exec the command in place, so the pinned peer is the command itself.
@@ -1581,8 +1627,10 @@ Evidence is `crates/fastenv/tests/wire_lifecycle.rs` (14 tests, every lane) and
 
 What is served. A connection negotiates a major version before any operation
 and the server then answers `capabilities`, `create`, `prepare`, `activate`,
-`status` (the `snapshot` query), `operation`, `stop` and `remove`.
-`Capabilities` reports exactly those five mutations, the one tier `grant`, the
+`status` (the `snapshot` query), `operation`, `stop` and `remove`, and since
+`fastenv-native-server-replace` also `replace`.
+`Capabilities` reports exactly those six mutations (`create`, `prepare`,
+`activate`, `replace`, `stop`, `remove`; five when this feature landed), the one tier `grant`, the
 one credential mode `none`, `durable_operations: true`, `generations: true` and
 the 1 MiB frame bound. It reported `events: false` and `logs: false` when this
 feature landed; `fastenv-wire-event-log-streams` serves both, so `events` is
@@ -1595,7 +1643,10 @@ What each operation does:
 
 - `create` admits the profile against the host's proven storage bound,
   allocates the next immutable generation by compare-and-swap, and writes the
-  spec once under that generation's key, fsynced. A second `create` of the same
+  spec once, fsynced. Since `fastenv-native-server-replace` the spec is written
+  before the allocation, under its scope and its own digest, and the generation
+  names that digest; a spec an earlier daemon wrote under the generation's key
+  is still read. A second `create` of the same
   service is `already-exists`.
 - `prepare` allocates a fresh incarnation, reserves memory, CPU, pids, disk and
   one container slot atomically up the grant chain, makes the cgroup
@@ -1693,7 +1744,9 @@ Defeat runs, both in `tests/wire_lifecycle.rs`:
 Not implemented by this feature, and not claimed:
 
 - `pull`, `replace`, `signal`, `exec`, `list`, `adopt`, `events`, `logs`, `gc`,
-  `bind_resource` and `attest` have no wire server. `Capabilities` does not list
+  `bind_resource` and `attest` had no wire server when this feature landed.
+  `replace` has one now, in "`replace`, as implemented". The others still have
+  none. `Capabilities` does not list
   them (`bind_resource` and the receipt are in-process seams: see "Credential activation, as implemented"), and each is refused by field. The controller and replica operations
   had no server either when this feature landed; they have one now, in
   "The controller and replica reservations, as implemented", and so do `events`
@@ -1726,6 +1779,64 @@ Not implemented by this feature, and not claimed:
   v2 subtree. It is listed by name in `ci/not-run-in-ci.tsv` and prints
   `not run: <test>: <reason>` otherwise. No profile is supported because of this
   feature.
+
+### `replace`, as implemented
+
+Feature `fastenv-native-server-replace`. Code: `crates/fastenv/src/wire_server.rs`
+(`SERVED_MUTATIONS`, `do_generation`, `write_spec`, `read_spec`) and
+`crates/fastenv/src/journal.rs` (`validate_target`, `allocate_generation`).
+Evidence is `crates/fastenv/tests/wire_replace.rs`, developer-host (advisory)
+evidence with the same cgroup fixture as `wire_lifecycle.rs`.
+
+`replace` is served and advertised: `SERVED_MUTATIONS` lists it, so
+`capabilities` reports it and `Capabilities::admit` admits it. It is a
+compare-and-swap on the service's current generation. The journal compares the
+request's `expected_generation` with the current generation when it records
+intent, and again under its lock when it allocates. A stale, absent or future
+`expected_generation` is refused by field (`expected_generation`,
+`stale-generation`) before intent, so nothing is journalled, stored or
+allocated. A service with no generation is `unknown-scope`.
+
+What it does. It admits the profile against the host's storage bound, stores
+the new spec fsynced under its scope and digest, then allocates the next
+generation, whose journal record names that digest. The spec is immutable: a
+generation's digest is written once and never rewritten, and `read_spec`
+refuses a stored spec whose digest is not the generation's.
+
+What it does not do. It touches no incarnation, as chapter 4 says ("never
+mutate a running incarnation") and the catalog case
+`lifecycle-generations-and-incarnations` asserts. The running incarnation keeps
+its own generation's spec and stays the one `status` names. The old incarnation
+ends only through `stop`, which names it exactly and signals it through its
+pidfd. The new generation runs only through a fresh `prepare` at the new
+generation and an `activate`. A `prepare` that names the old generation is
+`stale-generation`.
+
+Restart. The spec is durable before the generation, so no restart leaves a
+generation without its spec. A daemon that dies after intent leaves the
+operation `unknown` and the generation unchanged. A daemon that dies after the
+allocation and before the result leaves the operation `unknown`, the new
+generation durable and preparable, and the running incarnation adopted. The
+same request ID is answered `unknown` and allocates nothing. A spec stored by a
+request that died before allocating is an unreferenced file.
+
+| Case                                                                                   | What it asserts                                                                                                                                                                                                    |
+| -------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `replace_advances_the_generation_and_the_old_incarnation_is_stopped_through_its_pidfd` | `replace` advertised; generation 2 allocated once per request ID; the generation 1 process untouched; a generation 1 `prepare` refused; generation 2 runs its own spec; `stop` of the old incarnation ends only it |
+| `a_stale_generation_is_refused_by_name_and_nothing_changes`                            | Stale, absent and future `expected_generation` refused as `stale-generation`; no operation, no stored spec, no generation; generation 2 still runs its own spec                                                    |
+| `a_daemon_that_dies_between_allocate_and_activate_leaves_a_consistent_journal`         | Death after allocation: `unknown`, generation 2 durable with its spec, the old process adopted and running, the retry allocates nothing, generation 2 prepares and activates                                       |
+| `a_daemon_that_dies_before_replace_allocates_leaves_the_generation_unchanged`          | Death after intent: `unknown`, generation 1 unchanged, a new request ID allocates generation 2                                                                                                                     |
+
+Defeat run: `defeat_run_without_the_generation_compare_a_stale_replace_overwrites_the_spec`.
+`wire_server::Defeat::NoGenerationCompare` sets
+`journal::Defeat::DisableGenerationCompare`, which skips the compare at intent
+and at allocation for `replace` only. A replace that still expects generation 1
+then allocates generation 3. Undefeated it is refused and generation 2 stays.
+
+Not claimed. Grant-tier proof of the catalog case against the Native provider
+is `the_default_workload_passes_the_lifecycle_case_at_grant_tier_where_the_host_allows`,
+which lives with the workload limits it needs on branch
+`fastenv-native-worker-lifecycle-case-memory-limit`.
 
 ### The controller and replica reservations, as implemented
 
@@ -2939,16 +3050,16 @@ flow with a `Refusal`. A packet keeps its edges and is never split or merged.
 
 **Evidence.**
 
-| Case                                                                                                 | What it asserts                                                                                                                                                                                                                                                                          |
-| ---------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `network_datagrams.rs`: `a_datagram_endpoint_is_one_declared_peer_and_never_a_caller_chosen_address` | Every shape but the declared one is refused at load by name; an undeclared name is refused at setup; a frame naming the canary is refused and the canary hears nothing; the declared flow echoes; a packet the canary sends to the daemon's flow socket never reaches the job            |
-| `a_flow_is_bounded_in_size_count_and_idle_time_and_charged_to_the_ledger`                            | An oversized packet is dropped and counted; four packets cross a flow bounded at four and it ends by name; an idle flow ends by name; the ledger holds one connection, both buffers and one pid and gives them back; a narrow grant gets `relay-budget`; the bounds are bounded at load  |
-| `flow_and_endpoint_ids_are_immutable_and_bound_at_setup`                                             | Another endpoint's id on a slot is `endpoint-mismatch`; a moved peer and another incarnation are different ids; the agent's table names no peer                                                                                                                                          |
-| `revocation_and_expiry_end_every_live_flow_and_the_next_packet_is_refused_by_name`                   | Revocation and expiry each end a live flow by name, the next packet is answered `relay-revoked` or `relay-expired`, and the peer hears nothing after; an unspent flow on a revoked grant is refused at open                                                                              |
-| `no_flow_descriptor_reaches_the_job_and_no_general_udp_socket_route_or_resolver_is_opened`           | No control message on any pair; the real forked agent carries a client's packets both ways and drops a second sender; it holds the pair and one UDP socket on the declared port; the daemon's socket is connected to the peer; the resolver is asked nothing                             |
-| `melt-quic` `a_mutual_tls_quic_call_crosses_the_datagram_class_traced`                               | The QUIC call above, two calls on one flow, then revocation ends the flow and no later packet crosses                                                                                                                                                                                    |
-| `melt-quic` `grant_host_quic_crosses_the_datagram_class_from_a_job_in_its_own_network_namespace`     | The grant-tier run: the client is exec'd by fastenv-ns inside a job with a loopback-only namespace, completes the call through the class, cannot reach the server by its address, and has no resolver. Named prerequisites; reports itself not run without them (`ci/not-run-in-ci.tsv`) |
-| `protocol_compat.rs` unit `a_relayed_flow_passes_a_quic_need_only_with_a_handshake_both_ways`        | Relayed evidence passes a QUIC need only with a completed handshake and packets both ways, and never for another protocol                                                                                                                                                                |
+| Case                                                                                                 | What it asserts                                                                                                                                                                                                                                                                                                                                        |
+| ---------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `network_datagrams.rs`: `a_datagram_endpoint_is_one_declared_peer_and_never_a_caller_chosen_address` | Every shape but the declared one is refused at load by name; an undeclared name is refused at setup; a frame naming the canary is refused and the canary hears nothing; the declared flow echoes; a packet the canary sends to the daemon's flow socket never reaches the job                                                                          |
+| `a_flow_is_bounded_in_size_count_and_idle_time_and_charged_to_the_ledger`                            | An oversized packet is dropped and counted; four packets cross a flow bounded at four and it ends by name; an idle flow ends by name; the ledger holds one connection, both buffers and one pid and gives them back; a narrow grant gets `relay-budget`; the bounds are bounded at load                                                                |
+| `flow_and_endpoint_ids_are_immutable_and_bound_at_setup`                                             | Another endpoint's id on a slot is `endpoint-mismatch`; a moved peer and another incarnation are different ids; the agent's table names no peer                                                                                                                                                                                                        |
+| `revocation_and_expiry_end_every_live_flow_and_the_next_packet_is_refused_by_name`                   | Revocation and expiry each end a live flow by name, the next packet is answered `relay-revoked` or `relay-expired`, and the peer hears nothing after; an unspent flow on a revoked grant is refused at open                                                                                                                                            |
+| `no_flow_descriptor_reaches_the_job_and_no_general_udp_socket_route_or_resolver_is_opened`           | No control message on any pair; the real forked agent carries a client's packets both ways and drops a second sender; it holds the pair and one UDP socket on the declared port; the daemon's socket is connected to the peer; the resolver is asked nothing                                                                                           |
+| `melt-quic` `a_mutual_tls_quic_call_crosses_the_datagram_class_traced`                               | The QUIC call above, two calls on one flow, then revocation ends the flow and no later packet crosses                                                                                                                                                                                                                                                  |
+| `melt-quic` `grant_host_quic_crosses_the_datagram_class_from_a_job_in_its_own_network_namespace`     | The grant-tier run: the client is exec'd by fastenv-ns inside a job with a loopback-only namespace, completes the call through the class, cannot reach the server by its address, and has no resolver. Named prerequisites; reports itself not run without them (`ci/not-run-in-ci.tsv`). Passed on this developer host at grant tier, 5 November 2026 |
+| `protocol_compat.rs` unit `a_relayed_flow_passes_a_quic_need_only_with_a_handshake_both_ways`        | Relayed evidence passes a QUIC need only with a completed handshake and packets both ways, and never for another protocol                                                                                                                                                                                                                              |
 
 Defeat runs:
 
@@ -2958,10 +3069,23 @@ Defeat runs:
 | The flow budget (`relay::Defeat::NoFlowBudget`)              | `defeat_run_without_a_flow_budget_the_budget_check_fails`: the same budget check that passes undefeated reports an oversized packet at the peer, six packets across a flow bounded at four, and an idle flow that never ends                                                                            |
 | The datagram path itself, with TCP offered for the QUIC need | `melt-quic` `defeat_run_a_tcp_only_relay_for_the_quic_need_is_refused`: `quic` on a `queue` endpoint is `protocol-unsupported`; over the TCP relay no handshake completes and the server sees nothing; the TCP connect succeeds and `judge` refuses it as `tcp-reachability-is-not-a-datagram-exchange` |
 
+**Result at grant tier, 5 November 2026** (`fastenv-relay-datagram-grant-run`).
+The operator reinstalled fastenv-ns at the grant path with
+`scripts/fastenv-host-grant.sh`, and `fastenv-ns features` prints
+`barrier map-user nest-scope nest-narrow relay pinned-root relay-datagram` with
+the probe `ok`. With `FASTENV_HOST_GRANT=1` on this developer host,
+`grant_host_quic_crosses_the_datagram_class_from_a_job_in_its_own_network_namespace`
+ran and passed: the client exec'd inside the job's loopback-only namespace
+completed the mutual-TLS call through the class and could not reach the server
+by its address. The TCP-only defeat run passed at the same tier, its
+reachability refused by `judge`. All four cases of `relay_datagram.rs` passed in
+one run.
+
 **Not run, and not claimed.** Everything but the grant-tier case runs in the
 host's network namespace, so it proves the path, the bounds and the refusals and
-no containment. The grant-tier case needs fastenv-ns rebuilt from a commit that
-prints `relay-datagram` and installed by root at the grant path; until a
+no containment. The grant-tier run above is developer-host evidence:
+`scripts/verify-runner-grant-profile.sh` reports this host `BLOCKED` as a
+protected runner, so the case stays in `ci/not-run-in-ci.tsv`. Until a
 protected grant runner runs it, containment of a datagram flow is not claimed.
 Packet loss, reordering and amplification were not exercised beyond what QUIC's
 own retries did on loopback. A `datagram` endpoint by DNS name is not

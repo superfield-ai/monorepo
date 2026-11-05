@@ -73,12 +73,25 @@ fn native_service_requires_fencing_and_the_hostile_writers_keep_hard_quota() {
         .filter(|p| is_hostile_writer_profile(p))
         .collect();
     assert_eq!(hostile, [&"native-agent-proxy", &"ci-isolated"]);
-    // Both rows are still gaps owned by an open feature: the split proves nothing by itself.
-    for case in [FENCING, HARD_QUOTA] {
-        let spec = CATALOG.iter().find(|c| c.id == case).unwrap();
-        assert!(spec.run.is_none(), "{case} has no body yet");
-        assert!(spec.gap.is_some(), "{case} must stay not covered");
-    }
+    // The split proves nothing by itself. Hard quota is still a gap owned by an open feature. Fencing
+    // has a body (feature `fastenv-native-service-case-bodies-network-and-volumes`, cases_network.rs)
+    // that needs the operator's volume control, so a harness without one, like the fixture, leaves it
+    // not covered: never a pass.
+    let quota = CATALOG.iter().find(|c| c.id == HARD_QUOTA).unwrap();
+    assert!(quota.run.is_none(), "{HARD_QUOTA} has no body yet");
+    assert!(quota.gap.is_some(), "{HARD_QUOTA} must stay not covered");
+    let fencing = CATALOG.iter().find(|c| c.id == FENCING).unwrap();
+    assert!(fencing.run.is_some(), "{FENCING} has a body");
+    let fx = fastenv::conformance::fixture::JournalFixture::new().advertising("native-service");
+    let r = fastenv::conformance::run_profile(&fx, "native-service");
+    let got = &r
+        .result(FENCING)
+        .expect("required by native-service")
+        .outcome;
+    assert!(
+        matches!(got, fastenv::conformance::Outcome::NotCovered { .. }),
+        "a harness with no volume control cannot pass {FENCING}: {got:?}"
+    );
 }
 
 #[test]
