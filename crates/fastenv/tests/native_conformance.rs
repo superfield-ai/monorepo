@@ -13,12 +13,25 @@
 //! refused because the script is not a static launcher. At grant tier, the real receipt with its
 //! digest, boot or kernel changed is refused, and a run with its subject swapped for a synthetic one is
 //! refused. Evidence tier: grant evidence from an unprotected developer host, advisory.
+//!
+//! The workload's service argv (feature `fastenv-native-conformance-workload-service-argv`). The
+//! harness's default workload runs `/bin/sh -c 'exec sleep 300'` in a job root of read-only host
+//! binds, so its incarnation is still running after activate and after replace. The defeat run points
+//! the argv back at the case's own name, `/bin/a`, and the running-incarnation check fails.
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
+use std::time::Duration;
+
+use fastenv::backend::{
+    Capabilities, Credentials, DeploymentId, Envelope, Generation, IncarnationId, Lifecycle,
+    Limits, Mutation, NetworkSpec, RequestId, Scope, ServiceId, ServiceSpec, SessionId,
+    PROTOCOL_VERSION,
+};
 use fastenv::conformance::native::{
-    admit, GrantEvidence, NativeHarness, NativeOptions, NativeRefusal, PROVIDER,
+    admit, GrantEvidence, NativeHarness, NativeOptions, NativeRefusal, NATIVE_EXEC, NATIVE_SERVICE,
+    PROVIDER,
 };
 use fastenv::conformance::{
     fixture::JournalFixture, run_profile, CaseKind, EvidenceTier, HostInfo, Outcome, ProviderKind,
@@ -292,6 +305,181 @@ fn defeat_a_workload_with_no_memory_limit_fails_the_lifecycle_case_at_prepare() 
         matches!(&out, Outcome::Failed { reason }
             if reason.contains("prepare") && reason.contains("limits.memory_bytes")),
         "with no memory limit {LIFECYCLE} fails at prepare naming the limit: {out:?}"
+    );
+}
+
+// ---- the workload's service argv (feature `fastenv-native-conformance-workload-service-argv`) ----
+
+/// How long a job is given to die before the harness asks again. An argv that fails at execve exits
+/// at once, well inside this.
+const SETTLE: Duration = Duration::from_millis(1500);
+
+fn fresh(prefix: &str) -> String {
+    format!("{prefix}-{}", &fastenv::journal::fresh_uuid().unwrap()[..8])
+}
+
+fn envelope(
+    session: &SessionId,
+    scope: &Scope,
+    gen: Option<u64>,
+    inc: Option<&IncarnationId>,
+    body: Mutation,
+) -> Envelope {
+    Envelope {
+        protocol: PROTOCOL_VERSION,
+        session: session.clone(),
+        request: RequestId::parse(&fastenv::journal::fresh_uuid().unwrap()).unwrap(),
+        scope: scope.clone(),
+        expected_generation: gen.and_then(Generation::new),
+        incarnation: inc.cloned(),
+        body,
+    }
+}
+
+/// The service the harness's workload names, at `native-worker`, as the catalog's cases build it.
+fn workload_spec(h: &NativeHarness, caps: &Capabilities, tag: &str) -> ServiceSpec {
+    let w = h.workload();
+    ServiceSpec {
+        image: w.image.clone(),
+        command: w.service.clone(),
+        env: [("CONFORMANCE_TAG".to_owned(), tag.to_owned())].into(),
+        network: NetworkSpec::default(),
+        limits: Limits {
+            disk_bytes: w.limits.disk_bytes.filter(|_| caps.disk.is_some()),
+            ..w.limits.clone()
+        },
+        tier: caps
+            .tiers
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "grant".into()),
+        profile: "native-worker".to_owned(),
+        credentials: Credentials {
+            mode: caps
+                .credential_modes
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "none".into()),
+        },
+        volumes: vec![],
+        files: vec![],
+        readiness: None,
+        incarnation_env: None,
+    }
+}
+
+fn lifecycle_of(h: &NativeHarness, scope: &Scope) -> (Option<IncarnationId>, Lifecycle) {
+    let v = h
+        .backend()
+        .snapshot(scope)
+        .expect("snapshot")
+        .services
+        .into_iter()
+        .find(|v| &v.scope == scope)
+        .expect("the snapshot holds the service");
+    (v.incarnation, v.lifecycle)
+}
+
+/// Create, prepare and activate the harness's workload, wait, replace it, wait. Returns the lifecycle
+/// the server reports after activate and after replace, each read once the job had time to die.
+/// The harness's one connection prepared the job and stays open the whole time, so the job's life
+/// is its argv's (`fastenv-job-outlives-preparing-connection` is not in play).
+fn activate_then_replace(h: &NativeHarness) -> (Lifecycle, Lifecycle) {
+    let b = h.backend();
+    let caps = b.capabilities().expect("capabilities");
+    let s = SessionId::parse(&fastenv::journal::fresh_uuid().unwrap()).unwrap();
+    let scope = Scope {
+        deployment_id: DeploymentId::parse("conformance").unwrap(),
+        service_id: ServiceId::parse(&fresh("argv")).unwrap(),
+    };
+    let ok = |e: &Envelope| {
+        let op = b
+            .submit(e)
+            .unwrap_or_else(|x| panic!("{}: {x:?}", e.body.op()));
+        assert!(op.is_succeeded(), "{}: {:?}", e.body.op(), op.state);
+    };
+    ok(&envelope(
+        &s,
+        &scope,
+        None,
+        None,
+        Mutation::Create {
+            spec: workload_spec(h, &caps, "one"),
+        },
+    ));
+    ok(&envelope(&s, &scope, Some(1), None, Mutation::Prepare));
+    let (inc, _) = lifecycle_of(h, &scope);
+    let inc = inc.expect("prepare made an incarnation");
+    ok(&envelope(
+        &s,
+        &scope,
+        Some(1),
+        Some(&inc),
+        Mutation::Activate,
+    ));
+    std::thread::sleep(SETTLE);
+    let (after_activate_inc, after_activate) = lifecycle_of(h, &scope);
+    assert_eq!(after_activate_inc.as_ref(), Some(&inc));
+    ok(&envelope(
+        &s,
+        &scope,
+        Some(1),
+        None,
+        Mutation::Replace {
+            spec: workload_spec(h, &caps, "two"),
+        },
+    ));
+    std::thread::sleep(SETTLE);
+    let (after_replace_inc, after_replace) = lifecycle_of(h, &scope);
+    assert_eq!(
+        after_replace_inc.as_ref(),
+        Some(&inc),
+        "replace keeps the running incarnation"
+    );
+    (after_activate, after_replace)
+}
+
+/// The harness's default workload runs a real long-lived service in the job root: its incarnation is
+/// still running after activate and after replace.
+#[test]
+fn the_default_workload_incarnation_runs_after_activate_and_after_replace_at_grant_tier_where_the_host_allows(
+) {
+    let w = Workload::default();
+    assert!(
+        w.service.is_empty(),
+        "the default workload names no service"
+    );
+    let Some(h) = start_with(w) else { return };
+    let named = h.workload();
+    assert_eq!(named.service, NATIVE_SERVICE.map(String::from).to_vec());
+    assert_eq!(named.exec, NATIVE_EXEC.map(String::from).to_vec());
+    let (after_activate, after_replace) = activate_then_replace(&h);
+    println!("after activate {after_activate:?}, after replace {after_replace:?}");
+    assert_eq!(after_activate, Lifecycle::Running, "after activate");
+    assert_eq!(after_replace, Lifecycle::Running, "after replace");
+}
+
+/// The defeat run: the argv pointed back at the case's own name, `/bin/a`, as before this feature.
+/// The job fails at execve and exits at once, so the running-incarnation check fails.
+#[test]
+fn defeat_a_workload_running_the_case_name_has_no_running_incarnation() {
+    let w = Workload {
+        service: vec!["/bin/a".into()],
+        ..Workload::default()
+    };
+    let Some(h) = start_with(w) else { return };
+    assert_eq!(h.workload().service, vec!["/bin/a".to_owned()]);
+    let (after_activate, after_replace) = activate_then_replace(&h);
+    println!("after activate {after_activate:?}, after replace {after_replace:?}");
+    assert_ne!(
+        after_activate,
+        Lifecycle::Running,
+        "an argv that cannot exec is not running"
+    );
+    assert_ne!(
+        after_replace,
+        Lifecycle::Running,
+        "an argv that cannot exec is not running"
     );
 }
 

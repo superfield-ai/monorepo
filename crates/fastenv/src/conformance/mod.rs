@@ -47,8 +47,8 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::backend::{
-    Backend, BackendError, Capabilities, ImageRef, IncarnationId, Limits, NetworkAdmission, Refusal,
-    Scope,
+    Backend, BackendError, Capabilities, ImageRef, IncarnationId, Limits, NetworkAdmission,
+    Refusal, Scope,
 };
 use crate::journal::{Fault, Point};
 
