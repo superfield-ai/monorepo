@@ -31,13 +31,14 @@ use crate::run_cgroup::LIMIT_NOTE_PREFIX;
 const EXIT_WAIT: Duration = Duration::from_secs(60);
 
 /// The bounds every service here declares. The server admits no workload that leaves memory, CPU,
-/// pids or disk unbounded, so each run tightens only the one limit it drives.
-fn bounded() -> Limits {
+/// pids or disk unbounded, so each run tightens only the one limit it drives. A disk bound is declared
+/// only to a provider that declares one; any other refuses it (`unproven-disk-bound-is-refused`).
+fn bounded(ctx: &Ctx) -> Limits {
     Limits {
         memory_bytes: Some(128 << 20),
         cpus: Some(1.0),
         pids: Some(64),
-        disk_bytes: Some(64 << 20),
+        disk_bytes: ctx.caps.disk.map(|_| 64 << 20),
         wall_clock_secs: None,
     }
 }
@@ -150,7 +151,17 @@ fn drive(ctx: &Ctx, tag: &str, script: &str, limits: Limits) -> Result<ServiceVi
 /// holds no shell (a server with no admitted image and no read-only host binds gives a job an empty
 /// scratch root) cannot run these workloads, and the case says that by name instead of failing.
 fn shell_runs(ctx: &Ctx, tag: &str) -> Result<ServiceView, CaseError> {
-    let v = drive(ctx, tag, "exit 0", bounded())?;
+    let started = launch(ctx, tag, shell(ctx, tag, "exit 0", bounded(ctx)))?;
+    if host_pid(&started.result).is_none() {
+        remove(ctx, &started.run);
+        return Err(CaseError::NotObservable(format!(
+            "the provider names no host pid for an activated incarnation (activate answered {}), so it starts no process whose limits or inventories could be observed",
+            started.result
+        )));
+    }
+    let v = ended(ctx, &started.run);
+    remove(ctx, &started.run);
+    let v = v?;
     match v.exit {
         Some(ExitView::Code(0)) => {
             ctx.check(true, String::new)?;
@@ -183,7 +194,7 @@ pub(super) fn limits(ctx: &Ctx) -> R {
         "x=$(head -c 268435456 /dev/zero | tr '\\000' a); echo survived ${#x}",
         Limits {
             memory_bytes: Some(32 << 20),
-            ..bounded()
+            ..bounded(ctx)
         },
     )?;
     let names = reported(&v);
@@ -213,7 +224,7 @@ pub(super) fn limits(ctx: &Ctx) -> R {
         "end=$(( $(date +%s) + 2 )); while [ $(date +%s) -lt $end ]; do i=0; while [ $i -lt 2000 ]; do i=$((i+1)); done; done; exit 0",
         Limits {
             cpus: Some(0.1),
-            ..bounded()
+            ..bounded(ctx)
         },
     )?;
     let names = reported(&v);
@@ -239,7 +250,7 @@ pub(super) fn limits(ctx: &Ctx) -> R {
         "i=0; while [ $i -lt 32 ]; do sleep 5 & i=$((i+1)); done; exit 0",
         Limits {
             pids: Some(8),
-            ..bounded()
+            ..bounded(ctx)
         },
     )?;
     let names = reported(&v);
@@ -299,7 +310,7 @@ pub(super) fn inventories(ctx: &Ctx) -> R {
     let a = launch(
         ctx,
         "inv-live",
-        shell(ctx, "inv-live", "exec sleep 300", bounded()),
+        shell(ctx, "inv-live", "exec sleep 300", bounded(ctx)),
     )?;
     ops.extend(a.requests.iter().cloned());
     let pid = host_pid(&a.result).ok_or_else(|| {
@@ -375,7 +386,7 @@ pub(super) fn inventories(ctx: &Ctx) -> R {
             ctx,
             "inv-left",
             "setsid sleep 300 </dev/null >/dev/null 2>&1 & exit 0",
-            bounded(),
+            bounded(ctx),
         ),
     )?;
     ops.extend(b.requests.iter().cloned());
