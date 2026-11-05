@@ -205,6 +205,11 @@ impl Responder {
         write_response_head(&mut self.send, status).await?;
         Ok(ResponseWriter { send: self.send })
     }
+
+    /// Abandon the response: the peer sees a reset stream, not a reply.
+    pub fn reset(mut self, code: u32) {
+        let _ = self.send.reset(code.into());
+    }
 }
 
 pub struct ResponseWriter {
@@ -234,6 +239,11 @@ impl tokio::io::AsyncWrite for ResponseWriter {
 }
 
 impl ResponseWriter {
+    /// Abandon a started response: the peer's next read fails, so it never takes what it got as the whole body.
+    pub fn reset(mut self, code: u32) {
+        let _ = self.send.reset(code.into());
+    }
+
     /// End the response and wait until the peer has received it.
     pub async fn finish(mut self) -> Result<()> {
         self.send

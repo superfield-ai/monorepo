@@ -12,7 +12,9 @@
 //! - A blocking server holds an ordinary call's body in memory up to [`DEFAULT_MAX_BODY`]. An operation the
 //!   server names as streamed is never buffered: its handler reads the body in chunks of at most
 //!   [`STREAM_CHUNK`] bytes through [`BodyStream`], and a blocking client sends one with
-//!   [`BlockingClient::call_streaming`].
+//!   [`BlockingClient::call_streaming`]. An operation the server names as reply-streamed is the reverse: its
+//!   handler writes the response through [`ReplyStream`], and a blocking client reads it with
+//!   [`BlockingClient::call_reading`]. A response abandoned midway is reset, never ended as if whole.
 //!
 //! Frame layout (all integers big-endian):
 //!
@@ -30,7 +32,9 @@ mod server;
 
 use std::fmt;
 
-pub use blocking::{BlockingClient, BlockingReply, BlockingServer, BodyStream};
+pub use blocking::{
+    BlockingClient, BlockingReply, BlockingServer, BodyStream, ReplyReader, ReplyStream, Routes,
+};
 pub use client::{read_status, Client, Connection, OutCall, Reply};
 pub use frame::{RequestHead, TraceContext, MAX_OP_LEN};
 pub use identity::{Identity, Trust};

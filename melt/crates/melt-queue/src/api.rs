@@ -16,6 +16,12 @@
 //! with [`crate::Queue::payload_claim_live`], then copies chunks of at most [`melt_quic::STREAM_CHUNK`] bytes into
 //! the app's [`PayloadSink`]. It proves the token again every [`PayloadLimits::recheck_bytes`] and after the last
 //! byte, and checks the counted bytes against the bound on every chunk. Every refusal aborts the upload.
+//!
+//! `worker.payload_read` is the reverse direction: the API server streams a stored payload from the app's
+//! [`PayloadSource`] to the worker. It runs the same caller binding and the same [`crate::Queue::payload_claim_live`]
+//! proof (through one shared helper), and the same bound, before it sends a byte. Mid-stream it re-checks the claim,
+//! counts the bytes against the declared length and hashes them. A lost claim, an overrun, or a length or SHA-256
+//! mismatch at the end resets the stream, so the worker's read fails.
 
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
@@ -27,15 +33,15 @@ use melt_core::{ActorKind, AuditEntry, AuditResult};
 use melt_data::audit::AuditLog;
 use melt_pg::{Connection, PgError};
 use melt_quic::{
-    BlockingServer, BodyStream, Error as QuicError, Identity, Peer, RequestHead, Trust,
-    STREAM_CHUNK,
+    BlockingServer, BodyStream, Error as QuicError, Identity, Peer, ReplyStream, RequestHead,
+    Routes, Trust, STREAM_CHUNK,
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use crate::payload::{
-    valid_payload_name, PayloadKey, PayloadLimits, PayloadSink, PayloadUpload, SinkError,
-    MAX_HEADER,
+    valid_payload_name, PayloadKey, PayloadLimits, PayloadSink, PayloadSource, PayloadUpload,
+    SinkError, StoredPayload, MAX_HEADER,
 };
 use crate::registry::{ActivityReport, Registration, ReportedState, WorkerState};
 use crate::{listen, valid_agent_type, Queue, QueueError};
@@ -59,6 +65,8 @@ pub const OP_FAIL: &str = "worker.fail";
 pub const OP_AUDIT: &str = "worker.audit";
 /// The streamed payload handoff (`crate::payload`). Never served by the buffered path.
 pub const OP_PAYLOAD: &str = "worker.payload";
+/// The streamed payload read, API server to worker (`crate::payload`). Its reply is streamed, never buffered.
+pub const OP_PAYLOAD_READ: &str = "worker.payload_read";
 
 /// Enrolled identity bound to a worker replica's mTLS certificate fingerprint.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -131,11 +139,13 @@ pub struct WorkerApiHandler {
 /// The `worker.payload` side of the handler.
 struct PayloadState {
     sink: RwLock<Option<Arc<dyn PayloadSink>>>,
+    source: RwLock<Option<Arc<dyn PayloadSource>>>,
     limits: RwLock<PayloadLimits>,
     open_streams: AtomicUsize,
     open_keys: Mutex<HashSet<PayloadKey>>,
     bound_check: AtomicBool,
     claim_recheck: AtomicBool,
+    read_claim_check: AtomicBool,
     claim_queries: AtomicU64,
 }
 
@@ -143,11 +153,13 @@ impl Default for PayloadState {
     fn default() -> Self {
         PayloadState {
             sink: RwLock::new(None),
+            source: RwLock::new(None),
             limits: RwLock::new(PayloadLimits::default()),
             open_streams: AtomicUsize::new(0),
             open_keys: Mutex::new(HashSet::new()),
             bound_check: AtomicBool::new(true),
             claim_recheck: AtomicBool::new(true),
+            read_claim_check: AtomicBool::new(true),
             claim_queries: AtomicU64::new(0),
         }
     }
@@ -238,6 +250,15 @@ impl WorkerApiHandler {
         Ok(discarded)
     }
 
+    /// Install the app's payload source for `worker.payload_read`. Without one the read is refused with 501.
+    pub fn set_payload_source(&self, source: Arc<dyn PayloadSource>) {
+        *self
+            .payload
+            .source
+            .write()
+            .unwrap_or_else(|p| p.into_inner()) = Some(source);
+    }
+
     pub fn set_payload_limits(&self, limits: PayloadLimits) {
         *self
             .payload
@@ -266,7 +287,15 @@ impl WorkerApiHandler {
         self.payload.claim_recheck.store(enabled, Ordering::SeqCst);
     }
 
-    /// How many claim queries `worker.payload` has run.
+    /// Enable or disable every claim check of `worker.payload_read`, at open, mid-stream and after the last byte
+    /// (default `true`; `false` for defeat testing only). The caller binding still runs.
+    pub fn set_payload_read_claim_check(&self, enabled: bool) {
+        self.payload
+            .read_claim_check
+            .store(enabled, Ordering::SeqCst);
+    }
+
+    /// How many claim queries `worker.payload` and `worker.payload_read` have run.
     pub fn payload_claim_queries(&self) -> u64 {
         self.payload.claim_queries.load(Ordering::SeqCst)
     }
@@ -582,9 +611,9 @@ impl WorkerApiHandler {
             OP_COMPLETE => self.handle_complete(&peer, &scope, &req),
             OP_FAIL => self.handle_fail(&peer, &scope, &req),
             OP_AUDIT => self.handle_audit(&peer, &scope, &req),
-            OP_PAYLOAD => json_response(
+            OP_PAYLOAD | OP_PAYLOAD_READ => json_response(
                 400,
-                json!({ "error": "streamed_op", "message": "worker.payload is a streamed operation" }),
+                json!({ "error": "streamed_op", "message": "payload operations are streamed" }),
             ),
             _ => json_response(
                 404,
@@ -1270,28 +1299,9 @@ impl WorkerApiHandler {
                 "declared length is over the payload bound",
             );
         }
-        let live = || {
-            state.claim_queries.fetch_add(1, Ordering::SeqCst);
-            self.queue.payload_claim_live(
-                &task_id,
-                &token,
-                &bound.agent_type,
-                &bound.worker_id,
-                &bound.incarnation,
-            )
-        };
-        let not_live = |e: Option<QueueError>| match e {
-            Some(e) => map_queue_error(e),
-            None => self.reject(
-                409,
-                "invalid_token",
-                "the claim token is not the live claim of this task",
-            ),
-        };
-        match live() {
-            Ok(true) => {}
-            Ok(false) => return not_live(None),
-            Err(e) => return not_live(Some(e)),
+        let live = || self.prove_payload_claim(&bound, &task_id, &token);
+        if let Err(resp) = live() {
+            return resp;
         }
         let key = PayloadKey {
             tenant: bound.tenant.clone(),
@@ -1354,16 +1364,9 @@ impl WorkerApiHandler {
             since_check += n as u64;
             if claim_recheck && since_check >= limits.recheck_bytes.max(1) {
                 since_check = 0;
-                match live() {
-                    Ok(true) => {}
-                    Ok(false) => {
-                        body.stop();
-                        return not_live(None);
-                    }
-                    Err(e) => {
-                        body.stop();
-                        return not_live(Some(e));
-                    }
+                if let Err(resp) = live() {
+                    body.stop();
+                    return resp;
                 }
             }
         }
@@ -1380,10 +1383,8 @@ impl WorkerApiHandler {
             );
         }
         if claim_recheck {
-            match live() {
-                Ok(true) => {}
-                Ok(false) => return not_live(None),
-                Err(e) => return not_live(Some(e)),
+            if let Err(resp) = live() {
+                return resp;
             }
         }
         match staged.commit() {
@@ -1394,6 +1395,228 @@ impl WorkerApiHandler {
             Err(SinkError::AlreadyCommitted) => already_committed(),
             Err(e) => sink_error(e),
         }
+    }
+}
+
+/// A `worker.payload_read` that passed every check before its first byte.
+struct OpenRead<'a> {
+    _slot: StreamSlot<'a>,
+    bound: WorkerBinding,
+    task_id: String,
+    token: String,
+    name: String,
+    stored: StoredPayload,
+}
+
+impl WorkerApiHandler {
+    /// The one claim proof both payload directions run: `token` is the live claim of `task_id`, held by the bound
+    /// worker (and incarnation). Refused with `409 invalid_token`, or `503` when the database is unavailable.
+    fn prove_payload_claim(
+        &self,
+        bound: &WorkerBinding,
+        task_id: &str,
+        token: &str,
+    ) -> Result<(), (u16, Vec<u8>)> {
+        self.payload.claim_queries.fetch_add(1, Ordering::SeqCst);
+        match self.queue.payload_claim_live(
+            task_id,
+            token,
+            &bound.agent_type,
+            &bound.worker_id,
+            &bound.incarnation,
+        ) {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(self.reject(
+                409,
+                "invalid_token",
+                "the claim token is not the live claim of this task",
+            )),
+            Err(e) => Err(map_queue_error(e)),
+        }
+    }
+
+    /// Serve one `worker.payload_read` call. See the module documentation and `crate::payload`. Every refusal is a
+    /// JSON reply sent before any payload byte. A failure after the first byte resets the stream.
+    pub fn handle_payload_read(&self, peer: Peer, body: &[u8], reply: &mut ReplyStream) {
+        match self.open_payload_read(peer, body) {
+            Err((status, resp)) => {
+                let _ = reply.respond(status, &resp);
+            }
+            Ok(open) => self.stream_payload_read(open, reply),
+        }
+    }
+
+    fn open_payload_read(&self, peer: Peer, body: &[u8]) -> Result<OpenRead<'_>, (u16, Vec<u8>)> {
+        let Some(source) = self
+            .payload
+            .source
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+        else {
+            return Err(json_response(
+                501,
+                json!({ "error": "unsupported", "message": "this API server has no payload source" }),
+            ));
+        };
+        let req: Value = match serde_json::from_slice(body) {
+            Ok(v @ Value::Object(_)) => v,
+            _ => {
+                return Err(json_response(
+                    400,
+                    json!({ "error": "bad_json", "message": "request body must be a JSON object" }),
+                ))
+            }
+        };
+        let scope = WorkerBinding {
+            tenant: str_field(&req, "tenant"),
+            agent_type: str_field(&req, "agent_type"),
+            worker_id: str_field(&req, "worker_id"),
+            incarnation: str_field(&req, "incarnation"),
+        };
+        // The caller is bound to its enrolled worker before any claim query runs.
+        let bound = self.authorize_worker_call(&peer, &scope, !scope.incarnation.is_empty())?;
+        let limits = self.payload_limits();
+        let state = &self.payload;
+        if state.open_streams.fetch_add(1, Ordering::SeqCst) >= limits.max_streams {
+            state.open_streams.fetch_sub(1, Ordering::SeqCst);
+            return Err(self.reject(
+                503,
+                "payload_streams_busy",
+                "too many payload streams are open",
+            ));
+        }
+        let slot = StreamSlot { state, key: None };
+        let task_id = str_field(&req, "task_id");
+        let token = str_field(&req, "token");
+        let name = str_field(&req, "name");
+        let expected = str_field(&req, "sha256");
+        if !valid_payload_name(&name) {
+            return Err(json_response(
+                400,
+                json!({ "error": "invalid_payload_name", "message": "name must be [a-z0-9][a-z0-9_.-]{0,63}" }),
+            ));
+        }
+        if !expected.is_empty() && !is_sha256_hex(&expected) {
+            return Err(json_response(
+                400,
+                json!({ "error": "invalid_hash", "message": "sha256 must be 64 lowercase hex characters" }),
+            ));
+        }
+        if state.read_claim_check.load(Ordering::SeqCst) {
+            self.prove_payload_claim(&bound, &task_id, &token)?;
+        }
+        let key = PayloadKey {
+            tenant: bound.tenant.clone(),
+            agent_type: bound.agent_type.clone(),
+            task_id: task_id.clone(),
+            name: name.clone(),
+        };
+        let stored = match source.open(&key) {
+            Ok(Some(stored)) => stored,
+            Ok(None) => {
+                return Err(self.reject(
+                    404,
+                    "payload_not_found",
+                    "no payload under this name for this task",
+                ))
+            }
+            Err(e) => return Err(sink_error(e)),
+        };
+        if !is_sha256_hex(&stored.sha256) {
+            return Err(sink_error(SinkError::Io(
+                "the payload source declared no valid sha256".into(),
+            )));
+        }
+        if !expected.is_empty() && expected != stored.sha256 {
+            return Err(self.reject(
+                422,
+                "payload_hash_mismatch",
+                "the stored payload does not have the sha256 the caller expects",
+            ));
+        }
+        if state.bound_check.load(Ordering::SeqCst) && stored.length > limits.max_bytes {
+            return Err(self.reject(
+                413,
+                "payload_too_large",
+                "the stored payload is over the payload bound",
+            ));
+        }
+        Ok(OpenRead {
+            _slot: slot,
+            bound,
+            task_id,
+            token,
+            name,
+            stored,
+        })
+    }
+
+    fn stream_payload_read(&self, open: OpenRead<'_>, reply: &mut ReplyStream) {
+        let OpenRead {
+            _slot,
+            bound,
+            task_id,
+            token,
+            name,
+            mut stored,
+        } = open;
+        let limits = self.payload_limits();
+        let state = &self.payload;
+        let claim_check = state.read_claim_check.load(Ordering::SeqCst);
+        let claim_recheck = claim_check && state.claim_recheck.load(Ordering::SeqCst);
+        let bound_check = state.bound_check.load(Ordering::SeqCst);
+        let fail = |reply: &mut ReplyStream| {
+            self.rejected_calls.fetch_add(1, Ordering::SeqCst);
+            reply.reset();
+        };
+        let header = json!({ "name": name, "length": stored.length, "sha256": stored.sha256 });
+        if reply.start(200).is_err()
+            || reply
+                .write(&crate::payload::encode_header(&header))
+                .is_err()
+        {
+            return;
+        }
+        let mut hasher = Sha256::new();
+        let mut buf = vec![0u8; STREAM_CHUNK];
+        let (mut counted, mut since_check) = (0u64, 0u64);
+        loop {
+            let n = match stored.body.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => return fail(reply),
+            };
+            counted += n as u64;
+            // A source that yields more than it declared, or more than the bound, is stopped before the extra bytes.
+            if counted > stored.length || (bound_check && counted > limits.max_bytes) {
+                return fail(reply);
+            }
+            hasher.update(&buf[..n]);
+            if reply.write(&buf[..n]).is_err() {
+                return;
+            }
+            since_check += n as u64;
+            if claim_recheck && since_check >= limits.recheck_bytes.max(1) {
+                since_check = 0;
+                if self.prove_payload_claim(&bound, &task_id, &token).is_err() {
+                    return fail(reply);
+                }
+            }
+        }
+        let digest: String = hasher
+            .finalize()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        if counted != stored.length || digest != stored.sha256 {
+            return fail(reply);
+        }
+        if claim_check && self.prove_payload_claim(&bound, &task_id, &token).is_err() {
+            return fail(reply);
+        }
+        let _ = reply.finish();
     }
 }
 
@@ -1440,17 +1663,25 @@ impl WorkerApiServer {
         trust: &Trust,
         handler: Arc<WorkerApiHandler>,
     ) -> Result<WorkerApiServer, QuicError> {
-        let (h, streamed) = (Arc::clone(&handler), Arc::clone(&handler));
-        let quic = BlockingServer::bind_streaming(
-            addr,
-            identity,
-            trust,
-            move |peer, head, body| h.handle(peer, head, body),
-            |op: &str| op == OP_PAYLOAD,
-            move |peer: Peer, _head: RequestHead, body: &mut BodyStream| {
-                streamed.handle_payload(peer, body)
-            },
-        )?;
+        let (h, streamed, read) = (
+            Arc::clone(&handler),
+            Arc::clone(&handler),
+            Arc::clone(&handler),
+        );
+        let routes = Routes::new(move |peer, head, body| h.handle(peer, head, body))
+            .streamed_request(
+                |op: &str| op == OP_PAYLOAD,
+                move |peer: Peer, _head: RequestHead, body: &mut BodyStream| {
+                    streamed.handle_payload(peer, body)
+                },
+            )
+            .streamed_reply(
+                |op: &str| op == OP_PAYLOAD_READ,
+                move |peer: Peer, _head: RequestHead, body: Vec<u8>, reply: &mut ReplyStream| {
+                    read.handle_payload_read(peer, &body, reply)
+                },
+            );
+        let quic = BlockingServer::bind_routes(addr, identity, trust, routes)?;
         Ok(WorkerApiServer { handler, quic })
     }
 
