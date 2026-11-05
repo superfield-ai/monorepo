@@ -4,18 +4,22 @@
 //! bounded wake hints with reconnect snapshots, and submit results over [`melt_quic`].
 //! The worker never receives database credentials or opens a database connection.
 
-use std::io::Read;
+use std::io::{Read, Write};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 
-use melt_quic::{BlockingClient, BlockingReply, Error as QuicError, Identity, TraceContext, Trust};
+use melt_quic::{
+    BlockingClient, BlockingReply, Error as QuicError, Identity, TraceContext, Trust,
+    DEFAULT_MAX_BODY, STREAM_CHUNK,
+};
+use sha2::{Digest, Sha256};
 use serde_json::{json, Value};
 
 use crate::{
     ActivityAck, ActivityReport, Api, ApiError, AuditRecord, FailureDisposition, Lifecycle,
-    PayloadMeta, PayloadReceipt, Task, Wake, WorkerIdentity,
+    PayloadMeta, PayloadRead, PayloadReceipt, Task, Wake, WorkerIdentity,
 };
 
 pub const OP_REGISTER: &str = "worker.register";
@@ -35,6 +39,10 @@ pub const OP_FAIL: &str = "worker.fail";
 pub const OP_AUDIT: &str = "worker.audit";
 /// The streamed payload handoff. Body: `header_len:u32 | header JSON | payload bytes` (melt-queue `payload.rs`).
 pub const OP_PAYLOAD: &str = "worker.payload";
+/// The streamed payload read. Request: small JSON. Reply: `header_len:u32 | header JSON | payload bytes`.
+pub const OP_PAYLOAD_READ: &str = "worker.payload_read";
+/// Largest reply header frame of `worker.payload_read` (melt-queue `payload::MAX_HEADER`).
+const MAX_READ_HEADER: usize = 4096;
 
 /// Scope sent with every worker API call and checked against the peer's mTLS certificate binding.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -506,6 +514,95 @@ impl Api for QuicWorkerApi {
             400 if code == "payload_incomplete" => Err(ApiError::Transient(code.to_string())),
             status => Err(map_status_error(status, &reply.body)),
         }
+    }
+
+    /// One `worker.payload_read` call on the existing RPC connection. The reply is read in chunks into `out` and
+    /// checked against the declared length and SHA-256. A reset stream (lost claim, a source whose bytes do not
+    /// match, a lost connection) is `Transient`. A mismatch found here is `Rejected`.
+    fn read_payload(
+        &self,
+        task_id: &str,
+        token: &str,
+        name: &str,
+        expected_sha256: Option<&str>,
+        out: &mut dyn Write,
+    ) -> Result<PayloadRead, ApiError> {
+        let request = json!({
+            "tenant": self.scope.tenant,
+            "agent_type": self.scope.agent_type,
+            "worker_id": self.scope.worker_id,
+            "incarnation": self.scope.incarnation,
+            "task_id": task_id,
+            "token": token,
+            "name": name,
+            "sha256": expected_sha256.unwrap_or(""),
+        })
+        .to_string()
+        .into_bytes();
+        let transient = |e: QuicError| ApiError::Transient(format!("payload read: {e}"));
+        let mut reply = self
+            .rpc
+            .call_reading(OP_PAYLOAD_READ, &TraceContext::new_root(), &request)
+            .map_err(transient)?;
+        if reply.status() != 200 {
+            let status = reply.status();
+            let body = reply.read_to_limit(DEFAULT_MAX_BODY).unwrap_or_default();
+            return Err(map_status_error(status, &body));
+        }
+        let mut len = [0u8; 4];
+        reply.read_exact(&mut len).map_err(transient)?;
+        let len = u32::from_be_bytes(len) as usize;
+        if len == 0 || len > MAX_READ_HEADER {
+            return Err(ApiError::Rejected("payload read: bad header frame".into()));
+        }
+        let mut raw = vec![0u8; len];
+        reply.read_exact(&mut raw).map_err(transient)?;
+        let header: Value = serde_json::from_slice(&raw)
+            .map_err(|_| ApiError::Rejected("payload read: header is not JSON".into()))?;
+        let (Some(length), Some(sha256)) = (
+            header.get("length").and_then(Value::as_u64),
+            header.get("sha256").and_then(Value::as_str),
+        ) else {
+            return Err(ApiError::Rejected(
+                "payload read: header lacks length or sha256".into(),
+            ));
+        };
+        if expected_sha256.is_some_and(|e| e != sha256) {
+            return Err(ApiError::Rejected("payload read: payload_hash_mismatch".into()));
+        }
+        let mut hasher = Sha256::new();
+        let mut buf = vec![0u8; STREAM_CHUNK];
+        let mut counted = 0u64;
+        loop {
+            let n = reply.read_chunk(&mut buf).map_err(transient)?;
+            if n == 0 {
+                break;
+            }
+            counted += n as u64;
+            if counted > length {
+                return Err(ApiError::Rejected(
+                    "payload read: longer than its declared length".into(),
+                ));
+            }
+            hasher.update(&buf[..n]);
+            out.write_all(&buf[..n])
+                .map_err(|e| ApiError::Rejected(format!("payload read: writer: {e}")))?;
+        }
+        let digest: String = hasher
+            .finalize()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        if counted != length || digest != sha256 {
+            return Err(ApiError::Rejected(
+                "payload read: payload_hash_mismatch: the bytes do not match the declared length and sha256"
+                    .into(),
+            ));
+        }
+        Ok(PayloadRead {
+            length,
+            sha256: digest,
+        })
     }
 }
 

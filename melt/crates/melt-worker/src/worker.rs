@@ -19,12 +19,15 @@
 //! - A handler that makes a large file hands it to the API server with [`PayloadOut::put_payload`]: one streamed
 //!   call under the live claim token, never held whole, retried from byte zero after a transient failure. The
 //!   task row stays small (docs/design/scheduler.md, "Worker payload handoff").
+//! - A handler that needs a stored file, such as a document to evaluate, reads it from the API server with
+//!   [`PayloadOut::read_payload`]: one streamed `worker.payload_read` under the task's live claim. The bytes are
+//!   trustworthy only when the call returns `Ok`.
 
 use crate::config::{PayloadRetry, WorkerConfig};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -152,6 +155,14 @@ pub struct PayloadReceipt {
     pub already_committed: bool,
 }
 
+/// What the API server streamed for a `read_payload`: its declared length and SHA-256, both checked against the
+/// bytes received.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PayloadRead {
+    pub length: u64,
+    pub sha256: String,
+}
+
 /// The worker's only view of the world: the API server.
 pub trait Api: Send + Sync {
     fn claim(
@@ -229,6 +240,21 @@ pub trait Api: Send + Sync {
     ) -> Result<PayloadReceipt, ApiError> {
         Err(ApiError::Unsupported("payload handoff".into()))
     }
+
+    /// Read the payload `name` the app serves to this task, under the claim `token`, into `out`. With
+    /// `expected_sha256` the API server refuses a stored payload with another hash before it sends a byte. The
+    /// bytes in `out` are the payload only when this returns `Ok`: on any error, discard them. Never resent here.
+    /// Called through [`PayloadOut::read_payload`].
+    fn read_payload(
+        &self,
+        _task_id: &str,
+        _token: &str,
+        _name: &str,
+        _expected_sha256: Option<&str>,
+        _out: &mut dyn Write,
+    ) -> Result<PayloadRead, ApiError> {
+        Err(ApiError::Unsupported("payload read".into()))
+    }
 }
 
 /// A running handler's way to hand a large result to the API server. It holds the task's claim token, so the
@@ -298,6 +324,52 @@ impl<'a> PayloadOut<'a> {
                 other => return other,
             }
         }
+    }
+}
+
+impl PayloadOut<'_> {
+    /// Stream this task's stored payload `meta.name` from the API server into `out`, in chunks: it is never held
+    /// whole. The length and SHA-256 the server declares are checked against the bytes, and against
+    /// `expected_sha256` when given. On any error what `out` holds is not the payload. A cancel stops the read.
+    /// One attempt: the caller decides whether to read again into a fresh `out`.
+    pub fn read_payload<W: Write>(
+        &self,
+        meta: &PayloadMeta,
+        expected_sha256: Option<&str>,
+        out: &mut W,
+    ) -> Result<PayloadRead, ApiError> {
+        if self.cancel.is_requested() {
+            return Err(ApiError::Rejected("payload read cancelled".into()));
+        }
+        let mut sink = CancelWrite {
+            inner: out,
+            cancel: self.cancel,
+        };
+        self.api.read_payload(
+            &self.task.id,
+            &self.task.token,
+            &meta.name,
+            expected_sha256,
+            &mut sink,
+        )
+    }
+}
+
+/// Fails the next write once the handler is cancelled, so a read in progress stops.
+struct CancelWrite<'a, W: Write> {
+    inner: &'a mut W,
+    cancel: &'a Cancel,
+}
+
+impl<W: Write> Write for CancelWrite<'_, W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.cancel.is_requested() {
+            return Err(std::io::Error::other("cancelled"));
+        }
+        self.inner.write(buf)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
     }
 }
 
