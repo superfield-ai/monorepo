@@ -21,10 +21,12 @@
 //! - Report ages arrive in whole seconds. The adapter reports the upper bound of the second, so a worker is
 //!   never judged fresher than it is.
 //!
-//! `melt deploy` calls it for a native spec whose services set `scale` (feature `melt-deploy-worker-scaling`):
+//! The scheduler process, `melt deploy scheduler <spec.yaml>` ([`scheduler`]), runs it for a native spec whose
+//! services set `scale` (features `melt-deploy-worker-scaling` and `melt-deploy-scaled-returns`):
 //! `native_deploy::run_scaled` maps each scaled service to a [`WireConfig`], [`run_scaled`] wires every one through
-//! [`wire`] and runs [`run_loop`] for each until `melt deploy stop` asks the loop to stop. [`ProductionDeps`] is
-//! what the binary hands it. The tests hand it the stateful provider double and the stub queue API.
+//! [`wire`] and runs [`run_loop`] for each until `melt deploy stop` asks the loop to stop. `melt deploy` itself
+//! never runs the loop: it reconciles the unscaled services and returns. [`ProductionDeps`] is what the binary hands
+//! it. The tests hand it the stateful provider double and the stub queue API.
 
 use fastenv::backend::{Backend, DeploymentId, ServiceId, ServiceSpec, SessionId};
 use fastenv::journal::Clock;
@@ -405,6 +407,113 @@ pub fn run_scaled(
         lines.push(format!("not observed: {fact}: {why}"));
     }
     Ok(lines)
+}
+
+// ---- the scheduler process: `melt deploy scheduler <spec.yaml>` ----------------------------------------------
+
+/// Why `melt deploy scheduler` would not run for this spec, as the report it exits with: 2 and one `refused:` line
+/// each. `None` when it would run.
+fn scheduler_refusal(spec: &crate::deploy::Spec) -> Option<crate::deploy::Report> {
+    let refused = |rs: Vec<String>| {
+        let mut lines: Vec<String> = rs.into_iter().map(|r| format!("refused: {r}")).collect();
+        lines.push("no scheduler loop was started".into());
+        Some(crate::deploy::Report { code: 2, lines })
+    };
+    if spec.provider.is_none() {
+        return refused(vec![
+            "melt deploy scheduler runs on the native provider (provider: fastenv)".into(),
+        ]);
+    }
+    if !spec.services.iter().any(|w| w.native.scale.is_some()) {
+        return refused(vec![
+            "this spec has no service that sets scale, so there is no scheduler loop to run".into(),
+        ]);
+    }
+    crate::native_deploy::wire_configs(spec)
+        .err()
+        .and_then(refused)
+}
+
+/// What the binary's scheduler process hands [`run_scaled`]: the operator's fastenv socket, recorded through
+/// [`SeenIncarnations`] under the deployment's scheduler directory, and the spec's `queue_api`.
+pub fn production_deps(spec: &crate::deploy::Spec) -> Result<ProductionDeps, String> {
+    let seen_path = crate::native_deploy::stop_request(spec).with_file_name("incarnations.json");
+    if let Some(dir) = seen_path.parent() {
+        std::fs::create_dir_all(dir)
+            .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    }
+    let backend = crate::native_deploy::connect(spec)?;
+    Ok(ProductionDeps {
+        backend: Arc::new(RecordingBackend {
+            inner: Arc::new(backend),
+            seen: Arc::new(SeenIncarnations::open(&seen_path)?),
+        }),
+        queue_api: spec
+            .queue_api
+            .clone()
+            .ok_or("a scaled service needs queue_api: checked when the spec was parsed")?,
+    })
+}
+
+/// `melt deploy scheduler <spec.yaml>`: the long-lived scheduler process of a native spec's scaled services. It runs
+/// one loop per scaled service and prints each loop event, until `melt deploy stop` writes the stop request. A stop
+/// request written before this process started belongs to an earlier run and is ignored, as the backup worker
+/// ignores it. It exits 0 when it stopped on request, 1 when a loop could not be wired, and 2 when the spec was
+/// refused before any loop started.
+pub fn scheduler(spec: &crate::deploy::Spec) -> Result<crate::deploy::Report, String> {
+    if let Some(r) = scheduler_refusal(spec) {
+        return Ok(r);
+    }
+    let deps = production_deps(spec)?;
+    let observe = |svc: &str, r: &TickReport, f: &[OrphanFinding]| {
+        for l in event_lines(svc, r) {
+            println!("{l}");
+        }
+        for o in f {
+            println!("{svc}: orphan {o:?}");
+        }
+    };
+    scheduler_with(spec, &deps, &observe, |_| {})
+}
+
+/// [`scheduler`] over any [`ScaleDeps`]. The binary passes [`ProductionDeps`] and no `tune`. The tests pass the
+/// provider double and the stub queue API, and shorten the reconcile timings with `tune`.
+pub fn scheduler_with(
+    spec: &crate::deploy::Spec,
+    deps: &dyn ScaleDeps,
+    observe: &(dyn Fn(&str, &TickReport, &[OrphanFinding]) + Sync),
+    tune: impl Fn(&mut WireConfig),
+) -> Result<crate::deploy::Report, String> {
+    if let Some(r) = scheduler_refusal(spec) {
+        return Ok(r);
+    }
+    let stop_file = crate::native_deploy::stop_request(spec);
+    let started = std::time::SystemTime::now();
+    let stop = AtomicBool::new(false);
+    let done = AtomicBool::new(false);
+    let out = std::thread::scope(|s| {
+        s.spawn(|| {
+            while !stop.load(Ordering::SeqCst) && !done.load(Ordering::SeqCst) {
+                let asked = std::fs::metadata(&stop_file)
+                    .and_then(|m| m.modified())
+                    .is_ok_and(|t| t >= started);
+                if asked {
+                    stop.store(true, Ordering::SeqCst);
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        });
+        let out = crate::native_deploy::run_scaled(spec, deps, &stop, observe, tune);
+        done.store(true, Ordering::SeqCst);
+        out
+    });
+    Ok(match out {
+        Ok(lines) => crate::deploy::Report { code: 0, lines },
+        Err(e) => crate::deploy::Report {
+            code: 1,
+            lines: vec![format!("error: {e}")],
+        },
+    })
 }
 
 // ---- production wiring --------------------------------------------------------------------------------------
@@ -1886,6 +1995,377 @@ pub(crate) mod tests {
             !grace_held(&r),
             "with the grace removed the forced drain came {} ms after the drain began, so the grace assertion fails",
             r.gap_ms
+        );
+    }
+
+    // ---- melt deploy returns, and the scheduler is its own process (feature melt-deploy-scaled-returns) --------
+    //
+    // Evidence class: ADVISORY (fixture). `melt deploy` runs against `native_job_fixture::FixtureProvider` on a unix
+    // socket, so the real wire client and the real `Deployer` reconcile the unscaled service. The scheduler process
+    // runs its real loop over the stateful provider double and the stub queue API on real mutual-TLS QUIC. The
+    // runbook steps run through the real engine, whose `MELT_CMD` re-executes this test binary as the `melt deploy`
+    // process. No fastenv server ran.
+
+    use melt_runtime::native_job_fixture::{serve, FixtureProvider};
+
+    /// A served fixture provider, a stub queue API and its PKI, and a native spec with one unscaled service and one
+    /// scaled service (`min` 2, `max` 3), written to `<dir>/spec.yaml`.
+    struct Returns {
+        dir: Dir,
+        pki: Pki,
+        stb: Stub,
+        client_id: Option<Identity>,
+        provider: FixtureProvider,
+        spec_path: PathBuf,
+        spec: crate::deploy::Spec,
+    }
+
+    impl Returns {
+        fn new(tag: &str) -> Returns {
+            let dir = tmp(&format!("msr-{tag}"));
+            let d = dir.0.display().to_string();
+            std::fs::create_dir_all(dir.0.join("melt")).unwrap();
+            std::fs::write(dir.0.join("fastenv.token"), "job-token\n").unwrap();
+            let provider = FixtureProvider::new();
+            provider.set_relay(&[], &[("hc", 9100, &["/healthz"])]);
+            serve(&dir.0.join("fastenv.sock"), Arc::new(provider.clone())).unwrap();
+            let pki = Pki::new();
+            let (server_id, ctrl) = (pki.issue("server"), pki.issue("controller"));
+            let stb = stub(&pki, &ctrl, &server_id);
+            let p = pki.dir.0.display().to_string();
+            let text = format!(
+                "release: r1\nprovider: fastenv\ntier: grant\nfastenv: {{socket: {d}/fastenv.sock, token_file: {d}/fastenv.token, deployment: scaled}}\nqueue_api: {{address: '{addr}', server_name: localhost, tenant: tenant_a, ca_file: {p}/ca.pem, cert_file: {p}/controller.pem, key_file: {p}/controller.key}}\nruntime:\n  root: {d}/melt\n  cgroup: /sys/fs/cgroup/melt\nservices:\n  - name: api\n    image: registry.example/app:1@sha256:{h}\n    entrypoint: [/app, serve]\n    profile: native-service\n    limits: {{cpu_millis: 500, disk_mb: 256}}\n    health: {{kind: http, port: 9100, path: /healthz}}\n  - name: render\n    image: acme/worker:1@sha256:{h}\n    entrypoint: [/worker]\n    profile: native-worker\n    limits: {{cpu_millis: 500, disk_mb: 256}}\n    scale: {{min: 2, max: 3}}\n",
+                addr = stb.server.local_addr(),
+                h = "a".repeat(64),
+            );
+            let spec_path = dir.0.join("spec.yaml");
+            std::fs::write(&spec_path, &text).unwrap();
+            let spec = crate::deploy::Spec::parse(&text).unwrap();
+            Returns {
+                dir,
+                pki,
+                stb,
+                client_id: Some(ctrl),
+                provider,
+                spec_path,
+                spec,
+            }
+        }
+    }
+
+    /// Run `melt deploy <spec.yaml>` on a thread. `Some` with the exit code and output when it returned within
+    /// `secs`, `None` when it did not.
+    fn deploy_within(spec_path: &Path, secs: u64) -> Option<(i32, String)> {
+        let args = vec![spec_path.display().to_string()];
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::deploy::cli(&args));
+        });
+        rx.recv_timeout(Duration::from_secs(secs))
+            .ok()
+            .map(|r| r.expect("melt deploy runs"))
+    }
+
+    #[test]
+    fn melt_deploy_of_a_scaled_spec_returns_0_and_the_scheduler_process_keeps_replicas_at_target() {
+        let mut r = Returns::new("deploy");
+        let (code, out) = deploy_within(&r.spec_path, 120)
+            .expect("melt deploy of a scaled spec returned within 120 s");
+        assert_eq!(code, 0, "{out}");
+        assert!(
+            out.contains("render: scaled, its replicas are kept by the scheduler process `melt deploy scheduler <spec.yaml>`"),
+            "{out}"
+        );
+
+        // A stop request from an earlier run is not this process's: the scheduler must still keep the replicas.
+        crate::native_deploy::stop(&r.spec).unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+
+        let dbl = Dbl::default();
+        let deps = TestDeps {
+            dbl: dbl.clone(),
+            addr: r.stb.server.local_addr(),
+            client_id: r.client_id.take().unwrap(),
+            trust: r.pki.trust(),
+            clock: StepClock::new(),
+        };
+        let stop = Arc::new(AtomicBool::new(false));
+        let w = workers(
+            Arc::clone(&r.stb.state),
+            dbl.clone(),
+            Arc::new(AtomicBool::new(false)),
+            Arc::clone(&stop),
+        );
+        let peak = AtomicU64::new(0);
+        let ready = Mutex::new(BTreeSet::new());
+        let at_target = AtomicU64::new(0);
+        let passes = AtomicU64::new(0);
+        let asked = AtomicBool::new(false);
+        let observe = |_: &str, t: &TickReport, _: &[OrphanFinding]| {
+            let running = dbl.running().len() as u64;
+            peak.fetch_max(running, Ordering::SeqCst);
+            ready.lock().unwrap().extend(t.ready.iter().cloned());
+            if ready.lock().unwrap().len() >= 2 && running == 2 {
+                at_target.fetch_add(1, Ordering::SeqCst);
+            }
+            let n = passes.fetch_add(1, Ordering::SeqCst);
+            // Thirty passes at target, or a bound on the run, and `melt deploy stop` asks the process to stop.
+            if (at_target.load(Ordering::SeqCst) >= 30 || n >= 5_000)
+                && !asked.swap(true, Ordering::SeqCst)
+            {
+                crate::native_deploy::stop(&r.spec).unwrap();
+            }
+            deps.clock.pass();
+        };
+        let report = scheduler_with(&r.spec, &deps, &observe, fast).unwrap();
+        stop.store(true, Ordering::SeqCst);
+        w.join().unwrap();
+        assert_eq!(report.code, 0, "{:?}", report.lines);
+        assert!(
+            report
+                .lines
+                .iter()
+                .any(|l| l.starts_with("render: scheduler loop stopped after")),
+            "{:?}",
+            report.lines
+        );
+        assert!(
+            at_target.load(Ordering::SeqCst) >= 30,
+            "the scheduler kept min replicas through thirty passes: peak {}, ready {:?}",
+            peak.load(Ordering::SeqCst),
+            ready.lock().unwrap()
+        );
+        assert_eq!(
+            peak.load(Ordering::SeqCst),
+            2,
+            "no backlog, so never above min"
+        );
+        assert_eq!(
+            dbl.running().len(),
+            2,
+            "stopping the loop leaves the replicas as they are"
+        );
+    }
+
+    #[test]
+    fn melt_deploy_scheduler_refuses_a_spec_with_no_scaled_service_and_a_legacy_spec() {
+        let r = Returns::new("refuse");
+        let mut plain = r.spec.clone();
+        plain.services.retain(|w| w.native.scale.is_none());
+        let out = scheduler(&plain).unwrap();
+        assert_eq!(out.code, 2, "{:?}", out.lines);
+        assert!(
+            out.lines[0].contains("no service that sets scale"),
+            "{:?}",
+            out.lines
+        );
+        let mut legacy = plain;
+        legacy.provider = None;
+        let out = scheduler(&legacy).unwrap();
+        assert_eq!(out.code, 2, "{:?}", out.lines);
+        assert!(out.lines[0].contains("native provider"), "{:?}", out.lines);
+    }
+
+    // ---- the runbook kinds run verify-postflight after `melt deploy` of a scaled spec ---------------------------
+
+    /// The libtest name of [`child_melt`], so a child runs only that function.
+    fn child_melt_name() -> String {
+        let m = module_path!();
+        let rest = m.split_once("::").map(|x| x.1).unwrap_or(m);
+        format!("{rest}::child_melt")
+    }
+
+    /// Runs only when a runbook step re-executes this binary with `CHILD_MELT_ARGS`: it is the `melt` process, with
+    /// those words after `melt deploy`. `CHILD_MELT_DEFEAT=1` deploys with the scheduler loop in the foreground. In
+    /// an ordinary run it returns at once. It is a process entry point and tests nothing.
+    #[test]
+    fn child_melt() {
+        let Ok(words) = std::env::var("CHILD_MELT_ARGS") else {
+            return;
+        };
+        let args: Vec<String> = words.split_whitespace().map(str::to_string).collect();
+        let (code, out) = if std::env::var("CHILD_MELT_DEFEAT").as_deref() == Ok("1") {
+            let text = std::fs::read_to_string(&args[0]).unwrap();
+            let spec = crate::deploy::Spec::parse(&text).unwrap();
+            let r = crate::native_deploy::deploy_with(
+                &spec,
+                crate::native_deploy::NativeDefeat::SchedulerInForeground,
+            )
+            .unwrap();
+            (r.code, r.lines.join("\n"))
+        } else {
+            match crate::deploy::cli(&args) {
+                Ok(r) => r,
+                Err(e) => (2, e),
+            }
+        };
+        println!("{out}");
+        std::process::exit(code);
+    }
+
+    /// Run a runbook of `kind` on a dev node through its `verify-postflight` step. Its deploy step is `melt deploy
+    /// <spec.yaml>` and its verify-postflight is `melt deploy status <spec.yaml>`, each this binary re-executed,
+    /// with the engine's one-minute step timeout. Every other command passes. Returns the steps that passed, or the
+    /// first step that did not, with its exit code.
+    fn runbook_through_postflight(kind: &str, defeat: bool) -> Result<Vec<String>, String> {
+        use melt_runbook::{exemplar, to_yaml};
+        let r = Returns::new(&format!("rb-{kind}"));
+        let d = r.dir.0.clone();
+        std::fs::create_dir_all(d.join("app/crates")).unwrap();
+        std::fs::write(d.join("app/crates/a.txt"), "one").unwrap();
+        std::fs::write(d.join("app/Cargo.lock"), "lock").unwrap();
+        melt_cred::keyfile::generate(&d.join("keys"), 1).unwrap();
+        let deploy_step = if kind == "recovery" {
+            "dev:restore-known-good"
+        } else {
+            "dev:deploy"
+        };
+        let exe = std::env::current_exe().unwrap().display().to_string();
+        let child = format!(
+            "{exe} --exact {} --nocapture --test-threads=1",
+            child_melt_name()
+        );
+        let mut f = exemplar(kind);
+        for s in &mut f.steps {
+            if !s.env.contains_key("MELT_CMD") {
+                continue;
+            }
+            let words = if s.id == deploy_step {
+                s.timeout_minutes = Some(1);
+                if defeat {
+                    s.env.insert("CHILD_MELT_DEFEAT".into(), "1".into());
+                }
+                Some(r.spec_path.display().to_string())
+            } else if s.id == "dev:verify-postflight" {
+                s.timeout_minutes = Some(1);
+                Some(format!("status {}", r.spec_path.display()))
+            } else {
+                None
+            };
+            match words {
+                Some(w) => {
+                    s.env.insert("MELT_CMD".into(), child.clone());
+                    s.env.insert("CHILD_MELT_ARGS".into(), w);
+                }
+                None => {
+                    s.env.insert("MELT_CMD".into(), "true".into());
+                }
+            }
+        }
+        std::fs::write(d.join("rb.yaml"), to_yaml(&f).unwrap()).unwrap();
+        let digest = format!("sha256:{}", "a".repeat(64));
+        let get = |k: &str| -> Option<String> {
+            match k {
+                "MELT_ENV" => Some("dev".into()),
+                "MELT_RUNBOOK" => Some(d.join("rb.yaml").display().to_string()),
+                "MELT_DIGEST" => Some(digest.clone()),
+                "MELT_KEYFILE" => Some(d.join("keys").display().to_string()),
+                "MELT_STATE_DIR" => Some(d.join("state").display().to_string()),
+                "MELT_REPOS" => Some(format!("app={}", d.join("app").display())),
+                "PATH" => std::env::var("PATH").ok(),
+                _ => None,
+            }
+        };
+        let person = crate::runbook_run::Operator {
+            id: "alice".into(),
+            scopes: vec![],
+            human: true,
+        };
+        let words = |w: &[&str]| w.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let mut passed = Vec::new();
+        let mut out = Ok(());
+        for s in &f.steps {
+            let gate = s.env.get("MELT_STEP_KIND").map(String::as_str) == Some("gate");
+            let code = if gate {
+                let auth =
+                    melt_runbook::auth::OperatorAuthority::from_keyfile(&d.join("keys")).unwrap();
+                let now = (melt_runbook::engine::system_clock())();
+                let proof = auth
+                    .issue_approval(&melt_runbook::auth::ApprovalIssueRequest {
+                        approval_id: format!("appr-{kind}-{}", s.id),
+                        sub: "alice".into(),
+                        kind: melt_auth::token::TokenKind::User,
+                        scopes: vec![],
+                        iat: now,
+                        token_exp: now + 3600,
+                        approval_exp: now + 3600,
+                        target: melt_runbook::auth::ApprovalTarget {
+                            action: "attest".into(),
+                            runbook: f.name.clone(),
+                            digest: digest.clone(),
+                            step: s.id.clone(),
+                            env: "dev".into(),
+                        },
+                        task_id: None,
+                        on_behalf_of: None,
+                        twin: None,
+                    })
+                    .unwrap();
+                crate::runbook_run::execute(
+                    &words(&[
+                        "attest",
+                        &s.id,
+                        "--note",
+                        "approved in the test",
+                        "--proof",
+                        &proof,
+                    ]),
+                    &get,
+                    &person,
+                )
+            } else {
+                crate::runbook_run::execute(&words(&["step", &s.id]), &get, &person)
+            };
+            match code {
+                Ok(0) => passed.push(s.id.clone()),
+                other => {
+                    out = Err(format!("{} exited {other:?} after {passed:?}", s.id));
+                    break;
+                }
+            }
+            if s.id == "dev:verify-postflight" {
+                break;
+            }
+        }
+        // A deploy that kept its loop running is asked to stop, so no process outlives the test.
+        crate::native_deploy::stop(&r.spec).unwrap();
+        // The deploy step was the real `melt deploy` process: the provider received the unscaled service, and never
+        // a scaled one.
+        if out.is_ok() {
+            let services = r.provider.services();
+            assert!(services.iter().any(|s| s == "api"), "{kind}: {services:?}");
+            assert!(
+                !services.iter().any(|s| s.starts_with("render")),
+                "{kind}: {services:?}"
+            );
+        }
+        out.map(|()| passed)
+    }
+
+    #[test]
+    fn the_deployment_rebuild_and_recovery_kinds_run_verify_postflight_after_melt_deploy_of_a_scaled_spec(
+    ) {
+        for kind in ["deployment", "rebuild", "recovery"] {
+            let passed =
+                runbook_through_postflight(kind, false).unwrap_or_else(|e| panic!("{kind}: {e}"));
+            assert_eq!(
+                passed.last().map(String::as_str),
+                Some("dev:verify-postflight"),
+                "{kind}: {passed:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn defeat_a_deploy_that_blocks_on_the_scheduler_loop_times_the_runbook_out_before_verify_postflight(
+    ) {
+        let started = std::time::Instant::now();
+        let e = runbook_through_postflight("deployment", true)
+            .expect_err("a deploy that blocks on the loop never lets verify-postflight run");
+        assert!(e.starts_with("dev:deploy exited"), "{e}");
+        assert!(
+            started.elapsed() >= Duration::from_secs(60),
+            "the deploy step ended only at the engine's one-minute timeout: {e}"
         );
     }
 }
