@@ -4,6 +4,7 @@
 
 use std::sync::Arc;
 
+#[cfg(feature = "auth")]
 use melt_auth::session::{Session, Sessions};
 
 use crate::{header, BoxFuture, Middleware, Next, Request, Response};
@@ -111,6 +112,7 @@ pub fn cookie_roles(cookie_name: &str) -> Middleware {
 /// Append the `Set-Cookie` that carries a new browser session: `HttpOnly; Secure; SameSite=Strict; Path=/`
 /// with a `Max-Age` no longer than the session token's lifetime. A login handler calls this after it has
 /// verified the person and called [`Sessions::issue`].
+#[cfg(feature = "auth")]
 pub fn set_session_cookie(res: &mut Response, sessions: &Sessions, session: &Session) {
     if let Ok(v) = header::HeaderValue::from_str(&sessions.set_cookie_header(session)) {
         res.headers_mut().append(header::SET_COOKIE, v);
@@ -122,6 +124,7 @@ pub fn set_session_cookie(res: &mut Response, sessions: &Sessions, session: &Ses
 }
 
 /// Append the `Set-Cookie` that clears the browser session cookie (`Max-Age=0`).
+#[cfg(feature = "auth")]
 pub fn clear_session_cookie(res: &mut Response, sessions: &Sessions) {
     if let Ok(v) = header::HeaderValue::from_str(&sessions.clear_cookie_header()) {
         res.headers_mut().append(header::SET_COOKIE, v);

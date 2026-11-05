@@ -132,6 +132,12 @@ Tests: `crates/melt-auth/tests/enrollment.rs` covers the accept path through sig
 
 Defeat runs, 4 November 2026: with the step that marks the grant used removed, `a_reused_grant_is_refused` fails because the second enrollment succeeds. With the subject check removed, `a_grant_for_another_subject_is_refused` fails because alice enrolls with bob's grant.
 
+## Features
+
+melt-http has one feature, `auth`, on by default. It brings melt-auth: `bearer_auth`, `rate_limit`, `session_auth`, `session_logout`, `set_session_cookie`, `clear_session_cookie`, and the `Ctx::claims` field. melt-auth keeps revocation and sessions in Postgres, so it brings melt-pg and melt-data.
+
+With `default-features = false`, the client, the server, the router, request ids, spans, `cookie_roles`, and multipart build with no database crate in the tree. A caller that only makes outbound requests, such as melt-etl's HTTP source in a database-free worker, takes melt-http that way (`docs/design/etl.md`). The tests that drive the bearer or session middleware need `auth`.
+
 ## Client
 
 `melt_http::Client` is `hyper-util`'s pooled client over `hyper-rustls`. Melt's layer sets `traceparent`, `x-request-id`, and the bearer token. One deadline covers the whole call. Trust is the authorities the caller passes as PEM, with no system roots. The detail is in `docs/decisions.md`, 2026-10-09, melt-http's client.

@@ -7,6 +7,11 @@
 //! bearer token, and sets a deadline (see `client`). There is no axum and no tower (blueprint ARCH-D-002). Bodies are
 //! streamed in both directions, so a handler can pass a request body straight through to a
 //! response, as git smart HTTP needs.
+//!
+//! The `auth` feature, on by default, brings melt-auth: `bearer_auth`, `rate_limit`, `session_auth`,
+//! `session_logout`, the session cookie helpers, and `Ctx::claims`. melt-auth keeps its stores in Postgres, so
+//! with `default-features = false` the client, server, router, and request-id and span middleware build with no
+//! melt-pg in the tree. A database-free worker that only calls out takes it that way (melt/docs/design/http.md).
 
 mod blocking;
 mod body;
@@ -30,10 +35,12 @@ pub use hyper::body::Incoming;
 pub use blocking::{Dispatch, DispatchError};
 pub use body::{read_limited, BodyLimitError};
 pub use client::{request, Client, ClientBuilder, ClientError, ClientResponse};
-pub use cookie::{
-    clear_session_cookie, cookie_roles, parse_cookies, set_session_cookie, SetCookie,
-};
-pub use middleware::{bearer_auth, rate_limit, session_auth, session_logout, Span, SpanObserver};
+#[cfg(feature = "auth")]
+pub use cookie::{clear_session_cookie, set_session_cookie};
+pub use cookie::{cookie_roles, parse_cookies, SetCookie};
+#[cfg(feature = "auth")]
+pub use middleware::{bearer_auth, rate_limit, session_auth, session_logout};
+pub use middleware::{Span, SpanObserver};
 pub use multipart::{
     boundary_from_content_type, Event, Multipart, MultipartError, MultipartLimits, Parser, PartHead,
 };
@@ -82,7 +89,8 @@ pub struct Ctx {
     pub request_id: String,
     pub trace: TraceContext,
     pub peer: Option<SocketAddr>,
-    /// Set by `bearer_auth` or `session_auth` after the token verifies.
+    /// Set by `bearer_auth` or `session_auth` after the token verifies. Present with the `auth` feature.
+    #[cfg(feature = "auth")]
     pub claims: Option<melt_auth::token::Claims>,
     /// Roles of the caller. Filled by `cookie_roles`, empty otherwise. Routes tagged with
     /// `Router::require` need their permission here.

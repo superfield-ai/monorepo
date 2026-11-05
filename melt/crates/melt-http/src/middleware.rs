@@ -6,15 +6,18 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use anomaly::conventions as conv;
 use anomaly::model::SpanRow;
+#[cfg(feature = "auth")]
 use melt_auth::authenticator::AuthError;
+#[cfg(feature = "auth")]
 use melt_auth::ratelimit::{Decision, RateLimiter};
+#[cfg(feature = "auth")]
 use melt_auth::session::Sessions;
+#[cfg(feature = "auth")]
 use melt_auth::token::Verifier;
 
-use crate::{
-    header, refusal, text, BoxFuture, Ctx, Handler, Middleware, Next, Request, Response,
-    StatusCode, TraceContext,
-};
+use crate::{header, BoxFuture, Ctx, Handler, Request, Response, TraceContext};
+#[cfg(feature = "auth")]
+use crate::{refusal, text, Middleware, Next, StatusCode};
 
 /// One finished request, handed to the span observer. Melt's telemetry crate can store it.
 #[derive(Debug, Clone)]
@@ -144,6 +147,7 @@ pub(crate) fn new_ctx(headers: &http::HeaderMap, peer: Option<std::net::SocketAd
         request_id,
         trace,
         peer,
+        #[cfg(feature = "auth")]
         claims: None,
         roles: Vec::new(),
         params: Vec::new(),
@@ -185,6 +189,7 @@ pub(crate) fn observe(inner: Handler, observer: Option<SpanObserver>) -> Handler
     })
 }
 
+#[cfg(feature = "auth")]
 fn now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -192,6 +197,7 @@ fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
+#[cfg(feature = "auth")]
 fn unauthorized() -> Response {
     let mut res = refusal(StatusCode::UNAUTHORIZED, "unauthorized");
     res.headers_mut().insert(
@@ -204,6 +210,7 @@ fn unauthorized() -> Response {
 /// Require a valid ES256 bearer token. Every failure is the same 401, so a caller cannot tell
 /// which check failed (AUTH-C-032). With `scope`, a token lacking it gets 403. A scope of `*` in
 /// the token satisfies any requirement.
+#[cfg(feature = "auth")]
 pub fn bearer_auth(verifier: Arc<Verifier>, scope: Option<&str>) -> Middleware {
     let scope = scope.map(str::to_string);
     Arc::new(move |mut req: Request, next: Next| -> BoxFuture<Response> {
@@ -233,6 +240,7 @@ pub fn bearer_auth(verifier: Arc<Verifier>, scope: Option<&str>) -> Middleware {
 
 /// Token-bucket rate limit keyed by the verified subject, or by the peer address before
 /// authentication. Place it after `bearer_auth` to limit per subject.
+#[cfg(feature = "auth")]
 pub fn rate_limit(limiter: Arc<RateLimiter>) -> Middleware {
     Arc::new(move |req: Request, next: Next| -> BoxFuture<Response> {
         let key = match (&req.ctx.claims, req.ctx.peer) {
@@ -262,6 +270,7 @@ pub fn rate_limit(limiter: Arc<RateLimiter>) -> Middleware {
 ///
 /// `public` lists exact paths that pass without a session, such as the sign-in routes. Health endpoints
 /// never reach a layer.
+#[cfg(feature = "auth")]
 pub fn session_auth(sessions: Arc<Sessions>, public: &[&str]) -> Middleware {
     let public: Vec<String> = public.iter().map(|p| p.to_string()).collect();
     Arc::new(move |mut req: Request, next: Next| -> BoxFuture<Response> {
@@ -293,6 +302,7 @@ pub fn session_auth(sessions: Arc<Sessions>, public: &[&str]) -> Middleware {
     })
 }
 
+#[cfg(feature = "auth")]
 fn session_unauthorized() -> Response {
     refusal(StatusCode::UNAUTHORIZED, "unauthorized")
 }
@@ -300,6 +310,7 @@ fn session_unauthorized() -> Response {
 /// A sign-out handler for a route behind [`session_auth`]: it revokes the session the request carries and
 /// answers 204 with a cookie that clears it. A request with no session gets 401. If the revocation cannot
 /// be recorded the answer is 503 and the cookie is kept, so the person can try again.
+#[cfg(feature = "auth")]
 pub fn session_logout(
     sessions: Arc<Sessions>,
 ) -> impl Fn(Request) -> BoxFuture<Response> + Send + Sync + 'static {
