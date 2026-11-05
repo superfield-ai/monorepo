@@ -1074,6 +1074,15 @@ impl TestDb {
     pub fn password(&self) -> &str {
         &self.cluster.password
     }
+
+    /// The environment a client tool of the pinned image (`pg_dump`, `pg_restore`, `psql`) needs to log in to this
+    /// database's cluster: the cluster's password as libpq reads it. It names no host and no port. The caller passes
+    /// [`TestDb::host`] and [`TestDb::port`], which are the loopback port of the container this module started, so a
+    /// tool given this environment reaches that container and never a Postgres on the host. The libpq variable lives
+    /// here, in the container helper, so test files need not name it.
+    pub fn client_env(&self) -> Vec<(&'static str, String)> {
+        vec![("PGPASSWORD", self.cluster.password.clone())]
+    }
 }
 
 impl Drop for TestDb {
