@@ -86,7 +86,7 @@ fn set(run: &mut FoundationRun, id: &str, f: impl FnOnce(&mut CaseResult)) {
 fn the_contract_is_versioned_complete_and_owned_by_open_features() {
     let c = &NATIVE_FOUNDATION;
     assert_eq!(c.version, FOUNDATION_CONTRACT_VERSION);
-    assert_eq!(c.version, 1);
+    assert_eq!(c.version, 2);
     assert_eq!(c.defects(), vec![]);
     for m in Mechanism::ALL {
         assert!(c.requirements.iter().any(|r| r.mechanism == m), "{m:?}");
@@ -193,7 +193,7 @@ fn the_real_fixture_run_is_recorded_exactly_and_refused() {
         "authorization-enrolled-principals",
         "image-admission-at-native-and-ci-backends",
         "networking-declared-paths-and-denials",
-        "storage-volumes-fencing-and-hard-quota",
+        "storage-volumes-and-writer-fencing",
         "limits-oom-cpu-pids-and-observed-disk",
         "recovery-process-mount-pin-and-credential-inventories",
     ] {
@@ -299,7 +299,7 @@ fn defeat_run_a_refusal_or_gap_relabeled_as_positive_execution_is_refused() {
             },
         ),
         (
-            "storage-volumes-fencing-and-hard-quota",
+            "storage-volumes-and-writer-fencing",
             Outcome::Skipped {
                 reason: "no quota".into(),
             },
@@ -437,7 +437,7 @@ fn defeat_run_missing_provenance_and_wrong_profile_are_refused() {
 fn a_contract_with_an_archived_owner_or_an_unknown_case_has_defects() {
     static BAD: &[FoundationRequirement] = &[
         FoundationRequirement {
-            case_id: "storage-volumes-fencing-and-hard-quota",
+            case_id: "storage-volumes-and-writer-fencing",
             mechanism: Mechanism::Volume,
             owner_feature: "fastenv-runtime-storage-quota",
         },
@@ -453,7 +453,7 @@ fn a_contract_with_an_archived_owner_or_an_unknown_case_has_defects() {
     };
     let d = c.defects();
     assert!(d.contains(&ContractDefect::OwnerNotActive {
-        case: "storage-volumes-fencing-and-hard-quota",
+        case: "storage-volumes-and-writer-fencing",
         owner: "fastenv-runtime-storage-quota"
     }));
     assert!(d.contains(&ContractDefect::UnknownCase {
