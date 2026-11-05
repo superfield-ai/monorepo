@@ -102,7 +102,7 @@ async fn the_key_stays_out_on_the_timeout_path() {
         .build();
     let c = InferenceClient::new(
         http,
-        ReferenceProvider,
+        ReferenceProvider::new(),
         StaticKey(ApiKey::new(SENTINEL_KEY)),
         cfg,
     );

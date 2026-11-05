@@ -2419,7 +2419,15 @@ declared endpoint is refused naming `health:<port>`, an unscoped path is
 refused naming
 `health:health-path-not-scoped`, and `readiness.kind: exec` is refused outright
 naming `readiness:exec`, because running a command inside the job has no server
-here. `activate` probes the scoped path through the relay and reports `ready`
+here. Only an `http` probe names a path, so only an `http` probe needs one
+scoped: a `tcp` probe is admitted by the declared endpoint on its port alone,
+even one that scopes no path, and an `http` probe is refused unless its path,
+the empty one included, is one the endpoint scopes
+(`fastenv-tcp-probe-needs-no-path-scope`). The daemon and
+`melt_runtime::native_job_fixture` admit through the same `Capabilities::admit`,
+so they agree. A relay table the daemon loads still scopes at least one path
+per health endpoint, and the daemon serves a `tcp` probe as that endpoint's
+first scoped path. `activate` probes the scoped path through the relay and reports `ready`
 and the `readiness` record it measured. A spec with no readiness probe reports
 neither: a readiness that was not measured is never reported as ready, and a
 probe that did not answer is reported as not ready with the reason it gave.
@@ -3052,7 +3060,7 @@ Tests (all fixture tier and advisory except the last):
 | `network.ingress`                       | `relay`: a name the provider has not declared. Exposing a job is never automatic                                                                                                                                                             | `network.ingress`        | `ingress:<name>`                     |
 | `readiness`                             | `relay`: `kind: exec` always: running a command inside the job has no server                                                                                                                                                                 | `readiness`              | `readiness:exec`                     |
 | `readiness`                             | `relay`: no readiness endpoint is declared for the port                                                                                                                                                                                      | `readiness`              | `health:<port>`                      |
-| `readiness`                             | `relay`: the path is not one the declared endpoint scopes                                                                                                                                                                                    | `readiness`              | `health:health-path-not-scoped`      |
+| `readiness`                             | `relay`: an `http` probe path the endpoint does not scope                                                                                                                                                                                    | `readiness`              | `health:health-path-not-scoped`      |
 | `limits.disk_bytes`                     | The provider declares neither `hard` nor `observed`                                                                                                                                                                                          | `limits.disk_bytes`      | `disk`                               |
 | `image.digest`                          | Not `sha256:` and 64 hex characters                                                                                                                                                                                                          | `image.digest`           | none                                 |
 | `image` (native server)                 | The pinned tree no longer matches its manifest when the root is chosen, or the pin is lost                                                                                                                                                   | `image`                  | `image-admission`                    |
