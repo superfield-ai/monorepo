@@ -374,11 +374,13 @@ pub(crate) const KIND_PRE_MIGRATION: &str = "pre-migration";
 /// The record's `kind` of a scheduled backup.
 pub(crate) const KIND_BACKUP: &str = "backup";
 
-/// The scratch database a backup's check restores into: one name per label, so two checks never share one.
-pub(crate) fn scratch_name(label: &str) -> String {
+/// The scratch database a backup's check restores into: one name per database and label, so two checks on one
+/// cluster never share one.
+pub(crate) fn scratch_name(database: &str, label: &str) -> String {
+    let key = format!("{database}/{label}");
     format!(
         "melt_verify_{}",
-        &hex(&Sha256::digest(label.as_bytes()))[..16]
+        &hex(&Sha256::digest(key.as_bytes()))[..16]
     )
 }
 
@@ -443,7 +445,7 @@ pub(crate) fn take_kind(tools: &Tools, spec: &Spec, kind: Kind) -> Result<String
         }
         let restored_into = match kind {
             Kind::Backup { verify: true } => {
-                let scratch = scratch_name(&label);
+                let scratch = scratch_name(&db.database, &label);
                 db.verify_restore(tools, &dir, &target, &scratch)?;
                 Some(scratch)
             }

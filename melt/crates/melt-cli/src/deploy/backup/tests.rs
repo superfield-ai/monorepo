@@ -239,8 +239,15 @@ fn fire_and_handle<T: NativeTools + Send + Sync>(
         max_attempts: c.max_attempts,
         token: c.token.clone(),
     };
+    q.start(&c.id, &c.token).unwrap();
     let outcome = handler.handle(&task);
     (c, outcome)
+}
+
+/// Report a finished task as the worker loop does.
+fn finish(q: &Queue, c: &melt_queue::Claimed) {
+    q.submitting(&c.id, &c.token).unwrap();
+    q.complete(&c.id, &c.token).unwrap();
 }
 
 #[test]
@@ -251,7 +258,7 @@ fn the_backup_job_type_is_the_one_the_queue_names() {
 #[test]
 fn keep_backups_defaults_to_seven_and_is_bounded() {
     let text = |extra: &str| {
-        format!("release: r1\nruntime:\n  root: /var/lib/melt\n  cgroup: /sys/fs/cgroup/melt\nsnapshot: {{service: db, before: seed, pg_bin: /usr/lib/postgresql/16/bin{extra}}}\njobs:\n  - name: seed\n    image: registry.example/app:1@{DIGEST}\n    after: [db]\nservices:\n  - name: db\n    image: registry.example/db:1@{DIGEST}\n    network: host\n    secrets: {{pg_pw: /srv/pg_pw}}\n    health: {{kind: pg, port: 5432, user: app_admin, database: app, password_file: pg_pw}}\n")
+        format!("release: r1\nruntime:\n  root: /var/lib/melt\n  cgroup: /sys/fs/cgroup/melt\nsnapshot: {{service: db, before: seed, pg_bin: /usr/lib/postgresql/16/bin{extra}}}\njobs:\n  - name: seed\n    image: registry.example/app:1@{DIGEST}\n    after: [db]\nservices:\n  - name: db\n    image: registry.example/db:1@{DIGEST}\n    network: host\n    secrets: {{pg_pw: /srv/pg_pw}}\n    health: {{kind: pg, port: 5432, user: app_admin, database: app, password_secret: pg_pw}}\n")
     };
     let s = Spec::parse(&text("")).unwrap();
     assert_eq!(s.snapshot.unwrap().keep_backups, 7);
@@ -277,7 +284,7 @@ fn a_cron_row_fires_the_backup_task_and_a_verified_labeled_snapshot_appears() {
     let Outcome::Done(label) = outcome else {
         panic!("the backup failed: {outcome:?}");
     };
-    q.complete(&c.id, &c.token).unwrap();
+    finish(&q, &c);
     let label = String::from_utf8(label).unwrap();
     assert!(
         label.starts_with("r1-backup-") && valid_label(&label),
@@ -288,7 +295,10 @@ fn a_cron_row_fires_the_backup_task_and_a_verified_labeled_snapshot_appears() {
     assert_eq!(record["kind"], KIND_BACKUP);
     assert_eq!(record["service"], "db");
     assert_eq!(record["database"], json!(env.data.name));
-    assert_eq!(record["restored_into"], json!(scratch_name(&label)));
+    assert_eq!(
+        record["restored_into"],
+        json!(scratch_name(&env.data.name, &label))
+    );
     // The same code as the snapshot before a migration: dump, read back, then the backup's restore check.
     assert_eq!(
         *handler.tools.seen.lock().unwrap(),
@@ -301,7 +311,7 @@ fn a_cron_row_fires_the_backup_task_and_a_verified_labeled_snapshot_appears() {
         ]
     );
     assert!(
-        !env.database_exists(&scratch_name(&label)),
+        !env.database_exists(&scratch_name(&env.data.name, &label)),
         "the scratch database was left behind"
     );
     let dir = env.snaps().join(&label);
@@ -356,12 +366,13 @@ fn a_corrupt_dump_fails_the_backup_which_is_recorded_alerts_and_blocks_nothing()
         .unwrap()
         .expect("other work");
     assert_eq!(other.job_type, "other.work");
-    q.complete(&other.id, &other.token).unwrap();
+    q.start(&other.id, &other.token).unwrap();
+    finish(&q, &other);
     // The next window fires and, with a sound dump, is taken.
     let next = BackupHandler::new(env.spec(), env.tools(false));
     let (c, outcome) = fire_and_handle(&q, T0 + 300, &next);
     assert!(matches!(outcome, Outcome::Done(_)), "{outcome:?}");
-    q.complete(&c.id, &c.token).unwrap();
+    finish(&q, &c);
     assert_eq!(env.labels().len(), 1);
 }
 
