@@ -1025,6 +1025,10 @@ pub(crate) mod tests {
         pub not_offered: BTreeSet<String>,
         pub fail_status: Option<u16>,
         pub calls: Vec<(String, Value)>,
+        /// `worker.enroll`: fingerprint to the scope it was enrolled for.
+        pub enrolled: BTreeMap<String, Value>,
+        /// `worker.revoke`: each fingerprint revoked, with the scope named, in order.
+        pub revoked: Vec<(String, Value)>,
     }
 
     pub(super) struct Stub {
@@ -1058,6 +1062,25 @@ pub(crate) mod tests {
                     "scheduler.pending" => reply(200, json!({"pending": g.pending})),
                     "scheduler.workers" => reply(200, json!({"workers": g.workers})),
                     "scheduler.idle" => reply(200, json!({"workers": g.idle})),
+                    "worker.enroll" => {
+                        let fp = req["fingerprint"].as_str().unwrap_or_default().to_owned();
+                        let mut scope = req.clone();
+                        scope.as_object_mut().unwrap().remove("fingerprint");
+                        g.enrolled.insert(fp, scope);
+                        reply(200, json!({"enrolled": true}))
+                    }
+                    "worker.revoke" => {
+                        let fp = req["fingerprint"].as_str().unwrap_or_default().to_owned();
+                        let mut scope = req.clone();
+                        scope.as_object_mut().unwrap().remove("fingerprint");
+                        let held = g.enrolled.get(&fp).cloned();
+                        if held.as_ref().is_some_and(|h| *h != scope) {
+                            return reply(403, json!({"error": "worker_binding_mismatch", "message": "not this binding"}));
+                        }
+                        let revoked = g.enrolled.remove(&fp).is_some();
+                        g.revoked.push((fp, scope));
+                        reply(200, json!({"revoked": revoked}))
+                    }
                     "worker.drain" => {
                         let known = g.workers.iter().any(|w| {
                             w["worker_id"] == req["worker_id"] && w["incarnation"] == req["incarnation"]
@@ -1254,17 +1277,37 @@ pub(crate) mod tests {
     // ---- the runnable loop ------------------------------------------------------------------------------
 
     #[derive(Default)]
-    struct Inc {
+    pub(super) struct Inc {
         id: Option<IncarnationId>,
         lifecycle: Option<Lifecycle>,
         env: BTreeMap<String, String>,
     }
-    type Services = BTreeMap<String, (bool, Vec<Inc>)>;
+    pub(super) type Services = BTreeMap<String, (bool, Vec<Inc>)>;
     #[derive(Clone, Default)]
-    struct Dbl(Arc<Mutex<Services>>);
+    pub(super) struct Dbl(pub(super) Arc<Mutex<Services>>);
 
     impl Dbl {
-        fn running(&self) -> Vec<(String, IncarnationId)> {
+        /// The environment the replica with this incarnation was created with.
+        pub(super) fn env_of(&self, inc: &IncarnationId) -> BTreeMap<String, String> {
+            let g = self.0.lock().unwrap();
+            g.values()
+                .flat_map(|(_, incs)| incs.iter())
+                .find(|i| i.id.as_ref() == Some(inc))
+                .map(|i| i.env.clone())
+                .unwrap_or_default()
+        }
+        /// The process of this incarnation dies.
+        pub(super) fn crash(&self, inc: &IncarnationId) {
+            let mut g = self.0.lock().unwrap();
+            for i in g
+                .values_mut()
+                .flat_map(|(_, incs)| incs.iter_mut())
+                .filter(|i| i.id.as_ref() == Some(inc))
+            {
+                i.lifecycle = Some(Lifecycle::Exited);
+            }
+        }
+        pub(super) fn running(&self) -> Vec<(String, IncarnationId)> {
             let g = self.0.lock().unwrap();
             g.values()
                 .flat_map(|(_, incs)| incs.iter())
@@ -1534,6 +1577,7 @@ pub(crate) mod tests {
             Arc::new(dbl.clone()),
             client,
             Arc::new(fastenv::journal::SystemClock),
+            None,
         )
         .err()
         .expect("legacy is refused");
@@ -1598,6 +1642,7 @@ pub(crate) mod tests {
             Arc::new(dbl.clone()),
             client,
             Arc::clone(&clock) as Arc<dyn Clock>,
+            None,
         )
         .unwrap();
         f.stub.state.lock().unwrap().pending = 1;
@@ -1698,7 +1743,7 @@ pub(crate) mod tests {
 
     /// The scheduler's and the authority's clock in these tests. It moves only when [`StepClock::pass`] steps it,
     /// once per observed reconcile pass, so the controller's time is a pass count and host load cannot move it.
-    struct StepClock(AtomicU64);
+    pub(super) struct StepClock(AtomicU64);
 
     impl Clock for StepClock {
         fn now_ms(&self) -> u64 {
@@ -1708,11 +1753,11 @@ pub(crate) mod tests {
 
     impl StepClock {
         const STEP_MS: u64 = 100;
-        fn new() -> Arc<StepClock> {
+        pub(super) fn new() -> Arc<StepClock> {
             Arc::new(StepClock(AtomicU64::new(1_000_000)))
         }
         /// One pass of controller time. The short real pause lets the worker thread keep up with the passes.
-        fn pass(&self) {
+        pub(super) fn pass(&self) {
             self.advance();
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -1722,12 +1767,89 @@ pub(crate) mod tests {
         }
     }
 
-    struct TestDeps {
-        dbl: Dbl,
+    pub(super) struct TestDeps {
+        pub(super) dbl: Dbl,
+        pub(super) addr: std::net::SocketAddr,
+        pub(super) client_id: Identity,
+        pub(super) trust: melt_quic::Trust,
+        pub(super) clock: Arc<StepClock>,
+        /// The test authority's directory: `ca.pem` and `ca.key` are the worker CA, as `queue_api` names them.
+        pub(super) pki_dir: PathBuf,
+        /// When set, the provider every loop gets: the double behind a recorder that sees each create and
+        /// activation.
+        pub(super) watch: Option<Arc<Watch>>,
+        /// The defeat run: replicas get a certificate and a socket and are never enrolled.
+        pub(super) skip_enrollment: bool,
+        /// The credentials the last loop was wired with, for the assertions.
+        pub(super) creds: Mutex<Option<Arc<crate::replica_credentials::QueueReplicaCredentials>>>,
+    }
+
+    pub(super) fn test_deps(
+        dbl: &Dbl,
         addr: std::net::SocketAddr,
         client_id: Identity,
-        trust: melt_quic::Trust,
-        clock: Arc<StepClock>,
+        pki: &Pki,
+    ) -> TestDeps {
+        TestDeps {
+            dbl: dbl.clone(),
+            addr,
+            client_id,
+            trust: pki.trust(),
+            clock: StepClock::new(),
+            pki_dir: pki.dir.0.clone(),
+            watch: None,
+            skip_enrollment: false,
+            creds: Mutex::new(None),
+        }
+    }
+
+    /// The double behind a recorder. Each activation records whether the stub held an enrollment for that exact
+    /// incarnation at that moment, and each create records the files and environment the replica would hold.
+    pub(super) struct Watch {
+        pub(super) inner: Dbl,
+        pub(super) stub: Option<Arc<Mutex<StubState>>>,
+        pub(super) log: Mutex<Vec<String>>,
+        pub(super) created: Mutex<Vec<ServiceSpec>>,
+    }
+
+    impl Backend for Watch {
+        fn capabilities(&self) -> Result<Capabilities, BackendError> {
+            self.inner.capabilities()
+        }
+        fn submit(&self, env: &Envelope) -> Result<Operation, BackendError> {
+            match &env.body {
+                Mutation::Create { spec } => {
+                    self.created.lock().unwrap().push(spec.clone());
+                }
+                Mutation::Activate => {
+                    let inc = env.incarnation.as_ref().map(|i| i.to_string());
+                    let enrolled = self.stub.as_ref().is_some_and(|st| {
+                        st.lock().unwrap().enrolled.values().any(|b| {
+                            b["incarnation"].as_str() == inc.as_deref()
+                                && b["worker_id"].as_str().is_some()
+                        })
+                    });
+                    self.log.lock().unwrap().push(format!(
+                        "activate {} enrolled={enrolled}",
+                        inc.unwrap_or_default()
+                    ));
+                }
+                _ => {}
+            }
+            self.inner.submit(env)
+        }
+        fn operation(&self, s: &SessionId, r: &RequestId) -> Result<Operation, BackendError> {
+            self.inner.operation(s, r)
+        }
+        fn snapshot(&self, scope: &Scope) -> Result<Snapshot, BackendError> {
+            self.inner.snapshot(scope)
+        }
+        fn events(&self, scope: &Scope, c: Cursor) -> Result<EventStream, BackendError> {
+            self.inner.events(scope, c)
+        }
+        fn logs(&self, i: &IncarnationId, c: LogCursor) -> Result<LogStream, BackendError> {
+            self.inner.logs(i, c)
+        }
     }
 
     impl ScaleDeps for TestDeps {
@@ -1736,7 +1858,10 @@ pub(crate) mod tests {
             open_authority(cfg, Arc::new(self.dbl.clone()), self.clock())
         }
         fn backend(&self) -> Arc<dyn Backend> {
-            Arc::new(self.dbl.clone())
+            match &self.watch {
+                Some(w) => Arc::clone(w) as Arc<dyn Backend>,
+                None => Arc::new(self.dbl.clone()),
+            }
         }
         fn queue(&self) -> Result<QuicControllerClient, String> {
             QuicControllerClient::connect(
@@ -1751,9 +1876,35 @@ pub(crate) mod tests {
         fn clock(&self) -> Arc<dyn Clock> {
             Arc::clone(&self.clock) as Arc<dyn Clock>
         }
+        fn credentials(
+            &self,
+            cfg: &WireConfig,
+        ) -> Result<Arc<dyn melt_runtime::scheduler_launcher::ReplicaCredentials>, String> {
+            let read = |n: &str| {
+                std::fs::read_to_string(self.pki_dir.join(n)).map_err(|e| e.to_string())
+            };
+            let ca = crate::replica_credentials::WorkerCa::from_pem(
+                &read("ca.pem")?,
+                &read("ca.key")?,
+                &read("ca.pem")?,
+            )?;
+            let c = crate::replica_credentials::QueueReplicaCredentials::new(
+                ca,
+                Arc::new(self.queue()?),
+                "tenant_a",
+                &cfg.scale.agent_type,
+                &cfg.state_dir,
+            )?;
+            if self.skip_enrollment {
+                c.defeat_skip_enrollment();
+            }
+            let c = Arc::new(c);
+            *self.creds.lock().unwrap() = Some(Arc::clone(&c));
+            Ok(c)
+        }
     }
 
-    fn scaled_spec(root: &Path, scale: &str) -> crate::deploy::Spec {
+    pub(super) fn scaled_spec(root: &Path, scale: &str) -> crate::deploy::Spec {
         crate::deploy::Spec::parse(&format!(
             "release: r1\nprovider: fastenv\ntier: grant\nfastenv: {{socket: /srv/fastenv.sock, token_file: /srv/fastenv.token, deployment: shop}}\nqueue_api: {{address: '127.0.0.1:1', server_name: localhost, tenant: tenant_a, ca_file: /srv/ca.pem, cert_file: /srv/c.pem, key_file: /srv/c.key, worker_ca_file: /srv/ca.pem, worker_ca_key_file: /srv/ca.key}}\nruntime:\n  root: {}\n  cgroup: /sys/fs/cgroup/melt\nservices:\n  - name: render\n    image: acme/worker:1@sha256:{}\n    entrypoint: [/worker]\n    profile: native-worker\n    limits: {{cpu_millis: 500, disk_mb: 256}}\n{scale}",
             root.display(),
@@ -1764,7 +1915,7 @@ pub(crate) mod tests {
 
     /// Reconcile timings in pass-clock time: a pass every step. Scale bounds and drain grace stay as the spec
     /// mapped them. The ready budget is wide, so a worker thread slowed by host load is never timed out.
-    fn fast(c: &mut WireConfig) {
+    pub(super) fn fast(c: &mut WireConfig) {
         c.scale.reconcile_interval_ms = StepClock::STEP_MS;
         c.scale.renew_every_ms = 1_000;
         c.scale.stale_after_ms = 10_000;
@@ -1772,14 +1923,14 @@ pub(crate) mod tests {
         c.scale.budgets.ready_ms = 600_000;
     }
 
-    fn row(id: &str, inc: &str) -> Value {
+    pub(super) fn row(id: &str, inc: &str) -> Value {
         json!({"worker_id": id, "incarnation": inc, "state": "accepting", "slots": 1, "free_slots": 1,
                "report_age_secs": 0, "reported_claims": []})
     }
 
     /// Workers: each running replica registers under its replica ID and incarnation, keeps the state the queue
     /// gave it, and leaves the registry when its process is gone. `idle` lists every running replica once set.
-    fn workers(
+    pub(super) fn workers(
         st: Arc<Mutex<StubState>>,
         dbl: Dbl,
         idle: Arc<AtomicBool>,
@@ -1817,13 +1968,7 @@ pub(crate) mod tests {
         let (server_id, ctrl) = (pki.issue("server"), pki.issue("controller"));
         let stb = stub(&pki, &ctrl, &server_id);
         let dbl = Dbl::default();
-        let deps = TestDeps {
-            dbl: dbl.clone(),
-            addr: stb.server.local_addr(),
-            client_id: ctrl,
-            trust: pki.trust(),
-            clock: StepClock::new(),
-        };
+        let deps = test_deps(&dbl, stb.server.local_addr(), ctrl, &pki);
         let dir = tmp("melt-deploy-scale");
         let spec = scaled_spec(&dir.0, "    scale: {min: 1, max: 3, idle_after_secs: 1}\n");
         stb.state.lock().unwrap().pending = 10;
@@ -1889,6 +2034,159 @@ pub(crate) mod tests {
         assert!(drains
             .iter()
             .all(|b| b["incarnation"].as_str().unwrap().starts_with("22222222-")));
+        // Every replica was enrolled before it ran, and each one scaled down had its enrollment revoked, naming
+        // the incarnation that was drained (feature melt-deploy-scaled-worker-credentials).
+        let revoked: BTreeSet<&str> = g
+            .revoked
+            .iter()
+            .map(|(_, b)| b["incarnation"].as_str().unwrap())
+            .collect();
+        let drained: BTreeSet<&str> = drains
+            .iter()
+            .map(|b| b["incarnation"].as_str().unwrap())
+            .collect();
+        assert_eq!(revoked, drained, "{events:?}");
+        assert_eq!(g.enrolled.len(), 1, "only the replica at min stays enrolled");
+    }
+
+    // ---- replica credentials (feature melt-deploy-scaled-worker-credentials) -------------------------------
+
+    /// Evidence class: ADVISORY. The provider is the in-process double behind a recorder, the API server is the
+    /// stub, the authority is the production constructor, and the credentials are the production
+    /// `QueueReplicaCredentials` with a real melt-cred lease socket and a real certificate signed by the test
+    /// authority. The test acts as the replica: it reads its identity from its socket.
+    #[test]
+    fn a_scaled_replica_is_enrolled_before_it_starts_and_revoked_when_it_is_replaced() {
+        use crate::replica_credentials::{identity_from_lease, ENV_CRED_SCOPE, ENV_CRED_SOCKET};
+        let pki = Pki::new();
+        let (server_id, ctrl) = (pki.issue("server"), pki.issue("controller"));
+        let stb = stub(&pki, &ctrl, &server_id);
+        let dbl = Dbl::default();
+        let watch = Arc::new(Watch {
+            inner: dbl.clone(),
+            stub: Some(Arc::clone(&stb.state)),
+            log: Mutex::new(Vec::new()),
+            created: Mutex::new(Vec::new()),
+        });
+        let mut deps = test_deps(&dbl, stb.server.local_addr(), ctrl, &pki);
+        deps.watch = Some(Arc::clone(&watch));
+        let dir = tmp("melt-cred");
+        let spec = scaled_spec(&dir.0, "    scale: {min: 1, max: 1}\n");
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let w = workers(
+            Arc::clone(&stb.state),
+            dbl.clone(),
+            Arc::new(AtomicBool::new(false)),
+            Arc::clone(&stop),
+        );
+        // (replica id, incarnation, fingerprint the replica read from its socket, its socket path)
+        let seen: Mutex<Vec<(String, IncarnationId, String, String)>> = Mutex::new(Vec::new());
+        let events = Mutex::new(Vec::new());
+        let observe = |svc: &str, r: &TickReport, _: &[OrphanFinding]| {
+            events.lock().unwrap().extend(event_lines(svc, r));
+            for (id, inc) in dbl.running() {
+                if r.ready.contains(&id) && !seen.lock().unwrap().iter().any(|s| s.1 == inc) {
+                    // The replica: its environment names its socket and its scope, and it reads its identity.
+                    let env = dbl.env_of(&inc);
+                    let socket = env[ENV_CRED_SOCKET].clone();
+                    let (identity, _trust) =
+                        identity_from_lease(Path::new(&socket), &env[ENV_CRED_SCOPE]).unwrap();
+                    seen.lock()
+                        .unwrap()
+                        .push((id, inc.clone(), identity.fingerprint(), socket));
+                    if seen.lock().unwrap().len() == 1 {
+                        // The first replica's process dies, so the scheduler replaces it.
+                        dbl.crash(&inc);
+                    } else {
+                        stop.store(true, Ordering::SeqCst);
+                    }
+                }
+            }
+            deps.clock.pass();
+        };
+        crate::native_deploy::run_scaled(&spec, &deps, &stop, &observe, fast).unwrap();
+        stop.store(true, Ordering::SeqCst);
+        w.join().unwrap();
+        let events = events.into_inner().unwrap();
+        let seen = seen.into_inner().unwrap();
+        assert_eq!(seen.len(), 2, "a replacement became ready: {events:?}");
+        let (first, second) = (&seen[0], &seen[1]);
+        assert_ne!(first.0, second.0, "the replacement is a new replica");
+        assert_ne!(first.2, second.2, "each incarnation has its own certificate");
+
+        // Enrolled before start: every activation found its exact incarnation enrolled.
+        let log = watch.log.lock().unwrap().clone();
+        assert_eq!(log.len(), 2, "{log:?}");
+        assert!(
+            log.iter().all(|l| l.ends_with("enrolled=true")),
+            "{log:?}"
+        );
+        let g = stb.state.lock().unwrap();
+        // The fingerprint the replica reads from its socket is the one enrolled for its exact scope.
+        let scope_of = |fp: &str| g.enrolled.get(fp).cloned();
+        let b = scope_of(&second.2).expect("the running replica is enrolled");
+        assert_eq!(b["worker_id"], second.0.as_str());
+        assert_eq!(b["incarnation"], second.1.as_str());
+        assert_eq!(b["tenant"], "tenant_a");
+        assert_eq!(b["agent_type"], "render");
+        // Revoked on replace: the dead incarnation's fingerprint was revoked, for its own scope, and is gone.
+        assert!(scope_of(&first.2).is_none(), "the replaced replica stays enrolled");
+        assert!(
+            g.revoked
+                .iter()
+                .any(|(fp, b)| *fp == first.2 && b["incarnation"] == first.1.as_str()),
+            "{:?}",
+            g.revoked
+        );
+        assert!(
+            !Path::new(&first.3).exists(),
+            "the replaced replica's socket still serves"
+        );
+        assert!(Path::new(&second.3).exists());
+        let creds = deps.creds.lock().unwrap().clone().unwrap();
+        assert_eq!(
+            creds.enrolled().keys().cloned().collect::<Vec<_>>(),
+            vec![second.1.to_string()],
+            "the record keeps only the live enrollment"
+        );
+
+        // No replica holds a secret file or a secret in its environment.
+        for spec in watch.created.lock().unwrap().iter() {
+            assert!(spec.files.is_empty(), "a replica got files: {:?}", spec.files);
+            assert!(spec.env.contains_key(ENV_CRED_SOCKET));
+            for (k, v) in &spec.env {
+                assert!(
+                    !k.ends_with("_PATH") && !v.contains("PRIVATE KEY") && !v.contains("BEGIN"),
+                    "{k}={v}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_scaled_service_with_a_secret_file_or_a_certificate_path_is_refused_by_name() {
+        let dir = tmp("melt-cred-refuse");
+        let secret = dir.0.join("tok");
+        std::fs::write(&secret, "x").unwrap();
+        let spec = scaled_spec(
+            &dir.0,
+            &format!("    scale: {{max: 1}}\n    secrets: {{token: {}}}\n", secret.display()),
+        );
+        let e = crate::native_deploy::wire_configs(&spec).err().expect("refused");
+        assert!(
+            e.iter().any(|r| r.starts_with("services.render.secrets: a scaled replica holds no secret file")),
+            "{e:?}"
+        );
+        let spec = scaled_spec(
+            &dir.0,
+            "    scale: {max: 1}\n    env: {MELT_WORKER_KEY_PATH: /run/k.pem}\n",
+        );
+        let e = crate::native_deploy::wire_configs(&spec).err().expect("refused");
+        assert!(
+            e.iter().any(|r| r.starts_with("services.render.env.MELT_WORKER_KEY_PATH")),
+            "{e:?}"
+        );
     }
 
     struct DrainRun {
@@ -1910,13 +2208,7 @@ pub(crate) mod tests {
         let (server_id, ctrl) = (pki.issue("server"), pki.issue("controller"));
         let stb = stub(&pki, &ctrl, &server_id);
         let dbl = Dbl::default();
-        let deps = TestDeps {
-            dbl: dbl.clone(),
-            addr: stb.server.local_addr(),
-            client_id: ctrl,
-            trust: pki.trust(),
-            clock: StepClock::new(),
-        };
+        let deps = test_deps(&dbl, stb.server.local_addr(), ctrl, &pki);
         let dir = tmp("melt-deploy-drain");
         let spec = scaled_spec(&dir.0, &format!("    scale: {{min: 0, max: 1, idle_after_secs: 1}}\n    drain_grace: {GRACE_SECS}\n"));
         stb.state.lock().unwrap().pending = 1;
@@ -2124,13 +2416,7 @@ pub(crate) mod tests {
         std::thread::sleep(Duration::from_millis(50));
 
         let dbl = Dbl::default();
-        let deps = TestDeps {
-            dbl: dbl.clone(),
-            addr: r.stb.server.local_addr(),
-            client_id: r.client_id.take().unwrap(),
-            trust: r.pki.trust(),
-            clock: StepClock::new(),
-        };
+        let deps = test_deps(&dbl, r.stb.server.local_addr(), r.client_id.take().unwrap(), &r.pki);
         let stop = Arc::new(AtomicBool::new(false));
         let w = workers(
             Arc::clone(&r.stb.state),
@@ -2613,6 +2899,187 @@ mod real_queue_tests {
                 .unwrap(),
             Vec::<String>::new()
         );
+    }
+
+    // ---- replica credentials against the real API server (feature melt-deploy-scaled-worker-credentials) -------
+
+    /// What the replica saw: its registration's answer, and, when that was accepted, the answer to its next call
+    /// after the scheduler revoked its enrollment.
+    struct ReplicaRun {
+        register: Result<(), melt_worker::ApiError>,
+        after_revoke: Option<Result<(), melt_worker::ApiError>>,
+        foreign_enroll: Result<(), melt_worker::ApiError>,
+    }
+
+    /// One scaled replica against the real `WorkerApiServer` on the real registry. The scheduler loop of
+    /// `native_deploy::run_scaled`, over the provider double, starts it with the production credentials. The
+    /// test then acts as the replica: it reads its identity from its melt-cred lease socket, connects over mutual
+    /// TLS, and registers. `skip_enrollment` is the defeat run.
+    fn replica_against_the_real_api(skip_enrollment: bool) -> Option<ReplicaRun> {
+        use crate::replica_credentials::{identity_from_lease, ENV_CRED_SCOPE, ENV_CRED_SOCKET, ENV_TENANT};
+        use melt_worker::{Api, Lifecycle, QuicWorkerApi, WorkerIdentity};
+        let pg = real_pg()?;
+        let roles = default_roles_for(&pg.suffix)
+            .into_iter()
+            .map(|r| (r, Redacted::new("pw".to_string())))
+            .collect();
+        run(&InitPlan {
+            admin: opts(&pg, USER, &pg.password, DATABASE),
+            roles,
+        })
+        .unwrap();
+        let admin = || {
+            Connection::connect(&opts(&pg, USER, &pg.password, &pg.name("superfield_app"))).unwrap()
+        };
+        apply(&mut admin()).unwrap();
+        melt_queue::views::create_type_view(&mut admin(), "render", &pg.name("app_rw")).unwrap();
+        let queue = Arc::new(Queue::new(Pool::new(
+            opts(&pg, &pg.name("app_rw"), "pw", &pg.name("superfield_app")),
+            8,
+        )));
+        let handler = WorkerApiHandler::new(Arc::clone(&queue));
+        let pki = Pki::new();
+        let (server_id, ctrl_id) = (pki.issue("api"), pki.issue("controller"));
+        let server = WorkerApiServer::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            &server_id,
+            &pki.trust(),
+            Arc::clone(&handler),
+        )
+        .unwrap();
+        handler.enroll_controller(
+            ctrl_id.fingerprint(),
+            ControllerBinding {
+                tenant: "tenant_a".into(),
+            },
+        );
+        let dbl = super::tests::Dbl::default();
+        let mut deps = super::tests::test_deps(&dbl, server.local_addr(), ctrl_id, &pki);
+        deps.skip_enrollment = skip_enrollment;
+        let dir = super::tests::tmp("melt-cred-real");
+        let spec = super::tests::scaled_spec(&dir.0, "    scale: {min: 1, max: 1}\n");
+
+        let stop = AtomicBool::new(false);
+        let replica: Mutex<Option<(QuicWorkerApi, WorkerIdentity, Result<(), melt_worker::ApiError>)>> =
+            Mutex::new(None);
+        let observe = |_: &str, _: &TickReport, _: &[OrphanFinding]| {
+            if replica.lock().unwrap().is_none() {
+                if let Some((id, inc)) = dbl.running().first().cloned() {
+                    let env = dbl.env_of(&inc);
+                    let (identity, trust) = identity_from_lease(
+                        std::path::Path::new(&env[ENV_CRED_SOCKET]),
+                        &env[ENV_CRED_SCOPE],
+                    )
+                    .unwrap();
+                    let who = WorkerIdentity {
+                        worker_id: id.clone(),
+                        incarnation: inc.to_string(),
+                    };
+                    let api = QuicWorkerApi::connect(
+                        server.local_addr(),
+                        "localhost",
+                        &identity,
+                        &trust,
+                        WorkerScope {
+                            tenant: env[ENV_TENANT].clone(),
+                            agent_type: env["MELT_AGENT_TYPE"].clone(),
+                            worker_id: id,
+                            incarnation: inc.to_string(),
+                        },
+                    )
+                    .unwrap();
+                    // The replica's first queue API call.
+                    let answer = api.register("render", &who, 1);
+                    *replica.lock().unwrap() = Some((api, who, answer));
+                    stop.store(true, Ordering::SeqCst);
+                }
+            }
+            deps.clock.pass();
+        };
+        crate::native_deploy::run_scaled(&spec, &deps, &stop, &observe, super::tests::fast).unwrap();
+        let (api, who, register) = replica.into_inner().unwrap().expect("a replica started");
+
+        // A controller of one tenant cannot enroll a certificate for another tenant's worker.
+        let ctrl = deps.queue().unwrap();
+        let foreign_enroll = ctrl.enroll_worker(
+            &WorkerScope {
+                tenant: "tenant_b".into(),
+                agent_type: "render".into(),
+                worker_id: "replica/other/render/1".into(),
+                incarnation: "inc-x".into(),
+            },
+            &"a".repeat(64),
+        );
+
+        // The scheduler revokes the enrollment as it does once the incarnation stops. The replica's next call is
+        // refused.
+        let after_revoke = register.is_ok().then(|| {
+            let creds = deps.creds.lock().unwrap().clone().unwrap();
+            let (inc, e) = creds.enrolled().into_iter().next().expect("one enrollment");
+            assert_eq!(inc, who.incarnation);
+            let revoked = ctrl
+                .revoke_worker(
+                    &WorkerScope {
+                        tenant: "tenant_a".into(),
+                        agent_type: "render".into(),
+                        worker_id: e.worker_id.clone(),
+                        incarnation: inc,
+                    },
+                    &e.fingerprint,
+                )
+                .unwrap();
+            assert!(revoked, "the real API held the enrollment");
+            api.report_activity(&melt_worker::ActivityReport {
+                agent_type: "render".into(),
+                identity: who.clone(),
+                seq: 1,
+                state: Lifecycle::Accepting,
+                claim_ids: vec![],
+                free_slots: 1,
+            })
+            .map(|_| ())
+        });
+        Some(ReplicaRun {
+            register,
+            after_revoke,
+            foreign_enroll,
+        })
+    }
+
+    #[test]
+    fn a_scaled_replicas_enrolled_certificate_reaches_the_real_api_and_is_refused_once_revoked() {
+        let Some(run) = replica_against_the_real_api(false) else {
+            return;
+        };
+        assert!(
+            run.register.is_ok(),
+            "the enrolled replica's first call: {:?}",
+            run.register
+        );
+        match run.after_revoke {
+            Some(Err(melt_worker::ApiError::Rejected(m))) => {
+                assert!(m.contains("unauthenticated_peer"), "{m}")
+            }
+            other => panic!("a revoked replica's call must be refused: {other:?}"),
+        }
+        match run.foreign_enroll {
+            Err(melt_worker::ApiError::Rejected(m)) => assert!(m.contains("tenant_mismatch"), "{m}"),
+            other => panic!("a foreign tenant's enrollment must be refused: {other:?}"),
+        }
+    }
+
+    /// Defeat run: the same replica, never enrolled. Its first queue API call is refused before any `Queue` call.
+    #[test]
+    fn defeat_run_skipping_enrollment_the_replicas_first_queue_api_call_is_refused() {
+        let Some(run) = replica_against_the_real_api(true) else {
+            return;
+        };
+        match run.register {
+            Err(melt_worker::ApiError::Rejected(m)) => {
+                assert!(m.contains("unauthenticated_peer"), "{m}")
+            }
+            other => panic!("an unenrolled replica's first call must be refused: {other:?}"),
+        }
     }
 }
 

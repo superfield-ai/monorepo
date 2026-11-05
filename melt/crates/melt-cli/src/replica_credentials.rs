@@ -194,11 +194,6 @@ pub struct Enrolled {
     pub fingerprint: String,
 }
 
-/// A defeat run's switch: issue and serve, but never enroll. Tests only.
-#[cfg(test)]
-pub(crate) static SKIP_ENROLLMENT: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
 /// [`ReplicaCredentials`] over the API server's enrollment and one melt-cred lease socket per replica.
 pub struct QueueReplicaCredentials {
     ca: WorkerCa,
@@ -212,6 +207,9 @@ pub struct QueueReplicaCredentials {
     enrolled: Mutex<BTreeMap<String, Enrolled>>,
     /// The socket each replica is served on, by replica ID, with the incarnation it serves.
     served: Mutex<BTreeMap<String, (String, ServerHandle)>>,
+    /// A defeat run's switch: issue and serve, but never enroll. Tests only.
+    #[cfg(test)]
+    skip_enrollment: std::sync::atomic::AtomicBool,
 }
 
 impl QueueReplicaCredentials {
@@ -260,7 +258,16 @@ impl QueueReplicaCredentials {
             uid: own_uid()?,
             enrolled: Mutex::new(enrolled),
             served: Mutex::new(BTreeMap::new()),
+            #[cfg(test)]
+            skip_enrollment: std::sync::atomic::AtomicBool::new(false),
         })
+    }
+
+    /// The defeat run: every later replica gets its certificate and its socket, and is never enrolled.
+    #[cfg(test)]
+    pub fn defeat_skip_enrollment(&self) {
+        self.skip_enrollment
+            .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// The socket of one replica: `<state_dir>/cred/<seq>.sock`, from the replica ID's last part.
@@ -378,7 +385,9 @@ impl ReplicaCredentials for QueueReplicaCredentials {
             self.save(&g)?;
         }
         #[cfg(test)]
-        let skip = SKIP_ENROLLMENT.load(std::sync::atomic::Ordering::SeqCst);
+        let skip = self
+            .skip_enrollment
+            .load(std::sync::atomic::Ordering::SeqCst);
         #[cfg(not(test))]
         let skip = false;
         if !skip {
