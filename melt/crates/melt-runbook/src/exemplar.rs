@@ -105,7 +105,11 @@ fn add_operation_run_step(steps: &mut Vec<Step>, env: Env) {
             ("MELT_CMD".to_string(), format!("melt runbook todo {id}")),
             ("MELT_TARGET".to_string(), "host".to_string()),
         ]),
-        capabilities: if cutover { vec!["cutover".into()] } else { vec![] },
+        capabilities: if cutover {
+            vec!["cutover".into()]
+        } else {
+            vec![]
+        },
         secrets: if cutover {
             vec!["cutover-token".into()]
         } else {
@@ -113,7 +117,10 @@ fn add_operation_run_step(steps: &mut Vec<Step>, env: Env) {
         },
         ..Step::default()
     };
-    let at = steps.iter().position(|s| s.id == check).unwrap_or(steps.len());
+    let at = steps
+        .iter()
+        .position(|s| s.id == check)
+        .unwrap_or(steps.len());
     if let Some(c) = steps.iter_mut().find(|s| s.id == check) {
         c.needs = vec![id];
     }

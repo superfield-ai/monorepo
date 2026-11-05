@@ -134,7 +134,9 @@ fn a_host_step_before_the_gate_is_refused() {
     // A run step before the gate is refused on every environment, on the host or not.
     for env in [Env::Dev, Env::Prod] {
         let mut f = exemplar_of(RunbookKind::Operation, env, "operation-add-user");
-        step(&mut f, &format!("{}:operate", env.name())).needs.clear();
+        step(&mut f, &format!("{}:operate", env.name()))
+            .needs
+            .clear();
         assert!(
             messages(&f).iter().any(|m| m.contains(&format!(
                 "an operation's run step must come after {}:authorize-operation",
@@ -182,9 +184,9 @@ fn a_two_environment_operation_is_refused() {
         .needs
         .push("stage:warm-up".into());
     assert!(
-        messages(&f)
-            .iter()
-            .any(|m| m.contains("a operation runbook runs in one environment, but its steps name stage, prod")),
+        messages(&f).iter().any(|m| m.contains(
+            "a operation runbook runs in one environment, but its steps name stage, prod"
+        )),
         "{:?}",
         messages(&f)
     );
@@ -196,8 +198,15 @@ fn an_upgrade_still_needs_its_full_chain() {
     let mut f = exemplar_of(RunbookKind::Operation, Env::Prod, "add-user");
     f.name = "app-add-user".into();
     let m = messages(&f);
-    assert!(m.iter().any(|m| m == "missing required step ci:code-readiness"), "{m:?}");
-    assert!(m.iter().any(|m| m == "missing required step stage:report"), "{m:?}");
+    assert!(
+        m.iter()
+            .any(|m| m == "missing required step ci:code-readiness"),
+        "{m:?}"
+    );
+    assert!(
+        m.iter().any(|m| m == "missing required step stage:report"),
+        "{m:?}"
+    );
     // And an upgrade's added prod step still waits for the cutover gate, not an operation gate.
     let mut f = exemplar("app-upgrade");
     let mut extra = added("prod:extra", "check", "true");
@@ -212,7 +221,9 @@ fn an_upgrade_still_needs_its_full_chain() {
     );
     // The other kinds still may not touch prod.
     let f = exemplar_of(RunbookKind::Rebuild, Env::Prod, "rebuild-prod");
-    assert!(messages(&f).iter().any(|m| m.contains("may not touch prod")));
+    assert!(messages(&f)
+        .iter()
+        .any(|m| m.contains("may not touch prod")));
 }
 
 #[test]
@@ -223,7 +234,9 @@ fn the_host_comes_from_configuration_never_from_the_runbook() {
         .env
         .insert("MELT_RUNBOOK_SSH_HOST".into(), "evil-host".into());
     assert!(
-        messages(&f).iter().any(|m| m.contains("unknown melt setting MELT_RUNBOOK_SSH_HOST")),
+        messages(&f)
+            .iter()
+            .any(|m| m.contains("unknown melt setting MELT_RUNBOOK_SSH_HOST")),
         "{:?}",
         messages(&f)
     );
@@ -233,7 +246,9 @@ fn the_host_comes_from_configuration_never_from_the_runbook() {
             .env
             .insert("MELT_CMD".into(), cmd.into());
         assert!(
-            messages(&f).iter().any(|m| m.contains("may not call ssh itself")),
+            messages(&f)
+                .iter()
+                .any(|m| m.contains("may not call ssh itself")),
             "{cmd}: {:?}",
             messages(&f)
         );
@@ -242,12 +257,16 @@ fn the_host_comes_from_configuration_never_from_the_runbook() {
     step(&mut f, "dev:operate")
         .env
         .insert("MELT_TARGET".into(), "prod-host".into());
-    assert!(messages(&f).iter().any(|m| m.contains("MELT_TARGET must be runner or host")));
+    assert!(messages(&f)
+        .iter()
+        .any(|m| m.contains("MELT_TARGET must be runner or host")));
     let mut f = base.clone();
     step(&mut f, "dev:authorize-operation")
         .env
         .insert("MELT_TARGET".into(), "host".into());
-    assert!(messages(&f).iter().any(|m| m.contains("a gate waits for a person")));
+    assert!(messages(&f)
+        .iter()
+        .any(|m| m.contains("a gate waits for a person")));
 
     let read = |pairs: &'static [(&'static str, &'static str)]| {
         move |k: &str| {
@@ -297,7 +316,10 @@ fn the_remote_command_quotes_every_word_for_the_remote_shell() {
         .arg(remote)
         .output()
         .unwrap();
-    assert_eq!(String::from_utf8(out.stdout).unwrap(), "it's|a b|$(id)|;|\\|");
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        "it's|a b|$(id)|;|\\|"
+    );
 }
 
 struct Lab {
@@ -327,7 +349,10 @@ impl Lab {
                 "PATH".to_string(),
                 format!("{}:/usr/bin:/bin", dir.join("bin").display()),
             ),
-            ("CUTOVER_TOKEN".to_string(), "test-cutover-secret".to_string()),
+            (
+                "CUTOVER_TOKEN".to_string(),
+                "test-cutover-secret".to_string(),
+            ),
         ]);
         Lab { dir, vars }
     }
@@ -385,7 +410,8 @@ fn approve(lab: &Lab, flow: &Flow, env: Env) {
         scopes: vec!["cutover".into()],
     };
     assert_eq!(
-        lab.engine(flow, env).attest(&gate, &person, "approved adding a user"),
+        lab.engine(flow, env)
+            .attest(&gate, &person, "approved adding a user"),
         Outcome::Passed
     );
     assert_eq!(lab.engine(flow, env).run_gate(&gate), Outcome::Passed);
@@ -394,17 +420,19 @@ fn approve(lab: &Lab, flow: &Flow, env: Env) {
 #[test]
 fn a_host_step_runs_its_command_over_ssh_and_never_locally() {
     let mut lab = Lab::new("ssh");
-    lab.vars.insert("MELT_RUNBOOK_SSH_HOST".into(), "ops@prod-host".into());
     lab.vars
-        .insert("MELT_RUNBOOK_SSH_IDENTITY".into(), "/etc/melt/ops-key".into());
+        .insert("MELT_RUNBOOK_SSH_HOST".into(), "ops@prod-host".into());
+    lab.vars.insert(
+        "MELT_RUNBOOK_SSH_IDENTITY".into(),
+        "/etc/melt/ops-key".into(),
+    );
     let marker = lab.dir.join("ran-here");
     let mut flow = exemplar_of(RunbookKind::Operation, Env::Prod, "operation-add-user");
     let op = step(&mut flow, "prod:operate");
-    op.env.insert(
-        "MELT_CMD".into(),
-        format!("touch {}", marker.display()),
-    );
-    op.env.insert("USER_EMAIL".into(), "alice@example.com".into());
+    op.env
+        .insert("MELT_CMD".into(), format!("touch {}", marker.display()));
+    op.env
+        .insert("USER_EMAIL".into(), "alice@example.com".into());
     step(&mut flow, "prod:verify-operation")
         .env
         .insert("MELT_CMD".into(), "true".into());
@@ -421,7 +449,10 @@ fn a_host_step_runs_its_command_over_ssh_and_never_locally() {
         lab.engine(&flow, Env::Prod).run_step("prod:operate"),
         Outcome::Passed
     );
-    assert!(!marker.exists(), "the command ran on the runner, not the host");
+    assert!(
+        !marker.exists(),
+        "the command ran on the runner, not the host"
+    );
     let args = lab.ssh_args().expect("ssh was called");
     let at = |flag: &str| args.iter().position(|a| a == flag).unwrap();
     assert_eq!(args[at("-i") + 1], "/etc/melt/ops-key");
@@ -433,8 +464,14 @@ fn a_host_step_runs_its_command_over_ssh_and_never_locally() {
         remote.ends_with(&format!("'touch' '{}'", marker.display())),
         "{remote}"
     );
-    assert!(remote.contains(&format!("'TARGET_DIGEST={DIGEST}'")), "{remote}");
-    assert!(remote.contains("'USER_EMAIL=alice@example.com'"), "{remote}");
+    assert!(
+        remote.contains(&format!("'TARGET_DIGEST={DIGEST}'")),
+        "{remote}"
+    );
+    assert!(
+        remote.contains("'USER_EMAIL=alice@example.com'"),
+        "{remote}"
+    );
     assert!(
         !args.iter().any(|a| a.contains("test-cutover-secret")),
         "a secret never goes on the ssh command line: {args:?}"
@@ -442,7 +479,8 @@ fn a_host_step_runs_its_command_over_ssh_and_never_locally() {
 
     // The check runs on the runner, as a check with no MELT_TARGET does.
     assert_eq!(
-        lab.engine(&flow, Env::Prod).run_step("prod:verify-operation"),
+        lab.engine(&flow, Env::Prod)
+            .run_step("prod:verify-operation"),
         Outcome::Passed
     );
 }

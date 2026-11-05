@@ -101,12 +101,19 @@ mod tests {
         let ids: Vec<&str> = flow.steps.iter().map(|s| s.id.as_str()).collect();
         assert_eq!(
             ids,
-            ["dev:authorize-operation", "dev:operate", "dev:verify-operation"]
+            [
+                "dev:authorize-operation",
+                "dev:operate",
+                "dev:verify-operation"
+            ]
         );
         assert!(text.contains("MELT_TARGET: host"), "{text}");
         let d = scratch("op");
         new_upgrade(&d, "operation-add-user").unwrap();
-        assert_eq!(validate_file(&d.join("runbooks/operation-add-user.yaml")), Ok(()));
+        assert_eq!(
+            validate_file(&d.join("runbooks/operation-add-user.yaml")),
+            Ok(())
+        );
         let _ = fs::remove_dir_all(&d);
     }
 
