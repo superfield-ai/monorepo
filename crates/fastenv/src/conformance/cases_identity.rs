@@ -604,7 +604,13 @@ pub(super) fn image_admission_native(ctx: &Ctx) -> R {
     let id = ctx.identity()?;
     let t = short();
     let (own, other) = (format!("im-a-{t}"), format!("im-b-{t}"));
-    let a = principal(id, &format!("im-a-{t}"), &job_grant(ctx, &own, PINNED_DIGEST))?;
+    // The grant also holds a second service, so an unpinned image sent there is refused for its image
+    // and not for its scope.
+    let mut grant = job_grant(ctx, &own, PINNED_DIGEST);
+    let probe = job_grant(ctx, &format!("{own}-u"), PINNED_DIGEST);
+    grant.ops.extend(probe.ops);
+    grant.services.extend(probe.services);
+    let a = principal(id, &format!("im-a-{t}"), &grant)?;
     // The positive control: the pinned digest the grant names is admitted and runs.
     let job = run_job(ctx, &*a, &own, PINNED_DIGEST)?;
     let out = image_checks(ctx, id, &*a, &job, &other, &t);
@@ -629,13 +635,18 @@ fn image_checks(
         line
     };
     // An unpinned image is refused before any service exists.
-    for (n, img) in unpinned_images().into_iter().enumerate() {
-        let service = format!("{}-u{n}", job.service);
-        let r = send(a, &create(&service, img.clone()))?;
-        ctx.check(refusal(&r).is_some(), || {
-            format!("an unpinned image {img} was admitted: {r}")
-        })?;
+    let probe = format!("{}-u", job.service);
+    for img in unpinned_images() {
+        let r = send(a, &create(&probe, img.clone()))?;
+        ctx.check(
+            refusal(&r).is_some() && !denied_as(&r, "scope-denied"),
+            || format!("an unpinned image {img} was admitted, or refused for its scope only: {r}"),
+        )?;
     }
+    let r = send(a, &snapshot_q(&probe))?;
+    ctx.check(lifecycle_of(&r, &probe).is_none(), || {
+        format!("an unpinned image left a service behind: {r}")
+    })?;
     // A pinned digest the grant does not name is refused by the gate.
     let r = send(a, &create(&job.service, json!(image(OTHER_DIGEST))))?;
     need_denied(ctx, &r, "not-granted", "a digest outside the grant")?;
