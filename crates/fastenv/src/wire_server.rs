@@ -2758,9 +2758,16 @@ impl Server {
         if lifecycle != Lifecycle::Running {
             return;
         }
+        // The kernel's limit counters are read before the cgroup is touched, so a group OOM kill, CPU
+        // throttling or a refused fork is reported with the exit and never left for the client to guess
+        // from an exit code (`limits-oom-cpu-pids-and-observed-disk`).
+        let note = run_cgroup::limit_note(&run_cgroup::events_between(
+            &run_cgroup::LimitCounters::default(),
+            &run_cgroup::read_counters(&self.cfg.cgroup_root.join(cgroup_name(inc))),
+        ));
         if self
             .journal
-            .transition(inc, Lifecycle::Exited, Some(ExitView::Code(code)), None)
+            .transition(inc, Lifecycle::Exited, Some(ExitView::Code(code)), note)
             .is_err()
         {
             // Another path moved the incarnation first. It records the exit.

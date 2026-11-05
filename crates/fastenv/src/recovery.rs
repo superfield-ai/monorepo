@@ -503,6 +503,44 @@ pub fn observe_proc(proc_root: &Path, pid: u32) -> io::Result<Option<Observed>> 
     Ok(Some(Observed { start_time, cgroup }))
 }
 
+/// The members of a cgroup directory, read from its `cgroup.procs`. `None` when the directory is gone.
+/// The process inventory of `recovery-process-mount-pin-and-credential-inventories` reads an
+/// incarnation's cgroup with it: an exited or removed incarnation must have no member left.
+pub fn cgroup_members(dir: &Path) -> io::Result<Option<Vec<u32>>> {
+    match std::fs::read_to_string(dir.join("cgroup.procs")) {
+        Ok(s) => Ok(Some(
+            s.split_whitespace()
+                .filter_map(|p| p.parse::<u32>().ok())
+                .collect(),
+        )),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// The lines of a `mountinfo` text whose mount root, mount point or source names `needle`. The mount
+/// inventory reads the host's own mount table with it: no mount of an incarnation may appear there.
+pub fn mounts_naming(mountinfo: &str, needle: &str) -> Vec<String> {
+    if needle.is_empty() {
+        return Vec::new();
+    }
+    mountinfo
+        .lines()
+        .filter(|l| {
+            let f: Vec<&str> = l.split_whitespace().collect();
+            // Field 4 is the mount root, field 5 the mount point; the source follows the " - " separator.
+            let source = l
+                .split_once(" - ")
+                .map(|(_, rest)| rest.split_whitespace().nth(1).unwrap_or(""))
+                .unwrap_or("");
+            [f.get(3).copied().unwrap_or(""), f.get(4).copied().unwrap_or(""), source]
+                .iter()
+                .any(|x| x.contains(needle))
+        })
+        .map(str::to_owned)
+        .collect()
+}
+
 pub struct LinuxPin {
     fd: OwnedFd,
     pid: u32,
