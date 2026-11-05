@@ -550,10 +550,18 @@ impl Report {
                 ),
             );
         }
-        if self.claims.profile_supported && verdict != Verdict::Supported {
+        // The claim needs both the results and the report's own verdict to say supported. A report
+        // whose every required case has a body can be rewritten so the results alone agree; its
+        // stated verdict then still says otherwise.
+        if self.claims.profile_supported
+            && (verdict != Verdict::Supported || self.verdict != Verdict::Supported)
+        {
             push(
                 OverclaimCode::SupportedWithoutProof,
-                format!("the profile is claimed supported but the results say {verdict:?}"),
+                format!(
+                    "the profile is claimed supported but the results say {verdict:?} and the report says {:?}",
+                    self.verdict
+                ),
             );
         }
         let earned = claims_of(&self.subject, &verdict);
