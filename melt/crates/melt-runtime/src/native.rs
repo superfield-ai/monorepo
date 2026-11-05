@@ -243,7 +243,18 @@ pub struct State {
     path: PathBuf,
 }
 
+/// The note a job's record carries once it ran to exit 0.
+pub const JOB_EXITED_0: &str = "exited 0";
+
 impl State {
+    /// Whether the record shows that the job `name` ran to exit 0 in an earlier run of this deployment. A run-once
+    /// job (`run_once: true` in `melt deploy`) is skipped when it did. It reads only the record, never a host path.
+    pub fn job_ran_to_exit_0(&self, name: &str) -> bool {
+        self.services
+            .get(name)
+            .is_some_and(|r| r.phase == Phase::Stopped && r.note.as_deref() == Some(JOB_EXITED_0))
+    }
+
     /// The record file of one deployment under a runtime root.
     pub fn path_for(root: &Path, deployment: &DeploymentId) -> PathBuf {
         root.join("native").join(format!("{deployment}.json"))
@@ -829,7 +840,7 @@ impl<'a> Deployer<'a> {
         match outcome {
             Ok(()) => {
                 rec.phase = Phase::Stopped;
-                rec.note = Some("exited 0".into());
+                rec.note = Some(JOB_EXITED_0.into());
                 st.save().map_err(DeployError::Io)?;
                 lines.push(format!("job {}: ran to exit 0", job.name));
                 Ok(())
@@ -1356,6 +1367,18 @@ impl<'a> Deployer<'a> {
 
     /// Bring the provider to the desired state. Preflight runs first and a refusal changes nothing.
     pub fn reconcile(&self, desired: &Desired) -> Result<Report, DeployError> {
+        self.reconcile_with(desired, &mut |_, _| Ok(()))
+    }
+
+    /// [`Deployer::reconcile`] with a step the caller runs right before each job that runs. An `Err` from it
+    /// fails the run as that job's failure would, before the job starts, and unwinds what the run changed. A job
+    /// the run does not run (no service changed) never reaches it. `melt deploy` takes its labeled database
+    /// snapshot here (`docs/design/deploy.md`, "Snapshot before a migration").
+    pub fn reconcile_with(
+        &self,
+        desired: &Desired,
+        before_job: &mut dyn FnMut(&str, &mut Vec<String>) -> Result<(), String>,
+    ) -> Result<Report, DeployError> {
         let mut state = State::load(&self.state_path).map_err(DeployError::Io)?;
         self.preflight(desired, state.as_ref())?;
         let mut st = match state.take() {
@@ -1391,6 +1414,14 @@ impl<'a> Deployer<'a> {
                             .lines
                             .push(format!("job {n}: not run, no service changed"));
                         continue;
+                    }
+                    if let Err(why) = before_job(&n, &mut report.lines) {
+                        let e = DeployError::Failed {
+                            reason: why,
+                            rolled_back: vec![],
+                            lines: vec![],
+                        };
+                        return Err(self.unwind(&mut st, desired, e, &done, &mut report.lines));
                     }
                     if let Err(e) = self.run_job(&mut st, desired, job, jp, &mut report.lines) {
                         return Err(self.unwind(&mut st, desired, e, &done, &mut report.lines));

@@ -13,11 +13,16 @@
 //!
 //! The dump and restore connect with the role the database service's `pg` health check names, its password read
 //! from the service's mounted secret and handed to the tool through a `PGPASSFILE` that is removed afterwards.
+//!
+//! On the native provider (`provider: fastenv`) the same code takes and restores the snapshot. Only the tool runner
+//! differs ([`Tools`]): each tool is a one-shot provider job from the database's image that reaches the database
+//! by its egress name and writes to the snapshot volume, whose host directory holds the labeled snapshots. The
+//! connection comes from the `snapshot:` section's native fields, because the native provider maps no `pg` check.
 
 use std::fs;
 use std::io::Write;
 use std::os::unix::fs::{chown, OpenOptionsExt, PermissionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use melt_runtime::{HealthCheck, Mount, Network, Probe, Runtime, ServiceSpec};
 use serde_json::{json, Value};
@@ -28,8 +33,24 @@ use super::{
     Workload,
 };
 
-/// Where a tool container sees the snapshot's directory.
-const TARGET: &str = "/run/snapshot";
+/// Where a tool container sees the snapshot's directory. On the native provider the snapshot volume is mounted
+/// here, and a label's directory is `<TARGET>/<label>`.
+pub(crate) const TARGET: &str = "/run/snapshot";
+
+/// How a native deploy runs one snapshot tool: a one-shot provider job from the database's image, with the snapshot
+/// volume mounted at [`TARGET`], that must exit 0 within the section's `timeout_secs`. Built in `native_deploy.rs`.
+pub(crate) trait NativeTools {
+    /// Run `command` (a program of the database's image and its arguments) with `env` to exit 0.
+    fn run(&self, command: Vec<String>, env: Vec<(String, String)>, what: &str) -> Result<(), String>;
+    /// Whether the database service runs and its readiness probe passes, as the provider observes it.
+    fn db_healthy(&self) -> Result<bool, String>;
+}
+
+/// Who runs the snapshot's tools: the legacy launcher's runtime, or the native provider.
+pub(crate) enum Tools<'a> {
+    Legacy(&'a Runtime),
+    Native(&'a dyn NativeTools),
+}
 /// The database a restore builds before it swaps it in.
 const STAGING: &str = "melt_restore";
 /// The database a restore connects to while it drops and renames the others.
@@ -41,10 +62,14 @@ const DUMP_MAGIC: &[u8] = b"PGDMP";
 struct Db<'a> {
     snap: &'a SnapshotSpec,
     w: &'a Workload,
+    /// Where a tool reaches the database: 127.0.0.1 on the legacy host network, the service's name natively.
+    host: String,
     port: u16,
     user: String,
     database: String,
-    password_file: String,
+    /// The host file that holds the role's password.
+    password_path: PathBuf,
+    native: bool,
 }
 
 fn database(spec: &Spec) -> Result<Db<'_>, String> {
@@ -56,6 +81,24 @@ fn database(spec: &Spec) -> Result<Db<'_>, String> {
         .iter()
         .find(|w| w.name == snap.service)
         .ok_or_else(|| format!("snapshot: service {} is not in the spec", snap.service))?;
+    if let Some(n) = &snap.native {
+        let password_path = w.secrets.get(&n.password_secret).cloned().ok_or_else(|| {
+            format!(
+                "snapshot: password_secret {} is not a secret of {}",
+                n.password_secret, w.name
+            )
+        })?;
+        return Ok(Db {
+            snap,
+            w,
+            host: w.name.clone(),
+            port: n.port,
+            user: n.user.clone(),
+            database: n.database.clone(),
+            password_path,
+            native: true,
+        });
+    }
     match w.health.as_ref().map(|h| &h.probe) {
         Some(Probe::Postgres {
             port,
@@ -66,10 +109,12 @@ fn database(spec: &Spec) -> Result<Db<'_>, String> {
         }) => Ok(Db {
             snap,
             w,
+            host: "127.0.0.1".into(),
             port: *port,
             user: user.clone(),
             database: database.clone(),
-            password_file: password_file.clone(),
+            password_path: w.secrets_dir(&spec.root).join(password_file),
+            native: false,
         }),
         _ => Err(format!(
             "snapshot: service {} is not a database",
@@ -83,9 +128,9 @@ impl Db<'_> {
         self.w.user.as_deref().and_then(numeric_user)
     }
 
-    fn password(&self, root: &Path) -> Result<String, String> {
-        let path = self.w.secrets_dir(root).join(&self.password_file);
-        fs::read_to_string(&path)
+    fn password(&self) -> Result<String, String> {
+        let path = &self.password_path;
+        fs::read_to_string(path)
             .map(|p| p.trim_end().to_string())
             .map_err(|e| {
                 format!(
@@ -100,7 +145,7 @@ impl Db<'_> {
     fn conn(&self, database: &str) -> Vec<String> {
         vec![
             "-h".into(),
-            "127.0.0.1".into(),
+            self.host.clone(),
             "-p".into(),
             self.port.to_string(),
             "-U".into(),
@@ -113,6 +158,19 @@ impl Db<'_> {
 
     /// A one-shot container that runs `program` from `pg_bin` in the database's image, as the database's user, on
     /// the host network, with the snapshot directory mounted read-write and nothing else.
+    /// Where a tool sees the directory of the snapshot labeled `label`.
+    fn target(&self, label: &str) -> String {
+        if self.native {
+            format!("{TARGET}/{label}")
+        } else {
+            TARGET.to_string()
+        }
+    }
+
+    fn pgpassfile(&self, target: &str) -> Vec<(String, String)> {
+        vec![("PGPASSFILE".into(), format!("{target}/.pgpass"))]
+    }
+
     fn tool(&self, dir: &Path, program: &str, args: Vec<String>) -> ServiceSpec {
         let mut s = ServiceSpec::new(
             &self.snap.tool_name(),
@@ -121,7 +179,7 @@ impl Db<'_> {
         );
         s.entrypoint = Some(vec![format!("{}/{program}", self.snap.pg_bin)]);
         s.args = Some(args);
-        s.env = vec![("PGPASSFILE".into(), format!("{TARGET}/.pgpass"))];
+        s.env = self.pgpassfile(TARGET);
         s.network = Network::Host;
         s.read_only_root = true;
         s.user = self.w.user.clone();
@@ -136,20 +194,29 @@ impl Db<'_> {
         s
     }
 
+    /// Run one tool to exit 0. `dir` is the label's directory on the host, `target` where the tool sees it.
     fn run(
         &self,
-        rt: &Runtime,
+        tools: &Tools,
         dir: &Path,
+        target: &str,
         program: &str,
         args: Vec<String>,
         what: &str,
     ) -> Result<(), String> {
-        run_to_end(
-            rt,
-            &self.tool(dir, program, args),
-            self.snap.timeout_secs,
-            what,
-        )
+        match tools {
+            Tools::Legacy(rt) => run_to_end(
+                rt,
+                &self.tool(dir, program, args),
+                self.snap.timeout_secs,
+                what,
+            ),
+            Tools::Native(n) => {
+                let mut command = vec![format!("{}/{program}", self.snap.pg_bin)];
+                command.extend(args);
+                n.run(command, self.pgpassfile(target), what)
+            }
+        }
     }
 
     /// Write a file the tool reads, owned by the database's user and readable by nobody else.
@@ -179,7 +246,8 @@ impl Db<'_> {
     fn pgpass(&self, password: &str) -> String {
         let esc = |s: &str| s.replace('\\', "\\\\").replace(':', "\\:");
         format!(
-            "127.0.0.1:{}:*:{}:{}\n",
+            "{}:{}:*:{}:{}\n",
+            esc(&self.host),
             self.port,
             esc(&self.user),
             esc(password)
@@ -228,7 +296,7 @@ fn sha256_file(path: &Path) -> Result<(u64, String), String> {
 
 /// Take the labeled snapshot of the database before `job`, and return its label. The record (`snapshot.json`) is
 /// written only once the dump has been read back, so a label that has one is restorable.
-pub(super) fn take(rt: &Runtime, spec: &Spec, job: &str) -> Result<String, String> {
+pub(crate) fn take(tools: &Tools, spec: &Spec, job: &str) -> Result<String, String> {
     let db = database(spec)?;
     let started_ms = now_ms();
     let base = spec.snapshots_dir();
@@ -253,17 +321,18 @@ pub(super) fn take(rt: &Runtime, spec: &Spec, job: &str) -> Result<String, Strin
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))
             .map_err(|e| format!("{}: {e}", dir.display()))?;
         db.give(&dir)?;
-        db.write_private(&dir.join(".pgpass"), &db.pgpass(&db.password(&spec.root)?))?;
+        db.write_private(&dir.join(".pgpass"), &db.pgpass(&db.password()?))?;
+        let target = db.target(&label);
         let mut args = db.conn(&db.database);
-        args.extend(["-Fc".into(), "-f".into(), format!("{TARGET}/dump")]);
-        db.run(rt, &dir, "pg_dump", args, "pg_dump")?;
+        args.extend(["-Fc".into(), "-f".into(), format!("{target}/dump")]);
+        db.run(tools, &dir, &target, "pg_dump", args, "pg_dump")?;
         let toc = vec![
             "--list".into(),
             "-f".into(),
-            format!("{TARGET}/toc.txt"),
-            format!("{TARGET}/dump"),
+            format!("{target}/toc.txt"),
+            format!("{target}/dump"),
         ];
-        db.run(rt, &dir, "pg_restore", toc, "pg_restore --list")?;
+        db.run(tools, &dir, &target, "pg_restore", toc, "pg_restore --list")?;
         let dump = dir.join("dump");
         let head = fs::read(&dump).map_err(|e| format!("the dump is not readable: {e}"))?;
         if !head.starts_with(DUMP_MAGIC) {
@@ -324,6 +393,56 @@ fn literal(s: &str) -> String {
 /// `melt deploy restore <spec> <label>`. Every refusal before the database is touched is an `Err` (exit 2). A
 /// restore that fails once it has started returns exit code 1, and the database is the one it found.
 pub(super) fn restore(spec: &Spec, label: &str) -> Result<Report, String> {
+    if spec.provider.is_some() {
+        return crate::native_deploy::restore(spec, label);
+    }
+    let (db, dir) = checked(spec, label)?;
+    let hold = open_runtime(spec, true)?;
+    let rt = hold.rt();
+    let healthy =
+        observe(rt, &db.w.name).is_some_and(|o| o.health == melt_runtime::Health::Healthy);
+    if !healthy {
+        return Err(format!(
+            "snapshot: restore needs {} running and healthy. Deploy the spec first",
+            db.w.name
+        ));
+    }
+    Ok(run_restore(
+        spec,
+        &db,
+        &dir,
+        label,
+        &Tools::Legacy(rt),
+        Some(rt.tier()),
+    ))
+}
+
+/// The restore on the native provider, with the provider's own tool runner. The deploy calls it after a guarded
+/// job failed, and `melt deploy restore` calls it for a native spec.
+pub(crate) fn restore_native(
+    spec: &Spec,
+    label: &str,
+    tools: &dyn NativeTools,
+) -> Result<Report, String> {
+    let (db, dir) = checked(spec, label)?;
+    if !tools.db_healthy()? {
+        return Err(format!(
+            "snapshot: restore needs {} running and healthy. Deploy the spec first",
+            db.w.name
+        ));
+    }
+    Ok(run_restore(
+        spec,
+        &db,
+        &dir,
+        label,
+        &Tools::Native(tools),
+        None,
+    ))
+}
+
+/// Every refusal of a restore before the database is touched: the label, its record, and its dump.
+fn checked<'a>(spec: &'a Spec, label: &str) -> Result<(Db<'a>, PathBuf), String> {
     let db = database(spec)?;
     let base = spec.snapshots_dir();
     if !valid_label(label) {
@@ -368,16 +487,20 @@ pub(super) fn restore(spec: &Spec, label: &str) -> Result<Report, String> {
             "snapshot {label} is damaged: its dump does not match the sha256 recorded when it was taken"
         ));
     }
-    let hold = open_runtime(spec, true)?;
-    let rt = hold.rt();
-    let healthy =
-        observe(rt, &db.w.name).is_some_and(|o| o.health == melt_runtime::Health::Healthy);
-    if !healthy {
-        return Err(format!(
-            "snapshot: restore needs {} running and healthy. Deploy the spec first",
-            db.w.name
-        ));
-    }
+    Ok((db, dir))
+}
+
+/// Restore the checked snapshot. A legacy restore appends its outcome to `deployments.jsonl` (`tier` is set). The
+/// native provider keeps no such log, so its report is the record.
+fn run_restore(
+    spec: &Spec,
+    db: &Db,
+    dir: &Path,
+    label: &str,
+    tools: &Tools,
+    tier: Option<melt_runtime::Tier>,
+) -> Report {
+    let target = db.target(label);
 
     let mut lines = vec![format!(
         "snapshot {label}: restoring database {} of {}",
@@ -402,23 +525,23 @@ pub(super) fn restore(spec: &Spec, label: &str) -> Result<Report, String> {
             "-v".into(),
             "ON_ERROR_STOP=1".into(),
             "-f".into(),
-            format!("{TARGET}/{file}"),
+            format!("{target}/{file}"),
         ]);
         a
     };
     let result = (|| {
-        db.write_private(&dir.join(".pgpass"), &db.pgpass(&db.password(&spec.root)?))?;
+        db.write_private(&dir.join(".pgpass"), &db.pgpass(&db.password()?))?;
         db.write_private(&dir.join("prepare.sql"), &prepare)?;
         db.write_private(&dir.join("swap.sql"), &swap)?;
-        db.run(rt, &dir, "psql", psql("prepare.sql"), "restore: prepare")?;
+        db.run(tools, dir, &target, "psql", psql("prepare.sql"), "restore: prepare")?;
         let mut args = db.conn(STAGING);
         args.extend([
             "--exit-on-error".into(),
             "--single-transaction".into(),
-            format!("{TARGET}/dump"),
+            format!("{target}/dump"),
         ]);
-        db.run(rt, &dir, "pg_restore", args, "restore: pg_restore")?;
-        db.run(rt, &dir, "psql", psql("swap.sql"), "restore: swap")
+        db.run(tools, dir, &target, "pg_restore", args, "restore: pg_restore")?;
+        db.run(tools, dir, &target, "psql", psql("swap.sql"), "restore: swap")
     })();
     for f in [".pgpass", "prepare.sql", "swap.sql"] {
         let _ = fs::remove_file(dir.join(f));
@@ -426,28 +549,32 @@ pub(super) fn restore(spec: &Spec, label: &str) -> Result<Report, String> {
     let services = [db.w.name.clone()];
     match result {
         Ok(()) => {
-            log_run_with(spec, rt.tier(), "restored", &services, None, Some(label));
+            if let Some(tier) = tier {
+                log_run_with(spec, tier, "restored", &services, None, Some(label));
+            }
             lines.push(format!(
                 "database {} is back at snapshot {label}. A rollback of images and configuration is separate: run melt deploy with the release that matches it",
                 db.database
             ));
-            Ok(Report { code: 0, lines })
+            Report { code: 0, lines }
         }
         Err(e) => {
-            log_run_with(
-                spec,
-                rt.tier(),
-                "restore-failed",
-                &services,
-                Some(&e),
-                Some(label),
-            );
+            if let Some(tier) = tier {
+                log_run_with(
+                    spec,
+                    tier,
+                    "restore-failed",
+                    &services,
+                    Some(&e),
+                    Some(label),
+                );
+            }
             lines.push(format!("error: {e}"));
             lines.push(format!(
                 "database {} was not replaced: the restore builds a new database and swaps it in only at the end",
                 db.database
             ));
-            Ok(Report { code: 1, lines })
+            Report { code: 1, lines }
         }
     }
 }

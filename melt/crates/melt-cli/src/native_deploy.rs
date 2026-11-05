@@ -8,6 +8,12 @@
 //! A service that sets `scale` is not one provider service. The scheduler loop keeps `min` to `max` replicas of it,
 //! each started from the service's mapped spec (`docs/design/deploy.md`, "Worker scaling"). It is left out of the
 //! `Deployer`'s desired state and handed to `scheduler_wiring::run_scaled` instead.
+//!
+//! Three legacy steps have a native form here (`docs/design/deploy.md`, "Native replacements"). A `snapshot:`
+//! section takes the labeled database snapshot before the first guarded job that runs, with the legacy code in
+//! `deploy/snapshot.rs` and provider jobs as its tools, and a guarded job that fails restores it. A job with
+//! `run_once: true` is skipped when the deployment record shows it ran to exit 0. A `layout` is imported into the
+//! node registry named by `fastenv.registry`, and the provider pulls it from there by digest.
 
 use std::fs;
 use std::path::PathBuf;
@@ -16,20 +22,22 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use fastenv::backend::{
-    Credentials, DeploymentId, FileMount, ImageRef as WireImage, Limits, NetworkSpec,
-    ReadinessProbe, ServiceSpec as WireSpec, UnixTransport, VolumeMount, WireBackend,
-    PROTOCOL_VERSION,
+    Backend, Credentials, DeploymentId, FileMount, HealthState, ImageRef as WireImage, Lifecycle,
+    Limits, NetworkSpec, ReadinessProbe, Scope, ServiceId, ServiceSpec as WireSpec, UnixTransport,
+    VolumeMount, WireBackend, PROTOCOL_VERSION,
 };
 use melt_runtime::native::{
     Action, DeployError, Deployer, Desired, DesiredJob, DesiredService, Options, ProviderKind,
     RollbackClaim, RunStep, Selection, State,
 };
+use melt_runtime::native_job::{JobExit, JobHost, JobPhase, JobSpec, NativeJobs, SourceMount};
 use melt_runtime::scheduler_controller::{ScaleConfig, TickReport};
 use melt_runtime::scheduler_launcher::{OrphanFinding, OrphanPolicy};
 use melt_runtime::Probe;
 use sha2::{Digest, Sha256};
 
 use crate::deploy::plan::{refused, Reach};
+use crate::deploy::snapshot::{self, NativeTools, Tools};
 use crate::deploy::{Report, Spec, Step, Workload};
 use crate::scheduler_wiring::{
     ProductionDeps, RecordingBackend, ScaleDeps, SeenIncarnations, WireConfig,
@@ -43,14 +51,51 @@ const MIB: u64 = 1 << 20;
 /// Where a secret file appears in a native job, as on the legacy launcher.
 pub const SECRETS_DIR: &str = "/run/secrets";
 
-/// Map one service to a version 1 spec, or name every field that has no mapping.
-pub fn map_workload(w: &Workload, tier: &str) -> Result<WireSpec, Vec<String>> {
-    map_as(w, tier, "services")
+/// The `name[:port]` of a node registry given as `http://name[:port]`. Anything else is refused by name: another
+/// scheme, a path, a user, an empty host or a bad port. The same rule as the test helpers' `FORGE_OCI_REGISTRY`.
+pub(crate) fn registry_host(value: &str) -> Result<&str, String> {
+    let refuse = |why: &str| format!("{value:?} is refused: {why}; it must be http://name[:port]");
+    let host = value
+        .strip_prefix("http://")
+        .ok_or_else(|| refuse("the scheme is not http://"))?;
+    let (name, port) = match host.rsplit_once(':') {
+        Some((n, p)) => (n, Some(p)),
+        None => (host, None),
+    };
+    if name.is_empty() {
+        return Err(refuse("it names no host"));
+    }
+    if !name
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_')
+    {
+        return Err(refuse("the host is not a plain name"));
+    }
+    if let Some(p) = port {
+        if p.is_empty() || p.parse::<u16>().is_err() {
+            return Err(refuse("the port is not a number from 0 to 65535"));
+        }
+    }
+    Ok(host)
+}
+
+/// The node registry host of a native spec, when it names one.
+fn node_of(spec: &Spec) -> Option<&str> {
+    spec.fastenv
+        .as_ref()
+        .and_then(|c| c.registry.as_deref())
+        .and_then(|r| registry_host(r).ok())
+}
+
+/// Map one service to a version 1 spec, or name every field that has no mapping. `node` is the node registry a
+/// `layout` is imported into (`fastenv.registry`).
+pub fn map_workload(w: &Workload, tier: &str, node: Option<&str>) -> Result<WireSpec, Vec<String>> {
+    map_as(w, tier, "services", node)
 }
 
 /// Map one job to a version 1 spec. A job is a provider service expected to exit 0 by itself within
 /// `timeout_secs`, which is also its provider deadline.
-pub fn map_job(w: &Workload, tier: &str) -> Result<WireSpec, Vec<String>> {
+pub fn map_job(w: &Workload, tier: &str, node: Option<&str>) -> Result<WireSpec, Vec<String>> {
     let mut no = Vec::new();
     if w.volumes_of.is_some() {
         no.push(format!(
@@ -60,11 +105,11 @@ pub fn map_job(w: &Workload, tier: &str) -> Result<WireSpec, Vec<String>> {
     }
     if w.skip_if_exists.is_some() {
         no.push(format!(
-            "jobs.{}.skip_if_exists: it reads a host path, and a native volume is not on the host",
+            "jobs.{}.skip_if_exists: it reads a host path, and a native volume is not on the host. Use run_once: true, which reads the native deployment record (deploy.md, \"Native replacements\")",
             w.name
         ));
     }
-    match map_as(w, tier, "jobs") {
+    match map_as(w, tier, "jobs", node) {
         Ok(mut spec) if no.is_empty() => {
             spec.limits.wall_clock_secs = Some(w.timeout_secs);
             Ok(spec)
@@ -105,19 +150,27 @@ fn secret_files(w: &Workload, section: &str, no: &mut Vec<String>) -> Vec<FileMo
     out
 }
 
-fn map_as(w: &Workload, tier: &str, section: &str) -> Result<WireSpec, Vec<String>> {
+fn map_as(
+    w: &Workload,
+    tier: &str,
+    section: &str,
+    node: Option<&str>,
+) -> Result<WireSpec, Vec<String>> {
     let mut no = Vec::new();
     let files = secret_files(w, section, &mut no);
     let mut refuse =
         |field: &str, why: &str| no.push(format!("{section}.{}.{field}: {why}", w.name));
-    if w.layout.is_some() {
+    if w.layout.is_some() && node.is_none() {
         refuse(
             "layout",
-            "a local layout import has no native mapping; the provider pulls by digest",
+            "a native layout is imported into the node registry, and fastenv.registry names none",
         );
     }
     if w.user.is_some() {
-        refuse("user", "the native provider chooses the job's identity");
+        refuse(
+            "user",
+            "the native provider chooses the identity from the profile. Drop user and name the profile whose identity the workload needs (deploy.md, \"Native replacements\")",
+        );
     }
     if !w.ports.is_empty() {
         refuse("ports", "port confinement is a legacy unprivileged-tier field; use ingress and egress endpoints");
@@ -160,6 +213,11 @@ fn map_as(w: &Workload, tier: &str, section: &str) -> Result<WireSpec, Vec<Strin
         return Err(no);
     };
     let repository = match (image.registry(), image.repository()) {
+        // An imported layout is pulled from the node registry, under the image's own repository path.
+        (_, Some(p)) if w.layout.is_some() => match node {
+            Some(n) => format!("{n}/{p}"),
+            None => return Err(no),
+        },
         (Some(r), Some(p)) => format!("{r}/{p}"),
         (None, Some(p)) => p.to_string(),
         _ => {
@@ -220,8 +278,9 @@ pub fn desired(spec: &Spec) -> Result<Desired, Vec<String>> {
     };
     let mut refusals = Vec::new();
     let mut jobs = Vec::new();
+    let node = node_of(spec);
     for w in &spec.jobs {
-        match map_job(w, &tier) {
+        match map_job(w, &tier, node) {
             Ok(s) => jobs.push(DesiredJob {
                 name: w.name.clone(),
                 spec: s,
@@ -243,7 +302,7 @@ pub fn desired(spec: &Spec) -> Result<Desired, Vec<String>> {
     };
     let mut services = Vec::new();
     for w in &spec.services {
-        match map_workload(w, &tier) {
+        match map_workload(w, &tier, node) {
             // A scaled service's replicas are started by the scheduler loop, never by the deployer.
             Ok(_) if w.native.scale.is_some() => {}
             Ok(s) => services.push(DesiredService {
@@ -402,7 +461,7 @@ pub fn wire_configs(spec: &Spec) -> Result<Vec<WireConfig>, Vec<String>> {
             refusals.push(format!("services.{}.scale: {e}", w.name));
             continue;
         }
-        match map_workload(w, tier) {
+        match map_workload(w, tier, node_of(spec)) {
             Ok(template) => out.push(WireConfig {
                 selection: selection.clone(),
                 scale,
@@ -483,8 +542,210 @@ fn options(spec: &Spec) -> Options {
     }
 }
 
+/// A deliberate fault for the defeat runs. `None` in every real use.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum NativeDefeat {
+    #[default]
+    None,
+    /// Run the guarded job without taking the snapshot first.
+    SkipSnapshot,
+    /// Run a `run_once` job whatever the deployment record says.
+    IgnoreRunOnce,
+}
+
+/// Drop every `run_once` job the deployment record shows ran to exit 0, from the jobs and the run order, and
+/// return their names. It reads the record only, never a host path.
+fn skip_run_once(spec: &Spec, want: &mut Desired, state: Option<&State>) -> Vec<String> {
+    let Some(st) = state else {
+        return Vec::new();
+    };
+    let done: Vec<String> = spec
+        .jobs
+        .iter()
+        .filter(|w| w.native.run_once && st.job_ran_to_exit_0(&w.name))
+        .map(|w| w.name.clone())
+        .collect();
+    want.jobs.retain(|j| !done.contains(&j.name));
+    want.order
+        .retain(|s| !matches!(s, RunStep::Job(n) if done.contains(n)));
+    done
+}
+
+/// Import every `layout` of the spec into the node registry, so the provider pulls each image by its digest.
+fn import_layouts(spec: &Spec) -> Result<Vec<String>, String> {
+    let Some(node) = node_of(spec) else {
+        return Ok(Vec::new());
+    };
+    let registry = melt_runtime::Registry::new(node, melt_runtime::Trust::PlainHttp)
+        .map_err(|e| format!("node registry {node}: {e}"))?;
+    let mut lines = Vec::new();
+    for w in spec.jobs.iter().chain(&spec.services) {
+        let Some(dir) = &w.layout else { continue };
+        let image = melt_runtime::ImageRef::parse(&w.image).map_err(|e| e.to_string())?;
+        let repository = image
+            .repository()
+            .ok_or_else(|| format!("{}: image names no repository", w.name))?;
+        registry
+            .push_layout(dir, repository, image.digest())
+            .map_err(|e| {
+                format!(
+                    "{}: import of layout {} into the node registry {node} failed: {e}",
+                    w.name,
+                    dir.display()
+                )
+            })?;
+        lines.push(format!(
+            "{}: imported layout {} into the node registry as {node}/{repository}@{}",
+            w.name,
+            dir.display(),
+            image.digest()
+        ));
+    }
+    Ok(lines)
+}
+
+/// The snapshot's tool jobs on the native provider. Each tool is a fresh one-shot provider job named after the
+/// tool container, from the database's image and profile, with egress to the database and the snapshot volume
+/// mounted at the tool's target. It is removed once it ended, so the next tool of the same name can run.
+struct ProviderTools<'a> {
+    spec: &'a Spec,
+    image: WireImage,
+    profile: String,
+    db: String,
+    volume: String,
+    memory_bytes: u64,
+}
+
+impl<'a> ProviderTools<'a> {
+    fn new(spec: &'a Spec) -> Result<ProviderTools<'a>, String> {
+        let snap = spec.snapshot.as_ref().ok_or("this spec has no snapshot section")?;
+        let n = snap
+            .native
+            .as_ref()
+            .ok_or("snapshot: the native fields are missing")?;
+        let w = spec
+            .services
+            .iter()
+            .find(|w| w.name == snap.service)
+            .ok_or_else(|| format!("snapshot: service {} is not in the spec", snap.service))?;
+        let tier = spec.tier.clone().unwrap_or_default();
+        let mapped = map_workload(w, &tier, node_of(spec)).map_err(|e| e.join("; "))?;
+        Ok(ProviderTools {
+            spec,
+            image: mapped.image,
+            profile: mapped.profile,
+            db: w.name.clone(),
+            volume: n.volume.clone(),
+            memory_bytes: mapped.limits.memory_bytes.unwrap_or(256 * MIB),
+        })
+    }
+
+    fn jobs(&self, what: &str) -> Result<NativeJobs, String> {
+        let c = self.spec.fastenv.as_ref().ok_or("fastenv: section missing")?;
+        NativeJobs::connect(
+            &c.socket,
+            &c.token_file,
+            &c.deployment,
+            &session_id(&c.deployment, what),
+        )
+    }
+}
+
+impl NativeTools for ProviderTools<'_> {
+    fn run(&self, command: Vec<String>, env: Vec<(String, String)>, what: &str) -> Result<(), String> {
+        let snap = self.spec.snapshot.as_ref().expect("checked in new");
+        let id = snap.tool_name();
+        let jobs = self.jobs(what)?;
+        let job = JobSpec {
+            id: id.clone(),
+            image_repository: self.image.repository.clone(),
+            image_digest: self.image.digest.clone(),
+            command,
+            env: env.into_iter().collect(),
+            profile: self.profile.clone(),
+            credentials_mode: "none".into(),
+            egress: vec![self.db.clone()],
+            memory_bytes: self.memory_bytes,
+            cpus: None,
+            pids: None,
+            wall_clock_secs: snap.timeout_secs,
+            source_mount: None,
+            output_mount: Some(SourceMount {
+                volume: self.volume.clone(),
+                path: snapshot::TARGET.into(),
+            }),
+        };
+        let inc = jobs
+            .start(&job)
+            .map_err(|e| format!("{what}: {e}"))?
+            .incarnation;
+        // The provider kills it at `wall_clock_secs`. This client waits a little past that for the exit.
+        let until = std::time::Instant::now() + Duration::from_secs(snap.timeout_secs + 10);
+        let outcome = loop {
+            let o = jobs.observe(&id).map_err(|e| format!("{what}: {e}"))?;
+            if o.incarnation.as_deref() == Some(inc.as_str()) {
+                match (o.phase, o.exit) {
+                    (JobPhase::Exited | JobPhase::Removed, Some(JobExit::Code(0))) => break Ok(()),
+                    (JobPhase::Exited | JobPhase::Removed, e) => {
+                        break Err(format!("{what} ended with {e:?}"))
+                    }
+                    (JobPhase::Failed, _) => {
+                        break Err(format!(
+                            "{what} failed: {}",
+                            o.note.unwrap_or_else(|| "no reason given".into())
+                        ))
+                    }
+                    (JobPhase::Uncertain, _) => {
+                        return Err(format!(
+                            "{what}: the provider cannot say whether incarnation {inc} still runs"
+                        ))
+                    }
+                    _ => {}
+                }
+            }
+            if std::time::Instant::now() >= until {
+                let _ = jobs.stop(&id, &inc, 0);
+                break Err(format!(
+                    "{what} did not exit within {} s and was stopped",
+                    snap.timeout_secs
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        let _ = jobs.remove_ended(&id, &inc);
+        outcome
+    }
+
+    fn db_healthy(&self) -> Result<bool, String> {
+        let backend = connect(self.spec)?;
+        let c = self.spec.fastenv.as_ref().ok_or("fastenv: section missing")?;
+        let scope = Scope {
+            deployment_id: DeploymentId::parse(&c.deployment).map_err(|e| e.to_string())?,
+            service_id: ServiceId::parse(&self.db).map_err(|e| e.to_string())?,
+        };
+        let snap = backend
+            .snapshot(&scope)
+            .map_err(|e| format!("snapshot of {}: {e}", self.db))?;
+        Ok(snap.services.iter().any(|v| {
+            v.scope == scope && v.lifecycle == Lifecycle::Running && v.health == HealthState::Healthy
+        }))
+    }
+}
+
+/// `melt deploy restore <spec> <label>` on a native spec: the legacy restore, with provider jobs as its tools.
+pub fn restore(spec: &Spec, label: &str) -> Result<Report, String> {
+    let tools = ProviderTools::new(spec)?;
+    snapshot::restore_native(spec, label, &tools)
+}
+
 pub fn deploy(spec: &Spec) -> Result<Report, String> {
-    let want = match desired(spec) {
+    deploy_with(spec, NativeDefeat::None)
+}
+
+#[doc(hidden)]
+pub fn deploy_with(spec: &Spec, defeat: NativeDefeat) -> Result<Report, String> {
+    let mut want = match desired(spec) {
         Ok(d) => d,
         Err(rs) => {
             let mut lines: Vec<String> = rs.into_iter().map(|r| format!("refused: {r}")).collect();
@@ -502,14 +763,45 @@ pub fn deploy(spec: &Spec) -> Result<Report, String> {
         }
     }
     let backend = connect(spec)?;
+    let path = State::path_for(&spec.root, &want.deployment);
+    let state = State::load(&path)?;
+    let mut lines = if defeat == NativeDefeat::IgnoreRunOnce {
+        Vec::new()
+    } else {
+        skip_run_once(spec, &mut want, state.as_ref())
+            .iter()
+            .map(|n| format!("job {n}: skipped, run_once and the deployment record shows it ran to exit 0"))
+            .collect()
+    };
+    if !want.services.is_empty() {
+        // Refuse before the layouts are imported, so a refused spec sends nothing anywhere.
+        match Deployer::new(&backend, path, options(spec)).preflight(&want, state.as_ref()) {
+            Ok(_) => {}
+            Err(DeployError::Refused(rs)) => {
+                return Ok(refused(rs.iter().map(|r| r.to_string()).collect()))
+            }
+            Err(DeployError::Drift(m)) => return Ok(refused(vec![m])),
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    match import_layouts(spec) {
+        Ok(mut l) => lines.append(&mut l),
+        Err(e) => {
+            lines.push(format!("error: {e}"));
+            lines.push("nothing was changed".into());
+            return Ok(Report { code: 1, lines });
+        }
+    }
     let mut report = if want.services.is_empty() {
         Report {
             code: 0,
             lines: Vec::new(),
         }
     } else {
-        reconcile(spec, &backend, &want)?
+        reconcile_guarded(spec, &backend, &want, defeat)?
     };
+    lines.append(&mut report.lines);
+    report.lines = lines;
     if !scaled || report.code != 0 {
         return Ok(report);
     }
@@ -568,7 +860,7 @@ pub fn deploy(spec: &Spec) -> Result<Report, String> {
 /// workload. It sends no mutation and writes no file (`crate::deploy::plan`). `reach` is the defeat run's switch:
 /// `Apply` runs the deploy's reconcile instead of its preflight.
 pub fn plan(spec: &Spec, reach: Reach) -> Result<Report, String> {
-    let want = match desired(spec) {
+    let mut want = match desired(spec) {
         Ok(d) => d,
         Err(rs) => return Ok(refused(rs)),
     };
@@ -584,6 +876,7 @@ pub fn plan(spec: &Spec, reach: Reach) -> Result<Report, String> {
     }
     let path = State::path_for(&spec.root, &want.deployment);
     let state = State::load(&path)?;
+    let skipped = skip_run_once(spec, &mut want, state.as_ref());
     let d = Deployer::new(&backend, path, options(spec));
     let preflight = d
         .preflight(&want, state.as_ref())
@@ -602,6 +895,9 @@ pub fn plan(spec: &Spec, reach: Reach) -> Result<Report, String> {
         "plan for release {} on the native provider fastenv, tier {}. Nothing was changed.",
         spec.release, want.tier
     )];
+    lines.extend(skipped.iter().map(|n| {
+        format!("job {n}: keep (not run, run_once and the deployment record shows it ran to exit 0)")
+    }));
     for step in want.steps() {
         lines.push(match step {
             RunStep::Service(n) => {
@@ -700,7 +996,55 @@ fn reconcile(
 ) -> Result<Report, String> {
     let path = State::path_for(&spec.root, &want.deployment);
     let d = Deployer::new(backend, path, options(spec));
-    Ok(match d.reconcile(want) {
+    report_of(d.reconcile(want))
+}
+
+/// The deploy's reconcile. With `snapshot:`, the first guarded job that runs is preceded by the labeled snapshot,
+/// taken by the legacy code with provider jobs as its tools. A snapshot that cannot be taken fails the run before
+/// the job starts. A run that fails after the snapshot restores it, once the run is unwound.
+fn reconcile_guarded(
+    spec: &Spec,
+    backend: &WireBackend<UnixTransport>,
+    want: &Desired,
+    defeat: NativeDefeat,
+) -> Result<Report, String> {
+    let Some(snap) = &spec.snapshot else {
+        return reconcile(spec, backend, want);
+    };
+    let tools = ProviderTools::new(spec)?;
+    let path = State::path_for(&spec.root, &want.deployment);
+    let d = Deployer::new(backend, path, options(spec));
+    let mut taken: Option<String> = None;
+    let result = d.reconcile_with(want, &mut |job, lines| {
+        if taken.is_some() || !snap.before.iter().any(|b| b == job) {
+            return Ok(());
+        }
+        if defeat == NativeDefeat::SkipSnapshot {
+            return Ok(());
+        }
+        let label = snapshot::take(&Tools::Native(&tools), spec, job)?;
+        lines.push(format!(
+            "snapshot {label}: taken before job {job}. Restore it with: melt deploy restore <spec.yaml> {label}"
+        ));
+        taken = Some(label);
+        Ok(())
+    });
+    let failed = matches!(result, Err(DeployError::Failed { .. }));
+    let mut report = report_of(result)?;
+    if let (true, Some(label)) = (failed, &taken) {
+        // The run is unwound. The database comes back to the snapshot taken before the guarded job.
+        match snapshot::restore_native(spec, label, &tools) {
+            Ok(r) => report.lines.extend(r.lines),
+            Err(e) => report.lines.push(format!(
+                "error: snapshot {label} was not restored: {e}. Restore it with: melt deploy restore <spec.yaml> {label}"
+            )),
+        }
+    }
+    Ok(report)
+}
+
+fn report_of(result: Result<melt_runtime::native::Report, DeployError>) -> Result<Report, String> {
+    Ok(match result {
         Ok(r) => Report {
             code: 0,
             lines: r.lines,

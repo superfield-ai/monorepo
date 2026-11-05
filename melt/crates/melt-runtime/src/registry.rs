@@ -226,6 +226,125 @@ impl ImageStore {
     }
 }
 
+/// The default media type of a pushed manifest that does not name its own.
+const OCI_MANIFEST: &str = "application/vnd.oci.image.manifest.v1+json";
+
+impl Registry {
+    /// Push one image of a local OCI image layout to this registry under `repository`, by digest: every blob the
+    /// image names, then its manifest (and, for an index, each child manifest first, then the index). Every blob
+    /// is read from `<dir>/blobs/sha256/<hex>` and checked against its digest before it is sent, so a tampered
+    /// layout pushes nothing under a wrong name. A blob the registry already holds is not sent again. No tag is
+    /// ever written: the image is reached by `repository@digest` only. Used by a native `melt deploy` to import a
+    /// `layout` into the node registry (`docs/design/deploy.md`, "Native replacements").
+    pub fn push_layout(&self, dir: &std::path::Path, repository: &str, digest: &Digest) -> Result<()> {
+        if !dir.join("oci-layout").is_file() {
+            return Err(Error::Invalid(format!(
+                "{} is not an OCI image layout (no oci-layout file)",
+                dir.display()
+            )));
+        }
+        self.push_manifest(dir, repository, digest, 0)
+    }
+
+    fn layout_blob(dir: &std::path::Path, digest: &Digest) -> Result<Vec<u8>> {
+        let p = dir.join("blobs/sha256").join(digest.hex());
+        let bytes = std::fs::read(&p).map_err(|e| {
+            Error::NotFound(format!(
+                "blob {digest} is not in the layout at {}: {e}",
+                dir.display()
+            ))
+        })?;
+        if &Digest::of(&bytes) != digest {
+            return Err(Error::Invalid(format!(
+                "blob {digest} in the layout at {} does not match its digest",
+                dir.display()
+            )));
+        }
+        Ok(bytes)
+    }
+
+    fn push_manifest(
+        &self,
+        dir: &std::path::Path,
+        repository: &str,
+        digest: &Digest,
+        depth: u8,
+    ) -> Result<()> {
+        if depth > 2 {
+            return Err(Error::Invalid(format!("{digest}: an index nests too deep")));
+        }
+        let bytes = Self::layout_blob(dir, digest)?;
+        let v: serde_json::Value = serde_json::from_slice(&bytes)
+            .map_err(|e| Error::Invalid(format!("manifest {digest} is not JSON: {e}")))?;
+        let digest_of = |d: &serde_json::Value| -> Result<Digest> {
+            let text = d
+                .get("digest")
+                .and_then(|x| x.as_str())
+                .ok_or_else(|| Error::Invalid(format!("manifest {digest}: a descriptor names no digest")))?;
+            Digest::parse(text).map_err(|e| Error::Invalid(format!("manifest {digest}: {e}")))
+        };
+        if let Some(children) = v.get("manifests").and_then(|m| m.as_array()) {
+            for c in children {
+                self.push_manifest(dir, repository, &digest_of(c)?, depth + 1)?;
+            }
+        } else {
+            let config = v
+                .get("config")
+                .ok_or_else(|| Error::Invalid(format!("manifest {digest} has no config")))?;
+            let mut blobs = vec![digest_of(config)?];
+            for l in v.get("layers").and_then(|l| l.as_array()).into_iter().flatten() {
+                blobs.push(digest_of(l)?);
+            }
+            for b in &blobs {
+                self.push_blob(dir, repository, b)?;
+            }
+        }
+        let media = v
+            .get("mediaType")
+            .and_then(|m| m.as_str())
+            .unwrap_or(OCI_MANIFEST)
+            .to_string();
+        let url = format!("{}/v2/{repository}/manifests/{digest}", self.base);
+        self.agent
+            .put(&url)
+            .set("Content-Type", &media)
+            .send_bytes(&bytes)
+            .map_err(|e| Error::Registry(format!("PUT {url}: {e}")))?;
+        Ok(())
+    }
+
+    fn push_blob(&self, dir: &std::path::Path, repository: &str, digest: &Digest) -> Result<()> {
+        let head = format!("{}/v2/{repository}/blobs/{digest}", self.base);
+        if self.agent.head(&head).call().is_ok() {
+            return Ok(());
+        }
+        let bytes = Self::layout_blob(dir, digest)?;
+        let start = format!("{}/v2/{repository}/blobs/uploads/", self.base);
+        let resp = self
+            .agent
+            .post(&start)
+            .call()
+            .map_err(|e| Error::Registry(format!("POST {start}: {e}")))?;
+        let location = resp
+            .header("Location")
+            .ok_or_else(|| Error::Registry(format!("POST {start}: no Location in the answer")))?
+            .to_string();
+        let mut url = if location.starts_with("http://") || location.starts_with("https://") {
+            location
+        } else {
+            format!("{}{location}", self.base)
+        };
+        url.push(if url.contains('?') { '&' } else { '?' });
+        url.push_str(&format!("digest={digest}"));
+        self.agent
+            .put(&url)
+            .set("Content-Type", "application/octet-stream")
+            .send_bytes(&bytes)
+            .map_err(|e| Error::Registry(format!("PUT {url}: {e}")))?;
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::parse_challenge;

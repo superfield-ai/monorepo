@@ -567,6 +567,14 @@ impl NativeJobs {
         self.send(&env).map(|_| ())
     }
 
+    /// Remove the exact incarnation of a job that ended, so the next job of the same name can be created. A job
+    /// still alive is refused by the provider and stays as it is.
+    pub fn remove_ended(&self, id: &str, incarnation: &str) -> Result<(), JobError> {
+        let inc = fastenv::backend::IncarnationId::parse(incarnation)
+            .map_err(|e| JobError::Failed(e.to_string()))?;
+        self.remove_wire(id, &inc)
+    }
+
     fn wire_spec(&self, job: &JobSpec) -> ServiceSpec {
         #[allow(unused_mut)]
         let mut profile = job.profile.clone();
