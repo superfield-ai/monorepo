@@ -25,7 +25,9 @@ use rig_core::providers::anthropic::{AnthropicConfig, Messages};
 use rig_core::wire::{decode_reply, Body, Mode, Wire, WireFrame};
 
 use crate::accounting::Usage;
-use crate::document::{DocumentMediaType, DocumentSource, MESSAGES_DOCUMENT_LIMITS};
+use crate::document::{
+    DocumentLimits, DocumentMediaType, DocumentSource, MESSAGES_DOCUMENT_LIMITS,
+};
 use crate::error::InferenceError;
 use crate::provider::{Auth, Capabilities, Decoded, Provider, WireRequest};
 use crate::request::{InferenceRequest, RequestMode};
@@ -37,14 +39,24 @@ const KEY_HEADER: &str = "x-api-key";
 #[derive(Debug, Clone)]
 pub struct RigProvider {
     wire: Messages,
+    document_limits: DocumentLimits,
 }
 
 impl RigProvider {
-    /// The Anthropic Messages codec for `model`. The base URL is the client's, so rig's own is never used.
+    /// The Anthropic Messages codec for `model`. The base URL is the client's, so rig's own is never used. Its base64
+    /// document limits are `MESSAGES_DOCUMENT_LIMITS` until [`RigProvider::with_document_limits`] sets others.
     pub fn anthropic(model: &str) -> RigProvider {
         RigProvider {
             wire: AnthropicConfig::new("").completion(model),
+            document_limits: MESSAGES_DOCUMENT_LIMITS,
         }
+    }
+
+    /// This model's base64 document limits, such as the larger page limit a long-context model accepts.
+    /// `capabilities()` reports them, and the client checks every request against them.
+    pub fn with_document_limits(mut self, limits: DocumentLimits) -> RigProvider {
+        self.document_limits = limits;
+        self
     }
 
     fn to_rig(req: &InferenceRequest) -> Result<CompletionRequest, InferenceError> {
@@ -129,7 +141,7 @@ impl Provider for RigProvider {
             structured: true,
             citations: false,
             batches: true,
-            base64_documents: Some(MESSAGES_DOCUMENT_LIMITS),
+            base64_documents: Some(self.document_limits),
         }
     }
 
