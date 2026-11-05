@@ -81,6 +81,11 @@ pub const OP_PAYLOAD: &str = "worker.payload";
 pub const OP_PAYLOAD_READ: &str = "worker.payload_read";
 /// Spans and logs from a worker into the app's telemetry sink (`crate::telemetry`). Buffered and bounded.
 pub const OP_TELEMETRY: &str = "worker.telemetry";
+/// Controller calls that bind and unbind a scaled replica's certificate (`melt-deploy-scaled-worker-credentials`).
+/// The scheduler issues each replica incarnation a certificate and enrolls its fingerprint before the replica
+/// starts, and revokes it once that incarnation is stopped. See `docs/design/scheduler.md`, "Replica credentials".
+pub const OP_ENROLL: &str = "worker.enroll";
+pub const OP_REVOKE: &str = "worker.revoke";
 
 /// Every built-in op. An app op may not take one of these names.
 pub const BUILT_IN_OPS: &[&str] = &[
@@ -102,6 +107,8 @@ pub const BUILT_IN_OPS: &[&str] = &[
     OP_PAYLOAD,
     OP_PAYLOAD_READ,
     OP_TELEMETRY,
+    OP_ENROLL,
+    OP_REVOKE,
 ];
 
 /// Name prefixes kept for Melt's own ops, present and future. An app op may not start with one.
@@ -802,6 +809,8 @@ impl WorkerApiHandler {
             OP_FAIL => self.handle_fail(&peer, &scope, &req),
             OP_AUDIT => self.handle_audit(&peer, &scope, &req),
             OP_TELEMETRY => self.handle_telemetry(&peer, &scope, &req),
+            OP_ENROLL => self.handle_enroll(&peer, &scope, &req),
+            OP_REVOKE => self.handle_revoke(&peer, &scope, &req),
             OP_PAYLOAD | OP_PAYLOAD_READ => json_response(
                 400,
                 json!({ "error": "streamed_op", "message": "payload operations are streamed" }),
@@ -1162,6 +1171,124 @@ impl WorkerApiHandler {
         match self.queue.idle_workers(&scope.agent_type, idle, stale) {
             Ok(ids) => json_response(200, json!({ "workers": ids })),
             Err(e) => map_queue_error(e),
+        }
+    }
+
+    /// The certificate fingerprint a controller names in `worker.enroll` or `worker.revoke`: 64 lowercase hex,
+    /// the shape `melt_quic::Identity::fingerprint` gives.
+    fn named_fingerprint(&self, req: &Value) -> Result<String, (u16, Vec<u8>)> {
+        let fp = str_field(req, "fingerprint");
+        if fp.len() == 64
+            && fp
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            Ok(fp)
+        } else {
+            Err(self.reject(
+                400,
+                "invalid_fingerprint",
+                "fingerprint must be 64 lowercase hex characters",
+            ))
+        }
+    }
+
+    /// `worker.enroll`: an enrolled controller of the target's tenant binds a fresh replica certificate to
+    /// `(tenant, agent_type, worker_id, incarnation)`. It is refused for a fingerprint already bound to a
+    /// controller or to another worker binding, and for a worker ID currently bound under another tenant or agent
+    /// type. Repeating the same enrollment is a no-op. A new incarnation under a worker ID supersedes the old one,
+    /// whose certificate is then refused as `stale_incarnation`.
+    fn handle_enroll(&self, peer: &Peer, scope: &WorkerBinding, req: &Value) -> (u16, Vec<u8>) {
+        if scope.worker_id.is_empty()
+            || scope.worker_id.len() > 128
+            || scope.incarnation.is_empty()
+            || scope.incarnation.len() > 128
+        {
+            return self.reject(
+                400,
+                "invalid_worker_scope",
+                "worker_id and incarnation are required",
+            );
+        }
+        if let Err(resp) = self.authorize_controller_scope(peer, scope) {
+            return resp;
+        }
+        let fp = match self.named_fingerprint(req) {
+            Ok(fp) => fp,
+            Err(resp) => return resp,
+        };
+        if self
+            .controllers_by_peer
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains_key(&fp)
+        {
+            return self.reject(
+                409,
+                "fingerprint_in_use",
+                "the certificate is enrolled as a controller",
+            );
+        }
+        if let Some(bound) = self
+            .workers_by_peer
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&fp)
+        {
+            if bound != scope {
+                return self.reject(
+                    409,
+                    "fingerprint_in_use",
+                    "the certificate is enrolled for another worker binding",
+                );
+            }
+        }
+        if let Some(current) = self
+            .workers_by_id
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&scope.worker_id)
+        {
+            if current.tenant != scope.tenant || current.agent_type != scope.agent_type {
+                return self.reject(
+                    403,
+                    "worker_binding_mismatch",
+                    "the worker id is bound under another tenant or agent type",
+                );
+            }
+        }
+        self.enroll_worker(fp, scope.clone());
+        json_response(200, json!({ "enrolled": true }))
+    }
+
+    /// `worker.revoke`: an enrolled controller of the target's tenant removes a replica certificate's binding.
+    /// The fingerprint must be bound to exactly the named target, so a controller cannot revoke another tenant's
+    /// worker. A fingerprint bound to nothing is answered `revoked: false`, so a retry after a lost reply is safe.
+    fn handle_revoke(&self, peer: &Peer, scope: &WorkerBinding, req: &Value) -> (u16, Vec<u8>) {
+        if let Err(resp) = self.authorize_controller_scope(peer, scope) {
+            return resp;
+        }
+        let fp = match self.named_fingerprint(req) {
+            Ok(fp) => fp,
+            Err(resp) => return resp,
+        };
+        let bound = self
+            .workers_by_peer
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&fp)
+            .cloned();
+        match bound {
+            None => json_response(200, json!({ "revoked": false })),
+            Some(b) if &b != scope => self.reject(
+                403,
+                "worker_binding_mismatch",
+                "the certificate is not enrolled for this worker binding",
+            ),
+            Some(_) => {
+                self.revoke_worker_peer(&fp);
+                json_response(200, json!({ "revoked": true }))
+            }
         }
     }
 

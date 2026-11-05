@@ -47,6 +47,12 @@ flate2 = "1"
 tar = "0.4"
 serde_json = "1"
 serde-saphyr = "1.3.0"
+# Signs one client certificate per scaled replica incarnation with the spec's worker CA
+# (`replica_credentials.rs`, feature melt-deploy-scaled-worker-credentials). Certificate generation is bought,
+# never written ("Buy versus build", step 5); the version and features the workspace already pins, plus
+# `x509-parser` to read the CA certificate it signs under.
+rcgen = { version = "0.14", default-features = false, features = ["ring", "pem", "x509-parser"] }
+getrandom = "0.4.3"
 
 
 [dev-dependencies]

@@ -8,7 +8,8 @@ provider: fastenv
 tier: grant
 fastenv: {socket: "@ROOT@/fastenv.sock", token_file: "@ROOT@/fastenv.token", deployment: typical}
 queue_api: {address: "127.0.0.1:7443", server_name: api.internal, tenant: typical,
-            ca_file: "@ROOT@/ca.pem", cert_file: "@ROOT@/ctl.pem", key_file: "@ROOT@/ctl.key"}
+            ca_file: "@ROOT@/ca.pem", cert_file: "@ROOT@/ctl.pem", key_file: "@ROOT@/ctl.key",
+            worker_ca_file: "@ROOT@/ca.pem", worker_ca_key_file: "@ROOT@/ca.key"}
 runtime:
   root: "@ROOT@/melt"
   cgroup: /sys/fs/cgroup/melt

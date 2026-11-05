@@ -44,6 +44,9 @@ pub const OP_PAYLOAD: &str = "worker.payload";
 pub const OP_PAYLOAD_READ: &str = "worker.payload_read";
 /// Spans and logs to the API server's telemetry sink (melt-queue `telemetry`).
 pub const OP_TELEMETRY: &str = "worker.telemetry";
+/// Controller calls that bind and unbind a scaled replica's certificate fingerprint (melt-queue `api.rs`).
+pub const OP_ENROLL: &str = "worker.enroll";
+pub const OP_REVOKE: &str = "worker.revoke";
 /// Largest reply header frame of `worker.payload_read` (melt-queue `payload::MAX_HEADER`).
 const MAX_READ_HEADER: usize = 4096;
 
@@ -652,7 +655,8 @@ impl Api for QuicWorkerApi {
     }
 }
 
-/// Scheduler controller client for `worker.drain` and `worker.finish` over mutual-TLS QUIC.
+/// Scheduler controller client for `worker.drain`, `worker.finish`, `worker.enroll`, `worker.revoke` and the
+/// `scheduler.*` reads over mutual-TLS QUIC.
 pub struct QuicControllerClient {
     tenant: String,
     rpc: BlockingClient,
@@ -716,6 +720,29 @@ impl QuicControllerClient {
         )?;
         let abandoned = string_array(&v, "abandoned");
         Ok(FinishDrainReply { abandoned })
+    }
+
+    /// Bind a replica certificate's fingerprint to the exact worker scope, before that incarnation starts. Both
+    /// calls are idempotent, so the transport may resend them.
+    pub fn enroll_worker(&self, scope: &WorkerScope, fingerprint: &str) -> Result<(), ApiError> {
+        self.call_json(OP_ENROLL, Self::fingerprint_body(scope, fingerprint))
+            .map(|_| ())
+    }
+
+    /// Remove the binding of a replica certificate. `Ok(false)` when the server held no binding for it.
+    pub fn revoke_worker(&self, scope: &WorkerScope, fingerprint: &str) -> Result<bool, ApiError> {
+        let v = self.call_json(OP_REVOKE, Self::fingerprint_body(scope, fingerprint))?;
+        Ok(v.get("revoked").and_then(Value::as_bool).unwrap_or(false))
+    }
+
+    fn fingerprint_body(scope: &WorkerScope, fingerprint: &str) -> Value {
+        json!({
+            "tenant": scope.tenant,
+            "agent_type": scope.agent_type,
+            "worker_id": scope.worker_id,
+            "incarnation": scope.incarnation,
+            "fingerprint": fingerprint,
+        })
     }
 
     /// Tasks of the type that can be claimed now.
