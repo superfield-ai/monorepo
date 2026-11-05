@@ -1,10 +1,11 @@
 //! `melt runbook validate` (design: docs/design/runbooks.md, "What `melt runbook validate` refuses").
 //!
 //! Every problem is reported, not just the first, so an author fixes a file in one pass. The rules that make the
-//! ci, then stage, then prod promotion chain a rule instead of a habit live here: a runbook that skips an
-//! environment, names a host, carries an inline secret, or drops a catalog step does not validate.
+//! dev, then ci, then stage, then prod promotion chain a rule instead of a habit live here: a runbook that skips an
+//! environment, names a host, carries an inline secret, or drops a step of its kind's catalog does not validate.
+//! The kind comes from the runbook's name (`catalog::RunbookKind::of_runbook`). Only an upgrade may touch prod.
 
-use crate::catalog::{self, ControlStep, CATALOG};
+use crate::catalog::{self, ControlStep, RequiredStep, RunbookKind};
 use crate::cmd::split_command;
 use crate::model::{Env, Flow, Kind, Step};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -73,7 +74,7 @@ fn is_ident(s: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
-/// `<env>:<name>`, and the environment must be one of the three.
+/// `<env>:<name>`, and the environment must be one of the four.
 fn split_id(id: &str) -> Option<(Env, &str)> {
     let (e, name) = id.split_once(':')?;
     Some((Env::parse(e)?, name)).filter(|(_, n)| is_ident(n))
@@ -171,7 +172,7 @@ fn check_labels(ctx: &mut Ctx<'_>, step: &Step) -> Option<Env> {
                 .strip_prefix("env:")
                 .is_some_and(|e| Env::parse(e).is_some());
         if !ok {
-            ctx.bad(format!("runs-on label {label:?} is not allowed. Use env:ci, env:stage, env:prod, and role:cutover. Never a host name"));
+            ctx.bad(format!("runs-on label {label:?} is not allowed. Use env:dev, env:ci, env:stage, env:prod, and role:cutover. Never a host name"));
         }
     }
     let env_labels = step
@@ -183,7 +184,7 @@ fn check_labels(ctx: &mut Ctx<'_>, step: &Step) -> Option<Env> {
         ctx.bad("runs-on needs exactly one env: label");
         return None;
     }
-    // If that one label is not ci, stage, or prod it was already reported above.
+    // If that one label is not dev, ci, stage, or prod it was already reported above.
     let env = env_of(step).first().copied()?;
     let cutover = step.runs_on.iter().any(|l| l == "role:cutover");
     if cutover && env != Env::Prod {
@@ -198,7 +199,7 @@ fn check_labels(ctx: &mut Ctx<'_>, step: &Step) -> Option<Env> {
     Some(env)
 }
 
-fn check_meta(ctx: &mut Ctx<'_>, step: &Step) -> Option<Kind> {
+fn check_meta(ctx: &mut Ctx<'_>, step: &Step, receipt_cap: Option<u32>) -> Option<Kind> {
     for (k, v) in &step.env {
         if k.starts_with("MELT_") && !META_KEYS.contains(&k.as_str()) {
             ctx.bad(format!("unknown melt setting {k}"));
@@ -245,9 +246,7 @@ fn check_meta(ctx: &mut Ctx<'_>, step: &Step) -> Option<Kind> {
             Some(d) if !d.trim().is_empty() && d.split_whitespace().all(valid_repo_glob) => {}
             _ => ctx.bad("a receipt step needs MELT_DEPENDS_ON: space-separated repo:glob entries with no absolute paths and no .."),
         }
-        let cap = catalog::find(&step.id)
-            .and_then(|c| c.max_receipt_hours)
-            .unwrap_or(720);
+        let cap = receipt_cap.unwrap_or(720);
         match step
             .env
             .get("MELT_TTL_HOURS")
@@ -348,6 +347,36 @@ pub fn validate(flow: &Flow) -> Vec<Violation> {
     if flow.steps.is_empty() || flow.steps.len() > MAX_STEPS {
         top.bad(format!("a runbook needs between 1 and {MAX_STEPS} steps"));
     }
+    // The kind decides the catalog. A single-environment kind targets the one environment its steps name.
+    let runbook_kind = RunbookKind::of_runbook(&flow.name);
+    let envs: BTreeSet<Env> = flow.steps.iter().flat_map(env_of).collect();
+    let required: Vec<RequiredStep> = if runbook_kind == RunbookKind::Upgrade {
+        catalog::required_steps(runbook_kind, Env::Ci)
+    } else {
+        if envs.len() > 1 {
+            top.bad(format!(
+                "a {} runbook runs in one environment, but its steps name {}",
+                runbook_kind.name(),
+                envs.iter().map(|e| e.name()).collect::<Vec<_>>().join(", ")
+            ));
+        }
+        if envs.contains(&Env::Prod) {
+            top.bad(format!(
+                "a {} runbook may not touch prod. Only an upgrade may",
+                runbook_kind.name()
+            ));
+        }
+        match envs.iter().next() {
+            Some(&env) if envs.len() == 1 && env != Env::Prod => {
+                catalog::required_steps(runbook_kind, env)
+            }
+            _ => Vec::new(),
+        }
+    };
+    let caps: HashMap<&str, u32> = required
+        .iter()
+        .filter_map(|r| r.max_receipt_hours.map(|h| (r.id.as_str(), h)))
+        .collect();
     all.append(&mut top.out);
 
     let mut seen = BTreeSet::new();
@@ -364,7 +393,7 @@ pub fn validate(flow: &Flow) -> Vec<Violation> {
         let id_env = match split_id(&step.id) {
             Some((e, _)) => Some(e),
             None => {
-                ctx.bad("step ids look like <env>:<name>, with env ci, stage, or prod and a lowercase-and-dashes name");
+                ctx.bad("step ids look like <env>:<name>, with env dev, ci, stage, or prod and a lowercase-and-dashes name");
                 None
             }
         };
@@ -378,7 +407,7 @@ pub fn validate(flow: &Flow) -> Vec<Violation> {
                 ));
             }
         }
-        let kind = check_meta(&mut ctx, step);
+        let kind = check_meta(&mut ctx, step, caps.get(step.id.as_str()).copied());
         if let Some(k) = kind {
             check_run_line(&mut ctx, step, k);
             step_kind.insert(&step.id, k);
@@ -441,8 +470,8 @@ pub fn validate(flow: &Flow) -> Vec<Violation> {
         }
     }
 
-    // Catalog: every fixed step present, in its environment, with its kind and role.
-    for c in CATALOG {
+    // Catalog: every fixed step of this kind present, in its environment, with its kind and role.
+    for c in &required {
         match flow.steps.iter().find(|s| s.id == c.id) {
             None => all.push(Violation {
                 step: None,
@@ -453,7 +482,7 @@ pub fn validate(flow: &Flow) -> Vec<Violation> {
                     out: Vec::new(),
                     step: Some(&step.id),
                 };
-                if step_kind.get(c.id).is_some_and(|k| *k != c.kind) {
+                if step_kind.get(c.id.as_str()).is_some_and(|k| *k != c.kind) {
                     ctx.bad(format!("this step must be a {} step", c.kind.name()));
                 }
                 let cutover = step.runs_on.iter().any(|l| l == "role:cutover");
@@ -464,7 +493,7 @@ pub fn validate(flow: &Flow) -> Vec<Violation> {
                         "this step must not run on role:cutover"
                     });
                 }
-                if step_env.get(c.id).is_some_and(|e| *e != c.env) {
+                if step_env.get(c.id.as_str()).is_some_and(|e| *e != c.env) {
                     ctx.bad(format!("this step belongs to {}", c.env.name()));
                 }
                 all.append(&mut ctx.out);
@@ -495,14 +524,14 @@ pub fn validate(flow: &Flow) -> Vec<Violation> {
     }
 
     // Catalog ordering inside an environment.
-    for c in CATALOG {
-        let Some(have) = closure.get(c.id) else {
+    for c in &required {
+        let Some(have) = closure.get(&c.id) else {
             continue;
         };
-        for a in c.after {
-            if ids.contains(a) && !have.contains(*a) {
+        for a in &c.after {
+            if ids.contains(a.as_str()) && !have.contains(a) {
                 all.push(Violation {
-                    step: Some(c.id.into()),
+                    step: Some(c.id.clone()),
                     message: format!("must come after {a}"),
                 });
             }
@@ -510,10 +539,9 @@ pub fn validate(flow: &Flow) -> Vec<Violation> {
         if c.on_failure {
             let step = flow.steps.iter().find(|s| s.id == c.id);
             if step.is_some_and(|s| !s.needs.iter().any(|n| n == "prod:verify-postflight")) {
-                all.push(Violation { step: Some(c.id.into()), message: "must directly need prod:verify-postflight, the step whose failure it answers".into() });
+                all.push(Violation { step: Some(c.id.clone()), message: "must directly need prod:verify-postflight, the step whose failure it answers".into() });
             }
         }
-        let _ = catalog::find(c.id);
     }
 
     // The promotion chain: each step of an environment comes after every step of the environment before it.

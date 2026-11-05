@@ -110,7 +110,7 @@ impl Settings {
         };
         let env_name = need("MELT_ENV")?;
         let env = Env::parse(&env_name)
-            .ok_or_else(|| format!("MELT_ENV must be ci, stage, or prod, not {env_name:?}"))?;
+            .ok_or_else(|| format!("MELT_ENV must be dev, ci, stage, or prod, not {env_name:?}"))?;
         let mut repos = BTreeMap::new();
         for pair in get("MELT_REPOS")
             .unwrap_or_default()

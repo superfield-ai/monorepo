@@ -1,11 +1,11 @@
-//! The exemplar upgrade runbook: every catalog step, wired into the promotion chain, with placeholder commands
-//! that fail until an author replaces them. `melt new` and `melt new-upgrade` start from this.
+//! The exemplar runbooks: every catalog step of a kind, wired in order, with placeholder commands that fail until an
+//! author replaces them. `melt new`, `melt new-upgrade`, and `melt runbook emit` start from these.
 
-use crate::catalog::{CatalogStep, CATALOG};
+use crate::catalog::{required_steps, RequiredStep, RunbookKind};
 use crate::model::{Env, Flow, Kind, Step};
 use std::collections::BTreeMap;
 
-fn step_for(c: &CatalogStep) -> Step {
+fn step_for(kind: RunbookKind, c: &RequiredStep) -> Step {
     let mut env = BTreeMap::new();
     env.insert("MELT_STEP_KIND".to_string(), c.kind.name().to_string());
     if c.kind != Kind::Gate {
@@ -26,13 +26,13 @@ fn step_for(c: &CatalogStep) -> Step {
             c.max_receipt_hours.unwrap_or(48).to_string(),
         );
     }
-    let mut needs: Vec<String> = c.after.iter().map(|s| s.to_string()).collect();
-    if c.after.is_empty() {
-        // The first step of an environment waits for the last step of the one before it.
+    let mut needs = c.after.clone();
+    if c.after.is_empty() && kind == RunbookKind::Upgrade {
+        // The first step of an upgrade environment waits for the last step of the one before it.
         match c.env {
-            Env::Ci => {}
             Env::Stage => needs.push("ci:rehearse".into()),
             Env::Prod => needs.push("stage:report".into()),
+            Env::Dev | Env::Ci => {}
         }
     }
     let mut runs_on = vec![format!("env:{}", c.env.name())];
@@ -40,7 +40,7 @@ fn step_for(c: &CatalogStep) -> Step {
         runs_on.push("role:cutover".into());
     }
     Step {
-        id: c.id.to_string(),
+        id: c.id.clone(),
         run: vec![if c.kind == Kind::Gate {
             format!("melt runbook gate {}", c.id)
         } else {
@@ -50,7 +50,7 @@ fn step_for(c: &CatalogStep) -> Step {
         runs_on,
         env,
         timeout_minutes: matches!(
-            c.id,
+            c.id.as_str(),
             "stage:rehearse-twin" | "stage:rehearse-rollback" | "ci:rehearse"
         )
         .then_some(45),
@@ -68,12 +68,22 @@ fn step_for(c: &CatalogStep) -> Step {
     }
 }
 
-/// A complete, valid upgrade runbook named `name`.
-pub fn exemplar(name: &str) -> Flow {
+/// A complete, valid runbook of `kind` named `name`. A single-environment kind runs in `env`. An upgrade ignores
+/// `env`. The name must declare the kind (`catalog::RunbookKind::of_runbook`), or the result does not validate.
+pub fn exemplar_of(kind: RunbookKind, env: Env, name: &str) -> Flow {
     Flow {
         name: name.to_string(),
-        steps: CATALOG.iter().map(step_for).collect(),
+        steps: required_steps(kind, env)
+            .iter()
+            .map(|c| step_for(kind, c))
+            .collect(),
     }
+}
+
+/// A complete, valid runbook named `name`, of the kind its name declares. A kind other than an upgrade runs on a
+/// dev host, the environment those runbooks were first written for.
+pub fn exemplar(name: &str) -> Flow {
+    exemplar_of(RunbookKind::of_runbook(name), Env::Dev, name)
 }
 
 pub fn to_yaml(flow: &Flow) -> Result<String, String> {
