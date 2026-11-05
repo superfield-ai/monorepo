@@ -1,7 +1,7 @@
 //! The fixed step catalogs (design: docs/design/runbooks.md, "Runbook kinds").
 //! `CATALOG` is the one every upgrade runbook contains. `KIND_STEPS` holds the shorter catalog of each other kind,
 //! which runs in one environment. A runbook may add steps. It may never remove one, change its environment, or change
-//! its kind.
+//! its kind. An `operation` is the one single-environment kind that may target prod (owner decision, 5 November 2026).
 
 use crate::model::{Env, Kind};
 
@@ -195,14 +195,14 @@ pub fn find(id: &str) -> Option<&'static CatalogStep> {
     CATALOG.iter().find(|c| c.id == id)
 }
 
-/// The six runbook kinds. A runbook's kind decides which catalog it must contain.
+/// The seven runbook kinds. A runbook's kind decides which catalog it must contain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RunbookKind {
     /// Bring a new host up: runtime, derived secrets, seeded database.
     Initialization,
     /// Put one artifact digest on a host that was initialized.
     Deployment,
-    /// Move a running app to a new digest through ci, stage, and prod. The only kind that may touch production.
+    /// Move a running app to a new digest through ci, stage, and prod. The only kind that may change what runs in prod.
     Upgrade,
     /// Recreate an environment's services from the deploy spec, keeping its data.
     Rebuild,
@@ -210,17 +210,21 @@ pub enum RunbookKind {
     BackupRestore,
     /// Bring a broken environment back to its last known-good digest and data.
     Recovery,
+    /// A routine operator action on one environment, prod included, such as adding or disabling an app user with the
+    /// app's own admin command: a gate a person approves, then the app's run steps, then a check.
+    Operation,
 }
 
 impl RunbookKind {
     /// No kind name followed by a dash starts another kind's name, so `of_runbook` never depends on this order.
-    pub const ALL: [RunbookKind; 6] = [
+    pub const ALL: [RunbookKind; 7] = [
         RunbookKind::Initialization,
         RunbookKind::Deployment,
         RunbookKind::Upgrade,
         RunbookKind::Rebuild,
         RunbookKind::BackupRestore,
         RunbookKind::Recovery,
+        RunbookKind::Operation,
     ];
 
     pub fn name(self) -> &'static str {
@@ -231,6 +235,7 @@ impl RunbookKind {
             Self::Rebuild => "rebuild",
             Self::BackupRestore => "backup-restore",
             Self::Recovery => "recovery",
+            Self::Operation => "operation",
         }
     }
 
@@ -253,9 +258,10 @@ impl RunbookKind {
             .unwrap_or(RunbookKind::Upgrade)
     }
 
-    /// Whether this kind may have `env:prod` steps. Only an upgrade may.
+    /// Whether this kind may have `env:prod` steps: an upgrade, through its ci, stage, prod chain, and an operation,
+    /// behind its gate (owner decision, 5 November 2026).
     pub fn may_touch_production(self) -> bool {
-        self == RunbookKind::Upgrade
+        matches!(self, RunbookKind::Upgrade | RunbookKind::Operation)
     }
 }
 
@@ -322,6 +328,18 @@ const RECOVERY: &[KindStep] = &[
     k("report", Kind::Gate, &["verify-postflight"]),
 ];
 
+/// An operation's fixed steps. The app's own run steps go between them: validate requires at least one, each after
+/// the gate, and the check after every one.
+const OPERATION: &[KindStep] = &[
+    k("authorize-operation", Kind::Gate, &[]),
+    k("verify-operation", Kind::Check, &["authorize-operation"]),
+];
+
+/// The gate of an operation, which every run step follows.
+pub const OPERATION_GATE: &str = "authorize-operation";
+/// The check of an operation, which follows every run step.
+pub const OPERATION_CHECK: &str = "verify-operation";
+
 /// The catalog of a single-environment kind. `None` for an upgrade, whose catalog is `CATALOG`.
 pub fn kind_steps(kind: RunbookKind) -> Option<&'static [KindStep]> {
     match kind {
@@ -331,6 +349,7 @@ pub fn kind_steps(kind: RunbookKind) -> Option<&'static [KindStep]> {
         RunbookKind::Rebuild => Some(REBUILD),
         RunbookKind::BackupRestore => Some(BACKUP_RESTORE),
         RunbookKind::Recovery => Some(RECOVERY),
+        RunbookKind::Operation => Some(OPERATION),
     }
 }
 
@@ -368,7 +387,8 @@ pub fn required_steps(kind: RunbookKind, env: Env) -> Vec<RequiredStep> {
                 id: format!("{}:{}", env.name(), s.name),
                 env,
                 kind: s.kind,
-                cutover: false,
+                // Approving an operation on prod needs the cutover scope, the same as approving an upgrade's cutover.
+                cutover: kind == RunbookKind::Operation && env == Env::Prod && s.kind == Kind::Gate,
                 after: s
                     .after
                     .iter()
@@ -471,9 +491,8 @@ mod tests {
             RunbookKind::Upgrade
         );
         assert_eq!(RunbookKind::of_runbook("deploymentx"), RunbookKind::Upgrade);
-        assert!(RunbookKind::ALL
-            .iter()
-            .all(|k| k.may_touch_production() == (*k == RunbookKind::Upgrade)));
+        assert!(RunbookKind::ALL.iter().all(|k| k.may_touch_production()
+            == matches!(k, RunbookKind::Upgrade | RunbookKind::Operation)));
     }
 
     #[test]

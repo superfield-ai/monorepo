@@ -68,6 +68,8 @@ fn start(volumes: Option<PathBuf>) -> Option<NativeHarness> {
             },
         },
         workload: Workload::default(),
+        client: None,
+        authorized_image: None,
     };
     match NativeHarness::start(&opts) {
         Ok(h) => Some(h),

@@ -65,6 +65,8 @@ Tests in `tests/refusal.rs`: 100 sends of a slow 16 MiB body each get the typed 
 
 `Router::require(permission)` tags the route added last. When `ctx.roles` lacks the permission, the router answers 403 before the handler runs. A route with no tag is open. The match is exact, with no wildcard.
 
+`Router::routes()` lists every route the router serves as a `RouteListing`: the method, the path template as written with one leading `/`, and the permission tag or `None`. The order is the order the routes were added, which is also the order the router tries them, so two calls give the same list. The listing is read-only. An app test walks it to check that every route outside a named exemption carries a `require` tag, with no route table kept beside the router. Tests in `src/router.rs` check a mix of tagged and untagged routes and check the listing against the router's own routes one for one. Defeat run, 5 November 2026: with the first route dropped from the listing, both tests fail.
+
 ## Refusal bodies
 
 Every refusal melt-http answers itself is `application/json` with the body `{"error": "<reason>"}`. A JSON client then parses each one the same way. The refusals and their reasons:

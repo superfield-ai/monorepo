@@ -29,6 +29,7 @@
 //! grant proof.
 
 mod cases;
+pub mod cases_identity;
 #[cfg(feature = "docker")]
 pub mod docker;
 pub mod fixture;
@@ -46,7 +47,8 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::backend::{
-    Backend, BackendError, Capabilities, ImageRef, IncarnationId, NetworkAdmission, Refusal, Scope,
+    Backend, BackendError, Capabilities, ImageRef, IncarnationId, Limits, NetworkAdmission,
+    Refusal, Scope,
 };
 use crate::journal::{Fault, Point};
 
@@ -549,10 +551,18 @@ impl Report {
                 ),
             );
         }
-        if self.claims.profile_supported && verdict != Verdict::Supported {
+        // The claim needs both the results and the report's own verdict to say supported. A report
+        // whose every required case has a body can be rewritten so the results alone agree; its
+        // stated verdict then still says otherwise.
+        if self.claims.profile_supported
+            && (verdict != Verdict::Supported || self.verdict != Verdict::Supported)
+        {
             push(
                 OverclaimCode::SupportedWithoutProof,
-                format!("the profile is claimed supported but the results say {verdict:?}"),
+                format!(
+                    "the profile is claimed supported but the results say {verdict:?} and the report says {:?}",
+                    self.verdict
+                ),
             );
         }
         let earned = claims_of(&self.subject, &verdict);
@@ -729,7 +739,7 @@ pub trait FaultControl {
 /// The workload the cases start. The default suits a provider that starts no
 /// real process (the fixture): the commands are only names. A provider that runs
 /// real containers names an image it holds and commands that exist in it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Workload {
     pub image: ImageRef,
     /// The argv of the long-lived service. Empty means "use the case's own name
@@ -737,6 +747,23 @@ pub struct Workload {
     pub service: Vec<String>,
     /// The one argv an `exec` case runs. It must succeed in a running service.
     pub exec: Vec<String>,
+    /// The limits every service a case starts declares. A native server admits a
+    /// workload only with memory, pids, disk and cpus all above zero
+    /// (`quota::admission::workload_request`). A case drops `disk_bytes` when the
+    /// provider declares no disk bound, because that field is then refused by name.
+    pub limits: Limits,
+}
+
+/// The limits the default workload declares: each bound the native server's
+/// admission requires, small enough to fit a throwaway server's budget.
+pub fn default_workload_limits() -> Limits {
+    Limits {
+        memory_bytes: Some(64 << 20),
+        cpus: Some(0.5),
+        pids: Some(64),
+        disk_bytes: Some(64 << 20),
+        wall_clock_secs: None,
+    }
 }
 
 impl Default for Workload {
@@ -748,6 +775,7 @@ impl Default for Workload {
             },
             service: vec![],
             exec: vec!["marker".into()],
+            limits: default_workload_limits(),
         }
     }
 }
@@ -837,6 +865,11 @@ pub trait Harness {
     fn signals(&self) -> Option<&dyn ProviderSignals> {
         None
     }
+    /// Other principals, each sending from a process of its own, for the identity cases
+    /// (`cases_identity`). A harness that has none gets `not covered` for them.
+    fn identity(&self) -> Option<&dyn cases_identity::IdentityControl> {
+        None
+    }
     /// The operator's volume control, for a provider that serves volumes.
     fn volumes(&self) -> Option<&dyn VolumeControl> {
         None
@@ -853,6 +886,7 @@ pub struct Ctx<'a> {
     pub workload: Workload,
     pub exec_unavailable: Option<String>,
     pub signals: Option<&'a dyn ProviderSignals>,
+    pub identity: Option<&'a dyn cases_identity::IdentityControl>,
     pub volumes: Option<&'a dyn VolumeControl>,
     pub method: Vec<String>,
     n: Cell<u32>,
@@ -882,6 +916,15 @@ impl<'a> Ctx<'a> {
         self.signals.ok_or_else(|| {
             CaseError::NotObservable(
                 "this harness gives no provider-specific signals, so the case cannot observe its subject".into(),
+            )
+        })
+    }
+
+    /// Other principals for the identity cases, or `not covered` for a harness that has none.
+    pub fn identity(&self) -> Result<&'a dyn cases_identity::IdentityControl, CaseError> {
+        self.identity.ok_or_else(|| {
+            CaseError::NotObservable(
+                "this harness gives no other enrolled principal sending from its own process, so the case cannot observe its subject".into(),
             )
         })
     }
@@ -925,6 +968,7 @@ pub fn run_profile(h: &dyn Harness, profile: &str) -> Report {
         workload: h.workload(),
         exec_unavailable: h.exec_unavailable(),
         signals: h.signals(),
+        identity: h.identity(),
         volumes: h.volumes(),
         method: h.method(),
         n: Cell::new(0),

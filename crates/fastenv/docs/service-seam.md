@@ -858,15 +858,47 @@ never claims, and every refusal of `FoundationContract::refusals` for the record
 an accepted state. The defeat runs omit one integration at a time and forge profile completeness, and
 each fails acceptance (`crates/fastenv/tests/native_seam_services.rs`).
 
-The seven catalog rows moved to this feature (`grant-isolation`,
-`image-admission-at-native-and-ci-backends`, `networking-declared-paths-and-denials`,
+The catalog rows moved to this feature (`networking-declared-paths-and-denials`,
 `storage-volumes-and-writer-fencing`, `storage-hard-quota` (one row until the split of 5 November 2026),
 `deadline-survives-daemon-death`,
 `logs-monitoring-and-redaction-order`) are not passed. Each needs a Native provider run on a protected
 grant host, and none exists. `networking-declared-paths-and-denials` and `storage-volumes-and-writer-fencing`
-have bodies now ("Network and volume case bodies, as implemented"). The rest stay `not covered`. `Server::open` still defaults `profiles` to `native-worker`, which `accept`
+have bodies now ("Network and volume case bodies, as implemented"). The rest stay `not covered`.
+`grant-isolation` and `image-admission-at-native-and-ci-backends` moved again, with
+`authorization-enrolled-principals`, to `fastenv-native-service-case-bodies-identity`; see "The identity
+cases, as implemented". `Server::open` still defaults `profiles` to `native-worker`, which `accept`
 refuses as forged completeness until the profile's own feature passes. A server serving the
 `contract-v1-core` profile only is what the integration tests use.
+
+### The identity cases, as implemented
+
+Feature `fastenv-native-service-case-bodies-identity` (`crates/fastenv/src/conformance/cases_identity.rs`)
+gives bodies to the catalog rows `grant-isolation`, `authorization-enrolled-principals` and
+`image-admission-at-native-and-ci-backends`. The gate pins each request line to the process that sent it,
+so each other principal is a process of its own: `fastenv-line-client`, started through
+`ThrowawayServer::spawn_enrolled` and enrolled as a host controller with the grant the case chooses
+(`Harness::identity`). A harness with no such control, such as the journal fixture, reports the three cases
+`not covered`.
+
+- `grant-isolation`: two principals, each granted its own service, each run a real job. Neither reads the
+  other's service, events or logs, neither stops the other's incarnation or creates in its service, and
+  the two jobs share no namespace the launcher made private (the user and mount namespaces are never the
+  host's). The I-5 payload denials stay `tests/grant_host.rs` and `acceptance::I5_DEFEAT_RUN`.
+- `authorization-enrolled-principals`: an enrolled caller succeeds within its scope. A missing, forged or
+  copied token, an unenrolled principal, a wider child grant, an expired grant, a foreign incarnation and
+  an event stream outside the scope are each denied by name.
+- `image-admission-at-native-and-ci-backends`: the gate admits only the pinned digest the grant names. Four
+  unpinned forms, an ungranted digest and a digest another grant has warmed are refused. The server's own
+  admission needs an authorized registry descriptor socket. A throwaway server has none unless one is
+  configured, so on a developer host the case is `not covered` and names that socket. No CI backend is
+  wired to an authorized registry cache.
+
+The positive cases need the profile advertised: the server advertises `native-worker` only, so they run
+there and report `refused, unsupported` for `native-service`. `crates/fastenv/tests/native_conformance.rs`
+runs them at grant tier with `FASTENV_THROWAWAY_NS`, and three defeat runs remove one mechanism each (an
+unenrolled principal stays admitted, every grant holds every earlier one, an unpinned image is rewritten to
+the granted digest); each fails its case. Evidence tier: grant evidence from an unprotected developer host,
+advisory.
 
 ### The job's root and volume mounts, as implemented
 
@@ -1579,7 +1611,7 @@ same cases through the launcher at the grant path in a real job. They need
 `fastenv-ns` installed by root with its AppArmor profile on the protected runner
 grant profile, they are listed by name in `ci/not-run-in-ci.tsv`, and they print
 `not run: <test>: <reason>` otherwise. No grant host has run them, so I-5 has no
-grant-tier proof, the `grant-isolation` conformance row stays a gap, and this
+grant-tier proof, and this
 run is advisory. The full record, with the kernel, host, profile, commit and
 per-case assertions, is "What the I-5 defeat run recorded" in
 [redesign-architecture.md](redesign-architecture.md).
@@ -3018,16 +3050,16 @@ flow with a `Refusal`. A packet keeps its edges and is never split or merged.
 
 **Evidence.**
 
-| Case                                                                                                 | What it asserts                                                                                                                                                                                                                                                                          |
-| ---------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `network_datagrams.rs`: `a_datagram_endpoint_is_one_declared_peer_and_never_a_caller_chosen_address` | Every shape but the declared one is refused at load by name; an undeclared name is refused at setup; a frame naming the canary is refused and the canary hears nothing; the declared flow echoes; a packet the canary sends to the daemon's flow socket never reaches the job            |
-| `a_flow_is_bounded_in_size_count_and_idle_time_and_charged_to_the_ledger`                            | An oversized packet is dropped and counted; four packets cross a flow bounded at four and it ends by name; an idle flow ends by name; the ledger holds one connection, both buffers and one pid and gives them back; a narrow grant gets `relay-budget`; the bounds are bounded at load  |
-| `flow_and_endpoint_ids_are_immutable_and_bound_at_setup`                                             | Another endpoint's id on a slot is `endpoint-mismatch`; a moved peer and another incarnation are different ids; the agent's table names no peer                                                                                                                                          |
-| `revocation_and_expiry_end_every_live_flow_and_the_next_packet_is_refused_by_name`                   | Revocation and expiry each end a live flow by name, the next packet is answered `relay-revoked` or `relay-expired`, and the peer hears nothing after; an unspent flow on a revoked grant is refused at open                                                                              |
-| `no_flow_descriptor_reaches_the_job_and_no_general_udp_socket_route_or_resolver_is_opened`           | No control message on any pair; the real forked agent carries a client's packets both ways and drops a second sender; it holds the pair and one UDP socket on the declared port; the daemon's socket is connected to the peer; the resolver is asked nothing                             |
-| `melt-quic` `a_mutual_tls_quic_call_crosses_the_datagram_class_traced`                               | The QUIC call above, two calls on one flow, then revocation ends the flow and no later packet crosses                                                                                                                                                                                    |
-| `melt-quic` `grant_host_quic_crosses_the_datagram_class_from_a_job_in_its_own_network_namespace`     | The grant-tier run: the client is exec'd by fastenv-ns inside a job with a loopback-only namespace, completes the call through the class, cannot reach the server by its address, and has no resolver. Named prerequisites; reports itself not run without them (`ci/not-run-in-ci.tsv`) |
-| `protocol_compat.rs` unit `a_relayed_flow_passes_a_quic_need_only_with_a_handshake_both_ways`        | Relayed evidence passes a QUIC need only with a completed handshake and packets both ways, and never for another protocol                                                                                                                                                                |
+| Case                                                                                                 | What it asserts                                                                                                                                                                                                                                                                                                                                        |
+| ---------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `network_datagrams.rs`: `a_datagram_endpoint_is_one_declared_peer_and_never_a_caller_chosen_address` | Every shape but the declared one is refused at load by name; an undeclared name is refused at setup; a frame naming the canary is refused and the canary hears nothing; the declared flow echoes; a packet the canary sends to the daemon's flow socket never reaches the job                                                                          |
+| `a_flow_is_bounded_in_size_count_and_idle_time_and_charged_to_the_ledger`                            | An oversized packet is dropped and counted; four packets cross a flow bounded at four and it ends by name; an idle flow ends by name; the ledger holds one connection, both buffers and one pid and gives them back; a narrow grant gets `relay-budget`; the bounds are bounded at load                                                                |
+| `flow_and_endpoint_ids_are_immutable_and_bound_at_setup`                                             | Another endpoint's id on a slot is `endpoint-mismatch`; a moved peer and another incarnation are different ids; the agent's table names no peer                                                                                                                                                                                                        |
+| `revocation_and_expiry_end_every_live_flow_and_the_next_packet_is_refused_by_name`                   | Revocation and expiry each end a live flow by name, the next packet is answered `relay-revoked` or `relay-expired`, and the peer hears nothing after; an unspent flow on a revoked grant is refused at open                                                                                                                                            |
+| `no_flow_descriptor_reaches_the_job_and_no_general_udp_socket_route_or_resolver_is_opened`           | No control message on any pair; the real forked agent carries a client's packets both ways and drops a second sender; it holds the pair and one UDP socket on the declared port; the daemon's socket is connected to the peer; the resolver is asked nothing                                                                                           |
+| `melt-quic` `a_mutual_tls_quic_call_crosses_the_datagram_class_traced`                               | The QUIC call above, two calls on one flow, then revocation ends the flow and no later packet crosses                                                                                                                                                                                                                                                  |
+| `melt-quic` `grant_host_quic_crosses_the_datagram_class_from_a_job_in_its_own_network_namespace`     | The grant-tier run: the client is exec'd by fastenv-ns inside a job with a loopback-only namespace, completes the call through the class, cannot reach the server by its address, and has no resolver. Named prerequisites; reports itself not run without them (`ci/not-run-in-ci.tsv`). Passed on this developer host at grant tier, 5 November 2026 |
+| `protocol_compat.rs` unit `a_relayed_flow_passes_a_quic_need_only_with_a_handshake_both_ways`        | Relayed evidence passes a QUIC need only with a completed handshake and packets both ways, and never for another protocol                                                                                                                                                                                                                              |
 
 Defeat runs:
 
@@ -3037,10 +3069,23 @@ Defeat runs:
 | The flow budget (`relay::Defeat::NoFlowBudget`)              | `defeat_run_without_a_flow_budget_the_budget_check_fails`: the same budget check that passes undefeated reports an oversized packet at the peer, six packets across a flow bounded at four, and an idle flow that never ends                                                                            |
 | The datagram path itself, with TCP offered for the QUIC need | `melt-quic` `defeat_run_a_tcp_only_relay_for_the_quic_need_is_refused`: `quic` on a `queue` endpoint is `protocol-unsupported`; over the TCP relay no handshake completes and the server sees nothing; the TCP connect succeeds and `judge` refuses it as `tcp-reachability-is-not-a-datagram-exchange` |
 
+**Result at grant tier, 5 November 2026** (`fastenv-relay-datagram-grant-run`).
+The operator reinstalled fastenv-ns at the grant path with
+`scripts/fastenv-host-grant.sh`, and `fastenv-ns features` prints
+`barrier map-user nest-scope nest-narrow relay pinned-root relay-datagram` with
+the probe `ok`. With `FASTENV_HOST_GRANT=1` on this developer host,
+`grant_host_quic_crosses_the_datagram_class_from_a_job_in_its_own_network_namespace`
+ran and passed: the client exec'd inside the job's loopback-only namespace
+completed the mutual-TLS call through the class and could not reach the server
+by its address. The TCP-only defeat run passed at the same tier, its
+reachability refused by `judge`. All four cases of `relay_datagram.rs` passed in
+one run.
+
 **Not run, and not claimed.** Everything but the grant-tier case runs in the
 host's network namespace, so it proves the path, the bounds and the refusals and
-no containment. The grant-tier case needs fastenv-ns rebuilt from a commit that
-prints `relay-datagram` and installed by root at the grant path; until a
+no containment. The grant-tier run above is developer-host evidence:
+`scripts/verify-runner-grant-profile.sh` reports this host `BLOCKED` as a
+protected runner, so the case stays in `ci/not-run-in-ci.tsv`. Until a
 protected grant runner runs it, containment of a datagram flow is not claimed.
 Packet loss, reordering and amplification were not exercised beyond what QUIC's
 own retries did on loopback. A `datagram` endpoint by DNS name is not
