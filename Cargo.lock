@@ -4853,6 +4853,7 @@ dependencies = [
  "anomaly",
  "melt-cred",
  "melt-http",
+ "melt-test",
  "rig-core",
  "serde",
  "serde_json",
