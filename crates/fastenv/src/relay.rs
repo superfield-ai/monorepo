@@ -4442,10 +4442,19 @@ mod tests {
             .probe_tcp("db-health", Duration::from_secs(5))
             .expect_err("nothing accepts on the job port");
         assert_eq!(reason_of(&r), Some(DESTINATION_UNREACHABLE), "{r}");
+        // Waiting retries an unreachable port, and each retry spends one of
+        // the pairs made at setup, so the wait ends refused either way: never
+        // ready.
         let waited = relay
             .wait_ready_tcp("db-health", Duration::from_millis(300))
             .expect_err("still nothing accepts");
-        assert_eq!(reason_of(&waited), Some(DESTINATION_UNREACHABLE));
+        assert!(
+            matches!(
+                reason_of(&waited),
+                Some(DESTINATION_UNREACHABLE) | Some(SLOTS_EXHAUSTED)
+            ),
+            "{waited}"
+        );
         relay.close();
     }
 

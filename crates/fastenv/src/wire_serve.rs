@@ -424,7 +424,8 @@ mod tests {
             "max_buffer_bytes": 4096,
             "health_paths": []
         }]"#;
-        let mut s = server_config(&c, "boot", &p).unwrap();
+        let boot = crate::launcher::barrier::host_boot_id().unwrap();
+        let mut s = server_config(&c, &boot, &p).unwrap();
         s.relay = Some(Arc::new(
             crate::relay::Declarations::from_json(table).expect("an empty path list loads"),
         ));
