@@ -3368,13 +3368,15 @@ mod tests {
             reason_of(&d.check().expect_err("outward ingress")),
             Some(CLASS_FLOW_MISMATCH)
         );
-        // A health endpoint scopes paths, and only a health endpoint does.
+        // A health endpoint scopes paths, and only a health endpoint does. It
+        // may scope none: it then serves only a `tcp` probe, and an `http`
+        // probe on it is refused by name at probe time
+        // (`an_http_probe_needs_a_scoped_path_and_an_endpoint_with_none_refuses_it`).
         let mut d = declared("probe", Class::Health, 0);
         d.health_paths.clear();
-        assert_eq!(
-            reason_of(&d.check().expect_err("no scoped path")),
-            Some(HEALTH_PATH_NOT_SCOPED)
-        );
+        d.check()
+            .expect("a health endpoint with no path serves a tcp probe");
+        assert!(Declarations::load(vec![d]).is_ok());
         let mut d = declared("probe", Class::Health, 0);
         d.health_paths = vec!["/ok?x=1".to_owned()];
         assert_eq!(
@@ -4335,5 +4337,190 @@ mod tests {
             reason_of(&pairs.relay.destination(&d).expect_err("nothing")),
             Some(DNS_UNRESOLVED)
         );
+    }
+
+    // ---- readiness probes, by kind (`fastenv-daemon-tcp-probe-is-tcp`) -----
+
+    /// A relay with one health endpoint on job port `port` scoping `paths`,
+    /// and its agent serving the job's ends on threads of this process.
+    /// Nothing is unshared: the job port is a host loopback listener the test
+    /// holds, so this proves the probe protocol and no containment.
+    fn health_relay(port: u16, paths: &[&str], defeat: Defeat) -> Relay {
+        let mut d = declared("db-health", Class::Health, 0);
+        d.to = Target::JobPort { port };
+        d.slots = 4;
+        d.health_paths = paths.iter().map(|p| p.to_string()).collect();
+        let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+        let Pairs {
+            job_ends,
+            agent: spec,
+            relay,
+        } = Setup {
+            incarnation: "inc-health".to_owned(),
+            declarations: Arc::new(Declarations::load(vec![d]).expect("a valid table")),
+            granted: vec![],
+            health: true,
+            expires_unix_ms: clock.now_ms() + 60_000,
+            clock,
+            resolver: Arc::new(FixedResolver::new()) as Arc<dyn Resolve>,
+            ledger: None,
+            defeat,
+        }
+        .open()
+        .expect("setup");
+        relay.start().expect("start");
+        // One agent row per job end, so the agent serves exactly the
+        // descriptors this process holds, wherever they were numbered.
+        let rows: Vec<AgentEndpoint> = spec
+            .endpoints
+            .iter()
+            .flat_map(|e| (0..e.slots).map(move |_| e.clone()))
+            .zip(job_ends)
+            .map(|(mut row, fd)| {
+                row.first_fd = fd.into_raw_fd();
+                row.slots = 1;
+                row
+            })
+            .collect();
+        std::thread::spawn(move || agent::run(&AgentSpec { endpoints: rows }));
+        relay
+    }
+
+    /// A job port that speaks TCP and never HTTP, the way Postgres waits for
+    /// its client to speak first. Every connection's received bytes are sent
+    /// on the channel once the client closes.
+    fn tcp_only_listener() -> (u16, std::sync::mpsc::Receiver<Vec<u8>>) {
+        let l = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = l.local_addr().unwrap().port();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for s in l.incoming() {
+                let Ok(mut s) = s else { return };
+                let tx = tx.clone();
+                std::thread::spawn(move || {
+                    s.set_read_timeout(Some(Duration::from_secs(20))).ok();
+                    let mut got = Vec::new();
+                    let _ = io::Read::read_to_end(&mut s, &mut got);
+                    let _ = tx.send(got);
+                });
+            }
+        });
+        (port, rx)
+    }
+
+    #[test]
+    fn a_tcp_probe_is_a_connect_that_sends_nothing_and_needs_no_path() {
+        let (port, seen) = tcp_only_listener();
+        let relay = health_relay(port, &[], Defeat::None);
+        let r = relay
+            .probe_tcp("db-health", Duration::from_secs(5))
+            .expect("a tcp probe of a listening port");
+        assert!(r.ready, "{r:?}");
+        assert_eq!(r.path, "", "a tcp probe asks for no path");
+        assert_eq!(r.status, 0, "a tcp probe has no HTTP status");
+        assert!(r.status_line.contains(&port.to_string()), "{r:?}");
+        // The job saw a connection that carried no byte, and saw it close.
+        let got = seen
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the job saw the probe's connection close");
+        assert!(got.is_empty(), "a tcp probe sent {got:?}");
+        let again = relay
+            .wait_ready_tcp("db-health", Duration::from_secs(10))
+            .expect("waiting on a listening port");
+        assert!(again.ready, "{again:?}");
+        relay.close();
+    }
+
+    #[test]
+    fn a_tcp_probe_of_a_closed_port_is_not_ready() {
+        let port = {
+            let l = TcpListener::bind("127.0.0.1:0").expect("bind");
+            l.local_addr().unwrap().port()
+        };
+        let relay = health_relay(port, &[], Defeat::None);
+        let r = relay
+            .probe_tcp("db-health", Duration::from_secs(5))
+            .expect_err("nothing accepts on the job port");
+        assert_eq!(reason_of(&r), Some(DESTINATION_UNREACHABLE), "{r}");
+        let waited = relay
+            .wait_ready_tcp("db-health", Duration::from_millis(300))
+            .expect_err("still nothing accepts");
+        assert_eq!(reason_of(&waited), Some(DESTINATION_UNREACHABLE));
+        relay.close();
+    }
+
+    #[test]
+    fn an_http_probe_needs_a_scoped_path_and_an_endpoint_with_none_refuses_it() {
+        let l = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = l.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for s in l.incoming() {
+                let Ok(mut s) = s else { return };
+                std::thread::spawn(move || {
+                    let mut line = String::new();
+                    let _ = io::BufRead::read_line(
+                        &mut io::BufReader::new(s.try_clone().unwrap()),
+                        &mut line,
+                    );
+                    let body = if line.starts_with("GET /healthz ") {
+                        "HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\nok"
+                    } else {
+                        "HTTP/1.0 404 Not Found\r\nContent-Length: 0\r\n\r\n"
+                    };
+                    let _ = io::Write::write_all(&mut s, body.as_bytes());
+                });
+            }
+        });
+        // An endpoint that scopes no path refuses every HTTP probe by name,
+        // the empty path included, and spends no pair on it.
+        let none = health_relay(port, &[], Defeat::None);
+        for path in ["/healthz", ""] {
+            let r = none
+                .probe("db-health", path, Duration::from_secs(5))
+                .expect_err("no path is scoped");
+            assert_eq!(reason_of(&r), Some(HEALTH_PATH_NOT_SCOPED), "{path:?}: {r}");
+        }
+        assert!(none.has_slot("db-health"));
+        none.close();
+        // An endpoint that scopes `/healthz` runs it as an HTTP GET there, and
+        // refuses any other path.
+        let scoped = health_relay(port, &["/healthz"], Defeat::None);
+        let ok = scoped
+            .wait_ready("db-health", "/healthz", Duration::from_secs(10))
+            .expect("the scoped path");
+        assert!(ok.ready, "{ok:?}");
+        assert_eq!(ok.status, 200);
+        assert_eq!(ok.path, "/healthz");
+        let r = scoped
+            .probe("db-health", "/admin", Duration::from_secs(5))
+            .expect_err("an unscoped path");
+        assert_eq!(reason_of(&r), Some(HEALTH_PATH_NOT_SCOPED));
+        scoped.close();
+    }
+
+    /// Defeat run: serve a tcp probe as an HTTP GET again, the way the daemon
+    /// did before. The same TCP-only port that
+    /// `a_tcp_probe_is_a_connect_that_sends_nothing_and_needs_no_path` finds
+    /// ready is never ready, and the job is sent an HTTP request it never
+    /// asked for.
+    #[cfg(debug_assertions)]
+    #[test]
+    fn defeat_run_a_tcp_probe_asked_for_http_never_finds_a_tcp_only_port_ready() {
+        let (port, seen) = tcp_only_listener();
+        let relay = health_relay(port, &[], Defeat::TcpProbeAsHttp);
+        let r = relay.probe_tcp("db-health", Duration::from_secs(1));
+        assert!(
+            !matches!(&r, Ok(v) if v.ready),
+            "the defeated probe found a port that never speaks HTTP ready: {r:?}"
+        );
+        let got = seen
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the job saw the probe's connection close");
+        assert!(
+            got.starts_with(b"GET / HTTP/1.0"),
+            "the defeated probe sent {:?}",
+            String::from_utf8_lossy(&got)
+        );
+        relay.close();
     }
 }
