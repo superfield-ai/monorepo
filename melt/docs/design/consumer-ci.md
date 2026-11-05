@@ -18,7 +18,7 @@ A melt app pinned to the tag then runs `cargo build --locked --offline` and `mel
 
 ## The images
 
-Copy the image of your app's melt tag into `ci.image`. `melt new --ci forgectl` writes it for the tag it pins. With no row for that tag, `melt new` warns and leaves `ci.image` out, and `forgectl bootstrap-ci` refuses until `--image` names one.
+Copy the image of your app's melt tag into the `FROM` line of your app's `ci/Dockerfile` (see "An app's own crates"). `melt new --ci forgectl` writes it for the tag it pins, and sets `ci.image` to that Dockerfile. With no row for that tag, `melt new` writes a `FROM` that is no image reference, so the build fails on that line, and leaves `ci.image` out, so `forgectl bootstrap-ci` refuses until `--image` names one.
 
 <!-- consumer-ci-images:begin -->
 
@@ -31,8 +31,9 @@ Copy the image of your app's melt tag into `ci.image`. `melt new --ci forgectl` 
 
 ## Building and publishing
 
-- `melt/ci/build-consumer-image.sh <tag>` builds the image locally from a checkout that holds the tag. It stages `git archive` of the tag and a bare clone of its history, and builds `melt/ci/consumer.Dockerfile`. It pushes nothing.
-- `melt/ci/consumer-image-test.sh <image>` runs the image tests: the tools test, the offline test, and the git-cache defeat run.
+- `melt/ci/build-consumer-image.sh <tag>` builds the image locally from a checkout that holds the tag. It stages `git archive` of the tag and a bare copy of its history, and builds `melt/ci/consumer.Dockerfile`. It pushes nothing. For a test build, `--at` takes a branch, a tag, or a commit sha.
+- `melt/ci/build-consumer-image-test.sh` tests that `--at` stages the commit it names, a sha included, without running docker.
+- `melt/ci/consumer-image-test.sh <image>` runs the image tests: the tools test, the offline test, and the git-cache defeat run. Its `app-crates` mode runs the app-crates test and its defeat run (see "An app's own crates").
 - `melt/ci/publish-consumer-image.sh <tag>` is the owner's step. It builds, runs every test, pushes to `ghcr.io/superfield-ai/melt-ci:<tag with / as ->`, and records the registry digest in the table above. It needs `docker login ghcr.io` with write access to the org's packages. The registry choice is in `docs/decisions.md`, 2026-11-04.
 
 Cut a melt release in this order: tag it (`new.md`, Pinning), publish its image, then commit the new row with the `DEFAULT_MELT_TAG` move.
@@ -41,11 +42,25 @@ Cut a melt release in this order: tag it (`new.md`, Pinning), publish its image,
 
 ```sh
 forgectl bootstrap-ci --include scripts/ci-gates.sh \
-  --image 'ghcr.io/superfield-ai/melt-ci@sha256:<digest from the table>' \
+  --image 'dockerfile:ci/Dockerfile:.' \
   'bash scripts/ci-gates.sh'
 ```
 
-The host that runs forgectl pulls the image once, with a token that may read the org's packages. The CI job itself gets no credential.
+The host that runs forgectl pulls the base image once, with a token that may read the org's packages. The CI job itself gets no credential.
+
+## An app's own crates
+
+Feature `consumer-image-app-crates-offline`. The image caches only the crates.io crates a fresh scaffold locks. An app that adds a crate, or a feature that pulls one in, fails offline by name: `no matching package named <crate> found`.
+
+The one supported way to bring an app's own crates.io crates into a network-less CI job is the app's `ci/Dockerfile`, which `melt new --ci forgectl` writes:
+
+1. `FROM` the consumer CI image of the app's melt tag, pinned by digest, from the table above.
+2. `COPY` the workspace `Cargo.toml`, `Cargo.lock` and `crates/`.
+3. `cargo fetch --locked`, with `CARGO_NET_OFFLINE=false` for that step alone, then remove the copy.
+
+The app's `.forgectl.yaml` names it as `ci.image: 'dockerfile:ci/Dockerfile:.'`. forgectl builds it on the host, which has network, and the job runs in the result with none. crates.io is public. The Melt git source needs no credential, because the base image already caches it at the locked commit and cargo does not fetch a commit its cache holds. An app that adds a crate commits the new `Cargo.lock`. The next CI image build fetches it.
+
+An app that moves its melt tag moves the `FROM` digest in the same commit. forgectl's `ci.prefetch` is not this route: it needs a declared `ci.sandbox` and a `CARGO_HOME` that also holds the private Melt git source.
 
 ## Database and mail tests
 
@@ -72,4 +87,6 @@ forgectl runs CI with the trunk's `.forgectl.yaml`. So the first two must be on 
 
 - The tools, offline and defeat tests run against a local build of `build-consumer-image.sh --at`, which labels a branch commit with a test tag. No image is published by the feature. The first row lands when the owner runs the publish script for the next melt tag.
 - `melt-cli` unit tests (`new::tests`) check that the forgectl config names the recorded image for its tag, that the table holds only digest-pinned images of melt tags, and that `melt --version` names the tag.
+- `new::tests::the_ci_dockerfile_is_from_the_recorded_image_and_fetches_the_lock` and `forgectl_mode_scaffolds_the_recorded_image_of_its_pin` check that `ci/Dockerfile` is FROM the recorded image by digest and runs `cargo fetch --locked`, and that `.forgectl.yaml` names it.
+- `consumer-image-test.sh <image> app-crates` scaffolds an app in the image, adds tokio's `signal` feature, builds the app's `ci/Dockerfile` and runs `cargo build --locked --offline` in it with `--network none`. Its defeat run drops the fetch step and must fail on `signal-hook-registry`.
 - `new::tests::forgectl_mode_scaffolds_docker_api_and_the_test_service_images` checks that the scaffold asks for `docker_api` and lists the node names of the testpg and testmail pins.

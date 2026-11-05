@@ -65,6 +65,16 @@ Tests in `tests/refusal.rs`: 100 sends of a slow 16 MiB body each get the typed 
 
 `Router::require(permission)` tags the route added last. When `ctx.roles` lacks the permission, the router answers 403 before the handler runs. A route with no tag is open. The match is exact, with no wildcard.
 
+## Refusal bodies
+
+Every refusal melt-http answers itself is `application/json` with the body `{"error": "<reason>"}`. A JSON client then parses each one the same way. The refusals and their reasons:
+
+- `bearer_auth` and `session_auth` (and `session_logout` with no session): 401, `unauthorized`. `bearer_auth` also sends `WWW-Authenticate: Bearer`.
+- `bearer_auth` with a scope the token lacks, and `Router::require`: 403, `forbidden`.
+- The router, for a path no route matches: 404, `not found`.
+
+The reason is fixed per status, so a caller still cannot tell which check failed (AUTH-C-032). `melt_http::refusal(status, reason)` builds this answer for a handler that wants the same shape. Other answers keep their own shape: the 405, the 429 from `rate_limit`, the 503s, and the typed 400 and 413 for bodies stay `text/plain`. A handler's own answers are the handler's choice.
+
 ## Testing passkey sign-in
 
 `melt_test::webauthn::SoftAuthenticator` is the supported passkey test helper for apps. It is a software authenticator and browser in one. It holds a real P-256 key, reads the server's options JSON, and returns the registration or assertion JSON a browser would post. An app adds `melt-test` as a dev-dependency, pinned the way `new.md` (Pinning) pins every melt line, at the same tag as its other melt crates. Its tests then drive the app's own HTTP passkey routes with it, against the real `melt_auth::passkey` verifier and a real Postgres. Nothing on the server side is replaced. The helper exists from the first `melt/v*` tag cut after this section was written, so `melt/v2026.11.03` does not hold it.
@@ -122,6 +132,12 @@ Tests: `crates/melt-auth/tests/enrollment.rs` covers the accept path through sig
 
 Defeat runs, 4 November 2026: with the step that marks the grant used removed, `a_reused_grant_is_refused` fails because the second enrollment succeeds. With the subject check removed, `a_grant_for_another_subject_is_refused` fails because alice enrolls with bob's grant.
 
+## Features
+
+melt-http has one feature, `auth`, on by default. It brings melt-auth: `bearer_auth`, `rate_limit`, `session_auth`, `session_logout`, `set_session_cookie`, `clear_session_cookie`, and the `Ctx::claims` field. melt-auth keeps revocation and sessions in Postgres, so it brings melt-pg and melt-data.
+
+With `default-features = false`, the client, the server, the router, request ids, spans, `cookie_roles`, and multipart build with no database crate in the tree. A caller that only makes outbound requests, such as melt-etl's HTTP source in a database-free worker, takes melt-http that way (`docs/design/etl.md`). The tests that drive the bearer or session middleware need `auth`.
+
 ## Client
 
 `melt_http::Client` is `hyper-util`'s pooled client over `hyper-rustls`. Melt's layer sets `traceparent`, `x-request-id`, and the bearer token. One deadline covers the whole call. Trust is the authorities the caller passes as PEM, with no system roots. The detail is in `docs/decisions.md`, 2026-10-09, melt-http's client.
@@ -142,6 +158,7 @@ The tests live in `crates/melt-http/tests`. They run on real loopback sockets wi
 
 - `http.rs`: routing, auth, rate limiting, request ids and trace context, streaming bodies, TLS, and HTTP/2 over ALPN.
 - `http.rs` also covers cookies and the 403 guard. Defeat run, 14 October 2026: with the guard disabled, `wrong_role_gets_403_and_the_handler_never_runs` fails.
+- `refusal_bodies.rs`: each refusal above answers `application/json` with the parsed `error` field: the router 404 and 403, and the bearer 401 and 403. The session 401 needs a revocation store, so `session_cookie.rs` checks its content type and body, with no cookie and with forged cookies, against the testpg Postgres. Defeat run, 4 November 2026: with `text()` on both 403 paths, `the_router_403_is_json` and `the_bearer_401_and_the_middleware_403_are_json` fail on content type (`text/plain; charset=utf-8`, not `application/json`).
 - `client.rs`: the client against melt-http's own server.
 - `multipart.rs`: a two-part fixture at chunk sizes 1 to 1000, the streaming reader, boundary parsing, malformed and truncated bodies, and the body, part, and count limits. `http.rs` also holds the `413` tests for `read_body` and for a multipart upload.
 - `timeouts.rs`: stalled clients. A raw socket that sends nothing is closed after the handshake timeout, while a real TLS client is served. A half-sent hello is closed. A TLS client that sends no request is closed after the header read timeout. A plain client that sends nothing, or half a head, is closed. A flood of 32 stalled sockets against a cap of 8 evicts the oldest 25, and a real client behind the flood is still served.

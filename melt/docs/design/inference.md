@@ -101,6 +101,30 @@ The request has one `mode` field, so citations and a structured output cannot bo
 
 The ledger and its reservations are in process memory only. A batch can run at the provider for up to a day. Without a durable ledger, a process that restarts and does not adopt its batch handles can pass the cap. To close that gap inside this scope, a `BatchHandle` serializes to a small record (the provider batch id, the micro-units reserved per item, and the submit time). The app stores it however it likes and calls `InferenceClient::adopt_batch` after a restart. Adoption re-registers the reservation and refuses with `CapRefused` when it would pass the cap. The app, not Melt, owns that durability. Open question for the owner: should Melt own a durable reservation store for batches, which would reopen the out-of-scope durable ledger and need a migration, or should batch submission be refused unless the app supplies a persistence callback?
 
+## Testing against the model-service double
+
+`melt_test::model::ModelDouble` is the supported model-service test helper for apps. It is a `melt_http::Server` on a loopback port that speaks the Messages-shaped wire: single calls and Message Batches (submit, poll, cancel, results). It records every request it receives, method, path, headers and body, byte for byte. An app adds `melt-test` as a dev-dependency, pinned the way `new.md` (Pinning) pins every melt line, at the same tag as its other melt crates. It points `ClientConfig`'s base URL at `ModelDouble::url()` and runs its real `InferenceClient` over real HTTP. Nothing in the client is replaced. The helper exists from the first `melt/v*` tag cut after this section was written.
+
+```toml
+[dev-dependencies]
+melt-test = { git = "<the melt git source>", tag = "<the app's melt tag>", version = "0.1.0" }
+```
+
+```rust
+use melt_test::model::ModelDouble;
+
+let double = ModelDouble::start().await;
+double.load_results_file("tests/fixtures/batch_results.jsonl")?; // a recorded results file, in any order
+// build the client with `double.url()` as its base URL, then submit, wait and fetch the batch
+let submitted = double.requests()[0].json(); // the exact batch request the client sent
+```
+
+`load_results` and `load_results_file` read a recorded Message Batches results file, one `{"custom_id", "result"}` object per line. Each line's result is served for its custom id, and the results are served in the file's own order, which need not be the submitted order. A malformed line is refused with its line number. `with` reaches the rest of the state: queued single-call replies, polls before a batch ends, per-item results, and which items a cancel leaves as already run.
+
+melt-inference's own tests use this one copy through `tests/common/mod.rs`, which holds only the client wiring they share. `tests/batch_recorded.rs` loads a shuffled recorded results file and gets each item by custom id, and asserts the recorded batch request.
+
+Defeat run, 4 November 2026: with the double no longer recording requests, `a_recorded_shuffled_results_file_gives_each_item_by_custom_id` fails at the recorded requests, and all three request-bytes tests in `tests/request_shape.rs` fail.
+
 ## Dropped
 
 - Streaming token output. Calls read the whole body.

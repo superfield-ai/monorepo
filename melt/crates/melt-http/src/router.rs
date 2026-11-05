@@ -4,7 +4,7 @@ use std::future::Future;
 use std::sync::Arc;
 
 use crate::middleware::RouteTemplate;
-use crate::{text, BoxFuture, Handler, Method, Request, Response, StatusCode};
+use crate::{refusal, text, BoxFuture, Handler, Method, Request, Response, StatusCode};
 
 enum Seg {
     Lit(String),
@@ -153,7 +153,7 @@ impl Router {
                         if let Some(need) = &route.permission {
                             if !req.ctx.roles.iter().any(|r| r == need) {
                                 return Box::pin(async {
-                                    text(StatusCode::FORBIDDEN, "forbidden")
+                                    refusal(StatusCode::FORBIDDEN, "forbidden")
                                 });
                             }
                         }
@@ -169,12 +169,11 @@ impl Router {
                     path_known = true;
                 }
             }
-            let (status, msg) = if path_known {
-                (StatusCode::METHOD_NOT_ALLOWED, "method not allowed")
+            if path_known {
+                Box::pin(async { text(StatusCode::METHOD_NOT_ALLOWED, "method not allowed") })
             } else {
-                (StatusCode::NOT_FOUND, "not found")
-            };
-            Box::pin(async move { text(status, msg) })
+                Box::pin(async { refusal(StatusCode::NOT_FOUND, "not found") })
+            }
         })
     }
 }

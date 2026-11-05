@@ -1,0 +1,13 @@
+[package]
+name = "melt-etl-no-store-probe"
+description = "Probe: a database-free worker that takes melt-etl with default features off. melt-pg must not enter its build."
+version = "0.0.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+publish = false
+
+# Its own workspace, so the monorepo's feature unification cannot turn `store` back on.
+[workspace]
+
+[dependencies]
+melt-etl = { path = "..", default-features = false }

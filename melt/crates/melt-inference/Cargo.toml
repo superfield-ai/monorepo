@@ -25,3 +25,5 @@ bought-adapter = ["dep:rig-core"]
 
 [dev-dependencies]
 tokio = { version = "=1.52.3", features = ["rt-multi-thread", "macros", "time", "net", "sync"] }
+# The model-service double these tests run against, the same copy apps use (melt_test::model).
+melt-test = { version = "=0.1.0", path = "../melt-test" }

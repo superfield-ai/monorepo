@@ -726,8 +726,8 @@ impl Source for ImapSource {
     fn key(&self) -> String {
         format!(
             "imap:{}:{}",
-            crate::runner::escape_component(&self.cfg.account),
-            crate::runner::escape_component(&self.cfg.mailbox)
+            crate::config::escape_component(&self.cfg.account),
+            crate::config::escape_component(&self.cfg.mailbox)
         )
     }
 
