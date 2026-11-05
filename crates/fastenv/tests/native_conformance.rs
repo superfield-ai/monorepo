@@ -146,7 +146,11 @@ fn check_run(h: &NativeHarness, profile: &str) {
         .iter()
         .filter(|c| c.profiles.contains(&profile))
         .collect();
-    assert_eq!(report.results.len(), required.len(), "every required case ran once");
+    assert_eq!(
+        report.results.len(),
+        required.len(),
+        "every required case ran once"
+    );
     let mut ran = 0;
     for spec in required {
         let r = report.result(spec.id).expect("present");
@@ -174,7 +178,10 @@ fn check_run(h: &NativeHarness, profile: &str) {
             );
         }
     }
-    assert!(ran > 0, "at least one case with a body ran against the server");
+    assert!(
+        ran > 0,
+        "at least one case with a body ran against the server"
+    );
     // The universal refusals need no image and no fault: the real server must deny them.
     for id in [
         "adapter-contract-vectors",
@@ -196,7 +203,11 @@ fn native_provider_runs_the_native_service_catalog_at_grant_tier_where_the_host_
     assert!(ev.probe == "ok", "the receipt records only an ok probe");
     assert!(ev.launcher_sha256.starts_with("sha256:"));
     for f in ["barrier", "relay", "pinned-root"] {
-        assert!(ev.features.iter().any(|x| x == f), "{f} in {:?}", ev.features);
+        assert!(
+            ev.features.iter().any(|x| x == f),
+            "{f} in {:?}",
+            ev.features
+        );
     }
     check_run(&h, SERVICE);
     check_run(&h, CORE_PROFILE);
@@ -223,7 +234,10 @@ fn defeat_a_synthetic_native_subject_with_no_launcher_receipt_is_refused() {
     let fixture = run_profile(&fx, SERVICE);
     let out = admit(&fixture, None);
     assert!(out.iter().any(|r| r.name() == "not-native"), "{out:?}");
-    assert!(out.iter().any(|r| r.name() == "not-grant-evidence"), "{out:?}");
+    assert!(
+        out.iter().any(|r| r.name() == "not-grant-evidence"),
+        "{out:?}"
+    );
 }
 
 #[test]
@@ -278,9 +292,8 @@ fn defeat_a_tampered_receipt_or_a_swapped_subject_is_refused_at_grant_tier() {
         admit(&run.report, Some(&e))
     };
     let field_of = |out: &[NativeRefusal], field: &str| {
-        out.iter().any(|r| {
-            matches!(r, NativeRefusal::ReceiptDiffers { field: f, .. } if *f == field)
-        })
+        out.iter()
+            .any(|r| matches!(r, NativeRefusal::ReceiptDiffers { field: f, .. } if *f == field))
     };
     let out = tamper(|e| e.launcher_sha256 = format!("sha256:{}", "f".repeat(64)));
     assert!(field_of(&out, "launcher_sha256"), "{out:?}");

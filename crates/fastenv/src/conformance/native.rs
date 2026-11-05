@@ -159,11 +159,7 @@ impl GrantEvidence {
             self.launcher_sha256.clone(),
             now.launcher_sha256,
         );
-        differs(
-            "features",
-            self.features.join(" "),
-            now.features.join(" "),
-        );
+        differs("features", self.features.join(" "), now.features.join(" "));
         differs("probe", self.probe.clone(), now.probe);
         differs("boot_id", self.boot_id.clone(), now.boot_id);
         differs("kernel", self.kernel.clone(), now.kernel);
@@ -204,7 +200,10 @@ pub enum NativeRefusal {
     /// The subject names another provider.
     WrongProvider { provider: String },
     /// The subject claims less, or other, than grant evidence.
-    NotGrantEvidence { evidence: EvidenceTier, label: String },
+    NotGrantEvidence {
+        evidence: EvidenceTier,
+        label: String,
+    },
     /// A `Native` subject offered with no fastenv-ns receipt: a synthetic record.
     NoLauncherEvidence,
     /// The receipt does not match what the launcher it names shows now.
@@ -251,7 +250,10 @@ impl fmt::Display for NativeRefusal {
             NativeRefusal::Host(why) | NativeRefusal::Connect(why) => f.write_str(why),
             NativeRefusal::NotNative { kind } => write!(f, "the subject is {kind:?}, not Native"),
             NativeRefusal::WrongProvider { provider } => {
-                write!(f, "the subject names provider {provider:?}, not {PROVIDER:?}")
+                write!(
+                    f,
+                    "the subject names provider {provider:?}, not {PROVIDER:?}"
+                )
             }
             NativeRefusal::NotGrantEvidence { evidence, label } => write!(
                 f,
