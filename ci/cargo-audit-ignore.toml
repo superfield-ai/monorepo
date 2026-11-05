@@ -78,3 +78,15 @@ verifies RS256 signatures with a public key, and melt-auth holds no RSA private 
 not reachable. webauthn_rp cannot compile RSA out. Checked 4 November 2026: RUSTSEC-2026-0387 \
 (crypto-bigint 0.5.5) is not in the pinned advisory database, so it needs no entry yet."""
 review_by = "2027-05-03"
+
+[[ignore]]
+id = "RUSTSEC-2026-0192"
+crate = "ttf-parser"
+reason = """ttf-parser 0.25.1 comes only from lopdf 0.42.0, under pdf-extract 0.12.1, the PDF text \
+extractor melt-inference buys (melt/docs/decisions.md, 5 November 2026). The advisory says the crate \
+is unmaintained. It names no vulnerability. pdf-extract requires lopdf ^0.42, and lopdf 0.42 links \
+ttf-parser unconditionally; later lopdf releases moved to skrifa. lopdf calls ttf-parser only in \
+FontData::new, which embeds a font when a PDF is created. melt-inference only reads PDFs and never \
+calls it, so no untrusted byte reaches ttf-parser. Drop this entry when pdf-extract moves past \
+lopdf 0.42."""
+review_by = "2027-05-04"
