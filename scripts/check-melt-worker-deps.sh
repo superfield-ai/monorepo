@@ -44,7 +44,7 @@ while read -r name version _; do
       fail=1
     fi
   done
-done <"$tree"
+done < <(sort -u "$tree")
 
 if [ "$checked" -eq 0 ]; then
   echo "FAIL  cargo tree -p melt-worker printed no crates"
