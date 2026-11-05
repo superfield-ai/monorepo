@@ -347,12 +347,11 @@ fn a_mutual_tls_quic_call_crosses_the_datagram_class_traced() {
     // Revocation ends the flow: the next call over the same connection does not complete.
     pairs.relay.revoke();
     let deadline = Instant::now() + Duration::from_secs(5);
-    while pairs
+    while !pairs
         .relay
         .stats()
         .flow_ends
-        .get(relay::FLOW_REVOKED)
-        .is_none()
+        .contains_key(relay::FLOW_REVOKED)
     {
         assert!(
             Instant::now() < deadline,

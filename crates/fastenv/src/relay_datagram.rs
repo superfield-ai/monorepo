@@ -388,11 +388,7 @@ pub(super) fn agent_flow(e: &AgentEndpoint) {
     if write_flow_frame(fd, KIND_PACKET, &first).is_err() {
         return;
     }
-    loop {
-        let (from_daemon, from_job) = match poll_two(fd, sock.as_raw_fd(), Duration::from_secs(1)) {
-            Ok(v) => v,
-            Err(_) => break,
-        };
+    while let Ok((from_daemon, from_job)) = poll_two(fd, sock.as_raw_fd(), Duration::from_secs(1)) {
         if from_daemon {
             match read_flow_frame(fd, MAX_FLOW_FRAME, FRAME_TIMEOUT) {
                 Ok(Some(Got::Frame(FlowFrame::Packet(p)))) => {

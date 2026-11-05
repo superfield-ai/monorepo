@@ -74,11 +74,14 @@ fn free_udp_port() -> u16 {
 
 // ---- the peers ---------------------------------------------------------------
 
+/// Every packet a peer received, with its source.
+type Record = Arc<Mutex<Vec<(SocketAddr, Vec<u8>)>>>;
+
 /// A loopback UDP service: it records every packet and the address it came
 /// from, and echoes it back when `echo` is set. The canary is one with no echo.
 struct UdpPeer {
     addr: SocketAddr,
-    record: Arc<Mutex<Vec<(SocketAddr, Vec<u8>)>>>,
+    record: Record,
     sock: UdpSocket,
 }
 
