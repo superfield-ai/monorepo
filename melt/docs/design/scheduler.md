@@ -125,7 +125,7 @@ Grammar. `cron_expr` is `every <n>s` (aligned to the Unix epoch, 1 to 31,536,000
 
 Schema. `QUEUE_DDL` adds `cron_schedules`, its partial index on due rows, and `task_queue.created_by` by `ADD COLUMN IF NOT EXISTS`. Applying it to a database that already holds `task_queue` adds the column and keeps the rows.
 
-Evidence is advisory: developer-host rootless Postgres. The defeat run `defeat_run_double_fires` puts a nonce in the key and drops the transaction and row lock through a hidden test hook, `Queue::defeat_schedule_exactly_once_for_test`. The two-replica and restart scenarios then leave two tasks for one window. No API server process hosts the sweep yet: `spawn_schedule_sweep` is the call it will make.
+Evidence is advisory: developer-host rootless Postgres. The defeat run `defeat_run_double_fires` puts a nonce in the key and drops the transaction and row lock through a hidden test hook, `Queue::defeat_schedule_exactly_once_for_test`. The two-replica and restart scenarios then leave two tasks for one window. An API server hosts the sweep by binding with `WorkerApiServer::bind_with_schedule_sweep`, which starts it and stops it when the server is dropped (feature `melt-scheduled-backup-hosting-and-native`). `run_sweep_loop_with_clock` and `spawn_schedule_sweep_with_clock` take the clock as an argument, and every real caller passes `wall_clock`. `the_hosted_sweep_fires_a_window_once_its_clock_passes_it` shows the hosted sweep fires a window only once its clock passes it.
 
 ## Recovery acceptance
 
