@@ -1270,7 +1270,13 @@ fn the_daemon_runs_a_tcp_probe_as_a_connect_on_an_endpoint_with_no_path() {
         Some(ReadinessProbe::Tcp { port: t.job_serve }),
     );
     let created = c
-        .submit(&envelope(&session, 1, None, None, Mutation::Create { spec: s }))
+        .submit(&envelope(
+            &session,
+            1,
+            None,
+            None,
+            Mutation::Create { spec: s },
+        ))
         .expect("create");
     assert_eq!(succeeded(&created)["generation"], json!(1));
     let prepared = c
@@ -1278,7 +1284,13 @@ fn the_daemon_runs_a_tcp_probe_as_a_connect_on_an_endpoint_with_no_path() {
         .expect("prepare");
     let inc = IncarnationId::parse(succeeded(&prepared)["incarnation"].as_str().unwrap()).unwrap();
     let activated = c
-        .submit(&envelope(&session, 3, Some(1), Some(&inc), Mutation::Activate))
+        .submit(&envelope(
+            &session,
+            3,
+            Some(1),
+            Some(&inc),
+            Mutation::Activate,
+        ))
         .expect("activate");
     let activated = succeeded(&activated).clone();
     assert_eq!(
