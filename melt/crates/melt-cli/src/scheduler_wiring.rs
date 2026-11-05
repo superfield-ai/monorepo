@@ -257,12 +257,17 @@ pub struct Wired {
 
 /// Build the scheduler over the FastEnv authority, the QUIC queue adapter and the native launcher. Only an
 /// explicit native selection builds. The legacy default is never a fallback.
+///
+/// `credentials` is what each replica starts with ([`crate::replica_credentials`]). [`run_scaled`], the path of
+/// `melt deploy scheduler`, always passes one from [`ScaleDeps::credentials`]. `None` is left for the real-process
+/// recovery harness, which issues and enrolls its own test certificates.
 pub fn wire(
     cfg: WireConfig,
     authority: Arc<Reservations>,
     backend: Arc<dyn Backend>,
     queue: QuicControllerClient,
     clock: Arc<dyn Clock>,
+    credentials: Option<Arc<dyn melt_runtime::scheduler_launcher::ReplicaCredentials>>,
 ) -> Result<Wired, String> {
     match &cfg.selection {
         Selection::Native { .. } => {}
@@ -275,7 +280,7 @@ pub fn wire(
     }
     let deployment = DeploymentId::parse(&cfg.deployment).map_err(|e| e.to_string())?;
     let service = ServiceId::parse(&cfg.service).map_err(|e| e.to_string())?;
-    let launcher = Arc::new(NativeLauncher::new(
+    let launcher = NativeLauncher::new(
         backend,
         Arc::new(ReservationsAuthority {
             reservations: Arc::clone(&authority),
@@ -292,7 +297,11 @@ pub fn wire(
             stop_grace_secs: launcher_stop_grace_secs(&cfg.scale),
             op_wait: Duration::from_millis(cfg.scale.budgets.ready_ms.max(1_000)),
         },
-    )?);
+    )?;
+    let launcher = Arc::new(match credentials {
+        Some(c) => launcher.with_credentials(c)?,
+        None => launcher,
+    });
     let controller = FastenvController::new(
         authority,
         &cfg.principal,
@@ -331,6 +340,13 @@ pub trait ScaleDeps: Sync {
     fn backend(&self) -> Arc<dyn Backend>;
     fn queue(&self) -> Result<QuicControllerClient, String>;
     fn clock(&self) -> Arc<dyn Clock>;
+    /// The credential every replica of one scaled service starts with: a certificate per incarnation, enrolled
+    /// with the API server before the replica starts and revoked once it stops, served through a melt-cred lease
+    /// socket (feature `melt-deploy-scaled-worker-credentials`).
+    fn credentials(
+        &self,
+        cfg: &WireConfig,
+    ) -> Result<Arc<dyn melt_runtime::scheduler_launcher::ReplicaCredentials>, String>;
 }
 
 /// One event line a loop reports, prefixed by its service.
@@ -372,8 +388,18 @@ pub fn run_scaled(
     for cfg in configs {
         let service = cfg.service.clone();
         let authority = deps.authority(&cfg)?;
-        let w = wire(cfg, authority, deps.backend(), deps.queue()?, deps.clock())
-            .map_err(|e| format!("services.{service}.scale: {e}"))?;
+        let credentials = deps
+            .credentials(&cfg)
+            .map_err(|e| format!("services.{service}: replica credentials: {e}"))?;
+        let w = wire(
+            cfg,
+            authority,
+            deps.backend(),
+            deps.queue()?,
+            deps.clock(),
+            Some(credentials),
+        )
+        .map_err(|e| format!("services.{service}.scale: {e}"))?;
         #[cfg(test)]
         let w = {
             let mut w = w;
@@ -802,6 +828,22 @@ impl ScaleDeps for ProductionDeps {
     }
     fn clock(&self) -> Arc<dyn Clock> {
         Arc::new(fastenv::journal::SystemClock)
+    }
+    fn credentials(
+        &self,
+        cfg: &WireConfig,
+    ) -> Result<Arc<dyn melt_runtime::scheduler_launcher::ReplicaCredentials>, String> {
+        let ca = crate::replica_credentials::WorkerCa::from_files(&self.queue_api)?;
+        let enroller = Arc::new(self.queue()?);
+        Ok(Arc::new(
+            crate::replica_credentials::QueueReplicaCredentials::new(
+                ca,
+                enroller,
+                &self.queue_api.tenant,
+                &cfg.scale.agent_type,
+                &cfg.state_dir,
+            )?,
+        ))
     }
 }
 
@@ -1713,7 +1755,7 @@ pub(crate) mod tests {
 
     fn scaled_spec(root: &Path, scale: &str) -> crate::deploy::Spec {
         crate::deploy::Spec::parse(&format!(
-            "release: r1\nprovider: fastenv\ntier: grant\nfastenv: {{socket: /srv/fastenv.sock, token_file: /srv/fastenv.token, deployment: shop}}\nqueue_api: {{address: '127.0.0.1:1', server_name: localhost, tenant: tenant_a, ca_file: /srv/ca.pem, cert_file: /srv/c.pem, key_file: /srv/c.key}}\nruntime:\n  root: {}\n  cgroup: /sys/fs/cgroup/melt\nservices:\n  - name: render\n    image: acme/worker:1@sha256:{}\n    entrypoint: [/worker]\n    profile: native-worker\n    limits: {{cpu_millis: 500, disk_mb: 256}}\n{scale}",
+            "release: r1\nprovider: fastenv\ntier: grant\nfastenv: {{socket: /srv/fastenv.sock, token_file: /srv/fastenv.token, deployment: shop}}\nqueue_api: {{address: '127.0.0.1:1', server_name: localhost, tenant: tenant_a, ca_file: /srv/ca.pem, cert_file: /srv/c.pem, key_file: /srv/c.key, worker_ca_file: /srv/ca.pem, worker_ca_key_file: /srv/ca.key}}\nruntime:\n  root: {}\n  cgroup: /sys/fs/cgroup/melt\nservices:\n  - name: render\n    image: acme/worker:1@sha256:{}\n    entrypoint: [/worker]\n    profile: native-worker\n    limits: {{cpu_millis: 500, disk_mb: 256}}\n{scale}",
             root.display(),
             "a".repeat(64)
         ))
@@ -2034,7 +2076,7 @@ pub(crate) mod tests {
             let stb = stub(&pki, &ctrl, &server_id);
             let p = pki.dir.0.display().to_string();
             let text = format!(
-                "release: r1\nprovider: fastenv\ntier: grant\nfastenv: {{socket: {d}/fastenv.sock, token_file: {d}/fastenv.token, deployment: scaled}}\nqueue_api: {{address: '{addr}', server_name: localhost, tenant: tenant_a, ca_file: {p}/ca.pem, cert_file: {p}/controller.pem, key_file: {p}/controller.key}}\nruntime:\n  root: {d}/melt\n  cgroup: /sys/fs/cgroup/melt\nservices:\n  - name: api\n    image: registry.example/app:1@sha256:{h}\n    entrypoint: [/app, serve]\n    profile: native-service\n    limits: {{cpu_millis: 500, disk_mb: 256}}\n    health: {{kind: http, port: 9100, path: /healthz}}\n  - name: render\n    image: acme/worker:1@sha256:{h}\n    entrypoint: [/worker]\n    profile: native-worker\n    limits: {{cpu_millis: 500, disk_mb: 256}}\n    scale: {{min: 2, max: 3}}\n",
+                "release: r1\nprovider: fastenv\ntier: grant\nfastenv: {{socket: {d}/fastenv.sock, token_file: {d}/fastenv.token, deployment: scaled}}\nqueue_api: {{address: '{addr}', server_name: localhost, tenant: tenant_a, ca_file: {p}/ca.pem, cert_file: {p}/controller.pem, key_file: {p}/controller.key, worker_ca_file: {p}/ca.pem, worker_ca_key_file: {p}/ca.key}}\nruntime:\n  root: {d}/melt\n  cgroup: /sys/fs/cgroup/melt\nservices:\n  - name: api\n    image: registry.example/app:1@sha256:{h}\n    entrypoint: [/app, serve]\n    profile: native-service\n    limits: {{cpu_millis: 500, disk_mb: 256}}\n    health: {{kind: http, port: 9100, path: /healthz}}\n  - name: render\n    image: acme/worker:1@sha256:{h}\n    entrypoint: [/worker]\n    profile: native-worker\n    limits: {{cpu_millis: 500, disk_mb: 256}}\n    scale: {{min: 2, max: 3}}\n",
                 addr = stb.server.local_addr(),
                 h = "a".repeat(64),
             );

@@ -501,6 +501,27 @@ pub fn wire_configs(spec: &Spec) -> Result<Vec<WireConfig>, Vec<String>> {
             refusals.push(format!("services.{}.scale: {e}", w.name));
             continue;
         }
+        // A scaled replica holds no long-lived secret file. Its queue API credential reaches it through its own
+        // melt-cred lease socket (`replica_credentials`), so a file secret and the certificate file variables
+        // of the file model are refused by name.
+        if !w.secrets.is_empty() {
+            refusals.push(format!(
+                "services.{}.secrets: a scaled replica holds no secret file; its queue API credential comes through its melt-cred lease socket ({})",
+                w.name,
+                crate::replica_credentials::ENV_CRED_SOCKET
+            ));
+            continue;
+        }
+        if let Some(k) = crate::replica_credentials::OWNED_ENV
+            .iter()
+            .find(|k| w.env.contains_key(**k))
+        {
+            refusals.push(format!(
+                "services.{}.env.{k}: the replica's credential owns it (a lease socket, never a secret file)",
+                w.name
+            ));
+            continue;
+        }
         match map_workload(w, tier, node_of(spec)) {
             Ok(template) => out.push(WireConfig {
                 selection: selection.clone(),
@@ -923,11 +944,22 @@ fn worker_api(
         let path = get(k)?;
         fs::read(&path).map_err(|e| format!("{k}: cannot read {path}: {e}"))
     };
-    let identity =
-        melt_quic::Identity::from_pem(&read(WORKER_API_KEYS[2])?, &read(WORKER_API_KEYS[3])?)
-            .map_err(|e| format!("worker certificate: {e}"))?;
-    let trust = melt_quic::Trust::from_ca_pem(&read(WORKER_API_KEYS[4])?)
-        .map_err(|e| format!("worker trust: {e}"))?;
+    // A scaled replica reads its identity from its melt-cred lease socket and holds no certificate file
+    // (`replica_credentials`). Any other worker reads the file model's paths.
+    let (identity, trust) = match c.require(crate::replica_credentials::ENV_CRED_SOCKET) {
+        Ok(socket) => {
+            let scope = c
+                .require(crate::replica_credentials::ENV_CRED_SCOPE)
+                .unwrap_or(crate::replica_credentials::CRED_SCOPE);
+            crate::replica_credentials::identity_from_lease(std::path::Path::new(socket), scope)?
+        }
+        Err(_) => (
+            melt_quic::Identity::from_pem(&read(WORKER_API_KEYS[2])?, &read(WORKER_API_KEYS[3])?)
+                .map_err(|e| format!("worker certificate: {e}"))?,
+            melt_quic::Trust::from_ca_pem(&read(WORKER_API_KEYS[4])?)
+                .map_err(|e| format!("worker trust: {e}"))?,
+        ),
+    };
     let server_name = c
         .require("MELT_WORKER_API_NAME")
         .unwrap_or("localhost")
@@ -1873,7 +1905,7 @@ mod tests {
 
     // ---- worker scaling (feature melt-deploy-worker-scaling) ---------------------------------------------------
 
-    const QUEUE_API: &str = "queue_api: {address: '127.0.0.1:7443', server_name: api.internal, tenant: tenant_a, ca_file: /srv/ca.pem, cert_file: /srv/ctl.pem, key_file: /srv/ctl.key}\n";
+    const QUEUE_API: &str = "queue_api: {address: '127.0.0.1:7443', server_name: api.internal, tenant: tenant_a, ca_file: /srv/ca.pem, cert_file: /srv/ctl.pem, key_file: /srv/ctl.key, worker_ca_file: /srv/wca.pem, worker_ca_key_file: /srv/wca.key}\n";
 
     /// A native spec with a plain service and one worker. The worker declares `BOUNDS` unless `svc_extra` names
     /// its own limits.

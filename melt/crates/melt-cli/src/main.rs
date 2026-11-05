@@ -11,6 +11,7 @@ mod migrate_cmd;
 mod native_deploy;
 mod new;
 mod prune_cmd;
+mod replica_credentials;
 mod runbook;
 mod runbook_run;
 mod scheduler_wiring;
