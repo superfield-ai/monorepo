@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 
+use super::cases_identity::{authorization_principals, grant_isolation, image_admission_native};
 use super::{CaseError, CaseKind, CaseSpec, Ctx, Gap, CORE_PROFILE};
 use crate::backend::*;
 use crate::journal::{fresh_uuid, Fault, Point};
@@ -102,26 +103,26 @@ pub static CATALOG: &[CaseSpec] = &[
     run!("activation-barrier-holds-application-code", "Activation", CaseKind::Positive, NOT_LOCAL, true, activation_barrier),
     run!("host-process-identity-is-pinned", "Identity", CaseKind::Positive, EVERY, false, host_process_identity),
     run!("events-replay-across-restart", "Events/logs", CaseKind::Positive, EVERY, true, events_replay),
-    // Required behavior with no code to test. Never a pass.
     // Plan: fastenv-defeat-run-i5
-    // Status: this row is the feature's run; its evidence contract is
-    //         `conformance::acceptance::I5_DEFEAT_RUN`. The I-5 payload denials, the architecture
-    //         branch, the ordinary-syscall case and the dropped-restriction defeat run are executed
-    //         at fixture tier by `ns::i5_run`, and the grant-tier run is `tests/grant_host.rs`. No
-    //         Native provider and no protected grant run exists, so the row stays not covered: a
-    //         fixture run proves the filter's behavior, never the grant tier.
-    gap!("grant-isolation", "Identity", NATIVE_AND_CI, "fastenv-seam-services",
-        "no Native provider serves version 1, and grant isolation is proven only by the grant-host defeat runs on a protected grant host (crates/fastenv/tests/grant_host.rs); the fixture-tier I-5 run (ns::i5_run) executes the same cases and is advisory component evidence, and a fixture, Docker or local launcher run is never grant proof"),
-    gap!("authorization-enrolled-principals", "Authorization", NATIVE_AND_CI, "fastenv-seam-services",
-        "the socket grant gate (socket_grant.rs) is a library and no provider serves it, so enrolled, unknown, wider-child, expired and foreign-incarnation callers are tested only against the library"),
+    // Status: the I-5 payload denials, the architecture branch, the ordinary-syscall case and the
+    //         dropped-restriction defeat run are executed at fixture tier by `ns::i5_run`, and the
+    //         grant-tier run is `tests/grant_host.rs`; their evidence contract is
+    //         `conformance::acceptance::I5_DEFEAT_RUN`, unchanged.
+    // Plan: fastenv-native-service-case-bodies-identity
+    // Status: this row's body (`cases_identity.rs`) runs two grants' real jobs on one server and checks
+    //         neither reads or changes the other's state and the jobs share no private namespace. It
+    //         runs against the Native provider at grant tier; a harness with no second principal
+    //         reports it not covered. The authorization row is the same feature's.
+    run!("grant-isolation", "Identity", CaseKind::Positive, NATIVE_AND_CI, true, grant_isolation),
+    run!("authorization-enrolled-principals", "Authorization", CaseKind::Positive, NATIVE_AND_CI, true, authorization_principals),
     run!("image-admission-at-the-backend", "Image admission", CaseKind::Positive, &["local-app"], true, image_admission),
-    // Plan: fastenv-native-foundation-conformance
-    // Status: the Docker backend admits images by an exact repository and digest allow-list and this
-    //         case runs for `local-app`. No native or CI backend is wired to an authorized registry
-    //         cache, so the case stays open for them. Reassigned from the merged
-    //         `fastenv-registry-authorized-cache` to the open integrator `fastenv-seam-services`.
-    gap!("image-admission-at-native-and-ci-backends", "Image admission", NATIVE_AND_CI, "fastenv-seam-services",
-        "the native server admits and pins images (native_foundation::LiveImageAdmission, tests/native_seam_services.rs) but no Native provider run on a protected grant host executes this case, and no CI backend is wired to an authorized registry cache"),
+    // Plan: fastenv-native-service-case-bodies-identity
+    // Status: the body (`cases_identity.rs`) checks the gate's pinned-digest admission against the
+    //         Native provider at grant tier. The server's own authorization needs an authorized
+    //         registry descriptor socket; a server with none reports the case not covered by name.
+    //         No CI backend is wired to an authorized registry cache.
+    run!("image-admission-at-native-and-ci-backends", "Image admission", CaseKind::Positive, NATIVE_AND_CI, true, image_admission_native),
+    // Required behavior with no code to test. Never a pass.
     gap!("networking-declared-paths-and-denials", "Networking", NATIVE_AND_CI, "fastenv-seam-services",
         "the grant namespace is loopback-only and no relay exists, so worker, API, database, collector and ingress paths and their denials cannot be exercised"),
     // Plan: fastenv-native-foundation-conformance
