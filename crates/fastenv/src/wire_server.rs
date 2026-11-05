@@ -260,6 +260,11 @@ pub enum Defeat {
     /// last-writer-wins update does. A caller that read generation 1 then overwrites the spec a
     /// later replace made.
     NoGenerationCompare,
+    /// Start each job's launcher from the thread serving the connection that sent `prepare`, instead
+    /// of from the server's own launch thread (`fastenv-job-outlives-preparing-connection`). fastenv-ns
+    /// sets a parent-death signal, and Linux sends it when the thread that forked it ends, so the job
+    /// then dies when that one connection closes.
+    LaunchOnConnectionThread,
 }
 
 /// Image admission as the server needs it: authorize, pin and verify an image for one incarnation.
@@ -585,6 +590,81 @@ pub struct Server {
     /// them open means a PID the journal names cannot be reused under the
     /// daemon's feet, so nothing it later signals is another process.
     adopted: Mutex<Vec<Adopted>>,
+    /// The one thread every job's launcher process is started from. It lives exactly as long as this
+    /// server, so a job's parent-death signal is tied to the server and never to the connection that
+    /// prepared it (`fastenv-job-outlives-preparing-connection`).
+    launch: LaunchThread,
+}
+
+/// A launch order: one call into the launcher, run on the launch thread.
+type LaunchOrder = Box<dyn FnOnce() + Send>;
+
+/// The thread a server starts every job's launcher from.
+///
+/// fastenv-ns sets `PR_SET_PDEATHSIG`, and Linux sends that signal when the *thread* that forked the
+/// process ends, not when the process does. A launcher started from the thread serving one connection
+/// therefore dies when that connection closes, and a client that reconnects kills its own jobs. Every
+/// launch runs here instead. The thread ends only when the server is dropped, which is what a daemon
+/// death is in this process: each job then dies with its server, as before, and the next server's
+/// recovery reports it (`recovery::reconcile`). A server process that dies takes this thread with it.
+struct LaunchThread {
+    orders: Mutex<Option<std::sync::mpsc::Sender<LaunchOrder>>>,
+    thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl LaunchThread {
+    fn start() -> io::Result<LaunchThread> {
+        let (tx, rx) = std::sync::mpsc::channel::<LaunchOrder>();
+        let thread = std::thread::Builder::new()
+            .name("fastenv-launch".to_owned())
+            .spawn(move || {
+                // A panicking launch must not end this thread: every job it started would die.
+                while let Ok(order) = rx.recv() {
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(order));
+                }
+            })?;
+        Ok(LaunchThread {
+            orders: Mutex::new(Some(tx)),
+            thread: Mutex::new(Some(thread)),
+        })
+    }
+
+    /// Run `f` on the launch thread and return what it returned.
+    fn run<T: Send + 'static>(&self, f: impl FnOnce() -> T + Send + 'static) -> io::Result<T> {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let order: LaunchOrder = Box::new(move || {
+            let _ = tx.send(f());
+        });
+        self.orders
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .ok_or_else(|| io::Error::other("the launch thread has stopped"))?
+            .send(order)
+            .map_err(|_| io::Error::other("the launch thread has stopped"))?;
+        rx.recv()
+            .map_err(|_| io::Error::other("the launch ended without an answer"))
+    }
+}
+
+impl Drop for LaunchThread {
+    fn drop(&mut self) {
+        self.orders
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
+        let thread = self
+            .thread
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
+        if let Some(t) = thread {
+            // Never join from the launch thread itself.
+            if t.thread().id() != std::thread::current().id() {
+                let _ = t.join();
+            }
+        }
+    }
 }
 
 /// What a restart decided, by incarnation. The pidfds themselves stay inside
@@ -752,6 +832,7 @@ impl Server {
                 | Defeat::NoMountVerification
                 | Defeat::AcceptAndDropDelivery
                 | Defeat::NoNaturalExit
+                | Defeat::LaunchOnConnectionThread
                 | Defeat::SharedLogOffsets => crate::journal::Defeat::None,
             };
         }
@@ -997,6 +1078,7 @@ impl Server {
         let log_source = logs
             .as_ref()
             .map(|p| Arc::new(LogSource::new(Arc::clone(&journal), Arc::clone(p))));
+        let launch = LaunchThread::start().map_err(OpenError::Io)?;
         Ok(Arc::new_cyclic(|me| Server {
             me: me.clone(),
             journal,
@@ -1018,6 +1100,7 @@ impl Server {
             volume_grants: Mutex::new(BTreeMap::new()),
             recovery: view,
             adopted: Mutex::new(report.adopted),
+            launch,
         }))
     }
 
@@ -2449,16 +2532,23 @@ impl Server {
         };
         #[cfg(not(debug_assertions))]
         let delivery = job_delivery(inc, spec);
-        let held: Held = self
-            .launcher
-            .prepare_delivered(
-                &spec.command,
-                read,
-                job_ends,
-                &agent_spec,
-                mounts,
-                &delivery,
-            )
+        let launcher = Arc::clone(&self.launcher);
+        let argv = spec.command.clone();
+        let job_mounts = mounts.clone();
+        let start = move || {
+            launcher.prepare_delivered(&argv, read, job_ends, &agent_spec, &job_mounts, &delivery)
+        };
+        // The launcher is started from the server's launch thread, never from the thread serving
+        // this connection, so the job outlives the connection that prepared it.
+        #[cfg(debug_assertions)]
+        let started = if self.cfg.defeat == Defeat::LaunchOnConnectionThread {
+            start()
+        } else {
+            self.launch.run(start).and_then(|r| r)
+        };
+        #[cfg(not(debug_assertions))]
+        let started = self.launch.run(start).and_then(|r| r);
+        let held: Held = started
             .map_err(|e| {
                 if let Some(r) = relay.take() {
                     r.close();

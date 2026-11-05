@@ -662,6 +662,7 @@ impl NativeFaults {
                     launches: Arc::clone(&launches),
                 }) as Arc<dyn HoldLauncher>
             })),
+            ..Hooks::default()
         }
     }
 }
