@@ -96,6 +96,46 @@ fn a_service_with_no_probe_reports_health_not_observed_never_healthy() {
     );
 }
 
+/// The fixture admits a readiness probe by the same shared rule the fastenv server does
+/// (`Capabilities::admit`): a TCP probe needs only a declared health endpoint on its port, never a scoped path,
+/// and an HTTP probe still needs its path scoped (`fastenv-tcp-probe-needs-no-path-scope`).
+#[test]
+fn the_fixture_and_the_server_admit_a_tcp_probe_on_an_unscoped_endpoint_alike() {
+    use fastenv::backend::Backend;
+    let d = FixtureProvider::new();
+    d.set_egress(&["queue-api"]);
+    d.set_relay(&[], &[("postgres", 5432, &[])]);
+    let a = apps(&d);
+    let mut s = svc("db");
+    s.ingress.clear();
+    s.volumes.clear();
+    s.readiness = Some(AppProbe::Tcp { port: 5432 });
+    AppHost::admit(&a, &s).unwrap();
+    AppHost::start(&a, &s).unwrap();
+    assert_eq!(AppHost::observe(&a, "db").unwrap().health, AppHealth::Healthy);
+
+    let mut h = svc("web");
+    h.ingress.clear();
+    h.volumes.clear();
+    h.readiness = Some(AppProbe::Http {
+        port: 5432,
+        path: String::new(),
+    });
+    match AppHost::admit(&a, &h) {
+        Err(JobError::Unsupported { field, missing, .. }) => {
+            assert_eq!(field, "readiness");
+            assert_eq!(missing.as_deref(), Some("health:health-path-not-scoped"));
+        }
+        other => panic!("{other:?}"),
+    }
+
+    // The capabilities the fixture reports are the server's shape, and the shared rule reads them the same way.
+    let caps = d.capabilities().unwrap();
+    assert_eq!(caps.health_endpoints[0].paths, Vec::<String>::new());
+    let spec = d.spec_json("db").unwrap();
+    assert_eq!(spec["readiness"]["kind"], "tcp");
+}
+
 #[test]
 fn health_follows_the_provider() {
     let d = provider();
