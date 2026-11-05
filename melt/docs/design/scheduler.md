@@ -107,6 +107,10 @@ Refusal before publication. `check_kind`, `check_intent` and `check_intents` ref
 
 Owner decisions open and recorded: (1) The wiring of sources into `melt deploy` (config syntax, who owns the listener and secret storage) belongs to `deploy.md` and is not built. (2) A real database-event feed over Postgres (`LISTEN` plus a durable events table) and a QUIC webhook ingress are not built. The `EventFeed` trait is the seam. (3) Real-process acceptance of these sources belongs to no feature yet.
 
+## Enqueue in the caller's transaction
+
+Feature `melt-queue-enqueue-in-caller-tx`. `Queue::enqueue` takes its own pooled connection and commits alone. An app that writes its own rows and the tasks that work on them calls `Queue::enqueue_in(&mut tx, &task)` inside `melt_pg::Connection::transaction` instead, so the rows and the tasks commit together or roll back together. A fault between the two can no longer leave rows with no task or a task with no rows. Both calls run one private implementation (`enqueue_with` in `crates/melt-queue/src/lib.rs`): the same validation, the same payload denylist, and the same `(agent_type, idempotency_key)` dedupe. A key already enqueued earlier in the same transaction returns that task with `created: false`. The notify comes from the `task_queue_notify` trigger, which fires inside the caller's transaction. Postgres delivers a `NOTIFY` only when its transaction commits, so a rolled-back transaction leaves no task and wakes no worker. The connection is the caller's app-role connection in the API server. A worker still holds no database credentials. Evidence in `crates/melt-queue/tests/enqueue_in_tx.rs`: commit, rollback after an injected fault, and one task for a key used twice in one transaction. Defeat run: an `enqueue_in` that takes its own connection fails the rollback test.
+
 ## Recurring schedules
 
 Code: `crates/melt-queue/src/schedules.rs`, and `WorkerApiHandler::spawn_schedule_sweep` in `crates/melt-queue/src/api.rs`. Tests: `crates/melt-queue/tests/schedules.rs` (real Postgres through `melt_runtime::testpg`, advisory) and `deploy_creates_no_schedule` in `crates/melt-cli/tests/deploy.rs`. Blueprint rules: TQ-P-006, TQ-D-008, TQ-D-010, TQ-D-011, TQ-X-007.
@@ -176,7 +180,8 @@ Workers and scheduler controllers talk to the API server over mutual-TLS QUIC (`
 
 `WorkerApiServer` and `WorkerApiHandler` (`crates/melt-queue/src/api.rs`) authenticate every call by the peer's leaf certificate SHA-256 fingerprint (`melt_quic::Peer::fingerprint` and `melt_quic::Identity::fingerprint`) before making any `Queue` call:
 
-- **Worker calls** (`worker.register`, `worker.activity`, `worker.claim`, `worker.wake`, `worker.start`, `worker.heartbeat`, `worker.submitting`, `worker.complete`, `worker.fail`, `worker.audit`, `worker.payload`): the caller's certificate fingerprint must be enrolled as a `WorkerBinding { tenant, agent_type, worker_id, incarnation }` that matches the request scope and the current active incarnation for `worker_id`. Unenrolled peers (`401`) and requests that spoof another tenant, agent type, worker ID, or incarnation (`403`) are refused before touching `Queue`. Task-token calls (`start`, `heartbeat`, `submitting`, `complete`, `fail`) also run `Queue::verify_claim_owner` so a worker cannot advance a claim owned by another worker.
+- **Worker calls** (`worker.register`, `worker.activity`, `worker.claim`, `worker.wake`, `worker.start`, `worker.heartbeat`, `worker.submitting`, `worker.complete`, `worker.fail`, `worker.audit`, `worker.payload`, `worker.payload_read`): the caller's certificate fingerprint must be enrolled as a `WorkerBinding { tenant, agent_type, worker_id, incarnation }` that matches the request scope and the current active incarnation for `worker_id`. Unenrolled peers (`401`) and requests that spoof another tenant, agent type, worker ID, or incarnation (`403`) are refused before touching `Queue`. Task-token calls (`start`, `heartbeat`, `submitting`, `complete`, `fail`) also run `Queue::verify_claim_owner` so a worker cannot advance a claim owned by another worker.
+- **App ops** (any name an app registers with `WorkerApiHandler::register_app_op`): the same worker binding as above, then the agent type check and the live-claim proof. See "App ops" below.
 - **Controller reads** (`scheduler.pending`, `scheduler.workers`, `scheduler.idle`): the certificate must be an enrolled `ControllerBinding` of the request's tenant. They name an agent type and no worker.
 - **Controller calls** (`worker.drain`, `worker.finish`): the caller's certificate fingerprint must be enrolled as a `ControllerBinding { tenant }` matching the target worker's tenant, and the target `(tenant, agent_type, worker_id, incarnation)` must match the enrolled `WorkerBinding` before `Queue::begin_drain` or `Queue::finish_drain` runs. A worker certificate is never allowed to drain another worker.
 
@@ -216,7 +221,12 @@ Fixture: `crates/melt-worker/tests/effects.rs`, on Postgres. It commits an effec
 
 ## Worker payload handoff
 
-A worker holds no database credentials (WORKER-P-001, TQ-X-006), and a task row carries opaque references only (TQ-P-002). The task row has no result column, and this handoff adds none. A worker that makes a large file, such as a 20 MB document, hands it to the API server with one streamed `worker.payload` call. The app stores it through its `PayloadSink`, and the task's `complete` call stays small.
+A worker holds no database credentials (WORKER-P-001, TQ-X-006), and a task row carries opaque references only (TQ-P-002). The task row has no result column, and this handoff adds none. Bytes move in two directions, each one streamed call on the worker's existing mutual-TLS QUIC connection:
+
+- Worker to API server, `worker.payload`. A worker that makes a large file, such as a 20 MB document, hands it to the API server. The app stores it through its `PayloadSink`, and the task's `complete` call stays small.
+- API server to worker, `worker.payload_read`. A worker that needs a stored file, such as a 32 MB document to evaluate, reads it from the API server. The app serves it through its `PayloadSource`. See "Reading a payload" below.
+
+Both directions run the same caller binding, the same claim proof (`Queue::payload_claim_live`, through one helper `prove_payload_claim`), the same bound (`PayloadLimits::max_bytes`), the same stream cap and the same SHA-256 check.
 
 The handler calls `out.put_payload(meta, reader)` (`melt_worker::PayloadOut`, from `Handler::handle_with_output`). The worker reads the reader once to hash it, then opens one streamed call on its existing mutual-TLS QUIC connection (`melt_quic::BlockingClient::call_streaming`). The body is `header_len:u32 | header JSON | bytes`. The header names the scope, the task, the claim token, the payload name, the declared length and the SHA-256.
 
@@ -238,9 +248,46 @@ A transient failure, such as an API server restart mid-stream, makes the worker 
 
 `FsPayloadSink` (`crates/melt-queue/src/payload.rs`) is the reference sink used by the tests: staging files under `staging/`, committed payloads under `committed/<task>/<name>`, and a commit by hard link that refuses an existing target. An app implements `PayloadSink` for its own store. Melt does not choose where bytes live.
 
-Not offered: resuming a partial stream from an offset (a retry restarts at byte zero), a result column or row in `task_queue`, serving payloads back to workers, worker-to-worker transfer, large bodies over `melt-http`, and an atomic link between the final claim check and the commit (a lease that expires between the two still commits; the task's `complete` is refused by its token).
+### Reading a payload
+
+The handler calls `out.read_payload(meta, expected_sha256, writer)` (`melt_worker::PayloadOut`). The worker sends one small JSON request on `worker.payload_read`: the scope, the task, the claim token, the payload name and, optionally, the SHA-256 it expects. `melt-quic` serves it on the reply-streamed path (`BlockingServer::bind_routes` with `Routes::streamed_reply`, `ReplyStream` on the server, `BlockingClient::call_reading` and `ReplyReader` on the worker). Neither side holds the whole payload: both move chunks of at most 64 KiB.
+
+The API server (`WorkerApiHandler::handle_payload_read`, `crates/melt-queue/src/api.rs`) checks, in order, before it sends any byte. Every refusal is a JSON reply:
+
+1. The caller is bound to its enrolled worker. A certificate enrolled for another worker, tenant or agent type is refused with `403` before any claim query runs.
+2. The open payload stream cap is shared with `worker.payload`: one more is refused with `503 payload_streams_busy`.
+3. The claim proof runs: the token must be the live claim of this worker for this task. Another worker that names this task and its live token, a wrong token, a token of an earlier attempt and a completed task are refused with `409 invalid_token`. The source is never opened.
+4. The app's `PayloadSource::open` is asked for the payload of this task under this name. The app decides which bytes a task may read. None is `404 payload_not_found`.
+5. The source declares the length and SHA-256 before the first byte. A length over the bound is refused with `413 payload_too_large`, and a SHA-256 other than the one the worker expects with `422 payload_hash_mismatch`. No body byte is read from the source.
+
+The reply is then `200` and `header_len:u32 | header JSON {name, length, sha256} | bytes`. While it streams, every byte is counted against the declared length and the bound, the bytes are hashed, and the claim is proven again every `recheck_bytes` and once after the last byte. A lost claim, a source that yields more or fewer bytes than it declared, or a SHA-256 mismatch at the end resets the stream (`RESET_REFUSED`) instead of ending it. The worker counts and hashes too, so a reset stream, a short body or a mismatch is an error. The bytes the worker wrote are the payload only when the call returns `Ok`. A read is not retried by the worker: the handler decides whether to read again into a fresh writer.
+
+`FsPayloadSink` is also the reference `PayloadSource`: it serves `committed/<task>/<name>`. It hashes the file once to declare the SHA-256, then opens it again for the bytes, so a file changed between the two fails at the hash check.
+
+Tests: `crates/melt-worker/tests/payload_read.rs`, on real Postgres and real mutual-TLS QUIC: a bound worker reads 32 MiB and the SHA-256 matches; refusals for no live claim, another worker, a spoofed caller, over the bound, an expected hash mismatch and a source whose bytes do not match its hash. Defeat run: with the read claim check off (`set_payload_read_claim_check(false)`) the other-worker case fails, because worker B reads worker A's bytes. Evidence is advisory: a developer host.
+
+Not offered: resuming a partial stream from an offset (a retry restarts at byte zero), a result column or row in `task_queue`, worker-to-worker transfer, large bodies over `melt-http`, and an atomic link between the final claim check and the commit (a lease that expires between the two still commits; the task's `complete` is refused by its token).
 
 Tests: `crates/melt-quic/tests/quic.rs` (`streamed_body_over_default_cap_reaches_handler_in_bounded_memory`), `crates/melt-queue/tests/payload_handoff.rs` and `crates/melt-worker/tests/payload_handoff.rs`, on real Postgres and real mutual-TLS QUIC. Defeat runs in the same files: with the claim re-check off (`set_payload_claim_recheck(false)`) the mid-stream expiry case fails, and with the bound check off (`set_payload_bound_check(false)`) the over-bound case fails. Evidence is advisory: a developer host.
+
+## App ops
+
+A database-free worker sometimes needs app state, such as an ingest cursor, an epoch or a filter, or needs the API server to commit a page in one server-side transaction. An app serves this through an app op: a buffered worker op it registers on the API server with `WorkerApiHandler::register_app_op(name, agent_types, handler)` (`crates/melt-queue/src/api.rs`). Melt owns the security. The app owns only what the handler does.
+
+The worker sends a JSON body with its scope (`tenant`, `agent_type`, `worker_id`, `incarnation`), the `task_id` and claim `token` of the task it holds, and any app fields. The API server checks, in order, before the handler runs. Every refusal is a JSON reply:
+
+1. The name must be registered. An unregistered name answers `404 unsupported_op`, as before.
+2. The caller is bound to its enrolled worker by the same `authorize_worker_call` every built-in worker op runs. An unenrolled certificate is `401`. A certificate bound to another tenant, agent type, worker or incarnation is `403`.
+3. The bound agent type must be one the op allows. Another is `403 agent_type_not_allowed`, even with a live claim.
+4. The live-claim proof runs: the same `Queue::payload_claim_live` proof (through the same helper) both payload directions run. A wrong token, a completed task, or another worker naming this worker's task and token is `409 invalid_token`.
+
+The handler then gets an `AppOpCall`: the bound `WorkerBinding` (from the certificate, never from the body), the proven task id and the whole JSON body. It returns a status and a JSON body. A scheduled task's payload is the fixed `payload_template`, so a worker that needs per-run state reads it through an app op keyed by the bound tenant and agent type.
+
+Registration refuses a name that is a built-in op (`BUILT_IN_OPS`) or starts with a reserved prefix (`worker.`, `scheduler.`), a name that is not `[a-z][a-z0-9_.-]{0,63}`, a name already registered, and an empty or invalid agent type list. An app op is never streamed: payloads stay on `worker.payload` and `worker.payload_read`.
+
+Chosen over a narrower ETL runner store served API-side, because app ops serve any API-only worker, not only one ETL shape.
+
+Tests: `crates/melt-queue/tests/app_ops.rs`, on real Postgres and real mutual-TLS QUIC: a bound worker with a live claim reaches the handler with its binding, task id and body; refusals for a disallowed agent type, no live claim, another worker's claim (under its own name and under the owner's), a shadowing or invalid name at registration, and an unregistered op. Defeat run: with the caller binding off (`set_enforce_caller_binding(false)`) the wrong-worker case fails, because worker B reaches the handler as worker A. Evidence is advisory: a developer host.
 
 ## Capability and refusal matrix
 
@@ -261,10 +308,13 @@ Tests: `crates/melt-quic/tests/quic.rs` (`streamed_body_over_default_cap_reaches
 | Launcher and queue adapters, one loop       | Built in `melt-cli`, run by `melt deploy` for `scale`, advisory | See "The launcher and queue adapters, as implemented". Native incarnation delivery and job root mounts are unsupported |
 | Schedule, webhook, database-event sources   | Library built (`event_sources.rs`), advisory | Unsupported kind, named timezone, cron, unauthenticated source: refused before publication. Not wired to any timer, listener or `melt deploy` |
 | Source idempotency and authentication       | Library built, advisory                  | One queued task per source key. Bad HMAC or wrong feed identity enqueues nothing        |
+| Enqueue in the caller's transaction         | Built, tested on Postgres                | A rolled-back transaction leaves no task and no notify. Validation refusals are those of `enqueue` |
 | Stable idempotency key and fence on `Task`  | Built, tested on Postgres                | Same key on every attempt, fence rises per claim. Only a destination that uses them is protected |
 | Destination dedupe and stale-writer refusal | Fixture only (`tests/effects.rs`)        | The application owns it. A destination without key or fence compare repeats effects   |
 | Recovery after controller or service death  | Fixture tier, advisory (`tests/scheduler_recovery.rs`) | Real containers, real Postgres queue and real-process restarts not observed: unsupported, not passed |
 | Worker payload handoff (`worker.payload`)   | Built, tested over mTLS QUIC on Postgres, advisory | `413` over the bound, `409 invalid_token` for a claim not live, `409 payload_already_committed`, `422 payload_length_mismatch`, `403` for a foreign caller. Every refusal aborts the upload. No resume from an offset |
+| Worker payload read (`worker.payload_read`) | Built, tested over mTLS QUIC on Postgres, advisory | `403` for a foreign caller, `409 invalid_token` for a claim not live or another worker, `404 payload_not_found`, `413` over the bound, `422 payload_hash_mismatch`, all before any byte. A lost claim or a hash or length mismatch mid-stream resets the stream |
+| App ops (`register_app_op`)                 | Built, tested over mTLS QUIC on Postgres, advisory | `404 unsupported_op` unregistered, `401`/`403` for a foreign caller, `403 agent_type_not_allowed`, `409 invalid_token` for a claim not live or another worker's, all before the handler. A shadowing name is refused at registration |
 | Exactly-once effects                        | Not offered                              | Tokens and heartbeats fence queue state only. Handlers may repeat and an old handler may keep running |
 
 ## Open decisions
