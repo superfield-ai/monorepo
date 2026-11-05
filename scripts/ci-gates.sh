@@ -449,6 +449,11 @@ check melt_check
 # bought adapter on and off (melt/docs/decisions.md, 2026-11-04). Offline: cargo tree and cargo metadata only.
 check bash scripts/check-melt-inference-deps.sh
 check bash tests/melt-inference-deps-selftest.sh
+# A worker's export path links no database crate and no telemetry store: `cargo tree -p melt-worker` names no
+# melt-auth, melt-data, melt-pg, postgres-protocol, melt-telemetry or melt-queue (WORKER-P-001, TQ-X-006;
+# melt/docs/design/telemetry.md, "Workers"). Offline: cargo tree only.
+check bash scripts/check-melt-worker-deps.sh
+check bash tests/melt-worker-deps-selftest.sh
 
 step "blueprint gates"
 # Blueprint's own gate (blueprint/ci/gates.sh): rule validation, the retired terms

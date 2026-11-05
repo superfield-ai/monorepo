@@ -2295,13 +2295,13 @@ pub fn cli(args: &[String]) -> Result<(i32, String), String> {
     ) {
         return crate::compose::cli(args);
     }
-    let usage = "usage: melt deploy <spec.yaml> | melt deploy plan <spec.yaml> | melt deploy status <spec.yaml> | melt deploy stop <spec.yaml> | melt deploy restore <spec.yaml> <snapshot label> | melt deploy backup <spec.yaml> | melt deploy backup-worker <spec.yaml>";
+    let usage = "usage: melt deploy <spec.yaml> | melt deploy plan <spec.yaml> | melt deploy status <spec.yaml> | melt deploy stop <spec.yaml> | melt deploy restore <spec.yaml> <snapshot label> | melt deploy backup <spec.yaml> | melt deploy backup-worker <spec.yaml> | melt deploy scheduler <spec.yaml>";
     let (sub, file, label) = match args {
         [file] => ("deploy", file, None),
         [sub, file]
             if matches!(
                 sub.as_str(),
-                "plan" | "status" | "stop" | "backup" | "backup-worker"
+                "plan" | "status" | "stop" | "backup" | "backup-worker" | "scheduler"
             ) =>
         {
             (sub.as_str(), file, None)
@@ -2328,6 +2328,10 @@ pub fn cli(args: &[String]) -> Result<(i32, String), String> {
         }
         "backup-worker" => {
             let r = crate::native_deploy::backup_worker(&spec)?;
+            Ok((r.code, join(r.lines)))
+        }
+        "scheduler" => {
+            let r = crate::scheduler_wiring::scheduler(&spec)?;
             Ok((r.code, join(r.lines)))
         }
         _ => {
