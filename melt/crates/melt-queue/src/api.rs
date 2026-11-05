@@ -105,6 +105,10 @@ pub struct AppOpCall {
     pub binding: WorkerBinding,
     /// The task whose live claim the caller proved with `task_id` and `token`.
     pub task_id: String,
+    /// The proven task's `created_by`, read from its row in the same query as the claim proof
+    /// ([`Queue::live_claim_created_by`]), never from the request body. A task the handler enqueues on this task's
+    /// behalf passes it on with [`crate::NewTask::with_created_by`], so it names the same person (TQ-P-006).
+    pub created_by: Option<String>,
     /// The whole JSON request body, as the worker sent it.
     pub body: Value,
 }
@@ -786,12 +790,14 @@ impl WorkerApiHandler {
         }
         let task_id = str_field(&req, "task_id");
         let token = str_field(&req, "token");
-        if let Err(resp) = self.prove_payload_claim(&bound, &task_id, &token) {
-            return resp;
-        }
+        let created_by = match self.prove_claim_created_by(&bound, &task_id, &token) {
+            Ok(by) => by,
+            Err(resp) => return resp,
+        };
         let (status, body) = handler(&AppOpCall {
             binding: bound,
             task_id,
+            created_by,
             body: req,
         });
         json_response(status, body)
@@ -1592,16 +1598,26 @@ impl WorkerApiHandler {
         task_id: &str,
         token: &str,
     ) -> Result<(), (u16, Vec<u8>)> {
+        self.prove_claim_created_by(bound, task_id, token).map(|_| ())
+    }
+
+    /// [`Self::prove_payload_claim`], returning the proven task's `created_by` from the same query.
+    fn prove_claim_created_by(
+        &self,
+        bound: &WorkerBinding,
+        task_id: &str,
+        token: &str,
+    ) -> Result<Option<String>, (u16, Vec<u8>)> {
         self.payload.claim_queries.fetch_add(1, Ordering::SeqCst);
-        match self.queue.payload_claim_live(
+        match self.queue.live_claim_created_by(
             task_id,
             token,
             &bound.agent_type,
             &bound.worker_id,
             &bound.incarnation,
         ) {
-            Ok(true) => Ok(()),
-            Ok(false) => Err(self.reject(
+            Ok(Some(created_by)) => Ok(created_by),
+            Ok(None) => Err(self.reject(
                 409,
                 "invalid_token",
                 "the claim token is not the live claim of this task",
