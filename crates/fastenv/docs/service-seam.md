@@ -5,7 +5,8 @@ implemented in `crates/fastenv/src/service.rs`, feature `fastenv-service-seam`.
 Version 1, the general runtime contract in "Runtime contract, version 1" at the
 end of this document, is served for a bounded set of operations:
 `fastenv-wire-lifecycle-server` implements `capabilities`, `create`, `prepare`,
-`activate`, `status`, `operation`, `stop` and `remove` as a server
+`activate`, `status`, `operation`, `stop` and `remove` as a server, and
+`fastenv-native-server-replace` adds `replace`
 (`crates/fastenv/src/wire_server.rs`, `service::serve_v1`), behind the socket
 grant, on the durable journal, the admission ledger, a real cgroup and the
 prepare barrier. `fastenv-wire-event-log-streams` adds its two reads,
@@ -13,8 +14,8 @@ prepare barrier. `fastenv-wire-event-log-streams` adds its two reads,
 own (`crates/fastenv/src/wire_streams.rs`), scoped by the authenticated
 principal and the journal's record of what it owns. Everything else in the
 contract is still designed and not
-served. See "The version 1 lifecycle server, as implemented" and "The wire
-event and log streams, as implemented". Its
+served. See "The version 1 lifecycle server, as implemented", "`replace`, as
+implemented" and "The wire event and log streams, as implemented". Its
 `Backend` interface and client are implemented by `fastenv-backend-trait`. Its
 durable journal and restart recovery are implemented as libraries by
 `fastenv-runtime-journal-recovery`. The socket grant (job-scoped signed
@@ -1550,8 +1551,10 @@ Evidence is `crates/fastenv/tests/wire_lifecycle.rs` (14 tests, every lane) and
 
 What is served. A connection negotiates a major version before any operation
 and the server then answers `capabilities`, `create`, `prepare`, `activate`,
-`status` (the `snapshot` query), `operation`, `stop` and `remove`.
-`Capabilities` reports exactly those five mutations, the one tier `grant`, the
+`status` (the `snapshot` query), `operation`, `stop` and `remove`, and since
+`fastenv-native-server-replace` also `replace`.
+`Capabilities` reports exactly those six mutations (`create`, `prepare`,
+`activate`, `replace`, `stop`, `remove`; five when this feature landed), the one tier `grant`, the
 one credential mode `none`, `durable_operations: true`, `generations: true` and
 the 1 MiB frame bound. It reported `events: false` and `logs: false` when this
 feature landed; `fastenv-wire-event-log-streams` serves both, so `events` is
@@ -1564,7 +1567,10 @@ What each operation does:
 
 - `create` admits the profile against the host's proven storage bound,
   allocates the next immutable generation by compare-and-swap, and writes the
-  spec once under that generation's key, fsynced. A second `create` of the same
+  spec once, fsynced. Since `fastenv-native-server-replace` the spec is written
+  before the allocation, under its scope and its own digest, and the generation
+  names that digest; a spec an earlier daemon wrote under the generation's key
+  is still read. A second `create` of the same
   service is `already-exists`.
 - `prepare` allocates a fresh incarnation, reserves memory, CPU, pids, disk and
   one container slot atomically up the grant chain, makes the cgroup
@@ -1662,7 +1668,9 @@ Defeat runs, both in `tests/wire_lifecycle.rs`:
 Not implemented by this feature, and not claimed:
 
 - `pull`, `replace`, `signal`, `exec`, `list`, `adopt`, `events`, `logs`, `gc`,
-  `bind_resource` and `attest` have no wire server. `Capabilities` does not list
+  `bind_resource` and `attest` had no wire server when this feature landed.
+  `replace` has one now, in "`replace`, as implemented". The others still have
+  none. `Capabilities` does not list
   them (`bind_resource` and the receipt are in-process seams: see "Credential activation, as implemented"), and each is refused by field. The controller and replica operations
   had no server either when this feature landed; they have one now, in
   "The controller and replica reservations, as implemented", and so do `events`
@@ -1695,6 +1703,64 @@ Not implemented by this feature, and not claimed:
   v2 subtree. It is listed by name in `ci/not-run-in-ci.tsv` and prints
   `not run: <test>: <reason>` otherwise. No profile is supported because of this
   feature.
+
+### `replace`, as implemented
+
+Feature `fastenv-native-server-replace`. Code: `crates/fastenv/src/wire_server.rs`
+(`SERVED_MUTATIONS`, `do_generation`, `write_spec`, `read_spec`) and
+`crates/fastenv/src/journal.rs` (`validate_target`, `allocate_generation`).
+Evidence is `crates/fastenv/tests/wire_replace.rs`, developer-host (advisory)
+evidence with the same cgroup fixture as `wire_lifecycle.rs`.
+
+`replace` is served and advertised: `SERVED_MUTATIONS` lists it, so
+`capabilities` reports it and `Capabilities::admit` admits it. It is a
+compare-and-swap on the service's current generation. The journal compares the
+request's `expected_generation` with the current generation when it records
+intent, and again under its lock when it allocates. A stale, absent or future
+`expected_generation` is refused by field (`expected_generation`,
+`stale-generation`) before intent, so nothing is journalled, stored or
+allocated. A service with no generation is `unknown-scope`.
+
+What it does. It admits the profile against the host's storage bound, stores
+the new spec fsynced under its scope and digest, then allocates the next
+generation, whose journal record names that digest. The spec is immutable: a
+generation's digest is written once and never rewritten, and `read_spec`
+refuses a stored spec whose digest is not the generation's.
+
+What it does not do. It touches no incarnation, as chapter 4 says ("never
+mutate a running incarnation") and the catalog case
+`lifecycle-generations-and-incarnations` asserts. The running incarnation keeps
+its own generation's spec and stays the one `status` names. The old incarnation
+ends only through `stop`, which names it exactly and signals it through its
+pidfd. The new generation runs only through a fresh `prepare` at the new
+generation and an `activate`. A `prepare` that names the old generation is
+`stale-generation`.
+
+Restart. The spec is durable before the generation, so no restart leaves a
+generation without its spec. A daemon that dies after intent leaves the
+operation `unknown` and the generation unchanged. A daemon that dies after the
+allocation and before the result leaves the operation `unknown`, the new
+generation durable and preparable, and the running incarnation adopted. The
+same request ID is answered `unknown` and allocates nothing. A spec stored by a
+request that died before allocating is an unreferenced file.
+
+| Case                                                                                       | What it asserts                                                                                                                                                                                                  |
+| ------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `replace_advances_the_generation_and_the_old_incarnation_is_stopped_through_its_pidfd`     | `replace` advertised; generation 2 allocated once per request ID; the generation 1 process untouched; a generation 1 `prepare` refused; generation 2 runs its own spec; `stop` of the old incarnation ends only it |
+| `a_stale_generation_is_refused_by_name_and_nothing_changes`                                | Stale, absent and future `expected_generation` refused as `stale-generation`; no operation, no stored spec, no generation; generation 2 still runs its own spec                                                     |
+| `a_daemon_that_dies_between_allocate_and_activate_leaves_a_consistent_journal`             | Death after allocation: `unknown`, generation 2 durable with its spec, the old process adopted and running, the retry allocates nothing, generation 2 prepares and activates                                     |
+| `a_daemon_that_dies_before_replace_allocates_leaves_the_generation_unchanged`              | Death after intent: `unknown`, generation 1 unchanged, a new request ID allocates generation 2                                                                                                                  |
+
+Defeat run: `defeat_run_without_the_generation_compare_a_stale_replace_overwrites_the_spec`.
+`wire_server::Defeat::NoGenerationCompare` sets
+`journal::Defeat::DisableGenerationCompare`, which skips the compare at intent
+and at allocation for `replace` only. A replace that still expects generation 1
+then allocates generation 3. Undefeated it is refused and generation 2 stays.
+
+Not claimed. Grant-tier proof of the catalog case against the Native provider
+is `the_default_workload_passes_the_lifecycle_case_at_grant_tier_where_the_host_allows`,
+which lives with the workload limits it needs on branch
+`fastenv-native-worker-lifecycle-case-memory-limit`.
 
 ### The controller and replica reservations, as implemented
 
