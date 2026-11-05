@@ -32,12 +32,13 @@ use super::super::VolumeControl;
 use super::*;
 
 /// Bounded limits, so a server that admits only bounded workloads prepares the job.
-fn bounded(mut s: ServiceSpec) -> ServiceSpec {
+fn bounded(ctx: &Ctx, mut s: ServiceSpec) -> ServiceSpec {
     s.limits = Limits {
         memory_bytes: Some(64 << 20),
         cpus: Some(0.25),
         pids: Some(32),
-        disk_bytes: Some(1 << 20),
+        // A disk bound only where the provider declares one: asking one that declares none is refused.
+        disk_bytes: ctx.caps.disk.map(|_| 1 << 20),
         wall_clock_secs: None,
     };
     s
@@ -65,25 +66,25 @@ pub(super) fn declared_paths_and_denials(ctx: &Ctx) -> R {
             None,
             None,
             Mutation::Create {
-                spec: bounded(spec(ctx, "/bin/net")),
+                spec: bounded(ctx, spec(ctx, "/bin/net")),
             },
         ),
     )?;
 
     let undeclared = format!("undeclared-{}", &uuid()[..8]);
     let mut denials: Vec<(&str, ServiceSpec, &str)> = Vec::new();
-    let mut s1 = bounded(spec(ctx, "/bin/net"));
+    let mut s1 = bounded(ctx, spec(ctx, "/bin/net"));
     s1.network.egress = vec![undeclared.clone()];
     denials.push(("an undeclared egress endpoint", s1, "network.egress"));
     // A raw address is never a declared endpoint (TEST-NET-3, never routed).
-    let mut s2 = bounded(spec(ctx, "/bin/net"));
+    let mut s2 = bounded(ctx, spec(ctx, "/bin/net"));
     s2.network.egress = vec!["203.0.113.7:443".into()];
     denials.push(("a raw peer address", s2, "network.egress"));
-    let mut s3 = bounded(spec(ctx, "/bin/net"));
+    let mut s3 = bounded(ctx, spec(ctx, "/bin/net"));
     s3.network.ingress = vec![undeclared.clone()];
     denials.push(("an undeclared ingress endpoint", s3, "network.ingress"));
     if ctx.caps.health_endpoints.is_empty() {
-        let mut s4 = bounded(spec(ctx, "/bin/net"));
+        let mut s4 = bounded(ctx, spec(ctx, "/bin/net"));
         s4.readiness = Some(ReadinessProbe::Tcp { port: 18080 });
         denials.push((
             "a readiness probe on no declared health endpoint",
@@ -92,7 +93,7 @@ pub(super) fn declared_paths_and_denials(ctx: &Ctx) -> R {
         ));
     }
     if !ctx.caps.egress_endpoints.iter().any(|e| e == "collector") {
-        let mut s5 = bounded(spec(ctx, "/bin/net"));
+        let mut s5 = bounded(ctx, spec(ctx, "/bin/net"));
         s5.network.egress = vec!["collector".into()];
         denials.push(("an ungranted telemetry destination", s5, "network.egress"));
     }
@@ -124,7 +125,7 @@ pub(super) fn declared_paths_and_denials(ctx: &Ctx) -> R {
         )
         .collect();
     for (name, egress) in &declared {
-        let mut sp = bounded(spec(ctx, "/bin/net"));
+        let mut sp = bounded(ctx, spec(ctx, "/bin/net"));
         if *egress {
             sp.network.egress = vec![name.clone()];
         } else {
@@ -201,7 +202,7 @@ pub(super) fn volumes_and_writer_fencing(ctx: &Ctx) -> R {
         format!("a fresh volume already has writers {w0:?}")
     })?;
 
-    let mut sp = bounded(spec(ctx, "/bin/vol"));
+    let mut sp = bounded(ctx, spec(ctx, "/bin/vol"));
     sp.volumes = vec![VolumeMount {
         name: name.clone(),
         path: "/data".into(),
