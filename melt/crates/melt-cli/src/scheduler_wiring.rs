@@ -1603,7 +1603,7 @@ pub(crate) mod tests {
 
     fn scaled_spec(root: &Path, scale: &str) -> crate::deploy::Spec {
         crate::deploy::Spec::parse(&format!(
-            "release: r1\nprovider: fastenv\ntier: grant\nfastenv: {{socket: /srv/fastenv.sock, token_file: /srv/fastenv.token, deployment: shop}}\nqueue_api: {{address: '127.0.0.1:1', server_name: localhost, tenant: tenant_a, ca_file: /srv/ca.pem, cert_file: /srv/c.pem, key_file: /srv/c.key}}\nruntime:\n  root: {}\n  cgroup: /sys/fs/cgroup/melt\nservices:\n  - name: render\n    image: acme/worker:1@sha256:{}\n    entrypoint: [/worker]\n    profile: native-worker\n{scale}",
+            "release: r1\nprovider: fastenv\ntier: grant\nfastenv: {{socket: /srv/fastenv.sock, token_file: /srv/fastenv.token, deployment: shop}}\nqueue_api: {{address: '127.0.0.1:1', server_name: localhost, tenant: tenant_a, ca_file: /srv/ca.pem, cert_file: /srv/c.pem, key_file: /srv/c.key}}\nruntime:\n  root: {}\n  cgroup: /sys/fs/cgroup/melt\nservices:\n  - name: render\n    image: acme/worker:1@sha256:{}\n    entrypoint: [/worker]\n    profile: native-worker\n    limits: {{cpu_millis: 500, disk_mb: 256}}\n{scale}",
             root.display(),
             "a".repeat(64)
         ))
