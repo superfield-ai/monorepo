@@ -218,6 +218,9 @@ pub struct ScheduleTick {
     pub fired: Vec<Fired>,
     /// Ids of due schedules left due because the app reported their `created_by` disabled.
     pub skipped: Vec<String>,
+    /// The W3C `traceparent` of this tick's sweep span: a new trace per tick. Every task the tick fired carries it,
+    /// so each worker's task span is a child of the sweep span. An `on_tick` that records spans records this one.
+    pub traceparent: Option<String>,
 }
 
 /// Test hooks for the sweep. Off in every real caller.
@@ -321,7 +324,14 @@ impl Queue {
             } else {
                 " for update skip locked"
             };
-            let mut tick = ScheduleTick::default();
+            let mut tick = ScheduleTick {
+                traceparent: Some(melt_quic::TraceContext::new_root().traceparent()),
+                ..ScheduleTick::default()
+            };
+            let traceparent = tick
+                .traceparent
+                .clone()
+                .filter(|_| !self.defeat_traceparent());
             let mut first = true;
             loop {
                 let room = MAX_PER_TICK - tick.fired.len();
@@ -362,8 +372,14 @@ impl Queue {
                         skipped_now = true;
                         continue;
                     }
-                    tick.fired
-                        .push(self.fire_row(&mut c, defeat, &now_s, now, row)?);
+                    tick.fired.push(self.fire_row(
+                        &mut c,
+                        defeat,
+                        &now_s,
+                        now,
+                        row,
+                        traceparent.as_deref(),
+                    )?);
                 }
                 // A full batch with skipped rows in it may have hidden due rows behind them: read again past the
                 // skipped ones. A short batch saw every due row.
@@ -398,6 +414,7 @@ impl Queue {
         now_s: &str,
         now: i64,
         row: &[Option<String>],
+        traceparent: Option<&str>,
     ) -> Result<Fired, QueueError> {
         let col = |i: usize| {
             row[i]
@@ -418,19 +435,25 @@ impl Queue {
         } else {
             "$4"
         };
+        // Without a traceparent the insert names no traceparent column, like `enqueue_with`.
+        let (trace_col, trace_val, params) = match traceparent {
+            Some(_) => (", traceparent", ", $6", 6),
+            None => ("", "", 5),
+        };
         let inserted = c.query(
             &format!(
-                "insert into task_queue (agent_type, job_type, payload, idempotency_key, created_by)
-                 values ($1, $2, $3::jsonb, {key_sql}, $5)
+                "insert into task_queue (agent_type, job_type, payload, idempotency_key, created_by{trace_col})
+                 values ($1, $2, $3::jsonb, {key_sql}, $5{trace_val})
                  on conflict (agent_type, idempotency_key) do nothing returning id::text"
             ),
             &[
-                Some(&agent_type),
+                Some(agent_type.as_str()),
                 Some(&job_type),
                 Some(&payload),
                 Some(&key),
                 Some(&created_by),
-            ],
+                traceparent,
+            ][..params],
         )?;
         let task_id = inserted.rows.first().and_then(|r| r[0].clone());
         let (next_s, due_s) = (next.to_string(), due_at.to_string());
