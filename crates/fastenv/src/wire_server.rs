@@ -44,7 +44,7 @@
 //
 // Rules this file keeps:
 //   - Only implemented operations are advertised. `capabilities` reports the
-//     five mutations below, plus the nesting operations of `nest_wire` when
+//     six mutations below, plus the nesting operations of `nest_wire` when
 //     the daemon is configured with a nesting service (`Config::nest`) and
 //     nothing else. `Capabilities::admit` refuses every other operation by name
 //     before any side effect, and a nesting frame to a daemon without the
@@ -68,7 +68,14 @@
 // acknowledge, is refused by field (`limits.wall_clock_secs`) naming the
 // `deadline` capability, and the job is left behind its barrier for cleanup.
 //
-// Not implemented here, and not advertised: `pull`, `replace`, `signal`,
+// `replace` is a compare-and-swap on the service's current generation. It
+// stores the new immutable spec, then allocates the next generation in the
+// journal under the same lock that compares it, and touches no incarnation:
+// a running incarnation keeps its own generation's spec until the caller
+// stops it, by its exact incarnation, through its pidfd. The new generation
+// runs only through a fresh `prepare` and `activate`.
+//
+// Not implemented here, and not advertised: `pull`, `signal`,
 // `exec`, `list`, `adopt`, `events`, `logs`, `gc`, `bind_resource` and
 // `attest` over the wire (`bind_resource` and the receipt are in-process seams: `activation.rs`). Image admission, operator volumes and telemetry are served when
 // the operator configures them (`Config::images`, `Config::volumes`,
@@ -125,7 +132,8 @@ use crate::wire_streams::{self, EventFeed, LogFeed, LogSource, StreamKind, Strea
 
 /// The mutations this server implements. Nothing else is advertised, and
 /// `Capabilities::admit` refuses anything absent from this list by name.
-pub const SERVED_MUTATIONS: [&str; 5] = ["create", "prepare", "activate", "stop", "remove"];
+pub const SERVED_MUTATIONS: [&str; 6] =
+    ["create", "prepare", "activate", "replace", "stop", "remove"];
 
 /// The only credential mode this server serves. `file` needs a materialised
 /// secret this feature does not place, and `ccsd-proxy` is refused until CCSD
@@ -247,6 +255,11 @@ pub enum Defeat {
     /// Accept a spec's `env` and `files` whatever the launcher delivers, and launch the job without
     /// them: the accept-and-drop this feature removed (`fastenv-server-delivers-job-env-and-files`).
     AcceptAndDropDelivery,
+    /// Drop `replace`'s compare-and-swap (`journal::Defeat::DisableGenerationCompare`): a replace
+    /// that names a stale `expected_generation` allocates the next generation anyway, the way a
+    /// last-writer-wins update does. A caller that read generation 1 then overwrites the spec a
+    /// later replace made.
+    NoGenerationCompare,
 }
 
 /// Image admission as the server needs it: authorize, pin and verify an image for one incarnation.
@@ -716,6 +729,7 @@ impl Server {
                 Defeat::NoIncarnationVerification => {
                     crate::journal::Defeat::DisableIncarnationChecks
                 }
+                Defeat::NoGenerationCompare => crate::journal::Defeat::DisableGenerationCompare,
                 Defeat::None
                 | Defeat::CountRunningReplicasOnly
                 | Defeat::NoEpochFence
@@ -1777,7 +1791,9 @@ impl Server {
         };
         self.crash_if(CrashPoint::AfterIntent, env.body.op());
         let done = match &env.body {
-            Mutation::Create { spec } => self.do_create(&ticket, env, spec),
+            Mutation::Create { spec } | Mutation::Replace { spec } => {
+                self.do_generation(&ticket, env, spec)
+            }
             Mutation::Prepare => self.do_prepare(&ticket, env, admitted),
             Mutation::Activate => self.do_activate(&ticket, env),
             Mutation::Stop { grace_secs } => self.do_stop(&ticket, env, *grace_secs),
@@ -1835,7 +1851,12 @@ impl Server {
         }
     }
 
-    fn do_create(
+    /// `create` and `replace`: store an immutable spec and allocate the
+    /// generation that names it. `replace` is a compare-and-swap: the journal
+    /// compares `expected_generation` with the current one when it records
+    /// intent and again, under its lock, when it allocates. No incarnation is
+    /// touched: the running one keeps its generation until it is stopped.
+    fn do_generation(
         &self,
         ticket: &Ticket,
         env: &Envelope,
@@ -1847,17 +1868,19 @@ impl Server {
         self.ledger
             .admit_profile(&spec.profile, self.cfg.storage)
             .map_err(|e| StepError::Refused(e.refusal()))?;
-        let generation = self
-            .journal
-            .allocate_generation(ticket, spec)
-            .map_err(journal_step_error)?;
-        // The spec is immutable once its generation is allocated: it is written
-        // once, under the generation's key, and never rewritten.
-        self.write_spec(&ticket.principal, env, generation, spec)
+        // The spec is stored before its generation exists, under its own
+        // digest, so a daemon that dies once the generation is durable never
+        // leaves a generation with no spec. A daemon that dies before the
+        // allocation leaves an unreferenced file and no generation.
+        self.write_spec(&ticket.principal, env, spec)
             .map_err(|e| StepError::Failed {
                 reason: format!("the generation spec cannot be stored: {e}"),
                 lifecycle: None,
             })?;
+        let generation = self
+            .journal
+            .allocate_generation(ticket, spec)
+            .map_err(journal_step_error)?;
         Ok(Step {
             result: json!({"generation": generation.get()}),
             lifecycle: None,
@@ -3671,7 +3694,10 @@ impl Server {
 
     // ---- the immutable generation spec --------------------------------------
 
-    fn spec_path(&self, principal: &str, env: &Envelope, g: Generation) -> PathBuf {
+    /// Where a daemon before `fastenv-native-server-replace` stored a
+    /// generation's spec: keyed by the generation, written after allocation.
+    /// Read only, so a journal those daemons wrote keeps its specs.
+    fn legacy_spec_path(&self, principal: &str, env: &Envelope, g: Generation) -> PathBuf {
         use sha2::{Digest, Sha256};
         let mut h = Sha256::new();
         h.update(principal.as_bytes());
@@ -3687,15 +3713,32 @@ impl Server {
             .join(format!("{}.json", hex::encode(h.finalize())))
     }
 
-    fn write_spec(
-        &self,
-        principal: &str,
-        env: &Envelope,
-        g: Generation,
-        spec: &ServiceSpec,
-    ) -> io::Result<()> {
-        let path = self.spec_path(principal, env, g);
-        let tmp = path.with_extension("tmp");
+    /// Where a spec is stored: keyed by the scope and the spec's own digest, so
+    /// it can be written before its generation is allocated and is the same
+    /// bytes whatever generation comes to name it.
+    fn spec_path(&self, principal: &str, env: &Envelope, digest: &str) -> PathBuf {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        h.update(b"spec-by-digest");
+        h.update([0]);
+        h.update(principal.as_bytes());
+        h.update([0]);
+        h.update(env.scope.deployment_id.as_str().as_bytes());
+        h.update([0]);
+        h.update(env.scope.service_id.as_str().as_bytes());
+        h.update([0]);
+        h.update(digest.as_bytes());
+        self.cfg
+            .dir
+            .join("specs")
+            .join(format!("{}.json", hex::encode(h.finalize())))
+    }
+
+    fn write_spec(&self, principal: &str, env: &Envelope, spec: &ServiceSpec) -> io::Result<()> {
+        let path = self.spec_path(principal, env, &crate::journal::spec_digest(spec));
+        // Two requests may store the same spec at once: each writes its own
+        // temporary file, and the rename leaves the same bytes either way.
+        let tmp = path.with_extension(format!("{}.tmp", env.request));
         let bytes = serde_json::to_vec(spec).map_err(io::Error::other)?;
         {
             let mut f = std::fs::File::create(&tmp)?;
@@ -3710,7 +3753,15 @@ impl Server {
     }
 
     fn read_spec(&self, principal: &str, env: &Envelope, g: Generation) -> io::Result<ServiceSpec> {
-        let bytes = std::fs::read(self.spec_path(principal, env, g))?;
+        let bytes = match self.journal.spec_digest_of(principal, &env.scope, g) {
+            Some(d) => match std::fs::read(self.spec_path(principal, env, &d)) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    std::fs::read(self.legacy_spec_path(principal, env, g))?
+                }
+                other => other?,
+            },
+            None => std::fs::read(self.legacy_spec_path(principal, env, g))?,
+        };
         let spec: ServiceSpec = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
         // The spec that comes back must be the one the generation was
         // allocated for, or the journal and the store disagree and nothing runs.

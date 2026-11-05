@@ -740,11 +740,11 @@ impl Drop for Rig {
 
 // ---- the capability report ----------------------------------------------------------------------------------
 
-const LIFECYCLE: [&str; 5] = ["create", "prepare", "activate", "stop", "remove"];
+const LIFECYCLE: [&str; 6] = ["create", "prepare", "activate", "replace", "stop", "remove"];
 
 #[test]
 fn the_capability_report_lists_the_nesting_operations_a_server_serves_and_no_other() {
-    // A server with no nesting service lists none of them, and its five lifecycle names are unchanged.
+    // A server with no nesting service lists none of them, and its six lifecycle names are unchanged.
     let none = rig(
         Opts {
             nest: false,
@@ -762,9 +762,9 @@ fn the_capability_report_lists_the_nesting_operations_a_server_serves_and_no_oth
         &[],
     );
     let ops = no_narrow.client().operations();
-    assert_eq!(ops[..5], LIFECYCLE);
+    assert_eq!(ops[..6], LIFECYCLE);
     assert_eq!(
-        ops[5..],
+        ops[6..],
         [
             "nest_prepare",
             "nest_activate",
@@ -788,7 +788,7 @@ fn the_capability_report_lists_the_nesting_operations_a_server_serves_and_no_oth
     ] {
         assert!(ops.iter().any(|o| o == op), "{op} in {ops:?}");
     }
-    assert_eq!(ops.len(), 12);
+    assert_eq!(ops.len(), 13);
 }
 
 #[test]
