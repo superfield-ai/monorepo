@@ -8,10 +8,15 @@
 //! An entry may also carry `detail`: structured facts about the access that are not secret, such as the
 //! refs a Git push changed. It is stored as JSON, in the clear, so an auditor can query it. Secret text
 //! belongs in the justification, which is sealed.
+//!
+//! A write made on a caller's transaction in the app database cannot share a transaction with this separate
+//! database. Its entry is staged instead: [`AuditLog::stage`] writes it to the `audit_outbox` table of the app
+//! database, in the caller's transaction, so it commits or rolls back with the write. [`AuditLog::drain_outbox`]
+//! moves committed entries to `audit_log` exactly once, keyed by the outbox row's key (`docs/design/data.md`).
 
 use melt_core::AuditEntry;
 use melt_cred::kms::{Kms, KmsError};
-use melt_pg::{PgError, Pool};
+use melt_pg::{Connection, PgError, Pool, Rows, Transaction};
 use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
@@ -35,7 +40,31 @@ pub const AUDIT_DDL: &[&str] = &[
     )",
     // Structured facts that are not secret. Null when the caller has none.
     "ALTER TABLE audit_log ADD COLUMN IF NOT EXISTS detail JSONB",
+    // The key of the `audit_outbox` row an entry was drained from. Null for an entry written directly. Unique, so a
+    // drain that is retried after a crash cannot write one staged entry twice.
+    "ALTER TABLE audit_log ADD COLUMN IF NOT EXISTS outbox_key UUID",
+    "CREATE UNIQUE INDEX IF NOT EXISTS audit_log_outbox_key ON audit_log (outbox_key) WHERE outbox_key IS NOT NULL",
 ];
+
+/// One statement runner over a plain connection or an open transaction, so one body serves both.
+pub(crate) trait Exec {
+    fn run(&mut self, sql: &str, params: &[Option<&str>]) -> Result<Rows, PgError>;
+}
+
+impl Exec for Connection {
+    fn run(&mut self, sql: &str, params: &[Option<&str>]) -> Result<Rows, PgError> {
+        self.query(sql, params)
+    }
+}
+
+impl Exec for Transaction<'_> {
+    fn run(&mut self, sql: &str, params: &[Option<&str>]) -> Result<Rows, PgError> {
+        self.query(sql, params)
+    }
+}
+
+/// The most staged entries one drain moves in one transaction.
+const DRAIN_BATCH: usize = 500;
 
 pub fn apply_audit(admin: &mut melt_pg::Connection) -> Result<(), PgError> {
     for sql in AUDIT_DDL {
@@ -119,14 +148,7 @@ impl AuditLog {
         e: &AuditEntry,
         detail: Option<&serde_json::Value>,
     ) -> Result<(), AuditError> {
-        let justification = match &e.justification {
-            Some(j) => Some(self.kms.encrypt(
-                AUDIT_KEY_ID,
-                &justification_context(&e.action, &e.actor_id, &e.resource_type, &e.resource_id),
-                j.as_bytes(),
-            )?),
-            None => None,
-        };
+        let justification = self.seal_justification(e)?;
         let detail = detail.map(serde_json::Value::to_string);
         let mut c = self.pool.get(self.wait)?;
         c.query(
@@ -134,6 +156,92 @@ impl AuditLog {
             &[Some(&e.action), Some(&e.actor_id), Some(e.actor_kind.as_str()), Some(&e.resource_type), Some(&e.resource_id), Some(e.result.as_str()), justification.as_deref(), e.on_behalf_of.as_deref(), detail.as_deref()],
         )?;
         Ok(())
+    }
+
+    /// Seal the justification, if any, under the row's context.
+    fn seal_justification(&self, e: &AuditEntry) -> Result<Option<String>, AuditError> {
+        Ok(match &e.justification {
+            Some(j) => Some(self.kms.encrypt(
+                AUDIT_KEY_ID,
+                &justification_context(&e.action, &e.actor_id, &e.resource_type, &e.resource_id),
+                j.as_bytes(),
+            )?),
+            None => None,
+        })
+    }
+
+    /// Stage one entry in the caller's transaction on the app database. The entry is durable if and only if that
+    /// transaction commits. It reaches `audit_log` when [`AuditLog::drain_outbox`] next runs. The justification is
+    /// sealed before it is staged, so the app database never holds it in the clear.
+    pub fn stage(
+        &self,
+        tx: &mut Transaction<'_>,
+        e: &AuditEntry,
+        detail: Option<&serde_json::Value>,
+    ) -> Result<(), AuditError> {
+        self.stage_on(tx, e, detail)
+    }
+
+    pub(crate) fn stage_on<X: Exec + ?Sized>(
+        &self,
+        x: &mut X,
+        e: &AuditEntry,
+        detail: Option<&serde_json::Value>,
+    ) -> Result<(), AuditError> {
+        let justification = self.seal_justification(e)?;
+        let detail = detail.map(serde_json::Value::to_string);
+        x.run(
+            "insert into audit_outbox (action, actor_id, actor_kind, resource_type, resource_id, result, justification, on_behalf_of, detail) values ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb)",
+            &[Some(&e.action), Some(&e.actor_id), Some(e.actor_kind.as_str()), Some(&e.resource_type), Some(&e.resource_id), Some(e.result.as_str()), justification.as_deref(), e.on_behalf_of.as_deref(), detail.as_deref()],
+        )?;
+        Ok(())
+    }
+
+    /// Move every committed staged entry from `app` (the app database, as the app role) to `audit_log`. Returns how
+    /// many entries were moved. Each batch is one transaction on the app database: its rows are locked, written to
+    /// the audit database, and deleted. A crash between the two leaves the rows staged, and the retry writes nothing
+    /// twice, because `audit_log.outbox_key` is unique. Rows another drain holds are skipped, so drains may overlap.
+    pub fn drain_outbox(&self, app: &mut Connection) -> Result<usize, AuditError> {
+        let mut moved = 0;
+        loop {
+            let n = app.transaction(|tx| self.drain_batch(tx))?;
+            moved += n;
+            if n < DRAIN_BATCH {
+                return Ok(moved);
+            }
+        }
+    }
+
+    fn drain_batch(&self, tx: &mut Transaction<'_>) -> Result<usize, AuditError> {
+        let limit = DRAIN_BATCH.to_string();
+        let staged = tx.query(
+            "select key::text, at::text, action, actor_id, actor_kind, resource_type, resource_id, result, justification, on_behalf_of, detail::text
+             from audit_outbox order by id limit $1::int for update skip locked",
+            &[Some(&limit)],
+        )?;
+        if staged.rows.is_empty() {
+            return Ok(0);
+        }
+        let mut c = self.pool.get(self.wait)?;
+        let mut keys = Vec::with_capacity(staged.rows.len());
+        for row in &staged.rows {
+            let p: Vec<Option<&str>> = row.iter().map(|v| v.as_deref()).collect();
+            c.query(
+                "insert into audit_log (outbox_key, at, action, actor_id, actor_kind, resource_type, resource_id, result, justification, on_behalf_of, detail)
+                 values ($1::uuid, $2::timestamptz, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb)
+                 on conflict (outbox_key) where outbox_key is not null do nothing",
+                &p,
+            )?;
+            if let Some(k) = &row[0] {
+                keys.push(k.clone());
+            }
+        }
+        let keys = format!("{{{}}}", keys.join(","));
+        tx.query(
+            "delete from audit_outbox where key = any($1::uuid[])",
+            &[Some(&keys)],
+        )?;
+        Ok(staged.rows.len())
     }
 
     /// Open a stored justification. For the operators who hold the audit key. The row's `action`, `actor_id`,

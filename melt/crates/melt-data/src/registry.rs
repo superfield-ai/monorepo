@@ -7,12 +7,18 @@
 //! `kms_key_id` names the key, the entity id and property name are authenticated context, and the stored
 //! value is `{"$enc": "<envelope>"}`. Without a KMS, a type with sensitive properties cannot be written or
 //! read, so plaintext PII is never stored (DATA-T-002). Encrypted properties are not searchable.
+//!
+//! `create` and `get` also run on a caller's transaction (`create_in_tx`, `get_in_tx`), so an app row and its entity
+//! commit together. The pooled and transaction forms share one body each. A write on a caller's transaction stages
+//! its audit entry in that transaction, so the entry is durable if and only if the write commits. A read audits
+//! directly, before any property is fetched, because a read has happened whether or not the caller commits
+//! (`docs/design/data.md`).
 
-use crate::audit::{AuditError, AuditLog};
+use crate::audit::{AuditError, AuditLog, Exec};
 use crate::jsonschema::{Schema, SchemaError, Violation};
 use melt_core::{ActorKind, AuditEntry, AuditResult};
 use melt_cred::kms::{Kms, KmsError};
-use melt_pg::{PgError, Pool};
+use melt_pg::{PgError, Pool, Transaction};
 use serde_json::{json, Value};
 use std::fmt;
 use std::sync::Arc;
@@ -153,6 +159,15 @@ pub struct Registry {
 
 const ENC_KEY: &str = "$enc";
 
+/// Where a write's audit entry goes.
+#[derive(Clone, Copy)]
+enum WriteAudit {
+    /// To the audit database, before the write. The pooled forms, whose write commits on its own.
+    Direct,
+    /// To `audit_outbox`, in the same transaction as the write. The forms on a caller's transaction.
+    Staged,
+}
+
 fn context(id: &str, prop: &str) -> String {
     format!("{id}/{prop}")
 }
@@ -178,16 +193,52 @@ impl Registry {
         result: AuditResult,
     ) -> Result<(), DataError> {
         self.audit
-            .record(&AuditEntry {
-                action: action.into(),
-                actor_id: who.id.clone(),
-                actor_kind: who.kind,
-                resource_type: resource_type.into(),
-                resource_id: resource_id.into(),
-                result,
-                justification: who.justification.clone(),
-                on_behalf_of: who.on_behalf_of.clone(),
-            })
+            .record(&entry(who, action, resource_type, resource_id, result))
+            .map_err(DataError::AuditUnavailable)
+    }
+
+    /// Audit a write before it is made: directly, or staged on `x`, the write's own transaction.
+    fn audit_write<X: Exec + ?Sized>(
+        &self,
+        x: &mut X,
+        mode: WriteAudit,
+        who: &Accessor,
+        action: &str,
+        resource_type: &str,
+        resource_id: &str,
+    ) -> Result<(), DataError> {
+        match mode {
+            WriteAudit::Direct => self.audit_first(
+                who,
+                action,
+                resource_type,
+                resource_id,
+                AuditResult::Allowed,
+            ),
+            WriteAudit::Staged => self
+                .audit
+                .stage_on(
+                    x,
+                    &entry(
+                        who,
+                        action,
+                        resource_type,
+                        resource_id,
+                        AuditResult::Allowed,
+                    ),
+                    None,
+                )
+                .map_err(DataError::AuditUnavailable),
+        }
+    }
+
+    /// Move committed audit entries staged by writes on callers' transactions to the audit database. Returns how many
+    /// moved. Run it after such a transaction commits, or on a timer: a staged entry is durable already, and this
+    /// only delivers it (`docs/design/data.md`).
+    pub fn drain_audit_outbox(&self) -> Result<usize, DataError> {
+        let mut c = self.pool.get(self.wait)?;
+        self.audit
+            .drain_outbox(&mut c)
             .map_err(DataError::AuditUnavailable)
     }
 
@@ -270,7 +321,11 @@ impl Registry {
 
     fn load_type(&self, name: &str) -> Result<TypeInfo, DataError> {
         let mut c = self.pool.get(self.wait)?;
-        let r = c.query("select schema::text, to_jsonb(sensitive)::text, kms_key_id from entity_types where type = $1", &[Some(name)])?;
+        Self::load_type_on(&mut *c, name)
+    }
+
+    fn load_type_on<X: Exec + ?Sized>(x: &mut X, name: &str) -> Result<TypeInfo, DataError> {
+        let r = x.run("select schema::text, to_jsonb(sensitive)::text, kms_key_id from entity_types where type = $1", &[Some(name)])?;
         let row = r
             .rows
             .first()
@@ -362,21 +417,62 @@ impl Registry {
         properties: &Value,
         tenant_id: Option<&str>,
     ) -> Result<String, DataError> {
-        let ty = self.load_type(entity_type)?;
+        let mut c = self.pool.get(self.wait)?;
+        self.create_on(
+            &mut *c,
+            WriteAudit::Direct,
+            who,
+            entity_type,
+            properties,
+            tenant_id,
+        )
+    }
+
+    /// Like `create`, on the caller's open transaction, so the entity commits or rolls back with the caller's own rows.
+    /// `tx` must be on the app database as the app role. The audit entry is staged in `tx`: it is durable if and only
+    /// if `tx` commits, and it reaches the audit database at the next [`Registry::drain_audit_outbox`].
+    pub fn create_in_tx(
+        &self,
+        tx: &mut Transaction<'_>,
+        who: &Accessor,
+        entity_type: &str,
+        properties: &Value,
+        tenant_id: Option<&str>,
+    ) -> Result<String, DataError> {
+        self.create_on(
+            tx,
+            WriteAudit::Staged,
+            who,
+            entity_type,
+            properties,
+            tenant_id,
+        )
+    }
+
+    /// The one body of `create` and `create_in_tx`.
+    fn create_on<X: Exec + ?Sized>(
+        &self,
+        x: &mut X,
+        mode: WriteAudit,
+        who: &Accessor,
+        entity_type: &str,
+        properties: &Value,
+        tenant_id: Option<&str>,
+    ) -> Result<String, DataError> {
+        let ty = Self::load_type_on(x, entity_type)?;
         let crypto = self.crypto(&ty, entity_type)?;
         let violations = ty.schema.validate(properties);
         if !violations.is_empty() {
             return Err(DataError::Invalid(violations));
         }
         let id = uuid::Uuid::new_v4().to_string();
-        self.audit_first(who, "create", entity_type, &id, AuditResult::Allowed)?;
+        self.audit_write(x, mode, who, "create", entity_type, &id)?;
         let stored = match crypto {
             Some((kms, key)) => Self::seal(kms, key, &ty, &id, properties)?,
             None => properties.clone(),
         };
         let text = stored.to_string();
-        let mut c = self.pool.get(self.wait)?;
-        c.query("insert into entities (id, type, properties, tenant_id) values ($1::uuid, $2, $3::jsonb, $4::uuid)", &[Some(&id), Some(entity_type), Some(&text), tenant_id])?;
+        x.run("insert into entities (id, type, properties, tenant_id) values ($1::uuid, $2, $3::jsonb, $4::uuid)", &[Some(&id), Some(entity_type), Some(&text), tenant_id])?;
         Ok(id)
     }
 
@@ -384,7 +480,15 @@ impl Registry {
     /// tenant cannot tell that another's id exists.
     fn entity_type_of(&self, id: &str, tenant: Option<&str>) -> Result<String, DataError> {
         let mut c = self.pool.get(self.wait)?;
-        let t = c.query(
+        Self::entity_type_on(&mut *c, id, tenant)
+    }
+
+    fn entity_type_on<X: Exec + ?Sized>(
+        x: &mut X,
+        id: &str,
+        tenant: Option<&str>,
+    ) -> Result<String, DataError> {
+        let t = x.run(
             "select type from entities where id = $1::uuid and ($2::uuid is null or tenant_id = $2::uuid)",
             &[Some(id), tenant],
         )?;
@@ -479,7 +583,31 @@ impl Registry {
         id: &str,
         tenant: Option<&str>,
     ) -> Result<Option<Entity>, DataError> {
-        let entity_type = match self.entity_type_of(id, tenant) {
+        let mut c = self.pool.get(self.wait)?;
+        self.get_on(&mut *c, who, id, tenant)
+    }
+
+    /// Like `get`, on the caller's open transaction, so it sees the caller's uncommitted rows. The read is audited
+    /// directly in the audit database before any property is fetched, as `get` is, and that entry stays even if the
+    /// caller rolls back: the properties were read either way.
+    pub fn get_in_tx(
+        &self,
+        tx: &mut Transaction<'_>,
+        who: &Accessor,
+        id: &str,
+    ) -> Result<Option<Entity>, DataError> {
+        self.get_on(tx, who, id, None)
+    }
+
+    /// The one body of `get`, `get_in_tenant`, and `get_in_tx`.
+    fn get_on<X: Exec + ?Sized>(
+        &self,
+        x: &mut X,
+        who: &Accessor,
+        id: &str,
+        tenant: Option<&str>,
+    ) -> Result<Option<Entity>, DataError> {
+        let entity_type = match Self::entity_type_on(x, id, tenant) {
             Ok(t) => t,
             Err(DataError::NotFound) => {
                 self.audit_first(who, "read", "unknown", id, AuditResult::Denied)?;
@@ -488,16 +616,14 @@ impl Registry {
             Err(e) => return Err(e),
         };
         self.audit_first(who, "read", &entity_type, id, AuditResult::Allowed)?;
-        let mut c = self.pool.get(self.wait)?;
-        let r = c.query("select id::text, type, properties::text, version::text, tenant_id::text from entities where id = $1::uuid", &[Some(id)])?;
-        drop(c);
+        let r = x.run("select id::text, type, properties::text, version::text, tenant_id::text from entities where id = $1::uuid", &[Some(id)])?;
         let Some(row) = r.rows.first() else {
             return Ok(None);
         };
         let col = |i: usize| row[i].as_deref().ok_or(DataError::Corrupt("null column"));
         let stored: Value = serde_json::from_str(col(2)?)
             .map_err(|_| DataError::Corrupt("properties are not JSON"))?;
-        let ty = self.load_type(&entity_type)?;
+        let ty = Self::load_type_on(x, &entity_type)?;
         let properties = match self.crypto(&ty, &entity_type)? {
             Some((kms, key)) => Self::open_props(kms, key, &ty, col(0)?, stored)?,
             None => stored,
@@ -557,5 +683,25 @@ impl Registry {
             }
         }
         Ok(rewritten)
+    }
+}
+
+/// The audit entry for `who` doing `action` to one resource.
+fn entry(
+    who: &Accessor,
+    action: &str,
+    resource_type: &str,
+    resource_id: &str,
+    result: AuditResult,
+) -> AuditEntry {
+    AuditEntry {
+        action: action.into(),
+        actor_id: who.id.clone(),
+        actor_kind: who.kind,
+        resource_type: resource_type.into(),
+        resource_id: resource_id.into(),
+        result,
+        justification: who.justification.clone(),
+        on_behalf_of: who.on_behalf_of.clone(),
     }
 }
