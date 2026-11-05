@@ -181,6 +181,7 @@ Workers and scheduler controllers talk to the API server over mutual-TLS QUIC (`
 `WorkerApiServer` and `WorkerApiHandler` (`crates/melt-queue/src/api.rs`) authenticate every call by the peer's leaf certificate SHA-256 fingerprint (`melt_quic::Peer::fingerprint` and `melt_quic::Identity::fingerprint`) before making any `Queue` call:
 
 - **Worker calls** (`worker.register`, `worker.activity`, `worker.claim`, `worker.wake`, `worker.start`, `worker.heartbeat`, `worker.submitting`, `worker.complete`, `worker.fail`, `worker.audit`, `worker.payload`, `worker.payload_read`): the caller's certificate fingerprint must be enrolled as a `WorkerBinding { tenant, agent_type, worker_id, incarnation }` that matches the request scope and the current active incarnation for `worker_id`. Unenrolled peers (`401`) and requests that spoof another tenant, agent type, worker ID, or incarnation (`403`) are refused before touching `Queue`. Task-token calls (`start`, `heartbeat`, `submitting`, `complete`, `fail`) also run `Queue::verify_claim_owner` so a worker cannot advance a claim owned by another worker.
+- **App ops** (any name an app registers with `WorkerApiHandler::register_app_op`): the same worker binding as above, then the agent type check and the live-claim proof. See "App ops" below.
 - **Controller reads** (`scheduler.pending`, `scheduler.workers`, `scheduler.idle`): the certificate must be an enrolled `ControllerBinding` of the request's tenant. They name an agent type and no worker.
 - **Controller calls** (`worker.drain`, `worker.finish`): the caller's certificate fingerprint must be enrolled as a `ControllerBinding { tenant }` matching the target worker's tenant, and the target `(tenant, agent_type, worker_id, incarnation)` must match the enrolled `WorkerBinding` before `Queue::begin_drain` or `Queue::finish_drain` runs. A worker certificate is never allowed to drain another worker.
 
@@ -269,6 +270,25 @@ Not offered: resuming a partial stream from an offset (a retry restarts at byte 
 
 Tests: `crates/melt-quic/tests/quic.rs` (`streamed_body_over_default_cap_reaches_handler_in_bounded_memory`), `crates/melt-queue/tests/payload_handoff.rs` and `crates/melt-worker/tests/payload_handoff.rs`, on real Postgres and real mutual-TLS QUIC. Defeat runs in the same files: with the claim re-check off (`set_payload_claim_recheck(false)`) the mid-stream expiry case fails, and with the bound check off (`set_payload_bound_check(false)`) the over-bound case fails. Evidence is advisory: a developer host.
 
+## App ops
+
+A database-free worker sometimes needs app state, such as an ingest cursor, an epoch or a filter, or needs the API server to commit a page in one server-side transaction. An app serves this through an app op: a buffered worker op it registers on the API server with `WorkerApiHandler::register_app_op(name, agent_types, handler)` (`crates/melt-queue/src/api.rs`). Melt owns the security. The app owns only what the handler does.
+
+The worker sends a JSON body with its scope (`tenant`, `agent_type`, `worker_id`, `incarnation`), the `task_id` and claim `token` of the task it holds, and any app fields. The API server checks, in order, before the handler runs. Every refusal is a JSON reply:
+
+1. The name must be registered. An unregistered name answers `404 unsupported_op`, as before.
+2. The caller is bound to its enrolled worker by the same `authorize_worker_call` every built-in worker op runs. An unenrolled certificate is `401`. A certificate bound to another tenant, agent type, worker or incarnation is `403`.
+3. The bound agent type must be one the op allows. Another is `403 agent_type_not_allowed`, even with a live claim.
+4. The live-claim proof runs: the same `Queue::payload_claim_live` proof (through the same helper) both payload directions run. A wrong token, a completed task, or another worker naming this worker's task and token is `409 invalid_token`.
+
+The handler then gets an `AppOpCall`: the bound `WorkerBinding` (from the certificate, never from the body), the proven task id and the whole JSON body. It returns a status and a JSON body. A scheduled task's payload is the fixed `payload_template`, so a worker that needs per-run state reads it through an app op keyed by the bound tenant and agent type.
+
+Registration refuses a name that is a built-in op (`BUILT_IN_OPS`) or starts with a reserved prefix (`worker.`, `scheduler.`), a name that is not `[a-z][a-z0-9_.-]{0,63}`, a name already registered, and an empty or invalid agent type list. An app op is never streamed: payloads stay on `worker.payload` and `worker.payload_read`.
+
+Chosen over a narrower ETL runner store served API-side, because app ops serve any API-only worker, not only one ETL shape.
+
+Tests: `crates/melt-queue/tests/app_ops.rs`, on real Postgres and real mutual-TLS QUIC: a bound worker with a live claim reaches the handler with its binding, task id and body; refusals for a disallowed agent type, no live claim, another worker's claim (under its own name and under the owner's), a shadowing or invalid name at registration, and an unregistered op. Defeat run: with the caller binding off (`set_enforce_caller_binding(false)`) the wrong-worker case fails, because worker B reaches the handler as worker A. Evidence is advisory: a developer host.
+
 ## Capability and refusal matrix
 
 | Operation                                   | State                                    | Refusal                                                                               |
@@ -294,6 +314,7 @@ Tests: `crates/melt-quic/tests/quic.rs` (`streamed_body_over_default_cap_reaches
 | Recovery after controller or service death  | Fixture tier, advisory (`tests/scheduler_recovery.rs`) | Real containers, real Postgres queue and real-process restarts not observed: unsupported, not passed |
 | Worker payload handoff (`worker.payload`)   | Built, tested over mTLS QUIC on Postgres, advisory | `413` over the bound, `409 invalid_token` for a claim not live, `409 payload_already_committed`, `422 payload_length_mismatch`, `403` for a foreign caller. Every refusal aborts the upload. No resume from an offset |
 | Worker payload read (`worker.payload_read`) | Built, tested over mTLS QUIC on Postgres, advisory | `403` for a foreign caller, `409 invalid_token` for a claim not live or another worker, `404 payload_not_found`, `413` over the bound, `422 payload_hash_mismatch`, all before any byte. A lost claim or a hash or length mismatch mid-stream resets the stream |
+| App ops (`register_app_op`)                 | Built, tested over mTLS QUIC on Postgres, advisory | `404 unsupported_op` unregistered, `401`/`403` for a foreign caller, `403 agent_type_not_allowed`, `409 invalid_token` for a claim not live or another worker's, all before the handler. A shadowing name is refused at registration |
 | Exactly-once effects                        | Not offered                              | Tokens and heartbeats fence queue state only. Handlers may repeat and an old handler may keep running |
 
 ## Open decisions
