@@ -327,6 +327,33 @@ services:
 | Drain grace with a live claim               | Built, advisory, with a defeat run             | `a_drain_with_a_live_claim_is_not_forced_before_drain_grace_and_is_forced_after_it`, `defeat_run_without_the_drain_grace_wait_a_live_claim_is_abandoned_early` |
 | The real fastenv server                     | Not run                                        | The launcher asks for `MELT_INCARNATION_ID` through `incarnation_env`. The real version 1 server declares it under `NsHold`. No replica ran there: the installed `fastenv-ns` lacks `relay` and `pinned-root` (scheduler.md), and a workspace-built `fastenv-ns` holds no host grant on the developer host (see "The typical app profile on the native provider") |
 
+## Egress to an outside host
+
+Feature `melt-native-egress-outside-dns-host`. Code: `egress_entry` in `melt/crates/melt-cli/src/native_deploy.rs`, the `egress` loop of `Spec::parse` in `deploy.rs`, and the `outside` class in `crates/fastenv/src/relay.rs` (`outside_endpoint`, `Target::Outside`, `outside_destination`). The relay contract is `crates/fastenv/docs/service-seam.md`, "The outside endpoint class, as implemented".
+
+A native workload reaches a host outside the deployment, such as an inference provider's API, by naming it in its own `egress` list as `host:port`:
+
+```yaml
+services:
+  - name: render
+    profile: native-worker
+    egress: [queue-api, "api.example.com:443"]
+```
+
+- A plain word in `egress` names an operator endpoint, as before. An entry with a dot, a colon or a star is an outside endpoint. Its host is a DNS name of two or more labels whose last label starts with a letter, and its port is 1 to 65535. The host is lowercased.
+- A wildcard (`*.example.com:443`) is refused at parse time as `outside-wildcard-refused`. A bare IP, IPv4 or IPv6, with or without a port or brackets, is refused as `outside-ip-literal-refused`. So is a host whose last label is numeric, such as `10.1`. Any other bad form (no port, port 0, a scheme, a path, a one-label name) is `outside-entry-malformed`. The spec is refused before the host is touched.
+- A bare IP is refused by decision of this feature. Canon did not say whether one is allowed. The relay resolves a name, so an address is never the entry, and an operator who needs a fixed address declares an ordinary endpoint with a pinned `addr` target.
+- The entry is the endpoint name. The fastenv operator declares an endpoint of class `outside` with that exact name and an `outside` target of the same host and port, and the job token's grant names it. A workload whose spec does not list it gets no slot for it. A host or port the operator did not declare is refused (`endpoint-not-declared`, or `network.egress` at preflight).
+- The relay resolves the name on every connect and connects to the declared port. The workload never resolves it, and an open frame that names any other host or port is refused as `caller-destination-refused`. The workload connects to the endpoint's loopback `listen_port` inside its job. Pointing its client's name at that port, for TLS name checks, is the workload's own configuration.
+- The relay does not filter the answer's address range beyond refusing an unspecified, multicast or broadcast address (`outside-answer-refused`). A name that resolves to a private or loopback address is reached there. The operator owns which names are declared.
+
+| Request                                          | Outcome                       | Evidence                                                                                                         |
+| ------------------------------------------------ | ----------------------------- | ---------------------------------------------------------------------------------------------------------------- |
+| Spec parse and mapping, per workload             | Built                         | `an_outside_egress_entry_is_a_dns_host_and_port_and_maps_per_workload` (`native_deploy.rs`)                      |
+| Wildcard and bare IP refused with the reason     | Built                         | `an_outside_egress_entry_with_a_wildcard_or_a_bare_ip_is_refused_with_its_reason`, and the relay's parse test   |
+| Named host reached, other host and port refused  | Built, unit tier, with a defeat run | `an_outside_endpoint_reaches_its_named_host_and_port_and_nothing_else`, `defeat_run_an_outside_relay_that_allows_any_host_reaches_the_other_host` (`relay.rs`) |
+| The real fastenv server and a real outside host  | Not run                       | The relay runs in-process with a fixture resolver that maps both names to loopback listeners. No `fastenv serve` ran: this host has no AppArmor grant for `fastenv-ns`. No byte reached an outside host |
+
 ## Native default gate
 
 Feature `melt-runtime-native-default`. Code: `melt/crates/melt-runtime/src/native_default_gate.rs`. Command: `melt native-default-gate [--base SHA]`. Tests: the unit tests of that module and `melt/crates/melt-cli/tests/native_default_gate.rs`. Evidence is advisory and runs no container.
