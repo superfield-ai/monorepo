@@ -108,7 +108,9 @@ pub struct Completion {
 impl Completion {
     /// The model declined to answer.
     pub fn refused(&self) -> bool {
-        self.stop_reason.as_ref().is_some_and(StopReason::is_refused)
+        self.stop_reason
+            .as_ref()
+            .is_some_and(StopReason::is_refused)
     }
 }
 
@@ -417,7 +419,10 @@ impl InferenceClient {
         open.set(span::OUTPUT_TOKENS, decoded.usage.output_tokens);
         open.set(span::OVER_CAP, settled.over_cap.is_some());
         // A refusal's text is an explanation, not the requested JSON, so it is not parsed.
-        let refused = decoded.stop_reason.as_ref().is_some_and(StopReason::is_refused);
+        let refused = decoded
+            .stop_reason
+            .as_ref()
+            .is_some_and(StopReason::is_refused);
         let structured = match &req.mode {
             RequestMode::Structured(_) if !refused => {
                 Some(serde_json::from_str(&decoded.text).map_err(|e| malformed(&e))?)
