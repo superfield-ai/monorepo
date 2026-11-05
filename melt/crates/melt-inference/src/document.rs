@@ -289,7 +289,7 @@ pub fn encode_base64(bytes: &[u8]) -> String {
 /// Standard base64 with padding, or `None` for anything else.
 pub fn decode_base64(s: &str) -> Option<Vec<u8>> {
     let s = s.as_bytes();
-    if s.len() % 4 != 0 {
+    if !s.len().is_multiple_of(4) {
         return None;
     }
     let val = |c: u8| -> Option<u32> {
