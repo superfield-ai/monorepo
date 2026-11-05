@@ -224,7 +224,12 @@ fn spec(ctx: &Ctx, cmd: &str) -> ServiceSpec {
         command,
         env,
         network: NetworkSpec::default(),
-        limits: Limits::default(),
+        // The workload's limits. A provider that declares no disk bound refuses
+        // `limits.disk_bytes` by name, so the default never asks it of one.
+        limits: Limits {
+            disk_bytes: ctx.workload.limits.disk_bytes.filter(|_| c.disk.is_some()),
+            ..ctx.workload.limits.clone()
+        },
         tier: c.tiers.first().cloned().unwrap_or_else(|| "grant".into()),
         profile,
         credentials: Credentials {
