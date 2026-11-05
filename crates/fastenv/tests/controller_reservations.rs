@@ -38,7 +38,7 @@
 //     scheduler and its successor — for the one lease
 //     (`one_controller_at_a_time_...`), raced on two concurrent connections.
 //
-// Defeat runs, both at the end of this file:
+// Defeat runs, at the end of this file:
 //   - `defeat_run_counting_only_running_replicas_exceeds_the_same_max` counts
 //     only running replicas. The same two slow starts then look like free
 //     capacity and a ceiling of two is filled four times over.
@@ -319,44 +319,47 @@ impl Fixture {
         for (k, v) in extra {
             cmd.env(k, v);
         }
-        let child = cmd.spawn().expect("spawn the daemon");
-        let token = wait_for_file(&token, Duration::from_secs(30), "the daemon's token");
-        Daemon {
-            child,
-            token,
+        // Guarded from the moment it exists: a token that never appears
+        // panics below, and the guard still ends the helper.
+        let mut d = Daemon {
+            helper: Helper::spawn(&mut cmd, "the daemon"),
+            token: String::new(),
             sock: self.sock.clone(),
-        }
+        };
+        d.token = wait_for_file(&token, Duration::from_secs(30), "the daemon's token");
+        d
     }
 
     /// Start the second real service client: another operating-system process
     /// with its own principal, its own token and its own connection. It waits
     /// for `<dir>/go` before its first request, so both clients hit the daemon
     /// together.
-    fn second_client(&self, script: &[Value]) -> Child {
+    fn second_client(&self, script: &[Value]) -> Helper {
         let generation = self.generation.get();
         let pid_file = self.dir.join("client-b.pid");
         let script_file = self.dir.join("client-b.script");
         let _ = std::fs::remove_file(&pid_file);
         let _ = std::fs::remove_file(self.dir.join("client-b.replies"));
         write_atomic(&script_file, &serde_json::to_string(script).unwrap());
-        let child = Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "controller_reservations_second_client_helper",
-                "--nocapture",
-                "--test-threads=1",
-            ])
-            .env("FASTENV_CR_CLIENT", "1")
-            .env("FASTENV_CR_DIR", &self.dir)
-            .env("FASTENV_CR_SOCKET", &self.sock)
-            .env("FASTENV_CR_TOKEN", self.token_path(B, generation))
-            .env("FASTENV_CR_PID_FILE", &pid_file)
-            .env("FASTENV_CR_SCRIPT", &script_file)
-            .env("FASTENV_CR_REPLIES", self.dir.join("client-b.replies"))
-            .env("FASTENV_CR_GO", self.dir.join("go"))
-            .stdin(Stdio::null())
-            .spawn()
-            .expect("spawn the second client");
+        let child = Helper::spawn(
+            Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "controller_reservations_second_client_helper",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env("FASTENV_CR_CLIENT", "1")
+                .env("FASTENV_CR_DIR", &self.dir)
+                .env("FASTENV_CR_SOCKET", &self.sock)
+                .env("FASTENV_CR_TOKEN", self.token_path(B, generation))
+                .env("FASTENV_CR_PID_FILE", &pid_file)
+                .env("FASTENV_CR_SCRIPT", &script_file)
+                .env("FASTENV_CR_REPLIES", self.dir.join("client-b.replies"))
+                .env("FASTENV_CR_GO", self.dir.join("go"))
+                .stdin(Stdio::null()),
+            "the second client",
+        );
         // Its pid before the daemon is asked to enrol it.
         wait_for_file(
             &pid_file,
@@ -413,8 +416,69 @@ fn wait_for_file(path: &Path, limit: Duration, what: &str) -> String {
     }
 }
 
-struct Daemon {
+/// A helper process this test binary re-executed from itself. Both helpers
+/// loop forever, so the guard ends and reaps the exact child it spawned when
+/// it is dropped — on a normal return and on a panic alike — and no helper
+/// outlives the test that started it. Feature
+/// `fastenv-controller-reservations-daemon-leak`.
+struct Helper {
     child: Child,
+    /// The defeat run's switch: when false, drop leaves the helper running, as
+    /// the guard-free fixture did.
+    reap_on_drop: bool,
+}
+
+impl Helper {
+    /// Spawn the helper with SIGKILL as its parent-death signal, so even a
+    /// test binary that is itself killed — and so never runs a destructor —
+    /// takes its helpers with it. The signal is tied to the spawning thread,
+    /// which is the test's own thread and outlives the helper it guards.
+    fn spawn(cmd: &mut Command, what: &str) -> Helper {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: getpid cannot fail.
+        let parent = unsafe { libc::getpid() };
+        // SAFETY: the closure runs between fork and exec and calls only the
+        // async-signal-safe prctl and getppid.
+        unsafe {
+            cmd.pre_exec(move || {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                // The parent may have died before the signal was armed.
+                if libc::getppid() != parent {
+                    return Err(std::io::Error::other("the test binary is gone"));
+                }
+                Ok(())
+            });
+        }
+        let child = cmd.spawn().unwrap_or_else(|e| panic!("spawn {what}: {e}"));
+        Helper {
+            child,
+            reap_on_drop: true,
+        }
+    }
+
+    fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
+    /// SIGKILL the exact child and wait for it, so no zombie is left either.
+    fn reap(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Drop for Helper {
+    fn drop(&mut self) {
+        if self.reap_on_drop {
+            self.reap();
+        }
+    }
+}
+
+struct Daemon {
+    helper: Helper,
     token: String,
     sock: PathBuf,
 }
@@ -433,8 +497,7 @@ impl Daemon {
 
     /// End the daemon the way a machine does: SIGKILL, no shutdown.
     fn kill(mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        self.helper.reap();
     }
 }
 
@@ -1018,6 +1081,58 @@ fn defeat_run_without_epoch_fencing_a_resumed_controller_exceeds_the_same_max() 
     );
 }
 
+// ---- no helper outlives its test ---------------------------------------------
+
+/// Start a daemon, then fail the test body the way a load-induced connect
+/// failure does. Returns the helper's exact pid once the panic has unwound
+/// through the daemon's guard.
+fn panic_after_starting_the_daemon(f: &Fixture, reap_on_drop: bool) -> u32 {
+    let pid = std::cell::Cell::new(0u32);
+    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut d = f.daemon(&[]);
+        d.helper.reap_on_drop = reap_on_drop;
+        pid.set(d.helper.pid());
+        assert!(alive(pid.get()), "the daemon helper is running");
+        panic!("a test body fails after its daemon started");
+    }));
+    assert!(unwound.is_err(), "the test body panicked");
+    pid.get()
+}
+
+/// A test that panics after starting its daemon leaves no helper behind: the
+/// guard kills and reaps the exact child on the unwind, so its pid is gone at
+/// once — not a zombie, not a 26-minute straggler.
+#[test]
+fn a_panicking_test_leaves_no_daemon_helper_running() {
+    let f = Fixture::new("leak");
+    let pid = panic_after_starting_the_daemon(&f, true);
+    assert!(
+        !alive(pid),
+        "the daemon helper {pid} outlived the panicking test"
+    );
+}
+
+/// Defeat run: the same panic with the guard's drop switched off, as the
+/// fixture was before this feature. The helper is still running after the
+/// test body has unwound, so the leak test above would fail. The run then
+/// ends that exact pid itself.
+#[test]
+fn defeat_run_without_the_guard_the_daemon_helper_outlives_the_panic() {
+    let f = Fixture::new("leakdef");
+    let pid = panic_after_starting_the_daemon(&f, false);
+    let leaked = alive(pid);
+    // Stop only the exact child this run started, and reap it.
+    // SAFETY: pid is this process's own unreaped child.
+    unsafe {
+        libc::kill(pid as libc::pid_t, libc::SIGKILL);
+        libc::waitpid(pid as libc::pid_t, std::ptr::null_mut(), 0);
+    }
+    assert!(
+        leaked,
+        "without the guard the daemon helper {pid} survives the panic"
+    );
+}
+
 // ---- process helpers --------------------------------------------------------
 
 fn alive(pid: u32) -> bool {
@@ -1038,9 +1153,8 @@ fn wait_gone(pid: u32, limit: Duration) -> bool {
     !alive(pid)
 }
 
-fn end_client(mut c: Child) {
-    let _ = c.kill();
-    let _ = c.wait();
+fn end_client(mut c: Helper) {
+    c.reap();
 }
 
 // ---- the daemon and the second client, re-executed from this binary ---------
