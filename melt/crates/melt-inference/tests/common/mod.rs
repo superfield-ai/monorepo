@@ -96,7 +96,7 @@ pub fn client_with(
 pub fn client(double: &Double, cap: u64) -> (InferenceClient, Captured) {
     client_with(
         double,
-        melt_inference::ReferenceProvider,
+        melt_inference::ReferenceProvider::new(),
         StaticKey(melt_inference::ApiKey::new(SENTINEL_KEY)),
         cap,
     )

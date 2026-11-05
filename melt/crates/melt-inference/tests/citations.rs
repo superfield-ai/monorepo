@@ -107,7 +107,12 @@ fn conflicting() -> RequestSpec {
 async fn citations_with_structured_output_is_refused_before_anything_happens() {
     let double = Double::start().await;
     let loads = Arc::new(AtomicUsize::new(0));
-    let (c, captured) = client_with(&double, ReferenceProvider, Counting(loads.clone()), BIG_CAP);
+    let (c, captured) = client_with(
+        &double,
+        ReferenceProvider::new(),
+        Counting(loads.clone()),
+        BIG_CAP,
+    );
     let before = c.ledger();
     let err = c.call_spec(conflicting()).await.unwrap_err();
     assert!(
@@ -160,17 +165,17 @@ impl Provider for NoCitations {
     fn capabilities(&self) -> Capabilities {
         Capabilities {
             citations: false,
-            ..ReferenceProvider.capabilities()
+            ..ReferenceProvider::new().capabilities()
         }
     }
     fn auth(&self) -> Auth {
-        ReferenceProvider.auth()
+        ReferenceProvider::new().auth()
     }
     fn encode_call(&self, req: &InferenceRequest) -> Result<WireRequest, InferenceError> {
-        ReferenceProvider.encode_call(req)
+        ReferenceProvider::new().encode_call(req)
     }
     fn decode_call(&self, req: &InferenceRequest, body: &[u8]) -> Result<Decoded, InferenceError> {
-        ReferenceProvider.decode_call(req, body)
+        ReferenceProvider::new().decode_call(req, body)
     }
 }
 

@@ -128,22 +128,22 @@ async fn unknown_stop_reason_is_other<P: Provider + Clone>(provider: P) {
 
 #[tokio::test]
 async fn a_single_call_refusal_maps_to_refused() {
-    single_call_refusal_is_refused(ReferenceProvider).await;
+    single_call_refusal_is_refused(ReferenceProvider::new()).await;
 }
 
 #[tokio::test]
 async fn a_structured_refusal_maps_to_refused_not_malformed() {
-    structured_refusal_is_refused_not_malformed(ReferenceProvider).await;
+    structured_refusal_is_refused_not_malformed(ReferenceProvider::new()).await;
 }
 
 #[tokio::test]
 async fn a_batch_item_refusal_maps_to_a_typed_refusal() {
-    batch_refusal_is_refused(ReferenceProvider).await;
+    batch_refusal_is_refused(ReferenceProvider::new()).await;
 }
 
 #[tokio::test]
 async fn an_unknown_stop_reason_maps_to_other_with_the_raw_string() {
-    unknown_stop_reason_is_other(ReferenceProvider).await;
+    unknown_stop_reason_is_other(ReferenceProvider::new()).await;
 }
 
 #[cfg(feature = "bought-adapter")]

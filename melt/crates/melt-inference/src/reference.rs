@@ -9,15 +9,41 @@
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::document::{DocumentSource, MESSAGES_DOCUMENT_LIMITS};
+use crate::document::{DocumentLimits, DocumentSource, MESSAGES_DOCUMENT_LIMITS};
 use crate::error::InferenceError;
 use crate::provider::{
     decode_messages, malformed, Auth, Capabilities, Decoded, Provider, WireRequest,
 };
 use crate::request::{InferenceRequest, RequestMode};
 
-#[derive(Debug, Clone, Default)]
-pub struct ReferenceProvider;
+/// The reference adapter. Its base64 document limits are set at construction: [`ReferenceProvider::new`] takes
+/// `MESSAGES_DOCUMENT_LIMITS`, and [`ReferenceProvider::with_document_limits`] sets others, such as the larger page
+/// limit a long-context model accepts. `capabilities()` reports the configured limits.
+#[derive(Debug, Clone)]
+pub struct ReferenceProvider {
+    document_limits: DocumentLimits,
+}
+
+impl Default for ReferenceProvider {
+    fn default() -> Self {
+        ReferenceProvider::new()
+    }
+}
+
+impl ReferenceProvider {
+    /// The adapter with the default limits, `MESSAGES_DOCUMENT_LIMITS`.
+    pub fn new() -> ReferenceProvider {
+        ReferenceProvider {
+            document_limits: MESSAGES_DOCUMENT_LIMITS,
+        }
+    }
+
+    /// The adapter holding every request to `limits` instead of the default.
+    pub fn with_document_limits(mut self, limits: DocumentLimits) -> ReferenceProvider {
+        self.document_limits = limits;
+        self
+    }
+}
 
 #[derive(Serialize)]
 struct Body<'a> {
@@ -94,7 +120,7 @@ impl Provider for ReferenceProvider {
             structured: true,
             citations: true,
             batches: true,
-            base64_documents: Some(MESSAGES_DOCUMENT_LIMITS),
+            base64_documents: Some(self.document_limits),
         }
     }
 
