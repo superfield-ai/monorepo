@@ -54,8 +54,8 @@ use crate::payload::{
     valid_payload_name, PayloadKey, PayloadLimits, PayloadSink, PayloadSource, PayloadUpload,
     SinkError, StoredPayload, MAX_HEADER,
 };
-use crate::telemetry::{RateLimiter, TelemetryLimits, TelemetrySink};
 use crate::registry::{ActivityReport, Registration, ReportedState, WorkerState};
+use crate::telemetry::{RateLimiter, TelemetryLimits, TelemetrySink};
 use crate::{listen, valid_agent_type, Queue, QueueError};
 
 pub const OP_REGISTER: &str = "worker.register";
@@ -729,7 +729,8 @@ impl WorkerApiHandler {
 
     pub fn handle(&self, peer: Peer, head: RequestHead, body: Vec<u8>) -> (u16, Vec<u8>) {
         if head.op == OP_TELEMETRY {
-            if let Err(r) = crate::telemetry::check_body_bytes(body.len(), &self.telemetry_limits()) {
+            if let Err(r) = crate::telemetry::check_body_bytes(body.len(), &self.telemetry_limits())
+            {
                 return self.reject(r.status, r.code, &r.message);
             }
         }

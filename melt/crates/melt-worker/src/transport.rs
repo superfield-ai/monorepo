@@ -17,6 +17,7 @@ use melt_quic::{
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
+use crate::telemetry::{TelemetryBatch, TelemetryReceipt, MAX_BATCH_BYTES, MAX_BATCH_ROWS};
 use crate::{
     ActivityAck, ActivityReport, Api, ApiError, AuditRecord, FailureDisposition, Lifecycle,
     PayloadMeta, PayloadRead, PayloadReceipt, Task, Wake, WorkerIdentity,
@@ -41,6 +42,8 @@ pub const OP_AUDIT: &str = "worker.audit";
 pub const OP_PAYLOAD: &str = "worker.payload";
 /// The streamed payload read. Request: small JSON. Reply: `header_len:u32 | header JSON | payload bytes`.
 pub const OP_PAYLOAD_READ: &str = "worker.payload_read";
+/// Spans and logs to the API server's telemetry sink (melt-queue `telemetry`).
+pub const OP_TELEMETRY: &str = "worker.telemetry";
 /// Largest reply header frame of `worker.payload_read` (melt-queue `payload::MAX_HEADER`).
 const MAX_READ_HEADER: usize = 4096;
 
@@ -307,6 +310,47 @@ impl Api for QuicWorkerApi {
             }),
         )?;
         Ok(())
+    }
+
+    fn export_telemetry(&self, batch: &TelemetryBatch) -> Result<TelemetryReceipt, ApiError> {
+        if batch.rows() > MAX_BATCH_ROWS {
+            return Err(ApiError::Rejected(format!(
+                "telemetry_batch_too_large: {} rows, over the bound of {MAX_BATCH_ROWS}",
+                batch.rows()
+            )));
+        }
+        let (spans, logs) = batch.to_json();
+        let body = json!({
+            "tenant": self.scope.tenant,
+            "agent_type": self.scope.agent_type,
+            "worker_id": self.scope.worker_id,
+            "incarnation": self.scope.incarnation,
+            "spans": spans,
+            "logs": logs,
+        })
+        .to_string()
+        .into_bytes();
+        if body.len() > MAX_BATCH_BYTES {
+            return Err(ApiError::Rejected(format!(
+                "telemetry_batch_too_large: {} bytes, over the bound of {MAX_BATCH_BYTES}",
+                body.len()
+            )));
+        }
+        let reply = self
+            .rpc
+            .call(OP_TELEMETRY, &TraceContext::new_root(), &body)
+            .map_err(|e| ApiError::Transient(format!("telemetry export: {e}")))?;
+        if reply.status == 429 {
+            let ApiError::Rejected(msg) = map_status_error(reply.status, &reply.body) else {
+                unreachable!("a 429 maps to Rejected");
+            };
+            return Err(ApiError::Transient(msg));
+        }
+        let v = json_reply(reply)?;
+        Ok(TelemetryReceipt {
+            accepted: v.get("accepted").and_then(Value::as_u64).unwrap_or(0),
+            dropped: v.get("dropped").and_then(Value::as_u64).unwrap_or(0),
+        })
     }
 
     fn register(
