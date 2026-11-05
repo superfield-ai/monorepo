@@ -29,18 +29,18 @@ select name, start_unix_nano from episodes.spans where tenant = 'loop-ci' and st
 
 ## Settings
 
-| Key                                                                                | Meaning                                                                    | Default        |
-| ---------------------------------------------------------------------------------- | -------------------------------------------------------------------------- | -------------- |
-| `MELT_COLLECTOR_LISTEN`                                                            | `host:port` to listen on                                                   | `0.0.0.0:4318` |
-| `MELT_COLLECTOR_CREDENTIALS`                                                       | `tenant:token` entries separated by commas or whitespace                   | none           |
-| `MELT_COLLECTOR_CREDENTIALS_FILE`                                                  | A file of `tenant:token` lines, `#` comments allowed. Mount a Secret here. | none           |
-| `MELT_COLLECTOR_RETENTION`                                                         | How long telemetry is kept. Required, `60s` to `90d`.                      | none           |
-| `MELT_COLLECTOR_PRUNE_INTERVAL`                                                    | How often the prune runs. Never longer than the retention.                 | `60s`          |
-| `MELT_COLLECTOR_MAX_BODY_BYTES`                                                    | Largest request body after decompression                                   | 4 MiB          |
-| `MELT_COLLECTOR_WORKERS`                                                           | Threads answering requests                                                 | 4              |
-| `MELT_COLLECTOR_POOL`                                                              | Database connections the collector may hold                                | 4              |
-| `MELT_COLLECTOR_APP_ROLE`                                                          | The role `melt-collector seed` grants to                                   | none           |
-| `MELT_DB_HOST`, `MELT_DB_PORT`, `MELT_DB_USER`, `MELT_DB_PASSWORD`, `MELT_DB_NAME` | The database, the same keys `melt migrate` reads                           | none           |
+| Key                                                                                | Meaning                                                                                                                     | Default        |
+| ---------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------- | -------------- |
+| `MELT_COLLECTOR_LISTEN`                                                            | `host:port` to listen on                                                                                                    | `0.0.0.0:4318` |
+| `MELT_COLLECTOR_CREDENTIALS`                                                       | `tenant:token` entries separated by commas or whitespace                                                                    | none           |
+| `MELT_COLLECTOR_CREDENTIALS_FILE`                                                  | A file of `tenant:token` lines, `#` comments allowed. Mount a Secret here.                                                  | none           |
+| `MELT_COLLECTOR_RETENTION`                                                         | How long telemetry is kept. Required, `60s` to `90d`.                                                                       | none           |
+| `MELT_COLLECTOR_PRUNE_INTERVAL`                                                    | How often the prune runs. Never longer than the retention.                                                                  | `60s`          |
+| `MELT_COLLECTOR_MAX_BODY_BYTES`                                                    | Largest request body after decompression                                                                                    | 4 MiB          |
+| `MELT_COLLECTOR_WORKERS`                                                           | Threads answering requests                                                                                                  | 4              |
+| `MELT_COLLECTOR_POOL`                                                              | Database connections the collector may hold                                                                                 | 4              |
+| `MELT_COLLECTOR_APP_ROLE`                                                          | The role `melt-collector seed` grants to                                                                                    | none           |
+| `MELT_DB_HOST`, `MELT_DB_PORT`, `MELT_DB_USER`, `MELT_DB_PASSWORD`, `MELT_DB_NAME` | The database, the same keys `melt migrate` reads, through `melt_pg::ConnectOptions::from_config` (`melt/docs/design/pg.md`) | none           |
 
 At least one of the credential settings is needed. Every problem is reported at once, in one line, and the process exits with status 2 before it listens.
 

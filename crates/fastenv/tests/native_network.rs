@@ -59,6 +59,8 @@ fn start() -> Option<NativeHarness> {
             integrations: Integrations::default(),
         },
         workload: Workload::default(),
+        client: None,
+        authorized_image: None,
     };
     match NativeHarness::start(&opts) {
         Ok(h) => Some(h),

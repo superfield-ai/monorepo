@@ -63,6 +63,8 @@ fn start(what: &str) -> Option<NativeHarness> {
             },
         },
         workload: Workload::default(),
+        client: None,
+        authorized_image: None,
     };
     match NativeHarness::start_with_faults(&opts) {
         Ok(h) => Some(h),

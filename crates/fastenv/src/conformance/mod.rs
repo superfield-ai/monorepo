@@ -29,6 +29,7 @@
 //! grant proof.
 
 mod cases;
+pub mod cases_identity;
 #[cfg(feature = "docker")]
 pub mod docker;
 pub mod fixture;
@@ -549,10 +550,18 @@ impl Report {
                 ),
             );
         }
-        if self.claims.profile_supported && verdict != Verdict::Supported {
+        // The claim needs both the results and the report's own verdict to say supported. A report
+        // whose every required case has a body can be rewritten so the results alone agree; its
+        // stated verdict then still says otherwise.
+        if self.claims.profile_supported
+            && (verdict != Verdict::Supported || self.verdict != Verdict::Supported)
+        {
             push(
                 OverclaimCode::SupportedWithoutProof,
-                format!("the profile is claimed supported but the results say {verdict:?}"),
+                format!(
+                    "the profile is claimed supported but the results say {verdict:?} and the report says {:?}",
+                    self.verdict
+                ),
             );
         }
         let earned = claims_of(&self.subject, &verdict);
@@ -837,6 +846,11 @@ pub trait Harness {
     fn signals(&self) -> Option<&dyn ProviderSignals> {
         None
     }
+    /// Other principals, each sending from a process of its own, for the identity cases
+    /// (`cases_identity`). A harness that has none gets `not covered` for them.
+    fn identity(&self) -> Option<&dyn cases_identity::IdentityControl> {
+        None
+    }
     /// The operator's volume control, for a provider that serves volumes.
     fn volumes(&self) -> Option<&dyn VolumeControl> {
         None
@@ -853,6 +867,7 @@ pub struct Ctx<'a> {
     pub workload: Workload,
     pub exec_unavailable: Option<String>,
     pub signals: Option<&'a dyn ProviderSignals>,
+    pub identity: Option<&'a dyn cases_identity::IdentityControl>,
     pub volumes: Option<&'a dyn VolumeControl>,
     pub method: Vec<String>,
     n: Cell<u32>,
@@ -882,6 +897,15 @@ impl<'a> Ctx<'a> {
         self.signals.ok_or_else(|| {
             CaseError::NotObservable(
                 "this harness gives no provider-specific signals, so the case cannot observe its subject".into(),
+            )
+        })
+    }
+
+    /// Other principals for the identity cases, or `not covered` for a harness that has none.
+    pub fn identity(&self) -> Result<&'a dyn cases_identity::IdentityControl, CaseError> {
+        self.identity.ok_or_else(|| {
+            CaseError::NotObservable(
+                "this harness gives no other enrolled principal sending from its own process, so the case cannot observe its subject".into(),
             )
         })
     }
@@ -925,6 +949,7 @@ pub fn run_profile(h: &dyn Harness, profile: &str) -> Report {
         workload: h.workload(),
         exec_unavailable: h.exec_unavailable(),
         signals: h.signals(),
+        identity: h.identity(),
         volumes: h.volumes(),
         method: h.method(),
         n: Cell::new(0),
