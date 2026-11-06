@@ -88,6 +88,21 @@ pub enum DeliveryMode {
     /// The plaintext goes over the core socket to the authorized peer that
     /// consumes it (ADR 0012). A weak path: the peer holds a copy.
     SocketRelease = 3,
+    /// CCSD sets the plaintext as an environment variable in the authorized
+    /// workload's container at activation, through fastenv's barrier release.
+    /// Owner decision, 6 November 2026: a lower-security opt-in. Unlike every
+    /// other mode, an unbounded `delivery_modes` never admits it: the
+    /// effective constraints must name it (see [`names_environment`]).
+    Environment = 4,
+}
+
+/// Whether effective constraints name the environment delivery mode
+/// explicitly. A rule that leaves `delivery_modes` unbounded does not opt in:
+/// the lower-security environment delivery is refused unless policy names it.
+pub fn names_environment(c: &Constraints) -> bool {
+    c.delivery_modes
+        .as_ref()
+        .is_some_and(|m| m.contains(&DeliveryMode::Environment))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -702,6 +717,7 @@ fn decode_constraints(r: &mut Fields<'_>) -> Result<Constraints, PolicyError> {
         1 => Ok(DeliveryMode::File),
         2 => Ok(DeliveryMode::CcsdProxy),
         3 => Ok(DeliveryMode::SocketRelease),
+        4 => Ok(DeliveryMode::Environment),
         _ => Err(PolicyError::UnknownTag),
     })?;
     let min_assurance =

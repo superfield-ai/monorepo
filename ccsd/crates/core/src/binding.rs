@@ -34,8 +34,8 @@ use p256::ecdsa::{Signature, SigningKey, VerifyingKey};
 
 use crate::keys::{public_key, random_signing_key};
 use crate::runtime::{
-    Authorization, Clock, Evidence, Liveness, Presence, Refusal, Renewal, Runtime,
-    LIVENESS_MAX_AGE_SECS,
+    Authorization, Clock, EnvEntry, EnvRelease, Evidence, Liveness, Presence, Refusal, Renewal,
+    Runtime, LIVENESS_MAX_AGE_SECS,
 };
 
 /// Longest an activation receipt lives.
@@ -481,6 +481,45 @@ impl<S: LifecycleSource> Watcher<S> {
         );
         drop(st);
         Ok(self.signer.sign(body))
+    }
+
+    /// Binds as [`Self::bind`], then releases each `(variable, secret path)`
+    /// in `env` for the bound incarnation: the lower-security environment
+    /// opt-in of runtime chapter 7 (owner decision, 6 November 2026). Each
+    /// release is checked and audited by core against the session just bound
+    /// ([`Runtime::release_static_secret_env`]). The result names the
+    /// incarnation and nonce the receipt names, so the runtime sets the
+    /// variables only at that incarnation's barrier release.
+    ///
+    /// Any refused release returns the refusal and no receipt, so the workload
+    /// is never activated without a variable policy promised it, and never
+    /// with one policy did not allow.
+    pub fn bind_with_env(
+        &self,
+        rt: &Runtime,
+        intent: &BindingIntent,
+        env: &[(String, String)],
+    ) -> Result<(ActivationReceipt, EnvRelease), BindFault> {
+        let receipt = self.bind(rt, intent)?;
+        let mut entries = Vec::with_capacity(env.len());
+        for (name, path) in env {
+            if entries.iter().any(|e: &EnvEntry| &e.name == name) {
+                return Err(BindFault::Runtime(Refusal::Vault(
+                    crate::vault::VaultFault::BadName,
+                )));
+            }
+            let e = rt
+                .release_static_secret_env(intent.uid, intent.session_id, name, path)
+                .map_err(BindFault::Runtime)?;
+            entries.push(e);
+        }
+        let release = EnvRelease {
+            session_id: intent.session_id,
+            incarnation_id: receipt.body.incarnation_id,
+            nonce: receipt.body.nonce,
+            entries,
+        };
+        Ok((receipt, release))
     }
 
     /// Records one event from the stream. Events never bind anything. A
