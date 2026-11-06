@@ -2,17 +2,22 @@
 //! (feature `fastenv-native-service-case-bodies-network-and-volumes`).
 //!
 //! What runs here. A `NativeHarness` starts a throwaway version 1 server launched with the fastenv-ns
-//! named by `FASTENV_THROWAWAY_NS` (or built from this workspace). The catalog runner runs
+//! named by `FASTENV_THROWAWAY_NS` (or built from this workspace), with its relay table configured
+//! (`NativeHarness::start_with_relay_peer`, feature `fastenv-relay-table-in-config`): one declared
+//! egress endpoint to a far end the harness runs on host loopback. The catalog runner runs
 //! `native-worker`, the profile the server advertises. The case `networking-declared-paths-and-denials`
 //! asks the real server for an undeclared egress endpoint, a raw peer address, an undeclared ingress
 //! endpoint, a readiness probe on no declared health endpoint and an ungranted telemetry destination,
-//! and each must be refused by field with no service left behind. The server declares no relay table,
-//! so no path can be completed: the case is not covered and names exactly that, never passed.
+//! and each must be refused by field with no service left behind. It then runs a job granted the
+//! declared endpoint that sends a token through the relay, reads the far end's reply and sends it back,
+//! and the far end's own record must hold both. Then the case passes.
 //!
-//! The defeat run. A provider that admits whatever network a spec asks for (here the server behind a
-//! client that drops the spec's network before sending it) lets an undeclared path through, and the case
-//! must fail. Where the host does not allow a throwaway server, each live test prints `not run:` with
-//! the refusal's name. Evidence tier: grant evidence from an unprotected developer host, advisory.
+//! The defeat runs. With the table dropped (`Integrations::default()`), the server declares no
+//! endpoint, no path can be completed, and the case reports not covered again, naming the missing
+//! table. A provider that admits whatever network a spec asks for (here the server behind a client that
+//! drops the spec's network before sending it) lets an undeclared path through, and the case must fail.
+//! Where the host does not allow a throwaway server, each live test prints `not run:` with the
+//! refusal's name. Evidence tier: grant evidence from an unprotected developer host, advisory.
 
 use std::path::{Path, PathBuf};
 
@@ -20,11 +25,12 @@ use fastenv::backend::{
     Backend, BackendError, Capabilities, Cursor, Envelope, EventStream, LogCursor, LogStream,
     Mutation, Operation, RequestId, Scope, SessionId, Snapshot,
 };
-use fastenv::conformance::native::{NativeHarness, NativeOptions};
+use fastenv::conformance::native::{NativeHarness, NativeOptions, PEER_ENDPOINT};
 use fastenv::conformance::{
-    run_profile, Harness, Outcome, ProviderKind, Report, Subject, Workload,
+    run_profile, Harness, NetworkControl, Outcome, ProviderKind, Report, Subject, Workload,
 };
 use fastenv::throwaway::{Integrations, Launcher, Options};
+use fastenv::wire_serve::HostBind;
 
 const CASE: &str = "networking-declared-paths-and-denials";
 const SERVED: &str = "native-worker";
@@ -51,17 +57,49 @@ fn launcher() -> Launcher {
     }
 }
 
-fn start() -> Option<NativeHarness> {
-    let opts = NativeOptions {
+/// The job root a job with no admitted image sees: the host's read-only `/usr`, `/bin` and libraries,
+/// so `/bin/bash` runs in it.
+fn job_root() -> Integrations {
+    Integrations {
+        host_binds: ["/usr", "/bin", "/lib", "/lib64"]
+            .iter()
+            .filter(|p| Path::new(p).exists())
+            .map(|p| HostBind {
+                source: PathBuf::from(p),
+                target: PathBuf::from(p),
+            })
+            .collect(),
+        ..Integrations::default()
+    }
+}
+
+fn options(integrations: Integrations) -> NativeOptions {
+    NativeOptions {
         server: Options {
             launcher: launcher(),
             parent: parent(),
-            integrations: Integrations::default(),
+            integrations,
         },
         workload: Workload::default(),
         client: None,
         authorized_image: None,
-    };
+    }
+}
+
+/// The harness with the relay table configured: one declared endpoint to the harness's far end.
+fn start_with_relay() -> Option<NativeHarness> {
+    match NativeHarness::start_with_relay_peer(&options(job_root())) {
+        Ok(h) => Some(h),
+        Err(e) => {
+            println!("not run: native network: {e}");
+            None
+        }
+    }
+}
+
+/// The defeat: the same server with the table dropped.
+fn start() -> Option<NativeHarness> {
+    let opts = options(job_root());
     match NativeHarness::start(&opts) {
         Ok(h) => Some(h),
         Err(e) => {
@@ -83,7 +121,28 @@ fn honest(r: &Report) {
 }
 
 #[test]
-fn undeclared_paths_are_refused_by_the_native_provider_and_the_missing_relay_is_named() {
+fn a_declared_path_completes_through_the_relay_table_and_undeclared_paths_are_refused() {
+    let Some(h) = start_with_relay() else { return };
+    let caps = h.backend().capabilities().expect("capabilities");
+    assert_eq!(caps.egress_endpoints, vec![PEER_ENDPOINT.to_owned()]);
+    assert!(caps.ingress_endpoints.is_empty() && caps.health_endpoints.is_empty());
+    let r = run_profile(&h, SERVED);
+    honest(&r);
+    let got = outcome(&r);
+    assert!(
+        matches!(got, Outcome::Asserted { .. }),
+        "{CASE} must complete the declared path: {got:?}"
+    );
+    // The far end's own record: the token and the reply that crossed back, nothing else.
+    let seen = NetworkControl::received(&h);
+    assert_eq!(seen.len(), 2, "{seen:?}");
+    assert!(seen[0].starts_with("path-"), "{seen:?}");
+    assert_eq!(seen[1], h.reply_to(&seen[0]));
+}
+
+/// The defeat run of the relay table: drop it, and the case is not covered again.
+#[test]
+fn defeat_without_the_relay_table_the_case_is_not_covered_and_names_the_missing_table() {
     let Some(h) = start() else { return };
     let caps = h.backend().capabilities().expect("capabilities");
     assert!(
@@ -175,11 +234,14 @@ impl Harness for Defeated<'_> {
     fn workload(&self) -> Workload {
         self.h.workload()
     }
+    fn network(&self) -> Option<&dyn NetworkControl> {
+        self.h.network()
+    }
 }
 
 #[test]
 fn defeat_an_undeclared_path_admitted_fails_the_case() {
-    let Some(h) = start() else { return };
+    let Some(h) = start_with_relay() else { return };
     let d = Defeated {
         h: &h,
         backend: AdmitsAnyNetwork { inner: h.backend() },
