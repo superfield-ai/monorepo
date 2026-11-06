@@ -860,8 +860,11 @@ fn start_relay_agent(job_ends: &[OwnedFd], agent: &AgentSpec) -> u32 {
                 u32::MAX,
                 libc::CLOSE_RANGE_CLOEXEC as i32,
             ) < 0
-                || libc::close_range(3, RELAY_FD_BASE as u32 - 1, libc::CLOSE_RANGE_CLOEXEC as i32)
-                    < 0
+                || libc::close_range(
+                    3,
+                    RELAY_FD_BASE as u32 - 1,
+                    libc::CLOSE_RANGE_CLOEXEC as i32,
+                ) < 0
             {
                 return fail();
             }
