@@ -3045,7 +3045,8 @@ fn the_snapshot_reports_measured_health_and_the_change_is_an_event() {
         .unwrap();
     assert_eq!(health_in_snapshot(&j, "web"), HealthState::Healthy);
     let other = running(&j, "db", 40, 4002);
-    j.record_health(&other, HealthState::Unhealthy, None).unwrap();
+    j.record_health(&other, HealthState::Unhealthy, None)
+        .unwrap();
     assert_eq!(health_in_snapshot(&j, "db"), HealthState::Unhealthy);
     drop(j);
     let (j, _) = open(d.path(), &clk);

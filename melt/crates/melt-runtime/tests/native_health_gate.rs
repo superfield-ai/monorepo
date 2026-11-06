@@ -157,7 +157,9 @@ fn a_service_that_answers_its_probe_passes_the_gate_and_a_repeat_changes_nothing
         .unwrap_or_else(|e| panic!("the gate must pass for a service that answers its probe: {e}"));
     println!("first deploy: {:?}", r.lines);
     assert!(r.lines.iter().any(|l| l == "web: healthy"), "{:?}", r.lines);
-    let again = deployer(&h, &dir).reconcile(&want).expect("a repeat deploy");
+    let again = deployer(&h, &dir)
+        .reconcile(&want)
+        .expect("a repeat deploy");
     println!("second deploy: {:?}", again.lines);
     assert_eq!(again.adopted, vec!["web".to_owned()], "{again:?}");
     assert!(again.changed.is_empty(), "{again:?}");
@@ -178,6 +180,9 @@ fn a_service_that_never_answers_its_probe_fails_the_gate() {
             "the gate must fail on unhealthy, not time out: {reason}"
         ),
         Err(e) => panic!("the run must fail at the gate: {e}"),
-        Ok(r) => panic!("a service that never listens passed the gate: {:?}", r.lines),
+        Ok(r) => panic!(
+            "a service that never listens passed the gate: {:?}",
+            r.lines
+        ),
     }
 }

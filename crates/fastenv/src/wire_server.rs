@@ -115,12 +115,12 @@ use std::time::Duration;
 use serde_json::{json, Value};
 
 use crate::activation::{self, Activation};
-use crate::backend::{HealthState, Scope};
 use crate::backend::{
     decode_envelope, negotiate, Bounds, Capabilities, DiskBound, DiskUsage, Envelope, ExitView,
     Generation, IncarnationId, Lifecycle, Mutation, NetworkAdmission, Refusal, ServiceSpec,
     Snapshot, PROTOCOL_VERSION,
 };
+use crate::backend::{HealthState, Scope};
 use crate::journal::{
     cgroup_name, Begin, Completed, Journal, JournalError, Options, Outcome, ProcessIdentity, Ticket,
 };

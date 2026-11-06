@@ -146,7 +146,11 @@ fn spec(h: &NativeHarness, command: Vec<String>, readiness: Option<ReadinessProb
             disk_bytes: w.limits.disk_bytes.filter(|_| caps.disk.is_some()),
             ..w.limits.clone()
         },
-        tier: caps.tiers.first().cloned().unwrap_or_else(|| "grant".into()),
+        tier: caps
+            .tiers
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "grant".into()),
         profile: caps.profiles.first().cloned().expect("a profile"),
         credentials: Credentials {
             mode: caps
@@ -203,7 +207,13 @@ fn run(h: &NativeHarness, prefix: &str, sp: ServiceSpec) -> Observed {
         assert!(op.is_succeeded(), "{}: {:?}", e.body.op(), op.state);
         op
     };
-    ok(&envelope(&s, &scope, None, None, Mutation::Create { spec: sp }));
+    ok(&envelope(
+        &s,
+        &scope,
+        None,
+        None,
+        Mutation::Create { spec: sp },
+    ));
     ok(&envelope(&s, &scope, Some(1), None, Mutation::Prepare));
     let inc = view(h, &scope).incarnation.expect("an incarnation");
     let base = b.snapshot(&scope).expect("snapshot").cursor;
