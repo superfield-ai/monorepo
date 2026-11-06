@@ -526,6 +526,7 @@ impl Backend for ProcBackend {
                     health: HealthState::Unobserved,
                     exit: None,
                     note: None,
+                    disk: None,
                 });
             }
         }
