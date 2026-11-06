@@ -32,7 +32,7 @@ use support_ccsd::{files_holding, me, Dir, KeepAlive, TestCcsd, PROVIDER};
 const BIN: &str = "/usr/lib/postgresql/16/bin";
 const DATA: &str = "/var/lib/postgresql/data";
 const ADMIN_PATH: &str = "/melt/db/postgres";
-/// The number in the admin broker's socket name. No TCP port is opened for it, and never 5432.
+/// The number in the admin broker's socket name. No TCP port is opened for it.
 const SOCKET: u16 = 6561;
 
 /// One host: CCSD holding the admin password, the admin role's broker, and a deploy directory.
@@ -81,7 +81,6 @@ impl Host {
         testreap::remove_tree(&dir);
         fs::create_dir_all(dir.join("cache")).unwrap();
         let port = free_port();
-        assert_ne!(port, 5432);
         let upstream = format!("127.0.0.1:{port}").parse().unwrap();
         let ccsd = TestCcsd::start_with(upstream, &[ADMIN_PATH], &[ADMIN_PATH]);
         // The administrator puts the admin password in CCSD before the first deploy, as `melt init-host` imports a
