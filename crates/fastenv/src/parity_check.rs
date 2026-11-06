@@ -547,6 +547,8 @@ mod tests {
             // Static CI-manifest gate (issue #824). Routed through the
             // ManifestGate boundary; validates a CiManifest, executes nothing.
             "lint-manifest",
+            // CCSD watcher token from the operator socket (docs/service-seam.md).
+            "issue-watcher-token",
         ]
         .iter()
         .copied()

@@ -741,6 +741,8 @@ mod tests {
             "serve",
             // The domain watchdog of the version 1 server (docs/service-seam.md).
             "watchdog",
+            // CCSD watcher token from the operator socket (docs/service-seam.md).
+            "issue-watcher-token",
         ];
         for name in &expected {
             assert!(
