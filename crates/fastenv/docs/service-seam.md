@@ -3755,17 +3755,17 @@ rename, and prints only `token_id` and `expires_ms`.
 Decided from canon, 6 November 2026 (the owner delegates technical calls). Each is the most conservative option chapter 9
 supports:
 
-| Choice         | Decision                                                                                                                                                         |
-| -------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Process or UID | One named process, never a UID. The gate binds a token to the sending process, so a UID-wide token would be wider than the gate can hold                         |
-| Identity       | fastenv reads the pid's uid, start time and cgroup from `/proc` itself, and enrolls it as a host controller                                                      |
-| Scope          | `attest`, `attest_snapshot` and `present_receipt` only, no other grant field, no delegation. Another op, an empty list or a repeat is `watcher-scope-refused`    |
-| Principal      | Only a principal in the operator-owned record `ccsd.watchers` (`watcher-not-recorded`)                                                                           |
-| Receipt issuer | A daemon with no `ccsd` section issues nothing (`no-receipt-issuer`)                                                                                             |
-| Host account   | The target runs as the daemon's uid (`host-account-unauthorized`). A gone pid, or one in the daemon's job cgroup root, is refused (`watcher-process-refused`)     |
-| Who may ask    | The daemon's uid, outside the job cgroup root, by `SO_PEERCRED` (`operator-peer-refused`)                                                                        |
-| Lifetime       | The socket grant's: 15 minutes by default, 60 at most (`ttl-invalid` past it). No silent renewal: the operator issues again                                      |
-| Reissue        | Issuing to another process replaces the principal's enrollment, so the earlier process's tokens are refused                                                      |
+| Choice         | Decision                                                                                                                                                      |
+| -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Process or UID | One named process, never a UID. The gate binds a token to the sending process, so a UID-wide token would be wider than the gate can hold                      |
+| Identity       | fastenv reads the pid's uid, start time and cgroup from `/proc` itself, and enrolls it as a host controller                                                   |
+| Scope          | `attest`, `attest_snapshot` and `present_receipt` only, no other grant field, no delegation. Another op, an empty list or a repeat is `watcher-scope-refused` |
+| Principal      | Only a principal in the operator-owned record `ccsd.watchers` (`watcher-not-recorded`)                                                                        |
+| Receipt issuer | A daemon with no `ccsd` section issues nothing (`no-receipt-issuer`)                                                                                          |
+| Host account   | The target runs as the daemon's uid (`host-account-unauthorized`). A gone pid, or one in the daemon's job cgroup root, is refused (`watcher-process-refused`) |
+| Who may ask    | The daemon's uid, outside the job cgroup root, by `SO_PEERCRED` (`operator-peer-refused`)                                                                     |
+| Lifetime       | The socket grant's: 15 minutes by default, 60 at most (`ttl-invalid` past it). No silent renewal: the operator issues again                                   |
+| Reissue        | Issuing to another process replaces the principal's enrollment, so the earlier process's tokens are refused                                                   |
 
 Evidence, advisory, development host, fixture cgroup host, server in the test process, the shipped `fastenv` binary as
 its own process for the command: `an_operator_issues_a_watcher_token_that_reads_attest_and_nothing_else`,
