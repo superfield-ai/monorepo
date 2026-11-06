@@ -1977,6 +1977,7 @@ impl Journal {
                 health: HealthState::Unobserved,
                 exit: latest.and_then(|(_, i)| i.exit),
                 note: latest.and_then(|(_, i)| i.note.clone()),
+                disk: None,
             });
         }
         Snapshot {

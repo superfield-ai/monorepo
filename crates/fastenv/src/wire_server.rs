@@ -117,7 +117,8 @@ use serde_json::{json, Value};
 use crate::activation::{self, Activation};
 use crate::backend::Scope;
 use crate::backend::{
-    decode_envelope, negotiate, Bounds, Capabilities, DiskBound, Envelope, ExitView, Generation,
+    decode_envelope, negotiate, Bounds, Capabilities, DiskBound, DiskUsage, Envelope, ExitView,
+    Generation,
     IncarnationId, Lifecycle, Mutation, NetworkAdmission, Refusal, ServiceSpec, Snapshot,
     PROTOCOL_VERSION,
 };
@@ -544,6 +545,16 @@ struct VolumeGrant {
     token: crate::quota::volume::WriteToken,
 }
 
+/// The writable volumes one incarnation was granted and its declared `limits.disk_bytes`, for the
+/// observed disk use the snapshot reports (feature `fastenv-observed-disk-in-snapshot`). Once the
+/// incarnation's volumes detach the last observation is frozen in `last`, so a later writer of the
+/// same volume never moves it.
+struct DiskWatch {
+    volumes: Vec<String>,
+    limit_bytes: Option<u64>,
+    last: Option<DiskUsage>,
+}
+
 struct Job {
     /// The only write end of the job's barrier pipe. Dropping it closes the
     /// barrier, and the held job exits without running any image code.
@@ -597,6 +608,9 @@ pub struct Server {
     /// `activate` proves each is still current before the entrypoint is released. In memory: an
     /// incarnation prepared by an earlier daemon has no barrier here either.
     volume_grants: Mutex<BTreeMap<String, Vec<VolumeGrant>>>,
+    /// The writable volumes each incarnation holds or held, until it is removed. In memory: an
+    /// incarnation prepared by an earlier daemon reports no disk use, which is "not observed".
+    disk_watch: Mutex<BTreeMap<String, DiskWatch>>,
     /// What `recovery::reconcile` decided when this daemon opened.
     recovery: RecoveryView,
     /// The pidfd of every incarnation this daemon adopted at restart. Holding
@@ -1104,6 +1118,7 @@ impl Server {
             jobs: Mutex::new(BTreeMap::new()),
             telemetry: Mutex::new(BTreeMap::new()),
             volume_grants: Mutex::new(BTreeMap::new()),
+            disk_watch: Mutex::new(BTreeMap::new()),
             recovery: view,
             adopted: Mutex::new(report.adopted),
             launch,
@@ -1617,6 +1632,10 @@ impl Server {
                 .services
                 .into_iter()
                 .filter(|v| v.scope == scope)
+                .map(|mut v| {
+                    v.disk = v.incarnation.as_ref().and_then(|i| self.observed_disk(i));
+                    v
+                })
                 .collect(),
         };
         json!({"ok": true, "result": snap})
@@ -3251,6 +3270,10 @@ impl Server {
         // `begin` refused anything but an exited or failed incarnation, so the journal can prove
         // the writer terminated. The data stays: removing a service detaches and never deletes.
         self.detach_volumes(&inc, &JournalLiveness(&self.journal));
+        self.disk_watch
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(inc.as_str());
         self.release_held(&inc);
         // The spool goes with the incarnation: its files are removed and both
         // its reservations released. Cleanup takes no work budget.
@@ -3432,8 +3455,70 @@ impl Server {
                     access,
                     token,
                 });
+            if access == Access::ExclusiveWrite {
+                self.disk_watch
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .entry(inc.to_string())
+                    .or_insert_with(|| DiskWatch {
+                        volumes: Vec::new(),
+                        limit_bytes: spec.limits.disk_bytes,
+                        last: None,
+                    })
+                    .volumes
+                    .push(m.name.clone());
+            }
         }
         Ok(())
+    }
+
+    // ---- observed disk use ------------------------------------------------------
+
+    /// Walk the writable volumes of `inc` now. `None` when the incarnation holds no writable
+    /// volume, or a walk fails: not observed, never zero. The bound reported is the one this
+    /// server declares, so a server that declares `observed` never reports a hard bound.
+    fn observe_disk(&self, w: &DiskWatch, final_reading: bool) -> Option<DiskUsage> {
+        let vols = self.cfg.volumes.as_ref()?;
+        let bound = self.caps.disk?;
+        let (mut bytes, mut inodes, mut budget_over) = (0u64, 0u64, false);
+        for id in &w.volumes {
+            let u = vols.observe_usage(id).ok()?;
+            bytes = bytes.saturating_add(u.bytes);
+            inodes = inodes.saturating_add(u.inodes);
+            budget_over |= u.over_bytes || u.over_inodes;
+        }
+        Some(DiskUsage {
+            bound,
+            bytes,
+            inodes,
+            limit_bytes: w.limit_bytes,
+            over: budget_over || w.limit_bytes.is_some_and(|l| bytes > l),
+            final_reading,
+        })
+    }
+
+    /// The observed disk use of `inc` for the snapshot: the frozen last reading of an incarnation
+    /// whose volumes detached, else a walk now.
+    fn observed_disk(&self, inc: &IncarnationId) -> Option<DiskUsage> {
+        let watch = self.disk_watch.lock().unwrap_or_else(|p| p.into_inner());
+        let w = watch.get(inc.as_str())?;
+        match &w.last {
+            Some(last) => Some(last.clone()),
+            None => self.observe_disk(w, false),
+        }
+    }
+
+    /// Freeze the last reading of `inc`, before its volumes detach and another writer may follow.
+    fn freeze_disk(&self, inc: &IncarnationId) {
+        let mut watch = self.disk_watch.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(w) = watch.get(inc.as_str()) {
+            if w.last.is_none() {
+                let last = self.observe_disk(w, true);
+                if let Some(w) = watch.get_mut(inc.as_str()) {
+                    w.last = last;
+                }
+            }
+        }
     }
 
     /// Prove every grant `prepare` took is still the current one. A writer is current only while
@@ -3591,6 +3676,7 @@ impl Server {
         let Some(vols) = &self.cfg.volumes else {
             return;
         };
+        self.freeze_disk(inc);
         self.volume_grants
             .lock()
             .unwrap_or_else(|p| p.into_inner())

@@ -1451,6 +1451,7 @@ pub(crate) mod tests {
                     health: HealthState::Unobserved,
                     exit: None,
                     note: None,
+                    disk: None,
                 }
             });
             Ok(Snapshot {

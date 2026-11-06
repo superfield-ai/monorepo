@@ -94,6 +94,7 @@ impl Backend for FakeBackend {
                         health: HealthState::Unobserved,
                         exit,
                         note: None,
+                        disk: None,
                     },
                 );
                 serde_json::json!({})

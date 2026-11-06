@@ -305,6 +305,7 @@ impl Backend for Dbl {
                     health: HealthState::Unobserved,
                     exit: None,
                     note: None,
+                    disk: None,
                 });
             }
         } else if let Some(s) = g.svcs.get(scope.service_id.as_str()) {
@@ -322,6 +323,7 @@ impl Backend for Dbl {
                 health: HealthState::Unobserved,
                 exit: None,
                 note: None,
+                disk: None,
             });
         }
         Ok(Snapshot {
