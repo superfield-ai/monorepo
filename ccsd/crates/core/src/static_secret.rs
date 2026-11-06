@@ -3,7 +3,9 @@
 //! Owner decision, 6 November 2026: "passwords always come from credential
 //! managers. ccsd is our inhouse one." A database role password therefore
 //! reaches its workload from core over the local socket, never from a file, a
-//! mount or the environment. A child of [`crate::runtime`], so it shares the
+//! mount or an environment variable the app sets. The one environment path is
+//! the lower-security opt-in in `env_release.rs`, which CCSD sets itself at
+//! activation. A child of [`crate::runtime`], so it shares the
 //! runtime's single mutex, journal writer and vault.
 //!
 //! Rules, all fail closed:
