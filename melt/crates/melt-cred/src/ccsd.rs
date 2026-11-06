@@ -267,7 +267,9 @@ fn answer(request_id: &RequestId, reply: Frame) -> Result<Message, CcsdError> {
 fn version(reply: Message, what: &str) -> Result<u64, CcsdError> {
     match reply {
         Message::VaultVersion { version } => Ok(version),
-        _ => Err(CcsdError::Protocol(format!("{what} did not get VaultVersion"))),
+        _ => Err(CcsdError::Protocol(format!(
+            "{what} did not get VaultVersion"
+        ))),
     }
 }
 

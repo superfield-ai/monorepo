@@ -170,9 +170,7 @@ impl DatabaseSpec {
     /// The `MELT_DB_*` settings melt-pg reads (`docs/design/pg.md`, "Connection settings"). None is a password.
     fn env(&self) -> Vec<(&'static str, String)> {
         let (host, port) = match &self.credentials {
-            DbCredentials::Broker { endpoint, socket } => {
-                (endpoint.display().to_string(), *socket)
-            }
+            DbCredentials::Broker { endpoint, socket } => (endpoint.display().to_string(), *socket),
             DbCredentials::EnvLowerSecurity { host, port } => (host.clone(), *port),
         };
         vec![
@@ -3779,7 +3777,10 @@ mod tests {
         assert_eq!(ok.jobs[0].env["MELT_DB_USER"], "postgres");
         let native = ok_native_text(&text.replacen(&format!("{EP}/x"), &format!("{EP}/seed"), 1));
         let e = Spec::parse(&native).unwrap_err();
-        assert!(e.contains("database is not mapped on the native provider"), "{e}");
+        assert!(
+            e.contains("database is not mapped on the native provider"),
+            "{e}"
+        );
     }
 
     /// The legacy spec `text` moved to the native provider.
@@ -3792,7 +3793,8 @@ mod tests {
     }
 
     #[test]
-    fn the_lower_security_opt_in_is_named_in_the_spec_and_refused_before_any_change_with_the_reason() {
+    fn the_lower_security_opt_in_is_named_in_the_spec_and_refused_before_any_change_with_the_reason(
+    ) {
         let dir = scratch("db-optin");
         let text = format!(
             "release: r1\nruntime:\n  root: {}\n  cgroup: /sys/fs/cgroup/melt\nservices:\n  - name: web\n    image: registry.example/web:1@{DIGEST}\n    health: {{kind: http, port: 8080, path: /healthz}}\n    database: {{role: app_rw, name: app, credentials: ccsd-env-lower-security, host: 127.0.0.1, port: 7001}}\n",

@@ -1130,11 +1130,13 @@ pub fn init_host(h: &Host) -> Secrets {
     );
     assert_eq!(init.code, 0, "{}", init.text);
     assert!(init.text.contains("/melt/db/app_rw"), "{}", init.text);
-    assert!(!secrets.join("db").exists(), "init-host wrote a password file");
+    assert!(
+        !secrets.join("db").exists(),
+        "init-host wrote a password file"
+    );
     drop(ccsd);
     let password = uuid::Uuid::new_v4().simple().to_string();
-    h.pg
-        .psql(&format!("alter role app_rw password '{password}'"))
+    h.pg.psql(&format!("alter role app_rw password '{password}'"))
         .expect("set the interim app_rw password");
     let app_password = h.secret("app-rw-password", &password);
     Secrets {

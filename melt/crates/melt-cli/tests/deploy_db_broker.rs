@@ -37,13 +37,20 @@ fn probe_binary() -> &'static Path {
     static BIN: OnceLock<PathBuf> = OnceLock::new();
     BIN.get_or_init(|| {
         let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/db_probe.rs");
-        let out_dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
-            .join(format!("db-probe-{}", std::process::id()));
+        let out_dir =
+            Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("db-probe-{}", std::process::id()));
         fs::create_dir_all(&out_dir).unwrap();
         let out = out_dir.join("probe");
         let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".into());
         let status = Command::new(&rustc)
-            .args(["--edition", "2021", "-C", "opt-level=1", "-C", "panic=abort"])
+            .args([
+                "--edition",
+                "2021",
+                "-C",
+                "opt-level=1",
+                "-C",
+                "panic=abort",
+            ])
             .args(["-C", "target-feature=+crt-static", "-o"])
             .arg(&out)
             .arg(&src)
@@ -127,7 +134,13 @@ impl Host {
         let ccsd = TestCcsd::start(upstream, &["/melt/db/app_rw"]);
         let keys_out = dir.join("host");
         let init = Command::new(env!("CARGO_BIN_EXE_melt"))
-            .args(["init-host", "--host", pg.host, "--port", &pg.port.to_string()])
+            .args([
+                "init-host",
+                "--host",
+                pg.host,
+                "--port",
+                &pg.port.to_string(),
+            ])
             .arg("--out")
             .arg(&keys_out)
             .arg("--ccsd-socket")
@@ -192,8 +205,12 @@ impl Host {
         let mut incarnation = [0u8; 16];
         getrandom::fill(&mut incarnation).unwrap();
         let session = self.ccsd.session(session_path, incarnation);
-        self.ccsd
-            .broker(&endpoint.0, SOCKET, session, incarnation, path, role, db);
+        self.ccsd.broker(
+            &endpoint.0,
+            SOCKET,
+            (session, incarnation),
+            (path, role, db),
+        );
         endpoint
     }
 
@@ -310,7 +327,10 @@ fn a_workload_connects_through_its_ccsd_broker_and_no_env_mount_or_file_holds_a_
     let seen = h.out("probe", "seen");
     let seen_text = String::from_utf8_lossy(&seen);
     // The probe saw its settings, and its endpoint's socket, which is not a file.
-    assert!(seen_text.contains("env MELT_DB_CREDENTIALS=ccsd-broker"), "{seen_text}");
+    assert!(
+        seen_text.contains("env MELT_DB_CREDENTIALS=ccsd-broker"),
+        "{seen_text}"
+    );
     assert!(
         seen_text.contains(&format!("env MELT_DB_HOST={}", ep.0.display())),
         "{seen_text}"
@@ -342,7 +362,11 @@ fn a_workload_whose_policy_names_another_role_is_refused() {
     );
     let run = h.deploy(&spec);
     assert_eq!(run.code, 1, "{}", run.text);
-    assert!(run.text.contains("job probe ended with Code(3)"), "{}", run.text);
+    assert!(
+        run.text.contains("job probe ended with Code(3)"),
+        "{}",
+        run.text
+    );
     let result = String::from_utf8_lossy(&h.out("probe", "result")).into_owned();
     assert!(result.starts_with("error="), "{result}");
     assert!(!result.contains("asked for a password"), "{result}");

@@ -1409,7 +1409,9 @@ mod tests {
                 }
             } else if w.name != "initdb" && w.name != "postgres" {
                 assert!(
-                    w.secrets.values().all(|h| !h.display().to_string().contains("pgpass")),
+                    w.secrets
+                        .values()
+                        .all(|h| !h.display().to_string().contains("pgpass")),
                     "{}",
                     w.name
                 );

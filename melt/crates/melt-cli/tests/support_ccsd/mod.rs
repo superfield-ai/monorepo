@@ -182,11 +182,8 @@ impl TestCcsd {
         &self,
         endpoint: &Path,
         number: u16,
-        session: [u8; 16],
-        incarnation: [u8; 16],
-        path: &str,
-        role: &str,
-        database: &str,
+        (session, incarnation): ([u8; 16], [u8; 16]),
+        (path, role, database): (&str, &str, &str),
     ) {
         let authority = Arc::new(WireCore {
             socket: self.socket.clone(),

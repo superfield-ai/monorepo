@@ -19,8 +19,8 @@
 use melt_runtime::{Runtime, Tier};
 
 use super::{
-    needs_deploy, read_recorded, refuse_bridge_off_root, refuse_database_credentials, Report, Spec, Step,
-    Workload,
+    needs_deploy, read_recorded, refuse_bridge_off_root, refuse_database_credentials, Report, Spec,
+    Step, Workload,
 };
 
 /// How far the plan reaches. `ReadOnly` is the command. `Apply` is the defeat run's switch: it makes the plan

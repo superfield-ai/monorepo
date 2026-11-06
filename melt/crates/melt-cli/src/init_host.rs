@@ -400,12 +400,10 @@ pub fn cli(args: &[String], input: &str) -> Result<String, String> {
         return Err("--owner-uid must not be root".into());
     }
     let delivery = match (env_opt_in, provider) {
-        (true, Some(_)) => {
-            return Err(
-                "--provider names the broker's provider, and --ccsd-env-lower-security uses no broker"
-                    .into(),
-            )
-        }
+        (true, Some(_)) => return Err(
+            "--provider names the broker's provider, and --ccsd-env-lower-security uses no broker"
+                .into(),
+        ),
         (true, None) => Delivery::EnvLowerSecurity,
         (false, p) => Delivery::Broker {
             provider: p.unwrap_or_else(|| DEFAULT_PROVIDER.to_string()),
@@ -914,7 +912,12 @@ mod tests {
         let out = tmp.display().to_string();
         let good = phrase();
         let input = format!("{}\nadminpw\n", good.as_str());
-        let base = ["--ccsd-socket", "/run/ccsd/core.sock", "--owner-uid", "4242"];
+        let base = [
+            "--ccsd-socket",
+            "/run/ccsd/core.sock",
+            "--owner-uid",
+            "4242",
+        ];
         let with = |more: &[&str]| -> Vec<String> {
             let mut v = a(&base);
             v.extend(a(more));
@@ -941,7 +944,16 @@ mod tests {
             ),
             (
                 "relative ccsd",
-                a(&["--port", "5", "--out", &out, "--owner-uid", "4242", "--ccsd-socket", "c.sock"]),
+                a(&[
+                    "--port",
+                    "5",
+                    "--out",
+                    &out,
+                    "--owner-uid",
+                    "4242",
+                    "--ccsd-socket",
+                    "c.sock",
+                ]),
                 input.as_str(),
                 "--ccsd-socket must be an absolute path",
             ),
@@ -953,7 +965,16 @@ mod tests {
             ),
             (
                 "root owner",
-                a(&["--port", "5", "--out", &out, "--ccsd-socket", "/run/c.sock", "--owner-uid", "0"]),
+                a(&[
+                    "--port",
+                    "5",
+                    "--out",
+                    &out,
+                    "--ccsd-socket",
+                    "/run/c.sock",
+                    "--owner-uid",
+                    "0",
+                ]),
                 input.as_str(),
                 "--owner-uid must not be root",
             ),
@@ -965,7 +986,15 @@ mod tests {
             ),
             (
                 "provider with env",
-                with(&["--port", "5", "--out", &out, "--provider", "p", "--ccsd-env-lower-security"]),
+                with(&[
+                    "--port",
+                    "5",
+                    "--out",
+                    &out,
+                    "--provider",
+                    "p",
+                    "--ccsd-env-lower-security",
+                ]),
                 input.as_str(),
                 "--ccsd-env-lower-security uses no broker",
             ),
