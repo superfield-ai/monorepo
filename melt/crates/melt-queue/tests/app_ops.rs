@@ -11,6 +11,11 @@
 //!   worker A.
 //! - The handler gets the proven task's `created_by` from its row, never from the body, and a child task it enqueues
 //!   with it names the same person (TQ-P-006, feature melt-queue-enqueue-carries-created-by).
+//! - The handler gets the caller's `traceparent` from the body, validated: a task it enqueues with `enqueue_in` in its
+//!   own transaction carries the worker's trace. A malformed value is dropped. The trace context is never identity:
+//!   the binding and the claim proof decide alone (feature melt-queue-app-op-trace-context). Defeat run: a caller
+//!   that sends only a new root trace, as `raw_call` did before, fails the trace assertion. The worker half, a real
+//!   handler calling `QuicWorkerApi::raw_call`, is `crates/melt-worker/tests/telemetry_export.rs`.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -554,4 +559,205 @@ fn an_app_op_on_a_task_no_person_caused_gets_no_created_by() {
         calls[0].created_by, None,
         "no identity is invented or taken from the body"
     );
+}
+
+const TRACE_FAN_OUT: &str = "app.trace_fan_out";
+
+/// Register an app op that enqueues one child task with `enqueue_in`, in a transaction on the app's own connection,
+/// passing on the call's `traceparent`. It replies with the child id and records each call in `env.calls`.
+fn register_trace_fan_out(env: &Env) {
+    let queue = Arc::clone(&env.queue);
+    let seen = Arc::clone(&env.calls);
+    let app = opts(
+        &env._pg,
+        &env._pg.name("app_rw"),
+        "pw",
+        &env._pg.name("superfield_app"),
+    );
+    env.handler
+        .register_app_op(
+            TRACE_FAN_OUT,
+            &[AGENT],
+            Arc::new(move |call: &AppOpCall| {
+                seen.lock().unwrap().push(call.clone());
+                let key = format!("trace-child:{}", call.task_id);
+                let payload = json!({ "item_id": "i-1" });
+                let mut conn = Connection::connect(&app).unwrap();
+                let r = conn.transaction(|tx| {
+                    queue.enqueue_in(
+                        tx,
+                        &NewTask::new(OTHER_AGENT, "download_item", &payload, &key)
+                            .with_traceparent(call.traceparent.as_deref()),
+                    )
+                });
+                match r {
+                    Ok(e) => (200, json!({ "child": e.id })),
+                    Err(e) => (400, json!({ "error": e.to_string() })),
+                }
+            }),
+        )
+        .unwrap();
+}
+
+/// Call [`TRACE_FAN_OUT`] for a fresh live claim with the body's `traceparent` set to `traceparent` (left out for
+/// `None`), sending `header` in the stream header. Returns the call the handler saw and the child's stored
+/// `traceparent`.
+fn trace_fan_out(
+    env: &Env,
+    key: &str,
+    header: &TraceContext,
+    traceparent: Option<Value>,
+) -> (AppOpCall, Option<String>) {
+    let (task, token) = env.claimed(AGENT, WORKER, key);
+    let mut req = request(AGENT, WORKER, &task, &token);
+    if let Some(tp) = traceparent {
+        req["traceparent"] = tp;
+    }
+    let r = env
+        .client
+        .call(TRACE_FAN_OUT, header, req.to_string().as_bytes())
+        .unwrap();
+    let body: Value = serde_json::from_slice(&r.body).unwrap_or(Value::Null);
+    assert_eq!(r.status, 200, "{body}");
+    let child = body["child"].as_str().unwrap().to_string();
+    let rows = Connection::connect(&opts(
+        &env._pg,
+        USER,
+        &env._pg.password,
+        &env._pg.name("superfield_app"),
+    ))
+    .unwrap()
+    .query(
+        "select traceparent from task_queue where id = $1::uuid",
+        &[Some(&child)],
+    )
+    .unwrap()
+    .rows;
+    let call = env.calls.lock().unwrap().last().cloned().unwrap();
+    (call, rows[0][0].clone())
+}
+
+/// The app op saw the worker's span, and the child it enqueued carries it: the same trace, the worker's span as
+/// its parent.
+fn assert_in_workers_trace(call: &AppOpCall, child: Option<&str>, worker_span: &TraceContext) {
+    assert_eq!(
+        call.traceparent.as_deref(),
+        Some(worker_span.traceparent().as_str()),
+        "the app op sees the worker's trace context"
+    );
+    let child = child
+        .and_then(TraceContext::parse)
+        .expect("the child carries a trace context");
+    assert_eq!(
+        child.trace_id, worker_span.trace_id,
+        "the child joins the worker's trace"
+    );
+    assert_eq!(
+        child.span_id, worker_span.span_id,
+        "the child's parent is the worker's span"
+    );
+}
+
+#[test]
+fn an_app_op_sees_the_workers_trace_and_an_enqueue_in_child_carries_it() {
+    let env = Env::new();
+    register_trace_fan_out(&env);
+    let worker_span = TraceContext::new_root();
+    let (call, child) = trace_fan_out(
+        &env,
+        "traced",
+        &worker_span.child(),
+        Some(json!(worker_span.traceparent())),
+    );
+    assert_in_workers_trace(&call, child.as_deref(), &worker_span);
+    // The worker that claims the child sees the same trace parent.
+    let claimed = env
+        .queue
+        .claim(OTHER_AGENT, "worker-r", 60)
+        .unwrap()
+        .unwrap();
+    assert_eq!(claimed.traceparent, Some(worker_span.traceparent()));
+}
+
+#[test]
+fn a_malformed_traceparent_is_dropped_and_never_passed_on() {
+    let env = Env::new();
+    register_trace_fan_out(&env);
+    let malformed = [
+        json!("00-zz-not-a-span-01"),
+        json!(format!("00-{}-{}-01", "0".repeat(32), "1".repeat(16))),
+        json!(format!("01-{}-{}-01", "a".repeat(32), "b".repeat(16))),
+        json!(format!("00-{}-{}-01", "A".repeat(32), "b".repeat(16))),
+        json!(42),
+        json!({ "trace_id": "a" }),
+    ];
+    for (n, tp) in malformed.into_iter().enumerate() {
+        let (call, child) = trace_fan_out(
+            &env,
+            &format!("malformed-{n}"),
+            &TraceContext::new_root(),
+            Some(tp.clone()),
+        );
+        assert_eq!(call.traceparent, None, "{tp} is dropped");
+        assert_eq!(child, None, "{tp} never reaches the child");
+        assert_eq!(
+            call.body["traceparent"], tp,
+            "the body is still handed over as sent"
+        );
+    }
+}
+
+#[test]
+fn a_trace_context_is_never_identity() {
+    let env = Env::new();
+    register_trace_fan_out(&env);
+    // Another worker's task, under its own trace.
+    let (other_task, _other_token) = env.claimed(AGENT, "worker-b", "other");
+    let other_span = TraceContext::new_root();
+    // Worker A sends worker B's trace context: it is only a correlation hint, and A stays A.
+    let (seen, _) = trace_fan_out(
+        &env,
+        "mine",
+        &other_span.child(),
+        Some(json!(other_span.traceparent())),
+    );
+    assert_eq!(
+        seen.binding,
+        binding(AGENT, WORKER),
+        "the binding comes from the certificate"
+    );
+    assert_ne!(seen.task_id, other_task);
+    // A trace context does not stand in for the claim proof: naming worker B's task without its token is refused.
+    let before = env.handler_calls();
+    let mut req = request(
+        AGENT,
+        WORKER,
+        &other_task,
+        "00000000-0000-0000-0000-000000000000",
+    );
+    req["traceparent"] = json!(other_span.traceparent());
+    let (status, body) = call(&env.client, TRACE_FAN_OUT, &req);
+    assert_eq!(status, 409, "{body}");
+    assert_eq!(error_code(&body), "invalid_token");
+    assert_eq!(env.handler_calls(), before, "the handler never ran");
+}
+
+/// Defeat run: a caller that sends a new root trace in the header and no body `traceparent`, as `raw_call` did
+/// before this feature. The app op sees no trace, and the trace assertion of
+/// [`an_app_op_sees_the_workers_trace_and_an_enqueue_in_child_carries_it`] fails.
+#[test]
+fn defeat_run_a_new_root_without_the_body_traceparent_fails_the_trace_assertion() {
+    let env = Env::new();
+    register_trace_fan_out(&env);
+    let worker_span = TraceContext::new_root();
+    let (call, child) = trace_fan_out(&env, "root-only", &TraceContext::new_root(), None);
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        assert_in_workers_trace(&call, child.as_deref(), &worker_span)
+    }));
+    assert!(
+        r.is_err(),
+        "the trace assertion must fail: {call:?} {child:?}"
+    );
+    assert_eq!(call.traceparent, None);
+    assert_eq!(child, None);
 }
