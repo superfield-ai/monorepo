@@ -596,7 +596,10 @@ fn each_approval_of_an_operation_runs_its_run_steps() {
         "the user was left enabled: the host saw {log:?}"
     );
     assert_eq!(log.len(), 3, "{log:?}");
-    assert_eq!(outcomes, [Outcome::Passed, Outcome::Passed, Outcome::Passed]);
+    assert_eq!(
+        outcomes,
+        [Outcome::Passed, Outcome::Passed, Outcome::Passed]
+    );
 
     // Without a new approval, rerunning the flow is a resume under the third approval: nothing reaches the host again.
     assert_eq!(

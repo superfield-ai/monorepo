@@ -171,11 +171,17 @@ impl<'a> Engine<'a> {
         let gate = format!("{}:{}", env.name(), catalog::OPERATION_GATE);
         let record = self
             .store
-            .get(RecordKind::Attestation, &self.flow.name, &self.digest, &gate)
+            .get(
+                RecordKind::Attestation,
+                &self.flow.name,
+                &self.digest,
+                &gate,
+            )
             .map_err(|e| e.to_string())?;
-        Ok(record
-            .filter(|r| self.record_live(r, now))
-            .map(|r| r.approval.unwrap_or_else(|| format!("legacy:{}", r.created_at))))
+        Ok(record.filter(|r| self.record_live(r, now)).map(|r| {
+            r.approval
+                .unwrap_or_else(|| format!("legacy:{}", r.created_at))
+        }))
     }
 
     /// Whether a step's completion record still counts: live, and in an operation written under the approval in force.
@@ -700,8 +706,7 @@ impl<'a> Engine<'a> {
                             ));
                         }
                     }
-                    if let Err(e) = self.write_completion(step, depends.clone(), approval.clone())
-                    {
+                    if let Err(e) = self.write_completion(step, depends.clone(), approval.clone()) {
                         let message = format!(
                             "command succeeded but its completion could not be recorded: {e}"
                         );
