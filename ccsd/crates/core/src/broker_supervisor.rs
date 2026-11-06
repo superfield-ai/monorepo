@@ -5,8 +5,17 @@
 //! A broker instance serves one session (ADR 0013 step 1), and a session
 //! exists only once it is bound. So a configured workload's broker starts when
 //! core binds a session for that workload: the workload's own `SessionBind`,
-//! or the administrator's `OperatorSessionBind` (`ccsd-ctl session bind`). The
-//! daemon tells the supervisor through [`Supervisor::bound`]. A session bound
+//! the administrator's `OperatorSessionBind` (`ccsd-ctl session bind`), or a
+//! `WatcherSessionBind` the daemon's enrolled fastenv watcher verified. The
+//! daemon tells the supervisor through [`Supervisor::bound`].
+//!
+//! Which service ID names the workload. Without `fastenv_service` it is
+//! [`workload_service_id`] of the workload's name, the ID `ccsd-ctl session
+//! bind --workload` binds with. With `fastenv_service` it is
+//! [`fastenv_service_id`] of that fastenv service label, the ID fastenv's
+//! prepared record carries, and only that: a session bound on an
+//! administrator's stated digest then starts no broker for the workload
+//! (feature `ccsd-daemon-renews-from-fastenv`, the most conservative reading). A session bound
 //! for the same workload later replaces the running broker: the old one is
 //! stopped and a new one started with the new session.
 //!
@@ -89,6 +98,25 @@ pub fn workload_service_id(name: &str) -> [u8; 16] {
     out
 }
 
+/// Domain of the service ID fastenv puts in a prepared record and a receipt
+/// for a fastenv service label (`crates/fastenv/src/activation.rs`,
+/// `service_id_bytes`, recorded in `crates/fastenv/docs/service-seam.md`).
+/// ccsd does not link fastenv, so the derivation is repeated here and a unit
+/// test compares the two.
+pub const FASTENV_SERVICE_DOMAIN: &[u8] = b"fastenv-service-id-v1\0";
+
+/// The service ID fastenv gives the service labeled `label`: the first 16
+/// bytes of SHA-256 over [`FASTENV_SERVICE_DOMAIN`] and the label.
+pub fn fastenv_service_id(label: &str) -> [u8; 16] {
+    let mut h = Sha256::new();
+    h.update(FASTENV_SERVICE_DOMAIN);
+    h.update(label.as_bytes());
+    let d = h.finalize();
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&d[..16]);
+    out
+}
+
 /// One configured workload and the broker the daemon runs for it. The fields
 /// are the `ccsd-pg-broker` flags, less the session, which comes from the
 /// bind, and the core socket, which is the daemon's own.
@@ -110,11 +138,18 @@ pub struct WorkloadBroker {
     pub upstream_tls_ca: Option<PathBuf>,
     pub upstream_tls_name: Option<String>,
     pub channel_binding: Option<String>,
+    /// The fastenv service label this workload runs as. When set, only a
+    /// session bound to that fastenv service starts the broker.
+    pub fastenv_service: Option<String>,
 }
 
 impl WorkloadBroker {
+    /// The service ID a bind must carry to start this workload's broker.
     pub fn service_id(&self) -> [u8; 16] {
-        workload_service_id(&self.workload)
+        match &self.fastenv_service {
+            Some(label) => fastenv_service_id(label),
+            None => workload_service_id(&self.workload),
+        }
     }
 
     /// The broker's argv after the program name.

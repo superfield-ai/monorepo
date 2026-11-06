@@ -147,6 +147,24 @@ pub enum BindFault {
     Runtime(Refusal),
 }
 
+impl BindFault {
+    /// The refusal code a `RuntimeRefused` reply carries. Core's own refusal
+    /// keeps its code. The watcher's faults take 100 to 106, above every code
+    /// [`Refusal::code`] uses.
+    pub fn code(&self) -> u16 {
+        match self {
+            Self::NotEnrolled => 100,
+            Self::SourceUnavailable => 101,
+            Self::UnknownIncarnation => 102,
+            Self::NotPrepared => 103,
+            Self::StaleObservation => 104,
+            Self::Mismatch => 105,
+            Self::IncompleteIdentity => 106,
+            Self::Runtime(r) => r.code(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UseFault {
     /// The session was not bound by this watcher.
@@ -284,6 +302,26 @@ impl ReceiptSigner {
 
     pub fn public_key(&self) -> [u8; 65] {
         public_key(&self.key)
+    }
+
+    /// The signer a receipt key file holds: the P-256 private scalar as 64
+    /// hex digits, optionally followed by one newline. Anything else is
+    /// `None`. The operator enrolls the matching public key
+    /// ([`Self::public_key`]) in fastenv's domain policy.
+    pub fn from_key_text(text: &str) -> Option<Self> {
+        let t = text.strip_suffix('\n').unwrap_or(text);
+        if t.len() != 64 || !t.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        let raw = zeroize::Zeroizing::new(hex::decode(t).ok()?);
+        let key = SigningKey::from_slice(&raw).ok()?;
+        Some(Self { key })
+    }
+
+    /// The key file text [`Self::from_key_text`] reads.
+    pub fn to_key_text(&self) -> zeroize::Zeroizing<String> {
+        let raw = zeroize::Zeroizing::new(self.key.to_bytes());
+        zeroize::Zeroizing::new(format!("{}\n", hex::encode(raw.as_slice())))
     }
 
     fn sign(&self, body: ReceiptBody) -> ActivationReceipt {
