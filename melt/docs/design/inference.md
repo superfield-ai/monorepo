@@ -12,7 +12,7 @@ InferenceClient
   Provider               a codec: request -> bytes, bytes -> decoded response
   CredentialSource       where the key comes from
   Ledger                 the in-process spend ledger (reserve, settle, release)
-  ClientConfig           base URL, cap, rates, retry policy, span and log sinks
+  ClientConfig           base URL, cap, rates, retry policy, span and log sinks, optional parent trace
 ```
 
 Modules, each under `crates/melt-inference/src/`:
@@ -104,6 +104,12 @@ No error carries a response body, a prompt, document text or the key. A JSON par
 
 Each operation emits exactly one span row: `melt.inference.call` (with the mode as an attribute, so a citations call is one of these), `melt.inference.batch.submit`, `.batch.poll`, `.batch.cancel`, `.batch.settle` and `.batch.adopt`. Attributes are names, counts and micro-units: `gen_ai.provider.name`, `gen_ai.request.model`, `gen_ai.usage.input_tokens`, `gen_ai.usage.output_tokens`, and `superfield.inference.reserved_micros`, `settled_micros`, `released_micros`, `attempts`, `items`, `over_cap`. No prompt, document text, quote, response text or header is ever an attribute. A failed operation adds the exception attributes and the error dimensions, and emits one ERROR log row. Every row passes `anomaly::conventions::check_span` or `check_log` in `tests/telemetry.rs`.
 
+Every batch span names `gen_ai.request.model`: submit, poll, cancel, settle and adopt. Its value is the batch's distinct models, sorted and joined by commas. The models travel in the batch record (`BatchRecord::models`), so an adopted batch's spans name them too. A record stored before that field existed adopts with the value `unknown`.
+
+A span joins the caller's trace when the client has a parent `melt_http::TraceContext`. `ClientConfig::parent` sets one for every operation of a client. `InferenceClient::with_parent(parent)` returns the same client in that trace for one unit of work, such as one queue task. It shares the ledger, cap, provider, credentials and HTTP client, so the spend cap still holds across every view. With a parent, each span takes the parent's trace id and sampled flag, its `parent_span_id` is the parent's span id, and the outgoing request's `traceparent` carries the parent's trace as a child of that span. `parent_from_traceparent` turns a stored W3C version 00 `traceparent`, such as a task's, into a parent. It returns `None` for anything malformed, and the client then starts a new trace. With no parent, behaviour is unchanged: each operation starts its own trace with no parent span. `tests/trace_join.rs` holds both.
+
+Defeat run, 6 November 2026: with `InferenceClient::open` passing `None` in place of the configured parent, `a_call_with_a_parent_joins_the_parents_trace` fails at the trace id.
+
 ## Accounting
 
 Rates are micro-units per million tokens for input, output, cache reads and cache writes. A cost sums every term first, then divides by a million and rounds up once. An estimate is the input estimate at the input rate plus the request's maximum output tokens at the output rate. The input estimate is the caller's, or one token per three bytes of every text the request carries, which over-reserves for English text.
@@ -134,7 +140,7 @@ The request has one `mode` field, so citations and a structured output cannot bo
 4. Overrun. When an item's actual cost passes its reservation, the actual cost is recorded as spent and the result carries an `OverCap` flag. It is never hidden and never clipped. Later submissions are refused only by the normal cap rule.
 5. Cancel and drop. Cancel releases after the provider confirms the batch ended, and settles the items that already ran. A dropped handle keeps its hold so the cap stays conservative, and `outstanding_reservations()` lists it by batch id with its reserved amount.
 
-The ledger and its reservations are in process memory only. A batch can run at the provider for up to a day. Without a durable ledger, a process that restarts and does not adopt its batch handles can pass the cap. To close that gap inside this scope, a `BatchHandle` serializes to a small record (the provider batch id, the micro-units reserved per item, and the submit time). The app stores it however it likes and calls `InferenceClient::adopt_batch` after a restart. Adoption re-registers the reservation and refuses with `CapRefused` when it would pass the cap. The app, not Melt, owns that durability. Open question for the owner: should Melt own a durable reservation store for batches, which would reopen the out-of-scope durable ledger and need a migration, or should batch submission be refused unless the app supplies a persistence callback?
+The ledger and its reservations are in process memory only. A batch can run at the provider for up to a day. Without a durable ledger, a process that restarts and does not adopt its batch handles can pass the cap. To close that gap inside this scope, a `BatchHandle` serializes to a small record (the provider batch id, the micro-units reserved per item, the submit time, and the distinct models the items asked for). The app stores it however it likes and calls `InferenceClient::adopt_batch` after a restart. Adoption re-registers the reservation and refuses with `CapRefused` when it would pass the cap. The app, not Melt, owns that durability. Open question for the owner: should Melt own a durable reservation store for batches, which would reopen the out-of-scope durable ledger and need a migration, or should batch submission be refused unless the app supplies a persistence callback?
 
 ## Testing against the model-service double
 
