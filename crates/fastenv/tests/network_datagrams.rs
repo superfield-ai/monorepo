@@ -10,7 +10,7 @@
 // relay's setup-time `AF_UNIX` socketpairs, its open frame and authority
 // check, real UDP sockets on loopback for the declared peer and for an
 // unauthorized canary, a real admission ledger, and, in the descriptor test,
-// the real relay agent forked as its own process holding the job's end and
+// the real relay agent started as its own process holding the job's end and
 // nothing else. Elsewhere the test holds the job's end of the pair itself, the
 // way the agent does (`relay::job` and `relay::job_datagram`).
 //
@@ -31,13 +31,14 @@
 use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use fastenv::journal::{Clock, SystemClock};
-use fastenv::ns;
 use fastenv::quota::admission::{DomainConfig, Ledger, Resources};
 use fastenv::relay::{
     self, job, job_datagram, AgentSpec, Class, Declarations, Declared, EndpointId, FlowFrame, Open,
@@ -805,39 +806,85 @@ fn revocation_and_expiry_end_every_live_flow_and_the_next_packet_is_refused_by_n
 
 // ---- 5. no descriptor past the agent, no general socket --------------------------
 
-/// Fork the relay agent with the job's ends at `RELAY_FD_BASE..` and no other
-/// descriptor but the standard three, as the launcher leaves it.
-fn fork_relay_agent(job_ends: &[OwnedFd], agent: &AgentSpec) -> u32 {
+/// The variable that carries the agent's table to [`network_datagrams_relay_agent_helper`].
+const AGENT_TABLE: &str = "FASTENV_ND_AGENT_TABLE";
+
+/// Start the relay agent as its own process with the job's ends at `RELAY_FD_BASE..` and no other
+/// descriptor but the standard three, as the launcher leaves it. Returns its pid.
+///
+/// The agent is this test binary started again, never a bare fork of it, as in `vendor_egress.rs`.
+/// fastenv-ns forks the agent from its single-threaded PID 1. This process runs many test threads,
+/// and a fork copies any lock another thread holds at that moment with no thread left to release
+/// it. std takes one such lock whenever a thread starts or exits, so a forked agent's first thread
+/// could wait on it forever. The hook below runs between fork and exec and takes no lock.
+fn start_relay_agent(job_ends: &[OwnedFd], agent: &AgentSpec) -> u32 {
+    const HIGH: RawFd = 256;
     let raws: Vec<RawFd> = job_ends.iter().map(AsRawFd::as_raw_fd).collect();
-    let spec = agent.clone();
-    // SAFETY: the child duplicates the descriptors prepared above, closes every
-    // other one and serves the table.
-    let pid = unsafe { libc::fork() };
-    assert!(pid >= 0, "fork");
-    if pid == 0 {
-        unsafe {
-            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0);
-            let mut high = Vec::with_capacity(raws.len());
-            for fd in &raws {
-                let h = libc::fcntl(*fd, libc::F_DUPFD, 256);
+    // Filled in the child: allocated here, so the hook allocates nothing.
+    let mut high: Vec<RawFd> = vec![-1; raws.len()];
+    let mut cmd = Command::new(std::env::current_exe().expect("this test binary"));
+    cmd.args([
+        "--exact",
+        "network_datagrams_relay_agent_helper",
+        "--nocapture",
+        "--test-threads=1",
+    ])
+    .env(AGENT_TABLE, agent.to_arg())
+    .stdin(Stdio::null());
+    // SAFETY: the hook makes only prctl, fcntl, dup2 and close_range calls on descriptors this
+    // process holds, and writes into a vector allocated before the fork.
+    unsafe {
+        cmd.pre_exec(move || {
+            let fail = || Err(std::io::Error::last_os_error());
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) < 0 {
+                return fail();
+            }
+            // Move every end high first, so a dup2 target does not overwrite
+            // a source that has not moved yet.
+            for (i, fd) in raws.iter().enumerate() {
+                let h = libc::fcntl(*fd, libc::F_DUPFD, HIGH);
                 if h < 0 {
-                    libc::_exit(ns::SETUP_FAILED);
+                    return fail();
                 }
-                high.push(h);
+                high[i] = h;
             }
             for (i, h) in high.iter().enumerate() {
                 if libc::dup2(*h, RELAY_FD_BASE + i as RawFd) < 0 {
-                    libc::_exit(ns::SETUP_FAILED);
+                    return fail();
                 }
             }
-            libc::close_range(RELAY_FD_BASE as u32 + high.len() as u32, u32::MAX, 0);
-            libc::close_range(3, RELAY_FD_BASE as u32 - 1, 0);
-        }
-        let code = relay::agent::run(&spec);
-        // SAFETY: the agent is done.
-        unsafe { libc::_exit(code) };
+            // Every descriptor but the standard three and the table closes at exec. Marked, not
+            // closed: the spawn's own error pipe lives in one of these ranges until the exec.
+            if libc::close_range(
+                RELAY_FD_BASE as u32 + high.len() as u32,
+                u32::MAX,
+                libc::CLOSE_RANGE_CLOEXEC as i32,
+            ) < 0
+                || libc::close_range(
+                    3,
+                    RELAY_FD_BASE as u32 - 1,
+                    libc::CLOSE_RANGE_CLOEXEC as i32,
+                ) < 0
+            {
+                return fail();
+            }
+            Ok(())
+        });
     }
-    pid as u32
+    cmd.spawn().expect("start the agent").id()
+}
+
+/// The relay agent's own process: not a test. It runs only when [`start_relay_agent`] starts this
+/// binary again with the agent's table in [`AGENT_TABLE`].
+#[test]
+fn network_datagrams_relay_agent_helper() {
+    let Ok(table) = std::env::var(AGENT_TABLE) else {
+        return;
+    };
+    let spec = AgentSpec::parse(&table).expect("the agent's table");
+    let code = relay::agent::run(&spec);
+    // SAFETY: the agent is done; nothing else of this process runs.
+    unsafe { libc::_exit(code) };
 }
 
 /// The socket inodes a process holds above the standard three descriptors.
@@ -905,7 +952,7 @@ fn no_flow_descriptor_reaches_the_job_and_no_general_udp_socket_route_or_resolve
         assert_eq!(job::control_messages_waiting(e.as_raw_fd()).unwrap(), 0);
     }
     let ends = std::mem::take(&mut p.job_ends);
-    let agent = fork_relay_agent(&ends, &p.agent);
+    let agent = start_relay_agent(&ends, &p.agent);
     drop(ends);
     let deadline = Instant::now() + Duration::from_secs(10);
     while !udp_rows()
@@ -969,7 +1016,7 @@ fn no_flow_descriptor_reaches_the_job_and_no_general_udp_socket_route_or_resolve
     );
 
     p.relay.close();
-    // SAFETY: a kill and a reap of the exact pid this test forked.
+    // SAFETY: a kill and a reap of the exact pid this test started.
     unsafe {
         libc::kill(agent as i32, libc::SIGKILL);
         libc::waitpid(agent as i32, std::ptr::null_mut(), 0);

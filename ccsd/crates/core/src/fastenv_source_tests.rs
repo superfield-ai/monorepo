@@ -11,7 +11,11 @@
 //! `activate`. FIXTURE: fastenv's cgroup host is its fixture host, the job
 //! lifecycle requests go to the server in process (`Server::answer`), and the
 //! watcher's clock is a test counter started at the wall clock, so twenty
-//! seconds between renewals pass without waiting. Advisory, development host.
+//! seconds between renewals pass without waiting. The counter catches up with
+//! the wall clock when a session is prepared for binding
+//! (`Wire::session_for`), because fastenv checks a receipt's lifetime against
+//! the wall clock: a slow setup cannot expire a receipt the watcher just issued.
+//! Advisory, development host.
 
 use std::collections::BTreeMap as Map;
 use std::path::PathBuf;
@@ -300,7 +304,17 @@ impl Wire {
 
     /// A CCSD session prepared for the incarnation fastenv prepared, and the
     /// intent the orchestrator holds for it. The intent is never evidence.
+    ///
+    /// The test clock first catches up with the wall clock, never moving back.
+    /// The receipt the watcher binds next is stamped on the test clock, and
+    /// fastenv's activate checks its 15 s lifetime against the wall clock. A
+    /// counter left where `wire()` started it would issue that receipt already
+    /// expired after a setup slower than 15 s (seen under load, 6 November
+    /// 2026). It is still a counter, not the wall clock itself: a clock that
+    /// ticks during a bind can stamp the observation a second after the bind's
+    /// own `now`, which the watcher refuses as stale.
     fn session_for(&self, inc: &IncarnationId) -> ([u8; 16], BindingIntent) {
+        self.time.fetch_max(wall(), Ordering::SeqCst);
         let rec = self
             .server
             .prepared_activation(inc)

@@ -18,7 +18,7 @@
 // the job's ends and nothing else.
 //
 // What is a fixture. cgroup v2 delegation (`wire_server::fixture`, as in
-// wire_lifecycle.rs) and the launcher: `RelayHold` forks the agent and then a
+// wire_lifecycle.rs) and the launcher: `RelayHold` starts the agent and forks a
 // child that holds at the same barrier code fastenv-ns runs and execs, in the
 // host's own network namespace. So this run proves the relay protocol, the
 // immutable endpoint ids, the on-connect destination and DNS validation, the
@@ -54,6 +54,7 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
@@ -400,7 +401,7 @@ fn network_relay_worker_helper() {
 
 // ---- the relay launcher fixture ---------------------------------------------
 
-/// A fixture launcher that installs the relay descriptors: it forks the agent
+/// A fixture launcher that installs the relay descriptors: it starts the agent
 /// with the job's ends at `relay::RELAY_FD_BASE..` and then forks the job,
 /// which holds at the same barrier code fastenv-ns runs and then execs.
 ///
@@ -437,7 +438,7 @@ impl HoldLauncher for RelayHold {
         let relay_agent = if agent.is_empty() {
             None
         } else {
-            Some(fork_relay_agent(&job_ends, agent)?)
+            Some(start_relay_agent(&job_ends, agent)?)
         };
         // The daemon drops the job's ends as soon as the agent has them, so
         // only the agent holds one. Nothing is ever sent to the job after this.
@@ -503,7 +504,7 @@ impl HoldLauncher for RelayHold {
                 unsafe { libc::kill(pid, libc::SIGKILL) };
                 ns::wait_for(pid);
                 if let Some(a) = relay_agent {
-                    // SAFETY: the agent this call forked.
+                    // SAFETY: the agent this call started.
                     unsafe { libc::kill(a as i32, libc::SIGKILL) };
                 }
                 return Err(std::io::Error::other(format!(
@@ -521,43 +522,81 @@ impl HoldLauncher for RelayHold {
     }
 }
 
-/// Fork the relay agent with the job's ends at `RELAY_FD_BASE..` and nothing
+/// The variable that carries the agent's table to [`network_relay_agent_helper`].
+const AGENT_TABLE: &str = "FASTENV_NR_AGENT_TABLE";
+
+/// Start the relay agent as its own process with the job's ends at `RELAY_FD_BASE..` and nothing
 /// else. Returns its pid.
-fn fork_relay_agent(job_ends: &[OwnedFd], agent: &AgentSpec) -> std::io::Result<u32> {
+///
+/// The agent is this test binary started again, never a bare fork of it, as in `vendor_egress.rs`.
+/// fastenv-ns forks the agent from its single-threaded PID 1. The test process and the daemon
+/// helper both run many threads, and a fork copies any lock another thread holds at that moment
+/// with no thread left to release it. std takes one such lock whenever a thread starts or exits, so
+/// a forked agent's first thread could wait on it forever and the agent never listened. The hook
+/// below runs between fork and exec and takes no lock.
+fn start_relay_agent(job_ends: &[OwnedFd], agent: &AgentSpec) -> std::io::Result<u32> {
+    const HIGH: RawFd = 64;
     let raws: Vec<RawFd> = job_ends.iter().map(AsRawFd::as_raw_fd).collect();
-    let spec = agent.clone();
-    // SAFETY: the child duplicates the descriptors prepared above and then
-    // serves the table; the parent is single-threaded at this point in the
-    // launcher, and the child allocates only after the dup2 loop.
-    let pid = unsafe { libc::fork() };
-    if pid < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    if pid == 0 {
-        unsafe {
-            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0);
+    // Filled in the child: allocated here, so the hook allocates nothing.
+    let mut high: Vec<RawFd> = vec![-1; raws.len()];
+    let mut cmd = Command::new(std::env::current_exe()?);
+    cmd.args([
+        "--exact",
+        "network_relay_agent_helper",
+        "--nocapture",
+        "--test-threads=1",
+    ])
+    .env(AGENT_TABLE, agent.to_arg())
+    .stdin(Stdio::null());
+    // SAFETY: the hook makes only prctl, fcntl, dup2 and close_range calls on descriptors this
+    // process holds, and writes into a vector allocated before the fork.
+    unsafe {
+        cmd.pre_exec(move || {
+            let fail = || Err(std::io::Error::last_os_error());
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) < 0 {
+                return fail();
+            }
             // Move every end high first, so a dup2 target does not overwrite
             // a source that has not moved yet.
-            let mut high = Vec::with_capacity(raws.len());
-            for fd in &raws {
-                let h = libc::fcntl(*fd, libc::F_DUPFD, 64);
+            for (i, fd) in raws.iter().enumerate() {
+                let h = libc::fcntl(*fd, libc::F_DUPFD, HIGH);
                 if h < 0 {
-                    libc::_exit(ns::SETUP_FAILED);
+                    return fail();
                 }
-                high.push(h);
+                high[i] = h;
             }
             for (i, h) in high.iter().enumerate() {
                 if libc::dup2(*h, RELAY_FD_BASE + i as RawFd) < 0 {
-                    libc::_exit(ns::SETUP_FAILED);
+                    return fail();
                 }
             }
-            libc::close_range(RELAY_FD_BASE as u32 + high.len() as u32, u32::MAX, 0);
-        }
-        let code = relay::agent::run(&spec);
-        // SAFETY: the agent is done.
-        unsafe { libc::_exit(code) };
+            // Everything above the table closes at exec. Marked, not closed: the spawn's own
+            // error pipe lives up there until the exec.
+            if libc::close_range(
+                RELAY_FD_BASE as u32 + high.len() as u32,
+                u32::MAX,
+                libc::CLOSE_RANGE_CLOEXEC as i32,
+            ) < 0
+            {
+                return fail();
+            }
+            Ok(())
+        });
     }
-    Ok(pid as u32)
+    Ok(cmd.spawn()?.id())
+}
+
+/// The relay agent's own process: not a test. It runs only when [`start_relay_agent`] starts this
+/// binary again with the agent's table in [`AGENT_TABLE`].
+#[test]
+fn network_relay_agent_helper() {
+    let Ok(table) = std::env::var(AGENT_TABLE) else {
+        return;
+    };
+    let spec = AgentSpec::parse(&table).expect("the agent's table");
+    let code = relay::agent::run(&spec);
+    // SAFETY: the agent is done; nothing else of this process runs.
+    unsafe { libc::_exit(code) };
 }
 
 // ---- the declaration table --------------------------------------------------
@@ -1444,12 +1483,12 @@ impl Direct {
         Ok(Direct { _tmp: tmp, pairs })
     }
 
-    /// Fork the relay agent with the job's ends and give them up, which is
+    /// Start the relay agent with the job's ends and give them up, which is
     /// what the launcher does: after this only the agent holds one, so the
     /// agent's death is what the daemon sees on its own ends.
     fn start_agent(&mut self) -> u32 {
         let ends = std::mem::take(&mut self.pairs.job_ends);
-        let pid = fork_relay_agent(&ends, &self.pairs.agent).expect("fork the agent");
+        let pid = start_relay_agent(&ends, &self.pairs.agent).expect("start the agent");
         drop(ends);
         pid
     }
@@ -1736,7 +1775,7 @@ fn a_dead_agent_leaves_the_job_with_no_network_and_a_closed_relay_ends_every_pai
 
     // The agent dies. The job has no listener left, so its own connect fails:
     // nothing substitutes a host path for it.
-    // SAFETY: the agent this test forked.
+    // SAFETY: the agent this test started.
     unsafe {
         libc::kill(agent as i32, libc::SIGKILL);
         let mut st = 0;
@@ -1796,7 +1835,7 @@ fn a_dead_agent_leaves_the_job_with_no_network_and_a_closed_relay_ends_every_pai
 
 /// A daemon that dies takes the job's whole network with it: it held the only
 /// daemon-side ends and the only ingress listener, and the relay agent it
-/// forked dies with it. Nothing survives to carry a byte, and nothing weaker
+/// started dies with it. Nothing survives to carry a byte, and nothing weaker
 /// stands in.
 #[test]
 fn a_daemon_that_dies_takes_the_jobs_network_with_it() {
@@ -1882,7 +1921,7 @@ fn a_daemon_that_dies_takes_the_jobs_network_with_it() {
         }
         assert!(
             Instant::now() < deadline,
-            "the relay agent outlived the daemon that forked it"
+            "the relay agent outlived the daemon that started it"
         );
         std::thread::sleep(Duration::from_millis(100));
     }
@@ -1985,8 +2024,11 @@ fn an_unsupported_host_or_protocol_is_refused_with_no_fallback() {
 
     // A health path outside the declared scope is refused by name, and the
     // scoped one is the only one ever asked for.
-    let serve = free_port();
-    let listener = TcpListener::bind(localhost(serve)).expect("a job port");
+    // This test binds the job port itself, so it takes the port the kernel
+    // gives it: a port picked free and bound again later can be taken by
+    // another process in between (seen under load, 6 November 2026).
+    let listener = TcpListener::bind("127.0.0.1:0").expect("a job port");
+    let serve = listener.local_addr().expect("the job port").port();
     std::thread::spawn(move || {
         for s in listener.incoming() {
             let Ok(mut s) = s else { continue };
@@ -2046,7 +2088,7 @@ fn an_unsupported_host_or_protocol_is_refused_with_no_fallback() {
         unknown.reason.starts_with(relay::HEALTH_NOT_DECLARED),
         "{unknown}"
     );
-    // SAFETY: the agent this test forked.
+    // SAFETY: the agent this test started.
     unsafe {
         libc::kill(agent as i32, libc::SIGKILL);
         let mut st = 0;
