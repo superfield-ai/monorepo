@@ -252,6 +252,10 @@ check python3 scripts/check-cargo-audit.py
 # aws-lc, or HTTP client in its tree, an exact pin, and a deps.md line per new crate.
 check bash scripts/check-melt-auth-deps.sh
 check bash tests/melt-auth-deps-selftest.sh
+# No Melt library crate turns on serde_json/preserve_order, which Cargo would turn on for every crate in a
+# consumer's build. The selftest's defeat run turns it back on and needs the check to fail.
+check bash scripts/check-melt-preserve-order.sh
+check bash tests/melt-preserve-order-selftest.sh
 
 step "coverage truth"
 check bash scripts/check-coverage-truth.sh

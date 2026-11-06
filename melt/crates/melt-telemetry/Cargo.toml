@@ -22,8 +22,9 @@ melt-http = { version = "0.1.0", path = "../melt-http" }
 http = "1"
 melt-pg = { version = "0.1.0", path = "../melt-pg" }
 libc = "0.2"
-# preserve_order keeps `event` first on each line, as the hand-built lines did.
-serde_json = { version = "1", features = ["preserve_order"] }
+# Never `preserve_order`: Cargo turns it on for every crate in a consumer's build. LogLine::build writes its keys in
+# an explicit order instead (scripts/check-melt-preserve-order.sh).
+serde_json = "1"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "net", "macros", "sync", "time"] }

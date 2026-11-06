@@ -67,7 +67,7 @@ A span whose resource has `melt.tier` of `client` carries `superfield.client.pag
 
 ## Logs
 
-Every log line has a severity, a short stable `event` name, and `trace_id` with `span_id` whenever a span is active. `melt_telemetry::logline::LogLine` builds them: it takes the current `TraceContext` and fills both ids, and it adds the resource attributes. It replaced the free-form `log_line`. An ERROR line carries what an error span carries. `check_log` fails a span id with no trace id, a missing `event`, and a missing resource attribute.
+Every log line has a severity, a short stable `event` name, and `trace_id` with `span_id` whenever a span is active. `melt_telemetry::logline::LogLine` builds them: it takes the current `TraceContext` and fills both ids, and it adds the resource attributes. It replaced the free-form `log_line`. It prints `event` first, then `severity`, the trace ids, the resource attributes, and the fields in the order given, and it writes that order out key by key. No Melt library crate enables serde_json's `preserve_order`, because Cargo would turn it on for every crate in a consumer's build and change JSON key order there. `scripts/check-melt-preserve-order.sh` fails if one does. An ERROR line carries what an error span carries. `check_log` fails a span id with no trace id, a missing `event`, and a missing resource attribute.
 
 ## Worker rows
 
