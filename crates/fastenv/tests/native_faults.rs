@@ -667,15 +667,10 @@ impl<'a> Defective<'a> {
         Ok(())
     }
 
-    /// Put a fresh `sleep` into the cgroup of `inc`, under the server's private cgroup root.
-    fn leave_a_process(&self, inc: &IncarnationId) -> Result<(), String> {
-        let name = format!("inc-{inc}");
-        let dir = find_dir(self.h.server().cgroup(), &name, 3).ok_or_else(|| {
-            format!(
-                "no cgroup {name} under {}",
-                self.h.server().cgroup().display()
-            )
-        })?;
+    /// Put a fresh `sleep` into `dir`, the cgroup the ended incarnation ran in, creating it again
+    /// if recovery removed it.
+    fn leave_a_process(&self, dir: &Path) -> Result<(), String> {
+        std::fs::create_dir_all(dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
         let child = std::process::Command::new("sleep")
             .arg("300")
             .spawn()
@@ -755,13 +750,23 @@ impl FaultControl for Defective<'_> {
             .iter()
             .map(|(_, sc)| view(self.h, sc).ok().and_then(|v| v.incarnation))
             .collect();
+        // The cgroup of the case's last running incarnation, found while its job still runs.
+        let dir = before.iter().flatten().last().map(|inc| {
+            let name = format!("inc-{inc}");
+            find_dir(self.h.server().cgroup(), &name, 3).ok_or_else(|| {
+                format!(
+                    "no cgroup {name} under {}",
+                    self.h.server().cgroup().display()
+                )
+            })
+        });
         let out = self.h.restart()?;
         let nothing_left_yet = self.left.lock().unwrap().is_none();
         let applied = match self.defect {
             Defect::DeclareAdoption => Ok(()),
             Defect::Relaunch => scopes.iter().try_for_each(|(s, sc)| self.relaunch(s, sc)),
-            Defect::LeaveAProcess => match before.iter().flatten().last() {
-                Some(inc) if nothing_left_yet => self.leave_a_process(inc),
+            Defect::LeaveAProcess => match dir {
+                Some(dir) if nothing_left_yet => dir.and_then(|d| self.leave_a_process(&d)),
                 _ => Ok(()),
             },
         };
