@@ -26,6 +26,9 @@
 //!   task is done. Its parent is the span that enqueued the task, from [`Task::traceparent`], so the worker joins
 //!   the trace of the request or schedule that caused it. A task with no traceparent, or a malformed one, starts a
 //!   new trace. An export failure never changes the task's outcome (docs/design/telemetry.md, "Workers").
+//! - While a handler runs, its thread's [`current_trace`] is the task's span, so an app op the handler calls with
+//!   [`crate::QuicWorkerApi::raw_call`] carries it and a task the app op enqueues stays in the same trace
+//!   (docs/design/scheduler.md, "App ops"). A trace context is never identity.
 
 use crate::config::{PayloadRetry, WorkerConfig};
 use crate::telemetry::{TelemetryBatch, WorkerSpan};
@@ -1060,6 +1063,32 @@ impl Processed {
     }
 }
 
+thread_local! {
+    static CURRENT_TRACE: std::cell::RefCell<Option<TraceContext>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The span of the task this thread is running a handler for, or `None` outside a handler. It is set on the
+/// handler's own thread only: a thread the handler spawns does not inherit it.
+pub fn current_trace() -> Option<TraceContext> {
+    CURRENT_TRACE.with(|c| c.borrow().clone())
+}
+
+/// Sets [`current_trace`] for its lifetime and puts the previous value back when dropped.
+struct TraceScope(Option<TraceContext>);
+
+impl TraceScope {
+    fn enter(trace: TraceContext) -> TraceScope {
+        TraceScope(CURRENT_TRACE.with(|c| c.borrow_mut().replace(trace)))
+    }
+}
+
+impl Drop for TraceScope {
+    fn drop(&mut self) {
+        let prev = self.0.take();
+        CURRENT_TRACE.with(|c| *c.borrow_mut() = prev);
+    }
+}
+
 /// The span name of one task run. Its job type is an attribute, so the name stays low in cardinality.
 pub const TASK_SPAN_NAME: &str = "worker.task";
 
@@ -1086,7 +1115,10 @@ fn process<A: Api, H: Handler>(
         .map(TraceContext::child)
         .unwrap_or_else(TraceContext::new_root);
     let start = unix_nanos();
-    let result = run_task(api, handler, cfg, retry, task, held);
+    let result = {
+        let _scope = TraceScope::enter(span.clone());
+        run_task(api, handler, cfg, retry, task, held)
+    };
     let end = unix_nanos().max(start);
     let ok = matches!(result, Processed::Completed);
     let batch = TelemetryBatch {
