@@ -225,6 +225,16 @@ impl Env {
 
     /// Starts the broker for `session` on its own tokio runtime.
     fn broker(&self, rt: &Arc<Runtime>, session: [u8; 16]) -> Running {
+        self.broker_with(rt, session, |b| b)
+    }
+
+    /// Starts the broker for `session`, changed by `f` before it runs.
+    fn broker_with(
+        &self,
+        rt: &Arc<Runtime>,
+        session: [u8; 16],
+        f: impl FnOnce(PgBroker) -> PgBroker,
+    ) -> Running {
         let time = Arc::clone(&self.time);
         let authority = Arc::new(InProcessCore {
             rt: Arc::clone(rt),
@@ -242,12 +252,14 @@ impl Env {
             .unwrap();
         let broker = {
             let _g = tokio_rt.enter();
-            PgBroker::bind(self.broker_cfg(), authority).unwrap()
+            f(PgBroker::bind(self.broker_cfg(), authority).unwrap())
         };
         let socket = broker.socket_path();
+        let keys = broker.cancel_keys();
         tokio_rt.spawn(broker.run());
         Running {
             socket,
+            keys,
             _rt: tokio_rt,
         }
     }
@@ -267,6 +279,7 @@ impl Env {
 
 struct Running {
     socket: PathBuf,
+    keys: Arc<CancelKeys>,
     _rt: tokio::runtime::Runtime,
 }
 
@@ -276,6 +289,8 @@ struct Running {
 struct Client {
     s: StdUnix,
     buf: BytesMut,
+    /// The `BackendKeyData` this client was given.
+    key: Option<(i32, i32)>,
 }
 
 fn startup_params(extra: &[(&str, &str)]) -> Vec<(String, String)> {
@@ -296,6 +311,7 @@ impl Client {
         let mut c = Client {
             s,
             buf: BytesMut::new(),
+            key: None,
         };
         let mut out = BytesMut::new();
         frontend::startup_message(
@@ -313,6 +329,7 @@ impl Client {
                     return Err("the endpoint asked the workload for a password".into())
                 }
                 Message::ErrorResponse(b) => return Err(error_text(&b)),
+                Message::BackendKeyData(k) => c.key = Some((k.process_id(), k.secret_key())),
                 Message::ReadyForQuery(_) => return Ok(c),
                 _ => {}
             }
@@ -795,4 +812,235 @@ fn startup_checks_name_the_parameter_never_its_value() {
     assert_eq!(ok.passthrough, vec![("TimeZone".into(), "UTC".into())]);
     // A missing database defaults to the role's name, which is not appdb.
     assert!(check_startup(b"user\0app\0\0", &cfg).is_err());
+}
+
+// ---- query cancel -------------------------------------------------------
+
+/// The text of the long query the cancel tests run.
+const LONG_QUERY: &str = "select pg_sleep(120)";
+
+impl Client {
+    /// Sends one simple query and does not wait for its result.
+    fn start(&mut self, sql: &str) {
+        let mut out = BytesMut::new();
+        frontend::query(sql, &mut out).unwrap();
+        self.s.write_all(&out).unwrap();
+    }
+
+    /// The first `ErrorResponse` of the running query, if one arrives
+    /// within `limit`. `None` means the query is still running.
+    fn error_within(&mut self, limit: Duration) -> Option<String> {
+        self.s.set_read_timeout(Some(limit)).unwrap();
+        let end = Instant::now() + limit;
+        loop {
+            match Message::parse(&mut self.buf).unwrap() {
+                Some(Message::ErrorResponse(b)) => return Some(error_text(&b)),
+                Some(_) => continue,
+                None => {}
+            }
+            if Instant::now() >= end {
+                return None;
+            }
+            let mut chunk = [0u8; 4096];
+            match self.s.read(&mut chunk) {
+                Ok(0) => return Some("connection closed".into()),
+                Ok(n) => self.buf.extend_from_slice(&chunk[..n]),
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    return None
+                }
+                Err(e) => return Some(e.to_string()),
+            }
+        }
+    }
+}
+
+/// A protocol 3.0 `CancelRequest` for `key`.
+fn cancel_bytes(key: (i32, i32)) -> Vec<u8> {
+    let mut out = BytesMut::new();
+    frontend::cancel_request(key.0, key.1, &mut out);
+    out.to_vec()
+}
+
+/// Sends a `CancelRequest` on a new connection to the broker's endpoint, and
+/// waits until the broker closes it.
+fn cancel_through(socket: &Path, key: (i32, i32)) {
+    let mut s = StdUnix::connect(socket).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    s.write_all(&cancel_bytes(key)).unwrap();
+    let mut rest = Vec::new();
+    let _ = s.read_to_end(&mut rest);
+    assert!(rest.is_empty(), "a cancel gets no reply");
+}
+
+/// Waits until the server runs `LONG_QUERY` for process `pid`.
+fn wait_running(pid: i32) {
+    let end = Instant::now() + Duration::from_secs(30);
+    loop {
+        let n = pg()
+            .pg
+            .psql(&format!(
+                "select count(*) from pg_stat_activity \
+                 where pid = {pid} and state = 'active' and query = '{LONG_QUERY}'"
+            ))
+            .unwrap();
+        if n.trim() == "1" {
+            return;
+        }
+        assert!(Instant::now() < end, "the long query never started");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+const CANCELLED: &str = "canceling statement due to user request";
+
+#[test]
+fn a_long_query_is_cancelled_through_the_broker() {
+    let e = env();
+    let rt = e.stocked(me(), &upstream().to_string());
+    let session = e.bound(&rt, me());
+    let b = e.broker(&rt, session);
+    let mut c = Client::connect(&b.socket, &startup_params(&[])).unwrap();
+    let key = c.key.expect("the broker passes a cancel key");
+    assert_eq!(b.keys.len(), 1);
+    c.start(LONG_QUERY);
+    wait_running(key.0);
+
+    // The key the workload holds is not the server's: sent to Postgres
+    // directly it cancels nothing.
+    let mut direct = std::net::TcpStream::connect(upstream()).unwrap();
+    direct.write_all(&cancel_bytes(key)).unwrap();
+    let _ = direct.read_to_end(&mut Vec::new());
+    assert_eq!(c.error_within(Duration::from_secs(2)), None);
+
+    // Through the broker, from the workload that opened the connection, it
+    // cancels the query and the connection stays usable.
+    let started = Instant::now();
+    cancel_through(&b.socket, key);
+    let err = c.error_within(Duration::from_secs(30)).expect("cancelled");
+    assert!(err.contains(CANCELLED), "{err}");
+    assert!(started.elapsed() < Duration::from_secs(30));
+    loop {
+        match c.next().unwrap() {
+            Message::ReadyForQuery(_) => break,
+            _ => continue,
+        }
+    }
+    assert_eq!(c.query("select current_user").unwrap(), vec![ROLE]);
+
+    // The key ends with its connection.
+    drop(c);
+    let end = Instant::now() + Duration::from_secs(10);
+    while !b.keys.is_empty() {
+        assert!(Instant::now() < end, "the key outlived its connection");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Two workloads, A and B, each with its own broker instance and session,
+/// sharing one cancel-key table. A runs a long query. B presents A's key,
+/// and A presents forged keys. Returns whether any of those cancelled A's
+/// query, after checking that A's own key still does.
+fn foreign_or_forged_cancel_lands(defeat: bool) -> bool {
+    let keys = CancelKeys::new();
+    let ea = env();
+    let rta = ea.stocked(me(), &upstream().to_string());
+    let sa = ea.bound(&rta, me());
+    let ka = Arc::clone(&keys);
+    let a = ea.broker_with(&rta, sa, move |b| b.with_cancel_keys(ka));
+    let eb = env();
+    let rtb = eb.stocked(me(), &upstream().to_string());
+    let sb = eb.bound(&rtb, me());
+    let kb = Arc::clone(&keys);
+    let b = eb.broker_with(&rtb, sb, move |b| {
+        let b = b.with_cancel_keys(kb);
+        if defeat {
+            b.defeat_cancel_owner()
+        } else {
+            b
+        }
+    });
+
+    let mut victim = Client::connect(&a.socket, &startup_params(&[])).unwrap();
+    let key = victim.key.unwrap();
+    let mut other = Client::connect(&b.socket, &startup_params(&[])).unwrap();
+    assert_ne!(other.key.unwrap(), key);
+    assert_eq!(keys.len(), 2);
+    victim.start(LONG_QUERY);
+    wait_running(key.0);
+
+    // B's workload, through its own endpoint, presents A's key.
+    cancel_through(&b.socket, key);
+    // Forged keys at A's own endpoint: A's process ID with another secret,
+    // and B's process ID with A's secret.
+    cancel_through(&a.socket, (key.0, key.1.wrapping_add(1)));
+    cancel_through(&a.socket, (other.key.unwrap().0, key.1));
+    let landed = victim.error_within(Duration::from_secs(3));
+    if let Some(err) = &landed {
+        assert!(err.contains(CANCELLED), "{err}");
+        return true;
+    }
+
+    // A's own key, from A, still cancels.
+    cancel_through(&a.socket, key);
+    let err = victim
+        .error_within(Duration::from_secs(30))
+        .expect("the owner's cancel lands");
+    assert!(err.contains(CANCELLED), "{err}");
+    assert_eq!(other.query("select 1").unwrap(), vec!["1"]);
+    false
+}
+
+#[test]
+fn a_cancel_for_another_workloads_connection_or_a_forged_key_is_refused() {
+    assert!(
+        !foreign_or_forged_cancel_lands(false),
+        "another workload, or a forged key, cancelled the query"
+    );
+}
+
+#[test]
+fn defeat_run_forwarding_any_key_lets_another_workload_cancel() {
+    // The refusal above comes from the owner check. With it turned off the
+    // same steps cancel the victim's query.
+    assert!(foreign_or_forged_cancel_lands(true));
+}
+
+#[test]
+fn a_cancel_key_belongs_to_one_instance_and_one_workload_uid() {
+    let keys = CancelKeys::default();
+    let owner = Owner {
+        instance: [1; 16],
+        uid: 1000,
+    };
+    let upstream: std::net::SocketAddr = "127.0.0.1:1".parse().unwrap();
+    let minted = keys
+        .register(
+            77,
+            CancelTarget {
+                owner,
+                upstream,
+                secret: 4242,
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        keys.target_for((77, minted), owner, false),
+        Some((upstream, 77, 4242))
+    );
+    let other_uid = Owner { uid: 1001, ..owner };
+    let other_instance = Owner {
+        instance: [2; 16],
+        ..owner
+    };
+    assert_eq!(keys.target_for((77, minted), other_uid, false), None);
+    assert_eq!(keys.target_for((77, minted), other_instance, false), None);
+    assert_eq!(keys.target_for((77, 4242), owner, false), None);
+    assert_eq!(keys.target_for((78, minted), owner, false), None);
+    keys.remove((77, minted));
+    assert_eq!(keys.target_for((77, minted), owner, false), None);
 }
