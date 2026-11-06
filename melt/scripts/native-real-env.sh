@@ -6,9 +6,12 @@
 #   melt/scripts/native-real-env.sh build [OUT]   write the spec, the integrations, the images, the secrets,
 #                                                 the volume registry and the queue PKI under OUT, and print
 #                                                 the env lines for them
-#   melt/scripts/native-real-env.sh run [OUT]     build, start the registry stand-in, empty the volume
-#                                                 registry, and run tests/native_typical_real.rs with
-#                                                 --nocapture; stop the registry when it ends
+#   melt/scripts/native-real-env.sh run [OUT]     record the native-service profile run under OUT/evidence
+#                                                 when none is there (crates/fastenv/tests/
+#                                                 native_service_profile.rs), build, start the registry
+#                                                 stand-in, empty the volume registry, and run
+#                                                 tests/native_typical_real.rs with --nocapture; stop the
+#                                                 registry when it ends
 #
 # OUT defaults to $HOME/tmp/mnr. Keep it short: OUT/registry.sock is a unix socket address. The host needs
 # docker (to pull the pinned public images and export them), openssl, python3, a delegated cgroup v2 subtree,
@@ -33,6 +36,13 @@ case "$cmd" in
     build
     ;;
   run)
+    export FASTENV_THROWAWAY_NS="${FASTENV_THROWAWAY_NS:-/usr/local/libexec/fastenv/fastenv-ns}"
+    export FASTENV_THROWAWAY_PARENT="${FASTENV_THROWAWAY_PARENT:-$HOME/tmp/ft}"
+    # The server advertises native-service only from a recorded passing run with this same fastenv-ns.
+    if ! ls "$out"/evidence/*-native-service.native.json >/dev/null 2>&1; then
+      (cd "$melt/.." && FASTENV_PROFILE_EVIDENCE_DIR="$out/evidence" cargo test -p fastenv \
+        --test native_service_profile -- --nocapture --test-threads 1)
+    fi
     build >"$out/env.txt"
     cat "$out/env.txt"
     python3 -I "$here/native_real_env.py" reset-volumes "$out"
@@ -45,8 +55,6 @@ case "$cmd" in
     # shellcheck disable=SC1090
     . <(grep '^MELT_NATIVE_REAL_' "$out/env.txt")
     set +a
-    export FASTENV_THROWAWAY_NS="${FASTENV_THROWAWAY_NS:-/usr/local/libexec/fastenv/fastenv-ns}"
-    export FASTENV_THROWAWAY_PARENT="${FASTENV_THROWAWAY_PARENT:-$HOME/tmp/ft}"
     cd "$melt/.."
     cargo test -p melt-cli --test native_typical_real -- --nocapture --test-threads 1
     ;;

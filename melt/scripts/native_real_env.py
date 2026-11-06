@@ -22,8 +22,9 @@ profile on the native provider". The wrapper is melt/scripts/native-real-env.sh;
   the relay names below, and the placeholders the test fills (@FASTENV_SOCKET@, @FASTENV_TOKEN@,
   @QUEUE_ADDR@).
 - integrations.json: a `fastenv::throwaway::Integrations`: the image cache and the registry socket, the volume
-  registry, the worker ceiling, and the relay table that carries every egress, ingress and readiness endpoint
-  the spec names.
+  registry, the worker ceiling, the relay table that carries every egress, ingress and readiness endpoint
+  the spec names, and `profile_evidence`: the recorded `native-service` run under OUT/evidence, when one is
+  there (the wrapper's `run` records it first with `crates/fastenv/tests/native_service_profile.rs`).
 
 `serve-registry OUT` answers the registry descriptor transport (`fastenv::registry_source`, the wire of
 `ctl-registry-descriptor-transport`) on OUT/registry.sock from OUT/blobs. It is a stand-in for ctl's
@@ -345,6 +346,9 @@ def write_spec(out, fixture, digests, secret_dir, pki):
         ('ca_file: "@ROOT@/ca.pem"', 'ca_file: "%s/ca.pem"' % pki),
         ('cert_file: "@ROOT@/ctl.pem"', 'cert_file: "%s/ctl.pem"' % pki),
         ('key_file: "@ROOT@/ctl.key"', 'key_file: "%s/ctl.key"' % pki),
+        # The worker CA the scheduler signs each scaled replica's certificate with (`ca_file` above already
+        # mapped `worker_ca_file`, which names the same CA).
+        ('worker_ca_key_file: "@ROOT@/ca.key"', 'worker_ca_key_file: "%s/ca.key"' % pki),
         ('"@ROOT@/secrets/', '"%s/' % secret_dir),
         ('root: "@ROOT@/melt"', 'root: "%s/melt"' % out),
         # Postgres starts through the image's start script, which runs initdb on an empty volume.
@@ -402,10 +406,26 @@ def write_integrations(out, pg_in, api_in, queue_tcp):
         "worker_max": {"worker": 2},
         "relay": relay,
     }
+    evidence = profile_evidence(out)
+    if evidence is not None:
+        integ["profile_evidence"] = evidence
     path = os.path.join(out, "integrations.json")
     with open(path, "w") as f:
         json.dump(integ, f, indent=2)
     return path
+
+
+def profile_evidence(out):
+    """The recorded `native-service` run under OUT/evidence, as `crates/fastenv/tests/native_service_profile.rs`
+    writes it when FASTENV_PROFILE_EVIDENCE_DIR names that directory. Without it the server advertises only
+    `native-worker`, and preflight refuses the typical profile's `native-service` workloads."""
+    d = os.path.join(out, "evidence")
+    found = sorted(f for f in (os.listdir(d) if os.path.isdir(d) else []) if f.endswith("-native-service.native.json"))
+    if not found:
+        sys.stderr.write("native_real_env: no recorded native-service run under %s; the server will advertise "
+                         "native-worker only (native-real-env.sh run records one first)\n" % d)
+        return None
+    return os.path.join(d, found[-1])
 
 
 def build(out, fixture):
