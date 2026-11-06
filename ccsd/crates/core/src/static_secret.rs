@@ -98,7 +98,12 @@ pub fn release_refusal_reason(r: &Refusal) -> String {
 
 impl Inner {
     /// Audits a refused release with the name digest, then returns the refusal.
-    fn refuse_release<T>(&mut self, uid: u32, digest: [u8; 32], why: Refusal) -> Result<T, Refusal> {
+    fn refuse_release<T>(
+        &mut self,
+        uid: u32,
+        digest: [u8; 32],
+        why: Refusal,
+    ) -> Result<T, Refusal> {
         let epoch = self.policy.as_ref().map_or(0, |p| p.policy_epoch);
         let meta = Meta::new(
             uid,
@@ -205,9 +210,9 @@ impl Runtime {
             .map(|e| (e.owner_uid, e.tier, e.version, e.provider.clone()));
         // A missing secret, a broker's root and another owner's secret look
         // the same to the peer.
-        let Some((_, tier, version, _)) = found.filter(|f| {
-            f.0 == peer_uid && f.1 == STATIC_TIER && f.3 == STATIC_RELEASE_PROVIDER
-        }) else {
+        let Some((_, tier, version, _)) = found
+            .filter(|f| f.0 == peer_uid && f.1 == STATIC_TIER && f.3 == STATIC_RELEASE_PROVIDER)
+        else {
             return g.refuse_release(peer_uid, digest, Refusal::Vault(VaultFault::NoSuchSecret));
         };
         #[cfg(test)]

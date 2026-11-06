@@ -13,7 +13,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ccsd_core::daemon::{Config as DaemonConfig, Daemon, LogSink};
-use ccsd_core::policy::{Action, Constraints, DeliveryMode, Mode, Policy, Rule, RuleKind, Selectors};
+use ccsd_core::policy::{
+    Action, Constraints, DeliveryMode, Mode, Policy, Rule, RuleKind, Selectors,
+};
 use ccsd_core::runtime::{Config as RuntimeConfig, Runtime};
 use ccsd_protocol::{read_frame, write_frame, Frame, Message, SecretBytes};
 

@@ -78,12 +78,12 @@ pub use provider_ops::{
     issue_with_adapter, IssueError, LeaseState, LeaseStatus, MintRequest, MintVerdict,
     ProviderFault, RevokeOrder, RevokeState,
 };
-pub use static_secret::{
-    release_refusal_reason, secret_name_digest, ReleasedSecret, STATIC_RELEASE_PROVIDER,
-};
 pub use proxy_ops::{
     request_hash, ProxyAuthorization, ProxyFault, ProxyRequest, MAX_PROXY_USES,
     SOURCE_HEALTH_MAX_AGE_SECS, STREAM_REAUTH_SECS,
+};
+pub use static_secret::{
+    release_refusal_reason, secret_name_digest, ReleasedSecret, STATIC_RELEASE_PROVIDER,
 };
 
 /// Local session lifetime ceiling. Chapter 7 gives 60 seconds as the default

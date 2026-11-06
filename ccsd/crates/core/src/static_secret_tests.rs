@@ -115,7 +115,10 @@ fn audit_records(e: &Env) -> Vec<AuditRecord> {
 }
 
 fn of(records: &[AuditRecord], action: AuditAction) -> Vec<&AuditRecord> {
-    records.iter().filter(|r| r.action == action as u8).collect()
+    records
+        .iter()
+        .filter(|r| r.action == action as u8)
+        .collect()
 }
 
 #[test]
@@ -185,7 +188,9 @@ fn a_name_in_the_request_is_not_authority() {
     assert_eq!(r, Refusal::Vault(VaultFault::NoSuchSecret));
     assert_eq!(release_refusal_reason(&r), "unknown secret");
     // A missing name gives the same answer.
-    let r = rt.release_static_secret(APP, "/db/app/missing").unwrap_err();
+    let r = rt
+        .release_static_secret(APP, "/db/app/missing")
+        .unwrap_err();
     assert_eq!(release_refusal_reason(&r), "unknown secret");
     // An `Authorize` rule for the exact path never grants a release.
     let e2 = env();
@@ -264,7 +269,8 @@ fn every_store_and_release_is_audited_by_name_digest() {
     let rt = e.stocked(e.cfg(), app_may_release());
     rt.release_static_secret(APP, ROLE).unwrap();
     rt.release_static_secret(OTHER, ROLE).unwrap_err();
-    rt.release_static_secret(APP, "/db/app/missing").unwrap_err();
+    rt.release_static_secret(APP, "/db/app/missing")
+        .unwrap_err();
     rt.store_static_secret(ADMIN, APP, ROLE, pw()).unwrap();
     rt.verify_audit().unwrap();
     rt.shutdown_clean().unwrap();
@@ -278,7 +284,11 @@ fn every_store_and_release_is_audited_by_name_digest() {
     let releases = of(&records, AuditAction::SecretRelease);
     assert_eq!(releases.len(), 3);
     assert_eq!(
-        (releases[0].principal_uid, releases[0].outcome, releases[0].detail),
+        (
+            releases[0].principal_uid,
+            releases[0].outcome,
+            releases[0].detail
+        ),
         (APP, OUTCOME_ALLOWED_WEAK_PATH, digest)
     );
     assert_eq!(releases[1].principal_uid, OTHER);
@@ -302,7 +312,8 @@ fn the_password_never_reaches_a_file_audit_text_log_or_env() {
     // Refusal reasons.
     for r in [
         rt.release_static_secret(OTHER, ROLE).unwrap_err(),
-        rt.release_static_secret(APP, "/db/app/missing").unwrap_err(),
+        rt.release_static_secret(APP, "/db/app/missing")
+            .unwrap_err(),
     ] {
         assert!(!release_refusal_reason(&r).contains("SYNTHETIC"));
         assert!(!format!("{r:?}").contains("SYNTHETIC"));

@@ -4,19 +4,33 @@
 
 CCSD already implements `Ping`, `KeyCreate`, `KeyInspect`, and `KeySign` in `ccsd/crates/protocol` and `ccsd/crates/core/src/keys.rs`. Those key operations do not implement workload leases, provider proxies, activation binding, or container-log monitoring. These remain separate CCSD features with their own acceptance evidence. Since 25 October 2026 `ccsd-core` also has a library for typed policy, a hash-chained journal, a denial latch, session state with the ADR 0010 restart rule, and signed audit. It has no wire message, no lifecycle watcher, no activation receipt, no real provider adapter and no proxy, so no `ccsd-proxy` claim follows. It also holds the provider mint and revoke contract of ADR 0002 as a library (`ccsd-runtime-provider-adapter`), proven only against a local fake provider, with no GitHub or AWS wire adapter and no live provider evidence. The same library holds a software-sealed development vault with broker release bounded by that policy and those sessions, and a backup and restore path that starts a new store incarnation (`ccsd-runtime-secret-custody`). It is development-host evidence, labeled `software-sealed-development`, with no hardened, Tier 2 or operator-seal claim. The capability and refusal matrix is in `ccsd/docs/architecture.md`. Sessions are inactive until bound to principal, service, workload digest and activation nonce, and a bound session renews its 60-second local window under fresh liveness, the job deadline and a 20-second spacing rule (`ccsd-lease-for-workload`). That is also a library proven only against fixtures, with no lifecycle watcher, no activation receipt and no wire message. The request parser, per-request authorization, static-key broker path and five-second stream reauthorization of `ccsd-runtime-execution-proxy` are also libraries proven only against scripted fixtures and a fake upstream. They have no TLS, no socket, no network isolation and no real provider, so `ccsd-proxy` is still not offered.
 
-Until those features exist, an application may explicitly select today's `melt-cred` file-delivery mode. That record says `file`, names its exposure and expiry limitations, and makes no CCSD/P10 claim. An agent profile requiring proxy-only secrecy refuses rather than falling back to files. `credentials.mode: none` needs no credential service at all.
+Until those features exist, an application may explicitly select today's `melt-cred` file-delivery mode for credentials other than passwords. That record says `file`, names its exposure and expiry limitations, and makes no CCSD/P10 claim. A password never uses file mode: see "Passwords come from CCSD" below. An agent profile requiring proxy-only secrecy refuses rather than falling back to files. `credentials.mode: none` needs no credential service at all.
 
 ## Delivery modes and trust
 
-| Mode         | Workload receives                                       | Required guarantee                                                                                     |
-| ------------ | ------------------------------------------------------- | ------------------------------------------------------------------------------------------------------ |
-| `none`       | No credential handles or files                          | No implied credential access                                                                           |
-| `file`       | Authorized derivative/static bytes in a read-only mount | Explicit app policy and exposure record; copied bytes cannot be recalled by unmounting                 |
-| `ccsd-proxy` | Opaque session handle and a scoped Unix proxy endpoint  | No real key in agent-visible files, env, argv, transcripts, or requests; typed broker support required |
+| Mode         | Workload receives                                                         | Required guarantee                                                                                     |
+| ------------ | ------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------ |
+| `none`       | No credential handles or files                                            | No implied credential access                                                                           |
+| `file`       | Authorized derivative/static bytes in a read-only mount, never a password | Explicit app policy and exposure record; copied bytes cannot be recalled by unmounting                 |
+| `ccsd-proxy` | Opaque session handle and a scoped Unix proxy endpoint                    | No real key in agent-visible files, env, argv, transcripts, or requests; typed broker support required |
 
 A read-only file still exposes plaintext to its reader. File mode is unsuitable for CCSD P10 agent secrecy. Unsupported tools needing raw keys are refused in proxy mode. Tier 1 static keys stay inside the trusted broker; ceremonial operations follow CCSD's own policy and are not generic container mounts.
 
 The runtime is trusted with any file it mounts and any workload it can inspect or exec. It does not become a credential issuer, and it never fetches provider roots on a caller's behalf. CCSD remains the authorization authority; Melt/flowd orchestrate sessions. A dedicated CCSD lifecycle watcher may query fastenv's scoped attestation/snapshot interface without acquiring launch or exec authority.
+
+## Passwords come from CCSD
+
+Owner decision, 6 November 2026, in the owner's words: "passwords always come from credential managers. ccsd is our inhouse one." A password, such as a database role password, never comes from a file, a mount or the environment. The workload asks CCSD for it over CCSD's local socket. CCSD records the decision in `ccsd/docs/architecture.md` and specifies the messages in `ccsd/docs/adr/0012-released-static-secrets.md`.
+
+| Type | Message          | Sent by                | Body                                                    |
+| ---- | ---------------- | ---------------------- | ------------------------------------------------------- |
+| 58   | `SecretStore`    | an administrator       | `[owner_uid, path, secret]`; answered by `VaultVersion` |
+| 59   | `SecretRelease`  | the consuming workload | `[path]`                                                |
+| 60   | `SecretReleased` | CCSD                   | `[path, version, secret]`                               |
+
+CCSD stores the password encrypted in its vault for one owner UID. It releases it only to the connected peer whose kernel UID owns the entry and whom typed policy allows action `Release` for that exact path. A name in the request is never authority. Every store and release is audited by the digest of the name, never the value. A refusal names `unknown secret` or `unauthorized peer`. CCSD never writes the password to a file, the environment or a log.
+
+The workload still holds the password in memory, because a database client authenticates with it. This is the Tier 0 weak path of CCSD ADR 0008, not a `ccsd-proxy` claim. A typed database broker that keeps the password out of the client remains a future CCSD adapter. Melt's client side is the work of `melt-pg-from-config-file-only-password` and `melt-deploy-db-password-via-lease`.
 
 ## Activation protocol
 
