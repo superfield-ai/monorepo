@@ -764,7 +764,10 @@ impl ThrowawayServer {
 
     /// The domain directory the server enrolls deadlines under and its watchdog holds.
     pub fn watchdog_dir(&self) -> PathBuf {
-        self.root.join("state").join("state").join(crate::watchdog::DIR)
+        self.root
+            .join("state")
+            .join("state")
+            .join(crate::watchdog::DIR)
     }
 
     /// Start the domain watchdog as its own process, unless one this server started is running, and wait

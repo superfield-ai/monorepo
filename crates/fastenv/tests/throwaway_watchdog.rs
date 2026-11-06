@@ -242,7 +242,13 @@ fn create_and_prepare(
         ))
         .expect("create");
     succeeded(&created);
-    match c.submit(&envelope(request + 1, service, Some(1), None, Mutation::Prepare)) {
+    match c.submit(&envelope(
+        request + 1,
+        service,
+        Some(1),
+        None,
+        Mutation::Prepare,
+    )) {
         Ok(op) => Ok(IncarnationId::parse(
             succeeded(&op)["incarnation"]
                 .as_str()
@@ -261,7 +267,13 @@ fn activate(
     inc: &IncarnationId,
 ) -> u32 {
     let activated = c
-        .submit(&envelope(request, service, Some(1), Some(inc), Mutation::Activate))
+        .submit(&envelope(
+            request,
+            service,
+            Some(1),
+            Some(inc),
+            Mutation::Activate,
+        ))
         .expect("activate");
     succeeded(&activated)["pid"]
         .as_u64()
@@ -276,7 +288,8 @@ fn wait_outcome(s: &ThrowawayServer, inc: &IncarnationId, limit: Duration) -> Ou
         match s.server().deadlines().outcome(inc) {
             Ok(Some(o)) => return o,
             other if Instant::now() >= deadline => {
-                let log = std::fs::read_to_string(s.root().join("watchdog.log")).unwrap_or_default();
+                let log =
+                    std::fs::read_to_string(s.root().join("watchdog.log")).unwrap_or_default();
                 panic!("the watchdog never recorded the end of {inc}: {other:?}; its log: {log}")
             }
             _ => std::thread::sleep(Duration::from_millis(50)),
@@ -293,11 +306,15 @@ fn assert_watchdog_unavailable(r: &Refusal) {
 
 /// The throwaway server's watchdog is its own live process, and the server reads it as live.
 fn assert_watchdog_held(s: &ThrowawayServer) -> u32 {
-    let pid = s.watchdog_pid().expect("the throwaway server holds a watchdog");
+    let pid = s
+        .watchdog_pid()
+        .expect("the throwaway server holds a watchdog");
     assert_ne!(pid, std::process::id(), "the watchdog is its own process");
     assert!(alive(pid), "the watchdog {pid} runs");
     match s.server().deadlines().supervision() {
-        Supervision::Live { pid: live, .. } => assert_eq!(live, pid, "the server reads this watchdog"),
+        Supervision::Live { pid: live, .. } => {
+            assert_eq!(live, pid, "the server reads this watchdog")
+        }
         other => panic!("the server reads no live watchdog: {other:?}"),
     }
     pid
@@ -309,7 +326,9 @@ fn a_timed_job_is_admitted_and_ended_at_its_deadline_then_refused_once_the_watch
         return;
     };
     let dog = assert_watchdog_held(&s);
-    let token = s.enroll_self(PRINCIPAL, &grant()).expect("enroll this process");
+    let token = s
+        .enroll_self(PRINCIPAL, &grant())
+        .expect("enroll this process");
     let c = connect(&s, &token);
 
     // Admitted: the deadline is enrolled and acknowledged before the job may run.
@@ -339,7 +358,10 @@ fn a_timed_job_is_admitted_and_ended_at_its_deadline_then_refused_once_the_watch
 
     // The watchdog dies. Timed-job admission closes, by field and capability.
     assert_eq!(s.stop_watchdog(), Some(dog));
-    assert!(gone_within(dog, Duration::from_secs(5)), "the watchdog {dog} is gone");
+    assert!(
+        gone_within(dog, Duration::from_secs(5)),
+        "the watchdog {dog} is gone"
+    );
     let refused = create_and_prepare(&c, 10, SERVICES[1], DEADLINE_SECS)
         .expect_err("a timed job with no live watchdog must be refused");
     assert_watchdog_unavailable(&refused);
@@ -351,15 +373,23 @@ fn losing_the_watchdog_under_a_running_timed_job_never_reads_as_a_met_deadline()
         return;
     };
     let dog = assert_watchdog_held(&s);
-    let token = s.enroll_self(PRINCIPAL, &grant()).expect("enroll this process");
+    let token = s
+        .enroll_self(PRINCIPAL, &grant())
+        .expect("enroll this process");
     let c = connect(&s, &token);
     let inc = create_and_prepare(&c, 1, SERVICES[2], 300).expect("admit a timed job");
     let pid = activate(&c, 3, SERVICES[2], &inc);
 
     s.stop_watchdog();
-    assert!(gone_within(dog, Duration::from_secs(5)), "the watchdog {dog} is gone");
+    assert!(
+        gone_within(dog, Duration::from_secs(5)),
+        "the watchdog {dog} is gone"
+    );
     // The loss alone ends nothing, and the admitted deadline reads unavailable, never met.
-    assert!(alive(pid), "losing the watchdog does not by itself end a running job");
+    assert!(
+        alive(pid),
+        "losing the watchdog does not by itself end a running job"
+    );
     match s.server().deadlines().observation(&inc) {
         WatchdogObservation::Unavailable { reason } => {
             assert!(reason.contains("watchdog"), "{reason}")
@@ -393,9 +423,14 @@ fn losing_the_watchdog_under_a_running_timed_job_never_reads_as_a_met_deadline()
 
     // A new generation takes the domain, and timed jobs are admitted again.
     let epoch = s.start_watchdog().expect("start the next watchdog");
-    assert!(epoch >= 2, "the next watchdog takes a new epoch, got {epoch}");
+    assert!(
+        epoch >= 2,
+        "the next watchdog takes a new epoch, got {epoch}"
+    );
     // The restarted server has its own authority, so this process is enrolled again.
-    let token = s.enroll_self(PRINCIPAL, &grant()).expect("enroll this process again");
+    let token = s
+        .enroll_self(PRINCIPAL, &grant())
+        .expect("enroll this process again");
     let c = connect(&s, &token);
     let inc = create_and_prepare(&c, 20, SERVICES[3], 300)
         .unwrap_or_else(|r| panic!("a timed job under the new watchdog was refused: {r}"));
@@ -416,7 +451,9 @@ fn defeat_a_timed_job_is_admitted_with_no_live_watchdog() {
     };
     assert_watchdog_held(&s);
     s.stop_watchdog();
-    let token = s.enroll_self(PRINCIPAL, &grant()).expect("enroll this process");
+    let token = s
+        .enroll_self(PRINCIPAL, &grant())
+        .expect("enroll this process");
     let c = connect(&s, &token);
     // With the admission check dropped, the refusal the first test asserts does not happen.
     let admitted = create_and_prepare(&c, 1, SERVICES[3], DEADLINE_SECS);
