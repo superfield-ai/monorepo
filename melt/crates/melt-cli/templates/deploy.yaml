@@ -44,7 +44,7 @@ jobs:
     network: host
     timeout_secs: 300
     # The admin role, through its own CCSD Postgres broker. melt deploy sets MELT_DB_* from this block.
-    database: { role: postgres, name: superfield_app, endpoint: /var/lib/ccsd/__NAME__/pg/seed }
+    database: { role: postgres, name: superfield_app, endpoint: /var/lib/ccsd/__NAME__/pg/seed, socket: 5432 }
 services:
   - name: postgres
     after: initdb
@@ -81,7 +81,7 @@ services:
     secrets:
       kms-keys: /etc/__NAME__/host/kms/master.keys
     # The app_rw role, through its own CCSD Postgres broker. melt deploy sets MELT_DB_* from this block.
-    database: { role: app_rw, name: superfield_app, endpoint: /var/lib/ccsd/__NAME__/pg/server }
+    database: { role: app_rw, name: superfield_app, endpoint: /var/lib/ccsd/__NAME__/pg/server, socket: 5432 }
     health: { kind: http, port: 8080, path: /health, deadline_secs: 60 }
   - name: worker
     after: server

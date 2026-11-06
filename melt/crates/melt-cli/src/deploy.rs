@@ -228,7 +228,9 @@ fn parse_database(what: &str, v: &Value) -> Result<DatabaseSpec, String> {
                     "{what}: database endpoint must not be under {SECRETS_TARGET}"
                 ));
             }
-            let socket = port_of(&mut f, "socket")?.unwrap_or(5432);
+            // Required: the number is part of the broker's socket name, so the spec states it.
+            let socket = port_of(&mut f, "socket")?
+                .ok_or_else(|| format!("{what} database: socket is required"))?;
             let c = DbCredentials::Broker { endpoint, socket };
             let path = c.socket_path().expect("a broker has a socket");
             if path.as_os_str().len() > MAX_SOCKET_PATH {
@@ -3710,12 +3712,12 @@ mod tests {
         assert_eq!(mounts[0].source, PathBuf::from(format!("{EP}/web")));
         assert_eq!(mounts[0].target, format!("{EP}/web"));
         assert!(mounts[0].read_only);
-        // The socket number defaults to 5432, the number in the socket's name, which opens no TCP port.
-        let d = one(&format!(
+        // The socket number is required: it is part of the socket's name, and it opens no TCP port.
+        let e = one(&format!(
             "    database: {{role: app_rw, name: superfield_app, endpoint: {EP}/web}}\n"
         ))
-        .unwrap();
-        assert_eq!(d.env["MELT_DB_PORT"], "5432");
+        .unwrap_err();
+        assert!(e.contains("socket is required"), "{e}");
         // The block counts in the fingerprint through its settings, so another role redeploys the service.
         let other = one(&format!(
             "    database: {{role: audit_w, name: superfield_app, endpoint: {EP}/web, socket: 6543}}\n"
@@ -3732,7 +3734,7 @@ mod tests {
         assert!(e.contains("never comes from a file"), "{e}");
         for key in DB_ENV_KEYS {
             let e = one(&format!(
-                "    env: {{{key}: x}}\n    database: {{role: app_rw, name: app, endpoint: {EP}/web}}\n"
+                "    env: {{{key}: x}}\n    database: {{role: app_rw, name: app, endpoint: {EP}/web, socket: 6543}}\n"
             ))
             .unwrap_err();
             assert!(e.contains(&format!("{key} is set by melt deploy")), "{e}");
@@ -3745,7 +3747,7 @@ mod tests {
             (format!("{{role: app_rw, name: app, endpoint: {EP}, socket: 0}}"), "socket must be from 1"),
             (format!("{{role: App, name: app, endpoint: {EP}}}"), "database role"),
             (format!("{{role: app_rw, name: 'a;b', endpoint: {EP}}}"), "database name"),
-            (format!("{{role: app_rw, name: app, endpoint: {EP}, password_file: /x}}"), "unknown field password_file"),
+            (format!("{{role: app_rw, name: app, endpoint: {EP}, socket: 6543, password_file: /x}}"), "unknown field password_file"),
             (format!("{{role: app_rw, name: app, credentials: file, endpoint: {EP}}}"), "A password never comes from a file"),
             (format!("{{role: app_rw, name: app, endpoint: {EP}, host: 127.0.0.1}}"), "host and port are for ccsd-env-lower-security"),
             ("{role: app_rw, name: app, credentials: ccsd-env-lower-security, host: 127.0.0.1}".into(), "port is required"),
@@ -3757,7 +3759,7 @@ mod tests {
         }
         let long = format!("/{}", "d".repeat(100));
         let e = one(&format!(
-            "    database: {{role: app_rw, name: app, endpoint: {long}}}\n"
+            "    database: {{role: app_rw, name: app, endpoint: {long}, socket: 6543}}\n"
         ))
         .unwrap_err();
         assert!(e.contains("longer than 107 bytes"), "{e}");
@@ -3766,7 +3768,7 @@ mod tests {
     #[test]
     fn two_workloads_never_share_a_broker_endpoint_and_the_native_provider_maps_none() {
         let text = format!(
-            "release: r1\nruntime:\n  root: /var/lib/melt\n  cgroup: /sys/fs/cgroup/melt\njobs:\n  - name: seed\n    image: registry.example/web:1@{DIGEST}\n    database: {{role: postgres, name: app, endpoint: {EP}/x}}\nservices:\n  - name: web\n    image: registry.example/web:1@{DIGEST}\n    health: {{kind: http, port: 8080, path: /healthz}}\n    database: {{role: app_rw, name: app, endpoint: {EP}/x}}\n"
+            "release: r1\nruntime:\n  root: /var/lib/melt\n  cgroup: /sys/fs/cgroup/melt\njobs:\n  - name: seed\n    image: registry.example/web:1@{DIGEST}\n    database: {{role: postgres, name: app, endpoint: {EP}/x, socket: 6543}}\nservices:\n  - name: web\n    image: registry.example/web:1@{DIGEST}\n    health: {{kind: http, port: 8080, path: /healthz}}\n    database: {{role: app_rw, name: app, endpoint: {EP}/x, socket: 6543}}\n"
         );
         let e = Spec::parse(&text).unwrap_err();
         assert!(

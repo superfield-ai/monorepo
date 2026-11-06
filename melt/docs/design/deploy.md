@@ -186,7 +186,7 @@ A database password never reaches a workload through a file, a mount or an envir
 ```yaml
 jobs:
   - name: seed
-    database: { role: postgres, name: superfield_app, endpoint: /var/lib/ccsd/app/pg/seed }
+    database: { role: postgres, name: superfield_app, endpoint: /var/lib/ccsd/app/pg/seed, socket: 5432 }
 services:
   - name: server
     database: { role: app_rw, name: superfield_app, endpoint: /var/lib/ccsd/app/pg/server, socket: 5432 }
@@ -194,7 +194,7 @@ services:
     database: { role: analytics_w, name: superfield_analytics, credentials: ccsd-env-lower-security, host: 127.0.0.1, port: 5432 }
 ```
 
-**The broker, the default** (`credentials: ccsd-broker`, or no `credentials`). `endpoint` is the directory of the workload's own CCSD Postgres broker socket, `<endpoint>/.s.PGSQL.<socket>` (ccsd ADR 0013). `socket` is the number in that name, 5432 when left out. It opens no TCP port. `melt deploy`:
+**The broker, the default** (`credentials: ccsd-broker`, or no `credentials`). `endpoint` is the directory of the workload's own CCSD Postgres broker socket, `<endpoint>/.s.PGSQL.<socket>` (ccsd ADR 0013). `socket` is the number in that name, and it is required. It opens no TCP port. `melt deploy`:
 
 - sets `MELT_DB_CREDENTIALS=ccsd-broker`, `MELT_DB_HOST=<endpoint>`, `MELT_DB_PORT=<socket>`, `MELT_DB_USER=<role>` and `MELT_DB_NAME=<name>`;
 - mounts that one endpoint directory, read-only, at its own path. The unprivileged tier does not translate a socket path, so the workload dials the host path on every tier. Connecting to a socket on a read-only mount works;
