@@ -451,6 +451,11 @@ impl<S: LifecycleSource> Watcher<S> {
         }
     }
 
+    /// The lifecycle source this watcher reads. Read-only.
+    pub fn source(&self) -> &S {
+        &self.source
+    }
+
     fn enrolled(&self) -> bool {
         self.source.peer() == self.enrollment.pinned_peer
     }

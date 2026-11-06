@@ -35,6 +35,7 @@ pub mod binding;
 pub mod broker;
 pub mod codec;
 pub mod daemon;
+pub mod fastenv_source;
 pub mod journal;
 pub mod keys;
 pub mod latch;
