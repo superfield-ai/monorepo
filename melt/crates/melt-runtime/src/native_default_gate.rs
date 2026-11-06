@@ -108,10 +108,27 @@ pub const REQUIRED_CONSUMERS: &[&str] = &[
     "melt-typical-app-profile",
 ];
 
-/// The run of the typical app profile against the real fastenv server, when one was recorded: the evidence
-/// line `melt-cli/tests/native_typical_real.rs` printed. `None` until a host that can start the real server ran
-/// it. Only a recorded run adds a `RealAdvisory` proof to the row.
-pub const TYPICAL_REAL_RUN: Option<&str> = None;
+/// One recorded run of the typical app profile against the real fastenv server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RealRun {
+    /// The day it ran, `YYYY-MM-DD`.
+    pub date: &'static str,
+    /// The commit it ran at. The proof's base is this commit, never [`EVIDENCE_BASE`], so a run on another
+    /// commit than the cutover base is refused as stale.
+    pub commit: &'static str,
+    /// The evidence line `melt-cli/tests/native_typical_real.rs` printed.
+    pub evidence: &'static str,
+}
+
+/// The run of the typical app profile against the real fastenv server, when one was recorded. Only a recorded
+/// run adds a `RealAdvisory` proof to the row. Recorded on the developer host, advisory: all eight steps of
+/// `native_typical_real.rs` ran, with the installed `/usr/local/libexec/fastenv/fastenv-ns` on the throwaway
+/// rootless server (feature `melt-native-typical-real-run-on-host`, `docs/design/deploy.md`).
+pub const TYPICAL_REAL_RUN: Option<RealRun> = Some(RealRun {
+    date: "2026-11-06",
+    commit: "ecd01508",
+    evidence: "RealAdvisory on ecd01508: melt deploy of the typical profile on fastenv-native (throwaway server, fastenv-ns /usr/local/libexec/fastenv/fastenv-ns)",
+});
 
 /// The commit the recorded test files exist at. The gate does not rerun them.
 pub const EVIDENCE_BASE: &str = "5bf421f1";
@@ -156,8 +173,8 @@ impl DeliveryDeclared {
 /// always launches through `NsHold` (`wire_serve::launcher_for`), whose `delivers_env()` is true on every
 /// installed fastenv-ns, so the server declares `incarnation_env` (merge of
 /// `fastenv-server-delivers-job-env-and-files`). File delivery is declared by no capability field, so
-/// `file-delivery` stays. No real server ran for this record: the declaration is read from the code, and the
-/// real-server run of the typical profile stays outstanding ([`TYPICAL_REAL_RUN`]).
+/// `file-delivery` stays. The declaration is read from the code. The real-server run of the typical profile
+/// ([`TYPICAL_REAL_RUN`]) saw the server declare it.
 pub const NATIVE_DELIVERY: DeliveryDeclared = DeliveryDeclared {
     env: true,
     files: false,
@@ -580,7 +597,13 @@ fn typical_app_profile(
         proof(Provider::Native, Assurance, Tier::Unit, "native_provider.rs: every_unsupported_field_of_the_typical_profile_is_refused_at_once_with_no_mutation"),
     ];
     if let Some(run) = TYPICAL_REAL_RUN {
-        proofs.push(proof(Provider::Native, UsefulWork, Tier::RealAdvisory, run));
+        proofs.push(Proof {
+            provider: Provider::Native,
+            kind: UsefulWork,
+            tier: Tier::RealAdvisory,
+            base: run.commit.into(),
+            evidence: format!("{} ({})", run.evidence, run.date),
+        });
     }
     Consumer {
         id: "melt-typical-app-profile".into(),
@@ -876,14 +899,29 @@ mod tests {
         };
         let mut i = today_for(&all);
         i.owner_decision_recorded = true;
-        // No delivery gap is left, and every typical proof is still Fixture or Unit.
+        // No delivery gap is left. Every typical proof but the real run's useful work is still Fixture or Unit,
+        // and the real run's proof is on its own commit, not the cutover base.
         let v = evaluate(&i);
         let typical: Vec<&Refusal> = v
             .refusals
             .iter()
             .filter(|r| matches!(r, Refusal::WeakerTier { consumer, .. } if consumer == "melt-typical-app-profile"))
             .collect();
-        assert_eq!(typical.len(), 4, "{:?}", v.refusals);
+        assert_eq!(typical.len(), 3, "{:?}", v.refusals);
+        assert!(!typical.iter().any(|r| matches!(
+            r,
+            Refusal::WeakerTier {
+                kind: ProofKind::UsefulWork,
+                ..
+            }
+        )));
+        let run = TYPICAL_REAL_RUN.expect("the real run is recorded");
+        assert!(v.refusals.contains(&Refusal::StaleBase {
+            consumer: "melt-typical-app-profile".into(),
+            kind: ProofKind::UsefulWork,
+            proof_base: run.commit.into(),
+            cutover_base: EVIDENCE_BASE.into(),
+        }));
         assert!(typical.iter().any(|r| matches!(
             r,
             Refusal::WeakerTier {

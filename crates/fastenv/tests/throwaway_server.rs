@@ -27,14 +27,19 @@ fn scratch(name: &str) -> PathBuf {
     d
 }
 
-/// A stand-in fastenv-ns that answers `features` with `listed`.
+/// A stand-in fastenv-ns that answers `features` with `listed`. A child `sh` writes it, so this process
+/// never holds a write descriptor on it. A test that writes it in-process races every other test thread's
+/// fork: the forked child inherits the open descriptor until its own exec, and running the stand-in then
+/// fails `ETXTBSY` (seen in a full `cargo test -p fastenv` run on a loaded host).
 fn fake_launcher(dir: &Path, listed: &str) -> PathBuf {
     let p = dir.join("fastenv-ns");
-    std::fs::write(
-        &p,
-        format!("#!/bin/sh\n[ \"$1\" = features ] && echo '{listed}' && exit 0\nexit 2\n"),
-    )
-    .unwrap();
+    let body = format!("#!/bin/sh\n[ \"$1\" = features ] && echo '{listed}' && exit 0\nexit 2\n");
+    let st = std::process::Command::new("/bin/sh")
+        .args(["-c", "printf '%s' \"$1\" > \"$2\"", "sh", &body])
+        .arg(&p)
+        .status()
+        .unwrap();
+    assert!(st.success(), "write {}: {st}", p.display());
     std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
     p
 }
