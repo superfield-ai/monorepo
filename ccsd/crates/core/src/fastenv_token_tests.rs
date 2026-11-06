@@ -81,13 +81,24 @@ fn a_token_that_grants_more_than_the_three_ops_is_refused_by_name() {
     assert_eq!(ok.exp_ms, 2_000);
     assert_eq!(
         ok.ops,
-        WATCHER_OPS.iter().map(|s| s.to_string()).collect::<BTreeSet<_>>()
+        WATCHER_OPS
+            .iter()
+            .map(|s| s.to_string())
+            .collect::<BTreeSet<_>>()
     );
 
     let mut g = watcher_grant();
     g["ops"] = json!(["attest", "exec"]);
     wider(&claims(g), "\"exec\"");
-    for f in ["deployments", "services", "images", "endpoints", "mounts", "tiers", "profiles"] {
+    for f in [
+        "deployments",
+        "services",
+        "images",
+        "endpoints",
+        "mounts",
+        "tiers",
+        "profiles",
+    ] {
         let mut g = watcher_grant();
         g[f] = json!(["x"]);
         wider(&claims(g), f);
@@ -109,7 +120,10 @@ fn a_token_that_grants_more_than_the_three_ops_is_refused_by_name() {
     for t in [
         "a-token".to_owned(),
         "fgt1.gen.zz.00".to_owned(),
-        format!("fgt2.gen.{}.00", hex::encode(claims(watcher_grant()).to_string())),
+        format!(
+            "fgt2.gen.{}.00",
+            hex::encode(claims(watcher_grant()).to_string())
+        ),
         crafted(&json!({"grant": watcher_grant()})),
         crafted(&claims(json!({"ops": []}))),
     ] {
@@ -278,9 +292,16 @@ fn a_token_issued_to_this_process_after_start_is_adopted_on_the_next_reread() {
     );
     assert!(r.reads());
     let log = r.lines.lock().unwrap().join("\n");
-    assert_eq!(log.matches("adopted the new watcher token").count(), 2, "{log}");
+    assert_eq!(
+        log.matches("adopted the new watcher token").count(),
+        2,
+        "{log}"
+    );
     assert!(!log.contains(t.token.expose()), "a token was logged: {log}");
-    assert!(!log.contains(t2.token.expose()), "a token was logged: {log}");
+    assert!(
+        !log.contains(t2.token.expose()),
+        "a token was logged: {log}"
+    );
 }
 
 #[test]
@@ -306,8 +327,15 @@ fn a_token_issued_to_another_process_is_refused_and_the_current_one_kept() {
         ),
         other => panic!("a token issued to another process was {other:?}"),
     }
-    assert_eq!(f.current_exp_ms(), Some(mine.expires_ms), "the current token was replaced");
-    assert!(!r.reads(), "fastenv still admits ccsd's replaced enrollment");
+    assert_eq!(
+        f.current_exp_ms(),
+        Some(mine.expires_ms),
+        "the current token was replaced"
+    );
+    assert!(
+        !r.reads(),
+        "fastenv still admits ccsd's replaced enrollment"
+    );
     // Judged once: the next tick does not present it again.
     assert_eq!(r.tick(&mut f), Reread::Unchanged);
 
@@ -417,7 +445,11 @@ fn ended_is_logged_once_when_no_newer_token_comes() {
         assert_eq!(f.tick(&r.source, t.expires_ms + 1, &log), Reread::Unchanged);
     }
     let lines = r.lines.lock().unwrap().join("\n");
-    assert_eq!(lines.matches("the watcher token ended").count(), 1, "{lines}");
+    assert_eq!(
+        lines.matches("the watcher token ended").count(),
+        1,
+        "{lines}"
+    );
 }
 
 // ---- enrollment ----------------------------------------------------------------
