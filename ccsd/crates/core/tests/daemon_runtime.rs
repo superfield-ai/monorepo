@@ -24,6 +24,18 @@
 //!   the secret messages (ADR 0012) on a created store, then on the same
 //!   store reopened with its ID after a clean shutdown.
 //! - `a_missing_or_invalid_configuration_refuses_to_start_by_name`.
+//! - `the_daemon_starts_the_broker_of_a_bound_workload_and_restarts_it_when_killed`:
+//!   ccsd with `--pg-workload` starts no broker until `ccsd-ctl session bind`
+//!   binds the workload's session, then starts the real `ccsd-pg-broker` as
+//!   the broker UID on that session. The workload queries through it. The
+//!   broker is killed, ccsd starts it again on the same session, and the
+//!   workload queries again. Stopping ccsd stops the broker.
+//! - `defeat_run_without_a_configured_workload_no_broker_serves_the_bound_session`:
+//!   the same bind without `--pg-workload`. No broker starts, so the restart
+//!   test's endpoint never appears.
+//! - `a_broker_under_another_uid_without_the_capabilities_refuses_to_start_by_name`:
+//!   a workload whose broker UID is not this process's, with no `CAP_SETUID`
+//!   or `CAP_SETGID`, refuses to start naming both, before any store exists.
 
 use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -301,10 +313,55 @@ struct Deployment {
 }
 
 fn deploy(with_broker_uid: bool) -> Deployment {
-    let uid = me().to_string();
     let store = private_dir();
     let sock_dir = private_dir();
     let endpoint_dir = private_dir();
+    let ccsd = provision(&store, &sock_dir, with_broker_uid, &[]);
+    let session = match ccsd.ok(Message::SessionPrepare {
+        service_id: SERVICE,
+        incarnation_id: INCARNATION,
+        nonce: NONCE,
+        digest: DIGEST,
+        job_deadline: None,
+        path: PATH.into(),
+        tier: 1,
+        assurance: 0,
+        local_lifetime_secs: 60,
+        upstream_lifetime_secs: None,
+        scopes: vec![SCOPE.into()],
+        destination: Some(upstream()),
+        delivery_mode: DeliveryMode::CcsdProxy as u8,
+    }) {
+        Message::SessionPrepared { session_id } => session_id,
+        other => panic!("prepare: {other:?}"),
+    };
+    ccsd.ok(Message::SessionBind {
+        session_id: session,
+        service_id: SERVICE,
+        incarnation_id: INCARNATION,
+        nonce: NONCE,
+        digest: DIGEST,
+        observed_at: now(),
+    });
+    Deployment {
+        store,
+        _sock_dir: sock_dir,
+        endpoint_dir,
+        ccsd,
+        session,
+    }
+}
+
+/// Starts ccsd on a created store with `extra` flags, applies a policy that
+/// lets this process's UID reach the database through a broker, and imports
+/// the password for it.
+fn provision(
+    store: &tempfile::TempDir,
+    sock_dir: &tempfile::TempDir,
+    with_broker_uid: bool,
+    extra: &[String],
+) -> Ccsd {
+    let uid = me().to_string();
     let mut args: Vec<String> = vec![
         "--allow-uid".into(),
         uid.clone(),
@@ -319,6 +376,7 @@ fn deploy(with_broker_uid: bool) -> Deployment {
     if with_broker_uid {
         args.extend(["--pg-broker".into(), format!("{uid}={PROVIDER}")]);
     }
+    args.extend(extra.iter().cloned());
     let ccsd = Ccsd::start(&sock_dir.path().join("core.sock"), &args);
     let store_id = ccsd.created_store_id();
 
@@ -359,39 +417,7 @@ fn deploy(with_broker_uid: bool) -> Deployment {
         provider: PROVIDER.into(),
         material: pg().password.as_bytes().to_vec(),
     });
-    let session = match ccsd.ok(Message::SessionPrepare {
-        service_id: SERVICE,
-        incarnation_id: INCARNATION,
-        nonce: NONCE,
-        digest: DIGEST,
-        job_deadline: None,
-        path: PATH.into(),
-        tier: 1,
-        assurance: 0,
-        local_lifetime_secs: 60,
-        upstream_lifetime_secs: None,
-        scopes: vec![SCOPE.into()],
-        destination: Some(upstream()),
-        delivery_mode: DeliveryMode::CcsdProxy as u8,
-    }) {
-        Message::SessionPrepared { session_id } => session_id,
-        other => panic!("prepare: {other:?}"),
-    };
-    ccsd.ok(Message::SessionBind {
-        session_id: session,
-        service_id: SERVICE,
-        incarnation_id: INCARNATION,
-        nonce: NONCE,
-        digest: DIGEST,
-        observed_at: now(),
-    });
-    Deployment {
-        store,
-        _sock_dir: sock_dir,
-        endpoint_dir,
-        ccsd,
-        session,
-    }
+    ccsd
 }
 
 impl Deployment {
@@ -1045,5 +1071,255 @@ fn a_missing_or_invalid_configuration_refuses_to_start_by_name() {
     refused(
         &["--store", &s, "--store-id", &hex(&wrong)],
         "--store-id does not name the store",
+    );
+}
+
+// ---- the broker the daemon supervises (ADR 0013, "Broker supervision") ------
+
+/// The endpoint number of the supervised broker. A socket name only.
+const SUPERVISED_NUMBER: u16 = 6548;
+const WORKLOAD: &str = "app";
+
+/// A `--pg-workload` file for [`WORKLOAD`] in `dir`, served at `endpoint_dir`.
+fn workload_file(dir: &Path, endpoint_dir: &Path, broker_uid: u32) -> PathBuf {
+    let f = dir.join(format!("workload-{broker_uid}.json"));
+    let body = serde_json::json!({
+        "workload": WORKLOAD,
+        "workload_uid": me(),
+        "broker_uid": broker_uid,
+        "broker_gid": broker_uid,
+        "socket_dir": endpoint_dir,
+        "socket_number": SUPERVISED_NUMBER,
+        "upstream": upstream(),
+        "path": PATH,
+        "database": DATABASE,
+        "role": ROLE,
+        "scopes": [SCOPE],
+    });
+    std::fs::write(&f, body.to_string()).unwrap();
+    f
+}
+
+/// `ccsd-ctl session bind` for [`WORKLOAD`], as this test's UID, the
+/// administrator. Returns the session ID.
+fn ctl_bind(socket: &Path) -> [u8; 16] {
+    let out = Command::new(env!("CARGO_BIN_EXE_ccsd-ctl"))
+        .arg("--socket")
+        .arg(socket)
+        .args(["session", "bind", "--workload", WORKLOAD])
+        .args(["--uid", &me().to_string(), "--path", PATH])
+        .args(["--destination", &upstream(), "--scope", SCOPE])
+        .args(["--digest", &format!("sha256:{}", hex(&DIGEST))])
+        .env_clear()
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(
+        out.status.success(),
+        "session bind: {text}{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let words: Vec<&str> = text.split_whitespace().collect();
+    match words.as_slice() {
+        ["--session-id", s, "--incarnation-id", _] => unhex16(s),
+        other => panic!("unexpected bind output {other:?}"),
+    }
+}
+
+/// The pid of start number `n` of the supervised broker, from ccsd's log.
+fn supervised_pid(ccsd: &Ccsd, n: u64) -> u32 {
+    let want = format!("start {n} session");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let err = ccsd.stderr();
+        if let Some(line) = err
+            .lines()
+            .find(|l| l.contains("started ccsd-pg-broker") && l.contains(&want))
+        {
+            let words: Vec<&str> = line.split_whitespace().collect();
+            let i = words.iter().position(|w| *w == "pid").unwrap();
+            return words[i + 1].parse().unwrap();
+        }
+        assert!(
+            Instant::now() < deadline,
+            "ccsd never logged broker start {n}: {err}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Connects through `endpoint` until the broker serves, and queries.
+fn connect_when_served(endpoint: &Path) -> Client {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        match Client::connect(endpoint) {
+            Ok(c) => return c,
+            Err(e) => assert!(
+                Instant::now() < deadline,
+                "the supervised broker never served: {e}"
+            ),
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+fn alive(pid: u32) -> bool {
+    // SAFETY: signal 0 only checks that the pid exists.
+    unsafe { libc::kill(pid as i32, 0) == 0 }
+}
+
+#[test]
+fn the_daemon_starts_the_broker_of_a_bound_workload_and_restarts_it_when_killed() {
+    let store = private_dir();
+    let sock_dir = private_dir();
+    let endpoint_dir = private_dir();
+    let conf = private_dir();
+    let file = workload_file(conf.path(), endpoint_dir.path(), me());
+    let ccsd = provision(
+        &store,
+        &sock_dir,
+        true,
+        &[
+            "--pg-workload".into(),
+            file.display().to_string(),
+            "--pg-broker-bin".into(),
+            env!("CARGO_BIN_EXE_ccsd-pg-broker").into(),
+        ],
+    );
+    let endpoint = endpoint_dir
+        .path()
+        .join(format!(".s.PGSQL.{SUPERVISED_NUMBER}"));
+
+    // No session, no broker: a broker instance serves one bound session.
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(!endpoint.exists(), "a broker started before any bind");
+    assert!(!ccsd.stderr().contains("started ccsd-pg-broker"));
+
+    // The operator binds the workload's session. The daemon starts its broker
+    // as the configured broker UID, and the workload queries as the role.
+    let session = ctl_bind(&ccsd.socket);
+    let first = supervised_pid(&ccsd, 1);
+    let status = std::fs::read_to_string(format!("/proc/{first}/status")).unwrap();
+    let uid_line = status.lines().find(|l| l.starts_with("Uid:")).unwrap();
+    assert!(
+        uid_line
+            .split_whitespace()
+            .skip(1)
+            .all(|u| u == me().to_string()),
+        "the broker runs as the broker UID: {uid_line}"
+    );
+    let cmdline = std::fs::read(format!("/proc/{first}/cmdline")).unwrap();
+    assert!(
+        contains(&cmdline, hex(&session).as_bytes()),
+        "the broker serves the bound session"
+    );
+    let mut c = connect_when_served(&endpoint);
+    assert_eq!(
+        c.query("select current_user").unwrap(),
+        vec![ROLE.to_string()]
+    );
+
+    // The broker dies. The daemon starts it again on the same session, the
+    // dead endpoint is reused, and a new connection queries again.
+    // SAFETY: SIGKILL to the broker ccsd logged it started for this test.
+    unsafe { libc::kill(first as i32, libc::SIGKILL) };
+    assert!(
+        c.query("select 1").is_err(),
+        "the killed broker still relayed"
+    );
+    let second = supervised_pid(&ccsd, 2);
+    assert_ne!(first, second);
+    let mut c = connect_when_served(&endpoint);
+    assert_eq!(
+        c.query("select current_user").unwrap(),
+        vec![ROLE.to_string()]
+    );
+    assert_eq!(allowed(store.path(), AuditAction::DbConnect), 2);
+    drop(c);
+
+    // Stopping ccsd stops its broker first, and the store closes cleanly.
+    let out = ccsd.stop();
+    assert!(
+        out.contains("exited") && out.contains("restarting"),
+        "{out}"
+    );
+    assert!(out.contains("store closed cleanly"), "{out}");
+    assert!(!alive(second), "the broker outlived ccsd");
+    assert!(!endpoint.exists(), "the stopped broker left its endpoint");
+    assert!(!contains(out.as_bytes(), pg().password.as_bytes()));
+}
+
+#[test]
+fn defeat_run_without_a_configured_workload_no_broker_serves_the_bound_session() {
+    let store = private_dir();
+    let sock_dir = private_dir();
+    let endpoint_dir = private_dir();
+    // The same daemon, policy, password and bind as above, without
+    // `--pg-workload`: nothing starts a broker, so the workload has no endpoint.
+    let ccsd = provision(&store, &sock_dir, true, &[]);
+    ctl_bind(&ccsd.socket);
+    std::thread::sleep(Duration::from_secs(2));
+    let endpoint = endpoint_dir
+        .path()
+        .join(format!(".s.PGSQL.{SUPERVISED_NUMBER}"));
+    assert!(!endpoint.exists());
+    assert!(Client::connect(&endpoint).is_err());
+    assert!(!ccsd.stderr().contains("started ccsd-pg-broker"));
+    ccsd.stop();
+}
+
+#[test]
+fn a_broker_under_another_uid_without_the_capabilities_refuses_to_start_by_name() {
+    let uid = me().to_string();
+    let other = if me() == 4242 { 4243 } else { 4242 };
+    let sock_dir = private_dir();
+    let socket = sock_dir.path().join("core.sock");
+    let store = private_dir();
+    let endpoint_dir = private_dir();
+    let conf = private_dir();
+    let args = |file: &Path, pg_broker: u32| -> Vec<String> {
+        vec![
+            "--socket".into(),
+            socket.display().to_string(),
+            "--allow-uid".into(),
+            uid.clone(),
+            "--allow-uid".into(),
+            other.to_string(),
+            "--store".into(),
+            store.path().display().to_string(),
+            "--create-store".into(),
+            "--pg-broker".into(),
+            format!("{pg_broker}={PROVIDER}"),
+            "--pg-workload".into(),
+            file.display().to_string(),
+        ]
+    };
+    // Its broker UID must be a configured broker.
+    let mine = workload_file(conf.path(), endpoint_dir.path(), me());
+    let (code, err) = ccsd_refused(&args(&mine, other));
+    assert_eq!(code, Some(2), "{err}");
+    assert!(err.contains("is not a --pg-broker UID"), "{err}");
+
+    // A broker UID this process is not, and no CAP_SETUID or CAP_SETGID: the
+    // daemon names what the operator must provision, and touches no store.
+    let theirs = workload_file(conf.path(), endpoint_dir.path(), other);
+    let (code, err) = ccsd_refused(&args(&theirs, other));
+    assert_eq!(code, Some(2), "{err}");
+    for word in [
+        "--pg-workload",
+        "CAP_SETUID",
+        "CAP_SETGID",
+        &other.to_string(),
+    ] {
+        assert!(
+            err.contains(word),
+            "the refusal does not name {word}: {err}"
+        );
+    }
+    assert!(!socket.exists(), "the refused daemon bound its socket");
+    assert!(
+        std::fs::read_dir(store.path()).unwrap().next().is_none(),
+        "the refused daemon created a store"
     );
 }

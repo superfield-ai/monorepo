@@ -119,10 +119,22 @@ fn the_matrix_names_the_typical_profile_with_its_mapping_gaps_closed_and_its_tie
         out.contains("native delivery declared: env true, files false, incarnation_env true"),
         "{out}"
     );
-    // No real-server run is recorded, so its best native tier is Fixture or Unit.
-    assert!(TYPICAL_REAL_RUN.is_none());
-    assert!(row
+    // The real-server run is recorded with its date and commit. It is the row's only RealAdvisory proof: useful
+    // work, on the commit it ran at. Every other native proof is Fixture or Unit.
+    let run = TYPICAL_REAL_RUN.expect("the real run is recorded");
+    assert_eq!(run.date, "2026-11-06");
+    assert!(run
+        .evidence
+        .starts_with(&format!("RealAdvisory on {}:", run.commit)));
+    let (real, rest): (Vec<_>, Vec<_>) = row
         .proofs
+        .iter()
+        .partition(|p| p.tier == Tier::RealAdvisory);
+    assert_eq!(real.len(), 1, "{:?}", row.proofs);
+    assert_eq!(real[0].kind, ProofKind::UsefulWork);
+    assert_eq!(real[0].base, run.commit);
+    assert!(real[0].evidence.contains(run.date), "{}", real[0].evidence);
+    assert!(rest
         .iter()
         .all(|p| p.provider == Provider::Native && p.tier <= Tier::Fixture));
 }
@@ -138,13 +150,32 @@ fn defeat_run_a_fixture_proof_of_the_typical_profile_is_refused_as_weaker_tier()
         .clear();
     let v = evaluate(&i);
     assert!(!v.accepted());
+    // Failure, rollback and assurance have only Fixture or Unit proofs. Useful work has the recorded real run,
+    // which is on its own commit and so refused as stale, never accepted.
+    let run = TYPICAL_REAL_RUN.expect("the real run is recorded");
     for r in &v.refusals {
         match r {
-            Refusal::WeakerTier { consumer, best, .. } => {
+            Refusal::WeakerTier {
+                consumer,
+                best,
+                kind,
+                ..
+            } => {
                 assert_eq!(consumer, TYPICAL);
                 assert!(*best <= Tier::Fixture);
+                assert_ne!(*kind, ProofKind::UsefulWork);
             }
-            other => panic!("only WeakerTier is expected: {other:?}"),
+            Refusal::StaleBase {
+                consumer,
+                kind,
+                proof_base,
+                ..
+            } => {
+                assert_eq!(consumer, TYPICAL);
+                assert_eq!(*kind, ProofKind::UsefulWork);
+                assert_eq!(proof_base, run.commit);
+            }
+            other => panic!("only WeakerTier and the real run's StaleBase are expected: {other:?}"),
         }
     }
     assert_eq!(v.refusals.len(), 4, "{:?}", v.refusals);
