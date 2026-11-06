@@ -99,10 +99,12 @@ impl ConnectOptions {
     ) -> Result<ConnectOptions, String> {
         // A file never carries a password. Refused even when empty, so a stale deploy setting is seen.
         if config.forbid(&["MELT_DB_PASSWORD_FILE"]).is_err() {
-            return Err("MELT_DB_PASSWORD_FILE is refused: a database password never comes from a file. \
+            return Err(
+                "MELT_DB_PASSWORD_FILE is refused: a database password never comes from a file. \
                  It comes from CCSD, through its Postgres broker or, as a lower-security opt-in, \
                  MELT_DB_CREDENTIALS=ccsd-env-lower-security"
-                .into());
+                    .into(),
+            );
         }
         let mode = CredentialMode::from_config(config)?;
         if mode == CredentialMode::Broker && config.forbid(&["MELT_DB_PASSWORD"]).is_err() {
@@ -145,7 +147,10 @@ impl ConnectOptions {
         let password = match mode {
             CredentialMode::Broker => String::new(),
             CredentialMode::Environment => get("MELT_DB_PASSWORD").map_err(|e| {
-                format!("{e}: with MELT_DB_CREDENTIALS={} CCSD sets it at activation", CredentialMode::ENVIRONMENT)
+                format!(
+                    "{e}: with MELT_DB_CREDENTIALS={} CCSD sets it at activation",
+                    CredentialMode::ENVIRONMENT
+                )
             })?,
         };
         let database = or_default("MELT_DB_NAME", defaults.database)?;
@@ -189,7 +194,10 @@ mod tests {
         ]
     }
 
-    fn with(mut pairs: Vec<(&'static str, &'static str)>, extra: &[(&'static str, &'static str)]) -> Config {
+    fn with(
+        mut pairs: Vec<(&'static str, &'static str)>,
+        extra: &[(&'static str, &'static str)],
+    ) -> Config {
         pairs.extend_from_slice(extra);
         Config::from_pairs(pairs)
     }
@@ -210,8 +218,17 @@ mod tests {
         assert_eq!(o.statement_timeout, None);
         // Naming the default explicitly is the same.
         let named = with(broker(), &[("MELT_DB_CREDENTIALS", CredentialMode::BROKER)]);
-        assert_eq!(ConnectOptions::from_config(&named).unwrap().password.expose(), "");
-        assert_eq!(CredentialMode::from_config(&named), Ok(CredentialMode::Broker));
+        assert_eq!(
+            ConnectOptions::from_config(&named)
+                .unwrap()
+                .password
+                .expose(),
+            ""
+        );
+        assert_eq!(
+            CredentialMode::from_config(&named),
+            Ok(CredentialMode::Broker)
+        );
         assert!(!CredentialMode::Broker.is_lower_security());
     }
 
@@ -228,7 +245,11 @@ mod tests {
         assert_eq!(mode, CredentialMode::Environment);
         assert!(mode.is_lower_security());
         assert!(CredentialMode::ENVIRONMENT.contains("lower-security"));
-        assert!(mode.describe().contains("lower security"), "{}", mode.describe());
+        assert!(
+            mode.describe().contains("lower security"),
+            "{}",
+            mode.describe()
+        );
         // The opt-in with no password set: CCSD did not set it, and the error says who should have.
         let e = ConnectOptions::from_config(&without(env_mode(), "MELT_DB_PASSWORD")).unwrap_err();
         assert!(e.starts_with("MELT_DB_PASSWORD is not set: "), "{e}");
@@ -243,7 +264,10 @@ mod tests {
                 let config = with(base.clone(), &[("MELT_DB_PASSWORD_FILE", value)]);
                 let e = ConnectOptions::from_config(&config).unwrap_err();
                 assert!(e.starts_with("MELT_DB_PASSWORD_FILE is refused"), "{e}");
-                assert!(!e.contains("pgpass"), "the refusal names the key, not the path: {e}");
+                assert!(
+                    !e.contains("pgpass"),
+                    "the refusal names the key, not the path: {e}"
+                );
             }
         }
     }
@@ -259,35 +283,64 @@ mod tests {
         // Naming the broker explicitly refuses it too.
         let config = with(
             broker(),
-            &[("MELT_DB_CREDENTIALS", CredentialMode::BROKER), ("MELT_DB_PASSWORD", "hunter2")],
+            &[
+                ("MELT_DB_CREDENTIALS", CredentialMode::BROKER),
+                ("MELT_DB_PASSWORD", "hunter2"),
+            ],
         );
-        assert!(ConnectOptions::from_config(&config).unwrap_err().starts_with("MELT_DB_PASSWORD is refused"));
+        assert!(ConnectOptions::from_config(&config)
+            .unwrap_err()
+            .starts_with("MELT_DB_PASSWORD is refused"));
     }
 
     /// No credential manager configured: the broker's endpoint is missing, or is a server address.
     #[test]
     fn no_credential_manager_is_refused_by_name() {
         let e = ConnectOptions::from_config(&without(broker(), "MELT_DB_HOST")).unwrap_err();
-        assert_eq!(e, "MELT_DB_HOST is not set: name the CCSD Postgres broker's socket directory");
+        assert_eq!(
+            e,
+            "MELT_DB_HOST is not set: name the CCSD Postgres broker's socket directory"
+        );
         let e = ConnectOptions::from_config(&Config::default()).unwrap_err();
         assert!(e.starts_with("MELT_DB_HOST is not set"), "{e}");
         // A TCP host in the default mode would reach Postgres with no credential manager at all.
         let mut pairs = broker();
         pairs[0].1 = "db.internal";
         let e = ConnectOptions::from_config(&Config::from_pairs(pairs)).unwrap_err();
-        assert!(e.starts_with("MELT_DB_HOST must be the CCSD Postgres broker's socket directory"), "{e}");
+        assert!(
+            e.starts_with("MELT_DB_HOST must be the CCSD Postgres broker's socket directory"),
+            "{e}"
+        );
         // An unknown mode is refused by name.
-        let e = ConnectOptions::from_config(&with(broker(), &[("MELT_DB_CREDENTIALS", "file")])).unwrap_err();
-        assert_eq!(e, "MELT_DB_CREDENTIALS must be ccsd-broker or ccsd-env-lower-security, not file");
+        let e = ConnectOptions::from_config(&with(broker(), &[("MELT_DB_CREDENTIALS", "file")]))
+            .unwrap_err();
+        assert_eq!(
+            e,
+            "MELT_DB_CREDENTIALS must be ccsd-broker or ccsd-env-lower-security, not file"
+        );
     }
 
     #[test]
     fn a_missing_key_is_refused_by_name_in_order() {
         for (base, keys) in [
-            (broker(), vec!["MELT_DB_HOST", "MELT_DB_PORT", "MELT_DB_USER", "MELT_DB_NAME"]),
+            (
+                broker(),
+                vec![
+                    "MELT_DB_HOST",
+                    "MELT_DB_PORT",
+                    "MELT_DB_USER",
+                    "MELT_DB_NAME",
+                ],
+            ),
             (
                 env_mode(),
-                vec!["MELT_DB_HOST", "MELT_DB_PORT", "MELT_DB_USER", "MELT_DB_PASSWORD", "MELT_DB_NAME"],
+                vec![
+                    "MELT_DB_HOST",
+                    "MELT_DB_PORT",
+                    "MELT_DB_USER",
+                    "MELT_DB_PASSWORD",
+                    "MELT_DB_NAME",
+                ],
             ),
         ] {
             for key in keys {
@@ -320,14 +373,24 @@ mod tests {
             database: Some("default_db"),
         };
         // Set keys win over the defaults.
-        let o = ConnectOptions::from_config_with_defaults(&Config::from_pairs(broker()), defaults).unwrap();
+        let o = ConnectOptions::from_config_with_defaults(&Config::from_pairs(broker()), defaults)
+            .unwrap();
         assert_eq!((o.user.as_str(), o.database.as_str()), ("app_rw", "appdb"));
         // Unset or empty keys take them.
-        let bare = Config::from_pairs([("MELT_DB_HOST", "/run/ccsd/pg"), ("MELT_DB_PORT", "6544"), ("MELT_DB_USER", "")]);
+        let bare = Config::from_pairs([
+            ("MELT_DB_HOST", "/run/ccsd/pg"),
+            ("MELT_DB_PORT", "6544"),
+            ("MELT_DB_USER", ""),
+        ]);
         let o = ConnectOptions::from_config_with_defaults(&bare, defaults).unwrap();
-        assert_eq!((o.user.as_str(), o.database.as_str()), ("default_user", "default_db"));
+        assert_eq!(
+            (o.user.as_str(), o.database.as_str()),
+            ("default_user", "default_db")
+        );
         // A default never stands in for the host, the port or the password.
-        let e = ConnectOptions::from_config_with_defaults(&without(broker(), "MELT_DB_PORT"), defaults).unwrap_err();
+        let e =
+            ConnectOptions::from_config_with_defaults(&without(broker(), "MELT_DB_PORT"), defaults)
+                .unwrap_err();
         assert_eq!(e, "MELT_DB_PORT is not set");
         // Without defaults the keys are required.
         let e = ConnectOptions::from_config(&bare).unwrap_err();

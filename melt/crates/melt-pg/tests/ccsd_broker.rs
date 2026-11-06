@@ -17,7 +17,9 @@ use std::time::Duration;
 
 use ccsd_core::audit::{Action as AuditAction, AuditRecord, OUTCOME_ALLOWED};
 use ccsd_core::pg_broker::{InProcessCore, PgBroker, PgBrokerConfig};
-use ccsd_core::policy::{Action, Constraints, DeliveryMode, Mode, Policy, Rule, RuleKind, Selectors};
+use ccsd_core::policy::{
+    Action, Constraints, DeliveryMode, Mode, Policy, Rule, RuleKind, Selectors,
+};
 use ccsd_core::runtime::{Config as RuntimeConfig, Evidence, Liveness, Runtime, SessionIds};
 use melt_core::Config;
 use melt_pg::{ConnectOptions, Connection, CredentialMode};
@@ -253,7 +255,9 @@ impl Ccsd {
 }
 
 fn whoami(c: &mut Connection) -> (String, String) {
-    let r = c.query("select current_user, current_database()", &[]).unwrap();
+    let r = c
+        .query("select current_user, current_database()", &[])
+        .unwrap();
     let row = &r.rows[0];
     (row[0].clone().unwrap(), row[1].clone().unwrap())
 }
@@ -263,7 +267,10 @@ fn whoami(c: &mut Connection) -> (String, String) {
 fn the_default_connects_through_the_ccsd_broker_with_no_password() {
     let ccsd = Ccsd::start();
     let config = ccsd.config();
-    assert_eq!(CredentialMode::from_config(&config), Ok(CredentialMode::Broker));
+    assert_eq!(
+        CredentialMode::from_config(&config),
+        Ok(CredentialMode::Broker)
+    );
     let mut opts = ConnectOptions::from_config(&config).unwrap();
     assert_eq!(opts.password.expose(), "", "the workload holds no password");
     assert!(!format!("{opts:?}").contains(&pg().password));
@@ -277,7 +284,11 @@ fn the_default_connects_through_the_ccsd_broker_with_no_password() {
     assert_eq!(e.sqlstate(), Some("22012"));
     assert_eq!(whoami(&mut c).0, ROLE);
     drop(c);
-    assert_eq!(ccsd.connects(), before + 1, "core authorized the connection and journaled it");
+    assert_eq!(
+        ccsd.connects(),
+        before + 1,
+        "core authorized the connection and journaled it"
+    );
 }
 
 /// The same role and database straight at Postgres, with no password, cannot log in: the broker is what holds it.
@@ -313,14 +324,19 @@ fn without_the_broker_the_role_cannot_log_in() {
 fn the_opt_in_connects_with_the_password_ccsd_set() {
     let p = pg();
     let config = Config::from_pairs([
-        ("MELT_DB_CREDENTIALS", CredentialMode::ENVIRONMENT.to_string()),
+        (
+            "MELT_DB_CREDENTIALS",
+            CredentialMode::ENVIRONMENT.to_string(),
+        ),
         ("MELT_DB_HOST", p.pg.host.to_string()),
         ("MELT_DB_PORT", p.pg.port.to_string()),
         ("MELT_DB_USER", ROLE.to_string()),
         ("MELT_DB_PASSWORD", p.password.clone()),
         ("MELT_DB_NAME", DATABASE.to_string()),
     ]);
-    assert!(CredentialMode::from_config(&config).unwrap().is_lower_security());
+    assert!(CredentialMode::from_config(&config)
+        .unwrap()
+        .is_lower_security());
     let mut opts = ConnectOptions::from_config(&config).unwrap();
     opts.timeout = Some(Duration::from_secs(60));
     let mut c = Connection::connect(&opts).expect("connect with the password CCSD set");

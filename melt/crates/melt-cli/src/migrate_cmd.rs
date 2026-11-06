@@ -175,7 +175,11 @@ mod tests {
         };
         let e = cli(&args(&["seed"]), &file, &only_seed).unwrap_err();
         assert_eq!(e.0, 2);
-        assert!(e.1.starts_with("MELT_DB_PASSWORD_FILE is refused"), "{}", e.1);
+        assert!(
+            e.1.starts_with("MELT_DB_PASSWORD_FILE is refused"),
+            "{}",
+            e.1
+        );
         // A password in the environment without the opt-in.
         let plain = |k: &str| match k {
             "MELT_DB_PASSWORD" => Some("hunter2".to_string()),
