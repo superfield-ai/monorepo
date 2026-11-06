@@ -15,8 +15,9 @@
 //! requests (create, prepare, activate) go to the server in process
 //! (`Server::answer`). The daemon runs in this process, not as the shipped
 //! binary, because fastenv binds the watcher's token to the process it was
-//! issued to, and fastenv has no command that issues one to another process
-//! yet. The shipped binary's flags are proven by the last test here.
+//! issued to. The shipped binary's flags are proven by the last test here,
+//! and the shipped binary against fastenv in its own process, with the token
+//! issued to its pid after start, by `tests/fastenv_token_refresh.rs`.
 //! Advisory, development host, one UID for every role.
 //!
 //! - `a_deployed_service_keeps_database_access_for_minutes_and_loses_it_after_revoke`
