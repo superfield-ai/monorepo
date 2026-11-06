@@ -293,7 +293,27 @@ def reset_volumes(out):
     }
     with open(os.path.join(d, "volumes.json"), "w") as f:
         json.dump(state, f)
+    init_pgdata(out, os.path.join(d, "data", "pgdata"))
     return d
+
+
+def init_pgdata(out, pgdata):
+    """Run initdb into the pgdata volume on the host, as the invoking uid, with the pinned postgres image.
+
+    Why: the server measures a service's readiness once, at activate, and every probe spends one of the health
+    endpoint's setup-time pairs (`relay::open_probe`, `slots-exhausted`). A cold initdb takes seconds, longer
+    than the pairs last at one probe per 50 ms, so Postgres on an empty volume never reads ready. The start
+    script still runs initdb itself on an empty volume; this only makes the first start a warm one.
+    """
+    uid, gid = os.getuid(), os.getgid()
+    ident = os.path.join(out, "initdb-passwd")
+    with open(ident, "w") as f:
+        f.write("melt:x:%d:%d:melt:/nonexistent:/bin/sh\n" % (uid, gid))
+    secret = os.path.join(out, "secrets", "db_admin_password")
+    run("docker", "run", "--rm", "--network", "none", "--user", "%d:%d" % (uid, gid),
+        "-v", "%s:/etc/passwd:ro" % ident, "-v", "%s:/d" % pgdata, "-v", "%s:/pw:ro" % secret,
+        PINNED["postgres"], "/usr/lib/postgresql/16/bin/initdb", "-D", "/d", "-U", "app_admin",
+        "--auth=scram-sha-256", "--pwfile=/pw", stdout=subprocess.DEVNULL)
 
 
 def openssl(cwd, *args):
@@ -370,10 +390,10 @@ def write_spec(out, fixture, digests, secret_dir, pki):
     return path
 
 
-def endpoint(name, cls, to, listen=None, paths=None):
+def endpoint(name, cls, to, listen=None, paths=None, slots=None):
     # A job's relay holds at most 64 slots across every endpoint it is granted, readiness endpoints
-    # included (`relay::MAX_SLOTS_PER_GRANT`). The api holds four endpoints, so 8 each fits.
-    d = {"name": name, "class": cls, "to": to, "slots": SLOTS, "max_buffer_bytes": BUFFER}
+    # included (`relay::MAX_SLOTS_PER_GRANT`). The api holds four endpoints: 8 + 8 + 8 + 40 fits.
+    d = {"name": name, "class": cls, "to": to, "slots": slots or SLOTS, "max_buffer_bytes": BUFFER}
     if listen is not None:
         d["listen_port"] = listen
     if paths:
@@ -390,7 +410,9 @@ def write_integrations(out, pg_in, api_in, queue_tcp):
         # The queue API speaks QUIC, which this relay does not carry; the endpoint is declared so the worker's
         # egress maps, and it reaches a TCP port nothing serves.
         endpoint("queue-api", "queue", {"kind": "addr", "addr": "127.0.0.1", "port": queue_tcp}, QUEUE_EGRESS_PORT),
-        endpoint("pg-health", "health", {"kind": "job_port", "port": PG_JOB_PORT}, paths=["/"]),
+        # A readiness probe spends one pair, and the server probes every 50 ms until the job accepts, so the
+        # postgres health endpoint takes what the 64-slot grant bound leaves (the api job holds all four).
+        endpoint("pg-health", "health", {"kind": "job_port", "port": PG_JOB_PORT}, paths=["/"], slots=40),
         endpoint("api-health", "health", {"kind": "job_port", "port": API_JOB_PORT},
                  paths=["/healthz", "/__melt_rollback_defeat__"]),
     ]
