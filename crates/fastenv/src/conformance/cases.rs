@@ -21,6 +21,8 @@ type R = Result<(), CaseError>;
 mod cases_limits;
 #[path = "cases_network.rs"]
 mod network;
+#[path = "cases_readiness.rs"]
+mod readiness;
 
 const EVERY: &[&str] = &[
     CORE_PROFILE,
@@ -1457,6 +1459,11 @@ fn image_admission(ctx: &Ctx) -> R {
 }
 
 fn readiness_and_ingress(ctx: &Ctx) -> R {
+    // Plan: fastenv-native-readiness-ingress-body. A provider that exposes a job only through the relay
+    // runs the Native body (cases_readiness.rs); every other provider runs the Docker body below, unchanged.
+    if ctx.caps.network_admission == NetworkAdmission::Relay {
+        return readiness::through_the_relay(ctx);
+    }
     ctx.require_exec()?;
     let mut s = spec(ctx, "/bin/sleep");
     s.network.ingress = vec!["127.0.0.1:19090:9090".into()];

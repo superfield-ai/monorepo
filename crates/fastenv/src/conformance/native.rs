@@ -53,8 +53,8 @@ use super::registry_stand_in::{
     job_root_layer, RegistryStandIn, POLICY_REVISION as STAND_IN_POLICY_REVISION,
 };
 use super::{
-    EvidenceTier, FaultControl, Harness, HostInfo, NetworkControl, ProviderKind, Report, Subject,
-    VolumeControl, Workload,
+    EvidenceTier, FaultControl, Harness, HostInfo, IngressControl, NetworkControl, ProviderKind,
+    Report, Subject, VolumeControl, Workload,
 };
 use crate::backend::{
     Backend, BackendError, Capabilities, Cursor, Envelope, EventStream, ImageRef, IncarnationId,
@@ -528,7 +528,76 @@ pub struct NativeHarness {
     registry: Option<RegistryStandIn>,
     /// The far end of the declared egress endpoint, when the harness configured the relay table.
     peer: Option<RelayPeer>,
+    /// The host loopback port of the declared ingress, when the harness declared one for a job server.
+    ingress_port: Option<u16>,
 }
+
+// ---- a declared ingress and readiness endpoint --------------------------------------------------
+
+/// The ingress endpoint [`NativeHarness::start_with_ingress`] declares in the server's relay table.
+pub const INGRESS_ENDPOINT: &str = "conformance-web";
+
+/// The health endpoint it declares on the same job port.
+pub const HEALTH_ENDPOINT: &str = "conformance-health";
+
+/// The one path that health endpoint scopes.
+pub const HEALTH_PATH: &str = "/healthz";
+
+/// The loopback port the job's own server listens on inside the job. It is the job's own network
+/// namespace, so a fixed port is free.
+pub const SERVE_JOB_PORT: u16 = 15_602;
+
+/// The relay table entries for a job server on [`SERVE_JOB_PORT`]: one ingress reached on host
+/// loopback `host_port`, and one health endpoint scoping [`HEALTH_PATH`]. A probe that is refused
+/// before the job listens spends its pair, so the health endpoint holds enough pairs for the server
+/// to start within the daemon's readiness wait.
+pub fn ingress_declarations(host_port: u16) -> Vec<crate::relay::Declared> {
+    let to = crate::relay::Target::JobPort {
+        port: SERVE_JOB_PORT,
+    };
+    vec![
+        crate::relay::Declared {
+            name: INGRESS_ENDPOINT.to_owned(),
+            class: crate::relay::Class::Ingress,
+            protocol: "tcp".to_owned(),
+            listen_port: Some(host_port),
+            to: to.clone(),
+            slots: 4,
+            max_buffer_bytes: crate::relay::MIN_BUFFER_BYTES,
+            health_paths: Vec::new(),
+        },
+        crate::relay::Declared {
+            name: HEALTH_ENDPOINT.to_owned(),
+            class: crate::relay::Class::Health,
+            protocol: "tcp".to_owned(),
+            listen_port: None,
+            to,
+            slots: 48,
+            max_buffer_bytes: crate::relay::MIN_BUFFER_BYTES,
+            health_paths: vec![HEALTH_PATH.to_owned()],
+        },
+    ]
+}
+
+/// The job's HTTP/1.0 server, as a Python program with no site imports: argv is the port and the
+/// token. It needs `/usr/bin/python3` in the job's root.
+const JOB_SERVER: &str = r#"import socket,sys
+p=int(sys.argv[1]);t=sys.argv[2].encode();h=sys.argv[3].encode()
+s=socket.socket();s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1);s.bind(("127.0.0.1",p));s.listen(16)
+while True:
+ c,_=s.accept()
+ try:
+  c.settimeout(5);d=b""
+  while b"\r\n\r\n" not in d:
+   x=c.recv(4096)
+   if not x:break
+   d+=x
+  r=d.split(b" ")
+  b=(b"ok" if r[1]==h else t if r[1]==b"/" else None) if len(r)>1 and r[0]==b"GET" else None
+  if d:c.sendall(b"HTTP/1.0 200 OK\r\nContent-Length: %d\r\n\r\n%s"%(len(b),b) if b is not None else b"HTTP/1.0 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+ except Exception:pass
+ finally:c.close()
+"#;
 
 // ---- the relay table and its far end ------------------------------------------------------------
 
@@ -872,6 +941,32 @@ impl NativeHarness {
         Ok(h)
     }
 
+    /// The same as [`NativeHarness::start`], with the server's relay table declaring an ingress and
+    /// a health endpoint for a job server ([`ingress_declarations`]), added to whatever table `opts`
+    /// names. The ingress is reached on a host loopback port free when the harness starts. The
+    /// harness then serves [`IngressControl`] so the case `readiness-health-and-ingress` exposes and
+    /// probes a real job. The job needs `/usr/bin/python3` in its root, so `opts` names the
+    /// `host_binds`.
+    pub fn start_with_ingress(opts: &NativeOptions) -> Result<NativeHarness, NativeRefusal> {
+        let port = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .and_then(|l| l.local_addr())
+            .map(|a| a.port())
+            .map_err(|e| {
+                NativeRefusal::Server(throwaway::Refusal::Config(format!(
+                    "no host loopback port is free for the declared ingress: {e}"
+                )))
+            })?;
+        let mut opts = opts.clone();
+        opts.server
+            .integrations
+            .relay
+            .get_or_insert_with(Vec::new)
+            .extend(ingress_declarations(port));
+        let mut h = Self::build(&opts, None)?;
+        h.ingress_port = Some(port);
+        Ok(h)
+    }
+
     fn build(
         opts: &NativeOptions,
         faults: Option<NativeFaults>,
@@ -898,6 +993,7 @@ impl NativeHarness {
             server,
             registry: None,
             peer: None,
+            ingress_port: None,
         })
     }
 
@@ -977,6 +1073,9 @@ impl Harness for NativeHarness {
         if let Some(p) = &self.peer {
             m.push(format!("network: the harness declares the relay endpoint {PEER_ENDPOINT} (job loopback port {PEER_JOB_PORT}) to its own far end on host loopback port {}, and reads what that far end was actually sent", p.port));
         }
+        if let Some(port) = self.ingress_port {
+            m.push(format!("ingress: the harness declares the relay ingress {INGRESS_ENDPOINT} on host loopback port {port} and the health endpoint {HEALTH_ENDPOINT} scoping {HEALTH_PATH}, both to job port {SERVE_JOB_PORT}; the job serves that port with the host's python3, and the case reaches it from the host through the ingress itself"));
+        }
         if self.operator_volumes().is_some() {
             m.push("volumes: the harness provisions each volume as the operator and reads the server's own fence record; a contending writer is presented to the server's volume store with its journal as the liveness proof".to_owned());
         }
@@ -995,6 +1094,36 @@ impl Harness for NativeHarness {
     }
     fn network(&self) -> Option<&dyn NetworkControl> {
         self.peer.as_ref().map(|_| self as &dyn NetworkControl)
+    }
+    fn ingress(&self) -> Option<&dyn IngressControl> {
+        self.ingress_port.map(|_| self as &dyn IngressControl)
+    }
+}
+
+impl IngressControl for NativeHarness {
+    fn ingress_endpoint(&self) -> String {
+        INGRESS_ENDPOINT.to_owned()
+    }
+    fn host_addr(&self) -> std::net::SocketAddr {
+        std::net::SocketAddr::from((
+            std::net::Ipv4Addr::LOCALHOST,
+            self.ingress_port.unwrap_or_default(),
+        ))
+    }
+    fn job_port(&self) -> u16 {
+        SERVE_JOB_PORT
+    }
+    fn server_argv(&self, token: &str) -> Vec<String> {
+        vec![
+            "/usr/bin/python3".into(),
+            "-I".into(),
+            "-S".into(),
+            "-c".into(),
+            JOB_SERVER.into(),
+            SERVE_JOB_PORT.to_string(),
+            token.into(),
+            HEALTH_PATH.into(),
+        ]
     }
 }
 

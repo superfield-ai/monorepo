@@ -744,6 +744,42 @@ relay table the reason names it. Two defeat runs: the same server with the table
 dropped reports `not covered` again, and a client that drops each spec's network
 in front of the real server admits an undeclared path, so the case fails.
 
+### Readiness and ingress body for Native, as implemented
+
+Feature `fastenv-native-readiness-ingress-body`
+(`crates/fastenv/src/conformance/cases_readiness.rs`). The row
+`readiness-health-and-ingress` has two bodies. A provider that admits exposure
+through the relay (`NetworkAdmission::Relay`, the `Native` server) runs this
+one. Every other provider runs the Docker body in `cases.rs`, unchanged: a raw
+`127.0.0.1:19090:9090` publish and an exec probe, which `admit_exposure` refuses
+under the relay.
+
+The case first asks for an undeclared ingress name, the raw Docker publish, an
+exec probe, a probe on a port no health endpoint declares, and an `http` probe
+of a path the endpoint does not scope. Each must be refused by field and leave
+no service behind. The positive path needs a job server and a declared ingress
+to reach it, so it runs only against a harness that serves `IngressControl`.
+`NativeHarness::start_with_ingress` declares the ingress `conformance-web` on a
+host loopback port free at start and the health endpoint `conformance-health`
+scoping `/healthz`, both to job port 15602, and binds the host's `/usr`, `/bin`
+and libraries so the job runs the host's `python3` as its server. One job names
+the ingress and an `http` probe of `/healthz`: `activate` must report it ready
+with a 2xx at that path, and the case must read the job's fresh token through
+the ingress from the host. A second job names no ingress and a `tcp` probe of
+the same port: `activate` must report it ready from a plain connect, with no
+path and status 0, and the ingress must not reach it.
+
+The server advertises only `native-worker`, so a `native-service` run still
+reports the row `refused, unsupported: profile:native-service`. The body is
+observed with `conformance::run_case_body`, which runs one row's body without
+the profile gate and is never a `Report` or a profile claim. Result on this
+developer host at grant tier: `asserted`
+(`crates/fastenv/tests/native_readiness.rs`). Defeat runs: a job that never
+listens is reported not ready by `activate` and the case fails, a client that
+drops undeclared ingress names in front of the real server admits one and the
+case fails, and a server with no ingress declared reports `not covered` with the
+denials that held.
+
 Reconciled per owner confirmation: native nested profile requires recursive
 containment and parent-owned lifetime per the confirmed 23 October 2026 requirement;
 sibling services are explicitly distinct and never count as native nesting acceptance.
