@@ -70,6 +70,9 @@ impl From<CodecError> for PolicyError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Action {
     Authorize = 1,
+    /// Release a stored static secret's plaintext to the consuming peer
+    /// (ADR 0012). A separate selector, so no `Authorize` rule ever grants it.
+    Release = 2,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -82,6 +85,9 @@ pub enum Mode {
 pub enum DeliveryMode {
     File = 1,
     CcsdProxy = 2,
+    /// The plaintext goes over the core socket to the authorized peer that
+    /// consumes it (ADR 0012). A weak path: the peer holds a copy.
+    SocketRelease = 3,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -656,6 +662,7 @@ fn decode_selectors(r: &mut Fields<'_>) -> Result<Selectors, PolicyError> {
     let mut s = r.array(4)?;
     let actions = dec_set(&mut s, |v| match codec::value_u64(v)? {
         1 => Ok(Action::Authorize),
+        2 => Ok(Action::Release),
         _ => Err(PolicyError::UnknownTag),
     })?;
     let uids = dec_set(&mut s, |v| {
@@ -694,6 +701,7 @@ fn decode_constraints(r: &mut Fields<'_>) -> Result<Constraints, PolicyError> {
     let delivery_modes = dec_opt_set(&mut c, |v| match codec::value_u64(v)? {
         1 => Ok(DeliveryMode::File),
         2 => Ok(DeliveryMode::CcsdProxy),
+        3 => Ok(DeliveryMode::SocketRelease),
         _ => Err(PolicyError::UnknownTag),
     })?;
     let min_assurance =
