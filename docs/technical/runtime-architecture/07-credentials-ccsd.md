@@ -8,12 +8,12 @@ Until those features exist, an application may explicitly select today's `melt-c
 
 ## Delivery modes and trust
 
-| Mode         | Workload receives                                                           | Required guarantee                                                                                                                                 |
-| ------------ | --------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `none`       | No credential handles or files                                              | No implied credential access                                                                                                                       |
-| `file`       | Authorized derivative/static bytes in a read-only mount, never a password   | Explicit app policy and exposure record; copied bytes cannot be recalled by unmounting                                                             |
-| `ccsd-proxy` | Opaque session handle and a scoped Unix proxy endpoint                      | No real key in agent-visible files, env, argv, transcripts, or requests; typed broker support required                                             |
-| `ccsd-env`   | A named static secret as an environment variable, set by CCSD at activation | Lower security. Explicit per-rule policy opt-in and exposure record; only the bound incarnation receives it; never set before the barrier releases |
+| Mode         | Workload receives                                                                                      | Required guarantee                                                                                                                                 |
+| ------------ | ------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `none`       | No credential handles or files                                                                         | No implied credential access                                                                                                                       |
+| `file`       | Authorized derivative/static bytes in a read-only mount, never a password                              | Explicit app policy and exposure record; copied bytes cannot be recalled by unmounting                                                             |
+| `ccsd-proxy` | Opaque session handle and a scoped Unix proxy endpoint (for Postgres, a local socket with no password) | No real key in agent-visible files, env, argv, transcripts, or requests; typed broker support required                                             |
+| `ccsd-env`   | A named static secret as an environment variable, set by CCSD at activation                            | Lower security. Explicit per-rule policy opt-in and exposure record; only the bound incarnation receives it; never set before the barrier releases |
 
 A read-only file still exposes plaintext to its reader. File mode is unsuitable for CCSD P10 agent secrecy. Unsupported tools needing raw keys are refused in proxy mode. Tier 1 static keys stay inside the trusted broker; ceremonial operations follow CCSD's own policy and are not generic container mounts.
 
@@ -21,7 +21,7 @@ The runtime is trusted with any file it mounts and any workload it can inspect o
 
 ## Passwords come from CCSD
 
-Owner decisions, 6 November 2026, in the owner's words: "passwords always come from credential managers. ccsd is our inhouse one." and "ideally we always use brokers. CCSD users have the option of having an environment variable be set up in the container, but that is a lower security option." A password, such as a database role password, never comes from a file or a mount. It never comes from an environment variable that the app or a deploy spec value sets. A broker is the default (`ccsd-postgres-broker`). Until it exists, the workload asks CCSD for the password over CCSD's local socket. The one environment path is the `ccsd-env` opt-in below, set by CCSD itself. CCSD records the decision in `ccsd/docs/architecture.md` and specifies the messages in `ccsd/docs/adr/0012-released-static-secrets.md`.
+Owner decisions, 6 November 2026, in the owner's words: "passwords always come from credential managers. ccsd is our inhouse one." and "ideally we always use brokers. CCSD users have the option of having an environment variable be set up in the container, but that is a lower security option." A password, such as a database role password, never comes from a file or a mount. It never comes from an environment variable that the app or a deploy spec value sets. A broker is the default: the Postgres static-key broker of CCSD ADR 0013, below. The workload may instead ask CCSD for the password over CCSD's local socket, the Tier 0 weak path. The one environment path is the `ccsd-env` opt-in below, set by CCSD itself. CCSD records the decision in `ccsd/docs/architecture.md` and specifies the messages in `ccsd/docs/adr/0012-released-static-secrets.md`.
 
 | Type | Message          | Sent by                | Body                                                    |
 | ---- | ---------------- | ---------------------- | ------------------------------------------------------- |
@@ -31,7 +31,17 @@ Owner decisions, 6 November 2026, in the owner's words: "passwords always come f
 
 CCSD stores the password encrypted in its vault for one owner UID. It releases it only to the connected peer whose kernel UID owns the entry and whom typed policy allows action `Release` for that exact path. A name in the request is never authority. Every store and release is audited by the digest of the name, never the value. A refusal names `unknown secret` or `unauthorized peer`. CCSD never writes the password to a file, the environment or a log.
 
-The workload still holds the password in memory, because a database client authenticates with it. This is the Tier 0 weak path of CCSD ADR 0008, not a `ccsd-proxy` claim. A typed database broker that keeps the password out of the client remains a future CCSD adapter. Melt's client side is the work of `melt-pg-from-config-file-only-password` and `melt-deploy-db-password-via-lease`.
+On that socket-release path the workload still holds the password in memory, because a database client authenticates with it. That is the Tier 0 weak path of CCSD ADR 0008, not a `ccsd-proxy` claim. The broker below keeps the password out of the client. Melt's client side is the work of `melt-pg-from-config-file-only-password` and `melt-deploy-db-password-via-lease`.
+
+## The Postgres broker, the default
+
+The owner's second decision makes a broker the default. CCSD specifies it in `ccsd/docs/adr/0013-postgres-static-key-broker.md`. Code: `ccsd/crates/core/src/pg_broker.rs` and `ccsd/crates/core/src/db_ops.rs`.
+
+- **What the workload gets.** A local Unix socket, `<dir>/.s.PGSQL.<n>`, in a directory mounted only into its container. A libpq client connects with `host=<dir> port=<n>`, the role and the database, and no password. The workload receives no password in a file, the environment, argv or any message.
+- **Who sees the password.** Core and the broker only. One broker UID serves one provider identity. One broker instance serves one session, role, database and upstream.
+- **Each connection.** The broker reads the workload's kernel UID and its startup packet, then asks core. Core checks the session (bound, live, undenied, unexpired, current policy epoch), that the workload's UID is the session's principal, and typed policy (`Authorize`, `ccsd-proxy`, the path, the upstream `host:port`). Core journals the connection, then opens the password. The broker authenticates with SCRAM-SHA-256, requires the server's proof and refuses every weaker method, then relays.
+- **Revoke and expiry.** A revoke, a lease expiry or a session end refuses every new connection. The broker reauthorizes each open connection every half of the 5-second window and closes it at the first refusal.
+- **Not yet.** A broker process of its own UID with a wire message to core, TLS to a remote upstream, query cancel, and Melt's client side. Until the process exists this is a library, not a `ccsd-proxy` claim.
 
 ## Environment delivery, the lower-security opt-in
 

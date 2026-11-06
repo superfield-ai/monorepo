@@ -58,6 +58,8 @@ use crate::vault::{Vault, VaultFault};
 
 #[path = "custody.rs"]
 mod custody;
+#[path = "db_ops.rs"]
+mod db_ops;
 #[path = "env_release.rs"]
 mod env_release;
 #[path = "monitor_ops.rs"]
@@ -72,6 +74,7 @@ pub use custody::{
     BackupInfo, BrokerRequest, BrokerSecret, FencingEvidence, Freshness, PriorLatch, RestoreReport,
     RestoreRequest,
 };
+pub use db_ops::{db_connect_hash, DbConnect, DbGrant};
 pub use env_release::{valid_env_name, EnvEntry, EnvRelease, ENV_EXPOSURE};
 pub use monitor_ops::{
     CursorRecord, GapRecord, Incident, IncidentOutcome, IncidentView, MonitorFault, RotationItem,
@@ -135,6 +138,10 @@ pub struct Config {
     /// The adapter declaration (ADR 0009) per provider identity. A broker
     /// whose provider has none, or an invalid one, authorizes nothing.
     pub adapters: BTreeMap<String, ccsd_protocol::request::AdapterSpec>,
+    /// Provider identities served by a Postgres static-key broker
+    /// ([`crate::pg_broker`]). Such a provider has no HTTP adapter, and an
+    /// HTTP broker never authorizes for it.
+    pub pg_providers: BTreeSet<String>,
     /// UIDs of monitor workers that may report source health (ADR 0006).
     pub monitors: BTreeSet<u32>,
     /// Sources that must be healthy for any proxy authorization (ADR 0006
@@ -168,6 +175,10 @@ pub struct Config {
     /// without the typed policy check and its explicit opt-in.
     #[cfg(test)]
     pub(crate) defeat_env_policy: bool,
+    /// Test-only: authorize a Postgres connection without the session,
+    /// denial, binding, liveness, client and policy checks.
+    #[cfg(test)]
+    pub(crate) defeat_db_authorization: bool,
 }
 
 impl Config {
@@ -181,6 +192,7 @@ impl Config {
             kek_dir: dir.join("kek"),
             providers: BTreeMap::new(),
             adapters: BTreeMap::new(),
+            pg_providers: BTreeSet::new(),
             monitors: BTreeSet::new(),
             mandatory_sources: BTreeSet::new(),
             clock: system_clock(),
@@ -200,6 +212,8 @@ impl Config {
             defeat_release_policy: false,
             #[cfg(test)]
             defeat_env_policy: false,
+            #[cfg(test)]
+            defeat_db_authorization: false,
         }
     }
 
@@ -1700,7 +1714,8 @@ pub fn verify_audit_trail(journal: &Path) -> Result<u64, AuditFault> {
                     AuditRecord::decode(&sa.bytes).is_ok_and(|r| {
                         r.detail == *request_hash
                             && (r.action == AuditAction::ProxyUse as u8
-                                || r.action == AuditAction::ProxyReauth as u8)
+                                || r.action == AuditAction::ProxyReauth as u8
+                                || r.action == AuditAction::DbConnect as u8)
                     })
                 });
                 if !bound {

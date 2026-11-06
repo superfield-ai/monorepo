@@ -850,16 +850,20 @@ version = "0.1.0"
 name = "ccsd-core"
 version = "0.1.0"
 dependencies = [
+ "bytes",
  "ccsd-core",
  "ccsd-peercred",
  "ccsd-protocol",
  "ccsd-scanner",
  "chacha20poly1305",
  "ciborium",
+ "fallible-iterator",
  "getrandom 0.4.3",
  "httparse",
  "libc",
+ "melt-runtime",
  "p256 0.14.0",
+ "postgres-protocol",
  "rcgen",
  "rustls",
  "rustls-pemfile 2.2.0",

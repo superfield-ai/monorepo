@@ -72,6 +72,10 @@ pub enum Action {
     /// A static secret released to the consuming peer, or the refusal
     /// (ADR 0012). `detail` is the digest of the secret's name.
     SecretRelease = 24,
+    /// One Postgres connection authorized for its static-key broker, or the
+    /// refusal. `detail` is the hash of the connection descriptor: secret
+    /// path, destination, database, role, client UID and connection id.
+    DbConnect = 25,
 }
 
 /// Outcome codes. Values above 100 are refusals with a reason.

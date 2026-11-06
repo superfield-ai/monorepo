@@ -62,9 +62,9 @@ Alternatives rejected:
 - A file or a mount written by CCSD: the owner decision excludes it.
 - Release by name to any allowed socket peer: a name is not authority. Peer credentials and policy decide.
 - Reusing `ReleaseToBroker`: it requires a configured broker UID and a bound proxy session, and a database client is neither.
-- A typed database broker (architecture §8): it keeps the password out of the client and is the stronger design, but it is a larger trusted parsing surface. It stays a future adapter.
+- A typed database broker in place of this record: it keeps the password out of the client and is the stronger design, so it is the default ([ADR 0013](0013-postgres-static-key-broker.md)). This record stays the Tier 0 weak path beside it.
 
-**Open owner question.** This record does not make a production claim, for the socket release or for the environment opt-in. A Tier 1 database password delivered to the consuming process would contradict ADR 0008, which forbids guard-side delivery of a static secret in production. The owner must choose between a typed database broker and an amendment to ADR 0008 before any production profile releases a password.
+**Production path.** This record makes no production claim, for the socket release or for the environment opt-in. A Tier 1 database password delivered to the consuming process would contradict ADR 0008. The owner's decision "ideally we always use brokers" answers the question this record left open: the production path is the typed Postgres broker of [ADR 0013](0013-postgres-static-key-broker.md), and ADR 0008 is not amended.
 
 The shipped `ccsd` binary attaches no runtime, so it answers these messages `Unavailable`, like every other control message. A deployment that serves them needs a binary that attaches a runtime. Affected documents: architecture §3 and the refusal matrix, the protocol registry, runtime chapter 7.
 
@@ -76,7 +76,7 @@ In `ccsd/crates/core/tests/static_secret_socket.rs`: the same store, release and
 
 In `ccsd/crates/core/src/env_release_tests.rs`, the environment opt-in: an opted-in workload gets its variable bound to its own incarnation and nonce, audited by name digest; no release rule, a `socket-release` rule, an unbounded rule and a narrowing `Constrain` rule each refuse with no receipt; the defeat run turns off the policy check and the unbounded rule then yields the variable; an unbound, foreign or expired session refuses; loader-owned names, a missing secret and a repeated name refuse; no audit record, store file, `Debug` output or environment holds the value. The fastenv half is in `crates/fastenv/tests/credential_activation.rs`.
 
-Missing before support: a binary that attaches a runtime, a Melt client, the A-DB suite of the testing design, and the owner's production choice above.
+Missing before support: a binary that attaches a runtime, a Melt client and the A-DB suite of the testing design.
 
 ## References
 

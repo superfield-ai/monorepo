@@ -1,0 +1,186 @@
+//! Per-connection authorization of a Postgres static-key broker (ADR 0008,
+//! owner decisions of 6 November 2026).
+//!
+//! A database password is a `static` credential: the stored value is the
+//! upstream credential itself. ADR 0008 gives it one production path, the
+//! static-key broker, which is the only process other than core that sees it.
+//! [`crate::pg_broker`] is that broker for Postgres. Before it opens any
+//! upstream connection it asks core here, once per workload connection.
+//!
+//! Rules, all fail closed, all checked before the value is opened:
+//!
+//! * Only a configured broker UID whose provider identity is configured as a
+//!   Postgres provider ([`Config::pg_providers`]) may ask. One broker UID
+//!   serves one provider identity (ADR 0008 isolation).
+//! * The session is bound, live, undenied, unexpired and at the current
+//!   policy epoch, and its principal owns the secret. Revoke, lease expiry
+//!   and session end therefore stop every new connection here.
+//! * The workload's kernel peer UID, which the broker read from the local
+//!   socket, is the session's principal. Any other UID is `Unauthorized`.
+//! * Typed policy allows action `Authorize`, the `ccsd-proxy` delivery mode,
+//!   the exact path, the entry's tier and the upstream `host:port`.
+//! * The connection's use-intent is journaled, with the SHA-256 of its
+//!   descriptor bound in the signed audit record (`DbConnect`), before the
+//!   value is opened. A refusal is audited too.
+//!
+//! The grant lasts at most [`STREAM_REAUTH_SECS`]. The broker reauthorizes an
+//! open connection with [`Runtime::reauthorize_proxy_stream`] before each
+//! window ends and closes it at the first refusal, so a revoke also ends open
+//! connections within one window.
+
+use sha2::{Digest, Sha256};
+
+use super::proxy_ops::{GateKind, ProxyUse};
+use super::*;
+use crate::journal::DB_CONNECT;
+use crate::policy::DeliveryMode;
+
+/// Domain separator of the connection descriptor hash.
+pub const DB_CONNECT_DOMAIN: &[u8] = b"ccsd-pg-connect-v1\0";
+
+/// What a Postgres broker asks core to authorize for one workload connection.
+#[derive(Debug, Clone)]
+pub struct DbConnect<'a> {
+    /// The vault path of the role password.
+    pub path: &'a str,
+    /// The upstream `host:port`. Policy must name it.
+    pub destination: &'a str,
+    pub database: &'a str,
+    /// The Postgres role the password belongs to.
+    pub role: &'a str,
+    pub scopes: BTreeSet<String>,
+    /// The kernel UID of the workload's end of the local socket.
+    pub client_uid: u32,
+    /// Fresh per connection, so two connections never share a hash.
+    pub connection_id: [u8; 16],
+}
+
+/// A granted connection: the authorization, durable before it was returned,
+/// and the password for this one upstream handshake.
+#[derive(Debug)]
+pub struct DbGrant {
+    pub auth: ProxyAuthorization,
+    pub secret: BrokerSecret,
+}
+
+fn field(h: &mut Sha256, b: &[u8]) {
+    h.update((b.len() as u64).to_be_bytes());
+    h.update(b);
+}
+
+/// The SHA-256 of a connection descriptor. It never covers the password.
+pub fn db_connect_hash(c: &DbConnect<'_>) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(DB_CONNECT_DOMAIN);
+    field(&mut h, c.path.as_bytes());
+    field(&mut h, c.destination.as_bytes());
+    field(&mut h, c.database.as_bytes());
+    field(&mut h, c.role.as_bytes());
+    for s in &c.scopes {
+        field(&mut h, s.as_bytes());
+    }
+    h.update(c.client_uid.to_be_bytes());
+    h.update(c.connection_id);
+    h.finalize().into()
+}
+
+impl Runtime {
+    /// Authorizes one workload connection and releases the role password for
+    /// its upstream handshake. See the module rules.
+    pub fn authorize_db_connection(
+        &self,
+        broker_uid: u32,
+        session_id: [u8; 16],
+        c: DbConnect<'_>,
+        live: Liveness,
+    ) -> Result<DbGrant, Refusal> {
+        let mut g = self.guard()?;
+        let hash = db_connect_hash(&c);
+        let action = AuditAction::DbConnect;
+        let mut a = g.proxy_gate(
+            broker_uid,
+            session_id,
+            &live,
+            c.path,
+            action,
+            GateKind::Postgres,
+        )?;
+        #[cfg(test)]
+        let defeat = g.cfg.defeat_db_authorization;
+        #[cfg(not(test))]
+        let defeat = false;
+        if !defeat && c.client_uid != a.owner {
+            return g.refuse(broker_uid, action, session_id, Refusal::Unauthorized);
+        }
+        let request = policy::Request {
+            action: policy::Action::Authorize,
+            uid: a.owner,
+            path: c.path.to_string(),
+            tier: a.tier,
+            assurance: 0,
+            local_lifetime_secs: a.expiry.saturating_sub(a.now).max(1),
+            upstream_lifetime_secs: None,
+            scopes: c.scopes.clone(),
+            destination: Some(c.destination.to_string()),
+            delivery_mode: DeliveryMode::CcsdProxy,
+        };
+        let verdict = g.policy.as_ref().map(|p| p.evaluate(&request));
+        if !defeat {
+            match verdict {
+                None => return g.refuse(broker_uid, action, session_id, Refusal::NoPolicy),
+                Some(Err(d)) => {
+                    return g.refuse(broker_uid, action, session_id, Refusal::Policy(d))
+                }
+                Some(Ok(_)) => {}
+            }
+        }
+        if g.proxy_uses.contains_key(&(session_id, hash)) {
+            return g.refuse(broker_uid, action, session_id, Refusal::Replay);
+        }
+        if g.proxy_uses.len() >= MAX_PROXY_USES {
+            return g.refuse(
+                broker_uid,
+                action,
+                session_id,
+                Refusal::Proxy(ProxyFault::TooManyOpen),
+            );
+        }
+        a.window_end = a.window_end.min(a.now + STREAM_REAUTH_SECS);
+        // Use-intent first. If it cannot be made durable, nothing is opened.
+        let auth = g.commit_proxy_intent(broker_uid, session_id, DB_CONNECT, hash, &a)?;
+        let opened = {
+            let seal = g.seal.as_ref().expect("checked by the gate");
+            let v = g.vault.as_ref().expect("checked by the gate");
+            let entry = v.latest_active(c.path).expect("found by the gate");
+            (entry.version, v.open_entry(seal, entry))
+        };
+        match opened {
+            (version, Ok(value)) => {
+                g.proxy_uses.insert(
+                    (session_id, hash),
+                    ProxyUse {
+                        broker_uid,
+                        path: c.path.to_string(),
+                        kind: GateKind::Postgres,
+                    },
+                );
+                Ok(DbGrant {
+                    auth,
+                    secret: BrokerSecret::new(
+                        session_id,
+                        c.path.to_string(),
+                        version,
+                        a.expiry,
+                        value,
+                    ),
+                })
+            }
+            (_, Err(f)) => {
+                if matches!(f, VaultFault::Tampered | VaultFault::Seal(_)) {
+                    g.vault_poisoned = true;
+                }
+                Err(Refusal::Vault(f))
+            }
+        }
+    }
+}
