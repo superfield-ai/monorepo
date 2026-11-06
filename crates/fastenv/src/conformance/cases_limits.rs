@@ -27,8 +27,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use super::*;
-use crate::recovery::{cgroup_members, mounts_naming, LinuxProbe, ProcessProbe};
 use crate::conformance::VolumeControl;
+use crate::recovery::{cgroup_members, mounts_naming, LinuxProbe, ProcessProbe};
 use crate::run_cgroup::LIMIT_NOTE_PREFIX;
 
 /// How long a service is given to end on its own.
@@ -289,9 +289,9 @@ fn drive_in_volume(
     script: &str,
 ) -> Result<ServiceView, CaseError> {
     let scope = new_scope(tag);
-    let name = vc.provision(&scope).map_err(|e| {
-        CaseError::Fail(format!("the operator could not provision a volume: {e}"))
-    })?;
+    let name = vc
+        .provision(&scope)
+        .map_err(|e| CaseError::Fail(format!("the operator could not provision a volume: {e}")))?;
     let mut sp = shell(
         ctx,
         tag,
@@ -360,24 +360,42 @@ fn observed_disk(ctx: &Ctx, verified: &mut Vec<&str>) -> R {
         return Err(unreported(&v, verified));
     };
     ctx.check(d.bound == DiskBound::Observed, || {
-        format!("a server declaring an observed disk bound reported {:?} for the job", d.bound)
+        format!(
+            "a server declaring an observed disk bound reported {:?} for the job",
+            d.bound
+        )
     })?;
     ctx.check(d.limit_bytes == Some(DISK_LIMIT), || {
-        format!("the report names the bound {:?}, not the declared {DISK_LIMIT}", d.limit_bytes)
+        format!(
+            "the report names the bound {:?}, not the declared {DISK_LIMIT}",
+            d.limit_bytes
+        )
     })?;
     ctx.check(d.bytes >= DISK_WRITE, || {
-        format!("the job wrote {DISK_WRITE} bytes and the server observed {}", d.bytes)
+        format!(
+            "the job wrote {DISK_WRITE} bytes and the server observed {}",
+            d.bytes
+        )
     })?;
     ctx.check(d.over, || {
-        format!("{} bytes against a bound of {DISK_LIMIT} were not reported over it: {d:?}", d.bytes)
+        format!(
+            "{} bytes against a bound of {DISK_LIMIT} were not reported over it: {d:?}",
+            d.bytes
+        )
     })?;
 
     // Under: the same bound, a sixteenth of it written. The report is not over, so `over` is read and not
     // constant.
-    let script = format!("head -c {} /dev/zero > /data/fill && sync && exit 0", DISK_LIMIT / 16);
+    let script = format!(
+        "head -c {} /dev/zero > /data/fill && sync && exit 0",
+        DISK_LIMIT / 16
+    );
     let v = drive_in_volume(ctx, vc, "lim-disk-under", &script)?;
     ctx.check(v.exit == Some(ExitView::Code(0)), || {
-        format!("the job inside its disk bound ended {:?}, {:?}", v.exit, v.note)
+        format!(
+            "the job inside its disk bound ended {:?}, {:?}",
+            v.exit, v.note
+        )
     })?;
     let Some(d) = v.disk.clone() else {
         return Err(unreported(&v, verified));

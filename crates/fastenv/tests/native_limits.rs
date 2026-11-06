@@ -28,7 +28,9 @@ use std::sync::Mutex;
 
 use fastenv::backend::*;
 use fastenv::conformance::native::{NativeHarness, NativeOptions};
-use fastenv::conformance::{run_profile, Harness, Outcome, Report, Subject, Workload};
+use fastenv::conformance::{
+    run_profile, Harness, Outcome, Report, Subject, VolumeControl, Workload,
+};
 use fastenv::recovery::{cgroup_members, mounts_naming};
 use fastenv::throwaway::{Integrations, Launcher, Options};
 use fastenv::wire_serve::{HostBind, VolumesConfig};
@@ -159,6 +161,9 @@ impl<B: Backend> Harness for Over<'_, B> {
     }
     fn workload(&self) -> Workload {
         self.inner.workload()
+    }
+    fn volumes(&self) -> Option<&dyn VolumeControl> {
+        self.inner.volumes()
     }
 }
 
