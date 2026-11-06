@@ -64,6 +64,8 @@ mod monitor_ops;
 mod provider_ops;
 #[path = "proxy_ops.rs"]
 mod proxy_ops;
+#[path = "static_secret.rs"]
+mod static_secret;
 pub use custody::{
     BackupInfo, BrokerRequest, BrokerSecret, FencingEvidence, Freshness, PriorLatch, RestoreReport,
     RestoreRequest,
@@ -79,6 +81,9 @@ pub use provider_ops::{
 pub use proxy_ops::{
     request_hash, ProxyAuthorization, ProxyFault, ProxyRequest, MAX_PROXY_USES,
     SOURCE_HEALTH_MAX_AGE_SECS, STREAM_REAUTH_SECS,
+};
+pub use static_secret::{
+    release_refusal_reason, secret_name_digest, ReleasedSecret, STATIC_RELEASE_PROVIDER,
 };
 
 /// Local session lifetime ceiling. Chapter 7 gives 60 seconds as the default
@@ -153,6 +158,9 @@ pub struct Config {
     /// or denied session is accepted again.
     #[cfg(test)]
     pub(crate) defeat_renewal: bool,
+    /// Test-only: release a static secret without the typed policy check.
+    #[cfg(test)]
+    pub(crate) defeat_release_policy: bool,
 }
 
 impl Config {
@@ -181,6 +189,8 @@ impl Config {
             defeat_proxy_session: false,
             #[cfg(test)]
             defeat_renewal: false,
+            #[cfg(test)]
+            defeat_release_policy: false,
         }
     }
 

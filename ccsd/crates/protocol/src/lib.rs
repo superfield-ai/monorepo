@@ -51,7 +51,21 @@
 //! | 54      | `ReauthorizeProxyStream` (answered by `ProxyRequestAuthorized`) | client → daemon |
 //! | 55      | `EndProxyRequest` (answered by `ControlOk`) | client → daemon |
 //! | 56, 57  | `ReleaseToBroker`, `BrokerRelease` | client → daemon, daemon → client |
+//! | 58      | `SecretStore` (answered by `VaultVersion`) | client → daemon |
+//! | 59, 60  | `SecretRelease`, `SecretReleased` | client → daemon, daemon → client |
 //! | 126     | `RuntimeRefused` (a runtime refusal with its code and reason) | daemon → client |
+//!
+//! Static secret messages, added 6 November 2026 for the owner decision
+//! "passwords always come from credential managers. ccsd is our inhouse one"
+//! (`ccsd/docs/adr/0012-released-static-secrets.md`). `SecretStore` body is
+//! `[owner_uid, path, secret]`: an administrator stores a named static secret,
+//! such as a database role password, for the workload UID that will consume
+//! it. `SecretRelease` body is `[path]`: the connected peer asks for the active
+//! version. Core decides from the peer's kernel UID and typed policy, never
+//! from a field of the request. `SecretReleased` body is
+//! `[path, version, secret]`. A refusal is `RuntimeRefused` whose reason names
+//! `unknown secret` or `unauthorized peer`. Both secret fields are
+//! [`SecretBytes`], whose `Debug` output never shows the value.
 //!
 //! The key messages serve proof of possession. `KeyCreate` makes an ECDSA
 //! P-256 key owned by the creating peer's UID and answers `KeyInfo`. `KeyInspect`
@@ -160,6 +174,9 @@ pub mod message_type {
     pub const END_PROXY_REQUEST: u64 = 55;
     pub const RELEASE_TO_BROKER: u64 = 56;
     pub const BROKER_RELEASE: u64 = 57;
+    pub const SECRET_STORE: u64 = 58;
+    pub const SECRET_RELEASE: u64 = 59;
+    pub const SECRET_RELEASED: u64 = 60;
     pub const RUNTIME_REFUSED: u64 = 126;
     pub const ERROR: u64 = 127;
 }
@@ -199,6 +216,48 @@ impl ErrorCode {
             8 => Self::Unavailable,
             _ => return None,
         })
+    }
+}
+
+/// Secret bytes carried by a frame. `Debug` prints `<redacted>` and never the
+/// value, so a logged message cannot show it. The buffer is overwritten when
+/// dropped. Encoding a frame still copies the value into the frame bytes.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SecretBytes(Vec<u8>);
+
+impl SecretBytes {
+    pub fn new(value: Vec<u8>) -> Self {
+        Self(value)
+    }
+
+    /// The value. Callers must not log, persist or place it in the environment.
+    pub fn expose(&self) -> &[u8] {
+        &self.0
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl fmt::Debug for SecretBytes {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("SecretBytes(<redacted>)")
+    }
+}
+
+impl Drop for SecretBytes {
+    fn drop(&mut self) {
+        for b in self.0.iter_mut() {
+            // SAFETY: `b` is a valid, aligned, exclusive reference. A volatile
+            // write is one the optimizer may not remove.
+            unsafe { std::ptr::write_volatile(b, 0) };
+        }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
     }
 }
 
@@ -358,6 +417,22 @@ pub enum Message {
         expires_at: u64,
         secret: Vec<u8>,
     },
+    /// An administrator stores a named static secret, such as a database role
+    /// password, for the workload UID that consumes it; answered by `VaultVersion`.
+    SecretStore {
+        owner_uid: u32,
+        path: String,
+        secret: SecretBytes,
+    },
+    /// The connected peer asks for the active version of a static secret; answered
+    /// by `SecretReleased`. The peer's kernel UID and policy decide, not this body.
+    SecretRelease { path: String },
+    /// The released static secret and its version.
+    SecretReleased {
+        path: String,
+        version: u64,
+        secret: SecretBytes,
+    },
     /// The runtime refused a control request; carries its refusal code and reason.
     RuntimeRefused { code: u16, reason: String },
     /// A protocol-level error.
@@ -400,6 +475,9 @@ impl Message {
             Self::EndProxyRequest { .. } => message_type::END_PROXY_REQUEST,
             Self::ReleaseToBroker { .. } => message_type::RELEASE_TO_BROKER,
             Self::BrokerRelease { .. } => message_type::BROKER_RELEASE,
+            Self::SecretStore { .. } => message_type::SECRET_STORE,
+            Self::SecretRelease { .. } => message_type::SECRET_RELEASE,
+            Self::SecretReleased { .. } => message_type::SECRET_RELEASED,
             Self::RuntimeRefused { .. } => message_type::RUNTIME_REFUSED,
             Self::Error(_) => message_type::ERROR,
         }
@@ -720,6 +798,25 @@ impl Frame {
                 Value::Integer((*version).into()),
                 Value::Integer((*expires_at).into()),
                 Value::Bytes(secret.clone()),
+            ]),
+            Message::SecretStore {
+                owner_uid,
+                path,
+                secret,
+            } => Value::Array(vec![
+                Value::Integer((*owner_uid as u64).into()),
+                Value::Text(path.clone()),
+                Value::Bytes(secret.expose().to_vec()),
+            ]),
+            Message::SecretRelease { path } => Value::Array(vec![Value::Text(path.clone())]),
+            Message::SecretReleased {
+                path,
+                version,
+                secret,
+            } => Value::Array(vec![
+                Value::Text(path.clone()),
+                Value::Integer((*version).into()),
+                Value::Bytes(secret.expose().to_vec()),
             ]),
             Message::RuntimeRefused { code, reason } => Value::Array(vec![
                 Value::Integer((*code as u64).into()),
@@ -1127,6 +1224,28 @@ impl Frame {
                     expires_at: as_u64(&exp_v)
                         .ok_or(DecodeError::Shape("expires_at is not a uint"))?,
                     secret: bytes_val(sec_v)?,
+                }
+            }
+            message_type::SECRET_STORE => {
+                let [uid_v, path_v, sec_v] = array_n(body)?;
+                Message::SecretStore {
+                    owner_uid: u32_val(&uid_v)?,
+                    path: text_val(path_v)?,
+                    secret: SecretBytes::new(bytes_val(sec_v)?),
+                }
+            }
+            message_type::SECRET_RELEASE => {
+                let [path_v] = array_n(body)?;
+                Message::SecretRelease {
+                    path: text_val(path_v)?,
+                }
+            }
+            message_type::SECRET_RELEASED => {
+                let [path_v, ver_v, sec_v] = array_n(body)?;
+                Message::SecretReleased {
+                    path: text_val(path_v)?,
+                    version: as_u64(&ver_v).ok_or(DecodeError::Shape("version is not a uint"))?,
+                    secret: SecretBytes::new(bytes_val(sec_v)?),
                 }
             }
             message_type::RUNTIME_REFUSED => {
@@ -1703,6 +1822,68 @@ mod tests {
             assert_eq!(Frame::decode_payload(&frame.encode_payload()), Ok(frame));
         }
         assert!(!request::supported_client_matrix().is_empty());
+    }
+
+    #[test]
+    fn static_secret_messages_round_trip_and_never_debug_the_value() {
+        const PW: &[u8] = b"SYNTHETIC-DB-PASSWORD-4e1c";
+        let messages = vec![
+            Message::SecretStore {
+                owner_uid: 1000,
+                path: "/db/app/role".into(),
+                secret: SecretBytes::new(PW.to_vec()),
+            },
+            Message::SecretRelease {
+                path: "/db/app/role".into(),
+            },
+            Message::SecretReleased {
+                path: "/db/app/role".into(),
+                version: 3,
+                secret: SecretBytes::new(PW.to_vec()),
+            },
+        ];
+        let types = [
+            message_type::SECRET_STORE,
+            message_type::SECRET_RELEASE,
+            message_type::SECRET_RELEASED,
+        ];
+        for (message, ty) in messages.into_iter().zip(types) {
+            assert_eq!(message.message_type(), ty);
+            assert!(!format!("{message:?}").contains("SYNTHETIC"));
+            let frame = Frame {
+                request_id: rid(),
+                message,
+            };
+            assert!(!format!("{frame:?}").contains("SYNTHETIC"));
+            assert_eq!(Frame::decode_payload(&frame.encode_payload()), Ok(frame));
+        }
+        // The body schemas are fixed: a release carrying anything beyond the
+        // path, such as a claimed UID, is malformed.
+        let extra = payload(&frame_value(
+            1,
+            message_type::SECRET_RELEASE,
+            Value::Array(vec![
+                Value::Text("/db/app/role".into()),
+                Value::Integer(1000.into()),
+            ]),
+        ));
+        assert!(matches!(
+            Frame::decode_payload(&extra),
+            Err(DecodeError::Shape(_))
+        ));
+        let bad_secret = payload(&frame_value(
+            1,
+            message_type::SECRET_STORE,
+            Value::Array(vec![
+                Value::Integer(1000.into()),
+                Value::Text("/db/app/role".into()),
+                Value::Text("not bytes".into()),
+            ]),
+        ));
+        assert!(matches!(
+            Frame::decode_payload(&bad_secret),
+            Err(DecodeError::Shape(_))
+        ));
     }
 }
 

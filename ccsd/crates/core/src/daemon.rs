@@ -19,11 +19,17 @@
 //! The control messages (`PolicyApply`, `VaultInit`, `VaultImport`,
 //! `VaultRetire`, the `Session*` messages, `EmergencyStop`,
 //! `ConfirmReconcile`, source health, `AuthorizeProxyRequest`,
-//! `ReauthorizeProxyStream`, `EndProxyRequest` and `ReleaseToBroker`) are
+//! `ReauthorizeProxyStream`, `EndProxyRequest`, `ReleaseToBroker`,
+//! `SecretStore` and `SecretRelease`) are
 //! dispatched to a [`Runtime`] only when one was attached with
 //! [`Daemon::with_runtime`]. Without one each gets
 //! [`ErrorCode::Unavailable`]. The `ccsd` binary attaches no runtime. This
 //! wire is a prototype (27 October 2026) and is not a supported deployment.
+//!
+//! `SecretRelease` is decided from the connection's kernel peer UID and typed
+//! policy (ADR 0012). Its refusal reason names `unknown secret` or
+//! `unauthorized peer`. No log line holds a frame body, so no secret value
+//! reaches the log. [`Daemon::with_log_sink`] lets a test capture every line.
 //!
 //! Not implemented yet: per-peer connection and concurrency limits.
 
@@ -55,12 +61,16 @@ pub struct Config {
     pub frame_deadline: Duration,
 }
 
+/// Where the daemon writes its log lines. The default is standard error.
+pub type LogSink = Arc<dyn Fn(std::fmt::Arguments<'_>) + Send + Sync>;
+
 /// A bound daemon, ready to accept connections.
 pub struct Daemon {
     listener: UnixListener,
     config: Arc<Config>,
     keys: Arc<KeyStore>,
     runtime: Option<Arc<Runtime>>,
+    log: LogSink,
 }
 
 impl Daemon {
@@ -72,7 +82,14 @@ impl Daemon {
             config: Arc::new(config),
             keys: Arc::new(KeyStore::default()),
             runtime: None,
+            log: Arc::new(log),
         })
+    }
+
+    /// Sends every log line to `sink` instead of standard error.
+    pub fn with_log_sink(mut self, sink: LogSink) -> Self {
+        self.log = sink;
+        self
     }
 
     /// Attaches a [`Runtime`] to handle policy, custody, vault, and proxy control wire frames.
@@ -89,7 +106,8 @@ impl Daemon {
             let config = Arc::clone(&self.config);
             let keys = Arc::clone(&self.keys);
             let runtime = self.runtime.clone();
-            tokio::spawn(serve_connection(stream, config, keys, runtime));
+            let log = Arc::clone(&self.log);
+            tokio::spawn(serve_connection(stream, config, keys, runtime, log));
         }
     }
 }
@@ -101,6 +119,7 @@ async fn serve_connection(
     config: Arc<Config>,
     keys: Arc<KeyStore>,
     runtime: Option<Arc<Runtime>>,
+    log: LogSink,
 ) {
     let peer = match peer_credentials(&stream) {
         Ok(peer) => peer,
@@ -621,6 +640,48 @@ async fn serve_connection(
                     })
                     .map_err(DaemonOutcomeError::Refusal)
             }
+            Message::SecretStore {
+                owner_uid,
+                path,
+                secret,
+            } => {
+                let Some(rt) = runtime.as_ref() else {
+                    let _ = send_error(
+                        &mut stream,
+                        &config,
+                        frame.request_id,
+                        ErrorCode::Unavailable,
+                    )
+                    .await;
+                    return;
+                };
+                let value = zeroize::Zeroizing::new(secret.expose().to_vec());
+                drop(secret);
+                rt.store_static_secret(peer.uid, owner_uid, &path, value)
+                    .map(|version| Message::VaultVersion { version })
+                    .map_err(DaemonOutcomeError::Refusal)
+            }
+            Message::SecretRelease { path } => {
+                let Some(rt) = runtime.as_ref() else {
+                    let _ = send_error(
+                        &mut stream,
+                        &config,
+                        frame.request_id,
+                        ErrorCode::Unavailable,
+                    )
+                    .await;
+                    return;
+                };
+                // The peer is the kernel's answer for this connection. Nothing
+                // in the frame names it.
+                rt.release_static_secret(peer.uid, &path)
+                    .map(|released| Message::SecretReleased {
+                        path: released.path.clone(),
+                        version: released.version,
+                        secret: ccsd_protocol::SecretBytes::new(released.expose().to_vec()),
+                    })
+                    .map_err(DaemonOutcomeError::Release)
+            }
             Message::Pong(_)
             | Message::KeyInfo { .. }
             | Message::Signature(_)
@@ -633,6 +694,7 @@ async fn serve_connection(
             | Message::SourcesHealthStatus { .. }
             | Message::ProxyRequestAuthorized { .. }
             | Message::BrokerRelease { .. }
+            | Message::SecretReleased { .. }
             | Message::RuntimeRefused { .. }
             | Message::Error(_) => {
                 log(format_args!(
@@ -670,6 +732,17 @@ async fn serve_connection(
                     reason: format!("{r:?}"),
                 }
             }
+            Err(DaemonOutcomeError::Release(r)) => {
+                let reason = crate::runtime::release_refusal_reason(&r);
+                log(format_args!(
+                    "refused secret release to {}: {reason}",
+                    describe(&peer)
+                ));
+                Message::RuntimeRefused {
+                    code: r.code(),
+                    reason,
+                }
+            }
         };
         let reply = Frame {
             request_id: frame.request_id,
@@ -684,6 +757,8 @@ async fn serve_connection(
 enum DaemonOutcomeError {
     Key(KeyError),
     Refusal(Refusal),
+    /// A refused `SecretRelease`, whose reason names why (ADR 0012).
+    Release(Refusal),
 }
 
 enum ReadError {
