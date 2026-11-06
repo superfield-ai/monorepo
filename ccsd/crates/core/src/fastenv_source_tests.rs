@@ -235,7 +235,8 @@ impl Wire {
         if let Some(i) = inc {
             req["incarnation"] = json!(i);
         }
-        if n % 10 == 0 {
+        // A create names no generation yet: it makes the first one.
+        if body["op"] == json!("create") {
             req.as_object_mut().unwrap().remove("expected_generation");
         }
         self.server.answer(JOBS, &req)
@@ -268,7 +269,6 @@ impl Wire {
     }
 
     /// Creates and prepares one service: its job is held at the barrier.
-    /// `base` is a multiple of 10, so the create carries no expected generation.
     fn prepare(&self, service: &str, base: u64, mode: &str) -> IncarnationId {
         let r = self.call(
             service,
