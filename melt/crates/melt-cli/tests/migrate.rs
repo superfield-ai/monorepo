@@ -21,10 +21,13 @@ fn uuid_like() -> u128 {
         .as_nanos()
 }
 
+/// Runs `melt` in the lower-security opt-in, with the password in the environment as CCSD would set it at activation.
+/// The default mode, through the CCSD Postgres broker, is proven in `melt-pg`'s `tests/ccsd_broker.rs`.
 fn melt(pg: &TestPg, db: &str, args: &[&str], cwd: &PathBuf) -> Output {
     Command::new(env!("CARGO_BIN_EXE_melt"))
         .args(args)
         .current_dir(cwd)
+        .env("MELT_DB_CREDENTIALS", "ccsd-env-lower-security")
         .env("MELT_DB_HOST", pg.host)
         .env("MELT_DB_PORT", pg.port.to_string())
         .env("MELT_DB_USER", USER)

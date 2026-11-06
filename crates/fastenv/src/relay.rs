@@ -1678,6 +1678,11 @@ pub enum Defeat {
     /// Stop bounding a datagram flow: no packet count, no packet size and no
     /// idle timeout is enforced, the way a relay that only forwards does.
     NoFlowBudget,
+    /// Spend a probe pair even when nothing in the job accepted, the way the
+    /// relay did before `fastenv-snapshot-reports-health`: each retry of a slow
+    /// start uses up one setup-time pair, and once they are gone the wait ends
+    /// `slots-exhausted`, so a service that starts slowly is never ready.
+    RefusedProbeSpendsPair,
 }
 
 #[cfg(not(debug_assertions))]
@@ -1781,7 +1786,8 @@ struct SlotState {
     /// `shutdown` of the number would then reach a stranger.
     fd: OwnedFd,
     /// Taken by the one server thread that serves this slot. A slot is single
-    /// use, so this is set once and never cleared.
+    /// use, so this is set once and never cleared, except for a probe slot
+    /// whose open found nothing accepting in the job (`Relay::give_back`).
     used: AtomicBool,
     /// True only while this pair is actually carrying bytes. `revoke` shuts
     /// down exactly these, so a pair in flight ends and a slot still waiting
@@ -1832,6 +1838,9 @@ struct Inner {
     revoked: AtomicBool,
     /// A policy-tightening transaction fences opens until it commits. Not a revocation.
     fenced: AtomicBool,
+    /// The job's agent keeps a probe pair whose connect found nothing accepting open for the next
+    /// probe, so the daemon may give that slot back (`Relay::reuse_refused_probes`).
+    reuse_refused_probes: AtomicBool,
     closed: AtomicBool,
     stats: Mutex<Stats>,
     threads: Mutex<Vec<std::thread::JoinHandle<()>>>,
@@ -2075,6 +2084,7 @@ impl Setup {
                     ledger,
                     revoked: AtomicBool::new(false),
                     fenced: AtomicBool::new(false),
+                    reuse_refused_probes: AtomicBool::new(false),
                     closed: AtomicBool::new(false),
                     stats: Mutex::new(Stats::default()),
                     threads: Mutex::new(Vec::new()),
@@ -2279,6 +2289,24 @@ impl Relay {
             return None;
         }
         Some(slot.fd.as_raw_fd())
+    }
+
+    /// Give back a probe slot whose open the agent refused because nothing in
+    /// the job accepted. The pair carried no byte and the agent waits on it for
+    /// the next open, so it is still unspent.
+    fn give_back(&self, e: usize, s: usize) {
+        if !self.inner.reuse_refused_probes.load(Ordering::SeqCst) {
+            return;
+        }
+        #[cfg(debug_assertions)]
+        if self.inner.defeat == Defeat::RefusedProbeSpendsPair {
+            return;
+        }
+        if self.inner.endpoints[e].declared.class == Class::Health {
+            self.inner.endpoints[e].slots[s]
+                .used
+                .store(false, Ordering::SeqCst);
+        }
     }
 
     /// Mark one slot's pair as carrying bytes, or as done.
@@ -2897,9 +2925,17 @@ impl Relay {
         match read_frame::<Reply>(raw, timeout) {
             Ok(Some(r)) if r.ok => Ok((e, at, raw)),
             Ok(Some(r)) => {
+                let named = r.refusal.is_some();
                 let refusal = r.refusal.unwrap_or_else(|| {
                     refuse(DESTINATION_UNREACHABLE, "the job refused the probe")
                 });
+                // Nothing in the job accepted: the agent connected to nothing,
+                // carried no byte and waits on this pair for the next open, so
+                // the slot is given back rather than spent. A probe of a slow
+                // start then spends no pair until it connects.
+                if named && reason_of(&refusal) == Some(DESTINATION_UNREACHABLE) {
+                    self.give_back(e, at);
+                }
                 self.note_refusal(&refusal);
                 Err(refusal)
             }
@@ -3008,6 +3044,13 @@ impl Relay {
     /// the transaction enforces. Idempotent.
     pub fn fence(&self) {
         self.inner.fenced.store(true, Ordering::SeqCst);
+    }
+
+    /// Say that the job's agent keeps a refused probe pair open for the next probe, which only a
+    /// launcher listing `relay-probe-reuse` does. Until it is said, every probe spends its pair, as
+    /// an older agent needs: it stops reading a pair once it has answered on it.
+    pub fn reuse_refused_probes(&self, on: bool) {
+        self.inner.reuse_refused_probes.store(on, Ordering::SeqCst);
     }
 
     pub fn unfence(&self) {
@@ -3342,10 +3385,28 @@ pub mod agent {
     /// One inbound or probe slot: wait for the daemon's open, check that it
     /// names this slot's own endpoint, connect to the declared loopback port
     /// inside the job, then carry bytes.
+    ///
+    /// A probe slot whose connect found nothing accepting answers the open
+    /// with `destination-unreachable` and waits for the next open on the same
+    /// pair: no byte reached the job and the pair carried nothing, so the
+    /// daemon gives the slot back and a slow start does not spend the
+    /// endpoint's pairs (`fastenv-snapshot-reports-health`). A pair that
+    /// connected is spent, as every other pair is.
     fn inbound(e: &AgentEndpoint, fd: RawFd) {
+        loop {
+            if !inbound_once(e, fd) {
+                return;
+            }
+        }
+    }
+
+    /// One open on an inbound or probe slot. True when the slot is still
+    /// unspent and waits for another open: only a probe whose connect found
+    /// nothing accepting.
+    fn inbound_once(e: &AgentEndpoint, fd: RawFd) -> bool {
         let open: Open = match read_frame(fd, Duration::from_secs(86_400)) {
             Ok(Some(o)) => o,
-            _ => return,
+            _ => return false,
         };
         let named = EndpointId::parse_hex(&open.endpoint);
         if named != Some(e.endpoint) {
@@ -3356,7 +3417,7 @@ pub mod agent {
                     "this slot carries one endpoint and no other",
                 )),
             );
-            return;
+            return false;
         }
         let Some(port) = e.job_port else {
             let _ = write_frame(
@@ -3366,24 +3427,25 @@ pub mod agent {
                     "the endpoint declares no port inside the job",
                 )),
             );
-            return;
+            return false;
         };
         let to = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
         let stream = match TcpStream::connect_timeout(&to, CONNECT_TIMEOUT) {
             Ok(s) => s,
             Err(err) => {
-                let _ = write_frame(
+                let answered = write_frame(
                     fd,
                     &Reply::refused(refuse(
                         DESTINATION_UNREACHABLE,
                         &format!("nothing in the job accepts on 127.0.0.1:{port}: {err}"),
                     )),
-                );
-                return;
+                )
+                .is_ok();
+                return answered && e.class == Class::Health;
             }
         };
         if write_frame(fd, &Reply::ok()).is_err() {
-            return;
+            return false;
         }
         let peer = stream.into_raw_fd();
         let _ = pump(fd, peer, e.max_buffer_bytes as usize);
@@ -3392,6 +3454,7 @@ pub mod agent {
             libc::close(peer);
             libc::close(fd);
         }
+        false
     }
 }
 
@@ -4568,6 +4631,8 @@ mod tests {
             })
             .collect();
         std::thread::spawn(move || agent::run(&AgentSpec { endpoints: rows }));
+        // The agent above is this build's, which keeps a refused probe pair open.
+        relay.reuse_refused_probes(true);
         relay
     }
 
@@ -4640,6 +4705,76 @@ mod tests {
             ),
             "{waited}"
         );
+        relay.close();
+    }
+
+    /// A probe that found nothing accepting spends no pair: the agent waits on
+    /// the same pair for the next open and the daemon gives the slot back. So
+    /// far more probes than the endpoint has pairs still end in a ready one
+    /// once the job listens (`fastenv-snapshot-reports-health`).
+    #[test]
+    fn a_probe_that_finds_nothing_accepting_spends_no_pair() {
+        let port = {
+            let l = TcpListener::bind("127.0.0.1:0").expect("bind");
+            l.local_addr().unwrap().port()
+        };
+        let relay = health_relay(port, &[], Defeat::None);
+        let slots = relay.inner.endpoints[0].slots.len();
+        let probes = 100;
+        assert!(probes > 64 && probes > slots);
+        for n in 0..probes {
+            let r = relay
+                .probe_tcp("db-health", Duration::from_secs(5))
+                .expect_err("nothing accepts on the job port");
+            assert_eq!(
+                reason_of(&r),
+                Some(DESTINATION_UNREACHABLE),
+                "probe {n} of {probes} on {slots} pairs: {r}"
+            );
+        }
+        assert!(relay.has_slot("db-health"), "no pair was spent");
+        let l = TcpListener::bind(("127.0.0.1", port)).expect("the job listens");
+        std::thread::spawn(move || {
+            for s in l.incoming() {
+                drop(s);
+            }
+        });
+        let r = relay
+            .wait_ready_tcp("db-health", Duration::from_secs(10))
+            .expect("the job accepts now");
+        assert!(r.ready, "{r:?}");
+        // A probe that connected spends its pair, as every carried pair does.
+        let used = relay.inner.endpoints[0]
+            .slots
+            .iter()
+            .filter(|s| s.used.load(Ordering::SeqCst))
+            .count();
+        assert_eq!(used, 1, "only the probe that connected is spent");
+        relay.close();
+    }
+
+    /// The defeat run: a relay that spends a pair on every refused probe runs
+    /// out of pairs long before 100 probes, and the wait ends refused.
+    #[test]
+    fn defeat_a_refused_probe_that_spends_its_pair_exhausts_the_endpoint() {
+        let port = {
+            let l = TcpListener::bind("127.0.0.1:0").expect("bind");
+            l.local_addr().unwrap().port()
+        };
+        let relay = health_relay(port, &[], Defeat::RefusedProbeSpendsPair);
+        let reasons: Vec<String> = (0..100)
+            .map(|_| {
+                let r = relay
+                    .probe_tcp("db-health", Duration::from_secs(5))
+                    .expect_err("nothing accepts on the job port");
+                reason_of(&r).unwrap_or_default().to_owned()
+            })
+            .collect();
+        assert!(
+            reasons.iter().any(|r| r == SLOTS_EXHAUSTED),
+            "the defeated relay must run out of pairs: {reasons:?}"
+        );
+        assert!(!relay.has_slot("db-health"));
         relay.close();
     }
 

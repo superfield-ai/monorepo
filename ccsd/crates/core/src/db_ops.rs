@@ -24,9 +24,14 @@
 //!   value is opened. A refusal is audited too.
 //!
 //! The grant lasts at most [`STREAM_REAUTH_SECS`]. The broker reauthorizes an
-//! open connection with [`Runtime::reauthorize_proxy_stream`] before each
+//! open connection with [`Runtime::reauthorize_db_connection`] before each
 //! window ends and closes it at the first refusal, so a revoke also ends open
-//! connections within one window.
+//! connections within one window. It ends it with
+//! [`Runtime::end_db_connection`].
+//!
+//! The broker UID is always the caller's kernel peer UID. In the
+//! `ccsd-pg-broker` process the daemon passes the connection's `SO_PEERCRED`
+//! UID (wire types 61 to 64, `crate::daemon`), never a field of the frame.
 
 use sha2::{Digest, Sha256};
 
@@ -181,6 +186,56 @@ impl Runtime {
                 }
                 Err(Refusal::Vault(f))
             }
+        }
+    }
+}
+
+impl Runtime {
+    /// Reauthorizes an open database connection. Only a connection this
+    /// broker UID opened with [`Runtime::authorize_db_connection`] qualifies:
+    /// an HTTP request hash gets `Proxy(UnknownRequest)`.
+    pub fn reauthorize_db_connection(
+        &self,
+        broker_uid: u32,
+        session_id: [u8; 16],
+        connection_hash: [u8; 32],
+        live: Liveness,
+    ) -> Result<ProxyAuthorization, Refusal> {
+        {
+            let mut g = self.guard()?;
+            let is_db = g
+                .proxy_uses
+                .get(&(session_id, connection_hash))
+                .is_some_and(|u| u.kind == GateKind::Postgres && u.broker_uid == broker_uid);
+            if !is_db {
+                return g.refuse(
+                    broker_uid,
+                    AuditAction::ProxyReauth,
+                    session_id,
+                    Refusal::Proxy(ProxyFault::UnknownRequest),
+                );
+            }
+        }
+        self.reauthorize_proxy_stream(broker_uid, session_id, connection_hash, live)
+    }
+
+    /// Ends a database connection this broker UID opened. Anything else is
+    /// left alone.
+    pub fn end_db_connection(
+        &self,
+        broker_uid: u32,
+        session_id: [u8; 16],
+        connection_hash: [u8; 32],
+    ) {
+        let is_db = match self.guard() {
+            Ok(g) => g
+                .proxy_uses
+                .get(&(session_id, connection_hash))
+                .is_some_and(|u| u.kind == GateKind::Postgres),
+            Err(_) => false,
+        };
+        if is_db {
+            self.end_proxy_request(broker_uid, session_id, connection_hash);
         }
     }
 }

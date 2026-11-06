@@ -3016,3 +3016,62 @@ fn an_unresolved_orphan_cgroup_is_reported_so_the_inventory_counts_it() {
     let rep = reconcile(&j, &probe).unwrap();
     assert_eq!(rep.unresolved_cgroups, vec![orphan]);
 }
+
+// ---- health (feature `fastenv-snapshot-reports-health`) ---------------------
+
+fn health_in_snapshot(j: &Journal, svc: &str) -> HealthState {
+    j.snapshot(P)
+        .services
+        .into_iter()
+        .find(|v| v.scope == scope(svc))
+        .expect("the service is in the snapshot")
+        .health
+}
+
+/// The snapshot reports the health a probe measured, only while the incarnation runs, and the
+/// change is an event a reader resuming from a cursor sees, across a restart too.
+#[test]
+fn the_snapshot_reports_measured_health_and_the_change_is_an_event() {
+    let d = tmp();
+    let clk = clock();
+    let (j, _) = open(d.path(), &clk);
+    session_open(&j);
+    // No probe ran: unobserved, never healthy.
+    let id = running(&j, "web", 20, 4001);
+    assert_eq!(health_in_snapshot(&j, "web"), HealthState::Unobserved);
+    let (_, before) = page(&j, 0);
+    // A probe that answered reads healthy, and one that did not reads unhealthy.
+    j.record_health(&id, HealthState::Healthy, Some(json!({"ready": true})))
+        .unwrap();
+    assert_eq!(health_in_snapshot(&j, "web"), HealthState::Healthy);
+    let other = running(&j, "db", 40, 4002);
+    j.record_health(&other, HealthState::Unhealthy, None)
+        .unwrap();
+    assert_eq!(health_in_snapshot(&j, "db"), HealthState::Unhealthy);
+    drop(j);
+    let (j, _) = open(d.path(), &clk);
+    assert_eq!(
+        health_in_snapshot(&j, "web"),
+        HealthState::Healthy,
+        "the measured health survives a restart"
+    );
+    let (after, _) = page(&j, before);
+    let health: Vec<_> = after.iter().filter(|e| e.kind == "health").collect();
+    assert!(
+        health.iter().any(|e| e.incarnation.as_ref() == Some(&id)
+            && e.data.get("health") == Some(&json!("healthy"))),
+        "a reader resuming from its cursor sees the health change: {after:?}"
+    );
+    assert!(health.iter().any(|e| e.incarnation.as_ref() == Some(&other)
+        && e.data.get("health") == Some(&json!("unhealthy"))));
+    // An exited incarnation is not reported healthy: nothing is there to answer.
+    j.transition(&id, Lifecycle::Exited, Some(ExitView::Code(0)), None)
+        .unwrap();
+    assert_eq!(health_in_snapshot(&j, "web"), HealthState::Unobserved);
+    // A new incarnation starts unobserved, whatever its predecessor measured.
+    j.transition(&other, Lifecycle::Exited, Some(ExitView::Code(1)), None)
+        .unwrap();
+    let next = prepare_and_activate(&j, "db", 60, 1, 4003);
+    assert_ne!(next, other);
+    assert_eq!(health_in_snapshot(&j, "db"), HealthState::Unobserved);
+}

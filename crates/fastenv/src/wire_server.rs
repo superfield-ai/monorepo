@@ -115,12 +115,12 @@ use std::time::Duration;
 use serde_json::{json, Value};
 
 use crate::activation::{self, Activation};
-use crate::backend::Scope;
 use crate::backend::{
     decode_envelope, negotiate, Bounds, Capabilities, DiskBound, DiskUsage, Envelope, ExitView,
     Generation, IncarnationId, Lifecycle, Mutation, NetworkAdmission, Refusal, ServiceSpec,
     Snapshot, PROTOCOL_VERSION,
 };
+use crate::backend::{HealthState, Scope};
 use crate::journal::{
     cgroup_name, Begin, Completed, Journal, JournalError, Options, Outcome, ProcessIdentity, Ticket,
 };
@@ -278,6 +278,15 @@ pub enum Defeat {
     /// sets a parent-death signal, and Linux sends it when the thread that forked it ends, so the job
     /// then dies when that one connection closes.
     LaunchOnConnectionThread,
+    /// Report a job healthy without probing it (`fastenv-snapshot-reports-health`): `activate` runs
+    /// no readiness probe and journals `healthy` for any spec that declares one, the way a provider
+    /// that reads "the process started" as "the service is ready" does. A job that never listens
+    /// then reads healthy in the snapshot.
+    HealthyWithoutProbe,
+    /// Spend a readiness probe's relay pair even when nothing in the job accepted
+    /// (`relay::Defeat::RefusedProbeSpendsPair`). A job that starts listening after more probes than
+    /// its health endpoint has pairs then reads unhealthy.
+    RelayRefusedProbeSpendsPair,
 }
 
 /// Image admission as the server needs it: authorize, pin and verify an image for one incarnation.
@@ -860,6 +869,8 @@ impl Server {
                 | Defeat::AcceptAndDropDelivery
                 | Defeat::NoNaturalExit
                 | Defeat::LaunchOnConnectionThread
+                | Defeat::HealthyWithoutProbe
+                | Defeat::RelayRefusedProbeSpendsPair
                 | Defeat::SharedLogOffsets => crate::journal::Defeat::None,
             };
         }
@@ -2414,6 +2425,7 @@ impl Server {
             Defeat::RelayLeakControlDescriptor => relay::Defeat::LeakControlDescriptor,
             Defeat::RelayNoEndpointBinding => relay::Defeat::NoEndpointBinding,
             Defeat::RelayNoExpiryCheck => relay::Defeat::NoExpiryCheck,
+            Defeat::RelayRefusedProbeSpendsPair => relay::Defeat::RefusedProbeSpendsPair,
             _ => relay::Defeat::None,
         };
         #[cfg(not(debug_assertions))]
@@ -2430,7 +2442,14 @@ impl Server {
             defeat,
         }
         .open()
-        .map(Some)
+        .map(|pairs| {
+            // A refused probe gives its pair back only when the job's agent keeps it open for the
+            // next probe, which the launcher says by listing `relay-probe-reuse`.
+            pairs
+                .relay
+                .reuse_refused_probes(self.launcher.reuses_refused_probe_pairs());
+            Some(pairs)
+        })
     }
 
     /// The daemon's half of one incarnation's relay, while it holds one.
@@ -2882,10 +2901,37 @@ impl Server {
         // probe reports none: a readiness that was not measured is never
         // reported as ready, and a probe that did not answer is reported as
         // not ready with the reason it gave.
-        let ready = self
-            .read_spec(&ticket.principal, env, view.generation)
-            .ok()
-            .and_then(|spec| self.readiness(&inc, &spec));
+        let spec = self.read_spec(&ticket.principal, env, view.generation).ok();
+        #[cfg(debug_assertions)]
+        let unprobed = self.cfg.defeat == Defeat::HealthyWithoutProbe;
+        #[cfg(not(debug_assertions))]
+        let unprobed = false;
+        let ready = if unprobed {
+            None
+        } else {
+            spec.as_ref().and_then(|spec| self.readiness(&inc, spec))
+        };
+        // The snapshot's health is what the probe measured, journaled so a reader resuming from a
+        // cursor sees it (`fastenv-snapshot-reports-health`). No probe that ran, no record: the
+        // incarnation stays `unobserved` and is never reported healthy. A record that could not be
+        // written leaves it `unobserved` too, the safe direction.
+        let measured = match &ready {
+            Some(r) => Some((
+                if r.ready {
+                    HealthState::Healthy
+                } else {
+                    HealthState::Unhealthy
+                },
+                serde_json::to_value(r).ok(),
+            )),
+            None if unprobed && spec.as_ref().is_some_and(|s| s.readiness.is_some()) => {
+                Some((HealthState::Healthy, None))
+            }
+            None => None,
+        };
+        if let Some((health, readiness)) = measured {
+            let _ = self.journal.record_health(&inc, health, readiness);
+        }
         if let Some(t) = self.telemetry_of(&inc) {
             t.lifecycle(runtime_telemetry::Lifecycle::Started);
         }

@@ -8,6 +8,12 @@ license.workspace = true
 name = "ccsd"
 path = "src/bin/ccsd.rs"
 
+# The Postgres static-key broker as its own process under the broker UID
+# (ADR 0013). It talks to core over core's socket.
+[[bin]]
+name = "ccsd-pg-broker"
+path = "src/bin/ccsd-pg-broker.rs"
+
 [dependencies]
 ccsd-peercred = { path = "../peercred" }
 ccsd-protocol = { path = "../protocol" }
@@ -39,15 +45,27 @@ httparse = "1.10"
 postgres-protocol = "0.6.12"
 bytes = "1"
 fallible-iterator = "0.2"
+# The broker's TLS to a remote Postgres (ADR 0013, upstream TLS) uses the
+# `rustls` and `tokio-rustls` above. SCRAM-SHA-256-PLUS binds to the server
+# certificate's hash with the certificate's own signature hash (RFC 5929
+# `tls-server-end-point`), so the broker reads the certificate's signature
+# algorithm with `x509-parser`, already in the tree for `melt-cli` ("Buy
+# versus build", steps 1 and 5). No default features: parsing only.
+x509-parser = { version = "0.18", default-features = false }
 
 [features]
 # Test-only. Adds the plaintext upstream override to `ProxyConfig`. Only this
 # crate's own dev-dependency on itself turns it on. No binary and no default
 # build has it.
 test-plaintext-upstream = []
+# Test-only. Adds `runtime::Config::defeat_db_broker_uid`, which lets any peer
+# act as a Postgres broker, for the defeat run of the broker process test. Only
+# this crate's own dev-dependency on itself turns it on. No binary and no
+# default build has it.
+test-defeat-db-broker-uid = []
 
 [dev-dependencies]
-ccsd-core = { path = ".", features = ["test-plaintext-upstream"] }
+ccsd-core = { path = ".", features = ["test-plaintext-upstream", "test-defeat-db-broker-uid"] }
 tempfile = { workspace = true }
 rustls-pemfile = "2"
 # The Postgres broker's tests get a real Postgres from melt testpg, never a

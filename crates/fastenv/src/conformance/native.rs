@@ -523,6 +523,10 @@ pub struct Integrated {
     pub ingress: bool,
     /// A profile the server offers as a candidate under trial.
     pub trial: Option<String>,
+    /// A protection the server turns off, at start and at every restart, for a defeat run. Debug
+    /// builds only.
+    #[cfg(debug_assertions)]
+    pub defeat: Option<crate::wire_server::Defeat>,
 }
 
 impl Integrated {
@@ -535,6 +539,8 @@ impl Integrated {
             relay_peer: true,
             ingress: true,
             trial: Some("native-service".to_owned()),
+            #[cfg(debug_assertions)]
+            defeat: None,
         }
     }
 }
@@ -572,6 +578,9 @@ pub struct NativeHarness {
     faults: Option<NativeFaults>,
     /// The profile the server offers as a candidate under trial, at start and at every restart.
     trial: Option<String>,
+    /// The protection the server turns off, at start and at every restart (`Integrated::defeat`).
+    #[cfg(debug_assertions)]
+    defeat: Option<crate::wire_server::Defeat>,
     server: ThrowawayServer,
     /// The local authorized registry the server's image admission asks, when
     /// [`NativeHarness::start_with_registry`] started one. It outlives the server.
@@ -838,6 +847,9 @@ impl HoldLauncher for CountingLauncher {
     fn delivers_env(&self) -> bool {
         self.inner.delivers_env()
     }
+    fn reuses_refused_probe_pairs(&self) -> bool {
+        self.inner.reuses_refused_probe_pairs()
+    }
     fn delivers_files(&self) -> bool {
         self.inner.delivers_files()
     }
@@ -1088,6 +1100,9 @@ impl NativeHarness {
             None
         };
         let faults = with.faults.then(NativeFaults::new);
+        #[cfg(debug_assertions)]
+        let mut h = Self::build(&opts, faults, with.trial.clone(), with.defeat)?;
+        #[cfg(not(debug_assertions))]
         let mut h = Self::build(&opts, faults, with.trial.clone())?;
         h.registry = registry;
         h.peer = peer;
@@ -1095,8 +1110,19 @@ impl NativeHarness {
         Ok(h)
     }
 
-    /// The hooks the server opens with now: the fault plan's, and the profile under trial.
-    fn hooks_of(faults: Option<&NativeFaults>, trial: &Option<String>) -> Hooks {
+    /// The hooks the server opens with now: the fault plan's, the profile under trial, and in a
+    /// debug build the defeat the harness was started with.
+    fn hooks_of(&self, faults: Option<&NativeFaults>) -> Hooks {
+        #[allow(unused_mut)]
+        let mut hooks = Self::base_hooks(faults, &self.trial);
+        #[cfg(debug_assertions)]
+        {
+            hooks.defeat = self.defeat;
+        }
+        hooks
+    }
+
+    fn base_hooks(faults: Option<&NativeFaults>, trial: &Option<String>) -> Hooks {
         let mut hooks = faults.map(NativeFaults::hooks).unwrap_or_default();
         hooks.trial_profile = trial.clone();
         hooks
@@ -1106,8 +1132,14 @@ impl NativeHarness {
         opts: &NativeOptions,
         faults: Option<NativeFaults>,
         trial: Option<String>,
+        #[cfg(debug_assertions)] defeat: Option<crate::wire_server::Defeat>,
     ) -> Result<NativeHarness, NativeRefusal> {
-        let hooks = Self::hooks_of(faults.as_ref(), &trial);
+        #[allow(unused_mut)]
+        let mut hooks = Self::base_hooks(faults.as_ref(), &trial);
+        #[cfg(debug_assertions)]
+        {
+            hooks.defeat = defeat;
+        }
         let server =
             ThrowawayServer::start_with(&opts.server, &hooks).map_err(NativeRefusal::Server)?;
         let evidence = GrantEvidence::observe(server.launcher())?;
@@ -1127,6 +1159,8 @@ impl NativeHarness {
             host: HostInfo::observe(),
             faults,
             trial,
+            #[cfg(debug_assertions)]
+            defeat,
             server,
             registry: None,
             peer: None,
@@ -1682,7 +1716,7 @@ impl FaultControl for NativeHarness {
         *client = None;
         let view = self
             .server
-            .restart(&Self::hooks_of(Some(f), &self.trial))
+            .restart(&self.hooks_of(Some(f)))
             .map_err(|e| e.to_string())?;
         *client = Some(connect(&self.server, &self.mint).map_err(|e| e.to_string())?);
         Ok(view.interrupted)

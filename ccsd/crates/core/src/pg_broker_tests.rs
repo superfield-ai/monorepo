@@ -90,6 +90,8 @@ struct Env {
     http_kind: bool,
     /// The destination the policy names, for the session request.
     dest: std::cell::RefCell<String>,
+    /// The broker's upstream TLS. `None` is plaintext loopback.
+    upstream_tls: std::cell::RefCell<Option<UpstreamTls>>,
 }
 
 fn env() -> Env {
@@ -100,6 +102,7 @@ fn env() -> Env {
         defeat: false,
         http_kind: false,
         dest: std::cell::RefCell::new(String::new()),
+        upstream_tls: std::cell::RefCell::new(None),
     }
 }
 
@@ -215,6 +218,7 @@ impl Env {
             socket_dir: self.sock_dir.path().to_path_buf(),
             socket_number: SOCKET_NUMBER,
             upstream: upstream(),
+            upstream_tls: self.upstream_tls.borrow().clone(),
             path: PATH.into(),
             database: DATABASE.into(),
             role: ROLE.into(),
@@ -225,6 +229,16 @@ impl Env {
 
     /// Starts the broker for `session` on its own tokio runtime.
     fn broker(&self, rt: &Arc<Runtime>, session: [u8; 16]) -> Running {
+        self.broker_with(rt, session, |b| b)
+    }
+
+    /// Starts the broker for `session`, changed by `f` before it runs.
+    fn broker_with(
+        &self,
+        rt: &Arc<Runtime>,
+        session: [u8; 16],
+        f: impl FnOnce(PgBroker) -> PgBroker,
+    ) -> Running {
         let time = Arc::clone(&self.time);
         let authority = Arc::new(InProcessCore {
             rt: Arc::clone(rt),
@@ -242,12 +256,14 @@ impl Env {
             .unwrap();
         let broker = {
             let _g = tokio_rt.enter();
-            PgBroker::bind(self.broker_cfg(), authority).unwrap()
+            f(PgBroker::bind(self.broker_cfg(), authority).unwrap())
         };
         let socket = broker.socket_path();
+        let keys = broker.cancel_keys();
         tokio_rt.spawn(broker.run());
         Running {
             socket,
+            keys,
             _rt: tokio_rt,
         }
     }
@@ -267,6 +283,7 @@ impl Env {
 
 struct Running {
     socket: PathBuf,
+    keys: Arc<CancelKeys>,
     _rt: tokio::runtime::Runtime,
 }
 
@@ -276,6 +293,8 @@ struct Running {
 struct Client {
     s: StdUnix,
     buf: BytesMut,
+    /// The `BackendKeyData` this client was given.
+    key: Option<(i32, i32)>,
 }
 
 fn startup_params(extra: &[(&str, &str)]) -> Vec<(String, String)> {
@@ -296,6 +315,7 @@ impl Client {
         let mut c = Client {
             s,
             buf: BytesMut::new(),
+            key: None,
         };
         let mut out = BytesMut::new();
         frontend::startup_message(
@@ -313,6 +333,7 @@ impl Client {
                     return Err("the endpoint asked the workload for a password".into())
                 }
                 Message::ErrorResponse(b) => return Err(error_text(&b)),
+                Message::BackendKeyData(k) => c.key = Some((k.process_id(), k.secret_key())),
                 Message::ReadyForQuery(_) => return Ok(c),
                 _ => {}
             }
@@ -779,6 +800,7 @@ fn startup_checks_name_the_parameter_never_its_value() {
         socket_dir: e.sock_dir.path().to_path_buf(),
         socket_number: SOCKET_NUMBER,
         upstream: "127.0.0.1:1".parse().unwrap(),
+        upstream_tls: None,
         path: PATH.into(),
         database: DATABASE.into(),
         role: ROLE.into(),
@@ -795,4 +817,583 @@ fn startup_checks_name_the_parameter_never_its_value() {
     assert_eq!(ok.passthrough, vec![("TimeZone".into(), "UTC".into())]);
     // A missing database defaults to the role's name, which is not appdb.
     assert!(check_startup(b"user\0app\0\0", &cfg).is_err());
+}
+
+// ---- query cancel -------------------------------------------------------
+
+/// The text of the long query the cancel tests run.
+const LONG_QUERY: &str = "select pg_sleep(120)";
+
+impl Client {
+    /// Sends one simple query and does not wait for its result.
+    fn start(&mut self, sql: &str) {
+        let mut out = BytesMut::new();
+        frontend::query(sql, &mut out).unwrap();
+        self.s.write_all(&out).unwrap();
+    }
+
+    /// The first `ErrorResponse` of the running query, if one arrives
+    /// within `limit`. `None` means the query is still running.
+    fn error_within(&mut self, limit: Duration) -> Option<String> {
+        self.s.set_read_timeout(Some(limit)).unwrap();
+        let end = Instant::now() + limit;
+        loop {
+            match Message::parse(&mut self.buf).unwrap() {
+                Some(Message::ErrorResponse(b)) => return Some(error_text(&b)),
+                Some(_) => continue,
+                None => {}
+            }
+            if Instant::now() >= end {
+                return None;
+            }
+            let mut chunk = [0u8; 4096];
+            match self.s.read(&mut chunk) {
+                Ok(0) => return Some("connection closed".into()),
+                Ok(n) => self.buf.extend_from_slice(&chunk[..n]),
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    return None
+                }
+                Err(e) => return Some(e.to_string()),
+            }
+        }
+    }
+}
+
+/// A protocol 3.0 `CancelRequest` for `key`.
+fn cancel_bytes(key: (i32, i32)) -> Vec<u8> {
+    let mut out = BytesMut::new();
+    frontend::cancel_request(key.0, key.1, &mut out);
+    out.to_vec()
+}
+
+/// Sends a `CancelRequest` on a new connection to the broker's endpoint, and
+/// waits until the broker closes it.
+fn cancel_through(socket: &Path, key: (i32, i32)) {
+    let mut s = StdUnix::connect(socket).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    s.write_all(&cancel_bytes(key)).unwrap();
+    let mut rest = Vec::new();
+    let _ = s.read_to_end(&mut rest);
+    assert!(rest.is_empty(), "a cancel gets no reply");
+}
+
+/// Waits until the server runs `LONG_QUERY` for process `pid`.
+fn wait_running(pid: i32) {
+    let end = Instant::now() + Duration::from_secs(30);
+    loop {
+        let n = pg()
+            .pg
+            .psql(&format!(
+                "select count(*) from pg_stat_activity \
+                 where pid = {pid} and state = 'active' and query = '{LONG_QUERY}'"
+            ))
+            .unwrap();
+        if n.trim() == "1" {
+            return;
+        }
+        assert!(Instant::now() < end, "the long query never started");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+const CANCELLED: &str = "canceling statement due to user request";
+
+#[test]
+fn a_long_query_is_cancelled_through_the_broker() {
+    let e = env();
+    let rt = e.stocked(me(), &upstream().to_string());
+    let session = e.bound(&rt, me());
+    let b = e.broker(&rt, session);
+    let mut c = Client::connect(&b.socket, &startup_params(&[])).unwrap();
+    let key = c.key.expect("the broker passes a cancel key");
+    assert_eq!(b.keys.len(), 1);
+    c.start(LONG_QUERY);
+    wait_running(key.0);
+
+    // The key the workload holds is not the server's: sent to Postgres
+    // directly it cancels nothing.
+    let mut direct = std::net::TcpStream::connect(upstream()).unwrap();
+    direct.write_all(&cancel_bytes(key)).unwrap();
+    let _ = direct.read_to_end(&mut Vec::new());
+    assert_eq!(c.error_within(Duration::from_secs(2)), None);
+
+    // Through the broker, from the workload that opened the connection, it
+    // cancels the query and the connection stays usable.
+    let started = Instant::now();
+    cancel_through(&b.socket, key);
+    let err = c.error_within(Duration::from_secs(30)).expect("cancelled");
+    assert!(err.contains(CANCELLED), "{err}");
+    assert!(started.elapsed() < Duration::from_secs(30));
+    loop {
+        match c.next().unwrap() {
+            Message::ReadyForQuery(_) => break,
+            _ => continue,
+        }
+    }
+    assert_eq!(c.query("select current_user").unwrap(), vec![ROLE]);
+
+    // The key ends with its connection.
+    drop(c);
+    let end = Instant::now() + Duration::from_secs(10);
+    while !b.keys.is_empty() {
+        assert!(Instant::now() < end, "the key outlived its connection");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Two workloads, A and B, each with its own broker instance and session,
+/// sharing one cancel-key table. A runs a long query. B presents A's key,
+/// and A presents forged keys. Returns whether any of those cancelled A's
+/// query, after checking that A's own key still does.
+fn foreign_or_forged_cancel_lands(defeat: bool) -> bool {
+    let keys = CancelKeys::new();
+    let ea = env();
+    let rta = ea.stocked(me(), &upstream().to_string());
+    let sa = ea.bound(&rta, me());
+    let ka = Arc::clone(&keys);
+    let a = ea.broker_with(&rta, sa, move |b| b.with_cancel_keys(ka));
+    let eb = env();
+    let rtb = eb.stocked(me(), &upstream().to_string());
+    let sb = eb.bound(&rtb, me());
+    let kb = Arc::clone(&keys);
+    let b = eb.broker_with(&rtb, sb, move |b| {
+        let b = b.with_cancel_keys(kb);
+        if defeat {
+            b.defeat_cancel_owner()
+        } else {
+            b
+        }
+    });
+
+    let mut victim = Client::connect(&a.socket, &startup_params(&[])).unwrap();
+    let key = victim.key.unwrap();
+    let mut other = Client::connect(&b.socket, &startup_params(&[])).unwrap();
+    assert_ne!(other.key.unwrap(), key);
+    assert_eq!(keys.len(), 2);
+    victim.start(LONG_QUERY);
+    wait_running(key.0);
+
+    // B's workload, through its own endpoint, presents A's key.
+    cancel_through(&b.socket, key);
+    // Forged keys at A's own endpoint: A's process ID with another secret,
+    // and B's process ID with A's secret.
+    cancel_through(&a.socket, (key.0, key.1.wrapping_add(1)));
+    cancel_through(&a.socket, (other.key.unwrap().0, key.1));
+    let landed = victim.error_within(Duration::from_secs(3));
+    if let Some(err) = &landed {
+        assert!(err.contains(CANCELLED), "{err}");
+        return true;
+    }
+
+    // A's own key, from A, still cancels.
+    cancel_through(&a.socket, key);
+    let err = victim
+        .error_within(Duration::from_secs(30))
+        .expect("the owner's cancel lands");
+    assert!(err.contains(CANCELLED), "{err}");
+    assert_eq!(other.query("select 1").unwrap(), vec!["1"]);
+    false
+}
+
+#[test]
+fn a_cancel_for_another_workloads_connection_or_a_forged_key_is_refused() {
+    assert!(
+        !foreign_or_forged_cancel_lands(false),
+        "another workload, or a forged key, cancelled the query"
+    );
+}
+
+#[test]
+fn defeat_run_forwarding_any_key_lets_another_workload_cancel() {
+    // The refusal above comes from the owner check. With it turned off the
+    // same steps cancel the victim's query.
+    assert!(foreign_or_forged_cancel_lands(true));
+}
+
+#[test]
+fn a_cancel_key_belongs_to_one_instance_and_one_workload_uid() {
+    let keys = CancelKeys::default();
+    let owner = Owner {
+        instance: [1; 16],
+        uid: 1000,
+    };
+    let upstream: std::net::SocketAddr = "127.0.0.1:1".parse().unwrap();
+    let minted = keys
+        .register(
+            77,
+            CancelTarget {
+                owner,
+                upstream,
+                tls: None,
+                secret: 4242,
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        keys.target_for((77, minted), owner, false)
+            .map(|(t, pid)| (t.upstream, pid, t.secret)),
+        Some((upstream, 77, 4242))
+    );
+    let other_uid = Owner { uid: 1001, ..owner };
+    let other_instance = Owner {
+        instance: [2; 16],
+        ..owner
+    };
+    assert!(keys.target_for((77, minted), other_uid, false).is_none());
+    assert!(keys
+        .target_for((77, minted), other_instance, false)
+        .is_none());
+    assert!(keys.target_for((77, 4242), owner, false).is_none());
+    assert!(keys.target_for((78, minted), owner, false).is_none());
+    keys.remove((77, minted));
+    assert!(keys.target_for((77, minted), owner, false).is_none());
+}
+
+// ---- upstream TLS ---------------------------------------------------------
+
+/// The roots that trust the shared testpg's server certificate. TLS is
+/// turned on in that Postgres once: a private authority signs a certificate
+/// for `127.0.0.1` and `localhost`. Plaintext connections still work, so the
+/// other tests are unchanged.
+fn testpg_roots() -> rustls::RootCertStore {
+    static CA: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let pem = CA.get_or_init(|| pg().pg.enable_tls().expect("turn TLS on in testpg"));
+    roots_of(pem.as_bytes())
+}
+
+fn roots_of(pem: &[u8]) -> rustls::RootCertStore {
+    let mut roots = rustls::RootCertStore::empty();
+    for c in rustls_pemfile::certs(&mut &pem[..]) {
+        roots.add(c.unwrap()).unwrap();
+    }
+    assert!(!roots.is_empty());
+    roots
+}
+
+/// The name testpg's certificate is valid for, and one it is not.
+const PG_NAME: &str = "localhost";
+const WRONG_NAME: &str = "wrong.example";
+
+/// A broker over `tls` to the shared testpg, and one workload query.
+fn query_over(tls: UpstreamTls, sql: &str) -> Result<Vec<String>, String> {
+    let e = env();
+    *e.upstream_tls.borrow_mut() = Some(tls);
+    let rt = e.stocked(me(), &upstream().to_string());
+    let session = e.bound(&rt, me());
+    let b = e.broker(&rt, session);
+    let mut c = Client::connect(&b.socket, &startup_params(&[]))?;
+    c.query(sql)
+}
+
+/// Whether the server reports this connection as TLS.
+const SSL_IN_USE: &str = "select ssl from pg_stat_ssl where pid = pg_backend_pid()";
+
+#[test]
+fn over_verified_tls_a_workload_queries_and_the_upstream_session_is_encrypted() {
+    // Require: the server must offer SCRAM-SHA-256-PLUS, so the exchange
+    // that succeeds here is bound to the server's certificate.
+    let tls = UpstreamTls::new(testpg_roots(), PG_NAME, ChannelBindingMode::Require).unwrap();
+    assert_eq!(query_over(tls, SSL_IN_USE).unwrap(), vec!["t"]);
+    // The certificate is also valid for the IP address it is reached on.
+    let tls = UpstreamTls::new(testpg_roots(), "127.0.0.1", ChannelBindingMode::Prefer).unwrap();
+    assert_eq!(query_over(tls, SSL_IN_USE).unwrap(), vec!["t"]);
+}
+
+#[test]
+fn a_certificate_for_another_name_is_refused() {
+    let tls = UpstreamTls::new(testpg_roots(), WRONG_NAME, ChannelBindingMode::Prefer).unwrap();
+    let err = query_over(tls, "select 1").unwrap_err();
+    assert!(err.contains("upstream TLS failed"), "{err}");
+    assert!(err.to_lowercase().contains("name"), "{err}");
+}
+
+#[test]
+fn defeat_run_without_the_name_check_a_certificate_for_another_name_connects() {
+    // The same roots and the same wrong name, with only the name check
+    // skipped: the connection that the test above refuses goes through, so
+    // the name check is what refuses it.
+    let tls =
+        UpstreamTls::defeat_name_check(testpg_roots(), WRONG_NAME, ChannelBindingMode::Prefer)
+            .unwrap();
+    assert_eq!(query_over(tls, SSL_IN_USE).unwrap(), vec!["t"]);
+}
+
+#[test]
+fn a_certificate_from_an_untrusted_authority_is_refused() {
+    let other = crate::proxy::PerRunCa::generate().unwrap();
+    let tls = UpstreamTls::new(
+        roots_of(other.cert_pem().as_bytes()),
+        PG_NAME,
+        ChannelBindingMode::Prefer,
+    )
+    .unwrap();
+    let err = query_over(tls, "select 1").unwrap_err();
+    assert!(err.contains("upstream TLS failed"), "{err}");
+}
+
+#[test]
+fn the_server_checks_the_channel_binding() {
+    // A wrong `tls-server-end-point` hash, as a relay with another
+    // certificate would present: the server refuses the SCRAM exchange.
+    let tls = UpstreamTls::new(testpg_roots(), PG_NAME, ChannelBindingMode::Require)
+        .unwrap()
+        .corrupt_binding();
+    let err = query_over(tls, "select 1").unwrap_err();
+    assert!(err.contains("upstream authentication failed"), "{err}");
+}
+
+/// The 8-byte `SSLRequest`.
+fn ssl_request() -> Vec<u8> {
+    let mut out = BytesMut::new();
+    frontend::ssl_request(&mut out);
+    out.to_vec()
+}
+
+/// A broker over TLS to `addr`, and one workload connection's error.
+fn tls_error_from(addr: std::net::SocketAddr, tls: UpstreamTls) -> String {
+    let e = env();
+    *e.upstream_tls.borrow_mut() = Some(tls);
+    let rt = e.stocked(me(), &addr.to_string());
+    let session = e.bound(&rt, me());
+    let time = Arc::clone(&e.time);
+    let authority = Arc::new(InProcessCore {
+        rt: Arc::clone(&rt),
+        broker_uid: BROKER,
+        session_id: session,
+        live: Arc::new(move || Liveness {
+            incarnation_id: [101; 16],
+            observed_at: time.load(Ordering::SeqCst),
+        }),
+    });
+    let tokio_rt = tokio::runtime::Runtime::new().unwrap();
+    let mut cfg = e.broker_cfg();
+    cfg.upstream = addr;
+    let broker = {
+        let _g = tokio_rt.enter();
+        PgBroker::bind(cfg, authority).unwrap()
+    };
+    let socket = broker.socket_path();
+    tokio_rt.spawn(broker.run());
+    connect_and_ask(&socket).unwrap_err()
+}
+
+#[test]
+fn an_upstream_that_refuses_tls_or_answers_in_plaintext_gets_no_startup() {
+    // `N` is a refusal of TLS: the broker never falls back to plaintext, so
+    // the upstream sees the TLS request and nothing else. `S` followed by
+    // plaintext Postgres bytes fails the handshake: those bytes are never
+    // read as a server message.
+    for (reply, name) in [
+        (b"N".to_vec(), "refused"),
+        (
+            [b"S".as_slice(), AUTHENTICATION_OK].concat(),
+            "plaintext after S",
+        ),
+        (b"E".to_vec(), "error"),
+    ] {
+        let (addr, h) = fake_upstream(reply);
+        let tls = UpstreamTls::new(testpg_roots(), PG_NAME, ChannelBindingMode::Prefer).unwrap();
+        let err = tls_error_from(addr, tls);
+        assert!(err.contains("upstream TLS failed"), "{name}: {err}");
+        let sent = h.join().unwrap();
+        assert!(sent.starts_with(&ssl_request()), "{name}: no TLS request");
+        if name == "refused" {
+            assert_eq!(sent, ssl_request(), "{name}: sent more than the request");
+        }
+        assert!(
+            !contains(&sent, format!("user\0{ROLE}\0").as_bytes()),
+            "{name}: startup sent"
+        );
+        assert!(
+            !contains(&sent, pg().password.as_bytes()),
+            "{name}: password sent"
+        );
+    }
+}
+
+/// A TLS Postgres impostor with a certificate the broker trusts, offering
+/// only SCRAM-SHA-256 (no PLUS). It records what the broker sends after its
+/// startup message.
+fn tls_upstream_without_plus(
+    ca: &crate::proxy::PerRunCa,
+) -> (std::net::SocketAddr, std::thread::JoinHandle<Vec<u8>>) {
+    let (cert, key) = ca.issue_server_cert(PG_NAME).unwrap();
+    let config = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(vec![cert], key)
+    .unwrap();
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap();
+    let h = std::thread::spawn(move || {
+        let (mut s, _) = l.accept().unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let mut req = [0u8; 8];
+        s.read_exact(&mut req).unwrap();
+        s.write_all(b"S").unwrap();
+        let mut conn = rustls::ServerConnection::new(Arc::new(config)).unwrap();
+        let mut tls = rustls::Stream::new(&mut conn, &mut s);
+        let mut len = [0u8; 4];
+        tls.read_exact(&mut len).unwrap();
+        let mut startup = vec![0u8; u32::from_be_bytes(len) as usize - 4];
+        tls.read_exact(&mut startup).unwrap();
+        let mut sasl = BytesMut::new();
+        sasl.extend_from_slice(b"R");
+        let body = b"\0\0\0\x0aSCRAM-SHA-256\0\0";
+        sasl.extend_from_slice(&((body.len() + 4) as u32).to_be_bytes());
+        sasl.extend_from_slice(body);
+        tls.write_all(&sasl).unwrap();
+        tls.flush().unwrap();
+        let mut got = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            match tls.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    got.extend_from_slice(&chunk[..n]);
+                    // The initial response arrived: answer nothing more.
+                    if got.len() > 5 {
+                        break;
+                    }
+                }
+            }
+        }
+        got
+    });
+    (addr, h)
+}
+
+#[test]
+fn require_refuses_a_server_without_channel_binding_and_prefer_tells_it_the_client_binds() {
+    let ca = crate::proxy::PerRunCa::generate().unwrap();
+    let roots = || roots_of(ca.cert_pem().as_bytes());
+
+    // Require: refused before any SASL message is sent.
+    let (addr, h) = tls_upstream_without_plus(&ca);
+    let tls = UpstreamTls::new(roots(), PG_NAME, ChannelBindingMode::Require).unwrap();
+    let err = tls_error_from(addr, tls);
+    assert!(err.contains("offered no channel binding"), "{err}");
+    assert!(h.join().unwrap().is_empty(), "a SASL message was sent");
+
+    // Prefer: SCRAM-SHA-256 with the `y` flag, so a real server that offered
+    // PLUS and had it stripped would refuse the exchange.
+    let (addr, h) = tls_upstream_without_plus(&ca);
+    let tls = UpstreamTls::new(roots(), PG_NAME, ChannelBindingMode::Prefer).unwrap();
+    let _ = tls_error_from(addr, tls);
+    let sent = h.join().unwrap();
+    assert_eq!(sent.first(), Some(&b'p'), "no SASL initial response");
+    assert!(contains(&sent, b"SCRAM-SHA-256\0"), "mechanism");
+    assert!(
+        contains(&sent, b"y,,n="),
+        "client-first message without the y flag"
+    );
+    assert!(!contains(&sent, pg().password.as_bytes()));
+}
+
+#[test]
+fn a_non_loopback_upstream_binds_only_with_verified_tls() {
+    let e = env();
+    let rt = e.stocked(me(), "192.0.2.1:6000");
+    let session = e.bound(&rt, me());
+    let authority = Arc::new(InProcessCore {
+        rt,
+        broker_uid: BROKER,
+        session_id: session,
+        live: Arc::new(|| Liveness {
+            incarnation_id: [101; 16],
+            observed_at: 0,
+        }),
+    });
+    let tokio_rt = tokio::runtime::Runtime::new().unwrap();
+    let _g = tokio_rt.enter();
+    let ca = crate::proxy::PerRunCa::generate().unwrap();
+    let mut cfg = e.broker_cfg();
+    cfg.upstream = "192.0.2.1:6000".parse().unwrap();
+    let plain = PgBroker::bind(cfg.clone(), authority.clone()).err();
+    assert_eq!(
+        plain.expect("plaintext refused").kind(),
+        std::io::ErrorKind::InvalidInput
+    );
+    cfg.upstream_tls = Some(
+        UpstreamTls::new(
+            roots_of(ca.cert_pem().as_bytes()),
+            "db.example",
+            ChannelBindingMode::Require,
+        )
+        .unwrap(),
+    );
+    assert!(PgBroker::bind(cfg, authority).is_ok());
+}
+
+#[test]
+fn upstream_tls_needs_a_trusted_root_and_a_valid_name() {
+    let empty = UpstreamTls::new(
+        rustls::RootCertStore::empty(),
+        PG_NAME,
+        ChannelBindingMode::Prefer,
+    );
+    assert_eq!(empty.unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
+    let ca = crate::proxy::PerRunCa::generate().unwrap();
+    let bad = UpstreamTls::new(
+        roots_of(ca.cert_pem().as_bytes()),
+        "not a name",
+        ChannelBindingMode::Prefer,
+    );
+    assert_eq!(bad.unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
+}
+
+#[test]
+fn the_end_point_hash_follows_the_certificate_signature_hash() {
+    use sha2::Digest;
+    for (alg, len) in [
+        (&rcgen::PKCS_ECDSA_P256_SHA256, 32),
+        (&rcgen::PKCS_ECDSA_P384_SHA384, 48),
+    ] {
+        let key = rcgen::KeyPair::generate_for(alg).unwrap();
+        let cert = rcgen::CertificateParams::new(vec!["x.example".to_string()])
+            .unwrap()
+            .self_signed(&key)
+            .unwrap();
+        let der = cert.der().to_vec();
+        let h = tls_server_end_point(&der).unwrap();
+        assert_eq!(h.len(), len);
+        let want = if len == 32 {
+            sha2::Sha256::digest(&der).to_vec()
+        } else {
+            sha2::Sha384::digest(&der).to_vec()
+        };
+        assert_eq!(h, want);
+    }
+    // Ed25519 names no hash: no binding, as in Postgres.
+    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519).unwrap();
+    let cert = rcgen::CertificateParams::new(vec!["x.example".to_string()])
+        .unwrap()
+        .self_signed(&key)
+        .unwrap();
+    assert_eq!(tls_server_end_point(cert.der()), None);
+}
+
+#[test]
+fn a_long_query_over_tls_is_cancelled_over_tls() {
+    let e = env();
+    *e.upstream_tls.borrow_mut() =
+        Some(UpstreamTls::new(testpg_roots(), PG_NAME, ChannelBindingMode::Require).unwrap());
+    let rt = e.stocked(me(), &upstream().to_string());
+    let session = e.bound(&rt, me());
+    let b = e.broker(&rt, session);
+    let mut c = Client::connect(&b.socket, &startup_params(&[])).unwrap();
+    let key = c.key.expect("the broker passes a cancel key");
+    c.start(LONG_QUERY);
+    wait_running(key.0);
+    cancel_through(&b.socket, key);
+    let err = c.error_within(Duration::from_secs(30)).expect("cancelled");
+    assert!(err.contains(CANCELLED), "{err}");
 }

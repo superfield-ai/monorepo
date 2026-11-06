@@ -179,6 +179,13 @@ pub struct Config {
     /// denial, binding, liveness, client and policy checks.
     #[cfg(test)]
     pub(crate) defeat_db_authorization: bool,
+    /// Test-only: let any peer act as the broker of a configured Postgres
+    /// provider, so a non-broker UID gets a password. The defeat run of the
+    /// broker process test (`tests/pg_broker_process.rs`) sets it. It exists
+    /// only under `cfg(test)` or the `test-defeat-db-broker-uid` feature,
+    /// which only this crate's own dev-dependency turns on.
+    #[cfg(any(test, feature = "test-defeat-db-broker-uid"))]
+    pub defeat_db_broker_uid: bool,
 }
 
 impl Config {
@@ -214,6 +221,8 @@ impl Config {
             defeat_env_policy: false,
             #[cfg(test)]
             defeat_db_authorization: false,
+            #[cfg(any(test, feature = "test-defeat-db-broker-uid"))]
+            defeat_db_broker_uid: false,
         }
     }
 

@@ -13,7 +13,7 @@ mod grants;
 mod pool;
 mod tls;
 
-pub use config::CONFIG_KEYS;
+pub use config::{CredentialMode, DbDefaults, CONFIG_KEYS};
 pub use conn::{ConnectOptions, Connection, Notification, PgError, Rows, Transaction};
 pub use grants::{Grants, Rights};
 pub use pool::{Pool, PoolSetError, Pooled, Pools};

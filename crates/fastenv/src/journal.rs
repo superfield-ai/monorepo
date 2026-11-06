@@ -390,6 +390,16 @@ enum Record {
         mv: LifecycleMove,
         at_ms: u64,
     },
+    /// The health the incarnation's declared readiness probe measured
+    /// (feature `fastenv-snapshot-reports-health`). Only a probe that ran
+    /// writes one, so an incarnation with none stays `unobserved`.
+    Health {
+        incarnation: String,
+        health: HealthState,
+        /// The readiness record the probe measured, as `activate` reports it.
+        readiness: Option<Value>,
+        at_ms: u64,
+    },
     Resolve {
         request: String,
         outcome: ResolveOutcome,
@@ -485,6 +495,19 @@ struct IncRec {
     identity: Option<ProcessIdentity>,
     exit: Option<ExitView>,
     note: Option<String>,
+    /// The last health a probe of this incarnation measured. `unobserved`
+    /// until a declared probe ran, and left out of the encoding then, so a
+    /// state written before the field reads, and checks, the same.
+    #[serde(default = "health_unobserved", skip_serializing_if = "is_unobserved")]
+    health: HealthState,
+}
+
+fn health_unobserved() -> HealthState {
+    HealthState::Unobserved
+}
+
+fn is_unobserved(h: &HealthState) -> bool {
+    *h == HealthState::Unobserved
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -814,6 +837,7 @@ impl State {
                         identity: None,
                         exit: None,
                         note: None,
+                        health: HealthState::Unobserved,
                     },
                 );
                 self.push_event(
@@ -839,6 +863,27 @@ impl State {
                 inc.identity = Some(identity.clone());
             }
             Record::Lifecycle { mv, .. } => self.apply_move(max, mv)?,
+            Record::Health {
+                incarnation,
+                health,
+                readiness,
+                ..
+            } => {
+                let inc = self
+                    .incarnations
+                    .get_mut(incarnation)
+                    .ok_or("health for an unknown incarnation")?;
+                inc.health = *health;
+                let (principal, scope) = (inc.principal.clone(), inc.scope.clone());
+                self.push_event(
+                    max,
+                    &principal,
+                    Some(&scope),
+                    Some(incarnation),
+                    "health",
+                    json!({ "health": health, "readiness": readiness }),
+                );
+            }
             Record::Resolve {
                 request,
                 outcome,
@@ -1672,6 +1717,31 @@ impl Journal {
         g.append(&rec, class)
     }
 
+    /// Record what an incarnation's declared readiness probe measured. Only a
+    /// probe that ran calls this: an incarnation with no probe, or one whose
+    /// probe never ran, keeps `unobserved`. The record is an event too, so a
+    /// reader resuming from a cursor sees the change. It is terminal work: an
+    /// observation, never an admission.
+    pub fn record_health(
+        &self,
+        incarnation: &IncarnationId,
+        health: HealthState,
+        readiness: Option<Value>,
+    ) -> Result<(), JournalError> {
+        let mut g = self.lock();
+        g.guard(Class::Terminal)?;
+        if !g.state.incarnations.contains_key(incarnation.as_str()) {
+            return Err(JournalError::UnknownIncarnation);
+        }
+        let rec = Record::Health {
+            incarnation: incarnation.to_string(),
+            health,
+            readiness,
+            at_ms: g.opts.clock.now_ms(),
+        };
+        g.append(&rec, Class::Terminal)
+    }
+
     /// Journal the result of an operation, with an optional lifecycle move in
     /// the same fsync. Only a pending operation completes, once.
     pub fn complete(
@@ -1974,7 +2044,7 @@ impl Journal {
                 generation: Generation::new(svc.current),
                 incarnation: latest.and_then(|(id, _)| IncarnationId::parse(id).ok()),
                 lifecycle: latest.map_or(Lifecycle::Created, |(_, i)| i.lifecycle),
-                health: HealthState::Unobserved,
+                health: latest.map_or(HealthState::Unobserved, |(_, i)| health_of(i)),
                 exit: latest.and_then(|(_, i)| i.exit),
                 note: latest.and_then(|(_, i)| i.note.clone()),
                 disk: None,
@@ -2180,6 +2250,18 @@ fn op_view(o: &OpRec) -> Operation {
         request: RequestId::parse(&o.request).expect("stored ids parse"),
         digest: o.digest.clone(),
         state: o.state.clone(),
+    }
+}
+
+/// The health a snapshot reports for one incarnation: what its declared probe
+/// measured, and only while it runs. An incarnation that was never probed, or
+/// is not running, is `unobserved`: a provider never reports a process healthy
+/// that it did not probe, nor one that is not there to answer.
+fn health_of(i: &IncRec) -> HealthState {
+    if i.lifecycle == Lifecycle::Running {
+        i.health
+    } else {
+        HealthState::Unobserved
     }
 }
 
@@ -2571,6 +2653,7 @@ fn record_kind(r: &Record) -> &'static str {
         Record::Incarnation { .. } => "incarnation",
         Record::Identity { .. } => "identity",
         Record::Lifecycle { .. } => "lifecycle",
+        Record::Health { .. } => "health",
         Record::Resolve { .. } => "resolve",
         Record::Revoke { .. } => "revoke",
         Record::Delegate { .. } => "delegate",
