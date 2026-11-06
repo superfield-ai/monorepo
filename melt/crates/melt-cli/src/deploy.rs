@@ -1623,44 +1623,67 @@ impl Workload {
     }
 
     /// A hash of everything that decides how the service runs. The secrets count by content.
+    /// The SHA-256 of the service's deploy-relevant fields as one JSON object. The keys are written in the order
+    /// below, key by key: the recorded fingerprints were taken in that order, and `serde_json::Map` keeps an order
+    /// only when some crate in the build turns on `preserve_order`, which no Melt crate does
+    /// (`scripts/check-melt-preserve-order.sh`).
     fn fingerprint(&self, secret_hashes: &BTreeMap<String, String>) -> String {
         let probe = self.health.as_ref().map(|h| {
-            json!({
-                "probe": match &h.probe {
-                    Probe::Http { port, path } => json!({"http": [port, path]}),
-                    Probe::Tcp { port } => json!({"tcp": port}),
-                    Probe::Postgres { port, user, database, password_file, .. } => json!({"pg": [port, user, database, password_file]}),
-                },
-                "timeout_ms": h.timeout_ms,
-                "interval_ms": h.interval_ms,
-                "deadline_secs": h.deadline_secs,
-            })
+            ordered_object(&[
+                (
+                    "probe",
+                    match &h.probe {
+                        Probe::Http { port, path } => json!({"http": [port, path]}),
+                        Probe::Tcp { port } => json!({"tcp": port}),
+                        Probe::Postgres {
+                            port,
+                            user,
+                            database,
+                            password_file,
+                            ..
+                        } => json!({"pg": [port, user, database, password_file]}),
+                    }
+                    .to_string(),
+                ),
+                ("timeout_ms", json!(h.timeout_ms).to_string()),
+                ("interval_ms", json!(h.interval_ms).to_string()),
+                ("deadline_secs", json!(h.deadline_secs).to_string()),
+            ])
         });
-        let mut doc = json!({
-            "image": self.digest().to_string(),
-            "args": self.args,
-            "env": self.env,
-            "user": self.user,
-            "network": format!("{:?}", self.network),
-            "read_only_root": self.read_only_root,
-            "memory_mb": self.memory_mb,
-            "pids": self.pids,
-            "cpu_millis": self.cpu_millis,
-            "health": probe,
-            "stop_grace_secs": self.stop_grace_secs,
-            "volumes": self.volumes,
-            "secrets": secret_hashes,
-        });
+        let mut doc = vec![
+            ("image", json!(self.digest().to_string()).to_string()),
+            ("args", json!(self.args).to_string()),
+            ("env", json!(self.env).to_string()),
+            ("user", json!(self.user).to_string()),
+            ("network", json!(format!("{:?}", self.network)).to_string()),
+            ("read_only_root", json!(self.read_only_root).to_string()),
+            ("memory_mb", json!(self.memory_mb).to_string()),
+            ("pids", json!(self.pids).to_string()),
+            ("cpu_millis", json!(self.cpu_millis).to_string()),
+            ("health", probe.unwrap_or_else(|| "null".into())),
+            ("stop_grace_secs", json!(self.stop_grace_secs).to_string()),
+            ("volumes", json!(self.volumes).to_string()),
+            ("secrets", json!(secret_hashes).to_string()),
+        ];
         // Added after the first releases were recorded, so a spec that does not use it keeps its fingerprint.
         if let Some(e) = &self.entrypoint {
-            doc["entrypoint"] = json!(e);
+            doc.push(("entrypoint", json!(e).to_string()));
         }
         // The same rule: a service with no peers keeps the fingerprint it had before peers existed.
         if !self.peers.is_empty() {
-            doc["peers"] = json!(self.peers);
+            doc.push(("peers", json!(self.peers).to_string()));
         }
-        hex(&Sha256::digest(doc.to_string().as_bytes()))
+        hex(&Sha256::digest(ordered_object(&doc).as_bytes()))
     }
+}
+
+/// A JSON object of already-encoded values, with its keys in the order given.
+fn ordered_object(pairs: &[(&str, String)]) -> String {
+    let body: Vec<String> = pairs
+        .iter()
+        .map(|(k, v)| format!("{}:{v}", serde_json::Value::String((*k).to_string())))
+        .collect();
+    format!("{{{}}}", body.join(","))
 }
 
 fn hex(bytes: &[u8]) -> String {
