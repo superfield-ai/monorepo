@@ -1162,8 +1162,9 @@ pub fn role_password(phrase: &str, role: &str) -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(out)
 }
 
-/// Every bound broker session of a run, `(session, incarnation)`, which the renewer keeps alive.
-type Sessions = Arc<Mutex<Vec<([u8; 16], [u8; 16])>>>;
+/// Every bound broker session of a run, `(session, incarnation, last bound or renewed)`, which the renewer keeps
+/// alive.
+type Sessions = Arc<Mutex<Vec<([u8; 16], [u8; 16], std::time::Instant)>>>;
 
 /// One broker endpoint: its directory, and the CCSD session it serves under.
 struct Endpoint {
@@ -1201,24 +1202,24 @@ impl Brokers {
                 Arc::clone(&stop),
             );
             std::thread::spawn(move || {
-                // Core refuses a renewal sooner than 20 s after the last one, and the window is 60 s.
-                let every = std::time::Duration::from_secs(25);
-                let mut last = std::time::Instant::now();
+                // Core refuses a renewal sooner than 20 s after the last one, and the window is 60 s. Each session is
+                // renewed 22 s after its last bind or renewal, and tried again every second until core takes it.
+                let due = std::time::Duration::from_secs(22);
                 while !stop.load(Ordering::Relaxed) {
-                    std::thread::sleep(std::time::Duration::from_millis(200));
-                    if last.elapsed() < every {
-                        continue;
-                    }
-                    last = std::time::Instant::now();
-                    for (session, incarnation) in sessions.lock().unwrap().iter() {
+                    std::thread::sleep(std::time::Duration::from_secs(1));
+                    for (session, incarnation, last) in sessions.lock().unwrap().iter_mut() {
+                        if last.elapsed() < due {
+                            continue;
+                        }
                         let seen = ccsd_core::runtime::Presence {
                             incarnation_id: *incarnation,
                             service_id: [1; 16],
                             digest: [8; 32],
                             observed_at: support_ccsd::now(),
                         };
-                        if let Err(e) = rt.renew_session(support_ccsd::me(), *session, seen) {
-                            eprintln!("renewing a broker session failed: {e:?}");
+                        match rt.renew_session(support_ccsd::me(), *session, seen) {
+                            Ok(_) => *last = std::time::Instant::now(),
+                            Err(e) => eprintln!("renewing a broker session failed: {e:?}"),
                         }
                     }
                 }
@@ -1253,7 +1254,10 @@ impl Brokers {
             (session, incarnation),
             (&path, role, database),
         );
-        self.sessions.lock().unwrap().push((session, incarnation));
+        self.sessions
+            .lock()
+            .unwrap()
+            .push((session, incarnation, std::time::Instant::now()));
         let out = dir.0.clone();
         endpoints.insert(
             name.to_string(),
