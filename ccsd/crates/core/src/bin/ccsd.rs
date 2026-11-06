@@ -55,7 +55,12 @@
 //!   token or key is refused by name before the store opens. With it the
 //!   daemon serves `WatcherSessionBind` and runs a renewal thread that renews
 //!   every session the watcher bound, every 20 seconds, while fastenv shows
-//!   its exact incarnation running and core allows it.
+//!   its exact incarnation running and core allows it. The daemon rereads
+//!   `token_file` every second and adopts a changed token only when it grants
+//!   the watcher's three ops and nothing else and fastenv admits it from this
+//!   process (feature `ccsd-refreshes-fastenv-token-end-to-end`): the
+//!   operator issues it to this pid after start, and again before it ends.
+//!   Each adoption, refusal and end is one stderr line.
 //!
 //! No flag has a default that grants anything. A new store has no policy, no
 //! vault and no secret, and every grant needs a policy an `--admin` applied.
@@ -674,7 +679,16 @@ fn main() -> ExitCode {
     // touched too. The watcher reads the runtime's clock, the system clock.
     let enrolled = match args.store.as_ref().and_then(|s| s.fastenv.clone()) {
         Some(f) => match fastenv_watch::enroll(&f, system_clock()) {
-            Ok(e) => Some(e),
+            Ok(e) => {
+                if !e.has_token() {
+                    eprintln!(
+                        "ccsd: --fastenv: token_file holds no fastenv token yet; the watcher \
+                         binds nothing until the operator writes one issued to pid {}",
+                        std::process::id()
+                    );
+                }
+                Some(e.with_log(Arc::new(|l: &str| eprintln!("ccsd: {l}"))))
+            }
             Err(e) => {
                 eprintln!("ccsd: {e}");
                 return ExitCode::from(2);

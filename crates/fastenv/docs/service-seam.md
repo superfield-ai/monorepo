@@ -3777,9 +3777,13 @@ its own process for the command: `an_operator_issues_a_watcher_token_that_reads_
 (`watcher_token::Defeat::SkipScopeCheck`, debug builds only). The wider token is issued and the gate admits an
 `operation` read, which the undefeated issuer refuses.
 
-Not claimed: the shipped `ccsd --fastenv` binary renewing from a separately running `fastenv serve`. `ccsd` reads its
-token file once at start, so the token must exist before the process it is bound to. A token also ends within 60
-minutes, and `ccsd` never reads the file again. Both are ccsd-side work. No grant-host run.
+The ccsd side (feature `ccsd-refreshes-fastenv-token-end-to-end`, `ccsd/docs/architecture.md` "The daemon's fastenv
+watcher and renewal", item 9): the operator issues the token to ccsd's pid after ccsd starts, and again before it ends.
+`ccsd` rereads its token file every second and adopts a new token only when its claims grant the three ops and nothing
+else and this server admits it from ccsd's process. Evidence, advisory, development host: the shipped `ccsd` against
+this server in its own process (fixture cgroup host, the test binary re-executed) renews a deployed service's session
+across token refreshes, in `ccsd/crates/core/tests/fastenv_token_refresh.rs`. Not claimed: the shipped `fastenv serve`
+on a grant host. No grant-host run.
 
 ### Policy tightening, as implemented
 

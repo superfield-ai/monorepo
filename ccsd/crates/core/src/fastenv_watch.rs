@@ -47,17 +47,28 @@
 //! `WatcherSessionBind` (wire type 67) calls: [`Watcher::bind`], which reads
 //! the prepared record from fastenv itself and never trusts the caller.
 //!
-//! Not checked at start: whether fastenv accepts the token. fastenv binds a
-//! token to the process it was issued for (`crates/fastenv/src/socket_grant.rs`),
-//! and fastenv has no operator command that issues one to a host service yet,
-//! so a refused token shows as `SourceUnavailable` at the first bind and as a
-//! stale watcher that renews nothing. Recorded in `ccsd/docs/architecture.md`.
+//! The token after start (feature `ccsd-refreshes-fastenv-token-end-to-end`,
+//! `crate::fastenv_token`). fastenv binds a token to the one process it was
+//! issued to and ends it within 60 minutes, so the operator issues ccsd's
+//! token to ccsd's pid after ccsd starts (`fastenv issue-watcher-token --pid`)
+//! and again before it ends. ccsd rereads `token_file` every
+//! [`RENEW_PERIOD`] and adopts a changed token only when its claims grant the
+//! three ops and nothing else and fastenv admits it from this process. At
+//! start the file must exist and be private as above. A token whose claims
+//! grant more is refused by name. One whose claims cannot be read (a
+//! placeholder written before ccsd's pid was known) is not used: the watcher
+//! starts with no token, reads nothing and binds nothing until a token is
+//! adopted. Whether fastenv admits the start token is not checked at start:
+//! a refused one shows as `SourceUnavailable` at the first bind. Recorded in
+//! `ccsd/docs/architecture.md`.
 
 use std::os::unix::fs::FileTypeExt;
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -67,6 +78,7 @@ use crate::binding::{
     UseFault, Watcher,
 };
 use crate::fastenv_source::FastenvSource;
+use crate::fastenv_token::{read_claims, ClaimsFault, TokenFile};
 use crate::runtime::{Clock, Runtime};
 use crate::watcher::{Renewer, RenewerThread};
 
@@ -97,10 +109,15 @@ struct EnrollmentFile {
     key_epoch: u64,
 }
 
+/// Where the watcher's token events go: one line each.
+pub type TokenLog = Arc<dyn Fn(&str) + Send + Sync>;
+
 /// A checked enrollment: the watcher, built and not yet renewing.
 pub struct Enrolled {
     watcher: Watcher<FastenvSource>,
     clock: Clock,
+    token_file: TokenFile,
+    log: TokenLog,
 }
 
 /// This process's effective UID.
@@ -111,7 +128,7 @@ fn euid() -> u32 {
 
 /// Reads a file only this process's UID may read, refusing a missing or
 /// foreign one by `name`.
-fn private_file(name: &str, path: &Path, max: u64) -> Result<zeroize::Zeroizing<String>, String> {
+pub(crate) fn private_file(name: &str, path: &Path, max: u64) -> Result<zeroize::Zeroizing<String>, String> {
     let shown = path.display();
     let m = match std::fs::symlink_metadata(path) {
         Ok(m) => m,
@@ -144,6 +161,20 @@ fn private_file(name: &str, path: &Path, max: u64) -> Result<zeroize::Zeroizing<
     let text =
         std::fs::read_to_string(path).map_err(|e| format!("{name} {shown} cannot be read: {e}"))?;
     Ok(zeroize::Zeroizing::new(text))
+}
+
+/// The one token line of a token file's text, if it holds one.
+pub(crate) fn token_line(text: &str) -> Option<&str> {
+    let t = text.strip_suffix('\n').unwrap_or(text);
+    (!t.is_empty() && t.bytes().all(|b| b.is_ascii_graphic())).then_some(t)
+}
+
+/// Milliseconds since the epoch on the wall clock.
+fn wall_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 fn hex16(name: &str, v: &str) -> Result<[u8; 16], String> {
@@ -212,14 +243,26 @@ pub fn enroll(file: &Path, clock: Clock) -> Result<Enrolled, String> {
     }
 
     // The token and the receipt issuer key: private files of this UID.
-    let token = private_file("token_file", &f.token_file, MAX_TOKEN_BYTES).map_err(bad)?;
-    let token = token.strip_suffix('\n').unwrap_or(&token);
-    if token.is_empty() || !token.bytes().all(|b| b.is_ascii_graphic()) {
-        return Err(bad(format!(
+    let token_text = private_file("token_file", &f.token_file, MAX_TOKEN_BYTES).map_err(bad)?;
+    let token_meta = std::fs::symlink_metadata(&f.token_file).ok();
+    let token = token_line(&token_text).ok_or_else(|| {
+        bad(format!(
             "token_file {} does not hold one token line",
             f.token_file.display()
-        )));
-    }
+        ))
+    })?;
+    // A token whose claims grant more than the three ops is refused by name.
+    // One whose claims cannot be read is not used (module header).
+    let start_token = match read_claims(token) {
+        Ok(c) => Some((token.to_owned(), c.exp_ms)),
+        Err(e @ ClaimsFault::Wider(_)) => {
+            return Err(bad(format!(
+                "token_file {} is refused: {e}",
+                f.token_file.display()
+            )))
+        }
+        Err(ClaimsFault::Unreadable) => None,
+    };
     let key = private_file("receipt_key_file", &f.receipt_key_file, MAX_KEY_BYTES).map_err(bad)?;
     let signer = ReceiptSigner::from_key_text(&key).ok_or_else(|| {
         bad(format!(
@@ -228,13 +271,23 @@ pub fn enroll(file: &Path, clock: Clock) -> Result<Enrolled, String> {
         ))
     })?;
 
-    let source = FastenvSource::new(f.socket.clone(), token.to_owned(), Arc::clone(&clock));
+    let source = match &start_token {
+        Some((t, _)) => FastenvSource::new(f.socket.clone(), t.clone(), Arc::clone(&clock)),
+        None => FastenvSource::without_token(f.socket.clone(), Arc::clone(&clock)),
+    };
     let pinned_peer = format!("fastenv uid={} at {}", f.peer_uid, shown);
     if source.peer() != pinned_peer {
         return Err(bad(format!(
             "socket {shown} changed its peer while it was checked"
         )));
     }
+    let token_file = TokenFile::new(
+        f.token_file.clone(),
+        MAX_TOKEN_BYTES,
+        pinned_peer.clone(),
+        token_meta.as_ref(),
+        start_token.as_ref().map(|(_, exp)| *exp),
+    );
     let enrollment = Enrollment {
         domain: f.domain,
         audience: f.audience,
@@ -251,6 +304,8 @@ pub fn enroll(file: &Path, clock: Clock) -> Result<Enrolled, String> {
             RECEIPT_TTL_SECS,
         ),
         clock,
+        token_file,
+        log: Arc::new(|_: &str| {}),
     })
 }
 
@@ -260,17 +315,73 @@ impl Enrolled {
         &self.watcher
     }
 
+    /// Whether enrollment gave the watcher a token. A start token whose
+    /// claims cannot be read is not used.
+    pub fn has_token(&self) -> bool {
+        self.watcher.source().has_token()
+    }
+
+    /// Sends each token event (adopted, refused, ended) to `log` as one line.
+    /// The daemon logs to stderr. The default drops them.
+    pub fn with_log(mut self, log: TokenLog) -> Self {
+        self.log = log;
+        self
+    }
+
     /// Starts renewing: a [`RenewerThread`] over the watcher, ticking every
-    /// `period` (the daemon uses [`RENEW_PERIOD`]).
+    /// `period` (the daemon uses [`RENEW_PERIOD`]), and a [`TokenThread`]
+    /// that rereads `token_file` every `period`.
     pub fn start(self, rt: Arc<Runtime>, period: Duration) -> std::io::Result<FastenvWatch> {
         let watcher = Arc::new(self.watcher);
         let renewer = Arc::new(Renewer::new(Arc::clone(&watcher), rt, self.clock));
         let thread = RenewerThread::spawn(Arc::clone(&renewer), period)?;
+        let tokens = TokenThread::spawn(Arc::clone(&watcher), self.token_file, self.log, period)?;
         Ok(FastenvWatch {
             watcher,
             renewer: Mutex::new(Some(renewer)),
             thread: Mutex::new(Some(thread)),
+            tokens: Mutex::new(Some(tokens)),
         })
+    }
+}
+
+/// Rereads `token_file` every period on its own thread, so a slow fastenv
+/// never delays a renewal tick.
+pub struct TokenThread {
+    stop: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl TokenThread {
+    fn spawn(
+        watcher: Arc<Watcher<FastenvSource>>,
+        mut file: TokenFile,
+        log: TokenLog,
+        period: Duration,
+    ) -> std::io::Result<Self> {
+        let period = period.max(Duration::from_millis(10));
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&stop);
+        let handle = std::thread::Builder::new()
+            .name("ccsd-fastenv-token".into())
+            .spawn(move || {
+                while !flag.load(Ordering::SeqCst) {
+                    file.tick(watcher.source(), wall_ms(), &*log);
+                    std::thread::park_timeout(period);
+                }
+            })?;
+        Ok(Self {
+            stop,
+            handle: Some(handle),
+        })
+    }
+
+    fn stop(mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(h) = self.handle.take() {
+            h.thread().unpark();
+            let _ = h.join();
+        }
     }
 }
 
@@ -279,6 +390,7 @@ pub struct FastenvWatch {
     watcher: Arc<Watcher<FastenvSource>>,
     renewer: Mutex<Option<Arc<Renewer<FastenvSource>>>>,
     thread: Mutex<Option<RenewerThread>>,
+    tokens: Mutex<Option<TokenThread>>,
 }
 
 impl FastenvWatch {
@@ -307,11 +419,20 @@ impl FastenvWatch {
         self.thread.lock().unwrap().is_some()
     }
 
-    /// Stops the renewal thread for good, within one period, and drops the
-    /// renewer's hold on the runtime. Every bound session then expires at its
-    /// deadline. The daemon calls it at shutdown, before it closes the store.
+    /// Whether the token thread rereads `token_file`.
+    pub fn rereading_token(&self) -> bool {
+        self.tokens.lock().unwrap().is_some()
+    }
+
+    /// Stops the renewal thread and the token thread for good, within one
+    /// period, and drops the renewer's hold on the runtime. Every bound
+    /// session then expires at its deadline. The daemon calls it at shutdown,
+    /// before it closes the store.
     pub fn stop_renewal(&self) {
         if let Some(t) = self.thread.lock().unwrap().take() {
+            t.stop();
+        }
+        if let Some(t) = self.tokens.lock().unwrap().take() {
             t.stop();
         }
         self.renewer.lock().unwrap().take();
@@ -325,8 +446,10 @@ impl Drop for FastenvWatch {
 }
 
 // Tests: `tests/fastenv_renewal.rs` (the daemon, a real in-process fastenv
-// server, a supervised broker and a real Postgres) and the refusals by name in
-// `fastenv_watch_tests.rs`.
+// server, a supervised broker and a real Postgres), the refusals by name in
+// `fastenv_watch_tests.rs`, and the token after start in
+// `fastenv_token_tests.rs` and `tests/fastenv_token_refresh.rs` (the shipped
+// binary against fastenv in its own process).
 #[cfg(test)]
 #[path = "fastenv_watch_tests.rs"]
 mod fastenv_watch_tests;
