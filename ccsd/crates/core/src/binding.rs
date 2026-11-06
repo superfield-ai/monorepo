@@ -516,9 +516,10 @@ impl<S: LifecycleSource> Watcher<S> {
             return Err(BindFault::NotEnrolled);
         }
         #[cfg(test)]
-        let early = self.defeat.now_before_attest.then(|| (self.clock)());
+        let read_early = self.defeat.now_before_attest;
         #[cfg(not(test))]
-        let early: Option<u64> = None;
+        let read_early = false;
+        let early = read_early.then(|| (self.clock)());
         let rec = if weak {
             // Unsafe fixture: believe the caller.
             PreparedRecord {
