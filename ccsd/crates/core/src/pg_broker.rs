@@ -861,9 +861,7 @@ async fn startup_messages(
         }
         let mut chunk = [0u8; 4096];
         match timeout_at(deadline, up.read(&mut chunk)).await {
-            Ok(Ok(0)) | Ok(Err(_)) => {
-                return Err(refused("08006", "ccsd broker: upstream closed"))
-            }
+            Ok(Ok(0)) | Ok(Err(_)) => return Err(refused("08006", "ccsd broker: upstream closed")),
             Err(_) => return Err(refused("08006", "ccsd broker: upstream timed out")),
             Ok(Ok(n)) => buf.put_slice(&chunk[..n]),
         }
@@ -875,10 +873,7 @@ async fn startup_messages(
 /// refused cancel and a forwarded one look the same to the workload, as they
 /// do in Postgres.
 async fn forward_cancel(shared: &Shared, requester: Owner, key: (i32, i32), deadline: Instant) {
-    let Some((upstream, pid, secret)) =
-        shared
-            .keys
-            .target_for(key, requester, shared.any_owner())
+    let Some((upstream, pid, secret)) = shared.keys.target_for(key, requester, shared.any_owner())
     else {
         return;
     };
@@ -1001,8 +996,7 @@ async fn serve(mut client: UnixStream, shared: Arc<Shared>) {
             key: (pid, minted),
         })
     };
-    let (startup_bytes, _key) = match startup_messages(&mut up, rest, deadline, register).await
-    {
+    let (startup_bytes, _key) = match startup_messages(&mut up, rest, deadline, register).await {
         Ok(v) => v,
         Err(r) => {
             let _ = timeout_at(deadline, client.write_all(&error_response(&r))).await;
