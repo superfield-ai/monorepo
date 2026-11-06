@@ -195,9 +195,8 @@ fn an_ended_incarnation_lapses_its_session_and_a_later_running_report_revives_no
     let deadline = r.rt.session_view(APP, id).unwrap().local_expires_at;
     for _ in 0..90 {
         r.e.advance(1);
-        for (_, o) in r.renewer.tick() {
-            panic!("a lapsed session was ticked: {o:?}");
-        }
+        let out = r.renewer.tick();
+        assert!(out.is_empty(), "a lapsed session was ticked: {out:?}");
     }
     assert!(r.e.now() > deadline);
     assert_eq!(
