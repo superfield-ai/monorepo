@@ -844,7 +844,7 @@ pub fn replay_readonly(
 }
 
 pub struct Journal {
-    file: File,
+    file: LockedFile,
     len: u64,
     records: u64,
     prev: [u8; 32],
@@ -855,11 +855,40 @@ pub struct Journal {
     pub(crate) fail_appends: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
-fn lock(file: &File) -> Result<(), JournalError> {
-    match file.try_lock() {
-        Ok(()) => Ok(()),
-        Err(std::fs::TryLockError::WouldBlock) => Err(JournalError::Locked),
-        Err(std::fs::TryLockError::Error(e)) => Err(JournalError::Io(e)),
+/// The journal file under its exclusive lock, released explicitly on drop.
+///
+/// The lock is a `flock` lock, which belongs to the open file description,
+/// not to this descriptor. A process forked anywhere in this process between
+/// its fork and its exec (a broker spawn, a test's child) holds a copy of the
+/// descriptor until the exec closes it. Closing our descriptor alone would
+/// leave the lock held by that copy, and a reopen in that window would be
+/// refused as `Locked` although no journal is live. Unlocking first ends the
+/// lock for every copy, so the lock lasts exactly as long as the [`Journal`].
+/// A second live journal is still refused.
+struct LockedFile(File);
+
+impl LockedFile {
+    fn lock(file: File) -> Result<LockedFile, JournalError> {
+        match file.try_lock() {
+            Ok(()) => Ok(LockedFile(file)),
+            Err(std::fs::TryLockError::WouldBlock) => Err(JournalError::Locked),
+            Err(std::fs::TryLockError::Error(e)) => Err(JournalError::Io(e)),
+        }
+    }
+}
+
+impl std::ops::Deref for LockedFile {
+    type Target = File;
+    fn deref(&self) -> &File {
+        &self.0
+    }
+}
+
+impl Drop for LockedFile {
+    fn drop(&mut self) {
+        // Nothing to do on failure: closing the descriptor next is the
+        // fallback, as it was before the explicit unlock.
+        let _ = self.0.unlock();
     }
 }
 
@@ -879,13 +908,13 @@ impl Journal {
             .create_new(true)
             .mode(0o600)
             .open(path)?;
-        lock(&file)?;
+        let file = LockedFile::lock(file)?;
         file.sync_all()?;
         sync_dir(path)?;
         Ok(Self::new(file, 0, 0, [0; 32], 0))
     }
 
-    fn new(file: File, len: u64, records: u64, prev: [u8; 32], torn_tail: u64) -> Journal {
+    fn new(file: LockedFile, len: u64, records: u64, prev: [u8; 32], torn_tail: u64) -> Journal {
         Journal {
             file,
             len,
@@ -904,7 +933,7 @@ impl Journal {
         mut apply: impl FnMut(&Event, Option<&SignedAudit>) -> Result<(), JournalError>,
     ) -> Result<Journal, JournalError> {
         let file = OpenOptions::new().read(true).write(true).open(path)?;
-        lock(&file)?;
+        let file = LockedFile::lock(file)?;
         let total = file.metadata()?.len();
         if total > MAX_BYTES {
             return Err(JournalError::TooLarge);
@@ -1019,6 +1048,48 @@ mod tests {
         let p = dir.path().join("j");
         let _j = Journal::create(&p).unwrap();
         assert!(matches!(collect(&p), Err(JournalError::Locked)));
+    }
+
+    /// A child forked elsewhere in this process holds a copy of the journal
+    /// descriptor until it execs. Dropping the journal must still free the
+    /// lock, or a restart in that window is refused as `Locked`. This is the
+    /// cause of the loaded-run flake: other tests fork brokers and shells
+    /// while journal tests drop and reopen.
+    #[test]
+    fn a_forked_child_holding_the_descriptor_does_not_keep_a_dropped_journal_locked() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("j");
+        let mut j = Journal::create(&p).unwrap();
+        j.append(&ev(1), None).unwrap();
+        let mut fds = [0; 2];
+        assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
+        // SAFETY: the child calls only async-signal-safe functions (close,
+        // read, _exit). It blocks until the parent closes the pipe, holding
+        // its inherited copy of the journal descriptor like a child that has
+        // not yet reached exec.
+        let pid = unsafe { libc::fork() };
+        if pid == 0 {
+            unsafe {
+                libc::close(fds[1]);
+                let mut b = 0u8;
+                libc::read(fds[0], (&mut b as *mut u8).cast(), 1);
+                libc::_exit(0);
+            }
+        }
+        assert!(pid > 0, "fork failed");
+        unsafe { libc::close(fds[0]) };
+        drop(j);
+        let reopened = collect(&p);
+        // While the reopened journal lives, a second opener is still refused.
+        let second = collect(&p).map(|_| ());
+        unsafe {
+            libc::close(fds[1]);
+            let mut status = 0;
+            libc::waitpid(pid, &mut status, 0);
+        }
+        let (_live, seen) = reopened.expect("a dropped journal reopens");
+        assert_eq!(seen, vec![1]);
+        assert!(matches!(second, Err(JournalError::Locked)));
     }
 
     #[test]
