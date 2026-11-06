@@ -16,6 +16,7 @@ use crate::runtime::{Config, SessionIds};
 const STORE: [u8; 16] = [9; 16];
 const APP: u32 = 1000;
 const ADMIN: u32 = 2;
+const RESPONDER: u32 = 3;
 const PEER: &str = "fastenv@/run/fastenv.sock";
 
 #[derive(Clone)]
@@ -61,9 +62,9 @@ impl LifecycleSource for Fixture {
 struct Env {
     _dir: tempfile::TempDir,
     time: Arc<AtomicU64>,
-    rt: Runtime,
+    rt: Arc<Runtime>,
     fx: Fixture,
-    watcher: Watcher<Fixture>,
+    watcher: Arc<Watcher<Fixture>>,
     verifier: ReceiptVerifier,
 }
 
@@ -117,6 +118,7 @@ fn env() -> Env {
     let t = Arc::clone(&time);
     let mut c = Config::new(dir.path(), STORE);
     c.admins = BTreeSet::from([ADMIN]);
+    c.responders = BTreeSet::from([RESPONDER]);
     c.clock = Arc::new(move || t.load(Ordering::SeqCst));
     let rt = Runtime::bootstrap(c).unwrap();
     rt.apply_policy(ADMIN, &std_policy().encode()).unwrap();
@@ -143,9 +145,9 @@ fn env() -> Env {
     Env {
         _dir: dir,
         time,
-        rt,
+        rt: Arc::new(rt),
         fx,
-        watcher,
+        watcher: Arc::new(watcher),
         verifier,
     }
 }
@@ -437,7 +439,10 @@ fn defeat_skipping_direct_verification_lets_a_foreign_incarnation_in() {
     // Safeguard off (unsafe fixture): the caller's word is enough, a receipt
     // is signed and the session is bound.
     let mut e = env();
-    e.watcher.defeat.skip_direct_verification = true;
+    Arc::get_mut(&mut e.watcher)
+        .unwrap()
+        .defeat
+        .skip_direct_verification = true;
     let id = e.session(3);
     let r = e.watcher.bind(&e.rt, &e.intent(3, id)).unwrap();
     e.verifier
@@ -450,7 +455,10 @@ fn defeat_skipping_direct_verification_lets_a_foreign_incarnation_in() {
 
     // Stale observation, same fixture: also accepted when the check is off.
     let mut e2 = env();
-    e2.watcher.defeat.skip_direct_verification = true;
+    Arc::get_mut(&mut e2.watcher)
+        .unwrap()
+        .defeat
+        .skip_direct_verification = true;
     e2.add(4);
     e2.fx.inner.lock().unwrap().snap_age = 60;
     let id = e2.session(4);
@@ -577,3 +585,7 @@ fn a_bound_session_renews_only_on_a_fresh_observation() {
     e.advance(25);
     assert_eq!(e.watcher.renew(&e.rt, APP, id), Err(UseFault::Stale));
 }
+
+// The renewal loop's tests share this fixture source.
+#[path = "watcher_tests.rs"]
+mod watcher_tests;

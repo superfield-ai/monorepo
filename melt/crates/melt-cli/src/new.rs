@@ -1423,6 +1423,19 @@ mod tests {
         let guide = fs::read_to_string(root.join("docs/deploy.md")).unwrap();
         assert!(guide.contains("--ccsd-socket"), "{guide}");
         assert!(guide.contains("ccsd-env-lower-security"), "{guide}");
+        // The operator steps are commands (feature `ccsd-operator-cli`): the guide applies the policy with
+        // `ccsd-ctl`, and binds a session and starts a broker for every workload with a `database` block.
+        assert!(guide.contains("core.sock policy apply"), "{guide}");
+        for (name, role) in with_db {
+            assert!(
+                guide.contains(&format!("session bind --workload {name} ")),
+                "{name}: {guide}"
+            );
+            assert!(
+                guide.contains(&format!("--role {role} ")),
+                "{role}: {guide}"
+            );
+        }
         let _ = fs::remove_dir_all(root.parent().unwrap());
     }
 

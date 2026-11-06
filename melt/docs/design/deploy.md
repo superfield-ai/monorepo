@@ -210,7 +210,7 @@ The workload connects with no password. The broker reads the workload's kernel U
 
 **Storing the passwords.** `melt init-host --ccsd-socket PATH --owner-uid UID` stores every role password, the admin's included, in CCSD for the workload UID `UID`, as a CCSD administrator. By default each is a Tier 1 vault entry at `/melt/db/<role>` for the broker of provider `melt-pg` (`--provider` names another). With `--ccsd-env-lower-security` each is a static secret at `/melt/db-env/<role>` (ccsd ADR 0012). The vault is created when it does not exist. The only file it writes is the KMS key file. Each password is proven against Postgres before anything is stored, and an unreachable or refusing CCSD stores nothing more and writes no file.
 
-**What the operator still does by hand.** CCSD has no command-line tool that applies a policy or binds a session, and its daemon does not start or supervise a broker (ccsd ADR 0013, "Not implemented"). So the operator applies the policy, binds a session for each workload, and starts `ccsd-pg-broker` on each endpoint before `melt deploy`. A bound session lasts at most 60 seconds unless renewed, and nothing renews it until CCSD's lifecycle watcher does. So a broker serves a long-running service for that long only, today.
+**What the operator still does by hand.** The operator applies the CCSD policy with `ccsd-ctl policy apply` and binds a session for each workload with `ccsd-ctl session bind`, as CCSD's administrator (feature `ccsd-operator-cli`, ccsd architecture, "The operator's command"). CCSD's daemon does not start or supervise a broker (ccsd ADR 0013, "Not implemented"), so the operator starts `ccsd-pg-broker` on each endpoint with the flags `session bind` printed, before `melt deploy`. A bound session lasts at most 60 seconds unless renewed, and nothing renews it until CCSD's lifecycle watcher does. So a broker serves a long-running service for that long only, today.
 
 **The one password file left.** The Postgres server's own admin password, which the `initdb` job reads with `--pwfile` and a `pg` health check reads through `password_secret`. It belongs to the database server, not to an app workload. Platform reads its database settings through melt-pg and reaches Postgres through its broker, and its deploy test harness keeps no password file (feature `platform-db-password-via-ccsd-broker`, `platform/docs/architecture.md`, "Running Platform on a host").
 
@@ -254,9 +254,9 @@ Neither file holds a secret.
 `melt new` writes this order as `deploy/database.yaml`, `deploy/deploy.yaml` and `docs/deploy.md` (`docs/design/new.md`, "The deploy spec").
 
 1. `melt deploy` a spec with the database alone. Its admin password is a mounted secret of the database server.
-2. Start CCSD with a store, the operator as its administrator and the broker's UID as the Postgres broker of provider `melt-pg`, and apply its policy.
+2. Start CCSD with a store, the operator as its administrator and the broker's UID as the Postgres broker of provider `melt-pg`, and apply its policy with `ccsd-ctl policy apply`.
 3. `melt init-host --ccsd-socket PATH --owner-uid UID` against that database. It creates the application roles, stores every role password in CCSD (the admin's too), and writes the key file (`kms/master.keys`). No password is a file.
-4. Bind a CCSD session for each workload with a `database` block and start `ccsd-pg-broker` on its endpoint ("Database passwords", "What the operator still does by hand").
+4. Bind a CCSD session for each workload with a `database` block with `ccsd-ctl session bind`, and start `ccsd-pg-broker` on its endpoint ("Database passwords", "What the operator still does by hand").
 5. `melt deploy` the full spec. A job with `after: <database>` seeds the schema as the admin role through its own broker, once the database is healthy in the same run. Each service reaches Postgres through its own broker endpoint. The database is unchanged, so it is left alone.
 
 ## Scheduled backup
