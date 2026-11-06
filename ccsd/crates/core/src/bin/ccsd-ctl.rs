@@ -1,0 +1,672 @@
+//! `ccsd-ctl`: the operator's command for a running `ccsd` (feature
+//! `ccsd-operator-cli`).
+//!
+//! ```text
+//! ccsd-ctl policy check FILE
+//! ccsd-ctl --socket PATH policy apply FILE
+//! ccsd-ctl --socket PATH session bind --workload NAME --uid UID --path VAULT_PATH
+//!     --destination HOST:PORT --digest sha256:HEX64
+//!     [--scope SCOPE ...] [--tier N] [--lifetime-secs SECS]
+//! ```
+//!
+//! Every command that changes core talks to core's own socket and acts with
+//! this process's kernel UID, the operator's own identity. Core reads that
+//! UID from the socket and decides. Nothing on the command line names the
+//! caller. A caller core does not accept is refused by name: its UID and
+//! user name, and the `ccsd` flag that would admit it.
+//!
+//! * `policy check FILE` compiles the policy authoring file and prints its
+//!   canonical hash. It opens no socket.
+//! * `policy apply FILE` compiles it and sends `PolicyApply`. Core takes it
+//!   only from an `--admin` UID. It prints the applied policy epoch.
+//! * `session bind` sends `OperatorSessionBind`: core prepares and binds a
+//!   broker session (delivery `ccsd-proxy`) whose principal is `--uid`, the
+//!   workload's UID, and policy is checked for that UID. Core takes it only
+//!   from an `--admin` UID. The incarnation and nonce are fresh from the OS
+//!   CSPRNG. The service ID is derived from `--workload`. It prints
+//!   `--session-id HEX --incarnation-id HEX`, the two `ccsd-pg-broker` flags
+//!   that name the session, on one line.
+//!
+//! The policy authoring file is a JSON document, the flow subset of the YAML
+//! that ADR 0004 names. An unknown or repeated field, a repeated set member,
+//! a wrong type, or a policy core would refuse is refused here before any
+//! socket is opened. Core decodes and validates the canonical bytes again.
+//!
+//! ```json
+//! {
+//!   "store_id": "<the 32 hex digits ccsd printed>",
+//!   "policy_epoch": 1,
+//!   "roster_epoch": 1,
+//!   "rules": [
+//!     {
+//!       "id": "melt-db",
+//!       "kind": "allow",
+//!       "actions": ["authorize"],
+//!       "uids": [65532],
+//!       "paths": ["/melt/db/postgres", "/melt/db/app_rw"],
+//!       "tiers": [1],
+//!       "max_local_lifetime_secs": 60,
+//!       "scopes": ["connect"],
+//!       "destinations": ["127.0.0.1:5432"],
+//!       "delivery_modes": ["ccsd-proxy"]
+//!     }
+//!   ]
+//! }
+//! ```
+//!
+//! `kind` is `allow`, `constrain` or `deny`. `actions` holds `authorize` and
+//! `release`. `delivery_modes` holds `file`, `ccsd-proxy`, `socket-release`
+//! and `environment`. A missing constraint field is unbounded. The policy
+//! mode is always development: core refuses a team policy until quorum
+//! exists. Monitoring sources are not in this file.
+//!
+//! Exit status: 0 on success, 1 when core refuses or cannot be reached, 2 for
+//! a usage error or a file that does not compile.
+
+use std::collections::BTreeSet;
+use std::io::Write;
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::time::Duration;
+
+use ccsd_core::policy::{
+    Action, Constraints, DeliveryMode, Mode, Policy, Rule, RuleKind, Selectors,
+};
+use ccsd_core::runtime::SESSION_MAX_LIFETIME_SECS;
+use ccsd_protocol::{read_frame, write_frame, ErrorCode, Frame, Message};
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+
+const USAGE: &str = "usage:
+  ccsd-ctl policy check FILE
+  ccsd-ctl --socket PATH policy apply FILE
+  ccsd-ctl --socket PATH session bind --workload NAME --uid UID --path VAULT_PATH \
+--destination HOST:PORT --digest sha256:HEX64 [--scope SCOPE ...] [--tier N] [--lifetime-secs SECS]";
+
+/// How long one exchange with core may take.
+const CORE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Domain of the service ID derived from a workload name.
+const SERVICE_DOMAIN: &[u8] = b"ccsd-operator-workload-v1\0";
+/// Longest workload name.
+const MAX_NAME_LEN: usize = 128;
+
+// ---- the policy authoring file ----------------------------------------------
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PolicyFile {
+    store_id: String,
+    policy_epoch: u64,
+    roster_epoch: u64,
+    rules: Vec<RuleFile>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RuleFile {
+    id: String,
+    kind: KindName,
+    actions: Vec<ActionName>,
+    uids: Vec<u32>,
+    paths: Vec<String>,
+    tiers: Vec<u8>,
+    #[serde(default)]
+    max_local_lifetime_secs: Option<u64>,
+    #[serde(default)]
+    max_upstream_lifetime_secs: Option<u64>,
+    #[serde(default)]
+    scopes: Option<Vec<String>>,
+    #[serde(default)]
+    destinations: Option<Vec<String>>,
+    #[serde(default)]
+    delivery_modes: Option<Vec<DeliveryName>>,
+    #[serde(default)]
+    min_assurance: Option<u8>,
+}
+
+#[derive(Deserialize, Clone, Copy)]
+#[serde(rename_all = "kebab-case")]
+enum KindName {
+    Allow,
+    Constrain,
+    Deny,
+}
+
+#[derive(Deserialize, Clone, Copy)]
+#[serde(rename_all = "kebab-case")]
+enum ActionName {
+    Authorize,
+    Release,
+}
+
+#[derive(Deserialize, Clone, Copy)]
+#[serde(rename_all = "kebab-case")]
+enum DeliveryName {
+    File,
+    CcsdProxy,
+    SocketRelease,
+    Environment,
+}
+
+/// A set from a list, refusing a repeated member by name.
+fn set<T: Ord, U>(
+    rule: &str,
+    field: &str,
+    items: Vec<U>,
+    f: impl Fn(U) -> T,
+) -> Result<BTreeSet<T>, String> {
+    let n = items.len();
+    let out: BTreeSet<T> = items.into_iter().map(f).collect();
+    if out.len() != n {
+        return Err(format!("rule {rule:?}: {field} repeats a member"));
+    }
+    Ok(out)
+}
+
+fn hex16(name: &str, v: &str) -> Result<[u8; 16], String> {
+    let bad = || format!("{name} must be 32 hex digits");
+    if v.len() != 32 || !v.is_ascii() {
+        return Err(bad());
+    }
+    let mut out = [0u8; 16];
+    for (i, b) in out.iter_mut().enumerate() {
+        *b = u8::from_str_radix(&v[2 * i..2 * i + 2], 16).map_err(|_| bad())?;
+    }
+    Ok(out)
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// Compiles the authoring file to the policy core would accept, or says why not.
+fn compile(text: &str) -> Result<Policy, String> {
+    let file: PolicyFile = serde_json::from_str(text).map_err(|e| e.to_string())?;
+    let store_id = hex16("store_id", &file.store_id)?;
+    let mut rules = Vec::with_capacity(file.rules.len());
+    for r in file.rules {
+        let id = r.id.clone();
+        let opt_set = |field: &str, v: Option<Vec<String>>| {
+            v.map(|v| set(&id, field, v, |s| s)).transpose()
+        };
+        rules.push(Rule {
+            kind: match r.kind {
+                KindName::Allow => RuleKind::Allow,
+                KindName::Constrain => RuleKind::Constrain,
+                KindName::Deny => RuleKind::Deny,
+            },
+            selectors: Selectors {
+                actions: set(&id, "actions", r.actions, |a| match a {
+                    ActionName::Authorize => Action::Authorize,
+                    ActionName::Release => Action::Release,
+                })?,
+                uids: set(&id, "uids", r.uids, |u| u)?,
+                paths: set(&id, "paths", r.paths, |p| p)?,
+                tiers: set(&id, "tiers", r.tiers, |t| t)?,
+            },
+            constraints: Constraints {
+                max_local_lifetime_secs: r.max_local_lifetime_secs,
+                max_upstream_lifetime_secs: r.max_upstream_lifetime_secs,
+                scopes: opt_set("scopes", r.scopes)?,
+                destinations: opt_set("destinations", r.destinations)?,
+                delivery_modes: r
+                    .delivery_modes
+                    .map(|v| {
+                        set(&id, "delivery_modes", v, |d| match d {
+                            DeliveryName::File => DeliveryMode::File,
+                            DeliveryName::CcsdProxy => DeliveryMode::CcsdProxy,
+                            DeliveryName::SocketRelease => DeliveryMode::SocketRelease,
+                            DeliveryName::Environment => DeliveryMode::Environment,
+                        })
+                    })
+                    .transpose()?,
+                min_assurance: r.min_assurance,
+            },
+            id,
+        });
+    }
+    let policy = Policy {
+        store_id,
+        policy_epoch: file.policy_epoch,
+        roster_epoch: file.roster_epoch,
+        mode: Mode::Development,
+        rules,
+        sources: Default::default(),
+    };
+    if policy.policy_epoch == 0 {
+        return Err("policy_epoch must be at least 1".into());
+    }
+    policy.validate().map_err(|e| format!("{e:?}"))?;
+    // Core decodes the canonical bytes and validates them again. Do the same
+    // here, so a file core would refuse never reaches the socket.
+    Policy::decode(&policy.encode()).map_err(|e| format!("{e:?}"))?;
+    Ok(policy)
+}
+
+fn read_policy(file: &Path) -> Result<Policy, String> {
+    let text = std::fs::read_to_string(file)
+        .map_err(|e| format!("cannot read {}: {e}", file.display()))?;
+    compile(&text).map_err(|e| format!("policy file {}: {e}", file.display()))
+}
+
+// ---- the session request ----------------------------------------------------
+
+#[derive(Debug, PartialEq, Eq)]
+struct BindArgs {
+    workload: String,
+    uid: u32,
+    path: String,
+    destination: String,
+    digest: [u8; 32],
+    scopes: Vec<String>,
+    tier: u8,
+    lifetime_secs: u64,
+}
+
+fn valid_name(n: &str) -> bool {
+    !n.is_empty()
+        && n.len() <= MAX_NAME_LEN
+        && n.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+fn digest(v: &str) -> Result<[u8; 32], String> {
+    let bad = || format!("--digest must be sha256: and 64 hex digits, got {v:?}");
+    let h = v.strip_prefix("sha256:").ok_or_else(bad)?;
+    if h.len() != 64 || !h.is_ascii() {
+        return Err(bad());
+    }
+    let mut out = [0u8; 32];
+    for (i, b) in out.iter_mut().enumerate() {
+        *b = u8::from_str_radix(&h[2 * i..2 * i + 2], 16).map_err(|_| bad())?;
+    }
+    if out == [0; 32] {
+        return Err("--digest is the 64-zero placeholder: build the image and name its digest".into());
+    }
+    Ok(out)
+}
+
+fn parse_bind(mut args: impl Iterator<Item = String>) -> Result<BindArgs, String> {
+    let (mut workload, mut uid, mut path, mut destination, mut dig) = (None, None, None, None, None);
+    let mut scopes = Vec::new();
+    let mut tier = 1u8;
+    let mut lifetime_secs = SESSION_MAX_LIFETIME_SECS;
+    while let Some(arg) = args.next() {
+        let mut value = || args.next().ok_or_else(|| format!("{arg} needs a value"));
+        match arg.as_str() {
+            "--workload" => {
+                let v = value()?;
+                if !valid_name(&v) {
+                    return Err(format!(
+                        "--workload: invalid name {v:?} (1 to {MAX_NAME_LEN} of A-Z a-z 0-9 - _ .)"
+                    ));
+                }
+                workload = Some(v);
+            }
+            "--uid" => {
+                let v = value()?;
+                let u: u32 = v.parse().map_err(|_| format!("--uid: invalid UID {v:?}"))?;
+                if u == 0 {
+                    return Err("--uid: a workload UID is never root (0)".into());
+                }
+                uid = Some(u);
+            }
+            "--path" => path = Some(value()?),
+            "--destination" => {
+                let v = value()?;
+                if v.rsplit_once(':').is_none_or(|(h, p)| h.is_empty() || p.parse::<u16>().is_err()) {
+                    return Err(format!("--destination must be HOST:PORT, got {v:?}"));
+                }
+                destination = Some(v);
+            }
+            "--digest" => dig = Some(digest(&value()?)?),
+            "--scope" => scopes.push(value()?),
+            "--tier" => {
+                let v = value()?;
+                tier = v.parse().map_err(|_| format!("--tier: invalid tier {v:?}"))?;
+            }
+            "--lifetime-secs" => {
+                let v = value()?;
+                lifetime_secs = match v.parse::<u64>() {
+                    Ok(s) if (1..=SESSION_MAX_LIFETIME_SECS).contains(&s) => s,
+                    _ => {
+                        return Err(format!(
+                            "--lifetime-secs must be 1 to {SESSION_MAX_LIFETIME_SECS}, got {v:?}"
+                        ))
+                    }
+                };
+            }
+            other => return Err(format!("unknown argument {other:?}")),
+        }
+    }
+    Ok(BindArgs {
+        workload: workload.ok_or("--workload is required")?,
+        uid: uid.ok_or("--uid is required")?,
+        path: path.ok_or("--path is required")?,
+        destination: destination.ok_or("--destination is required")?,
+        digest: dig.ok_or("--digest is required")?,
+        scopes,
+        tier,
+        lifetime_secs,
+    })
+}
+
+/// The service ID of a named workload: the same name always gives the same ID.
+fn service_id(workload: &str) -> [u8; 16] {
+    let mut h = Sha256::new();
+    h.update(SERVICE_DOMAIN);
+    h.update(workload.as_bytes());
+    let d = h.finalize();
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&d[..16]);
+    out
+}
+
+fn random16() -> Result<[u8; 16], Failure> {
+    let mut b = [0u8; 16];
+    getrandom::fill(&mut b).map_err(|e| Failure::Core(format!("no CSPRNG: {e}")))?;
+    Ok(b)
+}
+
+// ---- talking to core --------------------------------------------------------
+
+enum Failure {
+    Usage(String),
+    Core(String),
+}
+
+/// This process's real UID, which core reads from the socket.
+fn me() -> u32 {
+    // SAFETY: getuid has no preconditions.
+    unsafe { libc::getuid() }
+}
+
+/// `UID n (name)`, or `UID n` when the account has no name.
+fn caller() -> String {
+    let uid = me();
+    let mut buf = vec![0u8; 4096];
+    let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut out: *mut libc::passwd = std::ptr::null_mut();
+    // SAFETY: every pointer is valid for the call, and `buf` outlives the
+    // read of `pw_name` below.
+    let rc = unsafe {
+        libc::getpwuid_r(
+            uid,
+            &mut pwd,
+            buf.as_mut_ptr().cast(),
+            buf.len(),
+            &mut out,
+        )
+    };
+    if rc == 0 && !out.is_null() && !pwd.pw_name.is_null() {
+        // SAFETY: getpwuid_r succeeded, so `pw_name` is a NUL-terminated
+        // string inside `buf`.
+        let name = unsafe { std::ffi::CStr::from_ptr(pwd.pw_name) };
+        return format!("UID {uid} ({})", name.to_string_lossy());
+    }
+    format!("UID {uid}")
+}
+
+/// Sends one request on a new connection and returns core's reply.
+fn call(socket: &Path, message: Message) -> Result<Message, Failure> {
+    let unreachable = |e: std::io::Error| {
+        Failure::Core(format!("cannot reach the ccsd at {}: {e}", socket.display()))
+    };
+    let mut stream = UnixStream::connect(socket).map_err(unreachable)?;
+    stream.set_read_timeout(Some(CORE_TIMEOUT)).map_err(unreachable)?;
+    stream.set_write_timeout(Some(CORE_TIMEOUT)).map_err(unreachable)?;
+    let request_id = random16()?;
+    write_frame(
+        &mut stream,
+        &Frame {
+            request_id,
+            message,
+        },
+    )
+    .map_err(unreachable)?;
+    let frame = read_frame(&mut stream).map_err(|e| {
+        Failure::Core(format!(
+            "the ccsd at {} sent no reply: {e:?}",
+            socket.display()
+        ))
+    })?;
+    if frame.request_id != request_id {
+        return Err(Failure::Core(format!(
+            "the ccsd at {} answered another request",
+            socket.display()
+        )));
+    }
+    Ok(frame.message)
+}
+
+/// Turns a refusal into the sentence the operator reads.
+fn refused(socket: &Path, reply: Message) -> Failure {
+    let at = socket.display();
+    let who = caller();
+    Failure::Core(match reply {
+        Message::Error(ErrorCode::Unauthorized) => format!(
+            "refused: {who} is not an --allow-uid of the ccsd at {at}; \
+             only an --allow-uid that is also an --admin may do this"
+        ),
+        Message::Error(ErrorCode::Unavailable) => format!(
+            "refused: the ccsd at {at} has no store; start it with --store"
+        ),
+        Message::Error(code) => format!("refused by the ccsd at {at}: {code:?}"),
+        Message::RuntimeRefused { reason, .. } if reason == "Unauthorized" => format!(
+            "refused: {who} is not an administrator of the ccsd at {at}; \
+             start it with --admin {}",
+            me()
+        ),
+        Message::RuntimeRefused { reason, .. } => {
+            format!("refused by the ccsd at {at}: {reason}")
+        }
+        other => format!(
+            "the ccsd at {at} sent an unexpected reply, message type {}",
+            other.message_type()
+        ),
+    })
+}
+
+fn policy_apply(socket: &Path, file: &Path) -> Result<(), Failure> {
+    let policy = read_policy(file).map_err(Failure::Usage)?;
+    let reply = call(
+        socket,
+        Message::PolicyApply {
+            policy: policy.encode(),
+            signature: None,
+        },
+    )?;
+    match reply {
+        Message::PolicyApplied { policy_epoch } => {
+            println!(
+                "applied policy epoch {policy_epoch}, sha256 {}",
+                hex(&policy.hash())
+            );
+            Ok(())
+        }
+        other => Err(refused(socket, other)),
+    }
+}
+
+fn session_bind(socket: &Path, b: BindArgs) -> Result<(), Failure> {
+    let incarnation_id = random16()?;
+    let nonce = random16()?;
+    let reply = call(
+        socket,
+        Message::OperatorSessionBind {
+            owner_uid: b.uid,
+            service_id: service_id(&b.workload),
+            incarnation_id,
+            nonce,
+            digest: b.digest,
+            path: b.path.clone(),
+            tier: b.tier,
+            local_lifetime_secs: b.lifetime_secs,
+            scopes: b.scopes,
+            destination: b.destination,
+        },
+    )?;
+    match reply {
+        Message::SessionPrepared { session_id } => {
+            eprintln!(
+                "ccsd-ctl: bound a {}-second session for workload {} (UID {}) on {}",
+                b.lifetime_secs, b.workload, b.uid, b.path
+            );
+            println!(
+                "--session-id {} --incarnation-id {}",
+                hex(&session_id),
+                hex(&incarnation_id)
+            );
+            Ok(())
+        }
+        other => Err(refused(socket, other)),
+    }
+}
+
+fn run(args: Vec<String>) -> Result<(), Failure> {
+    let mut it = args.into_iter().peekable();
+    let mut socket: Option<PathBuf> = None;
+    if it.peek().map(String::as_str) == Some("--socket") {
+        it.next();
+        let v = it
+            .next()
+            .ok_or_else(|| Failure::Usage("--socket needs a value".into()))?;
+        socket = Some(PathBuf::from(v));
+    }
+    let need_socket = |s: Option<PathBuf>| s.ok_or_else(|| Failure::Usage("--socket is required".into()));
+    let one_file = |mut it: std::iter::Peekable<std::vec::IntoIter<String>>| {
+        let f = it.next().ok_or_else(|| Failure::Usage("a policy FILE is required".into()))?;
+        if let Some(extra) = it.next() {
+            return Err(Failure::Usage(format!("unexpected argument {extra:?}")));
+        }
+        Ok(PathBuf::from(f))
+    };
+    let (group, verb) = (it.next(), it.next());
+    match (group.as_deref(), verb.as_deref()) {
+        (Some("policy"), Some("check")) => {
+            let file = one_file(it)?;
+            let policy = read_policy(&file).map_err(Failure::Usage)?;
+            println!(
+                "policy epoch {} compiles, sha256 {}",
+                policy.policy_epoch,
+                hex(&policy.hash())
+            );
+            Ok(())
+        }
+        (Some("policy"), Some("apply")) => {
+            let socket = need_socket(socket)?;
+            let file = one_file(it)?;
+            policy_apply(&socket, &file)
+        }
+        (Some("session"), Some("bind")) => {
+            let socket = need_socket(socket)?;
+            let b = parse_bind(it).map_err(Failure::Usage)?;
+            session_bind(&socket, b)
+        }
+        _ => Err(Failure::Usage("unknown command".into())),
+    }
+}
+
+fn main() -> ExitCode {
+    let code = match run(std::env::args().skip(1).collect()) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(Failure::Usage(e)) => {
+            eprintln!("ccsd-ctl: {e}\n{USAGE}");
+            ExitCode::from(2)
+        }
+        Err(Failure::Core(e)) => {
+            eprintln!("ccsd-ctl: {e}");
+            ExitCode::FAILURE
+        }
+    };
+    let _ = std::io::stdout().flush();
+    code
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ID: &str = "000102030405060708090a0b0c0d0e0f";
+
+    fn file(rule_extra: &str) -> String {
+        format!(
+            r#"{{"store_id":"{ID}","policy_epoch":1,"roster_epoch":1,"rules":[{{"id":"r","kind":"allow","actions":["authorize"],"uids":[65532],"paths":["/melt/db/app_rw"],"tiers":[1]{rule_extra}}}]}}"#
+        )
+    }
+
+    #[test]
+    fn a_file_compiles_to_the_typed_policy() {
+        let p = compile(&file(
+            r#","max_local_lifetime_secs":60,"scopes":["connect"],"destinations":["127.0.0.1:5432"],"delivery_modes":["ccsd-proxy"]"#,
+        ))
+        .unwrap();
+        assert_eq!(p.store_id, hex16("x", ID).unwrap());
+        assert_eq!(p.mode, Mode::Development);
+        let r = &p.rules[0];
+        assert_eq!(r.kind, RuleKind::Allow);
+        assert_eq!(r.selectors.uids, BTreeSet::from([65532]));
+        assert_eq!(
+            r.constraints.delivery_modes,
+            Some(BTreeSet::from([DeliveryMode::CcsdProxy]))
+        );
+        assert_eq!(Policy::decode(&p.encode()).unwrap(), p);
+    }
+
+    #[test]
+    fn a_bad_file_is_refused_by_name() {
+        let err = |extra: &str| compile(&file(extra)).unwrap_err();
+        assert!(err(r#","colour":"red""#).contains("unknown field"));
+        assert!(err(r#","tiers":[2]"#).contains("duplicate field"));
+        assert!(err(r#","scopes":["a","a"]"#).contains("scopes repeats"));
+        assert!(err(r#","delivery_modes":["carrier-pigeon"]"#).contains("unknown variant"));
+        assert!(compile(&file("").replace(r#""uids":[65532]"#, r#""uids":[]"#))
+            .unwrap_err()
+            .contains("EmptySelector"));
+        assert!(compile(&file("").replace(ID, "zz"))
+            .unwrap_err()
+            .contains("store_id"));
+        assert!(compile(&file("").replace(r#""policy_epoch":1"#, r#""policy_epoch":0"#))
+            .unwrap_err()
+            .contains("policy_epoch"));
+    }
+
+    fn bind(a: &[&str]) -> Result<BindArgs, String> {
+        parse_bind(a.iter().map(|s| s.to_string()))
+    }
+
+    const DIGEST: &str = "sha256:0101010101010101010101010101010101010101010101010101010101010101";
+
+    #[test]
+    fn a_bind_names_its_workload_uid_path_destination_and_digest() {
+        let base = [
+            "--workload", "server", "--uid", "65532", "--path", "/melt/db/app_rw",
+            "--destination", "127.0.0.1:5432", "--digest", DIGEST,
+        ];
+        let b = bind(&base).unwrap();
+        assert_eq!((b.uid, b.tier, b.lifetime_secs), (65532, 1, 60));
+        assert_eq!(service_id("server"), service_id("server"));
+        assert_ne!(service_id("server"), service_id("seed"));
+        for (i, flag) in ["--workload", "--uid", "--path", "--destination", "--digest"]
+            .iter()
+            .enumerate()
+        {
+            let mut v = base.to_vec();
+            v.drain(2 * i..2 * i + 2);
+            assert!(bind(&v).unwrap_err().contains(flag), "{flag}");
+        }
+        let with = |flag: &str, val: &str| {
+            let mut v = base.to_vec();
+            v.extend([flag, val]);
+            bind(&v)
+        };
+        assert!(with("--uid", "0").unwrap_err().contains("root"));
+        assert!(with("--digest", &format!("sha256:{}", "0".repeat(64)))
+            .unwrap_err()
+            .contains("placeholder"));
+        assert!(with("--lifetime-secs", "61").unwrap_err().contains("1 to 60"));
+        assert!(with("--destination", "nowhere").unwrap_err().contains("HOST:PORT"));
+        assert!(with("--workload", "a b").unwrap_err().contains("invalid name"));
+    }
+}
