@@ -265,7 +265,8 @@ fn core(configured_broker: u32, defeat: bool) -> Core {
     if broker_uid != owner {
         // Another account must reach core's socket and create its endpoint.
         // The daemon still decides by the peer's kernel UID.
-        let open = |p: &Path, mode| std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode));
+        let open =
+            |p: &Path, mode| std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode));
         open(sock_dir.path(), 0o711).unwrap();
         open(&socket, 0o777).unwrap();
         open(endpoint_dir.path(), 0o777).unwrap();
@@ -536,18 +537,27 @@ fn the_broker_process_holds_the_password_and_core_authorizes_it_over_the_socket(
     let argv = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap();
     let environ = std::fs::read(format!("/proc/{pid}/environ")).unwrap();
     assert!(!contains(&argv, pw), "password in the broker's argv");
-    assert!(!contains(&environ, pw), "password in the broker's environment");
+    assert!(
+        !contains(&environ, pw),
+        "password in the broker's environment"
+    );
 
     // A workload of the session's UID connects with no password and runs a
     // query as the role: the broker authenticated upstream with SCRAM, so it
     // held the password, and core handed it over the socket.
     let mut c = Client::connect(&core.endpoint()).expect("connect through the broker");
-    assert_eq!(c.query("select current_user").unwrap(), vec![ROLE.to_string()]);
+    assert_eq!(
+        c.query("select current_user").unwrap(),
+        vec![ROLE.to_string()]
+    );
 
     // Core journaled the connection for the broker's kernel UID.
     let connects = core.allowed(AuditAction::DbConnect);
     assert_eq!(connects.len(), 1, "one authorized connection");
-    assert_eq!(connects[0].principal_uid, broker_uid, "the broker is the peer UID");
+    assert_eq!(
+        connects[0].principal_uid, broker_uid,
+        "the broker is the peer UID"
+    );
     assert_ne!(connects[0].detail, [0; 32], "the descriptor hash is bound");
     let hash = connects[0].detail;
 
@@ -573,12 +583,18 @@ fn the_broker_process_holds_the_password_and_core_authorizes_it_over_the_socket(
         if matches!(reply, Message::RuntimeRefused { .. }) {
             break;
         }
-        assert!(Instant::now() < deadline, "the connection never ended in core");
+        assert!(
+            Instant::now() < deadline,
+            "the connection never ended in core"
+        );
         std::thread::sleep(Duration::from_millis(100));
     }
 
     let stderr = broker.stop();
-    assert!(!contains(stderr.as_bytes(), pw), "password in the broker's output");
+    assert!(
+        !contains(stderr.as_bytes(), pw),
+        "password in the broker's output"
+    );
     assert!(!core.logs_hold(pw), "password in core's log");
     assert!(!core.endpoint().exists(), "the broker removed its endpoint");
     assert!(core.rt.verify_audit().is_ok());

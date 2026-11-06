@@ -221,7 +221,12 @@ impl Runtime {
 
     /// Ends a database connection this broker UID opened. Anything else is
     /// left alone.
-    pub fn end_db_connection(&self, broker_uid: u32, session_id: [u8; 16], connection_hash: [u8; 32]) {
+    pub fn end_db_connection(
+        &self,
+        broker_uid: u32,
+        session_id: [u8; 16],
+        connection_hash: [u8; 32],
+    ) {
         let is_db = match self.guard() {
             Ok(g) => g
                 .proxy_uses
