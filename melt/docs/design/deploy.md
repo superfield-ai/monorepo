@@ -1,6 +1,6 @@
 # Deploy: `melt deploy`
 
-Status: built by `melt-manifests-deploy`. Step ordering (`after`) built by `melt-deploy-job-ordering`. The snapshot before a migration and `melt deploy restore` built by `melt-deploy-snapshot-before-migration` ("Snapshot before a migration"). Code: `crates/melt-cli/src/deploy.rs` and `crates/melt-cli/src/deploy/snapshot.rs`. Tests: `crates/melt-cli/tests/deploy.rs` (the hello-service, on the unprivileged tier as an ordinary user), `crates/melt-cli/tests/deploy_postgres.rs` (the pinned Postgres image as a workload, "Postgres as a workload"), and `platform/tests/deploy.rs` (Platform and Postgres, with a real Git round trip).
+Status: built by `melt-manifests-deploy`. Database passwords through CCSD built by `melt-deploy-db-password-via-lease` ("Database passwords"). Step ordering (`after`) built by `melt-deploy-job-ordering`. The snapshot before a migration and `melt deploy restore` built by `melt-deploy-snapshot-before-migration` ("Snapshot before a migration"). Code: `crates/melt-cli/src/deploy.rs` and `crates/melt-cli/src/deploy/snapshot.rs`. Tests: `crates/melt-cli/tests/deploy.rs` (the hello-service, on the unprivileged tier as an ordinary user), `crates/melt-cli/tests/deploy_postgres.rs` (the pinned Postgres image as a workload, "Postgres as a workload"), and `platform/tests/deploy.rs` (Platform and Postgres, with a real Git round trip).
 
 `melt deploy` runs one release on one host. It starts each workload as a digest-pinned OCI image on `melt-runtime` (`docs/design/runtime.md`). It needs no Kubernetes and no Docker daemon. The owner decided on 9 October 2026 that Melt targets neither (`docs/decisions.md`).
 
@@ -54,7 +54,7 @@ services: # rolled out in order
 - An image is named `name@sha256:<digest>`. A tag alone is refused. The tag is a label for people. A pull never sends it.
 - A service needs a health check, `http` (a 2xx answer), `tcp` (a connect), or `pg` (a real Postgres login). A `pg` check names `user`, `database`, and `password_secret`, which must name a mounted secret; a server that still answers `57P03` "starting up" or rejects the credential is not healthy. A job has none. It succeeds by exiting 0 within `timeout_secs` (600 by default).
 - A secret is a host file. An unscaled service keeps this file-mount model. A scaled worker replica holds no secret file: its queue API credential reaches it through its own melt-cred lease socket ("Replica credentials"), and a scaled service that names `secrets` is refused. The service sees it as `/run/secrets/<name>`, on a read-only mount of its own directory. Other services never see it. `melt deploy` copies each secret to `<root>/secrets/<service>/`, mode 0400 and owned by the service's numeric user, and mounts that directory. A service that owns secrets or volumes needs a numeric `user` (`uid` or `uid:gid`), so the host files can be given to it.
-- A variable whose name ends in `PASSWORD`, `PASSWD`, `TOKEN`, `SECRET`, `PRIVATE_KEY`, `API_KEY`, or `MASTER_KEY` is refused in `env`. A secret never travels in an environment variable. A `_FILE` variable names the path of a mounted secret, and the program reads it. Platform reads `PLATFORM_TOKEN_FILE` and `PLATFORM_DB_PASSWORD_FILE`. Postgres reads `POSTGRES_PASSWORD_FILE`.
+- A variable whose name ends in `PASSWORD`, `PASSWD`, `TOKEN`, `SECRET`, `PRIVATE_KEY`, `API_KEY`, or `MASTER_KEY` is refused in `env`. A secret never travels in an environment variable. A `_FILE` variable names the path of a mounted secret, and the program reads it. Platform reads `PLATFORM_TOKEN_FILE` and `PLATFORM_DB_PASSWORD_FILE`. Postgres reads `POSTGRES_PASSWORD_FILE`. A database password is never a file: `MELT_DB_PASSWORD_FILE` is refused by name, and a workload names its database in a `database` block instead ("Database passwords").
 - A volume is a host directory at `<root>/volumes/<service>/<name>`, read-write, mode 0700, owned by the service's user. It survives every release.
 - `entrypoint: [program, ..]` replaces the image's entrypoint, as `docker run --entrypoint` does. The image's own command is then dropped unless `args` is given, because it was written for the image's entrypoint. On the unprivileged tier the program runs with the image's own loader and libraries, like every program of the image (`docs/design/runtime-unprivileged.md`). A changed `entrypoint` changes the fingerprint. A workload without one keeps the fingerprint it had before the field existed.
 - `network: bridge` puts the workload on the runtime root's bridge (`docs/design/runtime.md`, "Bridge network"). `peers: [<name>, ..]` names the other jobs and services of the same spec it may reach. A link is both ways, so a database that names nobody is still reached by the api that names it, and a workload that neither names nor is named by the database cannot reach it, by name or by address. The host has no route into the bridge. `peers` is refused on any other network, and a peer that is not a job or service of the spec, the workload's own name, or a name listed twice is refused by name. The root tier alone makes a bridge: on any other tier a spec that names `network: bridge` fails the run before an image is fetched, a job runs, or a service is stopped, with `network: bridge needs the root tier` and the names of the bridged workloads. A workload that names neither field keeps the fingerprint it had before they existed. Naming either one changes it.
@@ -177,6 +177,57 @@ services:
 - A `tcp` health check passes once the port accepts, a moment before the server accepts queries (`57P03`, "starting up"). A `pg` health check waits for a real login.
 - Platform's own deploy test (`platform/tests/deploy.rs`) still runs Postgres through `testpg`, beside the deployed edge.
 
+## Database passwords
+
+Feature `melt-deploy-db-password-via-lease`. Code: `DatabaseSpec`, `DbCredentials` and `refuse_database_credentials` in `crates/melt-cli/src/deploy.rs`, `crates/melt-cli/src/init_host.rs`, and the vault calls of `crates/melt-cred/src/ccsd.rs`. Decision: the owner decisions of 6 November 2026, "passwords always come from credential managers. ccsd is our inhouse one." and "ideally we always use brokers. CCSD users have the option of having an environment variable be set up in the container, but that is a lower security option." (`docs/decisions.md`).
+
+A database password never reaches a workload through a file, a mount or an environment variable the spec sets. CCSD holds it. A workload names its database in a `database` block, and `melt deploy` sets the `MELT_DB_*` settings `melt-pg` reads (`docs/design/pg.md`, "Connection settings"). None of them is a password.
+
+```yaml
+jobs:
+  - name: seed
+    database: { role: postgres, name: superfield_app, endpoint: /var/lib/ccsd/app/pg/seed, socket: 5432 }
+services:
+  - name: server
+    database: { role: app_rw, name: superfield_app, endpoint: /var/lib/ccsd/app/pg/server, socket: 5432 }
+  - name: reports # the lower-security opt-in, named in the spec
+    database: { role: analytics_w, name: superfield_analytics, credentials: ccsd-env-lower-security, host: 127.0.0.1, port: 5432 }
+```
+
+**The broker, the default** (`credentials: ccsd-broker`, or no `credentials`). `endpoint` is the directory of the workload's own CCSD Postgres broker socket, `<endpoint>/.s.PGSQL.<socket>` (ccsd ADR 0013). `socket` is the number in that name, and it is required. It opens no TCP port. `melt deploy`:
+
+- sets `MELT_DB_CREDENTIALS=ccsd-broker`, `MELT_DB_HOST=<endpoint>`, `MELT_DB_PORT=<socket>`, `MELT_DB_USER=<role>` and `MELT_DB_NAME=<name>`;
+- mounts that one endpoint directory, read-only, at its own path. The unprivileged tier does not translate a socket path, so the workload dials the host path on every tier. Connecting to a socket on a read-only mount works;
+- refuses, before any change, a broker endpoint with no socket listening on it (`no CCSD Postgres broker listens at <path>`). `melt deploy plan` refuses it too.
+
+The workload connects with no password. The broker reads the workload's kernel UID, asks CCSD core for every connection, and authenticates to Postgres itself. The role password stays in CCSD and the broker.
+
+**Each workload its own endpoint.** Two workloads that name the same endpoint are refused at parse time. A workload's environment names only its own endpoint, and only that directory is mounted into it. The broker serves exactly one role and one database and refuses a startup that names another. CCSD core refuses the password when its policy does not allow that workload's UID the broker's path. On the unprivileged tier a workload can still dial another endpoint's socket by its host path, because Landlock does not confine Unix sockets. Core's check of the kernel UID is then the boundary, and on a host where every workload runs as one UID nothing separates them.
+
+**The lower-security opt-in** (`credentials: ccsd-env-lower-security`, with `host` and `port`). CCSD would set `MELT_DB_PASSWORD` in the workload's environment at activation (ccsd ADR 0012, "Environment delivery"), and `melt deploy` would set the other four settings with `MELT_DB_CREDENTIALS=ccsd-env-lower-security`. The mode is named in the spec and in its settings, and it counts in the fingerprint. What it does today: it parses, and `melt deploy` and `melt deploy plan` refuse it by name before any change, with the reason. CCSD sets the variable only through its lifecycle watcher at a fastenv activation (`Watcher::bind_with_env`), and no wire message carries it to a launcher (ccsd architecture, "The daemon's runtime configuration", rule 5). The legacy launcher has no activation barrier to carry it either.
+
+**Refused by name.** `MELT_DB_PASSWORD_FILE` in any workload's `env`. Any of `MELT_DB_CREDENTIALS`, `MELT_DB_HOST`, `MELT_DB_PORT`, `MELT_DB_USER` and `MELT_DB_NAME` in the `env` of a workload with a `database` block, because `melt deploy` sets them. A `credentials` value other than the two modes. An endpoint that is relative, under `/run/secrets`, or whose socket path is longer than 107 bytes. A `database` block on the native provider, which does not map it yet.
+
+**Storing the passwords.** `melt init-host --ccsd-socket PATH --owner-uid UID` stores every role password, the admin's included, in CCSD for the workload UID `UID`, as a CCSD administrator. By default each is a Tier 1 vault entry at `/melt/db/<role>` for the broker of provider `melt-pg` (`--provider` names another). With `--ccsd-env-lower-security` each is a static secret at `/melt/db-env/<role>` (ccsd ADR 0012). The vault is created when it does not exist. The only file it writes is the KMS key file. Each password is proven against Postgres before anything is stored, and an unreachable or refusing CCSD stores nothing more and writes no file.
+
+**What the operator still does by hand.** The operator applies the CCSD policy with `ccsd-ctl policy apply` and binds a session for each workload with `ccsd-ctl session bind`, as CCSD's administrator (feature `ccsd-operator-cli`, ccsd architecture, "The operator's command"). CCSD's daemon does not start or supervise a broker (ccsd ADR 0013, "Not implemented"), so the operator starts `ccsd-pg-broker` on each endpoint with the flags `session bind` printed, before `melt deploy`. A bound session lasts at most 60 seconds unless renewed, and nothing renews it until CCSD's lifecycle watcher does. So a broker serves a long-running service for that long only, today.
+
+**The one password file left.** The Postgres server's own admin password, which the `initdb` job reads with `--pwfile` and a `pg` health check reads through `password_secret`. It belongs to the database server, not to an app workload. Platform still reads `PLATFORM_DB_PASSWORD_FILE`, Platform's own setting. Moving Platform to the broker is Platform's own change, and its deploy test harness sets an interim password for `app_rw` until then.
+
+| Request | Outcome | Evidence |
+| --- | --- | --- |
+| `melt init-host` stores every role password in CCSD and writes no password file; a defeat run shows the file scan finds a written password | Built, advisory, with a defeat run | `a_phrase_creates_working_roles_and_stores_every_password_in_ccsd_never_in_a_file`, `defeat_run_a_password_written_to_a_file_is_found_by_the_scan`, `the_lower_security_opt_in_stores_static_secrets_at_their_own_paths` (`init_host.rs`), against core behind its daemon socket |
+| Parse, settings, mount and refusals of `database` | Built | `a_database_block_gives_the_workload_its_broker_endpoint_and_no_password`, `a_password_file_and_the_settings_deploy_owns_are_refused_by_name`, `two_workloads_never_share_a_broker_endpoint_and_the_native_provider_maps_none` (`deploy.rs`) |
+| The opt-in named, and refused before any change with its reason | Built | `the_lower_security_opt_in_is_named_in_the_spec_and_refused_before_any_change_with_the_reason` |
+| A broker endpoint with no listener refused | Built | `a_broker_endpoint_that_nothing_serves_is_refused_and_a_listening_one_passes` |
+| A deployed job connects as its role through its own broker; no env, mount or file holds a password | Built, advisory, unprivileged tier, one UID | `a_workload_connects_through_its_ccsd_broker_and_no_env_mount_or_file_holds_a_password` (`tests/deploy_db_broker.rs`) |
+| A workload whose CCSD policy names another role is refused | Built, advisory | `a_workload_whose_policy_names_another_role_is_refused` |
+| Defeat run: the password file mounted again | The same no-secret scan fails | `defeat_run_mounting_the_password_file_again_fails_the_no_secret_scan` |
+| The scaffold names no password file | Built | `the_deploy_spec_gives_each_database_workload_its_own_broker_endpoint_and_no_password_file` (`new.rs`) |
+| A long-running service through a broker past 60 seconds; the opt-in delivered; core, broker and workload as separate UIDs | Not built | See "What the operator still does by hand" and the opt-in above |
+
+Tier observed: advisory, the developer host. In `tests/deploy_db_broker.rs` the test process stands in for what nothing does yet: it binds the CCSD session and runs the broker in its own process, and it is administrator, broker and workload principal at once.
+
 ## One run
 
 1. Parse and check the spec. Open the runtime. Make sure every image is in its store, verified by digest: imported from its `layout`, or pulled from its registry over TLS that trusts the host's CA bundle (`SSL_CERT_FILE` or the usual paths).
@@ -202,9 +253,11 @@ Neither file holds a secret.
 
 `melt new` writes this order as `deploy/database.yaml`, `deploy/deploy.yaml` and `docs/deploy.md` (`docs/design/new.md`, "The deploy spec").
 
-1. `melt deploy` a spec with the database alone. Its admin password is a mounted secret.
-2. `melt init-host` against that database. It creates the application roles and writes their passwords as files (`db/<role>.password`) and the key file (`kms/master.keys`).
-3. `melt deploy` the full spec. A job with `after: <database>` seeds the schema as the admin role, once the database is healthy in the same run. The services read their role's password file. The database is unchanged, so it is left alone.
+1. `melt deploy` a spec with the database alone. Its admin password is a mounted secret of the database server.
+2. Start CCSD with a store, the operator as its administrator and the broker's UID as the Postgres broker of provider `melt-pg`, and apply its policy with `ccsd-ctl policy apply`.
+3. `melt init-host --ccsd-socket PATH --owner-uid UID` against that database. It creates the application roles, stores every role password in CCSD (the admin's too), and writes the key file (`kms/master.keys`). No password is a file.
+4. Bind a CCSD session for each workload with a `database` block with `ccsd-ctl session bind`, and start `ccsd-pg-broker` on its endpoint ("Database passwords", "What the operator still does by hand").
+5. `melt deploy` the full spec. A job with `after: <database>` seeds the schema as the admin role through its own broker, once the database is healthy in the same run. Each service reaches Postgres through its own broker endpoint. The database is unchanged, so it is left alone.
 
 ## Scheduled backup
 

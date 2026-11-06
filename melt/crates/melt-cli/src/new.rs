@@ -1374,6 +1374,71 @@ mod tests {
         let _ = fs::remove_dir_all(root.parent().unwrap());
     }
 
+    /// Feature melt-deploy-db-password-via-lease: every app workload that opens the database reaches it through its
+    /// own CCSD broker endpoint, so no app workload holds a database password in a file, a mount or its environment.
+    /// The one password file left is the Postgres server's own, read by `initdb` and the `pg` health check.
+    #[test]
+    fn the_deploy_spec_gives_each_database_workload_its_own_broker_endpoint_and_no_password_file() {
+        let (root, spec) = generated_spec("deploy-db");
+        let mut endpoints = std::collections::BTreeSet::new();
+        let mut with_db = Vec::new();
+        for w in workloads(&spec) {
+            assert!(
+                !w.env.keys().any(|k| k.contains("PASSWORD")),
+                "{}: {:?}",
+                w.name,
+                w.env
+            );
+            if let Some(db) = &w.database {
+                with_db.push((w.name.as_str(), db.role.as_str()));
+                match &db.credentials {
+                    crate::deploy::DbCredentials::Broker { endpoint, .. } => {
+                        assert!(endpoints.insert(endpoint.clone()), "{}: shared", w.name);
+                        assert!(endpoint.ends_with(&w.name), "{}: {endpoint:?}", w.name);
+                    }
+                    other => panic!("{}: the default is the broker, not {other:?}", w.name),
+                }
+                assert_eq!(w.env["MELT_DB_CREDENTIALS"], "ccsd-broker");
+                for (name, host) in &w.secrets {
+                    let text = host.display().to_string();
+                    assert!(
+                        !text.contains("pgpass") && !text.contains(".password"),
+                        "{}: secret {name} is a password file {text}",
+                        w.name
+                    );
+                }
+            } else if w.name != "initdb" && w.name != "postgres" {
+                assert!(
+                    w.secrets
+                        .values()
+                        .all(|h| !h.display().to_string().contains("pgpass")),
+                    "{}",
+                    w.name
+                );
+            }
+        }
+        assert_eq!(with_db, [("seed", "postgres"), ("server", "app_rw")]);
+        let text = fs::read_to_string(root.join("deploy/deploy.yaml")).unwrap();
+        assert!(!text.contains("MELT_DB_PASSWORD_FILE"), "{text}");
+        let guide = fs::read_to_string(root.join("docs/deploy.md")).unwrap();
+        assert!(guide.contains("--ccsd-socket"), "{guide}");
+        assert!(guide.contains("ccsd-env-lower-security"), "{guide}");
+        // The operator steps are commands (feature `ccsd-operator-cli`): the guide applies the policy with
+        // `ccsd-ctl`, and binds a session and starts a broker for every workload with a `database` block.
+        assert!(guide.contains("core.sock policy apply"), "{guide}");
+        for (name, role) in with_db {
+            assert!(
+                guide.contains(&format!("session bind --workload {name} ")),
+                "{name}: {guide}"
+            );
+            assert!(
+                guide.contains(&format!("--role {role} ")),
+                "{role}: {guide}"
+            );
+        }
+        let _ = fs::remove_dir_all(root.parent().unwrap());
+    }
+
     /// The Limits of `docs/design/deploy.md`: every workload is on the host network, and the release runs on one host,
     /// so every address the spec names is 127.0.0.1.
     #[test]
@@ -1384,7 +1449,11 @@ mod tests {
             assert_eq!(format!("{:?}", w.network), "Host", "{}", w.name);
             for (k, v) in &w.env {
                 let rest = v.split_once("://").map_or(v.as_str(), |(_, r)| r);
-                if k.ends_with("_HOST") || k.ends_with("_ADDR") || k.ends_with("_URL") {
+                // A CCSD broker endpoint is a local socket directory on this host, not an address.
+                let socket_dir = k == "MELT_DB_HOST" && v.starts_with('/');
+                if !socket_dir
+                    && (k.ends_with("_HOST") || k.ends_with("_ADDR") || k.ends_with("_URL"))
+                {
                     hosts.insert(rest.split([':', '/']).next().unwrap().to_string());
                 }
             }

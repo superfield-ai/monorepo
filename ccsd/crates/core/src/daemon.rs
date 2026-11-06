@@ -21,7 +21,8 @@
 //! `ConfirmReconcile`, source health, `AuthorizeProxyRequest`,
 //! `ReauthorizeProxyStream`, `EndProxyRequest`, `ReleaseToBroker`,
 //! `SecretStore`, `SecretRelease` and the database broker messages
-//! `AuthorizeDbConnection`, `ReauthorizeDbConnection` and `EndDbConnection`) are
+//! `AuthorizeDbConnection`, `ReauthorizeDbConnection` and `EndDbConnection`,
+//! and the administrator's `OperatorSessionBind`) are
 //! dispatched to a [`Runtime`] only when one was attached with
 //! [`Daemon::with_runtime`]. Without one each gets
 //! [`ErrorCode::Unavailable`]. The `ccsd` binary attaches one when it is
@@ -309,6 +310,52 @@ async fn serve_connection(
                     delivery_mode: dm,
                 };
                 rt.prepare_session(peer.uid, ids, req)
+                    .map(|session_id| Message::SessionPrepared { session_id })
+                    .map_err(DaemonOutcomeError::Refusal)
+            }
+            Message::OperatorSessionBind {
+                owner_uid,
+                service_id,
+                incarnation_id,
+                nonce,
+                digest,
+                path,
+                tier,
+                local_lifetime_secs,
+                scopes,
+                destination,
+            } => {
+                let Some(rt) = runtime.as_ref() else {
+                    let _ = send_error(
+                        &mut stream,
+                        &config,
+                        frame.request_id,
+                        ErrorCode::Unavailable,
+                    )
+                    .await;
+                    return;
+                };
+                let ids = crate::runtime::SessionIds {
+                    service_id,
+                    incarnation_id,
+                    nonce,
+                    digest,
+                    job_deadline: None,
+                };
+                let req = crate::policy::Request {
+                    action: crate::policy::Action::Authorize,
+                    uid: owner_uid,
+                    path,
+                    tier,
+                    assurance: 0,
+                    local_lifetime_secs,
+                    upstream_lifetime_secs: None,
+                    scopes: scopes.into_iter().collect(),
+                    destination: Some(destination),
+                    delivery_mode: crate::policy::DeliveryMode::CcsdProxy,
+                };
+                // The caller is the kernel's answer for this connection, never a field.
+                rt.operator_bind_session(peer.uid, owner_uid, ids, req)
                     .map(|session_id| Message::SessionPrepared { session_id })
                     .map_err(DaemonOutcomeError::Refusal)
             }

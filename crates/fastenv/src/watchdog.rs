@@ -38,9 +38,11 @@
 //
 // Not implemented, and not claimed: renewal. A deadline is absolute from the
 // moment it is enrolled; there is no lease the daemon refreshes and no
-// missed-renewal kill. No operator command starts the watchdog, the same as the
-// version 1 lifecycle server it supervises: the callers are
-// `crates/fastenv/tests/runtime_watchdog.rs`.
+// missed-renewal kill. Who starts it: `fastenv watchdog --wire-config FILE`
+// for the domain `fastenv serve --wire-config FILE` serves
+// (`wire_serve::open_watchdog_on_host`), and a throwaway server starts and holds
+// its own (`crate::throwaway`). Both are in service-seam.md, "Starting the
+// domain watchdog".
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
@@ -978,6 +980,15 @@ impl Supervisor {
     /// that could not decide a single record.
     pub fn run(&self) -> ! {
         loop {
+            self.run_while(|| true);
+        }
+    }
+
+    /// As [`Supervisor::run`], until `keep` says to stop. `keep` is read before
+    /// every pass. A throwaway server's watchdog stops when the process that
+    /// started it is gone (`crate::throwaway`); an operator's never does.
+    pub fn run_while(&self, keep: impl Fn() -> bool) {
+        while keep() {
             match self.pass() {
                 Ok(p) => {
                     for (inc, why) in &p.undecided {

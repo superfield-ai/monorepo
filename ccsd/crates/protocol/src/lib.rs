@@ -56,6 +56,7 @@
 //! | 61, 62  | `AuthorizeDbConnection`, `DbConnectionAuthorized` | broker → daemon, daemon → broker |
 //! | 63      | `ReauthorizeDbConnection` (answered by `ProxyRequestAuthorized`) | broker → daemon |
 //! | 64      | `EndDbConnection` (answered by `ControlOk`) | broker → daemon |
+//! | 65      | `OperatorSessionBind` (answered by `SessionPrepared`) | administrator → daemon |
 //! | 126     | `RuntimeRefused` (a runtime refusal with its code and reason) | daemon → client |
 //!
 //! Static secret messages, added 6 November 2026 for the owner decision
@@ -201,6 +202,7 @@ pub mod message_type {
     pub const DB_CONNECTION_AUTHORIZED: u64 = 62;
     pub const REAUTHORIZE_DB_CONNECTION: u64 = 63;
     pub const END_DB_CONNECTION: u64 = 64;
+    pub const OPERATOR_SESSION_BIND: u64 = 65;
     pub const RUNTIME_REFUSED: u64 = 126;
     pub const ERROR: u64 = 127;
 }
@@ -367,6 +369,23 @@ pub enum Message {
         expires_at: u64,
         policy_epoch: u64,
     },
+    /// An administrator prepares and binds a broker session (delivery
+    /// `ccsd-proxy`) for the workload UID `owner_uid`, which is the session's
+    /// principal; answered by `SessionPrepared`. Core refuses any peer that is
+    /// not an administrator (`ccsd-ctl session bind`, feature
+    /// `ccsd-operator-cli`).
+    OperatorSessionBind {
+        owner_uid: u32,
+        service_id: [u8; 16],
+        incarnation_id: [u8; 16],
+        nonce: [u8; 16],
+        digest: [u8; 32],
+        path: String,
+        tier: u8,
+        local_lifetime_secs: u64,
+        scopes: Vec<String>,
+        destination: String,
+    },
     /// Extends a bound session within its policy-approved window; answered by `SessionRenewed`.
     SessionRenew {
         session_id: [u8; 16],
@@ -526,6 +545,7 @@ impl Message {
             Self::SessionBind { .. } => message_type::SESSION_BIND,
             Self::SessionAuthorizeUse { .. } => message_type::SESSION_AUTHORIZE_USE,
             Self::SessionUses { .. } => message_type::SESSION_USES,
+            Self::OperatorSessionBind { .. } => message_type::OPERATOR_SESSION_BIND,
             Self::SessionRenew { .. } => message_type::SESSION_RENEW,
             Self::SessionRenewed { .. } => message_type::SESSION_RENEWED,
             Self::SessionDeny { .. } => message_type::SESSION_DENY,
@@ -714,6 +734,29 @@ impl Frame {
                 Value::Integer((*delivery_mode as u64).into()),
             ]),
             Message::SessionPrepared { session_id } => Value::Bytes(session_id.to_vec()),
+            Message::OperatorSessionBind {
+                owner_uid,
+                service_id,
+                incarnation_id,
+                nonce,
+                digest,
+                path,
+                tier,
+                local_lifetime_secs,
+                scopes,
+                destination,
+            } => Value::Array(vec![
+                Value::Integer((*owner_uid).into()),
+                Value::Bytes(service_id.to_vec()),
+                Value::Bytes(incarnation_id.to_vec()),
+                Value::Bytes(nonce.to_vec()),
+                Value::Bytes(digest.to_vec()),
+                Value::Text(path.clone()),
+                Value::Integer((*tier as u64).into()),
+                Value::Integer((*local_lifetime_secs).into()),
+                Value::Array(scopes.iter().cloned().map(Value::Text).collect()),
+                Value::Text(destination.clone()),
+            ]),
             Message::SessionBind {
                 session_id,
                 service_id,
@@ -1165,6 +1208,30 @@ impl Frame {
             message_type::SESSION_PREPARED => Message::SessionPrepared {
                 session_id: fixed(body)?,
             },
+            message_type::OPERATOR_SESSION_BIND => {
+                let [uid_v, srv_v, inc_v, nonce_v, dig_v, path_v, tier_v, local_v, scopes_v, dest_v] =
+                    array_n(body)?;
+                let Value::Array(sc_arr) = scopes_v else {
+                    return Err(DecodeError::Shape("scopes is not an array"));
+                };
+                let mut scopes = Vec::with_capacity(sc_arr.len());
+                for s in sc_arr {
+                    scopes.push(text_val(s)?);
+                }
+                Message::OperatorSessionBind {
+                    owner_uid: u32_val(&uid_v)?,
+                    service_id: fixed(srv_v)?,
+                    incarnation_id: fixed(inc_v)?,
+                    nonce: fixed(nonce_v)?,
+                    digest: fixed(dig_v)?,
+                    path: text_val(path_v)?,
+                    tier: u8_val(&tier_v)?,
+                    local_lifetime_secs: as_u64(&local_v)
+                        .ok_or(DecodeError::Shape("local_lifetime is not a uint"))?,
+                    scopes,
+                    destination: text_val(dest_v)?,
+                }
+            }
             message_type::SESSION_BIND => {
                 let [sid_v, srv_v, inc_v, nonce_v, dig_v, obs_v] = array_n(body)?;
                 Message::SessionBind {
@@ -1911,6 +1978,18 @@ mod tests {
                 nonce: [3; 16],
                 digest: [4; 32],
                 observed_at: 100,
+            },
+            Message::OperatorSessionBind {
+                owner_uid: 65532,
+                service_id: [1; 16],
+                incarnation_id: [2; 16],
+                nonce: [3; 16],
+                digest: [4; 32],
+                path: "/melt/db/app_rw".into(),
+                tier: 1,
+                local_lifetime_secs: 60,
+                scopes: vec!["connect".into()],
+                destination: "127.0.0.1:5432".into(),
             },
             Message::SessionAuthorizeUse {
                 session_id: [1; 16],

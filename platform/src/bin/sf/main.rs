@@ -740,6 +740,10 @@ fn ccsd_fail(socket: &std::path::Path, e: CcsdError) -> Fail {
         CcsdError::MessageTooLong => format!(
             "the challenge is too long for CCSD at {s} to sign. Ask the Superfield operator."
         ),
+        // sf sends key requests only, which the daemon answers with `Error`, never `RuntimeRefused`.
+        CcsdError::RuntimeRefused { code, reason } => format!(
+            "the CCSD daemon at {s} refused the request (code {code}: {reason}). Check the ccsd log, then try again."
+        ),
     })
 }
 

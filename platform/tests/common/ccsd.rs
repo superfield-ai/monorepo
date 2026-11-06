@@ -45,6 +45,7 @@ pub struct Ccsd {
     child: Child,
     pub socket: PathBuf,
     dir: PathBuf,
+    store: bool,
 }
 
 impl Ccsd {
@@ -56,8 +57,32 @@ impl Ccsd {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let socket = dir.join("ccsd.sock");
-        let child = Ccsd::spawn(&socket);
-        Ccsd { child, socket, dir }
+        let child = Ccsd::spawn(&socket, false);
+        Ccsd {
+            child,
+            socket,
+            dir,
+            store: false,
+        }
+    }
+
+    /// A daemon with a fresh store and this UID as its administrator, so `melt init-host` can store database role
+    /// passwords in it (ccsd architecture, "The daemon's runtime configuration").
+    pub fn start_with_store() -> Ccsd {
+        let dir = std::env::temp_dir().join(format!(
+            "platform-ccsd-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket = dir.join("ccsd.sock");
+        let child = Ccsd::spawn(&socket, true);
+        Ccsd {
+            child,
+            socket,
+            dir,
+            store: true,
+        }
     }
 
     /// A client connection to this daemon.
@@ -70,16 +95,28 @@ impl Ccsd {
         let _ = self.child.kill();
         let _ = self.child.wait();
         let _ = std::fs::remove_file(&self.socket);
-        self.child = Ccsd::spawn(&self.socket);
+        assert!(!self.store, "a daemon with a store is not restarted here");
+        self.child = Ccsd::spawn(&self.socket, false);
     }
 
-    fn spawn(socket: &Path) -> Child {
+    fn spawn(socket: &Path, store: bool) -> Child {
         let uid = std::fs::metadata(socket.parent().unwrap()).unwrap().uid();
-        let mut child = Command::new(ccsd_bin())
+        let mut command = Command::new(ccsd_bin());
+        command
             .arg("--socket")
             .arg(socket)
             .arg("--allow-uid")
-            .arg(uid.to_string())
+            .arg(uid.to_string());
+        if store {
+            let dir = socket.parent().unwrap().join("store");
+            command
+                .arg("--store")
+                .arg(&dir)
+                .arg("--create-store")
+                .arg("--admin")
+                .arg(uid.to_string());
+        }
+        let mut child = command
             .stdin(Stdio::null())
             .stderr(Stdio::null())
             .spawn()

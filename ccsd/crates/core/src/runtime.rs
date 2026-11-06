@@ -64,6 +64,8 @@ mod db_ops;
 mod env_release;
 #[path = "monitor_ops.rs"]
 mod monitor_ops;
+#[path = "operator_ops.rs"]
+mod operator_ops;
 #[path = "provider_ops.rs"]
 mod provider_ops;
 #[path = "proxy_ops.rs"]
@@ -186,6 +188,13 @@ pub struct Config {
     /// which only this crate's own dev-dependency turns on.
     #[cfg(any(test, feature = "test-defeat-db-broker-uid"))]
     pub defeat_db_broker_uid: bool,
+    /// Test-only: let any peer bind a session for another UID with
+    /// [`Runtime::operator_bind_session`], skipping the administrator check.
+    /// The defeat run of `tests/operator_cli.rs` sets it. It exists only
+    /// under `cfg(test)` or the `test-defeat-operator-admin` feature, which
+    /// only this crate's own dev-dependency turns on.
+    #[cfg(any(test, feature = "test-defeat-operator-admin"))]
+    pub defeat_operator_admin: bool,
 }
 
 impl Config {
@@ -223,6 +232,8 @@ impl Config {
             defeat_db_authorization: false,
             #[cfg(any(test, feature = "test-defeat-db-broker-uid"))]
             defeat_db_broker_uid: false,
+            #[cfg(any(test, feature = "test-defeat-operator-admin"))]
+            defeat_operator_admin: false,
         }
     }
 
@@ -431,6 +442,9 @@ pub struct SessionView {
     pub session_id: [u8; 16],
     pub local: LocalState,
     pub local_expires_at: u64,
+    /// Time of the last extension, or of creation. The next renewal is
+    /// accepted no sooner than [`RENEW_MIN_INTERVAL_SECS`] after it.
+    pub renewed_at: u64,
     /// Later than the session's policy epoch: every use is refused.
     pub stale_policy: bool,
     /// The policy epoch the session was prepared under.
@@ -1252,6 +1266,7 @@ impl Runtime {
             session_id: id,
             local,
             local_expires_at: s.rec.expiry,
+            renewed_at: s.renewed_at,
             stale_policy: g.policy.as_ref().map(|p| p.policy_epoch) != Some(s.rec.policy_epoch),
             policy_epoch: s.rec.policy_epoch,
             provider: g.provider_status(&id, now),

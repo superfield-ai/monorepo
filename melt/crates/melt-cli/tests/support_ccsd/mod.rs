@@ -1,0 +1,248 @@
+//! A real CCSD for melt-cli's tests (feature `melt-deploy-db-password-via-lease`).
+//!
+//! Core is a real `ccsd_core::runtime::Runtime` behind the real daemon socket (`ccsd_core::daemon::Daemon`), in the
+//! test process, so `melt init-host` stores its passwords over the same wire messages it sends to a shipped `ccsd`.
+//! A workload's endpoint is the real Postgres broker (`ccsd_core::pg_broker::PgBroker`) asking that core over its
+//! socket for every connection (`WireCore`, wire types 61 to 64). The test process is administrator, broker and
+//! workload principal: one UID, the development host, as in ccsd's own daemon tests.
+//!
+//! Included by `#[path]` from `src/init_host.rs`'s tests and from `tests/deploy_db_broker.rs`, so not every item is
+//! used by both.
+#![allow(dead_code)]
+
+use std::collections::BTreeSet;
+use std::net::SocketAddr;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use ccsd_core::daemon::{Config as DaemonConfig, Daemon};
+use ccsd_core::pg_broker::{PgBroker, PgBrokerConfig, WireCore};
+use ccsd_core::policy::{
+    Action, Constraints, DeliveryMode, Mode, Policy, Rule, RuleKind, Selectors,
+};
+use ccsd_core::runtime::{Config as RuntimeConfig, Evidence, Runtime, SessionIds};
+
+pub const STORE_ID: [u8; 16] = [7; 16];
+/// The provider identity the broker UID serves, `melt init-host`'s default.
+pub const PROVIDER: &str = "melt-pg";
+pub const SCOPE: &str = "connect";
+
+pub fn me() -> u32 {
+    // SAFETY: getuid has no preconditions.
+    unsafe { libc::getuid() }
+}
+
+pub fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+fn random_hex(n: usize) -> String {
+    let mut raw = vec![0u8; n];
+    getrandom::fill(&mut raw).unwrap();
+    raw.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// A short private directory under `TMPDIR`, mode 0700, removed on drop. A socket path must fit in 108 bytes.
+pub struct Dir(pub PathBuf);
+
+impl Dir {
+    pub fn new(tag: &str) -> Dir {
+        let p = std::env::temp_dir().join(format!("mdb-{tag}-{}", random_hex(4)));
+        std::fs::create_dir_all(&p).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o700)).unwrap();
+        Dir(p)
+    }
+}
+
+impl Drop for Dir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Core behind its daemon socket, with this UID as administrator and as the broker of [`PROVIDER`].
+pub struct TestCcsd {
+    pub sock_dir: Dir,
+    pub store: Dir,
+    pub socket: PathBuf,
+    pub rt: Arc<Runtime>,
+    pub upstream: SocketAddr,
+    tokio: tokio::runtime::Runtime,
+}
+
+impl TestCcsd {
+    /// Starts core with a policy that lets this UID use exactly `paths` through a Postgres broker to `upstream`.
+    pub fn start(upstream: SocketAddr, paths: &[&str]) -> TestCcsd {
+        let store = Dir::new("store");
+        let sock_dir = Dir::new("sock");
+        let mut cfg = RuntimeConfig::new(&store.0, STORE_ID);
+        cfg.admins = BTreeSet::from([me()]);
+        cfg.brokers = [(me(), PROVIDER.to_string())].into_iter().collect();
+        cfg.pg_providers = BTreeSet::from([PROVIDER.to_string()]);
+        let rt = Arc::new(Runtime::bootstrap(cfg).unwrap());
+        let policy = Policy {
+            store_id: STORE_ID,
+            policy_epoch: 1,
+            roster_epoch: 1,
+            mode: Mode::Development,
+            rules: vec![Rule {
+                id: "melt-db".into(),
+                kind: RuleKind::Allow,
+                selectors: Selectors {
+                    actions: BTreeSet::from([Action::Authorize]),
+                    uids: BTreeSet::from([me()]),
+                    paths: paths.iter().map(|p| p.to_string()).collect(),
+                    tiers: BTreeSet::from([1]),
+                },
+                constraints: Constraints {
+                    max_local_lifetime_secs: Some(60),
+                    scopes: Some(BTreeSet::from([SCOPE.to_string()])),
+                    destinations: Some(BTreeSet::from([upstream.to_string()])),
+                    delivery_modes: Some(BTreeSet::from([DeliveryMode::CcsdProxy])),
+                    ..Default::default()
+                },
+            }],
+            sources: Default::default(),
+        };
+        rt.apply_policy(me(), &policy.encode()).unwrap();
+        let socket = sock_dir.0.join("core.sock");
+        let tokio = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        {
+            let _g = tokio.enter();
+            let daemon = Daemon::bind(DaemonConfig {
+                socket_path: socket.clone(),
+                allowed_uids: BTreeSet::from([me()]),
+                frame_deadline: Duration::from_secs(5),
+            })
+            .unwrap()
+            .with_runtime(Arc::clone(&rt))
+            .with_log_sink(Arc::new(|_| {}));
+            tokio.spawn(daemon.run());
+        }
+        TestCcsd {
+            sock_dir,
+            store,
+            socket,
+            rt,
+            upstream,
+            tokio,
+        }
+    }
+
+    /// Prepares and binds a session of this UID for `path`, as the workload's principal, for one incarnation.
+    pub fn session(&self, path: &str, incarnation: [u8; 16]) -> [u8; 16] {
+        let ids = SessionIds {
+            service_id: [1; 16],
+            incarnation_id: incarnation,
+            nonce: incarnation,
+            digest: [8; 32],
+            job_deadline: None,
+        };
+        let request = ccsd_core::policy::Request {
+            action: Action::Authorize,
+            uid: me(),
+            path: path.into(),
+            tier: 1,
+            assurance: 0,
+            local_lifetime_secs: 60,
+            upstream_lifetime_secs: None,
+            scopes: BTreeSet::from([SCOPE.to_string()]),
+            destination: Some(self.upstream.to_string()),
+            delivery_mode: DeliveryMode::CcsdProxy,
+        };
+        let session = self.rt.prepare_session(me(), ids, request).unwrap();
+        self.rt
+            .bind_session(
+                me(),
+                session,
+                Evidence {
+                    incarnation_id: incarnation,
+                    nonce: incarnation,
+                    service_id: [1; 16],
+                    digest: [8; 32],
+                    observed_at: now(),
+                },
+            )
+            .unwrap();
+        session
+    }
+
+    /// Serves `<endpoint>/.s.PGSQL.<number>` with the real broker for `role` on `database`, reading `path`, under
+    /// `session`. Every connection is authorized by core over its socket.
+    pub fn broker(
+        &self,
+        endpoint: &Path,
+        number: u16,
+        (session, incarnation): ([u8; 16], [u8; 16]),
+        (path, role, database): (&str, &str, &str),
+    ) {
+        let authority = Arc::new(WireCore {
+            socket: self.socket.clone(),
+            session_id: session,
+            incarnation_id: incarnation,
+            timeout: Duration::from_secs(10),
+        });
+        let _g = self.tokio.enter();
+        let broker = PgBroker::bind(
+            PgBrokerConfig {
+                socket_dir: endpoint.to_path_buf(),
+                socket_number: number,
+                upstream: self.upstream,
+                upstream_tls: None,
+                path: path.into(),
+                database: database.into(),
+                role: role.into(),
+                scopes: BTreeSet::from([SCOPE.to_string()]),
+                handshake_timeout: Duration::from_secs(30),
+            },
+            authority,
+        )
+        .unwrap();
+        self.tokio.spawn(broker.run());
+    }
+
+    /// The vault entries CCSD holds at `path`: (owner UID, tier, provider), never a value.
+    pub fn entries(&self, path: &str) -> Vec<(u32, u8, String)> {
+        match self.rt.inspect_secret(me(), path) {
+            Ok(info) => info
+                .iter()
+                .map(|i| (i.owner_uid, i.tier, i.provider.clone()))
+                .collect(),
+            Err(_) => Vec::new(),
+        }
+    }
+}
+
+/// Every regular file under `dir` whose bytes hold `needle`.
+pub fn files_holding(dir: &Path, needle: &[u8]) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&d) else {
+            continue;
+        };
+        for e in rd.flatten() {
+            let p = e.path();
+            let Ok(ft) = e.file_type() else { continue };
+            if ft.is_dir() {
+                stack.push(p);
+            } else if ft.is_file() {
+                if let Ok(b) = std::fs::read(&p) {
+                    if b.windows(needle.len()).any(|w| w == needle) {
+                        out.push(p);
+                    }
+                }
+            }
+        }
+    }
+    out
+}

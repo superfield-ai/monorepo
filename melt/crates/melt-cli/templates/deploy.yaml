@@ -3,6 +3,9 @@
 # Order, by `after`: the initdb job, then the postgres service, then the seed job, then the server, then the worker.
 # Limits of melt deploy today: every workload is on the host network, every address is 127.0.0.1, and the whole
 # release runs on one host. No secret value is in this file. A secret is a host file, mounted at /run/secrets/<name>.
+# A database password is never a file: it is held by CCSD, and each workload with a `database` block reaches Postgres
+# through its own CCSD broker endpoint, with no password. The one password file left is the Postgres server's own
+# admin password, which initdb and the postgres health check read.
 #
 # Replace each 64-zero digest with the digest `melt image build` prints for that image before the first deploy.
 # The postgres digest is the image melt's own Postgres tests pin.
@@ -39,15 +42,9 @@ jobs:
     args: [migrate, seed, --file, /app/web/seed.json]
     user: "65532:65532"
     network: host
-    ports: [5432]
     timeout_secs: 300
-    env:
-      MELT_DB_HOST: 127.0.0.1
-      MELT_DB_PORT: "5432"
-      MELT_DB_USER: postgres
-      MELT_DB_NAME: superfield_app
-      MELT_DB_PASSWORD_FILE: /run/secrets/pgpass
-    secrets: { pgpass: /etc/__NAME__/pgpass }
+    # The admin role, through its own CCSD Postgres broker. melt deploy sets MELT_DB_* from this block.
+    database: { role: postgres, name: superfield_app, endpoint: /var/lib/ccsd/__NAME__/pg/seed, socket: 5432 }
 services:
   - name: postgres
     after: initdb
@@ -78,18 +75,13 @@ services:
     entrypoint: [/app/__NAME__-server]
     user: "65532:65532"
     network: host
-    ports: [5432]
     env:
       LISTEN_ADDR: 127.0.0.1:8080
-      MELT_DB_HOST: 127.0.0.1
-      MELT_DB_PORT: "5432"
-      MELT_DB_USER: app_rw
-      MELT_DB_NAME: superfield_app
-      MELT_DB_PASSWORD_FILE: /run/secrets/db-pass
       MELT_KMS_KEYS_FILE: /run/secrets/kms-keys
     secrets:
-      db-pass: /etc/__NAME__/host/db/app_rw.password
       kms-keys: /etc/__NAME__/host/kms/master.keys
+    # The app_rw role, through its own CCSD Postgres broker. melt deploy sets MELT_DB_* from this block.
+    database: { role: app_rw, name: superfield_app, endpoint: /var/lib/ccsd/__NAME__/pg/server, socket: 5432 }
     health: { kind: http, port: 8080, path: /health, deadline_secs: 60 }
   - name: worker
     after: server
