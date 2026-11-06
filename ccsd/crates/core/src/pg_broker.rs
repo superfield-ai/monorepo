@@ -518,7 +518,10 @@ async fn serve(mut client: UnixStream, cfg: Arc<PgBrokerConfig>, authority: Arc<
         Err(r) => {
             let msg = refused(
                 "28000",
-                format!("ccsd broker: connection not authorized (refusal {})", r.code()),
+                format!(
+                    "ccsd broker: connection not authorized (refusal {})",
+                    r.code()
+                ),
             );
             let _ = timeout_at(deadline, client.write_all(&error_response(&msg))).await;
             return;
@@ -546,7 +549,10 @@ async fn serve(mut client: UnixStream, cfg: Arc<PgBrokerConfig>, authority: Arc<
     };
     let mut first = AUTHENTICATION_OK.to_vec();
     first.extend_from_slice(&rest);
-    if timeout_at(deadline, client.write_all(&first)).await.is_err() {
+    if timeout_at(deadline, client.write_all(&first))
+        .await
+        .is_err()
+    {
         return;
     }
     relay(client, up, authority, hash).await;

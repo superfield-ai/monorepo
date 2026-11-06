@@ -72,10 +72,11 @@ fn pg() -> &'static Pg {
         );
         pg.psql(&format!(
             "set password_encryption = 'scram-sha-256'; \
-             create role {ROLE} login password '{password}'; \
-             create database {DATABASE} owner {ROLE};"
+             create role {ROLE} login password '{password}';"
         ))
-        .expect("create the role and database");
+        .expect("create the role");
+        pg.psql(&format!("create database {DATABASE} owner {ROLE}"))
+            .expect("create the database");
         Pg { pg, password }
     })
 }
@@ -87,6 +88,8 @@ struct Env {
     defeat: bool,
     /// Configure the provider as an HTTP adapter's instead of Postgres.
     http_kind: bool,
+    /// The destination the policy names, for the session request.
+    dest: std::cell::RefCell<String>,
 }
 
 fn env() -> Env {
@@ -96,6 +99,7 @@ fn env() -> Env {
         time: Arc::new(AtomicU64::new(1_000)),
         defeat: false,
         http_kind: false,
+        dest: std::cell::RefCell::new(String::new()),
     }
 }
 
@@ -144,6 +148,7 @@ impl Env {
     /// A runtime whose policy lets `owner` use `/app/**` through a broker to
     /// `destination`, with the role password stored for `owner`.
     fn stocked(&self, owner: u32, destination: &str) -> Arc<Runtime> {
+        *self.dest.borrow_mut() = destination.to_string();
         let rt = Runtime::bootstrap(self.cfg()).unwrap();
         let mut r = rule(
             "app-db",
@@ -186,7 +191,7 @@ impl Env {
         req.path = PATH.into();
         req.assurance = 0;
         req.scopes = set(&["connect"]);
-        req.destination = Some(upstream().to_string());
+        req.destination = Some(self.dest.borrow().clone());
         req.upstream_lifetime_secs = None;
         req.local_lifetime_secs = 60;
         let id = rt.prepare_session(owner, ids, req).unwrap();
@@ -293,8 +298,11 @@ impl Client {
             buf: BytesMut::new(),
         };
         let mut out = BytesMut::new();
-        frontend::startup_message(params.iter().map(|(k, v)| (k.as_str(), v.as_str())), &mut out)
-            .unwrap();
+        frontend::startup_message(
+            params.iter().map(|(k, v)| (k.as_str(), v.as_str())),
+            &mut out,
+        )
+        .unwrap();
         c.s.write_all(&out).map_err(|e| e.to_string())?;
         loop {
             match c.next()? {
@@ -431,7 +439,10 @@ fn memory_of(pid: u32) -> Vec<u8> {
 /// Every regular file `pid` has open, and every file under `dir`.
 fn files_of(pid: u32, dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
     let mut out = Vec::new();
-    for fd in std::fs::read_dir(format!("/proc/{pid}/fd")).unwrap().flatten() {
+    for fd in std::fs::read_dir(format!("/proc/{pid}/fd"))
+        .unwrap()
+        .flatten()
+    {
         if let Ok(target) = std::fs::read_link(fd.path()) {
             if target.is_file() {
                 if let Ok(b) = std::fs::read(&target) {
@@ -483,10 +494,14 @@ fn a_workload_process_queries_through_the_broker_and_never_holds_the_password() 
     let deadline = Instant::now() + Duration::from_secs(120);
     let result = loop {
         let mut line = String::new();
-        assert!(stdout.read_line(&mut line).unwrap() > 0, "workload exited: {seen}");
+        assert!(
+            stdout.read_line(&mut line).unwrap() > 0,
+            "workload exited: {seen}"
+        );
         seen.push_str(&line);
-        if line.starts_with("ROWS:") || line.starts_with("ERROR:") {
-            break line.trim().to_string();
+        // libtest prints the test name on the same line first.
+        if let Some(i) = line.find("ROWS:").or_else(|| line.find("ERROR:")) {
+            break line[i..].trim().to_string();
         }
         assert!(Instant::now() < deadline, "no result from the workload");
     };
@@ -504,7 +519,10 @@ fn a_workload_process_queries_through_the_broker_and_never_holds_the_password() 
     let mem = memory_of(pid);
     assert!(mem.len() > 1 << 20, "the workload's memory was read");
     assert!(!contains(&mem, pw), "password in the workload's memory");
-    assert!(!contains(seen.as_bytes(), pw), "password in the workload's output");
+    assert!(
+        !contains(seen.as_bytes(), pw),
+        "password in the workload's output"
+    );
 
     child.stdin.take().unwrap().write_all(b"done\n").unwrap();
     assert!(child.wait().unwrap().success());
@@ -521,7 +539,11 @@ fn a_workload_process_queries_through_the_broker_and_never_holds_the_password() 
     assert_eq!(connects[0].principal_uid, BROKER);
     assert!(rt.verify_audit().is_ok());
     for (path, bytes) in files_of(std::process::id(), e.dir.path()) {
-        assert!(!contains(&bytes, pw), "password in store file {}", path.display());
+        assert!(
+            !contains(&bytes, pw),
+            "password in store file {}",
+            path.display()
+        );
     }
 }
 
@@ -607,20 +629,30 @@ fn another_role_database_or_a_replication_connection_is_refused_before_core() {
     let b = e.broker(&rt, session);
     let cases: Vec<(Vec<(String, String)>, &str)> = vec![
         (
-            vec![("user".into(), "postgres".into()), ("database".into(), DATABASE.into())],
+            vec![
+                ("user".into(), "postgres".into()),
+                ("database".into(), DATABASE.into()),
+            ],
             "another role",
         ),
         (
-            vec![("user".into(), ROLE.into()), ("database".into(), "postgres".into())],
+            vec![
+                ("user".into(), ROLE.into()),
+                ("database".into(), "postgres".into()),
+            ],
             "another database",
         ),
-        (startup_params(&[("replication", "database")]), "replication"),
-        (startup_params(&[("options", "-c role=postgres")]), "\"options\""),
+        (
+            startup_params(&[("replication", "database")]),
+            "replication",
+        ),
+        (
+            startup_params(&[("options", "-c role=postgres")]),
+            "\"options\"",
+        ),
     ];
     for (params, want) in cases {
-        let err = Client::connect(&b.socket, &params)
-            .err()
-            .expect("refused");
+        let err = Client::connect(&b.socket, &params).err().expect("refused");
         assert!(err.contains(want), "{want}: {err}");
     }
     assert!(
@@ -636,7 +668,8 @@ fn another_role_database_or_a_replication_connection_is_refused_before_core() {
     )
     .unwrap();
     assert_eq!(
-        c.query("select current_setting('application_name')").unwrap(),
+        c.query("select current_setting('application_name')")
+            .unwrap(),
         vec!["ccsd-test"]
     );
 }
@@ -691,9 +724,15 @@ fn an_upstream_that_asks_for_a_weaker_method_or_skips_scram_gets_no_password() {
         let socket = broker.socket_path();
         tokio_rt.spawn(broker.run());
         let err = connect_and_ask(&socket).unwrap_err();
-        assert!(err.contains("upstream authentication failed"), "{name}: {err}");
+        assert!(
+            err.contains("upstream authentication failed"),
+            "{name}: {err}"
+        );
         let sent = h.join().unwrap();
-        assert!(!contains(&sent, pg().password.as_bytes()), "{name}: password sent");
+        assert!(
+            !contains(&sent, pg().password.as_bytes()),
+            "{name}: password sent"
+        );
     }
 }
 
