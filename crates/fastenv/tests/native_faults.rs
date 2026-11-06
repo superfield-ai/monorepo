@@ -10,9 +10,15 @@
 //! against the same harness and must reach their bodies, never `not covered` for want of fault control.
 //! Where the host does not allow a throwaway server, each test prints `not run:` with the refusal.
 //!
-//! The defeat run. A fault control whose restart does nothing leaves the journal dead after an injected
-//! death, and the death-boundary check fails. Evidence tier: grant evidence from an unprotected developer
-//! host, advisory.
+//! The Native provider declares no adoption (owner decision of 6 November 2026, feature
+//! `fastenv-native-jobs-end-with-server`): every faults-using case passes, the four restart cases by
+//! checking that the running job ended with its server.
+//!
+//! The defeat runs. A fault control whose restart does nothing leaves the journal dead after an injected
+//! death, and the death-boundary check fails. A server that relaunches a dead job after a restart fails
+//! the death-boundary case. A provider that declares adoption and does not adopt fails the uncertain-exec
+//! case. A provider that declares no adoption and leaves a process in the ended incarnation's cgroup
+//! fails the inventories case. Evidence tier: grant evidence from an unprotected developer host, advisory.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -414,6 +420,11 @@ fn the_faults_using_catalog_cases_reach_their_bodies_against_the_native_server()
     let Some(h) = start("native faults catalog") else {
         return;
     };
+    assert_eq!(
+        h.adoption(),
+        Err(NO_ADOPTION.to_owned()),
+        "the Native provider declares that its jobs end with their server"
+    );
     let report = run_profile(&h, "native-worker");
     assert!(report.validate().is_empty(), "{:?}", report.validate());
     assert!(
@@ -438,9 +449,10 @@ fn the_faults_using_catalog_cases_reach_their_bodies_against_the_native_server()
             r.outcome
         );
     }
-    // Feature `fastenv-native-fault-cases-at-grant-tier`: what passes, and what names the missing
-    // adoption. A Native job dies with its server, so a step on the same incarnation after a
-    // restart is not covered, never passed, and the report keeps what held before it.
+    // Features `fastenv-native-fault-cases-at-grant-tier` and `fastenv-native-jobs-end-with-server`:
+    // every faults-using case passes. The Native provider declares no adoption (owner decision of
+    // 6 November 2026), so the four restart cases check that the running job ended with its server
+    // in place of the adoption steps, and keep every assertion that does not need adoption.
     for id in PASS_AT_GRANT_TIER {
         let r = report.result(id).unwrap_or_else(|| panic!("{id} ran"));
         assert!(
@@ -449,48 +461,21 @@ fn the_faults_using_catalog_cases_reach_their_bodies_against_the_native_server()
             r.outcome
         );
     }
-    for (id, held) in NEED_ADOPTION {
-        let r = report.result(id).unwrap_or_else(|| panic!("{id} ran"));
-        println!("{id}: {:?}", r.outcome);
-        match &r.outcome {
-            Outcome::NotCovered { reason, .. } => {
-                assert!(reason.contains(NO_ADOPTION), "{id}: {reason}");
-                assert!(reason.contains(held), "{id} keeps what held: {reason}");
-            }
-            other => panic!("{id} must be not covered for want of adoption: {other:?}"),
-        }
-    }
 }
 
 /// The faults-using cases that pass against the Native provider at grant tier.
-const PASS_AT_GRANT_TIER: [&str; 6] = [
+const PASS_AT_GRANT_TIER: [&str; 10] = [
     "retry-identity-duplicate-returns-recorded-state",
     "retry-identity-changed-body-is-refused",
     "retry-lost-reply-repeats-no-effect",
     "scope-and-incarnation-targeting",
     "events-retention-gap-is-explicit",
     "activation-barrier-holds-application-code",
-];
-
-/// The cases whose later steps need a running job adopted across a restart, and what each asserted
-/// before it reached them.
-const NEED_ADOPTION: [(&str, &str); 4] = [
-    (
-        "retry-uncertain-exec-is-never-rerun",
-        "answered unknown across two restarts and ran once",
-    ),
-    (
-        "recovery-death-at-every-durable-boundary",
-        "recovered with at most one run",
-    ),
-    (
-        "events-replay-across-restart",
-        "events before the restart replay unchanged after it",
-    ),
-    (
-        "recovery-process-mount-pin-and-credential-inventories",
-        "the inventories after a restart held",
-    ),
+    // The four whose restart steps check the no-adoption guarantee.
+    "retry-uncertain-exec-is-never-rerun",
+    "recovery-death-at-every-durable-boundary",
+    "events-replay-across-restart",
+    "recovery-process-mount-pin-and-credential-inventories",
 ];
 
 // ---- the defeat run ----------------------------------------------------------------------------
@@ -513,6 +498,9 @@ impl FaultControl for NoRestart<'_> {
     }
     fn limit_event_retention(&self, _: usize) -> Result<(), String> {
         Ok(())
+    }
+    fn adoption(&self) -> Result<(), String> {
+        self.0.adoption()
     }
 }
 
@@ -606,8 +594,264 @@ fn defeat_a_fault_control_that_skips_the_restart_fails_the_catalog_death_boundar
         r.outcome
     );
     assert!(
-        !matches!(&r.outcome, Outcome::NotCovered { reason, .. } if reason.contains(NO_ADOPTION)),
+        !matches!(&r.outcome, Outcome::NotCovered { .. }),
         "{:?}",
         r.outcome
+    );
+}
+
+// ---- the defeat runs of the no-adoption guarantee (`fastenv-native-jobs-end-with-server`) -----
+
+/// A Native harness with one defect added around the real server. Every request reaches the server;
+/// the defect acts only on the scopes whose service ID starts with `prefix`.
+struct Defective<'a> {
+    h: &'a NativeHarness,
+    defect: Defect,
+    prefix: &'static str,
+    /// The scopes the case under defeat created, with the session that created them.
+    scopes: std::sync::Mutex<Vec<(SessionId, Scope)>>,
+    /// The process the `LeaveAProcess` defect left in the ended incarnation's cgroup.
+    left: std::sync::Mutex<Option<std::process::Child>>,
+    /// Why the defect could not be applied, if it could not. The test fails on it, so a defeat
+    /// never passes because its defect was never there.
+    not_applied: std::sync::Mutex<Option<String>>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Defect {
+    /// After every restart the server relaunches each ended job of the case: it prepares and
+    /// activates the service's generation again, a new incarnation.
+    Relaunch,
+    /// The provider declares adoption, and its jobs still end with their server.
+    DeclareAdoption,
+    /// After the restart a process is left in the cgroup of the incarnation that ended with its
+    /// server, while the provider still declares no adoption.
+    LeaveAProcess,
+}
+
+impl<'a> Defective<'a> {
+    fn new(h: &'a NativeHarness, defect: Defect, prefix: &'static str) -> Defective<'a> {
+        Defective {
+            h,
+            defect,
+            prefix,
+            scopes: Default::default(),
+            left: Default::default(),
+            not_applied: Default::default(),
+        }
+    }
+
+    fn relaunch(&self, s: &SessionId, scope: &Scope) -> Result<(), String> {
+        let v = view(self.h, scope)?;
+        if !matches!(v.lifecycle, Lifecycle::Exited | Lifecycle::Failed) {
+            return Ok(());
+        }
+        let gen = v.generation.map(|g| g.get());
+        let op = self
+            .h
+            .submit(&env(s, scope, gen, Mutation::Prepare))
+            .map_err(|e| format!("relaunch prepare: {e:?}"))?;
+        if !op.is_succeeded() {
+            return Err(format!("relaunch prepare: {op:?}"));
+        }
+        let inc = view(self.h, scope)?.incarnation;
+        let mut activate = env(s, scope, gen, Mutation::Activate);
+        activate.incarnation = inc;
+        let op = self
+            .h
+            .submit(&activate)
+            .map_err(|e| format!("relaunch activate: {e:?}"))?;
+        if !op.is_succeeded() {
+            return Err(format!("relaunch activate: {op:?}"));
+        }
+        Ok(())
+    }
+
+    /// Put a fresh `sleep` into the cgroup of `inc`, under the server's private cgroup root.
+    fn leave_a_process(&self, inc: &IncarnationId) -> Result<(), String> {
+        let name = format!("inc-{inc}");
+        let dir = find_dir(self.h.server().cgroup(), &name, 3).ok_or_else(|| {
+            format!(
+                "no cgroup {name} under {}",
+                self.h.server().cgroup().display()
+            )
+        })?;
+        let child = std::process::Command::new("sleep")
+            .arg("300")
+            .spawn()
+            .map_err(|e| format!("spawn sleep: {e}"))?;
+        let pid = child.id();
+        *self.left.lock().unwrap() = Some(child);
+        std::fs::write(dir.join("cgroup.procs"), pid.to_string())
+            .map_err(|e| format!("move {pid} into {}: {e}", dir.display()))
+    }
+
+    fn stop_left(&self) {
+        if let Some(mut c) = self.left.lock().unwrap().take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+}
+
+fn find_dir(root: &Path, name: &str, depth: usize) -> Option<PathBuf> {
+    let here = root.join(name);
+    if here.is_dir() {
+        return Some(here);
+    }
+    if depth == 0 {
+        return None;
+    }
+    std::fs::read_dir(root)
+        .ok()?
+        .flatten()
+        .filter(|e| e.path().is_dir())
+        .find_map(|e| find_dir(&e.path(), name, depth - 1))
+}
+
+impl Backend for Defective<'_> {
+    fn capabilities(&self) -> Result<Capabilities, BackendError> {
+        self.h.capabilities()
+    }
+    fn submit(&self, e: &Envelope) -> Result<Operation, BackendError> {
+        if matches!(e.body, Mutation::Create { .. })
+            && e.scope.service_id.as_str().starts_with(self.prefix)
+        {
+            self.scopes
+                .lock()
+                .unwrap()
+                .push((e.session.clone(), e.scope.clone()));
+        }
+        self.h.submit(e)
+    }
+    fn operation(&self, s: &SessionId, r: &RequestId) -> Result<Operation, BackendError> {
+        self.h.operation(s, r)
+    }
+    fn snapshot(&self, scope: &Scope) -> Result<Snapshot, BackendError> {
+        self.h.snapshot(scope)
+    }
+    fn events(&self, scope: &Scope, after: Cursor) -> Result<EventStream, BackendError> {
+        self.h.events(scope, after)
+    }
+    fn logs(&self, inc: &IncarnationId, from: LogCursor) -> Result<LogStream, BackendError> {
+        self.h.logs(inc, from)
+    }
+}
+
+impl FaultControl for Defective<'_> {
+    fn effects(&self, request: &RequestId) -> usize {
+        self.h.effects(request)
+    }
+    fn lose_next_reply(&self) {
+        self.h.lose_next_reply()
+    }
+    fn die_at(&self, record_kind: &str, point: Point, fault: Fault) {
+        self.h.die_at(record_kind, point, fault)
+    }
+    fn restart(&self) -> Result<Vec<RequestId>, String> {
+        let scopes = self.scopes.lock().unwrap().clone();
+        // The incarnations of the case's scopes, read before the server dies.
+        let before: Vec<Option<IncarnationId>> = scopes
+            .iter()
+            .map(|(_, sc)| view(self.h, sc).ok().and_then(|v| v.incarnation))
+            .collect();
+        let out = self.h.restart()?;
+        let nothing_left_yet = self.left.lock().unwrap().is_none();
+        let applied = match self.defect {
+            Defect::DeclareAdoption => Ok(()),
+            Defect::Relaunch => scopes.iter().try_for_each(|(s, sc)| self.relaunch(s, sc)),
+            Defect::LeaveAProcess => match before.iter().flatten().last() {
+                Some(inc) if nothing_left_yet => self.leave_a_process(inc),
+                _ => Ok(()),
+            },
+        };
+        if let Err(why) = applied {
+            self.not_applied.lock().unwrap().get_or_insert(why);
+        }
+        Ok(out)
+    }
+    fn limit_event_retention(&self, n: usize) -> Result<(), String> {
+        self.h.limit_event_retention(n)
+    }
+    fn adoption(&self) -> Result<(), String> {
+        match self.defect {
+            Defect::DeclareAdoption => Ok(()),
+            _ => self.h.adoption(),
+        }
+    }
+}
+
+impl Harness for Defective<'_> {
+    fn subject(&self) -> Subject {
+        self.h.subject()
+    }
+    fn backend(&self) -> &dyn Backend {
+        self
+    }
+    fn workload(&self) -> Workload {
+        self.h.workload()
+    }
+    fn faults(&self) -> Option<&dyn FaultControl> {
+        Some(self)
+    }
+}
+
+/// Run the `native-worker` catalog through `d` and return `case`'s outcome.
+fn defeated(d: &Defective, case: &str) -> Outcome {
+    let report = run_profile(d, "native-worker");
+    d.stop_left();
+    if let Some(why) = d.not_applied.lock().unwrap().as_ref() {
+        panic!("the defect was not applied, so this defeat proves nothing: {why}");
+    }
+    let r = report.result(case).expect("the case ran");
+    println!("defeat {case}: {:?}", r.outcome);
+    r.outcome.clone()
+}
+
+#[test]
+fn defeat_a_server_that_relaunches_a_dead_job_after_restart_fails_the_death_boundary_case() {
+    let Some(h) = start("native relaunch defeat") else {
+        return;
+    };
+    let d = Defective::new(&h, Defect::Relaunch, "die-");
+    let out = defeated(&d, "recovery-death-at-every-durable-boundary");
+    assert!(
+        !d.scopes.lock().unwrap().is_empty(),
+        "the case created its scopes"
+    );
+    assert!(
+        matches!(&out, Outcome::Failed { reason }
+            if reason.contains("relaunched") || reason.contains("the incarnation changed")),
+        "a relaunched job fails the case: {out:?}"
+    );
+}
+
+#[test]
+fn defeat_a_provider_that_declares_adoption_but_does_not_adopt_fails_the_uncertain_exec_case() {
+    let Some(h) = start("native declared adoption defeat") else {
+        return;
+    };
+    let d = Defective::new(&h, Defect::DeclareAdoption, "unk-");
+    let out = defeated(&d, "retry-uncertain-exec-is-never-rerun");
+    assert!(
+        matches!(&out, Outcome::Failed { reason } if reason.contains("declares adoption")),
+        "a declared adoption that does not hold fails the case: {out:?}"
+    );
+}
+
+#[test]
+fn defeat_a_provider_that_declares_no_adoption_but_leaves_a_process_fails_the_inventories_case() {
+    let Some(h) = start("native leftover process defeat") else {
+        return;
+    };
+    let d = Defective::new(&h, Defect::LeaveAProcess, "inv-restart-");
+    let out = defeated(&d, "recovery-process-mount-pin-and-credential-inventories");
+    assert!(
+        !d.scopes.lock().unwrap().is_empty(),
+        "the case created its scopes"
+    );
+    assert!(
+        matches!(&out, Outcome::Failed { reason } if reason.contains("a process remains")),
+        "a process left behind fails the case: {out:?}"
     );
 }
