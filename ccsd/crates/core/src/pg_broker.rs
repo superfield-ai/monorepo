@@ -828,7 +828,7 @@ async fn startup_messages(
         // Every whole message in the buffer.
         while buf.len() >= 5 {
             let len = u32::from_be_bytes([buf[1], buf[2], buf[3], buf[4]]) as usize;
-            if len < 4 || len > MAX_AUTH_BUFFER {
+            if !(4..=MAX_AUTH_BUFFER).contains(&len) {
                 return Err(refused("08P01", "ccsd broker: upstream protocol error"));
             }
             if buf.len() < len + 1 {
