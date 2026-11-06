@@ -8,7 +8,7 @@
 
 ## Context
 
-Owner decision, 6 November 2026, in the owner's words: "passwords always come from credential managers. ccsd is our inhouse one." A password never comes from a file, a mount or the environment.
+Owner decisions, 6 November 2026, in the owner's words: "passwords always come from credential managers. ccsd is our inhouse one." and "ideally we always use brokers. CCSD users have the option of having an environment variable be set up in the container, but that is a lower security option." A password never comes from a file or a mount, and never from an environment variable the app or a deploy spec sets. A broker is the default. The one environment path is the lower-security opt-in in "Environment delivery" below, which CCSD sets itself.
 
 Melt apps need a database role password. Before this record the only path was a file: `melt init-host` wrote the password to a file, `melt deploy` mounted it, and the app read it. CCSD could hold such a password in its vault (`VaultImport`), but it released a vault value only to a configured static-key broker inside a bound session (ADR 0008). A database client is not an HTTP request a broker can inject into. Architecture §8 says a typed database broker that keeps the password out of the client is a separate future adapter, and that delivery to the consuming application "remains a weaker application mode". The testing design says the same: moving a password out of the environment does not hide it from the process that consumes it.
 
@@ -41,6 +41,18 @@ The release is journaled and audited (action `SecretRelease`, outcome `allowed_w
 
 **Tier and exposure.** ADR 0008 keeps guard-side delivery of a static secret (`fd`, `memfd`, environment) as the development-only Tier 0 weak path with `weak_path=true`. A socket release puts the same plaintext in the consuming process, so it is that path: Tier 0 only, `weak_path` in the audit outcome. The consuming peer holds a copy that local denial cannot recall. Rotation under ADR 0007 is the remedy, as for every static key.
 
+### Environment delivery, the lower-security opt-in
+
+The owner's second decision lets a CCSD user have the secret set as an environment variable in the workload's container. It is lower security than a broker and than a socket release, and it is never the default. `ccsd/crates/core/src/env_release.rs` holds it.
+
+**Opt-in per rule.** A new delivery mode, `Environment` (policy tag 4), is the opt-in. Core releases for the environment only when typed policy has an applicable `Allow` rule and no applicable `Deny` rule for action `Release`, the UID, that exact path and Tier 0, and the effective constraints name `Environment`. Unlike every other mode, an unbounded `delivery_modes` does not admit it, and a `SocketRelease` rule does not either. A `Constrain` rule that drops the mode takes the opt-in away. Without it the refusal is `unauthorized peer: policy DeliveryMode`.
+
+**One workload, at activation.** `Runtime::release_static_secret_env(uid, session, name, path)` serves only a session of that UID that the lifecycle watcher bound to the exact prepared incarnation, live, undenied and at the current policy epoch. An unbound session answers `Replay`. `Watcher::bind_with_env` binds, then releases each variable, and returns the receipt with an `EnvRelease` naming the receipt's incarnation and activation nonce. Any refusal returns no receipt, so the workload never activates. The runtime sets the variables in that incarnation's barrier release, after it consumed the receipt, and refuses them for any other incarnation (runtime chapter 7, "Environment delivery, the lower-security opt-in").
+
+**Names.** A variable name is `[A-Z_][A-Z0-9_]*`, at most 128 bytes, and never `LD_*`, `PATH` or `HOME`, so a secret cannot redirect what the workload executes. A value with a NUL byte is refused. One name appears once per bind.
+
+**Audit and exposure.** Each release and refusal is audited as `SecretRelease`, with the session id and in `detail` the same name digest, never the value. A release is `allowed_weak_path`, journaled before the value is opened. The exposure record is `ENV_EXPOSURE`: the value is in the process environment from activation to exit, readable by the workload, its children and anyone who can read its `/proc` environ or inspect the container. No denial recalls a copy; rotation is the remedy. This is the environment form of the Tier 0 weak path of ADR 0008, so it is Tier 0 only.
+
 ## Consequences and alternatives
 
 Melt apps can take a database password from CCSD instead of a file or the environment, which the owner decision requires. The password still sits in the app's memory. That is unavoidable for a client that authenticates with it. A compromised app can copy it, and a compromised peer UID can ask for any secret policy grants it.
@@ -52,7 +64,7 @@ Alternatives rejected:
 - Reusing `ReleaseToBroker`: it requires a configured broker UID and a bound proxy session, and a database client is neither.
 - A typed database broker (architecture §8): it keeps the password out of the client and is the stronger design, but it is a larger trusted parsing surface. It stays a future adapter.
 
-**Open owner question.** This record does not make a production claim. A Tier 1 database password delivered to the consuming process would contradict ADR 0008, which forbids guard-side delivery of a static secret in production. The owner must choose between a typed database broker and an amendment to ADR 0008 before any production profile releases a password.
+**Open owner question.** This record does not make a production claim, for the socket release or for the environment opt-in. A Tier 1 database password delivered to the consuming process would contradict ADR 0008, which forbids guard-side delivery of a static secret in production. The owner must choose between a typed database broker and an amendment to ADR 0008 before any production profile releases a password.
 
 The shipped `ccsd` binary attaches no runtime, so it answers these messages `Unavailable`, like every other control message. A deployment that serves them needs a binary that attaches a runtime. Affected documents: architecture §3 and the refusal matrix, the protocol registry, runtime chapter 7.
 
@@ -61,6 +73,8 @@ The shipped `ccsd` binary attaches no runtime, so it answers these messages `Una
 In `ccsd/crates/core/src/static_secret_tests.rs`: store then release to the authorized peer, across a restart; release to an unauthorized peer refused as `unauthorized peer`; the defeat run, which turns off the policy check and shows the same peer then receives the password; another owner's secret, a missing name, an `Authorize` rule, a proxy-only rule and an explicit deny all refuse; only an administrator stores, and the generic import and broker release cannot cross the two kinds; a principal denial stops release; every store and release is audited with the name digest; the password is absent from every file, every audit record, every refusal reason, every `Debug` output and the environment.
 
 In `ccsd/crates/core/tests/static_secret_socket.rs`: the same store, release and refusals over the real Unix socket, with the peer identified by kernel credentials, and the password absent from every captured log line and store file.
+
+In `ccsd/crates/core/src/env_release_tests.rs`, the environment opt-in: an opted-in workload gets its variable bound to its own incarnation and nonce, audited by name digest; no release rule, a `socket-release` rule, an unbounded rule and a narrowing `Constrain` rule each refuse with no receipt; the defeat run turns off the policy check and the unbounded rule then yields the variable; an unbound, foreign or expired session refuses; loader-owned names, a missing secret and a repeated name refuse; no audit record, store file, `Debug` output or environment holds the value. The fastenv half is in `crates/fastenv/tests/credential_activation.rs`.
 
 Missing before support: a binary that attaches a runtime, a Melt client, the A-DB suite of the testing design, and the owner's production choice above.
 

@@ -3407,6 +3407,8 @@ It is a gate and a record. It issues nothing, fetches no secret and sends nothin
 | `Server::prepared_activation`        | The record CCSD's own lifecycle watcher reads. The seam a later `attest` serves                                                                                                                                                                                                 |
 | `Server::present_receipt`            | Hands the daemon the receipt for the next `activate`. Verifies and consumes nothing                                                                                                                                                                                             |
 | `activate` of a `ccsd-proxy` job     | No receipt: `activation-receipt-required`. Otherwise the receipt is verified in full, the lifecycle moves to `Activating`, the receipt is consumed durably (fsynced), and only then is the barrier released. A refusal leaves the job `Prepared` and held, and consumes nothing |
+| `Server::present_receipt_with_env`   | The lower-security environment opt-in (`ccsd-env-delivery-opt-in`). Hands the daemon a receipt and an `activation::ReleaseEnv`: CCSD-set variables bound to one incarnation id and nonce. Refused `release-env-wrong-incarnation` unless both name this daemon's prepared record, and `release-env-unsupported` unless the launcher reads a release environment. Sets nothing |
+| `activate` with a release environment | The environment is taken from the authority, bound again to the verified receipt's incarnation and nonce, and written in the same pipe write that releases the barrier (`ns::BARRIER_RELEASE_ENV`), after the receipt is consumed. The held process never has it before. The result carries `release_env`: the names, `security: lower` and the exposure record, never a value. Held in memory only and wiped on drop |
 | `Server::reap_abandoned`             | Kills every credentialed job still `Prepared` past the preparation bound, returns its charges, fails the incarnation and drops its record. A restart already kills an unactivated prepared process (`recovery`)                                                                 |
 | `Server::unresolved_activations`     | Lists consumed receipts whose incarnation is `Prepared`, `Activating` or `Uncertain`. They are retained for the operator. This daemon never retries them                                                                                                                        |
 | `credentials.mode` `none` and `file` | Never wait on a receipt (`activation::requires_receipt`). `none` is credential free and gets no nonce. `file` is refused by the native server as before, because the version 1 launcher mounts no secret file. An unknown mode is gated, never skipped                          |
@@ -3433,6 +3435,14 @@ an unauthorized access.
   `a_consumed_receipt_whose_activation_outcome_is_unknown_is_retained_for_reconciliation`,
   `an_abandoned_prepared_job_is_killed_and_its_charges_returned`,
   `a_daemon_that_dies_while_the_job_is_prepared_leaves_no_early_use_and_no_second_incarnation`.
+- The environment opt-in: `an_opted_in_workload_sees_its_ccsd_variable_only_after_activation` (the held
+  process's `/proc` environ lacks it before the release, the entrypoint sees it after, no state file and no
+  result holds the value), `a_workload_without_the_opt_in_sees_no_variable`,
+  `only_the_bound_incarnation_receives_the_variable`,
+  `a_launcher_that_cannot_set_the_variable_at_release_is_refused_before_activation` and
+  `a_release_environment_refuses_names_the_loader_owns_and_never_prints_a_value`. The policy half and its
+  defeat run are CCSD's (`ccsd/crates/core/src/env_release_tests.rs`). `NsHold` claims the release
+  environment only when the installed fastenv-ns prints `release-env`; no grant-tier run of it exists yet.
 - Defeat runs. `Defeat::ReleaseBeforeReceipt` releases the barrier before the receipt is verified: the
   immediate-use fixture records the access even though the activation is then refused, and the undefeated
   server records none. `activation::Defeat::MemoryOnlyConsumption` keeps consumption in memory, as
