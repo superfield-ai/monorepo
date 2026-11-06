@@ -46,6 +46,10 @@ The runtime reads the cgroup files it owns (`cpu.stat`, `memory.current`, `memor
 
 No span carries an environment value. The attributes are fixed keys. The only free text is the error message, which can quote a log tail. Before a row reaches the sink, every environment value of the spec (four or more characters, not all digits) is removed from the message, and then `anomaly::scrub::scrub_row` runs over the whole row. The test `a_secret_in_the_manifest_environment_is_in_no_span` fails when both are removed.
 
+### Token counts
+
+The scrubber redacts the value of any key whose name contains `token`, so it would redact every model call's counts. One narrow exemption keeps them: a non-negative JSON integer under the exact lowercase key `gen_ai.request.max_tokens`, or under `gen_ai.usage.<name>_tokens` where `<name>` is lowercase letters, digits, `_` and `.` and holds no other sensitive word (`gen_ai.usage.input_tokens`, `gen_ai.usage.output_tokens`, `gen_ai.usage.cache_read.input_tokens`). Any other value under those keys, such as a string bearer token, a float, or a negative number, is redacted. A count that is a valid card number is redacted as any number is. Every other key keeps the substring rule, so `access_token`, `auth_token`, `api_token` and a bare `max_tokens` lose their values. `anomaly::scrub::genai_token_count` holds the rule. The unit tests in `anomaly/crates/anomaly/src/scrub.rs` and `a_model_span_keeps_its_token_counts_in_the_episodes_store` (`melt-telemetry`) hold it.
+
 ### Failure
 
 Telemetry never fails a deploy. The sink call runs under `catch_unwind`, so a panicking sink is ignored. The `anomaly` exporter only queues a row and writes it on its own thread, so a sink that errors, is down, or is slow does not delay the deploy: its batches fail and are retried or dropped there, and are counted in `Exporter::stats`. A sink of another kind must not block in `emit`. If the system has no randomness, a span has no context and is skipped.

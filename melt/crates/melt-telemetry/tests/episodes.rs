@@ -516,3 +516,50 @@ fn hostile_rows_leave_no_personal_data_in_any_column_of_either_table() {
         "harmless text around the secrets survives: {dump}"
     );
 }
+
+/// A model call's settle span, with the attributes `melt_inference::span` writes, keeps its token counts when read back
+/// from `episodes.spans`. A bearer token under the same kind of key and an `access_token` count are still redacted
+/// (melt/docs/design/telemetry.md, "Token counts").
+#[test]
+fn a_model_span_keeps_its_token_counts_in_the_episodes_store() {
+    let pg = setup();
+    let st = store(&pg);
+    let mut call = span(7);
+    call.name = "melt.inference.call".into();
+    call.attributes = json!({
+        "gen_ai.provider.name": "anthropic",
+        "gen_ai.request.model": "model-a",
+        "gen_ai.request.max_tokens": 10,
+        "gen_ai.usage.input_tokens": 1234,
+        "gen_ai.usage.output_tokens": 567,
+        "gen_ai.usage.cache_read.input_tokens": "Bearer sk_live_123456789012abcdef",
+        "access_token": 98765,
+        "superfield.inference.settled_micros": 105,
+    });
+    let (w, rejected) = st.write(&[Row::Span(call)]).unwrap();
+    assert_eq!((w.spans, rejected), (1, 0));
+
+    let text = admin(&pg)
+        .query(
+            "select attributes::text from episodes.spans where name = 'melt.inference.call'",
+            &[],
+        )
+        .unwrap()
+        .rows[0][0]
+        .clone()
+        .unwrap();
+    let attrs: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(attrs["gen_ai.usage.input_tokens"], 1234, "{text}");
+    assert_eq!(attrs["gen_ai.usage.output_tokens"], 567, "{text}");
+    assert_eq!(attrs["gen_ai.request.max_tokens"], 10, "{text}");
+    assert_eq!(attrs["superfield.inference.settled_micros"], 105, "{text}");
+    assert_eq!(
+        attrs["gen_ai.usage.cache_read.input_tokens"], "[redacted]",
+        "{text}"
+    );
+    assert_eq!(attrs["access_token"], "[redacted]", "{text}");
+    assert!(
+        !text.contains("sk_live") && !text.contains("98765"),
+        "{text}"
+    );
+}
