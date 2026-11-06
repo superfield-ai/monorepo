@@ -10,8 +10,11 @@
 //! message type 66, and verified and consumed by fastenv's own verifier at
 //! `activate`. FIXTURE: fastenv's cgroup host is its fixture host, the job
 //! lifecycle requests go to the server in process (`Server::answer`), and the
-//! watcher's clock is a test counter started at the wall clock, so twenty
-//! seconds between renewals pass without waiting. Advisory, development host.
+//! watcher's clock is the wall clock plus a test offset, so twenty seconds
+//! between renewals pass without waiting. fastenv checks a receipt's lifetime
+//! against the wall clock, so until a test moves the offset the two clocks
+//! agree, and a slow setup cannot expire a receipt that was just issued.
+//! Advisory, development host.
 
 use std::collections::BTreeMap as Map;
 use std::path::PathBuf;
@@ -60,7 +63,8 @@ struct Wire {
     server: Arc<wire_server::Server>,
     sock: PathBuf,
     token: String,
-    time: Arc<AtomicU64>,
+    /// Seconds the test has moved the watcher's clock past the wall clock.
+    offset: Arc<AtomicU64>,
     clock: Clock,
     rt: Arc<Runtime>,
     /// The peer string of the real server, as the source reports it.
@@ -158,11 +162,14 @@ fn wire_pinned(tag: &str, pin: Option<&str>) -> Wire {
         let _ = serving.serve(listener);
     });
 
-    // ---- CCSD core and its watcher, on a test clock started at the wall clock ----
+    // ---- CCSD core and its watcher, on the wall clock plus a test offset ----
+    // fastenv's activate checks the receipt's 15 s lifetime against the wall
+    // clock. A counter frozen here would issue every receipt as of this moment,
+    // so a setup slower than 15 s would expire it before any activate.
     let dir = tempfile::tempdir().unwrap();
-    let time = Arc::new(AtomicU64::new(wall()));
-    let t = Arc::clone(&time);
-    let clock: Clock = Arc::new(move || t.load(Ordering::SeqCst));
+    let offset = Arc::new(AtomicU64::new(0));
+    let o = Arc::clone(&offset);
+    let clock: Clock = Arc::new(move || wall() + o.load(Ordering::SeqCst));
     let mut c = Config::new(dir.path(), STORE);
     c.admins = BTreeSet::from([ADMIN]);
     c.responders = BTreeSet::from([RESPONDER]);
@@ -189,7 +196,7 @@ fn wire_pinned(tag: &str, pin: Option<&str>) -> Wire {
         server,
         sock,
         token,
-        time,
+        offset,
         clock,
         rt: Arc::new(rt),
         peer: real_peer,
@@ -207,11 +214,11 @@ fn reason(r: &Value) -> String {
 
 impl Wire {
     fn now(&self) -> u64 {
-        self.time.load(Ordering::SeqCst)
+        (self.clock)()
     }
 
     fn advance(&self, s: u64) {
-        self.time.fetch_add(s, Ordering::SeqCst);
+        self.offset.fetch_add(s, Ordering::SeqCst);
     }
 
     /// A second client on the watcher's token: what presents receipts.
