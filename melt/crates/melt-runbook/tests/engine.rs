@@ -855,6 +855,39 @@ fn ready_for_prod(lab: &Lab, flow: &Flow) {
     );
 }
 
+/// An upgrade still resumes by record: a second approval of its cutover does not run a finished run step again. Only an
+/// operation binds its run steps to the approval (docs/design/runbooks.md, "Runbook kinds").
+#[test]
+fn an_upgrade_run_step_resumes_by_record_after_a_new_approval() {
+    let lab = Lab::new("upgrade-resume");
+    let mut flow = flow_of_trues();
+    set_cmd(
+        &mut flow,
+        "prod:execute-migrate",
+        &format!("mkdir {}", lab.path("migrated")),
+    );
+    ready_for_prod(&lab, &flow);
+    assert_eq!(
+        lab.engine(&flow, Env::Prod, DIGEST)
+            .run_step("prod:execute-migrate"),
+        Outcome::Passed
+    );
+    assert_eq!(
+        lab.engine(&flow, Env::Prod, DIGEST).attest(
+            "prod:authorize-cutover",
+            &human(&["cutover"]),
+            "go again"
+        ),
+        Outcome::Passed
+    );
+    // A rerun that executed would fail, because the directory exists.
+    assert_eq!(
+        lab.engine(&flow, Env::Prod, DIGEST)
+            .run_step("prod:execute-migrate"),
+        Outcome::SkippedByReceipt
+    );
+}
+
 #[test]
 fn cutover_attestation_requires_the_whole_production_preflight() {
     let lab = Lab::new("cutover-ancestors");

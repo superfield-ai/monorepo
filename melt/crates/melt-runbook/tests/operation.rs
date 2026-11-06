@@ -501,3 +501,145 @@ fn a_host_step_without_ssh_configuration_fails_and_runs_nothing() {
     assert!(!marker.exists());
     assert_eq!(lab.ssh_args(), None);
 }
+
+/// A lab whose `ssh` stub stands in for the app on the host: it appends each remote command to `ssh.log`, one line
+/// each, and runs nothing. A command naming `step-two` fails once while the file `fail-once` exists.
+fn host_lab(tag: &str) -> Lab {
+    let mut lab = Lab::new(tag);
+    lab.vars
+        .insert("MELT_RUNBOOK_SSH_HOST".into(), "ops@dev-host".into());
+    lab.vars.insert(
+        "MELT_RUNBOOK_SSH_IDENTITY".into(),
+        "/etc/melt/ops-key".into(),
+    );
+    let log = lab.dir.join("ssh.log");
+    let fail_once = lab.dir.join("fail-once");
+    let stub = lab.dir.join("bin/ssh");
+    fs::write(
+        &stub,
+        format!(
+            "#!/bin/sh\nfor a in \"$@\"; do last=\"$a\"; done\nprintf '%s\\n' \"$last\" >> '{log}'\n\
+             case \"$last\" in *step-two*) if [ -e '{fail}' ]; then rm '{fail}'; exit 1; fi;; esac\nexit 0\n",
+            log = log.display(),
+            fail = fail_once.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
+    lab
+}
+
+fn host_log(lab: &Lab) -> Vec<String> {
+    fs::read_to_string(lab.dir.join("ssh.log"))
+        .unwrap_or_default()
+        .lines()
+        .map(String::from)
+        .collect()
+}
+
+/// A dev operation whose one run step runs `cmd` on the host, and whose check runs on the runner.
+fn host_operation(name: &str, cmd: &str) -> Flow {
+    let mut f = exemplar_of(RunbookKind::Operation, Env::Dev, name);
+    step(&mut f, "dev:operate")
+        .env
+        .insert("MELT_CMD".into(), cmd.into());
+    step(&mut f, "dev:verify-operation")
+        .env
+        .insert("MELT_CMD".into(), "true".into());
+    assert_eq!(validate(&f), Vec::<Violation>::new());
+    f
+}
+
+/// A person approves the operation again. The gate may already pass on an earlier approval: a new one replaces it.
+fn approve_now(lab: &Lab, flow: &Flow, note: &str) {
+    let person = Attestor {
+        id: "alice".into(),
+        human: true,
+        scopes: vec![],
+    };
+    assert_eq!(
+        lab.engine(flow, Env::Dev)
+            .attest("dev:authorize-operation", &person, note),
+        Outcome::Passed
+    );
+    assert_eq!(
+        lab.engine(flow, Env::Dev)
+            .run_gate("dev:authorize-operation"),
+        Outcome::Passed
+    );
+}
+
+/// The test the defeat run breaks: disable, enable, then disable the same user, each under its own approval. Every
+/// approval runs its run step, so the user ends disabled. With the approval binding dropped, the second disable is
+/// skipped by the first one's record and the user is left enabled.
+#[test]
+fn each_approval_of_an_operation_runs_its_run_steps() {
+    let lab = host_lab("repeat");
+    let disable = host_operation("operation-disable-user", "app-admin user disable alice");
+    let enable = host_operation("operation-enable-user", "app-admin user enable alice");
+    let mut outcomes = Vec::new();
+    for (flow, note) in [
+        (&disable, "disable alice"),
+        (&enable, "enable alice again"),
+        (&disable, "disable alice again"),
+    ] {
+        approve_now(&lab, flow, note);
+        outcomes.push(lab.engine(flow, Env::Dev).run_step("dev:operate"));
+        assert_eq!(
+            lab.engine(flow, Env::Dev).run_step("dev:verify-operation"),
+            Outcome::Passed
+        );
+    }
+    let log = host_log(&lab);
+    assert!(
+        log.last().is_some_and(|l| l.ends_with("'disable' 'alice'")),
+        "the user was left enabled: the host saw {log:?}"
+    );
+    assert_eq!(log.len(), 3, "{log:?}");
+    assert_eq!(outcomes, [Outcome::Passed, Outcome::Passed, Outcome::Passed]);
+
+    // Without a new approval, rerunning the flow is a resume under the third approval: nothing reaches the host again.
+    assert_eq!(
+        lab.engine(&disable, Env::Dev).run_step("dev:operate"),
+        Outcome::SkippedByReceipt
+    );
+    assert_eq!(host_log(&lab).len(), 3);
+}
+
+/// A resume within one approval still skips the run steps that finished, and a later approval runs them all again.
+#[test]
+fn a_resume_under_the_same_approval_skips_the_finished_run_steps() {
+    let lab = host_lab("resume");
+    let mut flow = host_operation("operation-two-steps", "app-admin step-one");
+    let mut two = added("dev:step-two", "run", "app-admin step-two");
+    two.needs = vec!["dev:operate".into()];
+    two.env.insert("MELT_TARGET".into(), "host".into());
+    flow.steps.insert(2, two);
+    step(&mut flow, "dev:verify-operation").needs = vec!["dev:step-two".into()];
+    assert_eq!(validate(&flow), Vec::<Violation>::new());
+    fs::write(lab.dir.join("fail-once"), "").unwrap();
+
+    approve_now(&lab, &flow, "run both steps");
+    let run = |id: &str| lab.engine(&flow, Env::Dev).run_step(id);
+    assert_eq!(run("dev:operate"), Outcome::Passed);
+    assert!(matches!(run("dev:step-two"), Outcome::Failed(_)));
+    // The flow is rerun under the same approval: the finished step is skipped, the failed one runs.
+    assert_eq!(run("dev:operate"), Outcome::SkippedByReceipt);
+    assert_eq!(run("dev:step-two"), Outcome::Passed);
+    assert_eq!(run("dev:verify-operation"), Outcome::Passed);
+    let log = host_log(&lab);
+    assert_eq!(log.len(), 3, "{log:?}");
+    assert!(log[0].ends_with("'app-admin' 'step-one'"), "{log:?}");
+    assert!(log[1].ends_with("'app-admin' 'step-two'"), "{log:?}");
+    assert!(log[2].ends_with("'app-admin' 'step-two'"), "{log:?}");
+
+    // A later approval: no step counts as done until it runs under it, so the second step waits for the first.
+    approve_now(&lab, &flow, "run both steps again");
+    assert!(matches!(
+        run("dev:step-two"),
+        Outcome::Refused(m) if m.contains("dev:operate has not passed")
+    ));
+    assert_eq!(run("dev:operate"), Outcome::Passed);
+    assert_eq!(run("dev:step-two"), Outcome::Passed);
+    assert_eq!(host_log(&lab).len(), 5);
+}
