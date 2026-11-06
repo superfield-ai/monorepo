@@ -1884,10 +1884,11 @@ Not implemented by this feature, and not claimed:
   admitted by form, must be named in the grant, and is hashed into the
   generation's immutable spec digest, and nothing else uses it. The layer cache
   and the live registry source are still called by no server.
-- The preparation timeout and the health contract. The launcher owns its own
+- The preparation timeout. The launcher owns its own
   wait for `prepared`; a job that never reaches the barrier fails `prepare`
-  through the launcher's error, with no deadline of the server's own. `status`
-  reports `health: unobserved`. The wall-clock deadline of a timed job is not
+  through the launcher's error, with no deadline of the server's own. Health is
+  the measurement of the declared readiness probe (see "Health in the snapshot,
+  as implemented"), not a recurring health check. The wall-clock deadline of a timed job is not
   the server's either: `fastenv-runtime-watchdog` put it in the independent
   domain watchdog, and this server only admits, enrolls and reconciles it
   ("The independent domain watchdog, as implemented").
@@ -2913,6 +2914,28 @@ is ready on a 2xx. `activate` runs the probe through the relay and reports `read
 and the `readiness` record it measured. A spec with no readiness probe reports
 neither: a readiness that was not measured is never reported as ready, and a
 probe that did not answer is reported as not ready with the reason it gave.
+
+**Health in the snapshot, as implemented.** Feature
+`fastenv-snapshot-reports-health`. `activate` journals what the probe measured
+as a `health` record of the incarnation (`Journal::record_health`): `healthy`
+when it answered, `unhealthy` when it did not answer within
+`readiness_wait_ms`. The record is also a `health` event carrying the
+`readiness` record, so a reader resuming from a cursor sees the change. The
+snapshot reports the incarnation's recorded health while it is `running`, and
+`unobserved` otherwise. An incarnation with no declared probe, or one whose
+probe never ran (no relay, no endpoint on its port, a failed record), has no
+record and reads `unobserved`: a provider never reports healthy for an
+incarnation it did not probe. A new incarnation starts `unobserved`, whatever
+its predecessor measured. `starting` is not reported: the probe runs inside
+`activate`, before the incarnation is `running`. The probe runs once, at
+`activate`. A service that stops answering later is not re-probed, so a
+recorded `healthy` means "answered after activation", and an exit still moves
+the snapshot to `unobserved`. Melt's native health gate (`melt_runtime::native::Deployer::gate`)
+waits for `healthy` on a service with a probe and now passes against this
+server. Tests: `crates/fastenv/tests/native_health.rs` (grant tier) and the
+health test of `crates/fastenv/tests/runtime_journal.rs`. Defeat run:
+`wire_server::Defeat::HealthyWithoutProbe` journals `healthy` without probing,
+and the never-ready job then reads healthy and fails its check.
 
 **Expiry and revocation close pairs, not only the next open.** Every open
 checks the grant's expiry and its revocation first. `Relay::revoke` shuts down

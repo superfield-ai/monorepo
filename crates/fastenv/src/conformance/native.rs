@@ -1110,6 +1110,7 @@ impl NativeHarness {
     /// The hooks the server opens with now: the fault plan's, the profile under trial, and in a
     /// debug build the defeat the harness was started with.
     fn hooks_of(&self, faults: Option<&NativeFaults>) -> Hooks {
+        #[allow(unused_mut)]
         let mut hooks = Self::base_hooks(faults, &self.trial);
         #[cfg(debug_assertions)]
         {
