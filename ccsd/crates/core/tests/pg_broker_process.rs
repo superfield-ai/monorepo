@@ -16,7 +16,20 @@
 //! `CCSD_PG_BROKER_WRAP` (a command prefix, split on whitespace) and
 //! `CCSD_PG_BROKER_UID` run the same tests with the broker under another real
 //! UID, for example through `docker run --user`. The prefix must expose this
-//! test's directories and loopback network at the same paths.
+//! test's directories and loopback network at the same paths. The run of
+//! 6 November 2026 on the development host, by hand:
+//!
+//! ```text
+//! X=$HOME/tmp/ccsd-xuid; mkdir -p $X; chmod 0711 $X
+//! BIN=$CARGO_TARGET_DIR/debug
+//! CCSD_PG_BROKER_WRAP="docker run --rm --network host --user 4242:4242 \
+//!   -v $BIN:$BIN:ro -v $X:$X monorepo-ci:latest" CCSD_PG_BROKER_UID=4242 \
+//!   TMPDIR=$X cargo test -p ccsd-core --test pg_broker_process -- --test-threads=1
+//! ```
+//!
+//! All three tests passed with core and the workload as UID 1003 and the
+//! broker as UID 4242 (no user namespace remapping, so 4242 is the host
+//! kernel UID core read). The core and the workload were still one UID.
 //!
 //! - `the_broker_process_holds_the_password_and_core_authorizes_it_over_the_socket`
 //! - `a_broker_under_the_wrong_uid_is_refused_and_gets_no_password`
