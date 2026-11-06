@@ -5,8 +5,10 @@
 //!
 //! The operator writes one JSON file. Each integration is present only when the operator wrote it:
 //! `images` opens the authorized layer cache over the registry descriptor socket, `volumes` opens the
-//! operator's volume registry. An absent section is an integration the server refuses as unsupported,
-//! never defaulted on. The file never names a secret and never widens the rootless policy: `host_binds`
+//! operator's volume registry, `relay` loads the bounded TCP relay table (`relay::Declarations`): every
+//! endpoint a spec may name in `network.egress` or `network.ingress`, and every readiness endpoint. A
+//! bad table is refused at load with the relay's own refusal name. An absent section is an integration
+//! the server refuses as unsupported, never defaulted on. The file never names a secret and never widens the rootless policy: `host_binds`
 //! must be read-only, and the launcher is the one binary the grant covers.
 //!
 //! What opens here is advisory until a grant-host run. Which callers may use the socket is the server's
@@ -54,6 +56,10 @@ pub struct OperatorConfig {
     /// The replica ceiling per worker type.
     #[serde(default)]
     pub worker_max: BTreeMap<String, u64>,
+    /// The bounded TCP relay table (`relay::Declared`, one per endpoint). Absent: a job has loopback and
+    /// nothing else, and a spec that names an endpoint is refused by name.
+    #[serde(default)]
+    pub relay: Option<Vec<crate::relay::Declared>>,
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
@@ -154,6 +160,10 @@ impl OperatorConfig {
         }
         if let Some(v) = &self.volumes {
             abs("volumes.dir", &v.dir)?;
+        }
+        if let Some(r) = &self.relay {
+            crate::relay::Declarations::load(r.clone())
+                .map_err(|e| OpenRefusal(format!("operator config: relay: {e}")))?;
         }
         Ok(())
     }
@@ -273,6 +283,11 @@ pub fn server_config(
         let volumes =
             Volumes::open(&v.dir).map_err(|e| OpenRefusal(format!("volumes.dir: {e}")))?;
         c.volumes = Some(Arc::new(volumes));
+    }
+    if let Some(r) = &cfg.relay {
+        let table = crate::relay::Declarations::load(r.clone())
+            .map_err(|e| OpenRefusal(format!("relay: {e}")))?;
+        c.relay = Some(Arc::new(table));
     }
     Ok(c)
 }
@@ -458,5 +473,45 @@ mod tests {
                 paths: vec![],
             }]
         );
+    }
+
+    #[test]
+    fn a_relay_table_is_loaded_whole_and_a_bad_one_is_refused_by_name() {
+        let c = OperatorConfig::parse(
+            r#"{"state_dir":"/s","relay":[
+                {"name":"db","class":"database","listen_port":15433,
+                 "to":{"kind":"addr","addr":"127.0.0.1","port":6000},"slots":4,"max_buffer_bytes":65536},
+                {"name":"hc","class":"health","to":{"kind":"job_port","port":8080},"slots":4,
+                 "max_buffer_bytes":65536,"health_paths":["/healthz"]}]}"#,
+        )
+        .unwrap();
+        let p = CgroupPlacement {
+            root: "/cg".into(),
+            reported: "/r".into(),
+        };
+        let s = server_config(&c, "boot", &p).unwrap();
+        let table = s.relay.expect("the relay table is wired");
+        assert_eq!(table.egress_names(), vec!["db".to_owned()]);
+        assert_eq!(table.health().len(), 1);
+        // A health endpoint with a listener is refused at parse, before anything opens.
+        let e = OperatorConfig::parse(
+            r#"{"state_dir":"/s","relay":[{"name":"hc","class":"health","listen_port":9,
+                "to":{"kind":"job_port","port":8080},"slots":4,"max_buffer_bytes":65536,
+                "health_paths":["/healthz"]}]}"#,
+        )
+        .unwrap_err();
+        assert!(e.0.contains("relay"), "{e}");
+        assert!(e.0.contains(crate::relay::CLASS_FLOW_MISMATCH), "{e}");
+        // An unknown field in an entry is refused too, so a typo never drops a bound.
+        let e = OperatorConfig::parse(
+            r#"{"state_dir":"/s","relay":[{"name":"db","class":"database","listen_port":15433,
+                "to":{"kind":"addr","addr":"127.0.0.1","port":6000},"slots":4,"max_buffer_bytes":65536,
+                "max_bufer_bytes":1}]}"#,
+        )
+        .unwrap_err();
+        assert!(e.0.contains("max_bufer_bytes"), "{e}");
+        // With no relay section the server carries no endpoint.
+        let none = server_config(&OperatorConfig::parse(&base()).unwrap(), "boot", &p).unwrap();
+        assert!(none.relay.is_none());
     }
 }
