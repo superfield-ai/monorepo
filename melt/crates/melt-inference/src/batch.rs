@@ -26,6 +26,10 @@ pub struct BatchRecord {
     pub reserved_micros: BTreeMap<String, u64>,
     /// Seconds since the Unix epoch.
     pub submitted_at: u64,
+    /// The distinct models the items asked for, sorted, so an adopted batch's spans still name
+    /// `gen_ai.request.model`. Empty in a record stored before this field existed.
+    #[serde(default)]
+    pub models: Vec<String>,
 }
 
 pub struct BatchHandle {
@@ -54,6 +58,11 @@ impl BatchHandle {
 
     pub fn is_empty(&self) -> bool {
         self.record.reserved_micros.is_empty()
+    }
+
+    /// The `gen_ai.request.model` value every span about this batch carries.
+    pub(crate) fn model_attr(&self) -> String {
+        crate::span::batch_model(&self.record.models)
     }
 }
 
