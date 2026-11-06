@@ -589,3 +589,6 @@ fn a_bound_session_renews_only_on_a_fresh_observation() {
 // The renewal loop's tests share this fixture source.
 #[path = "watcher_tests.rs"]
 mod watcher_tests;
+
+#[path = "fastenv_source_tests.rs"]
+mod fastenv_source_tests;

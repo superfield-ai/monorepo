@@ -85,9 +85,14 @@ seccompiler = { version = "0.5", default-features = false }
 # The activation receipt (src/activation.rs) is ES256 over the typed encoding CCSD signs
 # (ccsd/crates/core/src/binding.rs). Signature verification and the activation nonce come from
 # the same crates and versions ccsd-core pins; nothing cryptographic is written here
-# ("Buy versus build", step 5). fastenv does not depend on a ccsd crate.
+# ("Buy versus build", step 5).
 p256 = { version = "0.14.0", features = ["ecdsa"] }
 getrandom = "0.4.3"
+# The receipt arrives on the version 1 wire as `ccsd-protocol` message type 66 (src/attest_wire.rs,
+# `fastenv-serves-attest-and-receipt`). Two products need the credential protocol, so it is a
+# Superfield library ("Buy versus build", step 7), as it already is for melt-cred. fastenv links
+# only the protocol crate, never ccsd-core.
+ccsd-protocol = { path = "../../ccsd/crates/protocol" }
 # The vendor CONNECT class (src/relay.rs, `fastenv-vendor-egress`) parses one HTTP/1.1
 # request head. A spec-bound codec, imported, never written here ("Buy versus build",
 # step 5); the version hyper already brings into the lock.

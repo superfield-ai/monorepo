@@ -32,7 +32,10 @@ sharp = "sharp"
 melt = ["wham", "anomaly", "ccsd", "fastenv", "studio"]
 # fastenv emits one span per job step through anomaly's exporter, scrub, and trace
 # context (fastenv-job-telemetry). It reuses them and does not rewrite them.
-fastenv = ["anomaly"]
+# fastenv links ccsd-protocol, and nothing else of ccsd, to decode the activation receipt
+# (message type 66) its version 1 wire carries (fastenv-serves-attest-and-receipt). Step 7
+# of "Buy versus build": two products need the protocol, so it is a Superfield library.
+fastenv = ["anomaly", "ccsd"]
 # Platform is Melt's first customer. It may link Melt crates, never the other way round.
 # Its Stage 5 acceptance tests draw a generated surface through the Alpine client of Melt's reference web app, and
 # serve it from studio's chord-server-rs (feature platform-demo-on-web-reference). Dev-dependencies only.
@@ -48,5 +51,7 @@ core = ["fastenv", "nexum", "sharp", "melt"]
 nexum = ["melt"]
 # ccsd links melt for tests only: the Postgres static-key broker's tests (ccsd/crates/core/src/pg_broker_tests.rs) get
 # their Postgres from melt-runtime's testpg. No ccsd library or binary links melt.
-ccsd = ["melt"]
+# ccsd links fastenv for tests only: the fastenv wire client's tests (ccsd/crates/core/src/fastenv_source_tests.rs)
+# run a real in-process fastenv version 1 server (fastenv-serves-attest-and-receipt). No ccsd library or binary links it.
+ccsd = ["melt", "fastenv"]
 # sharp links no Superfield crate, not even in dev-dependencies (git-backed-design.md §2.2).
