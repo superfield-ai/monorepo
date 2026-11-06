@@ -187,9 +187,8 @@ fn compile(text: &str) -> Result<Policy, String> {
     let mut rules = Vec::with_capacity(file.rules.len());
     for r in file.rules {
         let id = r.id.clone();
-        let opt_set = |field: &str, v: Option<Vec<String>>| {
-            v.map(|v| set(&id, field, v, |s| s)).transpose()
-        };
+        let opt_set =
+            |field: &str, v: Option<Vec<String>>| v.map(|v| set(&id, field, v, |s| s)).transpose();
         rules.push(Rule {
             kind: match r.kind {
                 KindName::Allow => RuleKind::Allow,
@@ -282,13 +281,16 @@ fn digest(v: &str) -> Result<[u8; 32], String> {
         *b = u8::from_str_radix(&h[2 * i..2 * i + 2], 16).map_err(|_| bad())?;
     }
     if out == [0; 32] {
-        return Err("--digest is the 64-zero placeholder: build the image and name its digest".into());
+        return Err(
+            "--digest is the 64-zero placeholder: build the image and name its digest".into(),
+        );
     }
     Ok(out)
 }
 
 fn parse_bind(mut args: impl Iterator<Item = String>) -> Result<BindArgs, String> {
-    let (mut workload, mut uid, mut path, mut destination, mut dig) = (None, None, None, None, None);
+    let (mut workload, mut uid, mut path, mut destination, mut dig) =
+        (None, None, None, None, None);
     let mut scopes = Vec::new();
     let mut tier = 1u8;
     let mut lifetime_secs = SESSION_MAX_LIFETIME_SECS;
@@ -315,7 +317,9 @@ fn parse_bind(mut args: impl Iterator<Item = String>) -> Result<BindArgs, String
             "--path" => path = Some(value()?),
             "--destination" => {
                 let v = value()?;
-                if v.rsplit_once(':').is_none_or(|(h, p)| h.is_empty() || p.parse::<u16>().is_err()) {
+                if v.rsplit_once(':')
+                    .is_none_or(|(h, p)| h.is_empty() || p.parse::<u16>().is_err())
+                {
                     return Err(format!("--destination must be HOST:PORT, got {v:?}"));
                 }
                 destination = Some(v);
@@ -324,7 +328,9 @@ fn parse_bind(mut args: impl Iterator<Item = String>) -> Result<BindArgs, String
             "--scope" => scopes.push(value()?),
             "--tier" => {
                 let v = value()?;
-                tier = v.parse().map_err(|_| format!("--tier: invalid tier {v:?}"))?;
+                tier = v
+                    .parse()
+                    .map_err(|_| format!("--tier: invalid tier {v:?}"))?;
             }
             "--lifetime-secs" => {
                 let v = value()?;
@@ -390,15 +396,8 @@ fn caller() -> String {
     let mut out: *mut libc::passwd = std::ptr::null_mut();
     // SAFETY: every pointer is valid for the call, and `buf` outlives the
     // read of `pw_name` below.
-    let rc = unsafe {
-        libc::getpwuid_r(
-            uid,
-            &mut pwd,
-            buf.as_mut_ptr().cast(),
-            buf.len(),
-            &mut out,
-        )
-    };
+    let rc =
+        unsafe { libc::getpwuid_r(uid, &mut pwd, buf.as_mut_ptr().cast(), buf.len(), &mut out) };
     if rc == 0 && !out.is_null() && !pwd.pw_name.is_null() {
         // SAFETY: getpwuid_r succeeded, so `pw_name` is a NUL-terminated
         // string inside `buf`.
@@ -411,11 +410,18 @@ fn caller() -> String {
 /// Sends one request on a new connection and returns core's reply.
 fn call(socket: &Path, message: Message) -> Result<Message, Failure> {
     let unreachable = |e: std::io::Error| {
-        Failure::Core(format!("cannot reach the ccsd at {}: {e}", socket.display()))
+        Failure::Core(format!(
+            "cannot reach the ccsd at {}: {e}",
+            socket.display()
+        ))
     };
     let mut stream = UnixStream::connect(socket).map_err(unreachable)?;
-    stream.set_read_timeout(Some(CORE_TIMEOUT)).map_err(unreachable)?;
-    stream.set_write_timeout(Some(CORE_TIMEOUT)).map_err(unreachable)?;
+    stream
+        .set_read_timeout(Some(CORE_TIMEOUT))
+        .map_err(unreachable)?;
+    stream
+        .set_write_timeout(Some(CORE_TIMEOUT))
+        .map_err(unreachable)?;
     let request_id = random16()?;
     write_frame(
         &mut stream,
@@ -431,7 +437,9 @@ fn call(socket: &Path, message: Message) -> Result<Message, Failure> {
             socket.display()
         ))
     })?;
-    if frame.request_id != request_id {
+    // A connection refused before core read the request (a peer that is not
+    // an --allow-uid) carries an error frame with no request ID of ours.
+    if frame.request_id != request_id && !matches!(frame.message, Message::Error(_)) {
         return Err(Failure::Core(format!(
             "the ccsd at {} answered another request",
             socket.display()
@@ -449,9 +457,9 @@ fn refused(socket: &Path, reply: Message) -> Failure {
             "refused: {who} is not an --allow-uid of the ccsd at {at}; \
              only an --allow-uid that is also an --admin may do this"
         ),
-        Message::Error(ErrorCode::Unavailable) => format!(
-            "refused: the ccsd at {at} has no store; start it with --store"
-        ),
+        Message::Error(ErrorCode::Unavailable) => {
+            format!("refused: the ccsd at {at} has no store; start it with --store")
+        }
         Message::Error(code) => format!("refused by the ccsd at {at}: {code:?}"),
         Message::RuntimeRefused { reason, .. } if reason == "Unauthorized" => format!(
             "refused: {who} is not an administrator of the ccsd at {at}; \
@@ -534,9 +542,12 @@ fn run(args: Vec<String>) -> Result<(), Failure> {
             .ok_or_else(|| Failure::Usage("--socket needs a value".into()))?;
         socket = Some(PathBuf::from(v));
     }
-    let need_socket = |s: Option<PathBuf>| s.ok_or_else(|| Failure::Usage("--socket is required".into()));
+    let need_socket =
+        |s: Option<PathBuf>| s.ok_or_else(|| Failure::Usage("--socket is required".into()));
     let one_file = |mut it: std::iter::Peekable<std::vec::IntoIter<String>>| {
-        let f = it.next().ok_or_else(|| Failure::Usage("a policy FILE is required".into()))?;
+        let f = it
+            .next()
+            .ok_or_else(|| Failure::Usage("a policy FILE is required".into()))?;
         if let Some(extra) = it.next() {
             return Err(Failure::Usage(format!("unexpected argument {extra:?}")));
         }
@@ -621,15 +632,19 @@ mod tests {
         assert!(err(r#","tiers":[2]"#).contains("duplicate field"));
         assert!(err(r#","scopes":["a","a"]"#).contains("scopes repeats"));
         assert!(err(r#","delivery_modes":["carrier-pigeon"]"#).contains("unknown variant"));
-        assert!(compile(&file("").replace(r#""uids":[65532]"#, r#""uids":[]"#))
-            .unwrap_err()
-            .contains("EmptySelector"));
+        assert!(
+            compile(&file("").replace(r#""uids":[65532]"#, r#""uids":[]"#))
+                .unwrap_err()
+                .contains("EmptySelector")
+        );
         assert!(compile(&file("").replace(ID, "zz"))
             .unwrap_err()
             .contains("store_id"));
-        assert!(compile(&file("").replace(r#""policy_epoch":1"#, r#""policy_epoch":0"#))
-            .unwrap_err()
-            .contains("policy_epoch"));
+        assert!(
+            compile(&file("").replace(r#""policy_epoch":1"#, r#""policy_epoch":0"#))
+                .unwrap_err()
+                .contains("policy_epoch")
+        );
     }
 
     fn bind(a: &[&str]) -> Result<BindArgs, String> {
@@ -641,8 +656,16 @@ mod tests {
     #[test]
     fn a_bind_names_its_workload_uid_path_destination_and_digest() {
         let base = [
-            "--workload", "server", "--uid", "65532", "--path", "/melt/db/app_rw",
-            "--destination", "127.0.0.1:5432", "--digest", DIGEST,
+            "--workload",
+            "server",
+            "--uid",
+            "65532",
+            "--path",
+            "/melt/db/app_rw",
+            "--destination",
+            "127.0.0.1:5432",
+            "--digest",
+            DIGEST,
         ];
         let b = bind(&base).unwrap();
         assert_eq!((b.uid, b.tier, b.lifetime_secs), (65532, 1, 60));
@@ -665,8 +688,14 @@ mod tests {
         assert!(with("--digest", &format!("sha256:{}", "0".repeat(64)))
             .unwrap_err()
             .contains("placeholder"));
-        assert!(with("--lifetime-secs", "61").unwrap_err().contains("1 to 60"));
-        assert!(with("--destination", "nowhere").unwrap_err().contains("HOST:PORT"));
-        assert!(with("--workload", "a b").unwrap_err().contains("invalid name"));
+        assert!(with("--lifetime-secs", "61")
+            .unwrap_err()
+            .contains("1 to 60"));
+        assert!(with("--destination", "nowhere")
+            .unwrap_err()
+            .contains("HOST:PORT"));
+        assert!(with("--workload", "a b")
+            .unwrap_err()
+            .contains("invalid name"));
     }
 }

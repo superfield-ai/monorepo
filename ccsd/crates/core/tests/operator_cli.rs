@@ -305,7 +305,11 @@ fn the_operator_applies_a_policy_and_binds_a_session_for_a_named_workload() {
     // The same epoch again is a regression, refused by name.
     let again = apply(&ccsd.socket, &file);
     assert_eq!(again.status.code(), Some(1));
-    assert!(text(&again).1.contains("PolicyRegression"), "{:?}", text(&again));
+    assert!(
+        text(&again).1.contains("PolicyRegression"),
+        "{:?}",
+        text(&again)
+    );
 
     // A session for this UID: it is bound, live and under the applied policy.
     let (session, incarnation) = bound_ids(&bind(&ccsd.socket, "server", me()));
@@ -366,9 +370,11 @@ fn the_operator_applies_a_policy_and_binds_a_session_for_a_named_workload() {
     // The owner's bind, and the operator's record of binding it.
     assert!(bound_by(OTHER, other_session), "no bind under the owner");
     assert!(bound_by(me(), other_session), "no bind under the operator");
-    assert!(records.iter().any(|r| r.action == AuditAction::PolicyApply as u8
-        && r.principal_uid == me()
-        && r.outcome == OUTCOME_ALLOWED));
+    assert!(records
+        .iter()
+        .any(|r| r.action == AuditAction::PolicyApply as u8
+            && r.principal_uid == me()
+            && r.outcome == OUTCOME_ALLOWED));
 }
 
 #[test]
@@ -384,14 +390,23 @@ fn a_caller_that_is_not_an_administrator_is_refused_by_name() {
     let applied = apply(&ccsd.socket, &file);
     let (out, err) = text(&applied);
     assert_eq!(applied.status.code(), Some(1), "{out}{err}");
-    assert!(err.contains(&who) && err.contains("not an administrator"), "{err}");
+    assert!(
+        err.contains(&who) && err.contains("not an administrator"),
+        "{err}"
+    );
     assert!(err.contains(&fix), "{err}");
 
     let bound = bind(&ccsd.socket, "seed", OTHER);
     let (out, err) = text(&bound);
     assert_eq!(bound.status.code(), Some(1), "{out}{err}");
-    assert!(out.is_empty(), "a refused bind printed session flags: {out}");
-    assert!(err.contains(&who) && err.contains("not an administrator"), "{err}");
+    assert!(
+        out.is_empty(),
+        "a refused bind printed session flags: {out}"
+    );
+    assert!(
+        err.contains(&who) && err.contains("not an administrator"),
+        "{err}"
+    );
     assert!(err.contains(&fix), "{err}");
     ccsd.stop();
 
@@ -401,9 +416,11 @@ fn a_caller_that_is_not_an_administrator_is_refused_by_name() {
         && (r.action == AuditAction::SessionPrepare as u8
             || r.action == AuditAction::SessionBind as u8
             || r.action == AuditAction::PolicyApply as u8)));
-    assert!(records.iter().any(|r| r.action == AuditAction::SessionBind as u8
-        && r.principal_uid == me()
-        && r.outcome != OUTCOME_ALLOWED));
+    assert!(records
+        .iter()
+        .any(|r| r.action == AuditAction::SessionBind as u8
+            && r.principal_uid == me()
+            && r.outcome != OUTCOME_ALLOWED));
 
     // A caller that is not an --allow-uid is refused at the socket, by name.
     let sock_dir = private_dir();
@@ -414,7 +431,10 @@ fn a_caller_that_is_not_an_administrator_is_refused_by_name() {
     let bound = bind(&ccsd.socket, "seed", OTHER);
     let err = text(&bound).1;
     assert_eq!(bound.status.code(), Some(1), "{err}");
-    assert!(err.contains(&who) && err.contains("not an --allow-uid"), "{err}");
+    assert!(
+        err.contains(&who) && err.contains("not an --allow-uid"),
+        "{err}"
+    );
     ccsd.stop();
 }
 
@@ -497,12 +517,19 @@ fn the_scaffold_guide_policy_compiles() {
     let guide_path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../../melt/crates/melt-cli/templates/deploy-guide.md");
     let guide = std::fs::read_to_string(&guide_path).unwrap();
-    let start = guide
-        .find("<<'EOF'\n")
-        .expect("the guide writes its policy file with a heredoc")
-        + "<<'EOF'\n".len();
-    let len = guide[start..].find("\nEOF\n").expect("the heredoc ends");
-    let body = guide[start..start + len].replace("STORE_ID", &hex(&[9u8; 16]));
+    // The heredoc's lines, up to its `EOF`, without the list item's indent.
+    let body: String = guide
+        .lines()
+        .skip_while(|l| !l.ends_with("<<'EOF'"))
+        .skip(1)
+        .take_while(|l| l.trim() != "EOF")
+        .map(|l| format!("{}\n", l.trim_start()))
+        .collect();
+    assert!(
+        !body.is_empty(),
+        "the guide writes its policy file with a heredoc"
+    );
+    let body = body.replace("STORE_ID", &hex(&[9u8; 16]));
     let dir = private_dir();
     let file = dir.path().join("policy.json");
     std::fs::write(&file, body).unwrap();
