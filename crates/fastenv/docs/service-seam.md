@@ -1068,7 +1068,18 @@ Dropping it stops accepting, writes `cgroup.kill` on that root, removes the cgro
   moved: `limits: oom-killed kills=N group=true; cpu-throttled periods=N usec=N; pids-refused times=N`
   (`run_cgroup::limit_note`, read in `Server::record_own_exit` before the cgroup is killed). The note is in the
   snapshot's `note` and the lifecycle event's `data.note`. The catalog case `limits-oom-cpu-pids-and-observed-disk`
-  (`conformance/cases_limits.rs`) reads it. Observed-disk overshoot has no such report in version 1.
+  (`conformance/cases_limits.rs`) reads it.
+- Observed disk (feature `fastenv-observed-disk-in-snapshot`). Each `ServiceView` in a snapshot carries `disk`, the
+  incarnation's observed disk use: `bound`, `bytes`, `inodes`, `limit_bytes`, `over` and `final_reading`. The server
+  walks the incarnation's exclusive-write volumes with `quota::volume::Volumes::observe_usage` at snapshot time, and
+  freezes the last reading (`final_reading: true`) when they detach, so a later writer never moves it. `over` is
+  bytes above the declared `limits.disk_bytes`, or a volume above its own byte or inode budget. `bound` is the bound
+  the server declares, so a server that declares `observed` never reports a hard bound: the write past the limit is
+  not refused, only reported. The field is absent from the encoding when nothing was observed (no writable volume,
+  a walk that failed, or an incarnation prepared by an earlier daemon), so a client built before it reads the same
+  snapshot, and absent is never zero. Writes outside a writable volume, such as the job's `/tmp` tmpfs, are not observed. No
+  event is sent on crossing the bound: the reading is in the snapshot only. The catalog case writes four times its
+  bound into a writable volume and asserts the report (`tests/native_limits.rs`, grant tier).
 - Authority. The server enrolls nobody by itself. `enroll_self` enrolls the calling process as a host controller and
   returns its token. `spawn_enrolled` starts a command held behind `/bin/sh` on a pipe, enrolls the held pid, writes
   its token (mode 0600) and only then lets `sh` exec the command in place, so the pinned peer is the command itself.
