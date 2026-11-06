@@ -216,7 +216,11 @@ impl Wire {
 
     /// A second client on the watcher's token: what presents receipts.
     fn client(&self) -> FastenvSource {
-        FastenvSource::new(self.sock.clone(), self.token.clone(), Arc::clone(&self.clock))
+        FastenvSource::new(
+            self.sock.clone(),
+            self.token.clone(),
+            Arc::clone(&self.clock),
+        )
     }
 
     fn call(&self, service: &str, n: u64, inc: Option<&str>, body: Value) -> Value {
@@ -358,7 +362,9 @@ fn a_real_fastenv_workload_binds_renews_while_running_and_lapses_after_it_ends()
     assert_eq!(r["ok"], json!(true), "activate: {r}");
 
     // Running: the snapshot shows it, and use is authorized.
-    w.watcher.reconcile().expect("reconcile through attest_snapshot");
+    w.watcher
+        .reconcile()
+        .expect("reconcile through attest_snapshot");
     w.watcher
         .authorize_use(&w.rt, APP, id)
         .expect("use while running");
@@ -460,15 +466,15 @@ fn defeat_run_a_receipt_for_another_incarnation_is_refused_wrong_incarnation() {
 #[test]
 fn defeat_run_a_watcher_pinned_to_another_peer_is_not_enrolled() {
     // SAFETY: getuid cannot fail.
-    let other = format!("fastenv uid={} at /run/other.sock", unsafe { libc::getuid() } + 1);
+    let other = format!(
+        "fastenv uid={} at /run/other.sock",
+        unsafe { libc::getuid() } + 1
+    );
     let w = wire_pinned("pin", Some(&other));
     let inc = w.prepare("render", 40, "ccsd-proxy");
     let (id, intent) = w.session_for(&inc);
     assert_ne!(w.peer, other);
-    assert_eq!(
-        w.watcher.bind(&w.rt, &intent),
-        Err(BindFault::NotEnrolled)
-    );
+    assert_eq!(w.watcher.bind(&w.rt, &intent), Err(BindFault::NotEnrolled));
     assert_eq!(w.watcher.reconcile(), Err(UseFault::Stale));
     assert_eq!(
         w.watcher.authorize_use(&w.rt, APP, id),
@@ -483,7 +489,9 @@ fn defeat_run_a_watcher_pinned_to_another_peer_is_not_enrolled() {
         w.clock.clone(),
         15,
     );
-    control.bind(&w.rt, &intent).expect("pinned to the real peer");
+    control
+        .bind(&w.rt, &intent)
+        .expect("pinned to the real peer");
 }
 
 // ---- a workload outside any fastenv incarnation --------------------------------
@@ -497,9 +505,8 @@ fn a_legacy_launcher_workload_outside_any_fastenv_incarnation_is_refused_by_name
     let mut r = request();
     r.upstream_lifetime_secs = None;
     r.local_lifetime_secs = 60;
-    let id = w
-        .rt
-        .prepare_session(
+    let id =
+        w.rt.prepare_session(
             APP,
             crate::runtime::SessionIds {
                 service_id: [1; 16],

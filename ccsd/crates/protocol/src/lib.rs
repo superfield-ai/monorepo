@@ -1563,7 +1563,8 @@ impl Frame {
             message_type::ACTIVATION_RECEIPT => {
                 let [iss, kep, aud, dom, dep, srv, gen, inc, dig, non, sid, pep, iat, exp, sig] =
                     array_n(body)?;
-                let uint = |v: &Value, what: &'static str| as_u64(v).ok_or(DecodeError::Shape(what));
+                let uint =
+                    |v: &Value, what: &'static str| as_u64(v).ok_or(DecodeError::Shape(what));
                 Message::ActivationReceipt(ActivationReceipt {
                     issuer_id: fixed(iss)?,
                     key_epoch: uint(&kep, "key_epoch is not a uint")?,

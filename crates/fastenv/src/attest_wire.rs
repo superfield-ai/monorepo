@@ -139,7 +139,9 @@ pub fn decode_receipt(req: &Value) -> Result<activation::ActivationReceipt, Refu
         .get("receipt")
         .and_then(Value::as_str)
         .and_then(|h| hex::decode(h).ok())
-        .ok_or_else(|| bad("receipt-not-hex: the receipt is hex of a ccsd-protocol frame payload"))?;
+        .ok_or_else(|| {
+            bad("receipt-not-hex: the receipt is hex of a ccsd-protocol frame payload")
+        })?;
     let frame = ccsd_protocol::Frame::decode_payload(&payload)
         .map_err(|e| bad(&format!("receipt-malformed: {e}")))?;
     let ccsd_protocol::Message::ActivationReceipt(w) = frame.message else {
