@@ -28,6 +28,11 @@
 // Status: observation, publication and acceptance are implemented and tested, including the defeat run.
 //         An integration is published as supported only when its configuration is present on the server.
 //         No Native provider run on a grant host exists, so no foundation pass is claimed.
+// Plan: fastenv-native-service-profile-proven
+// Status: the profile-evidence gate (`proven_profile`, `accept_profiles`) is implemented and tested,
+//         with its defeat runs (`tests/native_service_profile.rs`). A server advertises `native-service`
+//         only on a recorded passing run (`throwaway::Integrations::profile_evidence`). The run of
+//         6 November 2026 passed every required case at grant tier on a developer host: advisory.
 // Plan: fastenv-launcher-job-root-and-volume-mounts
 // Status: the pinned tree is chosen as the job's root (`ImageAdmission::job_root`) and `authorized-images`
 //         and `fenced-volumes` are published only when the launcher mounts. The kernel mount is advisory
@@ -391,4 +396,205 @@ impl<T: DescriptorTransport + Send + Sync> ImageAdmission for LiveImageAdmission
             let _ = self.cache.release(&p);
         }
     }
+}
+
+// ---- the profile-evidence gate (feature `fastenv-native-service-profile-proven`) -----------------
+//
+// A server advertises a downstream profile only on a recorded `Native` run of that profile that passed.
+// "Passed" is read from the run itself and from this host now, never from a claim: the report's own
+// self-validation holds, its verdict is `supported` with every case the catalog requires executed, and
+// its fastenv-ns receipt re-verifies against the launcher it names on this boot. The evidence is
+// advisory developer-host evidence: the subject is never `protected`, so it is never grant proof.
+// Canonical text: "The native-service profile gate, as implemented" in `docs/service-seam.md`.
+
+/// The profiles a recorded run can make a server advertise. Every other profile the foundation never
+/// claims stays refused by name, whatever run is offered for it.
+pub const PROVABLE_PROFILES: [&str; 1] = ["native-service"];
+
+/// The profile every version 1 server advertises by default (`wire_server::Config::new`). It needs no
+/// recorded run here: the gate covers only what a run adds.
+pub const DEFAULT_PROFILE: &str = "native-worker";
+
+/// Why a profile is not advertised, or why an advertised profile is not accepted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProfileRefusal {
+    /// The profile is not one a recorded run can make a server advertise.
+    NotProvable { profile: String },
+    /// A profile is advertised with no recorded run of it.
+    NoRun { profile: String },
+    /// The recorded run is not readable as a native run.
+    Unreadable { why: String },
+    /// The report overclaims: [`crate::conformance::Report::validate`] refused it.
+    Overclaim { detail: String },
+    /// The report's verdict is not `supported`.
+    NotSupported { verdict: String },
+    /// A case the catalog requires for the profile is absent or did not execute.
+    CaseNotExecuted { id: String, outcome: String },
+    /// The native subject or its receipt is refused: [`crate::conformance::native::admit`].
+    Receipt { detail: String },
+    /// The receipt names another launcher than the server's own.
+    LauncherDiffers { receipt: String, server: String },
+}
+
+impl ProfileRefusal {
+    /// The short name a test prints and asserts on.
+    pub fn name(&self) -> &'static str {
+        match self {
+            ProfileRefusal::NotProvable { .. } => "not-provable",
+            ProfileRefusal::NoRun { .. } => "no-run",
+            ProfileRefusal::Unreadable { .. } => "unreadable",
+            ProfileRefusal::Overclaim { .. } => "overclaim",
+            ProfileRefusal::NotSupported { .. } => "not-supported",
+            ProfileRefusal::CaseNotExecuted { .. } => "case-not-executed",
+            ProfileRefusal::Receipt { .. } => "receipt",
+            ProfileRefusal::LauncherDiffers { .. } => "launcher-differs",
+        }
+    }
+}
+
+impl std::fmt::Display for ProfileRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "profile evidence refused ({}): ", self.name())?;
+        match self {
+            ProfileRefusal::NotProvable { profile } => write!(
+                f,
+                "{profile} is not a profile a recorded run can make a server advertise (only {})",
+                PROVABLE_PROFILES.join(", ")
+            ),
+            ProfileRefusal::NoRun { profile } => write!(
+                f,
+                "{profile} is advertised with no recorded passing run of it: completeness it has not shown"
+            ),
+            ProfileRefusal::Unreadable { why } => f.write_str(why),
+            ProfileRefusal::Overclaim { detail } => write!(f, "the report overclaims: {detail}"),
+            ProfileRefusal::NotSupported { verdict } => {
+                write!(f, "the report's verdict is {verdict}, not supported")
+            }
+            ProfileRefusal::CaseNotExecuted { id, outcome } => {
+                write!(f, "required case {id} did not execute: {outcome}")
+            }
+            ProfileRefusal::Receipt { detail } => f.write_str(detail),
+            ProfileRefusal::LauncherDiffers { receipt, server } => write!(
+                f,
+                "the receipt names launcher {receipt} but the server launches with {server}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ProfileRefusal {}
+
+/// The profile `run` proves, or every reason it does not. `launcher` is the fastenv-ns the server that
+/// would advertise the profile launches with; `None` checks the run alone. Nothing here runs a case:
+/// the run was recorded by the catalog runner against a real server.
+pub fn proven_profile(
+    run: &crate::conformance::native::NativeRun,
+    launcher: Option<&std::path::Path>,
+) -> Result<String, Vec<ProfileRefusal>> {
+    use crate::conformance::{Verdict, CATALOG};
+    let report = &run.report;
+    let profile = report.profile.clone();
+    let mut out = vec![];
+    if !PROVABLE_PROFILES.contains(&profile.as_str()) {
+        out.push(ProfileRefusal::NotProvable {
+            profile: profile.clone(),
+        });
+    }
+    out.extend(
+        report
+            .validate()
+            .into_iter()
+            .map(|o| ProfileRefusal::Overclaim {
+                detail: format!("{:?}: {}", o.code, o.detail),
+            }),
+    );
+    if report.verdict != Verdict::Supported || !report.claims.profile_supported {
+        out.push(ProfileRefusal::NotSupported {
+            verdict: format!("{:?}", report.verdict),
+        });
+    }
+    for spec in CATALOG
+        .iter()
+        .filter(|c| c.profiles.contains(&profile.as_str()))
+    {
+        match report.result(spec.id) {
+            Some(r) if r.outcome.executed() => {}
+            Some(r) => out.push(ProfileRefusal::CaseNotExecuted {
+                id: spec.id.to_owned(),
+                outcome: format!("{:?}", r.outcome),
+            }),
+            None => out.push(ProfileRefusal::CaseNotExecuted {
+                id: spec.id.to_owned(),
+                outcome: "absent from the run".to_owned(),
+            }),
+        }
+    }
+    out.extend(run.refusals().into_iter().map(|r| ProfileRefusal::Receipt {
+        detail: r.to_string(),
+    }));
+    if let Some(l) = launcher {
+        if run.evidence.launcher != l {
+            out.push(ProfileRefusal::LauncherDiffers {
+                receipt: run.evidence.launcher.display().to_string(),
+                server: l.display().to_string(),
+            });
+        }
+    }
+    if out.is_empty() {
+        Ok(profile)
+    } else {
+        Err(out)
+    }
+}
+
+/// Read a recorded run (`NativeRun::write_to`) from `path` and gate it ([`proven_profile`]).
+pub fn proven_profile_from(
+    path: &std::path::Path,
+    launcher: Option<&std::path::Path>,
+) -> Result<String, Vec<ProfileRefusal>> {
+    let text = std::fs::read_to_string(path).map_err(|e| {
+        vec![ProfileRefusal::Unreadable {
+            why: format!("{}: {e}", path.display()),
+        }]
+    })?;
+    let run: crate::conformance::native::NativeRun = serde_json::from_str(&text).map_err(|e| {
+        vec![ProfileRefusal::Unreadable {
+            why: format!("{}: {e}", path.display()),
+        }]
+    })?;
+    proven_profile(&run, launcher)
+}
+
+/// Every reason the profiles a server advertises are not accepted. Each advertised profile other than
+/// [`DEFAULT_PROFILE`] needs a recorded run in `runs` that [`proven_profile`] passes. A profile forged
+/// into a server's capabilities with no run, or with a run that does not pass, is refused by name. An
+/// empty list means only that no reason to refuse was found; it is never grant proof.
+pub fn accept_profiles(
+    advertised: &[String],
+    runs: &[crate::conformance::native::NativeRun],
+    launcher: Option<&std::path::Path>,
+) -> Vec<ProfileRefusal> {
+    let mut out = vec![];
+    for p in advertised {
+        if p == DEFAULT_PROFILE {
+            continue;
+        }
+        if !PROVABLE_PROFILES.contains(&p.as_str()) {
+            out.push(ProfileRefusal::NotProvable { profile: p.clone() });
+            continue;
+        }
+        let mine: Vec<_> = runs.iter().filter(|r| &r.report.profile == p).collect();
+        if mine.is_empty() {
+            out.push(ProfileRefusal::NoRun { profile: p.clone() });
+            continue;
+        }
+        if !mine.iter().any(|r| proven_profile(r, launcher).is_ok()) {
+            for r in mine {
+                if let Err(e) = proven_profile(r, launcher) {
+                    out.extend(e);
+                }
+            }
+        }
+    }
+    out
 }

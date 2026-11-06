@@ -88,6 +88,15 @@ fn scope(service: &str) -> Scope {
     }
 }
 
+/// The digest a case's own jobs run. A server with its own image admission runs only a digest its
+/// registry serves, so that is the image it authorizes. A server that admits by form only runs
+/// [`PINNED_DIGEST`]. The gate's checks are the same either way: the grant names this digest.
+fn job_digest(ctx: &Ctx) -> String {
+    ctx.identity
+        .and_then(|id| id.authorized_image().ok())
+        .map_or_else(|| PINNED_DIGEST.to_owned(), |i| i.digest)
+}
+
 fn image(digest: &str) -> ImageRef {
     ImageRef {
         repository: REPOSITORY.into(),
@@ -383,15 +392,15 @@ pub(super) fn grant_isolation(ctx: &Ctx) -> R {
     let a = principal(
         id,
         &format!("gi-a-{t}"),
-        &job_grant(ctx, &sa, PINNED_DIGEST),
+        &job_grant(ctx, &sa, &job_digest(ctx)),
     )?;
     let b = principal(
         id,
         &format!("gi-b-{t}"),
-        &job_grant(ctx, &sb, PINNED_DIGEST),
+        &job_grant(ctx, &sb, &job_digest(ctx)),
     )?;
-    let ja = run_job(ctx, &*a, &sa, PINNED_DIGEST)?;
-    let jb = match run_job(ctx, &*b, &sb, PINNED_DIGEST) {
+    let ja = run_job(ctx, &*a, &sa, &job_digest(ctx))?;
+    let jb = match run_job(ctx, &*b, &sb, &job_digest(ctx)) {
         Ok(j) => j,
         Err(e) => {
             end_job(&*a, &ja);
@@ -469,7 +478,7 @@ fn isolation_checks(
             None,
             None,
             Mutation::Create {
-                spec: job_spec(ctx, image(PINNED_DIGEST)),
+                spec: job_spec(ctx, image(&job_digest(ctx))),
             },
         ),
     )?;
@@ -518,11 +527,11 @@ pub(super) fn authorization_principals(ctx: &Ctx) -> R {
     let id = ctx.identity()?;
     let t = short();
     let (own, other) = (format!("az-a-{t}"), format!("az-b-{t}"));
-    let mut grant = job_grant(ctx, &own, PINNED_DIGEST);
+    let mut grant = job_grant(ctx, &own, &job_digest(ctx));
     grant.delegate = true;
     let a = principal(id, &format!("az-a-{t}"), &grant)?;
     // The positive control: an enrolled caller succeeds within its scope.
-    let job = run_job(ctx, &*a, &own, PINNED_DIGEST)?;
+    let job = run_job(ctx, &*a, &own, &job_digest(ctx))?;
     let out = authorization_checks(ctx, id, &*a, &job, &other, &grant, &t);
     end_job(&*a, &job);
     out
@@ -554,7 +563,7 @@ fn authorization_checks(
             None,
             None,
             Mutation::Create {
-                spec: job_spec(ctx, image(PINNED_DIGEST)),
+                spec: job_spec(ctx, image(&job_digest(ctx))),
             },
         ),
     )?;
@@ -591,7 +600,7 @@ fn authorization_checks(
 
     // An unenrolled principal: admitted while enrolled, denied once its enrollment is gone.
     let gone_name = format!("az-u-{t}");
-    let gone = principal(id, &gone_name, &job_grant(ctx, other, PINNED_DIGEST))?;
+    let gone = principal(id, &gone_name, &job_grant(ctx, other, &job_digest(ctx)))?;
     let r = send(&*gone, &snapshot_q(other))?;
     ctx.check(admitted(&r), || {
         format!("the control: the enrolled principal was not admitted: {r}")
@@ -650,7 +659,7 @@ fn authorization_checks(
     let f = principal(
         id,
         &format!("az-f-{t}"),
-        &job_grant(ctx, own, PINNED_DIGEST),
+        &job_grant(ctx, own, &job_digest(ctx)),
     )?;
     let r = send(&*f, &logs_q(&job.inc))?;
     need_denied(
