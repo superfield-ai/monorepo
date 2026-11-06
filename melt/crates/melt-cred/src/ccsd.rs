@@ -359,11 +359,7 @@ mod tests {
     /// The verifier request is ccsd wire type 68 with the path alone: nothing in it names this process.
     #[test]
     fn golden_scram_verifier_release_is_type_68_with_the_path_alone() {
-        let frame = request(
-            rid(),
-            Message::ScramVerifierRelease { path: "/p".into() },
-        )
-        .encode();
+        let frame = request(rid(), Message::ScramVerifierRelease { path: "/p".into() }).encode();
         // array(4), 1, uint 68, bytes(16) request ID, array(1) [text(2) "/p"]
         let mut expected = vec![0x84, 0x01, 0x18, 0x44, 0x50];
         expected.extend(0u8..16);

@@ -74,12 +74,7 @@ impl Env {
     }
 }
 
-fn rule(
-    id: &str,
-    action: policy::Action,
-    uid: u32,
-    modes: Option<&[DeliveryMode]>,
-) -> Rule {
+fn rule(id: &str, action: policy::Action, uid: u32, modes: Option<&[DeliveryMode]>) -> Rule {
     Rule {
         id: id.into(),
         kind: RuleKind::Allow,
@@ -224,10 +219,8 @@ fn postgres_stores_the_released_verifier_unchanged_and_the_password_core_kept_lo
     // What initdb does with `--pwfile`: `ALTER ROLE ... PASSWORD '<line>'`.
     // The verifier has no quote or backslash ("the client may assume the
     // returned string doesn't contain any special characters").
-    pg.psql(&format!(
-        "create role boot login password '{verifier}'"
-    ))
-    .expect("create the role from the verifier");
+    pg.psql(&format!("create role boot login password '{verifier}'"))
+        .expect("create the role from the verifier");
     let stored = pg
         .psql("select rolpassword from pg_authid where rolname = 'boot'")
         .unwrap();
@@ -303,7 +296,10 @@ fn defeat_run_without_the_policy_check_an_unbounded_rule_yields_a_verifier() {
     cfg.defeat_verifier_policy = true;
     // The same unbounded rule the test above refuses. Only the policy check
     // and its explicit opt-in stood between the peer and the verifier.
-    let rt = e.stocked(cfg, vec![rule("unbounded", policy::Action::Release, APP, None)]);
+    let rt = e.stocked(
+        cfg,
+        vec![rule("unbounded", policy::Action::Release, APP, None)],
+    );
     let got = rt.release_scram_verifier(APP, ADMIN_PATH).unwrap();
     assert!(got.expose().starts_with("SCRAM-SHA-256$"));
 }
@@ -326,16 +322,28 @@ fn only_a_postgres_providers_entry_has_a_verifier_and_a_denial_stops_it() {
     let rt2 = Runtime::bootstrap(e2.cfg()).unwrap();
     rt2.apply_policy(ADMIN, &policy(rules).encode()).unwrap();
     rt2.init_vault(ADMIN).unwrap();
-    rt2.store_static_secret(ADMIN, APP, "/melt/db-env/postgres", Zeroizing::new(PW.to_vec()))
-        .unwrap();
+    rt2.store_static_secret(
+        ADMIN,
+        APP,
+        "/melt/db-env/postgres",
+        Zeroizing::new(PW.to_vec()),
+    )
+    .unwrap();
     assert_eq!(
         rt2.release_scram_verifier(APP, "/melt/db-env/postgres")
             .unwrap_err(),
         Refusal::Vault(VaultFault::NoSuchSecret)
     );
     // An entry of a provider that is not a Postgres provider has none either.
-    rt.import_secret(ADMIN, APP, "/melt/db/http", 1, "http-app", Zeroizing::new(PW.to_vec()))
-        .unwrap();
+    rt.import_secret(
+        ADMIN,
+        APP,
+        "/melt/db/http",
+        1,
+        "http-app",
+        Zeroizing::new(PW.to_vec()),
+    )
+    .unwrap();
     assert_eq!(
         rt.release_scram_verifier(APP, "/melt/db/http").unwrap_err(),
         Refusal::Vault(VaultFault::NoSuchSecret)
@@ -368,7 +376,11 @@ fn every_release_is_audited_by_name_digest_and_nothing_holds_the_password_or_ver
         .collect();
     assert_eq!(releases.len(), 2);
     assert_eq!(
-        (releases[0].principal_uid, releases[0].outcome, releases[0].detail),
+        (
+            releases[0].principal_uid,
+            releases[0].outcome,
+            releases[0].detail
+        ),
         (APP, OUTCOME_ALLOWED, digest)
     );
     assert_eq!(releases[1].principal_uid, OTHER);

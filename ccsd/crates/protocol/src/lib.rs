@@ -1057,9 +1057,7 @@ impl Frame {
                 Value::Integer((*version).into()),
                 Value::Bytes(secret.expose().to_vec()),
             ]),
-            Message::ScramVerifierRelease { path } => {
-                Value::Array(vec![Value::Text(path.clone())])
-            }
+            Message::ScramVerifierRelease { path } => Value::Array(vec![Value::Text(path.clone())]),
             Message::ScramVerifierReleased {
                 path,
                 version,
