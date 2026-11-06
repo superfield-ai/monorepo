@@ -46,6 +46,16 @@
 //! binary uses it to start the supervised broker of a configured workload
 //! (`crate::broker_supervisor`, ADR 0013 "Broker supervision").
 //!
+//! [`Daemon::with_watcher`] attaches the enrolled fastenv lifecycle watcher
+//! (`crate::fastenv_watch`, feature `ccsd-daemon-renews-from-fastenv`). Only
+//! then does the daemon serve `WatcherSessionBind` (type 67): the peer names
+//! a session its own kernel UID prepared and the incarnation it expects, and
+//! the watcher reads the prepared record from fastenv itself, binds only on a
+//! match and answers the type 66 `ActivationReceipt`. Nothing the caller sends
+//! is evidence. A refusal is `RuntimeRefused` with [`BindFault::code`]. The
+//! watcher's blocking fastenv calls run off the async workers. Without a
+//! watcher the message gets [`ErrorCode::Unavailable`].
+//!
 //! Not implemented yet: per-peer connection and concurrency limits.
 
 use std::collections::BTreeSet;
@@ -54,6 +64,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::binding::{ActivationReceipt, BindFault, BindingIntent};
 use crate::keys::{KeyError, KeyStore};
 use crate::runtime::{Refusal, Runtime};
 use ccsd_peercred::{peer_credentials, PeerCredentials};
@@ -92,6 +103,12 @@ pub struct BoundSession {
 /// Called with every session core binds over the socket.
 pub type BindHook = Arc<dyn Fn(BoundSession) + Send + Sync>;
 
+/// The enrolled lifecycle watcher's bind: reads the prepared record itself,
+/// binds the session in core and issues the receipt
+/// ([`crate::fastenv_watch::FastenvWatch::bind`]). It blocks on fastenv.
+pub type WatcherBind =
+    Arc<dyn Fn(&Runtime, &BindingIntent) -> Result<ActivationReceipt, BindFault> + Send + Sync>;
+
 /// A bound daemon, ready to accept connections.
 pub struct Daemon {
     listener: UnixListener,
@@ -100,6 +117,7 @@ pub struct Daemon {
     runtime: Option<Arc<Runtime>>,
     log: LogSink,
     bind_hook: Option<BindHook>,
+    watcher: Option<WatcherBind>,
 }
 
 impl Daemon {
@@ -113,6 +131,7 @@ impl Daemon {
             runtime: None,
             log: Arc::new(log),
             bind_hook: None,
+            watcher: None,
         })
     }
 
@@ -134,6 +153,12 @@ impl Daemon {
         self
     }
 
+    /// Serves `WatcherSessionBind` through `watcher`. Needs a runtime too.
+    pub fn with_watcher(mut self, watcher: WatcherBind) -> Self {
+        self.watcher = Some(watcher);
+        self
+    }
+
     /// Accepts connections until an accept error occurs. Each connection is
     /// served on its own task.
     pub async fn run(self) -> io::Result<()> {
@@ -144,7 +169,10 @@ impl Daemon {
             let runtime = self.runtime.clone();
             let log = Arc::clone(&self.log);
             let hook = self.bind_hook.clone();
-            tokio::spawn(serve_connection(stream, config, keys, runtime, log, hook));
+            let watcher = self.watcher.clone();
+            tokio::spawn(serve_connection(
+                stream, config, keys, runtime, log, hook, watcher,
+            ));
         }
     }
 }
@@ -158,6 +186,7 @@ async fn serve_connection(
     runtime: Option<Arc<Runtime>>,
     log: LogSink,
     bind_hook: Option<BindHook>,
+    watcher: Option<WatcherBind>,
 ) {
     let peer = match peer_credentials(&stream) {
         Ok(peer) => peer,
@@ -435,6 +464,57 @@ async fn serve_connection(
                         Message::ControlOk
                     })
                     .map_err(DaemonOutcomeError::Refusal)
+            }
+            Message::WatcherSessionBind {
+                session_id,
+                domain,
+                deployment,
+                service_id,
+                generation,
+                incarnation_id,
+                digest,
+                nonce,
+            } => {
+                let (Some(rt), Some(w)) = (runtime.as_ref(), watcher.as_ref()) else {
+                    let _ = send_error(
+                        &mut stream,
+                        &config,
+                        frame.request_id,
+                        ErrorCode::Unavailable,
+                    )
+                    .await;
+                    return;
+                };
+                // The principal is the kernel's answer for this connection.
+                // Every other field is an intent the watcher checks against
+                // the record it reads from fastenv itself.
+                let intent = BindingIntent {
+                    uid: peer.uid,
+                    session_id,
+                    domain,
+                    deployment,
+                    service_id,
+                    generation,
+                    incarnation_id,
+                    digest,
+                    nonce,
+                };
+                let (rt, w) = (Arc::clone(rt), Arc::clone(w));
+                match tokio::task::spawn_blocking(move || w(&rt, &intent)).await {
+                    Ok(Ok(receipt)) => {
+                        if let Some(h) = &bind_hook {
+                            h(BoundSession {
+                                owner_uid: peer.uid,
+                                service_id: receipt.body.service_id,
+                                session_id,
+                                incarnation_id: receipt.body.incarnation_id,
+                            });
+                        }
+                        Ok(Message::ActivationReceipt(receipt.to_wire()))
+                    }
+                    Ok(Err(f)) => Err(DaemonOutcomeError::Bind(f)),
+                    Err(_) => Err(DaemonOutcomeError::Bind(BindFault::SourceUnavailable)),
+                }
             }
             Message::SessionAuthorizeUse {
                 session_id,
@@ -934,6 +1014,16 @@ async fn serve_connection(
                     reason: format!("{r:?}"),
                 }
             }
+            Err(DaemonOutcomeError::Bind(f)) => {
+                log(format_args!(
+                    "refused watcher bind from {}: {f:?}",
+                    describe(&peer)
+                ));
+                Message::RuntimeRefused {
+                    code: f.code(),
+                    reason: format!("{f:?}"),
+                }
+            }
             Err(DaemonOutcomeError::Release(r)) => {
                 let reason = crate::runtime::release_refusal_reason(&r);
                 log(format_args!(
@@ -961,6 +1051,8 @@ enum DaemonOutcomeError {
     Refusal(Refusal),
     /// A refused `SecretRelease`, whose reason names why (ADR 0012).
     Release(Refusal),
+    /// A refused `WatcherSessionBind`.
+    Bind(BindFault),
 }
 
 enum ReadError {

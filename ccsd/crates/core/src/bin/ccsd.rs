@@ -4,7 +4,7 @@
 //! ccsd --socket PATH --allow-uid UID [--allow-uid UID ...] [--frame-deadline-ms MS]
 //!      [--store DIR (--store-id HEX32 | --create-store) [--kek-dir DIR]
 //!       [--admin UID ...] [--responder UID ...] [--pg-broker UID=PROVIDER ...]
-//!       [--pg-workload FILE ...] [--pg-broker-bin PATH]]
+//!       [--pg-workload FILE ...] [--pg-broker-bin PATH] [--fastenv FILE]]
 //! ```
 //!
 //! At least one `--allow-uid` is required; there is no default peer. The
@@ -42,8 +42,20 @@
 //!   derives from its name, and restarts when it exits. The daemon starts it
 //!   as the broker UID only when it runs as that UID or holds `CAP_SETUID` and
 //!   `CAP_SETGID`; otherwise it refuses to start, naming the capabilities.
+//!   An optional `fastenv_service` names the fastenv service label the
+//!   workload runs as. Then only a `WatcherSessionBind` of that fastenv
+//!   service starts the broker, and it needs `--fastenv`.
 //! * `--pg-broker-bin PATH` is the broker program. The default is
 //!   `ccsd-pg-broker` next to this executable.
+//! * `--fastenv FILE` enrolls fastenv's socket, the watcher's token and the
+//!   receipt issuer key (`ccsd_core::fastenv_watch`, feature
+//!   `ccsd-daemon-renews-from-fastenv`). FILE is a JSON document with
+//!   `socket`, `peer_uid`, `token_file`, `receipt_key_file`, `domain`,
+//!   `audience`, `issuer_id` and `key_epoch`. A missing or foreign socket,
+//!   token or key is refused by name before the store opens. With it the
+//!   daemon serves `WatcherSessionBind` and runs a renewal thread that renews
+//!   every session the watcher bound, every 20 seconds, while fastenv shows
+//!   its exact incarnation running and core allows it.
 //!
 //! No flag has a default that grants anything. A new store has no policy, no
 //! vault and no secret, and every grant needs a policy an `--admin` applied.
@@ -63,9 +75,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ccsd_core::broker_supervisor::{launch_path, valid_workload_name, Supervisor, WorkloadBroker};
+use ccsd_core::binding::BindingIntent;
 use ccsd_core::daemon::{BoundSession, Config, Daemon, DEFAULT_FRAME_DEADLINE};
+use ccsd_core::fastenv_watch;
 use ccsd_core::runtime::{
-    Config as RuntimeConfig, Refusal, Runtime, State, STATIC_RELEASE_PROVIDER,
+    system_clock, Config as RuntimeConfig, Refusal, Runtime, State, STATIC_RELEASE_PROVIDER,
 };
 use serde::Deserialize;
 use tokio::signal::unix::{signal, SignalKind};
@@ -73,7 +87,7 @@ use tokio::signal::unix::{signal, SignalKind};
 const USAGE: &str = "usage: ccsd --socket PATH --allow-uid UID [--allow-uid UID ...] \
 [--frame-deadline-ms MS] [--store DIR (--store-id HEX32 | --create-store) [--kek-dir DIR] \
 [--admin UID ...] [--responder UID ...] [--pg-broker UID=PROVIDER ...] \
-[--pg-workload FILE ...] [--pg-broker-bin PATH]]";
+[--pg-workload FILE ...] [--pg-broker-bin PATH] [--fastenv FILE]]";
 
 /// Longest provider identity accepted on the command line.
 const MAX_PROVIDER_LEN: usize = 128;
@@ -99,6 +113,8 @@ struct StoreArgs {
     workloads: Vec<WorkloadBroker>,
     /// The broker program, when not the default.
     broker_bin: Option<PathBuf>,
+    /// The fastenv enrollment file.
+    fastenv: Option<PathBuf>,
 }
 
 /// One `--pg-workload` file.
@@ -124,6 +140,8 @@ struct WorkloadFile {
     upstream_tls_name: Option<String>,
     #[serde(default)]
     channel_binding: Option<String>,
+    #[serde(default)]
+    fastenv_service: Option<String>,
 }
 
 /// Reads and checks one `--pg-workload` file.
@@ -167,6 +185,13 @@ fn workload_from(file: &str) -> Result<WorkloadBroker, String> {
             )));
         }
     }
+    if let Some(l) = &w.fastenv_service {
+        if !valid_workload_name(l) {
+            return Err(bad(format!(
+                "invalid fastenv_service {l:?} (1 to 128 of A-Z a-z 0-9 - _ .)"
+            )));
+        }
+    }
     let n = w.scopes.len();
     let scopes: BTreeSet<String> = w.scopes.into_iter().collect();
     if scopes.len() != n {
@@ -187,6 +212,7 @@ fn workload_from(file: &str) -> Result<WorkloadBroker, String> {
         upstream_tls_ca: w.upstream_tls_ca,
         upstream_tls_name: w.upstream_tls_name,
         channel_binding: w.channel_binding,
+        fastenv_service: w.fastenv_service,
     })
 }
 
@@ -235,6 +261,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut pg_brokers = BTreeMap::new();
     let mut workloads: Vec<WorkloadBroker> = Vec::new();
     let mut broker_bin = None;
+    let mut fastenv = None;
     // Flags that only mean something with a store, to name them if it is missing.
     let mut store_flags: Vec<&'static str> = Vec::new();
     while let Some(arg) = args.next() {
@@ -351,6 +378,17 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
                 broker_bin = Some(PathBuf::from(v));
                 store_flags.push("--pg-broker-bin");
             }
+            "--fastenv" => {
+                if fastenv.is_some() {
+                    return Err("--fastenv is given twice".into());
+                }
+                let v = value()?;
+                if v.is_empty() {
+                    return Err("--fastenv needs a file".into());
+                }
+                fastenv = Some(PathBuf::from(v));
+                store_flags.push("--fastenv");
+            }
             other => return Err(format!("unknown argument {other:?}")),
         }
     }
@@ -397,6 +435,14 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
                     w.workload, w.broker_uid
                 ));
             }
+            if fastenv.is_none() {
+                if let Some(w) = workloads.iter().find(|w| w.fastenv_service.is_some()) {
+                    return Err(format!(
+                        "--pg-workload {:?}: fastenv_service needs --fastenv",
+                        w.workload
+                    ));
+                }
+            }
             Some(StoreArgs {
                 dir,
                 mode,
@@ -406,6 +452,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
                 pg_brokers,
                 workloads,
                 broker_bin,
+                fastenv,
             })
         }
     };
@@ -475,6 +522,7 @@ fn open_runtime(
 ) -> Result<(Runtime, Vec<WorkloadBroker>, Option<PathBuf>), String> {
     let workloads = std::mem::take(&mut s.workloads);
     let bin = s.broker_bin.take();
+    s.fastenv = None;
     open_store(s).map(|rt| (rt, workloads, bin))
 }
 
@@ -622,6 +670,18 @@ fn main() -> ExitCode {
             }
         }
     }
+    // fastenv's socket, token and receipt key are checked before the store is
+    // touched too. The watcher reads the runtime's clock, the system clock.
+    let enrolled = match args.store.as_ref().and_then(|s| s.fastenv.clone()) {
+        Some(f) => match fastenv_watch::enroll(&f, system_clock()) {
+            Ok(e) => Some(e),
+            Err(e) => {
+                eprintln!("ccsd: {e}");
+                return ExitCode::from(2);
+            }
+        },
+        None => None,
+    };
     let (runtime, workloads, _) = match args.store.map(open_runtime).transpose() {
         Ok(Some((rt, w, b))) => (Some(Arc::new(rt)), w, b),
         Ok(None) => (None, Vec::new(), None),
@@ -655,6 +715,27 @@ fn main() -> ExitCode {
         Some(rt) => daemon.with_runtime(Arc::clone(rt)),
         None => daemon,
     };
+    // The renewal thread starts with the runtime, before the first bind.
+    let watch = match (enrolled, &runtime) {
+        (Some(e), Some(rt)) => match e.start(Arc::clone(rt), fastenv_watch::RENEW_PERIOD) {
+            Ok(w) => Some(Arc::new(w)),
+            Err(e) => {
+                eprintln!("ccsd: --fastenv: cannot start the renewal thread: {e}");
+                let _ = std::fs::remove_file(&socket_path);
+                return ExitCode::FAILURE;
+            }
+        },
+        _ => None,
+    };
+    let daemon = match &watch {
+        Some(w) => {
+            let w = Arc::clone(w);
+            daemon.with_watcher(Arc::new(move |rt: &Runtime, intent: &BindingIntent| {
+                w.bind(rt, intent)
+            }))
+        }
+        None => daemon,
+    };
     let supervisor = if workloads.is_empty() {
         None
     } else {
@@ -686,12 +767,17 @@ fn main() -> ExitCode {
         None => daemon,
     };
     eprintln!(
-        "ccsd: listening on {}{}",
+        "ccsd: listening on {}{}{}",
         socket_path.display(),
         if runtime.is_some() {
             " with a runtime"
         } else {
             " without a runtime"
+        },
+        if watch.is_some() {
+            " and an enrolled fastenv watcher"
+        } else {
+            ""
         }
     );
     let signalled = tokio_rt.block_on(serve(daemon));
@@ -699,9 +785,14 @@ fn main() -> ExitCode {
         // Every broker ends before the store closes.
         sup.stop();
     }
+    if let Some(w) = &watch {
+        // No renewal after this point. The renewer lets go of the store.
+        w.stop_renewal();
+    }
     let _ = std::fs::remove_file(&socket_path);
     // End every connection task, so this is the runtime's last reference.
     tokio_rt.shutdown_timeout(Duration::from_secs(5));
+    drop(watch);
     let mut code = if signalled {
         ExitCode::SUCCESS
     } else {
@@ -942,5 +1033,46 @@ mod tests {
             "repeats",
         );
         refused("/nonexistent/workload.json", "--pg-workload");
+        refused(
+            &edit("fsvc.json", "fastenv_service", "a b".into()),
+            "invalid fastenv_service",
+        );
+    }
+
+    #[test]
+    fn fastenv_needs_a_store_and_a_fastenv_workload_needs_fastenv() {
+        let d = tempfile::tempdir().unwrap();
+        assert!(err(&["--fastenv", "f.json"]).contains("--fastenv needs --store"));
+        assert!(err(&[
+            "--store",
+            "d",
+            "--create-store",
+            "--fastenv",
+            "a",
+            "--fastenv",
+            "b"
+        ])
+        .contains("--fastenv is given twice"));
+        let mut b = app(1000);
+        b["fastenv_service"] = "render".into();
+        let f = workload_json(d.path(), "fe.json", b);
+        let base = [
+            "--store",
+            "d",
+            "--create-store",
+            "--pg-broker",
+            "1000=pg-app",
+            "--pg-workload",
+            &f,
+        ];
+        assert!(err(&base).contains("fastenv_service needs --fastenv"));
+        let mut a: Vec<&str> = base.to_vec();
+        a.extend(["--fastenv", "fastenv.json"]);
+        let s = with(&a).unwrap().store.unwrap();
+        assert_eq!(s.fastenv, Some(PathBuf::from("fastenv.json")));
+        assert_eq!(
+            s.workloads[0].service_id(),
+            ccsd_core::broker_supervisor::fastenv_service_id("render")
+        );
     }
 }
