@@ -16,15 +16,16 @@
 //!   needs a reconciliation no older than [`LIVENESS_MAX_AGE_SECS`] and no
 //!   event gap since. A stale source or a gap denies local proxy use.
 //!
-//! Honest scope. There is no fastenv wire client here: the source is a trait
-//! and the tests drive a fixture, so this is development-host, advisory
-//! evidence. The `attest` operation is not served by fastenv's version 1 wire
-//! server, so no real workload has been bound. The receipt has no wire message
-//! number, and fastenv's durable consumption of a receipt is not implemented:
-//! [`ReceiptVerifier`] keeps consumption in memory only. A definitive exit
-//! observation stops proxy authority but does not write a durable denial,
-//! because the watcher is not a responder. All of this is recorded in
-//! `ccsd/docs/architecture.md`.
+//! Honest scope. The source is a trait. Its real implementation is the fastenv
+//! wire client ([`crate::fastenv_source::FastenvSource`]), which reads fastenv's
+//! version 1 `attest` and `attest_snapshot` (decided from canon, 6 November
+//! 2026). The receipt travels as `ccsd-protocol` message type 66
+//! ([`ActivationReceipt::to_wire`]). Evidence is development-host and advisory:
+//! an in-process fastenv server with a fixture cgroup host. [`ReceiptVerifier`]
+//! keeps consumption in memory only (fastenv's own verifier consumes durably).
+//! A definitive exit observation stops proxy authority but does not write a
+//! durable denial, because the watcher is not a responder. All of this is
+//! recorded in `ccsd/docs/architecture.md`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
@@ -211,6 +212,63 @@ pub struct ActivationReceipt {
     pub body: ReceiptBody,
     /// ES256, `r || s`, low S.
     pub signature: [u8; 64],
+}
+
+impl ActivationReceipt {
+    /// The typed wire message (`ccsd-protocol` type 66) that carries this receipt.
+    pub fn to_wire(&self) -> ccsd_protocol::ActivationReceipt {
+        let b = &self.body;
+        ccsd_protocol::ActivationReceipt {
+            issuer_id: b.issuer_id,
+            key_epoch: b.key_epoch,
+            audience: b.audience.clone(),
+            domain: b.domain.clone(),
+            deployment: b.deployment.clone(),
+            service_id: b.service_id,
+            generation: b.generation,
+            incarnation_id: b.incarnation_id,
+            digest: b.digest,
+            nonce: b.nonce,
+            session_id: b.session_id,
+            policy_epoch: b.policy_epoch,
+            issued_at: b.issued_at,
+            expires_at: b.expires_at,
+            signature: self.signature,
+        }
+    }
+
+    /// The receipt a decoded type 66 message carries. Nothing is verified here.
+    pub fn from_wire(w: &ccsd_protocol::ActivationReceipt) -> Self {
+        ActivationReceipt {
+            body: ReceiptBody {
+                issuer_id: w.issuer_id,
+                key_epoch: w.key_epoch,
+                audience: w.audience.clone(),
+                domain: w.domain.clone(),
+                deployment: w.deployment.clone(),
+                service_id: w.service_id,
+                generation: w.generation,
+                incarnation_id: w.incarnation_id,
+                digest: w.digest,
+                nonce: w.nonce,
+                session_id: w.session_id,
+                policy_epoch: w.policy_epoch,
+                issued_at: w.issued_at,
+                expires_at: w.expires_at,
+            },
+            signature: w.signature,
+        }
+    }
+
+    /// The payload of one `ccsd-protocol` frame (no length prefix) carrying this receipt: the
+    /// bytes fastenv's `present_receipt` takes, hex encoded, on its version 1 wire.
+    pub fn frame_payload(&self, request_id: [u8; 16]) -> Vec<u8> {
+        ccsd_protocol::Frame {
+            request_id,
+            message: ccsd_protocol::Message::ActivationReceipt(self.to_wire()),
+        }
+        .encode_payload()
+    }
 }
 
 /// The CCSD-controlled receipt signing identity.

@@ -2008,6 +2008,7 @@ dependencies = [
  "anomaly",
  "anyhow",
  "base64 0.23.1",
+ "ccsd-protocol",
  "chrono",
  "clap",
  "criterion",

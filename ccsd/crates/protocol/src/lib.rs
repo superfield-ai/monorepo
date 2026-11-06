@@ -56,6 +56,7 @@
 //! | 61, 62  | `AuthorizeDbConnection`, `DbConnectionAuthorized` | broker → daemon, daemon → broker |
 //! | 63      | `ReauthorizeDbConnection` (answered by `ProxyRequestAuthorized`) | broker → daemon |
 //! | 64      | `EndDbConnection` (answered by `ControlOk`) | broker → daemon |
+//! | 66      | `ActivationReceipt` (carried to fastenv, never sent to the daemon) | CCSD → runtime |
 //! | 126     | `RuntimeRefused` (a runtime refusal with its code and reason) | daemon → client |
 //!
 //! Static secret messages, added 6 November 2026 for the owner decision
@@ -86,6 +87,21 @@
 //! body is `[session_id, connection_hash, incarnation_id, observed_at]`.
 //! `EndDbConnection` body is `[session_id, connection_hash]`. The secret field
 //! is [`SecretBytes`].
+//!
+//! The activation receipt, added 6 November 2026 (decided from canon: runtime
+//! chapter 7 says the receipt "is a new typed credential-protocol message, not
+//! general-purpose use of today's `KeySign`"). It takes the next free type
+//! number, 66, because 65 is `OperatorSessionBind`. It is a new type in
+//! version 1, so the version stays 1. Body is `[issuer_id, key_epoch,
+//! audience, domain, deployment, service_id, generation, incarnation_id,
+//! digest, nonce, session_id, policy_epoch, issued_at, expires_at,
+//! signature]`, the fields of `ccsd_core::binding::ReceiptBody` in their
+//! signing order, then the 64-byte ES256 `r || s` signature over
+//! `ccsd-activation-receipt-v1\0` and the body's length-prefixed encoding.
+//! CCSD's lifecycle watcher issues it. The runtime that releases the
+//! workload's barrier verifies it: fastenv carries this frame's payload on its
+//! version 1 wire (`present_receipt`, `crates/fastenv/docs/service-seam.md`).
+//! The CCSD daemon never accepts it as a request (`UnexpectedMessage`).
 //!
 //! The key messages serve proof of possession. `KeyCreate` makes an ECDSA
 //! P-256 key owned by the creating peer's UID and answers `KeyInfo`. `KeyInspect`
@@ -201,6 +217,7 @@ pub mod message_type {
     pub const DB_CONNECTION_AUTHORIZED: u64 = 62;
     pub const REAUTHORIZE_DB_CONNECTION: u64 = 63;
     pub const END_DB_CONNECTION: u64 = 64;
+    pub const ACTIVATION_RECEIPT: u64 = 66;
     pub const RUNTIME_REFUSED: u64 = 126;
     pub const ERROR: u64 = 127;
 }
@@ -498,6 +515,11 @@ pub enum Message {
         session_id: [u8; 16],
         connection_hash: [u8; 32],
     },
+    /// A CCSD activation receipt (runtime chapter 7, step 5): CCSD bound a
+    /// session to this exact prepared incarnation. The runtime verifies and
+    /// consumes it before it releases the workload's barrier. Never a request
+    /// to the daemon.
+    ActivationReceipt(ActivationReceipt),
     /// The runtime refused a control request; carries its refusal code and reason.
     RuntimeRefused { code: u16, reason: String },
     /// A protocol-level error.
@@ -547,10 +569,33 @@ impl Message {
             Self::DbConnectionAuthorized { .. } => message_type::DB_CONNECTION_AUTHORIZED,
             Self::ReauthorizeDbConnection { .. } => message_type::REAUTHORIZE_DB_CONNECTION,
             Self::EndDbConnection { .. } => message_type::END_DB_CONNECTION,
+            Self::ActivationReceipt(_) => message_type::ACTIVATION_RECEIPT,
             Self::RuntimeRefused { .. } => message_type::RUNTIME_REFUSED,
             Self::Error(_) => message_type::ERROR,
         }
     }
+}
+
+/// The typed activation receipt (message type 66). The fields are the signed
+/// body, in signing order, and the signature.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActivationReceipt {
+    pub issuer_id: [u8; 16],
+    pub key_epoch: u64,
+    pub audience: String,
+    pub domain: String,
+    pub deployment: String,
+    pub service_id: [u8; 16],
+    pub generation: u64,
+    pub incarnation_id: [u8; 16],
+    pub digest: [u8; 32],
+    pub nonce: [u8; 16],
+    pub session_id: [u8; 16],
+    pub policy_epoch: u64,
+    pub issued_at: u64,
+    pub expires_at: u64,
+    /// ES256 `r || s`, low S.
+    pub signature: [u8; SIGNATURE_LEN],
 }
 
 /// One protocol frame.
@@ -944,6 +989,23 @@ impl Frame {
             } => Value::Array(vec![
                 Value::Bytes(session_id.to_vec()),
                 Value::Bytes(connection_hash.to_vec()),
+            ]),
+            Message::ActivationReceipt(r) => Value::Array(vec![
+                Value::Bytes(r.issuer_id.to_vec()),
+                Value::Integer(r.key_epoch.into()),
+                Value::Text(r.audience.clone()),
+                Value::Text(r.domain.clone()),
+                Value::Text(r.deployment.clone()),
+                Value::Bytes(r.service_id.to_vec()),
+                Value::Integer(r.generation.into()),
+                Value::Bytes(r.incarnation_id.to_vec()),
+                Value::Bytes(r.digest.to_vec()),
+                Value::Bytes(r.nonce.to_vec()),
+                Value::Bytes(r.session_id.to_vec()),
+                Value::Integer(r.policy_epoch.into()),
+                Value::Integer(r.issued_at.into()),
+                Value::Integer(r.expires_at.into()),
+                Value::Bytes(r.signature.to_vec()),
             ]),
             Message::RuntimeRefused { code, reason } => Value::Array(vec![
                 Value::Integer((*code as u64).into()),
@@ -1430,6 +1492,28 @@ impl Frame {
                     session_id: fixed(sid_v)?,
                     connection_hash: fixed(hash_v)?,
                 }
+            }
+            message_type::ACTIVATION_RECEIPT => {
+                let [iss, kep, aud, dom, dep, srv, gen, inc, dig, non, sid, pep, iat, exp, sig] =
+                    array_n(body)?;
+                let uint = |v: &Value, what: &'static str| as_u64(v).ok_or(DecodeError::Shape(what));
+                Message::ActivationReceipt(ActivationReceipt {
+                    issuer_id: fixed(iss)?,
+                    key_epoch: uint(&kep, "key_epoch is not a uint")?,
+                    audience: text_val(aud)?,
+                    domain: text_val(dom)?,
+                    deployment: text_val(dep)?,
+                    service_id: fixed(srv)?,
+                    generation: uint(&gen, "generation is not a uint")?,
+                    incarnation_id: fixed(inc)?,
+                    digest: fixed(dig)?,
+                    nonce: fixed(non)?,
+                    session_id: fixed(sid)?,
+                    policy_epoch: uint(&pep, "policy_epoch is not a uint")?,
+                    issued_at: uint(&iat, "issued_at is not a uint")?,
+                    expires_at: uint(&exp, "expires_at is not a uint")?,
+                    signature: fixed(sig)?,
+                })
             }
             message_type::RUNTIME_REFUSED => {
                 let [code_v, reason_v] = pair(body)?;
@@ -2162,6 +2246,89 @@ mod tests {
         ));
         assert!(matches!(
             Frame::decode_payload(&wide),
+            Err(DecodeError::Shape(_))
+        ));
+    }
+
+    fn receipt() -> ActivationReceipt {
+        ActivationReceipt {
+            issuer_id: [7; 16],
+            key_epoch: 3,
+            audience: "fastenv-native@host-1".into(),
+            domain: "domain-a".into(),
+            deployment: "shop".into(),
+            service_id: [1; 16],
+            generation: 1,
+            incarnation_id: [2; 16],
+            digest: [4; 32],
+            nonce: [3; 16],
+            session_id: [5; 16],
+            policy_epoch: 9,
+            issued_at: 100,
+            expires_at: 115,
+            signature: [6; SIGNATURE_LEN],
+        }
+    }
+
+    #[test]
+    fn the_activation_receipt_is_typed_message_66_and_round_trips() {
+        let message = Message::ActivationReceipt(receipt());
+        // 65 is `OperatorSessionBind`. The receipt takes the next free number.
+        assert_eq!(message.message_type(), 66);
+        assert_eq!(message_type::ACTIVATION_RECEIPT, 66);
+        let frame = Frame {
+            request_id: rid(),
+            message,
+        };
+        assert_eq!(Frame::decode_payload(&frame.encode_payload()), Ok(frame));
+        assert_eq!(VERSION, 1);
+    }
+
+    #[test]
+    fn a_receipt_with_a_missing_field_or_a_short_signature_is_malformed() {
+        let full = |sig: Vec<u8>| {
+            vec![
+                Value::Bytes(vec![7; 16]),
+                Value::Integer(3.into()),
+                Value::Text("aud".into()),
+                Value::Text("dom".into()),
+                Value::Text("dep".into()),
+                Value::Bytes(vec![1; 16]),
+                Value::Integer(1.into()),
+                Value::Bytes(vec![2; 16]),
+                Value::Bytes(vec![4; 32]),
+                Value::Bytes(vec![3; 16]),
+                Value::Bytes(vec![5; 16]),
+                Value::Integer(9.into()),
+                Value::Integer(100.into()),
+                Value::Integer(115.into()),
+                Value::Bytes(sig),
+            ]
+        };
+        let ok = payload(&frame_value(
+            1,
+            message_type::ACTIVATION_RECEIPT,
+            Value::Array(full(vec![6; SIGNATURE_LEN])),
+        ));
+        assert!(Frame::decode_payload(&ok).is_ok());
+        let short = payload(&frame_value(
+            1,
+            message_type::ACTIVATION_RECEIPT,
+            Value::Array(full(vec![6; SIGNATURE_LEN - 1])),
+        ));
+        assert!(matches!(
+            Frame::decode_payload(&short),
+            Err(DecodeError::Shape(_))
+        ));
+        let mut fewer = full(vec![6; SIGNATURE_LEN]);
+        fewer.remove(10);
+        let missing = payload(&frame_value(
+            1,
+            message_type::ACTIVATION_RECEIPT,
+            Value::Array(fewer),
+        ));
+        assert!(matches!(
+            Frame::decode_payload(&missing),
             Err(DecodeError::Shape(_))
         ));
     }
