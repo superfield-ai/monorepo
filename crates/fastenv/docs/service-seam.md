@@ -1807,11 +1807,11 @@ Evidence is `crates/fastenv/tests/wire_connection_lifetime.rs`, grant evidence
 from an unprotected developer host, advisory. Each test prints `not run:` with
 the throwaway refusal's name where the host allows no throwaway server.
 
-| Case                                                                         | What it asserts                                                                                                                                                                         |
-| ---------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Case                                                                         | What it asserts                                                                                                                                                                                                     |
+| ---------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `a_job_outlives_the_connection_that_prepared_it_and_ends_at_its_stop`        | One connection creates, prepares and activates a real job and closes; the job is alive, and a second connection sees it `running`, stops it (the process is gone, the cgroup empty) and removes it (no cgroup left) |
-| `a_job_still_ends_when_its_server_dies`                                      | A restart of the server ends a job the old server started, after the connection that started it had already closed                                                                    |
-| `defeat_a_job_launched_from_the_connection_thread_dies_with_that_connection` | `wire_server::Defeat::LaunchOnConnectionThread` starts fastenv-ns from the connection's thread again: the job dies when that connection closes                                         |
+| `a_job_still_ends_when_its_server_dies`                                      | A restart of the server ends a job the old server started, after the connection that started it had already closed                                                                                                  |
+| `defeat_a_job_launched_from_the_connection_thread_dies_with_that_connection` | `wire_server::Defeat::LaunchOnConnectionThread` starts fastenv-ns from the connection's thread again: the job dies when that connection closes                                                                      |
 
 The identity line client (`crates/fastenv/src/bin/fastenv-line-client.rs`) no
 longer keeps a connection open per job: every line it sends goes on a fresh
