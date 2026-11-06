@@ -36,7 +36,10 @@ fastenv = ["anomaly"]
 # Platform is Melt's first customer. It may link Melt crates, never the other way round.
 # Its Stage 5 acceptance tests draw a generated surface through the Alpine client of Melt's reference web app, and
 # serve it from studio's chord-server-rs (feature platform-demo-on-web-reference). Dev-dependencies only.
-platform = ["melt", "wham", "studio"]
+# Its deploy harness runs CCSD core and the real CCSD Postgres broker in the test process through melt-cli's shared
+# test support, as melt-cli's own deploy tests do, so each deployed workload reaches Postgres through its own broker
+# (feature platform-db-password-via-ccsd-broker). ccsd-core is a dev-dependency only: no Platform binary links CCSD.
+platform = ["melt", "wham", "studio", "ccsd"]
 # core is the workspace root and any older Forge crate. The sf-* appliance crates were removed on 2 November 2026,
 # so no crate under crates/ maps to core now. The row stays for the root manifest.
 core = ["fastenv", "nexum", "sharp", "melt"]

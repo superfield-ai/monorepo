@@ -44,14 +44,14 @@ fn image(h: &Host) -> Digest {
 }
 
 /// The seed job. It runs before any edge starts, so the schema exists first.
-fn seed(h: &Host, image: &Digest, admin: &std::path::Path) -> String {
-    h.seed_job(image, admin)
+fn seed(h: &Host, image: &Digest) -> String {
+    h.seed_job(image)
 }
 
 /// The price file a test loads, as the `prices` job, before its edge starts.
-fn prices_job(h: &Host, image: &Digest, admin: &std::path::Path, prices_json: &str) -> String {
+fn prices_job(h: &Host, image: &Digest, prices_json: &str) -> String {
     let prices = h.secret("prices.json", prices_json);
-    h.prices_job(image, admin, &prices)
+    h.prices_job(image, &prices)
 }
 
 /// Deploy `spec`, and fail with melt's words when it does not come up healthy.
@@ -65,11 +65,7 @@ fn deploy_ok(h: &Host, spec: &str) {
 fn criterion_1_a_new_user_claims_gets_a_billing_decision_chats_with_dave_and_pushes_on_the_deployed_edge(
 ) {
     let h = Host::new_tls();
-    let Secrets {
-        admin,
-        token,
-        app_password,
-    } = init_host(&h);
+    let Secrets { token } = init_host(&h);
     let image = image(&h);
     let fake = FakeProvider::start();
     let dave_key = h.secret("dave-key", "stage3-fake-provider-key");
@@ -84,7 +80,6 @@ fn criterion_1_a_new_user_claims_gets_a_billing_decision_chats_with_dave_and_pus
         "platform",
         h.edge_port,
         &image,
-        &app_password,
         &token,
         &journey::dave_env(&fake.base_url),
         &[("dave-key", &dave_key)],
@@ -94,8 +89,8 @@ fn criterion_1_a_new_user_claims_gets_a_billing_decision_chats_with_dave_and_pus
         "platform-journey",
         &format!(
             "{}{}",
-            seed(&h, &image, &admin),
-            prices_job(&h, &image, &admin, journey::PRICES_JSON)
+            seed(&h, &image),
+            prices_job(&h, &image, journey::PRICES_JSON)
         ),
         &[edge],
     );
@@ -113,11 +108,7 @@ fn criterion_1_a_new_user_claims_gets_a_billing_decision_chats_with_dave_and_pus
 #[test]
 fn criterion_1_the_signed_sf_cli_claims_and_recovers_an_address_on_the_deployed_edge() {
     let h = Host::new_tls();
-    let Secrets {
-        admin,
-        token,
-        app_password,
-    } = init_host(&h);
+    let Secrets { token } = init_host(&h);
     let image = image(&h);
 
     // The release the pairing document names is a directory in the data volume, which the edge serves.
@@ -131,12 +122,11 @@ fn criterion_1_the_signed_sf_cli_claims_and_recovers_an_address_on_the_deployed_
         "platform",
         h.edge_port,
         &image,
-        &app_password,
         &token,
         "      PLATFORM_CLI_RELEASE_DIR: /data/cli-release\n",
         &[],
     );
-    let spec = h.spec("platform-m1", &seed(&h, &image, &admin), &[edge]);
+    let spec = h.spec("platform-m1", &seed(&h, &image), &[edge]);
     deploy_ok(&h, &spec);
     let (state, _, current) = h.service(&spec, "platform");
     assert_eq!(
@@ -151,14 +141,10 @@ fn criterion_1_the_signed_sf_cli_claims_and_recovers_an_address_on_the_deployed_
 #[test]
 fn criterion_2_two_tenants_reach_only_their_own_repositories_on_the_deployed_edge() {
     let h = Host::new_tls();
-    let Secrets {
-        admin,
-        token,
-        app_password,
-    } = init_host(&h);
+    let Secrets { token } = init_host(&h);
     let image = image(&h);
-    let edge = h.edge(&image, &app_password, &token, "");
-    let spec = h.spec("platform-tenants", &seed(&h, &image, &admin), &[edge]);
+    let edge = h.edge(&image, &token, "");
+    let spec = h.spec("platform-tenants", &seed(&h, &image), &[edge]);
     deploy_ok(&h, &spec);
     let target = h.target("platform", h.edge_port, &image);
     tenants::cross_tenant_denial(&target, &sf_binary(), &h.scratch);
@@ -168,22 +154,18 @@ fn criterion_2_two_tenants_reach_only_their_own_repositories_on_the_deployed_edg
 #[test]
 fn criterion_3_replayed_usage_charges_once_on_the_deployed_edge() {
     let h = Host::new_tls();
-    let Secrets {
-        admin,
-        token,
-        app_password,
-    } = init_host(&h);
+    let Secrets { token } = init_host(&h);
     let image = image(&h);
 
     // The schema and the prices must exist before any usage is queued. Melt deploys no job without a service,
     // so the first deploy runs the seed and the prices jobs with the edge, and the edge is stopped at once.
-    let schema_edge = h.edge(&image, &app_password, &token, "");
+    let schema_edge = h.edge(&image, &token, "");
     let schema = h.spec(
         "platform-schema",
         &format!(
             "{}{}",
-            seed(&h, &image, &admin),
-            prices_job(&h, &image, &admin, redelivery::PRICES_JSON)
+            seed(&h, &image),
+            prices_job(&h, &image, redelivery::PRICES_JSON)
         ),
         &[schema_edge],
     );
@@ -198,7 +180,6 @@ fn criterion_3_replayed_usage_charges_once_on_the_deployed_edge() {
             "platform",
             h.edge_port,
             &image,
-            &app_password,
             &token,
             "      PLATFORM_QUEUE_SWEEP_SECS: '1'\n",
             &[],
@@ -212,16 +193,12 @@ fn criterion_3_replayed_usage_charges_once_on_the_deployed_edge() {
 #[test]
 fn criterion_4_a_restore_from_backup_serves_the_refs_on_the_deployed_edge() {
     let h = Host::new_tls();
-    let Secrets {
-        admin,
-        token,
-        app_password,
-    } = init_host(&h);
+    let Secrets { token } = init_host(&h);
     let image = image(&h);
-    let edge = h.edge(&image, &app_password, &token, "");
+    let edge = h.edge(&image, &token, "");
     let spec = h.spec(
         "platform-restore",
-        &seed(&h, &image, &admin),
+        &seed(&h, &image),
         std::slice::from_ref(&edge),
     );
     deploy_ok(&h, &spec);
@@ -240,15 +217,7 @@ fn criterion_4_a_restore_from_backup_serves_the_refs_on_the_deployed_edge() {
         &scratch,
         &mut |fresh: &std::path::Path| {
             copy_tree(fresh, &h.data_volume("platform-restored"));
-            let second = h.edge_named(
-                "platform-restored",
-                restored_port,
-                &image,
-                &app_password,
-                &token,
-                "",
-                &[],
-            );
+            let second = h.edge_named("platform-restored", restored_port, &image, &token, "", &[]);
             let both = h.spec("platform-restore", "", &[edge.clone(), second]);
             deploy_ok(&h, &both);
             let target = h.target("platform-restored", restored_port, &image);

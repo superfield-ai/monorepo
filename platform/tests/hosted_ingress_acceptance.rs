@@ -32,19 +32,15 @@ fn the_deployed_edge_serves_tls_and_refuses_a_client_that_does_not_trust_it() {
     let h = Host::new_tls();
     let work = h.dir.join("work");
     fs::create_dir_all(&work).unwrap();
-    let Secrets {
-        admin,
-        token,
-        app_password,
-    } = init_host(&h);
+    let Secrets { token } = init_host(&h);
 
     // The release: a seed job, then the TLS edge. The edge's health check is a TCP connect, since it does not
     // speak TLS, and the probe's own deadline still applies.
     let image: Digest = write_image(&h.layout, &platform_image("1")).digest;
     let spec = h.spec(
         "platform-1",
-        &h.seed_job(&image, &admin),
-        &[h.edge(&image, &app_password, &token, "")],
+        &h.seed_job(&image),
+        &[h.edge(&image, &token, "")],
     );
     let run = h.deploy(&spec);
     assert_eq!(run.code, 0, "{}", run.text);

@@ -83,6 +83,11 @@ melt-flow = { path = "../melt/crates/melt-flow" }
 # The deploy test builds a Platform OCI image layout the way melt-runtime's launcher tests build theirs.
 flate2 = "1"
 tar = "0.4"
+# Tests only (feature platform-db-password-via-ccsd-broker): the deploy harness (`tests/common/deployed.rs`) runs a
+# real CCSD core behind its daemon socket and the real CCSD Postgres broker in the test process, through melt-cli's
+# shared test support (`melt/crates/melt-cli/tests/support_ccsd`), so every deployed Platform workload reaches
+# Postgres through its own broker. No Platform binary links a CCSD crate.
+ccsd-core = { path = "../ccsd/crates/core" }
 # The pkt-line encoder, so unit tests build Git requests and reports.
 gix-packetline = { version = "0.21.4", features = ["blocking-io"] }
 

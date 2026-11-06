@@ -32,11 +32,10 @@ jobs: # one-shot workloads, run in order before any service changes, unless `aft
     image: registry.example/platform:1@sha256:<64 hex>
     layout: /srv/images/platform # optional: import from an OCI layout instead of pulling
     args: [seed]
-    env: { PLATFORM_DB_USER: postgres }
     user: "10001:10001"
     network: host # private (the default), host, or bridge (root tier only)
     timeout_secs: 120
-    secrets: { admin-password: /etc/melt/admin.password }
+    database: { role: postgres, name: superfield_app, endpoint: /var/lib/ccsd/app/pg/seed, socket: 5432 }
 services: # rolled out in order
   - name: platform
     image: registry.example/platform:1@sha256:<64 hex>
@@ -44,6 +43,7 @@ services: # rolled out in order
     network: host
     env: { PLATFORM_TOKEN_FILE: /run/secrets/token }
     secrets: { token: /etc/melt/platform.token }
+    database: { role: app_rw, name: superfield_app, endpoint: /var/lib/ccsd/app/pg/server, socket: 5432 }
     volumes: { data: /data }
     limits: { memory_mb: 512, pids: 256, cpu_millis: 1000 }
     read_only_root: true # the default
@@ -54,7 +54,7 @@ services: # rolled out in order
 - An image is named `name@sha256:<digest>`. A tag alone is refused. The tag is a label for people. A pull never sends it.
 - A service needs a health check, `http` (a 2xx answer), `tcp` (a connect), or `pg` (a real Postgres login). A `pg` check names `user`, `database`, and `password_secret`, which must name a mounted secret; a server that still answers `57P03` "starting up" or rejects the credential is not healthy. A job has none. It succeeds by exiting 0 within `timeout_secs` (600 by default).
 - A secret is a host file. An unscaled service keeps this file-mount model. A scaled worker replica holds no secret file: its queue API credential reaches it through its own melt-cred lease socket ("Replica credentials"), and a scaled service that names `secrets` is refused. The service sees it as `/run/secrets/<name>`, on a read-only mount of its own directory. Other services never see it. `melt deploy` copies each secret to `<root>/secrets/<service>/`, mode 0400 and owned by the service's numeric user, and mounts that directory. A service that owns secrets or volumes needs a numeric `user` (`uid` or `uid:gid`), so the host files can be given to it.
-- A variable whose name ends in `PASSWORD`, `PASSWD`, `TOKEN`, `SECRET`, `PRIVATE_KEY`, `API_KEY`, or `MASTER_KEY` is refused in `env`. A secret never travels in an environment variable. A `_FILE` variable names the path of a mounted secret, and the program reads it. Platform reads `PLATFORM_TOKEN_FILE` and `PLATFORM_DB_PASSWORD_FILE`. Postgres reads `POSTGRES_PASSWORD_FILE`. A database password is never a file: `MELT_DB_PASSWORD_FILE` is refused by name, and a workload names its database in a `database` block instead ("Database passwords").
+- A variable whose name ends in `PASSWORD`, `PASSWD`, `TOKEN`, `SECRET`, `PRIVATE_KEY`, `API_KEY`, or `MASTER_KEY` is refused in `env`. A secret never travels in an environment variable. A `_FILE` variable names the path of a mounted secret, and the program reads it. Platform reads `PLATFORM_TOKEN_FILE`. Postgres reads `POSTGRES_PASSWORD_FILE`. A database password is never a file: `MELT_DB_PASSWORD_FILE` is refused by name, and a workload names its database in a `database` block instead ("Database passwords").
 - A volume is a host directory at `<root>/volumes/<service>/<name>`, read-write, mode 0700, owned by the service's user. It survives every release.
 - `entrypoint: [program, ..]` replaces the image's entrypoint, as `docker run --entrypoint` does. The image's own command is then dropped unless `args` is given, because it was written for the image's entrypoint. On the unprivileged tier the program runs with the image's own loader and libraries, like every program of the image (`docs/design/runtime-unprivileged.md`). A changed `entrypoint` changes the fingerprint. A workload without one keeps the fingerprint it had before the field existed.
 - `network: bridge` puts the workload on the runtime root's bridge (`docs/design/runtime.md`, "Bridge network"). `peers: [<name>, ..]` names the other jobs and services of the same spec it may reach. A link is both ways, so a database that names nobody is still reached by the api that names it, and a workload that neither names nor is named by the database cannot reach it, by name or by address. The host has no route into the bridge. `peers` is refused on any other network, and a peer that is not a job or service of the spec, the workload's own name, or a name listed twice is refused by name. The root tier alone makes a bridge: on any other tier a spec that names `network: bridge` fails the run before an image is fetched, a job runs, or a service is stopped, with `network: bridge needs the root tier` and the names of the bridged workloads. A workload that names neither field keeps the fingerprint it had before they existed. Naming either one changes it.
@@ -212,7 +212,7 @@ The workload connects with no password. The broker reads the workload's kernel U
 
 **What the operator still does by hand.** CCSD has no command-line tool that applies a policy or binds a session, and its daemon does not start or supervise a broker (ccsd ADR 0013, "Not implemented"). So the operator applies the policy, binds a session for each workload, and starts `ccsd-pg-broker` on each endpoint before `melt deploy`. A bound session lasts at most 60 seconds unless renewed, and nothing renews it until CCSD's lifecycle watcher does. So a broker serves a long-running service for that long only, today.
 
-**The one password file left.** The Postgres server's own admin password, which the `initdb` job reads with `--pwfile` and a `pg` health check reads through `password_secret`. It belongs to the database server, not to an app workload. Platform still reads `PLATFORM_DB_PASSWORD_FILE`, Platform's own setting. Moving Platform to the broker is Platform's own change, and its deploy test harness sets an interim password for `app_rw` until then.
+**The one password file left.** The Postgres server's own admin password, which the `initdb` job reads with `--pwfile` and a `pg` health check reads through `password_secret`. It belongs to the database server, not to an app workload. Platform reads its database settings through melt-pg and reaches Postgres through its broker, and its deploy test harness keeps no password file (feature `platform-db-password-via-ccsd-broker`, `platform/docs/architecture.md`, "Running Platform on a host").
 
 | Request | Outcome | Evidence |
 | --- | --- | --- |
