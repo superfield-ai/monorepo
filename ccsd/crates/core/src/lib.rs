@@ -37,6 +37,7 @@ pub mod broker_supervisor;
 pub mod codec;
 pub mod daemon;
 pub mod fastenv_source;
+pub mod fastenv_token;
 pub mod fastenv_watch;
 pub mod journal;
 pub mod keys;

@@ -36,6 +36,7 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
+use std::sync::RwLock;
 use std::time::Duration;
 
 use serde_json::{json, Value};
@@ -60,9 +61,15 @@ pub enum PresentFault {
 }
 
 /// A read-only connection to one fastenv version 1 server.
+///
+/// The token can be replaced while the source is in use
+/// ([`FastenvSource::set_token`]): fastenv's watcher token ends within 60
+/// minutes, so the daemon adopts the operator's next one
+/// (`crate::fastenv_watch`, feature `ccsd-refreshes-fastenv-token-end-to-end`).
+/// With no token every call is `Unavailable` and nothing is sent.
 pub struct FastenvSource {
     socket: PathBuf,
-    token: String,
+    token: RwLock<Option<zeroize::Zeroizing<String>>>,
     clock: Clock,
 }
 
@@ -70,18 +77,69 @@ impl FastenvSource {
     pub fn new(socket: PathBuf, token: String, clock: Clock) -> Self {
         Self {
             socket,
-            token,
+            token: RwLock::new(Some(zeroize::Zeroizing::new(token))),
             clock,
         }
     }
 
-    fn call(&self, mut line: Value) -> Result<Value, SourceError> {
+    /// A source with no token yet: every call is `Unavailable` until
+    /// [`Self::set_token`].
+    pub fn without_token(socket: PathBuf, clock: Clock) -> Self {
+        Self {
+            socket,
+            token: RwLock::new(None),
+            clock,
+        }
+    }
+
+    /// Replaces the token every later call presents.
+    pub fn set_token(&self, token: String) {
+        *self.token.write().unwrap_or_else(|e| e.into_inner()) =
+            Some(zeroize::Zeroizing::new(token));
+    }
+
+    /// Whether the source holds a token.
+    pub fn has_token(&self) -> bool {
+        self.token
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+    }
+
+    /// Asks fastenv whether it admits `token` from this process, with one
+    /// `attest_snapshot`, without adopting it. `Err` carries fastenv's refusal
+    /// reason, or `unavailable`. fastenv binds a token to the process it was
+    /// issued to, so a token issued to another process is refused here.
+    pub fn probe(&self, token: &str) -> Result<(), String> {
+        match self.call_with(token, json!({"query": "attest_snapshot"})) {
+            Err(_) => Err("unavailable".into()),
+            Ok(v) if v["ok"] == json!(true) => Ok(()),
+            Ok(v) => Err(v["error"]["refusal"]["reason"]
+                .as_str()
+                .or_else(|| v["error"]["message"].as_str())
+                .or_else(|| v["error"]["kind"].as_str())
+                .unwrap_or("refused")
+                .to_owned()),
+        }
+    }
+
+    fn call(&self, line: Value) -> Result<Value, SourceError> {
+        let token = self
+            .token
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .ok_or(SourceError::Unavailable)?;
+        self.call_with(&token, line)
+    }
+
+    fn call_with(&self, token: &str, mut line: Value) -> Result<Value, SourceError> {
         let s = UnixStream::connect(&self.socket).map_err(|_| SourceError::Unavailable)?;
         s.set_read_timeout(Some(CALL_TIMEOUT))
             .and_then(|()| s.set_write_timeout(Some(CALL_TIMEOUT)))
             .map_err(|_| SourceError::Unavailable)?;
         line["protocol"] = json!(1);
-        line["token"] = Value::String(self.token.clone());
+        line["token"] = Value::String(token.to_owned());
         let mut w = s.try_clone().map_err(|_| SourceError::Unavailable)?;
         writeln!(w, "{line}").map_err(|_| SourceError::Unavailable)?;
         let mut out = String::new();
