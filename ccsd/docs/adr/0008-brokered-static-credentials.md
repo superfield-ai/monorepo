@@ -26,7 +26,9 @@ A Tier 1 secret may be `static`. Its production use is the **brokered-static** d
 
 Guardrail 1 is unchanged: the guard receives no root key. The broker is a trusted service with an explicit compromise consequence, as ADR 0002 already states for derivative brokers. The blast radius of a compromised static-key broker is every static key released to it during its sessions, usable until each is rotated, plus any further brokered requests within its sessions' budgets.
 
-Production policy may not select a guard-side delivery (`fd`, `memfd`, environment) for a `static` secret; those remain the development-only Tier 0 fallback with `weak_path=true`. Core refuses to shorten or relabel the provider's lifetime for a `static` secret: `provider_expires_at` is recorded as `none` and displayed as such.
+Production policy may not select a guard-side delivery (`fd`, `memfd`, environment) for a `static` secret; those remain the development-only Tier 0 fallback with `weak_path=true`.
+
+Owner decision, 6 November 2026, in the owner's words: "ideally we always use brokers. CCSD users have the option of having an environment variable be set up in the container, but that is a lower security option." Brokers stay the default. The environment option is the `Environment` delivery mode of [ADR 0012](0012-released-static-secrets.md), "Environment delivery": CCSD sets the variable at the authorized workload's activation, only under a policy rule that names the mode, at Tier 0 with `weak_path`. It does not change the production rule above. Core refuses to shorten or relabel the provider's lifetime for a `static` secret: `provider_expires_at` is recorded as `none` and displayed as such.
 
 ## Consequences and alternatives
 

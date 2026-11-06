@@ -81,13 +81,28 @@ pub const ORDER_FD: i32 = 5;
 /// EOF, ends the job before it runs any image code.
 pub const BARRIER_RELEASE: u8 = b'A';
 
+/// The byte that releases a held job and hands it environment variables to exec with
+/// (`ccsd-env-delivery-opt-in`, runtime-architecture chapter 7, "Environment delivery, the
+/// lower-security opt-in"). It is followed by a 4-byte big-endian length, at most
+/// [`RELEASE_ENV_MAX`], then that many bytes: `NAME=VALUE` entries, each ending in a NUL. The
+/// variables exist only from the release on: nothing before the barrier holds them, and the held
+/// process reads them only after the daemon verified and consumed the activation receipt.
+pub const BARRIER_RELEASE_ENV: u8 = b'E';
+
+/// Longest environment block a release may carry, in bytes.
+pub const RELEASE_ENV_MAX: usize = 16 * 1024;
+
+/// Most environment pointers a released job execs with: its own environment plus the released
+/// entries. A job whose environment would exceed it is not released.
+pub const RELEASE_ENV_MAX_PTRS: usize = 1024;
+
 /// The line a held job writes on the status fd once its sandbox is installed.
 pub const PREPARED_LINE: &str = "prepared";
 
 /// What `fastenv-ns features` prints: the launcher protocol this build speaks.
 /// A launcher installed before the barrier prints its usage instead.
 pub const FEATURES: &str =
-    "barrier map-user nest-scope nest-narrow relay pinned-root relay-datagram";
+    "barrier map-user nest-scope nest-narrow relay pinned-root relay-datagram release-env";
 
 /// The last errno of the calling thread.
 pub fn errno() -> i32 {
@@ -1365,6 +1380,161 @@ pub fn hold_at_barrier(status_fd: i32) -> Result<(), Failure> {
     }
 }
 
+/// Read exactly `buf.len()` bytes from BARRIER_FD. EOF before the end is ECANCELED.
+fn read_barrier_exact(buf: &mut [u8]) -> Result<(), Failure> {
+    let mut at = 0;
+    while at < buf.len() {
+        // SAFETY: reading into the unread tail of a valid buffer.
+        let n = unsafe { libc::read(BARRIER_FD, buf[at..].as_mut_ptr().cast(), buf.len() - at) };
+        if n < 0 && errno() == libc::EINTR {
+            continue;
+        }
+        if n < 0 {
+            return Err((Step::Barrier, errno()));
+        }
+        if n == 0 {
+            return Err((Step::Barrier, libc::ECANCELED));
+        }
+        at += n as usize;
+    }
+    Ok(())
+}
+
+/// Whether `block` is a well-formed release environment: one or more `NAME=VALUE` entries, each
+/// ending in a NUL, each name non-empty and made of `[A-Za-z0-9_]` only. Allocates nothing.
+pub fn release_env_well_formed(block: &[u8]) -> bool {
+    if block.is_empty() || block[block.len() - 1] != 0 {
+        return false;
+    }
+    for entry in block[..block.len() - 1].split(|b| *b == 0) {
+        let Some(eq) = entry.iter().position(|b| *b == b'=') else {
+            return false;
+        };
+        if eq == 0
+            || !entry[..eq]
+                .iter()
+                .all(|b| b.is_ascii_alphanumeric() || *b == b'_')
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Hold at the prepare barrier as [`hold_at_barrier`] does, and also accept
+/// [`BARRIER_RELEASE_ENV`]: the release that carries environment variables. Returns how many bytes
+/// of `buf` hold the released environment block, zero for a plain release. A block that is too
+/// long, short or malformed is EPROTO and the job never runs. It allocates nothing, so a forked
+/// child of a multi-threaded process may call it.
+pub fn hold_at_barrier_env(
+    status_fd: i32,
+    buf: &mut [u8; RELEASE_ENV_MAX],
+) -> Result<usize, Failure> {
+    const LINE: &[u8] = b"prepared\n";
+    if status_fd >= 0 {
+        // SAFETY: LINE is a valid buffer. A failed write is not fatal, as in `hold_at_barrier`.
+        unsafe { libc::write(status_fd, LINE.as_ptr().cast(), LINE.len()) };
+    }
+    let mut byte = [0u8; 1];
+    let read = read_barrier_exact(&mut byte);
+    let out = read.and_then(|()| match byte[0] {
+        BARRIER_RELEASE => Ok(0),
+        BARRIER_RELEASE_ENV => {
+            let mut len = [0u8; 4];
+            read_barrier_exact(&mut len)?;
+            let n = u32::from_be_bytes(len) as usize;
+            if n == 0 || n > RELEASE_ENV_MAX {
+                return Err((Step::Barrier, libc::EPROTO));
+            }
+            read_barrier_exact(&mut buf[..n])?;
+            if !release_env_well_formed(&buf[..n]) {
+                return Err((Step::Barrier, libc::EPROTO));
+            }
+            Ok(n)
+        }
+        _ => Err((Step::Barrier, libc::EPROTO)),
+    });
+    // SAFETY: closing a descriptor this process owns.
+    unsafe { libc::close(BARRIER_FD) };
+    if out.is_err() {
+        buf.fill(0);
+    }
+    out
+}
+
+/// Exec `argv` (a NULL-terminated pointer list) with this process's environment and, when `len`
+/// is not zero, the released entries in `buf[..len]`, each of which replaces an inherited variable
+/// of the same name. Allocates nothing. Returns the errno of the failed exec, after it wiped `buf`.
+pub fn exec_with_release_env(
+    argv: &[*const libc::c_char],
+    buf: &mut [u8; RELEASE_ENV_MAX],
+    len: usize,
+) -> i32 {
+    if len == 0 {
+        // SAFETY: argv is NULL-terminated and points at live C strings.
+        unsafe { libc::execvp(argv[0], argv.as_ptr()) };
+        return errno();
+    }
+    let mut envp: [*const libc::c_char; RELEASE_ENV_MAX_PTRS + 1] =
+        [std::ptr::null(); RELEASE_ENV_MAX_PTRS + 1];
+    let mut n = 0;
+    let block = &buf[..len];
+    // The name of an inherited `NAME=VALUE` C string, without allocating.
+    let replaced = |entry: *const libc::c_char| -> bool {
+        // SAFETY: every environ entry is a NUL-terminated C string.
+        let e = unsafe { std::ffi::CStr::from_ptr(entry) }.to_bytes();
+        let Some(eq) = e.iter().position(|b| *b == b'=') else {
+            return false;
+        };
+        block[..len - 1]
+            .split(|b| *b == 0)
+            .any(|r| r.len() > eq && r[..eq] == e[..eq] && r[eq] == b'=')
+    };
+    extern "C" {
+        static environ: *const *const libc::c_char;
+    }
+    // SAFETY: environ is the process's NULL-terminated environment.
+    let mut p = unsafe { environ };
+    let mut overflow = false;
+    while !p.is_null() {
+        // SAFETY: p walks the NULL-terminated environ array.
+        let entry = unsafe { *p };
+        if entry.is_null() {
+            break;
+        }
+        if !replaced(entry) {
+            if n == RELEASE_ENV_MAX_PTRS {
+                overflow = true;
+                break;
+            }
+            envp[n] = entry;
+            n += 1;
+        }
+        p = unsafe { p.add(1) };
+    }
+    let mut start = 0;
+    for i in 0..len {
+        if block[i] == 0 {
+            if n == RELEASE_ENV_MAX_PTRS {
+                overflow = true;
+                break;
+            }
+            envp[n] = block[start..].as_ptr().cast();
+            n += 1;
+            start = i + 1;
+        }
+    }
+    let e = if overflow {
+        libc::E2BIG
+    } else {
+        // SAFETY: argv and envp are NULL-terminated arrays of live C strings.
+        unsafe { libc::execvpe(argv[0], argv.as_ptr(), envp.as_ptr()) };
+        errno()
+    };
+    buf.fill(0);
+    e
+}
+
 /// The job child: privilege drop, hygiene layers, the barrier if asked, then
 /// execve. Nothing runs between the barrier's release and the execve.
 fn exec_job(
@@ -1390,18 +1560,21 @@ fn exec_job(
     if let Err(f) = steps() {
         return f;
     }
+    let mut env_buf = [0u8; RELEASE_ENV_MAX];
+    let mut env_len = 0;
     if spec.barrier {
-        if let Err(f) = hold_at_barrier(status_fd) {
-            return f;
+        match hold_at_barrier_env(status_fd, &mut env_buf) {
+            Ok(n) => env_len = n,
+            Err(f) => return f,
         }
     }
     // Keep only stdio and the status fd, which closes on a successful exec.
     unsafe {
         libc::fcntl(STATUS_FD, libc::F_SETFD, libc::FD_CLOEXEC);
         libc::close_range(STATUS_FD as u32 + 1, u32::MAX, 0);
-        libc::execvp(ptrs[0], ptrs.as_ptr());
     }
-    (Step::Execve, errno())
+    let e = exec_with_release_env(&ptrs, &mut env_buf, env_len);
+    (Step::Execve, e)
 }
 
 /// What a nested scope adds to the top-level setup. All of it is absent for the legacy launch, so a
