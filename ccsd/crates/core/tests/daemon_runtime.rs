@@ -35,7 +35,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use bytes::BytesMut;
-use ccsd_core::audit::{Action as AuditAction, AuditRecord, OUTCOME_ALLOWED};
+use ccsd_core::audit::{
+    Action as AuditAction, AuditRecord, OUTCOME_ALLOWED, OUTCOME_ALLOWED_WEAK_PATH,
+};
 use ccsd_core::policy::{
     Action, Constraints, DeliveryMode, Mode, Policy, Rule, RuleKind, Selectors,
 };
@@ -936,7 +938,14 @@ fn the_real_daemon_stores_and_releases_a_static_secret_across_a_restart() {
     for (path, bytes) in files_under(store.path()) {
         assert!(!contains(&bytes, &value), "secret in {}", path.display());
     }
-    assert_eq!(allowed(store.path(), AuditAction::SecretRelease), 2);
+    // Both releases are audited as the weak path (ADR 0012).
+    let releases = audit(store.path())
+        .into_iter()
+        .filter(|r| {
+            r.action == AuditAction::SecretRelease as u8 && r.outcome == OUTCOME_ALLOWED_WEAK_PATH
+        })
+        .count();
+    assert_eq!(releases, 2);
 }
 
 #[test]
