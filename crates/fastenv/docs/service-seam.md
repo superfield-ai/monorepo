@@ -1845,10 +1845,10 @@ A case step that needs the same incarnation running after a restart is
 therefore `not covered`, never passed, and its reason keeps the assertions that
 held before it:
 
-| Case                                                    | What runs, and what is not covered                                                                                                                                                                                      |
-| ------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `retry-uncertain-exec-is-never-rerun`                   | The interrupted exec is listed, answers `unknown` across two restarts and ran once. The new exec on the same incarnation is not covered                                                                                 |
-| `recovery-death-at-every-durable-boundary`              | Each boundary whose retry is answered from the journal is checked in full. A boundary whose retry must run the exec anew is refused on `incarnation`, runs nothing, and is not covered                               |
+| Case                                                    | What runs, and what is not covered                                                                                                                                                                                          |
+| ------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `retry-uncertain-exec-is-never-rerun`                   | The interrupted exec is listed, answers `unknown` across two restarts and ran once. The new exec on the same incarnation is not covered                                                                                     |
+| `recovery-death-at-every-durable-boundary`              | Each boundary whose retry is answered from the journal is checked in full. A boundary whose retry must run the exec anew is refused on `incarnation`, runs nothing, and is not covered                                      |
 | `recovery-process-mount-pin-and-credential-inventories` | The restart half runs: after a restart every stored operation reads back, no removed incarnation's mount or process is revived, the service names no second incarnation. The adopted process pinned by pidfd is not covered |
 
 A harness whose `FaultControl::adoption` is `Ok` (the default) runs every step,
