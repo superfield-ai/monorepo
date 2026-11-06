@@ -30,6 +30,15 @@ libc = "0.2"
 # The bounded request-head reader reads framing fields with httparse, the same
 # import `crates/fastenv` uses ("Buy versus build", step 5). ccsd does not link fastenv.
 httparse = "1.10"
+# The Postgres static-key broker (pg_broker.rs, ADR 0013) encodes and parses
+# the upstream messages and runs SCRAM-SHA-256 with SASLprep through the bought
+# `postgres-protocol` codec, the one `melt-pg` already uses ("Buy versus
+# build", steps 1 and 5; melt/docs/deps.md). `bytes` and `fallible-iterator`
+# are the types of its API. Only the workload's startup packet is read here,
+# because the codec has no server-side parser for it.
+postgres-protocol = "0.6.12"
+bytes = "1"
+fallible-iterator = "0.2"
 
 [features]
 # Test-only. Adds the plaintext upstream override to `ProxyConfig`. Only this
