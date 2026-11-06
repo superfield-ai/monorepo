@@ -1380,3 +1380,20 @@ fn the_end_point_hash_follows_the_certificate_signature_hash() {
         .unwrap();
     assert_eq!(tls_server_end_point(cert.der()), None);
 }
+
+#[test]
+fn a_long_query_over_tls_is_cancelled_over_tls() {
+    let e = env();
+    *e.upstream_tls.borrow_mut() =
+        Some(UpstreamTls::new(testpg_roots(), PG_NAME, ChannelBindingMode::Require).unwrap());
+    let rt = e.stocked(me(), &upstream().to_string());
+    let session = e.bound(&rt, me());
+    let b = e.broker(&rt, session);
+    let mut c = Client::connect(&b.socket, &startup_params(&[])).unwrap();
+    let key = c.key.expect("the broker passes a cancel key");
+    c.start(LONG_QUERY);
+    wait_running(key.0);
+    cancel_through(&b.socket, key);
+    let err = c.error_within(Duration::from_secs(30)).expect("cancelled");
+    assert!(err.contains(CANCELLED), "{err}");
+}
