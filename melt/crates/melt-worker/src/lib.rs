@@ -11,7 +11,9 @@ pub mod transport;
 pub mod worker;
 
 pub use config::{PayloadRetry, WorkerConfig};
-pub use telemetry::{TelemetryBatch, TelemetryReceipt, WorkerLog, WorkerSpan};
+pub use telemetry::{
+    HandlerSpan, TaskTelemetry, TelemetryBatch, TelemetryReceipt, WorkerLog, WorkerSpan,
+};
 pub use transport::{
     DrainReply, FinishDrainReply, QuicControllerClient, QuicWorkerApi, WorkerRow, WorkerScope,
 };
