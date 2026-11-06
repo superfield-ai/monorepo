@@ -654,6 +654,35 @@ provider of `Native` kind exists. The `Docker` backend lists `local-app` and its
 report for that profile is `incomplete`, never `supported`, because four required
 cases have no code (see "Docker backend, as implemented"). Every run is advisory.
 
+`native-service` at grant tier, 6 November 2026 (feature `fastenv-native-service-profile-proven`). The
+`Native` provider ran the catalog at tier `grant` on an unprotected developer host (kernel 6.8.0-147-generic,
+x86_64), with the installed `/usr/local/libexec/fastenv/fastenv-ns` (features `barrier`, `relay`,
+`pinned-root`). The evidence is advisory, never protected-runner proof. The throwaway server advertises
+`native-worker` only, so the `native-service` run reports every positive case `refused, unsupported:
+profile:native-service`, and the `native-worker` run of the same server is the observation of the shared
+bodies (`tests/native_conformance.rs`). Four rows `native-service` requires cannot pass on this host, so the
+profile stays unadvertised and no server claims it:
+
+- `image-admission-at-native-and-ci-backends` is `not covered`: the host has no authorized registry descriptor
+  socket (no installed registry transport is named, and `throwaway::Integrations::images` is unset), so the
+  server's own registry reach, pin, tampered-tree, traversal and expansion refusals are not reachable. The
+  gate's pinned-digest denials ran and held.
+- `networking-declared-paths-and-denials` is `not covered`: neither `wire_serve::OperatorConfig` nor
+  `throwaway::Integrations` carries a relay table, so the server declares no egress, ingress or health
+  endpoint and no path can be completed. The five denials ran and held.
+- `limits-oom-cpu-pids-and-observed-disk` is `not covered`: memory OOM, CPU throttling and pid refusal are
+  asserted, but version 1 reports no job's disk use (`quota::volume::Volumes::observe_usage` is not wired to
+  the snapshot or the event stream), so an observed-disk overshoot cannot be seen.
+- `readiness-health-and-ingress` cannot pass against `Native`: its body asks for the raw ingress
+  `127.0.0.1:19090:9090` and an exec readiness probe, the Docker shape. The `Native` server admits exposure
+  through the relay (`NetworkAdmission::Relay`), so with no relay table it refuses that ingress by field
+  before any side effect. The row's owner, `melt-runtime-fastenv-provider`, has no Native body for it.
+
+`storage-volumes-and-writer-fencing` is `asserted` at grant tier on this host when the server has the volumes
+integration (`tests/native_volumes.rs`). Every other row `native-service` requires is `asserted` or `refusal
+verified` against the same server. Until the four rows above pass on one recorded run, `melt deploy` of a
+`native-service` app stops at preflight with `profile native-service is not proven by fastenv-native`.
+
 `Grant isolation` is the row `fastenv-defeat-run-i5` owns, and it stays a gap.
 The I-5 and 5a payload denials, the architecture branch, the ordinary-syscall
 case and the dropped-restriction defeat run are executed, but at fixture tier by
