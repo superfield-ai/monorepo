@@ -201,7 +201,7 @@ pub enum Event {
         status: u8,
     },
     /// One proxied request, or one reauthorization of its stream, authorized
-    /// by core. `kind` is `PROXY_USE` or `PROXY_REAUTH`. `request_hash` is the
+    /// by core. `kind` is `PROXY_USE`, `PROXY_REAUTH` or `DB_CONNECT`. `request_hash` is the
     /// SHA-256 of the validated request object. Never holds a credential or a
     /// request body.
     ProxyIntent {
@@ -264,6 +264,9 @@ pub const MAX_SOURCE_ID: usize = 128;
 
 pub const PROXY_USE: u8 = 1;
 pub const PROXY_REAUTH: u8 = 2;
+/// One Postgres connection authorized for a static-key broker. The hash is
+/// the connection descriptor's ([`crate::runtime::db_connect_hash`]).
+pub const DB_CONNECT: u8 = 3;
 
 pub const MINT_ACCEPTED: u8 = 1;
 pub const MINT_REJECTED: u8 = 2;

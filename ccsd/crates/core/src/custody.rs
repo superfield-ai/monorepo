@@ -66,6 +66,22 @@ pub struct BrokerSecret {
 }
 
 impl BrokerSecret {
+    pub(super) fn new(
+        session_id: [u8; 16],
+        path: String,
+        version: u64,
+        expires_at: u64,
+        value: Zeroizing<Vec<u8>>,
+    ) -> Self {
+        Self {
+            session_id,
+            path,
+            version,
+            expires_at,
+            value,
+        }
+    }
+
     pub fn expose(&self) -> &[u8] {
         &self.value
     }

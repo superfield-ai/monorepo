@@ -37,7 +37,7 @@
 use sha2::{Digest, Sha256};
 
 use super::*;
-use crate::journal::{PROXY_REAUTH, PROXY_USE};
+use crate::journal::{DB_CONNECT, PROXY_REAUTH, PROXY_USE};
 use crate::policy::DeliveryMode;
 use ccsd_protocol::request::ValidatedRequest;
 
@@ -86,8 +86,19 @@ pub struct ProxyAuthorization {
 }
 
 pub(crate) struct ProxyUse {
-    broker_uid: u32,
-    path: String,
+    pub(super) broker_uid: u32,
+    pub(super) path: String,
+    /// Which broker kind opened it, so a reauthorization runs the same gate.
+    pub(super) kind: GateKind,
+}
+
+/// Which static-key broker kind asks. An HTTP broker needs a valid adapter
+/// declaration (ADR 0009). A Postgres broker needs its provider configured as
+/// a Postgres provider ([`Config::pg_providers`]). A provider is never both.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GateKind {
+    Http,
+    Postgres,
 }
 
 fn px(f: ProxyFault) -> Refusal {
@@ -178,6 +189,7 @@ impl Runtime {
             &live,
             req.path,
             AuditAction::ProxyUse,
+            GateKind::Http,
         )?;
         if g.cfg.adapters.get(&a.provider).map(|s| s.name.as_str()) != Some(req.request.adapter()) {
             return g.refuse(
@@ -222,6 +234,7 @@ impl Runtime {
             ProxyUse {
                 broker_uid,
                 path: req.path.to_string(),
+                kind: GateKind::Http,
             },
         );
         Ok(out)
@@ -238,8 +251,8 @@ impl Runtime {
     ) -> Result<ProxyAuthorization, Refusal> {
         let mut g = self.guard()?;
         g.require_normal()?;
-        let path = match g.proxy_uses.get(&(session_id, request_hash)) {
-            Some(u) if u.broker_uid == broker_uid => u.path.clone(),
+        let (path, kind) = match g.proxy_uses.get(&(session_id, request_hash)) {
+            Some(u) if u.broker_uid == broker_uid => (u.path.clone(), u.kind),
             _ => {
                 return g.refuse(
                     broker_uid,
@@ -255,6 +268,7 @@ impl Runtime {
             &live,
             &path,
             AuditAction::ProxyReauth,
+            kind,
         );
         let mut a = match r {
             Ok(a) => a,
@@ -285,14 +299,14 @@ impl Runtime {
 }
 
 /// What the common gate resolved.
-struct Gate {
-    provider: String,
-    owner: u32,
-    tier: u8,
-    now: u64,
-    expiry: u64,
-    window_end: u64,
-    epoch: u64,
+pub(super) struct Gate {
+    pub(super) provider: String,
+    pub(super) owner: u32,
+    pub(super) tier: u8,
+    pub(super) now: u64,
+    pub(super) expiry: u64,
+    pub(super) window_end: u64,
+    pub(super) epoch: u64,
 }
 
 impl Inner {
@@ -316,23 +330,31 @@ impl Inner {
     }
 
     /// Checks shared by first authorization and reauthorization.
-    fn proxy_gate(
+    pub(super) fn proxy_gate(
         &mut self,
         broker_uid: u32,
         session_id: [u8; 16],
         live: &Liveness,
         path: &str,
         action: AuditAction,
+        kind: GateKind,
     ) -> Result<Gate, Refusal> {
         self.require_normal()?;
         let Some(provider) = self.cfg.brokers.get(&broker_uid).cloned() else {
             return Err(Refusal::Unauthorized);
         };
-        let spec_ok = self
-            .cfg
-            .adapters
-            .get(&provider)
-            .is_some_and(|s| s.validate().is_ok());
+        let is_pg = self.cfg.pg_providers.contains(&provider);
+        let spec_ok = match kind {
+            GateKind::Http => {
+                !is_pg
+                    && self
+                        .cfg
+                        .adapters
+                        .get(&provider)
+                        .is_some_and(|s| s.validate().is_ok())
+            }
+            GateKind::Postgres => is_pg && !self.cfg.adapters.contains_key(&provider),
+        };
         if !spec_ok {
             return self.refuse(broker_uid, action, session_id, px(ProxyFault::NoAdapter));
         }
@@ -341,7 +363,8 @@ impl Inner {
             return Err(Refusal::UnknownSession);
         };
         #[cfg(test)]
-        let weak_session = self.cfg.defeat_proxy_session;
+        let weak_session = self.cfg.defeat_proxy_session
+            || (kind == GateKind::Postgres && self.cfg.defeat_db_authorization);
         #[cfg(not(test))]
         let weak_session = false;
         let now = if weak_session {
@@ -388,6 +411,15 @@ impl Inner {
             );
         };
         debug_assert_eq!(e_owner, owner);
+        // A static secret stored for direct release is never a broker's root.
+        if e_provider == STATIC_RELEASE_PROVIDER {
+            return self.refuse(
+                broker_uid,
+                action,
+                session_id,
+                Refusal::Vault(VaultFault::NoSuchSecret),
+            );
+        }
         if e_provider != provider {
             return self.refuse(broker_uid, action, session_id, Refusal::Unauthorized);
         }
@@ -403,7 +435,7 @@ impl Inner {
     }
 
     /// Journals the use-intent with the request hash bound in the signature.
-    fn commit_proxy_intent(
+    pub(super) fn commit_proxy_intent(
         &mut self,
         broker_uid: u32,
         session_id: [u8; 16],
@@ -411,10 +443,10 @@ impl Inner {
         hash: [u8; 32],
         a: &Gate,
     ) -> Result<ProxyAuthorization, Refusal> {
-        let action = if kind == PROXY_USE {
-            AuditAction::ProxyUse
-        } else {
-            AuditAction::ProxyReauth
+        let action = match kind {
+            PROXY_USE => AuditAction::ProxyUse,
+            DB_CONNECT => AuditAction::DbConnect,
+            _ => AuditAction::ProxyReauth,
         };
         let meta =
             Meta::new(broker_uid, action, session_id, a.epoch, OUTCOME_ALLOWED).with_detail(hash);
