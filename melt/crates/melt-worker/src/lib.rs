@@ -16,8 +16,7 @@ pub use transport::{
     DrainReply, FinishDrainReply, QuicControllerClient, QuicWorkerApi, WorkerRow, WorkerScope,
 };
 pub use worker::{
-    ActivityAck, ActivityReport, Api, ApiError, AuditRecord, Cancel, FailureDisposition, Handler,
-    Lifecycle, Outcome, PayloadMeta, PayloadOut, PayloadRead, PayloadReceipt, Shutdown, Task, Wake,
-    Worker, WorkerIdentity, TASK_SPAN_NAME,
-    current_trace,
+    current_trace, ActivityAck, ActivityReport, Api, ApiError, AuditRecord, Cancel,
+    FailureDisposition, Handler, Lifecycle, Outcome, PayloadMeta, PayloadOut, PayloadRead,
+    PayloadReceipt, Shutdown, Task, Wake, Worker, WorkerIdentity, TASK_SPAN_NAME,
 };
