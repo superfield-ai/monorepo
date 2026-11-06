@@ -128,7 +128,11 @@ fn euid() -> u32 {
 
 /// Reads a file only this process's UID may read, refusing a missing or
 /// foreign one by `name`.
-pub(crate) fn private_file(name: &str, path: &Path, max: u64) -> Result<zeroize::Zeroizing<String>, String> {
+pub(crate) fn private_file(
+    name: &str,
+    path: &Path,
+    max: u64,
+) -> Result<zeroize::Zeroizing<String>, String> {
     let shown = path.display();
     let m = match std::fs::symlink_metadata(path) {
         Ok(m) => m,

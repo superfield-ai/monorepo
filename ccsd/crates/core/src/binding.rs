@@ -456,6 +456,9 @@ struct WatchState {
 pub(crate) struct Defeat {
     /// Trust the caller's intent as evidence and skip the freshness check.
     pub skip_direct_verification: bool,
+    /// Read the bind's `now` before the source answers, the order before
+    /// feature `ccsd-watcher-bind-clock-order`.
+    pub now_before_attest: bool,
 }
 
 pub struct Watcher<S: LifecycleSource> {
@@ -512,7 +515,11 @@ impl<S: LifecycleSource> Watcher<S> {
         if !weak && !self.enrolled() {
             return Err(BindFault::NotEnrolled);
         }
-        let now = (self.clock)();
+        #[cfg(test)]
+        let read_early = self.defeat.now_before_attest;
+        #[cfg(not(test))]
+        let read_early = false;
+        let early = read_early.then(|| (self.clock)());
         let rec = if weak {
             // Unsafe fixture: believe the caller.
             PreparedRecord {
@@ -528,7 +535,7 @@ impl<S: LifecycleSource> Watcher<S> {
                 digest: intent.digest,
                 nonce: intent.nonce,
                 state: IncarnationState::Prepared,
-                observed_at: now,
+                observed_at: (self.clock)(),
             }
         } else {
             self.source
@@ -538,6 +545,11 @@ impl<S: LifecycleSource> Watcher<S> {
                     SourceError::Unavailable => BindFault::SourceUnavailable,
                 })?
         };
+        // `now` is read after the source answered, so the observation and the
+        // check see one clock in order: a tick while `attest` runs never makes
+        // a fresh observation look like it came from the future. An
+        // observation stamped later than this read is still refused.
+        let now = early.unwrap_or_else(|| (self.clock)());
         if !weak {
             check_record(&rec, intent, &self.enrollment, now)?;
         }

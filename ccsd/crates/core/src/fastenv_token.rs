@@ -38,8 +38,8 @@ use std::path::PathBuf;
 
 use serde_json::Value;
 
-use crate::fastenv_source::FastenvSource;
 use crate::binding::LifecycleSource;
+use crate::fastenv_source::FastenvSource;
 
 /// The operations a watcher token may grant. fastenv's
 /// `socket_grant::WATCHER_OPS`.
@@ -275,11 +275,11 @@ impl TokenFile {
         }
         // Each version of the file is judged once.
         self.seen = Some(id);
-        let text = match crate::fastenv_watch::private_file("token_file", &self.path, self.max_bytes)
-        {
-            Ok(t) => t,
-            Err(e) => return Reread::Refused(e),
-        };
+        let text =
+            match crate::fastenv_watch::private_file("token_file", &self.path, self.max_bytes) {
+                Ok(t) => t,
+                Err(e) => return Reread::Refused(e),
+            };
         let token = match crate::fastenv_watch::token_line(&text) {
             Some(t) => t,
             None => return Reread::Refused("it does not hold one token line".into()),

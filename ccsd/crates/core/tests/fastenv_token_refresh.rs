@@ -166,7 +166,14 @@ fn upstream() -> String {
 fn lifecycle_grant() -> Grant {
     let set = |v: &[&str]| -> BTreeSet<String> { v.iter().map(|s| s.to_string()).collect() };
     Grant {
-        ops: set(&["create", "prepare", "activate", "stop", "status", "operation"]),
+        ops: set(&[
+            "create",
+            "prepare",
+            "activate",
+            "stop",
+            "status",
+            "operation",
+        ]),
         deployments: set(&[DEPLOYMENT]),
         services: set(&[SERVICE, "render-b"]),
         images: set(&[&digest()]),
@@ -262,7 +269,10 @@ fn fastenv_token_refresh_fastenv_helper() {
             ORCHESTRATOR,
             "job-orchestrator-attest",
             fastenv::socket_grant::watcher_grant(
-                &WATCHER_OPS.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+                &WATCHER_OPS
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect::<Vec<_>>(),
             )
             .unwrap(),
             Some(3_600_000),
@@ -284,8 +294,7 @@ fn fastenv_token_refresh_fastenv_helper() {
         let _ = watcher_token::serve(listener, serving, BTreeSet::from([WATCHER.to_owned()]));
     });
     watcher_token::write_token_file(&dir.join("orchestrator.token"), &lifecycle.token).unwrap();
-    watcher_token::write_token_file(&dir.join("orchestrator-attest.token"), &attest.token)
-        .unwrap();
+    watcher_token::write_token_file(&dir.join("orchestrator-attest.token"), &attest.token).unwrap();
     // Serve until the test closes stdin or ends.
     let mut sink = Vec::new();
     let _ = std::io::stdin().read_to_end(&mut sink);
@@ -425,7 +434,12 @@ impl Fastenv {
     }
 
     fn stop(&self, service: &str, n: u64, inc: &str) {
-        let r = self.call(service, n, Some(inc), json!({"op": "stop", "grace_secs": 1}));
+        let r = self.call(
+            service,
+            n,
+            Some(inc),
+            json!({"op": "stop", "grace_secs": 1}),
+        );
         assert_eq!(r["ok"], json!(true), "stop: {r}");
     }
 
@@ -685,7 +699,9 @@ impl Ccsd {
     }
 
     fn adopted(&self) -> usize {
-        self.stderr().matches("adopted the new watcher token").count()
+        self.stderr()
+            .matches("adopted the new watcher token")
+            .count()
     }
 
     /// One request frame from this process, whose UID is the peer core sees.
@@ -903,7 +919,10 @@ fn access_ends_within(endpoint: &Path, secs: u64) -> u64 {
         if fresh_query(endpoint).is_err() {
             return t;
         }
-        assert!(Instant::now() < deadline, "access did not end within {secs} s");
+        assert!(
+            Instant::now() < deadline,
+            "access did not end within {secs} s"
+        );
         std::thread::sleep(Duration::from_secs(2));
     }
 }

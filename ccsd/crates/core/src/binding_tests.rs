@@ -30,7 +30,19 @@ struct Inner {
     seq: u64,
     down: bool,
     snap_age: u64,
+    /// Seconds the clock ticks while the source answers, before it stamps.
+    tick: u64,
+    /// Seconds ahead of the clock the source stamps an observation.
+    ahead: u64,
     now: Arc<AtomicU64>,
+}
+
+impl Inner {
+    /// The source's stamp: the clock after this answer's tick, then skewed.
+    fn stamp(&self) -> u64 {
+        let t = self.now.fetch_add(self.tick, Ordering::SeqCst) + self.tick;
+        t.saturating_sub(self.snap_age) + self.ahead
+    }
 }
 
 impl LifecycleSource for Fixture {
@@ -43,7 +55,7 @@ impl LifecycleSource for Fixture {
             return Err(SourceError::Unavailable);
         }
         let mut r = g.records.get(inc).cloned().ok_or(SourceError::NotFound)?;
-        r.observed_at = g.now.load(Ordering::SeqCst).saturating_sub(g.snap_age);
+        r.observed_at = g.stamp();
         Ok(r)
     }
     fn snapshot(&self) -> Result<Snapshot, SourceError> {
@@ -53,7 +65,7 @@ impl LifecycleSource for Fixture {
         }
         Ok(Snapshot {
             seq: g.seq,
-            observed_at: g.now.load(Ordering::SeqCst).saturating_sub(g.snap_age),
+            observed_at: g.stamp(),
             incarnations: g.records.iter().map(|(k, v)| (*k, v.state)).collect(),
         })
     }
@@ -129,6 +141,8 @@ fn env() -> Env {
             seq: 10,
             down: false,
             snap_age: 0,
+            tick: 0,
+            ahead: 0,
             now: Arc::clone(&time),
         })),
     };
@@ -413,6 +427,91 @@ fn a_stale_observation_is_refused() {
     e.add(1);
     let id = e.session(1);
     e.fx.inner.lock().unwrap().snap_age = 6;
+    assert_eq!(
+        e.watcher.bind(&e.rt, &e.intent(1, id)),
+        Err(BindFault::StaleObservation)
+    );
+}
+
+#[test]
+fn an_observation_from_the_future_is_refused() {
+    let e = env();
+    e.add(1);
+    let id = e.session(1);
+    e.fx.inner.lock().unwrap().ahead = 1;
+    assert_eq!(
+        e.watcher.bind(&e.rt, &e.intent(1, id)),
+        Err(BindFault::StaleObservation)
+    );
+}
+
+/// The clock ticks while the source answers, so the observation is stamped a
+/// second after the bind began. It is fresh, so the bind is accepted, and the
+/// receipt is issued at the observation's own second.
+#[test]
+fn a_clock_tick_during_attest_still_binds_a_fresh_observation() {
+    let e = env();
+    e.add(1);
+    let id = e.session(1);
+    let before = e.now();
+    e.fx.inner.lock().unwrap().tick = 1;
+    let r = e.watcher.bind(&e.rt, &e.intent(1, id)).unwrap();
+    assert_eq!(e.now(), before + 1);
+    assert_eq!(r.body.issued_at, before + 1);
+    e.verifier
+        .verify_and_consume(&r, &e.expected(1), e.now())
+        .unwrap();
+}
+
+/// A tick during the answer never hides an old or a future observation.
+#[test]
+fn a_clock_tick_during_attest_still_refuses_stale_and_future_observations() {
+    let e = env();
+    e.add(1);
+    let id = e.session(1);
+    {
+        let mut g = e.fx.inner.lock().unwrap();
+        g.tick = 1;
+        g.snap_age = 6;
+    }
+    assert_eq!(
+        e.watcher.bind(&e.rt, &e.intent(1, id)),
+        Err(BindFault::StaleObservation)
+    );
+    {
+        let mut g = e.fx.inner.lock().unwrap();
+        g.snap_age = 0;
+        g.ahead = 1;
+    }
+    assert_eq!(
+        e.watcher.bind(&e.rt, &e.intent(1, id)),
+        Err(BindFault::StaleObservation)
+    );
+}
+
+/// Reconciliation reads its clock after the snapshot answers too, so a tick
+/// there keeps use and renewal's liveness: the paths share no early read.
+#[test]
+fn a_clock_tick_during_the_snapshot_still_reconciles_and_authorizes() {
+    let e = env();
+    let id = e.live(1);
+    e.fx.inner.lock().unwrap().tick = 1;
+    e.watcher.reconcile().unwrap();
+    e.watcher.authorize_use(&e.rt, APP, id).unwrap();
+}
+
+/// The defeat run for the read order: read the bind's `now` before the source
+/// answers, and the same tick refuses a fresh observation as stale.
+#[test]
+fn defeat_reading_now_before_attest_refuses_a_fresh_bind() {
+    let mut e = env();
+    Arc::get_mut(&mut e.watcher)
+        .unwrap()
+        .defeat
+        .now_before_attest = true;
+    e.add(1);
+    let id = e.session(1);
+    e.fx.inner.lock().unwrap().tick = 1;
     assert_eq!(
         e.watcher.bind(&e.rt, &e.intent(1, id)),
         Err(BindFault::StaleObservation)

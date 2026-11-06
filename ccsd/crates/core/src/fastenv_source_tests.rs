@@ -310,9 +310,9 @@ impl Wire {
     /// fastenv's activate checks its 15 s lifetime against the wall clock. A
     /// counter left where `wire()` started it would issue that receipt already
     /// expired after a setup slower than 15 s (seen under load, 6 November
-    /// 2026). It is still a counter, not the wall clock itself: a clock that
-    /// ticks during a bind can stamp the observation a second after the bind's
-    /// own `now`, which the watcher refuses as stale.
+    /// 2026). It is still a counter, not the wall clock itself, so renewals
+    /// can skip ahead. A tick during the bind is safe: the watcher reads its
+    /// `now` after `attest` answers (feature `ccsd-watcher-bind-clock-order`).
     fn session_for(&self, inc: &IncarnationId) -> ([u8; 16], BindingIntent) {
         self.time.fetch_max(wall(), Ordering::SeqCst);
         let rec = self
