@@ -1203,11 +1203,13 @@ impl FaultControl for NativeHarness {
     }
 }
 
-/// Why a Native job does not outlive a restart. fastenv-ns sets `PR_SET_PDEATHSIG` (`ns::run`, step 1,
-/// and PID 1), and the server's launch thread ends with the server (`wire_server::LaunchThread`), so a
-/// restart kills every job the old server launched. The next server's recovery then finds each process
-/// gone and reports it `Exited` (`recovery::reconcile`); it has nothing to adopt.
-pub const NO_ADOPTION: &str = "no adoption: a native job dies with the server that launched it (fastenv-ns sets PR_SET_PDEATHSIG and the launch thread ends with the server), so the restarted server finds the process gone and refuses a later step on that incarnation as incarnation-state; adoption of a running job across a restart is not implemented";
+/// Why a Native job does not outlive a restart: owner decision of 6 November 2026 ("A job ends with its
+/// server" in `docs/service-seam.md`). fastenv-ns sets `PR_SET_PDEATHSIG` (`ns::run`, step 1, and PID 1),
+/// and the server's launch thread ends with the server (`wire_server::LaunchThread`), so a restart kills
+/// every job the old server launched. The next server's recovery then finds each process gone and
+/// reports its incarnation `Exited` with a note (`recovery::reconcile`); it never adopts or relaunches
+/// it. The cases check that guarantee in place of the adoption steps.
+pub const NO_ADOPTION: &str = "no adoption, by owner decision of 6 November 2026: a native job ends with the server that launched it (fastenv-ns sets PR_SET_PDEATHSIG and the launch thread ends with the server), and the restarted server reports its incarnation ended, never adopted and never relaunched";
 
 /// A native run: the report and the receipt its grant evidence rests on.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

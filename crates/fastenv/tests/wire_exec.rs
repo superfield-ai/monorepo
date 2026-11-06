@@ -946,13 +946,10 @@ fn grant_tier_an_exec_interrupted_by_a_restart_is_unknown_and_never_run_again() 
 }
 
 /// The catalog's exec cases run their bodies against the native server. The duplicate, the
-/// changed body and the lost reply pass. The uncertain exec and the death boundaries reach their
-/// bodies, never skipped for want of exec: their `unknown` and no-second-run checks run here, and
-/// `grant_tier_an_exec_interrupted_by_a_restart_is_unknown_and_never_run_again` asserts them on
-/// their own. Their later steps exec again on the same incarnation after a restart, and a native
-/// job does not outlive the server that launched it (`fastenv-job-outlives-preparing-connection`),
-/// so those steps meet an incarnation that is no longer running. They are reported not covered,
-/// naming the missing adoption, with what held before them.
+/// changed body and the lost reply pass. The uncertain exec and the death boundaries pass too:
+/// their `unknown` and no-second-run checks hold, and their later steps check that the
+/// incarnation ended with the server that died, never adopted and never relaunched (owner
+/// decision of 6 November 2026, `fastenv-native-jobs-end-with-server`), with nothing run on it.
 #[test]
 fn grant_tier_the_catalog_exec_cases_run_their_bodies_against_the_native_server() {
     let Some(h) = native("native exec catalog") else {
@@ -963,6 +960,8 @@ fn grant_tier_the_catalog_exec_cases_run_their_bodies_against_the_native_server(
         "retry-identity-duplicate-returns-recorded-state",
         "retry-identity-changed-body-is-refused",
         "retry-lost-reply-repeats-no-effect",
+        "retry-uncertain-exec-is-never-rerun",
+        "recovery-death-at-every-durable-boundary",
     ] {
         let r = report
             .result(id)
@@ -971,28 +970,6 @@ fn grant_tier_the_catalog_exec_cases_run_their_bodies_against_the_native_server(
         assert!(
             matches!(r.outcome, Outcome::Asserted { .. }),
             "{id}: {:?}",
-            r.outcome
-        );
-    }
-    for id in [
-        "retry-uncertain-exec-is-never-rerun",
-        "recovery-death-at-every-durable-boundary",
-    ] {
-        let r = report
-            .result(id)
-            .unwrap_or_else(|| panic!("{id} is not in the report"));
-        println!("{id}: {:?}", r.outcome);
-        // The body ran: its `unknown` and no-second-run checks held, and the step that needs the
-        // incarnation adopted across a restart is not covered, naming the missing adoption
-        // (`fastenv-native-fault-cases-at-grant-tier`). Never a pass, never a skip.
-        assert!(
-            matches!(
-                &r.outcome,
-                Outcome::NotCovered { reason, .. }
-                    if reason.contains(fastenv::conformance::native::NO_ADOPTION)
-                        && reason.contains("assertions")
-            ),
-            "{id} reaches its body and names the missing adoption: {:?}",
             r.outcome
         );
     }

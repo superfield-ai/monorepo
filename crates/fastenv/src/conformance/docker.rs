@@ -364,6 +364,12 @@ impl FaultControl for DockerHarness {
         *self.max_events.lock().unwrap() = max_events;
         self.restart().map(|_| ())
     }
+
+    /// Declares adoption: a container outlives the backend instance, and the reopened backend
+    /// adopts it by its container ID.
+    fn adoption(&self) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 impl ProviderSignals for DockerHarness {

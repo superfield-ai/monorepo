@@ -1798,11 +1798,9 @@ Every launch now runs on one thread the server owns for its whole life. A
 connection that closes ends nothing it prepared or activated. The launch thread
 ends only when the server is dropped, which in a throwaway server is what a
 restart does, and when the server process dies. The job then dies with its
-server, as it did before this feature: canon allows a job to survive daemon
-death for adoption but does not require it ("Long-lived services may survive
-daemon death for adoption, while job policy can require termination" in
-chapter 3), and the timed-job deadline is the domain watchdog's, not this
-thread's. `stop` and `remove` still end every process of the incarnation they
+server, as it did before this feature, and the owner decided on 6 November 2026
+that it stays so (see "A job ends with its server"). The timed-job deadline is
+the domain watchdog's, not this thread's. `stop` and `remove` still end every process of the incarnation they
 name.
 
 Evidence is `crates/fastenv/tests/wire_connection_lifetime.rs`, grant evidence
@@ -1819,46 +1817,75 @@ The identity line client (`crates/fastenv/src/bin/fastenv-line-client.rs`) no
 longer keeps a connection open per job: every line it sends goes on a fresh
 connection.
 
+### A job ends with its server
+
+Owner decision, 6 November 2026. The owner was asked: "Should a native job keep
+running when its fastenv server dies, so the next server takes it over?" The
+owner answered "no". On the Native provider every job ends with its server. A
+restarted server reports each such incarnation as ended, with a reason. It never
+adopts it and never relaunches it.
+
+How this fits canon. Chapter 3 says "Long-lived services may survive daemon
+death for adoption, while job policy can require termination". Chapter 4 says
+"Processes that were already activated may be adopted". Both allow adoption and
+neither requires it. This decision takes the termination branch for the Native
+provider. The server's own recovery still adopts a process it can prove running
+(`recovery::reconcile`). A Native job never gives it one: fastenv-ns sets
+`PR_SET_PDEATHSIG`, and the server's launch thread ends with the server. The next
+server finds the process gone and moves the incarnation to `exited` with the note
+`the process is gone`. fastenv-ns is unchanged.
+
+What a provider declares. `FaultControl::adoption` has no default. Every
+provider says whether it adopts. `Ok` declares adoption, and the cases run every
+step on the same incarnation after a restart. `Err(why)` declares that every
+job ends with its server, and the cases check that guarantee in place of the
+adoption steps. The journal fixture and the Docker provider declare adoption.
+The Native provider declares none (`conformance::native::NO_ADOPTION`).
+
+The guarantee, checked by `ended_with_its_server` in
+`crates/fastenv/src/conformance/cases.rs` after the case's restarts: the service
+still names the same incarnation (no relaunch), that incarnation reads `exited`
+or `failed` with a non-empty note, a new exec on it is refused on `incarnation`
+and runs nothing, and its events record exactly one end with no lifecycle move
+after it.
+
 ### The faults-using cases at grant tier
 
-Feature `fastenv-native-fault-cases-at-grant-tier`. Code:
-`crates/fastenv/src/conformance/mod.rs` (`FaultControl::adoption`,
-`Ctx::require_adoption`), `conformance/native.rs` (`NO_ADOPTION`),
-`conformance/cases.rs` and `conformance/cases_limits.rs`. Evidence is
-`crates/fastenv/tests/native_faults.rs` and the main run in
-`tests/native_conformance.rs`, grant evidence from an unprotected developer
-host, advisory.
+Features `fastenv-native-fault-cases-at-grant-tier` and
+`fastenv-native-jobs-end-with-server`. Code:
+`crates/fastenv/src/conformance/mod.rs` (`FaultControl::adoption`),
+`conformance/native.rs` (`NO_ADOPTION`), `conformance/cases.rs`
+(`ended_with_its_server`) and `conformance/cases_limits.rs`. Evidence is
+`crates/fastenv/tests/native_faults.rs`, the main run in
+`tests/native_conformance.rs` and the exec catalog run in `tests/wire_exec.rs`,
+grant evidence from an unprotected developer host, advisory.
 
 The main Native run starts its harness with `NativeHarness::start_with_faults`,
-so every case that calls `ctx.faults()` reaches its body. The duplicate, the
-changed body, the lost reply, scope and incarnation targeting, the activation
-barrier and the explicit retention gap pass.
+so every case that calls `ctx.faults()` reaches its body. Every one of them
+passes against the Native provider: the duplicate, the changed body, the lost
+reply, scope and incarnation targeting, the activation barrier, the explicit
+retention gap, and the four restart cases below.
 
-Adoption. Canon allows a running service to survive daemon death for adoption
-and does not require it ("Long-lived services may survive daemon death for
-adoption, while job policy can require termination" in chapter 3; "Processes
-that were already activated may be adopted" in chapter 4). The server's own
-recovery adopts a proven running process (`recovery::reconcile`). A Native job
-still dies with its server: fastenv-ns sets `PR_SET_PDEATHSIG`, and the
-server's launch thread ends with it, so the next server finds nothing to adopt.
-A case step that needs the same incarnation running after a restart is
-therefore `not covered`, never passed, and its reason keeps the assertions that
-held before it:
+The four restart cases keep every assertion that does not need adoption. For a
+provider that declares no adoption, the step that needed the same incarnation
+running after a restart is replaced by the guarantee in "A job ends with its
+server". A provider that declares adoption still faces the adoption steps.
 
-| Case                                                    | What runs, and what is not covered                                                                                                                                                                                                  |
-| ------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `retry-uncertain-exec-is-never-rerun`                   | The interrupted exec is listed, answers `unknown` across two restarts and ran once. The new exec on the same incarnation is not covered                                                                                             |
-| `recovery-death-at-every-durable-boundary`              | Each boundary whose retry is answered from the journal is checked in full. A boundary whose retry must run the exec anew is refused on `incarnation`, runs nothing, and is not covered                                              |
-| `events-replay-across-restart`                          | The events before the restart replay unchanged after it, and the restart adds only the lifecycle event of the incarnation that died with its server, after the head. The unchanged replay of a service still running is not covered |
-| `recovery-process-mount-pin-and-credential-inventories` | The restart half runs: after a restart every stored operation reads back, no removed incarnation's mount or process is revived, the service names no second incarnation. The adopted process pinned by pidfd is not covered         |
+| Case                                                    | What runs for a provider that declares no adoption                                                                                                                                                                                                                                                                                   |
+| ------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `retry-uncertain-exec-is-never-rerun`                   | The interrupted exec is listed, answers `unknown` across two restarts and ran once. In place of a new exec on the same incarnation: the incarnation ended with its server, a new exec on it is refused and runs nothing, and the interrupted exec still ran once. A provider that declares adoption fails if the new exec is refused |
+| `recovery-death-at-every-durable-boundary`              | Each boundary whose retry is answered from the journal is checked in full. A boundary whose retry must run the exec anew is refused on `incarnation`, runs nothing, and stays refused across a second death. At every boundary the incarnation ended with its server                                                                 |
+| `events-replay-across-restart`                          | The events before the restart replay unchanged after it. The restart adds only lifecycle events of the incarnation, after the head, with exactly one end. A second restart changes nothing. Resuming at the head is empty and a cursor ahead of the head is refused                                                                  |
+| `recovery-process-mount-pin-and-credential-inventories` | After a restart every stored operation reads back, no removed incarnation's mount or process is revived, the service names no second incarnation. The running job's cgroup is empty, its pidfd pin reads gone, the incarnation ended with its server, and remove then leaves no host mount and an empty cgroup                       |
 
-A harness whose `FaultControl::adoption` is `Ok` (the default) runs every step,
-so the journal fixture and the Docker provider are unchanged.
-
-Defeat runs, in `tests/native_faults.rs`: a fault control whose restart does
+Defeat runs, in `tests/native_faults.rs`. A fault control whose restart does
 nothing fails the death-boundary check over a real `prepare`, and fails the
 catalog's `recovery-death-at-every-durable-boundary` case (the server left dead
-answers the retry with a refusal), never `not covered` for want of adoption.
+answers the retry with a refusal). A server that relaunches each dead job of the
+case after a restart fails the same case. A provider that declares adoption and
+does not adopt fails `retry-uncertain-exec-is-never-rerun`. A provider that
+declares no adoption and leaves a process in the ended incarnation's cgroup
+fails `recovery-process-mount-pin-and-credential-inventories`.
 
 ### `replace`, as implemented
 
@@ -1976,16 +2003,13 @@ version 1 `exec` is scoped like every other version 1 mutation.
 | `a_restart_mid_exec_reports_unknown_and_never_runs_the_command_again`          | The daemon dies after the command ran and before its result is durable; across two restarts the retry is `unknown` and the command ran once                                    |
 | `grant_tier_exec_runs_once_and_a_retry_or_a_lost_reply_never_runs_it_again`    | Through fastenv-ns: one launch per exec, the exit code reported, a retry and a lost reply launch nothing, a changed body refused                                               |
 | `grant_tier_an_exec_interrupted_by_a_restart_is_unknown_and_never_run_again`   | Through fastenv-ns: the journal dies before the result; the request is listed as interrupted and answers `unknown` across restarts with one launch                             |
-| `grant_tier_the_catalog_exec_cases_run_their_bodies_against_the_native_server` | The catalog's duplicate, changed-body and lost-reply cases pass against the native server; the uncertain-exec and death-boundary cases reach their bodies                      |
+| `grant_tier_the_catalog_exec_cases_run_their_bodies_against_the_native_server` | The catalog's duplicate, changed-body, lost-reply, uncertain-exec and death-boundary cases pass against the native server                                                      |
 
-Not claimed. The catalog cases `retry-uncertain-exec-is-never-rerun` and
-`recovery-death-at-every-durable-boundary` do not pass against the native
-server. Their `unknown` and no-second-run checks hold. Their later steps exec
-again on the same incarnation after a restart, and a native job does not
-outlive the server that launched it (`fastenv-job-outlives-preparing-connection`),
-so those steps are refused as `incarnation-state`. Observed on this developer
-host at grant tier, 6 November 2026. Both cases now report `not covered`,
-naming the missing adoption, in "The faults-using cases at grant tier".
+The catalog cases `retry-uncertain-exec-is-never-rerun` and
+`recovery-death-at-every-durable-boundary` pass against the native server. Their
+`unknown` and no-second-run checks hold. Their later steps check that the
+incarnation ended with the server that died, by the owner decision in "A job
+ends with its server", in "The faults-using cases at grant tier".
 
 Defeat run: `defeat_run_without_durable_request_verification_a_retried_exec_runs_twice`.
 `wire_server::Defeat::NoDurableRequest` stops presenting the caller's request
@@ -3855,6 +3879,7 @@ from `ActivationGrant::authorize` and `Barrier::release`, and leave the barrier 
 | Service id in a receipt                   | **Implementer default, not an owner decision.** fastenv labels a service and CCSD names it with 16 bytes. The id is the first 16 bytes of SHA-256 over `fastenv-service-id-v1\0` and the label. CCSD must derive it the same way, which no test checks                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
 | `file` credentials mode                   | **Unchanged, unsupported.** The native server refuses `credentials:file` because no secret file is mounted. It never waits on CCSD, and enrolling CCSD does not change it                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
 | ctl agent runtime migration               | Decided 25 October 2026: allowed only after CI parity. Docker stays the default. It needs its own explicit operator switch, and a request before the conditions hold is refused by name (chapter 10)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| A Native job across a server death        | Decided 6 November 2026: a Native job ends with its server and the next server never adopts it. See "A job ends with its server"                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
 
 This contract reflects the confirmed canonical owner requirements. Mechanism
 feasibility is prototyped under bounded tasks without weakening security invariants.

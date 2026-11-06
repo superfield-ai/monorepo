@@ -163,7 +163,7 @@ fn synthetic_native_report(profile: &str) -> Report {
 }
 
 /// Every honesty rule the run must keep, whatever the server answered.
-fn check_run(h: &NativeHarness, profile: &str) {
+fn check_run(h: &NativeHarness, profile: &str) -> Report {
     let run = h.run(profile);
     let report = &run.report;
     println!("{}", report.summary());
@@ -253,6 +253,7 @@ fn check_run(h: &NativeHarness, profile: &str) {
             r.outcome
         );
     }
+    run.report
 }
 
 #[test]
@@ -272,7 +273,17 @@ fn native_provider_runs_the_native_service_catalog_at_grant_tier_where_the_host_
     check_run(&h, CORE_PROFILE);
     // The profile the server advertises: its positive cases with bodies run against it, not only
     // the refusals, and report whatever the server did.
-    check_run(&h, "native-worker");
+    let worker = check_run(&h, "native-worker");
+    // Owner decision of 6 November 2026: a Native job ends with its server. The four restart cases
+    // check that guarantee in place of adoption, and pass (`fastenv-native-jobs-end-with-server`).
+    for id in ENDS_WITH_SERVER {
+        let r = worker.result(id).unwrap_or_else(|| panic!("{id} ran"));
+        assert!(
+            matches!(r.outcome, Outcome::Asserted { .. }),
+            "{id} passes against the Native provider: {:?}",
+            r.outcome
+        );
+    }
     let method = Harness::method(&h);
     assert!(
         method
@@ -281,6 +292,15 @@ fn native_provider_runs_the_native_service_catalog_at_grant_tier_where_the_host_
         "the main run serves fault control: {method:?}"
     );
 }
+
+/// The cases whose restart steps check, against a provider that declares no adoption, that the
+/// running job ended with its server.
+const ENDS_WITH_SERVER: [&str; 4] = [
+    "retry-uncertain-exec-is-never-rerun",
+    "recovery-death-at-every-durable-boundary",
+    "events-replay-across-restart",
+    "recovery-process-mount-pin-and-credential-inventories",
+];
 
 const LIFECYCLE: &str = "lifecycle-generations-and-incarnations";
 
