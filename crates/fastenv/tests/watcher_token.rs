@@ -120,7 +120,11 @@ fn rig(tag: &str, with_activation: bool, tweak: impl FnOnce(&mut wire_server::Co
     });
 
     // Where `wire_serve::operator_socket` puts it for a `state_dir` of `<root>/op`.
-    let operator = root.path().join("op").join("operator").join("operator.sock");
+    let operator = root
+        .path()
+        .join("op")
+        .join("operator")
+        .join("operator.sock");
     let listener = watcher_token::bind(&operator).unwrap();
     let serving = Arc::clone(&server);
     std::thread::spawn(move || {
@@ -144,9 +148,7 @@ impl Rig {
         let mut w = s.try_clone().unwrap();
         writeln!(w, "{line}").unwrap();
         let mut out = String::new();
-        BufReader::new(s.take(1 << 20))
-            .read_line(&mut out)
-            .unwrap();
+        BufReader::new(s.take(1 << 20)).read_line(&mut out).unwrap();
         serde_json::from_str(&out).unwrap()
     }
 
@@ -184,10 +186,17 @@ fn text(v: &Value) -> String {
 fn an_operator_issues_a_watcher_token_that_reads_attest_and_nothing_else() {
     let r = rig("ok", true, |_| {});
     let t = r.issue(std::process::id(), watcher_ops()).expect("issued");
-    assert!(!format!("{t:?}").contains(t.token.expose()), "Debug never prints the token");
+    assert!(
+        !format!("{t:?}").contains(t.token.expose()),
+        "Debug never prints the token"
+    );
 
     let snap = r.call(t.token.expose(), snapshot());
-    assert_eq!(snap["ok"], json!(true), "attest_snapshot is admitted: {snap}");
+    assert_eq!(
+        snap["ok"],
+        json!(true),
+        "attest_snapshot is admitted: {snap}"
+    );
 
     let op = r.call(t.token.expose(), operation_query());
     assert_ne!(op["ok"], json!(true));
@@ -293,7 +302,10 @@ fn a_token_issued_to_another_process_is_refused() {
 
     // A pid that is gone gets nothing.
     let why = r.issue(other.id(), watcher_ops()).expect_err("refused");
-    assert!(why.contains(watcher_token::WATCHER_PROCESS_REFUSED), "{why}");
+    assert!(
+        why.contains(watcher_token::WATCHER_PROCESS_REFUSED),
+        "{why}"
+    );
 }
 
 #[test]
@@ -435,7 +447,11 @@ fn the_fastenv_command_writes_the_token_private_and_refuses_a_wider_scope() {
 
     // A wider scope: refused by name, exit 1, no file.
     let wide = r.root.path().join("wide.token");
-    let o = run_cli(&cfg, &wide, &["attest", "attest_snapshot", "present_receipt", "exec"]);
+    let o = run_cli(
+        &cfg,
+        &wide,
+        &["attest", "attest_snapshot", "present_receipt", "exec"],
+    );
     assert_eq!(o.status.code(), Some(1));
     assert!(
         String::from_utf8_lossy(&o.stderr).contains(WATCHER_SCOPE_REFUSED),

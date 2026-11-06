@@ -31,8 +31,8 @@
 //!   - Only the daemon's own uid may ask, from outside the job cgroup root (`SO_PEERCRED` and the
 //!     peer's cgroup), on a socket that is mode 0600 in a 0700 directory.
 //!   - The lifetime is the socket grant's: 15 minutes by default, 60 at most. There is no silent
-//!     renewal: the operator issues again. Issuing again to the same principal replaces its
-//!     enrollment, so every earlier token of that principal is refused from then on.
+//!     renewal: the operator issues again. Issuing again to another process replaces the principal's
+//!     enrollment, so every token held by the earlier process is refused from then on.
 //!   - The token goes back only on the operator socket. The command writes it to a file it creates
 //!     with mode 0600 and prints only the token ID and the expiry.
 

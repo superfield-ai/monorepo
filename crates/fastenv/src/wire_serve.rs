@@ -533,6 +533,52 @@ mod tests {
         assert!(s.images.is_none() && s.volumes.is_none());
     }
 
+    fn ccsd(extra: &str) -> String {
+        format!(
+            r#"{{"state_dir":"/s","ccsd":{{"issuer_id":"{}","key_epoch":3,"audience":"a","domain":"d",
+                "public_key":"04{}","policy_epoch":1,"prepare_ttl_ms":1000,"watchers":["ccsd-watcher"]{extra}}}}}"#,
+            "07".repeat(16),
+            "11".repeat(64)
+        )
+    }
+
+    #[test]
+    fn a_ccsd_section_enrolls_the_receipt_issuer_and_names_the_operator_socket() {
+        let c = OperatorConfig::parse(&ccsd("")).unwrap();
+        let cc = c.ccsd.as_ref().unwrap();
+        let a = cc.activation().unwrap();
+        assert_eq!(a.enrollment.issuer_id, [7; 16]);
+        assert_eq!(a.enrollment.public_key[0], 4);
+        assert_eq!(cc.watchers(), ["ccsd-watcher".to_owned()].into());
+        assert_eq!(
+            operator_socket(&c),
+            PathBuf::from("/s/operator/operator.sock")
+        );
+        // Absent, no receipt issuer is enrolled.
+        assert!(OperatorConfig::parse(&base()).unwrap().ccsd.is_none());
+    }
+
+    #[test]
+    fn a_bad_ccsd_section_is_refused_by_field() {
+        let short = ccsd("").replace(&"07".repeat(16), "07");
+        assert!(OperatorConfig::parse(&short)
+            .unwrap_err()
+            .0
+            .contains("ccsd.issuer_id"));
+        let compressed = ccsd("").replace("\"04", "\"02");
+        assert!(OperatorConfig::parse(&compressed)
+            .unwrap_err()
+            .0
+            .contains("ccsd.public_key"));
+        let bad_watcher = ccsd("").replace("ccsd-watcher", "two words");
+        assert!(OperatorConfig::parse(&bad_watcher)
+            .unwrap_err()
+            .0
+            .contains("ccsd.watchers"));
+        let unknown = ccsd(r#","uid":0"#);
+        assert!(OperatorConfig::parse(&unknown).is_err());
+    }
+
     #[test]
     fn a_typo_or_a_relative_path_is_refused_by_name() {
         let e = OperatorConfig::parse(r#"{"state_dir":"/s","imagez":{}}"#).unwrap_err();
