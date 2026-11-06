@@ -847,6 +847,9 @@ impl HoldLauncher for CountingLauncher {
     fn delivers_env(&self) -> bool {
         self.inner.delivers_env()
     }
+    fn reuses_refused_probe_pairs(&self) -> bool {
+        self.inner.reuses_refused_probe_pairs()
+    }
     fn delivers_files(&self) -> bool {
         self.inner.delivers_files()
     }

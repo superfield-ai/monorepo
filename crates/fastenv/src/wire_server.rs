@@ -283,6 +283,10 @@ pub enum Defeat {
     /// that reads "the process started" as "the service is ready" does. A job that never listens
     /// then reads healthy in the snapshot.
     HealthyWithoutProbe,
+    /// Spend a readiness probe's relay pair even when nothing in the job accepted
+    /// (`relay::Defeat::RefusedProbeSpendsPair`). A job that starts listening after more probes than
+    /// its health endpoint has pairs then reads unhealthy.
+    RelayRefusedProbeSpendsPair,
 }
 
 /// Image admission as the server needs it: authorize, pin and verify an image for one incarnation.
@@ -866,6 +870,7 @@ impl Server {
                 | Defeat::NoNaturalExit
                 | Defeat::LaunchOnConnectionThread
                 | Defeat::HealthyWithoutProbe
+                | Defeat::RelayRefusedProbeSpendsPair
                 | Defeat::SharedLogOffsets => crate::journal::Defeat::None,
             };
         }
@@ -2420,6 +2425,7 @@ impl Server {
             Defeat::RelayLeakControlDescriptor => relay::Defeat::LeakControlDescriptor,
             Defeat::RelayNoEndpointBinding => relay::Defeat::NoEndpointBinding,
             Defeat::RelayNoExpiryCheck => relay::Defeat::NoExpiryCheck,
+            Defeat::RelayRefusedProbeSpendsPair => relay::Defeat::RefusedProbeSpendsPair,
             _ => relay::Defeat::None,
         };
         #[cfg(not(debug_assertions))]
@@ -2436,7 +2442,14 @@ impl Server {
             defeat,
         }
         .open()
-        .map(Some)
+        .map(|pairs| {
+            // A refused probe gives its pair back only when the job's agent keeps it open for the
+            // next probe, which the launcher says by listing `relay-probe-reuse`.
+            pairs
+                .relay
+                .reuse_refused_probes(self.launcher.reuses_refused_probe_pairs());
+            Some(pairs)
+        })
     }
 
     /// The daemon's half of one incarnation's relay, while it holds one.

@@ -9,15 +9,21 @@
 //! - a job that listens, probed by a plain `tcp` connect, reads `healthy`, and so does one probed by
 //!   an `http` GET of a scoped path;
 //! - a job that never listens, probed by `tcp`, reads `unhealthy`;
-//! - a job with no probe declared reads `unobserved`.
+//! - a job with no probe declared reads `unobserved`;
+//! - a job that listens only after six seconds, probed far more than 64 times, reads `healthy`: a
+//!   probe that found nothing accepting spends no relay pair.
+//!
+//! The slow start needs a fastenv-ns whose relay agent keeps a refused probe pair open, which is this
+//! workspace's. A launcher built before it spends the pair and the slow start reads unhealthy.
 //!
 //! Each change is an event: a reader resuming from the cursor the snapshot gave before `activate`
 //! sees a `health` event for the incarnation.
 //!
 //! The defeat run. A server that reports a job healthy without probing it
 //! (`wire_server::Defeat::HealthyWithoutProbe`) makes the never-ready check fail: the job that never
-//! listens reads `healthy`. Where the host does not allow a throwaway server, each test prints
-//! `not run:` with the refusal's name. Evidence tier: grant evidence from an unprotected developer
+//! listens reads `healthy`. A relay that spends a pair on every refused probe
+//! (`wire_server::Defeat::RelayRefusedProbeSpendsPair`) makes the slow start read unhealthy. Where
+//! the host does not allow a throwaway server, each test prints `not run:` with the refusal's name. Evidence tier: grant evidence from an unprotected developer
 //! host, advisory.
 //!
 //! Canonical document: "Health" in `crates/fastenv/docs/service-seam.md`.
@@ -170,6 +176,8 @@ fn spec(h: &NativeHarness, command: Vec<String>, readiness: Option<ReadinessProb
 struct Observed {
     view: ServiceView,
     events: Vec<Event>,
+    /// The incarnation's relay refusals by reason, read from the in-process server before the stop.
+    refusals: std::collections::BTreeMap<String, u64>,
 }
 
 fn view(h: &NativeHarness, scope: &Scope) -> ServiceView {
@@ -229,6 +237,12 @@ fn run(h: &NativeHarness, prefix: &str, sp: ServiceSpec) -> Observed {
     }
     let v = view(h, &scope);
     let events = drain(h, &scope, base);
+    let refusals = h
+        .server()
+        .server()
+        .relay_of(&inc)
+        .map(|r| r.stats().reasons)
+        .unwrap_or_default();
     let _ = b.submit(&envelope(
         &s,
         &scope,
@@ -240,7 +254,12 @@ fn run(h: &NativeHarness, prefix: &str, sp: ServiceSpec) -> Observed {
     assert_eq!(v.incarnation.as_ref(), Some(&inc));
     assert_eq!(v.lifecycle, Lifecycle::Running, "{prefix}: {v:?}");
     println!("{prefix}: health {:?}", v.health);
-    Observed { view: v, events }
+    println!("{prefix}: relay refusals {refusals:?}");
+    Observed {
+        view: v,
+        events,
+        refusals,
+    }
 }
 
 /// The health the snapshot reported is `want`, and a reader resuming from the cursor before
@@ -347,5 +366,94 @@ fn defeat_healthy_without_a_probe_fails_the_never_ready_check() {
     assert!(
         matches!(&got, Err(e) if e.contains("Healthy")),
         "a job that never listens must not pass the never-ready check when the server skips the probe: {got:?}"
+    );
+}
+
+/// True when the server's launcher lists `relay-probe-reuse`: its relay agent keeps a refused probe
+/// pair open, so the server gives the pair back. A launcher installed before it cannot run the slow
+/// start, and the test says so.
+fn reuses_probe_pairs(h: &NativeHarness) -> bool {
+    let out = std::process::Command::new(h.server().launcher())
+        .arg("features")
+        .output();
+    let listed = out.as_ref().is_ok_and(|o| {
+        String::from_utf8_lossy(&o.stdout)
+            .split_whitespace()
+            .any(|f| f == "relay-probe-reuse")
+    });
+    if !listed {
+        println!(
+            "not run: native health slow start: the launcher {} does not list relay-probe-reuse; \
+             install this workspace's fastenv-ns (scripts/build-fastenv-ns.sh) to run it",
+            h.server().launcher().display()
+        );
+    }
+    listed
+}
+
+/// A job that starts listening only after six seconds. Probes retry every 50 ms with nothing accepting,
+/// so `activate` probes it well over 64 times (the most pairs a job holds) and over the harness's 48
+/// health pairs before it answers.
+fn slow_start(h: &NativeHarness) -> Observed {
+    let port = job_port(h);
+    let mut argv = vec![
+        "/bin/sh".to_owned(),
+        "-c".to_owned(),
+        "sleep 6; exec \"$@\"".to_owned(),
+        "sh".to_owned(),
+    ];
+    argv.extend(server_argv(h));
+    let sp = spec(h, argv, Some(ReadinessProbe::Tcp { port }));
+    let started = std::time::Instant::now();
+    let o = run(h, "slow-start", sp);
+    println!("slow-start: activate and read in {:?}", started.elapsed());
+    o
+}
+
+/// A probe that found nothing accepting spends no relay pair, so a slow start probed more than 64
+/// times still reads healthy (`relay::Relay::give_back`).
+#[test]
+fn a_slow_start_probed_more_than_64_times_still_reads_healthy() {
+    let Some(h) = start(None) else {
+        return;
+    };
+    if !reuses_probe_pairs(&h) {
+        return;
+    }
+    let o = slow_start(&h);
+    reads(&o, HealthState::Healthy).unwrap();
+    let probes = o
+        .refusals
+        .get("destination-unreachable")
+        .copied()
+        .unwrap_or(0);
+    assert!(
+        probes > 64,
+        "the slow start was probed only {probes} times before it answered: {:?}",
+        o.refusals
+    );
+    assert!(
+        !o.refusals.contains_key("slots-exhausted") && !o.refusals.contains_key("agent-gone"),
+        "a refused probe spent its pair: {:?}",
+        o.refusals
+    );
+}
+
+/// The defeat run: a relay that spends a pair on every refused probe runs out of pairs before the slow
+/// start listens, and the job reads unhealthy.
+#[test]
+fn defeat_a_refused_probe_that_spends_its_pair_fails_the_slow_start() {
+    let Some(h) = start(Some(Defeat::RelayRefusedProbeSpendsPair)) else {
+        return;
+    };
+    if !reuses_probe_pairs(&h) {
+        return;
+    }
+    let o = slow_start(&h);
+    let got = reads(&o, HealthState::Healthy);
+    println!("defeat: {got:?}");
+    assert!(
+        matches!(&got, Err(e) if e.contains("Unhealthy")),
+        "a relay that spends a pair per refused probe must fail the slow start: {got:?}"
     );
 }

@@ -2808,7 +2808,16 @@ so there is no payload relay descriptor and no control descriptor to leak. The
 number of connections is therefore bounded by construction — a slot is spent
 when its pair closes, and no counter a job could race decides it. The bound is
 64 pairs across one incarnation's whole grant and 16 endpoints, and the
-operator sets each endpoint's own count.
+operator sets each endpoint's own count. One exception keeps a slow start from
+spending a health endpoint's pairs: a readiness probe whose connect found
+nothing accepting in the job carried no byte, so the agent answers it
+`destination-unreachable` and waits on the same pair for the next open, and the
+daemon gives the slot back (`Relay::give_back`). Only a launcher that lists
+`relay-probe-reuse` in `fastenv-ns features` runs that agent, and the daemon
+gives a slot back only for one (`HoldLauncher::reuses_refused_probe_pairs`). An
+older agent stops reading a pair once it answered on it, so under it every
+probe still spends its pair. A probe that connected is spent, as every carried
+pair is (`fastenv-snapshot-reports-health`).
 
 **The workload holds no relay descriptor.** Only the agent does. On the
 fastenv-ns path, PID 1 forks the agent, then closes every relay descriptor
@@ -2930,12 +2939,21 @@ its predecessor measured. `starting` is not reported: the probe runs inside
 `activate`, before the incarnation is `running`. The probe runs once, at
 `activate`. A service that stops answering later is not re-probed, so a
 recorded `healthy` means "answered after activation", and an exit still moves
-the snapshot to `unobserved`. Melt's native health gate (`melt_runtime::native::Deployer::gate`)
+the snapshot to `unobserved`. A refused probe gives its relay pair back (see
+"The bounded TCP relay, as implemented"), so a slow start probed more times than the endpoint
+has pairs still reads `healthy` once it listens, under a launcher that lists
+`relay-probe-reuse`. Melt's native health gate (`melt_runtime::native::Deployer::gate`)
 waits for `healthy` on a service with a probe and now passes against this
 server. Tests: `crates/fastenv/tests/native_health.rs` (grant tier) and the
 health test of `crates/fastenv/tests/runtime_journal.rs`. Defeat run:
 `wire_server::Defeat::HealthyWithoutProbe` journals `healthy` without probing,
-and the never-ready job then reads healthy and fails its check.
+and the never-ready job then reads healthy and fails its check;
+`wire_server::Defeat::RelayRefusedProbeSpendsPair` spends a pair per refused
+probe, and the slow start then reads unhealthy. The slow-start pair runs only
+under a launcher that lists `relay-probe-reuse`, so on a host whose installed
+fastenv-ns predates it they print `not run:`. The relay unit tests
+`a_probe_that_finds_nothing_accepting_spends_no_pair` (100 probes on 4 pairs,
+then ready) and its defeat run on any host.
 
 **Expiry and revocation close pairs, not only the next open.** Every open
 checks the grant's expiry and its revocation first. `Relay::revoke` shuts down
