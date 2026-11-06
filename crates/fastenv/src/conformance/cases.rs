@@ -338,6 +338,76 @@ fn start_with(ctx: &Ctx, prefix: &str, service: ServiceSpec) -> Result<Running, 
     })
 }
 
+/// The guarantee a provider that declares no adoption ([`super::FaultControl::adoption`] is `Err`)
+/// gives for a job that was running when its server died, checked in place of the adoption steps.
+/// Owner decision of 6 November 2026, "A job ends with its server" in `docs/service-seam.md`. After
+/// the restarts the server names the same incarnation (never a relaunch), reads it ended with a
+/// reason, refuses a new exec on it by `incarnation` and runs nothing, and its events since `base`
+/// record its end exactly once, with no lifecycle move after the end.
+fn ended_with_its_server(
+    ctx: &Ctx,
+    f: &dyn super::FaultControl,
+    r: &Running,
+    base: Cursor,
+    label: &str,
+) -> R {
+    let v = view(ctx, &r.scope)?;
+    ctx.check(v.incarnation.as_ref() == Some(&r.inc), || {
+        format!(
+            "{label}: after its server died the service names {:?}, not the incarnation {} that ended with it: the job was relaunched",
+            v.incarnation, r.inc
+        )
+    })?;
+    ctx.check(
+        matches!(v.lifecycle, Lifecycle::Exited | Lifecycle::Failed),
+        || {
+            format!(
+                "{label}: the incarnation that died with its server reads {:?}, not ended",
+                v.lifecycle
+            )
+        },
+    )?;
+    ctx.check(
+        v.note.as_deref().is_some_and(|n| !n.trim().is_empty()),
+        || format!("{label}: the ended incarnation gives no reason: {v:?}"),
+    )?;
+    // Nothing more runs on it.
+    let more = env(&r.session, &r.scope, None, Some(&r.inc), exec_of(ctx));
+    let x = refused(ctx, &more)?;
+    ctx.check(x.field == "incarnation", || {
+        format!(
+            "{label}: an exec on the ended incarnation was refused on {:?}",
+            x.field
+        )
+    })?;
+    ctx.check(f.effects(&more.request) == 0, || {
+        format!("{label}: an exec on the ended incarnation ran")
+    })?;
+    // The events record the end once, and nothing moves the incarnation after it.
+    let (events, gap) = drain(ctx.backend.events(&r.scope, base)?);
+    ctx.check(gap.is_none(), || {
+        format!("{label}: an unexpected gap {gap:?}")
+    })?;
+    let moves: Vec<&str> = events
+        .iter()
+        .filter(|e| e.kind == "lifecycle" && e.incarnation.as_ref() == Some(&r.inc))
+        .filter_map(|e| e.data.get("to").and_then(Value::as_str))
+        .collect();
+    let ends = moves
+        .iter()
+        .filter(|m| matches!(**m, "exited" | "failed"))
+        .count();
+    ctx.check(ends == 1, || {
+        format!("{label}: the events record the end {ends} times: {moves:?}")
+    })?;
+    ctx.check(
+        moves
+            .last()
+            .is_some_and(|m| matches!(*m, "exited" | "failed")),
+        || format!("{label}: the incarnation moved after its end: {moves:?}"),
+    )
+}
+
 fn not_a_refusal(r: &Result<Operation, BackendError>) -> bool {
     !matches!(r, Err(BackendError::Refused(_)))
 }
@@ -581,6 +651,7 @@ fn lost_reply(ctx: &Ctx) -> R {
 fn uncertain_exec(ctx: &Ctx) -> R {
     ctx.require_exec()?;
     let f = ctx.faults()?;
+    let base = ctx.backend.snapshot(&new_scope("head"))?.cursor;
     let r = start(ctx, "unk")?;
     let e = env(&r.session, &r.scope, Some(1), Some(&r.inc), exec_of(ctx));
     // The effect runs and the daemon dies before the result is durable.
@@ -607,14 +678,31 @@ fn uncertain_exec(ctx: &Ctx) -> R {
         })?;
         f.restart().map_err(CaseError::Fail)?;
     }
+    // A provider that adopts no job: the incarnation ended with the server the exec died with, and a
+    // new request ID runs nothing on it.
+    if f.adoption().is_err() {
+        ended_with_its_server(ctx, f, &r, base, "the uncertain exec's incarnation")?;
+        return ctx.check(f.effects(&e.request) == 1, || {
+            "the interrupted exec ran again after its incarnation ended".into()
+        });
+    }
     // A new effect needs a new request ID, and it runs once. It runs on the same incarnation, which
-    // must have outlived the restarts.
-    ctx.require_adoption(f, || {
-        "the interrupted exec was listed by recovery, answered unknown across two restarts and ran once"
-            .into()
-    })?;
+    // a provider that declares adoption kept running across the restarts.
     let fresh = env(&r.session, &r.scope, Some(1), Some(&r.inc), exec_of(ctx));
-    submit(ctx, &fresh)?;
+    match ctx.backend.submit(&fresh) {
+        Err(BackendError::Refused(x)) => {
+            return Err(CaseError::Fail(format!(
+                "the provider declares adoption, yet a new exec on the incarnation was refused after the restarts: {} ({})",
+                x.field, x.reason
+            )))
+        }
+        other => {
+            let op = other?;
+            ctx.check(op.is_succeeded(), || {
+                format!("exec did not succeed: {:?}", op.state)
+            })?;
+        }
+    }
     ctx.check(
         f.effects(&fresh.request) == 1 && f.effects(&e.request) == 1,
         || "a new request ID did not run once beside the unknown one".into(),
@@ -634,12 +722,13 @@ fn death_boundaries(ctx: &Ctx) -> R {
         ("result", Point::AfterWrite, Fault::Crash),
         ("result", Point::AfterSync, Fault::Crash),
     ];
-    // Boundaries whose retry must run the exec anew, on an incarnation that did not outlive the
-    // restart because the provider adopts no job across one.
-    let mut unadopted = Vec::new();
-    let mut recovered = Vec::new();
+    // A provider that adopts no job ends each incarnation with the server that died at the boundary:
+    // a retry that must run the exec anew is refused on `incarnation` and runs nothing, and every
+    // boundary's incarnation reads ended once, never relaunched.
+    let ends_with_server = f.adoption().is_err();
     for (kind, point, fault) in points {
         let label = format!("{kind}/{point:?}/{fault:?}");
+        let base = ctx.backend.snapshot(&new_scope("head"))?.cursor;
         let r = start(ctx, "die")?;
         let e = env(&r.session, &r.scope, Some(1), Some(&r.inc), exec_of(ctx));
         f.die_at(kind, point, fault);
@@ -649,11 +738,23 @@ fn death_boundaries(ctx: &Ctx) -> R {
         })?;
         f.restart().map_err(CaseError::Fail)?;
         let after = match ctx.backend.submit(&e) {
-            Err(BackendError::Refused(x)) if x.field == "incarnation" && f.adoption().is_err() => {
+            Err(BackendError::Refused(x)) if x.field == "incarnation" && ends_with_server => {
                 ctx.check(f.effects(&e.request) == 0, || {
                     format!("{label}: the retry was refused, yet the effect ran")
                 })?;
-                unadopted.push(label);
+                // The refusal stays what it is across another death, and still runs nothing.
+                f.restart().map_err(CaseError::Fail)?;
+                let later = refused(ctx, &e)?;
+                ctx.check(later.field == "incarnation", || {
+                    format!(
+                        "{label}: after a second death the retry was refused on {:?}",
+                        later.field
+                    )
+                })?;
+                ctx.check(f.effects(&e.request) == 0, || {
+                    format!("{label}: a later retry ran the effect")
+                })?;
+                ended_with_its_server(ctx, f, &r, base, &label)?;
                 continue;
             }
             other => other?,
@@ -682,14 +783,9 @@ fn death_boundaries(ctx: &Ctx) -> R {
         ctx.check(v.incarnation.as_ref() == Some(&r.inc), || {
             format!("{label}: the incarnation changed to {:?}", v.incarnation)
         })?;
-        recovered.push(label);
-    }
-    if !unadopted.is_empty() {
-        ctx.require_adoption(f, || {
-            format!(
-                "the boundaries {recovered:?} recovered with at most one run and the same answer across a second death; the retries at {unadopted:?} must run the exec anew and were refused, running nothing"
-            )
-        })?;
+        if ends_with_server {
+            ended_with_its_server(ctx, f, &r, base, &label)?;
+        }
     }
     Ok(())
 }
@@ -1230,34 +1326,54 @@ fn events_replay(ctx: &Ctx) -> R {
     f.restart().map_err(CaseError::Fail)?;
     let (again, gap) = drain(ctx.backend.events(&r.scope, base)?);
     // A provider that adopts no job across a restart records the end of the running incarnation that
-    // died with its server, after the events that were already there. Those still replay unchanged;
-    // an unchanged replay of a service that is still running needs adoption.
-    if f.adoption().is_err() && gap.is_none() && again.len() > first.len() {
-        let added: Vec<String> = again[first.len()..]
+    // died with its server, once, after the events that were already there. Those still replay
+    // unchanged, and the replay is the same after a second restart.
+    if f.adoption().is_err() {
+        ctx.check(gap.is_none(), || {
+            format!("an unexpected gap {gap:?} after a restart")
+        })?;
+        ctx.check(
+            again.len() > first.len() && again[..first.len()] == first[..],
+            || {
+                format!(
+                    "a restart changed the replay of the {} events before it ({} after it)",
+                    first.len(),
+                    again.len()
+                )
+            },
+        )?;
+        let added = &again[first.len()..];
+        let names: Vec<String> = added
             .iter()
             .map(|e| format!("{}@{}", e.kind, e.cursor.0))
             .collect();
-        ctx.check(again[..first.len()] == first[..], || {
-            format!(
-                "a restart changed the replay of the {} events before it",
-                first.len()
-            )
-        })?;
         ctx.check(
-            again[first.len()..]
-                .iter()
-                .all(|e| e.cursor.0 > first.last().unwrap().cursor.0 && e.incarnation.as_ref() == Some(&r.inc)),
-            || format!("the restart added events {added:?} that are not the running incarnation's, after the head"),
+            added.iter().all(|e| {
+                e.kind == "lifecycle"
+                    && e.cursor.0 > first.last().unwrap().cursor.0
+                    && e.incarnation.as_ref() == Some(&r.inc)
+            }),
+            || format!("the restart added events {names:?} that are not the running incarnation's lifecycle, after the head"),
         )?;
-        let ahead = ctx.backend.events(&r.scope, Cursor(u64::MAX / 2));
-        ctx.check(matches!(ahead, Err(BackendError::Refused(_))), || {
-            "a cursor ahead of the head was accepted".into()
-        })?;
-        return ctx.require_adoption(f, || {
+        ended_with_its_server(ctx, f, &r, base, "the replayed service")?;
+        let (settled, _) = drain(ctx.backend.events(&r.scope, base)?);
+        f.restart().map_err(CaseError::Fail)?;
+        let (later, gap) = drain(ctx.backend.events(&r.scope, base)?);
+        ctx.check(gap.is_none() && later == settled, || {
             format!(
-                "the {} events before the restart replay unchanged after it, and the restart added only {added:?} for the incarnation that died with its server",
-                first.len()
+                "a second restart changed the replay ({} then {} events)",
+                settled.len(),
+                later.len()
             )
+        })?;
+        let last = later.last().unwrap().cursor;
+        let (rest, gap) = drain(ctx.backend.events(&r.scope, last)?);
+        ctx.check(rest.is_empty() && gap.is_none(), || {
+            format!("resuming at the head returned {} events", rest.len())
+        })?;
+        let ahead = ctx.backend.events(&r.scope, Cursor(u64::MAX / 2));
+        return ctx.check(matches!(ahead, Err(BackendError::Refused(_))), || {
+            "a cursor ahead of the head was accepted".into()
         });
     }
     ctx.check(gap.is_none() && again == first, || {

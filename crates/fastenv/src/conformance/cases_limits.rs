@@ -470,8 +470,9 @@ pub(super) fn inventories(ctx: &Ctx) -> R {
 
     // The inventories after a restart: the server is reopened on the same journal, every stored
     // operation reads back, no removed incarnation's mount or process is revived, and an activated
-    // process is adopted, pinned by pidfd, with no second incarnation. That needs a harness that
-    // restarts its server.
+    // process is either adopted, pinned by pidfd, with no second incarnation, or, where the provider
+    // declares no adoption, gone with its server and its incarnation ended once. That needs a
+    // harness that restarts its server.
     let Some(f) = ctx.faults else {
         return Err(CaseError::NotObservable(format!(
             "the live inventories held against the server ({} assertions: processes and cgroups, a pidfd pin, stored operations, host mounts, credential modes {modes:?}); the inventories after a recovery are not observable: this harness cannot restart its server, so an adopted process pinned by pidfd, the cgroup sweep and retained mounts are never reconciled after a restart",
@@ -479,6 +480,7 @@ pub(super) fn inventories(ctx: &Ctx) -> R {
         )));
     };
     // C: a long-lived service that is running when the server dies.
+    let base = ctx.backend.snapshot(&new_scope("head"))?.cursor;
     let c = launch(
         ctx,
         "inv-restart",
@@ -538,16 +540,43 @@ pub(super) fn inventories(ctx: &Ctx) -> R {
         )
     })?;
 
-    if let Err(why) = f.adoption() {
-        // The process died with its server, and its cgroup holds nothing.
+    if f.adoption().is_err() {
+        // A provider that adopts no job (owner decision of 6 November 2026 for the Native provider):
+        // the process died with its server, its cgroup holds nothing, the pinned process is gone,
+        // the incarnation reads ended once with a reason and is never relaunched, and remove then
+        // leaves nothing of it.
         let left = emptied(&c_dir)?;
         ctx.check(left.is_empty(), || {
-            format!("{} holds {left:?} after its server died", c_dir.display())
+            format!(
+                "{} holds {left:?} after its server died: a process remains",
+                c_dir.display()
+            )
         })?;
-        return Err(CaseError::NotObservable(format!(
-            "the live inventories and the inventories after a restart held ({} assertions: processes and cgroups, a pidfd pin, stored operations read back after the restart, host mounts, nothing removed revived, no second incarnation, credential modes {modes:?}); an activated process adopted and pinned by pidfd after a restart is not observable: {why}",
-            ctx.assertions()
-        )));
+        let still = c_pin
+            .observed()
+            .map_err(|e| CaseError::Fail(format!("the pinned process: {e}")))?;
+        ctx.check(still.is_none(), || {
+            format!("the pinned process {still:?} is still live after its server died")
+        })?;
+        ended_with_its_server(ctx, f, &c.run, base, "the running service")?;
+        let e = env(
+            &c.run.session,
+            &c.run.scope,
+            None,
+            Some(&c.run.inc),
+            Mutation::Remove,
+        );
+        submit(ctx, &e)?;
+        let host_mounts = std::fs::read_to_string(ctx.proc_root.join("self/mountinfo"))
+            .map_err(|e| CaseError::Fail(format!("the host mount table: {e}")))?;
+        let named = mounts_naming(&host_mounts, c.run.inc.as_str());
+        ctx.check(named.is_empty(), || {
+            format!("after remove the ended incarnation's mount is on the host: {named:?}")
+        })?;
+        let left = emptied(&c_dir)?;
+        return ctx.check(left.is_empty(), || {
+            format!("{} holds {left:?} after remove", c_dir.display())
+        });
     }
 
     // Adopted: the pinned process is the one still running, and stop ends exactly it.

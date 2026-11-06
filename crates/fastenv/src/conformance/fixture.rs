@@ -419,6 +419,12 @@ impl FaultControl for JournalFixture {
         self.cfg.lock().unwrap().max_events = max_events;
         self.open().map(|_| ())
     }
+
+    /// Declares adoption: the fixture runs no process, and an incarnation's journal state survives
+    /// the reopen, so it is the same running incarnation after a restart.
+    fn adoption(&self) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 impl Harness for JournalFixture {
