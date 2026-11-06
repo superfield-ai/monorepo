@@ -174,7 +174,23 @@ fn parse(bytes: &[u8], limits: &PdfLimits) -> Result<String, PdfError> {
             limit: limits.max_pages,
         });
     }
-    let numbers: Vec<u32> = doc.get_pages().into_keys().collect();
+    // lopdf repairs a damaged cross-reference table and skips a content stream it cannot find, so a truncated file
+    // would read as pages with no text. A page that names a content stream the file lacks is malformed.
+    let page_ids = doc.get_pages();
+    for page_id in page_ids.values() {
+        for content_id in doc.get_page_contents(*page_id) {
+            if doc
+                .get_object(content_id)
+                .and_then(lopdf::Object::as_stream)
+                .is_err()
+            {
+                return Err(PdfError::Malformed(
+                    "a page names a content stream the file does not hold".into(),
+                ));
+            }
+        }
+    }
+    let numbers: Vec<u32> = page_ids.into_keys().collect();
     let mut text = String::new();
     let mut first_error = None;
     for chunk in doc.extract_text_chunks_with_limit(&numbers, limits.max_inflated_bytes) {
