@@ -1189,6 +1189,8 @@ pub struct Brokers {
     sessions: Sessions,
     stop: Arc<AtomicBool>,
     renewer: Option<std::thread::JoinHandle<()>>,
+    /// The runtime every broker and its relays run on.
+    relays: tokio::runtime::Runtime,
 }
 
 impl Brokers {
@@ -1233,6 +1235,11 @@ impl Brokers {
             sessions,
             stop,
             renewer: Some(renewer),
+            relays: tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(4)
+                .enable_all()
+                .build()
+                .unwrap(),
         }
     }
 
@@ -1248,12 +1255,32 @@ impl Brokers {
         getrandom::fill(&mut incarnation).unwrap();
         let session = self.ccsd.session(&path, incarnation);
         let dir = support_ccsd::Dir::new(&name.chars().take(8).collect::<String>());
-        self.ccsd.broker(
-            &dir.0,
-            BROKER_SOCKET,
-            (session, incarnation),
-            (&path, role, database),
-        );
+        // The broker runs on this harness's own runtime, not on the one CCSD core's daemon answers on: core makes
+        // every grant and reauthorization durable before it answers, and while it waits on the disk the relays of
+        // Platform's open connections must keep moving. Otherwise as `support_ccsd::TestCcsd::broker`.
+        let authority = Arc::new(ccsd_core::pg_broker::WireCore {
+            socket: self.ccsd.socket.clone(),
+            session_id: session,
+            incarnation_id: incarnation,
+            timeout: std::time::Duration::from_secs(10),
+        });
+        let _g = self.relays.enter();
+        let broker = ccsd_core::pg_broker::PgBroker::bind(
+            ccsd_core::pg_broker::PgBrokerConfig {
+                socket_dir: dir.0.clone(),
+                socket_number: BROKER_SOCKET,
+                upstream: self.ccsd.upstream,
+                upstream_tls: None,
+                path: path.clone(),
+                database: database.into(),
+                role: role.into(),
+                scopes: std::collections::BTreeSet::from([support_ccsd::SCOPE.to_string()]),
+                handshake_timeout: std::time::Duration::from_secs(30),
+            },
+            authority,
+        )
+        .unwrap();
+        self.relays.spawn(broker.run());
         self.sessions
             .lock()
             .unwrap()
