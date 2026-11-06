@@ -12,6 +12,10 @@
 //! - A worker runs each task under a `worker.task` span whose parent is the span that enqueued it, from the task's
 //!   traceparent, and exports it here (feature melt-queue-task-trace-context). A task whose stored traceparent is
 //!   malformed starts a new trace. Defeat run: with the queue's column write dropped, the parent assertion fails.
+//! - A handler that calls an app op with `QuicWorkerApi::raw_call` sends its task span: the app op sees it as
+//!   `AppOpCall::traceparent`, and a child it enqueues with `enqueue_in` has the worker's task span as its parent
+//!   (feature melt-queue-app-op-trace-context). Outside a handler there is no current trace. Defeat run: with
+//!   `raw_call` sending a new root again, the trace assertion fails.
 //!
 //! The dependency half (the worker's tree links no melt-pg, melt-data, melt-auth or telemetry store) is
 //! `scripts/check-melt-worker-deps.sh`, with its defeat run in `tests/melt-worker-deps-selftest.sh`.
@@ -24,7 +28,7 @@ use std::time::Duration;
 use melt_core::Redacted;
 use melt_data::init::{default_roles_for, run, InitPlan};
 use melt_pg::{ConnectOptions, Connection, Pool};
-use melt_queue::api::{WorkerApiHandler, WorkerApiServer, WorkerBinding};
+use melt_queue::api::{AppOpCall, WorkerApiHandler, WorkerApiServer, WorkerBinding};
 use melt_queue::telemetry::TelemetryLimits;
 use melt_queue::{NewTask, Queue};
 use melt_quic::{Identity, TraceContext, Trust};
@@ -34,8 +38,8 @@ use melt_telemetry::store::Store;
 use melt_worker::telemetry::MAX_BATCH_ROWS;
 use melt_worker::transport::{QuicWorkerApi, WorkerScope};
 use melt_worker::{
-    Api, ApiError, Outcome, Shutdown, Task, TelemetryBatch, Worker, WorkerConfig, WorkerLog,
-    WorkerSpan, TASK_SPAN_NAME,
+    current_trace, Api, ApiError, Outcome, Shutdown, Task, TelemetryBatch, Worker, WorkerConfig,
+    WorkerLog, WorkerSpan, TASK_SPAN_NAME,
 };
 use serde_json::{json, Value};
 
@@ -488,6 +492,16 @@ impl Env {
 
     /// Run a real worker over QUIC until it has handled one task, then read the task spans it exported.
     fn run_one_task(&self) -> Vec<StoredSpan> {
+        self.run_one_task_with(|_, _| {}, |_| {})
+    }
+
+    /// [`Env::run_one_task`] with `work` run inside the handler, given the worker's own API client and the task,
+    /// and `setup` run on that client before the worker starts.
+    fn run_one_task_with(
+        &self,
+        work: impl Fn(&QuicWorkerApi, &Task) + Send + Sync + 'static,
+        setup: impl FnOnce(&QuicWorkerApi),
+    ) -> Vec<StoredSpan> {
         // An unregistered worker: its binding has no incarnation, and it claims with none.
         let id = self.pki.issue("worker-run");
         self.handler.enroll_worker(
@@ -510,9 +524,12 @@ impl Env {
             )
             .unwrap(),
         );
+        setup(&api);
         let stop = Shutdown::new();
         let after_one = stop.clone();
-        let handler = Arc::new(move |_: &Task| {
+        let own = Arc::clone(&api);
+        let handler = Arc::new(move |task: &Task| {
+            work(&own, task);
             after_one.trigger();
             Outcome::Done(b"ok".to_vec())
         });
@@ -652,4 +669,154 @@ fn defeat_run_without_the_column_write_the_worker_span_has_no_parent() {
     }));
     assert!(r.is_err(), "the parent assertion must fail: {span:?}");
     assert_eq!(span.parent_span_id, None);
+}
+
+/// Each app op call: the `traceparent` it was handed and the id of the child it enqueued.
+type FanOutCalls = Arc<std::sync::Mutex<Vec<(Option<String>, String)>>>;
+
+const TRACE_FAN_OUT: &str = "app.trace_fan_out";
+const OTHER_AGENT: &str = "reviewer";
+
+/// Register an app op that records the `traceparent` it is handed and enqueues one child task for another agent
+/// type with `enqueue_in`, in a transaction on the app's own connection, passing that `traceparent` on. Returns the
+/// recorded calls and the child ids.
+fn register_trace_fan_out(env: &Env) -> FanOutCalls {
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let record = Arc::clone(&seen);
+    let queue = env.queue();
+    let app = opts(
+        &env.pg,
+        &env.pg.name("app_rw"),
+        "pw",
+        &env.pg.name("superfield_app"),
+    );
+    env.handler
+        .register_app_op(
+            TRACE_FAN_OUT,
+            &[AGENT],
+            Arc::new(move |call: &AppOpCall| {
+                let key = format!("trace-child:{}", call.task_id);
+                let payload = json!({ "item_id": "i-1" });
+                let mut conn = Connection::connect(&app).unwrap();
+                let r = conn.transaction(|tx| {
+                    queue.enqueue_in(
+                        tx,
+                        &NewTask::new(OTHER_AGENT, "download_item", &payload, &key)
+                            .with_traceparent(call.traceparent.as_deref()),
+                    )
+                });
+                match r {
+                    Ok(e) => {
+                        record
+                            .lock()
+                            .unwrap()
+                            .push((call.traceparent.clone(), e.id.clone()));
+                        (200, json!({ "child": e.id }))
+                    }
+                    Err(e) => (400, json!({ "error": e.to_string() })),
+                }
+            }),
+        )
+        .unwrap();
+    seen
+}
+
+/// Enqueue a task under `enqueuer`, run a worker whose handler calls [`TRACE_FAN_OUT`] with `raw_call`, and return
+/// its task span, the `traceparent` the app op saw, and the child's stored `traceparent`.
+fn app_op_under(
+    env: &Env,
+    enqueuer: &TraceContext,
+    setup: impl FnOnce(&QuicWorkerApi),
+) -> (StoredSpan, Option<String>, Option<String>) {
+    let seen = register_trace_fan_out(env);
+    let header = enqueuer.traceparent();
+    let payload = json!({"doc_id": "d1"});
+    env.queue()
+        .enqueue(&NewTask::new(AGENT, "summarize", &payload, "k1").with_traceparent(Some(&header)))
+        .unwrap();
+    let mut spans = env.run_one_task_with(
+        |api, task| {
+            let scope = api.scope();
+            let (status, body) = api
+                .raw_call(
+                    TRACE_FAN_OUT,
+                    &json!({
+                        "tenant": scope.tenant,
+                        "agent_type": scope.agent_type,
+                        "worker_id": scope.worker_id,
+                        "incarnation": scope.incarnation,
+                        "task_id": task.id,
+                        "token": task.token,
+                    }),
+                )
+                .unwrap();
+            assert_eq!(status, 200, "{body}");
+        },
+        setup,
+    );
+    assert_eq!(spans.len(), 1, "{spans:?}");
+    let calls = seen.lock().unwrap().clone();
+    assert_eq!(calls.len(), 1, "the app op ran once: {calls:?}");
+    let (saw, child) = calls.into_iter().next().unwrap();
+    let rows = admin(&env.pg)
+        .query(
+            "select traceparent from task_queue where id = $1::uuid",
+            &[Some(&child)],
+        )
+        .unwrap()
+        .rows;
+    (spans.remove(0), saw, rows[0][0].clone())
+}
+
+/// The app op saw the worker's task span, and its child's parent is that span, in the enqueuer's trace.
+fn assert_child_of_task_span(span: &StoredSpan, saw: Option<&str>, child: Option<&str>) {
+    let task_span = format!("00-{}-{}-01", span.trace_id, span.span_id);
+    assert_eq!(
+        saw,
+        Some(task_span.as_str()),
+        "the app op sees the worker's task span"
+    );
+    assert_eq!(
+        child,
+        Some(task_span.as_str()),
+        "the child's parent is the worker's task span"
+    );
+}
+
+#[test]
+fn an_app_op_a_handler_calls_sees_the_task_span_and_its_enqueue_in_child_carries_it() {
+    let env = Env::new(true);
+    let enqueuer = TraceContext::new_root();
+    let (span, saw, child) = app_op_under(&env, &enqueuer, |_| {});
+    assert_child_of(&span, &enqueuer);
+    assert_child_of_task_span(&span, saw.as_deref(), child.as_deref());
+    // The child's worker joins the same trace.
+    let claimed = env
+        .queue()
+        .claim(OTHER_AGENT, "worker-r", 60)
+        .unwrap()
+        .unwrap();
+    assert_eq!(claimed.traceparent, child);
+    // Outside a handler there is no current trace.
+    assert_eq!(current_trace(), None);
+}
+
+/// Defeat run: `raw_call` sends a new root trace and no body `traceparent`, as it did before this feature. The app
+/// op sees no trace, the child starts none, and the trace assertion of
+/// [`an_app_op_a_handler_calls_sees_the_task_span_and_its_enqueue_in_child_carries_it`] fails.
+#[test]
+fn defeat_run_raw_call_sending_a_new_root_again_fails_the_trace_assertion() {
+    let env = Env::new(true);
+    let enqueuer = TraceContext::new_root();
+    let (span, saw, child) =
+        app_op_under(&env, &enqueuer, |api| api.defeat_raw_call_trace_for_test());
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        assert_child_of_task_span(&span, saw.as_deref(), child.as_deref())
+    }));
+    assert!(
+        r.is_err(),
+        "the trace assertion must fail: {span:?} {saw:?} {child:?}"
+    );
+    assert_eq!(saw, None);
+    assert_eq!(child, None);
 }

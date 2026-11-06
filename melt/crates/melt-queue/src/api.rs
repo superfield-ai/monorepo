@@ -125,6 +125,12 @@ pub struct AppOpCall {
     /// ([`Queue::live_claim_created_by`]), never from the request body. A task the handler enqueues on this task's
     /// behalf passes it on with [`crate::NewTask::with_created_by`], so it names the same person (TQ-P-006).
     pub created_by: Option<String>,
+    /// The caller's W3C trace context: the body's `traceparent` when it is a well-formed version 00 value, in
+    /// canonical form ([`crate::valid_traceparent`]), and `None` when it is absent or malformed. A malformed value is
+    /// dropped, never passed on. A worker's `QuicWorkerApi::raw_call` sends the span of the task its handler runs, so
+    /// a task the handler enqueues with [`crate::NewTask::with_traceparent`] joins the worker's trace. It is a
+    /// correlation hint the caller chose, never identity: authority comes only from `binding` and the claim proof.
+    pub traceparent: Option<String>,
     /// The whole JSON request body, as the worker sent it.
     pub body: Value,
 }
@@ -892,10 +898,15 @@ impl WorkerApiHandler {
             Ok(by) => by,
             Err(resp) => return resp,
         };
+        let traceparent = req
+            .get("traceparent")
+            .and_then(Value::as_str)
+            .and_then(crate::valid_traceparent);
         let (status, body) = handler(&AppOpCall {
             binding: bound,
             task_id,
             created_by,
+            traceparent,
             body: req,
         });
         json_response(status, body)
