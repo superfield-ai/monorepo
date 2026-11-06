@@ -8,7 +8,7 @@
 //   - docs/technical/runtime-architecture/10-ctl.md ("Agent runtime decision")
 //
 // What runs here: the daemon's half of a real relay (`relay::Setup`), the real
-// relay agent forked as its own process with the job's ends of the setup-time
+// relay agent started as its own process with the job's ends of the setup-time
 // socketpairs, real loopback TLS servers made with `rustls` and `rcgen`, and a
 // real admission ledger, all as an ordinary uid. A client stands where the
 // vendor CLI would, on the agent's in-job proxy port, and speaks HTTP CONNECT
@@ -26,12 +26,13 @@ use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use fastenv::journal::{Clock, SystemClock};
-use fastenv::ns;
 use fastenv::quota::admission::{DomainConfig, Ledger, Resources};
 use fastenv::relay::{
     self, AgentSpec, Class, Declarations, Declared, FixedResolver, Pairs, Setup, Target,
@@ -186,44 +187,81 @@ fn echo_server() -> SocketAddr {
 
 // ---- the relay and its agent ------------------------------------------------
 
-/// Fork the relay agent with the job's ends at `RELAY_FD_BASE..` and nothing
-/// else, as the launcher does. Returns its pid. The same shape as
-/// `network_relay.rs`'s helper.
-fn fork_relay_agent(job_ends: &[OwnedFd], agent: &AgentSpec) -> std::io::Result<u32> {
+/// The variable that carries the agent's table to [`vendor_egress_relay_agent_helper`].
+const AGENT_TABLE: &str = "FASTENV_VE_AGENT_TABLE";
+
+/// Start the relay agent as its own process with the job's ends at `RELAY_FD_BASE..` and nothing
+/// else, as the launcher does. Returns its pid.
+///
+/// The agent is this test binary started again, never a bare fork of it. fastenv-ns forks the agent
+/// from its single-threaded PID 1. This process runs many test threads, and a fork copies any lock
+/// another thread holds at that moment with no thread left to release it. std takes one such lock
+/// whenever a thread starts or exits, so a forked agent's first thread could wait on it forever and
+/// the agent never listened (seen under load, 6 November 2026). The hook below runs between fork and
+/// exec and takes no lock.
+fn start_relay_agent(job_ends: &[OwnedFd], agent: &AgentSpec) -> std::io::Result<u32> {
     let raws: Vec<RawFd> = job_ends.iter().map(AsRawFd::as_raw_fd).collect();
-    let spec = agent.clone();
-    // SAFETY: the child duplicates the descriptors prepared above and then
-    // serves the table.
-    let pid = unsafe { libc::fork() };
-    if pid < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    if pid == 0 {
-        unsafe {
-            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0);
-            let mut high = Vec::with_capacity(raws.len());
-            for fd in &raws {
+    // Filled in the child: allocated here, so the hook allocates nothing.
+    let mut high: Vec<RawFd> = vec![-1; raws.len()];
+    let mut cmd = Command::new(std::env::current_exe()?);
+    cmd.args([
+        "--exact",
+        "vendor_egress_relay_agent_helper",
+        "--nocapture",
+        "--test-threads=1",
+    ])
+    .env(AGENT_TABLE, agent.to_arg())
+    .stdin(Stdio::null());
+    // SAFETY: the hook makes only prctl, fcntl, dup2 and close_range calls on descriptors this
+    // process holds, and writes into a vector allocated before the fork.
+    unsafe {
+        cmd.pre_exec(move || {
+            let fail = || Err(std::io::Error::last_os_error());
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) < 0 {
+                return fail();
+            }
+            for (i, fd) in raws.iter().enumerate() {
                 let h = libc::fcntl(*fd, libc::F_DUPFD, 64);
                 if h < 0 {
-                    libc::_exit(ns::SETUP_FAILED);
+                    return fail();
                 }
-                high.push(h);
+                high[i] = h;
             }
             for (i, h) in high.iter().enumerate() {
                 if libc::dup2(*h, RELAY_FD_BASE + i as RawFd) < 0 {
-                    libc::_exit(ns::SETUP_FAILED);
+                    return fail();
                 }
             }
-            libc::close_range(RELAY_FD_BASE as u32 + high.len() as u32, u32::MAX, 0);
-        }
-        let code = relay::agent::run(&spec);
-        // SAFETY: the agent is done.
-        unsafe { libc::_exit(code) };
+            // Everything above the table closes at exec. Marked, not closed: the spawn's own
+            // error pipe lives up there until the exec.
+            if libc::close_range(
+                RELAY_FD_BASE as u32 + high.len() as u32,
+                u32::MAX,
+                libc::CLOSE_RANGE_CLOEXEC as i32,
+            ) < 0
+            {
+                return fail();
+            }
+            Ok(())
+        });
     }
-    Ok(pid as u32)
+    Ok(cmd.spawn()?.id())
 }
 
-/// A relay with one `vendor_connect` endpoint and its agent, forked.
+/// The relay agent's own process: not a test. It runs only when [`start_relay_agent`] starts this
+/// binary again with the agent's table in [`AGENT_TABLE`].
+#[test]
+fn vendor_egress_relay_agent_helper() {
+    let Ok(table) = std::env::var(AGENT_TABLE) else {
+        return;
+    };
+    let spec = AgentSpec::parse(&table).expect("the agent's table");
+    let code = relay::agent::run(&spec);
+    // SAFETY: the agent is done; nothing else of this process runs.
+    unsafe { libc::_exit(code) };
+}
+
+/// A relay with one `vendor_connect` endpoint and its agent, in its own process.
 struct Vendor {
     _tmp: tempfile::TempDir,
     pairs: Pairs,
@@ -271,7 +309,7 @@ impl Vendor {
         .expect("setup");
         pairs.relay.start().expect("start");
         let ends = std::mem::take(&mut pairs.job_ends);
-        let agent = fork_relay_agent(&ends, &pairs.agent).expect("fork the agent");
+        let agent = start_relay_agent(&ends, &pairs.agent).expect("start the agent");
         drop(ends);
         let proxy = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
         // The agent binds its in-job proxy port after the fork. A connect
@@ -306,7 +344,7 @@ impl Vendor {
 impl Drop for Vendor {
     fn drop(&mut self) {
         self.pairs.relay.close();
-        // SAFETY: a kill and a reap of the exact pid this test forked.
+        // SAFETY: a kill and a reap of the exact pid this test started.
         unsafe {
             libc::kill(self.agent as i32, libc::SIGKILL);
             libc::waitpid(self.agent as i32, std::ptr::null_mut(), 0);
