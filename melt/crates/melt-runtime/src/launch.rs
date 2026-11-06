@@ -1544,6 +1544,36 @@ impl Container {
         })?
     }
 
+    /// A real Postgres login through the CCSD Postgres broker at `<endpoint>/.s.PGSQL.<socket>` on the host, with no
+    /// password: the broker holds it and logs in upstream (ccsd ADR 0013). Made from this process, not inside the
+    /// container's network namespace, because the endpoint is a host socket. Nothing here reads a password file.
+    pub fn postgres_broker_ready(
+        &self,
+        endpoint: &Path,
+        socket: u16,
+        user: &str,
+        database: &str,
+        timeout: Duration,
+    ) -> Result<()> {
+        let options = melt_pg::ConnectOptions {
+            host: endpoint.display().to_string(),
+            port: socket,
+            user: user.to_owned(),
+            password: melt_core::Redacted::new(String::new()),
+            database: database.to_owned(),
+            timeout: Some(timeout),
+            statement_timeout: None,
+        };
+        melt_pg::Connection::connect(&options)
+            .map(|_| ())
+            .map_err(|e| {
+                Error::Unhealthy(format!(
+                    "postgres broker {}/.s.PGSQL.{socket}: {e}",
+                    endpoint.display()
+                ))
+            })
+    }
+
     /// Stop the container: `SIGTERM` to PID 1, then after `grace` `cgroup.kill` (or `SIGKILL`). Reaps PID 1 and
     /// removes the cgroup and the container directory.
     pub fn stop(&self, grace: Duration) -> Result<Exit> {

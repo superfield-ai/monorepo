@@ -64,6 +64,14 @@ pub(crate) enum ProbeRecord {
         database: String,
         password_file: String,
     },
+    /// The admin role's CCSD broker. The record holds where it listens, never a password.
+    #[serde(rename = "pg_broker")]
+    PostgresBroker {
+        endpoint: String,
+        socket: u16,
+        user: String,
+        database: String,
+    },
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -141,6 +149,17 @@ impl From<&ServiceSpec> for SpecRecord {
                     database: database.clone(),
                     password_file: password_file.clone(),
                 },
+                Probe::PostgresBroker {
+                    endpoint,
+                    socket,
+                    user,
+                    database,
+                } => ProbeRecord::PostgresBroker {
+                    endpoint: endpoint.to_string_lossy().into_owned(),
+                    socket: *socket,
+                    user: user.clone(),
+                    database: database.clone(),
+                },
             },
             probe_timeout_ms: ms(s.health.timeout),
             probe_interval_ms: ms(s.health.interval),
@@ -211,6 +230,17 @@ impl SpecRecord {
                             password_file: password_file.clone(),
                         }
                     }
+                    ProbeRecord::PostgresBroker {
+                        endpoint,
+                        socket,
+                        user,
+                        database,
+                    } => Probe::PostgresBroker {
+                        endpoint: PathBuf::from(endpoint),
+                        socket: *socket,
+                        user: user.clone(),
+                        database: database.clone(),
+                    },
                 },
                 timeout: Duration::from_millis(self.probe_timeout_ms),
                 interval: Duration::from_millis(self.probe_interval_ms),

@@ -51,6 +51,9 @@ pub(crate) mod snapshot;
 pub const SECRETS_TARGET: &str = "/run/secrets";
 const MAX_SECRET_BYTES: u64 = 1 << 20;
 const DEFAULT_JOB_TIMEOUT_SECS: u64 = 600;
+/// The variable that carries a job's SCRAM-SHA-256 verifier from CCSD (`scram_verifier` in the spec). melt deploy sets
+/// it when it runs the job, from CCSD's answer, and never writes it to a file or a record. A spec cannot set it.
+pub const SCRAM_VERIFIER_ENV: &str = "MELT_PG_ADMIN_VERIFIER";
 const CA_BUNDLES: &[&str] = &[
     "/etc/ssl/certs/ca-certificates.crt",
     "/etc/pki/tls/certs/ca-bundle.crt",
@@ -109,8 +112,40 @@ pub struct Workload {
     /// The database this workload reaches, and how CCSD gives it the role's password ("Database passwords" in
     /// `docs/design/deploy.md`). Its `MELT_DB_*` settings are already in `env`.
     pub database: Option<DatabaseSpec>,
+    /// Jobs only: the CCSD entry whose SCRAM-SHA-256 verifier this job gets in [`SCRAM_VERIFIER_ENV`], so `initdb`
+    /// makes the Postgres admin role with no password file (ccsd ADR 0013, step 10).
+    pub scram_verifier: Option<ScramVerifierSpec>,
     /// The entry as written in the spec, so the record of a release can be parsed again by the same code.
     raw: Value,
+}
+
+/// A job's `scram_verifier` block (feature `melt-postgres-admin-password-via-ccsd`, ccsd ADR 0013, "The server's own
+/// bootstrap"). melt deploy asks CCSD over `ccsd_socket` for a SCRAM-SHA-256 verifier of the vault entry `path`, as
+/// its own UID, which must own the entry. CCSD sends only the verifier, never the password. The job gets it in
+/// [`SCRAM_VERIFIER_ENV`] and hands it to `initdb` through a pipe (`--pwfile=/dev/stdin`). Postgres stores a verifier
+/// unchanged as the role's password, so the admin password itself never leaves CCSD and no file holds it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScramVerifierSpec {
+    pub ccsd_socket: PathBuf,
+    pub path: String,
+}
+
+fn parse_scram_verifier(what: &str, v: &Value) -> Result<ScramVerifierSpec, String> {
+    let mut f = Fields::new(&format!("{what} scram_verifier"), v)?;
+    let ccsd_socket = f.required("ccsd_socket").map(PathBuf::from)?;
+    if !ccsd_socket.is_absolute() {
+        return Err(format!(
+            "{what}: scram_verifier ccsd_socket must be an absolute path to the CCSD daemon's socket"
+        ));
+    }
+    let path = f.required("path")?;
+    if !path.starts_with('/') || path.len() < 2 {
+        return Err(format!(
+            "{what}: scram_verifier path must be the CCSD path of the admin role's broker entry, such as /melt/db/postgres"
+        ));
+    }
+    f.done()?;
+    Ok(ScramVerifierSpec { ccsd_socket, path })
 }
 
 /// A workload's `database` block (feature `melt-deploy-db-password-via-lease`). A database password always comes from
@@ -352,6 +387,9 @@ pub struct FastenvConn {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HealthSpec {
     pub probe: Probe,
+    /// The port the health check names. A broker probe dials the broker's socket, not this port, so the service
+    /// is let bind it here (the unprivileged tier confines a service to the ports it names).
+    pub port: u16,
     pub password_secret: Option<String>,
     pub timeout_ms: u64,
     pub interval_ms: u64,
@@ -851,6 +889,20 @@ fn parse_workload(entry: &Value, job: bool) -> Result<Workload, String> {
             env.insert(k.to_string(), v);
         }
     }
+    let scram_verifier = f
+        .get("scram_verifier")
+        .map(|v| parse_scram_verifier(&what, v))
+        .transpose()?;
+    if scram_verifier.is_some() && !job {
+        return Err(format!(
+            "{what}: scram_verifier is for jobs. It bootstraps a Postgres cluster once, with initdb"
+        ));
+    }
+    if env.contains_key(SCRAM_VERIFIER_ENV) {
+        return Err(format!(
+            "{what}: {SCRAM_VERIFIER_ENV} is set by melt deploy from CCSD through `scram_verifier`, so env must not name it"
+        ));
+    }
     native.drain_grace_secs = f.number("drain_grace")?;
     native.run_once = f.flag("run_once")?.unwrap_or(false);
     if !job && native.run_once {
@@ -915,6 +967,7 @@ fn parse_workload(entry: &Value, job: bool) -> Result<Workload, String> {
         ports,
         native,
         database,
+        scram_verifier,
         raw: entry.clone(),
     })
 }
@@ -1087,6 +1140,32 @@ fn under_target<'a>(path: &'a str, target: &str) -> Option<&'a str> {
         .map(|rest| rest.trim_start_matches('/'))
 }
 
+/// A pg health check's `broker: {endpoint, socket}`: the admin role's CCSD Postgres broker listens at
+/// `<endpoint>/.s.PGSQL.<socket>`.
+fn parse_health_broker(what: &str, v: &Value) -> Result<(PathBuf, u16), String> {
+    let mut f = Fields::new(&format!("{what} health broker"), v)?;
+    let endpoint = PathBuf::from(f.required("endpoint")?);
+    let socket = f
+        .number("socket")?
+        .filter(|n| (1..=65535).contains(n))
+        .ok_or_else(|| format!("{what}: health broker needs a socket number from 1 to 65535"))?
+        as u16;
+    f.done()?;
+    if !endpoint.is_absolute() {
+        return Err(format!(
+            "{what}: health broker endpoint must be the absolute directory the CCSD broker listens in"
+        ));
+    }
+    let path = endpoint.join(format!(".s.PGSQL.{socket}"));
+    if path.as_os_str().len() > MAX_SOCKET_PATH {
+        return Err(format!(
+            "{what}: health broker socket {} is longer than {MAX_SOCKET_PATH} bytes, the limit of a Unix socket path",
+            path.display()
+        ));
+    }
+    Ok((endpoint, socket))
+}
+
 fn parse_health(what: &str, h: &Value) -> Result<HealthSpec, String> {
     let mut hf = Fields::new(&format!("{what} health"), h)?;
     let port =
@@ -1107,14 +1186,39 @@ fn parse_health(what: &str, h: &Value) -> Result<HealthSpec, String> {
         }
         Some("pg") => {
             hf.get("path");
-            Probe::Postgres {
-                port,
-                user: hf.string("user")?.unwrap_or_else(|| "postgres".into()),
-                database: hf.string("database")?.unwrap_or_else(|| "postgres".into()),
-                password: String::new(),
-                password_file: hf
-                    .string("password_secret")?
-                    .ok_or_else(|| format!("{what}: a pg health check needs password_secret"))?,
+            let user = hf.string("user")?.unwrap_or_else(|| "postgres".into());
+            let database = hf.string("database")?.unwrap_or_else(|| "postgres".into());
+            let secret = hf.string("password_secret")?;
+            // The admin role's CCSD broker (feature `melt-postgres-admin-password-via-ccsd`): the probe logs in
+            // through it with no password and reads no file.
+            let broker = hf
+                .get("broker")
+                .map(|b| parse_health_broker(what, b))
+                .transpose()?;
+            match (secret, broker) {
+                (Some(_), Some(_)) => {
+                    return Err(format!(
+                        "{what}: a pg health check names broker or password_secret, not both. The broker holds the password, so no file is read"
+                    ))
+                }
+                (None, Some((endpoint, socket))) => Probe::PostgresBroker {
+                    endpoint,
+                    socket,
+                    user,
+                    database,
+                },
+                (Some(password_file), None) => Probe::Postgres {
+                    port,
+                    user,
+                    database,
+                    password: String::new(),
+                    password_file,
+                },
+                (None, None) => {
+                    return Err(format!(
+                        "{what}: a pg health check needs broker, the admin role's CCSD Postgres broker endpoint, or password_secret"
+                    ))
+                }
             }
         }
         _ => return Err(format!("{what}: health kind must be http, tcp or pg")),
@@ -1132,6 +1236,7 @@ fn parse_health(what: &str, h: &Value) -> Result<HealthSpec, String> {
     };
     Ok(HealthSpec {
         probe,
+        port,
         password_secret,
         timeout_ms,
         interval_ms,
@@ -1249,6 +1354,12 @@ impl Spec {
                         path.display()
                     ));
                 }
+            }
+            if provider.is_some() && w.scram_verifier.is_some() {
+                return Err(format!(
+                    "{}: scram_verifier is not mapped on the native provider yet. It runs on the legacy launcher",
+                    w.name
+                ));
             }
             if provider.is_some() && w.database.is_some() {
                 return Err(format!(
@@ -1503,6 +1614,15 @@ impl Spec {
             (Some(n), true) => return self.check_native_snapshot(s, db, n),
             (None, false) => {}
         }
+        if matches!(
+            db.health.as_ref().map(|h| &h.probe),
+            Some(Probe::PostgresBroker { .. })
+        ) {
+            return Err(format!(
+                "snapshot: service {}'s pg health check goes through the admin role's CCSD broker, and a snapshot through the broker is not built yet. The dump would need the admin password in a file",
+                s.service
+            ));
+        }
         if !matches!(
             db.health.as_ref().map(|h| &h.probe),
             Some(Probe::Postgres { .. })
@@ -1722,6 +1842,15 @@ impl Workload {
         s.user = self.user.clone();
         s.mounts = self.mounts(root);
         s.tcp_ports = self.ports.clone();
+        if let Some(h) = self
+            .health
+            .as_ref()
+            .filter(|h| matches!(h.probe, Probe::PostgresBroker { .. }))
+        {
+            if !s.tcp_ports.contains(&h.port) {
+                s.tcp_ports.push(h.port);
+            }
+        }
         // `melt deploy` runs on any tier and prints the weak-isolation warning on the unprivileged one.
         s.weak_isolation_ok = true;
         Ok(s)
@@ -1856,6 +1985,12 @@ impl Workload {
                             password_file,
                             ..
                         } => json!({"pg": [port, user, database, password_file]}),
+                        Probe::PostgresBroker {
+                            endpoint,
+                            socket,
+                            user,
+                            database,
+                        } => json!({"pg_broker": [endpoint, socket, user, database]}),
                     }
                     .to_string(),
                 ),
@@ -2179,9 +2314,28 @@ fn run_job(rt: &Runtime, root: &Path, job: &Workload) -> Result<JobOutcome, Stri
             return Ok(JobOutcome::Skipped(file));
         }
     }
-    let spec = job.service_spec(root)?;
+    let mut spec = job.service_spec(root)?;
+    if let Some(v) = &job.scram_verifier {
+        // Asked for only now, when the job runs: a skipped initdb never sees CCSD. The verifier goes into the job's
+        // environment and nowhere else. It is not a password: nobody logs in with it.
+        let verifier = release_scram_verifier(v).map_err(|e| format!("job {}: {e}", job.name))?;
+        spec.env
+            .push((SCRAM_VERIFIER_ENV.to_string(), verifier.to_string()));
+    }
     run_to_end(rt, &spec, job.timeout_secs, &format!("job {}", job.name))?;
     Ok(JobOutcome::Ran)
+}
+
+/// A SCRAM-SHA-256 verifier of the CCSD entry `v.path`, from CCSD over its socket as this process's UID (ccsd ADR
+/// 0013, step 10, wire types 68 and 69). CCSD sends the verifier only, and only to the entry's owner under a policy
+/// that names the `scram-verifier` delivery mode. An error names the path, never a value.
+fn release_scram_verifier(v: &ScramVerifierSpec) -> Result<zeroize::Zeroizing<String>, String> {
+    let mut client = melt_cred::ccsd::CcsdClient::connect(&v.ccsd_socket, Duration::from_secs(10))
+        .map_err(|e| format!("cannot reach CCSD at {}: {e}", v.ccsd_socket.display()))?;
+    client
+        .scram_verifier_release(&v.path)
+        .map(|(verifier, _version)| verifier)
+        .map_err(|e| format!("CCSD did not release the SCRAM verifier of {}: {e}", v.path))
 }
 
 /// Run one container to the end. Success is exit code 0 within `timeout_secs`. `what` names it in an error.
@@ -2273,8 +2427,37 @@ pub(crate) fn refuse_database_credentials(spec: &Spec) -> Vec<String> {
         .map(|w| (true, w))
         .chain(spec.services.iter().map(|w| (false, w)))
     {
-        let Some(db) = &w.database else { continue };
         let what = format!("{} {}", if job { "job" } else { "service" }, w.name);
+        if let Some(v) = &w.scram_verifier {
+            let is_socket = fs::symlink_metadata(&v.ccsd_socket)
+                .map(|m| m.file_type().is_socket())
+                .unwrap_or(false);
+            if !is_socket {
+                out.push(format!(
+                    "{what}: scram_verifier: no CCSD socket at {}. CCSD holds the admin password, and initdb gets only its verifier from there",
+                    v.ccsd_socket.display()
+                ));
+            }
+        }
+        if let Some(Probe::PostgresBroker {
+            endpoint,
+            socket,
+            user,
+            ..
+        }) = w.health.as_ref().map(|h| &h.probe)
+        {
+            let path = endpoint.join(format!(".s.PGSQL.{socket}"));
+            let listening = fs::symlink_metadata(&path)
+                .map(|m| m.file_type().is_socket())
+                .unwrap_or(false);
+            if !listening {
+                out.push(format!(
+                    "{what}: health broker: no CCSD Postgres broker listens at {}. Start ccsd-pg-broker for role {user} on that endpoint first",
+                    path.display()
+                ));
+            }
+        }
+        let Some(db) = &w.database else { continue };
         match &db.credentials {
             DbCredentials::EnvLowerSecurity { .. } => out.push(format!(
                 "{what}: database credentials {} is named, and melt deploy cannot deliver it today. CCSD sets the variable only through its lifecycle watcher at a fastenv activation, and no wire message carries it to a launcher (ccsd ADR 0012, \"Environment delivery\"). Use the default, {}",
@@ -3861,6 +4044,133 @@ mod tests {
         let _listener =
             std::os::unix::net::UnixListener::bind(endpoint.join(".s.PGSQL.6544")).unwrap();
         assert_eq!(refuse_database_credentials(&spec), Vec::<String>::new());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// Feature `melt-postgres-admin-password-via-ccsd`: the admin role's pg health check goes through its CCSD broker
+    /// and names no password file, and an initdb job names the CCSD entry whose verifier it gets. Each wrong block
+    /// is refused by name.
+    #[test]
+    fn the_admin_health_check_goes_through_its_broker_and_initdb_names_its_verifier() {
+        let health = |h: &str| {
+            format!("  - name: db\n    image: registry.example/db:1@{DIGEST}\n    health: {h}\n")
+        };
+        let w = Spec::parse(&spec_text(&health(&format!(
+            "{{kind: pg, port: 6551, user: postgres, database: postgres, broker: {{endpoint: {EP}/admin, socket: 6552}}}}"
+        ))))
+        .unwrap()
+        .services[1]
+            .clone();
+        let h = w.health.as_ref().unwrap();
+        assert_eq!(
+            h.probe,
+            Probe::PostgresBroker {
+                endpoint: PathBuf::from(format!("{EP}/admin")),
+                socket: 6552,
+                user: "postgres".into(),
+                database: "postgres".into(),
+            }
+        );
+        assert_eq!(h.password_secret, None, "no file is read");
+        assert!(w.secrets.is_empty());
+        // The server's own port stays open to it on the unprivileged tier: the probe does not dial it.
+        let s = w.service_spec(Path::new("/srv/melt")).unwrap();
+        assert_eq!(s.tcp_ports, vec![6551]);
+        for (h, want) in [
+            (format!("{{kind: pg, port: 1, broker: {{endpoint: {EP}, socket: 2}}, password_secret: pw}}"), "names broker or password_secret, not both"),
+            ("{kind: pg, port: 1}".to_string(), "needs broker, the admin role's CCSD Postgres broker endpoint, or password_secret"),
+            ("{kind: pg, port: 1, broker: {endpoint: srv/x, socket: 2}}".to_string(), "health broker endpoint must be the absolute directory"),
+            (format!("{{kind: pg, port: 1, broker: {{endpoint: {EP}, socket: 0}}}}"), "health broker needs a socket number"),
+            (format!("{{kind: pg, port: 1, broker: {{endpoint: {EP}}}}}"), "health broker needs a socket number"),
+            (format!("{{kind: pg, port: 1, broker: {{endpoint: {EP}, socket: 2, password: x}}}}"), "unknown field password"),
+            (format!("{{kind: pg, port: 1, broker: {{endpoint: /{}, socket: 2}}}}", "d".repeat(100)), "longer than 107 bytes"),
+        ] {
+            let e = Spec::parse(&spec_text(&health(&h))).unwrap_err();
+            assert!(e.contains(want), "{h}: {e}");
+        }
+        let job = |extra: &str| {
+            format!("release: r1\nruntime:\n  root: /srv/melt\n  cgroup: /sys/fs/cgroup/melt\njobs:\n  - name: initdb\n    image: registry.example/db:1@{DIGEST}\n{extra}services:\n  - name: web\n    image: registry.example/web:1@{DIGEST}\n    health: {{kind: http, port: 8080, path: /healthz}}\n")
+        };
+        let ok = Spec::parse(&job(
+            "    scram_verifier: {ccsd_socket: /srv/ccsd/core.sock, path: /melt/db/postgres}\n",
+        ))
+        .unwrap();
+        assert_eq!(
+            ok.jobs[0].scram_verifier,
+            Some(ScramVerifierSpec {
+                ccsd_socket: PathBuf::from("/srv/ccsd/core.sock"),
+                path: "/melt/db/postgres".into(),
+            })
+        );
+        assert!(
+            !ok.jobs[0].env.contains_key(SCRAM_VERIFIER_ENV),
+            "the spec never holds it"
+        );
+        for (extra, want) in [
+            ("    scram_verifier: {path: /melt/db/postgres}\n", "ccsd_socket is required"),
+            ("    scram_verifier: {ccsd_socket: core.sock, path: /melt/db/postgres}\n", "ccsd_socket must be an absolute path"),
+            ("    scram_verifier: {ccsd_socket: /srv/core.sock, path: melt}\n", "scram_verifier path must be the CCSD path"),
+            ("    scram_verifier: {ccsd_socket: /srv/core.sock, path: /melt/db/postgres, password: x}\n", "unknown field password"),
+            ("    env: {MELT_PG_ADMIN_VERIFIER: x}\n", "MELT_PG_ADMIN_VERIFIER is set by melt deploy from CCSD"),
+        ] {
+            let e = Spec::parse(&job(extra)).unwrap_err();
+            assert!(e.contains(want), "{extra}: {e}");
+        }
+        let e = one("    scram_verifier: {ccsd_socket: /srv/core.sock, path: /melt/db/postgres}\n")
+            .unwrap_err();
+        assert!(e.contains("scram_verifier is for jobs"), "{e}");
+        let e = Spec::parse(&ok_native_text(&job(
+            "    scram_verifier: {ccsd_socket: /srv/core.sock, path: /melt/db/postgres}\n",
+        )))
+        .unwrap_err();
+        assert!(
+            e.contains("scram_verifier is not mapped on the native provider"),
+            "{e}"
+        );
+    }
+
+    /// Before any change, a deploy refuses a broker health check that nothing serves and a verifier job whose CCSD
+    /// socket is not there, by name. A snapshot of a database whose health check goes through the broker is refused:
+    /// the dump through the broker is not built.
+    #[test]
+    fn a_missing_admin_broker_or_ccsd_socket_is_refused_before_any_change() {
+        let dir = scratch("db-admin");
+        let endpoint = dir.join("ep");
+        fs::create_dir_all(&endpoint).unwrap();
+        let sock = dir.join("core.sock");
+        let text = format!(
+            "release: r1\nruntime:\n  root: {root}\n  cgroup: /sys/fs/cgroup/melt\njobs:\n  - name: initdb\n    image: registry.example/db:1@{DIGEST}\n    scram_verifier: {{ccsd_socket: {sock}, path: /melt/db/postgres}}\nservices:\n  - name: db\n    image: registry.example/db:1@{DIGEST}\n    network: host\n    health: {{kind: pg, port: 6551, broker: {{endpoint: {ep}, socket: 6553}}}}\n",
+            root = dir.join("root").display(),
+            sock = sock.display(),
+            ep = endpoint.display(),
+        );
+        let spec = Spec::parse(&text).unwrap();
+        let refused = refuse_database_credentials(&spec);
+        assert_eq!(refused.len(), 2, "{refused:?}");
+        assert!(
+            refused[0].starts_with("job initdb: scram_verifier: no CCSD socket at"),
+            "{}",
+            refused[0]
+        );
+        assert!(
+            refused[1].starts_with("service db: health broker: no CCSD Postgres broker listens at"),
+            "{}",
+            refused[1]
+        );
+        let _core = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        let _broker =
+            std::os::unix::net::UnixListener::bind(endpoint.join(".s.PGSQL.6553")).unwrap();
+        assert_eq!(refuse_database_credentials(&spec), Vec::<String>::new());
+        let snap = text.replacen(
+            "jobs:",
+            "snapshot: {service: db, before: initdb, pg_bin: /usr/lib/postgresql/16/bin}\njobs:",
+            1,
+        );
+        let e = Spec::parse(&snap).unwrap_err();
+        assert!(
+            e.contains("a snapshot through the broker is not built yet"),
+            "{e}"
+        );
         let _ = fs::remove_dir_all(dir);
     }
 }
