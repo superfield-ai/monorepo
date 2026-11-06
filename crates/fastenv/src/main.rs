@@ -122,6 +122,33 @@ enum Commands {
         #[arg(long)]
         wire_config: PathBuf,
     },
+    /// Issue CCSD's lifecycle watcher its token, from the running `serve --wire-config FILE`.
+    ///
+    /// Asks the operator socket that `serve` opens when FILE has a `ccsd` section. The token is bound
+    /// to the one process PID (its uid, start time and cgroup, read by fastenv), granted only `attest`,
+    /// `attest_snapshot` and `present_receipt`, and written to OUT with mode 0600. Any other operation
+    /// is refused and nothing is written. Prints the token ID and expiry, never the token. See "The
+    /// watcher token, as implemented" in crates/fastenv/docs/service-seam.md.
+    IssueWatcherToken {
+        /// The same operator JSON file `serve --wire-config` reads.
+        #[arg(long)]
+        wire_config: PathBuf,
+        /// The watcher principal, one of the file's `ccsd.watchers`.
+        #[arg(long)]
+        principal: String,
+        /// The CCSD daemon process the token is bound to.
+        #[arg(long)]
+        pid: u32,
+        /// The file the token is written to (mode 0600). An earlier token file is replaced.
+        #[arg(long)]
+        out: PathBuf,
+        /// An operation to grant, repeatable. Default: all three watcher operations.
+        #[arg(long = "op")]
+        ops: Vec<String>,
+        /// The token lifetime in seconds (default 900, at most 3600).
+        #[arg(long)]
+        ttl_secs: Option<u64>,
+    },
     /// Check the fastenv host grant and the layers a job gets.
     ///
     /// Installs the Landlock ruleset and the seccomp filter a job gets, then
@@ -411,6 +438,20 @@ fn main() -> Result<()> {
                 }
                 let wire_listener = fastenv::service::bind(&wire_socket)?;
                 eprintln!("fastenv: version 1 server on {}", wire_socket.display());
+                if let Some(ccsd) = &operator.ccsd {
+                    let path = fastenv::wire_serve::operator_socket(&operator);
+                    let op_listener = fastenv::watcher_token::bind(&path)
+                        .with_context(|| format!("cannot bind {}", path.display()))?;
+                    eprintln!("fastenv: operator socket on {}", path.display());
+                    let (server, watchers) = (std::sync::Arc::clone(&server), ccsd.watchers());
+                    std::thread::spawn(move || {
+                        if let Err(e) = fastenv::watcher_token::serve(op_listener, server, watchers)
+                        {
+                            eprintln!("fastenv: operator socket stopped: {e}");
+                            std::process::exit(1);
+                        }
+                    });
+                }
                 std::thread::spawn(move || {
                     if let Err(e) = server.serve(wire_listener) {
                         eprintln!("fastenv: version 1 server stopped: {e}");
@@ -431,6 +472,44 @@ fn main() -> Result<()> {
                 dog.epoch()
             );
             dog.run();
+        }
+        Commands::IssueWatcherToken {
+            wire_config,
+            principal,
+            pid,
+            out,
+            ops,
+            ttl_secs,
+        } => {
+            let text = std::fs::read_to_string(&wire_config)
+                .with_context(|| format!("cannot read {}", wire_config.display()))?;
+            let operator = fastenv::wire_serve::OperatorConfig::parse(&text)?;
+            let ops = if ops.is_empty() {
+                fastenv::socket_grant::WATCHER_OPS
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect()
+            } else {
+                ops
+            };
+            let req = fastenv::watcher_token::IssueRequest {
+                principal,
+                pid,
+                ops,
+                ttl_secs,
+            };
+            let socket = fastenv::wire_serve::operator_socket(&operator);
+            match fastenv::watcher_token::request(&socket, &req) {
+                Err(why) => {
+                    eprintln!("fastenv: issue-watcher-token: {why}");
+                    std::process::exit(1);
+                }
+                Ok(t) => {
+                    fastenv::watcher_token::write_token_file(&out, &t.token)
+                        .with_context(|| format!("cannot write {}", out.display()))?;
+                    println!("token_id {} expires_ms {}", t.token_id, t.expires_ms);
+                }
+            }
         }
         Commands::Probe => {
             std::process::exit(grant::run_probe_command());

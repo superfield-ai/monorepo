@@ -664,6 +664,7 @@ impl ThrowawayServer {
             volumes: opts.integrations.volumes.clone(),
             worker_max: opts.integrations.worker_max.clone(),
             relay: opts.integrations.relay.clone(),
+            ccsd: None,
         };
         cfg.check().map_err(|e| Refusal::Config(e.to_string()))?;
         let proven = match &opts.integrations.profile_evidence {

@@ -60,6 +60,100 @@ pub struct OperatorConfig {
     /// nothing else, and a spec that names an endpoint is refused by name.
     #[serde(default)]
     pub relay: Option<Vec<crate::relay::Declared>>,
+    /// CCSD's enrolled receipt issuer and the operator-owned record of its lifecycle watcher
+    /// principals (feature `fastenv-issues-token-to-ccsd`). Absent: no `ccsd-proxy` job is served,
+    /// `attest`, `attest_snapshot` and `present_receipt` are refused, and no watcher token is issued.
+    #[serde(default)]
+    pub ccsd: Option<CcsdConfig>,
+}
+
+/// The `ccsd` section: what `Config::activation` holds, written by the operator, and the principals
+/// `fastenv issue-watcher-token` may issue a watcher token to. Nothing here is a secret: the public
+/// key is the one `ccsd-ctl receipt-key create` prints.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct CcsdConfig {
+    /// The receipt issuer id, 32 hex digits.
+    pub issuer_id: String,
+    pub key_epoch: u64,
+    /// This runtime's name in CCSD's enrollment. Every receipt names it.
+    pub audience: String,
+    pub domain: String,
+    /// The uncompressed SEC1 P-256 point, 130 hex digits.
+    pub public_key: String,
+    /// The policy epoch CCSD signs receipts under.
+    pub policy_epoch: u64,
+    /// The slots a `ccsd-proxy` service must bind before it prepares.
+    #[serde(default)]
+    pub slots: Vec<String>,
+    /// The resources a caller may attach.
+    #[serde(default)]
+    pub resources: Vec<String>,
+    /// A prepared job with no verified receipt after this long is abandoned.
+    pub prepare_ttl_ms: u64,
+    /// The operator-owned principal record of CCSD's lifecycle watchers (runtime chapter 9, "A host
+    /// controller is enrolled through an operator-owned principal record"). A watcher token is
+    /// issued only to a principal named here.
+    pub watchers: Vec<String>,
+}
+
+fn hex_array<const N: usize>(what: &str, s: &str) -> Result<[u8; N], OpenRefusal> {
+    hex::decode(s)
+        .ok()
+        .and_then(|v| v.try_into().ok())
+        .ok_or_else(|| {
+            OpenRefusal(format!(
+                "operator config: ccsd.{what} must be {} hex digits",
+                N * 2
+            ))
+        })
+}
+
+impl CcsdConfig {
+    /// The activation configuration this section describes, or the field that is wrong.
+    pub fn activation(&self) -> Result<crate::activation::ActivationConfig, OpenRefusal> {
+        let issuer_id = hex_array::<16>("issuer_id", &self.issuer_id)?;
+        let public_key = hex_array::<65>("public_key", &self.public_key)?;
+        if public_key[0] != 0x04 {
+            return refuse(
+                "operator config: ccsd.public_key must be an uncompressed point (04...)",
+            );
+        }
+        let name_ok = |s: &str| !s.is_empty() && s.len() <= 256 && !s.chars().any(char::is_control);
+        if !name_ok(&self.audience) || !name_ok(&self.domain) {
+            return refuse(
+                "operator config: ccsd.audience and ccsd.domain must be non-empty names",
+            );
+        }
+        if self.prepare_ttl_ms == 0 {
+            return refuse("operator config: ccsd.prepare_ttl_ms must be above zero");
+        }
+        Ok(crate::activation::ActivationConfig {
+            enrollment: crate::activation::Enrollment {
+                issuer_id,
+                key_epoch: self.key_epoch,
+                audience: self.audience.clone(),
+                domain: self.domain.clone(),
+                public_key,
+            },
+            policy_epoch: self.policy_epoch,
+            slots: self.slots.clone(),
+            resources: self.resources.iter().cloned().collect(),
+            prepare_ttl_ms: self.prepare_ttl_ms,
+        })
+    }
+
+    /// The watcher principal record.
+    pub fn watchers(&self) -> std::collections::BTreeSet<String> {
+        self.watchers.iter().cloned().collect()
+    }
+}
+
+/// The operator socket under a state directory: `<state_dir>/operator/operator.sock`, mode 0600 in a
+/// 0700 directory. It is served only when the `ccsd` section is present, and it answers only the
+/// watcher token request (`watcher_token.rs`).
+pub fn operator_socket(cfg: &OperatorConfig) -> PathBuf {
+    cfg.state_dir.join("operator").join("operator.sock")
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
@@ -164,6 +258,17 @@ impl OperatorConfig {
         if let Some(r) = &self.relay {
             crate::relay::Declarations::load(r.clone())
                 .map_err(|e| OpenRefusal(format!("operator config: relay: {e}")))?;
+        }
+        if let Some(c) = &self.ccsd {
+            c.activation()?;
+            if c.watchers
+                .iter()
+                .any(|w| !crate::watcher_token::valid_principal(w))
+            {
+                return refuse(
+                    "operator config: ccsd.watchers names a principal that is not a label",
+                );
+            }
         }
         Ok(())
     }
@@ -288,6 +393,9 @@ pub fn server_config(
         let table = crate::relay::Declarations::load(r.clone())
             .map_err(|e| OpenRefusal(format!("relay: {e}")))?;
         c.relay = Some(Arc::new(table));
+    }
+    if let Some(cc) = &cfg.ccsd {
+        c.activation = Some(cc.activation()?);
     }
     Ok(c)
 }

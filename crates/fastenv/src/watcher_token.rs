@@ -1,0 +1,446 @@
+//! The operator issues CCSD's lifecycle watcher its socket grant token (feature
+//! `fastenv-issues-token-to-ccsd`).
+//!
+//! Canonical docs:
+//!   - docs/technical/runtime-architecture/09-security.md, "Socket access and principal assignment"
+//!   - docs/technical/runtime-architecture/07-credentials-ccsd.md, "Activation protocol", steps 5 and 6
+//!   - crates/fastenv/docs/service-seam.md, "The watcher token, as implemented"
+//!
+//! The token authority's key lives only in the running server (`socket_grant::Authority`, one per
+//! service generation), so a token can be issued only inside the process that serves the socket. The
+//! operator reaches it through the operator socket `fastenv serve` opens beside the version 1 socket
+//! when its configuration has a `ccsd` section (`wire_serve::operator_socket`). That socket answers one
+//! request, [`IssueRequest`], and `fastenv issue-watcher-token` is its client.
+//!
+//! Decided from canon, 6 November 2026 (the owner delegates technical calls), each the most
+//! conservative option chapter 9 supports:
+//!
+//!   - The token is issued to one named process, never to a UID. Chapter 9 binds a token to the actual
+//!     sending process (uid, pid, start time, cgroup, boot), so a UID-wide token would be wider than the
+//!     gate can hold. The request names a pid. The daemon reads that process's uid, start time and
+//!     cgroup from `/proc` itself and enrolls it as a host controller (`Enrollment::controller`).
+//!   - The scope is [`socket_grant::watcher_grant`]: `attest`, `attest_snapshot` and `present_receipt`
+//!     and nothing else. Any other operation, an empty list, or a name given twice is refused as
+//!     `watcher-scope-refused`, and no token is issued.
+//!   - The principal must be in the operator-owned record (`ccsd.watchers` in the operator file).
+//!     Chapter 9: "A host controller is enrolled through an operator-owned principal record."
+//!   - A daemon with no enrolled receipt issuer issues nothing: the three frames are not served there.
+//!   - The target process must run as the daemon's own uid. Chapter 9 refuses a different host uid
+//!     rather than changing uid. A process inside the daemon's own job cgroup root is a workload and is
+//!     refused: a sandbox caller never holds a host controller's token.
+//!   - Only the daemon's own uid may ask, from outside the job cgroup root (`SO_PEERCRED` and the
+//!     peer's cgroup), on a socket that is mode 0600 in a 0700 directory.
+//!   - The lifetime is the socket grant's: 15 minutes by default, 60 at most. There is no silent
+//!     renewal: the operator issues again. Issuing again to the same principal replaces its
+//!     enrollment, so every earlier token of that principal is refused from then on.
+//!   - The token goes back only on the operator socket. The command writes it to a file it creates
+//!     with mode 0600 and prints only the token ID and the expiry.
+
+use std::collections::BTreeSet;
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+use crate::backend::Refusal;
+use crate::socket_grant::{self, Enrollment, Peer, PeerProof, StreamPeer};
+use crate::wire_server::Server;
+
+/// The principal is not in the operator's `ccsd.watchers` record.
+pub const WATCHER_NOT_RECORDED: &str = "watcher-not-recorded";
+/// The daemon has no enrolled CCSD receipt issuer, so it serves no watcher frame.
+pub const NO_RECEIPT_ISSUER: &str = "no-receipt-issuer";
+/// The process asking on the operator socket is not the daemon's uid, or is a workload.
+pub const OPERATOR_PEER_REFUSED: &str = "operator-peer-refused";
+/// The named process is gone, runs as another uid, or is a workload of this daemon.
+pub const WATCHER_PROCESS_REFUSED: &str = "watcher-process-refused";
+/// The request line is not one [`IssueRequest`].
+pub const REQUEST_MALFORMED: &str = "request-malformed";
+
+/// A request line longer than this is refused unread.
+const MAX_REQUEST_BYTES: u64 = 4096;
+/// A reply longer than this is refused by the client.
+const MAX_REPLY_BYTES: u64 = 64 * 1024;
+/// How long either side waits on the other.
+const IO_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The one request the operator socket answers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IssueRequest {
+    /// The watcher principal, one of the operator's `ccsd.watchers`.
+    pub principal: String,
+    /// The CCSD daemon process the token is bound to.
+    pub pid: u32,
+    /// The operations asked for. Each must be one of `socket_grant::WATCHER_OPS`.
+    pub ops: Vec<String>,
+    /// The lifetime in seconds. `None` is the socket grant's default (15 minutes).
+    #[serde(default)]
+    pub ttl_secs: Option<u64>,
+}
+
+/// What the operator gets back. The token is a secret: `Debug` never prints it.
+pub struct IssuedToken {
+    pub token: socket_grant::Token,
+    pub token_id: String,
+    pub expires_ms: u64,
+}
+
+impl std::fmt::Debug for IssuedToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IssuedToken")
+            .field("token_id", &self.token_id)
+            .field("expires_ms", &self.expires_ms)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A switch that turns one protection off so a test can show it is load-bearing. It exists only when
+/// debug assertions are on.
+#[cfg(debug_assertions)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Defeat {
+    #[default]
+    None,
+    /// Issue whatever operations the request names, as a plain grant, without `watcher_grant`.
+    SkipScopeCheck,
+}
+
+fn refuse(field: &str, reason: &str) -> Refusal {
+    Refusal::new(field, reason, None)
+}
+
+/// A principal the operator may record: the socket grant's label rule, non-empty and short.
+pub fn valid_principal(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 128
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':' | '/'))
+}
+
+/// The real and effective uid of `pid` from `/proc/<pid>/status`, or `None` when it is gone.
+fn uids_of(pid: u32) -> io::Result<Option<(u32, u32)>> {
+    let text = match std::fs::read_to_string(format!("/proc/{pid}/status")) {
+        Ok(t) => t,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let line = text
+        .lines()
+        .find_map(|l| l.strip_prefix("Uid:"))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "status has no Uid line"))?;
+    let mut it = line.split_whitespace().map(str::parse::<u32>);
+    match (it.next(), it.next()) {
+        (Some(Ok(real)), Some(Ok(eff))) => Ok(Some((real, eff))),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "status Uid line is not two uids",
+        )),
+    }
+}
+
+/// Whether `cgroup` (as `/proc/<pid>/cgroup` reports it) is the job root `root` or under it.
+fn under(cgroup: &str, root: &str) -> bool {
+    let root = root.trim_end_matches('/');
+    !root.is_empty()
+        && (cgroup == root
+            || cgroup
+                .strip_prefix(root)
+                .is_some_and(|rest| rest.starts_with('/')))
+}
+
+fn daemon_uid() -> u32 {
+    // SAFETY: getuid has no preconditions.
+    unsafe { libc::getuid() }
+}
+
+/// Issue a watcher token for `req` on `server`, whose operator record is `watchers`. Every check of
+/// the module header, in order; the first that fails is the refusal and nothing is issued.
+pub fn issue(
+    server: &Server,
+    watchers: &BTreeSet<String>,
+    req: &IssueRequest,
+) -> Result<IssuedToken, Refusal> {
+    #[cfg(debug_assertions)]
+    {
+        issue_with_defeat(server, watchers, req, Defeat::None)
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        issue_impl(server, watchers, req)
+    }
+}
+
+/// [`issue`] with one protection turned off. Debug builds only.
+#[cfg(debug_assertions)]
+pub fn issue_with_defeat(
+    server: &Server,
+    watchers: &BTreeSet<String>,
+    req: &IssueRequest,
+    defeat: Defeat,
+) -> Result<IssuedToken, Refusal> {
+    issue_impl(server, watchers, req, defeat)
+}
+
+fn issue_impl(
+    server: &Server,
+    watchers: &BTreeSet<String>,
+    req: &IssueRequest,
+    #[cfg(debug_assertions)] defeat: Defeat,
+) -> Result<IssuedToken, Refusal> {
+    if server.activation().is_none() {
+        return Err(refuse("ccsd", NO_RECEIPT_ISSUER));
+    }
+    if !valid_principal(&req.principal) || !watchers.contains(&req.principal) {
+        return Err(refuse("principal", WATCHER_NOT_RECORDED));
+    }
+    #[cfg(debug_assertions)]
+    let grant = if defeat == Defeat::SkipScopeCheck {
+        socket_grant::Grant {
+            ops: req.ops.iter().cloned().collect(),
+            ..socket_grant::Grant::default()
+        }
+    } else {
+        socket_grant::watcher_grant(&req.ops)?
+    };
+    #[cfg(not(debug_assertions))]
+    let grant = socket_grant::watcher_grant(&req.ops)?;
+    let ttl_ms = match req.ttl_secs {
+        None => None,
+        Some(s) => Some(
+            s.checked_mul(1000)
+                .ok_or_else(|| refuse("ttl", socket_grant::TTL_INVALID))?,
+        ),
+    };
+
+    // The named process, read by the daemon itself, never taken from the request.
+    let me = daemon_uid();
+    let pid = req.pid;
+    let gone = || refuse("pid", WATCHER_PROCESS_REFUSED);
+    match uids_of(pid).map_err(|_| gone())? {
+        Some((real, eff)) if real == me && eff == me => {}
+        Some(_) => return Err(refuse("pid", socket_grant::HOST_ACCOUNT_UNAUTHORIZED)),
+        None => return Err(gone()),
+    }
+    let seen = crate::recovery::observe_proc(Path::new("/proc"), pid)
+        .map_err(|_| gone())?
+        .ok_or_else(gone)?;
+    if under(&seen.cgroup, &server.config().reported_cgroup_root) {
+        return Err(gone());
+    }
+    let peer = Peer {
+        uid: me,
+        pid,
+        start_time: seen.start_time,
+        cgroup: seen.cgroup,
+    };
+    let auth = server.authority();
+    // A new enrollment replaces the principal's old one, so its earlier tokens stop working.
+    auth.unenroll(&req.principal);
+    auth.enroll(Enrollment::controller(
+        &req.principal,
+        &peer,
+        &server.config().boot_id,
+    ))?;
+    let issued = auth.issue_root(&req.principal, &req.principal, grant, ttl_ms, None)?;
+    tracing::info!(
+        principal = %req.principal,
+        pid,
+        token_id = %issued.token_id,
+        "issued a watcher token"
+    );
+    Ok(IssuedToken {
+        token: issued.token,
+        token_id: issued.token_id,
+        expires_ms: issued.expires_ms,
+    })
+}
+
+fn refusal_value(r: &Refusal) -> Value {
+    json!({"ok": false, "error": {"kind": "refused", "field": r.field, "reason": r.reason}})
+}
+
+/// Answer one connection on the operator socket: one request line, one reply, then close.
+pub fn answer(server: &Server, watchers: &BTreeSet<String>, stream: UnixStream) -> io::Result<()> {
+    stream.set_read_timeout(Some(IO_TIMEOUT))?;
+    stream.set_write_timeout(Some(IO_TIMEOUT))?;
+    let mut writer = stream.try_clone()?;
+    let reply = match check_operator(server, &stream) {
+        Err(r) => refusal_value(&r),
+        Ok(()) => {
+            let mut line = String::new();
+            let read = BufReader::new((&stream).take(MAX_REQUEST_BYTES)).read_line(&mut line);
+            match read {
+                Ok(_) if line.ends_with('\n') => {
+                    match serde_json::from_str::<IssueRequest>(line.trim_end()) {
+                        Err(_) => refusal_value(&refuse("request", REQUEST_MALFORMED)),
+                        Ok(req) => match issue(server, watchers, &req) {
+                            Err(r) => refusal_value(&r),
+                            Ok(t) => json!({
+                                "ok": true,
+                                "token": t.token.expose(),
+                                "token_id": t.token_id,
+                                "expires_ms": t.expires_ms,
+                            }),
+                        },
+                    }
+                }
+                _ => refusal_value(&refuse("request", REQUEST_MALFORMED)),
+            }
+        }
+    };
+    let mut out = reply.to_string();
+    out.push('\n');
+    writer.write_all(out.as_bytes())
+}
+
+/// The operator is this daemon's uid, outside its job cgroup root.
+fn check_operator(server: &Server, stream: &UnixStream) -> Result<(), Refusal> {
+    let peer = StreamPeer::of(stream)
+        .ok()
+        .and_then(|p| p.now().ok().flatten())
+        .ok_or_else(|| refuse("peer", OPERATOR_PEER_REFUSED))?;
+    if peer.uid != daemon_uid() || under(&peer.cgroup, &server.config().reported_cgroup_root) {
+        return Err(refuse("peer", OPERATOR_PEER_REFUSED));
+    }
+    Ok(())
+}
+
+/// Bind the operator socket at `path`: its directory is made mode 0700 and the socket mode 0600.
+pub fn bind(path: &Path) -> io::Result<UnixListener> {
+    if let Some(dir) = path.parent() {
+        match std::fs::DirBuilder::new().mode(0o700).create(dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+        let m = std::fs::symlink_metadata(dir)?;
+        if !m.is_dir() || m.uid() != daemon_uid() || m.mode() & 0o077 != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "{} must be a directory of this uid with no group or other access",
+                    dir.display()
+                ),
+            ));
+        }
+    }
+    crate::service::bind(path).map_err(|e| io::Error::other(format!("{e:#}")))
+}
+
+/// Serve the operator socket until the listener fails. One thread per connection.
+pub fn serve(
+    listener: UnixListener,
+    server: Arc<Server>,
+    watchers: BTreeSet<String>,
+) -> io::Result<()> {
+    let watchers = Arc::new(watchers);
+    for stream in listener.incoming() {
+        let stream = stream?;
+        let (server, watchers) = (Arc::clone(&server), Arc::clone(&watchers));
+        std::thread::spawn(move || {
+            if let Err(e) = answer(&server, &watchers, stream) {
+                tracing::warn!(error = %e, "operator connection ended");
+            }
+        });
+    }
+    Ok(())
+}
+
+// ---- the client ----------------------------------------------------------------
+
+/// Ask the operator socket at `socket` for a watcher token. A refusal comes back as its reason.
+pub fn request(socket: &Path, req: &IssueRequest) -> Result<IssuedToken, String> {
+    let s = UnixStream::connect(socket).map_err(|e| format!("{}: {e}", socket.display()))?;
+    s.set_read_timeout(Some(IO_TIMEOUT))
+        .and_then(|()| s.set_write_timeout(Some(IO_TIMEOUT)))
+        .map_err(|e| format!("{}: {e}", socket.display()))?;
+    let mut line = serde_json::to_string(req).map_err(|e| e.to_string())?;
+    line.push('\n');
+    (&s).write_all(line.as_bytes())
+        .map_err(|e| format!("{}: {e}", socket.display()))?;
+    let mut out = String::new();
+    BufReader::new((&s).take(MAX_REPLY_BYTES))
+        .read_line(&mut out)
+        .map_err(|e| format!("{}: {e}", socket.display()))?;
+    let v: Value = serde_json::from_str(&out)
+        .map_err(|_| "the operator socket's reply is not JSON".to_owned())?;
+    if v["ok"] != json!(true) {
+        return Err(format!(
+            "refused {}: {}",
+            v["error"]["field"].as_str().unwrap_or("?"),
+            v["error"]["reason"].as_str().unwrap_or("refused")
+        ));
+    }
+    match (
+        v["token"].as_str(),
+        v["token_id"].as_str(),
+        v["expires_ms"].as_u64(),
+    ) {
+        (Some(t), Some(id), Some(exp)) => Ok(IssuedToken {
+            token: socket_grant::Token::from_wire(t),
+            token_id: id.to_owned(),
+            expires_ms: exp,
+        }),
+        _ => Err("the operator socket's reply is incomplete".to_owned()),
+    }
+}
+
+/// Write `token` to `path` as a file of this uid with mode 0600, replacing an earlier token file in
+/// one rename. The token goes nowhere else.
+pub fn write_token_file(path: &Path, token: &socket_grant::Token) -> io::Result<()> {
+    let tmp = path.with_extension("tmp");
+    match std::fs::remove_file(&tmp) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)?;
+    f.write_all(token.expose().as_bytes())?;
+    f.write_all(b"\n")?;
+    f.sync_all()?;
+    std::fs::rename(&tmp, path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_cgroup_is_under_the_job_root_only_at_a_path_boundary() {
+        assert!(under("/u/fastenv-wire", "/u/fastenv-wire"));
+        assert!(under("/u/fastenv-wire/inc-1", "/u/fastenv-wire/"));
+        assert!(!under("/u/fastenv-wire-other", "/u/fastenv-wire"));
+        assert!(!under("/u/app.scope", "/u/fastenv-wire"));
+        assert!(!under("/u/anything", ""));
+    }
+
+    #[test]
+    fn a_principal_is_a_short_label() {
+        assert!(valid_principal("ccsd-watcher"));
+        assert!(!valid_principal(""));
+        assert!(!valid_principal("has space"));
+        assert!(!valid_principal(&"a".repeat(129)));
+    }
+
+    #[test]
+    fn a_request_with_an_unknown_field_does_not_parse() {
+        let line = r#"{"principal":"w","pid":1,"ops":["attest"],"uid":0}"#;
+        assert!(serde_json::from_str::<IssueRequest>(line).is_err());
+    }
+
+    #[test]
+    fn this_process_reads_as_its_own_uid() {
+        let (real, eff) = uids_of(std::process::id()).unwrap().unwrap();
+        assert_eq!((real, eff), (daemon_uid(), daemon_uid()));
+    }
+}

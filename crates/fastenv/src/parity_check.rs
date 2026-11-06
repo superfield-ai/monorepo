@@ -143,6 +143,12 @@ pub fn command_parity_table() -> Vec<CommandParityEntry> {
             note: "wire_serve::open_watchdog_on_host — the domain watchdog of the version 1 server serve --wire-config opens, as its own process (docs/service-seam.md, Starting the domain watchdog)",
         },
         CommandParityEntry {
+            command: "issue-watcher-token",
+            boundary: CommandBoundary::HostControlPlane,
+            deprecated: false,
+            note: "watcher_token::request — asks the operator socket of serve --wire-config for CCSD's watcher token, bound to one process and granted only attest, attest_snapshot and present_receipt (docs/service-seam.md, The watcher token, as implemented)",
+        },
+        CommandParityEntry {
             command: "doctor",
             boundary: CommandBoundary::HostControlPlane,
             deprecated: false,
@@ -271,10 +277,16 @@ mod tests {
             table.iter().filter(|e| !e.deprecated).collect();
 
         // Commands that intentionally route through HostControlPlane rather than GuestRuntime.
-        let host_control_commands: HashSet<&str> = ["doctor", "probe", "serve", "watchdog"]
-            .iter()
-            .copied()
-            .collect();
+        let host_control_commands: HashSet<&str> = [
+            "doctor",
+            "probe",
+            "serve",
+            "watchdog",
+            "issue-watcher-token",
+        ]
+        .iter()
+        .copied()
+        .collect();
 
         // Commands that route through the deployment-tier supervisor seam rather
         // than the workspace GuestRuntime. Scout stub for issue #663.
