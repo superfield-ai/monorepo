@@ -147,7 +147,7 @@ fn defeat_without_a_declared_ingress_the_case_is_not_covered() {
     match body(&h) {
         Outcome::NotCovered { reason, .. } => {
             assert!(
-                reason.contains("denials ran against the server and held"),
+                reason.contains("These denials ran against the server and held: an undeclared ingress endpoint, a raw published port"),
                 "{reason}"
             );
             assert!(

@@ -87,6 +87,7 @@ pub(super) fn through_the_relay(ctx: &Ctx) -> R {
         });
         denials.push(("an http probe of an unscoped path", d, "readiness"));
     }
+    let held: Vec<&str> = denials.iter().map(|(what, _, _)| *what).collect();
     for (what, sp, field) in denials {
         let scope = new_scope("ready-deny");
         let r = ctx
@@ -105,14 +106,14 @@ pub(super) fn through_the_relay(ctx: &Ctx) -> R {
         return Err(CaseError::NotObservable(format!(
             "the harness declares no ingress and health endpoint for a job server, so no job can be exposed or \
              probed: the server declares ingress {:?} and health {:?}, and the job's scratch root holds no program \
-             that serves a port. The undeclared ingress, raw port, exec probe, undeclared health port and unscoped \
-             path denials ran against the server and held",
+             that serves a port. These denials ran against the server and held: {}",
             ctx.caps.ingress_endpoints,
             ctx.caps
                 .health_endpoints
                 .iter()
                 .map(|h| h.name.as_str())
-                .collect::<Vec<_>>()
+                .collect::<Vec<_>>(),
+            held.join(", ")
         )));
     };
     let name = ic.ingress_endpoint();
