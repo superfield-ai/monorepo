@@ -8,6 +8,12 @@ license.workspace = true
 name = "ccsd"
 path = "src/bin/ccsd.rs"
 
+# The Postgres static-key broker as its own process under the broker UID
+# (ADR 0013). It talks to core over core's socket.
+[[bin]]
+name = "ccsd-pg-broker"
+path = "src/bin/ccsd-pg-broker.rs"
+
 [dependencies]
 ccsd-peercred = { path = "../peercred" }
 ccsd-protocol = { path = "../protocol" }
