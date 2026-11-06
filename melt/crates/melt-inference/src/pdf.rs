@@ -1,9 +1,9 @@
 //! PDF text extraction: turn the bytes of a PDF into the source text [`crate::grounding::check_quotes`] checks
 //! quotes against.
 //!
-//! The parser is bought (`melt/docs/decisions.md`, 2026-11-05, buy-versus-build step 5): `lopdf` reads the file
-//! structure and `pdf-extract` maps each page's text operators through the font encodings to Unicode. Melt writes
-//! only the bounds and the refusals around them, because a PDF from a caller is untrusted input:
+//! The parser is bought (`melt/docs/decisions.md`, 2026-11-05 and 2026-11-06, buy-versus-build step 5): `lopdf`
+//! reads the file structure and maps each page's text operators through the font encodings and ToUnicode maps to
+//! Unicode. Melt writes only the bounds and the refusals around it, because a PDF from a caller is untrusted input:
 //!
 //! 1. Size. More than [`PdfLimits::max_bytes`] is refused before any parsing ([`PdfError::TooLarge`]).
 //! 2. Work. Before the parser sees the file, every Flate stream is inflated here into a budget of
@@ -21,7 +21,10 @@
 //!    mark every quote ungrounded for a reason the caller cannot see.
 //!
 //! The text is returned as the parser lays it out. `check_quotes` collapses whitespace itself, so a quote that runs
-//! across a line break in the PDF still grounds.
+//! across a line break the parser writes (`T*`, `'`, `"` or the end of a text object) still grounds. A line placed by
+//! a positioning operator (`Td`, `TD`, `Tm`) gets no break, so a quote across one is `NotFound`, the safe direction.
+//! A font the parser cannot decode drops its own text and keeps the rest. When no text is left, the PDF is
+//! `Malformed`, not `ImageOnly`.
 
 use std::fmt;
 use std::io::Read;
@@ -171,10 +174,45 @@ fn parse(bytes: &[u8], limits: &PdfLimits) -> Result<String, PdfError> {
             limit: limits.max_pages,
         });
     }
+    // lopdf repairs a damaged cross-reference table and skips a content stream it cannot find, so a truncated file
+    // would read as pages with no text. A page that names a content stream the file lacks is malformed.
+    let page_ids = doc.get_pages();
+    for page_id in page_ids.values() {
+        for content_id in doc.get_page_contents(*page_id) {
+            if doc
+                .get_object(content_id)
+                .and_then(lopdf::Object::as_stream)
+                .is_err()
+            {
+                return Err(PdfError::Malformed(
+                    "a page names a content stream the file does not hold".into(),
+                ));
+            }
+        }
+    }
+    let numbers: Vec<u32> = page_ids.into_keys().collect();
     let mut text = String::new();
-    {
-        let mut out = pdf_extract::PlainTextOutput::new(&mut text);
-        pdf_extract::output_doc(&doc, &mut out).map_err(|e| PdfError::Malformed(e.to_string()))?;
+    let mut first_error = None;
+    for chunk in doc.extract_text_chunks_with_limit(&numbers, limits.max_inflated_bytes) {
+        match chunk {
+            Ok(part) => {
+                text.push_str(&part);
+                if text.len() > limits.max_text_bytes {
+                    break;
+                }
+            }
+            Err(lopdf::Error::Decompress(lopdf::DecompressError::MemoryLimitExceeded {
+                ..
+            })) => {
+                return Err(PdfError::TooMuchContent {
+                    what: "inflated streams",
+                    limit: limits.max_inflated_bytes,
+                });
+            }
+            Err(e) => {
+                first_error.get_or_insert_with(|| e.to_string());
+            }
+        }
     }
     if text.len() > limits.max_text_bytes {
         return Err(PdfError::TooMuchContent {
@@ -183,6 +221,9 @@ fn parse(bytes: &[u8], limits: &PdfLimits) -> Result<String, PdfError> {
         });
     }
     if text.trim().is_empty() {
+        if let Some(reason) = first_error {
+            return Err(PdfError::Malformed(reason));
+        }
         return Err(PdfError::ImageOnly { pages });
     }
     Ok(text)
