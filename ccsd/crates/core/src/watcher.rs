@@ -46,7 +46,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use crate::binding::{LifecycleSource, UseFault, Watcher, RECONCILE_INTERVAL_SECS};
-use crate::runtime::{Clock, Refusal, Runtime, RENEW_MIN_INTERVAL_SECS};
+use crate::runtime::{Clock, LocalState, Refusal, Runtime, RENEW_MIN_INTERVAL_SECS};
 
 /// What one tick did for one session.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -132,12 +132,23 @@ impl<S: LifecycleSource> Renewer<S> {
                 self.watcher.forget(&id);
                 continue;
             }
-            let due = match self.rt.session_view(uid, id) {
-                Ok(v) => now >= v.renewed_at.saturating_add(RENEW_MIN_INTERVAL_SECS),
+            // A session core already closed lapses here, even while the
+            // source is stale and the watcher could not reach core's check.
+            let (due, closed) = match self.rt.session_view(uid, id) {
+                Ok(v) => (
+                    now >= v.renewed_at.saturating_add(RENEW_MIN_INTERVAL_SECS),
+                    match v.local {
+                        LocalState::Expired => Some(Refusal::Expired),
+                        LocalState::Denied | LocalState::Invalidated => Some(Refusal::Denied),
+                        LocalState::Inactive | LocalState::Active => None,
+                    },
+                ),
                 // Unknown to core: renew below and let core's refusal lapse it.
-                Err(_) => true,
+                Err(_) => (true, None),
             };
-            let outcome = if !due {
+            let outcome = if let Some(r) = closed {
+                self.lapse(id, UseFault::Runtime(r))
+            } else if !due {
                 Outcome::NotDue
             } else {
                 match self.watcher.renew(&self.rt, uid, id) {
