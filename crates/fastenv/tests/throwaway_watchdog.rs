@@ -36,7 +36,7 @@ use fastenv::backend::{
 };
 use fastenv::socket_grant::Grant;
 use fastenv::throwaway::{Hooks, Integrations, Launcher, Options, ThrowawayServer};
-use fastenv::watchdog::{Supervision, Verdict, WatchdogObservation};
+use fastenv::watchdog::{Outcome, Supervision, Verdict, WatchdogObservation};
 use fastenv::wire_serve::HostBind;
 use fastenv::wire_server::Defeat;
 use serde_json::Value;
@@ -268,6 +268,22 @@ fn activate(
         .expect("activate reports the pid") as u32
 }
 
+/// Wait for the watchdog's terminal record of `inc`. The job's process goes before the record: the
+/// watchdog waits for the job's cgroup to empty before it writes it.
+fn wait_outcome(s: &ThrowawayServer, inc: &IncarnationId, limit: Duration) -> Outcome {
+    let deadline = Instant::now() + limit;
+    loop {
+        match s.server().deadlines().outcome(inc) {
+            Ok(Some(o)) => return o,
+            other if Instant::now() >= deadline => {
+                let log = std::fs::read_to_string(s.root().join("watchdog.log")).unwrap_or_default();
+                panic!("the watchdog never recorded the end of {inc}: {other:?}; its log: {log}")
+            }
+            _ => std::thread::sleep(Duration::from_millis(50)),
+        }
+    }
+}
+
 /// Assert the refusal a timed job gets while no watchdog holds the domain.
 fn assert_watchdog_unavailable(r: &Refusal) {
     assert_eq!(r.field, "limits.wall_clock_secs", "{r}");
@@ -315,12 +331,7 @@ fn a_timed_job_is_admitted_and_ended_at_its_deadline_then_refused_once_the_watch
         gone_within(pid, Duration::from_secs(DEADLINE_SECS + 20)),
         "the timed job {pid} outlived its {DEADLINE_SECS}s deadline"
     );
-    let outcome = s
-        .server()
-        .deadlines()
-        .outcome(&inc)
-        .expect("read the watchdog's outcome")
-        .expect("the watchdog recorded the deadline's end");
+    let outcome = wait_outcome(&s, &inc, Duration::from_secs(20));
     assert!(
         matches!(outcome.verdict, Verdict::Enforced { pinned: true, .. }),
         "the watchdog must have ended the pinned process: {outcome:?}"
@@ -383,6 +394,8 @@ fn losing_the_watchdog_under_a_running_timed_job_never_reads_as_a_met_deadline()
     // A new generation takes the domain, and timed jobs are admitted again.
     let epoch = s.start_watchdog().expect("start the next watchdog");
     assert!(epoch >= 2, "the next watchdog takes a new epoch, got {epoch}");
+    // The restarted server has its own authority, so this process is enrolled again.
+    let token = s.enroll_self(PRINCIPAL, &grant()).expect("enroll this process again");
     let c = connect(&s, &token);
     let inc = create_and_prepare(&c, 20, SERVICES[3], 300)
         .unwrap_or_else(|r| panic!("a timed job under the new watchdog was refused: {r}"));
