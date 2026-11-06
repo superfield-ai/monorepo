@@ -3068,6 +3068,8 @@ fn the_snapshot_reports_measured_health_and_the_change_is_an_event() {
         .unwrap();
     assert_eq!(health_in_snapshot(&j, "web"), HealthState::Unobserved);
     // A new incarnation starts unobserved, whatever its predecessor measured.
+    j.transition(&other, Lifecycle::Exited, Some(ExitView::Code(1)), None)
+        .unwrap();
     let next = prepare_and_activate(&j, "db", 60, 1, 4003);
     assert_ne!(next, other);
     assert_eq!(health_in_snapshot(&j, "db"), HealthState::Unobserved);
