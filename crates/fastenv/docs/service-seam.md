@@ -532,8 +532,9 @@ Not implemented by this feature, and not claimed:
   version 1 server (`wire_server`) do.
 - Revocation does not terminate a running `exec` or a running descendant. It
   closes the connection and refuses what follows. The "recorded policy for
-  running descendants" has no code: the version 1 server serves no `exec`, so
-  there is no running descendant of a request for it to end.
+  running descendants" has no code. The version 1 server serves `exec` now
+  ("`exec`, as implemented"): a revoked token's running `exec` runs on inside its
+  incarnation's cgroup until it exits or the incarnation is stopped.
 - `service::serve_gated` serves no version 1 operation: a gated line that passes
   its gate and is not a version 0 request is `bad_request`. The version 1
   operations are served by `wire_server`, which carries the same gate; the
@@ -1627,10 +1628,11 @@ Evidence is `crates/fastenv/tests/wire_lifecycle.rs` (14 tests, every lane) and
 
 What is served. A connection negotiates a major version before any operation
 and the server then answers `capabilities`, `create`, `prepare`, `activate`,
-`status` (the `snapshot` query), `operation`, `stop` and `remove`, and since
-`fastenv-native-server-replace` also `replace`.
-`Capabilities` reports exactly those six mutations (`create`, `prepare`,
-`activate`, `replace`, `stop`, `remove`; five when this feature landed), the one tier `grant`, the
+`status` (the `snapshot` query), `operation`, `stop` and `remove`, since
+`fastenv-native-server-replace` also `replace`, and since
+`fastenv-native-server-exec` also `exec`.
+`Capabilities` reports exactly those seven mutations (`create`, `prepare`,
+`activate`, `replace`, `stop`, `exec`, `remove`; five when this feature landed), the one tier `grant`, the
 one credential mode `none`, `durable_operations: true`, `generations: true` and
 the 1 MiB frame bound. It reported `events: false` and `logs: false` when this
 feature landed; `fastenv-wire-event-log-streams` serves both, so `events` is
@@ -1745,8 +1747,8 @@ Not implemented by this feature, and not claimed:
 
 - `pull`, `replace`, `signal`, `exec`, `list`, `adopt`, `events`, `logs`, `gc`,
   `bind_resource` and `attest` had no wire server when this feature landed.
-  `replace` has one now, in "`replace`, as implemented". The others still have
-  none. `Capabilities` does not list
+  `replace` has one now, in "`replace`, as implemented", and so does `exec`,
+  in "`exec`, as implemented". The others still have none. `Capabilities` does not list
   them (`bind_resource` and the receipt are in-process seams: see "Credential activation, as implemented"), and each is refused by field. The controller and replica operations
   had no server either when this feature landed; they have one now, in
   "The controller and replica reservations, as implemented", and so do `events`
@@ -1874,6 +1876,71 @@ Not claimed. Grant-tier proof of the catalog case against the Native provider
 is `the_default_workload_passes_the_lifecycle_case_at_grant_tier_where_the_host_allows`,
 which lives with the workload limits it needs on branch
 `fastenv-native-worker-lifecycle-case-memory-limit`.
+
+### `exec`, as implemented
+
+Feature `fastenv-native-server-exec`. Code: `crates/fastenv/src/wire_server.rs`
+(`SERVED_MUTATIONS`, `admit_exec`, `do_exec`), with the version 1 request view
+in `socket_grant` (`View::v1`). Evidence is `crates/fastenv/tests/wire_exec.rs`:
+developer-host (advisory) evidence with the same cgroup fixture as
+`wire_lifecycle.rs`, and grant-tier tests through the installed fastenv-ns on a
+throwaway server, never protected-tier proof.
+
+`exec` is served and advertised: `SERVED_MUTATIONS` lists it, so
+`capabilities` reports it and `Capabilities::admit` admits it. It names the
+exact incarnation it targets, and the journal admits it only for a `running`
+incarnation of this principal in this scope. Before any intent is journalled,
+the server refuses by field an argv that names no program or holds a NUL byte
+(`command`), and any exec limit (`limits`, missing capability `exec-limits`):
+an exec is bound by its incarnation's limits, and a limit of its own would not
+be enforced, so it is refused rather than accepted and dropped.
+
+What it does. The journal records intent first. The server then checks that the
+incarnation's journalled process is the one the host reports, by start time and
+cgroup. It launches the command through the incarnation's own launcher with its
+generation's root, volumes, environment and files, held at a barrier of its
+own, places the held process in the incarnation's cgroup `inc-<incarnation>`,
+checks the placement, and only then releases it and waits for it. The result is
+`{"incarnation", "exit"}`, the command's own exit code. The incarnation's
+limits bind the command, and `stop` ends a command that is still running,
+because `stop` kills the whole cgroup.
+
+What it does not do. The command is a fresh launch in the same containment. It
+does not join the running process's PID, mount or network namespace, and it has
+no relay: the installed fastenv-ns has no join mode, and this feature adds no
+launcher privilege. It runs only while the incarnation's journalled process is
+alive. A command is never run on a host path the spec did not grant.
+
+Idempotency and uncertainty. The request ID is the idempotency key. A repeat of
+it is answered from the journal and launches nothing. A changed body under the
+same ID is refused by field (`request`). A reply lost on the way back is
+answered from the journal on the retry. A failure before the release ran
+nothing, so it is `failed`. Once the release is written the command may have
+run: an exit that cannot be observed is `unknown`, and a daemon that dies
+between the launch and the durable result leaves the request `unknown` at
+restart. An `unknown` exec is never run again: every retry of its request ID
+answers `unknown`. A new effect needs a new request ID.
+
+The gate. `exec` is also a version 0 fork operation, whose rule is that the
+caller owns the named fork. That rule now applies only to version 0 lines. A
+version 1 `exec` is scoped like every other version 1 mutation.
+
+| Case                                                                       | What it asserts                                                                                                                                       |
+| -------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `exec_is_advertised_runs_once_and_reports_the_commands_exit`               | `exec` advertised; the command runs once and its exit code is the result; an empty argv, a NUL byte, an exec limit and a stopped incarnation refused by field, running nothing |
+| `an_exec_runs_in_the_incarnations_cgroup_and_stop_ends_it`                 | The running command's PID is a member of `inc-<incarnation>`; `stop` ends it and the exec is answered                                                 |
+| `a_retried_exec_with_the_same_request_id_returns_the_first_result`         | The same request ID returns the stored result, and `operation` agrees; the command ran once                                                           |
+| `a_lost_exec_reply_is_answered_from_the_journal_and_never_runs_again`      | The caller hangs up before the reply; the retry is answered from the journal; the command ran once                                                    |
+| `a_changed_exec_body_under_the_same_request_id_is_refused`                 | Refused by field `request`; the changed command never ran                                                                                             |
+| `a_restart_mid_exec_reports_unknown_and_never_runs_the_command_again`      | The daemon dies after the command ran and before its result is durable; across two restarts the retry is `unknown` and the command ran once          |
+| `grant_tier_exec_runs_once_and_a_retry_or_a_lost_reply_never_runs_it_again` | Through fastenv-ns: one launch per exec, the exit code reported, a retry and a lost reply launch nothing, a changed body refused                     |
+| `grant_tier_an_exec_interrupted_by_a_restart_is_unknown_and_never_run_again` | Through fastenv-ns: the journal dies before the result; the request is listed as interrupted and answers `unknown` across restarts with one launch   |
+| `grant_tier_the_catalog_exec_cases_pass_against_the_native_server`         | The catalog's duplicate, changed-body, lost-reply, uncertain-exec and death-boundary cases run their bodies against the native server                 |
+
+Defeat run: `defeat_run_without_durable_request_verification_a_retried_exec_runs_twice`.
+`wire_server::Defeat::NoDurableRequest` stops presenting the caller's request
+ID to the journal. The same exec request sent twice then runs its command
+twice. Undefeated, the retry is answered from the record and it runs once.
 
 ### The controller and replica reservations, as implemented
 

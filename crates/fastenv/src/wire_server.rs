@@ -3175,12 +3175,13 @@ impl Server {
         } = held;
         // A failure before the release closes the barrier: the held command exits without
         // running, and is reaped.
-        let abandon = |release: std::fs::File, wait: Box<dyn FnOnce() -> i32 + Send>, why: String| {
-            drop(release);
-            kill_relay_agent(relay_agent);
-            wait();
-            not_run(why)
-        };
+        let abandon =
+            |release: std::fs::File, wait: Box<dyn FnOnce() -> i32 + Send>, why: String| {
+                drop(release);
+                kill_relay_agent(relay_agent);
+                wait();
+                not_run(why)
+            };
         let placed = std::fs::OpenOptions::new()
             .append(true)
             .open(cgroup.join("cgroup.procs"))
