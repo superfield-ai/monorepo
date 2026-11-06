@@ -1,4 +1,10 @@
-//! One Postgres connection over TCP. Blocking I/O. Text format only.
+//! One Postgres connection over TCP, or over a local Unix socket when the host is an absolute path. Blocking I/O. Text
+//! format only.
+//!
+//! A host that starts with `/` is a socket directory, as libpq reads `host=<dir> port=<n>`: the socket is
+//! `<dir>/.s.PGSQL.<n>`. The CCSD Postgres broker serves its workload there (ccsd ADR 0013). With no password, the
+//! connection expects the endpoint to authenticate it without one, which is what the broker does. With a password, a
+//! local socket runs the same SCRAM exchange as TCP.
 //!
 //! The bytes on the wire come from `postgres-protocol`, a bought codec. It encodes every frontend message, parses every
 //! backend message, and runs the SCRAM-SHA-256 exchange with SASLprep. This file only orders those messages: startup,
@@ -21,6 +27,8 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::io::{self, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
+use std::os::fd::OwnedFd;
+use std::os::unix::net::UnixStream;
 use std::time::{Duration, Instant};
 
 /// Refuse backend messages larger than this. Guards against a hostile or corrupt length.
@@ -257,8 +265,16 @@ impl Connection {
     fn connect_with(o: &ConnectOptions, tls: Option<&TlsConfig>) -> Result<Connection, PgError> {
         no_nul(&o.user)?;
         no_nul(&o.database)?;
+        let local = is_local(&o.host);
+        if local && tls.is_some() {
+            return Err(PgError::Tls(
+                "TLS is not offered on a local socket, and plain text is not an option".into(),
+            ));
+        }
         let mut sock = dial(o)?;
-        sock.set_nodelay(true)?;
+        if !local {
+            sock.set_nodelay(true)?;
+        }
         sock.set_read_timeout(o.timeout)?;
         sock.set_write_timeout(o.timeout)?;
         let stream = match tls {
@@ -308,7 +324,11 @@ impl Connection {
         }
         let startup = encode(|buf| frontend::startup_message(params.iter().copied(), buf))?;
         c.send(&startup)?;
-        c.authenticate(o.password.expose())?;
+        if local && o.password.expose().is_empty() {
+            c.accept_without_password()?;
+        } else {
+            c.authenticate(o.password.expose())?;
+        }
         c.until_ready()?;
         Ok(c)
     }
@@ -400,6 +420,25 @@ impl Connection {
             return false;
         }
         !self.broken && self.tx_status == b'I'
+    }
+
+    /// A local endpoint that holds the credential itself, such as the CCSD Postgres broker, answers the startup with
+    /// `AuthenticationOk`. This connection holds no password, so any request for one is refused and nothing is sent.
+    fn accept_without_password(&mut self) -> Result<(), PgError> {
+        match self.read()? {
+            Message::AuthenticationOk => Ok(()),
+            Message::ErrorResponse(body) => Err(server_error(&body)),
+            Message::AuthenticationSasl(_)
+            | Message::AuthenticationCleartextPassword
+            | Message::AuthenticationMd5Password(_)
+            | Message::AuthenticationKerberosV5
+            | Message::AuthenticationScmCredential
+            | Message::AuthenticationGss
+            | Message::AuthenticationSspi => Err(PgError::Auth(
+                "the local endpoint asked for a password, and this connection holds none".into(),
+            )),
+            _ => Err(PgError::Protocol("unexpected message during auth".into())),
+        }
     }
 
     /// SCRAM-SHA-256 only. The exchange itself, SASLprep included, is the codec's `ScramSha256`. Success needs the
@@ -637,8 +676,33 @@ impl Connection {
     }
 }
 
-/// Open the TCP socket. With a timeout, every resolved address shares one deadline.
+/// A host that starts with `/` names a directory that holds the server's socket, as libpq reads it.
+pub(crate) fn is_local(host: &str) -> bool {
+    host.starts_with('/')
+}
+
+/// The local socket for `host=<dir> port=<n>`: `<dir>/.s.PGSQL.<n>`.
+pub(crate) fn local_socket_path(dir: &str, port: u16) -> std::path::PathBuf {
+    std::path::Path::new(dir).join(format!(".s.PGSQL.{port}"))
+}
+
+/// Open the socket. With a timeout, every resolved address shares one deadline.
+///
+/// A local socket comes back in a `TcpStream` handle built from its file descriptor. That handle's calls (`read`,
+/// `write`, `peek`, the read and write timeouts) are the plain socket system calls, which act the same on a Unix
+/// stream socket, so the rest of the connection has one stream type. `set_nodelay` is TCP only and is never called on
+/// it. A connect to a local socket does not wait on the network, so it takes no deadline.
 fn dial(o: &ConnectOptions) -> Result<TcpStream, PgError> {
+    if is_local(&o.host) {
+        let path = local_socket_path(&o.host, o.port);
+        let sock = UnixStream::connect(&path).map_err(|e| {
+            PgError::Io(io::Error::new(
+                e.kind(),
+                format!("cannot connect to {}: {e}", path.display()),
+            ))
+        })?;
+        return Ok(TcpStream::from(OwnedFd::from(sock)));
+    }
     let Some(timeout) = o.timeout else {
         return Ok(TcpStream::connect((o.host.as_str(), o.port))?);
     };
@@ -1010,5 +1074,142 @@ mod tests {
         assert!(no_nul("select\0 1").is_err());
         assert!(no_nul("select 1").is_ok());
         assert!(extended("select\0 1", &[]).is_err());
+    }
+
+    /// A private socket directory under `TMPDIR`, removed on drop.
+    struct SocketDir(std::path::PathBuf);
+
+    impl SocketDir {
+        fn new(tag: &str) -> SocketDir {
+            let p = std::env::temp_dir().join(format!("mpg-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&p);
+            std::fs::create_dir_all(&p).unwrap();
+            SocketDir(p)
+        }
+    }
+
+    impl Drop for SocketDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn local_options(dir: &SocketDir, password: &str) -> ConnectOptions {
+        ConnectOptions {
+            host: dir.0.display().to_string(),
+            port: 6548,
+            user: "app".into(),
+            password: Redacted::new(password.into()),
+            database: "appdb".into(),
+            timeout: Some(Duration::from_secs(10)),
+            statement_timeout: None,
+        }
+    }
+
+    /// A local endpoint that answers the startup with `replies`, then reports the startup packet and every byte the
+    /// client sent after it.
+    fn local_endpoint(
+        dir: &SocketDir,
+        replies: Vec<u8>,
+    ) -> std::thread::JoinHandle<(Vec<u8>, Vec<u8>)> {
+        let path = local_socket_path(&dir.0.display().to_string(), 6548);
+        let listener = std::os::unix::net::UnixListener::bind(path).unwrap();
+        std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            let mut len = [0u8; 4];
+            s.read_exact(&mut len).unwrap();
+            let mut startup = vec![0u8; i32::from_be_bytes(len) as usize - 4];
+            s.read_exact(&mut startup).unwrap();
+            s.write_all(&replies).unwrap();
+            let mut rest = Vec::new();
+            let _ = s.read_to_end(&mut rest);
+            (startup, rest)
+        })
+    }
+
+    fn contains(hay: &[u8], needle: &[u8]) -> bool {
+        hay.windows(needle.len()).any(|w| w == needle)
+    }
+
+    #[test]
+    fn a_local_endpoint_that_holds_the_credential_needs_no_password() {
+        let dir = SocketDir::new("ok");
+        let mut replies = frame(b'R', &0i32.to_be_bytes());
+        replies.extend(frame(b'Z', b"I"));
+        let server = local_endpoint(&dir, replies);
+        let c = Connection::connect(&local_options(&dir, "")).expect("connect");
+        assert!(!c.is_broken());
+        drop(c);
+        let (startup, rest) = server.join().unwrap();
+        assert!(contains(&startup, b"user\0app\0"));
+        assert!(contains(&startup, b"database\0appdb\0"));
+        // After the startup the client sent no password message.
+        assert!(rest.iter().all(|b| *b != b'p'), "{rest:?}");
+    }
+
+    #[test]
+    fn a_local_endpoint_that_asks_for_a_password_gets_none() {
+        let mut sasl = 10i32.to_be_bytes().to_vec();
+        sasl.extend(b"SCRAM-SHA-256\0\0");
+        for request in [sasl, 3i32.to_be_bytes().to_vec()] {
+            let dir = SocketDir::new("ask");
+            let server = local_endpoint(&dir, frame(b'R', &request));
+            let e = Connection::connect(&local_options(&dir, ""))
+                .err()
+                .expect("refused");
+            assert!(
+                matches!(&e, PgError::Auth(m) if m.contains("holds none")),
+                "{e}"
+            );
+            let (_, rest) = server.join().unwrap();
+            assert!(rest.iter().all(|b| *b != b'p'), "{rest:?}");
+        }
+    }
+
+    /// With a password, a local socket keeps the SCRAM rule: `AuthenticationOk` without the server's proof is refused.
+    #[test]
+    fn a_local_socket_with_a_password_still_requires_the_scram_proof() {
+        let dir = SocketDir::new("pw");
+        let server = local_endpoint(&dir, frame(b'R', &0i32.to_be_bytes()));
+        let e = Connection::connect(&local_options(&dir, "secret"))
+            .err()
+            .expect("refused");
+        assert!(matches!(&e, PgError::Auth(m) if m.contains("proof")), "{e}");
+        drop(server.join());
+    }
+
+    #[test]
+    fn tls_on_a_local_socket_is_refused_before_any_connection() {
+        let dir = SocketDir::new("tls");
+        let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+        let config = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(rustls::RootCertStore::empty())
+            .with_no_client_auth();
+        let tls = TlsConfig {
+            config: std::sync::Arc::new(config),
+            server_name: None,
+        };
+        // Nothing listens: the refusal comes first.
+        let e = Connection::connect_tls(&local_options(&dir, ""), &tls)
+            .err()
+            .expect("refused");
+        assert!(
+            matches!(&e, PgError::Tls(m) if m.contains("local socket")),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn a_host_that_is_an_absolute_path_is_a_socket_directory() {
+        assert!(is_local("/srv/ccsd/pg"));
+        assert!(!is_local("127.0.0.1"));
+        assert!(!is_local("db.internal"));
+        assert_eq!(
+            local_socket_path("/srv/ccsd/pg", 6544),
+            std::path::PathBuf::from("/srv/ccsd/pg/.s.PGSQL.6544")
+        );
     }
 }

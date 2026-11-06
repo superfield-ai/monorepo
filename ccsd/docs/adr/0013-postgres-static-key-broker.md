@@ -41,7 +41,7 @@ In `ccsd/crates/core/src/pg_broker_tests.rs`, against a real Postgres from melt 
 
 In `ccsd/crates/core/tests/daemon_runtime.rs`, the shipped `ccsd` binary, started with `--store` and `--pg-broker UID=PROVIDER`, and the real `ccsd-pg-broker` binary: a workload process connects with no password in its environment, argv, open files, memory or output and queries as the role, a responder's `SessionDeny` over the socket cuts its open connection and refuses a new one, and no store file holds the password. The defeat run starts the same daemon without `--pg-broker`, and the broker is refused with no connection journaled.
 
-**Not implemented, so not supported:** a CI test where core, broker and workload are three accounts (the cross-UID run above is by hand), a broker process the daemon starts and supervises, a remote TLS upstream in CI (the TLS tests reach testpg on loopback), a client certificate to the upstream, a Melt client that connects through the endpoint, and the A-DB suite of the testing design.
+**Not implemented, so not supported:** a CI test where core, broker and workload are three accounts (the cross-UID run above is by hand), a broker process the daemon starts and supervises, a remote TLS upstream in CI (the TLS tests reach testpg on loopback), a client certificate to the upstream, a `melt deploy` that hands a workload the endpoint, and the A-DB suite of the testing design. Melt's client connects through the endpoint by default: `melt_pg::ConnectOptions::from_config` in `ccsd-broker` mode, proven against this broker in `melt/crates/melt-pg/tests/ccsd_broker.rs` (`melt/docs/design/pg.md`, "Connection settings").
 
 ## References
 
