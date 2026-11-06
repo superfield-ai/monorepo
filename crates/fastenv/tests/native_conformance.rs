@@ -708,9 +708,6 @@ impl PrincipalClient for Rewriting {
         }
         self.0.send(&line)
     }
-    fn send_held(&self, line: &Value) -> Result<Value, String> {
-        self.0.send_held(line)
-    }
 }
 
 impl IdentityControl for Defeated<'_> {

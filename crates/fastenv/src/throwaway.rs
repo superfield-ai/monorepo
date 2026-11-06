@@ -123,6 +123,9 @@ pub struct Hooks {
     pub max_events: Option<usize>,
     /// A wrapper around the launcher, for a harness that observes each launch.
     pub wrap_launcher: Option<WrapLauncher>,
+    /// A protection the wire server turns off, for a defeat run. Debug builds only.
+    #[cfg(debug_assertions)]
+    pub defeat: Option<crate::wire_server::Defeat>,
 }
 
 impl fmt::Debug for Hooks {
@@ -131,7 +134,7 @@ impl fmt::Debug for Hooks {
             .field("journal_fault", &self.journal_fault.is_some())
             .field("max_events", &self.max_events)
             .field("wrap_launcher", &self.wrap_launcher.is_some())
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -555,6 +558,10 @@ impl ThrowawayServer {
                 c.journal_fault = hooks.journal_fault.clone();
                 if let Some(n) = hooks.max_events {
                     c.max_events = n;
+                }
+                #[cfg(debug_assertions)]
+                if let Some(d) = hooks.defeat {
+                    c.defeat = d;
                 }
             })
             .map_err(|e| Refusal::Open(e.to_string()))?;
