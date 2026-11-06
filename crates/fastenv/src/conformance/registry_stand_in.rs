@@ -372,8 +372,12 @@ fn decide(
 
 // ---- the layer it serves ------------------------------------------------------------------------
 
+/// The mount points the launcher requires in a pinned image tree: it creates none in one.
+pub const MOUNT_POINTS: [&str; 3] = ["proc", "dev", "tmp"];
+
 /// Build a gzip'd tar layer, from files already on this host, holding each of `programs` at its own
-/// path and every shared object `ldd` names for it at the path `ldd` names. Each entry is a regular file
+/// path, every shared object `ldd` names for it at the path `ldd` names, and the empty
+/// [`MOUNT_POINTS`] at the root. Each entry is a regular file
 /// owned by uid 0 with mtime 0, in path order, so the same host files make the same digest. The digest
 /// depends on the host's binaries and is never committed. A program that is not an absolute path to a
 /// file on this host is an error.
@@ -394,7 +398,10 @@ pub fn job_root_layer(programs: &[&str]) -> io::Result<Vec<u8>> {
         }
         files.insert(at.to_path_buf(), real);
     }
-    let mut dirs: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut dirs: BTreeSet<PathBuf> = MOUNT_POINTS
+        .iter()
+        .map(|m| Path::new("/").join(m))
+        .collect();
     for at in files.keys() {
         let mut d = at.parent();
         while let Some(p) = d {
