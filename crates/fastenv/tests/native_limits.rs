@@ -8,13 +8,17 @@
 //! prints `not run:` with the refusal's name.
 //!
 //! What each case must show. `limits-oom-cpu-pids-and-observed-disk` verifies a memory group OOM, CPU
-//! throttling and a pid refusal, each reported by the server with the exit, and is not covered only for
-//! observed-disk overshoot, which version 1 cannot report. `recovery-process-mount-pin-and-credential-
+//! throttling and a pid refusal, each reported by the server with the exit, and observed-disk overshoot:
+//! the server is started with the volumes integration, a job writes four times its declared
+//! `limits.disk_bytes` into its writable volume, is not refused, and the snapshot reports its use over the
+//! bound with an `observed` bound, never a hard one (feature `fastenv-observed-disk-in-snapshot`). The case
+//! passes. `recovery-process-mount-pin-and-credential-
 //! inventories` holds the live inventories and is not covered only for the inventories after a restart,
 //! which this harness cannot make. Neither is ever a pass, and neither may fail.
 //!
 //! The defeat runs. The server's limit report is stripped from every snapshot, and the limits case fails
-//! because no OOM kill was reported. A real process is planted in an exited incarnation's cgroup after the
+//! because no OOM kill was reported. The server's disk report is stripped from every snapshot, and the
+//! limits case is not covered, naming the unreported disk use. A real process is planted in an exited incarnation's cgroup after the
 //! server cleaned it, and the inventory case fails naming it. A mount table line naming an incarnation is
 //! found by the mount inventory. Evidence tier: grant evidence from an unprotected developer host, advisory.
 
@@ -27,7 +31,7 @@ use fastenv::conformance::native::{NativeHarness, NativeOptions};
 use fastenv::conformance::{run_profile, Harness, Outcome, Report, Subject, Workload};
 use fastenv::recovery::{cgroup_members, mounts_naming};
 use fastenv::throwaway::{Integrations, Launcher, Options};
-use fastenv::wire_serve::HostBind;
+use fastenv::wire_serve::{HostBind, VolumesConfig};
 
 const PROFILE: &str = "native-worker";
 const LIMITS: &str = "limits-oom-cpu-pids-and-observed-disk";
@@ -54,6 +58,22 @@ fn launcher() -> Launcher {
     }
 }
 
+/// A fresh volume registry for one server.
+fn volumes_dir() -> PathBuf {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static N: AtomicU32 = AtomicU32::new(0);
+    let d = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join("native-limits-volumes")
+        .join(format!(
+            "{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        ));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
 fn start() -> Option<NativeHarness> {
     let opts = NativeOptions {
         server: Options {
@@ -68,6 +88,7 @@ fn start() -> Option<NativeHarness> {
                         target: PathBuf::from(p),
                     })
                     .collect(),
+                volumes: Some(VolumesConfig { dir: volumes_dir() }),
                 ..Integrations::default()
             },
         },
@@ -106,12 +127,10 @@ fn the_limits_and_inventory_cases_hold_against_the_native_server_and_name_what_i
         println!("{id}: {:?}", outcome(&report, id));
     }
     assert!(report.validate().is_empty(), "{:?}", report.validate());
-    not_covered_after(
-        &report,
-        LIMITS,
-        "memory group OOM, CPU throttling, pid creation refusal verified against the server",
-        "observed-disk overshoot is not observable",
-    );
+    match outcome(&report, LIMITS) {
+        Outcome::Asserted { assertions } => assert!(*assertions > 0),
+        other => panic!("{LIMITS} must pass with observed disk reported, got {other:?}"),
+    }
     not_covered_after(
         &report,
         INVENTORIES,
@@ -193,6 +212,72 @@ fn defeat_an_oom_kill_the_server_does_not_report_fails_the_limits_case() {
         }
         other => panic!("an unreported OOM kill must fail the case, got {other:?}"),
     }
+}
+
+/// The server answers truly, and every disk report it made is dropped on the way to the case.
+struct DiskUnreported<'a> {
+    inner: &'a dyn Backend,
+}
+
+impl Backend for DiskUnreported<'_> {
+    delegate!();
+    fn snapshot(&self, scope: &Scope) -> Result<Snapshot, BackendError> {
+        let mut s = self.inner.snapshot(scope)?;
+        for v in &mut s.services {
+            v.disk = None;
+        }
+        Ok(s)
+    }
+}
+
+#[test]
+fn defeat_disk_use_the_server_does_not_report_leaves_the_limits_case_not_covered() {
+    let Some(h) = start() else { return };
+    let defeated = Over {
+        inner: &h,
+        backend: DiskUnreported { inner: h.backend() },
+    };
+    let report = run_profile(&defeated, PROFILE);
+    not_covered_after(
+        &report,
+        LIMITS,
+        "memory group OOM, CPU throttling, pid creation refusal verified against the server",
+        "the server reports no disk use for incarnation",
+    );
+}
+
+/// The `disk` field is absent from a snapshot that observed none, so a client built before it reads the
+/// same encoding, and a snapshot without it decodes as not observed.
+#[test]
+fn an_unobserved_disk_use_is_absent_from_the_encoding_and_never_zero() {
+    let scope = Scope {
+        deployment_id: DeploymentId::parse("d").unwrap(),
+        service_id: ServiceId::parse("s").unwrap(),
+    };
+    let mut v = ServiceView {
+        scope,
+        generation: None,
+        incarnation: None,
+        lifecycle: Lifecycle::Exited,
+        health: HealthState::Unobserved,
+        exit: None,
+        note: None,
+        disk: None,
+    };
+    let text = serde_json::to_string(&v).unwrap();
+    assert!(!text.contains("disk"), "{text}");
+    assert_eq!(serde_json::from_str::<ServiceView>(&text).unwrap(), v);
+    v.disk = Some(DiskUsage {
+        bound: DiskBound::Observed,
+        bytes: 4 << 20,
+        inodes: 1,
+        limit_bytes: Some(1 << 20),
+        over: true,
+        final_reading: true,
+    });
+    let text = serde_json::to_string(&v).unwrap();
+    assert!(text.contains(r#""bound":"observed""#), "{text}");
+    assert_eq!(serde_json::from_str::<ServiceView>(&text).unwrap(), v);
 }
 
 /// After the server reports a leftover-making incarnation ended, a real process is planted in its cgroup:

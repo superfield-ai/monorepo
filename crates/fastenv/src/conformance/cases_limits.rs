@@ -11,8 +11,11 @@
 //! `limits-oom-cpu-pids-and-observed-disk` starts one service per limit, each driving only that limit,
 //! and reads the limit the server reports with the service's own exit (the lifecycle note the server
 //! writes from the run cgroup's kernel counters, `run_cgroup::limit_note`). A memory group OOM, CPU
-//! throttling and a refused fork are each checked separately, with a no-limit control. Observed-disk
-//! overshoot is not observable through version 1 today, and the case says so by name.
+//! throttling and a refused fork are each checked separately, with a no-limit control. Observed disk
+//! (feature `fastenv-observed-disk-in-snapshot`) is read from the snapshot's `disk`, the use the server
+//! walked in the job's writable volume: a job that writes past its `limits.disk_bytes` is not refused,
+//! because an observed bound is never a hard one, and is reported over it. A control job inside the
+//! same bound is reported not over. A server that reports no disk use leaves the case not covered.
 //!
 //! `recovery-process-mount-pin-and-credential-inventories` takes the four inventories of a live run:
 //! processes and cgroups (read from the host, not from the server), stored operations (read back from
@@ -25,6 +28,7 @@ use std::time::{Duration, Instant};
 
 use super::*;
 use crate::recovery::{cgroup_members, mounts_naming, LinuxProbe, ProcessProbe};
+use crate::conformance::VolumeControl;
 use crate::run_cgroup::LIMIT_NOTE_PREFIX;
 
 /// How long a service is given to end on its own.
@@ -58,8 +62,11 @@ struct Started {
 }
 
 fn launch(ctx: &Ctx, prefix: &str, service: ServiceSpec) -> Result<Started, CaseError> {
+    launch_in(ctx, new_scope(prefix), service)
+}
+
+fn launch_in(ctx: &Ctx, scope: Scope, service: ServiceSpec) -> Result<Started, CaseError> {
     let s = session();
-    let scope = new_scope(prefix);
     let mut requests = Vec::new();
     let mut go = |e: Envelope| -> Result<Operation, CaseError> {
         let op = submit(ctx, &e)?;
@@ -265,15 +272,121 @@ pub(super) fn limits(ctx: &Ctx) -> R {
     })?;
     verified.push("pid creation refusal");
 
-    // Observed-disk overshoot. A server that declares no bound or a hard one never overshoots by
-    // design; one that declares an observed bound must report the overshoot, and version 1 has no
-    // place a job's disk use is reported.
-    Err(CaseError::NotObservable(format!(
-        "{} verified against the server ({} assertions); observed-disk overshoot is not observable: the server declares disk {:?}, and version 1 reports no job's disk use (quota::volume::Volumes::observe_usage is not wired to the snapshot or the event stream), so an overshoot cannot be seen by any client",
-        verified.join(", "),
-        ctx.assertions(),
-        ctx.caps.disk
-    )))
+    observed_disk(ctx, &mut verified)?;
+    Ok(())
+}
+
+/// The bytes the over-bound job writes, and the bound it declares. The control writes a sixteenth of it.
+const DISK_LIMIT: u64 = 1 << 20;
+const DISK_WRITE: u64 = 4 << 20;
+
+/// Run `script` in a fresh operator volume mounted at `/data`, under `disk_bytes`, until it ends. Returns
+/// the exit view, which carries the server's disk report.
+fn drive_in_volume(
+    ctx: &Ctx,
+    vc: &dyn VolumeControl,
+    tag: &str,
+    script: &str,
+) -> Result<ServiceView, CaseError> {
+    let scope = new_scope(tag);
+    let name = vc.provision(&scope).map_err(|e| {
+        CaseError::Fail(format!("the operator could not provision a volume: {e}"))
+    })?;
+    let mut sp = shell(
+        ctx,
+        tag,
+        script,
+        Limits {
+            disk_bytes: Some(DISK_LIMIT),
+            ..bounded(ctx)
+        },
+    );
+    sp.volumes = vec![VolumeMount {
+        name,
+        path: "/data".into(),
+        read_only: false,
+    }];
+    let started = launch_in(ctx, scope, sp)?;
+    let v = ended(ctx, &started.run);
+    remove(ctx, &started.run);
+    v
+}
+
+/// Observed disk. A server that declares no disk bound has none to overshoot, and one that declares a
+/// hard bound refuses the write, which is the storage case's to prove. One that declares an observed
+/// bound lets the write past it happen and must report it with the incarnation.
+fn observed_disk(ctx: &Ctx, verified: &mut Vec<&str>) -> R {
+    let held = |verified: &[&str]| {
+        format!(
+            "{} verified against the server ({} assertions)",
+            verified.join(", "),
+            ctx.assertions()
+        )
+    };
+    match ctx.caps.disk {
+        Some(DiskBound::Observed) => {}
+        other => {
+            return Err(CaseError::NotObservable(format!(
+                "{}; observed-disk overshoot is not observable: the server declares disk {other:?}, not an observed bound",
+                held(verified)
+            )))
+        }
+    }
+    let vc = ctx.volumes.ok_or_else(|| {
+        CaseError::NotObservable(format!(
+            "{}; observed-disk overshoot is not observable: this harness provisions no operator volume (the server under test serves no volumes integration), so a job has nowhere its disk use is observed",
+            held(verified)
+        ))
+    })?;
+    let unreported = |v: &ServiceView, verified: &[&str]| {
+        CaseError::NotObservable(format!(
+            "{}; observed-disk overshoot is not observable: the server reports no disk use for incarnation {:?}, which wrote to a writable volume, in its snapshot",
+            held(verified),
+            v.incarnation
+        ))
+    };
+
+    // Over: the job writes four times its declared bound. An observed bound refuses nothing, so the write
+    // succeeds and the job exits 0; the server reports the bytes and that they are over the bound.
+    let script = format!("head -c {DISK_WRITE} /dev/zero > /data/fill && sync && exit 0");
+    let v = drive_in_volume(ctx, vc, "lim-disk", &script)?;
+    ctx.check(v.exit == Some(ExitView::Code(0)), || {
+        format!(
+            "the job writing past an observed disk bound did not exit 0 ({:?}, {:?}): an observed bound refuses no write",
+            v.exit, v.note
+        )
+    })?;
+    let Some(d) = v.disk.clone() else {
+        return Err(unreported(&v, verified));
+    };
+    ctx.check(d.bound == DiskBound::Observed, || {
+        format!("a server declaring an observed disk bound reported {:?} for the job", d.bound)
+    })?;
+    ctx.check(d.limit_bytes == Some(DISK_LIMIT), || {
+        format!("the report names the bound {:?}, not the declared {DISK_LIMIT}", d.limit_bytes)
+    })?;
+    ctx.check(d.bytes >= DISK_WRITE, || {
+        format!("the job wrote {DISK_WRITE} bytes and the server observed {}", d.bytes)
+    })?;
+    ctx.check(d.over, || {
+        format!("{} bytes against a bound of {DISK_LIMIT} were not reported over it: {d:?}", d.bytes)
+    })?;
+
+    // Under: the same bound, a sixteenth of it written. The report is not over, so `over` is read and not
+    // constant.
+    let script = format!("head -c {} /dev/zero > /data/fill && sync && exit 0", DISK_LIMIT / 16);
+    let v = drive_in_volume(ctx, vc, "lim-disk-under", &script)?;
+    ctx.check(v.exit == Some(ExitView::Code(0)), || {
+        format!("the job inside its disk bound ended {:?}, {:?}", v.exit, v.note)
+    })?;
+    let Some(d) = v.disk.clone() else {
+        return Err(unreported(&v, verified));
+    };
+    ctx.check(!d.over && d.bound == DiskBound::Observed, || {
+        format!("a job inside its observed disk bound was reported {d:?}")
+    })?;
+    verified.push("observed-disk overshoot");
+    ctx.check(true, String::new)
 }
 
 // ---- recovery-process-mount-pin-and-credential-inventories ------------------------------------------
