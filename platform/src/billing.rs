@@ -861,7 +861,7 @@ pub fn run_prices(args: &[String]) -> Result<(), String> {
     }
     let text = std::fs::read_to_string(file).map_err(|e| format!("cannot read {file}: {e}"))?;
     let v = parse_price_version(&text).map_err(|e| e.to_string())?;
-    let opts = crate::registry::options_from_env().ok_or("PLATFORM_DB_* settings are required")?;
+    let opts = crate::registry::options_from_env().ok_or("MELT_DB_* settings are required")?;
     let mut c = Connection::connect(&opts).map_err(|e| format!("connect: {e}"))?;
     crate::seed::check(&mut c)?;
     insert_price_version(&mut c, &v).map_err(|e| e.to_string())?;

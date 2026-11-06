@@ -53,9 +53,11 @@
 //     (`Config::activation`). Then `ccsd-proxy` is served as a gate only: `prepare`
 //     records an activation nonce, `activate` verifies a presented receipt in full and
 //     consumes it durably before the barrier is released, and a job with no verified
-//     receipt runs no code (`activation.rs`). `file` stays refused by name. The wire
-//     message that carries a receipt has no number, so the receipt arrives in process
-//     (`Server::present_receipt`), never over the socket.
+//     receipt runs no code (`activation.rs`). `file` stays refused by name. The receipt is
+//     `ccsd-protocol` message type 66 (decided from canon, 6 November 2026). It arrives over
+//     the socket in a `present_receipt` frame, or in process (`Server::present_receipt`).
+//     Such a daemon also serves CCSD's lifecycle watcher `attest` and `attest_snapshot`
+//     (`attest_wire.rs`), and advertises the three frames.
 //   - A process is only ever signalled through a pidfd whose observed start
 //     time and cgroup equal the ones the journal recorded for the incarnation
 //     the request named. A PID that fails any part is never signalled.
@@ -88,8 +90,8 @@
 // `service-seam.md`.
 //
 // Not implemented here, and not advertised: `pull`, `signal`,
-// `list`, `adopt`, `events`, `logs`, `gc`, `bind_resource` and
-// `attest` over the wire (`bind_resource` and the receipt are in-process seams: `activation.rs`). Image admission, operator volumes and telemetry are served when
+// `list`, `adopt`, `events`, `logs`, `gc` and `bind_resource` over the wire (`bind_resource`
+// is an in-process seam: `activation.rs`). Image admission, operator volumes and telemetry are served when
 // the operator configures them (`Config::images`, `Config::volumes`,
 // `Config::telemetry`) and are refused or absent otherwise. The pinned image
 // tree and the attached volume are verified and fenced but the launcher does
@@ -1062,6 +1064,14 @@ impl Server {
                         .flatten()
                         .map(String::from),
                 )
+                .chain(
+                    cfg.activation
+                        .is_some()
+                        .then_some(crate::attest_wire::ATTEST_QUERIES)
+                        .into_iter()
+                        .flatten()
+                        .map(String::from),
+                )
                 .collect(),
             // Only what something can carry is advertised. With no relay
             // table configured the ingress and readiness lists are empty, and
@@ -1339,6 +1349,7 @@ impl Server {
             Some(q) if crate::agent_volume_wire::is_agent_volume_query(q) => {
                 return self.agent_volume_query(principal, q, req)
             }
+            Some(q) if crate::attest_wire::is_attest_query(q) => return self.attest_query(q, req),
             // A stream is not a request with a reply. `serve_connection`
             // dispatches the two stream opens before they reach here, so a
             // caller that sent one down a request connection is told what it
@@ -1810,6 +1821,39 @@ impl Server {
             }
             Err(AgentFail::Failed(m)) => {
                 json!({"ok": false, "error": {"kind": "failed", "message": m}})
+            }
+        }
+    }
+
+    // ---- CCSD's lifecycle watcher frames (attest_wire.rs) ------------------------------
+
+    /// `attest`, `attest_snapshot` and `present_receipt`. Served only with an enrolled receipt
+    /// issuer. The socket grant's op table already admitted the frame by its name.
+    fn attest_query(&self, query: &str, req: &Value) -> Value {
+        use crate::attest_wire::{self, AttestFail};
+        let Some(a) = self.activation.as_ref() else {
+            return refusal_reply(&Refusal::new(
+                "query",
+                &format!("{query:?} is not served: no CCSD receipt issuer is enrolled"),
+                Some(&format!("query:{query}")),
+            ));
+        };
+        let now = self.now_ms();
+        let out = match query {
+            "attest" => attest_wire::attest(a, &self.journal, req, now),
+            "attest_snapshot" => Ok(attest_wire::snapshot(a, &self.journal, now)),
+            _ => attest_wire::present_target(req).and_then(|inc| {
+                let receipt = attest_wire::decode_receipt(req).map_err(AttestFail::Refused)?;
+                self.present_receipt(&inc, receipt)
+                    .map(|()| json!({"incarnation": inc.as_str(), "presented": true}))
+                    .map_err(AttestFail::Refused)
+            }),
+        };
+        match out {
+            Ok(v) => json!({"ok": true, "result": v}),
+            Err(AttestFail::Refused(r)) => refusal_reply(&r),
+            Err(AttestFail::NotFound(m)) => {
+                json!({"ok": false, "error": {"kind": "not_found", "message": m}})
             }
         }
     }
@@ -4011,8 +4055,8 @@ impl Server {
         }
     }
 
-    /// The prepared record CCSD's lifecycle watcher reads for a credentialed incarnation. It is
-    /// the seam a later `attest` serves. Nothing here sends it anywhere.
+    /// The prepared record CCSD's lifecycle watcher reads for a credentialed incarnation. The
+    /// `attest` frame serves it on the wire (`attest_wire.rs`).
     pub fn prepared_activation(&self, inc: &IncarnationId) -> Option<activation::PreparedRecord> {
         self.activation.as_ref()?.prepared(inc.as_str())
     }

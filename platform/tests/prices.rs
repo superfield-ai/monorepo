@@ -8,11 +8,12 @@ use melt_runtime::testpg::{TestPg, USER};
 fn platform(pg: &TestPg, db: &str, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_superfield-platform"))
         .args(args)
-        .env("PLATFORM_DB_HOST", pg.host)
-        .env("PLATFORM_DB_PORT", pg.port.to_string())
-        .env("PLATFORM_DB_USER", USER)
-        .env("PLATFORM_DB_PASSWORD", &pg.password)
-        .env("PLATFORM_DB_NAME", db)
+        .env("MELT_DB_HOST", pg.host)
+        .env("MELT_DB_PORT", pg.port.to_string())
+        .env("MELT_DB_USER", USER)
+        .env("MELT_DB_CREDENTIALS", "ccsd-env-lower-security")
+        .env("MELT_DB_PASSWORD", &pg.password)
+        .env("MELT_DB_NAME", db)
         .env(
             "PLATFORM_DB_TIMEOUT_SECS",
             melt_runtime::testpg::CLIENT_TIMEOUT.as_secs().to_string(),

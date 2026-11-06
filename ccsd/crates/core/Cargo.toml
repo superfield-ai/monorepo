@@ -45,7 +45,8 @@ httparse = "1.10"
 # `ccsd-ctl` reads the operator's policy authoring file, a JSON document (the
 # flow subset of YAML, ADR 0004), with serde's derive, which rejects unknown
 # and duplicate fields. The workspace already pins both ("Buy versus build",
-# steps 1 and 5). Only the `ccsd-ctl` binary parses JSON: no daemon path does.
+# steps 1 and 5). Besides `ccsd-ctl`, only the fastenv wire client
+# (src/fastenv_source.rs) reads JSON: fastenv's version 1 lines.
 serde = { workspace = true }
 serde_json = { workspace = true }
 # The Postgres static-key broker (pg_broker.rs, ADR 0013) encodes and parses
@@ -64,6 +65,9 @@ fallible-iterator = "0.2"
 # algorithm with `x509-parser`, already in the tree for `melt-cli` ("Buy
 # versus build", steps 1 and 5). No default features: parsing only.
 x509-parser = { version = "0.18", default-features = false }
+# The fastenv wire client (src/fastenv_source.rs) reads fastenv's hex fields with the codec
+# the workspace already pins ("Buy versus build", step 5). ccsd does not link fastenv's library.
+hex = { workspace = true }
 
 [features]
 # Test-only. Adds the plaintext upstream override to `ProxyConfig`. Only this
@@ -88,3 +92,6 @@ rustls-pemfile = "2"
 # The Postgres broker's tests get a real Postgres from melt testpg, never a
 # host Postgres (scripts/product-deps.toml, tests only).
 melt-runtime = { path = "../../../melt/crates/melt-runtime" }
+# The fastenv wire client's tests run a real in-process fastenv version 1 server
+# (src/fastenv_source_tests.rs). Tests only (scripts/product-deps.toml).
+fastenv = { path = "../../../crates/fastenv" }

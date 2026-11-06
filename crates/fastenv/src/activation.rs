@@ -16,13 +16,13 @@
 //     through its own enrolled lifecycle watcher. This module never sends anything to CCSD.
 //   - `Receipts`: verification of a CCSD `ActivationReceipt` and durable single-use consumption.
 //     The encoding is the one `ccsd-core::binding::ReceiptBody::encode` signs. It is duplicated
-//     here by hand because fastenv links no ccsd crate. No test links the two, so byte
-//     compatibility with a real CCSD receipt is not proven.
+//     here by hand because fastenv links only `ccsd-protocol`, never ccsd-core. Byte
+//     compatibility with CCSD's own signer is shown by `ccsd/crates/core/src/fastenv_source_tests.rs`.
 //
 // What this module is not. It is not a credential issuer, fetches no secret, and never talks to
-// CCSD. A receipt is evidence of CCSD's decision, not a credential. The wire message that carries
-// a receipt to `activate` has no number, and fastenv serves no `attest`: see the owner decision
-// state in `service-seam.md`. `Server::present_receipt` is an in-process seam.
+// CCSD. A receipt is evidence of CCSD's decision, not a credential. The receipt reaches `activate`
+// as `ccsd-protocol` message type 66 in a `present_receipt` frame (`attest_wire.rs`, decided from
+// canon, 6 November 2026), or in process through `Server::present_receipt`.
 //
 // Rules this file keeps:
 //   - A receipt is verified in full before the barrier is released, and consumed durably before

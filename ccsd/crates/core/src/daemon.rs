@@ -835,6 +835,7 @@ async fn serve_connection(
                 Ok(Message::ControlOk)
             }
             Message::Pong(_)
+            | Message::ActivationReceipt(_)
             | Message::KeyInfo { .. }
             | Message::Signature(_)
             | Message::PolicyApplied { .. }

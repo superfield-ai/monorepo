@@ -1034,6 +1034,10 @@ const READS: &[&str] = &[
     "agent_volume_remove",
     "agent_volume_list",
     "agent_volume_read",
+    // CCSD's lifecycle watcher frames (`attest_wire.rs`). They launch, exec and release nothing.
+    "attest",
+    "attest_snapshot",
+    "present_receipt",
 ];
 
 /// Version 0 operations that name a fork and carry no scope.
@@ -1057,6 +1061,13 @@ const SCOPELESS: &[&str] = &[
     "agent_volume_remove",
     "agent_volume_list",
     "agent_volume_read",
+    // CCSD's lifecycle watcher frames (`attest_wire.rs`). The watcher reads every credentialed
+    // incarnation of the one domain this daemon's receipt issuer is enrolled for, across
+    // principals: chapter 7's "scoped attestation/snapshot interface" is scoped to that domain and
+    // to these three ops.
+    "attest",
+    "attest_snapshot",
+    "present_receipt",
 ];
 
 /// Keys that would run a host command or name a host path or URL.
@@ -1254,6 +1265,9 @@ fn v1_view(top: &serde_json::Map<String, Value>) -> Result<View, Refusal> {
         (None, Some("logs")) => "logs".to_owned(),
         (None, Some(q @ ("nest_inventory" | "nest_ready"))) => q.to_owned(),
         (None, Some(q @ ("agent_endpoint" | "agent_output" | "agent_inventory"))) => q.to_owned(),
+        // CCSD's lifecycle watcher frames (`attest_wire.rs`). Each is its own op: a token that
+        // may read `attest` may not present a receipt unless it also holds `present_receipt`.
+        (None, Some(q @ ("attest" | "attest_snapshot" | "present_receipt"))) => q.to_owned(),
         (
             None,
             Some(

@@ -8,6 +8,7 @@
 //   - crates/fastenv/docs/architecture.md
 
 pub mod activation;
+pub mod attest_wire;
 pub mod backend;
 pub mod bench;
 pub mod boundary;

@@ -506,7 +506,7 @@ const USAGE: &str =
 --provider NAME --base-url URL --model ID [--api-key-file FILE] --out FILE";
 
 /// `superfield-platform engine-promote`. The prior engine is the one `PLATFORM_DAVE_*` configures. A tuned
-/// engine needs `PLATFORM_DB_*` for its rights check. Exits non-zero, writing nothing, on any refusal.
+/// engine needs `MELT_DB_*` for its rights check. Exits non-zero, writing nothing, on any refusal.
 pub fn run_cli(args: &[String]) -> Result<(), String> {
     let mut flags = std::collections::BTreeMap::new();
     let mut it = args.iter();
@@ -572,7 +572,7 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
         json!({ "tuning": "none", "datasets": [] })
     } else {
         let opts = crate::registry::options_from_env()
-            .ok_or("a tuned engine's rights check needs PLATFORM_DB_*")?;
+            .ok_or("a tuned engine's rights check needs MELT_DB_*")?;
         let mut c = Connection::connect(&opts).map_err(|e| format!("connect: {e:?}"))?;
         match tuning_rights(&mut c, &candidate.tuning) {
             Ok(r) => r,
