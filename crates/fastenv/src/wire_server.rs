@@ -649,15 +649,8 @@ impl LaunchThread {
 
 impl Drop for LaunchThread {
     fn drop(&mut self) {
-        self.orders
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .take();
-        let thread = self
-            .thread
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .take();
+        self.orders.lock().unwrap_or_else(|p| p.into_inner()).take();
+        let thread = self.thread.lock().unwrap_or_else(|p| p.into_inner()).take();
         if let Some(t) = thread {
             // Never join from the launch thread itself.
             if t.thread().id() != std::thread::current().id() {
@@ -2548,13 +2541,12 @@ impl Server {
         };
         #[cfg(not(debug_assertions))]
         let started = self.launch.run(start).and_then(|r| r);
-        let held: Held = started
-            .map_err(|e| {
-                if let Some(r) = relay.take() {
-                    r.close();
-                }
-                no_job(format!("the launcher did not hold the job: {e}"))
-            })?;
+        let held: Held = started.map_err(|e| {
+            if let Some(r) = relay.take() {
+                r.close();
+            }
+            no_job(format!("the launcher did not hold the job: {e}"))
+        })?;
         let Held {
             pid,
             status,

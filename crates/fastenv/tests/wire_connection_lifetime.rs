@@ -84,7 +84,10 @@ fn start(hooks: &Hooks) -> Option<ThrowawayServer> {
     match ThrowawayServer::start_with(&opts, hooks) {
         Ok(s) => Some(s),
         Err(e) => {
-            println!("not run: a job outlives its preparing connection: {}", e.name());
+            println!(
+                "not run: a job outlives its preparing connection: {}",
+                e.name()
+            );
             None
         }
     }
@@ -232,7 +235,9 @@ fn run_on_a_connection_then_close_it(s: &ThrowawayServer, token: &str) -> (Incar
     let activated = first
         .submit(&envelope(3, Some(1), Some(&inc), Mutation::Activate))
         .expect("activate");
-    let pid = succeeded(&activated)["pid"].as_u64().expect("activate reports the pid") as u32;
+    let pid = succeeded(&activated)["pid"]
+        .as_u64()
+        .expect("activate reports the pid") as u32;
     assert!(alive(pid), "the job runs once activated");
     // The connection that prepared and activated the job closes here.
     drop(first);
@@ -250,7 +255,9 @@ fn a_job_outlives_the_connection_that_prepared_it_and_ends_at_its_stop() {
     let Some(s) = start(&Hooks::default()) else {
         return;
     };
-    let token = s.enroll_self(PRINCIPAL, &grant()).expect("enroll this process");
+    let token = s
+        .enroll_self(PRINCIPAL, &grant())
+        .expect("enroll this process");
     let (inc, pid) = run_on_a_connection_then_close_it(&s, &token);
 
     // Linux sends a parent-death signal at once when the forking thread ends. A job tied to the closed
@@ -264,7 +271,10 @@ fn a_job_outlives_the_connection_that_prepared_it_and_ends_at_its_stop() {
     let view = service(&second);
     assert_eq!(view.incarnation.as_ref(), Some(&inc), "{view:?}");
     assert_eq!(view.lifecycle, Lifecycle::Running, "{view:?}");
-    assert!(alive(pid), "the job still runs, seen from a second connection");
+    assert!(
+        alive(pid),
+        "the job still runs, seen from a second connection"
+    );
 
     // No process outlives its incarnation's stop or remove.
     let stopped = second
@@ -302,7 +312,9 @@ fn a_job_still_ends_when_its_server_dies() {
     let Some(s) = start(&Hooks::default()) else {
         return;
     };
-    let token = s.enroll_self(PRINCIPAL, &grant()).expect("enroll this process");
+    let token = s
+        .enroll_self(PRINCIPAL, &grant())
+        .expect("enroll this process");
     let (inc, pid) = run_on_a_connection_then_close_it(&s, &token);
     assert!(
         !gone_within(pid, Duration::from_secs(1)),
@@ -326,7 +338,9 @@ fn defeat_a_job_launched_from_the_connection_thread_dies_with_that_connection() 
     let Some(s) = start(&hooks) else {
         return;
     };
-    let token = s.enroll_self(PRINCIPAL, &grant()).expect("enroll this process");
+    let token = s
+        .enroll_self(PRINCIPAL, &grant())
+        .expect("enroll this process");
     let (_inc, pid) = run_on_a_connection_then_close_it(&s, &token);
     assert!(
         gone_within(pid, Duration::from_secs(10)),
