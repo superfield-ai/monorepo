@@ -25,8 +25,9 @@
 //! death and opens a new one on the same root ([`ThrowawayServer::restart`]), a lost reply is the
 //! harness dropping the server's answer after it was journaled, and a lower retention restarts the
 //! server with it. The effect counted is each job launch at the launcher boundary, by the request in
-//! flight: the harness is the server's only client and sends one request at a time. The server serves
-//! no `exec`, so an `exec` request launches nothing and counts none.
+//! flight: the harness is the server's only client and sends one request at a time. An `exec` is a
+//! launch through the same launcher (`fastenv-native-server-exec`), so each command an `exec` runs
+//! counts once against its request.
 //!
 //! Evidence tier. A developer-host run is `grant` evidence from an unprotected runner: the subject
 //! is never `protected`, so [`super::Report`] never claims grant proof from it. Canonical documents:
@@ -787,7 +788,7 @@ impl Harness for NativeHarness {
         ];
         m.insert(3, match self.faults {
             None => "faults: none injected; cases that need a fault or an effect count are not covered".to_owned(),
-            Some(_) => "faults: the journal's own crash and torn-write faults inside the server, then a restart that stops the server as a daemon death and opens a new one on the same root; a lost reply is the harness dropping the server's journaled answer; the effect counted is each job launch at the launcher boundary, by the request in flight; the server serves no exec, so an exec request launches nothing".to_owned(),
+            Some(_) => "faults: the journal's own crash and torn-write faults inside the server, then a restart that stops the server as a daemon death and opens a new one on the same root; a lost reply is the harness dropping the server's journaled answer; the effect counted is each job launch at the launcher boundary, by the request in flight, and an exec's command is one such launch".to_owned(),
         });
         if self.operator_volumes().is_some() {
             m.push("volumes: the harness provisions each volume as the operator and reads the server's own fence record; a contending writer is presented to the server's volume store with its journal as the liveness proof".to_owned());
