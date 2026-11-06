@@ -66,7 +66,9 @@ pub struct BrokerSecret {
 }
 
 impl BrokerSecret {
-    pub(super) fn new(
+    /// Core builds one when it opens a secret for a broker. The broker's wire
+    /// client ([`crate::pg_broker::WireCore`]) builds one from core's reply.
+    pub(crate) fn new(
         session_id: [u8; 16],
         path: String,
         version: u64,

@@ -310,6 +310,24 @@ pub(super) struct Gate {
 }
 
 impl Inner {
+    /// The provider identity `broker_uid` is configured for, if it is a broker.
+    fn configured_broker(&self, broker_uid: u32, kind: GateKind) -> Option<String> {
+        if let Some(p) = self.cfg.brokers.get(&broker_uid) {
+            return Some(p.clone());
+        }
+        #[cfg(any(test, feature = "test-defeat-db-broker-uid"))]
+        if self.cfg.defeat_db_broker_uid && kind == GateKind::Postgres {
+            return self
+                .cfg
+                .brokers
+                .values()
+                .find(|p| self.cfg.pg_providers.contains(*p))
+                .cloned();
+        }
+        let _ = kind;
+        None
+    }
+
     pub(super) fn sources_ok(&self, now: u64) -> bool {
         let from_cfg = self.cfg.mandatory_sources.iter();
         let from_policy: Box<dyn Iterator<Item = &String>> = match &self.policy {
@@ -340,7 +358,10 @@ impl Inner {
         kind: GateKind,
     ) -> Result<Gate, Refusal> {
         self.require_normal()?;
-        let Some(provider) = self.cfg.brokers.get(&broker_uid).cloned() else {
+        // The broker is the caller's kernel peer UID. Only a configured broker
+        // UID has a provider identity, so any other peer is refused here,
+        // before a session or a secret is looked at.
+        let Some(provider) = self.configured_broker(broker_uid, kind) else {
             return Err(Refusal::Unauthorized);
         };
         let is_pg = self.cfg.pg_providers.contains(&provider);

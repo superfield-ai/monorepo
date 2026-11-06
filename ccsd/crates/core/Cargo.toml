@@ -45,9 +45,14 @@ fallible-iterator = "0.2"
 # crate's own dev-dependency on itself turns it on. No binary and no default
 # build has it.
 test-plaintext-upstream = []
+# Test-only. Adds `runtime::Config::defeat_db_broker_uid`, which lets any peer
+# act as a Postgres broker, for the defeat run of the broker process test. Only
+# this crate's own dev-dependency on itself turns it on. No binary and no
+# default build has it.
+test-defeat-db-broker-uid = []
 
 [dev-dependencies]
-ccsd-core = { path = ".", features = ["test-plaintext-upstream"] }
+ccsd-core = { path = ".", features = ["test-plaintext-upstream", "test-defeat-db-broker-uid"] }
 tempfile = { workspace = true }
 rustls-pemfile = "2"
 # The Postgres broker's tests get a real Postgres from melt testpg, never a
