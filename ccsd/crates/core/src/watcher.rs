@@ -33,11 +33,13 @@
 //! that could not be written (`Unavailable`). None of these extends anything:
 //! if they last until the deadline, the session expires.
 //!
-//! Honest scope: the watcher's [`LifecycleSource`] is a trait. No fastenv wire
-//! client exists (fastenv serves no `attest`, an open owner decision recorded
-//! in `crates/fastenv/docs/service-seam.md`, "Owner decision state"), so the
-//! `ccsd` daemon runs no renewer and this loop is proven against a fixture
-//! source only. See `ccsd/docs/architecture.md`.
+//! Honest scope: the watcher's [`LifecycleSource`] is a trait. Its real
+//! implementation is the fastenv wire client
+//! ([`crate::fastenv_source::FastenvSource`], decided from canon, 6 November
+//! 2026), and this loop is proven against a fixture source and against a real
+//! in-process fastenv server (`fastenv_source_tests.rs`). The `ccsd` daemon
+//! runs no renewer yet: no operator command enrolls fastenv's socket and
+//! token. See `ccsd/docs/architecture.md`.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
