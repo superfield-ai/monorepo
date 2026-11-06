@@ -1912,7 +1912,7 @@ fn grant_host_the_v1_lifecycle_server_runs_a_real_service() {
     let caps = c.capabilities().unwrap();
     assert_eq!(
         caps.operations,
-        vec!["create", "prepare", "activate", "replace", "stop", "remove"]
+        vec!["create", "prepare", "activate", "replace", "stop", "exec", "remove"]
     );
     assert_eq!(caps.credential_modes, vec!["none"]);
 

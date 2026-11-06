@@ -1195,6 +1195,10 @@ fn mount_ids(v: Option<&Value>) -> Result<Vec<String>, Refusal> {
 /// A request line a caller sent, after its token is removed.
 struct View {
     op: String,
+    /// A version 1 line (`body.op` or `query`). Its `exec` is the lifecycle
+    /// mutation on an exact incarnation inside a scope, never the version 0
+    /// fork `exec`, so the fork ownership rule does not apply to it.
+    v1: bool,
     scope: Option<(String, String)>,
     /// The incarnation a `logs` request names. Its scope is the journal's
     /// record, never this field's neighbour `scope`.
@@ -1335,6 +1339,7 @@ fn v1_view(top: &serde_json::Map<String, Value>) -> Result<View, Refusal> {
     }
     Ok(View {
         op,
+        v1: true,
         scope: scope_of(top)?,
         incarnation: top
             .get("incarnation")
@@ -1402,7 +1407,7 @@ fn check_scope(auth: &Authority, claims: &Claims, v: &View) -> Result<(), Refusa
     }
     if v.scope.is_none()
         && resolved.is_none()
-        && !FORK_OPS.contains(&v.op.as_str())
+        && !(FORK_OPS.contains(&v.op.as_str()) && !v.v1)
         && !SCOPELESS.contains(&v.op.as_str())
     {
         return Err(refuse("scope", SCOPE_REQUIRED));
@@ -1508,6 +1513,7 @@ fn view_of(v: &Value) -> Result<View, Refusal> {
     };
     Ok(View {
         op,
+        v1: false,
         scope,
         incarnation: top
             .get("incarnation")
@@ -1767,7 +1773,7 @@ impl Conn {
         // A version 0 fork operation: a name is not authority. The caller must
         // own the fork, and a fork nobody here created belongs to nobody.
         let mut claim = None;
-        if FORK_OPS.contains(&v.op.as_str()) {
+        if FORK_OPS.contains(&v.op.as_str()) && !v.v1 {
             let name = v
                 .fork
                 .clone()

@@ -44,7 +44,7 @@
 //
 // Rules this file keeps:
 //   - Only implemented operations are advertised. `capabilities` reports the
-//     six mutations below, plus the nesting operations of `nest_wire` when
+//     seven mutations below, plus the nesting operations of `nest_wire` when
 //     the daemon is configured with a nesting service (`Config::nest`) and
 //     nothing else. `Capabilities::admit` refuses every other operation by name
 //     before any side effect, and a nesting frame to a daemon without the
@@ -75,8 +75,20 @@
 // stops it, by its exact incarnation, through its pidfd. The new generation
 // runs only through a fresh `prepare` and `activate`.
 //
+// `exec` runs a command in a running incarnation's containment, once per
+// request ID. The journal records its intent before anything is launched, so a
+// repeated request ID is answered from the record and never runs the command
+// again, a changed body under the same ID is refused, and a daemon that dies
+// between the launch and the durable result leaves the request `unknown` at
+// restart, never re-run. The command is a fresh launch through the same
+// launcher, root, volumes, environment and files as the incarnation, held at
+// its own barrier, placed in the incarnation's own cgroup before it may run,
+// then released and waited for. It does not join the running process's PID or
+// network namespace, and it has no relay. See "exec, as implemented" in
+// `service-seam.md`.
+//
 // Not implemented here, and not advertised: `pull`, `signal`,
-// `exec`, `list`, `adopt`, `events`, `logs`, `gc`, `bind_resource` and
+// `list`, `adopt`, `events`, `logs`, `gc`, `bind_resource` and
 // `attest` over the wire (`bind_resource` and the receipt are in-process seams: `activation.rs`). Image admission, operator volumes and telemetry are served when
 // the operator configures them (`Config::images`, `Config::volumes`,
 // `Config::telemetry`) and are refused or absent otherwise. The pinned image
@@ -132,8 +144,9 @@ use crate::wire_streams::{self, EventFeed, LogFeed, LogSource, StreamKind, Strea
 
 /// The mutations this server implements. Nothing else is advertised, and
 /// `Capabilities::admit` refuses anything absent from this list by name.
-pub const SERVED_MUTATIONS: [&str; 6] =
-    ["create", "prepare", "activate", "replace", "stop", "remove"];
+pub const SERVED_MUTATIONS: [&str; 7] = [
+    "create", "prepare", "activate", "replace", "stop", "exec", "remove",
+];
 
 /// The only credential mode this server serves. `file` needs a materialised
 /// secret this feature does not place, and `ccsd-proxy` is refused until CCSD
@@ -1854,6 +1867,13 @@ impl Server {
                 }
             }
         }
+        // An exec's argv and limits are checked by field before any side effect. A limit
+        // this server does not enforce on an exec is refused, never accepted and dropped.
+        if let Mutation::Exec { command, limits } = &env.body {
+            if let Err(r) = admit_exec(command, limits) {
+                return refusal_reply(&r);
+            }
+        }
         // A session is durable, and `begin` refuses an unopened one. Opening is
         // idempotent for the principal that owns it, so a caller that lost its
         // reply and reconnected keeps its retry window.
@@ -1882,6 +1902,7 @@ impl Server {
             Mutation::Prepare => self.do_prepare(&ticket, env, admitted),
             Mutation::Activate => self.do_activate(&ticket, env),
             Mutation::Stop { grace_secs } => self.do_stop(&ticket, env, *grace_secs),
+            Mutation::Exec { command, .. } => self.do_exec(&ticket, env, command),
             Mutation::Remove => self.do_remove(&ticket, env),
             // `Capabilities::admit` refused every other operation above.
             other => Err(StepError::Refused(Refusal::new(
@@ -3052,6 +3073,164 @@ impl Server {
         }
     }
 
+    /// `exec`: run `command` once in the named running incarnation's containment and report its
+    /// exit. `begin` already proved the incarnation is this principal's, in this scope, and
+    /// `running`, and made the intent durable, so a repeat of this request ID never reaches here.
+    ///
+    /// The command is launched through the incarnation's own launcher, with its generation's
+    /// root, volumes, environment and files, held at a barrier of its own. It is placed in the
+    /// incarnation's cgroup, so its limits bind it and `stop` ends it, and only then released.
+    /// Before the release nothing has run, so every failure there is `failed`. After the release
+    /// the command may have run, so an exit that cannot be observed is `unknown`.
+    fn do_exec(
+        &self,
+        ticket: &Ticket,
+        env: &Envelope,
+        command: &[String],
+    ) -> Result<Step, StepError> {
+        let inc = ticket
+            .incarnation
+            .clone()
+            .ok_or_else(|| StepError::Refused(Refusal::new("incarnation", "none named", None)))?;
+        let view = self.journal.incarnation(&inc).ok_or_else(|| {
+            StepError::Refused(Refusal::new("incarnation", "unknown-incarnation", None))
+        })?;
+        let identity = view.identity.clone().ok_or_else(|| {
+            StepError::Refused(Refusal::new("incarnation", "identity-not-durable", None))
+        })?;
+        let not_run = |reason: String| StepError::Failed {
+            reason,
+            lifecycle: None,
+        };
+        // The incarnation's own process must be the journalled one, now. A PID that is gone or
+        // that is another process is not this incarnation, and nothing is run on its behalf.
+        match self.probe.observe(identity.pid) {
+            Ok(Some(o)) if o.start_time == identity.start_time && o.cgroup == identity.cgroup => {}
+            Ok(Some(_)) => {
+                return Err(StepError::Refused(Refusal::new(
+                    "incarnation",
+                    "identity-mismatch",
+                    None,
+                )))
+            }
+            Ok(None) => return Err(not_run("the incarnation's process is gone".to_owned())),
+            Err(e) => {
+                return Err(not_run(format!(
+                    "the incarnation's process cannot be observed: {e}"
+                )))
+            }
+        }
+        let spec = self
+            .read_spec(&ticket.principal, env, view.generation)
+            .map_err(|e| not_run(format!("the generation spec cannot be read: {e}")))?;
+        let mounts = self
+            .plan_mounts(&ticket.principal, &inc, &spec)
+            .map_err(StepError::Refused)?;
+        let delivery = job_delivery(&inc, &spec);
+        let name = cgroup_name(&inc);
+        let cgroup = self.cfg.cgroup_root.join(&name);
+
+        // The exec's own barrier: the daemon holds the only write end.
+        let mut fds = [0i32; 2];
+        // SAFETY: fds is a valid two-int buffer.
+        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } < 0 {
+            return Err(not_run(format!(
+                "the exec barrier pipe: {}",
+                io::Error::last_os_error()
+            )));
+        }
+        // SAFETY: pipe2 returned two new descriptors nobody else owns.
+        let (read, release) = unsafe {
+            use std::os::fd::FromRawFd;
+            (
+                std::os::fd::OwnedFd::from_raw_fd(fds[0]),
+                std::fs::File::from_raw_fd(fds[1]),
+            )
+        };
+        let launcher = Arc::clone(&self.launcher);
+        let argv = command.to_vec();
+        let start = move || {
+            launcher.prepare_delivered(
+                &argv,
+                read,
+                Vec::new(),
+                &relay::AgentSpec::default(),
+                &mounts,
+                &delivery,
+            )
+        };
+        // From the server's launch thread, as every job is, so the command outlives the
+        // connection that asked for it exactly as long as the incarnation does.
+        let held: Held = self
+            .launch
+            .run(start)
+            .and_then(|r| r)
+            .map_err(|e| not_run(format!("the launcher did not hold the exec: {e}")))?;
+        let Held {
+            pid,
+            status,
+            wait,
+            output,
+            relay_agent,
+        } = held;
+        // A failure before the release closes the barrier: the held command exits without
+        // running, and is reaped.
+        let abandon = |release: std::fs::File, wait: Box<dyn FnOnce() -> i32 + Send>, why: String| {
+            drop(release);
+            kill_relay_agent(relay_agent);
+            wait();
+            not_run(why)
+        };
+        let placed = std::fs::OpenOptions::new()
+            .append(true)
+            .open(cgroup.join("cgroup.procs"))
+            .and_then(|mut f| f.write_all(format!("{pid}\n").as_bytes()));
+        if let Err(e) = placed {
+            return Err(abandon(
+                release,
+                wait,
+                format!("the exec cannot be placed in {name}: {e}"),
+            ));
+        }
+        match self.probe.observe(pid) {
+            Ok(Some(o)) if o.cgroup.ends_with(&name) => {}
+            other => {
+                return Err(abandon(
+                    release,
+                    wait,
+                    format!("the held exec is not in {name}: {other:?}"),
+                ))
+            }
+        }
+        let mut release = release;
+        if let Err(e) = release.write_all(&[crate::ns::BARRIER_RELEASE]) {
+            // The held command closed its end before it read the release byte, so it never ran.
+            return Err(abandon(
+                release,
+                wait,
+                format!("the exec barrier closed before its release: {e}"),
+            ));
+        }
+        drop(release);
+        if let Some(mut out) = output {
+            std::thread::spawn(move || {
+                let _ = io::copy(&mut out, &mut io::sink());
+            });
+        }
+        let code = wait();
+        drop(status);
+        kill_relay_agent(relay_agent);
+        if code < 0 {
+            return Err(StepError::Unknown(
+                "the exec was released and its exit was not observed".to_owned(),
+            ));
+        }
+        Ok(Step {
+            result: json!({"incarnation": inc.to_string(), "exit": code}),
+            lifecycle: None,
+        })
+    }
+
     fn do_remove(&self, ticket: &Ticket, _env: &Envelope) -> Result<Step, StepError> {
         let inc = ticket
             .incarnation
@@ -3893,6 +4072,35 @@ fn job_delivery(inc: &IncarnationId, spec: &ServiceSpec) -> JobDelivery {
             })
             .collect(),
     }
+}
+
+/// Refuse, by field and before any side effect, an exec this server cannot run as asked: an empty
+/// argv, an argument with a NUL byte, or any limit. An exec runs inside its incarnation's cgroup and
+/// is bound by the incarnation's own limits; a limit of its own would not be enforced, so it is
+/// refused naming `exec-limits` rather than accepted and dropped.
+fn admit_exec(command: &[String], limits: &crate::backend::Limits) -> Result<(), Refusal> {
+    if command.first().is_none_or(String::is_empty) || command.iter().any(|a| a.contains('\0')) {
+        return Err(Refusal::new(
+            "command",
+            "an exec needs an argv that names a program and holds no NUL byte",
+            None,
+        ));
+    }
+    if command.len() > 256 || command.iter().map(String::len).sum::<usize>() > 64 * 1024 {
+        return Err(Refusal::new(
+            "command",
+            "an exec argv is at most 256 arguments and 64 KiB",
+            None,
+        ));
+    }
+    if *limits != crate::backend::Limits::default() {
+        return Err(Refusal::new(
+            "limits",
+            "an exec is bound by its incarnation's limits; a limit of its own is not enforced, so it is not accepted",
+            Some("exec-limits"),
+        ));
+    }
+    Ok(())
 }
 
 /// The mode a delivered file has when the spec names none: readable by the job's own user only.
