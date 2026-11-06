@@ -7,12 +7,12 @@
 //! ```
 //!
 //! The seed file is JSON, see `melt_data::seed::parse_seed`. Connection settings come from the environment, never
-//! from arguments: `MELT_DB_HOST`, `MELT_DB_PORT`, `MELT_DB_USER`, `MELT_DB_PASSWORD`, `MELT_DB_NAME`. Seed with
-//! the admin role. `MELT_DB_PASSWORD_FILE` names a file that holds the password instead. It is the `_FILE` form a
-//! `melt deploy` job uses, since a deploy spec refuses a password in `env` (`docs/design/deploy.md`). It wins when
-//! both are set. `melt_pg::ConnectOptions::from_config` reads these keys, so an application command reads them the
-//! same way. Data moves are code (`melt_data::moves`), so the application runs them from its own job, and
-//! `status` shows how far they have got.
+//! from arguments, through `melt_pg::ConnectOptions::from_config`, so an application command reads them the same way
+//! (`docs/design/pg.md`, "Connection settings"). Seed with the admin role. By default `MELT_DB_HOST` and `MELT_DB_PORT`
+//! name the CCSD Postgres broker's socket, and this process holds no password. The lower-security opt-in is
+//! `MELT_DB_CREDENTIALS=ccsd-env-lower-security`, where CCSD sets `MELT_DB_PASSWORD` at activation.
+//! `MELT_DB_PASSWORD_FILE` is refused by name: a password never comes from a file. Data moves are code
+//! (`melt_data::moves`), so the application runs them from its own job, and `status` shows how far they have got.
 
 use melt_core::Config;
 use melt_data::moves;
@@ -23,13 +23,10 @@ use std::time::Duration;
 const DEFAULT_FILE: &str = "db/seed.json";
 
 /// The connection settings, through `melt_pg::ConnectOptions::from_config`, so an application command that opens the
-/// same database reads the same keys with the same rules.
-fn settings(
-    env: &dyn Fn(&str) -> Option<String>,
-    read: &dyn Fn(&str) -> Result<String, String>,
-) -> Result<ConnectOptions, String> {
+/// same database reads the same keys with the same rules. It reads no file.
+fn settings(env: &dyn Fn(&str) -> Option<String>) -> Result<ConnectOptions, String> {
     let config = Config::from_pairs(CONFIG_KEYS.iter().filter_map(|k| env(k).map(|v| (*k, v))));
-    let mut opts = ConnectOptions::from_config_with(&config, read)?;
+    let mut opts = ConnectOptions::from_config(&config)?;
     opts.timeout = Some(Duration::from_secs(30));
     Ok(opts)
 }
@@ -56,7 +53,7 @@ pub fn cli(
     let path = seed_file(rest).map_err(usage)?;
     let text = read(path).map_err(usage)?;
     let seed = seed::parse_seed(&text).map_err(|e| (2, format!("{path}: {e}")))?;
-    let opts = settings(env, read).map_err(usage)?;
+    let opts = settings(env).map_err(usage)?;
     let mut conn = Connection::connect(&opts).map_err(|e| (1, format!("cannot connect: {e}")))?;
     let fail = |e: SeedError| (1, e.to_string());
 
@@ -142,42 +139,72 @@ mod tests {
         assert!(e.1.contains("MELT_DB_HOST"), "{}", e.1);
     }
 
-    /// `MELT_DB_PASSWORD_FILE` reads the password from a file, so a deploy job can pass it as a mounted secret.
+    fn broker_env(k: &str) -> Option<String> {
+        match k {
+            "MELT_DB_HOST" => Some("/srv/ccsd/pg".to_string()),
+            "MELT_DB_PORT" => Some("6544".to_string()),
+            "MELT_DB_USER" | "MELT_DB_NAME" => Some("app_admin".to_string()),
+            _ => None,
+        }
+    }
+
+    /// `melt migrate` takes the same path as `melt_pg`: the broker by default, with no password.
     #[test]
-    fn the_password_file_is_read_and_wins_over_the_variable() {
+    fn the_default_is_the_ccsd_broker_with_no_password() {
+        let opts = settings(&broker_env).unwrap();
+        assert_eq!(opts.host, "/srv/ccsd/pg");
+        assert_eq!(opts.port, 6544);
+        assert_eq!(opts.password.expose(), "");
+        assert_eq!(opts.timeout, Some(Duration::from_secs(30)));
+    }
+
+    /// The defeat run of the feature: read `MELT_DB_PASSWORD_FILE` again and this test fails.
+    #[test]
+    fn the_password_file_and_an_unopted_password_are_refused_by_name() {
+        let ok = |_: &str| Ok(r#"{"version":1,"statements":[]}"#.to_string());
+        let file = |k: &str| match k {
+            "MELT_DB_PASSWORD_FILE" => Some("/srv/secrets/pgpass".to_string()),
+            _ => broker_env(k),
+        };
+        let e = settings(&file).unwrap_err();
+        assert!(e.starts_with("MELT_DB_PASSWORD_FILE is refused"), "{e}");
+        // Before any connection, and never a read of the file.
+        let only_seed = |p: &str| {
+            assert_eq!(p, "db/seed.json", "melt migrate read {p}");
+            ok(p)
+        };
+        let e = cli(&args(&["seed"]), &file, &only_seed).unwrap_err();
+        assert_eq!(e.0, 2);
+        assert!(e.1.starts_with("MELT_DB_PASSWORD_FILE is refused"), "{}", e.1);
+        // A password in the environment without the opt-in.
+        let plain = |k: &str| match k {
+            "MELT_DB_PASSWORD" => Some("hunter2".to_string()),
+            _ => broker_env(k),
+        };
+        let e = settings(&plain).unwrap_err();
+        assert!(e.starts_with("MELT_DB_PASSWORD is refused unless"), "{e}");
+        assert!(!e.contains("hunter2"), "{e}");
+    }
+
+    /// The lower-security opt-in reads the password CCSD set.
+    #[test]
+    fn the_opt_in_reads_the_password_ccsd_set() {
         let env = |k: &str| match k {
+            "MELT_DB_CREDENTIALS" => Some("ccsd-env-lower-security".to_string()),
             "MELT_DB_HOST" => Some("127.0.0.1".to_string()),
             "MELT_DB_PORT" => Some("6000".to_string()),
             "MELT_DB_USER" | "MELT_DB_NAME" => Some("postgres".to_string()),
-            "MELT_DB_PASSWORD" => Some("from-env".to_string()),
-            "MELT_DB_PASSWORD_FILE" => Some("/run/secrets/pgpass".to_string()),
+            "MELT_DB_PASSWORD" => Some("set-by-ccsd".to_string()),
             _ => None,
         };
-        let read = |p: &str| {
-            assert_eq!(p, "/run/secrets/pgpass");
-            Ok("from-file\n".to_string())
+        assert_eq!(settings(&env).unwrap().password.expose(), "set-by-ccsd");
+        // Even opted in, a password file is refused.
+        let with_file = |k: &str| match k {
+            "MELT_DB_PASSWORD_FILE" => Some("/srv/secrets/pgpass".to_string()),
+            _ => env(k),
         };
-        let opts = settings(&env, &read).unwrap();
-        assert_eq!(opts.password.expose(), "from-file");
-        // Without the file variable, the plain variable is used.
-        let plain = |k: &str| {
-            if k == "MELT_DB_PASSWORD_FILE" {
-                None
-            } else {
-                env(k)
-            }
-        };
-        assert_eq!(
-            settings(&plain, &no_file).unwrap().password.expose(),
-            "from-env"
-        );
-        // An unreadable or empty file is an error, never a fallback to the variable.
-        assert!(settings(&env, &no_file)
+        assert!(settings(&with_file)
             .unwrap_err()
-            .contains("MELT_DB_PASSWORD_FILE"));
-        let empty = |_: &str| Ok(String::new());
-        assert!(settings(&env, &empty)
-            .unwrap_err()
-            .contains("holds no password"));
+            .starts_with("MELT_DB_PASSWORD_FILE is refused"));
     }
 }
