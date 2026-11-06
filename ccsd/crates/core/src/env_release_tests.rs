@@ -317,13 +317,20 @@ fn a_workload_without_the_opt_in_gets_no_variable_and_no_receipt() {
         Refusal::Policy(Denial::DeliveryMode)
     );
     // A Constrain rule that drops the mode takes the opt-in away again.
+    let both = release(
+        "both",
+        Some(BTreeSet::from([
+            DeliveryMode::SocketRelease,
+            DeliveryMode::Environment,
+        ])),
+    );
     let mut narrow = release(
         "narrow",
         Some(BTreeSet::from([DeliveryMode::SocketRelease])),
     );
     narrow.kind = RuleKind::Constrain;
     assert_eq!(
-        refused_with(vec![opted_in(), narrow]),
+        refused_with(vec![both, narrow]),
         Refusal::Policy(Denial::DeliveryMode)
     );
 }
@@ -368,17 +375,19 @@ fn only_a_session_bound_to_the_prepared_incarnation_releases() {
 #[test]
 fn a_name_the_loader_or_launcher_owns_and_a_missing_secret_are_refused() {
     let e = env_with(vec![opted_in()], |_| {});
-    for bad in ["LD_PRELOAD", "PATH", "HOME", "lower", "1X", "", "A-B"] {
-        let id = e.prepared(1);
-        e.watcher.bind(&e.rt, &e.intent(1, id)).unwrap();
+    for (i, bad) in ["LD_PRELOAD", "PATH", "HOME", "lower", "1X", "", "A-B"]
+        .into_iter()
+        .enumerate()
+    {
+        let n = 10 + i as u8;
+        let id = e.prepared(n);
+        e.watcher.bind(&e.rt, &e.intent(n, id)).unwrap();
         assert_eq!(
             e.rt.release_static_secret_env(APP, id, bad, ROLE)
                 .unwrap_err(),
             Refusal::Vault(VaultFault::BadName),
             "{bad}"
         );
-        e.source.records.lock().unwrap().clear();
-        e.time.fetch_add(1, Ordering::SeqCst);
     }
     let id = e.prepared(3);
     e.watcher.bind(&e.rt, &e.intent(3, id)).unwrap();
