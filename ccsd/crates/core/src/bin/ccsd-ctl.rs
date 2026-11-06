@@ -7,6 +7,7 @@
 //! ccsd-ctl --socket PATH session bind --workload NAME --uid UID --path VAULT_PATH
 //!     --destination HOST:PORT --digest sha256:HEX64
 //!     [--scope SCOPE ...] [--tier N] [--lifetime-secs SECS]
+//! ccsd-ctl receipt-key create FILE
 //! ```
 //!
 //! Every command that changes core talks to core's own socket and acts with
@@ -25,7 +26,17 @@
 //!   from an `--admin` UID. The incarnation and nonce are fresh from the OS
 //!   CSPRNG. The service ID is derived from `--workload`. It prints
 //!   `--session-id HEX --incarnation-id HEX`, the two `ccsd-pg-broker` flags
-//!   that name the session, on one line.
+//!   that name the session, on one line. The digest is the administrator's
+//!   statement, never checked against a running workload, so this is the
+//!   development bind path. Production binds through fastenv: `ccsd
+//!   --fastenv FILE` and the workload's `WatcherSessionBind`, where the
+//!   daemon reads the prepared record itself and renews the session (feature
+//!   `ccsd-daemon-renews-from-fastenv`, `ccsd/docs/architecture.md`).
+//! * `receipt-key create FILE` makes a new receipt issuer key from the OS
+//!   CSPRNG and writes it to FILE, mode 0600, refusing a FILE that exists. It
+//!   prints `public_key HEX130`, the uncompressed P-256 point the operator
+//!   enrolls in fastenv's domain policy. FILE is the `receipt_key_file` of
+//!   `ccsd --fastenv`. It opens no socket.
 //!
 //! The policy authoring file is a JSON document, the flow subset of the YAML
 //! that ADR 0004 names. An unknown or repeated field, a repeated set member,
@@ -81,7 +92,8 @@ const USAGE: &str = "usage:
   ccsd-ctl policy check FILE
   ccsd-ctl --socket PATH policy apply FILE
   ccsd-ctl --socket PATH session bind --workload NAME --uid UID --path VAULT_PATH \
---destination HOST:PORT --digest sha256:HEX64 [--scope SCOPE ...] [--tier N] [--lifetime-secs SECS]";
+--destination HOST:PORT --digest sha256:HEX64 [--scope SCOPE ...] [--tier N] [--lifetime-secs SECS]
+  ccsd-ctl receipt-key create FILE";
 
 /// How long one exchange with core may take.
 const CORE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -522,6 +534,24 @@ fn session_bind(socket: &Path, b: BindArgs) -> Result<(), Failure> {
     }
 }
 
+/// Writes a new receipt issuer key to `file`, which must not exist, with
+/// mode 0600, and returns its public key.
+fn receipt_key_create(file: &Path) -> Result<[u8; 65], Failure> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let signer = ccsd_core::binding::ReceiptSigner::generate()
+        .map_err(|_| Failure::Core("no CSPRNG for a receipt key".into()))?;
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(file)
+        .map_err(|e| Failure::Usage(format!("receipt-key create {}: {e}", file.display())))?;
+    f.write_all(signer.to_key_text().as_bytes())
+        .and_then(|()| f.sync_all())
+        .map_err(|e| Failure::Core(format!("receipt-key create {}: {e}", file.display())))?;
+    Ok(signer.public_key())
+}
+
 fn run(args: Vec<String>) -> Result<(), Failure> {
     let mut it = args.into_iter().peekable();
     let mut socket: Option<PathBuf> = None;
@@ -559,6 +589,17 @@ fn run(args: Vec<String>) -> Result<(), Failure> {
             let socket = need_socket(socket)?;
             let file = one_file(it)?;
             policy_apply(&socket, &file)
+        }
+        (Some("receipt-key"), Some("create")) => {
+            let f = it
+                .next()
+                .ok_or_else(|| Failure::Usage("a key FILE is required".into()))?;
+            if let Some(extra) = it.next() {
+                return Err(Failure::Usage(format!("unexpected argument {extra:?}")));
+            }
+            let public = receipt_key_create(Path::new(&f))?;
+            println!("public_key {}", hex(&public));
+            Ok(())
         }
         (Some("session"), Some("bind")) => {
             let socket = need_socket(socket)?;
@@ -687,5 +728,23 @@ mod tests {
         assert!(with("--workload", "a b")
             .unwrap_err()
             .contains("invalid name"));
+    }
+
+    #[test]
+    fn a_created_receipt_key_is_private_reads_back_and_is_never_overwritten() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join("receipt.key");
+        let public = match receipt_key_create(&f) {
+            Ok(p) => p,
+            Err(_) => panic!("created"),
+        };
+        let m = std::fs::metadata(&f).unwrap();
+        assert_eq!(m.permissions().mode() & 0o777, 0o600);
+        let text = std::fs::read_to_string(&f).unwrap();
+        let signer = ccsd_core::binding::ReceiptSigner::from_key_text(&text).unwrap();
+        assert_eq!(signer.public_key(), public);
+        assert!(matches!(receipt_key_create(&f), Err(Failure::Usage(_))));
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), text);
     }
 }

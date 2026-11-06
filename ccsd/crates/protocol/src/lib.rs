@@ -57,7 +57,8 @@
 //! | 63      | `ReauthorizeDbConnection` (answered by `ProxyRequestAuthorized`) | broker → daemon |
 //! | 64      | `EndDbConnection` (answered by `ControlOk`) | broker → daemon |
 //! | 65      | `OperatorSessionBind` (answered by `SessionPrepared`) | administrator → daemon |
-//! | 66      | `ActivationReceipt` (carried to fastenv, never sent to the daemon) | CCSD → runtime |
+//! | 66      | `ActivationReceipt` (carried to fastenv; the daemon's answer to type 67, never a request to it) | CCSD → runtime |
+//! | 67      | `WatcherSessionBind` (answered by `ActivationReceipt`) | client → daemon |
 //! | 126     | `RuntimeRefused` (a runtime refusal with its code and reason) | daemon → client |
 //!
 //! Static secret messages, added 6 November 2026 for the owner decision
@@ -103,6 +104,19 @@
 //! workload's barrier verifies it: fastenv carries this frame's payload on its
 //! version 1 wire (`present_receipt`, `crates/fastenv/docs/service-seam.md`).
 //! The CCSD daemon never accepts it as a request (`UnexpectedMessage`).
+//!
+//! The watcher bind, added 6 November 2026 (feature
+//! `ccsd-daemon-renews-from-fastenv`, decided from canon: chapter 7 step 5
+//! says CCSD "obtains that prepared record directly through its authenticated
+//! lifecycle-watcher connection" and "a caller-forwarded event alone is not
+//! attestation"). It takes the next free type number, 67, in version 1.
+//! `WatcherSessionBind` body is `[session_id, domain, deployment, service_id,
+//! generation, incarnation_id, digest, nonce]`: the caller's intent for a
+//! session its own kernel UID prepared, with no observation time and no
+//! evidence. The daemon reads the prepared record from its enrolled fastenv
+//! itself, binds only when the record matches, and answers with the type 66
+//! `ActivationReceipt`, or `RuntimeRefused` naming the fault. A daemon with
+//! no enrolled fastenv answers `Unavailable`.
 //!
 //! The key messages serve proof of possession. `KeyCreate` makes an ECDSA
 //! P-256 key owned by the creating peer's UID and answers `KeyInfo`. `KeyInspect`
@@ -220,6 +234,7 @@ pub mod message_type {
     pub const END_DB_CONNECTION: u64 = 64;
     pub const OPERATOR_SESSION_BIND: u64 = 65;
     pub const ACTIVATION_RECEIPT: u64 = 66;
+    pub const WATCHER_SESSION_BIND: u64 = 67;
     pub const RUNTIME_REFUSED: u64 = 126;
     pub const ERROR: u64 = 127;
 }
@@ -402,6 +417,21 @@ pub enum Message {
         local_lifetime_secs: u64,
         scopes: Vec<String>,
         destination: String,
+    },
+    /// Binds a session the caller's kernel UID prepared to the exact prepared
+    /// fastenv incarnation, through the daemon's enrolled lifecycle watcher
+    /// (runtime chapter 7 step 5); answered by `ActivationReceipt`. Every
+    /// field is an intent the watcher checks against the record it reads
+    /// from fastenv itself. Nothing here is evidence.
+    WatcherSessionBind {
+        session_id: [u8; 16],
+        domain: String,
+        deployment: String,
+        service_id: [u8; 16],
+        generation: u64,
+        incarnation_id: [u8; 16],
+        digest: [u8; 32],
+        nonce: [u8; 16],
     },
     /// Extends a bound session within its policy-approved window; answered by `SessionRenewed`.
     SessionRenew {
@@ -590,6 +620,7 @@ impl Message {
             Self::ReauthorizeDbConnection { .. } => message_type::REAUTHORIZE_DB_CONNECTION,
             Self::EndDbConnection { .. } => message_type::END_DB_CONNECTION,
             Self::ActivationReceipt(_) => message_type::ACTIVATION_RECEIPT,
+            Self::WatcherSessionBind { .. } => message_type::WATCHER_SESSION_BIND,
             Self::RuntimeRefused { .. } => message_type::RUNTIME_REFUSED,
             Self::Error(_) => message_type::ERROR,
         }
@@ -801,6 +832,25 @@ impl Frame {
                 Value::Integer((*local_lifetime_secs).into()),
                 Value::Array(scopes.iter().cloned().map(Value::Text).collect()),
                 Value::Text(destination.clone()),
+            ]),
+            Message::WatcherSessionBind {
+                session_id,
+                domain,
+                deployment,
+                service_id,
+                generation,
+                incarnation_id,
+                digest,
+                nonce,
+            } => Value::Array(vec![
+                Value::Bytes(session_id.to_vec()),
+                Value::Text(domain.clone()),
+                Value::Text(deployment.clone()),
+                Value::Bytes(service_id.to_vec()),
+                Value::Integer((*generation).into()),
+                Value::Bytes(incarnation_id.to_vec()),
+                Value::Bytes(digest.to_vec()),
+                Value::Bytes(nonce.to_vec()),
             ]),
             Message::SessionBind {
                 session_id,
@@ -1292,6 +1342,20 @@ impl Frame {
                         .ok_or(DecodeError::Shape("local_lifetime is not a uint"))?,
                     scopes,
                     destination: text_val(dest_v)?,
+                }
+            }
+            message_type::WATCHER_SESSION_BIND => {
+                let [sid_v, dom_v, dep_v, srv_v, gen_v, inc_v, dig_v, nonce_v] = array_n(body)?;
+                Message::WatcherSessionBind {
+                    session_id: fixed(sid_v)?,
+                    domain: text_val(dom_v)?,
+                    deployment: text_val(dep_v)?,
+                    service_id: fixed(srv_v)?,
+                    generation: as_u64(&gen_v)
+                        .ok_or(DecodeError::Shape("generation is not a uint"))?,
+                    incarnation_id: fixed(inc_v)?,
+                    digest: fixed(dig_v)?,
+                    nonce: fixed(nonce_v)?,
                 }
             }
             message_type::SESSION_BIND => {
@@ -2362,6 +2426,48 @@ mod tests {
         };
         assert_eq!(Frame::decode_payload(&frame.encode_payload()), Ok(frame));
         assert_eq!(VERSION, 1);
+    }
+
+    #[test]
+    fn the_watcher_bind_is_typed_message_67_carries_no_evidence_and_round_trips() {
+        let message = Message::WatcherSessionBind {
+            session_id: [5; 16],
+            domain: "dom".into(),
+            deployment: "dep".into(),
+            service_id: [1; 16],
+            generation: 2,
+            incarnation_id: [2; 16],
+            digest: [4; 32],
+            nonce: [3; 16],
+        };
+        // 65 is `OperatorSessionBind` and 66 is `ActivationReceipt`.
+        assert_eq!(message.message_type(), 67);
+        assert_eq!(message_type::WATCHER_SESSION_BIND, 67);
+        let frame = Frame {
+            request_id: rid(),
+            message,
+        };
+        assert_eq!(Frame::decode_payload(&frame.encode_payload()), Ok(frame));
+        // An observation time appended as a ninth field is not this message.
+        let nine = payload(&frame_value(
+            1,
+            message_type::WATCHER_SESSION_BIND,
+            Value::Array(vec![
+                Value::Bytes(vec![5; 16]),
+                Value::Text("dom".into()),
+                Value::Text("dep".into()),
+                Value::Bytes(vec![1; 16]),
+                Value::Integer(2.into()),
+                Value::Bytes(vec![2; 16]),
+                Value::Bytes(vec![4; 32]),
+                Value::Bytes(vec![3; 16]),
+                Value::Integer(100.into()),
+            ]),
+        ));
+        assert!(matches!(
+            Frame::decode_payload(&nine),
+            Err(DecodeError::Shape(_))
+        ));
     }
 
     #[test]

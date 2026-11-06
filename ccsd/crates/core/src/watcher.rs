@@ -38,8 +38,9 @@
 //! ([`crate::fastenv_source::FastenvSource`], decided from canon, 6 November
 //! 2026), and this loop is proven against a fixture source and against a real
 //! in-process fastenv server (`fastenv_source_tests.rs`). The `ccsd` daemon
-//! runs no renewer yet: no operator command enrolls fastenv's socket and
-//! token. See `ccsd/docs/architecture.md`.
+//! runs one [`RenewerThread`] over that client when started with `--fastenv`
+//! (`crate::fastenv_watch`, feature `ccsd-daemon-renews-from-fastenv`). See
+//! `ccsd/docs/architecture.md`.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};

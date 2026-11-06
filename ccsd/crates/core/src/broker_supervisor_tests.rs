@@ -58,6 +58,7 @@ fn workload(name: &str, uid: u32) -> WorkloadBroker {
         upstream_tls_ca: None,
         upstream_tls_name: None,
         channel_binding: None,
+        fastenv_service: None,
     }
 }
 
@@ -315,4 +316,21 @@ fn a_restarted_broker_reuses_only_a_dead_endpoint_socket() {
         std::fs::symlink_metadata(&link).is_ok(),
         "a symlink was followed"
     );
+}
+
+#[test]
+fn a_fastenv_workload_is_named_by_fastenv_s_own_service_id_and_only_by_it() {
+    // The derivation repeated here is fastenv's own.
+    for label in ["render", "app", "a-b_c.d"] {
+        assert_eq!(
+            fastenv_service_id(label),
+            fastenv::activation::service_id_bytes(label),
+            "{label}"
+        );
+    }
+    let mut w = workload("app", 4242);
+    assert_eq!(w.service_id(), workload_service_id("app"));
+    w.fastenv_service = Some("render".into());
+    assert_eq!(w.service_id(), fastenv_service_id("render"));
+    assert_ne!(w.service_id(), workload_service_id("app"));
 }
