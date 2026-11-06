@@ -576,7 +576,8 @@ pub enum HealthState {
     Starting,
     Healthy,
     Unhealthy,
-    /// The provider does not observe health.
+    /// The provider did not observe health: no probe is declared, the probe has not run, or the
+    /// incarnation is not running. Never read as healthy.
     Unobserved,
 }
 

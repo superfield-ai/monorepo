@@ -285,6 +285,14 @@ pub trait HoldLauncher: Send + Sync {
         false
     }
 
+    /// True only for a launcher whose relay agent answers a probe that found nothing accepting and
+    /// then waits on the same pair for the next open (`fastenv-snapshot-reports-health`). The server
+    /// gives such a probe's pair back only then. The default is `false`: an older agent stops reading
+    /// the pair after its answer, so a pair given back would never be answered again.
+    fn reuses_refused_probe_pairs(&self) -> bool {
+        false
+    }
+
     /// True only for a launcher that puts each `JobDelivery::files` entry at its path, with its mode,
     /// read-only inside the job. The default is `false`, and the server refuses a spec that sets
     /// `files` by name.

@@ -506,6 +506,14 @@ impl HoldLauncher for NsHold {
             .is_ok_and(|f| f.iter().any(|x| x == "release-env"))
     }
 
+    /// True only when the installed fastenv-ns printed `relay-probe-reuse`: its relay agent keeps a
+    /// probe pair whose connect found nothing accepting open for the next probe.
+    fn reuses_refused_probe_pairs(&self) -> bool {
+        self.features
+            .as_ref()
+            .is_ok_and(|f| f.iter().any(|x| x == "relay-probe-reuse"))
+    }
+
     fn delivers_files(&self) -> bool {
         true
     }
