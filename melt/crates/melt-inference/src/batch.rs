@@ -5,8 +5,8 @@
 //! it releases nothing: the reservation stays held so the cap stays conservative, and
 //! `InferenceClient::outstanding_reservations` lists it.
 //!
-//! A handle serializes to a small [`BatchRecord`]: the provider batch id, the micro-units reserved per item, and the
-//! submit time. The app stores it however it likes and, after a restart, gives it to
+//! A handle serializes to a small [`BatchRecord`]: the provider batch id, the micro-units reserved per item, the
+//! submit time and the distinct models. The app stores it however it likes and, after a restart, gives it to
 //! `InferenceClient::adopt_batch` to re-register the reservation. Melt does not store it: the ledger is memory only.
 
 use std::collections::BTreeMap;
