@@ -1832,7 +1832,7 @@ host, advisory.
 The main Native run starts its harness with `NativeHarness::start_with_faults`,
 so every case that calls `ctx.faults()` reaches its body. The duplicate, the
 changed body, the lost reply, scope and incarnation targeting, the activation
-barrier, event replay across a restart and the explicit retention gap pass.
+barrier and the explicit retention gap pass.
 
 Adoption. Canon allows a running service to survive daemon death for adoption
 and does not require it ("Long-lived services may survive daemon death for
@@ -1845,18 +1845,20 @@ A case step that needs the same incarnation running after a restart is
 therefore `not covered`, never passed, and its reason keeps the assertions that
 held before it:
 
-| Case                                                    | What runs, and what is not covered                                                                                                                                                                                          |
-| ------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `retry-uncertain-exec-is-never-rerun`                   | The interrupted exec is listed, answers `unknown` across two restarts and ran once. The new exec on the same incarnation is not covered                                                                                     |
-| `recovery-death-at-every-durable-boundary`              | Each boundary whose retry is answered from the journal is checked in full. A boundary whose retry must run the exec anew is refused on `incarnation`, runs nothing, and is not covered                                      |
-| `recovery-process-mount-pin-and-credential-inventories` | The restart half runs: after a restart every stored operation reads back, no removed incarnation's mount or process is revived, the service names no second incarnation. The adopted process pinned by pidfd is not covered |
+| Case                                                    | What runs, and what is not covered                                                                                                                                                                                                  |
+| ------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `retry-uncertain-exec-is-never-rerun`                   | The interrupted exec is listed, answers `unknown` across two restarts and ran once. The new exec on the same incarnation is not covered                                                                                             |
+| `recovery-death-at-every-durable-boundary`              | Each boundary whose retry is answered from the journal is checked in full. A boundary whose retry must run the exec anew is refused on `incarnation`, runs nothing, and is not covered                                              |
+| `events-replay-across-restart`                          | The events before the restart replay unchanged after it, and the restart adds only the lifecycle event of the incarnation that died with its server, after the head. The unchanged replay of a service still running is not covered |
+| `recovery-process-mount-pin-and-credential-inventories` | The restart half runs: after a restart every stored operation reads back, no removed incarnation's mount or process is revived, the service names no second incarnation. The adopted process pinned by pidfd is not covered         |
 
 A harness whose `FaultControl::adoption` is `Ok` (the default) runs every step,
 so the journal fixture and the Docker provider are unchanged.
 
 Defeat runs, in `tests/native_faults.rs`: a fault control whose restart does
 nothing fails the death-boundary check over a real `prepare`, and fails the
-catalog's `recovery-death-at-every-durable-boundary` case, never `not covered`.
+catalog's `recovery-death-at-every-durable-boundary` case (the server left dead
+answers the retry with a refusal), never `not covered` for want of adoption.
 
 ### `replace`, as implemented
 

@@ -1229,6 +1229,37 @@ fn events_replay(ctx: &Ctx) -> R {
     )?;
     f.restart().map_err(CaseError::Fail)?;
     let (again, gap) = drain(ctx.backend.events(&r.scope, base)?);
+    // A provider that adopts no job across a restart records the end of the running incarnation that
+    // died with its server, after the events that were already there. Those still replay unchanged;
+    // an unchanged replay of a service that is still running needs adoption.
+    if f.adoption().is_err() && gap.is_none() && again.len() > first.len() {
+        let added: Vec<String> = again[first.len()..]
+            .iter()
+            .map(|e| format!("{}@{}", e.kind, e.cursor.0))
+            .collect();
+        ctx.check(again[..first.len()] == first[..], || {
+            format!(
+                "a restart changed the replay of the {} events before it",
+                first.len()
+            )
+        })?;
+        ctx.check(
+            again[first.len()..]
+                .iter()
+                .all(|e| e.cursor.0 > first.last().unwrap().cursor.0 && e.incarnation.as_ref() == Some(&r.inc)),
+            || format!("the restart added events {added:?} that are not the running incarnation's, after the head"),
+        )?;
+        let ahead = ctx.backend.events(&r.scope, Cursor(u64::MAX / 2));
+        ctx.check(matches!(ahead, Err(BackendError::Refused(_))), || {
+            "a cursor ahead of the head was accepted".into()
+        })?;
+        return ctx.require_adoption(f, || {
+            format!(
+                "the {} events before the restart replay unchanged after it, and the restart added only {added:?} for the incarnation that died with its server",
+                first.len()
+            )
+        });
+    }
     ctx.check(gap.is_none() && again == first, || {
         format!(
             "a restart changed the replay ({} then {} events)",

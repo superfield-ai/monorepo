@@ -463,19 +463,18 @@ fn the_faults_using_catalog_cases_reach_their_bodies_against_the_native_server()
 }
 
 /// The faults-using cases that pass against the Native provider at grant tier.
-const PASS_AT_GRANT_TIER: [&str; 7] = [
+const PASS_AT_GRANT_TIER: [&str; 6] = [
     "retry-identity-duplicate-returns-recorded-state",
     "retry-identity-changed-body-is-refused",
     "retry-lost-reply-repeats-no-effect",
     "scope-and-incarnation-targeting",
-    "events-replay-across-restart",
     "events-retention-gap-is-explicit",
     "activation-barrier-holds-application-code",
 ];
 
 /// The cases whose later steps need a running job adopted across a restart, and what each asserted
 /// before it reached them.
-const NEED_ADOPTION: [(&str, &str); 3] = [
+const NEED_ADOPTION: [(&str, &str); 4] = [
     (
         "retry-uncertain-exec-is-never-rerun",
         "answered unknown across two restarts and ran once",
@@ -483,6 +482,10 @@ const NEED_ADOPTION: [(&str, &str); 3] = [
     (
         "recovery-death-at-every-durable-boundary",
         "recovered with at most one run",
+    ),
+    (
+        "events-replay-across-restart",
+        "events before the restart replay unchanged after it",
     ),
     (
         "recovery-process-mount-pin-and-credential-inventories",
@@ -524,8 +527,41 @@ fn defeat_a_fault_control_that_skips_the_restart_fails_the_death_boundary_case()
     assert!(err.starts_with("intent/BeforeWrite/Crash"), "{err}");
 }
 
-/// The Native harness with the restart taken out of its fault control.
-struct Unrestarted<'a>(&'a NativeHarness, NoRestart<'a>);
+/// The Native harness's fault control with the restart taken out from the death-boundary case's
+/// first death on: every earlier case restarts for real, so only that case meets a server left dead.
+struct RestartUntilIntentDeath<'a> {
+    h: &'a NativeHarness,
+    armed: std::cell::Cell<bool>,
+}
+
+impl FaultControl for RestartUntilIntentDeath<'_> {
+    fn effects(&self, request: &RequestId) -> usize {
+        self.h.effects(request)
+    }
+    fn lose_next_reply(&self) {
+        self.h.lose_next_reply()
+    }
+    fn die_at(&self, record_kind: &str, point: Point, fault: Fault) {
+        if (record_kind, point, fault) == ("intent", Point::BeforeWrite, Fault::Crash) {
+            self.armed.set(true);
+        }
+        self.h.die_at(record_kind, point, fault)
+    }
+    fn restart(&self) -> Result<Vec<RequestId>, String> {
+        if self.armed.get() {
+            return Ok(vec![]);
+        }
+        self.h.restart()
+    }
+    fn limit_event_retention(&self, n: usize) -> Result<(), String> {
+        self.h.limit_event_retention(n)
+    }
+    fn adoption(&self) -> Result<(), String> {
+        self.h.adoption()
+    }
+}
+
+struct Unrestarted<'a>(&'a NativeHarness, RestartUntilIntentDeath<'a>);
 
 impl Harness for Unrestarted<'_> {
     fn subject(&self) -> Subject {
@@ -547,14 +583,31 @@ fn defeat_a_fault_control_that_skips_the_restart_fails_the_catalog_death_boundar
     let Some(h) = start("native catalog death boundaries defeat") else {
         return;
     };
-    let report = run_profile(&Unrestarted(&h, NoRestart(&h)), "native-worker");
+    let defeated = Unrestarted(
+        &h,
+        RestartUntilIntentDeath {
+            h: &h,
+            armed: std::cell::Cell::new(false),
+        },
+    );
+    let report = run_profile(&defeated, "native-worker");
     let r = report
         .result("recovery-death-at-every-durable-boundary")
         .expect("the case ran");
     println!("defeat: {:?}", r.outcome);
+    // The server is left dead after the first death: the retry is not answered, and the case
+    // neither passes nor hides behind the missing adoption.
     assert!(
-        matches!(&r.outcome, Outcome::Failed { reason } if reason.contains("unexpected backend error")),
-        "a server left dead after a death fails the case, never not covered: {:?}",
+        matches!(
+            &r.outcome,
+            Outcome::Failed { .. } | Outcome::RefusedUnsupported { .. }
+        ),
+        "a server left dead after a death fails the case: {:?}",
+        r.outcome
+    );
+    assert!(
+        !matches!(&r.outcome, Outcome::NotCovered { reason, .. } if reason.contains(NO_ADOPTION)),
+        "{:?}",
         r.outcome
     );
 }
