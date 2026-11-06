@@ -65,9 +65,20 @@ impl LogLine {
     #[track_caller]
     pub fn error(event: &str, function: &str, exception_type: &str, message: &str) -> LogLine {
         let mut line = LogLine::new(Severity::Error, event);
-        for (k, v) in conv::exception(function, exception_type, message) {
-            line.fields.push((k, v));
+        let mut exception = conv::exception(function, exception_type, message);
+        // In this order, whatever order the map keeps; a key anomaly adds later follows them.
+        for k in [
+            conv::EXCEPTION_TYPE,
+            conv::EXCEPTION_MESSAGE,
+            conv::CODE_FILE_PATH,
+            conv::CODE_LINE_NUMBER,
+            conv::CODE_FUNCTION_NAME,
+        ] {
+            if let Some(v) = exception.remove(k) {
+                line.fields.push((k.to_string(), v));
+            }
         }
+        line.fields.extend(exception);
         line
     }
 
