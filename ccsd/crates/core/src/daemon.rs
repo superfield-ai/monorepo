@@ -41,6 +41,11 @@
 //! `DbConnectionAuthorized` carries a password, and every reply frame's
 //! encoded bytes are zeroized after the write.
 //!
+//! [`Daemon::with_bind_hook`] tells a caller of every session core binds, by
+//! `SessionBind` or `OperatorSessionBind`, after core took it. The `ccsd`
+//! binary uses it to start the supervised broker of a configured workload
+//! (`crate::broker_supervisor`, ADR 0013 "Broker supervision").
+//!
 //! Not implemented yet: per-peer connection and concurrency limits.
 
 use std::collections::BTreeSet;
@@ -74,6 +79,19 @@ pub struct Config {
 /// Where the daemon writes its log lines. The default is standard error.
 pub type LogSink = Arc<dyn Fn(std::fmt::Arguments<'_>) + Send + Sync>;
 
+/// A session core just bound.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BoundSession {
+    /// The session's principal.
+    pub owner_uid: u32,
+    pub service_id: [u8; 16],
+    pub session_id: [u8; 16],
+    pub incarnation_id: [u8; 16],
+}
+
+/// Called with every session core binds over the socket.
+pub type BindHook = Arc<dyn Fn(BoundSession) + Send + Sync>;
+
 /// A bound daemon, ready to accept connections.
 pub struct Daemon {
     listener: UnixListener,
@@ -81,6 +99,7 @@ pub struct Daemon {
     keys: Arc<KeyStore>,
     runtime: Option<Arc<Runtime>>,
     log: LogSink,
+    bind_hook: Option<BindHook>,
 }
 
 impl Daemon {
@@ -93,6 +112,7 @@ impl Daemon {
             keys: Arc::new(KeyStore::default()),
             runtime: None,
             log: Arc::new(log),
+            bind_hook: None,
         })
     }
 
@@ -108,6 +128,12 @@ impl Daemon {
         self
     }
 
+    /// Calls `hook` with every session core binds over the socket.
+    pub fn with_bind_hook(mut self, hook: BindHook) -> Self {
+        self.bind_hook = Some(hook);
+        self
+    }
+
     /// Accepts connections until an accept error occurs. Each connection is
     /// served on its own task.
     pub async fn run(self) -> io::Result<()> {
@@ -117,7 +143,8 @@ impl Daemon {
             let keys = Arc::clone(&self.keys);
             let runtime = self.runtime.clone();
             let log = Arc::clone(&self.log);
-            tokio::spawn(serve_connection(stream, config, keys, runtime, log));
+            let hook = self.bind_hook.clone();
+            tokio::spawn(serve_connection(stream, config, keys, runtime, log, hook));
         }
     }
 }
@@ -130,6 +157,7 @@ async fn serve_connection(
     keys: Arc<KeyStore>,
     runtime: Option<Arc<Runtime>>,
     log: LogSink,
+    bind_hook: Option<BindHook>,
 ) {
     let peer = match peer_credentials(&stream) {
         Ok(peer) => peer,
@@ -356,7 +384,17 @@ async fn serve_connection(
                 };
                 // The caller is the kernel's answer for this connection, never a field.
                 rt.operator_bind_session(peer.uid, owner_uid, ids, req)
-                    .map(|session_id| Message::SessionPrepared { session_id })
+                    .map(|session_id| {
+                        if let Some(h) = &bind_hook {
+                            h(BoundSession {
+                                owner_uid,
+                                service_id,
+                                session_id,
+                                incarnation_id,
+                            });
+                        }
+                        Message::SessionPrepared { session_id }
+                    })
                     .map_err(DaemonOutcomeError::Refusal)
             }
             Message::SessionBind {
@@ -385,7 +423,17 @@ async fn serve_connection(
                     observed_at,
                 };
                 rt.bind_session(peer.uid, session_id, ev)
-                    .map(|_| Message::ControlOk)
+                    .map(|_| {
+                        if let Some(h) = &bind_hook {
+                            h(BoundSession {
+                                owner_uid: peer.uid,
+                                service_id,
+                                session_id,
+                                incarnation_id,
+                            });
+                        }
+                        Message::ControlOk
+                    })
                     .map_err(DaemonOutcomeError::Refusal)
             }
             Message::SessionAuthorizeUse {

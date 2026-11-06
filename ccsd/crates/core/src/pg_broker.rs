@@ -779,7 +779,9 @@ pub struct PgBroker {
 impl PgBroker {
     /// Binds the endpoint. Refuses a non-loopback upstream without verified
     /// TLS ([`PgBrokerConfig::upstream_tls`]), and an existing file at the
-    /// socket path.
+    /// socket path, except a socket no process listens on: the endpoint of a
+    /// broker that was killed, which its supervisor restarts
+    /// ([`remove_dead_socket`]).
     pub fn bind(cfg: PgBrokerConfig, authority: Arc<dyn Authority>) -> io::Result<PgBroker> {
         if !cfg.upstream.ip().is_loopback() && cfg.upstream_tls.is_none() {
             return Err(io::Error::new(
@@ -790,6 +792,7 @@ impl PgBroker {
         let mut instance = [0u8; 16];
         getrandom::fill(&mut instance).map_err(|e| io::Error::other(e.to_string()))?;
         let path = cfg.socket_path();
+        remove_dead_socket(&path);
         let listener = UnixListener::bind(&path)?;
         // Any local UID may reach the socket. Core decides every connection
         // by the peer's kernel UID, and the directory is the workload's only.
@@ -849,6 +852,26 @@ impl PgBroker {
 
 /// Removes the endpoint's socket file.
 struct Unlink(PathBuf);
+
+/// Removes `path` only when it is a socket (not a symlink or any other file)
+/// whose connect is refused, so no live broker listens on it. A killed broker
+/// leaves its endpoint behind, and a restarted one must reuse the path.
+/// Anything else stays, and the bind then refuses it.
+pub fn remove_dead_socket(path: &std::path::Path) {
+    use std::os::unix::fs::FileTypeExt;
+    let Ok(m) = std::fs::symlink_metadata(path) else {
+        return;
+    };
+    if !m.file_type().is_socket() {
+        return;
+    }
+    match std::os::unix::net::UnixStream::connect(path) {
+        Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => {
+            let _ = std::fs::remove_file(path);
+        }
+        _ => {}
+    }
+}
 
 impl Drop for Unlink {
     fn drop(&mut self) {

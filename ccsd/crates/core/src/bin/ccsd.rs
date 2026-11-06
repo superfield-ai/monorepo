@@ -3,7 +3,8 @@
 //! ```text
 //! ccsd --socket PATH --allow-uid UID [--allow-uid UID ...] [--frame-deadline-ms MS]
 //!      [--store DIR (--store-id HEX32 | --create-store) [--kek-dir DIR]
-//!       [--admin UID ...] [--responder UID ...] [--pg-broker UID=PROVIDER ...]]
+//!       [--admin UID ...] [--responder UID ...] [--pg-broker UID=PROVIDER ...]
+//!       [--pg-workload FILE ...] [--pg-broker-bin PATH]]
 //! ```
 //!
 //! At least one `--allow-uid` is required; there is no default peer. The
@@ -29,6 +30,20 @@
 //! * `--responder UID` may deny and confirm reconciliation (ADR 0010).
 //! * `--pg-broker UID=PROVIDER` trusts that kernel UID as the Postgres
 //!   static-key broker of that one provider identity (ADR 0013).
+//! * `--pg-workload FILE` configures one workload whose `ccsd-pg-broker` this
+//!   daemon starts and supervises (ADR 0013, "Broker supervision";
+//!   `ccsd_core::broker_supervisor`). FILE is a JSON document with the
+//!   broker's flags: `workload`, `workload_uid`, `broker_uid`, optional
+//!   `broker_gid`, `socket_dir`, `socket_number`, `upstream`, `path`,
+//!   `database`, `role`, optional `scopes`, `upstream_tls_ca`,
+//!   `upstream_tls_name` and `channel_binding`. Its `broker_uid` must be a
+//!   `--pg-broker` UID. The broker starts when core binds a session for the
+//!   workload's UID and the service ID `ccsd-ctl session bind --workload`
+//!   derives from its name, and restarts when it exits. The daemon starts it
+//!   as the broker UID only when it runs as that UID or holds `CAP_SETUID` and
+//!   `CAP_SETGID`; otherwise it refuses to start, naming the capabilities.
+//! * `--pg-broker-bin PATH` is the broker program. The default is
+//!   `ccsd-pg-broker` next to this executable.
 //!
 //! No flag has a default that grants anything. A new store has no policy, no
 //! vault and no secret, and every grant needs a policy an `--admin` applied.
@@ -47,15 +62,18 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
-use ccsd_core::daemon::{Config, Daemon, DEFAULT_FRAME_DEADLINE};
+use ccsd_core::broker_supervisor::{launch_path, valid_workload_name, Supervisor, WorkloadBroker};
+use ccsd_core::daemon::{BoundSession, Config, Daemon, DEFAULT_FRAME_DEADLINE};
 use ccsd_core::runtime::{
     Config as RuntimeConfig, Refusal, Runtime, State, STATIC_RELEASE_PROVIDER,
 };
+use serde::Deserialize;
 use tokio::signal::unix::{signal, SignalKind};
 
 const USAGE: &str = "usage: ccsd --socket PATH --allow-uid UID [--allow-uid UID ...] \
 [--frame-deadline-ms MS] [--store DIR (--store-id HEX32 | --create-store) [--kek-dir DIR] \
-[--admin UID ...] [--responder UID ...] [--pg-broker UID=PROVIDER ...]]";
+[--admin UID ...] [--responder UID ...] [--pg-broker UID=PROVIDER ...] \
+[--pg-workload FILE ...] [--pg-broker-bin PATH]]";
 
 /// Longest provider identity accepted on the command line.
 const MAX_PROVIDER_LEN: usize = 128;
@@ -77,6 +95,99 @@ struct StoreArgs {
     responders: BTreeSet<u32>,
     /// Broker UID to the one Postgres provider identity it serves.
     pg_brokers: BTreeMap<u32, String>,
+    /// Workloads whose broker this daemon starts and supervises.
+    workloads: Vec<WorkloadBroker>,
+    /// The broker program, when not the default.
+    broker_bin: Option<PathBuf>,
+}
+
+/// One `--pg-workload` file.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WorkloadFile {
+    workload: String,
+    workload_uid: u32,
+    broker_uid: u32,
+    #[serde(default)]
+    broker_gid: Option<u32>,
+    socket_dir: PathBuf,
+    socket_number: u16,
+    upstream: String,
+    path: String,
+    database: String,
+    role: String,
+    #[serde(default)]
+    scopes: Vec<String>,
+    #[serde(default)]
+    upstream_tls_ca: Option<PathBuf>,
+    #[serde(default)]
+    upstream_tls_name: Option<String>,
+    #[serde(default)]
+    channel_binding: Option<String>,
+}
+
+/// Reads and checks one `--pg-workload` file.
+fn workload_from(file: &str) -> Result<WorkloadBroker, String> {
+    let bad = |e: String| format!("--pg-workload {file:?}: {e}");
+    let text = std::fs::read_to_string(file).map_err(|e| bad(e.to_string()))?;
+    let w: WorkloadFile = serde_json::from_str(&text).map_err(|e| bad(e.to_string()))?;
+    if !valid_workload_name(&w.workload) {
+        return Err(bad(format!(
+            "invalid workload name {:?} (1 to 128 of A-Z a-z 0-9 - _ .)",
+            w.workload
+        )));
+    }
+    if w.workload_uid == 0 {
+        return Err(bad("workload_uid is never root (0)".into()));
+    }
+    if w.broker_uid == 0 {
+        return Err(bad("broker_uid is never root (0)".into()));
+    }
+    if w.broker_gid == Some(0) {
+        return Err(bad("broker_gid is never root (0)".into()));
+    }
+    if w.upstream.parse::<std::net::SocketAddr>().is_err() {
+        return Err(bad(format!(
+            "upstream must be IP:PORT, got {:?}",
+            w.upstream
+        )));
+    }
+    if !w.socket_dir.is_absolute() {
+        return Err(bad("socket_dir must be an absolute path".into()));
+    }
+    if w.upstream_tls_ca.is_some() != w.upstream_tls_name.is_some() {
+        return Err(bad(
+            "upstream_tls_ca and upstream_tls_name go together".into()
+        ));
+    }
+    if let Some(b) = &w.channel_binding {
+        if b != "prefer" && b != "require" {
+            return Err(bad(format!(
+                "channel_binding must be prefer or require, got {b:?}"
+            )));
+        }
+    }
+    let n = w.scopes.len();
+    let scopes: BTreeSet<String> = w.scopes.into_iter().collect();
+    if scopes.len() != n {
+        return Err(bad("scopes repeats a member".into()));
+    }
+    Ok(WorkloadBroker {
+        workload: w.workload,
+        workload_uid: w.workload_uid,
+        broker_uid: w.broker_uid,
+        broker_gid: w.broker_gid,
+        socket_dir: w.socket_dir,
+        socket_number: w.socket_number,
+        upstream: w.upstream,
+        path: w.path,
+        database: w.database,
+        role: w.role,
+        scopes,
+        upstream_tls_ca: w.upstream_tls_ca,
+        upstream_tls_name: w.upstream_tls_name,
+        channel_binding: w.channel_binding,
+    })
 }
 
 struct Args {
@@ -122,6 +233,8 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut admins = BTreeSet::new();
     let mut responders = BTreeSet::new();
     let mut pg_brokers = BTreeMap::new();
+    let mut workloads: Vec<WorkloadBroker> = Vec::new();
+    let mut broker_bin = None;
     // Flags that only mean something with a store, to name them if it is missing.
     let mut store_flags: Vec<&'static str> = Vec::new();
     while let Some(arg) = args.next() {
@@ -207,6 +320,37 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
                 }
                 store_flags.push("--pg-broker");
             }
+            "--pg-workload" => {
+                let w = workload_from(&value()?)?;
+                if workloads.iter().any(|o| o.workload == w.workload) {
+                    return Err(format!(
+                        "--pg-workload: workload {:?} is given twice",
+                        w.workload
+                    ));
+                }
+                if workloads
+                    .iter()
+                    .any(|o| o.socket_dir == w.socket_dir && o.socket_number == w.socket_number)
+                {
+                    return Err(format!(
+                        "--pg-workload: workload {:?} reuses another workload's endpoint",
+                        w.workload
+                    ));
+                }
+                workloads.push(w);
+                store_flags.push("--pg-workload");
+            }
+            "--pg-broker-bin" => {
+                if broker_bin.is_some() {
+                    return Err("--pg-broker-bin is given twice".into());
+                }
+                let v = value()?;
+                if v.is_empty() {
+                    return Err("--pg-broker-bin needs a path".into());
+                }
+                broker_bin = Some(PathBuf::from(v));
+                store_flags.push("--pg-broker-bin");
+            }
             other => return Err(format!("unknown argument {other:?}")),
         }
     }
@@ -244,6 +388,15 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
             if let Some(u) = pg_brokers.keys().find(|u| !allowed_uids.contains(u)) {
                 return Err(format!("--pg-broker UID {u} is not an --allow-uid"));
             }
+            if let Some(w) = workloads
+                .iter()
+                .find(|w| !pg_brokers.contains_key(&w.broker_uid))
+            {
+                return Err(format!(
+                    "--pg-workload {:?}: broker_uid {} is not a --pg-broker UID",
+                    w.workload, w.broker_uid
+                ));
+            }
             Some(StoreArgs {
                 dir,
                 mode,
@@ -251,6 +404,8 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
                 admins,
                 responders,
                 pg_brokers,
+                workloads,
+                broker_bin,
             })
         }
     };
@@ -315,7 +470,15 @@ fn refusal_name(r: &Refusal) -> String {
 }
 
 /// Builds the runtime the flags describe, or the reason it cannot start.
-fn open_runtime(s: StoreArgs) -> Result<Runtime, String> {
+fn open_runtime(
+    mut s: StoreArgs,
+) -> Result<(Runtime, Vec<WorkloadBroker>, Option<PathBuf>), String> {
+    let workloads = std::mem::take(&mut s.workloads);
+    let bin = s.broker_bin.take();
+    open_store(s).map(|rt| (rt, workloads, bin))
+}
+
+fn open_store(s: StoreArgs) -> Result<Runtime, String> {
     let create = s.mode == StoreMode::Create;
     check_store_dir(&s.dir, create)?;
     let store_id = match s.mode {
@@ -396,6 +559,20 @@ fn open_runtime(s: StoreArgs) -> Result<Runtime, String> {
     Ok(rt)
 }
 
+/// `ccsd-pg-broker` next to this executable.
+fn default_broker_bin() -> Result<PathBuf, String> {
+    let me = std::env::current_exe()
+        .map_err(|e| format!("--pg-broker-bin: cannot find this executable: {e}"))?;
+    let p = me.with_file_name("ccsd-pg-broker");
+    if !p.is_file() {
+        return Err(format!(
+            "--pg-broker-bin: no broker program at {}; name one",
+            p.display()
+        ));
+    }
+    Ok(p)
+}
+
 /// Serves until a signal or an accept error. Returns whether it ended on a signal.
 async fn serve(daemon: Daemon) -> bool {
     let (mut sigint, mut sigterm) = match (
@@ -428,8 +605,26 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let runtime = match args.store.map(open_runtime).transpose() {
-        Ok(rt) => rt.map(Arc::new),
+    // Every supervised broker must be startable before the store is touched.
+    let mut program = None;
+    if let Some(s) = args.store.as_ref().filter(|s| !s.workloads.is_empty()) {
+        for w in &s.workloads {
+            if let Err(why) = launch_path(w.broker_uid, w.broker_gid) {
+                eprintln!("ccsd: --pg-workload {:?}: {why}", w.workload);
+                return ExitCode::from(2);
+            }
+        }
+        match s.broker_bin.clone().map_or_else(default_broker_bin, Ok) {
+            Ok(p) => program = Some(p),
+            Err(e) => {
+                eprintln!("ccsd: {e}");
+                return ExitCode::from(2);
+            }
+        }
+    }
+    let (runtime, workloads, _) = match args.store.map(open_runtime).transpose() {
+        Ok(Some((rt, w, b))) => (Some(Arc::new(rt)), w, b),
+        Ok(None) => (None, Vec::new(), None),
         Err(e) => {
             eprintln!("ccsd: {e}");
             return ExitCode::from(2);
@@ -460,6 +655,36 @@ fn main() -> ExitCode {
         Some(rt) => daemon.with_runtime(Arc::clone(rt)),
         None => daemon,
     };
+    let supervisor = if workloads.is_empty() {
+        None
+    } else {
+        let program = program.unwrap_or_default();
+        let core_socket = std::path::absolute(&socket_path).unwrap_or(socket_path.clone());
+        match Supervisor::start(
+            core_socket,
+            program,
+            workloads,
+            Arc::new(|l: &str| eprintln!("ccsd: {l}")),
+        ) {
+            Ok(s) => Some(Arc::new(s)),
+            Err((name, why)) => {
+                // Checked before the store opened, so only a changed
+                // capability set reaches this. The store is left unclean.
+                eprintln!("ccsd: --pg-workload {name:?}: {why}");
+                let _ = std::fs::remove_file(&socket_path);
+                return ExitCode::from(2);
+            }
+        }
+    };
+    let daemon = match &supervisor {
+        Some(sup) => {
+            let sup = Arc::clone(sup);
+            daemon.with_bind_hook(Arc::new(move |b: BoundSession| {
+                sup.bound(b.owner_uid, b.service_id, b.session_id, b.incarnation_id);
+            }))
+        }
+        None => daemon,
+    };
     eprintln!(
         "ccsd: listening on {}{}",
         socket_path.display(),
@@ -470,6 +695,10 @@ fn main() -> ExitCode {
         }
     );
     let signalled = tokio_rt.block_on(serve(daemon));
+    if let Some(sup) = &supervisor {
+        // Every broker ends before the store closes.
+        sup.stop();
+    }
     let _ = std::fs::remove_file(&socket_path);
     // End every connection task, so this is the runtime's last reference.
     tokio_rt.shutdown_timeout(Duration::from_secs(5));
@@ -592,5 +821,126 @@ mod tests {
         .unwrap();
         assert_eq!(s.mode, StoreMode::Create);
         assert_eq!(s.pg_brokers, BTreeMap::from([(1000, "pg-app".to_string())]));
+    }
+
+    fn workload_json(dir: &Path, name: &str, body: serde_json::Value) -> String {
+        let f = dir.join(name);
+        std::fs::write(&f, body.to_string()).unwrap();
+        f.display().to_string()
+    }
+
+    fn app(broker_uid: u32) -> serde_json::Value {
+        serde_json::json!({
+            "workload": "app",
+            "workload_uid": 4242,
+            "broker_uid": broker_uid,
+            "socket_dir": "/srv/app-db",
+            "socket_number": 5433,
+            "upstream": "127.0.0.1:6000",
+            "path": "/app/db",
+            "database": "appdb",
+            "role": "app",
+            "scopes": ["connect"],
+        })
+    }
+
+    #[test]
+    fn a_pg_workload_names_a_configured_broker_and_is_checked_by_name() {
+        let d = tempfile::tempdir().unwrap();
+        let good = workload_json(d.path(), "good.json", app(1000));
+        let s = with(&[
+            "--store",
+            "d",
+            "--create-store",
+            "--pg-broker",
+            "1000=pg-app",
+            "--pg-workload",
+            &good,
+        ])
+        .unwrap()
+        .store
+        .unwrap();
+        assert_eq!(s.workloads.len(), 1);
+        let w = &s.workloads[0];
+        assert_eq!(
+            (w.workload.as_str(), w.workload_uid, w.broker_uid),
+            ("app", 4242, 1000)
+        );
+        assert_eq!(w.broker_gid, None);
+        assert!(w.scopes.contains("connect"));
+        assert_eq!(
+            w.service_id(),
+            ccsd_core::broker_supervisor::workload_service_id("app")
+        );
+
+        assert!(err(&["--pg-workload", &good]).contains("--pg-workload needs --store"));
+        assert!(
+            err(&["--store", "d", "--create-store", "--pg-workload", &good])
+                .contains("broker_uid 1000 is not a --pg-broker UID")
+        );
+        let base = [
+            "--store",
+            "d",
+            "--create-store",
+            "--pg-broker",
+            "1000=pg-app",
+        ];
+        let refused = |file: &str, word: &str| {
+            let mut a: Vec<&str> = base.to_vec();
+            a.extend(["--pg-workload", file]);
+            let e = err(&a);
+            assert!(e.contains(word), "{file}: {e} does not name {word}");
+        };
+        let mut a: Vec<&str> = base.to_vec();
+        a.extend(["--pg-workload", &good, "--pg-workload", &good]);
+        assert!(err(&a).contains("given twice"));
+        let mut other = app(1000);
+        other["workload"] = "other".into();
+        let other = workload_json(d.path(), "other.json", other);
+        let mut a: Vec<&str> = base.to_vec();
+        a.extend(["--pg-workload", &good, "--pg-workload", &other]);
+        assert!(err(&a).contains("reuses another workload's endpoint"));
+        let edit = |name: &str, k: &str, v: serde_json::Value| {
+            let mut b = app(1000);
+            b[k] = v;
+            workload_json(d.path(), name, b)
+        };
+        refused(
+            &edit("root.json", "workload_uid", 0.into()),
+            "workload_uid is never root",
+        );
+        refused(
+            &edit("gid.json", "broker_gid", 0.into()),
+            "broker_gid is never root",
+        );
+        refused(
+            &edit("name.json", "workload", "a b".into()),
+            "invalid workload name",
+        );
+        refused(
+            &edit("up.json", "upstream", "db:6000".into()),
+            "upstream must be IP:PORT",
+        );
+        refused(
+            &edit("rel.json", "socket_dir", "srv".into()),
+            "socket_dir must be an absolute",
+        );
+        refused(
+            &edit("cb.json", "channel_binding", "maybe".into()),
+            "channel_binding",
+        );
+        refused(
+            &edit("tls.json", "upstream_tls_name", "db".into()),
+            "go together",
+        );
+        refused(
+            &edit("unknown.json", "password", "x".into()),
+            "unknown field",
+        );
+        refused(
+            &edit("scopes.json", "scopes", serde_json::json!(["a", "a"])),
+            "repeats",
+        );
+        refused("/nonexistent/workload.json", "--pg-workload");
     }
 }
