@@ -113,6 +113,8 @@ pub mod runtime_telemetry;
 // process identity, so a crash of the request-serving daemon cannot disable a
 // deadline (service-seam.md, "The independent domain watchdog, as implemented").
 pub mod watchdog;
+// watcher_token — the operator issues CCSD's lifecycle watcher its socket grant token.
+pub mod watcher_token;
 // wire_server — the version 1 lifecycle server: capabilities, create, prepare,
 // activate, status, operation, stop and remove over the real unix socket, behind
 // the socket grant, on the journal, the admission ledger and the launcher

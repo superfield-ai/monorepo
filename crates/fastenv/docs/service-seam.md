@@ -527,9 +527,11 @@ refusals in the safe direction, and the owner has not ruled on the spelling:
 
 Not implemented by this feature, and not claimed:
 
-- `fastenv serve` does not use the gate, and no operator command issues tokens.
-  Only the library (`Authority::issue_root`), `service::serve_gated` and the
-  version 1 server (`wire_server`) do.
+- The version 0 seam of `fastenv serve` does not use the gate. One operator
+  command issues a token: `fastenv issue-watcher-token`, for CCSD's lifecycle
+  watcher only ("The watcher token, as implemented"). Every other token is
+  issued by the library (`Authority::issue_root`), `service::serve_gated` and the
+  version 1 server (`wire_server`).
 - Revocation does not terminate a running `exec` or a running descendant. It
   closes the connection and refuses what follows. The "recorded policy for
   running descendants" has no code. The version 1 server serves `exec` now
@@ -1115,9 +1117,10 @@ does) because creating them would change the verified tree. The held job is foun
 that still holds the barrier descriptor, because PID 1 also parents the relay agent. The launcher gives the job no
 capture pipe (`Held::output` is `None`), so the log capture sees no output from a fastenv-ns job yet.
 
-What `serve` does not do, and so is not claimed: it enrolls no caller. `Server::authority` enrollment is bound to a
-process identity (uid, pid, start time, cgroup), and no operator command makes one, so a client other than an
-in-process one cannot be admitted by `fastenv serve` alone. It creates no volume: volumes are created with the
+What `serve` does not do, and so is not claimed: it enrolls no caller but one. `Server::authority` enrollment is bound
+to a process identity (uid, pid, start time, cgroup). The one operator command that makes one is
+`fastenv issue-watcher-token`, for CCSD's lifecycle watcher, when the file has a `ccsd` section ("The watcher token, as
+implemented"). No other client than an in-process one can be admitted by `fastenv serve` alone. It creates no volume: volumes are created with the
 admission ledger the server owns, and the registry in `volumes.dir` must already hold them. Both are open work, not
 decisions.
 
@@ -3732,6 +3735,51 @@ enrolled. It prepares, attests, binds, presents the type 66 receipt over the soc
 `wrong-incarnation` at `activate`, and a watcher pinned to another peer is `NotEnrolled`. Unit tests in
 `attest_wire.rs` cover the frame decoding refusals. Not run: a grant-tier host, and the `ccsd` daemon, which
 does not start the client yet.
+
+### The watcher token, as implemented
+
+Feature `fastenv-issues-token-to-ccsd`. Code: `crates/fastenv/src/watcher_token.rs`, `socket_grant::watcher_grant`, the
+`ccsd` section of `wire_serve::OperatorConfig` and `fastenv issue-watcher-token` in `main.rs`. Tests:
+`crates/fastenv/tests/watcher_token.rs` and the `wire_serve` unit tests.
+
+The token key lives only in the running server, so a token for another process can only be issued inside it. `fastenv
+serve --wire-config FILE` reads an optional `ccsd` section: `issuer_id` (32 hex), `key_epoch`, `audience`, `domain`,
+`public_key` (130 hex, the uncompressed point `ccsd-ctl receipt-key create` prints), `policy_epoch`, `slots`,
+`resources`, `prepare_ttl_ms` and `watchers`. It becomes `Config::activation`, so the shipped server serves the three
+watcher frames. With the section present, `serve` also opens the operator socket `<state_dir>/operator/operator.sock`
+(mode 0600 in a 0700 directory). It answers one request line and closes:
+`{"principal":"...","pid":N,"ops":[...],"ttl_secs":N}`. `fastenv issue-watcher-token --wire-config FILE --principal P
+--pid N --out FILE [--op OP]... [--ttl-secs N]` is its client. It writes the token to `--out` with mode 0600 in one
+rename, and prints only `token_id` and `expires_ms`.
+
+Decided from canon, 6 November 2026 (the owner delegates technical calls). Each is the most conservative option chapter 9
+supports:
+
+| Choice         | Decision                                                                                                                                                      |
+| -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Process or UID | One named process, never a UID. The gate binds a token to the sending process, so a UID-wide token would be wider than the gate can hold                      |
+| Identity       | fastenv reads the pid's uid, start time and cgroup from `/proc` itself, and enrolls it as a host controller                                                   |
+| Scope          | `attest`, `attest_snapshot` and `present_receipt` only, no other grant field, no delegation. Another op, an empty list or a repeat is `watcher-scope-refused` |
+| Principal      | Only a principal in the operator-owned record `ccsd.watchers` (`watcher-not-recorded`)                                                                        |
+| Receipt issuer | A daemon with no `ccsd` section issues nothing (`no-receipt-issuer`)                                                                                          |
+| Host account   | The target runs as the daemon's uid (`host-account-unauthorized`). A gone pid, or one in the daemon's job cgroup root, is refused (`watcher-process-refused`) |
+| Who may ask    | The daemon's uid, outside the job cgroup root, by `SO_PEERCRED` (`operator-peer-refused`)                                                                     |
+| Lifetime       | The socket grant's: 15 minutes by default, 60 at most (`ttl-invalid` past it). No silent renewal: the operator issues again                                   |
+| Reissue        | Issuing to another process replaces the principal's enrollment, so the earlier process's tokens are refused                                                   |
+
+Evidence, advisory, development host, fixture cgroup host, server in the test process, the shipped `fastenv` binary as
+its own process for the command: `an_operator_issues_a_watcher_token_that_reads_attest_and_nothing_else`,
+`a_wider_scope_is_refused_and_no_token_is_issued`, `a_token_issued_to_another_process_is_refused`,
+`an_unrecorded_principal_or_a_daemon_with_no_receipt_issuer_issues_nothing`,
+`a_workload_of_the_job_cgroup_root_neither_asks_for_nor_receives_a_token` and
+`the_fastenv_command_writes_the_token_private_and_refuses_a_wider_scope`. Defeat run:
+`defeat_run_without_the_scope_check_a_wider_token_admits_a_request_beyond_attest` turns off `watcher_grant`
+(`watcher_token::Defeat::SkipScopeCheck`, debug builds only). The wider token is issued and the gate admits an
+`operation` read, which the undefeated issuer refuses.
+
+Not claimed: the shipped `ccsd --fastenv` binary renewing from a separately running `fastenv serve`. `ccsd` reads its
+token file once at start, so the token must exist before the process it is bound to. A token also ends within 60
+minutes, and `ccsd` never reads the file again. Both are ccsd-side work. No grant-host run.
 
 ### Policy tightening, as implemented
 

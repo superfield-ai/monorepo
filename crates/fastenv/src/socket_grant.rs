@@ -22,8 +22,10 @@
 // the journal carry the token ID, which is a label and not a secret.
 //
 // What this module does not do (see the service-seam "Socket grant" section):
-// it does not terminate a running `exec` when its token is revoked, it has no
-// operator command that issues tokens, and `fastenv serve` does not use it.
+// it does not terminate a running `exec` when its token is revoked. The one
+// operator command that issues a token to another process is CCSD's watcher
+// token (`watcher_token.rs`, `fastenv issue-watcher-token`), and its grant is
+// built only by [`watcher_grant`].
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -229,6 +231,37 @@ pub struct Issued {
     pub token: Token,
     pub token_id: String,
     pub expires_ms: u64,
+}
+
+/// The operations CCSD's lifecycle watcher may hold, and no other (runtime chapter 7: the watcher
+/// "may query fastenv's scoped attestation/snapshot interface without acquiring launch or exec
+/// authority"). All three are read-shaped: they launch, exec, signal and release nothing.
+pub const WATCHER_OPS: [&str; 3] = ["attest", "attest_snapshot", "present_receipt"];
+
+/// A watcher token was asked for with no operation, or with one outside [`WATCHER_OPS`].
+pub const WATCHER_SCOPE_REFUSED: &str = "watcher-scope-refused";
+
+/// The grant of a watcher token: exactly `ops`, each one of [`WATCHER_OPS`], and nothing else. No
+/// deployment, service, image, endpoint, mount, tier, profile or ceiling, and no delegation. The
+/// mutation budget is left unset: `attest` is also the name of a lifecycle mutation in [`MUTATIONS`],
+/// so a zero budget would refuse the watcher's own frame, and the op set already admits nothing
+/// else. An empty list, an
+/// operation outside the three, or a name given twice is refused as [`WATCHER_SCOPE_REFUSED`]: the
+/// operator gets the scope it asked for or no token.
+pub fn watcher_grant(ops: &[String]) -> Result<Grant, Refusal> {
+    if ops.is_empty() {
+        return Err(refuse("ops", WATCHER_SCOPE_REFUSED));
+    }
+    let mut set = BTreeSet::new();
+    for op in ops {
+        if !WATCHER_OPS.contains(&op.as_str()) || !set.insert(op.clone()) {
+            return Err(refuse("ops", WATCHER_SCOPE_REFUSED));
+        }
+    }
+    Ok(Grant {
+        ops: set,
+        ..Grant::default()
+    })
 }
 
 // ---- peers and enrollment ---------------------------------------------------
