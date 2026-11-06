@@ -10,10 +10,11 @@
 //! message type 66, and verified and consumed by fastenv's own verifier at
 //! `activate`. FIXTURE: fastenv's cgroup host is its fixture host, the job
 //! lifecycle requests go to the server in process (`Server::answer`), and the
-//! watcher's clock is the wall clock plus a test offset, so twenty seconds
-//! between renewals pass without waiting. fastenv checks a receipt's lifetime
-//! against the wall clock, so until a test moves the offset the two clocks
-//! agree, and a slow setup cannot expire a receipt that was just issued.
+//! watcher's clock is a test counter started at the wall clock, so twenty
+//! seconds between renewals pass without waiting. The counter catches up with
+//! the wall clock when a session is prepared for binding
+//! (`Wire::session_for`), because fastenv checks a receipt's lifetime against
+//! the wall clock: a slow setup cannot expire a receipt the watcher just issued.
 //! Advisory, development host.
 
 use std::collections::BTreeMap as Map;
@@ -63,8 +64,7 @@ struct Wire {
     server: Arc<wire_server::Server>,
     sock: PathBuf,
     token: String,
-    /// Seconds the test has moved the watcher's clock past the wall clock.
-    offset: Arc<AtomicU64>,
+    time: Arc<AtomicU64>,
     clock: Clock,
     rt: Arc<Runtime>,
     /// The peer string of the real server, as the source reports it.
@@ -162,14 +162,11 @@ fn wire_pinned(tag: &str, pin: Option<&str>) -> Wire {
         let _ = serving.serve(listener);
     });
 
-    // ---- CCSD core and its watcher, on the wall clock plus a test offset ----
-    // fastenv's activate checks the receipt's 15 s lifetime against the wall
-    // clock. A counter frozen here would issue every receipt as of this moment,
-    // so a setup slower than 15 s would expire it before any activate.
+    // ---- CCSD core and its watcher, on a test clock started at the wall clock ----
     let dir = tempfile::tempdir().unwrap();
-    let offset = Arc::new(AtomicU64::new(0));
-    let o = Arc::clone(&offset);
-    let clock: Clock = Arc::new(move || wall() + o.load(Ordering::SeqCst));
+    let time = Arc::new(AtomicU64::new(wall()));
+    let t = Arc::clone(&time);
+    let clock: Clock = Arc::new(move || t.load(Ordering::SeqCst));
     let mut c = Config::new(dir.path(), STORE);
     c.admins = BTreeSet::from([ADMIN]);
     c.responders = BTreeSet::from([RESPONDER]);
@@ -196,7 +193,7 @@ fn wire_pinned(tag: &str, pin: Option<&str>) -> Wire {
         server,
         sock,
         token,
-        offset,
+        time,
         clock,
         rt: Arc::new(rt),
         peer: real_peer,
@@ -214,11 +211,11 @@ fn reason(r: &Value) -> String {
 
 impl Wire {
     fn now(&self) -> u64 {
-        (self.clock)()
+        self.time.load(Ordering::SeqCst)
     }
 
     fn advance(&self, s: u64) {
-        self.offset.fetch_add(s, Ordering::SeqCst);
+        self.time.fetch_add(s, Ordering::SeqCst);
     }
 
     /// A second client on the watcher's token: what presents receipts.
@@ -307,7 +304,17 @@ impl Wire {
 
     /// A CCSD session prepared for the incarnation fastenv prepared, and the
     /// intent the orchestrator holds for it. The intent is never evidence.
+    ///
+    /// The test clock first catches up with the wall clock, never moving back.
+    /// The receipt the watcher binds next is stamped on the test clock, and
+    /// fastenv's activate checks its 15 s lifetime against the wall clock. A
+    /// counter left where `wire()` started it would issue that receipt already
+    /// expired after a setup slower than 15 s (seen under load, 6 November
+    /// 2026). It is still a counter, not the wall clock itself: a clock that
+    /// ticks during a bind can stamp the observation a second after the bind's
+    /// own `now`, which the watcher refuses as stale.
     fn session_for(&self, inc: &IncarnationId) -> ([u8; 16], BindingIntent) {
+        self.time.fetch_max(wall(), Ordering::SeqCst);
         let rec = self
             .server
             .prepared_activation(inc)

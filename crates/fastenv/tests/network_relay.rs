@@ -2024,8 +2024,11 @@ fn an_unsupported_host_or_protocol_is_refused_with_no_fallback() {
 
     // A health path outside the declared scope is refused by name, and the
     // scoped one is the only one ever asked for.
-    let serve = free_port();
-    let listener = TcpListener::bind(localhost(serve)).expect("a job port");
+    // This test binds the job port itself, so it takes the port the kernel
+    // gives it: a port picked free and bound again later can be taken by
+    // another process in between (seen under load, 6 November 2026).
+    let listener = TcpListener::bind("127.0.0.1:0").expect("a job port");
+    let serve = listener.local_addr().expect("the job port").port();
     std::thread::spawn(move || {
         for s in listener.incoming() {
             let Ok(mut s) = s else { continue };
