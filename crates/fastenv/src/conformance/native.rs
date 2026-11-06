@@ -53,8 +53,8 @@ use super::registry_stand_in::{
     job_root_layer, RegistryStandIn, POLICY_REVISION as STAND_IN_POLICY_REVISION,
 };
 use super::{
-    EvidenceTier, FaultControl, Harness, HostInfo, ProviderKind, Report, Subject, VolumeControl,
-    Workload,
+    EvidenceTier, FaultControl, Harness, HostInfo, NetworkControl, ProviderKind, Report, Subject,
+    VolumeControl, Workload,
 };
 use crate::backend::{
     Backend, BackendError, Capabilities, Cursor, Envelope, EventStream, ImageRef, IncarnationId,
@@ -526,6 +526,110 @@ pub struct NativeHarness {
     /// The local authorized registry the server's image admission asks, when
     /// [`NativeHarness::start_with_registry`] started one. It outlives the server.
     registry: Option<RegistryStandIn>,
+    /// The far end of the declared egress endpoint, when the harness configured the relay table.
+    peer: Option<RelayPeer>,
+}
+
+// ---- the relay table and its far end ------------------------------------------------------------
+
+/// The egress endpoint [`NativeHarness::start_with_relay_peer`] declares in the server's relay table.
+pub const PEER_ENDPOINT: &str = "conformance-peer";
+
+/// The loopback port that endpoint is reached on inside the job. It is the job's own network
+/// namespace, so a fixed port is free.
+pub const PEER_JOB_PORT: u16 = 15_601;
+
+/// The relay table entry for a far end listening on host loopback `port`: one `database`-class TCP
+/// endpoint, two connections, the smallest buffers that carry a line.
+pub fn peer_declaration(port: u16) -> crate::relay::Declared {
+    crate::relay::Declared {
+        name: PEER_ENDPOINT.to_owned(),
+        class: crate::relay::Class::Database,
+        protocol: "tcp".to_owned(),
+        listen_port: Some(PEER_JOB_PORT),
+        to: crate::relay::Target::Addr {
+            addr: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            port,
+        },
+        slots: 2,
+        max_buffer_bytes: crate::relay::MIN_BUFFER_BYTES,
+        health_paths: Vec::new(),
+    }
+}
+
+/// A host loopback TCP service the relay table points at. It records every line it is sent and
+/// answers each line that is not itself an answer with `ack-<line>`. Dropping it stops it.
+struct RelayPeer {
+    port: u16,
+    lines: Arc<Mutex<Vec<String>>>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl RelayPeer {
+    fn start() -> io::Result<RelayPeer> {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+        listener.set_nonblocking(true)?;
+        let port = listener.local_addr()?.port();
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (l, st) = (Arc::clone(&lines), Arc::clone(&stop));
+        let thread = std::thread::spawn(move || {
+            while !st.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((conn, _)) => {
+                        let l = Arc::clone(&l);
+                        std::thread::spawn(move || serve_peer(conn, &l));
+                    }
+                    Err(_) => std::thread::sleep(Duration::from_millis(20)),
+                }
+            }
+        });
+        Ok(RelayPeer {
+            port,
+            lines,
+            stop,
+            thread: Some(thread),
+        })
+    }
+}
+
+/// One connection to the far end: record each line, answer each that is not an answer.
+fn serve_peer(conn: std::net::TcpStream, lines: &Mutex<Vec<String>>) {
+    if conn.set_nonblocking(false).is_err()
+        || conn
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .is_err()
+    {
+        return;
+    }
+    let Ok(mut out) = conn.try_clone() else {
+        return;
+    };
+    for line in BufReader::new(conn).lines() {
+        let Ok(line) = line else { return };
+        lines
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(line.clone());
+        if !line.starts_with("ack-") && writeln!(out, "{}", peer_reply(&line)).is_err() {
+            return;
+        }
+    }
+}
+
+fn peer_reply(line: &str) -> String {
+    format!("ack-{line}")
+}
+
+impl Drop for RelayPeer {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
 }
 
 // ---- fault control ------------------------------------------------------------------------------
@@ -747,6 +851,27 @@ impl NativeHarness {
         self.registry.as_ref()
     }
 
+    /// The same as [`NativeHarness::start`], with the server's relay table configured: the harness
+    /// runs a far end on host loopback and adds [`PEER_ENDPOINT`] for it ([`peer_declaration`]) to
+    /// whatever table `opts` names, then serves [`NetworkControl`] so the networking case completes
+    /// a declared path. The job needs `/bin/bash` in its root, so `opts` names the `host_binds`.
+    pub fn start_with_relay_peer(opts: &NativeOptions) -> Result<NativeHarness, NativeRefusal> {
+        let peer = RelayPeer::start().map_err(|e| {
+            NativeRefusal::Server(throwaway::Refusal::Config(format!(
+                "the relay peer could not listen on host loopback: {e}"
+            )))
+        })?;
+        let mut opts = opts.clone();
+        opts.server
+            .integrations
+            .relay
+            .get_or_insert_with(Vec::new)
+            .push(peer_declaration(peer.port));
+        let mut h = Self::build(&opts, None)?;
+        h.peer = Some(peer);
+        Ok(h)
+    }
+
     fn build(
         opts: &NativeOptions,
         faults: Option<NativeFaults>,
@@ -772,6 +897,7 @@ impl NativeHarness {
             faults,
             server,
             registry: None,
+            peer: None,
         })
     }
 
@@ -848,6 +974,9 @@ impl Harness for NativeHarness {
             None => "faults: none injected; cases that need a fault or an effect count are not covered".to_owned(),
             Some(_) => "faults: the journal's own crash and torn-write faults inside the server, then a restart that stops the server as a daemon death and opens a new one on the same root; a lost reply is the harness dropping the server's journaled answer; the effect counted is each job launch at the launcher boundary, by the request in flight, and an exec's command is one such launch".to_owned(),
         });
+        if let Some(p) = &self.peer {
+            m.push(format!("network: the harness declares the relay endpoint {PEER_ENDPOINT} (job loopback port {PEER_JOB_PORT}) to its own far end on host loopback port {}, and reads what that far end was actually sent", p.port));
+        }
         if self.operator_volumes().is_some() {
             m.push("volumes: the harness provisions each volume as the operator and reads the server's own fence record; a contending writer is presented to the server's volume store with its journal as the liveness proof".to_owned());
         }
@@ -863,6 +992,33 @@ impl Harness for NativeHarness {
     }
     fn volumes(&self) -> Option<&dyn VolumeControl> {
         self.operator_volumes().map(|_| self as &dyn VolumeControl)
+    }
+    fn network(&self) -> Option<&dyn NetworkControl> {
+        self.peer.as_ref().map(|_| self as &dyn NetworkControl)
+    }
+}
+
+impl NetworkControl for NativeHarness {
+    fn endpoint(&self) -> String {
+        PEER_ENDPOINT.to_owned()
+    }
+    fn client_argv(&self, token: &str) -> Vec<String> {
+        // bash's own loopback client, so the job needs no tool beyond the shell. The job then
+        // stays running, so the case stops it as it would any service.
+        let script = format!(
+            "exec 3<>/dev/tcp/127.0.0.1/{PEER_JOB_PORT} || exit 1; printf '%s\\n' '{token}' >&3; \
+             IFS= read -r reply <&3 || exit 1; printf '%s\\n' \"$reply\" >&3; exec 3>&-; exec sleep 300"
+        );
+        vec!["/bin/bash".into(), "-c".into(), script]
+    }
+    fn received(&self) -> Vec<String> {
+        self.peer
+            .as_ref()
+            .map(|p| p.lines.lock().unwrap_or_else(|e| e.into_inner()).clone())
+            .unwrap_or_default()
+    }
+    fn reply_to(&self, line: &str) -> String {
+        peer_reply(line)
     }
 }
 

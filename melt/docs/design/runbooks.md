@@ -70,6 +70,10 @@ An upgrade is the ci, stage, prod chain in "Steps every upgrade runbook contains
 
 An operation's run steps are the app's own, named by the app. Validate requires at least one. Each must come after `authorize-operation`, and `verify-operation` must come after every one. On `prod` every step that reaches the host (`MELT_TARGET: host`) must come after `authorize-operation` too, so no step touches a production host before a person approves. On `prod` the gate runs on `role:cutover`, so attesting it needs the cutover scope, and every run step runs on `role:cutover`, the same as every production run step. The exemplar has one run step, `<env>:operate`, with `MELT_TARGET: host`.
 
+Each approval runs its run steps. A person approves an operation each time, so an operation does not resume by record the way the other kinds do. Every attestation of `authorize-operation` carries a fresh random approval id, and the completion record of an operation's run or check step carries the id it ran under. A completion counts only under the approval in force at the gate. A rerun under the same approval is a resume and skips the run steps that finished. A later approval runs every run step again, even when the same runbook ran the same action before. So disabling, enabling, and disabling one user again under three approvals leaves the user disabled. An upgrade and the other kinds keep their resume by record unchanged.
+
+An operation has no per-run variables. `MELT_CMD` is split into words and run with no shell (WORKER-X-006), so nothing fills in an argument at run time. Before each run the operator writes the action's arguments into the runbook itself, such as the user in `app-admin user disable alice`, and a person approves that text at the gate.
+
 The step choices follow the upgrade catalog where they overlap: the same `baseline`, `backup-snapshot`, `image-provenance`, and `verify-postflight` probes, and the same 2-hour baseline life. A kind that overwrites data, `backup-restore` and `recovery`, waits for a person at a gate before it does. `melt runbook emit <name>` prints the exemplar of the kind its name declares. A kind other than an upgrade comes out on `env:dev`.
 
 ## Steps every upgrade runbook contains
@@ -187,7 +191,7 @@ Where `MELT_TARGET: host`, "run `MELT_CMD`" means run it on the target host over
 
 `melt runbook gate <id>` is the operator gate. It exits with code 75 (parked) until an attestation for this digest exists, then exits 0. workctl stops the flow at that step, so nothing downstream runs. Once the attestation is recorded, re-running the flow resumes, because earlier receipts make earlier steps instant.
 
-A flow run is resumable and idempotent. Re-running with the same digest picks up where it stopped.
+A flow run is resumable and idempotent. Re-running with the same digest picks up where it stopped. An operation resumes this way only under the approval it ran under, as "Runbook kinds" says.
 
 ## Where runbook state lives
 
@@ -232,6 +236,6 @@ Not built: `melt runbook preview`, a command that records a hand-followed runboo
 
 `crates/melt-runbook` has the model, the fixed catalog (with the design's receipt lifetimes, 2 or 48 hours), `validate`, the exemplar, the sealed record stores, and the engine behind `melt runbook step`, `gate`, and `attest`. The stores sit behind one trait: `pg::PgStore` in Postgres and `store::FileStore` in a directory. `pg::PgEventSink` and `pg::EpisodesSink` write events to `runbook_events` and `episodes`, and `engine::Tee` writes to both. `melt runbook status` and `validate` are in `melt-cli`. The engine writes an event for every start, end, refusal, rollback, and attestation, each with the operator and an outcome. A step's declared `secrets` reach its command as environment variables named in upper case with dashes as underscores. It uses `serde` and `serde-saphyr` (the YAML parser workctl uses), so the file is parsed by a reviewed library and unknown fields are refused by `deny_unknown_fields`.
 
-Built: the `dev` environment, ordered before `ci`, and the seven runbook kinds of "Runbook kinds", each with the required steps `validate` checks. The kind replaces `allow_production`: only an upgrade or an operation may have a prod step. `melt runbook emit` prints any kind's exemplar. A step with `MELT_TARGET: host` runs over ssh with the host and identity from the node's configuration (`engine::SshTarget`). `crates/melt-runbook/tests/operation.rs` checks the operation rules and runs a host step against an `ssh` stub on `PATH`, never a real host.
+Built: the `dev` environment, ordered before `ci`, and the seven runbook kinds of "Runbook kinds", each with the required steps `validate` checks. The kind replaces `allow_production`: only an upgrade or an operation may have a prod step. `melt runbook emit` prints any kind's exemplar. A step with `MELT_TARGET: host` runs over ssh with the host and identity from the node's configuration (`engine::SshTarget`). `crates/melt-runbook/tests/operation.rs` checks the operation rules and runs a host step against an `ssh` stub on `PATH`, never a real host. It also runs disable, enable, and disable under three approvals and a resume after a failed step under one. `tests/engine.rs` checks that an upgrade still resumes by record after a new cutover approval.
 
 Not built, though the pattern source above describes it: the doc-drift test. `melt runbook preview` and the hand-followed recorder are not built either. `melt new` writes only `runbooks/upgrade.yaml`, not one file per kind.

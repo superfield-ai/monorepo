@@ -728,14 +728,21 @@ admits a second writer and the case fails.
 undeclared egress endpoint, a raw peer address, an undeclared ingress endpoint,
 a readiness probe on no declared health endpoint and an ungranted collector.
 Each must be refused by field and leave no service behind. Every declared
-endpoint must be admitted. Completing a path needs traffic from inside the job,
-so the case then reports `not covered` with the reason. On this host the reason
-is that the server declares no relay table: neither `wire_serve::OperatorConfig`
-nor `throwaway::Integrations` carries one, and a job with no image runs in an
-empty scratch root with no program to open a connection
-(`crates/fastenv/tests/native_network.rs`). The defeat run puts a client that
-drops each spec's network in front of the real server, so an undeclared path is
-admitted and the case fails.
+endpoint must be admitted. Completing a path needs traffic from inside the job
+and a far end whose record can be read, so it runs only against a harness that
+serves `NetworkControl`. `NativeHarness::start_with_relay_peer` (feature
+`fastenv-relay-table-in-config`) runs a far end on host loopback, declares it in
+the server's relay table as the `database`-class endpoint `conformance-peer`
+(job loopback port 15601), and binds the host's `/usr`, `/bin` and libraries so
+the job has `/bin/bash`. The case runs a job granted that endpoint: it sends a
+fresh token through the relay with bash's own `/dev/tcp` client, reads the far
+end's reply and sends it back. The far end's record must hold the token and then
+the reply. Result on this developer host at grant tier: `asserted` for
+`native-worker` (`crates/fastenv/tests/native_network.rs`). Without
+`NetworkControl` the case reports `not covered` with the reason, and with no
+relay table the reason names it. Two defeat runs: the same server with the table
+dropped reports `not covered` again, and a client that drops each spec's network
+in front of the real server admits an undeclared path, so the case fails.
 
 Reconciled per owner confirmation: native nested profile requires recursive
 containment and parent-owned lifetime per the confirmed 23 October 2026 requirement;
@@ -994,7 +1001,7 @@ namespace and no mount itself, and no privilege or rootless policy rule changes.
 **`fastenv serve`.** `fastenv serve --wire-socket PATH --wire-config FILE` also opens the version 1 server
 (`service::bind`, `Server::serve`) on `PATH` (mode 0600), beside the existing fork and exec seam. Without both
 flags nothing changes. `FILE` is the operator's JSON (`wire_serve::OperatorConfig`, unknown fields refused):
-`state_dir`, optional `launcher`, `workspace`, read-only `host_binds`, `worker_max`, and the two integrations:
+`state_dir`, optional `launcher`, `workspace`, read-only `host_binds`, `worker_max`, and three integrations:
 
 - `images`: `cache_dir`, `registry_socket` (the authorized descriptor socket, never guessed), `policy_revision`,
   `principals` (the host controllers and the repositories each may pull) and the expansion bounds. It builds
@@ -1002,6 +1009,11 @@ flags nothing changes. `FILE` is the operator's JSON (`wire_serve::OperatorConfi
   repository is refused before any code runs (the unchanged server paths in "The job's root and volume mounts").
 - `volumes`: `dir`, the operator's volume registry (`Volumes::open`). The fence, the exclusive writer and the
   `grant-revoked` check at `activate` are unchanged.
+- `relay`: the bounded TCP relay table, a list of `relay::Declared` entries (feature
+  `fastenv-relay-table-in-config`). It is loaded whole with `relay::Declarations::load` when the file is read, so a
+  bad table is refused at load with the relay's own refusal name (`operator config: relay: ...`), and an unknown
+  field in an entry is refused too. The server then advertises the table's egress, ingress and health endpoints.
+  Absent, a job has loopback and nothing else, and a spec that names an endpoint is refused by field.
 
 A section the operator did not write is an integration the server refuses as unsupported. `host_binds` has no
 write flag. The daemon refuses to run as host root and refuses to open without a delegated cgroup v2 subtree.
@@ -1061,8 +1073,8 @@ Dropping it stops accepting, writes `cgroup.kill` on that root, removes the cgro
   long for a unix address (`socket-path-too-long`), a delegated cgroup v2 subtree (`no-cgroup-delegation`), the
   workspace build (`launcher-build-failed`), a dynamic build (`launcher-not-static`), and the launcher's own
   `probe` (`no-host-grant`). The host grant for the launcher's path is the operator's step. The helper never makes it.
-- Integrations are `throwaway::Integrations`: read-only `host_binds`, `images`, `volumes` and `worker_max`, as in the
-  operator file. An absent one is refused by the server as unsupported, as under `fastenv serve`. With no admitted
+- Integrations are `throwaway::Integrations`: read-only `host_binds`, `images`, `volumes`, `worker_max` and `relay`,
+  as in the operator file. An absent one is refused by the server as unsupported, as under `fastenv serve`. With no admitted
   image a job's scratch root is empty, so a test that runs `/bin/sh` workloads names `host_binds` such as `/usr`,
   `/bin` and `/lib` (`tests/native_limits.rs`).
 - A job that ends on its own is recorded `Exited` with a lifecycle note when its run cgroup's kernel limit counters

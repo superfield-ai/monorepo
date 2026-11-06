@@ -848,6 +848,24 @@ pub trait VolumeControl {
     fn contend(&self, name: &str, scope: &Scope) -> Result<(), String>;
 }
 
+/// The far end of one declared egress endpoint, for the case
+/// `networking-declared-paths-and-denials`. The relay table is operator
+/// configuration, so the harness declares the endpoint, runs the service it
+/// reaches and reads what that service was actually sent. It never decides an
+/// outcome: the case asks the provider for the path and judges the record.
+pub trait NetworkControl {
+    /// The declared egress endpoint name a spec puts in `network.egress`.
+    fn endpoint(&self) -> String;
+    /// The argv a job runs to complete the path: open the endpoint inside the
+    /// job, send the line `token`, read the far end's reply line and send that
+    /// reply back on the same connection.
+    fn client_argv(&self, token: &str) -> Vec<String>;
+    /// Every line the far end has received, in order, across all connections.
+    fn received(&self) -> Vec<String>;
+    /// The reply line the far end sends for a received `line`.
+    fn reply_to(&self, line: &str) -> String;
+}
+
 pub trait Harness {
     fn subject(&self) -> Subject;
     fn backend(&self) -> &dyn Backend;
@@ -885,6 +903,11 @@ pub trait Harness {
     fn volumes(&self) -> Option<&dyn VolumeControl> {
         None
     }
+    /// The far end of a declared egress endpoint, for a provider whose relay
+    /// table the harness configured.
+    fn network(&self) -> Option<&dyn NetworkControl> {
+        None
+    }
 }
 
 /// What a case sees.
@@ -899,6 +922,7 @@ pub struct Ctx<'a> {
     pub signals: Option<&'a dyn ProviderSignals>,
     pub identity: Option<&'a dyn cases_identity::IdentityControl>,
     pub volumes: Option<&'a dyn VolumeControl>,
+    pub network: Option<&'a dyn NetworkControl>,
     pub method: Vec<String>,
     n: Cell<u32>,
 }
@@ -991,6 +1015,7 @@ fn run_selected(h: &dyn Harness, profile: &str, pick: impl Fn(&str) -> bool) -> 
         signals: h.signals(),
         identity: h.identity(),
         volumes: h.volumes(),
+        network: h.network(),
         method: h.method(),
         n: Cell::new(0),
     };
