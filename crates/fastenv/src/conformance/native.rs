@@ -713,8 +713,10 @@ impl NativeHarness {
         let tag = crate::journal::fresh_uuid().map_err(|e| refuse(format!("uuid: {e}")))?;
         let dir = opts.server.parent.join(format!("reg-{}", &tag[..8]));
         std::fs::create_dir_all(&dir).map_err(|e| refuse(format!("{}: {e}", dir.display())))?;
-        let registry =
+        let mut registry =
             RegistryStandIn::start(&dir).map_err(|e| refuse(format!("registry stand-in: {e}")))?;
+        // The socket, the blobs and the layer cache go with the harness.
+        registry.remove_on_drop(dir.clone());
         let layer = job_root_layer(&REGISTRY_IMAGE_PROGRAMS)
             .map_err(|e| refuse(format!("the job root layer: {e}")))?;
         let digest = registry

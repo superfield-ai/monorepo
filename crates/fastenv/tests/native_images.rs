@@ -57,6 +57,12 @@ fn launcher() -> Launcher {
     }
 }
 
+/// The tests here run one at a time. A grant-tier harness starts principals as processes of their own
+/// through fifos and pipes, and any other fork in this test process at that moment (another harness, or
+/// the `ldd` that `job_root_layer` runs) can inherit those ends, so a principal sees a broken pipe (the
+/// native_conformance "Broken pipe under load" class).
+static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn start() -> Option<NativeHarness> {
     let opts = NativeOptions {
         server: Options {
@@ -126,6 +132,7 @@ fn grant(digests: &[&str]) -> RegistryGrant {
 
 #[test]
 fn the_stand_in_serves_its_pinned_layer_over_the_descriptor_transport_and_refuses_the_rest() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|p| p.into_inner());
     let dir = scratch("si");
     let reg = RegistryStandIn::start(&dir).unwrap();
     let layer = job_root_layer(&REGISTRY_IMAGE_PROGRAMS).unwrap();
@@ -176,6 +183,7 @@ fn the_stand_in_serves_its_pinned_layer_over_the_descriptor_transport_and_refuse
 
 #[test]
 fn the_image_admission_case_passes_against_a_local_authorized_registry_at_grant_tier() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|p| p.into_inner());
     let Some(h) = start() else { return };
     let served = h.authorized_image().expect("the harness names its image");
     assert_eq!(served.repository, REPOSITORY);
@@ -281,6 +289,7 @@ impl IdentityControl for AdmitUnpinned<'_> {
 
 #[test]
 fn defeat_an_unpinned_image_admitted_fails_the_case_against_a_local_authorized_registry() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|p| p.into_inner());
     let Some(h) = start() else { return };
     let served = h.authorized_image().unwrap();
     let d = AdmitUnpinned { h: &h, served };

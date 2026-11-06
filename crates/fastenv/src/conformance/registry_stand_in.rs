@@ -69,9 +69,17 @@ pub struct RegistryStandIn {
     state: Arc<Mutex<State>>,
     stop: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
+    /// A directory removed whole when the stand-in drops ([`RegistryStandIn::remove_on_drop`]).
+    remove: Option<PathBuf>,
 }
 
 impl RegistryStandIn {
+    /// Remove `dir`, and everything under it, when the stand-in drops. Read-only trees in it, such as a
+    /// layer cache's pinned trees, are made writable by their owner first.
+    pub fn remove_on_drop(&mut self, dir: PathBuf) {
+        self.remove = Some(dir);
+    }
+
     /// Start serving on `dir/registry.sock` from `dir/blobs/sha256`. `dir` must be short: a socket
     /// address holds 107 bytes.
     pub fn start(dir: &Path) -> io::Result<RegistryStandIn> {
@@ -116,6 +124,7 @@ impl RegistryStandIn {
             state,
             stop,
             thread: Some(thread),
+            remove: None,
         })
     }
 
@@ -156,6 +165,27 @@ impl Drop for RegistryStandIn {
             let _ = t.join();
         }
         let _ = fs::remove_file(&self.socket);
+        if let Some(dir) = self.remove.take() {
+            make_writable(&dir);
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+}
+
+fn make_writable(p: &Path) {
+    let Ok(m) = fs::symlink_metadata(p) else {
+        return;
+    };
+    if m.is_dir() {
+        let _ = fs::set_permissions(
+            p,
+            fs::Permissions::from_mode(m.permissions().mode() | 0o700),
+        );
+        if let Ok(rd) = fs::read_dir(p) {
+            for e in rd.flatten() {
+                make_writable(&e.path());
+            }
+        }
     }
 }
 
