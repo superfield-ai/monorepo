@@ -1925,17 +1925,25 @@ The gate. `exec` is also a version 0 fork operation, whose rule is that the
 caller owns the named fork. That rule now applies only to version 0 lines. A
 version 1 `exec` is scoped like every other version 1 mutation.
 
-| Case                                                                       | What it asserts                                                                                                                                       |
-| -------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `exec_is_advertised_runs_once_and_reports_the_commands_exit`               | `exec` advertised; the command runs once and its exit code is the result; an empty argv, a NUL byte, an exec limit and a stopped incarnation refused by field, running nothing |
-| `an_exec_runs_in_the_incarnations_cgroup_and_stop_ends_it`                 | The running command's PID is a member of `inc-<incarnation>`; `stop` ends it and the exec is answered                                                 |
-| `a_retried_exec_with_the_same_request_id_returns_the_first_result`         | The same request ID returns the stored result, and `operation` agrees; the command ran once                                                           |
-| `a_lost_exec_reply_is_answered_from_the_journal_and_never_runs_again`      | The caller hangs up before the reply; the retry is answered from the journal; the command ran once                                                    |
-| `a_changed_exec_body_under_the_same_request_id_is_refused`                 | Refused by field `request`; the changed command never ran                                                                                             |
-| `a_restart_mid_exec_reports_unknown_and_never_runs_the_command_again`      | The daemon dies after the command ran and before its result is durable; across two restarts the retry is `unknown` and the command ran once          |
-| `grant_tier_exec_runs_once_and_a_retry_or_a_lost_reply_never_runs_it_again` | Through fastenv-ns: one launch per exec, the exit code reported, a retry and a lost reply launch nothing, a changed body refused                     |
-| `grant_tier_an_exec_interrupted_by_a_restart_is_unknown_and_never_run_again` | Through fastenv-ns: the journal dies before the result; the request is listed as interrupted and answers `unknown` across restarts with one launch   |
-| `grant_tier_the_catalog_exec_cases_pass_against_the_native_server`         | The catalog's duplicate, changed-body, lost-reply, uncertain-exec and death-boundary cases run their bodies against the native server                 |
+| Case                                                                           | What it asserts                                                                                                                                                                |
+| ------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `exec_is_advertised_runs_once_and_reports_the_commands_exit`                   | `exec` advertised; the command runs once and its exit code is the result; an empty argv, a NUL byte, an exec limit and a stopped incarnation refused by field, running nothing |
+| `an_exec_runs_in_the_incarnations_cgroup_and_stop_ends_it`                     | The running command's PID is a member of `inc-<incarnation>`; `stop` ends it and the exec is answered                                                                          |
+| `a_retried_exec_with_the_same_request_id_returns_the_first_result`             | The same request ID returns the stored result, and `operation` agrees; the command ran once                                                                                    |
+| `a_lost_exec_reply_is_answered_from_the_journal_and_never_runs_again`          | The caller hangs up before the reply; the retry is answered from the journal; the command ran once                                                                             |
+| `a_changed_exec_body_under_the_same_request_id_is_refused`                     | Refused by field `request`; the changed command never ran                                                                                                                      |
+| `a_restart_mid_exec_reports_unknown_and_never_runs_the_command_again`          | The daemon dies after the command ran and before its result is durable; across two restarts the retry is `unknown` and the command ran once                                    |
+| `grant_tier_exec_runs_once_and_a_retry_or_a_lost_reply_never_runs_it_again`    | Through fastenv-ns: one launch per exec, the exit code reported, a retry and a lost reply launch nothing, a changed body refused                                               |
+| `grant_tier_an_exec_interrupted_by_a_restart_is_unknown_and_never_run_again`   | Through fastenv-ns: the journal dies before the result; the request is listed as interrupted and answers `unknown` across restarts with one launch                             |
+| `grant_tier_the_catalog_exec_cases_run_their_bodies_against_the_native_server` | The catalog's duplicate, changed-body and lost-reply cases pass against the native server; the uncertain-exec and death-boundary cases reach their bodies                      |
+
+Not claimed. The catalog cases `retry-uncertain-exec-is-never-rerun` and
+`recovery-death-at-every-durable-boundary` do not pass against the native
+server. Their `unknown` and no-second-run checks hold. Their later steps exec
+again on the same incarnation after a restart, and a native job does not
+outlive the server that launched it (`fastenv-job-outlives-preparing-connection`),
+so those steps are refused as `incarnation-state`. Observed on this developer
+host at grant tier, 6 November 2026.
 
 Defeat run: `defeat_run_without_durable_request_verification_a_retried_exec_runs_twice`.
 `wire_server::Defeat::NoDurableRequest` stops presenting the caller's request
