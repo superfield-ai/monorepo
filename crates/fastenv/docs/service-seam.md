@@ -655,33 +655,21 @@ report for that profile is `incomplete`, never `supported`, because four require
 cases have no code (see "Docker backend, as implemented"). Every run is advisory.
 
 `native-service` at grant tier, 6 November 2026 (feature `fastenv-native-service-profile-proven`). The
-`Native` provider ran the catalog at tier `grant` on an unprotected developer host (kernel 6.8.0-147-generic,
-x86_64), with the installed `/usr/local/libexec/fastenv/fastenv-ns` (features `barrier`, `relay`,
-`pinned-root`). The evidence is advisory, never protected-runner proof. The throwaway server advertises
-`native-worker` only, so the `native-service` run reports every positive case `refused, unsupported:
-profile:native-service`, and the `native-worker` run of the same server is the observation of the shared
-bodies (`tests/native_conformance.rs`). Four rows `native-service` requires cannot pass on this host, so the
-profile stays unadvertised and no server claims it:
-
-- `image-admission-at-native-and-ci-backends` is `not covered`: the host has no authorized registry descriptor
-  socket (no installed registry transport is named, and `throwaway::Integrations::images` is unset), so the
-  server's own registry reach, pin, tampered-tree, traversal and expansion refusals are not reachable. The
-  gate's pinned-digest denials ran and held.
-- `networking-declared-paths-and-denials` is `not covered`: neither `wire_serve::OperatorConfig` nor
-  `throwaway::Integrations` carries a relay table, so the server declares no egress, ingress or health
-  endpoint and no path can be completed. The five denials ran and held.
-- `limits-oom-cpu-pids-and-observed-disk` is `not covered`: memory OOM, CPU throttling and pid refusal are
-  asserted, but version 1 reports no job's disk use (`quota::volume::Volumes::observe_usage` is not wired to
-  the snapshot or the event stream), so an observed-disk overshoot cannot be seen.
-- `readiness-health-and-ingress` cannot pass against `Native`: its body asks for the raw ingress
-  `127.0.0.1:19090:9090` and an exec readiness probe, the Docker shape. The `Native` server admits exposure
-  through the relay (`NetworkAdmission::Relay`), so with no relay table it refuses that ingress by field
-  before any side effect. The row's owner, `melt-runtime-fastenv-provider`, has no Native body for it.
-
-`storage-volumes-and-writer-fencing` is `asserted` at grant tier on this host when the server has the volumes
-integration (`tests/native_volumes.rs`). Every other row `native-service` requires is `asserted` or `refusal
-verified` against the same server. Until the four rows above pass on one recorded run, `melt deploy` of a
-`native-service` app stops at preflight with `profile native-service is not proven by fastenv-native`.
+`Native` provider ran every case the catalog requires for `native-service` in one recorded run, at tier
+`grant`, on an unprotected developer host (kernel 6.8.0-147-generic, x86_64), with the installed
+`/usr/local/libexec/fastenv/fastenv-ns` (features `barrier`, `relay`, `pinned-root`). The verdict is
+`supported`: 23 of 23 required cases executed (four refusals verified, nineteen positive cases asserted),
+563 assertions, nothing skipped, not covered, unknown or failed (`tests/native_service_profile.rs`). The
+evidence is advisory developer-host evidence, never protected-runner proof: the subject is not
+`protected`, and the report claims no grant proof. One harness served every integration the cases need on
+one server (`NativeHarness::start_integrated`): fault control, the local registry stand-in, a relay peer,
+a relay ingress and health endpoint, operator volumes, and other principals in processes of their own. The
+four rows the earlier run of the same day could not pass now pass on that run:
+`image-admission-at-native-and-ci-backends`, `networking-declared-paths-and-denials`,
+`limits-oom-cpu-pids-and-observed-disk` and `readiness-health-and-ingress`. The throwaway server started
+with that recorded run as its profile evidence advertises `native-service` beside `native-worker`
+("The native-service profile gate, as implemented"). A run recorded on this host is checked again each
+time a server opens with it, so it holds only on the boot and the launcher it names.
 
 `Grant isolation` is the row `fastenv-defeat-run-i5` owns, and it stays a gap.
 The I-5 and 5a payload denials, the architecture branch, the ordinary-syscall
@@ -735,7 +723,8 @@ now the fencing row.
 Feature `fastenv-native-service-case-bodies-network-and-volumes`
 (`crates/fastenv/src/conformance/cases_network.rs`). Both rows are required by
 the native profiles and `ci-isolated`, and need the profile advertised. The
-throwaway server advertises only `native-worker`, so a `native-service` run
+throwaway server advertises only `native-worker` unless it is named a passing recorded run
+("The native-service profile gate, as implemented"), so a `native-service` run on any other server
 reports both `refused, unsupported: profile:native-service`, never passed.
 
 `storage-volumes-and-writer-fencing`. Volumes are operator configuration, so the
@@ -798,7 +787,7 @@ the ingress from the host. A second job names no ingress and a `tcp` probe of
 the same port: `activate` must report it ready from a plain connect, with no
 path and status 0, and the ingress must not reach it.
 
-The server advertises only `native-worker`, so a `native-service` run still
+A server with no recorded `native-service` run advertises only `native-worker`, so a `native-service` run there still
 reports the row `refused, unsupported: profile:native-service`. The body is
 observed with `conformance::run_case_body`, which runs one row's body without
 the profile gate and is never a `Report` or a profile claim. Result on this
@@ -814,6 +803,42 @@ containment and parent-owned lifetime per the confirmed 23 October 2026 requirem
 sibling services are explicitly distinct and never count as native nesting acceptance.
 Mechanism feasibility is left to the bounded prototype without weakening RL-1
 through RL-9 or payload I-5.
+
+### The native-service profile gate, as implemented
+
+Feature `fastenv-native-service-profile-proven` (`crates/fastenv/src/native_foundation.rs`,
+`throwaway.rs`, `conformance/native.rs`). A server advertises `native-service` only on a recorded `Native`
+run of that profile that passed. Nothing else makes it advertise the profile.
+
+- The run. `NativeHarness::start_integrated` with `Integrated::native_service()` starts one server with
+  every integration the profile's cases need. With the registry and any other integration, the stand-in
+  serves one layer that holds what every case's jobs run: `/bin/sh`, `sleep`, `true`, the networking
+  case's `/bin/bash`, the limits cases' shell tools (`CATALOG_TOOLS`), the host's `python3` and the
+  modules its job server imports, and an empty `/data` for the volumes. A server with its own image
+  admission runs only a digest its registry serves, so the workload's image and the identity cases' jobs
+  use that digest. The server offers `native-service` as a candidate under trial
+  (`throwaway::Hooks::trial_profile`), at start and at every restart, so the catalog runner runs the
+  profile's positive cases there. The method line says so. A trial is not evidence.
+- The gate. `native_foundation::proven_profile(run, launcher)` passes a run only when the profile is one a
+  run can prove (`PROVABLE_PROFILES`, `native-service` only), `Report::validate` finds no overclaim, the
+  verdict is `supported`, every case the catalog requires is present and executed, the fastenv-ns receipt
+  re-verifies on this boot (`conformance::native::admit`), and the receipt names the launcher the server
+  uses. Every other reason is returned by name.
+- The server. `throwaway::Integrations::profile_evidence` names a recorded run (`NativeRun::write_to`).
+  The server checks it with the gate each time it opens and advertises the run's profile only when it
+  passes. A run that does not pass refuses the server by name (`profile-evidence`), so it advertises
+  nothing from it. `fastenv-throwaway --integrations` and a consumer's JSON integrations file take the
+  same field.
+- The consumer check. `native_foundation::accept_profiles(advertised, runs, launcher)` refuses each
+  advertised profile other than `native-worker` that has no passing run in `runs` (`no-run`), and every
+  profile a run cannot prove (`not-provable`). The foundation's own refusal of a server that advertises a
+  downstream profile (`accept`) is unchanged: a foundation pass never publishes one.
+
+Defeat runs (`tests/native_service_profile.rs`). The recorded run with one required case removed is
+refused for that case, and a server named it as evidence does not start. A server offering
+`native-service` with no run is refused `no-run`. A hand-built run with a fixture's results and a forged
+receipt is refused for its verdict and its receipt. A run of `native-agent-proxy`, `native-nested` or
+`ci-isolated` is refused `not-provable`. An absent evidence file refuses the server.
 
 ### Native foundation evidence contract
 
@@ -979,7 +1004,7 @@ so each other principal is a process of its own: `fastenv-line-client`, started 
   digest its registry serves. `crates/fastenv/tests/native_images.rs` runs the case at grant tier, and its
   defeat run rewrites each unpinned image to the served digest and fails the case.
 
-The positive cases need the profile advertised: the server advertises `native-worker` only, so they run
+The positive cases need the profile advertised: a server with no recorded `native-service` run advertises `native-worker` only, so they run
 there and report `refused, unsupported` for `native-service`. `crates/fastenv/tests/native_conformance.rs`
 runs them at grant tier with `FASTENV_THROWAWAY_NS`, and three defeat runs remove one mechanism each (an
 unenrolled principal stays admitted, every grant holds every earlier one, an unpinned image is rewritten to

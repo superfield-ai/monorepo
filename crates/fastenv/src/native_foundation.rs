@@ -28,6 +28,11 @@
 // Status: observation, publication and acceptance are implemented and tested, including the defeat run.
 //         An integration is published as supported only when its configuration is present on the server.
 //         No Native provider run on a grant host exists, so no foundation pass is claimed.
+// Plan: fastenv-native-service-profile-proven
+// Status: the profile-evidence gate (`proven_profile`, `accept_profiles`) is implemented and tested,
+//         with its defeat runs (`tests/native_service_profile.rs`). A server advertises `native-service`
+//         only on a recorded passing run (`throwaway::Integrations::profile_evidence`). The run of
+//         6 November 2026 passed every required case at grant tier on a developer host: advisory.
 // Plan: fastenv-launcher-job-root-and-volume-mounts
 // Status: the pinned tree is chosen as the job's root (`ImageAdmission::job_root`) and `authorized-images`
 //         and `fenced-volumes` are published only when the launcher mounts. The kernel mount is advisory
