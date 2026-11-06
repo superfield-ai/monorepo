@@ -37,7 +37,7 @@
 //!   ADR 0013 step 4 states for the broker's exchange.
 //!
 //! What the verifier exposes: an attacker who holds it can mount an offline
-//! guessing attack on the password, which a password of 32 random bytes
+//! guessing attack on the password, which a long random password
 //! defeats, and can impersonate the server to a client of that role. It
 //! cannot log in as the role. The outcome is therefore `allowed`, not
 //! `allowed_weak_path`: no plaintext reached the peer.
