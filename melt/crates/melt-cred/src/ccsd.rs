@@ -1,6 +1,7 @@
 //! A client for the CCSD `ccsd` daemon: key create, inspect, and sign over its local socket, and the
 //! administrator's vault calls `melt init-host` stores database role passwords with (`VaultInit`,
-//! `VaultImport` for the Postgres broker, `SecretStore` for the lower-security environment opt-in).
+//! `VaultImport` for the Postgres broker, `SecretStore` for the lower-security environment opt-in), and the
+//! SCRAM verifier release that bootstraps a Postgres server without its admin password (`ScramVerifierRelease`).
 //!
 //! Melt links `ccsd-protocol` for the wire format. That crate owns the framing, the message types, the
 //! error codes, and the deterministic CBOR codec. This module owns only the connection: the timeouts,
@@ -203,6 +204,34 @@ impl CcsdClient {
         version(reply, "SecretStore")
     }
 
+    /// Ask for a SCRAM-SHA-256 verifier of the Postgres broker entry `path` (wire type 68, ccsd ADR 0013, "The
+    /// server's own bootstrap"). CCSD decides from this process's kernel UID and its policy, and sends only the
+    /// verifier, `SCRAM-SHA-256$<iterations>:<salt>$<StoredKey>:<ServerKey>`, never the password. Returns the
+    /// verifier and the version of the password it was computed from. The verifier is zeroized on drop.
+    pub fn scram_verifier_release(
+        &mut self,
+        path: &str,
+    ) -> Result<(zeroize::Zeroizing<String>, u64), CcsdError> {
+        match self.call(Message::ScramVerifierRelease {
+            path: path.to_string(),
+        })? {
+            Message::ScramVerifierReleased {
+                path: got,
+                version,
+                verifier,
+            } if got == path => {
+                let text = std::str::from_utf8(verifier.expose())
+                    .ok()
+                    .filter(|v| v.starts_with("SCRAM-SHA-256$"))
+                    .ok_or_else(|| protocol("the verifier is not a SCRAM-SHA-256 verifier"))?;
+                Ok((zeroize::Zeroizing::new(text.to_string()), version))
+            }
+            _ => Err(protocol(
+                "ScramVerifierRelease did not get its ScramVerifierReleased",
+            )),
+        }
+    }
+
     fn call(&mut self, message: Message) -> Result<Message, CcsdError> {
         let result = self.exchange(message);
         if result.is_err() {
@@ -325,6 +354,17 @@ mod tests {
             u32::from_be_bytes(frame[..4].try_into().unwrap()) as usize,
             expected.len()
         );
+    }
+
+    /// The verifier request is ccsd wire type 68 with the path alone: nothing in it names this process.
+    #[test]
+    fn golden_scram_verifier_release_is_type_68_with_the_path_alone() {
+        let frame = request(rid(), Message::ScramVerifierRelease { path: "/p".into() }).encode();
+        // array(4), 1, uint 68, bytes(16) request ID, array(1) [text(2) "/p"]
+        let mut expected = vec![0x84, 0x01, 0x18, 0x44, 0x50];
+        expected.extend(0u8..16);
+        expected.extend([0x81, 0x62, b'/', b'p']);
+        assert_eq!(&frame[4..], &expected[..]);
     }
 
     #[test]

@@ -32,6 +32,17 @@ impl ProbeTarget for Container {
     ) -> Result<(), Error> {
         Container::postgres_ready(self, port, user, database, password, timeout)
     }
+
+    fn postgres_broker_ready(
+        &self,
+        endpoint: &std::path::Path,
+        socket: u16,
+        user: &str,
+        database: &str,
+        timeout: Duration,
+    ) -> Result<(), Error> {
+        Container::postgres_broker_ready(self, endpoint, socket, user, database, timeout)
+    }
 }
 
 /// One probe attempt against a container of this launcher. `Err` carries the reason it failed.

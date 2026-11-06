@@ -76,6 +76,11 @@ pub enum Action {
     /// refusal. `detail` is the hash of the connection descriptor: secret
     /// path, destination, database, role, client UID and connection id.
     DbConnect = 25,
+    /// A SCRAM-SHA-256 verifier of a Postgres broker's role password sent to
+    /// the authorized peer, or the refusal (ADR 0013, "The server's own
+    /// bootstrap"). `detail` is the digest of the secret's name, never the
+    /// password or the verifier.
+    ScramVerifierRelease = 26,
 }
 
 /// Outcome codes. Values above 100 are refusals with a reason.

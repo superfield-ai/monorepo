@@ -361,6 +361,8 @@ pub(crate) fn policy_for(spec: &ServiceSpec, l: &Layout) -> Policy {
         Probe::Http { port, .. } | Probe::Tcp { port } | Probe::Postgres { port, .. } => {
             ports.push(*port)
         }
+        // The broker probe dials a host socket from the supervisor, not from the workload: no port to open.
+        Probe::PostgresBroker { .. } => {}
     }
     ports.sort_unstable();
     ports.dedup();

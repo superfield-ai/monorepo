@@ -24,6 +24,16 @@ pub enum Probe {
         password: String,
         password_file: String,
     },
+    /// A real Postgres login as `user` to `database` through the role's CCSD Postgres broker, which listens at
+    /// `<endpoint>/.s.PGSQL.<socket>` on the host and holds the password itself (ccsd ADR 0013). The probe holds no
+    /// password and reads no file. The broker logs in to the server upstream, so a server that still starts up is
+    /// refused there and the probe is not healthy (feature `melt-postgres-admin-password-via-ccsd`).
+    PostgresBroker {
+        endpoint: std::path::PathBuf,
+        socket: u16,
+        user: String,
+        database: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -85,6 +95,16 @@ pub trait ProbeTarget {
         password: &str,
         timeout: Duration,
     ) -> Result<(), Self::Error>;
+    /// A real Postgres login through the CCSD broker at `<endpoint>/.s.PGSQL.<socket>`, with no password: the
+    /// broker authenticates upstream. The socket is on the host, so this is not made inside the container.
+    fn postgres_broker_ready(
+        &self,
+        endpoint: &std::path::Path,
+        socket: u16,
+        user: &str,
+        database: &str,
+        timeout: Duration,
+    ) -> Result<(), Self::Error>;
 }
 
 /// One probe attempt. `Err` carries the reason it failed.
@@ -106,6 +126,14 @@ pub fn probe_once<T: ProbeTarget>(c: &T, check: &HealthCheck) -> Result<(), Stri
             ..
         } => c
             .postgres_ready(*port, user, database, password, check.timeout)
+            .map_err(|e| e.to_string()),
+        Probe::PostgresBroker {
+            endpoint,
+            socket,
+            user,
+            database,
+        } => c
+            .postgres_broker_ready(endpoint, *socket, user, database, check.timeout)
             .map_err(|e| e.to_string()),
     }
 }
@@ -236,6 +264,23 @@ mod tests {
                 Err("57P03".into())
             }
         }
+        fn postgres_broker_ready(
+            &self,
+            endpoint: &std::path::Path,
+            socket: u16,
+            _: &str,
+            _: &str,
+            _: std::time::Duration,
+        ) -> Result<(), String> {
+            if self.pg_ok {
+                Ok(())
+            } else {
+                Err(format!(
+                    "broker {}/.s.PGSQL.{socket}: 57P03",
+                    endpoint.display()
+                ))
+            }
+        }
     }
 
     #[test]
@@ -268,5 +313,20 @@ mod tests {
         };
         assert_eq!(probe_once(&t(500, false, true), &pg), Ok(()));
         assert_eq!(probe_once(&t(200, true, false), &pg).unwrap_err(), "57P03");
+        // Through the admin role's CCSD broker: no password in the probe, and the broker's answer decides.
+        let broker = HealthCheck {
+            probe: Probe::PostgresBroker {
+                endpoint: "/srv/pg-admin".into(),
+                socket: 6551,
+                user: "postgres".into(),
+                database: "postgres".into(),
+            },
+            ..pg
+        };
+        assert_eq!(probe_once(&t(500, false, true), &broker), Ok(()));
+        assert_eq!(
+            probe_once(&t(200, true, false), &broker).unwrap_err(),
+            "broker /srv/pg-admin/.s.PGSQL.6551: 57P03"
+        );
     }
 }

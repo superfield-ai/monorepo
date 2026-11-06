@@ -70,6 +70,8 @@ mod operator_ops;
 mod provider_ops;
 #[path = "proxy_ops.rs"]
 mod proxy_ops;
+#[path = "scram_verifier.rs"]
+mod scram_verifier;
 #[path = "static_secret.rs"]
 mod static_secret;
 pub use custody::{
@@ -90,6 +92,7 @@ pub use proxy_ops::{
     request_hash, ProxyAuthorization, ProxyFault, ProxyRequest, MAX_PROXY_USES,
     SOURCE_HEALTH_MAX_AGE_SECS, STREAM_REAUTH_SECS,
 };
+pub use scram_verifier::ReleasedVerifier;
 pub use static_secret::{
     release_refusal_reason, secret_name_digest, ReleasedSecret, STATIC_RELEASE_PROVIDER,
 };
@@ -173,6 +176,10 @@ pub struct Config {
     /// Test-only: release a static secret without the typed policy check.
     #[cfg(test)]
     pub(crate) defeat_release_policy: bool,
+    /// Test-only: release a SCRAM verifier without the typed policy check and
+    /// its explicit opt-in.
+    #[cfg(test)]
+    pub(crate) defeat_verifier_policy: bool,
     /// Test-only: set a static secret as a workload environment variable
     /// without the typed policy check and its explicit opt-in.
     #[cfg(test)]
@@ -226,6 +233,8 @@ impl Config {
             defeat_renewal: false,
             #[cfg(test)]
             defeat_release_policy: false,
+            #[cfg(test)]
+            defeat_verifier_policy: false,
             #[cfg(test)]
             defeat_env_policy: false,
             #[cfg(test)]

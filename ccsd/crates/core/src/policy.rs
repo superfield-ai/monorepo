@@ -94,6 +94,12 @@ pub enum DeliveryMode {
     /// other mode, an unbounded `delivery_modes` never admits it: the
     /// effective constraints must name it (see [`names_environment`]).
     Environment = 4,
+    /// Core sends the authorized peer a SCRAM-SHA-256 verifier of a Postgres
+    /// broker's role password, never the password, so `initdb` stores it as
+    /// the role's password (ADR 0013, "The server's own bootstrap"). Like
+    /// `Environment`, an unbounded `delivery_modes` never admits it: the
+    /// effective constraints must name it (see [`names_scram_verifier`]).
+    ScramVerifier = 5,
 }
 
 /// Whether effective constraints name the environment delivery mode
@@ -103,6 +109,15 @@ pub fn names_environment(c: &Constraints) -> bool {
     c.delivery_modes
         .as_ref()
         .is_some_and(|m| m.contains(&DeliveryMode::Environment))
+}
+
+/// Whether effective constraints name the SCRAM verifier delivery mode
+/// explicitly. A rule that leaves `delivery_modes` unbounded, or that names
+/// only other modes, does not grant a verifier release.
+pub fn names_scram_verifier(c: &Constraints) -> bool {
+    c.delivery_modes
+        .as_ref()
+        .is_some_and(|m| m.contains(&DeliveryMode::ScramVerifier))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -718,6 +733,7 @@ fn decode_constraints(r: &mut Fields<'_>) -> Result<Constraints, PolicyError> {
         2 => Ok(DeliveryMode::CcsdProxy),
         3 => Ok(DeliveryMode::SocketRelease),
         4 => Ok(DeliveryMode::Environment),
+        5 => Ok(DeliveryMode::ScramVerifier),
         _ => Err(PolicyError::UnknownTag),
     })?;
     let min_assurance =
