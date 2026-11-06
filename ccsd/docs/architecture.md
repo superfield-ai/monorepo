@@ -113,6 +113,25 @@ Rules, each deduced from the canon cited and each tested in `daemon_runtime.rs` 
 
 Development-host evidence only, with one UID: the test process is administrator, responder, principal and workload, and the broker runs as the same UID. Core still decides every message from the socket's kernel peer UID.
 
+### The operator's command
+
+Since 6 November 2026 (`ccsd-operator-cli`) the `ccsd-ctl` binary runs the two operator steps of a broker deployment: it applies a policy file and binds a broker session for a named workload. Code: `ccsd/crates/core/src/bin/ccsd-ctl.rs`, `Runtime::operator_bind_session` in `ccsd/crates/core/src/operator_ops.rs`. Evidence: `ccsd/crates/core/tests/operator_cli.rs`, which runs the real `ccsd-ctl` against the real `ccsd` binary.
+
+```text
+ccsd-ctl policy check FILE
+ccsd-ctl --socket PATH policy apply FILE
+ccsd-ctl --socket PATH session bind --workload NAME --uid UID --path VAULT_PATH
+    --destination HOST:PORT --digest sha256:HEX64 [--scope SCOPE ...] [--tier N] [--lifetime-secs SECS]
+```
+
+1. **The operator's own identity.** The command talks only to core's socket, and core decides from the socket's kernel peer UID. No flag names the caller. `policy apply` sends `PolicyApply`, and `session bind` sends `OperatorSessionBind` (wire type 65). Core takes both only from an `--admin` UID.
+2. **An unauthorized caller is refused by name.** A caller that is not an `--admin` gets `RuntimeRefused` `Unauthorized`, and the refusal of a bind is audited under the caller's UID with nothing prepared. A caller that is not an `--allow-uid` gets the socket's `Unauthorized` frame. `ccsd-ctl` exits 1 and names the caller's UID and user name, and the flag that would admit it. The defeat run skips core's administrator check (`Config::defeat_operator_admin`, feature `test-defeat-operator-admin`, a dev-dependency only), and a non-administrator then binds a session for another UID.
+3. **The session's principal is the workload, never the caller.** `OperatorSessionBind` carries the workload's UID, and core prepares and binds the session under that UID. Typed policy is evaluated for that UID, as for its own `SessionPrepare`, so an administrator binds only what policy already grants it. The delivery mode is always `ccsd-proxy`, the assurance 0, and the lifetime at most 60 seconds. The audit holds the owner's prepare and bind records and one more `SessionBind` record under the administrator's UID.
+4. **The binding evidence is the administrator's statement.** No lifecycle watcher observed the workload. The service ID is derived from `--workload` (SHA-256 over `ccsd-operator-workload-v1\0` and the name, first 16 bytes), the incarnation and nonce are fresh from the OS CSPRNG, and the digest is the image digest the administrator names. The 64-zero placeholder digest is refused. The command prints `--session-id HEX --incarnation-id HEX`, the `ccsd-pg-broker` flags that name the session.
+5. **The policy authoring file is JSON.** ADR 0004 names a restricted YAML document compiled by the CLI. The file `ccsd-ctl` reads is JSON, the flow subset of YAML, parsed by serde with unknown and duplicate fields refused. A repeated set member, a policy epoch of 0, and any policy core would refuse are refused before a socket is opened. The policy mode is always development, and monitoring sources are not in the file. A block-style YAML compiler, signed policy bundles and a semantic diff before applying are not built. Only the `ccsd-ctl` binary parses JSON: no daemon path does.
+
+Not built: renewing a bound session (it lasts at most 60 seconds), a command for any other control message, and core, broker and workload as three accounts in CI.
+
 ### Implemented runtime subset and its refusal matrix
 
 Library only on 25 October 2026: `ccsd-core` had no wire message for any of this. On 27 October 2026 a prototype control wire (message types 32 to 57) and a proxy transport were added, served only when a `Runtime` is attached to the daemon. Since 6 November 2026 the shipped `ccsd` binary attaches one when it is started with `--store`, and none without (see "The daemon's runtime configuration" below). See the 27 October and 6 November notes in [plan.md](plan.md). Code is in `ccsd/crates/core/src/` (`policy.rs`, `journal.rs`, `latch.rs`, `audit.rs`, `runtime.rs`, for custody `seal.rs`, `vault.rs`, `custody.rs`, for the provider contract `provider.rs`, `provider_ops.rs`, for the execution proxy `proxy_ops.rs`, `broker.rs`, and for leak monitoring `log_source.rs`, `monitor.rs`, `monitor_ops.rs`, with the request parser in `ccsd/crates/protocol/src/request.rs` and the detector in `ccsd/crates/scanner/src/`). It is development-host evidence only. Nothing here is a P7/P9 hardened claim, and the ADR 0010 validation list is only partly covered (see the ADR's implementation status).

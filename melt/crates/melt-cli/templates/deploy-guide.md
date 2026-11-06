@@ -42,13 +42,42 @@ A database password always comes from CCSD, Superfield's credential manager. No 
    melt deploy deploy/database.yaml
    ```
 
-3. Start CCSD with a store, with your UID as its administrator and the broker's UID as the Postgres broker of provider `melt-pg`. Apply a CCSD policy that allows the workloads' UID action `Authorize`, delivery `ccsd-proxy`, tier 1, the upstream `127.0.0.1:5432` and the paths `/melt/db/postgres` and `/melt/db/app_rw`.
+3. Start CCSD with a store, with your UID as its administrator and the broker's UID as the Postgres broker of provider `melt-pg`. Keep it running. It prints `created store ... with store id HEX`. Later starts open the same store with `--store-id HEX` in place of `--create-store`.
 
    ```sh
    ccsd --socket /var/lib/ccsd/__NAME__/core.sock --allow-uid "$(id -u)" --allow-uid BROKER_UID \
      --allow-uid 65532 --store /var/lib/ccsd/__NAME__/store --create-store --admin "$(id -u)" \
      --pg-broker BROKER_UID=melt-pg
    ```
+
+   Then write the CCSD policy and apply it with `ccsd-ctl`, as yourself. Put the store ID CCSD printed in place of `STORE_ID`. The policy lets the workloads' UID reach the paths `/melt/db/postgres` and `/melt/db/app_rw` through a broker, at tier 1, to the upstream `127.0.0.1:5432`, for sessions of at most 60 seconds. CCSD takes it only from its administrator. It refuses anyone else and names their UID.
+
+   ```sh
+   cat > /var/lib/ccsd/__NAME__/policy.json <<'EOF'
+   {
+     "store_id": "STORE_ID",
+     "policy_epoch": 1,
+     "roster_epoch": 1,
+     "rules": [
+       {
+         "id": "melt-db",
+         "kind": "allow",
+         "actions": ["authorize"],
+         "uids": [65532],
+         "paths": ["/melt/db/postgres", "/melt/db/app_rw"],
+         "tiers": [1],
+         "max_local_lifetime_secs": 60,
+         "scopes": ["connect"],
+         "destinations": ["127.0.0.1:5432"],
+         "delivery_modes": ["ccsd-proxy"]
+       }
+     ]
+   }
+   EOF
+   ccsd-ctl --socket /var/lib/ccsd/__NAME__/core.sock policy apply /var/lib/ccsd/__NAME__/policy.json
+   ```
+
+   A later policy change raises `policy_epoch`. CCSD refuses the same or a lower epoch.
 
 4. Run `melt init-host` against that database. It is a host command, not a step of a spec. It reads the admin password from standard input, creates the application roles and databases, and stores every role password in CCSD for the workloads' UID, the admin's included. It writes one file under `--out`, the KMS key `kms/master.keys`, which is a key and not a password. `--generate` prints a new recovery phrase. Store it offline. It is the only way to derive the same secrets again.
 
@@ -57,7 +86,22 @@ A database password always comes from CCSD, Superfield's credential manager. No 
      --ccsd-socket /var/lib/ccsd/__NAME__/core.sock --owner-uid 65532 --generate
    ```
 
-5. Start one `ccsd-pg-broker` for each workload with a `database` block, as the broker's UID, on the endpoint the block names: `seed` with `--role postgres --path /melt/db/postgres`, and `server` with `--role app_rw --path /melt/db/app_rw`. Each needs a CCSD session bound for its workload.
+5. Bind a CCSD session for each workload with a `database` block, then start its `ccsd-pg-broker` on the endpoint the block names. `ccsd-ctl session bind` runs as you, the administrator. The session's principal is the workload's UID, 65532, and CCSD checks the policy for that UID. `--digest` is the image digest you copied into `deploy/deploy.yaml` for that workload. The command prints the broker's `--session-id` and `--incarnation-id` flags. Run each broker as the broker's UID, with its `--socket-dir` already created and owned by that UID.
+
+   ```sh
+   sock=/var/lib/ccsd/__NAME__/core.sock
+   seed=$(ccsd-ctl --socket "$sock" session bind --workload seed --uid 65532 --path /melt/db/postgres \
+     --destination 127.0.0.1:5432 --scope connect --digest sha256:MIGRATE_DIGEST)
+   ccsd-pg-broker --core-socket "$sock" --broker-uid BROKER_UID $seed \
+     --socket-dir /var/lib/ccsd/__NAME__/pg/seed --socket-number 5432 --upstream 127.0.0.1:5432 \
+     --path /melt/db/postgres --database superfield_app --role postgres --scope connect &
+
+   server=$(ccsd-ctl --socket "$sock" session bind --workload server --uid 65532 --path /melt/db/app_rw \
+     --destination 127.0.0.1:5432 --scope connect --digest sha256:SERVER_DIGEST)
+   ccsd-pg-broker --core-socket "$sock" --broker-uid BROKER_UID $server \
+     --socket-dir /var/lib/ccsd/__NAME__/pg/server --socket-number 5432 --upstream 127.0.0.1:5432 \
+     --path /melt/db/app_rw --database superfield_app --role app_rw --scope connect &
+   ```
 
 6. Write the worker's API credential to `/etc/__NAME__/worker.cred`, mode 0600. How the server issues it is the app's own choice.
 
@@ -76,7 +120,8 @@ A `database` block may name `credentials: ccsd-env-lower-security`, with `host` 
 
 ## Limits
 
-- Steps 3 and 5 have no command of their own yet. CCSD has no command-line tool that applies a policy or binds a session, and its daemon does not start or supervise a broker. A bound CCSD session lasts at most 60 seconds unless something renews it, and nothing renews it until CCSD's lifecycle watcher does. Until then a broker serves its workload for that long only.
+- CCSD's daemon does not start or supervise a broker, so step 5 starts each one by hand. A bound CCSD session lasts at most 60 seconds unless something renews it, and nothing renews it until CCSD's lifecycle watcher does. Until then a broker serves its workload for that long only, and step 5 is repeated for each run.
+- `ccsd-ctl session bind` states the workload's image digest. No lifecycle watcher observed the workload, so CCSD trusts the administrator's statement.
 
 - Every workload is on the host network, and every address is 127.0.0.1. `melt deploy` does not yet name a bridge network and its peers.
 - The release runs on one host. Two instances on separate hosts need more than `melt deploy` has today.
