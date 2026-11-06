@@ -23,7 +23,7 @@ The source of each candidate was read before the choice.
 
 `Connection` is one blocking TCP connection. Each call writes the codec's messages to the socket. It then reads backend messages until the server is ready again.
 
-- **Connect.** The socket dials with one deadline shared by every resolved address. The read and write timeouts come from `ConnectOptions`. The startup message names the user, the database, and `client_encoding` UTF8. When `ConnectOptions::statement_timeout` is set, it also sends `statement_timeout` in milliseconds, so a statement over it fails with SQLSTATE 57014 and the connection stays usable. Keep it below the read timeout, so the named error arrives before the client's bare `EAGAIN`.
+- **Connect.** A host that is an absolute path dials the local socket `<host>/.s.PGSQL.<port>` ("Connection settings"). Otherwise the socket dials with one deadline shared by every resolved address. The read and write timeouts come from `ConnectOptions`. The startup message names the user, the database, and `client_encoding` UTF8. When `ConnectOptions::statement_timeout` is set, it also sends `statement_timeout` in milliseconds, so a statement over it fails with SQLSTATE 57014 and the connection stays usable. Keep it below the read timeout, so the named error arrives before the client's bare `EAGAIN`.
 - **Authenticate.** SCRAM-SHA-256 is the only method. The codec's `ScramSha256` builds each message and checks the server's proof. Its nonce comes from `rand`'s thread generator, which `getrandom` seeds. `melt-pg` sends no channel binding, so the gs2 header is `n`. A server that skips the proof is refused. A server that asks for cleartext or MD5 is refused.
 - **Query.** `query` sends Parse, Bind, Describe, Execute, and Sync in one write. The server infers each parameter's type. Each parameter travels as text. Each result column comes back as text. A result is `Rows`: column names, rows of optional strings, and the command tag.
 - **Batch.** `batch_execute` sends one simple query with no parameters. It returns the last statement's result. It is for migrations and setup. A `COMMIT` that the server turned into `ROLLBACK` is an error.
@@ -38,11 +38,19 @@ The source of each candidate was read before the choice.
 
 `ConnectOptions::from_config` (`crates/melt-pg/src/config.rs`) builds the options from a `melt_core::Config`. `melt migrate` uses it. An application command that opens the same database uses it too, so the keys and their rules live in one place. `melt_pg::CONFIG_KEYS` lists the keys.
 
-- `MELT_DB_HOST`, `MELT_DB_PORT`, `MELT_DB_USER`, `MELT_DB_NAME`: required. A missing key is refused by name, in this order. An empty value counts as missing. A port that is not a number is refused.
-- `MELT_DB_PASSWORD`: the password, required unless `MELT_DB_PASSWORD_FILE` is set.
-- `MELT_DB_PASSWORD_FILE`: a file that holds the password. It wins over `MELT_DB_PASSWORD`. The password is the file's first line, as `initdb --pwfile` reads it. An unreadable file or one with no password is an error, never a fall back to `MELT_DB_PASSWORD`. It is the `_FILE` form a deploy job uses (`docs/design/new.md`).
+A database password always comes from a credential manager, and CCSD is Superfield's own (owner decisions of 6 November 2026, `docs/decisions.md`). A broker is the default. `MELT_DB_CREDENTIALS` picks the mode, and `melt_pg::CredentialMode` reads it.
 
-The constructor leaves `timeout` and `statement_timeout` unset. The caller sets them. `melt migrate` sets a 30 second socket timeout.
+- **`ccsd-broker`, the default.** It applies when `MELT_DB_CREDENTIALS` is unset or names it. `MELT_DB_HOST` is the CCSD Postgres broker's socket directory, an absolute path, and `MELT_DB_PORT` is the number in its socket name, so the client dials `<MELT_DB_HOST>/.s.PGSQL.<MELT_DB_PORT>` as libpq reads `host=<dir> port=<n>` (ccsd ADR 0013). The options hold no password. The broker asks CCSD core for every connection and authenticates to Postgres itself. A host that is not an absolute path is refused, because it would reach Postgres with no credential manager. `MELT_DB_PASSWORD` is refused by name.
+- **`ccsd-env-lower-security`, the opt-in.** CCSD sets `MELT_DB_PASSWORD` in the workload's environment at activation (ccsd ADR 0012, "Environment delivery"). The options carry it, and the client runs SCRAM-SHA-256 with it over TCP or a local socket. It is lower security: the workload holds the password, and local denial cannot recall a copy. The mode's name says so, and `CredentialMode::is_lower_security` and `describe` report it. A missing `MELT_DB_PASSWORD` is refused by name.
+- `MELT_DB_PASSWORD_FILE` is refused by name in both modes, even when empty. A password never comes from a file or a mount.
+- `MELT_DB_HOST`, `MELT_DB_PORT`, `MELT_DB_USER`, `MELT_DB_NAME`: required. A missing key is refused by name, in this order. An empty value counts as missing. A port that is not a number is refused. An unknown `MELT_DB_CREDENTIALS` is refused by name.
+- `ConnectOptions::from_config_with_defaults` takes the caller's defaults for `MELT_DB_USER` and `MELT_DB_NAME` (`DbDefaults`). A default applies only when the key is unset or empty. Nothing defaults the host, the port or the password.
+
+No error names a password value, and `ConnectOptions`' `Debug` shows the password as redacted. The constructor leaves `timeout` and `statement_timeout` unset. The caller sets them. `melt migrate` sets a 30 second socket timeout.
+
+**The local socket.** A host that starts with `/` is a socket directory. The socket's file descriptor is carried in the same stream handle as TCP, because `read`, `write`, `peek` and the timeouts are the same system calls on a Unix stream socket. `TCP_NODELAY` is never set on it. TLS on a local socket is refused before any connection. With no password, the client expects the endpoint to answer the startup with `AuthenticationOk`, which is what the broker does. A request for any password is refused, and nothing is sent. With a password, a local socket keeps the SCRAM rule below.
+
+**Not yet.** A `melt deploy` that gives a workload the broker's endpoint or the opt-in (`melt-deploy-db-password-via-lease`). Until it lands, the `melt new` deploy scaffold still names `MELT_DB_PASSWORD_FILE`, and its seed job is refused by name.
 
 ## TLS
 
