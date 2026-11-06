@@ -612,6 +612,20 @@ impl<S: LifecycleSource> Watcher<S> {
         rt.authorize_use(uid, id, live).map_err(UseFault::Runtime)
     }
 
+    /// Every session this watcher bound and still tracks, with its principal.
+    pub fn bound_sessions(&self) -> Vec<([u8; 16], u32)> {
+        let st = self.state.lock().unwrap();
+        st.bound.iter().map(|(id, b)| (*id, b.uid)).collect()
+    }
+
+    /// Stops tracking a session for good. Neither [`Self::authorize_use`] nor
+    /// [`Self::renew`] serves it again (`NotBound`), and nothing rebinds it:
+    /// a bind is single use in core. Called when the session's incarnation
+    /// ended or core refused its renewal for a reason that never lifts.
+    pub fn forget(&self, id: &[u8; 16]) {
+        self.state.lock().unwrap().bound.remove(id);
+    }
+
     /// Renews a bound session on the same fresh observation.
     pub fn renew(&self, rt: &Runtime, uid: u32, id: [u8; 16]) -> Result<Renewal, UseFault> {
         let (live, b) = self.check(uid, &id)?;
