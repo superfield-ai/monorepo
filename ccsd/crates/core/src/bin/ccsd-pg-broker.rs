@@ -7,7 +7,14 @@
 //!     --socket-dir DIR --socket-number N --upstream HOST:PORT
 //!     --path VAULT_PATH --database NAME --role NAME
 //!     [--scope SCOPE ...] [--handshake-timeout-ms MS] [--core-timeout-ms MS]
+//!     [--upstream-tls-ca PEM_FILE --upstream-tls-name NAME
+//!      [--channel-binding prefer|require]]
 //! ```
+//!
+//! With `--upstream-tls-ca` and `--upstream-tls-name` the broker reaches the
+//! upstream over TLS, trusting only the certificates in the PEM file and
+//! requiring a server certificate valid for the name. Without them the
+//! upstream must be a loopback address. Channel binding defaults to `prefer`.
 //!
 //! Run it as the broker UID core is configured with for this provider
 //! identity (`runtime::Config::brokers`). It refuses to start when its real or
@@ -27,13 +34,14 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
-use ccsd_core::pg_broker::{PgBroker, PgBrokerConfig, WireCore};
+use ccsd_core::pg_broker::{ChannelBindingMode, PgBroker, PgBrokerConfig, UpstreamTls, WireCore};
 use tokio::signal::unix::{signal, SignalKind};
 
 const USAGE: &str = "usage: ccsd-pg-broker --core-socket PATH --broker-uid UID \
 --session-id HEX32 --incarnation-id HEX32 --socket-dir DIR --socket-number N \
 --upstream HOST:PORT --path VAULT_PATH --database NAME --role NAME \
-[--scope SCOPE ...] [--handshake-timeout-ms MS] [--core-timeout-ms MS]";
+[--scope SCOPE ...] [--handshake-timeout-ms MS] [--core-timeout-ms MS] \
+[--upstream-tls-ca PEM_FILE --upstream-tls-name NAME [--channel-binding prefer|require]]";
 
 struct Args {
     broker_uid: u32,
@@ -60,6 +68,49 @@ fn millis(name: &str, v: &str) -> Result<Duration, String> {
     }
 }
 
+/// The trusted roots: every certificate in a PEM file, and at least one.
+fn roots_from(path: &str) -> Result<rustls::RootCertStore, String> {
+    use rustls::pki_types::pem::PemObject;
+    use rustls::pki_types::CertificateDer;
+    let mut roots = rustls::RootCertStore::empty();
+    for cert in CertificateDer::pem_file_iter(path)
+        .map_err(|e| format!("--upstream-tls-ca {path:?}: {e}"))?
+    {
+        let cert = cert.map_err(|e| format!("--upstream-tls-ca {path:?}: {e}"))?;
+        roots
+            .add(cert)
+            .map_err(|e| format!("--upstream-tls-ca {path:?}: {e}"))?;
+    }
+    if roots.is_empty() {
+        return Err(format!("--upstream-tls-ca {path:?} holds no certificate"));
+    }
+    Ok(roots)
+}
+
+/// The upstream TLS the three flags name, or `None` when none is given.
+fn upstream_tls(
+    ca: Option<String>,
+    name: Option<String>,
+    binding: Option<String>,
+) -> Result<Option<UpstreamTls>, String> {
+    let mode = match binding.as_deref() {
+        None | Some("prefer") => ChannelBindingMode::Prefer,
+        Some("require") => ChannelBindingMode::Require,
+        Some(v) => {
+            return Err(format!(
+                "--channel-binding must be prefer or require, got {v:?}"
+            ))
+        }
+    };
+    match (ca, name) {
+        (None, None) if binding.is_none() => Ok(None),
+        (Some(ca), Some(name)) => UpstreamTls::new(roots_from(&ca)?, &name, mode)
+            .map(Some)
+            .map_err(|e| e.to_string()),
+        _ => Err("--upstream-tls-ca and --upstream-tls-name go together".into()),
+    }
+}
+
 fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
     let (mut core_socket, mut broker_uid, mut session_id, mut incarnation_id) =
         (None, None, None, None);
@@ -68,6 +119,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut scopes = BTreeSet::new();
     let mut handshake_timeout = Duration::from_secs(30);
     let mut core_timeout = Duration::from_secs(10);
+    let (mut tls_ca, mut tls_name, mut binding) = (None, None, None);
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or_else(|| format!("{arg} needs a value"));
         match arg.as_str() {
@@ -103,6 +155,9 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
                 handshake_timeout = millis("--handshake-timeout-ms", &value()?)?
             }
             "--core-timeout-ms" => core_timeout = millis("--core-timeout-ms", &value()?)?,
+            "--upstream-tls-ca" => tls_ca = Some(value()?),
+            "--upstream-tls-name" => tls_name = Some(value()?),
+            "--channel-binding" => binding = Some(value()?),
             other => return Err(format!("unknown argument {other:?}")),
         }
     }
@@ -119,6 +174,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
             socket_dir: socket_dir.ok_or_else(|| need("--socket-dir"))?,
             socket_number: socket_number.ok_or_else(|| need("--socket-number"))?,
             upstream: upstream.ok_or_else(|| need("--upstream"))?,
+            upstream_tls: upstream_tls(tls_ca, tls_name, binding)?,
             path: path.ok_or_else(|| need("--path"))?,
             database: database.ok_or_else(|| need("--database"))?,
             role: role.ok_or_else(|| need("--role"))?,

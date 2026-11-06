@@ -209,6 +209,8 @@ impl Ccsd {
                     socket_dir: endpoint.0.clone(),
                     socket_number: SOCKET_NUMBER,
                     upstream: upstream(),
+                    // testpg is on loopback, where the broker may speak plaintext to it.
+                    upstream_tls: None,
                     path: PATH.into(),
                     database: DATABASE.into(),
                     role: ROLE.into(),
