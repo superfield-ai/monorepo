@@ -7,7 +7,7 @@
 //! Exit codes for the CLI: 0 passed or skipped by a valid receipt, 1 failed or rolled back, 2 blocked (the rollback also failed),
 //! 3 refused, 75 parked at a gate.
 
-use crate::catalog::{self, ControlStep};
+use crate::catalog::{self, ControlStep, RunbookKind};
 use crate::cmd::split_command;
 use crate::depends::{artifacts_present, hash_depends};
 use crate::model::{Env, Flow, Kind, Step};
@@ -153,6 +153,43 @@ impl<'a> Engine<'a> {
         record.is_live(now) && record.flow_hash == self.flow_hash()
     }
 
+    /// Whether this step's completion is bound to an approval: a run or check step of an operation. A person approves
+    /// an operation each time, so a completion counts only under the approval it ran under. Every other kind, and a
+    /// receipt, resumes by record alone (design: docs/design/runbooks.md, "Runbook kinds").
+    fn binds_approval(&self, step: &Step) -> bool {
+        RunbookKind::of_runbook(&self.flow.name) == RunbookKind::Operation
+            && matches!(kind_of(step), Some(Kind::Run | Kind::Check))
+    }
+
+    /// The approval in force for a step of an operation: the id on the live attestation of its environment's
+    /// `authorize-operation`. `None` when that gate has no live attestation. An attestation written before approvals
+    /// carried an id stands for itself by its time.
+    fn current_approval(&self, step: &Step, now: u64) -> Result<Option<String>, String> {
+        let Some(env) = step_env(step) else {
+            return Ok(None);
+        };
+        let gate = format!("{}:{}", env.name(), catalog::OPERATION_GATE);
+        let record = self
+            .store
+            .get(RecordKind::Attestation, &self.flow.name, &self.digest, &gate)
+            .map_err(|e| e.to_string())?;
+        Ok(record
+            .filter(|r| self.record_live(r, now))
+            .map(|r| r.approval.unwrap_or_else(|| format!("legacy:{}", r.created_at))))
+    }
+
+    /// Whether a step's completion record still counts: live, and in an operation written under the approval in force.
+    fn completion_counts(&self, step: &Step, record: &Record, now: u64) -> Result<bool, String> {
+        if !self.record_live(record, now) {
+            return Ok(false);
+        }
+        if !self.binds_approval(step) {
+            return Ok(true);
+        }
+        let current = self.current_approval(step, now)?;
+        Ok(current.is_some() && record.approval == current)
+    }
+
     fn find(&self, id: &str) -> Option<&'a Step> {
         self.flow.steps.iter().find(|s| s.id == id)
     }
@@ -257,10 +294,15 @@ impl<'a> Engine<'a> {
         } else {
             RecordKind::Completion
         };
-        self.store
+        let record = self
+            .store
             .get(record_kind, &self.flow.name, &self.digest, &step.id)
-            .map(|r| r.is_some_and(|r| self.record_live(&r, now)))
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        match record {
+            None => Ok(false),
+            Some(r) if record_kind == RecordKind::Attestation => Ok(self.record_live(&r, now)),
+            Some(r) => self.completion_counts(step, &r, now),
+        }
     }
 
     fn preflight(&mut self, step: &'a Step) -> Result<Kind, Outcome> {
@@ -384,6 +426,7 @@ impl<'a> Engine<'a> {
         &self,
         step: &Step,
         depends_hash: Option<String>,
+        approval: Option<String>,
     ) -> Result<(), StoreError> {
         let now = (self.clock)();
         let expires_at = step
@@ -403,6 +446,7 @@ impl<'a> Engine<'a> {
             node: self.node_name.clone(),
             who: None,
             detail: None,
+            approval,
         })
     }
 
@@ -488,7 +532,7 @@ impl<'a> Engine<'a> {
                         }
                     }
                 }
-                if let Err(e) = self.write_completion(rb, None) {
+                if let Err(e) = self.write_completion(rb, None, None) {
                     return Outcome::Blocked(format!(
                         "rollback succeeded but could not be recorded: {e}"
                     ));
@@ -564,8 +608,31 @@ impl<'a> Engine<'a> {
             Ok(r) => r,
             Err(e) => return Outcome::Refused(e.to_string()),
         };
-        if kind == Kind::Run && existing.is_some_and(|r| self.record_live(&r, (self.clock)())) {
-            return Outcome::SkippedByReceipt;
+        // In an operation the completion is bound to the approval in force, so a resume under the same approval skips a
+        // finished run step, and a later approval runs it again.
+        let approval = if self.binds_approval(step) {
+            match self.current_approval(step, (self.clock)()) {
+                Ok(Some(a)) => Some(a),
+                Ok(None) => {
+                    return Outcome::Refused(format!(
+                        "{} has no live approval, so {} cannot start",
+                        catalog::OPERATION_GATE,
+                        step.id
+                    ))
+                }
+                Err(e) => return Outcome::Refused(e),
+            }
+        } else {
+            None
+        };
+        if kind == Kind::Run {
+            if let Some(r) = existing {
+                match self.completion_counts(step, &r, (self.clock)()) {
+                    Ok(true) => return Outcome::SkippedByReceipt,
+                    Ok(false) => {}
+                    Err(e) => return Outcome::Refused(e),
+                }
+            }
         }
         if kind == Kind::Check {
             if let Err(e) = self.store.remove(
@@ -633,7 +700,8 @@ impl<'a> Engine<'a> {
                             ));
                         }
                     }
-                    if let Err(e) = self.write_completion(step, depends.clone()) {
+                    if let Err(e) = self.write_completion(step, depends.clone(), approval.clone())
+                    {
                         let message = format!(
                             "command succeeded but its completion could not be recorded: {e}"
                         );
@@ -714,7 +782,7 @@ impl<'a> Engine<'a> {
             &step.id,
         ) {
             Ok(Some(r)) if self.record_live(&r, (self.clock)()) => {
-                let _ = self.write_completion(step, None);
+                let _ = self.write_completion(step, None, None);
                 let _ = self.event(
                     "gate",
                     step,
@@ -797,12 +865,25 @@ impl<'a> Engine<'a> {
         if let Err(e) = self.needs_check(step) {
             return Outcome::Refused(e);
         }
+        // Each approval of an operation gets a fresh id, so the run steps it authorizes are bound to it and run again under
+        // the next one. Every other gate carries none and keeps resuming by record.
+        let approval = if RunbookKind::of_runbook(&self.flow.name) == RunbookKind::Operation
+            && catalog_name(&step.id) == Some(catalog::OPERATION_GATE)
+        {
+            match melt_cred::policy::random_password() {
+                Ok(id) => Some(id),
+                Err(e) => return Outcome::Refused(format!("could not make an approval id: {e}")),
+            }
+        } else {
+            None
+        };
         let ev = json!({
             "ts": (self.clock)(), "event": "attest", "runbook": self.flow.name, "digest": self.digest, "step": step.id,
             "env": step_env(step).map(Env::name), "node": self.node_name, "operator": self.operator,
             "detail": format!("{}: {}", by.id, detail), "outcome": "attested", "duration_ms": null,
             "approval_id": approval_id,
             "approver": by.id,
+            "operation_approval": approval,
         });
         if self.sink.emit(&ev).is_err() {
             return Outcome::Refused("the event log could not be written".into());
@@ -820,6 +901,7 @@ impl<'a> Engine<'a> {
             node: self.node_name.clone(),
             who: Some(by.id.clone()),
             detail: Some(detail.to_string()),
+            approval,
         };
         match self.store.put(&rec) {
             Ok(()) => {
@@ -831,6 +913,11 @@ impl<'a> Engine<'a> {
             Err(e) => Outcome::Refused(e.to_string()),
         }
     }
+}
+
+/// The name part of a step id `<env>:<name>`.
+fn catalog_name(id: &str) -> Option<&str> {
+    id.split_once(':').map(|(_, name)| name)
 }
 
 fn secret_names(step: &Step) -> Vec<String> {

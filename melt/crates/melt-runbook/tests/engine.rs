@@ -1381,6 +1381,7 @@ fn distinct_record_identifiers_have_distinct_files() {
         node: "node".into(),
         who: None,
         detail: None,
+        approval: None,
     };
     let first = record("sha256:x", "a__b:c");
     let second = record("sha256_x", "a:b__c");
@@ -1534,6 +1535,7 @@ fn concurrent_writers_of_one_record_never_share_a_temporary_file_and_leave_none_
         node: "n".into(),
         who: Some(who.into()),
         detail: Some("looked fine".into()),
+        approval: None,
     };
     let handles: Vec<_> = (0..8)
         .map(|t| {
