@@ -45,3 +45,4 @@ pub mod proxy;
 pub mod runtime;
 pub mod seal;
 pub mod vault;
+pub mod watcher;

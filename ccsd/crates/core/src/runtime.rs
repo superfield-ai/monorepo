@@ -431,6 +431,9 @@ pub struct SessionView {
     pub session_id: [u8; 16],
     pub local: LocalState,
     pub local_expires_at: u64,
+    /// Time of the last extension, or of creation. The next renewal is
+    /// accepted no sooner than [`RENEW_MIN_INTERVAL_SECS`] after it.
+    pub renewed_at: u64,
     /// Later than the session's policy epoch: every use is refused.
     pub stale_policy: bool,
     /// The policy epoch the session was prepared under.
@@ -1252,6 +1255,7 @@ impl Runtime {
             session_id: id,
             local,
             local_expires_at: s.rec.expiry,
+            renewed_at: s.renewed_at,
             stale_policy: g.policy.as_ref().map(|p| p.policy_epoch) != Some(s.rec.policy_epoch),
             policy_epoch: s.rec.policy_epoch,
             provider: g.provider_status(&id, now),
