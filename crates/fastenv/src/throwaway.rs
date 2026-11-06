@@ -952,16 +952,7 @@ impl ThrowawayServer {
         if let Some(d) = cmd.get_current_dir() {
             held.current_dir(d);
         }
-        let raw = r.as_raw_fd();
-        // SAFETY: dup2 is async-signal-safe; it gives the child the read end as fd 3, without CLOEXEC.
-        unsafe {
-            held.pre_exec(move || {
-                if libc::dup2(raw, 3) < 0 {
-                    return Err(io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
+        inherit_fd_as(&mut held, r.as_raw_fd(), 3);
         let mut child = held
             .spawn()
             .map_err(|e| Refusal::Enroll(format!("spawn {:?}: {e}", cmd.get_program())))?;
@@ -982,6 +973,27 @@ impl ThrowawayServer {
                 Err(e)
             }
         }
+    }
+}
+
+/// Give the child `cmd` starts the descriptor `raw` as `target`, open across exec. `raw` is O_CLOEXEC
+/// in this process. When `raw` already is `target`, `dup2` returns without touching it and leaves
+/// FD_CLOEXEC set, so the exec would close it: the child's FD_CLOEXEC is cleared instead. Which number
+/// `pipe2` returns depends on which descriptors the other test threads hold at that moment.
+fn inherit_fd_as(cmd: &mut Command, raw: i32, target: i32) {
+    // SAFETY: dup2 and fcntl are async-signal-safe; the closure touches only the child's descriptors.
+    unsafe {
+        cmd.pre_exec(move || {
+            if raw == target {
+                let flags = libc::fcntl(target, libc::F_GETFD);
+                if flags < 0 || libc::fcntl(target, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+            } else if libc::dup2(raw, target) < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
     }
 }
 
@@ -1079,6 +1091,52 @@ mod tests {
         let me = std::env::current_exe().unwrap();
         // A test binary is dynamic or static depending on the build; the check must only read it.
         has_interpreter(&me).expect("reads the program headers");
+    }
+
+    /// The held command reads its release from the inherited descriptor. When `pipe2` hands back the
+    /// target number itself, the descriptor must still survive the exec.
+    fn inherited_read(same_number: bool) -> (std::process::ExitStatus, String) {
+        let mut fds = [0i32; 2];
+        // SAFETY: a valid two-element array.
+        assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
+        // SAFETY: pipe2 returned two fresh descriptors we now own.
+        let (r, w) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+        let raw = r.as_raw_fd();
+        // A free number distinct from `raw` for the other path; it is only ever a child descriptor.
+        let target = if same_number { raw } else { 200 };
+        let mut cmd = Command::new("head");
+        cmd.arg("-c")
+            .arg("3")
+            .arg(format!("/dev/fd/{target}"))
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        inherit_fd_as(&mut cmd, raw, target);
+        let child = cmd.spawn().expect("spawn head");
+        drop(r);
+        let mut w = std::fs::File::from(w);
+        // The child may already have exited; a broken pipe is what the defeat shows.
+        let _ = w.write_all(b"go\n");
+        drop(w);
+        let out = child.wait_with_output().expect("wait head");
+        (
+            out.status,
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+        )
+    }
+
+    #[test]
+    fn a_descriptor_already_at_its_target_number_survives_the_exec() {
+        let (status, out) = inherited_read(true);
+        assert!(status.success(), "head exited {status}");
+        assert_eq!(out, "go\n");
+    }
+
+    #[test]
+    fn a_descriptor_at_another_number_is_duplicated_to_its_target() {
+        let (status, out) = inherited_read(false);
+        assert!(status.success(), "head exited {status}");
+        assert_eq!(out, "go\n");
     }
 
     #[test]
