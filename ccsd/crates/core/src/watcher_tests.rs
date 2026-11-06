@@ -8,8 +8,8 @@
 use super::*;
 use crate::latch::Scope;
 use crate::runtime::{LocalState, Refusal};
-use std::time::Duration;
 use crate::watcher::{Outcome, Renewer, RenewerThread};
+use std::time::Duration;
 
 /// The env with a renewer over its watcher and runtime.
 struct Rig {
@@ -80,7 +80,10 @@ fn a_running_incarnation_keeps_its_session_for_five_minutes() {
     let v = r.rt.session_view(APP, id).unwrap();
     assert_eq!(v.local, LocalState::Active);
     assert!(v.local_expires_at > r.e.now(), "deadline moved forward");
-    assert!(v.local_expires_at <= r.e.now() + 60, "never past the window");
+    assert!(
+        v.local_expires_at <= r.e.now() + 60,
+        "never past the window"
+    );
     assert_eq!(r.renewer.lapsed(&id), None);
 }
 
@@ -89,7 +92,9 @@ fn defeat_run_without_renewal_access_ends_at_the_session_bound() {
     let r = rig();
     let id = r.live(1);
     // The session was prepared at the start of the clock and lasts 60 s.
-    let (at, f) = r.run(id, 300, false).expect("access must end without renewal");
+    let (at, f) = r
+        .run(id, 300, false)
+        .expect("access must end without renewal");
     assert_eq!(at, 60, "access ends exactly at the 60-second bound");
     assert_eq!(f, UseFault::Runtime(Refusal::Expired));
 }
@@ -138,11 +143,17 @@ fn a_revoked_session_lapses_and_new_uses_are_refused() {
             if let Outcome::Lapsed(f) = &o {
                 lapsed = Some(f.clone());
             }
-            assert!(!matches!(o, Outcome::Renewed { .. }), "renewed after revoke");
+            assert!(
+                !matches!(o, Outcome::Renewed { .. }),
+                "renewed after revoke"
+            );
         }
     }
     assert_eq!(lapsed, Some(UseFault::Runtime(Refusal::Denied)));
-    assert_eq!(r.renewer.lapsed(&id), Some(UseFault::Runtime(Refusal::Denied)));
+    assert_eq!(
+        r.renewer.lapsed(&id),
+        Some(UseFault::Runtime(Refusal::Denied))
+    );
     assert_eq!(r.use_ok(id), Err(UseFault::NotBound));
     assert!(r.renewer.tick().is_empty());
 }
@@ -189,7 +200,10 @@ fn an_ended_incarnation_lapses_its_session_and_a_later_running_report_revives_no
         }
     }
     assert!(r.e.now() > deadline);
-    assert_eq!(r.rt.session_view(APP, id).unwrap().local, LocalState::Expired);
+    assert_eq!(
+        r.rt.session_view(APP, id).unwrap().local,
+        LocalState::Expired
+    );
     assert_eq!(r.use_ok(id), Err(UseFault::NotBound));
 }
 
@@ -212,7 +226,10 @@ fn defeat_run_keeping_a_lapsed_session_renews_it_after_its_incarnation_ended() {
             renewed |= matches!(o, Outcome::Renewed { .. });
         }
     }
-    assert!(renewed, "without the lapse rule an ended incarnation is renewed");
+    assert!(
+        renewed,
+        "without the lapse rule an ended incarnation is renewed"
+    );
 }
 
 #[test]
@@ -244,14 +261,23 @@ fn a_stale_source_renews_nothing_and_the_session_expires_at_its_bound() {
     for _ in 0..70 {
         r.e.advance(1);
         for (_, o) in r.renewer.tick() {
-            assert!(!matches!(o, Outcome::Renewed { .. }), "renewed on no liveness");
+            assert!(
+                !matches!(o, Outcome::Renewed { .. }),
+                "renewed on no liveness"
+            );
             last = Some(o);
         }
     }
     // Retried while the deadline allowed, then lapsed on expiry.
-    assert_eq!(r.renewer.lapsed(&id), Some(UseFault::Runtime(Refusal::Expired)));
+    assert_eq!(
+        r.renewer.lapsed(&id),
+        Some(UseFault::Runtime(Refusal::Expired))
+    );
     assert!(last.is_none() || matches!(last, Some(Outcome::Lapsed(_))));
-    assert_eq!(r.rt.session_view(APP, id).unwrap().local, LocalState::Expired);
+    assert_eq!(
+        r.rt.session_view(APP, id).unwrap().local,
+        LocalState::Expired
+    );
 }
 
 #[test]

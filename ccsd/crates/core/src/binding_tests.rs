@@ -439,7 +439,10 @@ fn defeat_skipping_direct_verification_lets_a_foreign_incarnation_in() {
     // Safeguard off (unsafe fixture): the caller's word is enough, a receipt
     // is signed and the session is bound.
     let mut e = env();
-    Arc::get_mut(&mut e.watcher).unwrap().defeat.skip_direct_verification = true;
+    Arc::get_mut(&mut e.watcher)
+        .unwrap()
+        .defeat
+        .skip_direct_verification = true;
     let id = e.session(3);
     let r = e.watcher.bind(&e.rt, &e.intent(3, id)).unwrap();
     e.verifier
@@ -452,7 +455,10 @@ fn defeat_skipping_direct_verification_lets_a_foreign_incarnation_in() {
 
     // Stale observation, same fixture: also accepted when the check is off.
     let mut e2 = env();
-    Arc::get_mut(&mut e2.watcher).unwrap().defeat.skip_direct_verification = true;
+    Arc::get_mut(&mut e2.watcher)
+        .unwrap()
+        .defeat
+        .skip_direct_verification = true;
     e2.add(4);
     e2.fx.inner.lock().unwrap().snap_age = 60;
     let id = e2.session(4);
