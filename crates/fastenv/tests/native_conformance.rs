@@ -93,6 +93,16 @@ fn start() -> Option<NativeHarness> {
 }
 
 fn start_with(workload: Workload) -> Option<NativeHarness> {
+    open(workload, false)
+}
+
+/// The main run's harness: the same server, serving fault control
+/// (`fastenv-native-fault-cases-at-grant-tier`), so the faults-using cases reach their bodies.
+fn start_with_faults() -> Option<NativeHarness> {
+    open(Workload::default(), true)
+}
+
+fn open(workload: Workload, faults: bool) -> Option<NativeHarness> {
     let opts = NativeOptions {
         server: Options {
             launcher: launcher(),
@@ -103,7 +113,12 @@ fn start_with(workload: Workload) -> Option<NativeHarness> {
         client: Some(PathBuf::from(env!("CARGO_BIN_EXE_fastenv-line-client"))),
         authorized_image: None,
     };
-    match NativeHarness::start(&opts) {
+    let started = if faults {
+        NativeHarness::start_with_faults(&opts)
+    } else {
+        NativeHarness::start(&opts)
+    };
+    match started {
         Ok(h) => Some(h),
         Err(e) => {
             println!("not run: native conformance provider: {e}");
@@ -242,7 +257,7 @@ fn check_run(h: &NativeHarness, profile: &str) {
 
 #[test]
 fn native_provider_runs_the_native_service_catalog_at_grant_tier_where_the_host_allows() {
-    let Some(h) = start() else { return };
+    let Some(h) = start_with_faults() else { return };
     let ev = h.evidence();
     assert!(ev.probe == "ok", "the receipt records only an ok probe");
     assert!(ev.launcher_sha256.starts_with("sha256:"));
@@ -258,6 +273,13 @@ fn native_provider_runs_the_native_service_catalog_at_grant_tier_where_the_host_
     // The profile the server advertises: its positive cases with bodies run against it, not only
     // the refusals, and report whatever the server did.
     check_run(&h, "native-worker");
+    let method = Harness::method(&h);
+    assert!(
+        method
+            .iter()
+            .any(|m| m.starts_with("faults: the journal's own")),
+        "the main run serves fault control: {method:?}"
+    );
 }
 
 const LIFECYCLE: &str = "lifecycle-generations-and-incarnations";

@@ -951,7 +951,8 @@ fn grant_tier_an_exec_interrupted_by_a_restart_is_unknown_and_never_run_again() 
 /// `grant_tier_an_exec_interrupted_by_a_restart_is_unknown_and_never_run_again` asserts them on
 /// their own. Their later steps exec again on the same incarnation after a restart, and a native
 /// job does not outlive the server that launched it (`fastenv-job-outlives-preparing-connection`),
-/// so those steps meet an incarnation that is no longer running. That is reported, not hidden.
+/// so those steps meet an incarnation that is no longer running. They are reported not covered,
+/// naming the missing adoption, with what held before them.
 #[test]
 fn grant_tier_the_catalog_exec_cases_run_their_bodies_against_the_native_server() {
     let Some(h) = native("native exec catalog") else {
@@ -981,12 +982,17 @@ fn grant_tier_the_catalog_exec_cases_run_their_bodies_against_the_native_server(
             .result(id)
             .unwrap_or_else(|| panic!("{id} is not in the report"));
         println!("{id}: {:?}", r.outcome);
+        // The body ran: its `unknown` and no-second-run checks held, and the step that needs the
+        // incarnation adopted across a restart is not covered, naming the missing adoption
+        // (`fastenv-native-fault-cases-at-grant-tier`). Never a pass, never a skip.
         assert!(
-            !matches!(
-                r.outcome,
-                Outcome::Skipped { .. } | Outcome::NotCovered { .. }
+            matches!(
+                &r.outcome,
+                Outcome::NotCovered { reason, .. }
+                    if reason.contains(fastenv::conformance::native::NO_ADOPTION)
+                        && reason.contains("assertions")
             ),
-            "{id} did not reach its body: {:?}",
+            "{id} reaches its body and names the missing adoption: {:?}",
             r.outcome
         );
     }
