@@ -549,6 +549,7 @@ impl Backend for FixtureProvider {
                 health: i.health,
                 exit: i.exit,
                 note: None,
+                disk: None,
             });
         }
         Ok(Snapshot {

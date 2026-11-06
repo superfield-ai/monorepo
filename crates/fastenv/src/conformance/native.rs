@@ -47,10 +47,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
+use super::cases_identity::REPOSITORY;
 use super::cases_identity::{IdentityControl, PrincipalClient};
+use super::registry_stand_in::{
+    job_root_layer, RegistryStandIn, POLICY_REVISION as STAND_IN_POLICY_REVISION,
+};
 use super::{
-    EvidenceTier, FaultControl, Harness, HostInfo, ProviderKind, Report, Subject, VolumeControl,
-    Workload,
+    EvidenceTier, FaultControl, Harness, HostInfo, IngressControl, NetworkControl, ProviderKind,
+    Report, Subject, VolumeControl, Workload,
 };
 use crate::backend::{
     Backend, BackendError, Capabilities, Cursor, Envelope, EventStream, ImageRef, IncarnationId,
@@ -64,6 +68,7 @@ use crate::quota::admission::DiskGuarantee;
 use crate::quota::volume::{Access, JournalLiveness, NewVolume, Retain, Volumes};
 use crate::socket_grant::{grant_covering, Grant};
 use crate::throwaway::{self, Hooks, ThrowawayServer};
+use crate::wire_serve::ImagesConfig;
 use crate::wire_server::Server;
 
 /// The provider name a native subject carries.
@@ -482,6 +487,10 @@ pub struct NativeOptions {
 /// (`throwaway::Integrations::host_binds`), so the harness's server binds the host's `/usr` and `/bin`.
 pub const NATIVE_SERVICE: [&str; 3] = ["/bin/sh", "-c", "exec sleep 300"];
 
+/// The programs the registry stand-in's image holds, at these paths, with their shared objects: what
+/// [`NATIVE_SERVICE`] and [`NATIVE_EXEC`] run. A job with an admitted image sees only the image's tree.
+pub const REGISTRY_IMAGE_PROGRAMS: [&str; 3] = ["/bin/sh", "/bin/sleep", "/bin/true"];
+
 /// The exec a native workload with no service argv runs in its running service.
 pub const NATIVE_EXEC: [&str; 1] = ["/bin/true"];
 
@@ -514,6 +523,182 @@ pub struct NativeHarness {
     host: HostInfo,
     faults: Option<NativeFaults>,
     server: ThrowawayServer,
+    /// The local authorized registry the server's image admission asks, when
+    /// [`NativeHarness::start_with_registry`] started one. It outlives the server.
+    registry: Option<RegistryStandIn>,
+    /// The far end of the declared egress endpoint, when the harness configured the relay table.
+    peer: Option<RelayPeer>,
+    /// The host loopback port of the declared ingress, when the harness declared one for a job server.
+    ingress_port: Option<u16>,
+}
+
+// ---- a declared ingress and readiness endpoint --------------------------------------------------
+
+/// The ingress endpoint [`NativeHarness::start_with_ingress`] declares in the server's relay table.
+pub const INGRESS_ENDPOINT: &str = "conformance-web";
+
+/// The health endpoint it declares on the same job port.
+pub const HEALTH_ENDPOINT: &str = "conformance-health";
+
+/// The one path that health endpoint scopes.
+pub const HEALTH_PATH: &str = "/healthz";
+
+/// The loopback port the job's own server listens on inside the job. It is the job's own network
+/// namespace, so a fixed port is free.
+pub const SERVE_JOB_PORT: u16 = 15_602;
+
+/// The relay table entries for a job server on [`SERVE_JOB_PORT`]: one ingress reached on host
+/// loopback `host_port`, and one health endpoint scoping [`HEALTH_PATH`]. A probe that is refused
+/// before the job listens spends its pair, so the health endpoint holds enough pairs for the server
+/// to start within the daemon's readiness wait.
+pub fn ingress_declarations(host_port: u16) -> Vec<crate::relay::Declared> {
+    let to = crate::relay::Target::JobPort {
+        port: SERVE_JOB_PORT,
+    };
+    vec![
+        crate::relay::Declared {
+            name: INGRESS_ENDPOINT.to_owned(),
+            class: crate::relay::Class::Ingress,
+            protocol: "tcp".to_owned(),
+            listen_port: Some(host_port),
+            to: to.clone(),
+            slots: 4,
+            max_buffer_bytes: crate::relay::MIN_BUFFER_BYTES,
+            health_paths: Vec::new(),
+        },
+        crate::relay::Declared {
+            name: HEALTH_ENDPOINT.to_owned(),
+            class: crate::relay::Class::Health,
+            protocol: "tcp".to_owned(),
+            listen_port: None,
+            to,
+            slots: 48,
+            max_buffer_bytes: crate::relay::MIN_BUFFER_BYTES,
+            health_paths: vec![HEALTH_PATH.to_owned()],
+        },
+    ]
+}
+
+/// The job's HTTP/1.0 server, as a Python program with no site imports: argv is the port and the
+/// token. It needs `/usr/bin/python3` in the job's root.
+const JOB_SERVER: &str = r#"import socket,sys
+p=int(sys.argv[1]);t=sys.argv[2].encode();h=sys.argv[3].encode()
+s=socket.socket();s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1);s.bind(("127.0.0.1",p));s.listen(16)
+while True:
+ c,_=s.accept()
+ try:
+  c.settimeout(5);d=b""
+  while b"\r\n\r\n" not in d:
+   x=c.recv(4096)
+   if not x:break
+   d+=x
+  r=d.split(b" ")
+  b=(b"ok" if r[1]==h else t if r[1]==b"/" else None) if len(r)>1 and r[0]==b"GET" else None
+  if d:c.sendall(b"HTTP/1.0 200 OK\r\nContent-Length: %d\r\n\r\n%s"%(len(b),b) if b is not None else b"HTTP/1.0 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+ except Exception:pass
+ finally:c.close()
+"#;
+
+// ---- the relay table and its far end ------------------------------------------------------------
+
+/// The egress endpoint [`NativeHarness::start_with_relay_peer`] declares in the server's relay table.
+pub const PEER_ENDPOINT: &str = "conformance-peer";
+
+/// The loopback port that endpoint is reached on inside the job. It is the job's own network
+/// namespace, so a fixed port is free.
+pub const PEER_JOB_PORT: u16 = 15_601;
+
+/// The relay table entry for a far end listening on host loopback `port`: one `database`-class TCP
+/// endpoint, two connections, the smallest buffers that carry a line.
+pub fn peer_declaration(port: u16) -> crate::relay::Declared {
+    crate::relay::Declared {
+        name: PEER_ENDPOINT.to_owned(),
+        class: crate::relay::Class::Database,
+        protocol: "tcp".to_owned(),
+        listen_port: Some(PEER_JOB_PORT),
+        to: crate::relay::Target::Addr {
+            addr: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            port,
+        },
+        slots: 2,
+        max_buffer_bytes: crate::relay::MIN_BUFFER_BYTES,
+        health_paths: Vec::new(),
+    }
+}
+
+/// A host loopback TCP service the relay table points at. It records every line it is sent and
+/// answers each line that is not itself an answer with `ack-<line>`. Dropping it stops it.
+struct RelayPeer {
+    port: u16,
+    lines: Arc<Mutex<Vec<String>>>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl RelayPeer {
+    fn start() -> io::Result<RelayPeer> {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+        listener.set_nonblocking(true)?;
+        let port = listener.local_addr()?.port();
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (l, st) = (Arc::clone(&lines), Arc::clone(&stop));
+        let thread = std::thread::spawn(move || {
+            while !st.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((conn, _)) => {
+                        let l = Arc::clone(&l);
+                        std::thread::spawn(move || serve_peer(conn, &l));
+                    }
+                    Err(_) => std::thread::sleep(Duration::from_millis(20)),
+                }
+            }
+        });
+        Ok(RelayPeer {
+            port,
+            lines,
+            stop,
+            thread: Some(thread),
+        })
+    }
+}
+
+/// One connection to the far end: record each line, answer each that is not an answer.
+fn serve_peer(conn: std::net::TcpStream, lines: &Mutex<Vec<String>>) {
+    if conn.set_nonblocking(false).is_err()
+        || conn
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .is_err()
+    {
+        return;
+    }
+    let Ok(mut out) = conn.try_clone() else {
+        return;
+    };
+    for line in BufReader::new(conn).lines() {
+        let Ok(line) = line else { return };
+        lines
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(line.clone());
+        if !line.starts_with("ack-") && writeln!(out, "{}", peer_reply(&line)).is_err() {
+            return;
+        }
+    }
+}
+
+fn peer_reply(line: &str) -> String {
+    format!("ack-{line}")
+}
+
+impl Drop for RelayPeer {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
 }
 
 // ---- fault control ------------------------------------------------------------------------------
@@ -690,6 +875,98 @@ impl NativeHarness {
         Self::build(opts, Some(NativeFaults::new()))
     }
 
+    /// The same, with a local authorized registry stand-in ([`RegistryStandIn`]) the server's image
+    /// admission asks. The stand-in serves one layer built from this host's own `/bin/sh`, `sleep` and
+    /// `true` and their shared objects, under the identity cases' repository, and that pinned digest is
+    /// the harness's [`IdentityControl::authorized_image`]. The options' `integrations.images` and
+    /// `authorized_image` are replaced by the stand-in's. Nothing is fetched: the socket and blobs are
+    /// under `opts.server.parent`.
+    pub fn start_with_registry(opts: &NativeOptions) -> Result<NativeHarness, NativeRefusal> {
+        let refuse = |what: String| NativeRefusal::Server(throwaway::Refusal::Config(what));
+        let tag = crate::journal::fresh_uuid().map_err(|e| refuse(format!("uuid: {e}")))?;
+        let dir = opts.server.parent.join(format!("reg-{}", &tag[..8]));
+        std::fs::create_dir_all(&dir).map_err(|e| refuse(format!("{}: {e}", dir.display())))?;
+        let mut registry =
+            RegistryStandIn::start(&dir).map_err(|e| refuse(format!("registry stand-in: {e}")))?;
+        // The socket, the blobs and the layer cache go with the harness.
+        registry.remove_on_drop(dir.clone());
+        let layer = job_root_layer(&REGISTRY_IMAGE_PROGRAMS)
+            .map_err(|e| refuse(format!("the job root layer: {e}")))?;
+        let digest = registry
+            .serve(REPOSITORY, &layer)
+            .map_err(|e| refuse(format!("registry stand-in: {e}")))?;
+        let mut opts = opts.clone();
+        opts.server.integrations.images = Some(ImagesConfig {
+            cache_dir: dir.join("cache"),
+            registry_socket: registry.socket().to_path_buf(),
+            policy_revision: STAND_IN_POLICY_REVISION,
+            // Each principal is enrolled when the harness enrolls it at the gate.
+            principals: BTreeMap::new(),
+            max_bytes: 256 << 20,
+            max_files: 10_000,
+            max_secs: 60,
+        });
+        opts.authorized_image = Some(ImageRef {
+            repository: REPOSITORY.to_owned(),
+            digest,
+        });
+        let mut h = Self::build(&opts, None)?;
+        h.registry = Some(registry);
+        Ok(h)
+    }
+
+    /// The registry stand-in, when the harness started one.
+    pub fn registry(&self) -> Option<&RegistryStandIn> {
+        self.registry.as_ref()
+    }
+
+    /// The same as [`NativeHarness::start`], with the server's relay table configured: the harness
+    /// runs a far end on host loopback and adds [`PEER_ENDPOINT`] for it ([`peer_declaration`]) to
+    /// whatever table `opts` names, then serves [`NetworkControl`] so the networking case completes
+    /// a declared path. The job needs `/bin/bash` in its root, so `opts` names the `host_binds`.
+    pub fn start_with_relay_peer(opts: &NativeOptions) -> Result<NativeHarness, NativeRefusal> {
+        let peer = RelayPeer::start().map_err(|e| {
+            NativeRefusal::Server(throwaway::Refusal::Config(format!(
+                "the relay peer could not listen on host loopback: {e}"
+            )))
+        })?;
+        let mut opts = opts.clone();
+        opts.server
+            .integrations
+            .relay
+            .get_or_insert_with(Vec::new)
+            .push(peer_declaration(peer.port));
+        let mut h = Self::build(&opts, None)?;
+        h.peer = Some(peer);
+        Ok(h)
+    }
+
+    /// The same as [`NativeHarness::start`], with the server's relay table declaring an ingress and
+    /// a health endpoint for a job server ([`ingress_declarations`]), added to whatever table `opts`
+    /// names. The ingress is reached on a host loopback port free when the harness starts. The
+    /// harness then serves [`IngressControl`] so the case `readiness-health-and-ingress` exposes and
+    /// probes a real job. The job needs `/usr/bin/python3` in its root, so `opts` names the
+    /// `host_binds`.
+    pub fn start_with_ingress(opts: &NativeOptions) -> Result<NativeHarness, NativeRefusal> {
+        let port = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .and_then(|l| l.local_addr())
+            .map(|a| a.port())
+            .map_err(|e| {
+                NativeRefusal::Server(throwaway::Refusal::Config(format!(
+                    "no host loopback port is free for the declared ingress: {e}"
+                )))
+            })?;
+        let mut opts = opts.clone();
+        opts.server
+            .integrations
+            .relay
+            .get_or_insert_with(Vec::new)
+            .extend(ingress_declarations(port));
+        let mut h = Self::build(&opts, None)?;
+        h.ingress_port = Some(port);
+        Ok(h)
+    }
+
     fn build(
         opts: &NativeOptions,
         faults: Option<NativeFaults>,
@@ -714,6 +991,9 @@ impl NativeHarness {
             host: HostInfo::observe(),
             faults,
             server,
+            registry: None,
+            peer: None,
+            ingress_port: None,
         })
     }
 
@@ -790,6 +1070,12 @@ impl Harness for NativeHarness {
             None => "faults: none injected; cases that need a fault or an effect count are not covered".to_owned(),
             Some(_) => "faults: the journal's own crash and torn-write faults inside the server, then a restart that stops the server as a daemon death and opens a new one on the same root; a lost reply is the harness dropping the server's journaled answer; the effect counted is each job launch at the launcher boundary, by the request in flight, and an exec's command is one such launch".to_owned(),
         });
+        if let Some(p) = &self.peer {
+            m.push(format!("network: the harness declares the relay endpoint {PEER_ENDPOINT} (job loopback port {PEER_JOB_PORT}) to its own far end on host loopback port {}, and reads what that far end was actually sent", p.port));
+        }
+        if let Some(port) = self.ingress_port {
+            m.push(format!("ingress: the harness declares the relay ingress {INGRESS_ENDPOINT} on host loopback port {port} and the health endpoint {HEALTH_ENDPOINT} scoping {HEALTH_PATH}, both to job port {SERVE_JOB_PORT}; the job serves that port with the host's python3, and the case reaches it from the host through the ingress itself"));
+        }
         if self.operator_volumes().is_some() {
             m.push("volumes: the harness provisions each volume as the operator and reads the server's own fence record; a contending writer is presented to the server's volume store with its journal as the liveness proof".to_owned());
         }
@@ -805,6 +1091,63 @@ impl Harness for NativeHarness {
     }
     fn volumes(&self) -> Option<&dyn VolumeControl> {
         self.operator_volumes().map(|_| self as &dyn VolumeControl)
+    }
+    fn network(&self) -> Option<&dyn NetworkControl> {
+        self.peer.as_ref().map(|_| self as &dyn NetworkControl)
+    }
+    fn ingress(&self) -> Option<&dyn IngressControl> {
+        self.ingress_port.map(|_| self as &dyn IngressControl)
+    }
+}
+
+impl IngressControl for NativeHarness {
+    fn ingress_endpoint(&self) -> String {
+        INGRESS_ENDPOINT.to_owned()
+    }
+    fn host_addr(&self) -> std::net::SocketAddr {
+        std::net::SocketAddr::from((
+            std::net::Ipv4Addr::LOCALHOST,
+            self.ingress_port.unwrap_or_default(),
+        ))
+    }
+    fn job_port(&self) -> u16 {
+        SERVE_JOB_PORT
+    }
+    fn server_argv(&self, token: &str) -> Vec<String> {
+        vec![
+            "/usr/bin/python3".into(),
+            "-I".into(),
+            "-S".into(),
+            "-c".into(),
+            JOB_SERVER.into(),
+            SERVE_JOB_PORT.to_string(),
+            token.into(),
+            HEALTH_PATH.into(),
+        ]
+    }
+}
+
+impl NetworkControl for NativeHarness {
+    fn endpoint(&self) -> String {
+        PEER_ENDPOINT.to_owned()
+    }
+    fn client_argv(&self, token: &str) -> Vec<String> {
+        // bash's own loopback client, so the job needs no tool beyond the shell. The job then
+        // stays running, so the case stops it as it would any service.
+        let script = format!(
+            "exec 3<>/dev/tcp/127.0.0.1/{PEER_JOB_PORT} || exit 1; printf '%s\\n' '{token}' >&3; \
+             IFS= read -r reply <&3 || exit 1; printf '%s\\n' \"$reply\" >&3; exec 3>&-; exec sleep 300"
+        );
+        vec!["/bin/bash".into(), "-c".into(), script]
+    }
+    fn received(&self) -> Vec<String> {
+        self.peer
+            .as_ref()
+            .map(|p| p.lines.lock().unwrap_or_else(|e| e.into_inner()).clone())
+            .unwrap_or_default()
+    }
+    fn reply_to(&self, line: &str) -> String {
+        peer_reply(line)
     }
 }
 
@@ -911,6 +1254,16 @@ impl IdentityControl for NativeHarness {
         let client = self.client.as_ref().ok_or(
             "no fastenv-line-client binary was named (NativeOptions::client), so no other principal can send from a process of its own",
         )?;
+        // The operator enrolls the principal in the registry as it enrolls it at the gate: the
+        // repository of the authorized image only. The digests still come from the principal's token.
+        if let (Some(img), Some(images)) = (
+            &self.authorized_image,
+            &self.server.server().config().images,
+        ) {
+            images
+                .enroll_controller(principal, &[img.repository.as_str()])
+                .map_err(|e| format!("registry enrollment of {principal}: {e}"))?;
+        }
         let dir = self.server.root().join(format!("principal-{principal}"));
         std::fs::create_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         let fifo = dir.join("requests");

@@ -8,11 +8,12 @@ Until those features exist, an application may explicitly select today's `melt-c
 
 ## Delivery modes and trust
 
-| Mode         | Workload receives                                                         | Required guarantee                                                                                     |
-| ------------ | ------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------ |
-| `none`       | No credential handles or files                                            | No implied credential access                                                                           |
-| `file`       | Authorized derivative/static bytes in a read-only mount, never a password | Explicit app policy and exposure record; copied bytes cannot be recalled by unmounting                 |
-| `ccsd-proxy` | Opaque session handle and a scoped Unix proxy endpoint                    | No real key in agent-visible files, env, argv, transcripts, or requests; typed broker support required |
+| Mode         | Workload receives                                                           | Required guarantee                                                                                                                                 |
+| ------------ | --------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `none`       | No credential handles or files                                              | No implied credential access                                                                                                                       |
+| `file`       | Authorized derivative/static bytes in a read-only mount, never a password   | Explicit app policy and exposure record; copied bytes cannot be recalled by unmounting                                                             |
+| `ccsd-proxy` | Opaque session handle and a scoped Unix proxy endpoint                      | No real key in agent-visible files, env, argv, transcripts, or requests; typed broker support required                                             |
+| `ccsd-env`   | A named static secret as an environment variable, set by CCSD at activation | Lower security. Explicit per-rule policy opt-in and exposure record; only the bound incarnation receives it; never set before the barrier releases |
 
 A read-only file still exposes plaintext to its reader. File mode is unsuitable for CCSD P10 agent secrecy. Unsupported tools needing raw keys are refused in proxy mode. Tier 1 static keys stay inside the trusted broker; ceremonial operations follow CCSD's own policy and are not generic container mounts.
 
@@ -20,7 +21,7 @@ The runtime is trusted with any file it mounts and any workload it can inspect o
 
 ## Passwords come from CCSD
 
-Owner decision, 6 November 2026, in the owner's words: "passwords always come from credential managers. ccsd is our inhouse one." A password, such as a database role password, never comes from a file, a mount or the environment. The workload asks CCSD for it over CCSD's local socket. CCSD records the decision in `ccsd/docs/architecture.md` and specifies the messages in `ccsd/docs/adr/0012-released-static-secrets.md`.
+Owner decisions, 6 November 2026, in the owner's words: "passwords always come from credential managers. ccsd is our inhouse one." and "ideally we always use brokers. CCSD users have the option of having an environment variable be set up in the container, but that is a lower security option." A password, such as a database role password, never comes from a file or a mount. It never comes from an environment variable that the app or a deploy spec value sets. A broker is the default (`ccsd-postgres-broker`). Until it exists, the workload asks CCSD for the password over CCSD's local socket. The one environment path is the `ccsd-env` opt-in below, set by CCSD itself. CCSD records the decision in `ccsd/docs/architecture.md` and specifies the messages in `ccsd/docs/adr/0012-released-static-secrets.md`.
 
 | Type | Message          | Sent by                | Body                                                    |
 | ---- | ---------------- | ---------------------- | ------------------------------------------------------- |
@@ -32,6 +33,18 @@ CCSD stores the password encrypted in its vault for one owner UID. It releases i
 
 The workload still holds the password in memory, because a database client authenticates with it. This is the Tier 0 weak path of CCSD ADR 0008, not a `ccsd-proxy` claim. A typed database broker that keeps the password out of the client remains a future CCSD adapter. Melt's client side is the work of `melt-pg-from-config-file-only-password` and `melt-deploy-db-password-via-lease`.
 
+## Environment delivery, the lower-security opt-in
+
+The owner's second decision above allows one more path, at lower security: CCSD sets a named static secret as an environment variable in the authorized workload's container. CCSD specifies it in `ccsd/docs/adr/0012-released-static-secrets.md`, "Environment delivery". Code: `ccsd/crates/core/src/env_release.rs` and `Watcher::bind_with_env` in CCSD, and `ReleaseEnv`, `Server::present_receipt_with_env` and the barrier release in fastenv.
+
+- **Opt-in per rule.** Typed policy must allow action `Release` for the workload's UID, the exact secret path and Tier 0 with the `environment` delivery mode, and the effective constraints must name that mode. A rule that leaves delivery modes unbounded does not opt in. A `socket-release` rule does not either. Without the opt-in CCSD refuses, and no receipt is issued for that bind.
+- **One workload.** CCSD releases the value only for a session it has just bound to the exact prepared incarnation (step 5). The release names that incarnation and its activation nonce. fastenv refuses it for any other incarnation, and sets it only in that incarnation's barrier release.
+- **At activation, never before.** fastenv verifies and consumes the receipt, then writes the variables in the same pipe write that releases the barrier (step 6). The held process does not have them earlier. A launcher that cannot set them at the release is refused when they are presented, so a variable is never dropped silently.
+- **Never set by the app or a deploy spec.** The spec's `env` field is the app's own configuration. A secret in it is not this path.
+- **Audit.** CCSD audits every release and refusal as `SecretRelease`, with the session id and the digest of the secret's name, never the value. The release is `allowed_weak_path`. fastenv's activate result records the variable names, `security: lower` and the exposure record, never the value. Neither side writes the value to a file or a log.
+
+Exposure record, as for file mode: the value sits in the workload's process environment from activation until the process exits. The workload, every child that inherits its environment, and any process that can read its `/proc` environ or inspect its container can copy it. Denial, session expiry and unmounting cannot recall a copy. Rotation under CCSD ADR 0007 is the only remedy. It is the Tier 0 weak path of CCSD ADR 0008, and it makes no `ccsd-proxy` or P10 claim.
+
 ## Activation protocol
 
 The prepare/activate split is mandatory for `ccsd-proxy`. All IDs below include principal, deployment generation, service ID, incarnation, and a fresh activation nonce.
@@ -41,7 +54,7 @@ The prepare/activate split is mandatory for `ccsd-proxy`. All IDs below include 
 3. **Bind resources:** the caller registers the permitted proxy mount or approved file object and attaches it to the service's declared slot through a `bind_resource` mutation. Attachments are scoped capabilities, not arbitrary source paths. They may be completed only while created and become immutable before `prepare`. File ownership uses the resolved host mapping from chapter 3; no arbitrary caller uid is accepted as a chown instruction.
 4. **Prepare process:** fastenv launches a trusted static entry barrier with sandbox, mounts, and identity installed. It has not loaded the image's application or pre-start code. The barrier keeps a stable PID across entrypoint exec. The daemon journals a prepared record including boot ID, process start time, cgroup identity, digest, activation nonce, and expiry.
 5. **Bind session:** CCSD obtains that prepared record directly through its authenticated lifecycle-watcher connection and verifies it against its session and current fastenv snapshot. A caller-forwarded event alone is not attestation. CCSD durably binds the session to the exact incarnation, records its audit, and issues a short-lived activation receipt.
-6. **Activate:** the caller presents the receipt. fastenv verifies its issuer, audience/domain, incarnation, nonce, policy epoch, and expiry, persists consumption, and releases the barrier. Only now may pre-start/application code run. The receipt is single-use for this incarnation; retrying its operation returns the recorded outcome.
+6. **Activate:** the caller presents the receipt. fastenv verifies its issuer, audience/domain, incarnation, nonce, policy epoch, and expiry, persists consumption, and releases the barrier. Under the `ccsd-env` opt-in the same release carries the CCSD-set variables. Only now may pre-start/application code run. The receipt is single-use for this incarnation; retrying its operation returns the recorded outcome.
 
 The activation receipt uses a CCSD-controlled signing identity enrolled by the operator in fastenv's domain policy. It is a new typed credential-protocol message, not general-purpose use of today's `KeySign`. Rotation, accepted key epochs, and expiry are explicit. The protocol does not require a newly invented signed fastenv run-record format: CCSD verifies prepared state directly against an enrolled local service and pinned peer identity. A remote/VM attestor needs a separately specified authenticated transport before this profile can cross that boundary.
 

@@ -387,6 +387,7 @@ impl Backend for Fake {
                     health: i.health,
                     exit: i.exit,
                     note: None,
+                    disk: None,
                 },
                 None => ServiceView {
                     scope: scope.clone(),
@@ -396,6 +397,7 @@ impl Backend for Fake {
                     health: HealthState::Unobserved,
                     exit: None,
                     note: None,
+                    disk: None,
                 },
             });
         }

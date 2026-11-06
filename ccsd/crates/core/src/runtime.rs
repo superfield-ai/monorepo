@@ -58,6 +58,8 @@ use crate::vault::{Vault, VaultFault};
 
 #[path = "custody.rs"]
 mod custody;
+#[path = "env_release.rs"]
+mod env_release;
 #[path = "monitor_ops.rs"]
 mod monitor_ops;
 #[path = "provider_ops.rs"]
@@ -70,6 +72,7 @@ pub use custody::{
     BackupInfo, BrokerRequest, BrokerSecret, FencingEvidence, Freshness, PriorLatch, RestoreReport,
     RestoreRequest,
 };
+pub use env_release::{valid_env_name, EnvEntry, EnvRelease, ENV_EXPOSURE};
 pub use monitor_ops::{
     CursorRecord, GapRecord, Incident, IncidentOutcome, IncidentView, MonitorFault, RotationItem,
     MAX_INCIDENTS,
@@ -161,6 +164,10 @@ pub struct Config {
     /// Test-only: release a static secret without the typed policy check.
     #[cfg(test)]
     pub(crate) defeat_release_policy: bool,
+    /// Test-only: set a static secret as a workload environment variable
+    /// without the typed policy check and its explicit opt-in.
+    #[cfg(test)]
+    pub(crate) defeat_env_policy: bool,
 }
 
 impl Config {
@@ -191,6 +198,8 @@ impl Config {
             defeat_renewal: false,
             #[cfg(test)]
             defeat_release_policy: false,
+            #[cfg(test)]
+            defeat_env_policy: false,
         }
     }
 

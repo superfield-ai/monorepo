@@ -46,7 +46,8 @@ pub const PINNED_DIGEST: &str =
 /// A second pinned digest, named by no grant unless a case says so.
 pub const OTHER_DIGEST: &str =
     "sha256:2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e";
-const REPOSITORY: &str = "conformance/identity";
+/// The repository every identity case's image names.
+pub const REPOSITORY: &str = "conformance/identity";
 const DEPLOYMENT: &str = "conformance";
 
 /// Principals other than the harness, each sending from a process of its own.
@@ -703,16 +704,20 @@ pub(super) fn image_admission_native(ctx: &Ctx) -> R {
     let id = ctx.identity()?;
     let t = short();
     let (own, other) = (format!("im-a-{t}"), format!("im-b-{t}"));
+    // A server with its own image admission runs only a digest its registry serves, so the positive
+    // control is the image it authorizes. A server that admits by form only runs `PINNED_DIGEST`.
+    let served = id.authorized_image().ok();
+    let pinned = served.as_ref().map_or(PINNED_DIGEST, |i| i.digest.as_str());
     // The grant also holds a second service, so an unpinned image sent there is refused for its image
     // and not for its scope.
-    let mut grant = job_grant(ctx, &own, PINNED_DIGEST);
-    let probe = job_grant(ctx, &format!("{own}-u"), PINNED_DIGEST);
+    let mut grant = job_grant(ctx, &own, pinned);
+    let probe = job_grant(ctx, &format!("{own}-u"), pinned);
     grant.ops.extend(probe.ops);
     grant.services.extend(probe.services);
     let a = principal(id, &format!("im-a-{t}"), &grant)?;
     // The positive control: the pinned digest the grant names is admitted and runs.
-    let job = run_job(ctx, &*a, &own, PINNED_DIGEST)?;
-    let out = image_checks(ctx, id, &*a, &job, &other, &t);
+    let job = run_job(ctx, &*a, &own, pinned)?;
+    let out = image_checks(ctx, id, &*a, &job, pinned, &other, &t);
     end_job(&*a, &job);
     out
 }
@@ -722,6 +727,7 @@ fn image_checks(
     id: &dyn IdentityControl,
     a: &dyn PrincipalClient,
     job: &Job,
+    pinned: &str,
     other: &str,
     t: &str,
 ) -> R {
@@ -733,7 +739,7 @@ fn image_checks(
             None,
             None,
             Mutation::Create {
-                spec: job_spec(ctx, image(PINNED_DIGEST)),
+                spec: job_spec(ctx, image(pinned)),
             },
         );
         line["body"]["spec"]["image"] = img;
@@ -762,7 +768,7 @@ fn image_checks(
         &format!("im-b-{t}"),
         &job_grant(ctx, other, OTHER_DIGEST),
     )?;
-    let r = send(&*b, &create(other, json!(image(PINNED_DIGEST))))?;
+    let r = send(&*b, &create(other, json!(image(pinned))))?;
     need_denied(
         ctx,
         &r,

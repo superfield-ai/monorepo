@@ -757,14 +757,57 @@ admits a second writer and the case fails.
 undeclared egress endpoint, a raw peer address, an undeclared ingress endpoint,
 a readiness probe on no declared health endpoint and an ungranted collector.
 Each must be refused by field and leave no service behind. Every declared
-endpoint must be admitted. Completing a path needs traffic from inside the job,
-so the case then reports `not covered` with the reason. On this host the reason
-is that the server declares no relay table: neither `wire_serve::OperatorConfig`
-nor `throwaway::Integrations` carries one, and a job with no image runs in an
-empty scratch root with no program to open a connection
-(`crates/fastenv/tests/native_network.rs`). The defeat run puts a client that
-drops each spec's network in front of the real server, so an undeclared path is
-admitted and the case fails.
+endpoint must be admitted. Completing a path needs traffic from inside the job
+and a far end whose record can be read, so it runs only against a harness that
+serves `NetworkControl`. `NativeHarness::start_with_relay_peer` (feature
+`fastenv-relay-table-in-config`) runs a far end on host loopback, declares it in
+the server's relay table as the `database`-class endpoint `conformance-peer`
+(job loopback port 15601), and binds the host's `/usr`, `/bin` and libraries so
+the job has `/bin/bash`. The case runs a job granted that endpoint: it sends a
+fresh token through the relay with bash's own `/dev/tcp` client, reads the far
+end's reply and sends it back. The far end's record must hold the token and then
+the reply. Result on this developer host at grant tier: `asserted` for
+`native-worker` (`crates/fastenv/tests/native_network.rs`). Without
+`NetworkControl` the case reports `not covered` with the reason, and with no
+relay table the reason names it. Two defeat runs: the same server with the table
+dropped reports `not covered` again, and a client that drops each spec's network
+in front of the real server admits an undeclared path, so the case fails.
+
+### Readiness and ingress body for Native, as implemented
+
+Feature `fastenv-native-readiness-ingress-body`
+(`crates/fastenv/src/conformance/cases_readiness.rs`). The row
+`readiness-health-and-ingress` has two bodies. A provider that admits exposure
+through the relay (`NetworkAdmission::Relay`, the `Native` server) runs this
+one. Every other provider runs the Docker body in `cases.rs`, unchanged: a raw
+`127.0.0.1:19090:9090` publish and an exec probe, which `admit_exposure` refuses
+under the relay.
+
+The case first asks for an undeclared ingress name, the raw Docker publish, an
+exec probe, a probe on a port no health endpoint declares, and an `http` probe
+of a path the endpoint does not scope. Each must be refused by field and leave
+no service behind. The positive path needs a job server and a declared ingress
+to reach it, so it runs only against a harness that serves `IngressControl`.
+`NativeHarness::start_with_ingress` declares the ingress `conformance-web` on a
+host loopback port free at start and the health endpoint `conformance-health`
+scoping `/healthz`, both to job port 15602, and binds the host's `/usr`, `/bin`
+and libraries so the job runs the host's `python3` as its server. One job names
+the ingress and an `http` probe of `/healthz`: `activate` must report it ready
+with a 2xx at that path, and the case must read the job's fresh token through
+the ingress from the host. A second job names no ingress and a `tcp` probe of
+the same port: `activate` must report it ready from a plain connect, with no
+path and status 0, and the ingress must not reach it.
+
+The server advertises only `native-worker`, so a `native-service` run still
+reports the row `refused, unsupported: profile:native-service`. The body is
+observed with `conformance::run_case_body`, which runs one row's body without
+the profile gate and is never a `Report` or a profile claim. Result on this
+developer host at grant tier: `asserted`
+(`crates/fastenv/tests/native_readiness.rs`). Defeat runs: a job that never
+listens is reported not ready by `activate` and the case fails, a client that
+drops undeclared ingress names in front of the real server admits one and the
+case fails, and a server with no ingress declared reports `not covered` with the
+denials that held.
 
 Reconciled per owner confirmation: native nested profile requires recursive
 containment and parent-owned lifetime per the confirmed 23 October 2026 requirement;
@@ -920,8 +963,21 @@ so each other principal is a process of its own: `fastenv-line-client`, started 
 - `image-admission-at-native-and-ci-backends`: the gate admits only the pinned digest the grant names. Four
   unpinned forms, an ungranted digest and a digest another grant has warmed are refused. The server's own
   admission needs an authorized registry descriptor socket. A throwaway server has none unless one is
-  configured, so on a developer host the case is `not covered` and names that socket. No CI backend is
-  wired to an authorized registry cache.
+  configured, so a harness started with `NativeHarness::start` reports the case `not covered` and names
+  that socket. No CI backend is wired to an authorized registry cache.
+
+  `NativeHarness::start_with_registry` (feature `fastenv-throwaway-authorized-registry`) configures one.
+  It starts `conformance::registry_stand_in::RegistryStandIn` on a Unix socket under the throwaway parent,
+  serves one layer built from the host's own `/bin/sh`, `sleep` and `true` and their shared objects
+  (`job_root_layer`, uid 0, mtime 0, so the digest depends on the host's binaries and is never committed),
+  and sets `throwaway::Integrations::images` to it. The stand-in answers the descriptor transport in the
+  order ctl documents, checks the caller against `SO_PEERCRED` and the bytes against the digest, and
+  honours no defeat flag. It is not ctl's code. Nothing reaches the network. The harness enrolls each
+  principal it enrolls at the gate in the registry too, for the image's repository only, through
+  `ImageAdmission::enroll_controller`: the digests still come from the principal's verified token. The
+  case's positive control is then the served digest, since a server with its own admission runs only a
+  digest its registry serves. `crates/fastenv/tests/native_images.rs` runs the case at grant tier, and its
+  defeat run rewrites each unpinned image to the served digest and fails the case.
 
 The positive cases need the profile advertised: the server advertises `native-worker` only, so they run
 there and report `refused, unsupported` for `native-service`. `crates/fastenv/tests/native_conformance.rs`
@@ -1010,7 +1066,7 @@ namespace and no mount itself, and no privilege or rootless policy rule changes.
 **`fastenv serve`.** `fastenv serve --wire-socket PATH --wire-config FILE` also opens the version 1 server
 (`service::bind`, `Server::serve`) on `PATH` (mode 0600), beside the existing fork and exec seam. Without both
 flags nothing changes. `FILE` is the operator's JSON (`wire_serve::OperatorConfig`, unknown fields refused):
-`state_dir`, optional `launcher`, `workspace`, read-only `host_binds`, `worker_max`, and the two integrations:
+`state_dir`, optional `launcher`, `workspace`, read-only `host_binds`, `worker_max`, and three integrations:
 
 - `images`: `cache_dir`, `registry_socket` (the authorized descriptor socket, never guessed), `policy_revision`,
   `principals` (the host controllers and the repositories each may pull) and the expansion bounds. It builds
@@ -1018,6 +1074,11 @@ flags nothing changes. `FILE` is the operator's JSON (`wire_serve::OperatorConfi
   repository is refused before any code runs (the unchanged server paths in "The job's root and volume mounts").
 - `volumes`: `dir`, the operator's volume registry (`Volumes::open`). The fence, the exclusive writer and the
   `grant-revoked` check at `activate` are unchanged.
+- `relay`: the bounded TCP relay table, a list of `relay::Declared` entries (feature
+  `fastenv-relay-table-in-config`). It is loaded whole with `relay::Declarations::load` when the file is read, so a
+  bad table is refused at load with the relay's own refusal name (`operator config: relay: ...`), and an unknown
+  field in an entry is refused too. The server then advertises the table's egress, ingress and health endpoints.
+  Absent, a job has loopback and nothing else, and a spec that names an endpoint is refused by field.
 
 A section the operator did not write is an integration the server refuses as unsupported. `host_binds` has no
 write flag. The daemon refuses to run as host root and refuses to open without a delegated cgroup v2 subtree.
@@ -1077,15 +1138,26 @@ Dropping it stops accepting, writes `cgroup.kill` on that root, removes the cgro
   long for a unix address (`socket-path-too-long`), a delegated cgroup v2 subtree (`no-cgroup-delegation`), the
   workspace build (`launcher-build-failed`), a dynamic build (`launcher-not-static`), and the launcher's own
   `probe` (`no-host-grant`). The host grant for the launcher's path is the operator's step. The helper never makes it.
-- Integrations are `throwaway::Integrations`: read-only `host_binds`, `images`, `volumes` and `worker_max`, as in the
-  operator file. An absent one is refused by the server as unsupported, as under `fastenv serve`. With no admitted
+- Integrations are `throwaway::Integrations`: read-only `host_binds`, `images`, `volumes`, `worker_max` and `relay`,
+  as in the operator file. An absent one is refused by the server as unsupported, as under `fastenv serve`. With no admitted
   image a job's scratch root is empty, so a test that runs `/bin/sh` workloads names `host_binds` such as `/usr`,
   `/bin` and `/lib` (`tests/native_limits.rs`).
 - A job that ends on its own is recorded `Exited` with a lifecycle note when its run cgroup's kernel limit counters
   moved: `limits: oom-killed kills=N group=true; cpu-throttled periods=N usec=N; pids-refused times=N`
   (`run_cgroup::limit_note`, read in `Server::record_own_exit` before the cgroup is killed). The note is in the
   snapshot's `note` and the lifecycle event's `data.note`. The catalog case `limits-oom-cpu-pids-and-observed-disk`
-  (`conformance/cases_limits.rs`) reads it. Observed-disk overshoot has no such report in version 1.
+  (`conformance/cases_limits.rs`) reads it.
+- Observed disk (feature `fastenv-observed-disk-in-snapshot`). Each `ServiceView` in a snapshot carries `disk`, the
+  incarnation's observed disk use: `bound`, `bytes`, `inodes`, `limit_bytes`, `over` and `final_reading`. The server
+  walks the incarnation's exclusive-write volumes with `quota::volume::Volumes::observe_usage` at snapshot time, and
+  freezes the last reading (`final_reading: true`) when they detach, so a later writer never moves it. `over` is
+  bytes above the declared `limits.disk_bytes`, or a volume above its own byte or inode budget. `bound` is the bound
+  the server declares, so a server that declares `observed` never reports a hard bound: the write past the limit is
+  not refused, only reported. The field is absent from the encoding when nothing was observed (no writable volume,
+  a walk that failed, or an incarnation prepared by an earlier daemon), so a client built before it reads the same
+  snapshot, and absent is never zero. Writes outside a writable volume, such as the job's `/tmp` tmpfs, are not observed. No
+  event is sent on crossing the bound: the reading is in the snapshot only. The catalog case writes four times its
+  bound into a writable volume and asserts the report (`tests/native_limits.rs`, grant tier).
 - Authority. The server enrolls nobody by itself. `enroll_self` enrolls the calling process as a host controller and
   returns its token. `spawn_enrolled` starts a command held behind `/bin/sh` on a pipe, enrolls the held pid, writes
   its token (mode 0600) and only then lets `sh` exec the command in place, so the pinned peer is the command itself.
@@ -3428,17 +3500,19 @@ wiring in `crates/fastenv/src/wire_server.rs`. Tests: `crates/fastenv/tests/cred
 the fastenv half of steps 3, 4 and 6 of the activation protocol (`docs/technical/runtime-architecture/07-credentials-ccsd.md`).
 It is a gate and a record. It issues nothing, fetches no secret and sends nothing to CCSD.
 
-| Piece                                | Behavior                                                                                                                                                                                                                                                                        |
-| ------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `Config::activation`                 | The operator's enrollment: one receipt issuer id, key epoch, audience, domain and P-256 public key, the current policy epoch, the declared slots, the registered resources and the preparation bound. With none set, `ccsd-proxy` is refused as before and nothing changes      |
-| `Server::bind_resource`              | Attaches a registered resource to a declared slot of a created generation. Unknown slot, unregistered resource, a slot already bound and a frozen generation are each refused by name. Durable before it returns                                                                |
-| `prepare` of a `ccsd-proxy` job      | Refused `slot-unbound` unless every declared slot is bound. Freezes the generation's attachments before any launch. After the job is held it records a fresh nonce, the spec digest and the identities a receipt must name, on disk, before the incarnation is `Prepared`       |
-| `Server::prepared_activation`        | The record CCSD's own lifecycle watcher reads. The seam a later `attest` serves                                                                                                                                                                                                 |
-| `Server::present_receipt`            | Hands the daemon the receipt for the next `activate`. Verifies and consumes nothing                                                                                                                                                                                             |
-| `activate` of a `ccsd-proxy` job     | No receipt: `activation-receipt-required`. Otherwise the receipt is verified in full, the lifecycle moves to `Activating`, the receipt is consumed durably (fsynced), and only then is the barrier released. A refusal leaves the job `Prepared` and held, and consumes nothing |
-| `Server::reap_abandoned`             | Kills every credentialed job still `Prepared` past the preparation bound, returns its charges, fails the incarnation and drops its record. A restart already kills an unactivated prepared process (`recovery`)                                                                 |
-| `Server::unresolved_activations`     | Lists consumed receipts whose incarnation is `Prepared`, `Activating` or `Uncertain`. They are retained for the operator. This daemon never retries them                                                                                                                        |
-| `credentials.mode` `none` and `file` | Never wait on a receipt (`activation::requires_receipt`). `none` is credential free and gets no nonce. `file` is refused by the native server as before, because the version 1 launcher mounts no secret file. An unknown mode is gated, never skipped                          |
+| Piece                                 | Behavior                                                                                                                                                                                                                                                                                                                                                                                                              |
+| ------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `Config::activation`                  | The operator's enrollment: one receipt issuer id, key epoch, audience, domain and P-256 public key, the current policy epoch, the declared slots, the registered resources and the preparation bound. With none set, `ccsd-proxy` is refused as before and nothing changes                                                                                                                                            |
+| `Server::bind_resource`               | Attaches a registered resource to a declared slot of a created generation. Unknown slot, unregistered resource, a slot already bound and a frozen generation are each refused by name. Durable before it returns                                                                                                                                                                                                      |
+| `prepare` of a `ccsd-proxy` job       | Refused `slot-unbound` unless every declared slot is bound. Freezes the generation's attachments before any launch. After the job is held it records a fresh nonce, the spec digest and the identities a receipt must name, on disk, before the incarnation is `Prepared`                                                                                                                                             |
+| `Server::prepared_activation`         | The record CCSD's own lifecycle watcher reads. The seam a later `attest` serves                                                                                                                                                                                                                                                                                                                                       |
+| `Server::present_receipt`             | Hands the daemon the receipt for the next `activate`. Verifies and consumes nothing                                                                                                                                                                                                                                                                                                                                   |
+| `activate` of a `ccsd-proxy` job      | No receipt: `activation-receipt-required`. Otherwise the receipt is verified in full, the lifecycle moves to `Activating`, the receipt is consumed durably (fsynced), and only then is the barrier released. A refusal leaves the job `Prepared` and held, and consumes nothing                                                                                                                                       |
+| `Server::present_receipt_with_env`    | The lower-security environment opt-in (`ccsd-env-delivery-opt-in`). Hands the daemon a receipt and an `activation::ReleaseEnv`: CCSD-set variables bound to one incarnation id and nonce. Refused `release-env-wrong-incarnation` unless both name this daemon's prepared record, and `release-env-unsupported` unless the launcher reads a release environment. Sets nothing                                         |
+| `activate` with a release environment | The environment is taken from the authority, bound again to the verified receipt's incarnation and nonce, and written in the same pipe write that releases the barrier (`ns::BARRIER_RELEASE_ENV`), after the receipt is consumed. The held process never has it before. The result carries `release_env`: the names, `security: lower` and the exposure record, never a value. Held in memory only and wiped on drop |
+| `Server::reap_abandoned`              | Kills every credentialed job still `Prepared` past the preparation bound, returns its charges, fails the incarnation and drops its record. A restart already kills an unactivated prepared process (`recovery`)                                                                                                                                                                                                       |
+| `Server::unresolved_activations`      | Lists consumed receipts whose incarnation is `Prepared`, `Activating` or `Uncertain`. They are retained for the operator. This daemon never retries them                                                                                                                                                                                                                                                              |
+| `credentials.mode` `none` and `file`  | Never wait on a receipt (`activation::requires_receipt`). `none` is credential free and gets no nonce. `file` is refused by the native server as before, because the version 1 launcher mounts no secret file. An unknown mode is gated, never skipped                                                                                                                                                                |
 
 Receipt checks, each a named refusal on field `activation.receipt` and capability `activation-receipt`:
 `unknown-issuer` (issuer id or key epoch), `bad-signature` (ES256 over `ccsd-activation-receipt-v1`, any
@@ -3462,6 +3536,14 @@ an unauthorized access.
   `a_consumed_receipt_whose_activation_outcome_is_unknown_is_retained_for_reconciliation`,
   `an_abandoned_prepared_job_is_killed_and_its_charges_returned`,
   `a_daemon_that_dies_while_the_job_is_prepared_leaves_no_early_use_and_no_second_incarnation`.
+- The environment opt-in: `an_opted_in_workload_sees_its_ccsd_variable_only_after_activation` (the held
+  process's `/proc` environ lacks it before the release, the entrypoint sees it after, no state file and no
+  result holds the value), `a_workload_without_the_opt_in_sees_no_variable`,
+  `only_the_bound_incarnation_receives_the_variable`,
+  `a_launcher_that_cannot_set_the_variable_at_release_is_refused_before_activation` and
+  `a_release_environment_refuses_names_the_loader_owns_and_never_prints_a_value`. The policy half and its
+  defeat run are CCSD's (`ccsd/crates/core/src/env_release_tests.rs`). `NsHold` claims the release
+  environment only when the installed fastenv-ns prints `release-env`; no grant-tier run of it exists yet.
 - Defeat runs. `Defeat::ReleaseBeforeReceipt` releases the barrier before the receipt is verified: the
   immediate-use fixture records the access even though the activation is then refused, and the undefeated
   server records none. `activation::Defeat::MemoryOnlyConsumption` keeps consumption in memory, as

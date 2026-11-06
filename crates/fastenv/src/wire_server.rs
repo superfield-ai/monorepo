@@ -117,9 +117,9 @@ use serde_json::{json, Value};
 use crate::activation::{self, Activation};
 use crate::backend::Scope;
 use crate::backend::{
-    decode_envelope, negotiate, Bounds, Capabilities, DiskBound, Envelope, ExitView, Generation,
-    IncarnationId, Lifecycle, Mutation, NetworkAdmission, Refusal, ServiceSpec, Snapshot,
-    PROTOCOL_VERSION,
+    decode_envelope, negotiate, Bounds, Capabilities, DiskBound, DiskUsage, Envelope, ExitView,
+    Generation, IncarnationId, Lifecycle, Mutation, NetworkAdmission, Refusal, ServiceSpec,
+    Snapshot, PROTOCOL_VERSION,
 };
 use crate::journal::{
     cgroup_name, Begin, Completed, Journal, JournalError, Options, Outcome, ProcessIdentity, Ticket,
@@ -303,6 +303,14 @@ pub trait ImageAdmission: Send + Sync {
     fn job_root(&self, holder: &str, verify: bool) -> Result<Option<PathBuf>, String> {
         let _ = (holder, verify);
         Ok(None)
+    }
+    /// Enroll `principal` as a host controller that may pull from `repositories`: the operator's
+    /// registry enrollment (`wire_serve::ImagesConfig::principals`), made while the server runs, for a
+    /// harness that enrolls its principals at the gate after the server opened. It grants no digest: the
+    /// digests still come from each verified token. An admission with no registry enrollment refuses.
+    fn enroll_controller(&self, principal: &str, repositories: &[&str]) -> Result<(), String> {
+        let _ = (principal, repositories);
+        Err("registry-enrollment-unsupported".to_owned())
     }
 }
 
@@ -544,6 +552,16 @@ struct VolumeGrant {
     token: crate::quota::volume::WriteToken,
 }
 
+/// The writable volumes one incarnation was granted and its declared `limits.disk_bytes`, for the
+/// observed disk use the snapshot reports (feature `fastenv-observed-disk-in-snapshot`). Once the
+/// incarnation's volumes detach the last observation is frozen in `last`, so a later writer of the
+/// same volume never moves it.
+struct DiskWatch {
+    volumes: Vec<String>,
+    limit_bytes: Option<u64>,
+    last: Option<DiskUsage>,
+}
+
 struct Job {
     /// The only write end of the job's barrier pipe. Dropping it closes the
     /// barrier, and the held job exits without running any image code.
@@ -597,6 +615,9 @@ pub struct Server {
     /// `activate` proves each is still current before the entrypoint is released. In memory: an
     /// incarnation prepared by an earlier daemon has no barrier here either.
     volume_grants: Mutex<BTreeMap<String, Vec<VolumeGrant>>>,
+    /// The writable volumes each incarnation holds or held, until it is removed. In memory: an
+    /// incarnation prepared by an earlier daemon reports no disk use, which is "not observed".
+    disk_watch: Mutex<BTreeMap<String, DiskWatch>>,
     /// What `recovery::reconcile` decided when this daemon opened.
     recovery: RecoveryView,
     /// The pidfd of every incarnation this daemon adopted at restart. Holding
@@ -1104,6 +1125,7 @@ impl Server {
             jobs: Mutex::new(BTreeMap::new()),
             telemetry: Mutex::new(BTreeMap::new()),
             volume_grants: Mutex::new(BTreeMap::new()),
+            disk_watch: Mutex::new(BTreeMap::new()),
             recovery: view,
             adopted: Mutex::new(report.adopted),
             launch,
@@ -1617,6 +1639,10 @@ impl Server {
                 .services
                 .into_iter()
                 .filter(|v| v.scope == scope)
+                .map(|mut v| {
+                    v.disk = v.incarnation.as_ref().and_then(|i| self.observed_disk(i));
+                    v
+                })
                 .collect(),
         };
         json!({"ok": true, "result": snap})
@@ -2785,6 +2811,25 @@ impl Server {
         // The receipt is consumed durably before the release and never after. A crash between the
         // two leaves a consumed receipt and a closed barrier: no code ran and the nonce cannot be
         // used again.
+        // The release environment leaves the activation authority here, whatever happens next: a
+        // refused or failed activation drops it, and its bytes are wiped.
+        let release_env = self
+            .activation
+            .as_ref()
+            .and_then(|a| a.take_env(inc.as_str()));
+        if let Some(e) = &release_env {
+            // Bound to the incarnation and nonce this receipt was verified for, and to nothing else.
+            let bound = gate.as_ref().is_some_and(|g| {
+                g.want.incarnation_id == e.incarnation_id && g.want.nonce == e.nonce
+            });
+            if !bound {
+                return Err(StepError::Refused(Refusal::new(
+                    "activation.release_env",
+                    "release-env-wrong-incarnation",
+                    Some("activation-receipt"),
+                )));
+            }
+        }
         let mut late: Option<ReceiptGate> = None;
         match gate {
             Some(g) if g.verify_after_release => late = Some(g),
@@ -2803,8 +2848,21 @@ impl Server {
         // The release is the only external effect of `activate`. A crash after
         // it and before the result leaves the operation `unknown`, which is
         // what the contract says for an effect that cannot be re-run.
-        barrier.release(&grant).map_err(StepError::Refused)?;
+        match &release_env {
+            Some(e) => barrier.release_with_env(&grant, e.block()),
+            None => barrier.release(&grant),
+        }
+        .map_err(StepError::Refused)?;
         drop(jobs);
+        // The record of a CCSD-set variable: names and the lower-security exposure, never a value.
+        let env_record = release_env.map(|e| {
+            json!({
+                "names": e.names(),
+                "mode": "ccsd-env",
+                "security": "lower",
+                "exposure": activation::RELEASE_ENV_EXPOSURE,
+            })
+        });
         // Only the defeated server reaches here with a receipt unchecked: the job has already run.
         if let Some(g) = late {
             let now = std::time::SystemTime::now()
@@ -2832,6 +2890,9 @@ impl Server {
             t.lifecycle(runtime_telemetry::Lifecycle::Started);
         }
         let mut result = json!({"incarnation": inc.to_string(), "pid": want.pid});
+        if let Some(r) = env_record {
+            result["release_env"] = r;
+        }
         if let Some(r) = ready {
             result["ready"] = json!(r.ready);
             result["readiness"] = serde_json::to_value(&r).unwrap_or(Value::Null);
@@ -3251,6 +3312,10 @@ impl Server {
         // `begin` refused anything but an exited or failed incarnation, so the journal can prove
         // the writer terminated. The data stays: removing a service detaches and never deletes.
         self.detach_volumes(&inc, &JournalLiveness(&self.journal));
+        self.disk_watch
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(inc.as_str());
         self.release_held(&inc);
         // The spool goes with the incarnation: its files are removed and both
         // its reservations released. Cleanup takes no work budget.
@@ -3432,8 +3497,70 @@ impl Server {
                     access,
                     token,
                 });
+            if access == Access::ExclusiveWrite {
+                self.disk_watch
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .entry(inc.to_string())
+                    .or_insert_with(|| DiskWatch {
+                        volumes: Vec::new(),
+                        limit_bytes: spec.limits.disk_bytes,
+                        last: None,
+                    })
+                    .volumes
+                    .push(m.name.clone());
+            }
         }
         Ok(())
+    }
+
+    // ---- observed disk use ------------------------------------------------------
+
+    /// Walk the writable volumes of `inc` now. `None` when the incarnation holds no writable
+    /// volume, or a walk fails: not observed, never zero. The bound reported is the one this
+    /// server declares, so a server that declares `observed` never reports a hard bound.
+    fn observe_disk(&self, w: &DiskWatch, final_reading: bool) -> Option<DiskUsage> {
+        let vols = self.cfg.volumes.as_ref()?;
+        let bound = self.caps.disk?;
+        let (mut bytes, mut inodes, mut budget_over) = (0u64, 0u64, false);
+        for id in &w.volumes {
+            let u = vols.observe_usage(id).ok()?;
+            bytes = bytes.saturating_add(u.bytes);
+            inodes = inodes.saturating_add(u.inodes);
+            budget_over |= u.over_bytes || u.over_inodes;
+        }
+        Some(DiskUsage {
+            bound,
+            bytes,
+            inodes,
+            limit_bytes: w.limit_bytes,
+            over: budget_over || w.limit_bytes.is_some_and(|l| bytes > l),
+            final_reading,
+        })
+    }
+
+    /// The observed disk use of `inc` for the snapshot: the frozen last reading of an incarnation
+    /// whose volumes detached, else a walk now.
+    fn observed_disk(&self, inc: &IncarnationId) -> Option<DiskUsage> {
+        let watch = self.disk_watch.lock().unwrap_or_else(|p| p.into_inner());
+        let w = watch.get(inc.as_str())?;
+        match &w.last {
+            Some(last) => Some(last.clone()),
+            None => self.observe_disk(w, false),
+        }
+    }
+
+    /// Freeze the last reading of `inc`, before its volumes detach and another writer may follow.
+    fn freeze_disk(&self, inc: &IncarnationId) {
+        let mut watch = self.disk_watch.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(w) = watch.get(inc.as_str()) {
+            if w.last.is_none() {
+                let last = self.observe_disk(w, true);
+                if let Some(w) = watch.get_mut(inc.as_str()) {
+                    w.last = last;
+                }
+            }
+        }
     }
 
     /// Prove every grant `prepare` took is still the current one. A writer is current only while
@@ -3591,6 +3718,7 @@ impl Server {
         let Some(vols) = &self.cfg.volumes else {
             return;
         };
+        self.freeze_disk(inc);
         self.volume_grants
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -3865,6 +3993,59 @@ impl Server {
             ));
         }
         a.present(inc.as_str(), receipt);
+        Ok(())
+    }
+
+    /// Hand the daemon a receipt and a release environment for the next `activate` of this
+    /// incarnation: the lower-security environment opt-in of runtime chapter 7 (owner decision,
+    /// 6 November 2026, `ccsd-env-delivery-opt-in`). CCSD decided the variables under its policy,
+    /// which must name the opt-in per rule. This daemon only carries them to the one incarnation they
+    /// are bound to: the environment must name the incarnation and nonce of this daemon's prepared
+    /// record, and so must the receipt. A launcher that cannot hand variables over at the release is
+    /// refused here, before anything is held. Nothing is verified or consumed here, and nothing is
+    /// set: `activate` verifies and consumes the receipt, then sets the variables in the same write
+    /// that releases the barrier, and never before.
+    pub fn present_receipt_with_env(
+        &self,
+        inc: &IncarnationId,
+        receipt: activation::ActivationReceipt,
+        env: activation::ReleaseEnv,
+    ) -> Result<(), Refusal> {
+        let refuse = |reason: &str| {
+            Refusal::new("activation.release_env", reason, Some("activation-receipt"))
+        };
+        let a = self.activation.as_ref().ok_or_else(|| {
+            Refusal::new(
+                "activation.receipt",
+                "no CCSD receipt issuer is enrolled",
+                Some("activation-receipt"),
+            )
+        })?;
+        let rec = a.prepared(inc.as_str()).ok_or_else(|| {
+            Refusal::new(
+                "activation.receipt",
+                "no-prepared-record",
+                Some("activation-receipt"),
+            )
+        })?;
+        if !self.launcher.delivers_release_env() {
+            return Err(refuse(&format!(
+                "release-env-unsupported: launcher {} cannot set variables at the release",
+                self.launcher.name()
+            )));
+        }
+        if env.is_empty() {
+            return Err(refuse("release-env-empty"));
+        }
+        if env.incarnation_id != rec.incarnation_id
+            || env.nonce != rec.nonce
+            || receipt.body.incarnation_id != rec.incarnation_id
+            || receipt.body.nonce != rec.nonce
+        {
+            return Err(refuse("release-env-wrong-incarnation"));
+        }
+        a.present(inc.as_str(), receipt);
+        a.present_env(inc.as_str(), env);
         Ok(())
     }
 

@@ -92,6 +92,8 @@ pub struct QuicWorkerApi {
     reconnect_recovery_enabled: AtomicBool,
     wake_slice_ms: AtomicU64,
     claims: Mutex<ClaimRequests>,
+    /// [`QuicWorkerApi::defeat_raw_call_trace_for_test`]: `raw_call` sends a new root trace, as it did before.
+    defeat_raw_call_trace: AtomicBool,
 }
 
 /// Numbers registered claims. A claim the API may have applied without the reply arriving keeps its number, and the
@@ -121,6 +123,7 @@ impl QuicWorkerApi {
             reconnect_recovery_enabled: AtomicBool::new(true),
             wake_slice_ms: AtomicU64::new(250),
             claims: Mutex::default(),
+            defeat_raw_call_trace: AtomicBool::new(false),
         })
     }
 
@@ -131,6 +134,12 @@ impl QuicWorkerApi {
     pub fn set_wake_slice(&self, d: Duration) {
         let ms = u64::try_from(d.as_millis()).unwrap_or(u64::MAX).max(20);
         self.wake_slice_ms.store(ms, Ordering::SeqCst);
+    }
+
+    /// Defeat runs only: make `raw_call` send a new root trace and no body `traceparent`, as it did before feature
+    /// melt-queue-app-op-trace-context, so a test can show its trace assertion fails without the change.
+    pub fn defeat_raw_call_trace_for_test(&self) {
+        self.defeat_raw_call_trace.store(true, Ordering::SeqCst);
     }
 
     /// Enable or disable reconnect snapshot and claim recovery (default `true`; `false` for defeat tests).
@@ -145,9 +154,24 @@ impl QuicWorkerApi {
         self.wake.disconnect();
     }
 
-    /// Perform an explicit call with a custom scope (used by tests verifying spoofing refusal).
+    /// Perform an explicit call, such as an app op, with the body as given (tests also use it to verify spoofing
+    /// refusal). It sends the caller's [`crate::current_trace`], the span of the task whose handler is running on
+    /// this thread: in the stream header, and as the body's `traceparent` when the body is a JSON object that names
+    /// none. Outside a handler it sends a new root trace and adds no field. The API server hands a well-formed
+    /// `traceparent` to the app op as the queue API's `AppOpCall::traceparent` and drops a malformed one. It is
+    /// never identity: the caller's certificate binding stays the only authority.
     pub fn raw_call(&self, op: &str, body: &Value) -> Result<(u16, Value), ApiError> {
-        let trace = TraceContext::new_root();
+        let current = if self.defeat_raw_call_trace.load(Ordering::SeqCst) {
+            None
+        } else {
+            crate::current_trace()
+        };
+        let mut body = body.clone();
+        if let (Some(t), Some(map)) = (&current, body.as_object_mut()) {
+            map.entry("traceparent")
+                .or_insert_with(|| Value::String(t.traceparent()));
+        }
+        let trace = current.unwrap_or_else(TraceContext::new_root);
         let bytes = body.to_string().into_bytes();
         let reply = self
             .rpc

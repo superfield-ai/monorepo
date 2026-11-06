@@ -497,6 +497,15 @@ impl HoldLauncher for NsHold {
         true
     }
 
+    /// True only when the installed fastenv-ns printed `release-env` from `fastenv-ns features`. A
+    /// launcher installed before it reads the release environment as a protocol error, so it is never
+    /// claimed from a build constant.
+    fn delivers_release_env(&self) -> bool {
+        self.features
+            .as_ref()
+            .is_ok_and(|f| f.iter().any(|x| x == "release-env"))
+    }
+
     fn delivers_files(&self) -> bool {
         true
     }

@@ -37,6 +37,7 @@ pub mod fixture;
 pub mod acceptance;
 pub mod foundation;
 pub mod native;
+pub mod registry_stand_in;
 pub mod release;
 
 use std::cell::Cell;
@@ -847,6 +848,44 @@ pub trait VolumeControl {
     fn contend(&self, name: &str, scope: &Scope) -> Result<(), String>;
 }
 
+/// The far end of one declared egress endpoint, for the case
+/// `networking-declared-paths-and-denials`. The relay table is operator
+/// configuration, so the harness declares the endpoint, runs the service it
+/// reaches and reads what that service was actually sent. It never decides an
+/// outcome: the case asks the provider for the path and judges the record.
+pub trait NetworkControl {
+    /// The declared egress endpoint name a spec puts in `network.egress`.
+    fn endpoint(&self) -> String;
+    /// The argv a job runs to complete the path: open the endpoint inside the
+    /// job, send the line `token`, read the far end's reply line and send that
+    /// reply back on the same connection.
+    fn client_argv(&self, token: &str) -> Vec<String>;
+    /// Every line the far end has received, in order, across all connections.
+    fn received(&self) -> Vec<String>;
+    /// The reply line the far end sends for a received `line`.
+    fn reply_to(&self, line: &str) -> String;
+}
+
+/// A declared ingress and the readiness endpoint on the same job port, for the
+/// case `readiness-health-and-ingress` on a provider that exposes a job only
+/// through the relay. The relay table is operator configuration, so the
+/// harness declares both and names the program the job runs to serve them. It
+/// never decides an outcome: the case asks the provider for the exposure and
+/// the probe, then reaches the job from the host itself and judges the answer.
+pub trait IngressControl {
+    /// The declared ingress endpoint name a spec puts in `network.ingress`.
+    fn ingress_endpoint(&self) -> String;
+    /// The host loopback address that declared ingress is reached on.
+    fn host_addr(&self) -> std::net::SocketAddr;
+    /// The job port the job's server listens on. The declared ingress and the
+    /// declared health endpoint both reach it.
+    fn job_port(&self) -> u16;
+    /// The argv of a job that serves HTTP/1.0 on [`IngressControl::job_port`]
+    /// at job loopback: a GET of a scoped health path answers `200`, a GET of
+    /// `/` answers `200` with the body `token`, anything else `404`.
+    fn server_argv(&self, token: &str) -> Vec<String>;
+}
+
 pub trait Harness {
     fn subject(&self) -> Subject;
     fn backend(&self) -> &dyn Backend;
@@ -884,6 +923,16 @@ pub trait Harness {
     fn volumes(&self) -> Option<&dyn VolumeControl> {
         None
     }
+    /// The far end of a declared egress endpoint, for a provider whose relay
+    /// table the harness configured.
+    fn network(&self) -> Option<&dyn NetworkControl> {
+        None
+    }
+    /// A declared ingress and readiness endpoint, for a provider whose relay
+    /// table the harness configured with them.
+    fn ingress(&self) -> Option<&dyn IngressControl> {
+        None
+    }
 }
 
 /// What a case sees.
@@ -898,6 +947,8 @@ pub struct Ctx<'a> {
     pub signals: Option<&'a dyn ProviderSignals>,
     pub identity: Option<&'a dyn cases_identity::IdentityControl>,
     pub volumes: Option<&'a dyn VolumeControl>,
+    pub network: Option<&'a dyn NetworkControl>,
+    pub ingress: Option<&'a dyn IngressControl>,
     pub method: Vec<String>,
     n: Cell<u32>,
 }
@@ -963,28 +1014,28 @@ impl<'a> Ctx<'a> {
 
 /// Run the cases `profile` requires against `h`.
 pub fn run_profile(h: &dyn Harness, profile: &str) -> Report {
+    run_selected(h, profile, |_| true)
+}
+
+/// Run only the cases named in `ids` among those `profile` requires. The report holds those cases only,
+/// so it is never a profile run: [`Report::validate`] refuses one with a required case removed.
+pub fn run_cases(h: &dyn Harness, profile: &str, ids: &[&str]) -> Report {
+    run_selected(h, profile, |id| ids.contains(&id))
+}
+
+fn run_selected(h: &dyn Harness, profile: &str, pick: impl Fn(&str) -> bool) -> Report {
     let subject = h.subject();
     let caps = h.backend().capabilities();
     let advertised = caps
         .as_ref()
         .map(|c| c.profiles.iter().any(|p| p == profile))
         .unwrap_or(false);
-    let ctx = Ctx {
-        backend: h.backend(),
-        caps: caps.clone().unwrap_or_else(|_| empty_caps()),
-        profile: profile.to_owned(),
-        faults: h.faults(),
-        proc_root: h.proc_root(),
-        workload: h.workload(),
-        exec_unavailable: h.exec_unavailable(),
-        signals: h.signals(),
-        identity: h.identity(),
-        volumes: h.volumes(),
-        method: h.method(),
-        n: Cell::new(0),
-    };
+    let ctx = ctx_of(h, &caps, profile);
     let mut results = Vec::new();
-    for spec in CATALOG.iter().filter(|c| c.profiles.contains(&profile)) {
+    for spec in CATALOG
+        .iter()
+        .filter(|c| c.profiles.contains(&profile) && pick(c.id))
+    {
         ctx.n.set(0);
         let outcome = match (&caps, spec.run) {
             (_, None) => {
@@ -1006,26 +1057,7 @@ pub fn run_profile(h: &dyn Harness, profile: &str) -> Report {
                     missing: format!("profile:{profile}"),
                 }
             }
-            (Ok(_), Some(run)) => match run(&ctx) {
-                Ok(()) if spec.kind == CaseKind::Refusal => Outcome::RefusalVerified {
-                    assertions: ctx.assertions(),
-                },
-                Ok(()) => Outcome::Asserted {
-                    assertions: ctx.assertions(),
-                },
-                Err(CaseError::Refused(r)) => Outcome::RefusedUnsupported {
-                    missing: r
-                        .missing_capability
-                        .unwrap_or_else(|| format!("{}: {}", r.field, r.reason)),
-                },
-                Err(CaseError::Skip(reason)) => Outcome::Skipped { reason },
-                Err(CaseError::NotObservable(reason)) => Outcome::NotCovered {
-                    reason,
-                    owner: "the provider's own conformance harness".into(),
-                },
-                Err(CaseError::Unknown(reason)) => Outcome::Unknown { reason },
-                Err(CaseError::Fail(reason)) => Outcome::Failed { reason },
-            },
+            (Ok(_), Some(run)) => outcome_of(&ctx, spec.kind, run),
         };
         results.push(CaseResult {
             id: spec.id.to_owned(),
@@ -1035,6 +1067,72 @@ pub fn run_profile(h: &dyn Harness, profile: &str) -> Report {
         });
     }
     Report::assemble(profile, subject, caps.ok(), results, h.method())
+}
+
+/// Run one catalog row's body against `h` as `profile` sees it, whether or not
+/// the provider advertises `profile`. This observes a body against a provider
+/// that serves a profile not yet proven. It is never a [`Report`] and never a
+/// profile result: [`run_profile`] alone decides whether a profile is supported,
+/// and it still reports an unadvertised profile's positive cases
+/// `refused, unsupported`. `None` for an id the catalog does not hold, or a row
+/// with no body.
+pub fn run_case_body(h: &dyn Harness, profile: &str, id: &str) -> Option<Outcome> {
+    let spec = CATALOG.iter().find(|c| c.id == id)?;
+    let run = spec.run?;
+    let caps = h.backend().capabilities();
+    if let Err(e) = &caps {
+        return Some(Outcome::Unknown {
+            reason: format!("the provider's capabilities could not be read: {e}"),
+        });
+    }
+    let ctx = ctx_of(h, &caps, profile);
+    Some(outcome_of(&ctx, spec.kind, run))
+}
+
+fn outcome_of(ctx: &Ctx, kind: CaseKind, run: CaseResultFn) -> Outcome {
+    match run(ctx) {
+        Ok(()) if kind == CaseKind::Refusal => Outcome::RefusalVerified {
+            assertions: ctx.assertions(),
+        },
+        Ok(()) => Outcome::Asserted {
+            assertions: ctx.assertions(),
+        },
+        Err(CaseError::Refused(r)) => Outcome::RefusedUnsupported {
+            missing: r
+                .missing_capability
+                .unwrap_or_else(|| format!("{}: {}", r.field, r.reason)),
+        },
+        Err(CaseError::Skip(reason)) => Outcome::Skipped { reason },
+        Err(CaseError::NotObservable(reason)) => Outcome::NotCovered {
+            reason,
+            owner: "the provider's own conformance harness".into(),
+        },
+        Err(CaseError::Unknown(reason)) => Outcome::Unknown { reason },
+        Err(CaseError::Fail(reason)) => Outcome::Failed { reason },
+    }
+}
+
+fn ctx_of<'a>(
+    h: &'a dyn Harness,
+    caps: &Result<Capabilities, BackendError>,
+    profile: &str,
+) -> Ctx<'a> {
+    Ctx {
+        backend: h.backend(),
+        caps: caps.clone().unwrap_or_else(|_| empty_caps()),
+        profile: profile.to_owned(),
+        faults: h.faults(),
+        proc_root: h.proc_root(),
+        workload: h.workload(),
+        exec_unavailable: h.exec_unavailable(),
+        signals: h.signals(),
+        identity: h.identity(),
+        volumes: h.volumes(),
+        network: h.network(),
+        ingress: h.ingress(),
+        method: h.method(),
+        n: Cell::new(0),
+    }
 }
 
 fn empty_caps() -> Capabilities {
