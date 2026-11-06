@@ -1162,6 +1162,9 @@ pub fn role_password(phrase: &str, role: &str) -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(out)
 }
 
+/// Every bound broker session of a run, `(session, incarnation)`, which the renewer keeps alive.
+type Sessions = Arc<Mutex<Vec<([u8; 16], [u8; 16])>>>;
+
 /// One broker endpoint: its directory, and the CCSD session it serves under.
 struct Endpoint {
     dir: support_ccsd::Dir,
@@ -1182,14 +1185,14 @@ pub struct Brokers {
     /// What `melt init-host` wrote: the key file, and never a password.
     pub init_out: PathBuf,
     endpoints: Mutex<BTreeMap<String, Endpoint>>,
-    sessions: Arc<Mutex<Vec<([u8; 16], [u8; 16])>>>,
+    sessions: Sessions,
     stop: Arc<AtomicBool>,
     renewer: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Brokers {
     fn new(ccsd: support_ccsd::TestCcsd, passwords: Vec<String>, init_out: PathBuf) -> Brokers {
-        let sessions: Arc<Mutex<Vec<([u8; 16], [u8; 16])>>> = Arc::default();
+        let sessions: Sessions = Arc::default();
         let stop = Arc::new(AtomicBool::new(false));
         let renewer = {
             let (rt, sessions, stop) = (
