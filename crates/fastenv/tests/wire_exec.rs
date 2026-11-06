@@ -982,7 +982,24 @@ fn runs_for_one_retried_exec(tag: &str, defeat: Option<&str>) -> usize {
         .unwrap_or_default();
     let d = f.daemon("token", &extra);
     let c = d.client();
-    let inc = running(&c, 10);
+    // The defeated server answers every request under a fresh request ID, which
+    // the client reports as a mismatched reply. The service is brought up all
+    // the same, and its incarnation is read back from the snapshot.
+    let s = session();
+    let _ = c.submit(&envelope(
+        &s,
+        10,
+        None,
+        None,
+        Mutation::Create { spec: spec() },
+    ));
+    let _ = c.submit(&envelope(&s, 11, Some(1), None, Mutation::Prepare));
+    let snap = c.snapshot(&scope()).expect("snapshot");
+    let inc = snap.services[0]
+        .incarnation
+        .clone()
+        .expect("prepare made an incarnation");
+    let _ = c.submit(&envelope(&s, 12, Some(1), Some(&inc), Mutation::Activate));
     let m = f.marker(tag);
     let e = envelope(&session(), 20, Some(1), Some(&inc), exec_marking(&m, 0));
     // The defeated server answers under a request ID the client did not send,

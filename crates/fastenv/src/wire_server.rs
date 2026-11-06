@@ -3182,10 +3182,12 @@ impl Server {
                 wait();
                 not_run(why)
             };
+        // Appended, with whitespace on both sides: the kernel strips it, and a fixture tree, whose
+        // `cgroup.procs` is an ordinary file, keeps the service's own PID beside the exec's.
         let placed = std::fs::OpenOptions::new()
             .append(true)
             .open(cgroup.join("cgroup.procs"))
-            .and_then(|mut f| f.write_all(format!("{pid}\n").as_bytes()));
+            .and_then(|mut f| f.write_all(format!("\n{pid}\n").as_bytes()));
         if let Err(e) = placed {
             return Err(abandon(
                 release,
