@@ -20,17 +20,18 @@
 //! `VaultRetire`, the `Session*` messages, `EmergencyStop`,
 //! `ConfirmReconcile`, source health, `AuthorizeProxyRequest`,
 //! `ReauthorizeProxyStream`, `EndProxyRequest`, `ReleaseToBroker`,
-//! `SecretStore`, `SecretRelease` and the database broker messages
-//! `AuthorizeDbConnection`, `ReauthorizeDbConnection` and `EndDbConnection`,
-//! and the administrator's `OperatorSessionBind`) are
+//! `SecretStore`, `SecretRelease`, `ScramVerifierRelease` and the database
+//! broker messages `AuthorizeDbConnection`, `ReauthorizeDbConnection` and
+//! `EndDbConnection`, and the administrator's `OperatorSessionBind`) are
 //! dispatched to a [`Runtime`] only when one was attached with
 //! [`Daemon::with_runtime`]. Without one each gets
 //! [`ErrorCode::Unavailable`]. The `ccsd` binary attaches one when it is
 //! started with `--store` (`src/bin/ccsd.rs`), and none without. This wire is
 //! a prototype (27 October 2026) and is not a supported deployment.
 //!
-//! `SecretRelease` is decided from the connection's kernel peer UID and typed
-//! policy (ADR 0012). Its refusal reason names `unknown secret` or
+//! `SecretRelease` and `ScramVerifierRelease` are decided from the
+//! connection's kernel peer UID and typed policy (ADR 0012, ADR 0013 "The
+//! server's own bootstrap"). Its refusal reason names `unknown secret` or
 //! `unauthorized peer`. No log line holds a frame body, so no secret value
 //! reaches the log. [`Daemon::with_log_sink`] lets a test capture every line.
 //!
@@ -866,6 +867,29 @@ async fn serve_connection(
                     })
                     .map_err(DaemonOutcomeError::Release)
             }
+            Message::ScramVerifierRelease { path } => {
+                let Some(rt) = runtime.as_ref() else {
+                    let _ = send_error(
+                        &mut stream,
+                        &config,
+                        frame.request_id,
+                        ErrorCode::Unavailable,
+                    )
+                    .await;
+                    return;
+                };
+                // The peer is the kernel's answer for this connection. Nothing
+                // in the frame names it. Only the verifier leaves core.
+                rt.release_scram_verifier(peer.uid, &path)
+                    .map(|released| Message::ScramVerifierReleased {
+                        path: released.path.clone(),
+                        version: released.version,
+                        verifier: ccsd_protocol::SecretBytes::new(
+                            released.expose().as_bytes().to_vec(),
+                        ),
+                    })
+                    .map_err(DaemonOutcomeError::Release)
+            }
             Message::AuthorizeDbConnection {
                 session_id,
                 path,
@@ -976,6 +1000,7 @@ async fn serve_connection(
             | Message::ProxyRequestAuthorized { .. }
             | Message::BrokerRelease { .. }
             | Message::SecretReleased { .. }
+            | Message::ScramVerifierReleased { .. }
             | Message::DbConnectionAuthorized { .. }
             | Message::RuntimeRefused { .. }
             | Message::Error(_) => {

@@ -59,6 +59,7 @@
 //! | 65      | `OperatorSessionBind` (answered by `SessionPrepared`) | administrator → daemon |
 //! | 66      | `ActivationReceipt` (carried to fastenv; the daemon's answer to type 67, never a request to it) | CCSD → runtime |
 //! | 67      | `WatcherSessionBind` (answered by `ActivationReceipt`) | client → daemon |
+//! | 68, 69  | `ScramVerifierRelease`, `ScramVerifierReleased` | client → daemon, daemon → client |
 //! | 126     | `RuntimeRefused` (a runtime refusal with its code and reason) | daemon → client |
 //!
 //! Static secret messages, added 6 November 2026 for the owner decision
@@ -117,6 +118,21 @@
 //! itself, binds only when the record matches, and answers with the type 66
 //! `ActivationReceipt`, or `RuntimeRefused` naming the fault. A daemon with
 //! no enrolled fastenv answers `Unavailable`.
+//!
+//! The SCRAM verifier release, added 6 November 2026 (feature
+//! `melt-postgres-admin-password-via-ccsd`, decided from canon: ADR 0013,
+//! "The server's own bootstrap"). It takes the next free type numbers, 68 and
+//! 69, in version 1. `ScramVerifierRelease` body is `[path]`: the connected
+//! peer asks for a SCRAM-SHA-256 verifier of the active version of a Postgres
+//! broker's role password, so `initdb` can store it as the role's password.
+//! Core decides from the peer's kernel UID and typed policy, never from a
+//! field of the request. `ScramVerifierReleased` body is `[path, version,
+//! verifier]`, where `verifier` is the text
+//! `SCRAM-SHA-256$<iterations>:<salt>$<StoredKey>:<ServerKey>` with a fresh
+//! salt. The plaintext password never leaves core. The verifier field is
+//! [`SecretBytes`]: it is not the password, but it is offline-attackable
+//! material, so its `Debug` output never shows it either. A refusal is
+//! `RuntimeRefused` whose reason names `unknown secret` or `unauthorized peer`.
 //!
 //! The key messages serve proof of possession. `KeyCreate` makes an ECDSA
 //! P-256 key owned by the creating peer's UID and answers `KeyInfo`. `KeyInspect`
@@ -235,6 +251,8 @@ pub mod message_type {
     pub const OPERATOR_SESSION_BIND: u64 = 65;
     pub const ACTIVATION_RECEIPT: u64 = 66;
     pub const WATCHER_SESSION_BIND: u64 = 67;
+    pub const SCRAM_VERIFIER_RELEASE: u64 = 68;
+    pub const SCRAM_VERIFIER_RELEASED: u64 = 69;
     pub const RUNTIME_REFUSED: u64 = 126;
     pub const ERROR: u64 = 127;
 }
@@ -523,6 +541,18 @@ pub enum Message {
         version: u64,
         secret: SecretBytes,
     },
+    /// The connected peer asks for a SCRAM-SHA-256 verifier of the active
+    /// version of a Postgres broker's role password; answered by
+    /// `ScramVerifierReleased`. The peer's kernel UID and policy decide, not
+    /// this body.
+    ScramVerifierRelease { path: String },
+    /// The verifier, `SCRAM-SHA-256$<iterations>:<salt>$<StoredKey>:<ServerKey>`,
+    /// and the version of the password it was computed from. Never the password.
+    ScramVerifierReleased {
+        path: String,
+        version: u64,
+        verifier: SecretBytes,
+    },
     /// A Postgres broker asks core to authorize one workload connection
     /// (ADR 0013); answered by `DbConnectionAuthorized`. The broker is the
     /// connection's kernel peer UID, not a field of this body.
@@ -615,6 +645,8 @@ impl Message {
             Self::SecretStore { .. } => message_type::SECRET_STORE,
             Self::SecretRelease { .. } => message_type::SECRET_RELEASE,
             Self::SecretReleased { .. } => message_type::SECRET_RELEASED,
+            Self::ScramVerifierRelease { .. } => message_type::SCRAM_VERIFIER_RELEASE,
+            Self::ScramVerifierReleased { .. } => message_type::SCRAM_VERIFIER_RELEASED,
             Self::AuthorizeDbConnection { .. } => message_type::AUTHORIZE_DB_CONNECTION,
             Self::DbConnectionAuthorized { .. } => message_type::DB_CONNECTION_AUTHORIZED,
             Self::ReauthorizeDbConnection { .. } => message_type::REAUTHORIZE_DB_CONNECTION,
@@ -1024,6 +1056,18 @@ impl Frame {
                 Value::Text(path.clone()),
                 Value::Integer((*version).into()),
                 Value::Bytes(secret.expose().to_vec()),
+            ]),
+            Message::ScramVerifierRelease { path } => {
+                Value::Array(vec![Value::Text(path.clone())])
+            }
+            Message::ScramVerifierReleased {
+                path,
+                version,
+                verifier,
+            } => Value::Array(vec![
+                Value::Text(path.clone()),
+                Value::Integer((*version).into()),
+                Value::Bytes(verifier.expose().to_vec()),
             ]),
             Message::AuthorizeDbConnection {
                 session_id,
@@ -1566,6 +1610,20 @@ impl Frame {
                     path: text_val(path_v)?,
                     version: as_u64(&ver_v).ok_or(DecodeError::Shape("version is not a uint"))?,
                     secret: SecretBytes::new(bytes_val(sec_v)?),
+                }
+            }
+            message_type::SCRAM_VERIFIER_RELEASE => {
+                let [path_v] = array_n(body)?;
+                Message::ScramVerifierRelease {
+                    path: text_val(path_v)?,
+                }
+            }
+            message_type::SCRAM_VERIFIER_RELEASED => {
+                let [path_v, ver_v, ver_bytes] = array_n(body)?;
+                Message::ScramVerifierReleased {
+                    path: text_val(path_v)?,
+                    version: as_u64(&ver_v).ok_or(DecodeError::Shape("version is not a uint"))?,
+                    verifier: SecretBytes::new(bytes_val(ver_bytes)?),
                 }
             }
             message_type::AUTHORIZE_DB_CONNECTION => {
@@ -2426,6 +2484,48 @@ mod tests {
         };
         assert_eq!(Frame::decode_payload(&frame.encode_payload()), Ok(frame));
         assert_eq!(VERSION, 1);
+    }
+
+    #[test]
+    fn the_scram_verifier_messages_are_68_and_69_round_trip_and_never_debug_the_verifier() {
+        const VERIFIER: &[u8] = b"SCRAM-SHA-256$4096:SYNTHETICsalt$SYNTHETICstored:SYNTHETICserver";
+        let messages = vec![
+            Message::ScramVerifierRelease {
+                path: "/melt/db/postgres".into(),
+            },
+            Message::ScramVerifierReleased {
+                path: "/melt/db/postgres".into(),
+                version: 2,
+                verifier: SecretBytes::new(VERIFIER.to_vec()),
+            },
+        ];
+        // 65 to 67 are taken: appended numbers, no existing type renumbered.
+        for (message, ty) in messages.into_iter().zip([68, 69]) {
+            assert_eq!(message.message_type(), ty);
+            assert!(!format!("{message:?}").contains("SYNTHETIC"));
+            let frame = Frame {
+                request_id: rid(),
+                message,
+            };
+            assert!(!format!("{frame:?}").contains("SYNTHETIC"));
+            assert_eq!(Frame::decode_payload(&frame.encode_payload()), Ok(frame));
+        }
+        assert_eq!(message_type::SCRAM_VERIFIER_RELEASE, 68);
+        assert_eq!(message_type::SCRAM_VERIFIER_RELEASED, 69);
+        assert_eq!(VERSION, 1);
+        // The peer is never a field: a request that names a UID too is malformed.
+        let extra = payload(&frame_value(
+            1,
+            message_type::SCRAM_VERIFIER_RELEASE,
+            Value::Array(vec![
+                Value::Text("/melt/db/postgres".into()),
+                Value::Integer(1000.into()),
+            ]),
+        ));
+        assert!(matches!(
+            Frame::decode_payload(&extra),
+            Err(DecodeError::Shape(_))
+        ));
     }
 
     #[test]

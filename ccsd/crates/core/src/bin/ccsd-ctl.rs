@@ -66,8 +66,8 @@
 //! ```
 //!
 //! `kind` is `allow`, `constrain` or `deny`. `actions` holds `authorize` and
-//! `release`. `delivery_modes` holds `file`, `ccsd-proxy`, `socket-release`
-//! and `environment`. A missing constraint field is unbounded. The policy
+//! `release`. `delivery_modes` holds `file`, `ccsd-proxy`, `socket-release`,
+//! `environment` and `scram-verifier`. A missing constraint field is unbounded. The policy
 //! mode is always development: core refuses a team policy until quorum
 //! exists. Monitoring sources are not in this file.
 //!
@@ -156,6 +156,7 @@ enum DeliveryName {
     CcsdProxy,
     SocketRelease,
     Environment,
+    ScramVerifier,
 }
 
 /// A set from a list, refusing a repeated member by name.
@@ -226,6 +227,7 @@ fn compile(text: &str) -> Result<Policy, String> {
                             DeliveryName::CcsdProxy => DeliveryMode::CcsdProxy,
                             DeliveryName::SocketRelease => DeliveryMode::SocketRelease,
                             DeliveryName::Environment => DeliveryMode::Environment,
+                            DeliveryName::ScramVerifier => DeliveryMode::ScramVerifier,
                         })
                     })
                     .transpose()?,
@@ -652,6 +654,16 @@ mod tests {
         assert_eq!(
             r.constraints.delivery_modes,
             Some(BTreeSet::from([DeliveryMode::CcsdProxy]))
+        );
+        assert_eq!(Policy::decode(&p.encode()).unwrap(), p);
+    }
+
+    #[test]
+    fn the_scram_verifier_delivery_mode_compiles_by_its_name() {
+        let p = compile(&file(r#","delivery_modes":["scram-verifier"]"#)).unwrap();
+        assert_eq!(
+            p.rules[0].constraints.delivery_modes,
+            Some(BTreeSet::from([DeliveryMode::ScramVerifier]))
         );
         assert_eq!(Policy::decode(&p.encode()).unwrap(), p);
     }
