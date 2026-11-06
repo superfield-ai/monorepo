@@ -714,7 +714,7 @@ fn a_deployed_service_keeps_database_access_for_minutes_and_loses_it_after_revok
         held.query("select 1")
             .unwrap_or_else(|e| panic!("the held connection failed at +{at} s: {e}"));
         round += 1;
-        if round % 2 == 0 {
+        if round.is_multiple_of(2) {
             fresh_query(&endpoint)
                 .unwrap_or_else(|e| panic!("a new connection failed at +{at} s: {e}"));
             opened += 1;
