@@ -18,8 +18,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use fastenv::backend::*;
-use fastenv::conformance::native::{NativeHarness, NativeOptions};
-use fastenv::conformance::{run_profile, FaultControl, Outcome, Workload};
+use fastenv::conformance::native::{NativeHarness, NativeOptions, NO_ADOPTION};
+use fastenv::conformance::{run_profile, FaultControl, Harness, Outcome, Subject, Workload};
 use fastenv::journal::{fresh_uuid, Fault, Point};
 use fastenv::throwaway::{Integrations, Launcher, Options};
 use fastenv::wire_serve::HostBind;
@@ -438,7 +438,60 @@ fn the_faults_using_catalog_cases_reach_their_bodies_against_the_native_server()
             r.outcome
         );
     }
+    // Feature `fastenv-native-fault-cases-at-grant-tier`: what passes, and what names the missing
+    // adoption. A Native job dies with its server, so a step on the same incarnation after a
+    // restart is not covered, never passed, and the report keeps what held before it.
+    for id in PASS_AT_GRANT_TIER {
+        let r = report.result(id).unwrap_or_else(|| panic!("{id} ran"));
+        assert!(
+            matches!(r.outcome, Outcome::Asserted { .. }),
+            "{id} passes against the Native provider: {:?}",
+            r.outcome
+        );
+    }
+    for (id, held) in NEED_ADOPTION {
+        let r = report.result(id).unwrap_or_else(|| panic!("{id} ran"));
+        println!("{id}: {:?}", r.outcome);
+        match &r.outcome {
+            Outcome::NotCovered { reason, .. } => {
+                assert!(reason.contains(NO_ADOPTION), "{id}: {reason}");
+                assert!(reason.contains(held), "{id} keeps what held: {reason}");
+            }
+            other => panic!("{id} must be not covered for want of adoption: {other:?}"),
+        }
+    }
 }
+
+/// The faults-using cases that pass against the Native provider at grant tier.
+const PASS_AT_GRANT_TIER: [&str; 6] = [
+    "retry-identity-duplicate-returns-recorded-state",
+    "retry-identity-changed-body-is-refused",
+    "retry-lost-reply-repeats-no-effect",
+    "scope-and-incarnation-targeting",
+    "events-retention-gap-is-explicit",
+    "activation-barrier-holds-application-code",
+];
+
+/// The cases whose later steps need a running job adopted across a restart, and what each asserted
+/// before it reached them.
+const NEED_ADOPTION: [(&str, &str); 4] = [
+    (
+        "retry-uncertain-exec-is-never-rerun",
+        "answered unknown across two restarts and ran once",
+    ),
+    (
+        "recovery-death-at-every-durable-boundary",
+        "recovered with at most one run",
+    ),
+    (
+        "events-replay-across-restart",
+        "events before the restart replay unchanged after it",
+    ),
+    (
+        "recovery-process-mount-pin-and-credential-inventories",
+        "the inventories after a restart held",
+    ),
+];
 
 // ---- the defeat run ----------------------------------------------------------------------------
 
@@ -472,4 +525,89 @@ fn defeat_a_fault_control_that_skips_the_restart_fails_the_death_boundary_case()
         .expect_err("a server left dead after a death cannot answer the retry");
     println!("defeat: {err}");
     assert!(err.starts_with("intent/BeforeWrite/Crash"), "{err}");
+}
+
+/// The Native harness's fault control with the restart taken out from the death-boundary case's
+/// first death on: every earlier case restarts for real, so only that case meets a server left dead.
+struct RestartUntilIntentDeath<'a> {
+    h: &'a NativeHarness,
+    armed: std::cell::Cell<bool>,
+}
+
+impl FaultControl for RestartUntilIntentDeath<'_> {
+    fn effects(&self, request: &RequestId) -> usize {
+        self.h.effects(request)
+    }
+    fn lose_next_reply(&self) {
+        self.h.lose_next_reply()
+    }
+    fn die_at(&self, record_kind: &str, point: Point, fault: Fault) {
+        if (record_kind, point, fault) == ("intent", Point::BeforeWrite, Fault::Crash) {
+            self.armed.set(true);
+        }
+        self.h.die_at(record_kind, point, fault)
+    }
+    fn restart(&self) -> Result<Vec<RequestId>, String> {
+        if self.armed.get() {
+            return Ok(vec![]);
+        }
+        self.h.restart()
+    }
+    fn limit_event_retention(&self, n: usize) -> Result<(), String> {
+        self.h.limit_event_retention(n)
+    }
+    fn adoption(&self) -> Result<(), String> {
+        self.h.adoption()
+    }
+}
+
+struct Unrestarted<'a>(&'a NativeHarness, RestartUntilIntentDeath<'a>);
+
+impl Harness for Unrestarted<'_> {
+    fn subject(&self) -> Subject {
+        self.0.subject()
+    }
+    fn backend(&self) -> &dyn Backend {
+        self.0.backend()
+    }
+    fn workload(&self) -> Workload {
+        self.0.workload()
+    }
+    fn faults(&self) -> Option<&dyn FaultControl> {
+        Some(&self.1)
+    }
+}
+
+#[test]
+fn defeat_a_fault_control_that_skips_the_restart_fails_the_catalog_death_boundary_case() {
+    let Some(h) = start("native catalog death boundaries defeat") else {
+        return;
+    };
+    let defeated = Unrestarted(
+        &h,
+        RestartUntilIntentDeath {
+            h: &h,
+            armed: std::cell::Cell::new(false),
+        },
+    );
+    let report = run_profile(&defeated, "native-worker");
+    let r = report
+        .result("recovery-death-at-every-durable-boundary")
+        .expect("the case ran");
+    println!("defeat: {:?}", r.outcome);
+    // The server is left dead after the first death: the retry is not answered, and the case
+    // neither passes nor hides behind the missing adoption.
+    assert!(
+        matches!(
+            &r.outcome,
+            Outcome::Failed { .. } | Outcome::RefusedUnsupported { .. }
+        ),
+        "a server left dead after a death fails the case: {:?}",
+        r.outcome
+    );
+    assert!(
+        !matches!(&r.outcome, Outcome::NotCovered { reason, .. } if reason.contains(NO_ADOPTION)),
+        "{:?}",
+        r.outcome
+    );
 }

@@ -1197,7 +1197,17 @@ impl FaultControl for NativeHarness {
             .unwrap_or_else(|p| p.into_inner()) = max_events;
         self.restart().map(|_| ())
     }
+
+    fn adoption(&self) -> Result<(), String> {
+        Err(NO_ADOPTION.to_owned())
+    }
 }
+
+/// Why a Native job does not outlive a restart. fastenv-ns sets `PR_SET_PDEATHSIG` (`ns::run`, step 1,
+/// and PID 1), and the server's launch thread ends with the server (`wire_server::LaunchThread`), so a
+/// restart kills every job the old server launched. The next server's recovery then finds each process
+/// gone and reports it `Exited` (`recovery::reconcile`); it has nothing to adopt.
+pub const NO_ADOPTION: &str = "no adoption: a native job dies with the server that launched it (fastenv-ns sets PR_SET_PDEATHSIG and the launch thread ends with the server), so the restarted server finds the process gone and refuses a later step on that incarnation as incarnation-state; adoption of a running job across a restart is not implemented";
 
 /// A native run: the report and the receipt its grant evidence rests on.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

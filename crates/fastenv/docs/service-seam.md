@@ -1819,6 +1819,47 @@ The identity line client (`crates/fastenv/src/bin/fastenv-line-client.rs`) no
 longer keeps a connection open per job: every line it sends goes on a fresh
 connection.
 
+### The faults-using cases at grant tier
+
+Feature `fastenv-native-fault-cases-at-grant-tier`. Code:
+`crates/fastenv/src/conformance/mod.rs` (`FaultControl::adoption`,
+`Ctx::require_adoption`), `conformance/native.rs` (`NO_ADOPTION`),
+`conformance/cases.rs` and `conformance/cases_limits.rs`. Evidence is
+`crates/fastenv/tests/native_faults.rs` and the main run in
+`tests/native_conformance.rs`, grant evidence from an unprotected developer
+host, advisory.
+
+The main Native run starts its harness with `NativeHarness::start_with_faults`,
+so every case that calls `ctx.faults()` reaches its body. The duplicate, the
+changed body, the lost reply, scope and incarnation targeting, the activation
+barrier and the explicit retention gap pass.
+
+Adoption. Canon allows a running service to survive daemon death for adoption
+and does not require it ("Long-lived services may survive daemon death for
+adoption, while job policy can require termination" in chapter 3; "Processes
+that were already activated may be adopted" in chapter 4). The server's own
+recovery adopts a proven running process (`recovery::reconcile`). A Native job
+still dies with its server: fastenv-ns sets `PR_SET_PDEATHSIG`, and the
+server's launch thread ends with it, so the next server finds nothing to adopt.
+A case step that needs the same incarnation running after a restart is
+therefore `not covered`, never passed, and its reason keeps the assertions that
+held before it:
+
+| Case                                                    | What runs, and what is not covered                                                                                                                                                                                                  |
+| ------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `retry-uncertain-exec-is-never-rerun`                   | The interrupted exec is listed, answers `unknown` across two restarts and ran once. The new exec on the same incarnation is not covered                                                                                             |
+| `recovery-death-at-every-durable-boundary`              | Each boundary whose retry is answered from the journal is checked in full. A boundary whose retry must run the exec anew is refused on `incarnation`, runs nothing, and is not covered                                              |
+| `events-replay-across-restart`                          | The events before the restart replay unchanged after it, and the restart adds only the lifecycle event of the incarnation that died with its server, after the head. The unchanged replay of a service still running is not covered |
+| `recovery-process-mount-pin-and-credential-inventories` | The restart half runs: after a restart every stored operation reads back, no removed incarnation's mount or process is revived, the service names no second incarnation. The adopted process pinned by pidfd is not covered         |
+
+A harness whose `FaultControl::adoption` is `Ok` (the default) runs every step,
+so the journal fixture and the Docker provider are unchanged.
+
+Defeat runs, in `tests/native_faults.rs`: a fault control whose restart does
+nothing fails the death-boundary check over a real `prepare`, and fails the
+catalog's `recovery-death-at-every-durable-boundary` case (the server left dead
+answers the retry with a refusal), never `not covered` for want of adoption.
+
 ### `replace`, as implemented
 
 Feature `fastenv-native-server-replace`. Code: `crates/fastenv/src/wire_server.rs`
@@ -1943,7 +1984,8 @@ server. Their `unknown` and no-second-run checks hold. Their later steps exec
 again on the same incarnation after a restart, and a native job does not
 outlive the server that launched it (`fastenv-job-outlives-preparing-connection`),
 so those steps are refused as `incarnation-state`. Observed on this developer
-host at grant tier, 6 November 2026.
+host at grant tier, 6 November 2026. Both cases now report `not covered`,
+naming the missing adoption, in "The faults-using cases at grant tier".
 
 Defeat run: `defeat_run_without_durable_request_verification_a_retried_exec_runs_twice`.
 `wire_server::Defeat::NoDurableRequest` stops presenting the caller's request

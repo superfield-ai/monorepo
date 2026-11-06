@@ -468,19 +468,126 @@ pub(super) fn inventories(ctx: &Ctx) -> R {
         )));
     }
 
-    // The inventories after a restart: the server is reopened on the same journal, an activated
-    // process is adopted by pidfd, an unknown cgroup is swept, and no retained mount or credential is
-    // revived. That needs a harness that restarts its server.
-    if ctx.faults.is_none() {
+    // The inventories after a restart: the server is reopened on the same journal, every stored
+    // operation reads back, no removed incarnation's mount or process is revived, and an activated
+    // process is adopted, pinned by pidfd, with no second incarnation. That needs a harness that
+    // restarts its server.
+    let Some(f) = ctx.faults else {
         return Err(CaseError::NotObservable(format!(
             "the live inventories held against the server ({} assertions: processes and cgroups, a pidfd pin, stored operations, host mounts, credential modes {modes:?}); the inventories after a recovery are not observable: this harness cannot restart its server, so an adopted process pinned by pidfd, the cgroup sweep and retained mounts are never reconciled after a restart",
             ctx.assertions()
         )));
+    };
+    // C: a long-lived service that is running when the server dies.
+    let c = launch(
+        ctx,
+        "inv-restart",
+        shell(ctx, "inv-restart", "exec sleep 300", bounded(ctx)),
+    )?;
+    ops.extend(c.requests.iter().cloned());
+    let c_pid = host_pid(&c.result).ok_or_else(|| {
+        CaseError::Fail(format!(
+            "activate named no host pid for a running incarnation: {}",
+            c.result
+        ))
+    })?;
+    let c_seen = crate::recovery::observe_proc(&ctx.proc_root, c_pid)
+        .map_err(|e| CaseError::Fail(format!("observe {c_pid}: {e}")))?
+        .ok_or_else(|| CaseError::Fail(format!("the running pid {c_pid} is not live")))?;
+    let c_pin = probe
+        .pin(c_pid)
+        .map_err(|e| CaseError::Fail(format!("pidfd of {c_pid}: {e}")))?
+        .ok_or_else(|| CaseError::Fail(format!("pid {c_pid} exited before it was pinned")))?;
+    let c_dir = cgroup_fs.join(c_seen.cgroup.trim_start_matches('/'));
+
+    f.restart().map_err(CaseError::Fail)?;
+
+    // Stored operations: every request still reads back as the operation it answered.
+    for (e, op) in &ops {
+        let stored = ctx.backend.operation(&e.session, &e.request)?;
+        ctx.check(&stored == op, || {
+            format!(
+                "after the restart {} reads back as {stored:?}, not the {op:?} it answered",
+                e.body.op()
+            )
+        })?;
     }
-    // The Native harness started with faults restarts its server (`fastenv-native-fault-control-
-    // restartable-server`), but this case does not drive that restart yet.
-    Err(CaseError::NotObservable(format!(
-        "the live inventories held against the server ({} assertions); the inventories after a recovery are not observed: this case does not restart the server yet, so an adopted process pinned by pidfd, the cgroup sweep and retained mounts are never reconciled after a restart",
-        ctx.assertions()
-    )))
+    // Mounts and processes: nothing removed is revived.
+    let host_mounts = std::fs::read_to_string(ctx.proc_root.join("self/mountinfo"))
+        .map_err(|e| CaseError::Fail(format!("the host mount table: {e}")))?;
+    for (r, dir) in [(&a.run, &a_dir), (&b.run, &b_dir)] {
+        let named = mounts_naming(&host_mounts, r.inc.as_str());
+        ctx.check(named.is_empty(), || {
+            format!("after the restart a removed incarnation's mount is on the host: {named:?}")
+        })?;
+        let left = emptied(dir)?;
+        ctx.check(left.is_empty(), || {
+            format!("after the restart {} holds {left:?}", dir.display())
+        })?;
+    }
+    ctx.check(
+        mounts_naming(&host_mounts, c.run.inc.as_str()).is_empty(),
+        || "after the restart the host mount table names the running incarnation".into(),
+    )?;
+    // No second incarnation: the service still names the one that was running.
+    let cv = view(ctx, &c.run.scope)?;
+    ctx.check(cv.incarnation.as_ref() == Some(&c.run.inc), || {
+        format!(
+            "after the restart the service names {:?}, not {}",
+            cv.incarnation, c.run.inc
+        )
+    })?;
+
+    if let Err(why) = f.adoption() {
+        // The process died with its server, and its cgroup holds nothing.
+        let left = emptied(&c_dir)?;
+        ctx.check(left.is_empty(), || {
+            format!("{} holds {left:?} after its server died", c_dir.display())
+        })?;
+        return Err(CaseError::NotObservable(format!(
+            "the live inventories and the inventories after a restart held ({} assertions: processes and cgroups, a pidfd pin, stored operations read back after the restart, host mounts, nothing removed revived, no second incarnation, credential modes {modes:?}); an activated process adopted and pinned by pidfd after a restart is not observable: {why}",
+            ctx.assertions()
+        )));
+    }
+
+    // Adopted: the pinned process is the one still running, and stop ends exactly it.
+    let still = c_pin
+        .observed()
+        .map_err(|e| CaseError::Fail(format!("the pinned process: {e}")))?;
+    ctx.check(still.as_ref() == Some(&c_seen), || {
+        format!("after the restart the pinned process is {still:?}, not {c_seen:?}")
+    })?;
+    ctx.check(cv.lifecycle == Lifecycle::Running, || {
+        format!(
+            "after the restart the adopted service is {:?}",
+            cv.lifecycle
+        )
+    })?;
+    let stop = env(
+        &c.run.session,
+        &c.run.scope,
+        None,
+        Some(&c.run.inc),
+        Mutation::Stop { grace_secs: 1 },
+    );
+    submit(ctx, &stop)?;
+    let left = emptied(&c_dir)?;
+    ctx.check(left.is_empty(), || {
+        format!("{} still holds {left:?} after stop", c_dir.display())
+    })?;
+    let gone = c_pin
+        .observed()
+        .map_err(|e| CaseError::Fail(format!("the pinned process: {e}")))?;
+    ctx.check(gone.is_none(), || {
+        format!("the adopted process is still live after stop: {gone:?}")
+    })?;
+    let e = env(
+        &c.run.session,
+        &c.run.scope,
+        None,
+        Some(&c.run.inc),
+        Mutation::Remove,
+    );
+    submit(ctx, &e)?;
+    Ok(())
 }
