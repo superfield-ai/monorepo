@@ -2785,6 +2785,25 @@ impl Server {
         // The receipt is consumed durably before the release and never after. A crash between the
         // two leaves a consumed receipt and a closed barrier: no code ran and the nonce cannot be
         // used again.
+        // The release environment leaves the activation authority here, whatever happens next: a
+        // refused or failed activation drops it, and its bytes are wiped.
+        let release_env = self
+            .activation
+            .as_ref()
+            .and_then(|a| a.take_env(inc.as_str()));
+        if let Some(e) = &release_env {
+            // Bound to the incarnation and nonce this receipt was verified for, and to nothing else.
+            let bound = gate.as_ref().is_some_and(|g| {
+                g.want.incarnation_id == e.incarnation_id && g.want.nonce == e.nonce
+            });
+            if !bound {
+                return Err(StepError::Refused(Refusal::new(
+                    "activation.release_env",
+                    "release-env-wrong-incarnation",
+                    Some("activation-receipt"),
+                )));
+            }
+        }
         let mut late: Option<ReceiptGate> = None;
         match gate {
             Some(g) if g.verify_after_release => late = Some(g),
@@ -2803,8 +2822,21 @@ impl Server {
         // The release is the only external effect of `activate`. A crash after
         // it and before the result leaves the operation `unknown`, which is
         // what the contract says for an effect that cannot be re-run.
-        barrier.release(&grant).map_err(StepError::Refused)?;
+        match &release_env {
+            Some(e) => barrier.release_with_env(&grant, e.block()),
+            None => barrier.release(&grant),
+        }
+        .map_err(StepError::Refused)?;
         drop(jobs);
+        // The record of a CCSD-set variable: names and the lower-security exposure, never a value.
+        let env_record = release_env.map(|e| {
+            json!({
+                "names": e.names(),
+                "mode": "ccsd-env",
+                "security": "lower",
+                "exposure": activation::RELEASE_ENV_EXPOSURE,
+            })
+        });
         // Only the defeated server reaches here with a receipt unchecked: the job has already run.
         if let Some(g) = late {
             let now = std::time::SystemTime::now()
@@ -2832,6 +2864,9 @@ impl Server {
             t.lifecycle(runtime_telemetry::Lifecycle::Started);
         }
         let mut result = json!({"incarnation": inc.to_string(), "pid": want.pid});
+        if let Some(r) = env_record {
+            result["release_env"] = r;
+        }
         if let Some(r) = ready {
             result["ready"] = json!(r.ready);
             result["readiness"] = serde_json::to_value(&r).unwrap_or(Value::Null);
@@ -3865,6 +3900,59 @@ impl Server {
             ));
         }
         a.present(inc.as_str(), receipt);
+        Ok(())
+    }
+
+    /// Hand the daemon a receipt and a release environment for the next `activate` of this
+    /// incarnation: the lower-security environment opt-in of runtime chapter 7 (owner decision,
+    /// 6 November 2026, `ccsd-env-delivery-opt-in`). CCSD decided the variables under its policy,
+    /// which must name the opt-in per rule. This daemon only carries them to the one incarnation they
+    /// are bound to: the environment must name the incarnation and nonce of this daemon's prepared
+    /// record, and so must the receipt. A launcher that cannot hand variables over at the release is
+    /// refused here, before anything is held. Nothing is verified or consumed here, and nothing is
+    /// set: `activate` verifies and consumes the receipt, then sets the variables in the same write
+    /// that releases the barrier, and never before.
+    pub fn present_receipt_with_env(
+        &self,
+        inc: &IncarnationId,
+        receipt: activation::ActivationReceipt,
+        env: activation::ReleaseEnv,
+    ) -> Result<(), Refusal> {
+        let refuse = |reason: &str| {
+            Refusal::new("activation.release_env", reason, Some("activation-receipt"))
+        };
+        let a = self.activation.as_ref().ok_or_else(|| {
+            Refusal::new(
+                "activation.receipt",
+                "no CCSD receipt issuer is enrolled",
+                Some("activation-receipt"),
+            )
+        })?;
+        let rec = a.prepared(inc.as_str()).ok_or_else(|| {
+            Refusal::new(
+                "activation.receipt",
+                "no-prepared-record",
+                Some("activation-receipt"),
+            )
+        })?;
+        if !self.launcher.delivers_release_env() {
+            return Err(refuse(&format!(
+                "release-env-unsupported: launcher {} cannot set variables at the release",
+                self.launcher.name()
+            )));
+        }
+        if env.is_empty() {
+            return Err(refuse("release-env-empty"));
+        }
+        if env.incarnation_id != rec.incarnation_id
+            || env.nonce != rec.nonce
+            || receipt.body.incarnation_id != rec.incarnation_id
+            || receipt.body.nonce != rec.nonce
+        {
+            return Err(refuse("release-env-wrong-incarnation"));
+        }
+        a.present(inc.as_str(), receipt);
+        a.present_env(inc.as_str(), env);
         Ok(())
     }
 

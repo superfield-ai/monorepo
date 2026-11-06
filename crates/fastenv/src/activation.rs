@@ -173,6 +173,136 @@ pub struct Expected {
     pub policy_epoch: u64,
 }
 
+// ---- release environment ----------------------------------------------------
+
+/// The exposure record of a CCSD-set environment variable, which the activate result carries by name
+/// with the variables' names and never their values. Owner decision, 6 November 2026: "ideally we always
+/// use brokers. CCSD users have the option of having an environment variable be set up in the container,
+/// but that is a lower security option." (runtime-architecture chapter 7, the `ccsd-env` row).
+pub const RELEASE_ENV_EXPOSURE: &str = "ccsd-env: lower security, opted in per CCSD policy rule. \
+The value is in the workload's process environment from activation to exit; the workload, every child \
+that inherits it, and any process that can read its /proc environ or inspect the container can copy it. \
+A copy cannot be recalled by denial, session expiry or unmounting. Rotation is the only remedy.";
+
+/// Why a release environment entry is refused, by name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EnvFault {
+    /// Not `[A-Z_][A-Z0-9_]*`, longer than 128 bytes, or one the loader or launcher owns (`LD_*`,
+    /// `PATH`, `HOME`).
+    BadName,
+    DuplicateName,
+    /// An environment value cannot hold a NUL byte.
+    ValueHasNul,
+    /// The block would exceed `ns::RELEASE_ENV_MAX`.
+    TooLarge,
+}
+
+impl EnvFault {
+    pub fn name(self) -> &'static str {
+        match self {
+            EnvFault::BadName => "release-env-bad-name",
+            EnvFault::DuplicateName => "release-env-duplicate-name",
+            EnvFault::ValueHasNul => "release-env-value-has-nul",
+            EnvFault::TooLarge => "release-env-too-large",
+        }
+    }
+}
+
+/// Whether `name` may carry a CCSD-released secret. The same rule CCSD applies
+/// (`ccsd-core::runtime::valid_env_name`).
+pub fn valid_env_name(name: &str) -> bool {
+    let b = name.as_bytes();
+    !b.is_empty()
+        && b.len() <= 128
+        && !b[0].is_ascii_digit()
+        && b.iter()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || *c == b'_')
+        && !name.starts_with("LD_")
+        && name != "PATH"
+        && name != "HOME"
+}
+
+/// What CCSD hands this runtime with an activation receipt, under the lower-security environment
+/// opt-in: variables to set at the barrier release of exactly one incarnation, bound by its id and
+/// activation nonce. Held in memory only, never written to disk, never logged: `Debug` shows names
+/// only, and the bytes are overwritten when it drops.
+pub struct ReleaseEnv {
+    pub incarnation_id: [u8; 16],
+    pub nonce: [u8; 16],
+    /// `NAME=VALUE\0` entries, in the order pushed.
+    block: Vec<u8>,
+    names: Vec<String>,
+}
+
+impl ReleaseEnv {
+    pub fn new(incarnation_id: [u8; 16], nonce: [u8; 16]) -> ReleaseEnv {
+        ReleaseEnv {
+            incarnation_id,
+            nonce,
+            block: Vec::new(),
+            names: Vec::new(),
+        }
+    }
+
+    /// Add one variable. The value is copied, and the caller's copy is its own to wipe.
+    pub fn push(&mut self, name: &str, value: &[u8]) -> Result<(), EnvFault> {
+        if !valid_env_name(name) {
+            return Err(EnvFault::BadName);
+        }
+        if self.names.iter().any(|n| n == name) {
+            return Err(EnvFault::DuplicateName);
+        }
+        if value.contains(&0) {
+            return Err(EnvFault::ValueHasNul);
+        }
+        let add = name.len() + 1 + value.len() + 1;
+        if self.block.len() + add > crate::ns::RELEASE_ENV_MAX {
+            return Err(EnvFault::TooLarge);
+        }
+        // Grow by hand, so no reallocation leaves an unwiped copy behind.
+        let mut next = Vec::with_capacity(self.block.len() + add);
+        next.extend_from_slice(&self.block);
+        next.extend_from_slice(name.as_bytes());
+        next.push(b'=');
+        next.extend_from_slice(value);
+        next.push(0);
+        crate::launcher::barrier::wipe(&mut self.block);
+        self.block = next;
+        self.names.push(name.to_owned());
+        Ok(())
+    }
+
+    /// The variables' names, in order. Never a value.
+    pub fn names(&self) -> &[String] {
+        &self.names
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.names.is_empty()
+    }
+
+    /// The block the barrier release writes.
+    pub(crate) fn block(&self) -> &[u8] {
+        &self.block
+    }
+}
+
+impl std::fmt::Debug for ReleaseEnv {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReleaseEnv")
+            .field("incarnation_id", &hex::encode(self.incarnation_id))
+            .field("names", &self.names)
+            .field("values", &"<redacted>")
+            .finish()
+    }
+}
+
+impl Drop for ReleaseEnv {
+    fn drop(&mut self) {
+        crate::launcher::barrier::wipe(&mut self.block);
+    }
+}
+
 // ---- prepared record --------------------------------------------------------
 
 /// What a prepare of a `ccsd-proxy` job records before the incarnation is `Prepared`.
@@ -298,6 +428,8 @@ struct State {
     frozen: BTreeSet<String>,
     prepared: BTreeMap<String, PreparedRecord>,
     pending: BTreeMap<String, ActivationReceipt>,
+    /// incarnation uuid -> the release environment CCSD handed over with its receipt. Memory only.
+    pending_env: BTreeMap<String, ReleaseEnv>,
     /// Incarnation ids (16 bytes) a policy-tightening transaction fences. Memory only: the
     /// transaction's journal re-fences on recovery.
     fenced: BTreeSet<[u8; 16]>,
@@ -519,6 +651,7 @@ impl Activation {
         let mut st = self.lock();
         st.prepared.remove(incarnation);
         st.pending.remove(incarnation);
+        st.pending_env.remove(incarnation);
         let _ = std::fs::remove_file(self.dir.join("prepared").join(incarnation));
     }
 
@@ -541,6 +674,27 @@ impl Activation {
     /// Hold a presented receipt for the incarnation. Nothing is verified or consumed here.
     pub fn present(&self, incarnation: &str, receipt: ActivationReceipt) {
         self.lock().pending.insert(incarnation.to_owned(), receipt);
+    }
+
+    /// Hold a release environment for the incarnation's next activation. Nothing is checked here
+    /// beyond what the server checked when it was presented: `activate` binds it to the verified
+    /// receipt again before the release.
+    pub fn present_env(&self, incarnation: &str, env: ReleaseEnv) {
+        self.lock().pending_env.insert(incarnation.to_owned(), env);
+    }
+
+    /// Take the release environment held for the incarnation. It leaves this authority for good.
+    pub fn take_env(&self, incarnation: &str) -> Option<ReleaseEnv> {
+        self.lock().pending_env.remove(incarnation)
+    }
+
+    /// The names of the variables held for the incarnation. Never a value.
+    pub fn env_names(&self, incarnation: &str) -> Vec<String> {
+        self.lock()
+            .pending_env
+            .get(incarnation)
+            .map(|e| e.names().to_vec())
+            .unwrap_or_default()
     }
 
     pub fn presented(&self, incarnation: &str) -> Option<ActivationReceipt> {

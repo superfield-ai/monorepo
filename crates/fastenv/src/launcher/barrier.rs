@@ -135,6 +135,48 @@ impl Barrier {
             .map_err(|e| refused(&format!("barrier-closed: {e}")))
     }
 
+    /// Release the barrier and hand the job `block`, a well-formed release environment
+    /// (`ns::release_env_well_formed`): the job execs its entrypoint with those variables set. The same
+    /// checks as [`Barrier::release`] apply first. Only a launcher whose
+    /// [`HoldLauncher::delivers_release_env`] is true reads the block. Any other held job reads
+    /// [`crate::ns::BARRIER_RELEASE_ENV`] as a protocol error and exits without running, so a variable is never
+    /// silently dropped (`ccsd-env-delivery-opt-in`).
+    pub fn release_with_env(
+        &mut self,
+        grant: &ActivationGrant,
+        block: &[u8],
+    ) -> Result<(), Refusal> {
+        if block.is_empty() {
+            return self.release(grant);
+        }
+        if block.len() > crate::ns::RELEASE_ENV_MAX || !crate::ns::release_env_well_formed(block) {
+            return Err(refused("release-env-malformed"));
+        }
+        if grant.incarnation != self.incarnation {
+            return Err(refused("wrong-incarnation"));
+        }
+        let bound = self
+            .identity
+            .as_ref()
+            .ok_or_else(|| refused("identity-not-durable"))?;
+        if bound != &grant.identity {
+            return Err(refused("identity-mismatch"));
+        }
+        let mut w = self
+            .release
+            .take()
+            .ok_or_else(|| refused("barrier-closed"))?;
+        let mut frame = Vec::with_capacity(5 + block.len());
+        frame.push(crate::ns::BARRIER_RELEASE_ENV);
+        frame.extend_from_slice(&(block.len() as u32).to_be_bytes());
+        frame.extend_from_slice(block);
+        let out = w
+            .write_all(&frame)
+            .map_err(|e| refused(&format!("barrier-closed: {e}")));
+        wipe(&mut frame);
+        out
+    }
+
     /// Close the barrier without releasing it. The job exits and runs no image code.
     pub fn abort(mut self) {
         self.close();
@@ -150,6 +192,15 @@ impl Barrier {
     pub fn is_held(&self) -> bool {
         self.release.is_some()
     }
+}
+
+/// Overwrite `v` with zeros in a way the optimizer keeps, for a buffer that held a secret.
+pub fn wipe(v: &mut [u8]) {
+    for b in v.iter_mut() {
+        // SAFETY: `b` is a valid, aligned, exclusive reference.
+        unsafe { std::ptr::write_volatile(b, 0) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
 }
 
 /// A launcher that can start a command held at the prepare barrier. The version 1 lifecycle server
@@ -224,6 +275,13 @@ pub trait HoldLauncher: Send + Sync {
     /// spec that sets `env` or `incarnation_env` by name, before any side effect, and never accepts it
     /// and drops it.
     fn delivers_env(&self) -> bool {
+        false
+    }
+
+    /// True only for a launcher whose held job reads [`crate::ns::BARRIER_RELEASE_ENV`] and execs with the
+    /// released variables (`ccsd-env-delivery-opt-in`). The default is `false`: the server then refuses a
+    /// release environment when it is presented, before any activation, and never releases the job without it.
+    fn delivers_release_env(&self) -> bool {
         false
     }
 
@@ -804,6 +862,11 @@ pub mod conformance {
             (p.display().to_string(), p)
         }
 
+        /// The held child reads the release environment with the same code fastenv-ns runs.
+        fn delivers_release_env(&self) -> bool {
+            true
+        }
+
         fn prepare(&self, argv: &[String], barrier: OwnedFd) -> io::Result<Held> {
             let args: Vec<CString> = argv
                 .iter()
@@ -822,6 +885,9 @@ pub mod conformance {
                 unsafe { (File::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
             let skip = self.defeat == Some(Defeat::ReleaseBeforeAuthorization);
             let (b, s) = (barrier.as_raw_fd(), status_w.as_raw_fd());
+            // Allocated before the fork, so the held child allocates nothing.
+            let mut env_buf: Box<[u8; ns::RELEASE_ENV_MAX]> = Box::new([0u8; ns::RELEASE_ENV_MAX]);
+            let mut env_len = 0usize;
             // SAFETY: the child makes only async-signal-safe system calls on memory prepared above, then
             // execs or exits.
             let pid = unsafe { libc::fork() };
@@ -844,14 +910,19 @@ pub mod conformance {
                     if skip {
                         const LINE: &[u8] = b"prepared\n";
                         libc::write(STATUS_FD, LINE.as_ptr().cast(), LINE.len());
-                    } else if let Err((step, e)) = ns::hold_at_barrier(STATUS_FD) {
-                        let mut buf = [0u8; 32];
-                        let n = fmt_status(&mut buf, step as u8, e);
-                        libc::write(STATUS_FD, buf.as_ptr().cast(), n);
-                        libc::_exit(SETUP_FAILED);
+                    } else {
+                        match ns::hold_at_barrier_env(STATUS_FD, &mut *env_buf) {
+                            Ok(n) => env_len = n,
+                            Err((step, e)) => {
+                                let mut buf = [0u8; 32];
+                                let n = fmt_status(&mut buf, step as u8, e);
+                                libc::write(STATUS_FD, buf.as_ptr().cast(), n);
+                                libc::_exit(SETUP_FAILED);
+                            }
+                        }
                     }
                     libc::fcntl(STATUS_FD, libc::F_SETFD, libc::FD_CLOEXEC);
-                    libc::execvp(ptrs[0], ptrs.as_ptr());
+                    ns::exec_with_release_env(&ptrs, &mut *env_buf, env_len);
                     libc::_exit(127);
                 }
             }
