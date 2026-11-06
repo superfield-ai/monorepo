@@ -4787,6 +4787,7 @@ name = "melt-cli"
 version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
+ "ccsd-core",
  "fastenv",
  "flate2",
  "getrandom 0.4.3",
@@ -4809,6 +4810,7 @@ dependencies = [
  "serde_json",
  "sha2 0.11.0",
  "tar",
+ "tokio",
  "zeroize",
 ]
 

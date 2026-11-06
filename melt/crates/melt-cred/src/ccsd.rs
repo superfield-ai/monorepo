@@ -1,4 +1,6 @@
-//! A client for the CCSD `ccsd` daemon: key create, inspect, and sign over its local socket.
+//! A client for the CCSD `ccsd` daemon: key create, inspect, and sign over its local socket, and the
+//! administrator's vault calls `melt init-host` stores database role passwords with (`VaultInit`,
+//! `VaultImport` for the Postgres broker, `SecretStore` for the lower-security environment opt-in).
 //!
 //! Melt links `ccsd-protocol` for the wire format. That crate owns the framing, the message types, the
 //! error codes, and the deterministic CBOR codec. This module owns only the connection: the timeouts,
@@ -39,6 +41,9 @@ pub enum CcsdError {
     Protocol(String),
     /// The message is longer than the daemon will accept.
     MessageTooLong,
+    /// The daemon's runtime refused a control request (`RuntimeRefused`). The reason is CCSD's own text, which
+    /// never holds a secret value.
+    RuntimeRefused { code: u16, reason: String },
 }
 
 impl fmt::Display for CcsdError {
@@ -48,6 +53,9 @@ impl fmt::Display for CcsdError {
             CcsdError::Refused(r) => write!(f, "ccsd refused: {r:?}"),
             CcsdError::Protocol(what) => write!(f, "ccsd protocol: {what}"),
             CcsdError::MessageTooLong => write!(f, "message longer than {MAX_MESSAGE_LEN} bytes"),
+            CcsdError::RuntimeRefused { code, reason } => {
+                write!(f, "ccsd refused (code {code}): {reason}")
+            }
         }
     }
 }
@@ -150,6 +158,51 @@ impl CcsdClient {
         }
     }
 
+    /// Create the vault. Administrators only. A vault that exists already is refused by CCSD; that refusal is
+    /// `RuntimeRefused` whose reason names it, and [`CcsdError::is_vault_exists`] reads it.
+    pub fn vault_init(&mut self) -> Result<(), CcsdError> {
+        match self.call(Message::VaultInit)? {
+            Message::ControlOk => Ok(()),
+            _ => Err(protocol("VaultInit did not get ControlOk")),
+        }
+    }
+
+    /// Import `material` as a new version of `path`, held for `owner_uid`, at `tier`, for the broker of
+    /// `provider` (ccsd ADR 0008 and 0013). Administrators only. Returns the version.
+    pub fn vault_import(
+        &mut self,
+        owner_uid: u32,
+        path: &str,
+        tier: u8,
+        provider: &str,
+        material: &[u8],
+    ) -> Result<u64, CcsdError> {
+        let reply = self.call(Message::VaultImport {
+            owner_uid,
+            path: path.to_string(),
+            tier,
+            provider: provider.to_string(),
+            material: material.to_vec(),
+        })?;
+        version(reply, "VaultImport")
+    }
+
+    /// Store `secret` as a static secret CCSD releases only to `owner_uid` (ccsd ADR 0012), the store the
+    /// lower-security environment opt-in reads. Administrators only. Returns the version.
+    pub fn secret_store(
+        &mut self,
+        owner_uid: u32,
+        path: &str,
+        secret: &[u8],
+    ) -> Result<u64, CcsdError> {
+        let reply = self.call(Message::SecretStore {
+            owner_uid,
+            path: path.to_string(),
+            secret: ccsd_protocol::SecretBytes::new(secret.to_vec()),
+        })?;
+        version(reply, "SecretStore")
+    }
+
     fn call(&mut self, message: Message) -> Result<Message, CcsdError> {
         let result = self.exchange(message);
         if result.is_err() {
@@ -202,10 +255,27 @@ fn answer(request_id: &RequestId, reply: Frame) -> Result<Message, CcsdError> {
     if let Message::Error(code) = reply.message {
         return Err(CcsdError::Refused(code));
     }
+    if let Message::RuntimeRefused { code, reason } = reply.message {
+        return Err(CcsdError::RuntimeRefused { code, reason });
+    }
     if reply.request_id != *request_id {
         return Err(protocol("reply answers another request"));
     }
     Ok(reply.message)
+}
+
+fn version(reply: Message, what: &str) -> Result<u64, CcsdError> {
+    match reply {
+        Message::VaultVersion { version } => Ok(version),
+        _ => Err(CcsdError::Protocol(format!("{what} did not get VaultVersion"))),
+    }
+}
+
+impl CcsdError {
+    /// The refusal CCSD gives `VaultInit` when a vault exists already, so a caller that only needs one can go on.
+    pub fn is_vault_exists(&self) -> bool {
+        matches!(self, CcsdError::RuntimeRefused { reason, .. } if reason.contains("Exists"))
+    }
 }
 
 fn key_info(reply: Message) -> Result<KeyInfo, CcsdError> {
