@@ -656,22 +656,27 @@ provider of `Native` kind exists. The `Docker` backend lists `local-app` and its
 report for that profile is `incomplete`, never `supported`, because four required
 cases have no code (see "Docker backend, as implemented"). Every run is advisory.
 
-`native-service` at grant tier, 6 November 2026 (feature `fastenv-native-service-profile-proven`). The
-`Native` provider ran every case the catalog requires for `native-service` in one recorded run, at tier
-`grant`, on an unprotected developer host (kernel 6.8.0-147-generic, x86_64), with the installed
-`/usr/local/libexec/fastenv/fastenv-ns` (features `barrier`, `relay`, `pinned-root`). The verdict is
-`supported`: 23 of 23 required cases executed (four refusals verified, nineteen positive cases asserted),
-563 assertions, nothing skipped, not covered, unknown or failed (`tests/native_service_profile.rs`). The
-evidence is advisory developer-host evidence, never protected-runner proof: the subject is not
-`protected`, and the report claims no grant proof. One harness served every integration the cases need on
-one server (`NativeHarness::start_integrated`): fault control, the local registry stand-in, a relay peer,
-a relay ingress and health endpoint, operator volumes, and other principals in processes of their own. The
-four rows the earlier run of the same day could not pass now pass on that run:
-`image-admission-at-native-and-ci-backends`, `networking-declared-paths-and-denials`,
-`limits-oom-cpu-pids-and-observed-disk` and `readiness-health-and-ingress`. The throwaway server started
-with that recorded run as its profile evidence advertises `native-service` beside `native-worker`
-("The native-service profile gate, as implemented"). A run recorded on this host is checked again each
-time a server opens with it, so it holds only on the boot and the launcher it names.
+`native-service` at grant tier, 6 November 2026, recorded again after the launcher was reinstalled at
+20:49 (feature `fastenv-grant-runs-after-reinstall`, main `958c1bb3`). The `Native` provider ran every
+case the catalog requires for `native-service` in one recorded run, at tier `grant`, on an unprotected
+developer host (kernel 6.8.0-147-generic, x86_64), with the reinstalled
+`/usr/local/libexec/fastenv/fastenv-ns` (sha256 `3ac27b39…a32a2`, features `barrier map-user nest-scope
+nest-narrow relay pinned-root relay-datagram release-env relay-probe-reuse`, probe `ok`). The verdict is
+`supported`: 23 of 23 required cases executed, 563 assertions, nothing skipped, refused, not covered,
+unknown or failed (`tests/native_service_profile.rs`). This run replaces the one recorded earlier that
+day by feature `fastenv-native-service-profile-proven`, which named the launcher installed before (features
+`barrier`, `relay`, `pinned-root`) and so no longer passes the gate. The evidence is advisory
+developer-host evidence, never protected-runner proof: the subject is not `protected`, and the report
+claims no grant proof. One harness served every integration the cases need on one server
+(`NativeHarness::start_integrated`): fault control, the local registry stand-in, a relay peer, a relay
+ingress and health endpoint, operator volumes, and other principals in processes of their own. The
+throwaway server started with that recorded run as its profile evidence advertised `native-worker` and
+`native-service` ("The native-service profile gate, as implemented"). The defeat runs of the same file
+passed on that launcher: the run with `readiness-health-and-ingress` removed is refused `overclaim` and
+`case-not-executed`, a forged claim with no run is refused `no-run`, a hand-built run is refused, every
+other profile is `not-provable`, and an unreadable evidence file refuses the server. A run recorded on
+this host is checked again each time a server opens with it, so it holds only on the boot and the
+launcher it names.
 
 `Grant isolation` is the row `fastenv-defeat-run-i5` owns, and it stays a gap.
 The I-5 and 5a payload denials, the architecture branch, the ordinary-syscall
@@ -3018,7 +3023,14 @@ and the never-ready job then reads healthy and fails its check;
 `wire_server::Defeat::RelayRefusedProbeSpendsPair` spends a pair per refused
 probe, and the slow start then reads unhealthy. The slow-start pair runs only
 under a launcher that lists `relay-probe-reuse`, so on a host whose installed
-fastenv-ns predates it they print `not run:`. The relay unit tests
+fastenv-ns predates it they print `not run:`. Grant-tier run, 6 November 2026 (feature
+`fastenv-grant-runs-after-reinstall`, main `958c1bb3`, the reinstalled launcher that lists
+`relay-probe-reuse`, developer host, advisory): every test of `native_health.rs` passed. The slow start
+was refused 120 times with nothing accepting, spent no pair and read `healthy` after 6.7 s. Its defeat
+run was refused 48 times, then `slots-exhausted`, and read `unhealthy`. Melt's gate ran the same path:
+`melt/crates/melt-runtime/tests/native_health_gate.rs` deploys a slow start through
+`melt_runtime::native::Deployer` and it passes the gate, and under
+`Defeat::RelayRefusedProbeSpendsPair` the same deploy fails the gate on `unhealthy`. The relay unit tests
 `a_probe_that_finds_nothing_accepting_spends_no_pair` (100 probes on 4 pairs,
 then ready) and its defeat run on any host.
 
@@ -3676,7 +3688,21 @@ an unauthorized access.
   `a_launcher_that_cannot_set_the_variable_at_release_is_refused_before_activation` and
   `a_release_environment_refuses_names_the_loader_owns_and_never_prints_a_value`. The policy half and its
   defeat run are CCSD's (`ccsd/crates/core/src/env_release_tests.rs`). `NsHold` claims the release
-  environment only when the installed fastenv-ns prints `release-env`; no grant-tier run of it exists yet.
+  environment only when the installed fastenv-ns prints `release-env`.
+- The environment opt-in at grant tier (feature `fastenv-grant-runs-after-reinstall`). The `grant_tier_*`
+  tests of `credential_activation.rs` hold the job in the installed fastenv-ns (`NsHold`, named by
+  `FASTENV_THROWAWAY_NS`, else the grant path) instead of `PlainHold`, so the variable crosses the real
+  barrier into `ns::hold_at_barrier_env`. An opted-in job's entrypoint has not run before activation, no
+  host-readable environment in the held chain holds the value, and the entrypoint sees it after; the
+  result and the state files never hold it. A job with no opt-in sees none, and a forged receipt
+  releases nothing. Under fastenv-ns the held job and its fastenv-ns parents show the daemon's user an
+  empty `/proc/<pid>/environ`, so the held-environment read `PlainHold` allows is not possible here: where
+  the value came from is proven by the job. Defeat runs: the value put in the launch environment, before
+  the barrier, is seen by a job whose release carried none, and the check catches it;
+  `Defeat::ReleaseBeforeReceipt` hands the value to a job whose forged receipt is then refused. Run on 6
+  November 2026 with the reinstalled launcher that lists `release-env` (main `958c1bb3`): every test
+  passed. Advisory developer-host evidence, never protected-runner proof. Where the launcher's probe does
+  not say `ok` or it does not list `release-env`, each test prints `not run:`.
 - Defeat runs. `Defeat::ReleaseBeforeReceipt` releases the barrier before the receipt is verified: the
   immediate-use fixture records the access even though the activation is then refused, and the undefeated
   server records none. `activation::Defeat::MemoryOnlyConsumption` keeps consumption in memory, as

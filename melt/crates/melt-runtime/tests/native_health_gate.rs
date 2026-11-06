@@ -8,9 +8,14 @@
 //! - A service that listens, with a `tcp` readiness probe, passes the gate: the server's snapshot reports it
 //!   `healthy` from the probe it ran. A second deploy of the same desired state adopts it and changes nothing.
 //! - A service that never listens fails the gate on `unhealthy` and the run is an error.
+//! - A service that starts listening only after it was probed more times than its relay holds pairs
+//!   passes the gate, under a launcher that lists `relay-probe-reuse` (feature
+//!   `fastenv-grant-runs-after-reinstall`). Under an older launcher it prints `not run:`.
 //!
-//! The defeat run is the server's: `crates/fastenv/tests/native_health.rs` turns the probe off
-//! (`wire_server::Defeat::HealthyWithoutProbe`) and the never-ready job then reads healthy.
+//! The defeat runs. The server's own: `crates/fastenv/tests/native_health.rs` turns the probe off
+//! (`wire_server::Defeat::HealthyWithoutProbe`) and the never-ready job then reads healthy. Here:
+//! `wire_server::Defeat::RelayRefusedProbeSpendsPair` spends a pair per refused probe, and the same slow
+//! start then fails the gate on `unhealthy`.
 //!
 //! This is not the typical-profile real run (`melt-cli/tests/native_typical_real.rs`), which needs an operator's
 //! spec, images and registry. Where the host does not allow a throwaway server, each test prints `not run:` with
@@ -22,7 +27,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use fastenv::backend::{Credentials, DeploymentId, NetworkSpec, ReadinessProbe, ServiceSpec};
-use fastenv::conformance::native::{NativeHarness, NativeOptions};
+use fastenv::conformance::native::{Integrated, NativeHarness, NativeOptions};
 use fastenv::conformance::{Harness, IngressControl, Workload};
 use fastenv::throwaway::{Integrations, Launcher, Options as ServerOptions};
 use fastenv::wire_serve::HostBind;
@@ -56,6 +61,11 @@ fn launcher() -> Launcher {
 }
 
 fn start() -> Option<NativeHarness> {
+    start_with(None)
+}
+
+/// The harness with an ingress and a health endpoint, optionally with a server protection turned off.
+fn start_with(defeat: Option<fastenv::wire_server::Defeat>) -> Option<NativeHarness> {
     if !Path::new("/usr/bin/python3").exists() {
         println!("not run: native health gate: the job server needs /usr/bin/python3 on the host");
         return None;
@@ -80,7 +90,15 @@ fn start() -> Option<NativeHarness> {
         client: None,
         authorized_image: None,
     };
-    match NativeHarness::start_with_ingress(&opts) {
+    #[cfg(not(debug_assertions))]
+    assert!(defeat.is_none(), "a defeat run needs a debug build");
+    let with = Integrated {
+        ingress: true,
+        #[cfg(debug_assertions)]
+        defeat,
+        ..Integrated::default()
+    };
+    match NativeHarness::start_integrated(&opts, with) {
         Ok(h) => Some(h),
         Err(e) => {
             println!("not run: native health gate: {e}");
@@ -182,6 +200,81 @@ fn a_service_that_never_answers_its_probe_fails_the_gate() {
         Err(e) => panic!("the run must fail at the gate: {e}"),
         Ok(r) => panic!(
             "a service that never listens passed the gate: {:?}",
+            r.lines
+        ),
+    }
+}
+
+/// True when the server's launcher lists `relay-probe-reuse`. Prints `not run:` otherwise.
+fn reuses_probe_pairs(h: &NativeHarness) -> bool {
+    let out = std::process::Command::new(h.server().launcher())
+        .arg("features")
+        .output();
+    let listed = out.as_ref().is_ok_and(|o| {
+        String::from_utf8_lossy(&o.stdout)
+            .split_whitespace()
+            .any(|f| f == "relay-probe-reuse")
+    });
+    if !listed {
+        println!(
+            "not run: native health gate slow start: the launcher {} does not list relay-probe-reuse",
+            h.server().launcher().display()
+        );
+    }
+    listed
+}
+
+/// A service that listens only after six seconds. Readiness probes retry every 50 ms with nothing
+/// accepting, so `activate` probes it well past the most pairs a job holds before it answers.
+fn slow_start(h: &NativeHarness) -> Desired {
+    let mut argv = vec![
+        "/bin/sh".to_owned(),
+        "-c".to_owned(),
+        "sleep 6; exec \"$@\"".to_owned(),
+        "sh".to_owned(),
+    ];
+    argv.extend(h.server_argv("health-gate-slow"));
+    desired("web", spec(h, argv))
+}
+
+#[test]
+fn a_slow_start_probed_past_its_relay_pairs_passes_the_gate() {
+    let Some(h) = start() else {
+        return;
+    };
+    if !reuses_probe_pairs(&h) {
+        return;
+    }
+    let dir = TempDir::new("native-health-gate-slow");
+    let r = deployer(&h, &dir)
+        .reconcile(&slow_start(&h))
+        .unwrap_or_else(|e| panic!("a slow start must pass the gate under relay-probe-reuse: {e}"));
+    println!("slow-start deploy: {:?}", r.lines);
+    assert!(r.lines.iter().any(|l| l == "web: healthy"), "{:?}", r.lines);
+}
+
+#[test]
+#[cfg(debug_assertions)]
+fn defeat_a_refused_probe_that_spends_its_pair_fails_the_gate_for_a_slow_start() {
+    let Some(h) = start_with(Some(
+        fastenv::wire_server::Defeat::RelayRefusedProbeSpendsPair,
+    )) else {
+        return;
+    };
+    if !reuses_probe_pairs(&h) {
+        return;
+    }
+    let dir = TempDir::new("native-health-gate-slow-defeat");
+    let got = deployer(&h, &dir).reconcile(&slow_start(&h));
+    println!("defeat slow-start deploy: {got:?}");
+    match got {
+        Err(DeployError::Failed { reason, .. }) => assert!(
+            reason.contains("unhealthy"),
+            "the defeated relay must fail the gate on unhealthy: {reason}"
+        ),
+        Err(e) => panic!("the defeated run must fail at the gate: {e}"),
+        Ok(r) => panic!(
+            "a relay that spends a pair per refused probe passed the slow start: {:?}",
             r.lines
         ),
     }
