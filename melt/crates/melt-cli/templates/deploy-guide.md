@@ -27,7 +27,9 @@ melt image build --binary "$(command -v melt)" --assets db --out /srv/images/__N
 
 ## The first deploy
 
-1. Write the Postgres admin password to a host file that only you can read. No secret value goes in a spec.
+A database password always comes from CCSD, Superfield's credential manager. No app workload holds one in a file, a mount or its environment. `seed` and `server` each name a `database` block. `melt deploy` gives each one only its own CCSD Postgres broker endpoint, a local socket that serves its role and asks CCSD for every connection.
+
+1. Write the Postgres admin password to a host file that only you can read. It is the database server's own password: `initdb` and the `postgres` health check read it. No app workload mounts it, and no secret value goes in a spec.
 
    ```sh
    sudo install -d -m 0700 /etc/__NAME__
@@ -40,24 +42,41 @@ melt image build --binary "$(command -v melt)" --assets db --out /srv/images/__N
    melt deploy deploy/database.yaml
    ```
 
-3. Run `melt init-host` against that database. It is a host command, not a step of a spec. It reads the admin password from standard input, creates the application roles and databases, and writes the derived secrets under `--out`: `db/<role>.password` for each role and `kms/master.keys`. `--generate` prints a new recovery phrase. Store it offline. It is the only way to derive the same secrets again.
+3. Start CCSD with a store, with your UID as its administrator and the broker's UID as the Postgres broker of provider `melt-pg`. Apply a CCSD policy that allows the workloads' UID action `Authorize`, delivery `ccsd-proxy`, tier 1, the upstream `127.0.0.1:5432` and the paths `/melt/db/postgres` and `/melt/db/app_rw`.
 
    ```sh
-   sudo cat /etc/__NAME__/pgpass | melt init-host --port 5432 --out /etc/__NAME__/host --generate
+   ccsd --socket /var/lib/ccsd/__NAME__/core.sock --allow-uid "$(id -u)" --allow-uid BROKER_UID \
+     --allow-uid 65532 --store /var/lib/ccsd/__NAME__/store --create-store --admin "$(id -u)" \
+     --pg-broker BROKER_UID=melt-pg
    ```
 
-4. Write the worker's API credential to `/etc/__NAME__/worker.cred`, mode 0600. How the server issues it is the app's own choice.
+4. Run `melt init-host` against that database. It is a host command, not a step of a spec. It reads the admin password from standard input, creates the application roles and databases, and stores every role password in CCSD for the workloads' UID, the admin's included. It writes one file under `--out`, the KMS key `kms/master.keys`, which is a key and not a password. `--generate` prints a new recovery phrase. Store it offline. It is the only way to derive the same secrets again.
 
-5. Deploy the whole release. The database is unchanged, so it is left alone. `seed` runs once `postgres` is healthy, then `server`, then `worker`.
+   ```sh
+   sudo cat /etc/__NAME__/pgpass | melt init-host --port 5432 --out /etc/__NAME__/host \
+     --ccsd-socket /var/lib/ccsd/__NAME__/core.sock --owner-uid 65532 --generate
+   ```
+
+5. Start one `ccsd-pg-broker` for each workload with a `database` block, as the broker's UID, on the endpoint the block names: `seed` with `--role postgres --path /melt/db/postgres`, and `server` with `--role app_rw --path /melt/db/app_rw`. Each needs a CCSD session bound for its workload.
+
+6. Write the worker's API credential to `/etc/__NAME__/worker.cred`, mode 0600. How the server issues it is the app's own choice.
+
+7. Deploy the whole release. The database is unchanged, so it is left alone. `melt deploy` refuses a `database` block whose broker endpoint has no listener, before any change. `seed` runs once `postgres` is healthy, then `server`, then `worker`.
 
    ```sh
    melt deploy deploy/deploy.yaml
    melt deploy status deploy/deploy.yaml
    ```
 
-Every later release is step 5 alone, with new digests and a new `release` label.
+Every later release is step 7 alone, with new digests and a new `release` label.
+
+## The lower-security opt-in
+
+A `database` block may name `credentials: ccsd-env-lower-security`, with `host` and `port` in place of `endpoint`. CCSD would then set `MELT_DB_PASSWORD` in the workload's environment at activation, and the workload would hold the password. `melt init-host --ccsd-env-lower-security` stores the passwords for it. `melt deploy` refuses it today, by name, before any change: CCSD sets the variable only at a fastenv activation, and no wire message carries it to `melt deploy`.
 
 ## Limits
+
+- Steps 3 and 5 have no command of their own yet. CCSD has no command-line tool that applies a policy or binds a session, and its daemon does not start or supervise a broker. A bound CCSD session lasts at most 60 seconds unless something renews it, and nothing renews it until CCSD's lifecycle watcher does. Until then a broker serves its workload for that long only.
 
 - Every workload is on the host network, and every address is 127.0.0.1. `melt deploy` does not yet name a bridge network and its peers.
 - The release runs on one host. Two instances on separate hosts need more than `melt deploy` has today.

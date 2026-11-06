@@ -1099,11 +1099,20 @@ pub struct Secrets {
     pub app_password: PathBuf,
 }
 
-/// `melt init-host` on the run's Postgres: it makes the application roles and derives their passwords as files.
+/// `melt init-host` on the run's Postgres: it makes the application roles and stores their passwords in CCSD, never
+/// in a file (feature melt-deploy-db-password-via-lease).
+///
+/// Platform still reads its database password from a file, `PLATFORM_DB_PASSWORD_FILE`. That contradicts the owner
+/// decision of 6 November 2026 that a password always comes from a credential manager, and moving Platform to the CCSD
+/// Postgres broker is Platform's own change. Until it lands, this harness stands in for the operator: it gives
+/// `app_rw` a password of its own and writes Platform's file, so Platform's deploy test keeps running.
 pub fn init_host(h: &Host) -> Secrets {
     let admin = h.secret("admin-password", &h.pg.password);
     let token = h.secret("platform-token", TOKEN);
     let secrets = h.scratch.join("init-host");
+    let ccsd = crate::common::ccsd::Ccsd::start_with_store();
+    // SAFETY: getuid takes no arguments.
+    let uid = unsafe { libc::getuid() }.to_string();
     let init = h.melt(
         &[
             "init-host",
@@ -1111,13 +1120,25 @@ pub fn init_host(h: &Host) -> Secrets {
             &h.pg.port.to_string(),
             "--out",
             secrets.to_str().unwrap(),
+            "--ccsd-socket",
+            ccsd.socket.to_str().unwrap(),
+            "--owner-uid",
+            &uid,
             "--generate",
         ],
         &format!("{}\n", h.pg.password),
     );
     assert_eq!(init.code, 0, "{}", init.text);
-    let app_password = secrets.join("db/app_rw.password");
-    assert!(app_password.is_file());
+    assert!(init.text.contains("/melt/db/app_rw"), "{}", init.text);
+    assert!(
+        !secrets.join("db").exists(),
+        "init-host wrote a password file"
+    );
+    drop(ccsd);
+    let password = uuid::Uuid::new_v4().simple().to_string();
+    h.pg.psql(&format!("alter role app_rw password '{password}'"))
+        .expect("set the interim app_rw password");
+    let app_password = h.secret("app-rw-password", &password);
     Secrets {
         admin,
         token,

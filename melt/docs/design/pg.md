@@ -50,7 +50,7 @@ No error names a password value, and `ConnectOptions`' `Debug` shows the passwor
 
 **The local socket.** A host that starts with `/` is a socket directory. The socket's file descriptor is carried in the same stream handle as TCP, because `read`, `write`, `peek` and the timeouts are the same system calls on a Unix stream socket. `TCP_NODELAY` is never set on it. TLS on a local socket is refused before any connection. With no password, the client expects the endpoint to answer the startup with `AuthenticationOk`, which is what the broker does. A request for any password is refused, and nothing is sent. With a password, a local socket keeps the SCRAM rule below.
 
-**Not yet.** A `melt deploy` that gives a workload the broker's endpoint or the opt-in (`melt-deploy-db-password-via-lease`). Until it lands, the `melt new` deploy scaffold still names `MELT_DB_PASSWORD_FILE`, and its seed job is refused by name.
+**The deploy side.** A workload's `database` block makes `melt deploy` set these keys (`docs/design/deploy.md`, "Database passwords"). In the default mode it sets the broker's socket directory and number, and mounts only that workload's endpoint. The opt-in is named in the spec and set as `MELT_DB_CREDENTIALS=ccsd-env-lower-security` with a TCP host and port, and `melt deploy` refuses it today by name: CCSD sets `MELT_DB_PASSWORD` only at a fastenv activation, and no wire message carries it to a launcher. `melt init-host` stores the role passwords in CCSD for either mode. The `melt new` deploy scaffold names a `database` block for its seed job and its server, and no `MELT_DB_PASSWORD_FILE`.
 
 ## TLS
 
