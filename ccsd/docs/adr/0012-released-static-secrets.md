@@ -66,7 +66,7 @@ Alternatives rejected:
 
 **Production path.** This record makes no production claim, for the socket release or for the environment opt-in. A Tier 1 database password delivered to the consuming process would contradict ADR 0008. The owner's decision "ideally we always use brokers" answers the question this record left open: the production path is the typed Postgres broker of [ADR 0013](0013-postgres-static-key-broker.md), and ADR 0008 is not amended.
 
-The shipped `ccsd` binary attaches no runtime, so it answers these messages `Unavailable`, like every other control message. A deployment that serves them needs a binary that attaches a runtime. Affected documents: architecture §3 and the refusal matrix, the protocol registry, runtime chapter 7.
+Since 6 November 2026 the shipped `ccsd` binary serves these messages when started with `--store` (architecture, "The daemon's runtime configuration"; `ccsd/crates/core/tests/daemon_runtime.rs`). Without `--store` it answers them `Unavailable`, like every other control message. Affected documents: architecture §3 and the refusal matrix, the protocol registry, runtime chapter 7.
 
 ## Validation
 
@@ -76,7 +76,7 @@ In `ccsd/crates/core/tests/static_secret_socket.rs`: the same store, release and
 
 In `ccsd/crates/core/src/env_release_tests.rs`, the environment opt-in: an opted-in workload gets its variable bound to its own incarnation and nonce, audited by name digest; no release rule, a `socket-release` rule, an unbounded rule and a narrowing `Constrain` rule each refuse with no receipt; the defeat run turns off the policy check and the unbounded rule then yields the variable; an unbound, foreign or expired session refuses; loader-owned names, a missing secret and a repeated name refuse; no audit record, store file, `Debug` output or environment holds the value. The fastenv half is in `crates/fastenv/tests/credential_activation.rs`.
 
-Missing before support: a binary that attaches a runtime, a Melt client and the A-DB suite of the testing design.
+Missing before support: a Melt client and the A-DB suite of the testing design.
 
 ## References
 

@@ -24,8 +24,9 @@
 //! `AuthorizeDbConnection`, `ReauthorizeDbConnection` and `EndDbConnection`) are
 //! dispatched to a [`Runtime`] only when one was attached with
 //! [`Daemon::with_runtime`]. Without one each gets
-//! [`ErrorCode::Unavailable`]. The `ccsd` binary attaches no runtime. This
-//! wire is a prototype (27 October 2026) and is not a supported deployment.
+//! [`ErrorCode::Unavailable`]. The `ccsd` binary attaches one when it is
+//! started with `--store` (`src/bin/ccsd.rs`), and none without. This wire is
+//! a prototype (27 October 2026) and is not a supported deployment.
 //!
 //! `SecretRelease` is decided from the connection's kernel peer UID and typed
 //! policy (ADR 0012). Its refusal reason names `unknown secret` or
