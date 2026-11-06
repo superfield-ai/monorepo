@@ -57,7 +57,10 @@ struct Rig {
     root: tempfile::TempDir,
     server: Arc<wire_server::Server>,
     signer: Arc<FixtureSigner>,
+    /// The host directory the entrypoints write their markers to.
     job: PathBuf,
+    /// The same directory as the job sees it: `job` under `PlainHold`, `/workspace` under fastenv-ns.
+    inside: PathBuf,
 }
 
 fn enrollment(signer: &FixtureSigner) -> Enrollment {
@@ -141,6 +144,26 @@ fn open_with(
     wire_server::Server::open(cfg, launcher, Box::new(host.probe())).unwrap()
 }
 
+/// The server of `open_with`, with `launcher` holding its jobs instead of `PlainHold`.
+fn open_with_launcher(
+    root: &std::path::Path,
+    signer: &Arc<FixtureSigner>,
+    launcher: Arc<dyn fastenv::launcher::barrier::HoldLauncher>,
+    tweak: impl FnOnce(&mut wire_server::Config),
+) -> Arc<wire_server::Server> {
+    let host = fixture::Host::new(&root.join("host")).unwrap();
+    let mut cfg = wire_server::Config::new(
+        root.join("state"),
+        &host_boot_id().unwrap(),
+        host.cgroup_root().to_path_buf(),
+        &host.reported_root(),
+    );
+    cfg.profiles = vec![fastenv::conformance::CORE_PROFILE.to_owned()];
+    cfg.activation = Some(act_cfg(signer));
+    tweak(&mut cfg);
+    wire_server::Server::open(cfg, launcher, Box::new(host.probe())).unwrap()
+}
+
 fn rig(tag: &str, tweak: impl FnOnce(&mut wire_server::Config)) -> Rig {
     rig_with(tag, tweak, true)
 }
@@ -159,6 +182,7 @@ fn rig_with(tag: &str, tweak: impl FnOnce(&mut wire_server::Config), release_env
         root,
         server,
         signer,
+        inside: job.clone(),
         job,
     }
 }
@@ -176,7 +200,7 @@ impl Rig {
                 "-c".into(),
                 format!(
                     "echo used >> {}/used-{service}; exec sleep 300",
-                    self.job.display()
+                    self.inside.display()
                 ),
             ],
             env: BTreeMap::new(),
@@ -874,14 +898,26 @@ impl Rig {
     /// A credentialed service whose entrypoint records what it sees in `$DATABASE_PASSWORD` the moment
     /// it runs, prepared and held at its barrier.
     fn prepared_probe(&self, service: &str, n: u64) -> (IncarnationId, PreparedRecord) {
+        self.prepared_probe_launched_with(service, n, BTreeMap::new())
+    }
+
+    /// `prepared_probe`, with `launch_env` in the spec's launch environment. Only the defeat run sets
+    /// one: it hands the variable over at launch, before the barrier, instead of at the release.
+    fn prepared_probe_launched_with(
+        &self,
+        service: &str,
+        n: u64,
+        launch_env: BTreeMap<String, String>,
+    ) -> (IncarnationId, PreparedRecord) {
         let mut spec = self.spec(service, "ccsd-proxy");
+        spec.env = launch_env;
         spec.command = vec![
             "/bin/sh".into(),
             "-c".into(),
             format!(
                 "printf '%s' \"${{{VAR}-<none>}}\" > {dir}/env-{service}.tmp; \
                  mv {dir}/env-{service}.tmp {dir}/env-{service}; exec sleep 300",
-                dir = self.job.display()
+                dir = self.inside.display()
             ),
         ];
         let c = self.call(
@@ -1068,5 +1104,255 @@ fn a_release_environment_refuses_names_the_loader_owns_and_never_prints_a_value(
     assert!(fastenv::ns::release_env_well_formed(b"A=1\0B_2=\0"));
     for bad in [&b""[..], b"A=1", b"=1\0", b"A\0", b"A-B=1\0"] {
         assert!(!fastenv::ns::release_env_well_formed(bad), "{bad:?}");
+    }
+}
+
+// ---- the environment opt-in at grant tier (`fastenv-grant-runs-after-reinstall`) ---------------------
+//
+// The tests above hold the job in `PlainHold`, a forked child running the barrier code fastenv-ns runs.
+// These hold it in the installed fastenv-ns itself (`NsHold`, the production launcher): the job is in its
+// full sandbox, and the release environment crosses the real barrier descriptor into
+// `ns::hold_at_barrier_env`. The launcher is `FASTENV_THROWAWAY_NS`, else the grant path. Where its probe
+// does not say `ok`, or it does not print `release-env`, each test prints `not run:` with the reason.
+//
+// What the host can see. Under fastenv-ns the held job and its fastenv-ns parents expose no
+// `/proc/<pid>/environ` to the daemon's user (each reads empty), so the PlainHold check of the held
+// process's environment cannot be made here. The before-activation half is therefore what code can
+// observe: the entrypoint has not run, and no readable environment in the held chain holds the value.
+// Where the value came from is held by the job itself: a job whose release carried no environment, or
+// whose activation was refused, must never see it.
+//
+// Defeat runs: the value handed over at launch, before the barrier (a job whose release carried none
+// then sees it), and `Defeat::ReleaseBeforeReceipt` (a job whose forged receipt is refused sees it).
+//
+// Evidence tier: grant evidence from an unprotected developer host, advisory. Never protected-runner proof.
+
+fn ns_launcher() -> PathBuf {
+    std::env::var_os("FASTENV_THROWAWAY_NS")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(fastenv::grant::GRANT_PATH))
+}
+
+/// A rig whose jobs fastenv-ns holds, or `None` with the reason printed.
+fn ns_rig(tag: &str, tweak: impl FnOnce(&mut wire_server::Config)) -> Option<Rig> {
+    use fastenv::launcher::barrier::HoldLauncher;
+    let path = ns_launcher();
+    let probe = std::process::Command::new(&path)
+        .arg("probe")
+        .env_clear()
+        .output();
+    let said = probe
+        .as_ref()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+        .unwrap_or_else(|e| e.to_string());
+    if said != "ok" {
+        println!(
+            "not run: release-env at grant tier: {} probe said {said:?}",
+            path.display()
+        );
+        return None;
+    }
+    let base = PathBuf::from(std::env::var_os("HOME").expect("HOME")).join("tmp");
+    std::fs::create_dir_all(&base).unwrap();
+    let root = tempfile::Builder::new()
+        .prefix(&format!("fe-ns-{tag}-"))
+        .tempdir_in(&base)
+        .unwrap();
+    let job = root.path().join("job");
+    let scratch = root.path().join("scratch");
+    std::fs::create_dir_all(&job).unwrap();
+    std::fs::create_dir_all(&scratch).unwrap();
+    let mut ns = fastenv::launcher::ns_hold::NsHold::observe(&path, job.clone(), scratch);
+    if !ns.delivers_release_env() {
+        println!(
+            "not run: release-env at grant tier: {} does not list release-env ({:?})",
+            path.display(),
+            ns.features()
+        );
+        return None;
+    }
+    ns.host_binds = ["/usr", "/bin", "/lib", "/lib64"]
+        .iter()
+        .filter(|p| std::path::Path::new(p).exists())
+        .map(|p| fastenv::ns::Bind {
+            source: PathBuf::from(p),
+            target: PathBuf::from(p),
+            read_only: true,
+        })
+        .collect();
+    let signer = Arc::new(FixtureSigner::generate());
+    let server = open_with_launcher(root.path(), &signer, Arc::new(ns), tweak);
+    Some(Rig {
+        root,
+        server,
+        signer,
+        job,
+        inside: PathBuf::from("/workspace"),
+    })
+}
+
+/// The held job's pid and each of its ancestors up to, not including, this test process: the
+/// fastenv-ns processes the job's environment comes from.
+fn held_chain(r: &Rig, inc: &IncarnationId) -> Vec<u32> {
+    let mut pid = r
+        .server
+        .journal()
+        .incarnation(inc)
+        .unwrap()
+        .identity
+        .unwrap()
+        .pid;
+    let me = std::process::id();
+    let mut out = Vec::new();
+    while pid > 1 && pid != me && out.len() < 16 {
+        out.push(pid);
+        let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
+        pid = status
+            .lines()
+            .find_map(|l| l.strip_prefix("PPid:"))
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(0);
+    }
+    out
+}
+
+/// The check before activation: the entrypoint has not run, and no environment in the held chain that
+/// the host can read holds the value.
+fn nothing_has_the_value_before_activation(r: &Rig, inc: &IncarnationId) -> Result<(), String> {
+    std::thread::sleep(Duration::from_millis(200));
+    if r.seen_now("db-app").is_some() {
+        return Err("code ran before activation".into());
+    }
+    let chain = held_chain(r, inc);
+    if chain.is_empty() {
+        return Err("no held process".into());
+    }
+    for pid in chain {
+        let environ = std::fs::read(format!("/proc/{pid}/environ")).unwrap_or_default();
+        if contains(&environ, SECRET) {
+            return Err(format!(
+                "held process {pid} had the value before its release"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The check after a release that carried no environment: the job never sees the value.
+fn a_release_without_the_value_hides_it(r: &Rig) -> Result<(), String> {
+    match r.seen("db-app") {
+        Some(b) if b == b"<none>" => Ok(()),
+        Some(b) if b == SECRET => {
+            Err("a job whose release carried no environment saw the value".into())
+        }
+        other => Err(format!("the probe recorded {other:?}")),
+    }
+}
+
+#[test]
+fn grant_tier_an_opted_in_job_under_fastenv_ns_sees_its_variable_only_after_activation() {
+    let Some(r) = ns_rig("env-in", |_| {}) else {
+        return;
+    };
+    let (inc, rec) = r.prepared_probe("db-app", 10);
+    r.server
+        .present_receipt_with_env(&inc, r.signer.sign(body_for(&rec)), env_for(&rec))
+        .unwrap();
+    nothing_has_the_value_before_activation(&r, &inc).unwrap();
+    let a = r.activate("db-app", 20, inc.as_str());
+    assert_eq!(a["ok"], json!(true), "{a}");
+    assert_eq!(r.seen("db-app").as_deref(), Some(SECRET));
+    assert_eq!(
+        a["result"]["result"]["release_env"]["names"],
+        json!([VAR]),
+        "{a}"
+    );
+    assert!(!contains(a.to_string().as_bytes(), SECRET));
+    for f in files_under(&r.root.path().join("state")) {
+        assert!(
+            !contains(&std::fs::read(&f).unwrap_or_default(), SECRET),
+            "{} holds the value",
+            f.display()
+        );
+    }
+    println!(
+        "ran: release-env at grant tier under {}",
+        ns_launcher().display()
+    );
+}
+
+#[test]
+fn grant_tier_a_job_under_fastenv_ns_without_the_opt_in_sees_no_variable() {
+    let Some(r) = ns_rig("env-out", |_| {}) else {
+        return;
+    };
+    let (inc, rec) = r.prepared_probe("db-app", 10);
+    r.server
+        .present_receipt(&inc, r.signer.sign(body_for(&rec)))
+        .unwrap();
+    nothing_has_the_value_before_activation(&r, &inc).unwrap();
+    let a = r.activate("db-app", 20, inc.as_str());
+    assert_eq!(a["ok"], json!(true), "{a}");
+    a_release_without_the_value_hides_it(&r).unwrap();
+}
+
+#[test]
+fn defeat_grant_tier_a_variable_handed_over_before_the_barrier_is_caught() {
+    // The value goes into the launch environment, so fastenv-ns starts the held job with it before the
+    // barrier is released. The release then carries none, and the job must still not see it.
+    let Some(r) = ns_rig("env-early", |_| {}) else {
+        return;
+    };
+    let early = BTreeMap::from([(VAR.to_owned(), String::from_utf8(SECRET.to_vec()).unwrap())]);
+    let (inc, rec) = r.prepared_probe_launched_with("db-app", 10, early);
+    r.server
+        .present_receipt(&inc, r.signer.sign(body_for(&rec)))
+        .unwrap();
+    let a = r.activate("db-app", 20, inc.as_str());
+    assert_eq!(a["ok"], json!(true), "{a}");
+    assert_eq!(
+        a_release_without_the_value_hides_it(&r),
+        Err("a job whose release carried no environment saw the value".to_owned()),
+        "the defeat must be caught"
+    );
+}
+
+/// A job handed the value with a forged receipt: the activation is refused. Returns what it saw.
+fn forged_with_env_sees(
+    tag: &str,
+    tweak: impl FnOnce(&mut wire_server::Config),
+) -> Option<Option<Vec<u8>>> {
+    let r = ns_rig(tag, tweak)?;
+    let (inc, rec) = r.prepared_probe("db-app", 10);
+    let forger = FixtureSigner::generate();
+    r.server
+        .present_receipt_with_env(&inc, forger.sign(body_for(&rec)), env_for(&rec))
+        .unwrap();
+    let a = r.activate("db-app", 20, inc.as_str());
+    assert_eq!(a["ok"], json!(false), "{a}");
+    assert_eq!(reason(&a), "bad-signature");
+    std::thread::sleep(Duration::from_millis(500));
+    Some(r.seen_now("db-app"))
+}
+
+#[test]
+fn grant_tier_a_refused_activation_under_fastenv_ns_never_releases_the_variable() {
+    if let Some(seen) = forged_with_env_sees("env-forged", |_| {}) {
+        assert_eq!(seen, None, "the job ran with a forged receipt");
+    }
+}
+
+#[test]
+#[cfg(debug_assertions)]
+fn defeat_grant_tier_release_before_receipt_hands_the_variable_to_a_refused_job() {
+    let seen = forged_with_env_sees("env-forged-defeat", |c| {
+        c.defeat = wire_server::Defeat::ReleaseBeforeReceipt;
+    });
+    if let Some(seen) = seen {
+        assert_eq!(
+            seen.as_deref(),
+            Some(SECRET),
+            "the defeated server must release the job with the value before the receipt is checked"
+        );
     }
 }
