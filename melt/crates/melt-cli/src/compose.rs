@@ -1024,6 +1024,21 @@ fn health_value(h: &HealthSpec) -> Value {
             m.insert("database".into(), json!(database));
             m.insert("password_secret".into(), json!(password_file));
         }
+        Probe::PostgresBroker {
+            endpoint,
+            socket,
+            user,
+            database,
+        } => {
+            m.insert("kind".into(), json!("pg"));
+            m.insert("port".into(), json!(h.port));
+            m.insert("user".into(), json!(user));
+            m.insert("database".into(), json!(database));
+            m.insert(
+                "broker".into(),
+                json!({"endpoint": endpoint.display().to_string(), "socket": socket}),
+            );
+        }
     }
     m.insert("timeout_ms".into(), json!(h.timeout_ms));
     m.insert("interval_ms".into(), json!(h.interval_ms));

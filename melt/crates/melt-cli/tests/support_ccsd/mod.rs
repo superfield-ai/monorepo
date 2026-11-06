@@ -78,6 +78,12 @@ pub struct TestCcsd {
 impl TestCcsd {
     /// Starts core with a policy that lets this UID use exactly `paths` through a Postgres broker to `upstream`.
     pub fn start(upstream: SocketAddr, paths: &[&str]) -> TestCcsd {
+        TestCcsd::start_with(upstream, paths, &[])
+    }
+
+    /// As [`TestCcsd::start`], and the policy also lets this UID have a SCRAM-SHA-256 verifier of each of
+    /// `verifier_paths` (ccsd ADR 0013, step 10: action `Release`, delivery mode `scram-verifier`).
+    pub fn start_with(upstream: SocketAddr, paths: &[&str], verifier_paths: &[&str]) -> TestCcsd {
         let store = Dir::new("store");
         let sock_dir = Dir::new("sock");
         let mut cfg = RuntimeConfig::new(&store.0, STORE_ID);
@@ -109,6 +115,23 @@ impl TestCcsd {
             }],
             sources: Default::default(),
         };
+        let mut policy = policy;
+        if !verifier_paths.is_empty() {
+            policy.rules.push(Rule {
+                id: "melt-db-bootstrap".into(),
+                kind: RuleKind::Allow,
+                selectors: Selectors {
+                    actions: BTreeSet::from([Action::Release]),
+                    uids: BTreeSet::from([me()]),
+                    paths: verifier_paths.iter().map(|p| p.to_string()).collect(),
+                    tiers: BTreeSet::from([1]),
+                },
+                constraints: Constraints {
+                    delivery_modes: Some(BTreeSet::from([DeliveryMode::ScramVerifier])),
+                    ..Default::default()
+                },
+            });
+        }
         rt.apply_policy(me(), &policy.encode()).unwrap();
         let socket = sock_dir.0.join("core.sock");
         let tokio = tokio::runtime::Builder::new_multi_thread()
