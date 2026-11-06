@@ -106,8 +106,167 @@ pub struct Workload {
     pub ports: Vec<u16>,
     /// Native provider fields. Empty on the legacy path, where they are refused when set.
     pub native: NativeFields,
+    /// The database this workload reaches, and how CCSD gives it the role's password ("Database passwords" in
+    /// `docs/design/deploy.md`). Its `MELT_DB_*` settings are already in `env`.
+    pub database: Option<DatabaseSpec>,
     /// The entry as written in the spec, so the record of a release can be parsed again by the same code.
     raw: Value,
+}
+
+/// A workload's `database` block (feature `melt-deploy-db-password-via-lease`). A database password always comes from
+/// CCSD (owner decisions of 6 November 2026, `docs/decisions.md`). The spec names the role and the database, never a
+/// password, a password file or a mount that holds one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DatabaseSpec {
+    pub role: String,
+    pub name: String,
+    pub credentials: DbCredentials,
+}
+
+/// How CCSD gives the workload its role's password.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DbCredentials {
+    /// The default, `ccsd-broker`: the CCSD Postgres broker's endpoint `<endpoint>/.s.PGSQL.<socket>`, which serves
+    /// this workload alone. The workload never holds the password (ccsd ADR 0013).
+    Broker { endpoint: PathBuf, socket: u16 },
+    /// The opt-in, `ccsd-env-lower-security`: CCSD sets `MELT_DB_PASSWORD` in the workload's environment at
+    /// activation, and the workload connects to Postgres at `host:port` with it (ccsd ADR 0012). Lower security.
+    /// `melt deploy` refuses it today, by name: see [`refuse_database_credentials`].
+    EnvLowerSecurity { host: String, port: u16 },
+}
+
+/// The settings `melt deploy` owns for a workload with a `database` block, so a spec may not set them in `env`.
+pub(crate) const DB_ENV_KEYS: [&str; 5] = [
+    "MELT_DB_CREDENTIALS",
+    "MELT_DB_HOST",
+    "MELT_DB_PORT",
+    "MELT_DB_USER",
+    "MELT_DB_NAME",
+];
+
+/// A Unix socket path holds at most 107 bytes and a NUL.
+const MAX_SOCKET_PATH: usize = 107;
+
+impl DbCredentials {
+    /// The broker's socket, `<endpoint>/.s.PGSQL.<socket>`, as libpq derives it from `host=<dir> port=<n>`.
+    pub fn socket_path(&self) -> Option<PathBuf> {
+        match self {
+            DbCredentials::Broker { endpoint, socket } => {
+                Some(endpoint.join(format!(".s.PGSQL.{socket}")))
+            }
+            DbCredentials::EnvLowerSecurity { .. } => None,
+        }
+    }
+
+    pub fn mode(&self) -> &'static str {
+        match self {
+            DbCredentials::Broker { .. } => melt_pg::CredentialMode::BROKER,
+            DbCredentials::EnvLowerSecurity { .. } => melt_pg::CredentialMode::ENVIRONMENT,
+        }
+    }
+}
+
+impl DatabaseSpec {
+    /// The `MELT_DB_*` settings melt-pg reads (`docs/design/pg.md`, "Connection settings"). None is a password.
+    fn env(&self) -> Vec<(&'static str, String)> {
+        let (host, port) = match &self.credentials {
+            DbCredentials::Broker { endpoint, socket } => {
+                (endpoint.display().to_string(), *socket)
+            }
+            DbCredentials::EnvLowerSecurity { host, port } => (host.clone(), *port),
+        };
+        vec![
+            ("MELT_DB_CREDENTIALS", self.credentials.mode().to_string()),
+            ("MELT_DB_HOST", host),
+            ("MELT_DB_PORT", port.to_string()),
+            ("MELT_DB_USER", self.role.clone()),
+            ("MELT_DB_NAME", self.name.clone()),
+        ]
+    }
+}
+
+fn valid_db_name(n: &str) -> bool {
+    (1..=63).contains(&n.len())
+        && n.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+        && !n.as_bytes()[0].is_ascii_digit()
+}
+
+fn parse_database(what: &str, v: &Value) -> Result<DatabaseSpec, String> {
+    let mut f = Fields::new(&format!("{what} database"), v)?;
+    let role = f.required("role")?;
+    let name = f.required("name")?;
+    for (key, value) in [("role", &role), ("name", &name)] {
+        if !valid_db_name(value) {
+            return Err(format!(
+                "{what}: database {key} {value:?} must be 1 to 63 of a-z, 0-9 and '_', not starting with a digit"
+            ));
+        }
+    }
+    let mode = f.string("credentials")?;
+    let port_of = |f: &mut Fields, key: &'static str| -> Result<Option<u16>, String> {
+        match f.number(key)? {
+            None => Ok(None),
+            Some(n) if (1..=65535).contains(&n) => Ok(Some(n as u16)),
+            Some(_) => Err(format!("{what}: database {key} must be from 1 to 65535")),
+        }
+    };
+    let credentials = match mode.as_deref() {
+        None | Some(melt_pg::CredentialMode::BROKER) => {
+            if f.get("host").is_some() || f.get("port").is_some() {
+                return Err(format!(
+                    "{what}: database host and port are for {}. The broker's endpoint is `endpoint` and `socket`",
+                    melt_pg::CredentialMode::ENVIRONMENT
+                ));
+            }
+            let endpoint = PathBuf::from(f.required("endpoint")?);
+            if !endpoint.is_absolute() {
+                return Err(format!(
+                    "{what}: database endpoint must be an absolute path, the broker's socket directory"
+                ));
+            }
+            if endpoint.starts_with(SECRETS_TARGET) {
+                return Err(format!(
+                    "{what}: database endpoint must not be under {SECRETS_TARGET}"
+                ));
+            }
+            let socket = port_of(&mut f, "socket")?.unwrap_or(5432);
+            let c = DbCredentials::Broker { endpoint, socket };
+            let path = c.socket_path().expect("a broker has a socket");
+            if path.as_os_str().len() > MAX_SOCKET_PATH {
+                return Err(format!(
+                    "{what}: database endpoint socket {} is longer than {MAX_SOCKET_PATH} bytes, the limit of a Unix socket path",
+                    path.display()
+                ));
+            }
+            c
+        }
+        Some(melt_pg::CredentialMode::ENVIRONMENT) => {
+            if f.get("endpoint").is_some() || f.get("socket").is_some() {
+                return Err(format!(
+                    "{what}: database endpoint and socket are for the broker, and {} connects to host and port",
+                    melt_pg::CredentialMode::ENVIRONMENT
+                ));
+            }
+            let host = f.required("host")?;
+            let port = port_of(&mut f, "port")?
+                .ok_or_else(|| format!("{what} database: port is required"))?;
+            DbCredentials::EnvLowerSecurity { host, port }
+        }
+        Some(other) => {
+            return Err(format!(
+                "{what}: database credentials must be {} (the default) or {}, not {other:?}. A password never comes from a file",
+                melt_pg::CredentialMode::BROKER,
+                melt_pg::CredentialMode::ENVIRONMENT
+            ))
+        }
+    };
+    f.done()?;
+    Ok(DatabaseSpec {
+        role,
+        name,
+        credentials,
+    })
 }
 
 /// The per-service fields only the native provider reads. A spec that sets one without `provider: fastenv` is
@@ -483,6 +642,11 @@ fn parse_workload(entry: &Value, job: bool) -> Result<Workload, String> {
                 if k.is_empty() || k.contains('=') {
                     return Err(format!("{what}: environment name {k:?} is not valid"));
                 }
+                if k == "MELT_DB_PASSWORD_FILE" {
+                    return Err(format!(
+                        "{what}: MELT_DB_PASSWORD_FILE is refused. A database password never comes from a file or a mount: name `database:` and melt deploy gives the workload its CCSD broker endpoint"
+                    ));
+                }
                 if looks_secret(k) {
                     return Err(format!(
                         "{what}: {k} looks like a secret. Mount it as a file under {SECRETS_TARGET} through `secrets`, and set {k}_FILE to its path"
@@ -673,6 +837,20 @@ fn parse_workload(entry: &Value, job: bool) -> Result<Workload, String> {
     if let Some(v) = f.get("scale") {
         native.scale = Some(parse_scale(&what, v)?);
     }
+    let database = f
+        .get("database")
+        .map(|v| parse_database(&what, v))
+        .transpose()?;
+    if let Some(db) = &database {
+        if let Some(k) = DB_ENV_KEYS.iter().find(|k| env.contains_key(**k)) {
+            return Err(format!(
+                "{what}: {k} is set by melt deploy from `database`, so env must not name it"
+            ));
+        }
+        for (k, v) in db.env() {
+            env.insert(k.to_string(), v);
+        }
+    }
     native.drain_grace_secs = f.number("drain_grace")?;
     native.run_once = f.flag("run_once")?.unwrap_or(false);
     if !job && native.run_once {
@@ -736,6 +914,7 @@ fn parse_workload(entry: &Value, job: bool) -> Result<Workload, String> {
         volumes,
         ports,
         native,
+        database,
         raw: entry.clone(),
     })
 }
@@ -1053,6 +1232,29 @@ impl Spec {
         for w in jobs.iter().chain(&services) {
             if !names.insert(w.name.clone()) {
                 return Err(format!("the name {} is used twice", w.name));
+            }
+        }
+        // Each workload gets its own broker endpoint, so no two name the same one.
+        let mut endpoints: BTreeMap<PathBuf, &str> = BTreeMap::new();
+        for w in jobs.iter().chain(&services) {
+            if let Some(path) = w
+                .database
+                .as_ref()
+                .and_then(|d| d.credentials.socket_path())
+            {
+                if let Some(first) = endpoints.insert(path.clone(), &w.name) {
+                    return Err(format!(
+                        "{first} and {} name the same database endpoint {}. Each workload gets its own CCSD broker endpoint",
+                        w.name,
+                        path.display()
+                    ));
+                }
+            }
+            if provider.is_some() && w.database.is_some() {
+                return Err(format!(
+                    "{}: database is not mapped on the native provider yet. It runs on the legacy launcher",
+                    w.name
+                ));
             }
         }
         for j in &jobs {
@@ -1449,6 +1651,18 @@ impl Workload {
             m.push(Mount {
                 source: self.secrets_dir(root),
                 target: SECRETS_TARGET.into(),
+                read_only: true,
+            });
+        }
+        // The broker's endpoint directory, at its own path: the unprivileged tier does not translate a socket path
+        // (`docs/design/runtime-unprivileged.md`), so the workload dials the host path on every tier. It holds a
+        // socket and no password. Connecting to a socket on a read-only mount works.
+        if let Some(DbCredentials::Broker { endpoint, .. }) =
+            self.database.as_ref().map(|d| &d.credentials)
+        {
+            m.push(Mount {
+                source: endpoint.clone(),
+                target: endpoint.display().to_string(),
                 read_only: true,
             });
         }
@@ -2044,6 +2258,47 @@ pub(crate) fn refuse_bridge_off_root(spec: &Spec, tier: Tier) -> Result<(), Stri
     ))
 }
 
+/// Every workload's `database` checked before any change ("Database passwords" in `docs/design/deploy.md`). The
+/// broker mode needs the CCSD Postgres broker to listen on the workload's endpoint already: melt deploy does not
+/// start one (ccsd ADR 0013, "Not implemented"). The lower-security opt-in is named and refused, because nothing can
+/// deliver it to this launcher today: CCSD sets the variable only through its lifecycle watcher at a fastenv
+/// activation (`Watcher::bind_with_env`), and no wire message carries it (ccsd architecture, "The daemon's runtime
+/// configuration", rule 5). One line per refusal. Reads only.
+pub(crate) fn refuse_database_credentials(spec: &Spec) -> Vec<String> {
+    use std::os::unix::fs::FileTypeExt;
+    let mut out = Vec::new();
+    for (job, w) in spec
+        .jobs
+        .iter()
+        .map(|w| (true, w))
+        .chain(spec.services.iter().map(|w| (false, w)))
+    {
+        let Some(db) = &w.database else { continue };
+        let what = format!("{} {}", if job { "job" } else { "service" }, w.name);
+        match &db.credentials {
+            DbCredentials::EnvLowerSecurity { .. } => out.push(format!(
+                "{what}: database credentials {} is named, and melt deploy cannot deliver it today. CCSD sets the variable only through its lifecycle watcher at a fastenv activation, and no wire message carries it to a launcher (ccsd ADR 0012, \"Environment delivery\"). Use the default, {}",
+                melt_pg::CredentialMode::ENVIRONMENT,
+                melt_pg::CredentialMode::BROKER
+            )),
+            c @ DbCredentials::Broker { .. } => {
+                let path = c.socket_path().expect("a broker has a socket");
+                let listening = fs::symlink_metadata(&path)
+                    .map(|m| m.file_type().is_socket())
+                    .unwrap_or(false);
+                if !listening {
+                    out.push(format!(
+                        "{what}: no CCSD Postgres broker listens at {}. Start ccsd-pg-broker for role {} on that endpoint first",
+                        path.display(),
+                        db.role
+                    ));
+                }
+            }
+        }
+    }
+    out
+}
+
 /// `melt deploy <spec>`.
 pub fn deploy(spec: &Spec) -> Result<Report, String> {
     if spec.provider.is_some() {
@@ -2055,6 +2310,10 @@ pub fn deploy(spec: &Spec) -> Result<Report, String> {
     lines.push(format!("launcher tier: {}", rt.tier()));
     lines.extend(rt.warning());
     refuse_bridge_off_root(spec, rt.tier())?;
+    let refused = refuse_database_credentials(spec);
+    if !refused.is_empty() {
+        return Err(format!("{}, so nothing was changed", refused.join("; ")));
+    }
     let recorded = read_recorded(spec)?;
 
     for w in spec.jobs.iter().chain(&spec.services) {
@@ -3414,6 +3673,190 @@ mod tests {
             .collect();
         assert!(lines[0].get("snapshot").is_none(), "{}", lines[0]);
         assert_eq!(lines[1]["snapshot"], "r1-20260101T000000Z");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    // ---- database passwords through CCSD (melt-deploy-db-password-via-lease) ----------------------------------
+
+    /// An endpoint path for the parse tests. Parsing touches no file.
+    const EP: &str = "/srv/ccsd/pg";
+
+    #[test]
+    fn a_database_block_gives_the_workload_its_broker_endpoint_and_no_password() {
+        let w = one(&format!(
+            "    database: {{role: app_rw, name: superfield_app, endpoint: {EP}/web, socket: 6543}}\n"
+        ))
+        .unwrap();
+        let db = w.database.as_ref().unwrap();
+        assert_eq!(
+            db.credentials,
+            DbCredentials::Broker {
+                endpoint: format!("{EP}/web").into(),
+                socket: 6543
+            }
+        );
+        assert_eq!(w.env["MELT_DB_CREDENTIALS"], "ccsd-broker");
+        assert_eq!(w.env["MELT_DB_HOST"], format!("{EP}/web"));
+        assert_eq!(w.env["MELT_DB_PORT"], "6543");
+        assert_eq!(w.env["MELT_DB_USER"], "app_rw");
+        assert_eq!(w.env["MELT_DB_NAME"], "superfield_app");
+        assert!(!w.env.keys().any(|k| k.contains("PASSWORD")), "{:?}", w.env);
+        // The settings melt-pg reads, and they need no password.
+        let config = melt_core::Config::from_pairs(w.env.clone());
+        let opts = melt_pg::ConnectOptions::from_config(&config).unwrap();
+        assert_eq!(opts.password.expose(), "");
+        assert_eq!(opts.host, format!("{EP}/web"));
+        // Its one mount is the endpoint directory, read-only, at its own path.
+        let mounts = w.mounts(Path::new("/var/lib/melt"));
+        assert_eq!(mounts.len(), 1);
+        assert_eq!(mounts[0].source, PathBuf::from(format!("{EP}/web")));
+        assert_eq!(mounts[0].target, format!("{EP}/web"));
+        assert!(mounts[0].read_only);
+        // The socket number defaults to 5432, the number in the socket's name, which opens no TCP port.
+        let d = one(&format!(
+            "    database: {{role: app_rw, name: superfield_app, endpoint: {EP}/web}}\n"
+        ))
+        .unwrap();
+        assert_eq!(d.env["MELT_DB_PORT"], "5432");
+        // The block counts in the fingerprint through its settings, so another role redeploys the service.
+        let other = one(&format!(
+            "    database: {{role: audit_w, name: superfield_app, endpoint: {EP}/web, socket: 6543}}\n"
+        ))
+        .unwrap();
+        let none = BTreeMap::new();
+        assert_ne!(w.fingerprint(&none), other.fingerprint(&none));
+    }
+
+    #[test]
+    fn a_password_file_and_the_settings_deploy_owns_are_refused_by_name() {
+        let e = one("    env: {MELT_DB_PASSWORD_FILE: /srv/secrets/db}\n").unwrap_err();
+        assert!(e.contains("MELT_DB_PASSWORD_FILE is refused"), "{e}");
+        assert!(e.contains("never comes from a file"), "{e}");
+        for key in DB_ENV_KEYS {
+            let e = one(&format!(
+                "    env: {{{key}: x}}\n    database: {{role: app_rw, name: app, endpoint: {EP}/web}}\n"
+            ))
+            .unwrap_err();
+            assert!(e.contains(&format!("{key} is set by melt deploy")), "{e}");
+        }
+        let under_secrets = format!("{{role: app_rw, name: app, endpoint: {SECRETS_TARGET}/pg}}");
+        let blocks: Vec<(String, &str)> = vec![
+            ("{role: app_rw, name: app}".into(), "endpoint is required"),
+            ("{role: app_rw, name: app, endpoint: srv/pg}".into(), "absolute path"),
+            (under_secrets, "must not be under"),
+            (format!("{{role: app_rw, name: app, endpoint: {EP}, socket: 0}}"), "socket must be from 1"),
+            (format!("{{role: App, name: app, endpoint: {EP}}}"), "database role"),
+            (format!("{{role: app_rw, name: 'a;b', endpoint: {EP}}}"), "database name"),
+            (format!("{{role: app_rw, name: app, endpoint: {EP}, password_file: /x}}"), "unknown field password_file"),
+            (format!("{{role: app_rw, name: app, credentials: file, endpoint: {EP}}}"), "A password never comes from a file"),
+            (format!("{{role: app_rw, name: app, endpoint: {EP}, host: 127.0.0.1}}"), "host and port are for ccsd-env-lower-security"),
+            ("{role: app_rw, name: app, credentials: ccsd-env-lower-security, host: 127.0.0.1}".into(), "port is required"),
+            (format!("{{role: app_rw, name: app, credentials: ccsd-env-lower-security, host: h, port: 1, endpoint: {EP}}}"), "endpoint and socket are for the broker"),
+        ];
+        for (block, want) in blocks {
+            let e = one(&format!("    database: {block}\n")).unwrap_err();
+            assert!(e.contains(want), "{block}: {e}");
+        }
+        let long = format!("/{}", "d".repeat(100));
+        let e = one(&format!(
+            "    database: {{role: app_rw, name: app, endpoint: {long}}}\n"
+        ))
+        .unwrap_err();
+        assert!(e.contains("longer than 107 bytes"), "{e}");
+    }
+
+    #[test]
+    fn two_workloads_never_share_a_broker_endpoint_and_the_native_provider_maps_none() {
+        let text = format!(
+            "release: r1\nruntime:\n  root: /var/lib/melt\n  cgroup: /sys/fs/cgroup/melt\njobs:\n  - name: seed\n    image: registry.example/web:1@{DIGEST}\n    database: {{role: postgres, name: app, endpoint: {EP}/x}}\nservices:\n  - name: web\n    image: registry.example/web:1@{DIGEST}\n    health: {{kind: http, port: 8080, path: /healthz}}\n    database: {{role: app_rw, name: app, endpoint: {EP}/x}}\n"
+        );
+        let e = Spec::parse(&text).unwrap_err();
+        assert!(
+            e.contains("seed and web name the same database endpoint"),
+            "{e}"
+        );
+        let ok = Spec::parse(&text.replacen(&format!("{EP}/x"), &format!("{EP}/seed"), 1)).unwrap();
+        assert_eq!(ok.jobs[0].env["MELT_DB_USER"], "postgres");
+        let native = ok_native_text(&text.replacen(&format!("{EP}/x"), &format!("{EP}/seed"), 1));
+        let e = Spec::parse(&native).unwrap_err();
+        assert!(e.contains("database is not mapped on the native provider"), "{e}");
+    }
+
+    /// The legacy spec `text` moved to the native provider.
+    fn ok_native_text(text: &str) -> String {
+        text.replacen(
+            "runtime:",
+            "provider: fastenv\ntier: grant\nfastenv: {socket: /srv/fastenv.sock, token_file: /srv/fastenv.token, deployment: d}\nruntime:",
+            1,
+        )
+    }
+
+    #[test]
+    fn the_lower_security_opt_in_is_named_in_the_spec_and_refused_before_any_change_with_the_reason() {
+        let dir = scratch("db-optin");
+        let text = format!(
+            "release: r1\nruntime:\n  root: {}\n  cgroup: /sys/fs/cgroup/melt\nservices:\n  - name: web\n    image: registry.example/web:1@{DIGEST}\n    health: {{kind: http, port: 8080, path: /healthz}}\n    database: {{role: app_rw, name: app, credentials: ccsd-env-lower-security, host: 127.0.0.1, port: 7001}}\n",
+            dir.join("root").display()
+        );
+        let spec = Spec::parse(&text).unwrap();
+        let w = &spec.services[0];
+        assert_eq!(w.env["MELT_DB_CREDENTIALS"], "ccsd-env-lower-security");
+        assert_eq!(w.env["MELT_DB_HOST"], "127.0.0.1");
+        assert!(
+            !w.env.contains_key("MELT_DB_PASSWORD"),
+            "the spec never sets it"
+        );
+        assert!(w.mounts(&spec.root).is_empty(), "no endpoint, no secret");
+        let refused = refuse_database_credentials(&spec);
+        assert_eq!(refused.len(), 1, "{refused:?}");
+        assert!(
+            refused[0]
+                .contains("service web: database credentials ccsd-env-lower-security is named"),
+            "{}",
+            refused[0]
+        );
+        assert!(refused[0].contains("no wire message"), "{}", refused[0]);
+        // The plan refuses it too, and writes nothing.
+        let report = plan::legacy(&spec, Tier::Unprivileged, plan::Reach::ReadOnly).unwrap();
+        assert_eq!(report.code, 2);
+        assert!(
+            report
+                .lines
+                .iter()
+                .any(|l| l.contains("ccsd-env-lower-security is named")),
+            "{:?}",
+            report.lines
+        );
+        assert!(!dir.join("root").exists(), "the plan wrote nothing");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_broker_endpoint_that_nothing_serves_is_refused_and_a_listening_one_passes() {
+        let dir = scratch("db-broker");
+        let endpoint = dir.join("ep");
+        fs::create_dir_all(&endpoint).unwrap();
+        let text = format!(
+            "release: r1\nruntime:\n  root: {}\n  cgroup: /sys/fs/cgroup/melt\nservices:\n  - name: web\n    image: registry.example/web:1@{DIGEST}\n    health: {{kind: http, port: 8080, path: /healthz}}\n    database: {{role: app_rw, name: app, endpoint: {}, socket: 6544}}\n",
+            dir.join("root").display(),
+            endpoint.display()
+        );
+        let spec = Spec::parse(&text).unwrap();
+        let refused = refuse_database_credentials(&spec);
+        assert_eq!(refused.len(), 1, "{refused:?}");
+        assert!(
+            refused[0].contains("no CCSD Postgres broker listens at"),
+            "{}",
+            refused[0]
+        );
+        assert!(refused[0].contains(".s.PGSQL.6544"), "{}", refused[0]);
+        // A plain file of that name is not a broker.
+        fs::write(endpoint.join(".s.PGSQL.6544"), "x").unwrap();
+        assert_eq!(refuse_database_credentials(&spec).len(), 1);
+        fs::remove_file(endpoint.join(".s.PGSQL.6544")).unwrap();
+        let _listener =
+            std::os::unix::net::UnixListener::bind(endpoint.join(".s.PGSQL.6544")).unwrap();
+        assert_eq!(refuse_database_credentials(&spec), Vec::<String>::new());
         let _ = fs::remove_dir_all(dir);
     }
 }

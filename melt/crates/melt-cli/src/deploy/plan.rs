@@ -18,7 +18,10 @@
 
 use melt_runtime::{Runtime, Tier};
 
-use super::{needs_deploy, read_recorded, refuse_bridge_off_root, Report, Spec, Step, Workload};
+use super::{
+    needs_deploy, read_recorded, refuse_bridge_off_root, refuse_database_credentials, Report, Spec, Step,
+    Workload,
+};
 
 /// How far the plan reaches. `ReadOnly` is the command. `Apply` is the defeat run's switch: it makes the plan
 /// call the deploy's own preparation (copying secrets and making volumes), so the root test can show it would
@@ -55,6 +58,7 @@ pub(crate) fn legacy(spec: &Spec, tier: Tier, reach: Reach) -> Result<Report, St
     if let Err(e) = refuse_bridge_off_root(spec, tier) {
         refusals.push(e);
     }
+    refusals.extend(refuse_database_credentials(spec));
     let order = spec.order()?;
     let recorded = match read_recorded(spec) {
         Ok(r) => r,
