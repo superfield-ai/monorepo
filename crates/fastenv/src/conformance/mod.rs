@@ -734,6 +734,13 @@ pub trait FaultControl {
     fn restart(&self) -> Result<Vec<crate::backend::RequestId>, String>;
     /// Restart with a smaller event retention, to force a gap.
     fn limit_event_retention(&self, max_events: usize) -> Result<(), String>;
+    /// Whether an activated job outlives a [`FaultControl::restart`] for the next daemon to adopt.
+    /// Canon allows it and does not require it ("Long-lived services may survive daemon death for
+    /// adoption" in runtime-architecture chapter 3). A step that needs the same incarnation running
+    /// after a restart is `not covered` where this is `Err`, naming why, and never passed.
+    fn adoption(&self) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 /// The workload the cases start. The default suits a provider that starts no
@@ -935,6 +942,22 @@ impl<'a> Ctx<'a> {
             CaseError::NotObservable(
                 "this harness provisions no operator volume (the server under test serves no volumes integration), so the writer fence cannot be observed".into(),
             )
+        })
+    }
+
+    /// `not covered` where the harness's running jobs do not outlive its restart. `held` says what
+    /// the case already asserted, so the report keeps it.
+    pub fn require_adoption(
+        &self,
+        f: &dyn FaultControl,
+        held: impl FnOnce() -> String,
+    ) -> Result<(), CaseError> {
+        f.adoption().map_err(|why| {
+            CaseError::NotObservable(format!(
+                "{} ({} assertions); the rest needs the same incarnation running after a restart, and this provider adopts no job across one: {why}",
+                held(),
+                self.assertions()
+            ))
         })
     }
 

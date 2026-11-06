@@ -607,7 +607,12 @@ fn uncertain_exec(ctx: &Ctx) -> R {
         })?;
         f.restart().map_err(CaseError::Fail)?;
     }
-    // A new effect needs a new request ID, and it runs once.
+    // A new effect needs a new request ID, and it runs once. It runs on the same incarnation, which
+    // must have outlived the restarts.
+    ctx.require_adoption(f, || {
+        "the interrupted exec was listed by recovery, answered unknown across two restarts and ran once"
+            .into()
+    })?;
     let fresh = env(&r.session, &r.scope, Some(1), Some(&r.inc), exec_of(ctx));
     submit(ctx, &fresh)?;
     ctx.check(
@@ -629,6 +634,10 @@ fn death_boundaries(ctx: &Ctx) -> R {
         ("result", Point::AfterWrite, Fault::Crash),
         ("result", Point::AfterSync, Fault::Crash),
     ];
+    // Boundaries whose retry must run the exec anew, on an incarnation that did not outlive the
+    // restart because the provider adopts no job across one.
+    let mut unadopted = Vec::new();
+    let mut recovered = Vec::new();
     for (kind, point, fault) in points {
         let label = format!("{kind}/{point:?}/{fault:?}");
         let r = start(ctx, "die")?;
@@ -639,7 +648,16 @@ fn death_boundaries(ctx: &Ctx) -> R {
             format!("{label}: the request was refused: {died:?}")
         })?;
         f.restart().map_err(CaseError::Fail)?;
-        let after = ctx.backend.submit(&e)?;
+        let after = match ctx.backend.submit(&e) {
+            Err(BackendError::Refused(x)) if x.field == "incarnation" && f.adoption().is_err() => {
+                ctx.check(f.effects(&e.request) == 0, || {
+                    format!("{label}: the retry was refused, yet the effect ran")
+                })?;
+                unadopted.push(label);
+                continue;
+            }
+            other => other?,
+        };
         let runs = f.effects(&e.request);
         ctx.check(runs <= 1, || {
             format!("{label}: the effect ran {runs} times")
@@ -663,6 +681,14 @@ fn death_boundaries(ctx: &Ctx) -> R {
         let v = view(ctx, &r.scope)?;
         ctx.check(v.incarnation.as_ref() == Some(&r.inc), || {
             format!("{label}: the incarnation changed to {:?}", v.incarnation)
+        })?;
+        recovered.push(label);
+    }
+    if !unadopted.is_empty() {
+        ctx.require_adoption(f, || {
+            format!(
+                "the boundaries {recovered:?} recovered with at most one run and the same answer across a second death; the retries at {unadopted:?} must run the exec anew and were refused, running nothing"
+            )
         })?;
     }
     Ok(())
