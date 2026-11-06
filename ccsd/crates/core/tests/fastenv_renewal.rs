@@ -838,6 +838,8 @@ fn a_watcher_bind_whose_intent_differs_from_fastenv_s_record_is_refused_and_star
     // An incarnation fastenv never prepared.
     let mut made_up = rec.clone();
     made_up.incarnation_id = *b"legacy-launcher!";
+    // Its own nonce: core refuses a prepare that reuses one (`Replay`).
+    made_up.nonce = [0x42; 16];
     let s2 = c.prepare(&made_up);
     match c.watcher_bind(s2, &made_up) {
         Message::RuntimeRefused { code, reason } => {
